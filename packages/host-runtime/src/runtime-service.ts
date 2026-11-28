@@ -803,8 +803,6 @@ export class RuntimeService implements RuntimePort {
   }
 
   private async settleCrashedSession(sessionId: string, crashedTurnId: string): Promise<void> {
-    const host = this.options.getHost();
-    if (host) await host.call("plans.abort", { sessionId }).catch(() => undefined);
     if (this.activeTurns.get(sessionId) !== crashedTurnId) return;
     // No final row is coming from a dead sidecar: keep whatever the reply had
     // streamed so far as an aborted transcript row (D299).

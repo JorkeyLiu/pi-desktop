@@ -6,7 +6,7 @@ import type {
 } from "@pi-desktop/shared";
 import {
   contextCompactionMark,
-  normalizeMode,
+  normalizeAgentId,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
 import { sameComposerModelId } from "../../lib/composer-models";
@@ -105,11 +105,6 @@ export function createSessionCoordination({
                   }
                 : session,
             ),
-            planningStates: {
-              ...state.planningStates,
-              [sessionId]:
-                result.session.mode === "plan" ? "planning" : "inactive",
-            },
           }));
         } catch (error) {
           get().showToast(
@@ -183,10 +178,6 @@ export function createSessionCoordination({
           ...current.sessionHistory,
           [summary.id]: historyWindow,
         },
-        planningStates: {
-          ...current.planningStates,
-          [summary.id]: summary.mode === "plan" ? "planning" : "inactive",
-        },
         ...(options.clearError ? { error: null, errorCode: null } : {}),
       };
       if (!commit.activated) return shared;
@@ -246,10 +237,6 @@ export function createSessionCoordination({
         sessionHistory: {
           ...current.sessionHistory,
           [summary.id]: EMPTY_SESSION_WINDOW,
-        },
-        planningStates: {
-          ...current.planningStates,
-          [summary.id]: summary.mode === "plan" ? "planning" : "inactive",
         },
       };
       if (!commit.activated) return shared;
@@ -313,9 +300,12 @@ export function createSessionCoordination({
     revealEmptyCreatingSession(active);
     let created: Awaited<ReturnType<typeof api.createSession>>;
     try {
+      const createAgentId =
+        draftConfig?.agentId ?? normalizeAgentId(settings?.defaultAgentId ?? settings?.defaultMode);
       created = await api.createSession({
         title: untitledTaskTitle(),
-        mode: draftConfig?.mode ?? normalizeMode(settings?.defaultMode),
+        agentId: createAgentId,
+        mode: createAgentId,
         thinkingLevel: draftConfig?.thinkingLevel ?? inheritedThinkingLevel,
         permissionMode: draftConfig?.permissionMode,
         providerId: inherited.providerId,

@@ -165,11 +165,7 @@ floating window over that home, tools and permissions inline.
   destination — centered empty-home content above a bottom-reserved composer
   (D111/D204/D206), bottom-docked in a transcript, with no project / Local / branch
   rail (D095).
-  Its left-of-input operating-mode chip is the sole active-session control for
-  **Agent**, **Plan**, and **Goal**. Plan shows the same Agent's planning state;
-  Goal shows the same approval boundary for an outcome contract. Both keep the
-  permission-mode chip and expose their host-written immutable `.pi/plan/*.md`
-  or `.pi/goal/*.md` artifact opener after submission. The conversation top bar
+  Its left-of-input primary-Agent chip selects the session's primary Agent (builtin `agent` default or a user-defined persona). *(Historical — D670 / ADR 0343: the pre-removal chip cycled **Agent** / **Plan** / **Goal** operating modes and exposed host-written `.pi/plan|goal/*.md` artifact openers after submission.)* The conversation top bar
   retains only the task title and window actions; the Composer owns model and
   reasoning selection as well as mode control.
 - **Backend status capsule**: appears under the titlebar while the backend
@@ -360,12 +356,7 @@ tasks and tasks saved without a project: Run now, renaming, and cadence changes
 preserve that binding, including after restart. Only legacy tasks without a saved
 binding capture the current project on their first explicit configuration. Legacy automatic
 runs without a saved permission mode use Ask and may wait for input in their conversation.
-New tasks default to Agent. A migrated Plan or Goal task is allowed to remain
-stored, but an unattended run is explicitly rejected before provider, artifact,
-or queue work with `PLAN_REQUIRES_INTERACTIVE_SESSION`; it cannot display or
-auto-approve a contract.
-The user must explicitly switch it to Agent before enabling unattended
-execution.
+New tasks default to the primary Agent. *(Historical — D670 / ADR 0343: migrated Plan/Goal tasks were stored but their unattended runs were rejected with `PLAN_REQUIRES_INTERACTIVE_SESSION`; users had to switch them to Agent.)*
 
 Agent tools can change a Manual task to Hourly by supplying only its id and
 `cadence: "hourly"`; no calendar time is required. Preserve existing schedule
@@ -532,7 +523,7 @@ shared capability contract:
   explicit activation does.
 - Backend degraded → status capsule (restarting) or fatal banner with Open
   logs (D080); composer submits are rejected with readable errors while down.
-  - Plan/Goal checkpoint → the originating session shows only the structured title
+  - *(historical — Plan/Goal checkpoint removed by D670 / ADR 0343)* Plan/Goal checkpoint → the originating session shows only the structured title
   and an opener for its immutable `.pi/plan/*.md` artifact. The renderer retains the latest
   proposal/execution snapshot per session only for the current renderer
   lifetime, updated by live Host events; only a live `pending` row forms the
@@ -547,7 +538,7 @@ shared capability contract:
   interrupts prior work before RPC with no replay or stale action; pending
   unapproved work remains Plan, while already-approved interrupted execution
   remains Agent. The UI is not required to present that interrupted terminal
-  snapshot after restart.
+  snapshot after restart. *(End of historical Plan/Goal checkpoint record.)*
 
 ## 8. i18n
 

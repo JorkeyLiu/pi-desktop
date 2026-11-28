@@ -18,7 +18,7 @@ PI-Desktop.app
 |---|---|
 | Electron Main | window lifecycle, cross-platform tray integration, IPC fan-in/out, child process supervision, fixed-feed app update lifecycle |
 | Renderer | UI only |
-| Rust host-core | DB, tools, permissions, immutable Plan/Goal artifacts/`plan_approvals` execution fields, shell catalog, plugin host services, secrets adapters |
+| Rust host-core | DB, tools, permissions, immutable Plan/Goal artifacts/`plan_approvals` execution fields *(historical — inert since D670 / ADR 0343)*, shell catalog, plugin host services, secrets adapters |
 | Node pi sidecar | pi agent loop, provider streaming, tool-call planning |
 
 ## 3. Boot order
@@ -94,9 +94,9 @@ errors remain readable instead of becoming replacement characters.
 
 | Crash | Policy |
 |---|---|
-| Renderer crash | reload the current window after an unexpected renderer exit, unless the window is closing or the app is quitting; keep host/agent processes; same-host reload restores only live pending Plan/Goal approvals and their deadlines, not terminal cards |
-| Rust host crash | mark app degraded, interrupt pending/queued/running approval work, keep pending sessions in their contract mode (Plan or Goal) and already-approved sessions in Agent, abort the agent run of every turn the dead process owned and settle those turns as aborted, attempt restart host, and fail active sessions closed |
-| Node agent crash | abort active turns and live approval waiters/queue entries, keep pending sessions in their contract mode, preserve already-approved Agent mode in Rust, restart sidecar, and never replay an execution; the sidecar's stderr tail is classified at exit — a V8 heap-exhaustion banner settles the owning turn as `AGENT_SIDECAR_OOM`, any other unexpected exit as `AGENT_SIDECAR_CRASHED` (issue #1077) |
+| Renderer crash | reload the current window after an unexpected renderer exit, unless the window is closing or the app is quitting; keep host/agent processes; same-host reload restores only live pending Plan/Goal approvals and their deadlines, not terminal cards *(historical — Plan/Goal removed by D670 / ADR 0343)* |
+| Rust host crash | mark app degraded, interrupt pending/queued/running approval work *(historical — no pending contract-mode approvals exist since D670 / ADR 0343)*, abort the agent run of every turn the dead process owned and settle those turns as aborted, attempt restart host, and fail active sessions closed |
+| Node agent crash | abort active turns and live approval waiters/queue entries *(historical — no contract-mode sessions exist since D670 / ADR 0343)*, restart sidecar, and never replay an execution; the sidecar's stderr tail is classified at exit — a V8 heap-exhaustion banner settles the owning turn as `AGENT_SIDECAR_OOM`, any other unexpected exit as `AGENT_SIDECAR_CRASHED` (issue #1077) |
 | Electron main crash | full app exit |
 
 Crashpad is started local-only (`uploadToServer: false`) before `ready`, and
@@ -367,7 +367,7 @@ until a post-MVP implementation milestone explicitly amends this section.
 3. Agent crash does not corrupt SQLite
 4. A host crash does not create a persistence error storm or replay a completed
    message twice.
-5. Host/sidecar crash never turns a pending Plan or Goal approval into Agent
+5. *(historical — Plan/Goal removed by D670 / ADR 0343)* Host/sidecar crash never turns a pending Plan or Goal approval into Agent
    execution;
    restart recovery leaves it interrupted and the durable session in its
    contract mode

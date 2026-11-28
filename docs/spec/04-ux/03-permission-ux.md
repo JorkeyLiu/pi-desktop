@@ -4,13 +4,9 @@
 
 Make high-risk local actions visible, interruptible, and predictable.
 
-## 2. Mode matrix
+## 2. Tool availability (one open harness — D670 / ADR 0343)
 
-| Mode | Read/Glob/Grep | BrowserPreview | Write/Edit | Bash | Plugins |
-|---|---|---|---|---|---|
-| Agent | allow | allow | permission policy | permission policy | registered risk policy |
-| Plan | allow | allow | deny | `ask`/`accept-edits`: confirm; `auto`: allow | deny |
-| Goal | allow | allow | deny | `ask`/`accept-edits`: confirm; `auto`: allow | deny |
+There are no Agent/Plan/Goal modes. Every primary Agent runs the same tool catalog under the normal permission policy: Read/Glob/Grep and BrowserPreview are low-risk; Write/Edit, Bash, and plugins follow the permission policy and registered risk policy (`03-runtime/03-tools-and-permissions.md` §10). *(Historical: the pre-removal matrix denied Write/Edit/plugins and gated Bash in Plan/Goal contract modes.)*
 
 The Read/Glob/Grep `allow` cells apply to paths inside the session workspace
 and scratch roots. An explicit path outside both roots is an exception:
@@ -20,7 +16,7 @@ requested path, and the external result remains absolute in the transcript.
 
 Decision source: **D003/D189/D190/D195 (ADR 0057)**.
 
-Plan and Goal keep this permission-mode control visible. Plan exposes the
+*(Historical — superseded by D670 / ADR 0343; Plan/Goal removed as product paths.)* Plan and Goal keep this permission-mode control visible. Plan exposes the
 effective permission choice; Goal shows the same chip geometry with a fixed
 Auto label in the Composer and does not open a menu. Goal's approval card is
 the separate place to choose the execution permission for the approved run.
@@ -118,13 +114,13 @@ Session grants are unchanged and still per `toolName` per session: a delegate's
 ## 7. Composer interaction while pending
 
 - user may continue editing text
-- sending another prompt or changing active-session mode/provider/model/permission
+- *(historical — no pending contract-mode approvals exist since D670 / ADR 0343)* sending another prompt or changing active-session mode/provider/model/permission
   is blocked while a `pending` Plan or Goal approval exists
-- For a pending Plan or Goal proposal specifically, the existing draft is preserved and
+- *(historical — Plan/Goal removed)* For a pending Plan or Goal proposal specifically, the existing draft is preserved and
   the prompt becomes read-only. Composer mode, thinking, permission, model, and
   send controls are disabled; the approval surface's Approve and Reject actions
   remain enabled.
-- the left-of-input Composer Agent/Plan/Goal chip and Composer model × reasoning
+- the left-of-input Composer primary-Agent chip and Composer model × reasoning
   picker re-enable when the
   host closes the approval as rejected, expired, or interrupted; terminal
   proposal snapshots are not gates
@@ -140,7 +136,7 @@ A durable grants-management surface is deferred until a host-backed settings
 schema exists; Settings must not render a control that cannot persist or affect
 the permission runtime.
 
-## 9. Plan and Goal contract approval card
+## 9. Plan and Goal contract approval card *(historical — removed by D670 / ADR 0343; no approval card exists)*
 
 Plan and Goal approval are not generic tool permission cards. They are rendered
 inline in the originating session after `SubmitPlan(...)` or `SubmitGoal(...)`
@@ -177,23 +173,23 @@ after a full Host/app restart.
 
 ## 10. Acceptance
 
-1. Plan and Goal deny Write/Edit/plugins in every permission mode
-2. Plan and Goal Bash prompt under Ask and Accept edits and run without confirmation
+1. *(historical — D670 / ADR 0343)* Plan and Goal deny Write/Edit/plugins in every permission mode
+2. *(historical — D670 / ADR 0343)* Plan and Goal Bash prompt under Ask and Accept edits and run without confirmation
    under Auto, with the mutation tradeoff visible
-3. Agent mode uses the normal high-risk permission policy
+3. The primary Agent uses the normal high-risk permission policy under one open harness
 4. unanswered local permissions remain pending until an explicit decision or
    cancellation; execution timeouts remain enforced after approval
 5. allow-session suppresses repeat prompts for same toolName only
 6. concurrent session requests remain isolated and never take over the visible
    conversation or its work panel; post-approval artifacts remain assigned to
    the request's originating session
-7. Plan/Goal approval displays only the title and artifact opener, remembers the
+7. *(historical — D670 / ADR 0343)* Plan/Goal approval displays only the title and artifact opener, remembers the
    selected permission mode for the next approval on this device, and sends that
    mode only on approval; no question/description, validity/deadline, status,
    inline Markdown/hash/byte-size, or revision/feedback action is rendered
-8. reject, expiry, abort, crash, stale response, and persistence failure close
+8. *(historical — D670 / ADR 0343)* reject, expiry, abort, crash, stale response, and persistence failure close
    pending Plan/Goal work in its contract state with no execution capability; a
    later prompt may revise and submit a new immutable artifact
-9. host restart interrupts pending/queued/running work without replay or stale
+9. *(historical — D670 / ADR 0343; no contract-mode sessions exist)* host restart interrupts pending/queued/running work without replay or stale
    action and keeps already-approved interrupted sessions in Agent; no terminal
    card restoration is required after restart

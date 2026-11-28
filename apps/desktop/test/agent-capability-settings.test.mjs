@@ -22,6 +22,8 @@ const layout = read("../src/components/settings/AgentCapabilityLayout.tsx");
 const skills = read("../src/components/settings/AgentSkillsPage.tsx");
 const mcp = read("../src/components/settings/AgentMcpPage.tsx");
 const subagents = read("../src/components/settings/AgentSubagentsPage.tsx");
+const agentsPage = read("../src/components/settings/AgentAgentsPage.tsx");
+const settingsSearch = read("../src/lib/settings-search.ts");
 const subagentSettings = read("../src/components/settings/subagent-settings.ts");
 const hostCollection = read("../src/hooks/use-host-collection.ts");
 const mcpEditor = read("../src/components/extensions/McpEditorSheet.tsx");
@@ -34,9 +36,30 @@ const styles = await loadStyles();
 test("agent settings have three independent destinations and extensions have two tabs", () => {
   assert.match(settingsPage, /tab === "skills" && <AgentSkillsPage \/>/);
   assert.match(settingsPage, /tab === "mcp" && <AgentMcpPage \/>/);
-  assert.match(settingsPage, /tab === "subagents" && <AgentSubagentsPage \/>/);
+  assert.match(settingsPage, /tab === "agents" && <AgentAgentsPage \/>/);
   assert.match(pluginsPage, /type TabId = "installed" \| "market"/);
   assert.doesNotMatch(pluginsPage, /plugins-(?:tab|panel)-(?:mcp|skills|subagents)/);
+});
+
+test("the merged Agent destination switches primary and subagent peer views in-page", () => {
+  // One rail row, one branch: the former primaryAgents/subagents destinations
+  // must not own rail rows or branches of their own any more.
+  assert.doesNotMatch(settingsSearch, /id: "primaryAgents"/);
+  assert.doesNotMatch(settingsSearch, /id: "subagents"/);
+  assert.doesNotMatch(settingsPage, /tab === "primaryAgents"/);
+  assert.doesNotMatch(settingsPage, /tab === "subagents"/);
+  // The switch is an accessible tablist with one tab per peer view, and each
+  // view renders the existing page unchanged.
+  assert.match(agentsPage, /role="tablist"/);
+  assert.match(agentsPage, /AGENTS_VIEW_LABEL_KEYS\.primary/);
+  assert.match(agentsPage, /AGENTS_VIEW_LABEL_KEYS\.subagent/);
+  assert.match(agentsPage, /<AgentPrimaryAgentsPage \/>/);
+  assert.match(agentsPage, /<AgentSubagentsPage \/>/);
+  assert.match(agentsPage, /role="tabpanel"/);
+  // Search arrivals land on the view that owns the anchored row; anything
+  // else defaults to the primary view.
+  assert.match(agentsPage, /agentsViewForAnchor/);
+  assert.match(agentsPage, /\?\? "primary"/);
 });
 
 test("bundled skill activation validates the catalog and writes host-owned state", () => {

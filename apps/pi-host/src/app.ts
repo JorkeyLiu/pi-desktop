@@ -1,10 +1,9 @@
 import { mkdir } from "node:fs/promises";
 
-import { AgentHost, type ApprovalPort } from "@pi-desktop/agent-host";
+import { AgentHost, RacpError, type ApprovalPort } from "@pi-desktop/agent-host";
 import {
   AgentSidecar,
   HostProcess,
-  PlanExecutionDispatcher,
   RuntimeService,
   RuntimeSupervisor,
   createHeadlessLaunchResolver,
@@ -66,22 +65,9 @@ export async function startPiHost(config: PiHostConfig, options: { log?: HostLog
       await host.call("permissions.resolve", { requestId, decision });
     },
     async resolveContract(input) {
-      const host = getHost();
-      if (!host) throw new Error("host unavailable");
-      const pending = await host.call<{ plans?: Array<{ id: string; turnId?: string; toolCallId?: string }> }>("plans.pending", { sessionId: input.sessionId });
-      const proposal = (pending.plans ?? []).find((candidate) => candidate.id === input.proposalId);
-      if (!proposal) throw Object.assign(new Error(`proposal ${input.proposalId} is not pending`), { errorCode: "NOT_FOUND" });
-      const result = await host.call("plans.resolve", {
-        proposalId: input.proposalId,
-        sessionId: input.sessionId,
-        turnId: proposal.turnId ?? "",
-        toolCallId: proposal.toolCallId ?? "",
-        action: input.action,
-        ...(input.version !== undefined ? { version: input.version } : {}),
-        ...(input.permissionMode ? { targetPermissionMode: input.permissionMode } : {}),
-      });
-      if (input.action === "approve") void plans.dispatchExecutionForProposal(input.proposalId);
-      return void result;
+      // Plan/Goal checkpoints were removed: the Host no longer issues
+      // contract-kind approvals, so there is no pending proposal to resolve.
+      throw new RacpError("NOT_FOUND", `proposal ${input.proposalId} is not pending`);
     },
     listPendingTools: (sessionId) => listPendingToolRequests(getHost, sessionId),
   };
@@ -92,8 +78,6 @@ export async function startPiHost(config: PiHostConfig, options: { log?: HostLog
     queueStore: createHostQueueStore(getHost),
     localApprovalLifetimeMs: APPROVAL_REQUEST_TIMEOUT_MS,
   });
-  const plans = new PlanExecutionDispatcher({ getHost, getSidecar, launch, runtime, log });
-
   // Every runtime event feeds the module; a settled turn closes it there too.
   const abortingSessions = new Set<string>();
   runtime.onEvent((envelope: AgentEventEnvelope) => {
@@ -199,7 +183,6 @@ export async function startPiHost(config: PiHostConfig, options: { log?: HostLog
   };
   const supervisor = new RuntimeSupervisor({
     start: { host: startHost, sidecar: startSidecar },
-    afterRestart: () => plans.drainApprovedPlanExecutions(),
     isShuttingDown: () => state.stopping,
     onEvent: (event) => {
       if (event.phase === "fatal") log("error", `${event.kind} restart gave up`, { reason: event.reason, error: event.error ? String(event.error) : undefined });
@@ -214,11 +197,9 @@ export async function startPiHost(config: PiHostConfig, options: { log?: HostLog
     await startHost();
     await startSidecar();
     await agentHost.start();
-    await plans.drainApprovedPlanExecutions().catch((error: unknown) => log("warn", "queued approved plan drain failed", { error: String(error) }));
   } catch (error) {
     state.stopping = true;
     await admin?.close();
-    plans.dispose();
     await runtime.dispose();
     await state.sidecar?.dispose();
     await state.host?.dispose();
@@ -266,7 +247,6 @@ export async function startPiHost(config: PiHostConfig, options: { log?: HostLog
     await admin?.close();
     server.close();
     await terminal?.closeAll();
-    plans.dispose();
     await runtime.dispose();
     await state.sidecar?.dispose();
     await state.host?.dispose();
@@ -291,7 +271,6 @@ export async function startPiHost(config: PiHostConfig, options: { log?: HostLog
       server.close();
       await binding.close();
       await terminal?.closeAll();
-      plans.dispose();
       await runtime.dispose();
       await state.sidecar?.dispose();
       await state.host?.dispose();

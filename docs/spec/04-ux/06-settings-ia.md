@@ -49,11 +49,11 @@ behavior), so the app sidebar, chat shell, and work panel stay behind it:
      network, storage, power, Live Voice, keyboard shortcuts)
   2. **Chat / 对话** — Lucide `MessageSquare` (permissions, default behavior,
      command shell)
-  3. **Models / 模型** — Lucide `Bot` (providers, default model, image model)
-  4. **Instructions / 指令** — Lucide `FileText` (global and project instruction files)
-  5. **Skills / 技能** — Lucide `BookOpen` (reusable agent instructions)
-  6. **MCP** — Lucide `Server` (agent connections)
-  7. **Subagents / 子智能体** — Lucide `Bot` (built-in and personal parallel agents)
+  3. **Agent / 智能体** — Lucide `UserRound` (primary Agent personas in the 主代理 / Primary Agent view and parallel agents in the 子代理 / Subagent view, switched in-page; user files shadow the builtin)
+  4. **Models / 模型** — Lucide `Bot` (providers, default model, image model)
+  5. **Instructions / 指令** — Lucide `FileText` (global and project instruction files)
+  6. **Skills / 技能** — Lucide `BookOpen` (reusable agent instructions)
+  7. **MCP** — Lucide `Server` (agent connections)
   8. **Projects / 项目** — Lucide `Archive` (durable project index)
   9. **Cloud sync / 云同步** — Lucide `CloudDownload` (encrypted portable configuration backup and bidirectional sync; Experimental, all builds)
   10. **Remote Hosts / 远程主机** — Lucide `Globe` (experimental SSH hosts, sessions, and explicit model copy)
@@ -64,8 +64,8 @@ behavior), so the app sidebar, chat shell, and work panel stay behind it:
   and deep links are unchanged.
 - The directory keeps the same flat, ordered index for the global settings
   search. For scanability, the destinations are shown in four titled visual
-  clusters: `Preferences` / `偏好` (General), `Agent` / `智能体` (Chat, Models,
-  Instructions, Skills, MCP, Subagents), `Workspace` / `工作区` (Projects), and
+  clusters: `Preferences` / `偏好` (General), `Agent` / `智能体` (Chat, Agent / 智能体, Models,
+  Instructions, Skills, MCP), `Workspace` / `工作区` (Projects), and
   `System` / `系统` (Cloud sync, Remote Hosts, Info; Cloud sync and Remote Hosts
   are Experimental destinations available in all builds). Headings are muted,
   non-interactive labels and use whitespace for separation; no divider lines are
@@ -279,7 +279,7 @@ operating behavior, and composer defaults below.
   a platform-drawn `<select>` popup, so every Settings picker opens the same
   way. The closed trigger sizes to the current label, capped by the settings
   control column.
-- **Defaults** card: the host-backed default operating mode (Agent / Plan / Goal),
+- **Defaults** card: the host-backed default primary Agent (`defaultAgentId`, resolved through the catalog with builtin `agent` as fallback),
   command shell selection, Link open destination, context usage display
   (remaining or used), thinking display mode, Enter-to-send control, the
   **Message while the agent is running** row (`sendWhileRunningMode`), the
@@ -288,10 +288,9 @@ operating behavior, and composer defaults below.
   is already running; Queue is the opt-in that waits for it to finish. A send
   that cannot steer — no running turn, no reported turn id, or a session whose
   capability model forbids steering — falls back to the queue instead of being
-  dropped. A pending plan decision is not a queue fallback: it blocks the send
-  and keeps the draft, and an unknown steering failure also keeps the draft
-  rather than risking a duplicate. The retry switch is off by default and
-  explains that network/transient provider failures keep retrying until
+  dropped. An unknown steering failure also keeps the draft rather than risking
+  a duplicate. The retry switch is off by default and explains that
+  network/transient provider failures keep retrying until
   success; Stop still cancels the turn and the setting may continue API usage
   while enabled. Link open destination uses the Work panel browser by default
   and routes chat, transcript, and plugin HTTP(S) clicks to the system
@@ -353,6 +352,31 @@ history stays host-owned (`session.endTurn.usage`, `stats.getTokenUsageHistory`)
 The user-facing dashboard is marketplace plugin `pi.token-insights`, opened from
 the command palette (`usage`, `tokens`, `用量`). Settings search does not index
 a usage tab.
+
+### Agent / 智能体
+
+The 智能体 entry is one rail destination holding two peer views behind an
+in-page segmented/tab switch — 主代理 / Primary Agent and 子代理 / Subagent —
+not a further navigation level (D670 / ADR 0343).
+
+The 主代理 view owns the primary-Agent catalog. It lists the resolved
+catalog: the builtin `agent` (marked as the product default prompt) plus
+every adopted user file with its name, scope badge (global
+`~/.agents/agents` or project `<project>/.agents/agents`), and diagnostics
+for files that were not adopted. Project entries shadow global ones by id;
+user entries shadow the builtin by id. Selecting an entry shows its
+description and full persona prompt (read-only preview).
+- Create/edit/remove user definitions from this view: the host derives file
+  paths from scope and id (callers never supply paths), caps each file at
+  32 KiB and the catalog at 64 adopted definitions, rejects symlinks, and
+  reports per-file diagnostics without failing the catalog.
+- The view exposes no tools, model, permission, or thinking controls: those
+  stay in the composer runtime controls and the Chat Defaults card.
+  Subagent tool/model/scope configuration stays independent on the 子代理
+  view (§ Agent capability destinations).
+- The Chat Defaults card's default-primary-Agent row and the composer's
+  primary-Agent picker read the same catalog; an id that stops resolving
+  falls back to the builtin `agent` with a diagnostic.
 
 ### Live Voice (inside General)
 
@@ -599,11 +623,12 @@ shortcuts card. There is no rail row of its own.
     keys are written to the host secret store; subscription/OAuth logins are
     not imported. Re-importing an equivalent provider is skipped.
 
-The permission-mode selector remains available in the composer while the
-session is in Agent, Plan, or Goal. In Plan and Goal it controls Bash
-confirmation only: Ask and Accept edits prompt, while Auto may run a mutating
-Bash command without confirmation. The AI Defaults card must describe that both
-contract modes are intent boundaries, not strict read-only security profiles.
+The permission-mode selector remains available in the composer for every
+session regardless of the selected primary Agent. It governs the one open
+harness: Ask and Accept edits prompt for gated tools, while Auto may run a
+mutating Bash command without confirmation. The Chat Defaults card describes
+no mode-specific behavior; personas steer behavior only and never change
+the permission model.
 
 ### Jev classifier
 
@@ -620,23 +645,26 @@ contract modes are intent boundaries, not strict read-only security profiles.
   TypeSafe API key; this integration has no OAuth path.
 - The model configuration page shows the Jev card only once Jev has been added:
   an install without it has nothing there to configure, and adding stays in the
-  service chooser. The card carries the stored-key state, the Agent-mode switch
-  and the actions that replace or remove the key; removing the key takes the
-  switch down first, then the card. The key itself is entered only in the
-  service dialog, which is also where it is checked. It stays in Host secure
-  storage; the renderer only learns whether one exists. Keep the card free of
-  persistent explanatory paragraphs: its heading help icon provides integration
-  and data-handling details, while the switch help icon explains Agent-mode
-  availability. The setup form keeps the privacy notice visible before a key
-  is stored.
-- The tool is on demand and unavailable in Plan and Goal modes. Removing the
-  key turns Jev off first, then deletes it.
+  service chooser. The card carries the stored-key state, the enablement
+  switch and the actions that replace or remove the key; removing the key
+  takes the switch down first, then the card. The key itself is entered only
+  in the service dialog, which is also where it is checked. It stays in Host
+  secure storage; the renderer only learns whether one exists. Keep the card
+  free of persistent explanatory paragraphs: its heading help icon provides
+  integration and data-handling details, while the switch help icon explains
+  when the tool is offered. The setup form keeps the privacy notice visible
+  before a key is stored.
+- The tool is on demand and is offered to the single open harness whenever it
+  is enabled with a stored key (D670 / ADR 0343: no Plan/Goal mode gating).
+  Removing the key turns Jev off first, then deletes it.
 
-### Agent capability destinations (Skills / MCP / Subagents)
+### Agent capability surfaces (Skills / MCP / Subagent view)
 
-Skills, MCP servers, and user-owned Subagents remain three independent
-destinations under the Agent group. They share a capability-management visual
-system while preserving their different data ownership:
+Skills and MCP servers remain independent destinations under the Agent group;
+user-owned subagents render as the 子代理 / Subagent peer view inside the
+single 智能体 / Agent entry (§ Agent / 智能体). All three share a
+capability-management visual system while preserving their different data
+ownership:
 
 - Each capability page starts with a quiet, page-specific description and a
   short scope note on one shared line rather than a decorative hero or alert.
@@ -818,7 +846,7 @@ system while preserving their different data ownership:
   and focus lift a control without adding a persistent in-flow divider; invalid
   form state is announced from the shared error region.
 
-- The Subagents destination opens with an **Execution management** section
+- The 子代理 / Subagent view opens with an **Execution management** section
   (zh-CN 运行管理), whose heading is the section's only heading: it holds two
   program-owned rows — check subagent progress (zh-CN 主动检查子代理,
   zh-TW 主動檢查子代理) and self-handoff (zh-CN 子代理自交接) — each a
@@ -1042,8 +1070,8 @@ system while preserving their different data ownership:
    sidebar, chat shell, and work panel stay mounted behind it and are inert
 2. The window header shows the Settings title focused on its close control on
    entry, and the rail shows
-   exactly General / 常规, Chat / 对话, Models / 模型, Instructions / 指令,
-   Skills / 技能, MCP, Subagents / 子智能体, Projects / 项目, Cloud sync / 云同步
+   exactly General / 常规, Chat / 对话, Agent / 智能体, Models / 模型,
+   Instructions / 指令, Skills / 技能, MCP, Projects / 项目, Cloud sync / 云同步
    and Remote Hosts / 远程主机 (both Experimental, all builds), and Info / 信息 in
    that order. There is no in-page search pill, no pinned footer action, and no
    Shortcuts / 快捷键 or Voice rail row: Live Voice and keyboard shortcuts render
@@ -1103,17 +1131,18 @@ system while preserving their different data ownership:
 18. Context management exposes no settings at all; protection is always on and
     its budgets scale with the active model's context window, so no persisted
     value can leave a small-window model uncompactable or the guard disabled
-19. The default operating-mode selector contains Agent, Plan, and Goal; legacy
-    Chat values migrate to Plan and do not reappear as a selectable option
+19. (SUPERSEDED — D670 / ADR 0343.) The default operating-mode selector
+    (Agent / Plan / Goal) is removed; the default primary Agent resolves
+    through the catalog with fallback to the builtin `agent`.
 20. Command shell selection persists a platform-valid catalog ID, exposes
     status only when it adds information (default, unavailable, fallback, or no
     effective shell), and never authorizes a stale ID/dialect
- 21. Skills, MCP, and Subagents each render one toolbar above one panel; the
-     level filter (Skills: the Global / Project management-mode switch) changes
-     which groups appear without hiding the toolbar or the primary actions, and
-     the counts on the segments agree with the rows the panel renders under the
-     active search
- 22. Each capability page can create, edit, and delete a capability without
+ 21. Skills, MCP, and the 子代理 / Subagent view each render one toolbar above
+     one panel; the level filter (Skills: the Global / Project
+     management-mode switch) changes which groups appear without hiding the
+     toolbar or the primary actions, and the counts on the segments agree with
+     the rows the panel renders under the active search
+ 22. Each capability surface can create, edit, and delete a capability without
      leaving Settings; new capabilities land at the level the filter (Skills:
      the management mode) points at, the primary action names that destination,
      and choosing a project level with no selected project reports it instead

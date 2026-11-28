@@ -298,7 +298,7 @@ scheduled.
 The Agent Host is authoritative for:
 
 - session and turn state, including the per-session turn queue;
-- the current operating mode and permission mode, and the remote permission
+- the current primary Agent and permission mode, and the remote permission
   ceiling applied to remote-initiated turns;
 - the workspace/project binding;
 - epoch and sequence allocation and replay retention;

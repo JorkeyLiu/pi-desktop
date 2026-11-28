@@ -371,30 +371,12 @@ no empty assistant message.
 Decision D193 and D446 (ADR 0239 amendment); see E2E-146 and
 E2E-SESSION-completion-notice-allows-silence.
 
-### 5e.1. Progress-only recovery for approved Plan/Goal execution
+### 5e.1. *(removed by D670 / ADR 0343 — historical)* Progress-only recovery for approved Plan/Goal execution
 
-An approved Plan or Goal can still stop after a visible progress update when
-the model puts its narration in a text-only assistant message and emits the
-tool call in a later message. Ordinary Agent prompts do not use this recovery.
-The runtime only arms it for a successful, non-aborted message with no tool
-call whose visible text has a clear forward-looking action signal such as
-"Writing the remaining note" or "the next step is ...". A normal completion
-report such as "Implemented the approved plan" is terminal and is not nudged.
-
-The recovery is bounded to one attempt per approved execution. The progress
-text remains in the current assistant bubble, while its assistant message is
-removed from model context before `continue()` so the provider never receives
-an invalid assistant-to-assistant transcript. The first attempt's
-`agent_start`, `turn_start`, `turn_end`, and `agent_end` are suppressed; the
-continuation reuses the same bubble id and emits the single terminal lifecycle.
-The progress nudge is attached to the system prompt for that continuation and
-removed afterwards. If the continuation produces a tool call, the normal
-autonomous loop proceeds; if it produces another text-only response, that
-response is terminal and cannot trigger a second progress nudge. A silent
-recovery that already ran in the same execution also prevents the recovered
-final report from being misclassified as progress.
-
-See E2E-146a.
+The approved Plan/Goal progress-nudge recovery lived here. With Plan and Goal
+removed there is no approved execution to recover; ordinary turns keep the
+silent-turn recovery in §5e. The removed text is retained in git. See
+E2E-146a (superseded lane).
 
 ### 5.1 Context checkpoint protection (D158/D203, ADR 0030/0049/0061/0064)
 
@@ -629,127 +611,43 @@ A delegate (§5f) runs the same derivation against its own resolved model and
 compacts at its own turn boundaries, without a durable checkpoint chain of
 its own (ADR 0299).
 
-## 5b. Operating mode and planning state
+## 5b. Primary Agent selection (no operating modes)
 
-- Default product mode: **Agent**
-- The product selector is **Agent | Plan | Goal**; the internal conversation page
-  may still use `page = "chat"`
-- Mode is session-scoped and persisted with session metadata
-- Thinking level is session-scoped and persisted with session metadata
+*(D670 / ADR 0343: this section supersedes the former `Agent | Plan | Goal`
+operating-mode selector, the `OperatingMode` / `ProposalKind` /
+`PlanningState` / `PlanExecutionState` projection, the contract-mode approval
+pipeline, and the Plan/Goal prompt requirements in §7.2/§7.2a. That history
+is retained in git, not rewritten.)*
+
+- There is no product mode. Every primary Agent runs one open common
+  harness: the same tools, MCP tools, permission mechanism, model selection,
+  and normal termination/cancellation.
+- A primary Agent is only a user-owned Markdown persona prompt. The session
+  carries `agent_id` (persisted with session metadata); the host resolves it
+  through the primary-Agent catalog — project (`<project>/.agents/agents/`)
+  shadows global (`~/.agents/agents/`), user files shadow the builtin
+  `agent` by id — and falls back to the builtin prompt when the id is
+  unknown or its file is unusable. A missing or invalid catalog entry never
+  fails session launch; it yields a diagnostic and the builtin persona.
+- Thinking level is session-scoped and persisted with session metadata.
 - Host configuration is mutable only while the session is idle. The renderer
-  keeps mode/provider/model/thinking/permission controls editable during a run,
-  treats the latest selection as next-turn state, and flushes one full
+  keeps primary-Agent/model/thinking/permission controls editable during a
+  run, treats the latest selection as next-turn state, and flushes one full
   configuration after the terminal event.
-- Changing mode/provider/model/thinking level applies to the next turn and
-  recreates the pi runtime when any runtime-affecting configuration changes;
-  no in-flight runtime observes a queued renderer choice.
-- The live planning indicator follows the turn that is actually running. A
-  mode choice staged while a turn runs never flips the projected
-  `planning`/`inactive` state mid-turn: the renderer keeps the state of the
-  in-flight turn and only moves it to the staged contract mode after the
-  terminal event flushes the configuration, so `Plan / planning` surfaces
-  when the next prompt starts under the new mode. The Composer mode chip
-  pulse and the compact transcript Planning row are that same live
-  projection: the chip label may already show the staged mode, but it does
-  not pulse until the in-flight turn projects `planning`.
-
-The live planning state is derived and projected as:
-
-```ts
-type OperatingMode = "agent" | "plan" | "goal";
-type ProposalKind = "plan" | "goal";
-type PlanningState =
-  | "inactive"
-  | "planning"
-  | "awaiting_approval";
-type PlanExecutionState = "queued" | "running" | "completed" | "interrupted";
-```
-
-Plan and Goal are the two **contract modes** (D198). They share one durable
-approval table, one projected `PlanningState`, one approval surface, and one
-execution queue; a `kind` discriminator (`plan` | `goal`) on the proposal selects
-the prompt, the artifact directory, and the user-facing copy. `Agent` is the only
-mode with no kind, and is the only mode that executes freely. Because the
-projection is shared, `planning` and `awaiting_approval` are always read together
-with the kind to know which durable mode a session is in.
-
-`Agent / inactive` enters `Plan / planning` either when the user selects Plan
-while idle or when the Agent calls `EnterPlanMode`. In Plan, the Agent can
-inspect, use context controls, run Bash through the selected permission mode,
-and call `SubmitPlan(title, markdown, question)`. Host-core preserves the
-submitted Markdown bytes in a new immutable
-`.pi/plan/<unique-name>.md` artifact, records its relative path/hash/size and
-structured title/question in `plan_approvals`, and moves the live state to
-`awaiting_approval`.
-
-Plan/Goal requests retain Write/Edit declarations and, when subagents are
-configured, the Task/TaskWait/TaskList/TaskStop declarations. They are marked
-unavailable in the active mode. The execution allowlist remains unchanged:
-prohibited calls are blocked before extension call hooks and handlers, and a
-handler retained across a mode change rechecks that mode before executing.
-The model receives an ordinary error tool result with the original call id;
-no editing, delegation, fake user message or transcript deletion occurs.
-Other deferred/plugin tools keep their existing visibility rules. See
-[the declaration/permission decision](../../adr/plan-tool-declarations-and-execution-denials.md).
-
-Plan/Goal entry remains available without a project workspace. A submission
-requires a persisted session workspace for its approval artifact.
-`PLAN_WORKSPACE_REQUIRED` from submission is a recoverable tool error: it
-explains how to bind a workspace and directs the agent to present the proposal
-in chat without retrying until a workspace is bound. It does not terminate the
-model loop, create an approval, or authorize execution. Successful submission
-still terminates for approval; other submission failures retain their existing
-termination behavior.
-
-Approval has only `approve` and `reject`. Approval commits `mode = agent`, the
-explicit permission mode, an execution ID, and `execution_state = queued` on
-the same `plan_approvals` row in one host transaction. The
-same Agent then receives a fresh model turn with the Agent tool set. Reject,
-absolute expiry, a pending interruption, stale response, or persistence
-failure closes the approval row and returns the live state to editable
-`Plan / planning` without granting execution tools. A later accepted Plan prompt
-is a new turn: earlier `SubmitPlan` calls remain historical immutable
-checkpoints, and the Agent must call `SubmitPlan`
-once with a new complete Markdown snapshot to create a new artifact. If approval
-already committed and a queued/running execution is interrupted, durable mode
-remains Agent and the execution is not replayed.
-
-
-Historical SubmitPlan/SubmitGoal rows render read-only contract cards with an
-expandable exact Markdown snapshot, authoritative approval status, an artifact
-opener, and a superseded badge when a later submission of the same kind exists.
-The live approval bar remains the only approval surface. Host history metadata
-and planning events reconcile by proposal identity/revision, so delayed pending
-tool echoes cannot undo approval. Plans remain readable after continued chat,
-compaction, session reselection, and host restart; deleting an artifact does not
-remove the stored Markdown. Hosts without approval metadata show snapshot text
-with unavailable status rather than presenting a stale pending result as truth.
-
-Manual mode and configuration selection may be staged by the renderer while a
-turn runs, but host persistence remains idle-only. Selecting Agent is an
-intentional user override and does not synthesize a plan or approval. Each
-session has one active turn, one pending approval, and one queued/running
-execution; a second prompt or execution is rejected, while staged
-configuration is submitted only after the session is idle.
-
-`Agent / inactive` enters `Goal / planning` the same two ways, by user selection
-while idle or by the Agent calling `EnterGoalMode`. Goal has the identical tool
-surface as Plan, except that its submit tool is
-`SubmitGoal(title, markdown, question)` and its artifact is written to
-`.pi/goal/<unique-name>.md`. The submitted Markdown is a **goal contract** — the
-outcome to reach, the acceptance criteria that prove it was reached, and the
-boundaries that must not be crossed — not a list of implementation steps. A
-submit tool is rejected with `PLAN_KIND_MISMATCH` when the session's active kind
-is the other one, and with `PLAN_NOT_ACTIVE` when no contract is active.
-
-Goal approval commits exactly what Plan approval commits: `mode = agent`, the
-explicit permission mode, an execution ID, and `execution_state = queued` on the
-same row. The queued execution instruction differs by kind. An approved plan is
-replayed as steps to follow; an approved goal instructs the Agent to choose its
-own approach, verify every acceptance criterion by running the checks the
-contract names, keep working while a criterion is unmet and an untried approach
-remains, stop early only when a boundary blocks it, and close with a
-criterion-by-criterion report of what was met and the evidence observed.
+- Changing primary Agent, provider, model, or thinking level applies to the
+  next turn and recreates the pi runtime when any runtime-affecting
+  configuration changes; no in-flight runtime observes a queued renderer
+  choice.
+- Each session has one active turn and one queued/running execution; a second
+  prompt or execution is rejected, while staged configuration is submitted
+  only after the session is idle.
+- Legacy `plan` / `goal` / `chat` session values, app-settings `defaultMode`,
+  and scheduled `mode` / `operatingMode` keys resolve to the ordinary agent
+  through the schema v24 → v25 migration with rows and transcript history
+  preserved; legacy approval tables may remain inert.
+- Historical contract submissions (`SubmitPlan`/`SubmitGoal` rows) remain
+  readable as transcript history with their stored status; there is no live
+  approval surface anymore and no new submission tool.
 
 ## 5c. Thinking capability and stream contract
 
@@ -2091,41 +1989,20 @@ meaningful visual edit, using a workspace-relative path. The agent reuses the
 live-reloading preview while iterating instead of issuing repeated preview
 calls. Generated, test-only, and non-visual HTML files are excluded. When the
 tool is deferred, `ToolSearch` must activate it before the preview call.
-### 7.2 Plan prompt requirements
+### 7.2 Primary Agent persona prompt (supersedes Plan/Goal prompt requirements)
 
-The Plan prompt tells the same Agent to understand the request, inspect the
-relevant repository/specification/test context, identify impacted files and
-risks, include focused validation and migration/recovery implications, surface
-open questions. When any initial or revised plan is ready, it must call
-`SubmitPlan` immediately exactly once in the current turn with one complete
-Markdown snapshot. An accepted new Plan prompt has no prior pending approval;
-earlier submissions in the transcript are historical immutable checkpoints.
-After reject, expiry, or interruption, the Agent may revise in the new turn and
-must follow the same one-SubmitPlan rule. It must not claim that changes were
-made. The host writes the immutable `.pi/plan/*.md` artifact; the Agent does
-not write or edit it itself and does not receive a request-changes flow.
+*(D670 / ADR 0343: the former Plan (§7.2) and Goal (§7.2a) prompt requirements
+are removed. The history — one-submit rule, host-written immutable artifacts,
+no-chat-confirmation — is retained in git, not rewritten.)*
 
-The prompt may describe Bash as permission-gated and potentially mutating. It
-must not describe Plan as a strict read-only security boundary.
-
-### 7.2a Goal prompt requirements
-
-The Goal prompt tells the same Agent to negotiate a goal contract before any
-autonomous work. It asks for what to achieve rather than how: the outcome, the
-acceptance criteria, and the boundaries. It must not enumerate implementation
-steps, because the Agent decides those itself after approval. Every acceptance
-criterion must be objectively checkable by the Agent after execution — a command
-that must pass, or an observable behavior. The Agent inspects the workspace and
-asks about anything ambiguous first, then calls `SubmitGoal` immediately exactly
-once in the current turn with one complete Markdown snapshot.
-
-The one-submit rule, the historical-checkpoint rule, the revise-after-close rule,
-the no-chat-confirmation rule, and the host-writes-the-artifact rule are the same
-as Plan's, with `SubmitGoal` and `.pi/goal/*.md` in place of their Plan
-equivalents. The prompt additionally states that once approved, the contract is
-the standard the Agent works against: it pursues the goal autonomously, chooses
-its own approach, and stops only when every acceptance criterion is verified or a
-boundary blocks it.
+The session system prompt is composed of the builtin or selected user-owned
+primary Agent persona (the resolved Markdown body verbatim) ahead of the tool
+guidance, workspace guidance, and project instruction chain (§7.3). A
+user-authored persona steers behavior only: it cannot grant tools, models,
+permissions, or thinking configuration beyond what the session and the open
+harness already allow. When the selected `agent_id` is unknown or its file is
+unusable, the host uses the builtin `agent` prompt and records a diagnostic;
+session launch never fails for a catalog problem.
 
 ### 7.2b Subagent prompt composition (D201, ADR 0062)
 

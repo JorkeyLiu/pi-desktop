@@ -116,7 +116,6 @@ function createHarness(options = {}) {
     coordination,
     scheduledRunsBySession: new Map(),
     activeToolCalls: new Map(),
-    planSubmissionTurnIds: new Set(),
     approvedExecutionIdsBySession,
     claimedExecutionSessions,
     approvedExecutionTurns: new Map(),

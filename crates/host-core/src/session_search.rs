@@ -102,7 +102,7 @@ pub fn search(db: &Database, query: &str, offset: i64, limit: i64) -> Result<Sea
            WHERE m.role IN ('user', 'assistant') AND pi_search_contains(m.text, ?1) {fts}
            GROUP BY m.session_id
          )
-         SELECT s.id, s.title, s.last_seq, p.path, s.model_id, s.provider_id, s.mode,
+         SELECT s.id, s.title, s.last_seq, p.path, s.model_id, s.provider_id, s.agent_id,
                 s.thinking_level, s.permission_mode, s.updated_at, s.created_at,
                 p.name, COALESCE(matched.count, 0),
                 (pi_search_contains(s.title, ?1) OR pi_search_contains(p.name, ?1)

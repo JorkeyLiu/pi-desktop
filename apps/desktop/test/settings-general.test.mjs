@@ -138,7 +138,8 @@ test("General and Chat tabs expose their respective app and agent controls", () 
   assert.doesNotMatch(generalSource, /defaultMode: value/);
   assert.doesNotMatch(generalSource, /enterToSend: !settings\.enterToSend/);
   assert.doesNotMatch(generalSource, /settings\.defaultsTitle/);
-  assert.match(aiSource, /defaultMode: value/);
+  assert.match(aiSource, /<DefaultAgentRow /);
+  assert.doesNotMatch(aiSource, /defaultMode: value/);
   assert.match(aiSource, /settings\.defaultsTitle/);
   assert.match(aiSource, /CommandShellRow/);
   assert.match(aiSource, /enterToSend: !settings\.enterToSend/);
@@ -439,7 +440,7 @@ test("settings nav keeps a flat searchable index with titled visual groups", () 
     "instructions",
     "skills",
     "mcp",
-    "subagents",
+    "agents",
     "projects",
     "about",
   ].map((id) => settingsSearchSource.indexOf(`id: "${id}"`));
@@ -484,7 +485,7 @@ test("settings rail uses short parallel labels and descriptive page titles", () 
     "settings.nav.models",
     "settings.nav.skills",
     "settings.nav.mcp",
-    "settings.nav.subagents",
+    "settings.nav.agents",
     "settings.nav.projects",
     "settings.nav.info",
   ];
@@ -619,7 +620,7 @@ test("settings search indexes only keys the catalogs define", () => {
   }
   // The k-token hand-off unit is a row label; the kind names carry their own
   // prefix. A near-miss key would index a row that nothing translates.
-  const subagents = SETTINGS_NAV.find((entry) => entry.id === "subagents");
-  assert.ok(subagents.keywordKeys.includes("settings.subagentSelfHandoffUnitKTokens"));
-  assert.ok(!subagents.keywordKeys.includes("settings.subagentSelfHandoffKindUnitKTokens"));
+  const agents = SETTINGS_NAV.find((entry) => entry.id === "agents");
+  assert.ok(agents.keywordKeys.includes("settings.subagentSelfHandoffUnitKTokens"));
+  assert.ok(!agents.keywordKeys.includes("settings.subagentSelfHandoffKindUnitKTokens"));
 });

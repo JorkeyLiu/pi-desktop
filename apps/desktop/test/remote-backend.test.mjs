@@ -146,8 +146,9 @@ test("handles() covers exactly the channels the remote profile serves", () => {
     IPC.invoke.sessionDelete,
     IPC.invoke.toolResolvePermission,
     IPC.invoke.askToolResolve,
-    IPC.invoke.plansResolve,
-    IPC.invoke.plansPending,
+    // Plan on-demand channels were removed with Plan/Goal modes: pending plan
+    // cards arrive on the attach snapshot via the event bridge instead.
+    // (IPC.invoke.plansResolve / IPC.invoke.plansPending no longer exist.)
   ];
   for (const channel of covered) assert.ok(backend.handles(channel), `${channel} should be handled`);
   // Unrelated desktop channels remain local.
@@ -273,11 +274,10 @@ test("agentSteer refuses with CAPABILITY_UNAVAILABLE — no RACP counterpart exi
   assert.equal(client.calls.length, 0);
 });
 
-test("agentGetStatus lifts session status/planning into the local shape", async () => {
+test("agentGetStatus lifts session status into the local shape", async () => {
   const session = makeRacpSession({
     status: "waiting_permission",
     activeTurnId: "turn-x",
-    planningState: "awaiting_approval",
   });
   const { backend } = makeBackend({ "session/get": () => ({ session }) });
   const { status } = await backend.invoke(IPC.invoke.agentGetStatus, [
@@ -287,7 +287,7 @@ test("agentGetStatus lifts session status/planning into the local shape", async 
   assert.equal(status.currentTurnId, "turn-x");
   assert.equal(status.isRunning, false);
   assert.equal(status.pendingToolConfirmations, 1);
-  assert.equal(status.planningState, "awaiting_approval");
+  assert.equal(status.planningState, undefined);
 });
 
 test("sessionGet returns SessionDetail built from the snapshot", async () => {
@@ -436,66 +436,6 @@ test("askToolResolve forwards the RACP input/respond params", async () => {
   assert.equal(client.calls[0].method, "input/respond");
   assert.deepEqual(client.calls[0].params.answers, [["yes"], null]);
   assert.equal(client.calls[0].params.inputId, "input-1");
-});
-
-test("plansResolve synthesizes the local PlanResolutionResult from the RACP result", async () => {
-  const { backend, client } = makeBackend({
-    "approval/respond": () => ({
-      approvalId: "prop-1",
-      status: "resolved",
-      alreadyResolved: false,
-      revision: 3,
-    }),
-  });
-  const result = await backend.invoke(IPC.invoke.plansResolve, [
-    {
-      proposalId: "prop-1",
-      sessionId: REMOTE_SESSION_ID,
-      turnId: "turn-1",
-      toolCallId: "call-1",
-      action: "approve",
-      targetPermissionMode: "allow",
-      version: 4,
-    },
-  ]);
-  assert.equal(result.ok, true);
-  assert.equal(result.state, "inactive");
-  assert.equal(result.action, "approve");
-  assert.equal(result.targetPermissionMode, "allow");
-  assert.equal(result.proposal.id, "prop-1");
-  assert.equal(result.proposal.sessionId, REMOTE_SESSION_ID);
-  assert.equal(result.proposal.status, "approved");
-  assert.equal(result.proposal.version, 4);
-  assert.equal(client.calls[0].params.permissionMode, "allow");
-});
-
-test("plansResolve on reject omits permissionMode from the RACP call", async () => {
-  const { backend, client } = makeBackend({
-    "approval/respond": () => ({
-      approvalId: "prop-2",
-      status: "resolved",
-      alreadyResolved: false,
-      revision: 4,
-    }),
-  });
-  const result = await backend.invoke(IPC.invoke.plansResolve, [
-    {
-      proposalId: "prop-2",
-      sessionId: REMOTE_SESSION_ID,
-      turnId: "turn-1",
-      toolCallId: "call-1",
-      action: "reject",
-    },
-  ]);
-  assert.equal(result.action, "reject");
-  assert.equal(result.proposal.status, "rejected");
-  assert.equal(client.calls[0].params.permissionMode, undefined);
-});
-
-test("plansPending stays empty — pending cards ride the snapshot at attach time", async () => {
-  const { backend } = makeBackend();
-  const result = await backend.invoke(IPC.invoke.plansPending, [{ sessionId: REMOTE_SESSION_ID }]);
-  assert.deepEqual(result, { plans: [] });
 });
 
 test("an unknown channel is a bug and surfaces INTERNAL", async () => {

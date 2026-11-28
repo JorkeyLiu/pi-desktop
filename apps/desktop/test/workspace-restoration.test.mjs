@@ -110,19 +110,9 @@ test("selectSession owns the remembered selection and delete only clears it", as
   );
 });
 
-test("startup gives pending plans priority without replacing the manual selection", async () => {
+test("startup restores the remembered session as the chosen session", async () => {
   const store = await readFile(new URL("../src/stores/app-store.ts", import.meta.url), "utf8");
-  const pendingPlan = between(store, "if (livePlanSessionId) {", "} else {");
-  assert.match(
-    pendingPlan,
-    /selectSession\(livePlanSessionId, \{ rememberSelection: false \}\)/,
-    "the pending-plan session is shown without recording it as the chosen session",
-  );
-  assert.doesNotMatch(
-    pendingPlan,
-    /clearLastSelectedSession/,
-    "showing a pending plan keeps the remembered ordinary selection",
-  );
+  assert.doesNotMatch(store, /livePlanSessionId/);
 
   const restoration = between(store, "const restoredSessionId = restorableSessionId(", "} catch (e) {");
   assert.match(restoration, /loadLastSelectedSession\(\)/);
@@ -134,9 +124,5 @@ test("startup gives pending plans priority without replacing the manual selectio
     restoration,
     /selectSession\(restoredSessionId, \{ rememberSelection: false \}\)/,
     "the restored session stays the remembered selection",
-  );
-  assert.ok(
-    store.indexOf("const restoredSessionId = restorableSessionId(") > store.indexOf("if (livePlanSessionId)"),
-    "ordinary session restoration follows pending-plan restoration",
   );
 });

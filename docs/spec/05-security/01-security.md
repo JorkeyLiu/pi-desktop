@@ -104,6 +104,13 @@ sidecar's workspace file resolver remain restricted to the session workspace.
   regular file the user could click, but cannot widen agent, plugin, or
   completion access.
 
+*(D670 / ADR 0343: the Plan/Goal contract-mode policy below is historical and
+removed. The current policy: host-core resolves the durable session's primary
+Agent for every `tools.execute` call and applies the single permission policy
+(§6 of `03-runtime/03-tools-and-permissions.md`) — permission modes, grants,
+plugin risk, and the outside-path gate — with no mode matrix, no Write/Edit
+hard deny, and no submit-tool approval flow.)*
+
 Plan is not itself the workspace security boundary. Host-core resolves the
 durable session mode for every `tools.execute` call and applies the Plan matrix
 before permission modes, grants, plugin risk, or renderer/sidecar state. Plan
@@ -122,8 +129,8 @@ Tools from user-configured MCP servers (`mcp_<serverId>_<tool>`) are never
 low-risk by default: host-core classifies them `medium` and ignores any risk
 level the MCP server declares for itself. `ask` and `accept-edits` require
 approval (an `allow-session` grant covers the same tool name for the rest of
-that session, in memory only), `auto` auto-allows, and Plan/Goal still deny
-them (D640, ADR `mcp-tool-approval-risk`).
+that session, in memory only) and `auto` auto-allows, with no contract-mode
+deny remaining (D640, ADR `mcp-tool-approval-risk`; D670 / ADR 0343).
 
 ## 4.1 Skill market egress
 

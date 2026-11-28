@@ -115,10 +115,7 @@ export function useComposerSubmit({
       if (dispatch.action === "dispatch") {
         const command = dispatch.command;
         const commandBody = dispatch.body;
-        const isModeCommand =
-          command.id === "builtin.mode.agent" ||
-          command.id === "builtin.mode.plan" ||
-          command.id === "builtin.mode.goal";
+        const isModeCommand = command.id === "builtin.mode.agent";
         if (isModeCommand && commandBody) {
           try {
             await runPaletteCommand(command.id);

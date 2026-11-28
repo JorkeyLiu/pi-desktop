@@ -29,7 +29,6 @@ test("a settled Task snapshot survives outbox recovery with its original turn an
       approvedExecutionIdsBySession: new Map(),
       approvedExecutionTurns: new Map(),
       pendingExecutionFinishes: new Map(),
-      planSubmissionTurnIds: new Set(),
       persistenceOutbox,
       logger: { app: silent },
     });
@@ -84,7 +83,6 @@ for (const delegate of [false, true]) {
         approvedExecutionIdsBySession: new Map(),
         approvedExecutionTurns: new Map(),
         pendingExecutionFinishes: new Map(),
-        planSubmissionTurnIds: new Set(),
         persistenceOutbox,
         logger: { app: silent },
       });
@@ -156,7 +154,7 @@ test("independent usage aggregates survive an unavailable Host and outbox restar
       runtimeState: { host: null }, activeTurns: new Map([["session", "turn"]]),
       activeToolCalls: new Map(), activeToolCallKey: (s, t) => `${s}:${t}`,
       approvedExecutionIdsBySession: new Map(), approvedExecutionTurns: new Map(),
-      pendingExecutionFinishes: new Map(), planSubmissionTurnIds: new Set(),
+      pendingExecutionFinishes: new Map(),
       persistenceOutbox: outbox, logger: { app: () => undefined }, addActiveTurnUsage: () => undefined,
     });
     for (const id of ["image-a", "image-b", "image-a"]) {

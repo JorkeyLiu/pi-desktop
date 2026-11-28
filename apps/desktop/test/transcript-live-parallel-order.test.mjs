@@ -389,8 +389,6 @@ test("main-process persistence appends finished tools in finish order", async ()
       approvedExecutionIdsBySession: new Map(),
       approvedExecutionTurns: new Map(),
       pendingExecutionFinishes: new Map(),
-      planSubmissionTurnIds: new Set(),
-      planSubmissionTurnKey: (sessionId, turnId) => `${sessionId}:${turnId}`,
       inflightCheckpointer: { observe() {}, flush: async () => {}, settle() {}, settleIf() {} },
       persistenceOutbox,
       addActiveTurnUsage: () => {},

@@ -48,17 +48,6 @@ fn execute_inner(st: &AppState, p: &ToolsExecuteParams) -> Result<Value, JsonRpc
     let summary = sessions::session_summary(&st.db, &p.session_id)
         .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
         .ok_or_else(|| rpc_err(1007, "session not found", "SESSION_NOT_FOUND"))?;
-    if sessions::session_mode(&st.db, &p.session_id)
-        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
-        .as_deref()
-        != Some("agent")
-    {
-        return Err(rpc_err(
-            1002,
-            "scheduled tools require Agent mode",
-            "TOOL_DISABLED_IN_PLAN",
-        ));
-    }
     let workspace = summary.project_path;
     let args = p
         .args
@@ -406,7 +395,9 @@ mod tests {
             Some(other_path),
         )
         .unwrap();
-        let plan = sessions::create_session(
+        // A session created with the legacy `plan` id is an ordinary
+        // agent: it normalizes to the builtin agent on creation.
+        let legacy = sessions::create_session(
             &st.db,
             None,
             Some("plan".into()),
@@ -415,6 +406,12 @@ mod tests {
             Some(path.clone()),
         )
         .unwrap();
+        assert_eq!(
+            sessions::session_mode(&st.db, &legacy.id)
+                .unwrap()
+                .as_deref(),
+            Some("agent")
+        );
         let state = Arc::new(Mutex::new(st));
         let created = call(
             &state,
@@ -442,8 +439,6 @@ mod tests {
         )
         .await;
         assert_eq!(forbidden["errorCode"], "NOT_FOUND");
-        let denied = call(&state, &plan.id, "ScheduledTaskDelete", json!({"id":id})).await;
-        assert_eq!(denied["errorCode"], "TOOL_DISABLED_IN_PLAN");
         let update = call(
             &state,
             &session.id,
@@ -479,8 +474,11 @@ mod tests {
         .await;
         assert_eq!(title["content"]["task"]["schedule"]["hour"], 15);
         assert_eq!(title["content"]["task"]["schedule"]["minute"], 30);
-        let deleted = call(&state, &session.id, "ScheduledTaskDelete", json!({"id":id})).await;
-        assert_eq!(deleted["ok"], true, "{deleted}");
+        // The former contract-mode tool denial no longer exists: the legacy
+        // `plan` session deletes like any other agent session.
+        let legacy_deleted =
+            call(&state, &legacy.id, "ScheduledTaskDelete", json!({"id":id})).await;
+        assert_eq!(legacy_deleted["ok"], true, "{legacy_deleted}");
         assert_eq!(
             call(&state, &session.id, "ScheduledTaskList", json!({})).await["content"]["tasks"],
             json!([])
@@ -573,28 +571,20 @@ mod tests {
             "ScheduledTaskDelete",
         ] {
             assert!(permissions
-                .evaluate_auto_with_permission_mode("session", tool, "agent", "ask", &grants)
+                .evaluate_auto_with_permission_mode("session", tool, "ask", &grants)
                 .is_none());
             assert!(permissions
-                .evaluate_auto_with_permission_mode(
-                    "session",
-                    tool,
-                    "agent",
-                    "accept-edits",
-                    &grants
-                )
+                .evaluate_auto_with_permission_mode("session", tool, "accept-edits", &grants)
                 .is_none());
-            assert!(matches!(
-                permissions
-                    .evaluate_auto_with_permission_mode("session", tool, "plan", "auto", &grants),
-                Some(PermissionDecision::Deny)
-            ));
+            // Former plan sessions are ordinary agents now: no mode denial.
+            assert!(permissions
+                .evaluate_auto_with_permission_mode("session", tool, "auto", &grants)
+                .is_some());
         }
         assert!(matches!(
             permissions.evaluate_auto_with_permission_mode(
                 "session",
                 "ScheduledTaskList",
-                "agent",
                 "ask",
                 &grants
             ),

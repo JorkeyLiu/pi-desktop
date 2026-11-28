@@ -1,7 +1,8 @@
 import i18n from "i18next";
 import { api } from "./api";
 import { useAppStore } from "../stores/app-store";
-import { trustedExtensionCommandName, type Mode } from "@pi-desktop/shared";
+import { trustedExtensionCommandName } from "@pi-desktop/shared";
+import { BUILTIN_PRIMARY_AGENT_ID } from "@pi-desktop/shared";
 
 /**
  * First-party command execution shared by the command palette and the
@@ -17,20 +18,13 @@ export async function runPaletteCommand(commandId: string): Promise<void> {
     case "builtin.agent.compact":
       await store.compactContext();
       break;
-    case "builtin.mode.agent":
-    case "builtin.mode.plan":
-    case "builtin.mode.goal": {
-      const mode: Mode = commandId.endsWith("plan")
-        ? "plan"
-        : commandId.endsWith("goal")
-          ? "goal"
-          : "agent";
+    case "builtin.mode.agent": {
       const activeSession = store.activeSessionId
         ? store.sessions.find((session) => session.id === store.activeSessionId)
         : undefined;
       if (activeSession) {
         await store.configureActiveSession({
-          mode,
+          agentId: BUILTIN_PRIMARY_AGENT_ID,
           providerId: activeSession.providerId,
           modelId: activeSession.modelId,
           thinkingLevel: activeSession.thinkingLevel,
@@ -38,7 +32,7 @@ export async function runPaletteCommand(commandId: string): Promise<void> {
       } else if (store.settings) {
         // Keep the command useful from the empty home, where no session has
         // been created yet. The next session will inherit this default.
-        const next = { ...store.settings, defaultMode: mode };
+        const next = { ...store.settings, defaultAgentId: BUILTIN_PRIMARY_AGENT_ID };
         await api.setSettings(next);
         useAppStore.setState({ settings: next });
       }

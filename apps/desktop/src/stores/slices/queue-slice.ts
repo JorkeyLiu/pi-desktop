@@ -163,14 +163,12 @@ export function createQueueSlice({
 
   /**
    * The turn a fresh send would steer, or null when this session cannot take a
-   * steering message right now: not running, still waiting on a plan decision,
-   * or no active turn has been reported yet.
+   * steering message right now: not running, or no active turn reported yet.
    */
   function steerableTurnId(sessionId: string | null | undefined): string | null {
     if (!sessionId) return null;
     const state = get();
     if (!state.runningSessions[sessionId]) return null;
-    if (state.pendingPlans[sessionId]?.status === "pending") return null;
     return state.agentStatuses[sessionId]?.currentTurnId ?? null;
   }
 
@@ -425,9 +423,6 @@ export function createQueueSlice({
       pendingSubmissions.add(submissionKey);
       let materializedKey: string | undefined;
       try {
-        if (sessionId && get().pendingPlans[sessionId]?.status === "pending") {
-          return false;
-        }
         if (!sessionId) {
           const intent = runtime.beginNavigationIntent();
           const createdId = await materializeDraftSession(intent);
@@ -440,7 +435,6 @@ export function createQueueSlice({
         }
         if (!sessionId) throw new Error(i18n.t("errors.noActiveSession"));
         const startedIn = sessionId;
-        if (get().pendingPlans[sessionId]?.status === "pending") return false;
         if (get().runningSessions[sessionId]) {
           // Native Pi children have no Desktop prompt queue. Reject the send
           // here so the caller restores the draft instead of round-tripping a
@@ -515,14 +509,6 @@ export function createQueueSlice({
             })
             .then(() => get().refreshSessions())
             .catch(() => undefined);
-        }
-        if (get().pendingPlans[sessionId]?.status === "pending") {
-          runtime.retractOptimisticUserMessage(startedIn, optimisticMessage);
-          set((state) => ({
-            isRunning: state.activeSessionId === startedIn ? false : state.isRunning,
-            runningSessions: { ...state.runningSessions, [startedIn]: false },
-          }));
-          return false;
         }
         try {
           const submissionRecord = runtime.submittedComposerDrafts.get(startedIn);

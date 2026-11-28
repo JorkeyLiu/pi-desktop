@@ -26,6 +26,7 @@ import { registerSettingsIpc } from "./settings-ipc";
 import { registerStorageIpc } from "../storage/ipc";
 import { registerConfigSyncIpc } from "./config-sync-ipc";
 import { registerSkillsIpc } from "./skills-ipc";
+import { registerPrimaryAgentIpc } from "./primary-agent-ipc";
 import { registerAgentImportIpc } from "./agent-import-ipc";
 import { registerRemoteHostIpc } from "./remote-host-ipc";
 import { fetchSkillMarketDocument, searchSkillMarket } from "../skill-market-catalog";
@@ -149,14 +150,9 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     setCurrentWorkspacePath,
     withGitBranch,
     activeTurnUsages,
-    approvedExecutionIdsBySession,
-    claimedExecutionSessions,
     resolveAgentRuntimeLaunch,
     finishTurn,
     lockAbortReason,
-    finishApprovedExecution,
-    dispatchApprovedPlan,
-    dispatchExecutionForProposal,
     emitAgentEvent,
     userMcp,
     mcpOAuth,
@@ -412,15 +408,10 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     activeTurns,
     isTurnDispatchable,
     activeTurnUsages,
-    approvedExecutionIdsBySession,
-    claimedExecutionSessions,
     resolveAgentRuntimeLaunch,
     acquireSessionOperation,
     finishTurn,
     lockAbortReason,
-    finishApprovedExecution,
-    dispatchApprovedPlan,
-    dispatchExecutionForProposal,
     emitAgentEvent,
     setNotificationViewingSessionId,
     optionalWorkspaceRoot,
@@ -464,6 +455,14 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     activeUserSubagentDocuments,
     disabledBuiltinSubagents,
     disabledBuiltinSkills,
+    stripWinLongPrefix,
+    sendToRenderer,
+    logger,
+  });
+  registerPrimaryAgentIpc({
+    registrar,
+    getHost,
+    optionalWorkspaceRoot,
     stripWinLongPrefix,
     sendToRenderer,
     logger,

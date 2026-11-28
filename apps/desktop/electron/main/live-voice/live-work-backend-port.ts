@@ -72,7 +72,9 @@ export async function listLiveWorkSessions(input: {
       ...(typeof session.projectPath === "string" ? { projectPath: session.projectPath } : {}),
       ...(typeof session.providerId === "string" ? { providerId: session.providerId } : {}),
       ...(typeof session.modelId === "string" ? { modelId: session.modelId } : {}),
-      mode: session.mode === "plan" || session.mode === "goal" ? session.mode : "agent",
+      // Desktop sessions run the open harness: post-migration every record is
+      // an ordinary Agent session.
+      mode: "agent",
       ...(typeof session.permissionMode === "string" ? { permissionMode: session.permissionMode } : {}),
     }];
   });
@@ -101,7 +103,8 @@ export async function listLiveWorkSessions(input: {
     title: session.title,
     ...(session.workspaceLabel ? { workspaceLabel: session.workspaceLabel } : {}),
     ...(session.hostLabel ? { hostLabel: session.hostLabel } : {}),
-    mode: session.mode,
+    // RACP mode is optional; absent reads as the ordinary agent.
+    mode: session.mode ?? "agent",
     permissionMode: session.permissionMode,
     activeTurnId: session.activeTurnId,
     status: session.status,
@@ -231,7 +234,9 @@ export function createLiveWorkBackendPort(input: LiveWorkBackendPortOptions): Pi
     async submit(request) {
       const scope = input.requireCallScope(request.voiceOrigin.callId, request.sessionId);
       const record = await input.requireSelectedSession(request.sessionId, request.voiceOrigin.callId);
-      if (record.mode !== "agent") throw workError("LIVE_WORK_BACKEND_UNSUPPORTED", "Live work is available only in Agent sessions.");
+      // Only genuine legacy contract modes from old remotes are rejected: a
+      // custom primary Agent id rides the same open harness as "agent".
+      if (record.mode === "plan" || record.mode === "goal") throw workError("LIVE_WORK_BACKEND_UNSUPPORTED", "Live work is available only in Agent sessions.");
       if (record.source === "desktop") {
         const bridge = input.getAgentHostBridge();
         if (!bridge) throw workError("LIVE_WORK_NOT_READY", "Agent Host is unavailable.");

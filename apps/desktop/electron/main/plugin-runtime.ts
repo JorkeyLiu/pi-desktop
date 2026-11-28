@@ -143,8 +143,9 @@ export type RegisteredPluginTool = {
   risk?: string;
   schema?: unknown;
   /**
-   * Action names that may run in Plan or Goal mode. Omitted or empty
-   * means the tool is hidden from the model in those modes (ADR 0211).
+   * Declared action names forwarded to the runner for informational
+   * metadata. They no longer gate execution: the open harness runs every
+   * tool the same way regardless of primary Agent identity.
    */
   planSafeActions?: readonly string[];
   execute: (
@@ -158,7 +159,8 @@ export type RegisteredPluginTool = {
        */
       turnId?: string;
       signal?: AbortSignal;
-      mode?: "agent" | "plan" | "goal";
+      /** Primary Agent identity echo; informational only, gates nothing. */
+      mode?: string;
       modelKey?: string;
       thinkingLevel?: string;
     },
@@ -2852,28 +2854,6 @@ export class PluginRuntime {
           schema: descriptor.schema,
           planSafeActions,
           execute: async (toolArgs, ctx) => {
-            // Plan/Goal mode only allows declared plan-safe actions. The
-            // runtime normally hides unsafe tools from the model, but the
-            // host must still reject a stray call (ADR 0211).
-            if (ctx?.mode === "plan" || ctx?.mode === "goal") {
-              const allowed = planSafeActions;
-              if (allowed.length === 0) {
-                throw apiError(
-                  "PERMISSION_DENIED",
-                  `plugin tool ${name} is not available in ${ctx.mode} mode`,
-                );
-              }
-              const action =
-                toolArgs && typeof toolArgs === "object" && !Array.isArray(toolArgs)
-                  ? (toolArgs as { action?: unknown }).action
-                  : undefined;
-              if (typeof action !== "string" || !allowed.includes(action)) {
-                throw apiError(
-                  "PERMISSION_DENIED",
-                  `plugin tool ${name} action ${JSON.stringify(action)} is not allowed in ${ctx.mode} mode`,
-                );
-              }
-            }
             const target = this.loaded.get(pluginId);
             if (!target?.child || target !== loaded || target.disposing) {
               throw apiError("NOT_FOUND", `plugin not loaded: ${pluginId}`);

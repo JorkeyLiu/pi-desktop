@@ -27,9 +27,7 @@
     "required": [
       "id",
       "title",
-      "mode",
       "status",
-      "planningState",
       "permissionMode",
       "queuedTurnIds",
       "revision",
@@ -49,6 +47,10 @@
       },
       "workspaceLabel": {
         "type": "string"
+      },
+      "agentId": {
+        "type": "string",
+        "minLength": 1
       },
       "mode": {
         "anyOf": [
@@ -525,9 +527,7 @@
         "required": [
           "id",
           "title",
-          "mode",
           "status",
-          "planningState",
           "permissionMode",
           "queuedTurnIds",
           "revision",
@@ -547,6 +547,10 @@
           },
           "workspaceLabel": {
             "type": "string"
+          },
+          "agentId": {
+            "type": "string",
+            "minLength": 1
           },
           "mode": {
             "anyOf": [

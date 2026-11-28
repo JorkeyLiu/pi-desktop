@@ -38,8 +38,6 @@ function fixture() {
     approvedExecutionIdsBySession: new Map(),
     approvedExecutionTurns: new Map(),
     pendingExecutionFinishes: new Map(),
-    planSubmissionTurnIds: new Set(),
-    planSubmissionTurnKey: coordination.planSubmissionTurnKey,
     inflightCheckpointer: { observe() {}, flush: async () => {}, settle() {}, settleIf() {} },
     persistenceOutbox: {
       size: () => 0,

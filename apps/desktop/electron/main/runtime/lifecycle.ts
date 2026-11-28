@@ -29,7 +29,6 @@ export type RuntimeLifecycleDependencies = {
   sendToRenderer: (channel: string, payload: unknown) => void;
   startHost: () => Promise<void>;
   startSidecar: () => Promise<void>;
-  drainApprovedPlanExecutions: () => Promise<void>;
   applyNetworkProxyFromAppSettings: (settings: unknown) => Promise<unknown>;
   plugins: PluginRuntime;
   setCurrentWorkspacePath: (path: string | null) => void;
@@ -53,7 +52,6 @@ export function createRuntimeLifecycle({
   sendToRenderer,
   startHost,
   startSidecar,
-  drainApprovedPlanExecutions,
   applyNetworkProxyFromAppSettings,
   plugins,
   setCurrentWorkspacePath,
@@ -119,7 +117,6 @@ export function createRuntimeLifecycle({
       },
       sidecar: startSidecar,
     },
-    afterRestart: () => drainApprovedPlanExecutions(),
     isUnrecoverable: (error) => Boolean(schemaTooNewOf(error)) || isGlibcUnsupportedError(error),
     isShuttingDown: isQuitting,
     onEvent: (event) => {
@@ -291,11 +288,6 @@ export function createRuntimeLifecycle({
     // The user's MCP servers are only registered here; each one connects the
     // first time a session that can see it is assembled.
     await refreshUserMcp();
-    await drainApprovedPlanExecutions().catch((error) =>
-      logger.app("runtime", "warn", "queued approved plan drain failed", {
-        data: String(error),
-      }),
-    );
   };
 
   return { superviseRestart, bootHostStatus, runtimeArch, bootBackends };

@@ -6,7 +6,7 @@ import {
   JEV_API_KEY_SECRET_REF,
   imageGenerationBindings,
   isImageGenerationModel,
-  normalizeMode,
+  normalizeAgentId,
   normalizeSubagentWakeupSettings,
   normalizeSubagentSelfHandoffSettings,
   trustedExtensionAgentKeyFromProviderId,
@@ -14,6 +14,8 @@ import {
   type McpServerRecord,
   type ModelBinding,
   type Mode,
+  type PrimaryAgentDefinition,
+  type PrimaryAgentId,
   type Risk,
   type SessionThinkingLevel,
   type SubagentWakeupSettings,
@@ -295,12 +297,54 @@ export function createSessionLaunchRuntime({
     if (!root) throw new Error("isolated worktree location unavailable");
     return root;
   }
+  /**
+   * Resolve the selected primary Agent against the catalog for this
+   * session's project and return the persona prompt to launch with. Only
+   * the prompt crosses the core seam: model, permission, tools, MCP, and
+   * subagent configuration never vary by Agent. A missing selection or an
+   * unreadable catalog falls back to the builtin default with a diagnostic.
+   */
+  async function resolvePrimaryAgentLaunch(
+    sessionId: string,
+    agentId: PrimaryAgentId,
+    scopeProjectPath: string | undefined,
+  ): Promise<{ agentId: PrimaryAgentId; primaryAgentPrompt?: string }> {
+    const builtin = normalizeAgentId(undefined);
+    if (agentId === builtin) return { agentId };
+    let agents: PrimaryAgentDefinition[] = [];
+    try {
+      const catalog = await runtimeState.host!.call<{
+        agents?: PrimaryAgentDefinition[];
+      }>(
+        "primaryAgents.catalog",
+        scopeProjectPath ? { projectPath: scopeProjectPath } : {},
+      );
+      agents = catalog.agents ?? [];
+    } catch {
+      logger.app("session", "warn", "primary agent catalog unavailable; using builtin agent", {
+        sessionId,
+        data: { agentId },
+      });
+      return { agentId: builtin };
+    }
+    const selected = agents.find((agent) => agent.id === agentId);
+    if (!selected) {
+      logger.app("session", "warn", "primary agent not found; using builtin agent", {
+        sessionId,
+        data: { agentId },
+      });
+      return { agentId: builtin };
+    }
+    return { agentId: selected.id, primaryAgentPrompt: selected.prompt };
+  }
 
   async function resolveAgentRuntimeLaunch(
     sessionId: string,
     session: any,
     settings: any,
     overrides: {
+      agentId?: PrimaryAgentId;
+      /** @deprecated Legacy session modes normalize to the primary Agent. */
       mode?: Mode;
       turnId?: string;
       providerId?: string;
@@ -682,11 +726,13 @@ export function createSessionLaunchRuntime({
             : [],
         ),
     );
-    const mode = normalizeMode(
-      overrides.mode ?? session.mode ?? settings.defaultMode ?? "agent",
+    const agentId = normalizeAgentId(
+      overrides.agentId ?? overrides.mode ?? session.agentId ?? session.mode ??
+        settings.defaultAgentId ?? settings.defaultMode ?? "agent",
     );
+    const primaryAgent = await resolvePrimaryAgentLaunch(sessionId, agentId, projectPath);
     let jevApiKey: string | undefined;
-    if (mode === "agent" && settings.jevEnabled === true) {
+    if (settings.jevEnabled === true) {
       try {
         const saved = await runtimeState.host!.call<{ value?: string | null }>(
           "secrets.getForRuntime",
@@ -708,7 +754,12 @@ export function createSessionLaunchRuntime({
       workspaceRoot,
       sidecarParams: {
         sessionId,
-        mode,
+        agentId: primaryAgent.agentId,
+        // Deprecated echo for older runners; new code reads `agentId`.
+        mode: primaryAgent.agentId,
+        ...(primaryAgent.primaryAgentPrompt
+          ? { primaryAgentPrompt: primaryAgent.primaryAgentPrompt }
+          : {}),
         ...(overrides.turnId ? { turnId: overrides.turnId } : {}),
         thinkingLevel,
         infiniteProviderRetry: settings.infiniteProviderRetry === true,
@@ -761,8 +812,8 @@ export function createSessionLaunchRuntime({
               ...(tool.risk === "low" || tool.risk === "medium" || tool.risk === "high"
                 ? { risk: tool.risk as Risk }
                 : {}),
-              // Plan-safe action list is forwarded to host-core so it can
-              // admit the tool in Plan/Goal modes (ADR 0211).
+              // Plan-safe action list rides along so the plugin runner can
+              // enforce the per-action restriction at execute time (ADR 0211).
               ...(tool.planSafeActions && tool.planSafeActions.length > 0
                 ? { planSafeActions: tool.planSafeActions }
                 : {}),

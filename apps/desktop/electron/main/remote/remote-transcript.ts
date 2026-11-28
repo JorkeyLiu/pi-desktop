@@ -39,9 +39,11 @@ export function racpSessionToSummary(
     },
     title: session.title,
     messageCount,
-    // RACP's mode and permission-mode literals are a subset of the renderer's,
-    // so they pass through unchanged; `inherit` is desktop-only and never sent.
-    mode: session.mode,
+    // RACP no longer requires a mode; an absent mode reads as the ordinary
+    // agent. Permission-mode literals are a subset of the renderer's, so they
+    // pass through unchanged; `inherit` is desktop-only and never sent.
+    agentId: session.agentId ?? "agent",
+    mode: session.mode ?? "agent",
     thinkingLevel: "off",
     permissionMode: session.permissionMode,
     updatedAt: session.updatedAt,

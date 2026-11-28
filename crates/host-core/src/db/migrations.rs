@@ -282,12 +282,29 @@ pub(crate) fn migrate_and_validate_top_level_mode(
     Ok(())
 }
 
+/// Session identity column for migrations that run below v25.
+/// Fresh databases created at v25+ already carry `agent_id`; databases
+/// migrating from older versions still carry `mode` until the v25 step
+/// renames it. Accepting either spelling keeps version-stamped fixtures and
+/// genuine old files on the same path.
+fn sessions_mode_column(tx: &rusqlite::Transaction<'_>) -> Result<&'static str> {
+    let has_agent_id: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'agent_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(if has_agent_id { "agent_id" } else { "mode" })
+}
+
 pub(crate) fn validate_session_modes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let column = sessions_mode_column(tx)?;
     let invalid: Option<(String, String)> = tx
         .query_row(
-            "SELECT id, mode FROM sessions
-             WHERE mode NOT IN ('agent', 'plan', 'goal')
-             LIMIT 1",
+            &format!(
+                "SELECT id, {column} FROM sessions
+             WHERE {column} NOT IN ('agent', 'plan', 'goal')
+             LIMIT 1"
+            ),
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -349,7 +366,7 @@ pub(crate) fn migrate_app_settings(
     }
     let before = settings.clone();
     strip_obsolete_plan_approval_permission_mode(&mut settings);
-    migrate_and_validate_top_level_mode(&mut settings, "defaultMode", "app settings")?;
+    super::primary_agent_migration::migrate_primary_agent_settings(&mut settings);
     validate_default_command_shell(&settings, catalog)?;
     if settings != before {
         tx.execute(
@@ -394,7 +411,11 @@ fn normalize_scheduled_config_modes(tx: &rusqlite::Transaction<'_>) -> Result<()
 pub(crate) fn migrate_v7_to_v8(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     let shell_catalog = crate::tools::shell::catalog(None);
-    tx.execute("UPDATE sessions SET mode = 'plan' WHERE mode = 'chat'", [])?;
+    let column = sessions_mode_column(&tx)?;
+    tx.execute(
+        &format!("UPDATE sessions SET {column} = 'plan' WHERE {column} = 'chat'"),
+        [],
+    )?;
     validate_session_modes(&tx)?;
     migrate_app_settings(&tx, &shell_catalog)?;
 
@@ -831,14 +852,18 @@ pub(crate) fn migrate_v17_to_v18(conn: &Connection, path: &Path) -> Result<()> {
 /// v19 widens the session thinking-level CHECK to include `omit` (ADR 0295).
 /// SQLite cannot ALTER a CHECK, so the sessions table is rebuilt in place.
 pub(crate) fn migrate_v18_to_v19_tx(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    tx.execute_batch(
+    // The identity column may already be `agent_id` when a fresh database
+    // was stamped with an older version for testing; genuine v18 files
+    // still carry `mode`. Either spelling round-trips through the copy.
+    let column = sessions_mode_column(tx)?;
+    tx.execute_batch(&format!(
         "CREATE TABLE sessions_v19 (
   id          TEXT PRIMARY KEY,
   title       TEXT NOT NULL DEFAULT '',
   project_id  INTEGER REFERENCES projects(id) ON DELETE SET NULL,
   provider_id TEXT,
   model_id    TEXT,
-  mode        TEXT NOT NULL DEFAULT 'agent',
+  {column}        TEXT NOT NULL DEFAULT 'agent',
   thinking_level TEXT NOT NULL DEFAULT 'off'
                 CHECK (thinking_level IN ('off', 'minimal', 'low', 'medium',
                                           'high', 'xhigh', 'max', 'omit')),
@@ -852,11 +877,11 @@ pub(crate) fn migrate_v18_to_v19_tx(tx: &rusqlite::Transaction<'_>) -> Result<()
   updated_at  INTEGER NOT NULL
 );
 INSERT INTO sessions_v19 (
-  id, title, project_id, provider_id, model_id, mode, thinking_level,
+  id, title, project_id, provider_id, model_id, {column}, thinking_level,
   permission_mode, source, deleted_at, pinned, last_seq, created_at, updated_at
 )
 SELECT
-  id, title, project_id, provider_id, model_id, mode, thinking_level,
+  id, title, project_id, provider_id, model_id, {column}, thinking_level,
   permission_mode, source, deleted_at, pinned, last_seq, created_at, updated_at
 FROM sessions;
 DROP TABLE sessions;
@@ -864,7 +889,7 @@ ALTER TABLE sessions_v19 RENAME TO sessions;
 CREATE INDEX idx_sessions_updated ON sessions(updated_at DESC);
 CREATE INDEX idx_sessions_project ON sessions(project_id) WHERE project_id IS NOT NULL;
 CREATE INDEX idx_sessions_deleted ON sessions(deleted_at) WHERE deleted_at IS NOT NULL;",
-    )?;
+    ))?;
     tx.pragma_update(None, "user_version", 19i64)?;
     Ok(())
 }

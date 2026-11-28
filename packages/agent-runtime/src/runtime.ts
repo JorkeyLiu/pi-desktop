@@ -7,9 +7,7 @@ import {
 import { resolveMcpToolSelection } from "./mcp-tool-selection.js";
 import { TOOL_ACTIVATION_SECTION, toolDeclarationPolicy, toolActivationSection, restoredToolActivation, syncToolActivation, type ToolDeclarationPolicy } from "./fixed-tool-declarations.js";
 import { orderSystemRows, SystemTranscriptJournal } from "./system-transcript-journal.js";
-import { planWorkspaceRequiredResult } from "./plan-workspace-error.js";
 import { accountModelStream } from "./request-usage.js";
-import { modeToolDenial, retainModeToolDeclaration, withModeExecutionGuard } from "./mode-tool-access.js";
 import { restoreHostedSearchReplay } from "./hosted-search-replay.js";
 import { requestExtensionUi } from "./extensions/ui-request.js";
 import { readLocalRequestErrorDetails } from "./local-request-errors.js";
@@ -84,10 +82,8 @@ import type {
   MessageUsage,
   Mode,
   MessageAttachment,
+  PrimaryAgentId,
   SessionMessageOrigin,
-  PlanExecution,
-  PlanProposal,
-  PlanningState,
   Risk,
   SubagentDefinition,
   SubagentRunStatus,
@@ -111,9 +107,9 @@ import {
   isToolsOutputParams,
   MAX_ASK_TOOL_QUESTION_CHARS,
   MAX_SUBAGENT_CONCURRENCY,
+  normalizeAgentId,
   normalizeAskToolOption,
   normalizeSubagentName,
-  proposalKindForMode,
   resolveSubagentToolNames,
   splitInlineContent,
   subagentModelKey,
@@ -122,7 +118,6 @@ import {
   normalizeSubagentWakeupSettings,
   type DelegationHandoffDirective,
   type DelegationHandoffCheckpoint,
-  type ProposalKind,
   type ResolvedSubagentSelfHandoffSettings,
   type ResolvedSubagentWakeupSettings,
   type SubagentPermission,
@@ -292,7 +287,7 @@ import {
    type ValidatedModelSteer,
  } from "./subagent-steer.js";
 import {
-  composeModeSystemPrompt,
+  composePrimaryAgentSystemPrompt,
   DEFAULT_RUNTIME_SYSTEM_PROMPT,
 } from "./mode-prompts.js";
 import { agentThinkingLevel, clampThinkingLevel, omitThinkingModel } from "./thinking-level.js";
@@ -613,7 +608,7 @@ export type DelegationRecord = {
   lastToolName?: string;
   lastPhase?: AgentActivityAgentPhase;
   lastActivityAt: number;
-  /** `prompt()` / `executeApprovedPlan()` generation that started this run.
+  /** `prompt()` generation that started this run.
    * Resume-after-idle only waits for the current turn's delegates (D352). */
   startedEpoch: number;
   /** The settled report reached the parent's context once: through a
@@ -753,45 +748,6 @@ const MAX_ON_DEMAND_TOOL_PROMPT_ENTRIES = 64;
 const MAX_TOOL_SEARCH_RESULT_NAMES = 24;
 
 
-/** Tools that ask the host to switch this session into a contract mode (D198). */
-const ENTER_TOOL_NAMES: Record<ProposalKind, string> = {
-  plan: "EnterPlanMode",
-  goal: "EnterGoalMode",
-};
-/** Tools that submit a contract of one kind for approval (D198). */
-const SUBMIT_TOOL_NAMES: Record<ProposalKind, string> = {
-  plan: "SubmitPlan",
-  goal: "SubmitGoal",
-};
-/**
- * Every mode transition must be the only call in its assistant message, so the
- * host commits one durable mode change per tool-call batch.
- */
-const MODE_TRANSITION_TOOL_NAMES = new Set([
-  ...Object.values(ENTER_TOOL_NAMES),
-  ...Object.values(SUBMIT_TOOL_NAMES),
-]);
-
-function enterToolKind(name: string): ProposalKind | undefined {
-  return name === ENTER_TOOL_NAMES.plan
-    ? "plan"
-    : name === ENTER_TOOL_NAMES.goal
-      ? "goal"
-      : undefined;
-}
-
-function submitToolKind(name: string): ProposalKind | undefined {
-  return name === SUBMIT_TOOL_NAMES.plan
-    ? "plan"
-    : name === SUBMIT_TOOL_NAMES.goal
-      ? "goal"
-      : undefined;
-}
-
-function modeLabel(mode: Mode): string {
-  return mode === "plan" ? "Plan" : mode === "goal" ? "Goal" : "Agent";
-}
-
 type ToolCatalogEntry = {
   name: string;
   description: string;
@@ -823,7 +779,7 @@ const SILENT_TURN_NUDGE = [
 ].join("\n");
 
 /**
- * Autonomous plan/goal execution: collaboration prompts ask the model to
+ * Autonomous execution: collaboration prompts ask the model to
  * narrate progress ("Writing it now.") then call a tool. Models often emit
  * that narration as a finished assistant message with `finish_reason: stop`
  * and no toolCall, so the runtime treats it as the final answer and ends the
@@ -832,7 +788,7 @@ const SILENT_TURN_NUDGE = [
 const PROGRESS_TURN_NUDGE = [
   "<progress_only_recovery>",
   "Your last message announced next steps but contained no tool call, so the autonomous run would have stopped mid-task.",
-  "Continue the approved plan now: either call the tools for the work you just described, or write the final self-contained completion report.",
+  "Continue the task now: either call the tools for the work you just described, or write the final self-contained completion report.",
   "Do not announce intent without a tool call in the same message.",
   "</progress_only_recovery>",
 ].join("\n");
@@ -959,9 +915,8 @@ export type PluginToolDef = {
   /** Declared plugin risk, when the plugin supplied a bounded value. */
   risk?: Risk;
   /**
-   * Action names that may run in Plan or Goal mode (ADR 0211). When set
-   * and non-empty the runtime may expose this plugin tool in Plan/Goal
-   * modes; host-core enforces the per-action restriction.
+   * @deprecated No longer consulted: the single open harness exposes every
+   * plugin tool. Kept so older launch payloads still typecheck.
    */
   planSafeActions?: readonly string[];
 };
@@ -969,8 +924,13 @@ export type PluginToolDef = {
 export type AgentRuntimeOptions = {
   host: RuntimeHost;
   sessionId: string;
-  mode: Mode;
-  /** Durable host turn ID for the current prompt, used by plan identity. */
+  /** Primary Agent identity selected at launch; legacy modes normalize to it. */
+  agentId?: PrimaryAgentId;
+  /** Persona replacement for the builtin default; blank falls back. */
+  primaryAgentPrompt?: string;
+  /** @deprecated Use `agentId`; legacy session modes normalize to the primary Agent. */
+  mode?: Mode;
+  /** Durable host turn ID for the current prompt. */
   turnId?: string;
   provider: RuntimeProviderConfig;
   thinkingLevel: SessionThinkingLevel;
@@ -1062,7 +1022,11 @@ export type AgentRuntimeDiagnostic = {
 };
 
 export type RuntimeMatchConfig = {
-  mode: Mode;
+  agentId?: PrimaryAgentId;
+  /** Persona replacement compared verbatim; blank normalizes to absent. */
+  primaryAgentPrompt?: string;
+  /** @deprecated Use `agentId`. */
+  mode?: Mode;
   provider: RuntimeProviderConfig;
   thinkingLevel: SessionThinkingLevel;
   jevApiKey?: string;
@@ -1810,7 +1774,8 @@ export class DesktopAgentRuntime {
   private turnId?: string;
   private disposed = false;
   readonly sessionId: string;
-  private mode: Mode;
+  private agentId: PrimaryAgentId;
+  private primaryAgentPrompt?: string;
   private provider: RuntimeProviderConfig;
   private thinkingLevel: SessionThinkingLevel;
   private host: RuntimeHost;
@@ -1819,8 +1784,6 @@ export class DesktopAgentRuntime {
   private streamSink: StreamCoalescer;
   private baseSystemPrompt: string;
   private customSystemPrompt?: CustomSystemPrompt;
-  private planningState: PlanningState;
-  private pendingPlanId?: string;
   private currentAssistant?: UiMessage;
   /** Calls whose identity settled while their arguments were still streaming. */
   private readonly toolArgsPreparation = createToolArgsPreparation();
@@ -1899,7 +1862,7 @@ export class DesktopAgentRuntime {
   /**
    * Permission scope of the delegate currently executing one tool call,
    * keyed by tool call id (ADR 0089). The host reads it on `tools.execute` and
-   * resolves the delegate's permission under it instead of the session mode.
+   * resolves the delegate's permission under it instead of the session identity.
    */
   private delegatePermissionScopes = new Map<string, SubagentPermission>();
   /** Worktree key of the delegate executing one tool call (ADR 0329). */
@@ -2087,7 +2050,7 @@ export class DesktopAgentRuntime {
   private overflowRecoveryInProgress = false;
   private suppressOverflowRunEnd = false;
   private turnHadError = false;
-  /** Bumped at the start of each parent `prompt()` / `executeApprovedPlan()`. */
+  /** Bumped at the start of each parent `prompt()`. */
   private turnEpoch = 0;
   private compactionAbort?: AbortController;
   private compactionInProgress = false;
@@ -2117,8 +2080,8 @@ export class DesktopAgentRuntime {
     this.sessionId = opts.sessionId;
     this.wakeWaiters = createWakeWaiterRegistry(opts.sessionId);
     this.turnId = opts.turnId;
-    this.mode = opts.mode;
-    this.planningState = proposalKindForMode(this.mode) ? "planning" : "inactive";
+    this.agentId = normalizeAgentId(opts.agentId ?? (opts as { mode?: unknown }).mode);
+    this.primaryAgentPrompt = opts.primaryAgentPrompt?.trim() || undefined;
     this.provider = opts.provider;
     const thinkingIntent = resolveThinkingIntent(
       opts.provider,
@@ -2227,11 +2190,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     // operational rules in the default parts: tool guidance, delegation
     // steering and scratch mechanics keep the desktop working (issue #542).
     this.baseSystemPrompt = [
-      (
-        opts.customSystemPrompt?.replace ??
-        opts.systemPrompt ??
-        DEFAULT_RUNTIME_SYSTEM_PROMPT
-      ).trim(),
+      composePrimaryAgentSystemPrompt(
+        { primaryAgentPrompt: opts.primaryAgentPrompt },
+        (
+          opts.customSystemPrompt?.replace ??
+          opts.systemPrompt ??
+          DEFAULT_RUNTIME_SYSTEM_PROMPT
+        ),
+      ),
       ...defaultSystemPromptParts.slice(1),
     ].join("\n\n");
     this.refreshToolDeclarationPolicy();
@@ -2455,29 +2421,20 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     this.setAgentSystemPrompt(this.composeSystemPrompt());
   }
 
-  /** Switch the planning state on this Agent without creating another Agent. */
-  setMode(mode: Mode): void {
+  /** Update the primary Agent identity selected for this session. */
+  setPrimaryAgent(agentId: PrimaryAgentId): void {
     if (this.disposed) throw new Error("runtime disposed");
-    // Plan and Goal are both contract-negotiating states (D198); only Agent
-    // executes freely.
-    const kind = proposalKindForMode(mode);
-    const planningState: PlanningState = kind ? "planning" : "inactive";
-    const details = kind ? { kind } : {};
-    if (this.mode === mode) {
-      this.setPlanningState(planningState, details);
-      return;
-    }
-    this.mode = mode;
+    const next = normalizeAgentId(agentId);
+    if (this.agentId === next) return;
+    this.agentId = next;
     this.activeDeferredToolNames.clear();
     this.rebuildToolCatalog();
     this.restoreDeferredToolsFromContext();
-    this.setAgentSystemPrompt(this.composeSystemPrompt());
     this.setAgentTools(this.activeTools());
-    this.setPlanningState(planningState, details);
   }
 
-  getMode(): Mode {
-    return this.mode;
+  getAgentId(): PrimaryAgentId {
+    return this.agentId;
   }
 
   private agentUsesTranscriptSystemMessages(): boolean {
@@ -2563,13 +2520,13 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         [TOOL_ACTIVATION_SECTION]: toolActivationSection(this.declarationPolicy.key, this.activeDeferredToolNames),
       } : {}),
       ...pluginSkillsPromptSections(this.pluginSkills),
-      context: composeModeSystemPrompt(this.mode, [
+      context: [
         ...(this.customSystemPrompt?.append ? [this.customSystemPrompt.append] : []),
         ...(optionalToolsPrompt ? [optionalToolsPrompt] : []),
         ...(projectPrompt ? [projectPrompt] : []),
         ...(memoryPrompt ? [memoryPrompt] : []),
         ...(resumablePrompt ? [resumablePrompt] : []),
-      ].join("\n\n")),
+      ].join("\n\n"),
     };
     const composed = Object.values(this.composedSections).filter(Boolean).join("\n\n");
     this.composedSystemPrompt = composed;
@@ -2728,63 +2685,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     if (this.deferredToolNames.has(context.toolCall.name) && !this.activeDeferredToolNames.has(context.toolCall.name)) {
       return { block: true, reason: `Call ${TOOL_SEARCH_NAME} to activate ${context.toolCall.name} before using it. A tool declaration does not grant execution permission.` };
     }
-    const toolCalls = (context.assistantMessage.content as Array<{ type?: string }>).filter(
-      (block) => block.type === "toolCall",
-    );
-    const transition = MODE_TRANSITION_TOOL_NAMES.has(context.toolCall.name);
-    const transitionInBatch = toolCalls.some((block) =>
-      MODE_TRANSITION_TOOL_NAMES.has((block as { name?: string }).name ?? ""),
-    );
-    if (transitionInBatch && toolCalls.length !== 1) {
-      return {
-        block: true,
-        reason: `${[...MODE_TRANSITION_TOOL_NAMES].join(", ")} must be the only tool call in the assistant message.`,
-      };
-    }
-    if (!transition) {
-      if (!this.isToolAllowedInMode(context.toolCall.name)) {
-        return { block: true, reason: modeToolDenial(context.toolCall.name, this.mode) };
-      }
-      return this.extensionToolCall(context);
-    }
-    const enterKind = enterToolKind(context.toolCall.name);
-    if (enterKind && this.mode !== "agent") {
-      return {
-        block: true,
-        reason: `${context.toolCall.name} is available only in Agent mode.`,
-      };
-    }
-    const submitKind = submitToolKind(context.toolCall.name);
-    if (submitKind && this.mode !== submitKind) {
-      return {
-        block: true,
-        reason: `${context.toolCall.name} is available only in ${modeLabel(submitKind)} mode.`,
-      };
-    }
-    return undefined;
-  }
-
-  private setPlanningState(
-    state: PlanningState,
-    details: {
-      kind?: ProposalKind;
-      proposalId?: string;
-      title?: string;
-      markdown?: string;
-      question?: string;
-      artifact?: PlanProposal["artifact"];
-      version?: number;
-      plan?: string;
-      action?: "approve" | "reject";
-      targetPermissionMode?: "ask" | "accept-edits" | "auto";
-      executionId?: string;
-      executionState?: PlanProposal["executionState"];
-      proposal?: PlanProposal;
-    } = {},
-  ): void {
-    this.planningState = state;
-    this.pendingPlanId = details.proposalId;
-    this.emit({ type: "planning_state", state, ...details });
+    return this.extensionToolCall(context);
   }
 
   /** True when this runtime can be reused for a prompt with the given config. */
@@ -2821,7 +2722,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return (
       !this.disposed &&
       providerMatches &&
-      this.mode === config.mode &&
+      this.agentId === normalizeAgentId(config.agentId ?? (config as { mode?: unknown }).mode) &&
+      (this.primaryAgentPrompt ?? "") === (config.primaryAgentPrompt?.trim() ?? "") &&
       this.jevApiKey === config.jevApiKey &&
       this.thinkingLevel ===
         resolveThinkingIntent(config.provider, config.thinkingLevel).level &&
@@ -2939,7 +2841,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     try {
       const result = await this.host.call<{ ok?: boolean }>("extensions.model.configure", {
         sessionId: this.sessionId,
-        mode: this.mode,
+        agentId: this.agentId,
         providerId: agent.providerId,
         modelId: candidate.id,
         thinkingLevel: this.thinkingLevel,
@@ -3083,7 +2985,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         try {
           await runtime.host.call("session.create", {
             projectPath: runtime.projectPath,
-            mode: runtime.mode,
+            agentId: runtime.agentId,
           });
           return { cancelled: false };
         } catch {
@@ -3645,7 +3547,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               toolCallId,
               toolName,
               args: params,
-              mode: this.mode,
+              agentId: this.agentId,
               ...(isBash
                 ? {
                     expectedCommandShellId: this.commandShell.id,
@@ -3654,24 +3556,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
                   }
                 : {}),
               ...(toolName.startsWith("plugin_")
-                ? (() => {
-                    const def = this.pluginTools.find(
+                ? {
+                    declaredRisk: this.pluginTools.find(
                       (tool) => tool.name === toolName,
-                    );
-                    return {
-                      declaredRisk: def?.risk,
-                      // Plan-safe action list lets host-core admit the
-                      // plugin tool in Plan/Goal modes (ADR 0211).
-                      ...(Array.isArray(def?.planSafeActions) &&
-                      def!.planSafeActions.length > 0
-                        ? { planSafeActions: [...def!.planSafeActions] }
-                        : {}),
-                    };
-                  })()
+                    )?.risk,
+                  }
                 : {}),
               // A delegate's tool call carries its definition's permission
               // scope (ADR 0089); the host resolves the call under that scope
-              // instead of the session mode. Parent calls never carry it.
+              // instead of the session identity. Parent calls never carry it.
               ...(this.delegatePermissionScopes.has(toolCallId)
                 ? { permissionScope: this.delegatePermissionScopes.get(toolCallId) }
                 : {}),
@@ -4005,55 +3898,34 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       },
     };
 
-    // BrowserPreview is non-mutating (renders an existing workspace file in
-    // the work panel browser), so it ships in every mode. PluginCheck only
-    // reads a directory; PluginScaffold and PluginPack write and remain
-    // Agent-only. Write/Edit keep guarded declarations in contract modes.
-    const tools =
-      this.mode === "agent"
-        ? [
-            "Read",
-            "Bash",
-            "Edit",
-            "Write",
-            "Glob",
-            "Grep",
-            "BrowserPreview",
-            "PluginCheck",
-            "TodoWrite",
-          ]
-        : ["Read", "Glob", "Grep", "BrowserPreview", "Bash", "Write", "Edit"];
-    if (this.mode === "agent") {
-      tools.push("PluginScaffold", "PluginPack", "GenerateImages", ...Object.keys(scheduledToolParameters));
-    }
+    // The single open harness declares every builtin tool, including the
+    // mutating ones: approval and permission policy are enforced by the host
+    // at execution time, not by hiding declarations.
+    const tools = [
+      "Read",
+      "Bash",
+      "Edit",
+      "Write",
+      "Glob",
+      "Grep",
+      "BrowserPreview",
+      "PluginCheck",
+      "TodoWrite",
+      "PluginScaffold",
+      "PluginPack",
+      "GenerateImages",
+      ...Object.keys(scheduledToolParameters),
+    ];
     const builtins = tools.map(exec);
-    const jevTools: AgentTool[] =
-      this.mode === "agent" && this.jevApiKey
-        ? [createJevClassifierTool(this.jevApiKey)]
-        : [];
+    const jevTools: AgentTool[] = this.jevApiKey
+      ? [createJevClassifierTool(this.jevApiKey)]
+      : [];
 
-    // Plugins contribute Agent tools by default. Plan/Goal modes only
-    // expose plugins that declare plan-safe actions (ADR 0211); the
-    // host still enforces the per-action restriction at execute time.
-    const visiblePluginTools =
-      this.mode === "agent"
-        ? this.pluginTools
-        : this.pluginTools.filter(
-            (def) =>
-              Array.isArray(def.planSafeActions) &&
-              def.planSafeActions.length > 0,
-          );
-    const pluginTools: AgentTool[] = visiblePluginTools.map((def) => {
-      // Plan/Goal modes annotate the description so the model knows which
-      // actions it may actually call.
-      const baseDescription =
-        def.description || `${def.name} plugin tool`;
+    // Every plugin tool is declared; the host enforces per-action
+    // restrictions at execute time.
+    const pluginTools: AgentTool[] = this.pluginTools.map((def) => {
       const description =
-        this.mode !== "agent" &&
-        Array.isArray(def.planSafeActions) &&
-        def.planSafeActions.length > 0
-          ? `${baseDescription} (${this.mode} mode: only ${def.planSafeActions.join(", ")} actions)`
-          : baseDescription;
+        def.description || `${def.name} plugin tool`;
       return {
         name: def.name,
         label: def.name,
@@ -4065,8 +3937,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     });
     // Only offered when a plugin actually taught a skill; Electron main serves
     // it locally (host-core never sees the skill documents).
-    const skillTools: AgentTool[] =
-      this.mode === "agent" && this.pluginSkills.length
+    const skillTools: AgentTool[] = this.pluginSkills.length
       ? [
           {
             name: SKILL_TOOL_NAME,
@@ -4082,13 +3953,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           },
         ]
       : [];
-    const modeTools =
-      this.mode === "agent"
-        ? [this.buildEnterModeTool("plan"), this.buildEnterModeTool("goal")]
-        : [this.buildSubmitTool(this.mode)];
-    // Keep configured delegation declarations stable across mode changes.
-    // Contract modes reject execution before handlers can spawn/control a
-    // delegate; publishing a schema never grants delegation permission.
+    // Delegation declarations are always published; publishing a schema
+    // never grants delegation permission by itself.
     const subagentTools =
       this.subagents.length
         ? [
@@ -4111,7 +3977,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       askTool,
       ...pluginTools,
       ...skillTools,
-      ...modeTools,
       ...subagentTools,
       ...contextTools,
       ...extensionTools,
@@ -4126,18 +3991,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   private rebuildToolCatalog(): void {
     const catalog = new Map<string, AgentTool>();
     for (const tool of this.buildToolDefinitions()) {
-      if (!this.isToolAllowedInMode(tool.name) && !retainModeToolDeclaration(tool.name)) continue;
       // The provider-facing schema is settled here, at the single origin of
       // every tool, so the session agent and a delegated `Task` run send the
       // same declaration (#864). Execution uses pi's parallel default; tools
       // that own a real resource constraint enforce it at that resource.
-      catalog.set(
-        tool.name,
-        withModeExecutionGuard(
-          withExplicitRequired(tool),
-          () => this.isToolAllowedInMode(tool.name) ? undefined : modeToolDenial(tool.name, this.mode),
-        ),
-      );
+      catalog.set(tool.name, withExplicitRequired(tool));
     }
     this.toolCatalog = catalog;
     this.deferredToolNames = new Set(
@@ -4177,58 +4035,18 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return this.declarationPolicy?.tools ?? this.activeTools();
   }
 
-  private isPlanSafePluginTool(name: string): boolean {
-    return this.pluginTools.some(
-      (def) =>
-        def.name === name &&
-        Array.isArray(def.planSafeActions) &&
-        def.planSafeActions.length > 0,
-    );
-  }
-
-  private isToolAllowedInMode(name: string): boolean {
-    const kind = proposalKindForMode(this.mode);
-    if (!kind) return true;
-    // Contract modes are read-only: inspection tools, plan-safe plugin
-    // actions (ADR 0211), and the one submit tool that belongs to this kind.
-    if (this.isPlanSafePluginTool(name)) return true;
-    return new Set([
-      "Read",
-      "Glob",
-      "Grep",
-      "BrowserPreview",
-      "Bash",
-      ASK_TOOL_NAME,
-      CONTEXT_COMPACTION_TOOL_NAME,
-      SUBMIT_TOOL_NAMES[kind],
-    ]).has(name);
-  }
-
   private isCoreTool(name: string): boolean {
     return (
-     name === CONTEXT_COMPACTION_TOOL_NAME ||
-     retainModeToolDeclaration(name) ||
-     MODE_TRANSITION_TOOL_NAMES.has(name) ||
-     // The whole delegation lifecycle stays in the core set rather than the
-     // on-demand catalog: a capability the model has to go looking for is one
-     // it will not use, and delegation is worth the extra schemas per request.
-     name === SUBAGENT_TOOL_NAME ||
-     name === SUBAGENT_WAIT_TOOL_NAME ||
-     name === SUBAGENT_LIST_TOOL_NAME ||
-     name === SUBAGENT_STOP_TOOL_NAME ||
-     name === SUBAGENT_STEER_TOOL_NAME ||
-      (this.mode === "agent"
-        ? AGENT_CORE_TOOL_NAMES.has(name)
-        : proposalKindForMode(this.mode)
-          ? new Set([
-              "Read",
-              "Glob",
-              "Grep",
-              "Bash",
-              "BrowserPreview",
-              ASK_TOOL_NAME,
-            ]).has(name) || this.isPlanSafePluginTool(name)
-          : CHAT_CORE_TOOL_NAMES.has(name))
+      name === CONTEXT_COMPACTION_TOOL_NAME ||
+      // The whole delegation lifecycle stays in the core set rather than the
+      // on-demand catalog: a capability the model has to go looking for is one
+      // it will not use, and delegation is worth the extra schemas per request.
+      name === SUBAGENT_TOOL_NAME ||
+      name === SUBAGENT_WAIT_TOOL_NAME ||
+      name === SUBAGENT_LIST_TOOL_NAME ||
+      name === SUBAGENT_STOP_TOOL_NAME ||
+      name === SUBAGENT_STEER_TOOL_NAME ||
+      AGENT_CORE_TOOL_NAMES.has(name)
     );
   }
 
@@ -4294,7 +4112,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       name: TOOL_SEARCH_NAME,
       label: "Tool Search",
       description:
-        "Find and activate an on-demand tool by exact name or capability. Use this before calling an inactive tool listed under On-demand tools, even when its schema is already visible. Activation does not bypass approval or mode restrictions.",
+        "Find and activate an on-demand tool by exact name or capability. Use this before calling an inactive tool listed under On-demand tools, even when its schema is already visible. Activation does not bypass approval.",
       parameters: Type.Object({
         query: Type.String({
           description:
@@ -4325,43 +4143,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             activated,
             ...(activated.length > 0 ? { addedToolNames: activated } : {}),
           },
-        };
-      },
-    };
-  }
-
-  private buildEnterModeTool(kind: ProposalKind): AgentTool {
-    const name = ENTER_TOOL_NAMES[kind];
-    const label = modeLabel(kind);
-    return {
-      name,
-      label: `Enter ${label} Mode`,
-      description:
-        kind === "plan"
-          ? "Switch this same agent into Plan mode after the host confirms the durable session transition. Use when the user wants to agree on the implementation steps before any change is made."
-          : "Switch this same agent into Goal mode after the host confirms the durable session transition. Use when the user states an outcome and wants you to agree on the goal and its acceptance criteria, then reach it autonomously.",
-      parameters: Type.Object({}),
-      execute: async (toolCallId) => {
-        await this.host.call("plans.enter", {
-          sessionId: this.sessionId,
-          turnId: this.turnId,
-          toolCallId,
-          kind,
-        });
-        // The host is authoritative. Rebuild the live prompt and tool set only
-        // after plans.enter has committed the new mode.
-        this.setMode(kind);
-        return {
-          content: [
-            {
-              type: "text",
-              text:
-                kind === "plan"
-                  ? "Plan mode is active. Inspect the workspace, formulate the plan, then call SubmitPlan for approval."
-                  : "Goal mode is active. Clarify the outcome and how it will be verified, then call SubmitGoal for approval.",
-            },
-          ],
-          details: { mode: kind, kind, planningState: "planning" },
         };
       },
     };
@@ -6250,7 +6031,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return resolveMcpToolSelection(
       typeof input === "string" ? undefined : input.mcpServerIds,
       this.pluginTools,
-      name => this.toolCatalog.has(name) && this.isToolAllowedInMode(name),
+      name => this.toolCatalog.has(name),
       typeof input === "string" ? undefined : input.mcpToolNames,
     );
   }
@@ -6306,7 +6087,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * starting a turn with an empty set while those rows remain leaves the
    * model calling tools that are missing from the schema (#225). Only
    * successful results count, and only for names still in the deferred
-   * catalog, which `rebuildToolCatalog` already limits to the current mode.
+   * catalog, which `rebuildToolCatalog` rebuilds on extension reloads.
    */
   private restoreDeferredToolsFromContext(): void {
     if (this.deferredToolNames.size === 0) return;
@@ -6345,145 +6126,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         }
       }
     }
-  }
-
-  private buildSubmitTool(kind: ProposalKind): AgentTool {
-    const name = SUBMIT_TOOL_NAMES[kind];
-    return {
-      name,
-      label: kind === "plan" ? "Submit plan" : "Submit goal",
-      description:
-        kind === "plan"
-          ? "Submit one new complete Markdown implementation plan for user approval. Prior submissions are immutable historical checkpoints; after a rejected, expired, or interrupted approval, revise the plan and submit a new full snapshot in this turn. Do not use this until the plan is concrete."
-          : "Submit one new complete Markdown goal contract for user approval: the outcome to reach, the acceptance criteria that prove it, and the boundaries you must not cross. Prior submissions are immutable historical checkpoints; after a rejected, expired, or interrupted approval, revise the contract and submit a new full snapshot in this turn. Do not use this until the goal is unambiguous and every criterion is checkable.",
-      parameters: Type.Object({
-        title: Type.String({
-          description:
-            kind === "plan"
-              ? "A concise title for the implementation plan."
-              : "A concise title naming the goal.",
-        }),
-        markdown: Type.String({
-          description:
-            kind === "plan"
-              ? "The exact Markdown implementation plan, including files, behavior, and validation."
-              : "The exact Markdown goal contract, with a Goal section, an Acceptance criteria section of objectively checkable items, and a Boundaries section. Describe outcomes, not implementation steps.",
-        }),
-        question: Type.String({
-          description:
-            kind === "plan"
-              ? "The question or decision the user should answer when approving this plan."
-              : "The question or decision the user should answer when approving this goal contract.",
-        }),
-      }),
-      execute: async (toolCallId, params) => {
-        const title =
-          isRecord(params) && typeof params.title === "string"
-            ? params.title.trim()
-            : "";
-        const markdown =
-          isRecord(params) && typeof params.markdown === "string"
-            ? params.markdown
-            : "";
-        const question =
-          isRecord(params) && typeof params.question === "string"
-            ? params.question.trim()
-            : "";
-        if (!title || !markdown.trim() || !question) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `${name} requires non-empty title, markdown, and question.`,
-              },
-            ],
-            details: { errorCode: "PLAN_INVALID_ARGUMENT" },
-            isError: true,
-          };
-        }
-        let result: { status?: string; proposal?: PlanProposal };
-        try {
-          result = await this.host.call("plans.submit", {
-            sessionId: this.sessionId,
-            // This is the durable host turn ID passed into the runtime for the
-            // current prompt, not a newly generated provider-side identifier.
-            turnId: this.turnId,
-            toolCallId,
-            kind,
-            title,
-            markdown,
-            question,
-          });
-        } catch (error) {
-          const recovery = planWorkspaceRequiredResult(error);
-          if (recovery) return recovery;
-          const errorCode =
-            (error as { data?: { errorCode?: string } })?.data?.errorCode ??
-            "PLAN_SUBMIT_FAILED";
-          return {
-            content: [
-              {
-                type: "text",
-                text: `${modeLabel(kind)} submission failed: ${errorCode}`,
-              },
-            ],
-            details: { errorCode },
-            isError: true,
-            terminate: true,
-          };
-        }
-
-        const proposal = result.proposal;
-        if (
-          result.status !== "pending" ||
-          !proposal ||
-          typeof proposal.id !== "string" ||
-          !proposal.artifact ||
-          typeof proposal.artifact.relativePath !== "string" ||
-          typeof proposal.artifact.sha256 !== "string" ||
-          typeof proposal.artifact.sizeBytes !== "number"
-        ) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `${modeLabel(kind)} submission returned an invalid proposal.`,
-              },
-            ],
-            details: { errorCode: "PLAN_SUBMIT_FAILED" },
-            isError: true,
-            terminate: true,
-          };
-        }
-
-        this.setPlanningState("awaiting_approval", {
-          kind,
-          proposalId: proposal.id,
-          title: proposal.title || title,
-          markdown: proposal.markdown || markdown,
-          question: proposal.question || question,
-          artifact: proposal.artifact,
-          version: proposal.version,
-          plan: proposal.markdown || markdown,
-          executionId: proposal.executionId,
-          executionState: proposal.executionState,
-          proposal,
-        });
-        return {
-          content: [
-            {
-              type: "text",
-              text:
-                kind === "plan"
-                  ? "Plan submitted for approval. Execution will begin only after approval."
-                  : "Goal contract submitted for approval. Autonomous execution will begin only after approval.",
-            },
-          ],
-          details: { proposal },
-          terminate: true,
-        };
-      },
-    };
   }
 
   private normalizeAskQuestions(params: unknown): AskToolQuestion[] | undefined {
@@ -9315,142 +8957,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     this.failCurrentPreflight(error);
   }
 
-  /**
-   * Start execution for a host-approved plan without creating a visible user
-   * turn. pi-agent-core needs a user message before `continue()`, so the
-   * instruction is appended only to this runtime's in-memory context. Main
-   * never receives a user event for it and therefore cannot persist or render
-   * it as a transcript row.
-   */
-  async executeApprovedPlan(
-    execution: PlanExecution,
-    durableTurnId: string,
-  ): Promise<{ turnId: string }> {
-    if (this.disposed) throw new Error("runtime disposed");
-    this.assertNotRunning();
-    this.retainPendingSteering();
-    if (execution.sessionId !== this.sessionId) {
-      throw Object.assign(new Error("approved plan belongs to another session"), {
-        errorCode: "PLAN_EXECUTION_NOT_FOUND",
-      });
-    }
-    if (!durableTurnId.trim()) {
-      throw Object.assign(new Error("execution turn id required"), {
-        errorCode: "TURN_NOT_FOUND",
-      });
-    }
-    return this.trackTurnOperation(durableTurnId, () =>
-      this.executeApprovedPlanTurn(execution, durableTurnId),
-    );
-  }
-
-  private async executeApprovedPlanTurn(
-    execution: PlanExecution,
-    durableTurnId: string,
-  ): Promise<{ turnId: string }> {
-    // Keep every new user turn small. A capability loaded for the preceding
-    // turn can be searched again when the new task actually needs it.
-    this.subagentOverrideProviders = {};
-    this.resetDeferredToolsForPrompt();
-    this.refreshResumablePrompt();
-    // Claims are message-scoped: a later prompt must observe edited or newly
-    // created instruction files instead of reusing a previous chain.
-    this.pathInstructionClaims.clear();
-    this.turnId = durableTurnId;
-    this.acceptingSteering = true;
-    this.pendingUserMessageId = undefined;
-    this.gracefulStopRequested = false;
-    this.runCancelled = false;
-    this.resetRunRecoveryState();
-    this.turnEpoch += 1;
-    this.abortDelegationsFromPreviousTurns();
-    this.currentAssistant = undefined;
-    this.requestStartedAt = Date.now();
-    this.setMode("agent");
-    this.autonomousExecution = true;
-
-    const kind = execution.kind === "goal" ? "goal" : "plan";
-    const instruction =
-      kind === "goal"
-        ? [
-            "The user approved the goal contract below. Reach that goal now, autonomously.",
-            `Use the host-created goal artifact at the workspace-relative path: ${execution.artifact.relativePath}`,
-            `Approved goal title: ${execution.title}`,
-            `Approval question: ${execution.question}`,
-            "Treat the following Markdown as the exact approved contract. Do not renegotiate it, replace it with a new contract, or ask for approval again.",
-            "<approved-goal-markdown>",
-            execution.plan,
-            "</approved-goal-markdown>",
-            "Choose your own approach with the normal Agent tools. Then verify every acceptance criterion yourself, running the checks the contract names rather than assuming they pass.",
-            "Keep working while a criterion is still unmet and you have an untried approach. Stop early only if a boundary in the contract blocks you or a criterion cannot be verified; say which one and why.",
-            "Finish with a report that walks the acceptance criteria one by one, each marked met or unmet with the evidence you observed.",
-          ].join("\n")
-        : [
-            "Execute the approved implementation plan now.",
-            `Use the host-created plan artifact at the workspace-relative path: ${execution.artifact.relativePath}`,
-            `Approved plan title: ${execution.title}`,
-            `Approval question: ${execution.question}`,
-            "Treat the following Markdown as the exact approved snapshot. Do not replace it with a new plan or ask for approval again.",
-            "<approved-plan-markdown>",
-            execution.plan,
-            "</approved-plan-markdown>",
-            "Implement the approved plan with the normal Agent tools, then report the result.",
-          ].join("\n");
-    const internalId = `approved-${kind}:${execution.id}`;
-    const internalMessage: AgentMessage = {
-      role: "user",
-      content: instruction,
-      timestamp: Date.now(),
-    };
-    this.appendLiveEntry(internalId, internalMessage);
-    this.setAgentActivity({ phase: "starting", since: Date.now() });
-    this.setAgentMessages(this.liveSessionContext().messages);
-    if (this.automaticCompactionNeeded()) {
-      const compacted = await this.runCompaction(
-        "threshold",
-        false,
-        "active_turn",
-      );
-      if (!compacted) {
-        if (this.compactionAborted) {
-          this.terminateParentTurn();
-          this.finalizeCurrentAssistant("aborted");
-          return { turnId: this.turnId };
-        }
-        if (this.automaticCompactionWouldExceedHardLimit()) {
-          this.failCurrentPreflight({
-            code: "CONTEXT_COMPACTION_FAILED",
-            message:
-              "Automatic context compaction failed before approved plan execution",
-            retriable: false,
-          });
-          return { turnId: this.turnId };
-        }
-      }
-    }
-    if (this.automaticCompactionWouldExceedHardLimit()) {
-      this.failCurrentPreflight({
-        code: "CONTEXT_TOO_LARGE",
-        message:
-          "The approved plan still exceeds the safe model context budget after compaction",
-        retriable: false,
-      });
-      return { turnId: this.turnId };
-    }
-    await this.agent.continue();
-    await this.waitForIdleAndSteering();
-    // Same recovery contract as a user prompt: a plan execution that overflows,
-    // hits a retriable stream failure, or comes back silent must not end as a
-    // run with no end events at all.
-    if (!(await this.runPendingRecoveries())) return { turnId: this.turnId };
-    if (this.turnHadError) {
-      this.terminateParentTurn();
-      return { turnId: this.turnId };
-    }
-    await this.resumeAfterDelegations();
-    return { turnId: this.turnId };
-  }
-
   async prompt(
     input: string | RuntimePrompt,
     userMessageId?: string,
@@ -9674,8 +9180,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     if (
       this.disposed || !this.acceptingSteering || this.runCancelled ||
       this.turnHadError || !this.getStatus().isRunning ||
-      !expectedTurnId || expectedTurnId !== this.turnId ||
-      this.planningState === "awaiting_approval"
+      !expectedTurnId || expectedTurnId !== this.turnId
     ) {
       throw Object.assign(new Error("The target turn is no longer accepting input"), {
         errorCode: "TURN_NOT_FOUND",
@@ -9807,8 +9312,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       currentTurnId: this.turnId,
       modelId: this.provider.modelId,
       pendingToolConfirmations: 0,
-      planningState: this.planningState,
-      ...(this.pendingPlanId ? { pendingPlanId: this.pendingPlanId } : {}),
       ...(this.agentActivity ? { activity: this.agentActivity } : {}),
     };
   }

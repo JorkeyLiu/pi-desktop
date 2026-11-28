@@ -38,7 +38,7 @@ import { applyAdditiveDefaultCaCertificates } from "./system-ca.js";
 import { NATIVE_PI_SESSION_PREFIX } from "./native-pi-session-id.js";
 import {
   isCommandShellOption,
-  normalizeMode,
+  normalizeAgentId,
   normalizeNetworkProxy,
   OAUTH_AUTH_KIND,
   readNdjsonLines,
@@ -46,6 +46,7 @@ import {
 import type {
   AgentEventEnvelope,
   AskToolResolution,
+  PrimaryAgentId,
   SubagentDefinition,
   SubagentWakeupSettings,
   SubagentSelfHandoffSettings,
@@ -53,7 +54,6 @@ import type {
   ContextCompactionSettings,
   CommandShellOption,
   Mode,
-  PlanExecution,
   SessionThinkingLevel,
   UiMessage,
 } from "@pi-desktop/shared";
@@ -95,20 +95,23 @@ function testRuntimeIdentity(sessionId: string) {
   return {
     runtimeId,
     sessionId: runtime.sessionId,
-    mode: runtime.getMode(),
+    agentId: runtime.getAgentId(),
     modelId: status.modelId,
     status: {
       isRunning: status.isRunning,
       currentTurnId: status.currentTurnId,
-      planningState: status.planningState,
       pendingToolConfirmations: status.pendingToolConfirmations,
-      ...(status.pendingPlanId ? { pendingPlanId: status.pendingPlanId } : {}),
     },
   };
 }
 
 type RuntimeParams = {
   sessionId: string;
+  /** Primary Agent identity selected at launch; legacy modes normalize to it. */
+  agentId?: PrimaryAgentId;
+  /** Persona replacement for the builtin default; blank falls back. */
+  primaryAgentPrompt?: string;
+  /** @deprecated Use `agentId`; legacy session modes normalize to the primary Agent. */
   mode?: Mode;
   /** Durable host turn ID for the prompt currently being executed. */
   turnId?: string;
@@ -189,7 +192,7 @@ async function runtimeFor(
   currentPrompt?: string,
 ): Promise<DesktopAgentRuntime> {
   const sessionId = String(params.sessionId);
-  const mode = normalizeMode(params.mode);
+  const agentId = normalizeAgentId(params.agentId ?? params.mode);
   if (!isCommandShellOption(params.commandShell) || !params.commandShell.available) {
     throw Object.assign(new Error("active command shell is invalid or unavailable"), {
       rpcCode: -32000,
@@ -237,7 +240,8 @@ async function runtimeFor(
     });
   }
   const reusable = existing?.matches({
-    mode,
+    agentId,
+    primaryAgentPrompt: params.primaryAgentPrompt,
     provider,
     thinkingLevel,
     pluginTools,
@@ -276,7 +280,7 @@ async function runtimeFor(
     reusable.setInfiniteProviderRetry(params.infiniteProviderRetry === true);
     reusable.setSubagentWakeup(params.subagentWakeup);
     reusable.setSubagentSelfHandoff(params.subagentSelfHandoff);
-    reusable.setMode(mode);
+    reusable.setPrimaryAgent(agentId);
     return reusable;
   }
 
@@ -316,7 +320,8 @@ async function runtimeFor(
   const runtime = new DesktopAgentRuntime({
     host: hostProxy,
     sessionId,
-    mode,
+    agentId,
+    primaryAgentPrompt: params.primaryAgentPrompt,
     turnId: params.turnId,
     provider,
     commandShell: params.commandShell,
@@ -483,7 +488,7 @@ async function handle(method: string, params: any): Promise<unknown> {
       // A `permissionMode` override on `agent.prompt` is the per-turn ceiling
       // from spec §7.3 (R1 leftover). The sidecar accepts it so callers do not
       // have to guard the field, but tool-approval enforcement still consults
-      // the session's stored mode inside host-core. Once host-core
+      // the session's stored agent inside host-core. Once host-core
       // `session.beginTurn` accepts a per-turn override, this record will drive
       // the enforcement gate; until then it stays a documented stub.
       if (typeof params.permissionMode === "string" && params.permissionMode) {
@@ -528,34 +533,6 @@ async function handle(method: string, params: any): Promise<unknown> {
         params.message,
       );
     }
-    case "agent.executeApprovedPlan": {
-      const sessionId = String(params.sessionId ?? "");
-      const turnId = String(params.turnId ?? "").trim();
-      const execution = params.execution as PlanExecution | undefined;
-      if (!sessionId || !turnId || !execution) {
-        throw Object.assign(new Error("approved plan execution parameters required"), {
-          errorCode: "PLAN_EXECUTION_NOT_FOUND",
-        });
-      }
-      const runtime = await runtimeFor({
-        ...params,
-        sessionId,
-        mode: "agent",
-        turnId,
-      });
-      void runtime.executeApprovedPlan(execution, turnId).catch((err) => {
-        notify("agent.event", {
-          sessionId,
-          turnId,
-          ts: Date.now(),
-          event: {
-            type: "error",
-            error: classifiedRuntimeError(err),
-          },
-        });
-      });
-      return { accepted: true, turnId };
-    }
     case "agent.compact": {
       const runtime = await runtimeFor(params);
       await runtime.compactManually();
@@ -569,7 +546,6 @@ async function handle(method: string, params: any): Promise<unknown> {
       }
       const runtime = runtimes.get(sessionId);
       if (!matchesExpectedTurnId(runtime?.getStatus().currentTurnId, turnId)) return { ok: false, aborted: false };
-      await hostProxy.call("plans.abort", { sessionId, ...(turnId ? { turnId } : {}) }).catch(() => undefined);
       if (runtime && runtimes.get(sessionId) === runtime && matchesExpectedTurnId(runtime.getStatus().currentTurnId, turnId)) {
         await runtime.abort();
       }

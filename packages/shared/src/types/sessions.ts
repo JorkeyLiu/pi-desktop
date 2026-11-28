@@ -1,10 +1,10 @@
 /** Shared public types grouped by the owning application domain. */
 import type { RemoteWorkspace } from "./workspace.js";
-import type { Mode } from "./common.js";
+import type { Mode, PrimaryAgentId } from "./common.js";
 import type { SessionThinkingLevel, ThinkingLevel } from "./models.js";
 import type { PermissionMode } from "./permissions.js";
 import type { UiMessage } from "./messages.js";
-import type { PlanHistoryEntry, PlanningState } from "./plans.js";
+import type { PlanHistoryEntry } from "./plans.js";
 import type { SessionWorktreeSummary } from "./worktree.js";
 /**
  * Which part of a session transcript one bounded read selects.
@@ -105,6 +105,12 @@ export type SessionSummary = {
   projectPath?: string;
   modelId?: string;
   providerId?: string;
+  /** Primary Agent persona identity. Old plan/goal/chat sessions read as `agent`. */
+  agentId: PrimaryAgentId;
+  /**
+   * @deprecated Plan and Goal were removed as product concepts. Reads echo
+   * the legacy value for compatibility; new code uses `agentId`.
+   */
   mode: Mode;
   thinkingLevel: SessionThinkingLevel;
   /** Per-session permission mode; `inherit` follows the global default (D115). */
@@ -132,7 +138,10 @@ export type SessionSummary = {
 
 export type SessionDetail = SessionSummary & {
   messages: UiMessage[];
-  /** Authoritative metadata scoped to the submitted contracts in this page. */
+  /**
+   * @deprecated Plan/Goal approvals were removed. Always absent on new
+   * hosts; retained so older transcript payloads still parse.
+   */
   planHistory?: PlanHistoryEntry[];
   /** Owning Task for a nested search target; context only, outside page cursors. */
   navigationParent?: UiMessage;
@@ -242,8 +251,6 @@ export type AgentStatus = {
   currentTurnId?: string;
   modelId?: string;
   pendingToolConfirmations: number;
-  planningState?: PlanningState;
-  pendingPlanId?: string;
   activity?: AgentActivity;
 };
 

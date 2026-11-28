@@ -44,12 +44,12 @@ async function wireFixture(calls: Call[], beforeReply?: () => Promise<void>) {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   } };
 }
-function runtimeFixture(history: UiMessage[] = [], tools = pluginTools, provider = flashProvider(), denied = false, mode: "agent" | "plan" = "agent") {
+function runtimeFixture(history: UiMessage[] = [], tools = pluginTools, provider = flashProvider(), denied = false, agentId?: string) {
   const rows = structuredClone(history);
   const executed: string[] = [];
   const errors: unknown[] = [];
   const runtime = new DesktopAgentRuntime({
-    sessionId: "fixed-tools", mode, provider, thinkingLevel: "off", history: rows, pluginTools: tools,
+    sessionId: "fixed-tools", agentId, provider, thinkingLevel: "off", history: rows, pluginTools: tools,
     commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
     host: { call: async <T>(method: string, params?: unknown): Promise<T> => {
       if (method === "session.appendMessage") rows.push((params as { message: UiMessage }).message);
@@ -184,17 +184,6 @@ describe("fixed Flash declarations through runtime and HTTP/SSE", () => {
     } finally { await restored.runtime.dispose(); await resumed.close(); }
   });
 
-  it("retains the Plan execution guard for predeclared tools", async () => {
-    const wire = await wireFixture([{ name: "Write", args: { path: "fixture", content: "denied" } }]);
-    const f = runtimeFixture();
-    try {
-      f.runtime.setMode("plan");
-      await f.prompt();
-      expect(f.errors).toEqual([]);
-      expect(f.executed).toEqual([]);
-      expect(f.rows.find((row) => row.toolName === "Write")).toMatchObject({ isError: true });
-    } finally { await f.runtime.dispose(); await wire.close(); }
-  });
 
   it("keeps the complete request prefix while searching and executing two different tools", async () => {
     const wire = await wireFixture([
@@ -287,12 +276,16 @@ describe("explicit MCP selection", () => {
     } finally { await f.runtime.dispose(); await wire.close(); }
   });
 
-  it("cannot expose selected MCP tools in Plan mode", async () => {
-    const wire = await wireFixture([]);
-    const f = runtimeFixture([], selectedTools, flashProvider(), false, "plan");
+  it.each(["plan", "custom-reviewer"])("exposes selected MCP tools for the %s primary Agent identity", async (agentId) => {
+    // No contract mode gates MCP selection: legacy plan normalizes onto the
+    // ordinary Agent and a user-owned id passes through, and the selected
+    // server tool executes in both.
+    const wire = await wireFixture([{ name: selectedTools[5].name }]);
+    const f = runtimeFixture([], selectedTools, flashProvider(), false, agentId);
     try {
-      await expect(f.runtime.prompt({ text: "Read", mcpServerIds: ["chosen"] })).rejects.toMatchObject({ errorCode: "TOOL_DENIED" });
-      expect(wire.requests).toHaveLength(0);
+      await f.runtime.prompt({ text: "Read the selected probe", mcpServerIds: ["chosen"] }, "selected-user");
+      expect(f.errors).toEqual([]);
+      expect(f.executed).toEqual([selectedTools[5].name]);
     } finally { await f.runtime.dispose(); await wire.close(); }
   });
 

@@ -46,7 +46,7 @@ test("active turns show immediate and phase-specific feedback without a progress
   assert.match(transcript, /function PlanningIndicator\(/);
   assert.match(transcript, /data-testid="planning-indicator"/);
   assert.match(transcript, /const showPlanning =/);
-  assert.match(transcript, /\{showPlanning \? <PlanningIndicator kind=\{planningKind\} \/> : null\}/);
+  assert.match(transcript, /\{showPlanning \? <PlanningIndicator \/> : null\}/);
   assert.match(
     transcript,
     /planningState === "planning"[\s\S]*!hasSpecializedActivity/,

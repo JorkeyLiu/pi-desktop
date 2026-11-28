@@ -52,6 +52,7 @@ export * from "./subagent-definition.js";
 export * from "./subagent-wakeup.js";
 export * from "./subagent-handoff.js";
 export * from "./subagent-presets.js";
+export * from "./primary-agents.js";
 export * from "./provider-presets.js";
 export * from "./provider-endpoint.js";
 export * from "./provider-sync.js";

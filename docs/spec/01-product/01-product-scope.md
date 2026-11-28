@@ -41,10 +41,15 @@ Keep parallel sessions for refactor, debugging, docs, etc.
 Install or develop local plugins for commands, panels, tools, skills, themes,
 MCP servers, resident services, and message-bus integrations.
 
-### F. Approved plans and goals
-Use Plan to review an implementation checkpoint before execution, or Goal to
-approve an outcome and acceptance criteria before the Agent chooses and runs
-the steps.
+### F. User-owned primary Agents *(replaces approved plans and goals — D670 / ADR 0343)*
+Choose a primary Agent persona for the session: the builtin `agent` or a
+user-authored Markdown prompt from `~/.agents/agents/*.md` (global) or
+`<project>/.agents/agents/*.md` (project; shadows global). Every primary
+Agent runs the same open harness — same tools, MCP, permission mechanism,
+model selection, and normal termination/cancellation — so steering behavior
+is a persona choice, not a mode switch. The former Plan checkpoint review and
+Goal outcome-contract approvals are removed; their history is retained in
+past transcripts only.
 
 ### G. Daily workflow support
 Import sessions from other local agents, prepare file references in the
@@ -66,11 +71,12 @@ across devices without synchronizing conversation history or source files.
 - Secure API key storage
 - Streaming output + abort
 - Workspace binding
+- User-owned primary Agents: builtin `agent` plus Markdown persona prompts from `~/.agents/agents/*.md` and `<project>/.agents/agents/*.md`, all on one open harness (D670 / ADR 0343)
 - Builtin tools: Read / Write / Edit / Glob / Bash (+ Grep)
 - Tool-call visualization
 - Permission confirmations
 - JSONL transcript persistence with a SQLite index
-- Agent / Plan / Goal operating contracts with host-owned approval artifacts
+- *(superseded by D670 / ADR 0343 — historical)* Agent / Plan / Goal operating contracts with host-owned approval artifacts; replaced by user-owned primary Agents on one open harness (line above)
 - Work panel: Review artifacts, Browser previews, transcript-linked files, and the vendored file manager view
 - Project archive, multi-project sidebar, session fork/import, and notifications
 - Opt-in local MCP control for project, session, Agent, workspace, and reviewed
@@ -93,27 +99,28 @@ across devices without synchronizing conversation history or source files.
 - Billing systems
 - Computer Use browser takeover
 
-## 6. Operating modes
+## 6. Primary Agents (no operating modes)
 
-| Product selector | Behavior |
-|---|---|
-| Agent | The pi Agent runs with the full execution tool set under the selected permission policy. |
-| Plan | The same pi Agent runs in planning state. It can inspect with Read/Glob/Grep/BrowserPreview, run Bash under the selected permission policy, use plan/context controls, and call `SubmitPlan(title, markdown, question)`. Host-core preserves the exact Markdown bytes in a new immutable `<workspaceRoot>/.pi/plan/*.md` artifact before separate approval; title/question remain structured approval fields and the card opens the artifact. Write/Edit/plugin tools are denied. |
-| Goal | The same pi Agent negotiates an outcome contract through `SubmitGoal(title, markdown, question)`, preserving an immutable `<workspaceRoot>/.pi/goal/*.md` artifact before separate approval. After approval it returns to Agent mode and works toward the stated acceptance criteria, reporting the criteria it verified or the boundary that stopped it. |
+*(D670 / ADR 0343: this section supersedes the former Agent/Plan/Goal selector
+table, the contract-mode paragraphs, and the Chat → Plan migration note below,
+which are retained in history and not rewritten.)*
 
-Plan and Goal are contract modes, not strict read-only security profiles: Bash
-under `ask` or `accept-edits` prompts, while Bash under `auto` runs without
-confirmation and may mutate the workspace or scratch directory. The mode
-selector and `EnterPlanMode`/`EnterGoalMode` all address the same Agent;
-approval transitions that Agent into Agent execution without creating a second
-planner. Approval is approve/reject only, and the explicit execution permission
-selection defaults to Ask. A host restart interrupts pending, queued, or
-running contract work without replay; an already-approved interrupted run
-leaves the session in Agent.
+There is no product mode selector. Every primary Agent runs one open common
+harness — the same tools, MCP, permission mechanism, model selection, and
+normal termination/cancellation — under the session's selected permission
+policy. A primary Agent is only a user-owned Markdown persona prompt:
+builtin `agent` (original PI-Desktop prompt), `~/.agents/agents/*.md`
+(global), or `<project>/.agents/agents/*.md` (project; shadows global;
+user files shadow the builtin by id). Definitions carry only `id`, `name`,
+`description`, `prompt`, `scope` — no tools, model, permission, or thinking
+configuration. Model choice and execution permission stay in the composer
+runtime controls.
 
-Existing persisted `Chat` mode values migrate to `Plan`. New sessions and new
-scheduled tasks default to Agent. The conversation surface may continue to use
-the internal `page = "chat"` route value; that value is not an operating mode.
+Legacy persisted `plan` / `goal` / `chat` values resolve to the ordinary
+agent (`agent_id = 'agent'`) with rows and transcript history preserved
+(schema v24 → v25); legacy approval tables may remain inert. The conversation
+surface may continue to use the internal `page = "chat"` route value; that
+value is not a primary Agent.
 
 ## 7. Success criteria
 
@@ -123,10 +130,7 @@ the internal `page = "chat"` route value; that value is not an operating mode.
 4. Sessions survive restart
 5. Renderer never has direct Node/FS privileges
 6. UI is fully usable in English
-7. A submitted Plan or Goal cannot cross into execution without a separate
-   matching approval; its exact Markdown bytes are preserved in a unique
-   `.pi/<kind>/*.md` artifact and the approval row records its path, hash, and
-   size
+7. *(superseded by D670 / ADR 0343 — historical)* A submitted Plan or Goal could not cross into execution without a separate matching approval; its exact Markdown bytes were preserved in a unique `.pi/<kind>/*.md` artifact. The current product has no approval pipeline: a primary Agent persona steers the same open harness and every tool call follows the session permission policy.
 
 ## 8. Naming
 

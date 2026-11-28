@@ -45,6 +45,11 @@ export const RACP_PERMISSION_MODES = ["ask", "accept-edits", "auto"] as const;
 export type RacpPermissionMode = (typeof RACP_PERMISSION_MODES)[number];
 export const RacpPermissionModeSchema = Type.Union([Type.Literal("ask"), Type.Literal("accept-edits"), Type.Literal("auto")]);
 
+/**
+ * @deprecated Plan and Goal were removed as product concepts. Sessions run
+ * one open harness under a primary Agent identity (`agentId`); every legacy
+ * mode reads as the ordinary Agent. Kept so older payloads still parse.
+ */
 export const RACP_SESSION_MODES = ["agent", "plan", "goal"] as const;
 export type RacpSessionMode = (typeof RACP_SESSION_MODES)[number];
 export const RacpSessionModeSchema = Type.Union([Type.Literal("agent"), Type.Literal("plan"), Type.Literal("goal")]);
@@ -59,6 +64,10 @@ export const RACP_SESSION_STATUSES = [
 export type RacpSessionStatus = (typeof RACP_SESSION_STATUSES)[number];
 export const RacpSessionStatusSchema = Type.Union([Type.Literal("idle"), Type.Literal("running"), Type.Literal("waiting_permission"), Type.Literal("aborted"), Type.Literal("error")]);
 
+/**
+ * @deprecated No new approvals are produced; new hosts always report
+ * `inactive`. Kept so older payloads still parse.
+ */
 export const RACP_PLANNING_STATES = ["inactive", "planning", "awaiting_approval"] as const;
 export type RacpPlanningState = (typeof RACP_PLANNING_STATES)[number];
 export const RacpPlanningStateSchema = Type.Union([Type.Literal("inactive"), Type.Literal("planning"), Type.Literal("awaiting_approval")]);
@@ -140,9 +149,13 @@ export const RacpSessionSchema = Type.Object({
   title: Type.String(),
   projectId: Type.Optional(Type.String()),
   workspaceLabel: Type.Optional(Type.String()),
-  mode: RacpSessionModeSchema,
+  /** Primary Agent identity. Replaces the legacy session mode. */
+  agentId: Type.Optional(Type.String({ minLength: 1 })),
+  /** @deprecated Removed product concept; kept so older payloads still parse. */
+  mode: Type.Optional(RacpSessionModeSchema),
   status: RacpSessionStatusSchema,
-  planningState: RacpPlanningStateSchema,
+  /** @deprecated No new approvals are produced; always `inactive` on new hosts. */
+  planningState: Type.Optional(RacpPlanningStateSchema),
   permissionMode: RacpPermissionModeSchema,
   activeTurnId: Type.Optional(Type.String()),
   queuedTurnIds: Type.Array(Type.String()),

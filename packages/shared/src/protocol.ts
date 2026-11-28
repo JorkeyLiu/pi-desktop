@@ -221,9 +221,7 @@ export const IPC = {
     toolResolvePermission: "pi-desktop/tool/resolvePermission",
     todosGet: "pi-desktop/todos/get",
     askToolResolve: "pi-desktop/agent/askTool/resolve",
-    plansPending: "pi-desktop/plans/pending",
     pendingInteractive: "pi-desktop/agent/pendingInteractive",
-    plansResolve: "pi-desktop/plans/resolve",
     /**
      * List every paired remote `pi-host` this desktop knows, redacted so no
      * device token reaches the renderer. See ADR 0286 (R2b pairing UX).
@@ -372,6 +370,14 @@ export const IPC = {
     subagentSetScope: "pi-desktop/subagent/setScope",
     subagentSetBuiltinEnabled: "pi-desktop/subagent/setBuiltinEnabled",
     subagentReveal: "pi-desktop/subagent/reveal",
+    /** Prompt-only primary Agent catalog (Markdown persona registry). */
+    primaryAgentList: "pi-desktop/primaryAgent/list",
+    primaryAgentCatalog: "pi-desktop/primaryAgent/catalog",
+    primaryAgentCreate: "pi-desktop/primaryAgent/create",
+    primaryAgentUpdate: "pi-desktop/primaryAgent/update",
+    primaryAgentRead: "pi-desktop/primaryAgent/read",
+    primaryAgentRemove: "pi-desktop/primaryAgent/remove",
+    primaryAgentReveal: "pi-desktop/primaryAgent/reveal",
     marketRefresh: "pi-desktop/market/refresh",
     marketSearch: "pi-desktop/market/search",
     marketGetDetail: "pi-desktop/market/getDetail",
@@ -456,7 +462,6 @@ export const IPC = {
     remoteInteractions: "pi-desktop/remote/event/interactions",
     notificationActivated: "pi-desktop/notification/event/activated",
     notificationSound: "pi-desktop/notification/event/sound",
-    plansChanged: "pi-desktop/plans/event/changed",
     todosChanged: "pi-desktop/todos/event/changed",
     providersOauth: "pi-desktop/providers/oauth/event",
     mcpOauth: "pi-desktop/mcp/oauth/event",

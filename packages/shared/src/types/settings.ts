@@ -6,7 +6,7 @@ import type { NetworkPolicySettings } from "../network-policy.js";
 import type { ContextCompactionSettings } from "./sessions.js";
 import type { SubagentWakeupSettings } from "../subagent-wakeup.js";
 import type { SubagentSelfHandoffSettings } from "../subagent-handoff.js";
-import type { Mode } from "./common.js";
+import type { Mode, PrimaryAgentId } from "./common.js";
 import type { GlobalPermissionMode } from "./permissions.js";
 import type { PluginMarketSource } from "./plugins.js";
 import type { SpeechSettings } from "./speech.js";
@@ -57,7 +57,13 @@ export type AppSettings = {
   speech?: SpeechSettings;
   /** App-owned real-time voice bindings; separate from local dictation. */
   liveVoice?: LiveVoiceSettings;
-  defaultMode: Mode;
+  /** Primary Agent used for new sessions. Legacy `defaultMode` migrates here. */
+  defaultAgentId: PrimaryAgentId;
+  /**
+   * @deprecated Removed as a product concept. Reads migrate into
+   * `defaultAgentId`; new writes use `defaultAgentId` instead.
+   */
+  defaultMode?: Mode;
   /**
    * Keep retryable provider/network failures retrying until the request succeeds.
    * Absent and false use the bounded ten-retry policy.

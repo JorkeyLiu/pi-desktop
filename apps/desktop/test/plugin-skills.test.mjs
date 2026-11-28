@@ -163,22 +163,24 @@ test("plugin dev tools resolve paths inside the workspace and report failures", 
   assert.match(devToolsSrc, /loadPlugin\(target\.path, permissions\)/);
 });
 
-test("only PluginCheck is available outside agent mode", () => {
+test("the single open harness declares every plugin dev tool", () => {
   const builderEnd = agentRuntimeSrc.indexOf(
     "const builtins = tools.map(exec)",
   );
   const builderStart = agentRuntimeSrc.lastIndexOf("const tools =", builderEnd);
   assert.ok(builderStart >= 0 && builderEnd > builderStart);
   const builder = agentRuntimeSrc.slice(builderStart, builderEnd);
-  const agentBranchStart = builder.indexOf('if (this.mode === "agent")');
-  assert.ok(agentBranchStart >= 0);
-  const nonAgentBranch = builder.slice(0, agentBranchStart);
-  assert.match(nonAgentBranch, /"PluginCheck"/);
-  assert.doesNotMatch(nonAgentBranch, /PluginScaffold|PluginPack/);
-  assert.match(
-    builder.slice(agentBranchStart),
-    /tools\.push\("PluginScaffold", "PluginPack"/,
-  );
+  // No session-mode gate remains: every session is an ordinary Agent, so the
+  // mutating dev tools ship alongside the read-only check. Approval and
+  // permission policy are enforced at execution time, not by hiding
+  // declarations.
+  assert.doesNotMatch(builder, /this\.mode/);
+  for (const name of ["PluginCheck", "PluginScaffold", "PluginPack"]) {
+    assert.ok(
+      builder.includes(`"${name}"`),
+      `${name} must be declared by the single harness`,
+    );
+  }
 });
 
 test("main registers the three plugin dev tools as local tools", () => {

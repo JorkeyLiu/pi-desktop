@@ -91,9 +91,12 @@ async fn remote_project_uses_local_lifecycle_without_probing_remote_directory() 
     assert_eq!(context["context"]["instructions"], "Keep local context");
     assert_eq!(context["context"]["remote"]["hostKey"], "host-a");
     let guard = state.lock().await;
-    let scratch = resolve_plan_workspace(&guard, &id).unwrap();
-    assert!(scratch.starts_with(dir.path()));
-    assert!(!scratch.to_string_lossy().contains("remote-project:"));
+    // The remote session's local lifecycle state lives under the local
+    // scratch root; resolving it never probes the remote directory.
+    let scratch = crate::scratch::session_dir(&guard.data_dir, &id).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    assert!(std::path::Path::new(&scratch).starts_with(dir.path()));
+    assert!(!scratch.to_str().unwrap().contains("remote-project:"));
     drop(guard);
     let removed = handle_request(
         state.clone(),

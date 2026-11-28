@@ -36,11 +36,8 @@ export type SidecarRuntimeDependencies = {
   sendToRenderer: (channel: string, payload: unknown) => void;
   persistAgentEvent: (envelope: AgentEventEnvelope) => UiMessage | undefined;
   activeTurns: Map<string, string>;
-  approvedExecutionIdsBySession: Map<string, string>;
-  claimedExecutionSessions: Map<string, string>;
   inflightCheckpointer: InflightCheckpointer;
   finishTurn: FinishTurn;
-  finishApprovedExecution: (...args: any[]) => Promise<void>;
   superviseRestart: (kind: "host" | "sidecar") => Promise<void>;
   /**
    * Terminal identity, shared with the persistence pass. A terminal event for a
@@ -75,12 +72,9 @@ export function createSidecarRuntime({
   sendToRenderer,
   persistAgentEvent,
   activeTurns,
-  approvedExecutionIdsBySession,
-  claimedExecutionSessions,
   inflightCheckpointer,
   finishTurn,
   isStaleTerminalEvent,
-  finishApprovedExecution,
   superviseRestart,
   isQuitting,
   dataDir,
@@ -150,10 +144,6 @@ export function createSidecarRuntime({
     // plan-approval code (issue #1077).
     errorCode: string,
   ): Promise<void> => {
-    const executionId = approvedExecutionIdsBySession.get(sessionId);
-    if (runtimeState.host) {
-      await runtimeState.host.call("plans.abort", { sessionId }).catch(() => undefined);
-    }
     // A newer turn may own the session by now; this cleanup is the old one's.
     // It must still not leave the crashed turn's records behind.
     if (activeTurns.get(sessionId) !== crashedTurnId) {
@@ -176,13 +166,6 @@ export function createSidecarRuntime({
       recoverInflight: true,
       turnId: crashedTurnId,
     });
-    if (executionId) {
-      await finishApprovedExecution(
-        executionId,
-        "interrupted",
-        "PLAN_EXECUTION_INTERRUPTED",
-      );
-    }
   };
   const wireSidecar = (s: AgentSidecar) => {
 
@@ -335,13 +318,6 @@ export function createSidecarRuntime({
           data: String(error),
         });
       });
-    }
-    for (const [executionId] of claimedExecutionSessions) {
-      void finishApprovedExecution(
-        executionId,
-        "interrupted",
-        "PLAN_EXECUTION_INTERRUPTED",
-      );
     }
     logger.app("runtime", "error", "agent sidecar exited unexpectedly", {
       data: {

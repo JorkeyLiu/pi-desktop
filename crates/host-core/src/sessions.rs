@@ -15,7 +15,9 @@ mod model_system;
 mod usage;
 pub use usage::record_usage;
 
-pub const MODES: [&str; 3] = ["plan", "goal", "agent"];
+/// The builtin primary Agent every legacy session resolves to. Plan and Goal
+/// were removed as product concepts; their stored values normalize here.
+pub const BUILTIN_PRIMARY_AGENT_ID: &str = "agent";
 
 /// Maximum number of Unicode scalar values accepted for a user-defined title.
 pub const MAX_SESSION_TITLE_CHARS: usize = 80;
@@ -35,25 +37,25 @@ pub struct AutoTitleContext {
     pub model_key: Option<String>,
 }
 
-/// Compatibility normalization for v7 callers and imported records. The
-/// persisted operating profile is now always `plan`, `goal` or `agent`.
+/// Normalize a stored or supplied primary Agent reference. Legacy `plan`,
+/// `goal`, and `chat` values resolve to the builtin primary Agent; any other
+/// value passes through trimmed and lowercased, defaulting to the builtin when
+/// blank. Agent ids are an open set owned by the primary Agent catalog, so
+/// unknown values are preserved, not rejected.
 pub fn normalize_mode(mode: Option<&str>) -> String {
-    match mode {
-        Some("plan") | Some("chat") => "plan".into(),
-        Some("goal") => "goal".into(),
-        Some("agent") => "agent".into(),
-        _ => "agent".into(),
+    normalize_agent_id(mode)
+}
+
+/// Canonical primary Agent id normalization; `normalize_mode` is the same
+/// function kept under its historical name for existing callers.
+pub fn normalize_agent_id(value: Option<&str>) -> String {
+    match value.map(str::trim).map(str::to_lowercase) {
+        Some(id) if matches!(id.as_str(), "plan" | "goal" | "chat") => {
+            BUILTIN_PRIMARY_AGENT_ID.into()
+        }
+        Some(id) if !id.is_empty() => id,
+        _ => BUILTIN_PRIMARY_AGENT_ID.into(),
     }
-}
-
-pub fn is_valid_mode(mode: &str) -> bool {
-    MODES.contains(&mode)
-}
-
-/// Plan and Goal negotiate a contract before executing (D198), so they share one
-/// tool allowlist and one hard deny. Agent is the only executing mode.
-pub fn is_contract_mode(mode: &str) -> bool {
-    matches!(mode, "plan" | "goal")
 }
 
 /// Values accepted by the persisted per-session thinking selector.  Keep this
@@ -70,6 +72,10 @@ pub fn is_valid_thinking_level(level: &str) -> bool {
 
 fn default_thinking_level() -> String {
     "off".to_string()
+}
+
+fn default_agent_id() -> String {
+    BUILTIN_PRIMARY_AGENT_ID.to_string()
 }
 
 /// Per-session permission mode (D115). `inherit` defers to the global
@@ -123,6 +129,14 @@ pub struct SessionSummary {
     pub project_path: Option<String>,
     pub model_id: Option<String>,
     pub provider_id: Option<String>,
+    /// Primary Agent identity for this session. The builtin default is
+    /// `agent`; legacy plan/goal/chat rows read as `agent` after the v25
+    /// migration. Every session is an ordinary Agent conversation.
+    pub agent_id: String,
+    /// Deprecated echo of `agent_id`. Plan/Goal/Mode were removed as product
+    /// concepts; retained so older documents and renderers still parse. New
+    /// code uses `agent_id`.
+    #[serde(default = "default_agent_id")]
     pub mode: String,
     #[serde(default = "default_thinking_level")]
     pub thinking_level: String,
@@ -343,8 +357,6 @@ pub struct SessionDetail {
     #[serde(flatten)]
     pub summary: SessionSummary,
     pub messages: Vec<UiMessage>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub plan_history: Vec<crate::plans::PlanHistoryEntry>,
     /// Owning Task for a nested messageAround target, outside the page cursors.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub navigation_parent: Option<UiMessage>,
@@ -1405,7 +1417,7 @@ fn session_created_at(db: &Database, session_id: &str) -> Result<String> {
 }
 
 const SUMMARY_SELECT: &str =
-    "SELECT s.id, s.title, s.last_seq, p.path, s.model_id, s.provider_id, s.mode,
+    "SELECT s.id, s.title, s.last_seq, p.path, s.model_id, s.provider_id, s.agent_id,
             s.thinking_level, s.permission_mode, s.updated_at, s.created_at,
             EXISTS (SELECT 1 FROM task_runs r WHERE r.session_id = s.id) AS scheduled_run
      FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
@@ -1419,6 +1431,7 @@ pub(crate) fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sess
         project_path: row.get(3)?,
         model_id: row.get(4)?,
         provider_id: row.get(5)?,
+        agent_id: row.get(6)?,
         mode: row.get(6)?,
         thinking_level: row.get(7)?,
         permission_mode: row.get(8)?,
@@ -1462,12 +1475,20 @@ pub fn list_sessions(db: &Database) -> Result<Vec<SessionSummary>> {
 pub fn create_session(
     db: &Database,
     title: Option<String>,
-    mode: Option<String>,
+    agent_id: Option<String>,
     provider_id: Option<String>,
     model_id: Option<String>,
     project_path: Option<String>,
 ) -> Result<SessionSummary> {
-    create_session_with_thinking(db, title, mode, provider_id, model_id, project_path, None)
+    create_session_with_thinking(
+        db,
+        title,
+        agent_id,
+        provider_id,
+        model_id,
+        project_path,
+        None,
+    )
 }
 
 /// Inputs for creating a durable session. Keeping the optional permission mode
@@ -1476,7 +1497,7 @@ pub fn create_session(
 #[derive(Debug, Default)]
 pub struct SessionCreateOptions {
     pub title: Option<String>,
-    pub mode: Option<String>,
+    pub agent_id: Option<String>,
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
     pub project_path: Option<String>,
@@ -1487,7 +1508,7 @@ pub struct SessionCreateOptions {
 pub fn create_session_with_thinking(
     db: &Database,
     title: Option<String>,
-    mode: Option<String>,
+    agent_id: Option<String>,
     provider_id: Option<String>,
     model_id: Option<String>,
     project_path: Option<String>,
@@ -1497,7 +1518,7 @@ pub fn create_session_with_thinking(
         db,
         SessionCreateOptions {
             title,
-            mode,
+            agent_id,
             provider_id,
             model_id,
             project_path,
@@ -1518,7 +1539,7 @@ pub fn create_session_with_options(
 ) -> Result<SessionSummary> {
     let SessionCreateOptions {
         title,
-        mode,
+        agent_id,
         provider_id,
         model_id,
         project_path,
@@ -1533,7 +1554,7 @@ pub fn create_session_with_options(
     } else {
         TITLE_SOURCE_MANUAL
     };
-    let mode = normalize_mode(mode.as_deref());
+    let agent_id = normalize_mode(agent_id.as_deref());
     let thinking_level = thinking_level.unwrap_or_else(default_thinking_level);
     validate_thinking_level(&thinking_level)?;
     let permission_mode = permission_mode.unwrap_or_else(default_permission_mode);
@@ -1552,7 +1573,7 @@ pub fn create_session_with_options(
     db.conn()
         .prepare_cached(
             "INSERT INTO sessions (
-                id, title, project_id, provider_id, model_id, mode, thinking_level,
+                id, title, project_id, provider_id, model_id, agent_id, thinking_level,
                 permission_mode, title_source, created_at, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
         )?
@@ -1562,7 +1583,7 @@ pub fn create_session_with_options(
             project_id,
             provider_id,
             model_id,
-            mode,
+            agent_id,
             thinking_level,
             permission_mode,
             title_source,
@@ -1575,7 +1596,8 @@ pub fn create_session_with_options(
         project_path,
         model_id,
         provider_id,
-        mode,
+        agent_id: agent_id.clone(),
+        mode: agent_id,
         thinking_level,
         permission_mode,
         updated_at: ms_to_ts(now),
@@ -1596,12 +1618,13 @@ pub fn session_permission_mode(db: &Database, id: &str) -> Result<Option<String>
         .optional()?)
 }
 
-/// Resolve the durable operating mode for authorization. Unknown sessions
-/// return None so callers can fail closed instead of trusting sidecar input.
+/// Resolve the durable primary Agent identity for authorization. Unknown
+/// sessions return None so callers can fail closed instead of trusting
+/// sidecar input. The name is historical; the value is the agent id.
 pub fn session_mode(db: &Database, id: &str) -> Result<Option<String>> {
     Ok(db
         .conn()
-        .prepare_cached("SELECT mode FROM sessions WHERE id = ?1")?
+        .prepare_cached("SELECT agent_id FROM sessions WHERE id = ?1")?
         .query_row(params![id], |row| row.get::<_, String>(0))
         .optional()?
         .map(|mode| normalize_mode(Some(&mode))))
@@ -1731,17 +1754,6 @@ pub fn get_session_with_options(
             .collect(),
         None => records.into_iter().map(record_to_ui).collect(),
     };
-    let plan_calls: Vec<&str> = messages
-        .iter()
-        .filter(|message| {
-            matches!(
-                message.tool_name.as_deref(),
-                Some("SubmitPlan" | "SubmitGoal")
-            )
-        })
-        .filter_map(|message| message.tool_call_id.as_deref())
-        .collect();
-    let plan_history = crate::plans::history_for_tool_calls(db, id, &plan_calls)?;
     let parent_call_id = options.message_around.as_deref().and_then(|target| {
         messages
             .iter()
@@ -1760,7 +1772,6 @@ pub fn get_session_with_options(
     };
     Ok(Some(SessionDetail {
         summary,
-        plan_history,
         navigation_parent,
         message_start,
         message_end,
@@ -1982,17 +1993,6 @@ pub fn get_session_scoped(
     };
     let messages = records_to_messages(parts.records, &options);
     let history_context = records_to_messages(parts.context, &options);
-    let plan_calls: Vec<&str> = messages
-        .iter()
-        .filter(|message| {
-            matches!(
-                message.tool_name.as_deref(),
-                Some("SubmitPlan" | "SubmitGoal")
-            )
-        })
-        .filter_map(|message| message.tool_call_id.as_deref())
-        .collect();
-    let plan_history = crate::plans::history_for_tool_calls(db, id, &plan_calls)?;
     let navigation_parent = match parts.navigation_call {
         Some(call_id) => {
             let record = transcripts::layout::with_layout_recovery(db.data_dir(), id, |layout| {
@@ -2032,7 +2032,6 @@ pub fn get_session_scoped(
     Ok(Some(SessionDetail {
         summary,
         messages,
-        plan_history,
         navigation_parent,
         message_start: parts.message_start,
         message_end: parts.message_end,
@@ -2181,10 +2180,10 @@ pub fn fork_session_through(
         let inserted = tx
             .prepare_cached(
                 "INSERT INTO sessions (
-                    id, title, project_id, provider_id, model_id, mode, thinking_level,
+                    id, title, project_id, provider_id, model_id, agent_id, thinking_level,
                     permission_mode, source, pinned, last_seq, created_at, updated_at
                  )
-                 SELECT ?1, ?2, project_id, provider_id, model_id, mode, thinking_level,
+                 SELECT ?1, ?2, project_id, provider_id, model_id, agent_id, thinking_level,
                         permission_mode, NULL, 0, ?3, ?4, ?4
                  FROM sessions WHERE id = ?5",
             )?
@@ -2211,7 +2210,8 @@ pub fn fork_session_through(
         project_path: source.summary.project_path,
         model_id: source.summary.model_id,
         provider_id: source.summary.provider_id,
-        mode: source.summary.mode,
+        agent_id: source.summary.agent_id.clone(),
+        mode: source.summary.agent_id.clone(),
         thinking_level: source.summary.thinking_level,
         permission_mode: source.summary.permission_mode,
         updated_at: created_at.clone(),
@@ -2224,7 +2224,6 @@ pub fn fork_session_through(
     let messages = records.into_iter().map(record_to_ui).collect();
     Ok(ForkSessionResult::Created(Box::new(SessionDetail {
         summary,
-        plan_history: Vec::new(),
         navigation_parent: None,
         message_start: None,
         message_end: None,
@@ -2245,47 +2244,35 @@ pub fn fork_session_through(
 pub fn configure_session(
     db: &Database,
     id: &str,
-    mode: &str,
+    agent_id: &str,
     provider_id: Option<&str>,
     model_id: Option<&str>,
 ) -> Result<Option<SessionSummary>> {
-    configure_session_with_thinking(db, id, mode, provider_id, model_id, None, None)
+    configure_session_with_thinking(db, id, agent_id, provider_id, model_id, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn configure_session_with_thinking(
     db: &Database,
     id: &str,
-    mode: &str,
+    agent_id: &str,
     provider_id: Option<&str>,
     model_id: Option<&str>,
     thinking_level: Option<&str>,
     permission_mode: Option<&str>,
 ) -> Result<Option<SessionSummary>> {
-    if !(is_valid_mode(mode) || mode == "chat") {
-        return Err(anyhow!("mode must be plan or agent"));
-    }
-    let mode = normalize_mode(Some(mode));
+    let agent_id = normalize_mode(Some(agent_id));
     if let Some(level) = thinking_level {
         validate_thinking_level(level)?;
     }
     if let Some(mode) = permission_mode {
         validate_permission_mode(mode)?;
     }
-    crate::plans::gate_session_configure(
-        db,
-        id,
-        &mode,
-        provider_id,
-        model_id,
-        thinking_level,
-        permission_mode,
-    )?;
     let changed = db
         .conn()
         .prepare_cached(
             "UPDATE sessions
-             SET mode = ?2, provider_id = COALESCE(?3, provider_id),
+             SET agent_id = ?2, provider_id = COALESCE(?3, provider_id),
                  model_id = COALESCE(?4, model_id),
                  thinking_level = COALESCE(?5, thinking_level),
                  permission_mode = COALESCE(?6, permission_mode), updated_at = ?7
@@ -2293,7 +2280,7 @@ pub fn configure_session_with_thinking(
         )?
         .execute(params![
             id,
-            mode,
+            agent_id,
             provider_id,
             model_id,
             thinking_level,
@@ -4037,7 +4024,7 @@ pub fn import_session(
     messages: &[UiMessage],
 ) -> Result<bool> {
     validate_thinking_level(&summary.thinking_level)?;
-    let mode = normalize_mode(Some(&summary.mode));
+    let agent_id = normalize_mode(Some(&summary.agent_id));
     let conn = db.conn();
     let exists: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sessions WHERE id = ?1",
@@ -4069,7 +4056,7 @@ pub fn import_session(
         });
         tx.prepare_cached(
             "INSERT INTO sessions (
-                id, title, project_id, provider_id, model_id, mode, thinking_level, source,
+                id, title, project_id, provider_id, model_id, agent_id, thinking_level, source,
                 last_seq, created_at, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
@@ -4079,7 +4066,7 @@ pub fn import_session(
             project_id,
             summary.provider_id,
             summary.model_id,
-            mode,
+            agent_id,
             summary.thinking_level,
             source,
             records.len() as i64,
@@ -5125,7 +5112,8 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        assert_eq!(configured.mode, "plan");
+        // The legacy `chat` id normalizes to the builtin agent.
+        assert_eq!(configured.agent_id, "agent");
         assert_eq!(configured.provider_id.as_deref(), Some("provider-1"));
         assert_eq!(configured.model_id.as_deref(), Some("model-1"));
         assert_eq!(configured.thinking_level, "high");
@@ -5135,7 +5123,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(preserved.thinking_level, "high");
-        assert!(configure_session(&db, &session.id, "invalid", None, None).is_err());
+        assert_eq!(preserved.agent_id, "agent");
+        // Agent ids are an open set: an unknown id is stored normalized
+        // rather than rejected.
+        let custom = configure_session(&db, &session.id, "Coach", None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(custom.agent_id, "coach");
         assert!(configure_session_with_thinking(
             &db,
             &session.id,
@@ -5170,7 +5164,7 @@ mod tests {
             &db,
             SessionCreateOptions {
                 title: Some("Worker".into()),
-                mode: Some("agent".into()),
+                agent_id: Some("agent".into()),
                 thinking_level: Some("high".into()),
                 permission_mode: Some("ask".into()),
                 ..Default::default()
@@ -5503,6 +5497,7 @@ mod tests {
             project_path: Some("/tmp/proj".into()),
             model_id: None,
             provider_id: None,
+            agent_id: "agent".into(),
             mode: "agent".into(),
             thinking_level: "off".into(),
             permission_mode: "inherit".into(),
@@ -5556,6 +5551,7 @@ mod tests {
             project_path: Some("/tmp/project/".into()),
             model_id: None,
             provider_id: None,
+            agent_id: "agent".into(),
             mode: "agent".into(),
             thinking_level: "off".into(),
             permission_mode: "inherit".into(),
@@ -6860,6 +6856,7 @@ mod tests {
             project_path: None,
             model_id: None,
             provider_id: None,
+            agent_id: "agent".into(),
             mode: "agent".into(),
             thinking_level: "medium".into(),
             permission_mode: "inherit".into(),
@@ -7258,7 +7255,7 @@ mod tests {
         assert_eq!(fork.summary.project_path, source.project_path);
         assert_eq!(fork.summary.provider_id.as_deref(), Some("provider-1"));
         assert_eq!(fork.summary.model_id.as_deref(), Some("model-1"));
-        assert_eq!(fork.summary.mode, "plan");
+        assert_eq!(fork.summary.agent_id, "agent");
         assert_eq!(fork.summary.thinking_level, "high");
         assert_eq!(fork.summary.permission_mode, "auto");
         assert_eq!(fork.messages.len(), 2);
@@ -7310,7 +7307,8 @@ mod tests {
         let source_final = get_session(&db, &source.id).unwrap().unwrap();
         let fork_final = get_session(&db, &fork.summary.id).unwrap().unwrap();
         assert_eq!(source_final.messages.len(), 2);
-        assert_eq!(source_final.summary.mode, "plan");
+        // The legacy `chat` id normalized to the builtin agent at creation.
+        assert_eq!(source_final.summary.agent_id, "agent");
         assert_eq!(source_final.summary.model_id.as_deref(), Some("model-1"));
         assert_eq!(fork_final.messages.len(), 3);
         assert_eq!(fork_final.summary.mode, "agent");

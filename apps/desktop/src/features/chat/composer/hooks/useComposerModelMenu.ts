@@ -1,6 +1,6 @@
 import { sameRecentModel } from "../../../../lib/recent-models";
 import type {
-  Mode,
+  PrimaryAgentId,
   ProviderPublic,
   SessionThinkingLevel,
 } from "@pi-desktop/shared";
@@ -33,7 +33,7 @@ import {
 import { createLatestCommitQueue } from "../thinking-commit-queue";
 
 type UseComposerModelMenuOptions = {
-  mode: Mode;
+  agentId: PrimaryAgentId;
   activeSessionId: string | null | undefined;
   provider: ProviderPublic | undefined;
   modelId: string | undefined;
@@ -41,12 +41,12 @@ type UseComposerModelMenuOptions = {
   thinkingLevel: SessionThinkingLevel;
   controlsBlocked: boolean;
   configureActiveSession: (configuration: {
-    mode: Mode; providerId?: string; modelId?: string; thinkingLevel: SessionThinkingLevel;
+    agentId: PrimaryAgentId; providerId?: string; modelId?: string; thinkingLevel: SessionThinkingLevel;
   }) => Promise<void>;
 };
 
 export function useComposerModelMenu({
-  mode,
+  agentId,
   activeSessionId,
   provider,
   modelId,
@@ -73,14 +73,14 @@ export function useComposerModelMenu({
   const modelSearchRef = useRef<HTMLInputElement>(null);
   const modelListRef = useRef<HTMLDivElement>(null);
   const thinkingConfigRef = useRef({
-    mode,
+    agentId,
     providerId: provider?.id,
     modelId,
     configureActiveSession,
     showToast,
   });
   thinkingConfigRef.current = {
-    mode,
+    agentId,
     providerId: provider?.id,
     modelId,
     configureActiveSession,
@@ -94,7 +94,7 @@ export function useComposerModelMenu({
       send: async (level) => {
         const current = thinkingConfigRef.current;
         await current.configureActiveSession({
-          mode: current.mode,
+          agentId: current.agentId,
           providerId: current.providerId,
           modelId: current.modelId,
           thinkingLevel: level,
@@ -273,7 +273,7 @@ export function useComposerModelMenu({
             fallbackLevels: nextModelProvider?.supportedThinkingLevels,
           });
       await configureActiveSession({
-        mode,
+        agentId,
         providerId: candidate.id,
         modelId: nextModelId,
         thinkingLevel: nextThinkingLevel,

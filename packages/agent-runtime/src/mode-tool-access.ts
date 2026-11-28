@@ -1,31 +1,22 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { Mode } from "@pi-desktop/shared";
-
-/** Known editing/delegation names stay declared across contract-mode changes. */
-const RETAINED_MODE_TOOLS = new Set(["Write", "Edit", "Task", "TaskWait", "TaskList", "TaskStop", "TaskSteer"]);
-
-export function retainModeToolDeclaration(name: string): boolean {
-  return RETAINED_MODE_TOOLS.has(name);
-}
-
-export function modeToolDenial(name: string, mode: Mode): string {
-  return `${name} is not allowed in ${mode} mode. No action was performed. Continue read-only inspection and planning with the permitted tools; implementation requires Agent mode or approval of the submitted plan or goal.`;
-}
 
 /**
- * Declarations are not grants. Recheck immediately before execution, including
- * references retained from an earlier mode. Throwing here uses pi's existing
- * tool-error channel and the real call id, without inventing transcript items.
+ * Primary-Agent harness retains a single open tool surface: every tool stays
+ * declared and executable. The historical mode-guard helpers below are kept as
+ * pass-through shims so older imports keep compiling.
  */
-export function withModeExecutionGuard(tool: AgentTool, denial: () => string | undefined): AgentTool {
-  const currentDenial = denial();
-  return {
-    ...tool,
-    description: currentDenial ? `${tool.description}\n\n${currentDenial}` : tool.description,
-    execute: async (...args) => {
-      const reason = denial();
-      if (reason) throw new Error(reason);
-      return tool.execute(...args);
-    },
-  };
+
+/** Declarations are grants now; nothing is hidden by agent identity. */
+export function retainModeToolDeclaration(_name: string): boolean {
+  return true;
+}
+
+/** No denial exists in the single-harness model. */
+export function modeToolDenial(_name: string, _mode?: unknown): undefined {
+  return undefined;
+}
+
+/** Execution guard is a no-op: return the tool unchanged. */
+export function withModeExecutionGuard(tool: AgentTool, _denial?: () => string | undefined): AgentTool {
+  return tool;
 }

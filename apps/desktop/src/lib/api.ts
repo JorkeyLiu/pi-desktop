@@ -119,11 +119,11 @@ import type {
   ReviewFileChangeResult,
   ReviewFileRollbackResult,
   ReviewRollbackResult,
-  PlanProposal,
-  PlanResolveRequest,
-  PlanResolutionResult,
-  PlanningStateEvent,
-  PlansPendingResult,
+  PrimaryAgentCatalog,
+  PrimaryAgentDefinition,
+  PrimaryAgentId,
+  PrimaryAgentScopeQuery,
+  PrimaryAgentUpsertInput,
   RemoteHostProjectsResult,
   RemoteHostBrowseProjectsResult,
   RemoteHostRegisterProjectResult,
@@ -160,7 +160,7 @@ import {
   IPC,
   isCommandShellId,
   normalizeLargePasteThreshold,
-  normalizeMode,
+  normalizeAgentId,
   normalizeNetworkProxy,
   normalizeNetworkPolicy,
   normalizeSessionHistoryScope,
@@ -373,10 +373,13 @@ export type CreateSessionInput = Partial<SessionSummary> & {
  */
 
 function normalizeSession(session: SessionSummary): SessionSummary {
+  const raw = session as SessionSummary & { mode?: unknown };
+  const agentId = normalizeAgentId(raw.agentId ?? raw.mode);
   return {
     ...safeSessionSummary(session),
     source: isRemoteSession(session) ? "remote" : session.source ?? "desktop",
-    mode: normalizeMode((session as { mode?: unknown }).mode),
+    agentId,
+    mode: normalizeAgentId(raw.mode ?? agentId),
   };
 }
 
@@ -388,19 +391,20 @@ function normalizeSessionDetailScope(
 }
 
 function normalizeSessionDetail(detail: SessionDetail | null): SessionDetail | null {
-  return detail
-    ? {
-        ...safeSessionSummary(detail),
-        messages: projectPlanHistory(detail.messages, detail.planHistory ?? [], detail.id),
-        mode: normalizeMode((detail as { mode?: unknown }).mode),
-        // The echo is authoritative: an absent/invalid scope means the
-        // transport served the legacy physical transcript, and the reader must
-        // keep its legacy behavior rather than filter it locally.
-        ...normalizeSessionDetailScope(detail),
-      }
-    : null;
+  if (!detail) return null;
+  const raw = detail as SessionDetail & { mode?: unknown };
+  const agentId = normalizeAgentId(raw.agentId ?? raw.mode);
+  return {
+    ...safeSessionSummary(detail),
+    messages: projectPlanHistory(detail.messages, detail.planHistory ?? [], detail.id),
+    agentId,
+    mode: normalizeAgentId(raw.mode ?? agentId),
+    // The echo is authoritative: an absent/invalid scope means the
+    // transport served the legacy physical transcript, and the reader must
+    // keep its legacy behavior rather than filter it locally.
+    ...normalizeSessionDetailScope(detail),
+  };
 }
-
 // One definition, owned by the shared package (renderer, IPC, and remote
 // routing validate the same shape); re-exported so renderer imports keep
 // working unchanged.
@@ -414,9 +418,12 @@ export function normalizeSessionHistoryReadOptions(
 }
 
 export function normalizeSettings(settings: AppSettings): AppSettings {
+  const raw = settings as AppSettings & { defaultMode?: unknown };
+  const defaultAgentId = normalizeAgentId(raw.defaultAgentId ?? raw.defaultMode);
   return {
     ...settings,
-    defaultMode: normalizeMode((settings as { defaultMode?: unknown }).defaultMode),
+    defaultAgentId,
+    defaultMode: normalizeAgentId(raw.defaultMode ?? defaultAgentId),
     infiniteProviderRetry:
       (settings as { infiniteProviderRetry?: unknown }).infiniteProviderRetry === true,
     jevEnabled: (settings as { jevEnabled?: unknown }).jevEnabled === true,
@@ -440,6 +447,13 @@ export function normalizeSettings(settings: AppSettings): AppSettings {
 }
 
 export function validateSettingsWrite(settings: AppSettings): AppSettings {
+  // The default primary Agent is the write identity; the deprecated
+  // `defaultMode` echo stays in sync for old hosts and readers.
+  settings.defaultAgentId = normalizeAgentId(
+    (settings as { defaultAgentId?: unknown }).defaultAgentId ??
+      (settings as { defaultMode?: unknown }).defaultMode,
+  );
+  (settings as { defaultMode?: unknown }).defaultMode = settings.defaultAgentId;
   if (
     settings.thinkingDisplayMode !== undefined &&
     settings.thinkingDisplayMode !== "detailed" &&
@@ -584,47 +598,6 @@ export function validateSettingsWrite(settings: AppSettings): AppSettings {
   return settings;
 }
 
-function normalizePlanProposal(proposal: PlanProposal): PlanProposal {
-  return { ...proposal };
-}
-
-function normalizePendingPlans(result: PlansPendingResult): PlansPendingResult {
-  return {
-    ...result,
-    plans: result.plans.map(normalizePlanProposal),
-  };
-}
-
-function normalizePlansChangedEvent(value: unknown): PlanningStateEvent {
-  const raw = (value ?? {}) as PlanningStateEvent & {
-    execution?: {
-      id?: unknown;
-      proposalId?: unknown;
-      state?: unknown;
-    };
-  };
-  const execution = raw.execution;
-  if (!execution) return raw;
-  const executionState =
-    execution.state === "queued" ||
-    execution.state === "running" ||
-    execution.state === "completed" ||
-    execution.state === "interrupted"
-      ? execution.state
-      : undefined;
-  return {
-    ...raw,
-    ...(raw.proposalId || typeof execution.proposalId !== "string"
-      ? {}
-      : { proposalId: execution.proposalId }),
-    ...(raw.executionId || typeof execution.id !== "string"
-      ? {}
-      : { executionId: execution.id }),
-    ...(raw.executionState || !executionState
-      ? {}
-      : { executionState }),
-  };
-}
 
 export const api = {
   getVersion: () => invoke<AppVersionInfo>(IPC.invoke.appGetVersion),
@@ -735,8 +708,8 @@ export const api = {
     }).then((result) => ({ ...result, session: normalizeSession(result.session) })),
   configureSession: (
     id: string,
-    config: Pick<SessionSummary, "mode" | "providerId" | "modelId"> &
-      Partial<Pick<SessionSummary, "thinkingLevel" | "permissionMode">>,
+    config: Pick<SessionSummary, "agentId" | "providerId" | "modelId"> &
+      Partial<Pick<SessionSummary, "mode" | "thinkingLevel" | "permissionMode">>,
   ) =>
     invoke<{ session: SessionSummary }>(
       IPC.invoke.sessionConfigure,
@@ -1130,13 +1103,6 @@ export const api = {
     invoke(IPC.invoke.askToolResolve, resolution),
   pendingInteractive: (sessionId: string) =>
     invoke<PendingInteractiveRequests>(IPC.invoke.pendingInteractive, { sessionId }),
-  pendingPlans: (sessionId?: string) =>
-    invoke<PlansPendingResult>(
-      IPC.invoke.plansPending,
-      sessionId ? { sessionId } : {},
-    ).then(normalizePendingPlans),
-  resolvePlan: (resolution: PlanResolveRequest) =>
-    invoke<PlanResolutionResult>(IPC.invoke.plansResolve, resolution),
   listPlugins: () =>
     invoke<{ plugins: PluginSummary[] }>(IPC.invoke.pluginList),
   /** One renderer slot component asking its own plugin for one JSON answer. */
@@ -1411,6 +1377,38 @@ export const api = {
   /** Registry entries reveal by id; project documents pass their own path. */
   revealSubagent: (target: { id?: string; path?: string }) =>
     invoke(IPC.invoke.subagentReveal, target),
+  // --- Primary Agents the user owns (prompt-only Markdown personas) --------
+  // Catalog merges builtin + global + project definitions (project shadows
+  // global shadows builtin). `projectPath` selects the project scope and
+  // falls back to the active workspace root when omitted.
+  listPrimaryAgents: (query?: PrimaryAgentScopeQuery) =>
+    invoke<{ agents: PrimaryAgentDefinition[] }>(
+      IPC.invoke.primaryAgentList,
+      query ?? {},
+    ),
+  primaryAgentCatalog: (query?: PrimaryAgentScopeQuery) =>
+    invoke<PrimaryAgentCatalog & { projectPath: string | null }>(
+      IPC.invoke.primaryAgentCatalog,
+      query ?? {},
+    ),
+  createPrimaryAgent: (agent: PrimaryAgentUpsertInput) =>
+    invoke<{ agent: PrimaryAgentDefinition }>(IPC.invoke.primaryAgentCreate, agent),
+  updatePrimaryAgent: (id: PrimaryAgentId, agent: Omit<PrimaryAgentUpsertInput, "id">) =>
+    invoke<{ agent: PrimaryAgentDefinition }>(IPC.invoke.primaryAgentUpdate, {
+      id,
+      ...agent,
+    }),
+  /** The definition plus the Markdown persona prompt, for the editor. */
+  readPrimaryAgent: (id: PrimaryAgentId, query?: PrimaryAgentScopeQuery) =>
+    invoke<{ agent: PrimaryAgentDefinition | null; body?: string }>(
+      IPC.invoke.primaryAgentRead,
+      { id, ...(query ?? {}) },
+    ),
+  removePrimaryAgent: (id: PrimaryAgentId, query?: PrimaryAgentScopeQuery & { scope?: "global" | "project" }) =>
+    invoke<{ ok: boolean }>(IPC.invoke.primaryAgentRemove, { id, ...(query ?? {}) }),
+  /** Reveal resolves the file on the host side; no renderer path is sent. */
+  revealPrimaryAgent: (id: PrimaryAgentId, query?: PrimaryAgentScopeQuery & { scope?: "global" | "project" }) =>
+    invoke<{ ok: boolean }>(IPC.invoke.primaryAgentReveal, { id, ...(query ?? {}) }),
   openPluginPanel: (id: string) => invoke(IPC.invoke.pluginOpenPanel, id),
   togglePluginLauncher: () => invoke(IPC.invoke.pluginLauncherToggle),
   dismissPluginLauncher: () => invoke(IPC.invoke.pluginLauncherDismiss),
@@ -1719,12 +1717,6 @@ export const api = {
     if (!window.piDesktop?.on) return () => undefined;
     return window.piDesktop.on(IPC.event.agentQueueChanged, (payload) =>
       listener(payload as AgentQueueChangedEvent),
-    );
-  },
-  onPlansChanged: (listener: (event: PlanningStateEvent) => void) => {
-    if (!window.piDesktop?.on) return () => undefined;
-    return window.piDesktop.on(IPC.event.plansChanged, (payload) =>
-      listener(normalizePlansChangedEvent(payload)),
     );
   },
   getTodos: (sessionId: string) =>

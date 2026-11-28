@@ -39,7 +39,6 @@ import {
   removePermissionForToolCall,
 } from "../../lib/pending-permissions";
 import {
-  isActivePlanExecution,
   isPendingPlan,
   mergePlanCheckpoint,
 } from "../../lib/plan-mode-state";
@@ -51,10 +50,6 @@ import type { StoreAccess } from "./types";
 export type EventsSliceDependencies = StoreAccess & {
   runtime: SessionRuntime;
   withoutRecordKey: <T>(record: Record<string, T>, key: string) => Record<string, T>;
-  sessionModeForPlanningState: (
-    state: AppState["planningStates"][string],
-    kind: PlanningStateEvent["kind"],
-  ) => AppState["sessions"][number]["mode"];
   openPlanArtifact: (
     proposal: NonNullable<AppState["pendingPlans"][string]>,
     openWorkPanelTabForSession: AppState["openWorkPanelTabForSession"],
@@ -105,7 +100,6 @@ export function createEventsSlice({
   set,
   runtime,
   withoutRecordKey,
-  sessionModeForPlanningState,
   openPlanArtifact,
   notifyInteractivePrompt,
   flushPendingSessionConfiguration,
@@ -113,7 +107,7 @@ export function createEventsSlice({
   withCompactionMark,
 }: EventsSliceDependencies): Pick<
   AppState,
-  "handlePlansChanged" | "handleAgentEvent" | "applyTodosChanged"
+  "handleAgentEvent" | "applyTodosChanged"
 > {
   let flushingStreamUpdates = false;
   const streamUpdates = createFrameBatcher<AgentEventEnvelope>((envelopes) => {
@@ -160,68 +154,6 @@ export function createEventsSlice({
         if (current && current.revision >= snapshot.revision) return state;
         return { sessionTodos: { ...state.sessionTodos, [snapshot.sessionId]: snapshot } };
       });
-    },
-    handlePlansChanged: (event) => {
-      if (!event?.sessionId) return;
-      runtime.nextPlanSyncGeneration(event.sessionId);
-      set((state) => {
-        const previousCheckpoint = state.planCheckpoints[event.sessionId];
-        const checkpoint = mergePlanCheckpoint(previousCheckpoint, event);
-        const activeProposal =
-          event.state === "awaiting_approval" && isPendingPlan(checkpoint)
-            ? checkpoint
-            : undefined;
-        const pendingPlans = activeProposal
-          ? { ...state.pendingPlans, [event.sessionId]: activeProposal }
-          : withoutRecordKey(state.pendingPlans, event.sessionId);
-        const nextMode = sessionModeForPlanningState(
-          event.state,
-          event.kind ?? checkpoint?.kind,
-        );
-        const executionActive = isActivePlanExecution(checkpoint);
-        const planExecutionWasActive = isActivePlanExecution(previousCheckpoint);
-        const planExecutionRunChanged = executionActive || planExecutionWasActive;
-        return {
-          planningStates: {
-            ...state.planningStates,
-            [event.sessionId]: event.state,
-          },
-          planCheckpoints: checkpoint
-            ? { ...state.planCheckpoints, [event.sessionId]: checkpoint }
-            : state.planCheckpoints,
-          pendingPlans,
-          runningSessions: planExecutionRunChanged
-            ? { ...state.runningSessions, [event.sessionId]: executionActive }
-            : state.runningSessions,
-          isRunning:
-            state.activeSessionId === event.sessionId && planExecutionRunChanged
-              ? executionActive
-              : state.isRunning,
-          sessions: state.sessions.map((session) =>
-            session.id === event.sessionId
-              ? { ...session, mode: nextMode }
-              : session,
-          ),
-        };
-      });
-      projectCheckpointHistory(event.sessionId, event.proposal);
-      const checkpoint = get().planCheckpoints[event.sessionId];
-      if (event.state === "awaiting_approval" && isPendingPlan(checkpoint)) {
-        openPlanArtifact(
-          checkpoint,
-          get().openWorkPanelTabForSession,
-          get().pluginViews,
-        );
-      }
-      if (event.state === "awaiting_approval" && !event.proposal) {
-        void get().restorePendingPlan(event.sessionId);
-      }
-      if (event.state === "inactive") {
-        void get().refreshSessions();
-      }
-      if (event.state !== "awaiting_approval") {
-        void get().refreshQueuedPrompts(event.sessionId);
-      }
     },
 
     handleAgentEvent: (envelope) => {

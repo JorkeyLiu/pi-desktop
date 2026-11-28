@@ -58,7 +58,6 @@ export function useAppShellRuntime() {
   );
   const showToast = useAppStore((s) => s.showToast);
   const handleAgentEvent = useAppStore((s) => s.handleAgentEvent);
-  const handlePlansChanged = useAppStore((s) => s.handlePlansChanged);
   const abort = useAppStore((s) => s.abort);
   const settings = useAppStore((s) => s.settings);
   const workPanelOpen = useAppStore((s) => s.workPanelOpen);
@@ -575,7 +574,6 @@ export function useAppShellRuntime() {
     const offQueueChanged = api.onAgentQueueChanged((event) =>
       useAppStore.getState().applyQueueChanged(event),
     );
-    const offPlansChanged = api.onPlansChanged(handlePlansChanged);
     const offTodosChanged = api.onTodosChanged((snapshot) =>
       useAppStore.getState().applyTodosChanged(snapshot),
     );
@@ -629,7 +627,7 @@ export function useAppShellRuntime() {
         setBackendDown(null);
         if (status.restarted) {
           showToast(t("status.restored"), { variant: "success" });
-          void useAppStore.getState().refreshPlanCheckpoints();
+          void useAppStore.getState().refreshInteractiveCards();
         }
       } else {
         setBackendDown({
@@ -820,7 +818,6 @@ export function useAppShellRuntime() {
     return () => {
       offEvent();
       offQueueChanged();
-      offPlansChanged();
       offTodosChanged();
       offToast();
       offNotificationSound();
@@ -837,7 +834,6 @@ export function useAppShellRuntime() {
   }, [
     bootstrap,
     handleAgentEvent,
-    handlePlansChanged,
     showToast,
     abort,
     t,

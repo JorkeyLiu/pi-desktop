@@ -122,7 +122,7 @@ async function connect(port, type) {
   } };
 }
 const ports = [await freePort(), await freePort()];
-const env = { ...process.env, HOME: join(scratch, "home"), PI_DESKTOP_DATA_DIR: join(scratch, "data"), PI_DESKTOP_HOST_BIN: resolveHostBinary(), PI_DESKTOP_PLAN_UI_PROBE: "1", PI_DESKTOP_TEST_API_KEY: "local-fixture", PI_DESKTOP_TEST_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, PI_DESKTOP_TEST_MODEL: "deepseek-flash", ELECTRON_RENDERER_URL: "", PI_DESKTOP_START_MAXIMIZED: "0" };
+const env = { ...process.env, HOME: join(scratch, "home"), PI_DESKTOP_DATA_DIR: join(scratch, "data"), PI_DESKTOP_HOST_BIN: resolveHostBinary(), PI_DESKTOP_TEST_API_KEY: "local-fixture", PI_DESKTOP_TEST_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, PI_DESKTOP_TEST_MODEL: "deepseek-flash", ELECTRON_RENDERER_URL: "", PI_DESKTOP_START_MAXIMIZED: "0" };
 delete env.ELECTRON_RUN_AS_NODE;
 const child = spawn(resolveElectronBinary(root).electronBinary, [`--remote-debugging-port=${ports[0]}`, `--inspect=${ports[1]}`, `--user-data-dir=${join(scratch, "profile")}`, "."], { cwd: join(root, "apps/desktop"), env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
 let output = "";
@@ -139,10 +139,31 @@ try {
   });
   await until(() => page.evaluate("!!window.piDesktop"), "preload startup");
   await until(() => page.evaluate("!!window.__PI_DESKTOP__"), "renderer startup");
-  await until(() => main.evaluate("typeof globalThis.__PI_DESKTOP_PLAN_UI_PROBE === 'function'"), "main probe startup");
-  const setup = await main.evaluate(`globalThis.__PI_DESKTOP_PLAN_UI_PROBE({operation:'liveSetup',workspace:${JSON.stringify(workspace)}})`);
-  assert.equal(setup.ok, true, JSON.stringify(setup));
   const invoke = (key, ...input) => page.evaluate(`piDesktop.invoke(piDesktop.channels.invoke[${JSON.stringify(key)}],...${JSON.stringify(input)})`);
+  // Seed the scenario through supported renderer IPC: one local-fixture
+  // provider plus one Agent session, the same two rows the deleted Main probe
+  // used to create through the host. No test-only Main hook is involved.
+  const provider = await invoke("providersCreate", {
+    name: "Subagent stop live provider",
+    vendorKey: "custom",
+    type: "openai_compatible",
+    protocol: "openai_compatible",
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    authKind: "api_key_and_base_url",
+    secretValue: process.env.PI_DESKTOP_TEST_API_KEY,
+    defaultModelId: process.env.PI_DESKTOP_TEST_MODEL,
+    apiStyle: "chat_completions",
+  });
+  assert.equal(provider.ok, true, `provider setup: ${JSON.stringify(provider)}`);
+  const created = await invoke("sessionCreate", {
+    title: "Subagent stop controls · local fixture",
+    mode: "agent",
+    projectPath: workspace,
+    providerId: provider.data.provider.id,
+    modelId: process.env.PI_DESKTOP_TEST_MODEL,
+  });
+  assert.equal(created.ok, true, `session setup: ${JSON.stringify(created)}`);
+  const setup = { ok: true, providerId: provider.data.provider.id, modelId: process.env.PI_DESKTOP_TEST_MODEL, sessionId: created.data.session.id };
   assert.equal((await invoke("providersUpdate", { id: setup.providerId, models: [{ id: setup.modelId, contextWindow: 128000, maxTokens: 8192, thinkingLevels: ["off", "medium"], defaultThinkingLevel: "medium" }] })).ok, true);
   assert.equal((await invoke("sessionConfigure", setup.sessionId, { mode: "agent", providerId: setup.providerId, modelId: setup.modelId, thinkingLevel: "medium" })).ok, true);
   await invoke("sessionRename", setup.sessionId, "Subagent stop controls · local fixture");

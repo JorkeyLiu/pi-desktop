@@ -1,18 +1,17 @@
 # 03. Tools and Permissions
 
 > Decisions applied: D003, D004, D006, D013, D015, D093, D114, D115, D181, D186, D636,
-> D189, D190, D195 (ADR 0057), D315, D384 (ADR 0211), ADR 0087
+> D189, D190, D195 (ADR 0057), D315, D384 (ADR 0211), ADR 0087, D670 (ADR 0343).
 
 ## 0. Frozen policy summary
 
 | Topic | Decision |
 |---|---|
-| Default mode | Agent |
-| Agent tools | Read / Glob / Grep / Write / Edit / Bash / TodoWrite + registered plugin tools + optional Jev classifier |
-| Plan tools | Read / Glob / Grep / BrowserPreview / Bash / SubmitPlan + plugin tools that declare plan-safe actions |
-| Goal tools | Read / Glob / Grep / BrowserPreview / Bash / SubmitGoal + plugin tools that declare plan-safe actions |
-| Plan and Goal hard deny | Write / Edit / plugin tools without `planSafeActions` / unknown tools / the other kind's submit tool |
-| Plugin `planSafeActions` | Non-empty array of `action` strings; runtime hides plugin tools without one in Plan/Goal, host admits listed tools, plugin-runtime rejects any action outside the list (ADR 0211) |
+| Harness | One open harness for every primary Agent: same tools, MCP, permission mechanism, model selection, normal termination/cancellation (D670 / ADR 0343). There are no Agent/Plan/Goal modes and no mode-specific tool catalogs, prompts, or approval surfaces. |
+| Primary Agent tools | Read / Glob / Grep / Write / Edit / Bash / TodoWrite / new_context / asktool / BrowserPreview / GenerateImages + registered plugin tools + optional Jev classifier |
+| Removed tools | `EnterPlanMode` / `SubmitPlan` / `EnterGoalMode` / `SubmitGoal` no longer exist; `new_context` compacts instead of switching modes |
+| Removed gating | No Write/Edit hard deny, no plugin plan-safe gating, no contract-mode rules; permission modes (`ask` / `accept-edits` / `auto`) and the outside-path gate apply uniformly |
+| Plugin `planSafeActions` | Historical (ADR 0211): the manifest field is still carried, but no mode gate consumes it — every registered plugin tool is offered to the single harness under the normal risk/permission policy |
 | Local permission approval | No automatic deadline; explicit decision or cancellation required |
 | allow-session scope | toolName |
 | Bash style | non-interactive; selected host catalog shell with streamed output |
@@ -32,11 +31,8 @@ Let the agent get things done, but stay under control by default.
 | `Glob` | low | List files by pattern |
 | `Grep` | low | Content search; uses system `rg` when installed, else in-process; mints a per-file `tag` |
 | `BrowserPreview` | low | Open a workspace-relative preview in the bundled Browser plugin (fails if `pi.browser` is disabled) |
-| `EnterPlanMode` | low | Move the same Agent from Agent to Plan after host validation |
-| `SubmitPlan` | low | Preserve exact Markdown bytes in a new `.pi/plan/*.md` artifact and request approval |
-| `EnterGoalMode` | low | Move the same Agent from Agent to Goal after host validation |
-| `SubmitGoal` | low | Preserve exact Markdown bytes in a new `.pi/goal/*.md` artifact and request approval |
 | `Write` | high | Create/overwrite files; returns the post-write `tag` |
+| `GenerateImages` | high | Generate or edit raster images through the trusted desktop path; host-core authorizes before execution ([21-image-generation](21-image-generation.md)) |
 | `Edit` | high | Modify files through line-anchored ops against a verified `tag` ([18](18-line-anchored-edit-contract.md)) |
 | `Bash` | high | Execute commands |
 | `asktool` | low | Ask one or more user questions and return the submitted answers as tool output |
@@ -49,12 +45,13 @@ Let the agent get things done, but stay under control by default.
 The first Agent request includes `Read`, `Bash`, `Edit`, `Write`, `Glob`,
 `Grep`, and `TodoWrite`. Keeping workspace listing and content search in the
 initial schema avoids a discovery round trip for routine project exploration (the amendment
-to ADR 0048 records this change). Plan and Goal keep their read/inspection core.
+to ADR 0048 records this change). There is one tool catalog for every primary
+Agent — no Plan/Goal read-only core remains (D670 / ADR 0343).
 `Skill` is deliberately not deferred: a `/skill:<skill-id>` invocation instructs the
 model to call it, and a tool absent from the schema cannot be called at all, so
 it ships with the first request whenever the skill catalog is non-empty (D404,
 ADR 0230). `TodoWrite` is core for the same reason: the agent prompt mandates the
-session checklist for multi-step work, so it ships with the first request in Agent mode.
+session checklist for multi-step work, so it ships with the first request.
 Prompt-mandated foundational workflow capabilities are core; optional plugin and domain
 capabilities stay deferred, with no per-tool discovery heuristics. The runtime still
 registers optional capabilities without sending their full schemas up front:
@@ -74,30 +71,31 @@ results and the names of successful deferred-tool results. For compatibility,
 historical `details.activated` and top-level `addedToolNames` markers are
 accepted as well. Failed rows, interrupted or missing-result placeholders, and
 assistant/user prose are ignored. Restored names must still be in the current
-mode's deferred catalog. The host permission,
+deferred catalog. The host permission,
 workspace/scratch containment, timeout, and audit rules do not change when a
 tool is loaded. `ToolSearch` itself never executes a workspace operation and
 never bypasses host-core policy.
 
-`JevClassify` is offered only in Agent mode, only when explicitly enabled in
-Settings → Models, and only while its TypeSafe key is available. It is a
+`JevClassify` is offered to the single open harness whenever it is explicitly
+enabled in Settings → Models and its TypeSafe key is available (D670 / ADR 0343:
+no mode gating). It is a
 structured classifier call, not a chat model or workspace operation. The Agent
 must supply its JSON state and typed questions; those values go directly to
 TypeSafe when the tool is called. The tool validates JSON shape and bounds the
 payload to 24 KiB, uses the pi-ai `jev-latest` classifier with a 45-second
-timeout, and returns only structured answers and reported usage. Plan and Goal
-never receive the tool. The settings disclosure warns users not to pass secrets
+timeout, and returns only structured answers and reported usage.
+The settings disclosure warns users not to pass secrets
 or personal information.
 
 An explicit composer MCP selection carries exact server IDs to the runtime.
 The current host-supplied catalog associates each MCP tool with its server ID;
-selection activates all mode-allowed tools for that server before the request,
+selection activates all catalog tools for that server before the request,
 without a ToolSearch call or its result-count limit. An optional `mcpToolNames`
 selection narrows activation to those exact catalog names, each owned by a
-selected server. Unknown, differently owned or mode-denied requested tools fail;
+selected server. Unknown or differently owned requested tools fail;
 there is no fallback to whole-server activation. Steering activates only
 when the queued user message is consumed, before the next provider dispatch.
-Unknown servers and selections with no mode-allowed tools fail explicitly.
+Unknown servers and selections with no catalog tools fail explicitly.
 Activation preserves other tools, follows existing session restoration, and
 never bypasses execution permissions. Missing selection fields retain normal
 on-demand discovery. Main rejects a selected MCP command without task text or
@@ -146,7 +144,7 @@ On POSIX, a literal backslash in a filename remains a backslash so the result
 can be passed back to `Read` or `Edit`; Windows path separators are normalized
 to `/`.
 
-Agent mode keeps `Glob`/`Grep` available from the first request. Other deferred
+`Glob`/`Grep` stay available from the first request. Other deferred
 tools still follow the per-prompt activation and successful-context restoration
 rules above; directory discovery can call `Glob` directly without a
 `ToolSearch` round trip.
@@ -241,10 +239,8 @@ as binary content.
 - **Permissions.** `Write`/`Edit` whose `path` is lexically inside the
   session's scratch root auto-allow without a permission card — they cannot
   touch the project. The lexical check only skips the prompt; execution still
-  goes through the full resolver, so it is not an escape vector. Plan and Goal do
-  not expose Write/Edit, so the scratch auto-allow rule cannot make those tools
-  available in either. A contract-mode Bash call may still create or mutate
-  scratch data when its permission mode allows it.
+  goes through the full resolver, so it is not an escape vector. A Bash call may
+  still create or mutate scratch data when its permission mode allows it.
 - **Artifacts.** Successful scratch writes are not recorded in the
   `artifacts` table; artifact-driven file tabs represent workspace
   deliverables only, while the Files surface may still browse the active
@@ -268,8 +264,9 @@ as binary content.
   sessions A and B remain sandboxed to projects A and B respectively.
 - A Temporary/path-less session uses only its own scratch directory as its
   workspace root, even if another project is visible or recently active. It
-  never inherits that project. Plan and Goal still require a persisted project
-  root, so this binding does not expand contract-mode execution. High-risk
+- A Temporary/path-less session uses only its own scratch directory as its
+  workspace root, even if another project is visible or recently active. It
+  never inherits that project. High-risk
   tools operate only inside the temporary session's scratch root.
 - Legacy calls that do not resolve to a durable session may use the selected
   host workspace only during the compatibility window.
@@ -606,8 +603,8 @@ self-declared by an MCP server is not trusted, unlike the risk in a plugin
 manifest the user accepted. Under `ask` and `accept-edits` an MCP tool call
 shows an approval card with reason "MCP server tool requires approval"; an
 `allow-session` grant suppresses further prompts for that tool name in that
-session (grants are in-memory only). `auto` auto-allows it, and the Plan/Goal
-contract-mode hard deny still applies (D640, ADR `mcp-tool-approval-risk`).
+session (grants are in-memory only). `auto` auto-allows it (D640, ADR
+`mcp-tool-approval-risk`); no contract-mode deny remains.
 
 ### Decision Types
 
@@ -643,20 +640,20 @@ Rules:
 - The session value is stored in `sessions.permission_mode`
   (`inherit | ask | accept-edits | auto`, default `inherit`, schema v5) and
   set via `session.configure` `permissionMode`.
-- Plan's hard deny wins over every permission mode for Write/Edit and plugin
-  tools that lack `planSafeActions`. `auto` cannot re-enable a hidden or denied tool.
-- Low-risk tools (`Read`/`Glob`/`Grep`) inside the session roots auto-allow in
-  every mode, as before.
-- `BrowserPreview` is an explicit read-only UI inspection capability and is
-  available in both operating modes.
-- Plan retains the permission-mode selector. Bash is confirmed under `ask` and
-  `accept-edits`, and is auto-allowed under `auto`; therefore Plan is planning
-  intent, not a strict read-only security profile.
+- There is no mode-based hard deny: `auto` cannot re-enable a tool the
+  permission policy, risk classification, or outside-path gate denies, and no
+  hidden catalog exists (D670 / ADR 0343).
+- Low-risk tools (`Read`/`Glob`/`Grep`) inside the session roots auto-allow
+  under every permission mode, as before.
+- `BrowserPreview` is an explicit read-only UI inspection capability under the
+  same permission policy.
+- Bash is confirmed under `ask` and `accept-edits`, and is auto-allowed under
+  `auto`.
 - `allow-session` grants continue to work under `ask` and stay scoped to the
   session; under `accept-edits`/`auto` they are simply never needed.
-- Scratch-directory writes (D114) stay prompt-free in every mode.
-- UI: Settings → segmented global default; composer shows a per-session chip in
-  Agent, Plan, and Goal whose menu offers the three effective modes without a
+- Scratch-directory writes (D114) stay prompt-free under every permission mode.
+- UI: Settings → segmented global default; the composer shows a per-session chip
+  whose menu offers the three effective modes without a
   separate global-default/inherit entry. The chip and selected menu item
   display the effective mode; choosing an item stores that explicit session
   override. Existing inherited sessions continue to resolve through the
@@ -710,45 +707,41 @@ body. These are structured audit fields; they are not emitted as process-log
 timing lines. See [09. Logging and Observability](09-logging-and-observability.md)
 for the current key-log policy.
 
-## 10. Operating-mode matrix
+## 10. Tool availability (D670 / ADR 0343)
 
-| Mode | Read/Glob/Grep | BrowserPreview | Write/Edit | Bash | Plugins |
-|---|---|---|---|---|---|
-| Agent | allow | allow | permission policy | permission policy | registered risk policy |
-| Plan | allow | allow | deny | `ask`/`accept-edits`: confirm; `auto`: allow | plan-safe actions only |
-| Goal | allow | allow | deny | `ask`/`accept-edits`: confirm; `auto`: allow | plan-safe actions only |
+There is one open harness for every primary Agent — no operating modes, no
+mode-specific tool matrix. `Read`/`Glob`/`Grep` auto-allow inside the session
+roots; `BrowserPreview` is a read-only inspection capability; `Write`/`Edit`/
+`Bash` and registered plugin tools follow the permission policy (§6);
+`GenerateImages` is high-risk and follows the same policy; `JevClassify` is
+offered whenever it is enabled with a stored key; `Task` is available when the
+session has at least one subagent definition (§10.2). A direct host call cannot
+bypass this policy.
 
 ### Notes
-- Plan and Goal hard-deny Write/Edit and plugin tools without `planSafeActions` before permission UI; a direct host
-  call cannot bypass the matrix. Plugin tools that declare a non-empty list are admitted; the runner still rejects any action outside that list (ADR 0211).
-- Agent mode uses permission cards or the selected automatic policy for
+- The single harness uses permission cards or the selected automatic policy for
   Write/Edit/Bash and registered plugin tools.
-- Plan and Goal Bash may mutate workspace or scratch state when the user selected Auto;
-  the UI must make that tradeoff visible.
+- Bash may mutate workspace or scratch state when the permission mode allows
+  it; the UI must make that tradeoff visible.
 - allow-session is remembered per toolName for the active session only
 - Session grants follow `sessionId` across project-tab switches and are never
   inherited by another session or Temporary conversation
 
-### 10.1 Plan and Goal control tools
+### 10.1 Removed contract tools (historical)
 
-`new_context` is available in every mode and needs no confirmation: it only asks
-the runtime to compact at the next turn boundary, which the host would do on its
-own once the hard budget is reached (see
-[02-agent-runtime](02-agent-runtime.md) §5.1). A submit
-tool is available only in its own contract mode and must be the only tool call in its assistant batch. It preserves
-the exact Markdown bytes in a new unique artifact under the kind's directory
-(`.pi/plan/*.md` for `SubmitPlan`, `.pi/goal/*.md` for `SubmitGoal`)
-through host-core before creating one pending approval. `EnterPlanMode` and
-`EnterGoalMode` are available only in Agent, and each must be the only tool call
-in its batch. The host validates the durable mode, the proposal kind, and the
-active-turn/configuration boundary before any transition; the visible tool list
-is guidance, not the security boundary.
+`EnterPlanMode`, `SubmitPlan`, `EnterGoalMode`, and `SubmitGoal` no longer
+exist. `new_context` needs no confirmation: it only asks the runtime to compact
+at the next turn boundary, which the host would do on its own once the hard
+budget is reached (see [02-agent-runtime](02-agent-runtime.md) §5.1).
+`.pi/plan/*.md` and `.pi/goal/*.md` artifacts are not created; no approval
+workflow, mode transition, or active-turn/configuration boundary remains.
+Historical transcripts may still name these tools; the visible tool list is
+guidance, not the security boundary.
 
 ### 10.2 Delegation and subagent tool scope (D201, ADR 0062)
 
-`Task` is available in Agent mode only, and only when the session has at least
-one subagent definition. Plan and Goal are read-only contract negotiations, so a
-delegate with `Bash`, `Edit` or `Write` would drive straight through them.
+`Task` is available when the session has at least one subagent definition
+(D670 / ADR 0343: no mode gating — the single harness spawns every delegate).
 
 A definition declares the tools its delegate may call. By default those names
 are drawn only from the seven working tools `Read`, `Glob`, `Grep`,
@@ -761,7 +754,7 @@ A document may opt into the parent session's live tool catalog with
 `tools: inherit` or `tools: [inherit, Bash]` (ADR 0246 / D415). At `Task` spawn
 the runtime unions `toolCatalog` keys (including deferred plugin/MCP tools)
 with any assignable extras, then drops `Task` / `TaskWait` / `TaskList` /
-`TaskStop`, `TaskSteer`, `EnterPlanMode` / `EnterGoalMode`, `asktool`, `new_context`, and
+`TaskStop`, `TaskSteer`, `asktool`, `new_context`, and
 `ToolSearch`. Builtins do not opt in. `inherit` is visible in the Markdown and
 in Settings; host-core keeps the token so an inherit-only document still
 loads. Plugin tools, `Skill`, and MCP tools are therefore available to a
@@ -769,11 +762,10 @@ delegate only through this opt-in, never by putting those names on the
 assignable whitelist.
 
 Without `tools: inherit`, a delegate's available tools are its definition's,
-never its session's: it cannot gain a tool because the parent has it, and a
-session cannot lend mutation rights to a read-only delegate. Delegate calls
+never its session's: it cannot gain a tool because the parent has it. Delegate calls
 are built by the session runtime and go through the same `tools.execute` path,
-so path rules (§4), Bash rules (§5), permission modes (§6), the operating-mode
-matrix (§10) and auditing (§9) apply unchanged — evaluated against the owning
+so path rules (§4), Bash rules (§5), permission modes (§6), the tool-availability
+rules (§10) and auditing (§9) apply unchanged — evaluated against the owning
 session.
 
 A **builtin or user** definition may additionally declare `permission: inherit
@@ -788,9 +780,9 @@ never grants it a permission upgrade. When an eligible builtin or user
 explicitly declares a non-`inherit` scope, the sidecar attaches it to the
 delegate's `tools.execute` calls and host-core resolves each call under that
 mode instead of the session's effective permission mode. The scope is a
-permission-mode override only: the contract modes' hard deny and the
-external-path gate (§4.1) stay in force. `accept-edits` therefore auto-allows
-`Write`/`Edit` inside the workspace and scratch roots, while external paths and
+permission-mode override only: the external-path gate (§4.1) stays in force.
+`accept-edits` therefore auto-allows `Write`/`Edit` inside the workspace and
+scratch roots, while external paths and
 other tools retain their normal approval behavior.
 
 Permission requests from a delegate carry the asking delegate's name, so the
@@ -812,22 +804,19 @@ session's root unchanged.
 
 ## 11. Plugin Tools
 
-Plugins can contribute tools via `agentTools`. Agent mode sees every registered
-plugin tool. Plan and Goal see only tools whose `planSafeActions` list is
-non-empty (ADR 0211 / D384):
+Plugins can contribute tools via `agentTools`. The single harness sees every
+registered plugin tool (D670 / ADR 0343 — no plan-safe gating):
 
 1. manifest declaration
 2. user grants `agent.tool.register`
 3. PluginManager registers them into the ToolHost
 4. execution goes through the unified permission/audit/timeout wrapper
 
-A plugin tool without `planSafeActions` is hidden from the model in Plan and
-Goal. A direct attempt returns `PLUGIN_DISABLED_IN_PLAN` — the `_IN_PLAN` codes
-are shared by both contract modes rather than duplicated per kind — and is
-audited as a contract-mode policy denial. When the list is present, host-core
-admits the tool and the plugin-runtime rejects any `action` outside the list
-with `PERMISSION_DENIED`. Missing or invalid plugin risk defaults to `medium`
-for Agent and never grants contract-mode access by itself.
+The historical `planSafeActions` manifest field (ADR 0211 / D384) no longer gates
+anything: every registered plugin tool is offered to the single harness, and the
+`PLUGIN_DISABLED_IN_PLAN` error code is historical — it is never produced for a
+mode denial because no contract mode remains. Missing or invalid plugin risk
+defaults to `medium`.
 
 Naming:
 - Internal full name: `plugin.<pluginId>.<toolName>`
@@ -843,7 +832,7 @@ Naming:
 
 ## Image generation and editing
 
-`GenerateImages` is a high-risk Agent-only capability, authorized by host-core
-before the trusted desktop executes the request. Plan/Goal remain denied even
-under Auto. See [image generation](21-image-generation.md) for cancellation,
-limits and result semantics.
+`GenerateImages` is a high-risk capability, authorized by host-core before the
+trusted desktop executes the request; it follows the normal permission policy
+(§6), including `auto`. See [image generation](21-image-generation.md) for
+cancellation, limits and result semantics.

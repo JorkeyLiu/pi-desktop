@@ -55,6 +55,7 @@ test("a scoped detail carries its echoed scope and optional chain context", () =
   const detail: SessionDetail = {
     id: "s1",
     title: "Delegation",
+    agentId: "agent",
     mode: "agent",
     thinkingLevel: "off",
     permissionMode: "inherit",

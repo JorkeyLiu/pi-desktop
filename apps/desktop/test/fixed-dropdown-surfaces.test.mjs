@@ -17,7 +17,6 @@ const anchoredSurfaceSources = await Promise.all(
     "../src/components/extensions/ScopeControl.tsx",
     readComposerSource(),
     "../src/components/ComposerAutocomplete.tsx",
-    "../src/components/PlanApprovalBar.tsx",
     "../src/components/HomeProjectSwitcher.tsx",
   ].map((source) =>
     typeof source === "string" && source.startsWith("../")

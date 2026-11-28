@@ -80,10 +80,9 @@ test("the help tooltip wraps instead of running off its anchor", () => {
   );
 });
 
-test("the row explanations survive the move into the tooltip", () => {
+test("the row explanations survive the move into the tooltip", async () => {
   for (const key of [
     "settings.permissionModeDesc",
-    "settings.modeDesc",
     "settings.enterToSendDesc",
     "settings.feedbackDesc",
   ]) {
@@ -93,6 +92,13 @@ test("the row explanations survive the move into the tooltip", () => {
       `${key} should still be the row's explanation`,
     );
   }
+  // The default-Agent row lives in its own component since the mode row was replaced.
+  const defaultAgentRow = await source("components/settings/DefaultAgentRow.tsx");
+  assert.match(
+    defaultAgentRow,
+    /description=\{t\("settings\.defaultAgentDesc"\)\}/,
+    "settings.defaultAgentDesc should still be the row's explanation",
+  );
   assert.match(
     primitives,
     /description=\{t\("settings\.largePasteThresholdDesc"\)\}/,

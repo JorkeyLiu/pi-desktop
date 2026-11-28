@@ -562,8 +562,15 @@ pub struct ToolsExecuteParams {
     pub tool_call_id: String,
     pub tool_name: String,
     pub args: Value,
-    #[serde(rename = "mode")]
-    pub _mode: String,
+    /// Durable primary Agent identity. The sidecar sends `agentId`; the
+    /// deprecated `mode` alias is accepted for older runtimes and ignored —
+    /// authorization reads the agent id from the session row.
+    #[serde(default, rename = "agentId")]
+    #[allow(dead_code)]
+    pub agent_id: Option<String>,
+    /// Deprecated alias for `agentId`; accepted for older runtimes, ignored.
+    #[serde(default, rename = "mode")]
+    pub _mode: Option<String>,
     #[serde(default)]
     pub declared_risk: Option<String>,
     /// Permission scope of a subagent's tool call (ADR 0089): when present,
@@ -579,11 +586,8 @@ pub struct ToolsExecuteParams {
     #[serde(default)]
     pub expected_command_shell_dialect: Option<String>,
     pub timeout_ms: Option<u64>,
-    /// Action names that may run in Plan or Goal mode (ADR 0211). When
-    /// set and non-empty, host-core admits this `plugin_*` tool in
-    /// contract modes even though plugins are otherwise Plan-denied; the
-    /// plugin-runtime still enforces the per-action restriction at
-    /// execute time.
+    /// Removed product path (ADR 0211 allowlist): accepted and ignored so
+    /// older runtimes keep parsing; nothing authorizes on it.
     #[serde(default)]
     pub plan_safe_actions: Option<Vec<String>>,
 }

@@ -1,4 +1,4 @@
-import { ErrorCodes, IPC, type AgentEventEnvelope, type PlanExecutionFinishStatus, type Risk } from "@pi-desktop/shared";
+import { ErrorCodes, IPC, type AgentEventEnvelope, type Risk } from "@pi-desktop/shared";
 import { assertLinuxGlibcSupported } from "../linux-glibc";
 import { HostProcess } from "../host-process";
 import type { Logger } from "../logger";
@@ -26,11 +26,6 @@ export type HostRuntimeDependencies = {
   emitAgentEvent: (envelope: AgentEventEnvelope) => void;
   togglePluginLauncher: () => Promise<void>;
   finishTurn: FinishTurn;
-  finishApprovedExecution: (
-    executionId: string,
-    status: PlanExecutionFinishStatus,
-    errorCode?: string,
-  ) => Promise<void>;
   /**
    * Per-call cancellation of host-bound tool calls. `tools.aborted` names one
    * concrete call, so main can stop the plugin JS or MCP call it already
@@ -40,8 +35,6 @@ export type HostRuntimeDependencies = {
   toolCancellations: ToolCancellationRegistry;
   /** Identity of the turn a host crash interrupted, captured before teardown. */
   activeTurns: Map<string, string>;
-  approvedExecutionIdsBySession: Map<string, string>;
-  claimedExecutionSessions: Map<string, string>;
   importLegacyScheduled: () => Promise<unknown>;
   superviseRestart: (kind: "host" | "sidecar") => Promise<void>;
   isQuitting: () => boolean;
@@ -64,10 +57,7 @@ export function createHostRuntime({
   togglePluginLauncher,
   finishTurn,
   toolCancellations,
-  finishApprovedExecution,
   activeTurns,
-  approvedExecutionIdsBySession,
-  claimedExecutionSessions,
   importLegacyScheduled,
   superviseRestart,
   isQuitting,
@@ -94,10 +84,9 @@ export function createHostRuntime({
    * of closing the turn as completed. Nothing is revived or retried — the durable
    * row already ended as aborted inside the replacement host.
    */
-  const settleTurnsInterruptedByHostExit = (skip: ReadonlySet<string>) => {
+  const settleTurnsInterruptedByHostExit = () => {
     const sidecar = runtimeState.sidecar;
     for (const [sessionId, turnId] of [...activeTurns]) {
-      if (skip.has(sessionId)) continue;
       finishTurn(sessionId, "aborted", "TURN_ABORTED", { turnId }).catch((error: unknown) => {
         logger.app("runtime", "warn", "turn finalization failed after host exit", {
           sessionId,
@@ -299,36 +288,21 @@ export function createHostRuntime({
             try {
               let modelKey: string | undefined;
               let thinkingLevel: string | undefined;
-              // Host-core sends the session mode; fall back to a session.get
-              // call when it is missing (legacy callers). The plugin-runtime
-              // uses the mode to enforce plan-safe action restrictions
-              // (ADR 0211).
-              let sessionMode: "agent" | "plan" | "goal" | undefined;
-              const normalizedMode = typeof q.mode === "string" ? q.mode : undefined;
-              if (
-                normalizedMode === "agent" ||
-                normalizedMode === "plan" ||
-                normalizedMode === "goal"
-              ) {
-                sessionMode = normalizedMode;
-              } else if (q.sessionId && runtimeState.host) {
+              // Host-core sends the primary Agent identity; it rides along for
+              // executor context only and gates nothing (open harness, no mode
+              // restrictions). The session read below still supplies the
+              // executor model identity when the caller did not send a mode.
+              const sessionMode = typeof q.mode === "string" ? q.mode : undefined;
+              if (sessionMode === undefined && q.sessionId && runtimeState.host) {
                 try {
                   const detail = await runtimeState.host.call<{
                     session?: {
-                      mode?: string;
                       providerId?: string;
                       modelId?: string;
                       thinkingLevel?: string;
                     };
                   }>("session.get", { id: q.sessionId });
                   const session = detail?.session;
-                  if (
-                    session?.mode === "agent" ||
-                    session?.mode === "plan" ||
-                    session?.mode === "goal"
-                  ) {
-                    sessionMode = session.mode;
-                  }
                   if (session?.providerId && session?.modelId) {
                     modelKey = `${session.providerId}/${session.modelId}`;
                   }
@@ -397,8 +371,6 @@ export function createHostRuntime({
           data: String(error),
         }),
       );
-    } else if (method === "plans.changed") {
-      sendToRenderer(IPC.event.plansChanged, params);
     } else if (method === "todos.changed") {
       sendToRenderer(IPC.event.todosChanged, params);
     } else if (method === "configSync.changed") {
@@ -420,35 +392,7 @@ export function createHostRuntime({
     logger.flushChild("host");
     runtimeState.host = null;
     if (intentional || isQuitting()) return;
-    // Sessions whose interrupted turn the approved-execution branch settles with
-    // its own error code and its own execution record.
-    const settledWithExecution = new Set<string>();
-    for (const [executionId, sessionId] of claimedExecutionSessions) {
-      if (approvedExecutionIdsBySession.get(sessionId) === executionId) {
-        // Captured before the teardown awaits: the turn this interrupted is the
-        // one running now, and it must not be inferred later.
-        const interruptedTurnId = activeTurns.get(sessionId);
-        if (interruptedTurnId) {
-          settledWithExecution.add(sessionId);
-          void finishTurn(sessionId, "aborted", "PLAN_EXECUTION_INTERRUPTED", {
-            turnId: interruptedTurnId,
-          }).catch((error: unknown) => {
-            // Nothing above can await this: the host is already gone. Log it
-            // rather than let the rejection surface as an unhandled one.
-            logger.app("runtime", "warn", "turn finalization failed after host exit", {
-              sessionId,
-              data: String(error),
-            });
-          });
-        }
-      }
-      void finishApprovedExecution(
-        executionId,
-        "interrupted",
-        "PLAN_EXECUTION_INTERRUPTED",
-      );
-    }
-    settleTurnsInterruptedByHostExit(settledWithExecution);
+    settleTurnsInterruptedByHostExit();
     logger.app("runtime", "error", "host-core exited unexpectedly", {
       code: ErrorCodes.HOST_UNAVAILABLE,
       data: { exitCode: code, signal },

@@ -2,7 +2,7 @@
 
 ## 1. Goal
 
-Define the five first-party command palette entries available without plugins.
+Define the three first-party command palette entries available without plugins.
 The same entries are available in the composer `/` menu.
 
 Shortcut: **Cmd/Ctrl + Shift + P** (D014)
@@ -15,7 +15,7 @@ builtin.<domain>.<action>
 
 ## 3. Core builtin catalog
 
-The builtin registry intentionally contains exactly these five commands. Plugin
+The builtin registry intentionally contains exactly these three commands. Plugin
 commands extend the searchable command list dynamically; app navigation,
 project management, settings, plugin management, and diagnostics are not
 builtin command contracts.
@@ -24,13 +24,11 @@ builtin command contracts.
 |---|---|---|---|---|---|
 | `builtin.session.new` | New Task | new, chat, task | Session | low | reuse the latest empty session in the current group or create a durable empty session, then focus the composer |
 | `builtin.agent.compact` | Compact Conversation Context | compact, context, tokens | Session | low | create a model-context checkpoint for the idle active session |
-| `builtin.mode.agent` | Switch to Agent | mode, agent | Session | low | set the idle session mode to Agent |
-| `builtin.mode.plan` | Switch to Plan | mode, plan, planning | Session | low | set the idle session mode to Plan |
-| `builtin.mode.goal` | Switch to Goal | mode, goal, objective, autonomous | Session | low | set the idle session mode to Goal |
+| `builtin.mode.agent` | Switch to Agent | mode, agent | Session | low | reset the idle session's primary Agent to the builtin `agent` (provider, model, and thinking level unchanged); with no active session, set the next-session default (`defaultAgentId`) |
 
 ## 4. Visibility and execution rules
 
-- The five IDs are the complete first-party registry. Removed IDs are not
+- The three IDs are the complete first-party registry. Removed IDs are not
   palette results and are not renderer dispatch cases; plugin commands remain
   independently discoverable.
 - `New Task` uses the current project or temporary group. It selects the
@@ -40,12 +38,15 @@ builtin command contracts.
 - `Compact Conversation Context` is available while the active session is idle;
   an active turn or checkpoint remains busy according to the existing compaction
   contract.
-- Mode commands use the same active-session configuration path as the Composer
-  Agent/Plan/Goal chip. They update an idle session immediately. With no active
-  session, they update the persisted default for the next session; a running
-  session or pending approval is not changed.
-- `SubmitPlan` and `SubmitGoal` are model tools, not palette commands. There is
-  no Chat mode or request-changes alias.
+- `Switch to Agent` uses the same active-session configuration path as the
+  Composer primary-Agent picker. It resets an idle session's `agentId` to the
+  builtin `agent` immediately, leaving provider, model, and thinking level
+  unchanged. With no active session, it updates the persisted `defaultAgentId`
+  for the next session; a running session is not changed. The former
+  `builtin.mode.plan` / `builtin.mode.goal` entries are removed
+  (D670 / ADR 0343) and are not renderer dispatch cases.
+- The `SubmitPlan` and `SubmitGoal` model tools no longer exist
+  (D670 / ADR 0343). There is no Chat mode or request-changes alias.
 - The former app/project/settings/plugin/log commands remain available through
   their dedicated surfaces where applicable, but are not part of the command
   palette or the composer builtin namespace.
@@ -62,14 +63,16 @@ type CommandExecutionResult =
 
 ## 6. Acceptance
 
-1. The builtin registry contains exactly five unique, prefixed IDs.
+1. The builtin registry contains exactly three unique, prefixed IDs.
 2. Palette search matches each title and keyword set.
-3. Mode switch commands update the idle session mode immediately; Plan, Goal,
-   and Agent refer to the same pi Agent.
+3. The Switch-to-Agent command resets an idle session's `agentId` to the
+   builtin `agent` immediately (or the next-session default with no active
+   session); there are no Plan/Goal commands.
 4. Compact works while idle and returns `AGENT_BUSY` during an active
    turn/checkpoint.
-5. Removed IDs and the legacy `newChat`, `openProject`, and `openSettings`
-   dispatch aliases do not appear in the registry or renderer switch.
+5. Removed IDs (`builtin.mode.plan`, `builtin.mode.goal`) and the legacy
+   `newChat`, `openProject`, and `openSettings` dispatch aliases do not appear
+   in the registry or renderer switch.
 
 ## 7. Composer slash aliases (D123, ADR 0024, ADR 0106)
 
@@ -82,21 +85,19 @@ in the same registry that feeds palette search
 | `/new` | `builtin.session.new` |
 | `/compact` | `builtin.agent.compact` |
 | `/agent-mode` | `builtin.mode.agent` |
-| `/plan-mode` | `builtin.mode.plan` |
-| `/goal-mode` | `builtin.mode.goal` |
 
 Aliases share one namespace with template and plugin command names; builtin
 aliases win collisions, then project templates, then user templates, then
 plugin commands. Selecting an alias inserts `/alias `; sending `/new` or
 `/compact` alone executes locally without creating an empty prompt. The
-Agent/Plan/Goal aliases also support a prompt body:
-`/agent-mode <prompt>`, `/plan-mode <prompt>`, or `/goal-mode <prompt>` switches
-the idle session (or the next-session default) and sends `<prompt>` through the
-normal prompt path. A mode alias sent with no body remains a local mode switch.
+`/agent-mode` alias also supports a prompt body: `/agent-mode <prompt>` resets
+the idle session's primary Agent to the builtin `agent` (or the next-session
+default) and sends `<prompt>` through the normal prompt path. An alias sent
+with no body remains a local switch without creating an empty transcript turn.
 The prompt body remains the visible user turn; a failed dispatch does not clear
-the composer draft. Former builtin aliases are no longer resolved and are
-handled as ordinary unknown slash text unless supplied by another command
-source.
+the composer draft. Former builtin aliases (`/plan-mode`, `/goal-mode`) are no
+longer resolved and are handled as ordinary unknown slash text unless supplied
+by another command source.
 
 When a command completes, it clears only the submitted draft if that draft has
 not been edited since submission. Any newer edit remains—even if the user

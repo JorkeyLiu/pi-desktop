@@ -241,8 +241,6 @@ const CONTROL_OPERATION_SPECS: OperationSpec[] = [
   spec("scheduledList", "scheduled/list", "List scheduled tasks.", "read", []),
   spec("toolResolvePermission", "tool/resolvePermission", "Resolve a pending tool permission request.", "dangerous", ["resolution"]),
   spec("askToolResolve", "agent/askTool/resolve", "Answer an Agent question.", "dangerous", ["resolution"]),
-  spec("plansPending", "plans/pending", "List pending Plan or Goal approvals.", "read", ["input"]),
-  spec("plansResolve", "plans/resolve", "Approve or reject a Plan or Goal checkpoint.", "dangerous", ["resolution"]),
   spec("pluginList", "plugin/list", "List installed plugins.", "read", []),
   spec("pluginSettingsGet", "plugin/settings/get", "Read plugin setting definitions.", "read", ["input"]),
   spec("pluginViews", "plugin/views", "List plugin-contributed views.", "read", []),
@@ -400,32 +398,6 @@ const CORE_TOOL_SPECS = [
     objectSchema({ sessionId: stringSchema("Target session id.") }, ["sessionId"]),
     "agent/compact",
     (input) => [input],
-  ),
-  coreTool(
-    "pi_plans_pending",
-    "List pending Plan or Goal approvals.",
-    objectSchema({ sessionId: stringSchema() }),
-    "plans/pending",
-    (input) => [input],
-  ),
-  coreTool(
-    "pi_plans_resolve",
-    "Approve or reject a Plan or Goal checkpoint.",
-    objectSchema({
-      proposalId: stringSchema("Proposal id."),
-      sessionId: stringSchema("Session id."),
-      turnId: stringSchema("Turn id."),
-      toolCallId: stringSchema("Plan tool-call id."),
-      action: { type: "string", enum: ["approve", "reject"] },
-      version: { type: "integer" },
-      targetPermissionMode: { type: "string", enum: ["ask", "accept-edits", "auto"] },
-      confirm: booleanSchema("Required acknowledgement for approval or rejection."),
-    }, ["proposalId", "sessionId", "turnId", "toolCallId", "action", "confirm"]),
-    "plans/resolve",
-    (input) => {
-      const { confirm: _confirm, ...resolution } = input;
-      return [resolution];
-    },
   ),
   coreTool("pi_workspace_diff", "Read the active workspace diff.", objectSchema({}), "workspace/diff", () => []),
   coreTool(
@@ -748,7 +720,7 @@ export function mcpControlRendererEvent(
   if (operation.id === "project/clear") {
     return { reason: "mcp.project", projectPath: null };
   }
-  if (SESSION_MUTATION_IDS.has(operation.id) || operation.id === "plans/resolve") {
+  if (SESSION_MUTATION_IDS.has(operation.id)) {
     return { reason: "mcp.session" };
   }
   return null;

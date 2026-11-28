@@ -22,7 +22,6 @@ export type ComposerStatusProps = {
   moveQueuedPrompt: (id: string, direction: QueuedPromptDirection) => Promise<void>;
   editQueuedPrompt: (id: string) => void;
   sendQueuedNow: (id: string) => Promise<void>;
-  approvalPending: boolean;
   droppedDirectories: ComposerDropItem[];
   openDroppedFolderAsProject: () => Promise<void>;
   insertDroppedDirectoryPaths: () => void;
@@ -37,7 +36,6 @@ export function ComposerStatus({
   moveQueuedPrompt,
   editQueuedPrompt,
   sendQueuedNow,
-  approvalPending,
   droppedDirectories,
   openDroppedFolderAsProject,
   insertDroppedDirectoryPaths,
@@ -59,7 +57,7 @@ export function ComposerStatus({
             const promoted = isPromotedQueuedPrompt(item);
             const pending = isPendingQueuedPrompt(item);
             const actionsLocked = promoted || pending;
-            const sendNowLocked = approvalPending || actionsLocked;
+            const sendNowLocked = actionsLocked;
             // Pending rows have no Host id. Promoted rows keep their order,
             // but remain cancellable until the Host starts delivery.
             const actionLabel = (action: string) =>

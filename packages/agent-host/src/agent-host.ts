@@ -1221,7 +1221,6 @@ export class AgentHost {
     } else if (state.status === "running" || state.status === "waiting_permission") {
       state.status = "idle";
     }
-    if (status.planningState) state.planningState = status.planningState;
   }
 
   private emit(

@@ -268,7 +268,7 @@ test("native, remote, and unknown sessions never read the desktop queue", async 
   assert.deepEqual(h.get().pendingPermissions, {});
 });
 
-test("a session selection and the plan batch both call the restore", async () => {
+test("session selection and the card batch restore only interactive cards", async () => {
   const { readFile } = await import("node:fs/promises");
   const read = (relative) => readFile(new URL(relative, import.meta.url), "utf8");
   const [sessionSlice, coordination, appState] = await Promise.all([
@@ -281,12 +281,12 @@ test("a session selection and the plan batch both call the restore", async () =>
     appState,
     /restorePendingInteractive: \(sessionId: string\) => Promise<void>;/,
   );
-  // The plan batch after the session list loads restores both.
-  assert.match(
-    sessionSlice,
-    /await get\(\)\.restorePendingPlan\(sessionId\);\n(?:.*\n)*?\s*await get\(\)\.restorePendingInteractive\(sessionId\);/,
-  );
-  // Opening a session, and the same place session-coordination restores plans.
-  assert.match(sessionSlice, /void get\(\)\.restorePendingPlan\(id\);\n(?:.*\n)*?\s*void get\(\)\.restorePendingInteractive\(id\);/);
+  // The card batch after the session list loads restores interactive cards only.
+  assert.match(sessionSlice, /refreshInteractiveCards: async \(\) => \{/);
+  assert.match(sessionSlice, /await get\(\)\.restorePendingInteractive\(sessionId\);/);
+  assert.doesNotMatch(sessionSlice, /await get\(\)\.restorePendingPlan\(sessionId\);/);
+  // Opening a session restores interactive cards without the plan batch.
+  assert.match(sessionSlice, /void get\(\)\.restorePendingInteractive\(id\);/);
+  assert.doesNotMatch(sessionSlice, /void get\(\)\.restorePendingPlan\(id\);/);
   assert.match(coordination, /void get\(\)\.restorePendingPlan\(summary\.id\);\n\s*void get\(\)\.restorePendingInteractive\(summary\.id\);/);
 });

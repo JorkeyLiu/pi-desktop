@@ -15,11 +15,17 @@ const coreIds = [
   "builtin.session.new",
   "builtin.agent.compact",
   "builtin.mode.agent",
-  "builtin.mode.plan",
-  "builtin.mode.goal",
 ];
 
-const coreAliases = ["new", "compact", "agent-mode", "plan-mode", "goal-mode"];
+const coreAliases = ["new", "compact", "agent-mode"];
+
+// Plan/Goal operating modes are removed: a primary Agent is only a
+// user-owned Markdown persona prompt, so the mode-switch commands and their
+// composer slash aliases must not exist in the registry or dispatch. Spec
+// documents are owned by another workstream and keep their own history.
+const removedModeIds = ["builtin.mode.plan", "builtin.mode.goal"];
+
+const removedModeAliases = ["plan-mode", "goal-mode"];
 
 const removedIds = [
   "builtin.session.delete",
@@ -38,7 +44,7 @@ const removedIds = [
   "builtin.app.toggleDevtools",
 ];
 
-test("builtin registry exposes exactly the five core commands and aliases", () => {
+test("builtin registry exposes exactly the three core commands and aliases", () => {
   const ids = [...registry.matchAll(/\bid: "([^"]+)"/g)].map((match) => match[1]);
   const aliases = [...registry.matchAll(/slash: "([^"]+)"/g)].map((match) => match[1]);
 
@@ -61,6 +67,13 @@ test("builtin registry exposes exactly the five core commands and aliases", () =
     assert.doesNotMatch(specEn, pattern);
     assert.doesNotMatch(specZh, pattern);
   }
+  for (const id of removedModeIds) {
+    assert.doesNotMatch(registry, new RegExp(`\\bid: "${id}"`));
+    assert.doesNotMatch(dispatch, new RegExp(`case "${id}"`));
+  }
+  for (const alias of removedModeAliases) {
+    assert.doesNotMatch(registry, new RegExp(`slash: "${alias}"`));
+  }
 });
 
 test("renderer dispatch keeps only core cases and drops legacy aliases", () => {
@@ -68,6 +81,9 @@ test("renderer dispatch keeps only core cases and drops legacy aliases", () => {
     assert.match(dispatch, new RegExp(`case "${id}"`));
   }
   for (const id of removedIds) {
+    assert.doesNotMatch(dispatch, new RegExp(`case "${id}"`));
+  }
+  for (const id of removedModeIds) {
     assert.doesNotMatch(dispatch, new RegExp(`case "${id}"`));
   }
   assert.doesNotMatch(dispatch, /builtin\.(newChat|openProject|openSettings)/);

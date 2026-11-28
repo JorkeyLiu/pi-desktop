@@ -23,7 +23,6 @@ import {
   type AgentEventEnvelope,
   type CloseBehavior,
   type KeybindingOverrides,
-  type PlanExecutionFinishStatus,
   type SessionThinkingLevel,
 } from "@pi-desktop/shared";
 import { AgentExtensionBridge } from "./agent-extensions";
@@ -51,7 +50,6 @@ import { InflightCheckpointer } from "@pi-desktop/host-runtime";
 import { withGitBranch } from "./workspace-git";
 import { hasSingleInstanceLock, isDevelopmentBuild } from "./installation";
 import { getStorageBootstrap } from "./storage/bootstrap";
-import { createPlanUiProbe } from "./plan-ui-probe";
 import { registerIpcHandlers } from "./ipc/register";
 import { createVoiceService } from "./voice-service";
 import { MicrophoneLeaseRegistry } from "./live-voice/microphone-lease";
@@ -102,7 +100,6 @@ const {
   runtimeState,
   applicationLifecycleState,
   applicationAppearanceState,
-  planRuntimeState,
   startupState,
   shutdownState,
   windowsAllowedToClose,
@@ -594,26 +591,6 @@ const {
 
 /** sessionId → open host turn id, for turn bookkeeping across agent events. */
 const activeTurns = new Map<string, string>();
-/** Plan submission turns end without a task-complete notification. */
-const planSubmissionTurnIds = new Set<string>();
-/** sessionId → host execution id for an approved plan currently dispatched. */
-const approvedExecutionIdsBySession = new Map<string, string>();
-/** executionId → durable execution turn identity. */
-const approvedExecutionTurns = new Map<
-  string,
-  { sessionId: string; turnId: string }
->();
-/** Claimed executions remain tracked even before their durable turn exists. */
-const claimedExecutionSessions = new Map<string, string>();
-/** Click/start deduplication for approved plan execution. */
-const dispatchingApprovedExecutions = new Set<string>();
-const startedApprovedExecutions = new Set<string>();
-const finishedApprovedExecutions = new Set<string>();
-const pendingExecutionFinishes = new Map<
-  string,
-  { status: PlanExecutionFinishStatus; errorCode?: string }
->();
-const inFlightExecutionFinishes = new Set<string>();
 /** sessionId → scheduled task_run id awaiting completion. */
 const scheduledRunsBySession = new Map<string, string>();
 /** Preserve tool metadata until the result is persisted at tool_end. Subagent
@@ -641,7 +618,6 @@ const {
   acquireSessionOperation,
   addActiveTurnUsage,
   activeToolCallKey,
-  planSubmissionTurnKey,
   lockAbortReason,
   isTurnDispatchable,
   isSessionBusy,
@@ -669,12 +645,6 @@ const superviseRestart = (kind: "host" | "sidecar"): Promise<void> => {
   return runtimeLifecycle.superviseRestart(kind);
 };
 
-const planUiProbe = createPlanUiProbe({
-  getHost,
-  getSidecar,
-  logger,
-});
-
 let emitAgentEvent: (envelope: AgentEventEnvelope) => void = () => undefined;
 
 const sessionCollaboration = createSessionCollaborationService({
@@ -694,34 +664,18 @@ const sessionCollaboration = createSessionCollaborationService({
 
 const planRuntime = createPlanRuntime({
   runtimeState,
-  planState: planRuntimeState,
   logger,
   sendToRenderer,
   coordination: sessionCoordination,
   scheduledRunsBySession,
   activeToolCalls,
-  planSubmissionTurnIds,
-  approvedExecutionIdsBySession,
-  claimedExecutionSessions,
-  approvedExecutionTurns,
-  startedApprovedExecutions,
-  finishedApprovedExecutions,
-  dispatchingApprovedExecutions,
-  inFlightExecutionFinishes,
-  pendingExecutionFinishes,
   announceTurnEnded,
   emitAgentEvent: (envelope) => emitAgentEvent(envelope),
-  acquireSessionOperation,
-  resolveAgentRuntimeLaunch,
   isQuitting: () => mainState.quitting,
   onTurnSettled: sessionCollaboration.settle,
 });
 const {
   finishTurn,
-  finishApprovedExecution,
-  dispatchApprovedPlan,
-  drainApprovedPlanExecutions,
-  dispatchExecutionForProposal,
 } = planRuntime;
 
 const eventPersistence = createEventPersistence({
@@ -730,18 +684,12 @@ const eventPersistence = createEventPersistence({
   activeTurns,
   activeToolCalls,
   activeToolCallKey,
-  approvedExecutionIdsBySession,
-  approvedExecutionTurns,
-  pendingExecutionFinishes,
-  planSubmissionTurnIds,
-  planSubmissionTurnKey,
   inflightCheckpointer,
   persistenceOutbox,
   addActiveTurnUsage,
   logger,
   finishTurn,
   isStaleTerminalEvent,
-  finishApprovedExecution,
   emitAgentEvent: (envelope) => emitAgentEvent(envelope),
 });
 const { persistAgentEvent } = eventPersistence;
@@ -753,12 +701,9 @@ const sidecarRuntime = createSidecarRuntime({
   sendToRenderer,
   persistAgentEvent,
   activeTurns,
-  approvedExecutionIdsBySession,
-  claimedExecutionSessions,
   inflightCheckpointer,
   finishTurn,
   isStaleTerminalEvent,
-  finishApprovedExecution,
   superviseRestart,
   isQuitting: () => mainState.quitting,
   dataDir,
@@ -795,10 +740,7 @@ const { startHost } = createHostRuntime({
   togglePluginLauncher,
   finishTurn,
   toolCancellations,
-  finishApprovedExecution,
   activeTurns,
-  approvedExecutionIdsBySession,
-  claimedExecutionSessions,
   importLegacyScheduled,
   superviseRestart,
   isQuitting: () => mainState.quitting,
@@ -812,7 +754,6 @@ runtimeLifecycle = createRuntimeLifecycle({
   sendToRenderer,
   startHost,
   startSidecar,
-  drainApprovedPlanExecutions,
   applyNetworkProxyFromAppSettings,
   plugins,
   setCurrentWorkspacePath,
@@ -941,14 +882,9 @@ function registerIpc() {
     setCurrentWorkspacePath,
     withGitBranch,
     activeTurnUsages,
-    approvedExecutionIdsBySession,
-    claimedExecutionSessions,
     resolveAgentRuntimeLaunch,
     finishTurn,
     lockAbortReason,
-    finishApprovedExecution,
-    dispatchApprovedPlan,
-    dispatchExecutionForProposal,
     emitAgentEvent,
     userMcp,
     mcpOAuth,
@@ -1034,7 +970,6 @@ registerApplicationStartup({
   prewarmPluginLauncher,
   registerIpc,
   bootBackends,
-  planUiProbe,
   applyApplicationMenuSettings,
   applyDeveloperMode,
   applyPreventScreenSleep,

@@ -1,6 +1,5 @@
 import type {
   ModelInfo,
-  Mode,
   PermissionMode,
   ProviderPublic,
   SessionThinkingLevel,
@@ -31,13 +30,6 @@ export const PLACEHOLDER_KEYS = {
   ],
 } as const;
 
-export const MODE_CYCLE: readonly Mode[] = ["agent", "plan", "goal"];
-
-export const MODE_LABEL_KEYS: Record<Mode, string> = {
-  agent: "settings.modeAgent",
-  plan: "settings.modePlan",
-  goal: "settings.modeGoal",
-};
 
 export { PERMISSION_MODE_I18N_KEYS } from "../../../lib/permission-mode-labels.ts";
 
@@ -67,11 +59,6 @@ export type ComposerFileReference = {
   plugin?: ComposerPluginPart;
 };
 
-
-export function nextMode(mode: Mode): Mode {
-  const index = MODE_CYCLE.indexOf(mode);
-  return MODE_CYCLE[(index + 1) % MODE_CYCLE.length] ?? "agent";
-}
 
 export function isThinkingLevel(value: unknown): value is SessionThinkingLevel {
   return isSessionThinkingLevel(value);

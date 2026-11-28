@@ -16,7 +16,6 @@ import type {
   ApplicationAppearanceState,
   ApplicationLifecycleState,
 } from "./app-lifecycle";
-import type { PlanRuntimeState } from "../runtime/plans";
 import type { StartupState } from "./startup";
 import type { ShutdownState } from "./shutdown";
 import type { HostProcess } from "../host-process";
@@ -85,7 +84,6 @@ export class MainProcessState {
   appThemePreference = "system";
   broadcastAppearanceSignature = "";
 
-  approvedExecutionDrain: Promise<void> | null = null;
   notificationViewingSessionId: string | null = null;
   readonly windowsAllowedToClose = new WeakSet<BrowserWindow>();
 
@@ -94,7 +92,6 @@ export class MainProcessState {
   readonly runtimeState: RuntimeState;
   readonly applicationLifecycleState: ApplicationLifecycleState;
   readonly applicationAppearanceState: ApplicationAppearanceState;
-  readonly planRuntimeState: PlanRuntimeState;
   readonly startupState: StartupState;
   readonly shutdownState: ShutdownState;
 
@@ -333,14 +330,6 @@ export class MainProcessState {
       },
     };
 
-    this.planRuntimeState = {
-      get approvedExecutionDrain() {
-        return self.approvedExecutionDrain;
-      },
-      set approvedExecutionDrain(value) {
-        self.approvedExecutionDrain = value;
-      },
-    };
 
     this.startupState = {
       get applicationBooted() {

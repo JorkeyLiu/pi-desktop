@@ -8,17 +8,18 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type {
-  Mode,
   PermissionMode,
+  PrimaryAgentId,
 } from "@pi-desktop/shared";
 import {
+  BUILTIN_PRIMARY_AGENT_ID,
   imageGenerationBindings,
   isImageGenerationModel,
+  normalizeAgentId,
   normalizeLargePasteThreshold,
 } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
 import { latestTurnContextInspector } from "../lib/latest-turn-context";
-import { isActivePlanExecution } from "../lib/plan-mode-state";
 import { headAsk, queuedAskCount } from "../lib/pending-asks";
 import type { QueuedPrompt } from "../lib/queued-prompts";
 import { composerModelDisplayName, sameComposerModelId } from "../lib/composer-models";
@@ -28,7 +29,6 @@ import {
 import { resolveModelThinkingLevel } from "../lib/model-thinking-preferences";
 import { ComposerAutocomplete } from "./ComposerAutocomplete";
 import { AskToolCard } from "./AskToolCard";
-import { PlanApprovalBar } from "./PlanApprovalBar";
 import { SubagentDock } from "./SubagentDock";
 import {
   PLACEHOLDER_KEYS,
@@ -80,9 +80,6 @@ export function Composer({
   const sendQueuedNow = useAppStore((s) => s.sendQueuedNow);
   const abort = useAppStore((s) => s.abort);
   const isRunning = useAppStore((s) => s.isRunning);
-  const planningState = useAppStore((s) =>
-    s.activeSessionId ? s.planningStates[s.activeSessionId] : undefined,
-  );
   const settings = useAppStore((s) => s.settings);
   const plugins = useAppStore((s) => s.plugins);
   const imageGenerationCandidates = useMemo(
@@ -133,9 +130,6 @@ export function Composer({
   const showToast = useAppStore((s) => s.showToast);
   const composerPrefill = useAppStore((s) => s.composerPrefill);
   const clearComposerPrefill = useAppStore((s) => s.clearComposerPrefill);
-  const planCheckpoint = useAppStore((s) =>
-    s.activeSessionId ? s.planCheckpoints[s.activeSessionId] : undefined,
-  );
   const pendingAsk = useAppStore((s) =>
     headAsk(s.pendingAsks, s.activeSessionId),
   );
@@ -168,7 +162,7 @@ export function Composer({
     prefill,
     t,
     invalidateComposerTransforms,
-    inputBlocked: planCheckpoint?.status === "pending" || nativeInputBlocked,
+    inputBlocked: nativeInputBlocked,
   });
   const {
     ref,
@@ -204,12 +198,11 @@ export function Composer({
     draft,
   });
 
-  const approvalPending = planCheckpoint?.status === "pending";
   const largePasteThreshold = normalizeLargePasteThreshold(
     settings?.largePasteThreshold,
   );
   const attachments = useComposerAttachments({
-    inputBlocked: approvalPending || nativeSession,
+    inputBlocked: nativeSession,
     attachmentsAllowed,
     activeSessionId,
     draftKey,
@@ -242,11 +235,10 @@ export function Composer({
     draft: { ref, fileReferencesRef: draft.fileReferencesRef },
     activeSessionId,
   });
-  const executionActive = isActivePlanExecution(planCheckpoint);
-  const runActive = isRunning || executionActive;
-  const inputBlocked = approvalPending || pasting || nativeInputBlocked;
-  const controlsBlocked = approvalPending || nativeSession || !sessionAllows(capabilitySession, "canConfigureModel");
-  const sendBlocked = approvalPending || pasting || nativeInputBlocked;
+  const runActive = isRunning;
+  const inputBlocked = pasting || nativeInputBlocked;
+  const controlsBlocked = nativeSession || !sessionAllows(capabilitySession, "canConfigureModel");
+  const sendBlocked = pasting || nativeInputBlocked;
   // Edit returns one queued row to the composer. The row is removed and its
   // captured draft becomes the input, so the input must be empty first: the
   // live read is the only current source (the draft cache is not per keystroke).
@@ -267,13 +259,9 @@ export function Composer({
 
   const activeSession = sessions.find((session) => session.id === activeSessionId);
   const draftConfiguration = useAppStore((s) => s.draftConfiguration);
-  const mode: Mode = activeSession
-    ? activeSession.mode
-    : (draftConfiguration?.mode ?? settings?.defaultMode ?? "agent");
-  const planningLive =
-    isRunning &&
-    planningState === "planning" &&
-    (mode === "plan" || mode === "goal");
+  const agentId: PrimaryAgentId = normalizeAgentId(
+    activeSession?.agentId ?? draftConfiguration?.agentId ?? settings?.defaultAgentId ?? BUILTIN_PRIMARY_AGENT_ID,
+  );
   // Permission mode (D115/D132): inherited sessions still resolve through the
   // global setting, but the composer presents only the effective mode.
   const globalPermissionMode: PermissionMode =
@@ -285,12 +273,10 @@ export function Composer({
     : isPermissionMode(draftConfiguration?.permissionMode)
       ? draftConfiguration.permissionMode
       : "inherit";
-  const effectivePermissionMode: Exclude<PermissionMode, "inherit"> =
+  const composerPermissionMode: Exclude<PermissionMode, "inherit"> =
     sessionPermissionMode === "inherit"
       ? (globalPermissionMode as Exclude<PermissionMode, "inherit">)
       : sessionPermissionMode;
-  const composerPermissionMode: Exclude<PermissionMode, "inherit"> =
-    mode === "goal" ? "auto" : effectivePermissionMode;
   const recentModels = useAppStore((s) => s.recentModels);
   const selectedModel = remoteSession ? { providerId: activeSession?.providerId, modelId: activeSession?.modelId } : inheritedSessionModelBinding({
     draft: activeSession ?? draftConfiguration,
@@ -345,7 +331,7 @@ export function Composer({
     : t("chat.model");
   const modelMenu = useComposerModelMenu({
     configureActiveSession,
-    mode,
+    agentId,
     activeSessionId,
     provider,
     modelId,
@@ -476,9 +462,6 @@ export function Composer({
     >
       <div className="composer-stack">
         {activeSessionId ? <SubagentDock sessionId={activeSessionId} /> : null}
-        {planCheckpoint?.status === "pending" ? (
-          <PlanApprovalBar proposal={planCheckpoint} />
-        ) : null}
         {pendingAsk ? (
           <AskToolCard key={pendingAsk.requestId} request={pendingAsk} queued={queuedAsks} />
         ) : null}
@@ -494,7 +477,6 @@ export function Composer({
           moveQueuedPrompt={moveQueuedPrompt}
           editQueuedPrompt={handleEditQueuedPrompt}
           sendQueuedNow={sendQueuedNow}
-          approvalPending={approvalPending}
           droppedDirectories={droppedDirectories}
           openDroppedFolderAsProject={openDroppedFolderAsProject}
           insertDroppedDirectoryPaths={insertDroppedDirectoryPaths}
@@ -554,8 +536,8 @@ export function Composer({
           />
           <ComposerToolbar
             t={t}
-            mode={mode}
-            planningLive={planningLive}
+            agentId={agentId}
+            projectPath={workspacePath || undefined}
             providerId={provider?.id}
             modelId={modelId}
             thinkingLevel={thinkingLevel}

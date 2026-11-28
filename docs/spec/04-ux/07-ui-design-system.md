@@ -1020,8 +1020,7 @@ and image-only or whitespace-plus-image pastes keep their reference tokens.
 
 The composer renders only controls connected to the active pi session:
 
-- Agent / Plan / Goal updates the durable session mode and changes the next pi
-  toolset. Plan and Goal are contract states of the same Agent.
+- The primary-Agent chip selects the session's primary Agent (builtin `agent` default or a user-defined persona) under one open harness. *(Historical — D670 / ADR 0343: Agent / Plan / Goal updated the durable session mode; Plan and Goal were contract states of the same Agent.)*
 - The model trigger shows only the active model ID. Its menu selects a
   configured provider/default-model pair for the active session and links to
   Agent.
@@ -1055,17 +1054,9 @@ The composer renders only controls connected to the active pi session:
   Settings can explicitly configure a level for an unknown or proxied model.
   Unknown models do not gain reasoning automatically. Changing provider clamps
   or resets the durable session value before the next turn.
-- The left-of-input Composer Agent/Plan/Goal chip is the sole active-session mode
-  control and cycles Agent → Plan → Goal → Agent. The Composer-right combined
-  chip owns model and reasoning changes; the top bar has no duplicate mode or
-  model control. The combined Composer picker closes and is disabled while an active
-  `pending` Plan or Goal approval exists;
-  terminal proposal snapshots do not disable it. The approval selector remembers
-  the last selected mode on this device and uses it for the next pending proposal.
-  Live Host events update the latest checkpoint or
-  execution status retained for the current renderer lifetime. A renderer
-  reload rehydrates only a pending row through `plans.pending`; terminal cards
-  are not restored.
+- The left-of-input Composer primary-Agent chip selects the session's primary Agent. The Composer-right combined
+  chip owns model and reasoning changes; the top bar has no duplicate agent or
+  model control. *(Historical — D670 / ADR 0343: the chip cycled Agent → Plan → Goal → Agent; the picker disabled while a `pending` Plan/Goal approval existed; the approval selector remembered the last permission mode; reload rehydrated pending rows through `plans.pending`.)*
 
 ## 8.3 Global plugin launcher
 
@@ -1088,7 +1079,7 @@ device storage and shows an empty query in most-recently-used order; a typed
 query still ranks relevance first and uses recency only as a tiebreaker.
 - Local and branch context are non-interactive status labels; the project name
   remains an action because it opens the project picker.
-- Runtime chip labels (Agent/Plan/Goal, Thinking, permission mode, model ID) use
+- Runtime chip labels (primary Agent, Thinking, permission mode, model ID) use
   `--text-sm` with `--leading-compact` inside the 28px hit target. They must not
   use `leading-none` with overflow clipping: descenders on glyphs such as
   `g`/`y`/`p` stay fully visible. Long model IDs still truncate horizontally via

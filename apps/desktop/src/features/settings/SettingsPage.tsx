@@ -29,7 +29,7 @@ import {
   IconSliders,
   IconCloudDown,
 } from "../../components/icons";
-import { Badge, Button, cx, SegmentedControl, SettingsToggle } from "../../components/ui";
+import { Badge, Button, cx, SettingsToggle } from "../../components/ui";
 import { ModelConfigPage } from "../../components/settings/ModelConfigPage";
 import { KeyboardShortcutsSection } from "../../components/settings/KeyboardShortcutsSection";
 import { FontFamilyRow } from "../../components/settings/FontFamilyRow";
@@ -42,7 +42,8 @@ import { NetworkProxySection } from "../../components/settings/NetworkProxySecti
 import { ProjectsPage } from "../../pages/ProjectsPage";
 import { AgentSkillsPage } from "../../components/settings/AgentSkillsPage";
 import { AgentMcpPage } from "../../components/settings/AgentMcpPage";
-import { AgentSubagentsPage } from "../../components/settings/AgentSubagentsPage";
+import { AgentAgentsPage } from "../../components/settings/AgentAgentsPage";
+import { DefaultAgentRow } from "../../components/settings/DefaultAgentRow";
 import { RemoteHostsPage } from "../../components/settings/RemoteHostsPage";
 import { VoiceSettingsSection } from "./voice/VoiceSettingsSection";
 import {
@@ -229,7 +230,7 @@ export function SettingsPage() {
       agent: <IconBot size={14} />,
       skills: <IconBookOpen size={14} />,
       mcp: <IconServer size={14} />,
-      subagents: <IconBot size={14} />,
+      agents: <IconBot size={14} />,
       projects: <IconArchive size={14} />,
       sync: <IconCloudDown size={14} />,
       remoteHosts: <IconGlobe size={14} />,
@@ -429,19 +430,7 @@ export function SettingsPage() {
               </SettingsCard>
 
               <SettingsCard title={t("settings.defaultsTitle")}>
-                <SettingsRow title={t("settings.mode")} description={t("settings.modeDesc")}>
-                  <SegmentedControl
-                    value={settings.defaultMode ?? "agent"}
-                    onChange={(value) => void saveSettings({ defaultMode: value })}
-                    options={[
-                      { value: "agent", label: t("settings.modeAgent") },
-                      { value: "plan", label: t("settings.modePlan") },
-                      { value: "goal", label: t("settings.modeGoal") },
-                    ]}
-                    label={t("settings.mode")}
-                    role="group"
-                  />
-                </SettingsRow>
+                <DefaultAgentRow settings={settings} saveSettings={saveSettings} />
                 <CommandShellRow settings={settings} saveSettings={saveSettings} />
                 <LinkOpenTargetRow settings={settings} saveSettings={saveSettings} />
                 <ThinkingDisplayModeRow settings={settings} saveSettings={saveSettings} />
@@ -498,7 +487,7 @@ export function SettingsPage() {
 
           {tab === "mcp" && <AgentMcpPage />}
 
-          {tab === "subagents" && <AgentSubagentsPage />}
+          {tab === "agents" && <AgentAgentsPage />}
 
           {tab === "instructions" && <AgentInstructionsSection />}
 

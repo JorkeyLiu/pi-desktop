@@ -1,5 +1,5 @@
 import { expandMcpInvocation } from "../composer-mcp";
-import { IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AskToolResolution, type GlobalPermissionMode, type MessageUsage, type PendingInteractiveRequests, type PlanExecutionFinishStatus, type PlanResolutionResult, type PlanResolveRequest, type VoiceOrigin } from "@pi-desktop/shared";
+import { IPC, ErrorCodes, compactionRecordId, findSkillMentions, isRpcTimeoutError, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AskToolResolution, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { expandSlashInvocation, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import {
@@ -12,7 +12,7 @@ import {
   type PreparedSubagentAttachment,
 } from "../prompt-attachments";
 import { resolveSessionReferences } from "../session-references";
-import { executionFromResponse, resolveSessionMessageInput } from "@pi-desktop/host-runtime";
+import { resolveSessionMessageInput } from "@pi-desktop/host-runtime";
 import type { AgentExtensionBridge } from "../agent-extensions";
 import type { AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
@@ -36,8 +36,6 @@ export type AgentIpcDependencies = {
   /** Whether the named turn can still start or steer host work. */
   isTurnDispatchable: (sessionId: string, turnId: string | null | undefined) => boolean;
   activeTurnUsages: Map<string, MessageUsage>;
-  approvedExecutionIdsBySession: Map<string, string>;
-  claimedExecutionSessions: Map<string, string>;
   resolveAgentRuntimeLaunch: (...args: any[]) => Promise<any>;
   acquireSessionOperation: (sessionId: string) => Promise<() => void>;
   finishTurn: FinishTurn;
@@ -47,9 +45,6 @@ export type AgentIpcDependencies = {
    * completion. A session without a live turn locks nothing.
    */
   lockAbortReason: (sessionId: string, turnId: string | null | undefined) => void;
-  finishApprovedExecution: (executionId: string, status: PlanExecutionFinishStatus, errorCode?: string) => Promise<void>;
-  dispatchApprovedPlan: (execution: unknown) => Promise<void>;
-  dispatchExecutionForProposal: (proposalId: string) => Promise<void>;
   emitAgentEvent: (envelope: AgentEventEnvelope) => void;
   setNotificationViewingSessionId: (sessionId: string | null) => void;
   optionalWorkspaceRoot: () => Promise<string | null>;
@@ -154,15 +149,10 @@ export function registerAgentIpc({
   activeTurns,
   isTurnDispatchable,
   activeTurnUsages,
-  approvedExecutionIdsBySession,
-  claimedExecutionSessions,
   resolveAgentRuntimeLaunch,
   acquireSessionOperation,
   finishTurn,
   lockAbortReason,
-  finishApprovedExecution,
-  dispatchApprovedPlan,
-  dispatchExecutionForProposal,
   emitAgentEvent,
   setNotificationViewingSessionId,
   optionalWorkspaceRoot,
@@ -900,11 +890,6 @@ export function registerAgentIpc({
     // while, and a terminal event arriving in that window must not settle the
     // turn as completed.
     lockAbortReason(req.sessionId, abortedTurnId);
-    const executionId =
-      approvedExecutionIdsBySession.get(req.sessionId) ??
-      [...claimedExecutionSessions].find(
-        ([, sessionId]) => sessionId === req.sessionId,
-      )?.[0];
     let result: unknown;
     try {
       // An open extension prompt resolves with its abort value (spec 16 §9).
@@ -921,13 +906,6 @@ export function registerAgentIpc({
         await finishTurn(req.sessionId, "aborted", "TURN_ABORTED", {
           turnId: abortedTurnId,
         });
-      }
-      if (executionId) {
-        await finishApprovedExecution(
-          executionId,
-          "interrupted",
-          "PLAN_EXECUTION_INTERRUPTED",
-        );
       }
     }
     return result;
@@ -1059,68 +1037,6 @@ export function registerAgentIpc({
     if (sessionId.startsWith("native-pi:")) return empty;
     const bridge = getAgentHostBridge();
     return bridge ? bridge.pendingInteractiveRequests(sessionId) : empty;
-  });
-
-  handle(IPC.invoke.plansPending, async (input: { sessionId?: string } = {}) => {
-    if (!host) throw new Error("host unavailable");
-    return host.call("plans.pending", {
-      ...(typeof input.sessionId === "string" && input.sessionId.trim()
-        ? { sessionId: input.sessionId.trim() }
-        : {}),
-    });
-  });
-
-  handle(IPC.invoke.plansResolve, async (resolution: PlanResolveRequest) => {
-    if (!host) throw new Error("host unavailable");
-    const proposalId = String(resolution?.proposalId ?? "").trim();
-    if (!proposalId) throw new Error("proposalId required");
-    const sessionId = String(resolution?.sessionId ?? "").trim();
-    if (!sessionId) throw new Error("sessionId required");
-    const turnId = String(resolution?.turnId ?? "").trim();
-    if (!turnId) throw new Error("turnId required");
-    const toolCallId = String(resolution?.toolCallId ?? "").trim();
-    if (!toolCallId) throw new Error("toolCallId required");
-    const action = resolution?.action;
-    if (action !== "approve" && action !== "reject") {
-      throw new Error("invalid plan approval action");
-    }
-    let targetPermissionMode: GlobalPermissionMode | undefined;
-    if (action === "approve") {
-      if (!isGlobalPermissionMode(resolution?.targetPermissionMode)) {
-        throw Object.assign(new Error("targetPermissionMode is required for approval"), {
-          errorCode: ErrorCodes.PLAN_PERMISSION_MODE_REQUIRED,
-        });
-      }
-      targetPermissionMode = resolution.targetPermissionMode;
-    }
-    const version =
-      typeof resolution?.version === "number" &&
-      Number.isSafeInteger(resolution.version) &&
-      resolution.version > 0
-        ? resolution.version
-        : undefined;
-    const result = await host.call<PlanResolutionResult>("plans.resolve", {
-      proposalId,
-      sessionId,
-      turnId,
-      toolCallId,
-      action,
-      ...(version !== undefined ? { version } : {}),
-      ...(targetPermissionMode ? { targetPermissionMode } : {}),
-    });
-    agentHostBridge?.settleApproval(proposalId, {
-      decision: action,
-      ...(targetPermissionMode ? { permissionMode: targetPermissionMode } : {}),
-    });
-    if (action === "approve") {
-      const execution = executionFromResponse(result);
-      if (execution) {
-        void dispatchApprovedPlan(execution);
-      } else {
-        void dispatchExecutionForProposal(proposalId);
-      }
-    }
-    return result;
   });
 
 }

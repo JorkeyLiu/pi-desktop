@@ -58,13 +58,6 @@ fn send_record(db: &Database, input: &Value, target: &str, kind: &str) -> Result
             "INVALID_ARGUMENT: cannot send a session message to itself"
         ));
     }
-    if sessions::session_mode(db, source)?.as_deref() != Some("agent")
-        || sessions::session_mode(db, target)?.as_deref() != Some("agent")
-    {
-        return Err(anyhow!(
-            "PERMISSION_DENIED: session communication requires Agent mode"
-        ));
-    }
     let permission_ceiling = permissions::effective_mode(db, source)?;
     permissions::check_target(db, target, &permission_ceiling)?;
     let pending: i64 = db.conn().query_row(
@@ -155,7 +148,7 @@ fn spawn(db: &Database, input: &Value) -> Result<Value> {
                     .map(|value| repository::bounded(value, 80))
                     .unwrap_or_else(|| repository::bounded(content, 80)),
             ),
-            mode: Some("agent".into()),
+            agent_id: Some("agent".into()),
             provider_id: input
                 .get("providerId")
                 .and_then(Value::as_str)

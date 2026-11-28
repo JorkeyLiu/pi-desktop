@@ -270,7 +270,7 @@ pub(super) fn list(db: &Database) -> Result<Value> {
         FROM sessions s
         LEFT JOIN providers p ON p.id=s.provider_id
         LEFT JOIN models m ON m.provider_id=s.provider_id AND m.model_id=s.model_id
-        WHERE s.deleted_at IS NULL AND s.mode='agent'
+        WHERE s.deleted_at IS NULL AND s.agent_id='agent'
         ORDER BY s.updated_at DESC,s.id DESC LIMIT ?1",
     )?;
     let rows = statement.query_map(params![MAX_DISCOVERABLE_SESSIONS], |row| {

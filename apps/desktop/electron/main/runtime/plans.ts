@@ -1,5 +1,4 @@
-import { ErrorCodes, IPC, type AgentEventEnvelope, type AppNotification, type PlanExecution, type PlanExecutionFinishStatus, type UiMessage } from "@pi-desktop/shared";
-import { executionFromResponse, executionListFromResponse, planExecutionFromUnknown } from "@pi-desktop/host-runtime";
+import { IPC, type AgentEventEnvelope, type AppNotification, type UiMessage } from "@pi-desktop/shared";
 import type { RuntimeState } from "./context";
 import type {
   SessionCoordination,
@@ -30,13 +29,8 @@ export type FinishTurn = (
   options: FinishTurnOptions,
 ) => Promise<void>;
 
-export type PlanRuntimeState = {
-  approvedExecutionDrain: Promise<void> | null;
-};
-
 export type PlanRuntimeDependencies = {
   runtimeState: RuntimeState;
-  planState: PlanRuntimeState;
   logger: { app: (...args: any[]) => void };
   sendToRenderer: (channel: string, payload: unknown) => void;
   /**
@@ -47,56 +41,29 @@ export type PlanRuntimeDependencies = {
   coordination: SessionCoordination;
   scheduledRunsBySession: Map<string, string>;
   activeToolCalls: Map<string, any>;
-  planSubmissionTurnIds: Set<string>;
-  approvedExecutionIdsBySession: Map<string, string>;
-  claimedExecutionSessions: Map<string, string>;
-  approvedExecutionTurns: Map<string, any>;
-  startedApprovedExecutions: Set<string>;
-  finishedApprovedExecutions: Set<string>;
-  dispatchingApprovedExecutions: Set<string>;
-  inFlightExecutionFinishes: Set<string>;
-  pendingExecutionFinishes: Map<string, any>;
   /**
    * Announce a finished turn to the plugin surfaces. Composed by the plugin
    * services factory; this module never reaches a global plugin instance.
    */
   announceTurnEnded: (payload: TurnEndedPayload) => void;
   emitAgentEvent: (envelope: AgentEventEnvelope) => void;
-  acquireSessionOperation: (sessionId: string) => Promise<() => void>;
-  resolveAgentRuntimeLaunch: (...args: any[]) => Promise<any>;
-  isQuitting: () => boolean;
   onTurnSettled?: (sessionId: string, turnId: string) => Promise<void>;
+  isQuitting: () => boolean;
 };
 
 export function createPlanRuntime({
   runtimeState,
-  planState,
   logger,
   sendToRenderer,
   coordination,
   scheduledRunsBySession,
   activeToolCalls,
-  planSubmissionTurnIds,
-  approvedExecutionIdsBySession,
-  claimedExecutionSessions,
-  approvedExecutionTurns,
-  startedApprovedExecutions,
-  finishedApprovedExecutions,
-  dispatchingApprovedExecutions,
-  inFlightExecutionFinishes,
-  pendingExecutionFinishes,
   announceTurnEnded,
   emitAgentEvent,
-  acquireSessionOperation,
-  resolveAgentRuntimeLaunch,
   isQuitting,
   onTurnSettled,
 }: PlanRuntimeDependencies): {
   finishTurn: FinishTurn;
-  finishApprovedExecution: (executionId: string, status: PlanExecutionFinishStatus, errorCode?: string) => Promise<void>;
-  dispatchApprovedPlan: (rawExecution: unknown) => Promise<void>;
-  drainApprovedPlanExecutions: () => Promise<void>;
-  dispatchExecutionForProposal: (proposalId: string) => Promise<void>;
 } {
 // Read the shared turn state once, by the names the finalizer below uses. The
 // instance is owned by the coordination factory; this module only reads it.
@@ -106,7 +73,7 @@ const {
   turnFinalizations,
   turnSettlements,
   waitForTurnSettlement,
-  planSubmissionTurnKey,
+  turnKey,
   shouldCreateTaskNotification,
   isActiveTurn,
   peekAbortReason,
@@ -157,7 +124,7 @@ function finishTurn(
   const turnId = String(options?.turnId ?? "").trim();
   if (!id || !turnId) return Promise.resolve();
 
-  const finalizationKey = planSubmissionTurnKey(id, turnId);
+  const finalizationKey = turnKey(id, turnId);
   // A second call joins the first claim. That is what stops a late abort from
   // restating a completion, and what makes the announcement fire once per turn
   // when both agent_end and error arrive.
@@ -170,7 +137,6 @@ function finishTurn(
   // waiters would never resolve, and a later turn on this session would inherit
   // its cancellation lock.
   if (!isActiveTurn(id, turnId)) {
-    planSubmissionTurnIds.delete(finalizationKey);
     releaseTurnClaims(id, turnId);
     return Promise.resolve();
   }
@@ -188,10 +154,8 @@ function finishTurn(
   activeTurnUsages.delete(id);
   const runId = scheduledRunsBySession.get(id);
   if (runId) scheduledRunsBySession.delete(id);
-  const wasPlanSubmission = planSubmissionTurnIds.has(finalizationKey);
   const createNotification =
-    options.createNotification ??
-    (!wasPlanSubmission && shouldCreateTaskNotification(id));
+    options.createNotification ?? shouldCreateTaskNotification(id);
   const recoverInflight = options.recoverInflight === true;
 
   const runFinalization = async (): Promise<void> => {
@@ -251,7 +215,6 @@ function finishTurn(
       // has settled. Ownership is checked by identity, so this teardown can
       // never release a newer turn.
       if (activeTurns.get(id) === turnId) activeTurns.delete(id);
-      planSubmissionTurnIds.delete(finalizationKey);
       // A host tool can finish shortly after the turn is aborted. Keep metadata
       // long enough for a late tool_end to persist a readable historical row,
       // but never clear a newer turn's long-running tools (TaskWait may span
@@ -327,221 +290,5 @@ function finishTurn(
   return finalization;
 }
 
-async function finishApprovedExecution(
-  executionId: string,
-  status: PlanExecutionFinishStatus,
-  errorCode?: string,
-): Promise<void> {
-  if (finishedApprovedExecutions.has(executionId)) return;
-  if (inFlightExecutionFinishes.has(executionId)) return;
-  if (!pendingExecutionFinishes.has(executionId)) {
-    pendingExecutionFinishes.set(executionId, { status, errorCode });
-  }
-  inFlightExecutionFinishes.add(executionId);
-  if (!runtimeState.host) {
-    inFlightExecutionFinishes.delete(executionId);
-    return;
-  }
-  try {
-    const pending = pendingExecutionFinishes.get(executionId) ?? {
-      status,
-      errorCode,
-    };
-    await runtimeState.host.call("plans.finishExecution", {
-      executionId,
-      status: pending.status,
-      ...(pending.errorCode ? { errorCode: pending.errorCode } : {}),
-    });
-    finishedApprovedExecutions.add(executionId);
-    startedApprovedExecutions.delete(executionId);
-    pendingExecutionFinishes.delete(executionId);
-    const turn = approvedExecutionTurns.get(executionId);
-    const sessionId = turn?.sessionId ?? claimedExecutionSessions.get(executionId);
-    if (sessionId && approvedExecutionIdsBySession.get(sessionId) === executionId) {
-      approvedExecutionIdsBySession.delete(sessionId);
-    }
-    approvedExecutionTurns.delete(executionId);
-    claimedExecutionSessions.delete(executionId);
-  } catch (error) {
-    logger.app("runtime", "warn", "approved plan execution finalization failed", {
-      data: { executionId, error: String(error) },
-    });
-  } finally {
-    inFlightExecutionFinishes.delete(executionId);
-  }
-}
-
-async function dispatchApprovedPlan(rawExecution: unknown): Promise<void> {
-  const initial = planExecutionFromUnknown(rawExecution);
-  if (!initial) {
-    logger.app("runtime", "warn", "approved plan execution descriptor was invalid");
-    return;
-  }
-  const releaseSessionOperation = await acquireSessionOperation(initial.sessionId);
-  try {
-  if (
-    initial.state === "running" ||
-    initial.state === "interrupted" ||
-    initial.state === "completed" ||
-    startedApprovedExecutions.has(initial.id) ||
-    finishedApprovedExecutions.has(initial.id) ||
-    dispatchingApprovedExecutions.has(initial.id)
-  ) {
-    return;
-  }
-  if (!runtimeState.host || !runtimeState.sidecar) return;
-  dispatchingApprovedExecutions.add(initial.id);
-  let claimed = false;
-  let turnId: string | undefined;
-  try {
-    const activeTurnId = activeTurns.get(initial.sessionId);
-    if (
-      activeTurnId &&
-      planSubmissionTurnIds.has(
-        planSubmissionTurnKey(initial.sessionId, activeTurnId),
-      )
-    ) {
-      await waitForTurnSettlement(initial.sessionId, activeTurnId);
-    }
-    if (activeTurns.has(initial.sessionId)) {
-      const retry = setTimeout(() => {
-        void dispatchApprovedPlan(initial);
-      }, 250);
-      retry.unref();
-      return;
-    }
-    const claimResponse = await runtimeState.host.call("plans.claimExecution", {
-      executionId: initial.id,
-    });
-    const claimedExecution = executionFromResponse(claimResponse);
-    if (
-      claimedExecution?.state === "interrupted" ||
-      claimedExecution?.state === "completed" ||
-      claimedExecution?.state === "running"
-    ) {
-      // A running descriptor is the host's durable ownership signal. It may
-      // belong to a previous process and must never be replayed here.
-      if (claimedExecution.state !== "running") return;
-    }
-    const execution: PlanExecution = {
-      ...(claimedExecution ?? initial),
-      state: "running",
-    };
-    claimed = true;
-    claimedExecutionSessions.set(execution.id, execution.sessionId);
-
-    const [settings, sessionResult] = await Promise.all([
-      runtimeState.host.call("settings.get"),
-      runtimeState.host.call<{ session?: any }>("session.get", { id: execution.sessionId }),
-    ]);
-    if (!sessionResult.session) {
-      throw Object.assign(new Error("Session not found"), {
-        errorCode: ErrorCodes.NOT_FOUND,
-      });
-    }
-    const launch = await resolveAgentRuntimeLaunch(
-      execution.sessionId,
-      sessionResult.session,
-      settings,
-      { mode: "agent" },
-    );
-    const turn = await runtimeState.host.call<{ turnId: string }>("session.beginTurn", {
-      sessionId: execution.sessionId,
-      providerId: launch.providerId,
-      modelId: launch.modelId,
-    });
-    turnId = String(turn.turnId || "").trim();
-    if (!turnId) throw new Error("execution turn was not created");
-    activeTurns.set(execution.sessionId, turnId);
-    activeTurnUsages.delete(execution.sessionId);
-    approvedExecutionIdsBySession.set(execution.sessionId, execution.id);
-    approvedExecutionTurns.set(execution.id, {
-      sessionId: execution.sessionId,
-      turnId,
-    });
-    startedApprovedExecutions.add(execution.id);
-    const accepted = await runtimeState.sidecar.call<{ accepted: boolean }>(
-      "agent.executeApprovedPlan",
-      {
-        ...launch.sidecarParams,
-        mode: "agent",
-        turnId,
-        execution,
-      },
-    );
-    if (accepted?.accepted !== true) {
-      throw new Error("approved plan execution was not accepted");
-    }
-    logger.app("runtime", "info", "approved plan execution started", {
-      sessionId: execution.sessionId,
-      data: { executionId: execution.id, turnId },
-    });
-  } catch (error: any) {
-    const errorCode =
-      error?.data?.errorCode || error?.errorCode || ErrorCodes.PLAN_EXECUTION_INTERRUPTED;
-    // The identity captured before the awaits is the one this turn owns; the
-    // finalizer refuses it when the session has moved on.
-    if (turnId) {
-      await finishTurn(initial.sessionId, "error", errorCode, { turnId });
-    }
-    if (claimed) {
-      await finishApprovedExecution(initial.id, "interrupted", errorCode);
-    }
-    logger.app("runtime", "warn", "approved plan execution failed to start", {
-      sessionId: initial.sessionId,
-      data: { executionId: initial.id, error: String(error) },
-    });
-  } finally {
-      dispatchingApprovedExecutions.delete(initial.id);
-    }  } finally {
-    releaseSessionOperation();
-  }
-
-}
-
-async function drainApprovedPlanExecutions(): Promise<void> {
-  if (planState.approvedExecutionDrain) return planState.approvedExecutionDrain;
-  planState.approvedExecutionDrain = (async () => {
-    if (!runtimeState.host || !runtimeState.sidecar) return;
-    for (const [executionId, finish] of pendingExecutionFinishes) {
-      await finishApprovedExecution(executionId, finish.status, finish.errorCode);
-    }
-    const response = await runtimeState.host.call("plans.queuedExecutions");
-    for (const execution of executionListFromResponse(response)) {
-      // Only queued rows are dispatchable. Running/interrupted rows are durable
-      // recovery outcomes and must remain untouched on startup.
-      if (execution.state !== "queued") continue;
-      await dispatchApprovedPlan(execution);
-    }
-  })();
-  try {
-    await planState.approvedExecutionDrain;
-  } finally {
-    planState.approvedExecutionDrain = null;
-  }
-}
-
-async function dispatchExecutionForProposal(proposalId: string): Promise<void> {
-  if (!runtimeState.host) return;
-  try {
-    const response = await runtimeState.host.call("plans.queuedExecutions");
-    const execution = executionListFromResponse(response).find(
-      (candidate) => candidate.proposalId === proposalId,
-    );
-    if (execution?.state === "queued") {
-      await dispatchApprovedPlan(execution);
-    }
-  } catch (error) {
-    logger.app("runtime", "warn", "approved plan lookup after resolution failed", {
-      data: String(error),
-    });
-  }
-}
-  return {
-    finishTurn,
-    finishApprovedExecution,
-    dispatchApprovedPlan,
-    drainApprovedPlanExecutions,
-    dispatchExecutionForProposal,
-  };
+  return { finishTurn };
 }

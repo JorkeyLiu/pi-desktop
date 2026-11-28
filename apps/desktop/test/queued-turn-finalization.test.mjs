@@ -115,7 +115,6 @@ function fixture() {
     coordination,
     scheduledRunsBySession: new Map(),
     activeToolCalls: new Map(),
-    planSubmissionTurnIds: new Set(),
     approvedExecutionIdsBySession: new Map(),
     claimedExecutionSessions: new Map(),
     approvedExecutionTurns: new Map(),

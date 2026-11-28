@@ -137,11 +137,6 @@ pub async fn execute_write(
 fn refusal_wire(refusal: TodoRefusal) -> (&'static str, &'static str, bool) {
     match refusal {
         TodoRefusal::SessionNotFound => ("NOT_FOUND", "session not found", false),
-        TodoRefusal::SessionNotAgent => (
-            "TOOL_DISABLED_IN_PLAN",
-            "TodoWrite requires Agent mode",
-            true,
-        ),
         TodoRefusal::TurnMissing => (
             "TOOL_TURN_CANCELLED",
             "TodoWrite requires the calling turn of the session",
@@ -605,7 +600,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_checklist_requires_agent_mode_and_an_owned_turn() {
+    async fn the_checklist_requires_an_owned_turn() {
         let mut harness = Harness::new();
         let session_id = harness.session("agent").await;
         let turn_id = harness.begin_turn(&session_id).await;
@@ -657,45 +652,25 @@ mod tests {
         }
         assert!(harness.events().is_empty());
 
-        // Plan and Goal are denied no matter the permission mode, until the
-        // approved session switches to agent.
+        // Sessions created with the legacy plan/goal ids are ordinary
+        // agents: the ids normalize to the builtin agent and the checklist
+        // commits like any other agent session.
         for mode in ["plan", "goal"] {
-            let contract = harness.session(mode).await;
-            assert_refused(
-                &harness
-                    .call(
-                        "tools.execute",
-                        write_call(&contract, "contract-turn", items(&["x"])),
-                    )
-                    .await
-                    .unwrap(),
-                "TOOL_DISABLED_IN_PLAN",
-            );
-            assert!(harness.events().is_empty(), "no event in {mode}");
-
-            {
-                let st = harness.state.lock().await;
-                sessions::configure_session_with_thinking(
-                    &st.db,
-                    &contract,
-                    "agent",
-                    None,
-                    None,
-                    None,
-                    Some("auto"),
-                )
-                .unwrap();
-            }
-            let switched_turn = harness.begin_turn(&contract).await;
+            let legacy = harness.session(mode).await;
+            let legacy_turn = harness.begin_turn(&legacy).await;
             let allowed = harness
                 .call(
                     "tools.execute",
-                    write_call(&contract, &switched_turn, items(&["approved"])),
+                    write_call(&legacy, &legacy_turn, items(&["approved"])),
                 )
                 .await
                 .unwrap();
             assert_eq!(allowed["ok"], json!(true), "{allowed}");
-            assert_eq!(harness.events().len(), 1, "the switch is observable");
+            assert_eq!(
+                harness.events().len(),
+                1,
+                "the legacy write announces itself in {mode}"
+            );
         }
 
         // A running agent turn still commits.

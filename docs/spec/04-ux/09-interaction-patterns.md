@@ -875,7 +875,7 @@ it cannot be dragged or resized, and it never reaches the platform titlebar.
   and tool rows remain inline with the transcript; no generic understanding,
   working, or checking card is rendered underneath them. A compact runtime
   status row remains in the reserved tail lane for the running turn. It shows
-  the runtime phase when known, otherwise Planning/Goal or Working. Text and
+  the runtime phase when known, otherwise Working *(historical: formerly Planning/Goal or Working)*. Text and
   tool rows can stop changing while the turn remains active; their presence
   must not suppress that feedback. User-interaction waits suppress the row.
 - A permission card remains visible only when the agent is blocked on an
@@ -1117,7 +1117,7 @@ it cannot be dragged or resized, and it never reaches the platform titlebar.
 ### 5.1 Flow sequence
 
 ```text
-Agent calls a permission-gated tool (including Plan/Goal Bash under Ask or Accept edits)
+Agent calls a permission-gated tool (including Bash under Ask or Accept edits)
   → PermissionCard inserted inline in transcript
   → Composer disabled (cannot send new prompt)
   → User responds: Allow once / Allow session / Deny
@@ -1142,77 +1142,47 @@ Agent calls a permission-gated tool (including Plan/Goal Bash under Ask or Accep
 - After resolution: focus returns to composer
 - Full spec: [03-permission-ux.md](03-permission-ux.md)
 
-## 5A. Plan and Goal workflow
+## 5A. Primary Agent selection (replaces the Plan and Goal workflow)
 
-1. The user selects Plan or Goal while the session is idle, or the same Agent
-   calls `EnterPlanMode` / `EnterGoalMode`; the host persists/validates the
-   matching contract mode and the renderer projects `planning`.
-2. The Agent investigates with the selected contract tool set. Read/Glob/Grep and
-   BrowserPreview are allowed; Bash follows the visible permission mode. A
-   contract-mode Bash command may mutate under Auto, so the mode chip remains visible.
-   While that turn is live `planning`, the Composer mode chip pulses and a compact
-   Planning row occupies the same reserved tail slot as Working until completion
-   or pending user interaction. A known runtime phase takes precedence; tool
-   and answer output do not hide the running status.
-3. The Agent calls `SubmitPlan` or `SubmitGoal` alone in its tool batch.
-   Host-core preserves the exact Markdown bytes in a new immutable
-   `.pi/plan/*.md` or `.pi/goal/*.md` artifact, records its path/hash/size and structured
-   title/question, and the renderer displays the shared contract approval card with
-   only the title and artifact opener; the question remains host-side contract data.
-   The opener hands that path to the bundled file view when it is launchable and to
-   the host file tab otherwise, so the artifact opens beside the conversation in the
-   same view the user's other project files use (D452).
-4. Approve requires Ask / Accept edits / Auto selection. The renderer remembers
-   the last selected mode on this device and uses it as the next approval's
-   default. Host-core commits the approval, `mode = agent`, permission mode,
-   and `queued` state atomically; the same Agent continues on a fresh turn with
-   Agent tools.
-5. Reject stops the pending run and keeps the durable session in its contract
-   mode. The live state returns to editable planning; revisions are new-turn
-   `SubmitPlan`/`SubmitGoal` calls with a new complete Markdown snapshot and new artifact. Earlier snapshots
-   remain immutable; there is no request-changes action.
-6. Expiry, abort, persistence failure, renderer/host/sidecar crash, or stale
-   response renders a failed-closed state. A host restart interrupts pending,
-   queued, and running work without replay; an already-approved interruption
-   keeps the session in Agent.
+*(D670 / ADR 0343: the contract approval workflow below is removed. It is
+retained in git, not rewritten.)*
 
-The approval card is session-scoped. Background sessions may retain a pending
-approval or queued/running execution state in `plan_approvals`, but opening
-another session never covers it or moves focus; returning to the originating
-  session restores the renderer-lifetime snapshot; while the host remains alive,
-  `plans.pending` can rehydrate a still-pending row. The approval card does not
-  expose a validity/deadline concept.
-Mode/provider/model/permission/shell configuration and new prompts remain
-disabled while an active `pending` approval or turn exists. During pending
-approval the existing draft remains in the textarea but is read-only; only
-Approve and Reject remain enabled on the approval surface. Reject, expiry, or
-interruption re-enables them; terminal proposal snapshots do not keep the gate
-closed. The renderer retains the latest checkpoint/execution status per session
-only for its current lifetime, so rejected, expired, interrupted, approved,
-queued, and running outcomes may remain visible across session switches. A
-renderer reload rehydrates only a pending row; terminal cards are dropped and
-are not restored. Host restart interrupts prior work without replay or stale
-action, and the UI is not required to present the interrupted terminal
-snapshot. The Composer-left Agent/Plan/Goal chip is the only active-session mode
-control.
+1. The user picks a primary Agent — the builtin `agent` or a user-owned
+   persona from the 主代理 / Primary Agent view catalog — while the session is idle or during
+   a run. An idle pick applies to the next turn; a mid-run pick is staged
+   and flushed after the terminal event. No tool surface, approval, or
+   artifact is involved: the persona only steers the same open harness.
+2. The Agent works with the full session tool set under the visible
+   permission mode. While a turn is live, the compact Working row occupies
+   the reserved tail slot until completion or pending user interaction. A
+   known runtime phase takes precedence; tool and answer output do not hide
+   the running status.
+3. Historical `SubmitPlan`/`SubmitGoal` rows render read-only from stored
+   transcript history. There is no live approval card, no approve/reject
+   action, no execution-permission selection, and no expiry or startup
+   fence: the migration resolves legacy sessions to the ordinary agent.
+
+The Composer-left primary-Agent picker is the only active-session Agent
+control. Model, thinking, permission, and shell configuration plus new
+prompts remain disabled only while a turn runs; nothing else gates sends.
+The renderer keeps no checkpoint/execution status per session.
 
 During project or session initialization, the home composer can render before
-an `activeSessionId` is projected. Idle mode, Thinking, and permission
-controls remain usable in that interval; the durable empty session row is
-created or selected by the New Task action and the first configuration action
-applies to that session once it is projected. The startup-only home composer
-may still materialize a session when pasted input arrives before selection.
-Running turns and pending approvals continue to gate the controls.
+an `activeSessionId` is projected. The idle primary-Agent, Thinking, and
+permission controls remain usable in that interval; the durable empty session
+row is created or selected by the New Task action and the first configuration
+action applies to that session once it is projected. The startup-only home
+composer may still materialize a session when pasted input arrives before
+selection. Only running turns gate the controls.
 
 At launch the host restores the last selected available project, and the
 renderer reopens the last selected existing ordinary session that belongs to
 it, reading its existing transcript without replaying prompts or resuming agent
 execution. A session without a project path is restored when no workspace was
-restored. A pending Plan keeps startup priority without replacing the
-remembered session. Explicitly clearing the project, or closing or deleting the
-remembered session, clears that selection so it is not resurrected; missing
-projects and stale or archived selections fall back to the available workspace
-or empty home.
+restored. No pending contract keeps startup priority. Explicitly clearing the
+project, or closing or deleting the remembered session, clears that selection
+so it is not resurrected; missing projects and stale or archived selections
+fall back to the available workspace or empty home.
 
 ## 6. Toast vs inline error
 

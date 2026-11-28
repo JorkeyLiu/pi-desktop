@@ -229,31 +229,9 @@ export function createAgentHostBridge(options: AgentHostBridgeOptions) {
       }
     },
     async resolveContract(input) {
-      // The plans.resolve handler needs the submitting turn and tool call,
-      // which only the host's pending proposal row carries.
-      const host = requireHost();
-      const pending = await host.call<{ plans?: Array<{ id: string; turnId?: string; toolCallId?: string }> }>(
-        "plans.pending",
-        { sessionId: input.sessionId },
-      );
-      const proposal = (pending.plans ?? []).find((candidate) => candidate.id === input.proposalId);
-      if (!proposal) throw new RacpError("NOT_FOUND", `proposal ${input.proposalId} is not pending`);
-      resolvingViaModule.add(input.proposalId);
-      try {
-        await options.invoke(options.channels.plansResolve, [
-          {
-            proposalId: input.proposalId,
-            sessionId: input.sessionId,
-            turnId: proposal.turnId ?? "",
-            toolCallId: proposal.toolCallId ?? "",
-            action: input.action,
-            ...(input.version !== undefined ? { version: input.version } : {}),
-            ...(input.permissionMode ? { targetPermissionMode: input.permissionMode } : {}),
-          },
-        ]);
-      } finally {
-        resolvingViaModule.delete(input.proposalId);
-      }
+      // Plan/Goal checkpoints were removed: the Host no longer issues
+      // contract-kind approvals, so there is no pending proposal to resolve.
+      throw new RacpError("NOT_FOUND", `proposal ${input.proposalId} is not pending`);
     },
     listPendingTools: (sessionId) => listPendingToolRequests(options.getHost, sessionId),
   };

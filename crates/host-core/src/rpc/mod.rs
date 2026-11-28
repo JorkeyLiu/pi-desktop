@@ -22,7 +22,6 @@ use crate::artifacts;
 use crate::audit;
 use crate::notifications;
 use crate::permissions::{PermissionDecision, PermissionEvaluationParams, PermissionManager};
-use crate::plans;
 use crate::plugin_sessions;
 use crate::plugin_usage;
 use crate::providers::{self, DiscoveredModelInput, ProviderCreateInput, ProviderUpdateInput};
@@ -783,9 +782,10 @@ fn prompt_enhancement_template_error(field: &str, value: &Value) -> Option<Strin
 fn normalize_settings_value(mut value: Value) -> Value {
     if let Some(object) = value.as_object_mut() {
         object.remove("planApprovalPermissionMode");
-        if object.get("defaultMode").and_then(Value::as_str) == Some("chat") {
-            object.insert("defaultMode".into(), Value::String("plan".into()));
-        }
+        // Legacy `defaultMode` (plan/goal/chat) becomes `defaultAgentId`;
+        // agent ids are otherwise an open set owned by the primary Agent
+        // catalog, so no value validation happens here.
+        crate::db::migrate_primary_agent_object(object);
         let valid_command_shell = object
             .get("defaultCommandShell")
             .and_then(Value::as_str)
@@ -1166,19 +1166,12 @@ fn validate_settings_value(value: &Value) -> Result<(), JsonRpcError> {
 }
 
 fn gate_default_command_shell_setting(state: &AppState) -> Result<(), JsonRpcError> {
-    plans::expire_pending_approvals(&state.db)
-        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
     let blocked: bool = state
         .db
         .conn()
         .query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM turns WHERE status = 'running'
-             ) OR EXISTS(
-                 SELECT 1 FROM plan_approvals WHERE status = 'pending'
-             ) OR EXISTS(
-                 SELECT 1 FROM plan_approvals
-                 WHERE execution_state IN ('queued', 'running')
              )",
             [],
             |row| row.get(0),
@@ -1282,46 +1275,6 @@ fn shell_changed_result(
     }
     result.content = content;
     result
-}
-
-fn plan_rpc_err(error: impl ToString) -> JsonRpcError {
-    let message = error.to_string();
-    let error_code = message
-        .split_whitespace()
-        .next()
-        .filter(|code| code.starts_with("PLAN_"))
-        .unwrap_or("PLAN_INTERNAL")
-        .to_string();
-    rpc_err(1015, message, &error_code)
-}
-
-fn resolve_persisted_project_workspace(
-    state: &AppState,
-    session_id: &str,
-) -> Result<Option<String>, JsonRpcError> {
-    match sessions::session_summary(&state.db, session_id) {
-        Ok(Some(summary)) => {
-            if let Some(path) = summary.project_path.as_deref() {
-                if state
-                    .db
-                    .remote_workspace_for_path(path)
-                    .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?
-                    .is_some()
-                {
-                    let scratch = scratch::session_dir(&state.data_dir, session_id)
-                        .ok_or_else(|| rpc_err(1002, "invalid session id", "INVALID_PARAMS"))?;
-                    std::fs::create_dir_all(&scratch)
-                        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
-                    return Ok(Some(scratch.to_string_lossy().into_owned()));
-                }
-            }
-            Ok(summary.project_path)
-        }
-        // A tool request must name a persisted session: an unknown id never
-        // inherits the mutable global workspace.
-        Ok(None) => Err(rpc_err(1007, "session not found", "SESSION_NOT_FOUND")),
-        Err(error) => Err(rpc_err(1000, error.to_string(), "INTERNAL")),
-    }
 }
 
 fn resolve_tool_workspace(
@@ -1429,32 +1382,6 @@ fn requires_external_path_permission(
         workspace::resolve_tool_path(Path::new(workspace_path), scratch_path, path),
         Err(error) if error == "PATH_OUTSIDE_WORKSPACE"
     )
-}
-
-/// Plans are owned by the session's persisted project. Unlike the legacy
-/// tool compatibility resolver, a plan submission never inherits the mutable
-/// global workspace or accepts a session-less request.
-fn resolve_plan_workspace(state: &AppState, session_id: &str) -> Result<PathBuf, JsonRpcError> {
-    match sessions::session_summary(&state.db, session_id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return Err(plan_rpc_err("PLAN_SESSION_NOT_FOUND")),
-        Err(error) => return Err(rpc_err(1000, error.to_string(), "INTERNAL")),
-    }
-    resolve_persisted_project_workspace(state, session_id)?
-        .map(PathBuf::from)
-        .ok_or_else(|| plan_rpc_err("PLAN_WORKSPACE_REQUIRED"))
-}
-
-fn resolve_plan_workspace_if_available(
-    state: &AppState,
-    session_id: &str,
-) -> Result<Option<PathBuf>, JsonRpcError> {
-    match sessions::session_summary(&state.db, session_id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return Err(plan_rpc_err("PLAN_SESSION_NOT_FOUND")),
-        Err(error) => return Err(rpc_err(1000, error.to_string(), "INTERNAL")),
-    }
-    Ok(resolve_persisted_project_workspace(state, session_id)?.map(PathBuf::from))
 }
 
 /// Push one notification line to the caller's stream.
@@ -1579,7 +1506,7 @@ async fn execute_plugin_tool(
     tx: &mpsc::UnboundedSender<String>,
     p: &ToolsExecuteParams,
     timeout_ms: u64,
-    session_mode: &str,
+    agent_id: &str,
     cancellation: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> tools::ToolsExecuteResult {
     let started = std::time::Instant::now();
@@ -1614,10 +1541,12 @@ async fn execute_plugin_tool(
             "toolCallId": p.tool_call_id,
             "toolName": p.tool_name,
             "args": p.args,
-            // Durable session mode, not the sidecar-supplied field: ADR 0052
-            // forbids a conflicting sidecar mode from authorizing a tool
-            // (ADR 0211).
-            "mode": session_mode,
+            // Durable primary Agent identity, not the sidecar-supplied
+            // field: ADR 0052 forbids a conflicting sidecar value from
+            // authorizing a tool. `mode` is the deprecated echo for older
+            // runners; new code reads `agentId`.
+            "agentId": agent_id,
+            "mode": agent_id,
             "planSafeActions": p.plan_safe_actions,
         }),
     )
@@ -1812,6 +1741,39 @@ fn parse_subagent_input(
     serde_json::from_value(raw).map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))
 }
 
+fn primary_agent_err(err: impl ToString) -> JsonRpcError {
+    let msg = err.to_string();
+    if msg.contains("PRIMARY_AGENT_INVALID") {
+        rpc_err(1002, msg, "INVALID_ARGUMENT")
+    } else {
+        rpc_err(1000, msg, "INTERNAL")
+    }
+}
+
+/// Read the create/update payload for a user primary Agent. Absent fields stay
+/// absent so `update` can distinguish "unchanged" from "cleared". File paths
+/// are always derived from the id and scope — callers never supply one.
+fn parse_primary_agent_input(
+    params: &Value,
+) -> Result<crate::user_primary_agents::UserPrimaryAgentInput, JsonRpcError> {
+    let raw = params
+        .get("agent")
+        .cloned()
+        .unwrap_or_else(|| params.clone());
+    serde_json::from_value(raw).map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))
+}
+
+/// Optional project scope for primary Agent reads. Renderer-supplied paths
+/// never reach the filesystem directly; the registry derives the file from
+/// the scope and id.
+fn primary_agent_project(params: &Value) -> Option<String> {
+    params
+        .get("projectPath")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|value| !value.trim().is_empty())
+}
+
 fn require_id(params: &Value) -> Result<String, JsonRpcError> {
     params
         .get("id")
@@ -1957,7 +1919,7 @@ async fn handle_request(
                 "version": HOST_VERSION,
                 "capabilities": [
                     "tools", "sessions", "providers", "secrets", "plugins", "permissions",
-                    "scheduled", "artifacts", "plans", "search", "turns", "notifications"
+                    "scheduled", "artifacts", "search", "turns", "notifications"
                 ]
             }))
         }
@@ -2493,7 +2455,7 @@ async fn handle_request(
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             let mut settings = normalize_settings_value(stored.unwrap_or_else(|| {
                 json!({
-                    "defaultMode": "agent",
+                    "defaultAgentId": "agent",
                     "defaultCommandShell": tools::shell::default_shell_id(),
                     "theme": "dark",
                     "enterToSend": true,
@@ -2786,8 +2748,9 @@ async fn handle_request(
                         .get("title")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
-                    mode: params
-                        .get("mode")
+                    agent_id: params
+                        .get("agentId")
+                        .or_else(|| params.get("mode"))
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
                     provider_id: params
@@ -3002,29 +2965,23 @@ async fn handle_request(
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| rpc_err(1002, "id required", "INVALID_PARAMS"))?;
-            let mode = params
-                .get("mode")
+            let agent_id = params
+                .get("agentId")
+                .or_else(|| params.get("mode"))
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "mode required", "INVALID_PARAMS"))?;
+                .ok_or_else(|| rpc_err(1002, "agentId required", "INVALID_PARAMS"))?;
             let thinking_level = thinking_level_param(&params)?;
             let st = state.lock().await;
             let session = sessions::configure_session_with_thinking(
                 &st.db,
                 id,
-                mode,
+                agent_id,
                 params.get("providerId").and_then(|v| v.as_str()),
                 params.get("modelId").and_then(|v| v.as_str()),
                 thinking_level.as_deref(),
                 params.get("permissionMode").and_then(|v| v.as_str()),
             )
-            .map_err(|e| {
-                let message = e.to_string();
-                if message.starts_with("PLAN_") {
-                    plan_rpc_err(message)
-                } else {
-                    rpc_err(1002, message, "INVALID_PARAMS")
-                }
-            })?
+            .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?
             .ok_or_else(|| rpc_err(1007, "session not found", "NOT_FOUND"))?;
             let session = remote_tools::decorate_session(
                 &st.db,
@@ -3738,323 +3695,6 @@ async fn handle_request(
             Ok(json!({ "artifacts": artifacts }))
         }
 
-        "plans.pending" => {
-            let session_id = params.get("sessionId").and_then(|v| v.as_str());
-            let st = state.lock().await;
-            let (pending, planning_state, kind) = {
-                let crate::state::AppState { db, plans, .. } = &*st;
-                let pending = plans
-                    .pending_for_session(db, session_id)
-                    .map_err(plan_rpc_err)?;
-                let planning_state = session_id
-                    .map(|id| plans.state_for_session(db, id))
-                    .transpose()
-                    .map_err(plan_rpc_err)?;
-                // The session's own mode names the contract being authored even
-                // when no proposal exists yet (Plan/Goal `planning`).
-                let kind = session_id
-                    .map(|id| plans.active_kind(db, id))
-                    .transpose()
-                    .map_err(plan_rpc_err)?
-                    .flatten();
-                (pending, planning_state, kind)
-            };
-            Ok(json!({ "plans": pending, "state": planning_state, "kind": kind }))
-        }
-        "plans.enter" => {
-            let session_id = params
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
-            let turn_id = params
-                .get("turnId")
-                .and_then(|id| id.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "turnId required", "INVALID_PARAMS"))?;
-            let tool_call_id = params
-                .get("toolCallId")
-                .and_then(|id| id.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "toolCallId required", "INVALID_PARAMS"))?;
-            // Older sidecars only knew Plan; absent means Plan (D198).
-            let kind = params
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or(plans::KIND_PLAN);
-            let kind = plans::normalize_kind(kind)
-                .ok_or_else(|| rpc_err(1002, "kind must be 'plan' or 'goal'", "INVALID_PARAMS"))?;
-            let st = state.lock().await;
-            let planning_state = {
-                let crate::state::AppState { db, plans, .. } = &*st;
-                plans
-                    .enter(db, session_id, turn_id, tool_call_id, kind)
-                    .map_err(plan_rpc_err)?;
-                plans
-                    .state_for_session(db, session_id)
-                    .map_err(plan_rpc_err)?
-            };
-            emit_notification(
-                &tx,
-                "plans.changed",
-                json!({
-                    "sessionId": session_id,
-                    "state": planning_state,
-                    "kind": kind,
-                }),
-            )
-            .await;
-            Ok(json!({ "ok": true, "state": planning_state, "kind": kind }))
-        }
-        "plans.submit" => {
-            let session_id = params
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
-            let title = params
-                .get("title")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "title required", "INVALID_PARAMS"))?;
-            let markdown = params
-                .get("markdown")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "markdown required", "INVALID_PARAMS"))?;
-            let question = params
-                .get("question")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "question required", "INVALID_PARAMS"))?;
-            let turn_id = params
-                .get("turnId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "turnId required", "INVALID_PARAMS"))?;
-            let tool_call_id = params
-                .get("toolCallId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "toolCallId required", "INVALID_PARAMS"))?;
-            let kind = params
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or(plans::KIND_PLAN);
-            let kind = plans::normalize_kind(kind)
-                .ok_or_else(|| rpc_err(1002, "kind must be 'plan' or 'goal'", "INVALID_PARAMS"))?;
-            let proposal = {
-                let guard = state.lock().await;
-                let st = &*guard;
-                let workspace = resolve_plan_workspace(st, session_id)?;
-                st.plans
-                    .submit(
-                        &st.db,
-                        crate::plans::PlanSubmitParams {
-                            workspace_root: &workspace,
-                            session_id,
-                            turn_id,
-                            tool_call_id,
-                            kind,
-                            title,
-                            markdown,
-                            question,
-                        },
-                    )
-                    .map_err(plan_rpc_err)?
-            };
-            emit_notification(
-                &tx,
-                "plans.changed",
-                json!({
-                    "sessionId": session_id,
-                    "state": "awaiting_approval",
-                    "kind": proposal.kind,
-                    "proposalId": proposal.id,
-                    "proposal": proposal
-                }),
-            )
-            .await;
-            Ok(json!({ "status": "pending", "proposal": proposal }))
-        }
-        "plans.resolve" => {
-            let proposal_id = params
-                .get("proposalId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "proposalId required", "INVALID_PARAMS"))?;
-            let session_id = params
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
-            let turn_id = params
-                .get("turnId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "turnId required", "INVALID_PARAMS"))?;
-            let tool_call_id = params
-                .get("toolCallId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "toolCallId required", "INVALID_PARAMS"))?;
-            let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            let version = params.get("version").and_then(|v| v.as_i64());
-            let target = params.get("targetPermissionMode").and_then(|v| v.as_str());
-            let resolution = {
-                let guard = state.lock().await;
-                let st = &*guard;
-                let workspace = if action == "approve" {
-                    resolve_plan_workspace_if_available(st, session_id)?
-                } else {
-                    None
-                };
-                st.plans
-                    .resolve(
-                        &st.db,
-                        crate::plans::PlanResolveParams {
-                            workspace_root: workspace.as_deref(),
-                            proposal_id,
-                            session_id,
-                            turn_id,
-                            tool_call_id,
-                            version,
-                            action,
-                            target_permission_mode: target,
-                        },
-                    )
-                    .map_err(plan_rpc_err)?
-            };
-            let state_name = if resolution.status == plans::STATUS_APPROVED {
-                "inactive"
-            } else {
-                "planning"
-            };
-            emit_notification(
-                &tx,
-                "plans.changed",
-                json!({
-                    "sessionId": resolution.proposal.session_id,
-                    "state": state_name,
-                    "kind": resolution.proposal.kind,
-                    "proposalId": resolution.proposal.id,
-                    "proposal": resolution.proposal,
-                    "action": resolution.action,
-                    "targetPermissionMode": resolution.target_permission_mode,
-                    "execution": resolution.execution
-                }),
-            )
-            .await;
-            Ok(json!({
-                "ok": true,
-                "proposal": resolution.proposal,
-                "state": state_name,
-                "action": resolution.action,
-                "targetPermissionMode": resolution.target_permission_mode,
-                "execution": resolution.execution
-            }))
-        }
-        "plans.queuedExecutions" => {
-            let session_id = params.get("sessionId").and_then(|v| v.as_str());
-            let st = state.lock().await;
-            let executions = st
-                .plans
-                .queued_executions(&st.db, session_id)
-                .map_err(plan_rpc_err)?;
-            Ok(json!({ "executions": executions }))
-        }
-        "plans.claimExecution" => {
-            let execution_id = params
-                .get("executionId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "executionId required", "INVALID_PARAMS"))?;
-            let execution = {
-                let st = state.lock().await;
-                st.plans
-                    .claim_execution(&st.db, execution_id)
-                    .map_err(plan_rpc_err)?
-            };
-            emit_notification(
-                &tx,
-                "plans.changed",
-                json!({
-                    "sessionId": execution.session_id,
-                    "proposalId": execution.proposal_id,
-                    "state": "inactive",
-                    "kind": execution.kind,
-                    "execution": execution,
-                }),
-            )
-            .await;
-            Ok(json!({ "execution": execution }))
-        }
-        "plans.finishExecution" => {
-            let execution_id = params
-                .get("executionId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "executionId required", "INVALID_PARAMS"))?;
-            let status = params
-                .get("status")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "status required", "INVALID_PARAMS"))?;
-            let execution = {
-                let st = state.lock().await;
-                st.plans
-                    .finish_execution(
-                        &st.db,
-                        execution_id,
-                        status,
-                        params.get("errorCode").and_then(|v| v.as_str()),
-                    )
-                    .map_err(plan_rpc_err)?
-            };
-            emit_notification(
-                &tx,
-                "plans.changed",
-                json!({
-                    "sessionId": execution.session_id,
-                    "proposalId": execution.proposal_id,
-                    "state": "inactive",
-                    "kind": execution.kind,
-                    "execution": execution,
-                }),
-            )
-            .await;
-            Ok(json!({ "execution": execution }))
-        }
-        "plans.abort" => {
-            let session_id = params
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
-            let (changed, kind) = {
-                let st = state.lock().await;
-                let changed = st
-                    .plans
-                    .abort_session(&st.db, session_id)
-                    .map_err(plan_rpc_err)?;
-                // Only a session that still exists can name the contract it
-                // returns to, and only such a session can have changed here.
-                let kind = if changed {
-                    st.plans
-                        .active_kind(&st.db, session_id)
-                        .map_err(plan_rpc_err)?
-                } else {
-                    None
-                };
-                (changed, kind)
-            };
-            if changed {
-                emit_notification(
-                    &tx,
-                    "plans.changed",
-                    json!({ "sessionId": session_id, "state": "planning", "kind": kind }),
-                )
-                .await;
-            }
-            Ok(json!({ "ok": true, "changed": changed }))
-        }
-
         method if method.starts_with("scheduled.") => {
             let st = state.lock().await;
             scheduled_rpc::handle(&st, method, params)
@@ -4133,7 +3773,9 @@ async fn handle_request(
                 None
             };
 
-            let durable_mode = {
+            // Durable primary Agent identity for authorization. The sidecar
+            // reports its own `agentId`, but this row is authoritative.
+            let durable_agent_id = {
                 let st = state.lock().await;
                 if st.shutting_down {
                     return Err(rpc_err(1001, "host is shutting down", "HOST_SHUTTING_DOWN"));
@@ -4255,22 +3897,18 @@ async fn handle_request(
                             PermissionEvaluationParams {
                                 session_id: &p.session_id,
                                 tool_name: &p.tool_name,
-                                mode: &durable_mode,
                                 permission_mode: &effective_pm,
                                 session_grants: &st.session_grants,
                                 declared_risk: p.declared_risk.as_deref(),
                                 requires_external_path_permission: external_path_permission,
-                                plan_safe_actions: p.plan_safe_actions.as_deref(),
                             },
                         );
                     // Write/Edit targeting the session scratch dir never touch
                     // the user's project — skip the prompt (D114). The lexical
                     // pre-check only decides prompting; execution still goes
                     // through the symlink-aware resolver, so it cannot be used
-                    // to escape containment. A contract mode's hard deny is
-                    // never bypassed.
+                    // to escape containment.
                     if remote_workspace.is_none()
-                        && !sessions::is_contract_mode(&durable_mode)
                         && auto.is_none()
                         && matches!(p.tool_name.as_str(), "Write" | "Edit")
                     {
@@ -4406,7 +4044,7 @@ async fn handle_request(
                     let mut denied_audit = json!({
                         "toolName": p.tool_name,
                         "toolCallId": p.tool_call_id,
-                        "mode": durable_mode,
+                        "agentId": durable_agent_id,
                         "externalPathPermission": external_path_permission,
                         "prompted": prompted,
                         "permissionWaitMs": permission_wait_ms,
@@ -4427,15 +4065,6 @@ async fn handle_request(
                     );
                     let error_code = if cancelled {
                         "TOOL_ABORTED"
-                    } else if sessions::is_contract_mode(&durable_mode)
-                        && !PermissionManager::plan_mode_allows(&p.tool_name)
-                    {
-                        match p.tool_name.as_str() {
-                            "Write" => "WRITE_DISABLED_IN_PLAN",
-                            "Edit" => "EDIT_DISABLED_IN_PLAN",
-                            name if name.starts_with("plugin_") => "PLUGIN_DISABLED_IN_PLAN",
-                            _ => "TOOL_DISABLED_IN_PLAN",
-                        }
                     } else {
                         "TOOL_DENIED"
                     };
@@ -4641,7 +4270,7 @@ async fn handle_request(
                         &tx,
                         &p,
                         tools::desktop_dispatch_timeout_ms(p.timeout_ms),
-                        &durable_mode,
+                        &durable_agent_id,
                         cancellation_receiver.clone(),
                     )
                     .await
@@ -4849,20 +4478,11 @@ async fn handle_request(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let declared_risk = params.get("declaredRisk").and_then(|v| v.as_str());
-            let plan_safe_actions: Option<Vec<String>> = params
-                .get("planSafeActions")
-                .and_then(|v| v.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_string))
-                        .collect()
-                })
-                .filter(|items: &Vec<String>| !items.is_empty());
             let st = state.lock().await;
-            let Some(mode) = sessions::session_mode(&st.db, session_id)
+            if sessions::session_mode(&st.db, session_id)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
-            else {
+                .is_none()
+            {
                 return Err(rpc_err(1007, "session not found", "SESSION_NOT_FOUND"));
             };
             let session_pm = sessions::session_permission_mode(&st.db, session_id)
@@ -4908,12 +4528,10 @@ async fn handle_request(
                 .evaluate_auto_with_permission_mode_and_risk_and_path(PermissionEvaluationParams {
                     session_id,
                     tool_name,
-                    mode: &mode,
                     permission_mode: &effective_pm,
                     session_grants: &st.session_grants,
                     declared_risk,
                     requires_external_path_permission: external_path_permission,
-                    plan_safe_actions: plan_safe_actions.as_deref(),
                 });
             Ok(json!({
                 "decision": decision,
@@ -5516,6 +5134,66 @@ async fn handle_request(
             Ok(json!({ "id": id, "enabled": enabled }))
         }
 
+        "primaryAgents.list" => {
+            let project_path = primary_agent_project(&params);
+            let st = state.lock().await;
+            Ok(
+                json!({ "agents": st.user_primary_agents.list(project_path.as_deref()).map_err(primary_agent_err)? }),
+            )
+        }
+        "primaryAgents.catalog" => {
+            let project_path = primary_agent_project(&params);
+            let st = state.lock().await;
+            let (agents, diagnostics) = st
+                .user_primary_agents
+                .catalog(project_path.as_deref())
+                .map_err(primary_agent_err)?;
+            Ok(json!({ "agents": agents, "diagnostics": diagnostics }))
+        }
+        "primaryAgents.create" => {
+            let input = parse_primary_agent_input(&params)?;
+            let st = state.lock().await;
+            let agent = st
+                .user_primary_agents
+                .create(input)
+                .map_err(primary_agent_err)?;
+            Ok(json!({ "agent": agent }))
+        }
+        "primaryAgents.update" => {
+            let id = require_id(&params)?;
+            let input = parse_primary_agent_input(&params)?;
+            let st = state.lock().await;
+            let agent = st
+                .user_primary_agents
+                .update(&id, input)
+                .map_err(primary_agent_err)?;
+            Ok(json!({ "agent": agent }))
+        }
+        "primaryAgents.read" => {
+            let id = require_id(&params)?;
+            let project_path = primary_agent_project(&params);
+            let st = state.lock().await;
+            match st
+                .user_primary_agents
+                .read(&id, project_path.as_deref())
+                .map_err(primary_agent_err)?
+            {
+                Some((agent, body)) => Ok(json!({ "agent": agent, "body": body })),
+                None => Ok(json!({ "agent": null, "body": null })),
+            }
+        }
+        "primaryAgents.remove" => {
+            let id = require_id(&params)?;
+            let scope = params.get("scope").and_then(Value::as_str);
+            let project_path = primary_agent_project(&params);
+            let st = state.lock().await;
+            let ok = st
+                .user_primary_agents
+                .remove(&id, scope, project_path.as_deref())
+                .map_err(primary_agent_err)?;
+            Ok(json!({ "ok": ok }))
+        }
+
         "network.configureSystemProxyRelay" => {
             let url = params
                 .get("url")
@@ -5705,12 +5383,11 @@ mod tests {
 
     use super::{
         capability_err, handle_request, parse_capability_query, parse_capability_target,
-        peek_jsonrpc_id, provider_rpc_err, request_budget_ms, resolve_plan_workspace,
-        resolve_tool_workspace, resolve_tool_workspace_for_call, response_for, rpc_err, scope_err,
-        skill_err, with_request_budget, JsonRpcError, RPC_REQUEST_BUDGET_MS,
+        peek_jsonrpc_id, provider_rpc_err, request_budget_ms, resolve_tool_workspace,
+        resolve_tool_workspace_for_call, response_for, rpc_err, scope_err, skill_err,
+        with_request_budget, JsonRpcError, RPC_REQUEST_BUDGET_MS,
     };
     use crate::agent_capabilities::CapabilityLevel;
-    use crate::plans::{PlanResolveParams, PlanSubmitParams};
     use crate::scheduled;
     use crate::sessions;
     use crate::state::AppState;
@@ -8124,13 +7801,6 @@ mod tests {
         assert!(resolved.is_dir());
         assert_ne!(resolved, active_project);
         assert_eq!(
-            resolve_plan_workspace(&state, &session.id)
-                .expect_err("temporary sessions must not enter Plan/Goal workspaces")
-                .data
-                .unwrap()["errorCode"],
-            "PLAN_WORKSPACE_REQUIRED"
-        );
-        assert_eq!(
             resolve_tool_workspace(&state, "legacy-missing-session")
                 .expect_err("unknown sessions must not inherit the global workspace")
                 .data
@@ -8903,7 +8573,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_shell_setting_is_idle_only_across_turn_and_plan_work() {
+    async fn default_shell_setting_is_idle_only_across_active_turn() {
         let data_dir = tempfile::tempdir().unwrap();
         let project = data_dir.path().join("project");
         fs::create_dir_all(&project).unwrap();
@@ -8953,108 +8623,6 @@ mod tests {
         .await
         .unwrap();
 
-        let plan = {
-            let st = state.lock().await;
-            let plan_session = sessions::create_session(
-                &st.db,
-                Some("Plan".into()),
-                Some("plan".into()),
-                None,
-                None,
-                Some(project.to_string_lossy().into_owned()),
-            )
-            .unwrap();
-            let turn = sessions::begin_turn(&st.db, &plan_session.id, None, None).unwrap();
-            let proposal = st
-                .plans
-                .submit(
-                    &st.db,
-                    PlanSubmitParams {
-                        workspace_root: &project,
-                        session_id: &plan_session.id,
-                        turn_id: &turn,
-                        tool_call_id: "submit-shell-gate",
-                        kind: crate::plans::KIND_PLAN,
-                        title: "Plan",
-                        markdown: "# Plan",
-                        question: "Proceed?",
-                    },
-                )
-                .unwrap();
-            (plan_session.id, turn, proposal)
-        };
-
-        let pending_error = handle_request(
-            state.clone(),
-            "settings.set",
-            json!({ "defaultCommandShell": current_shell.clone() }),
-            mpsc::unbounded_channel().0,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            pending_error.data.unwrap()["errorCode"],
-            "PLAN_CONFIGURATION_BLOCKED"
-        );
-
-        let execution_id = {
-            let st = state.lock().await;
-            sessions::end_turn(&st.db, &plan.1, "completed", None, None, false).unwrap();
-            let resolution = st
-                .plans
-                .resolve(
-                    &st.db,
-                    PlanResolveParams {
-                        workspace_root: Some(&project),
-                        proposal_id: &plan.2.id,
-                        session_id: &plan.0,
-                        turn_id: &plan.1,
-                        tool_call_id: &plan.2.tool_call_id,
-                        version: Some(plan.2.version),
-                        action: "approve",
-                        target_permission_mode: Some("ask"),
-                    },
-                )
-                .unwrap();
-            resolution.execution.unwrap().id
-        };
-
-        let queued_error = handle_request(
-            state.clone(),
-            "settings.set",
-            json!({ "defaultCommandShell": current_shell.clone() }),
-            mpsc::unbounded_channel().0,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            queued_error.data.unwrap()["errorCode"],
-            "PLAN_CONFIGURATION_BLOCKED"
-        );
-
-        {
-            let st = state.lock().await;
-            st.plans.claim_execution(&st.db, &execution_id).unwrap();
-        }
-        let running_error = handle_request(
-            state.clone(),
-            "settings.set",
-            json!({ "defaultCommandShell": current_shell.clone() }),
-            mpsc::unbounded_channel().0,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            running_error.data.unwrap()["errorCode"],
-            "PLAN_CONFIGURATION_BLOCKED"
-        );
-
-        {
-            let st = state.lock().await;
-            st.plans
-                .finish_execution(&st.db, &execution_id, "completed", None)
-                .unwrap();
-        }
         handle_request(
             state,
             "settings.set",
@@ -10027,182 +9595,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_rpc_submits_immediately_and_roundtrips_execution_outbox() {
-        let data_dir = tempfile::tempdir().unwrap();
-        let project = data_dir.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        let mut app_state = AppState::open(data_dir.path()).unwrap();
-        app_state.handshook = true;
-        app_state.workspace.set(data_dir.path().join("other"));
-        let session = sessions::create_session(
-            &app_state.db,
-            Some("Plan".into()),
-            Some("plan".into()),
-            None,
-            None,
-            Some(project.to_string_lossy().into_owned()),
-        )
-        .unwrap();
-        let turn_id = sessions::begin_turn(&app_state.db, &session.id, None, None).unwrap();
-        let state = Arc::new(Mutex::new(app_state));
-        let (tx, mut notifications) = mpsc::unbounded_channel();
-        let markdown = "  # Plan\n- implement  \n";
-
-        let submitted = handle_request(
-            state.clone(),
-            "plans.submit",
-            json!({
-                "sessionId": session.id,
-                "turnId": turn_id,
-                "toolCallId": "submit-call",
-                "title": "Build API",
-                "markdown": markdown,
-                "question": "Proceed?"
-            }),
-            tx.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(submitted["status"], "pending");
-        assert_eq!(submitted["proposal"]["title"], "Build API");
-        assert_eq!(submitted["proposal"]["markdown"], markdown);
-        assert_eq!(submitted["proposal"]["plan"], markdown);
-        assert_eq!(submitted["proposal"]["question"], "Proceed?");
-        assert_eq!(
-            submitted["proposal"]["artifact"]["sizeBytes"],
-            json!(markdown.len())
-        );
-        let artifact_path = submitted["proposal"]["artifact"]["relativePath"]
-            .as_str()
-            .unwrap();
-        assert_eq!(
-            fs::read(project.join(artifact_path)).unwrap(),
-            markdown.as_bytes()
-        );
-        assert!(submitted["proposal"].get("expiresAt").is_some());
-        let _submit_event: Value =
-            serde_json::from_str(&notifications.recv().await.unwrap()).unwrap();
-        let proposal_id = submitted["proposal"]["id"].as_str().unwrap();
-        let version = submitted["proposal"]["version"].as_i64().unwrap();
-
-        let configure_error = handle_request(
-            state.clone(),
-            "session.configure",
-            json!({
-                "id": session.id,
-                "mode": "agent",
-                "permissionMode": "auto"
-            }),
-            tx.clone(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            configure_error.data.unwrap()["errorCode"],
-            "PLAN_CONFIGURATION_BLOCKED"
-        );
-
-        let pending = handle_request(
-            state.clone(),
-            "plans.pending",
-            json!({ "sessionId": session.id }),
-            tx.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(pending["plans"].as_array().unwrap().len(), 1);
-
-        let resolved = handle_request(
-            state.clone(),
-            "plans.resolve",
-            json!({
-                "proposalId": proposal_id,
-                "sessionId": session.id,
-                "turnId": turn_id,
-                "toolCallId": "submit-call",
-                "version": version,
-                "action": "approve",
-                "targetPermissionMode": "auto"
-            }),
-            tx.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(resolved["proposal"]["status"], "approved");
-        assert_eq!(resolved["execution"]["state"], "queued");
-        let execution_id = resolved["execution"]["id"].as_str().unwrap();
-
-        let queued = handle_request(
-            state.clone(),
-            "plans.queuedExecutions",
-            json!({}),
-            tx.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(queued["executions"].as_array().unwrap().len(), 1);
-        let claimed = handle_request(
-            state.clone(),
-            "plans.claimExecution",
-            json!({ "executionId": execution_id }),
-            tx.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(claimed["execution"]["state"], "running");
-        let finished = handle_request(
-            state,
-            "plans.finishExecution",
-            json!({ "executionId": execution_id, "status": "completed" }),
-            tx,
-        )
-        .await
-        .unwrap();
-        assert_eq!(finished["execution"]["state"], "completed");
-    }
-
-    #[tokio::test]
-    async fn plan_enter_rpc_accepts_the_active_agent_turn() {
-        let data_dir = tempfile::tempdir().unwrap();
-        let mut app_state = AppState::open(data_dir.path()).unwrap();
-        app_state.handshook = true;
-        let session = sessions::create_session(
-            &app_state.db,
-            Some("Agent".into()),
-            Some("agent".into()),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let turn_id = sessions::begin_turn(&app_state.db, &session.id, None, None).unwrap();
-        let state = Arc::new(Mutex::new(app_state));
-
-        let entered = handle_request(
-            state.clone(),
-            "plans.enter",
-            json!({
-                "sessionId": session.id,
-                "turnId": turn_id,
-                "toolCallId": "enter-call"
-            }),
-            mpsc::unbounded_channel().0,
-        )
-        .await
-        .unwrap();
-        assert_eq!(entered["state"], "planning");
-        assert_eq!(
-            sessions::session_mode(&state.lock().await.db, &session.id)
-                .unwrap()
-                .as_deref(),
-            Some("plan")
-        );
-    }
-
-    #[tokio::test]
-    async fn scheduled_run_rejects_contract_modes_before_creating_session_or_run() {
-        // Plan and Goal both need a human to approve their proposal (D198), so
-        // neither can be launched by the scheduler.
+    async fn scheduled_run_treats_legacy_contract_modes_as_ordinary_agents() {
+        // Plan and Goal were removed as product concepts: tasks created
+        // with the legacy values launch ordinary Agent runs.
         for mode in ["plan", "goal"] {
             let data_dir = tempfile::tempdir().unwrap();
             let mut app_state = AppState::open(data_dir.path()).unwrap();
@@ -10216,25 +9611,23 @@ mod tests {
                 }),
             )
             .unwrap();
-            assert_eq!(task.mode, mode);
+            assert_eq!(task.agent_id, "agent", "{mode}");
             app_state
                 .db
-                .set_setting("app", &json!({ "defaultMode": "agent" }))
+                .set_setting("app", &json!({ "defaultAgentId": "agent" }))
                 .unwrap();
             let state = Arc::new(Mutex::new(app_state));
             let (tx, _rx) = mpsc::unbounded_channel();
 
-            let error =
+            let result =
                 handle_request(state.clone(), "scheduled.run", json!({ "id": task.id }), tx)
                     .await
-                    .unwrap_err();
-            assert_eq!(
-                error.data.unwrap()["errorCode"],
-                "PLAN_REQUIRES_INTERACTIVE_SESSION",
-                "{mode}"
-            );
+                    .unwrap();
 
             let st = state.lock().await;
+            let agent =
+                sessions::session_mode(&st.db, result["sessionId"].as_str().unwrap()).unwrap();
+            assert_eq!(agent.as_deref(), Some("agent"), "{mode}");
             let session_count: i64 = st
                 .db
                 .conn()
@@ -10245,13 +9638,13 @@ mod tests {
                 .conn()
                 .query_row("SELECT COUNT(*) FROM task_runs", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(session_count, 0, "{mode}");
-            assert_eq!(run_count, 0, "{mode}");
+            assert_eq!(session_count, 1, "{mode}");
+            assert_eq!(run_count, 1, "{mode}");
         }
     }
 
     #[tokio::test]
-    async fn scheduled_agent_task_ignores_global_plan_default() {
+    async fn scheduled_agent_task_ignores_global_default_agent() {
         let data_dir = tempfile::tempdir().unwrap();
         let mut app_state = AppState::open(data_dir.path()).unwrap();
         app_state.handshook = true;
@@ -10262,7 +9655,7 @@ mod tests {
         .unwrap();
         app_state
             .db
-            .set_setting("app", &json!({ "defaultMode": "plan" }))
+            .set_setting("app", &json!({ "defaultAgentId": "coach" }))
             .unwrap();
         let state = Arc::new(Mutex::new(app_state));
 
@@ -11269,231 +10662,6 @@ mod tests {
                 panic!("auto external Glob raised an unexpected notification: {text}")
             }
         }
-    }
-
-    #[tokio::test]
-    async fn plan_authorization_uses_durable_mode_and_keeps_bash_permission_semantics() {
-        let data_dir = tempfile::tempdir().unwrap();
-        let project = data_dir.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        let mut app_state = AppState::open(data_dir.path()).unwrap();
-        app_state.handshook = true;
-        let session = sessions::create_session(
-            &app_state.db,
-            Some("Plan".into()),
-            Some("plan".into()),
-            None,
-            None,
-            Some(project.to_string_lossy().into_owned()),
-        )
-        .unwrap();
-        let session_id = session.id.clone();
-        sessions::configure_session_with_thinking(
-            &app_state.db,
-            &session_id,
-            "plan",
-            None,
-            None,
-            None,
-            Some("auto"),
-        )
-        .unwrap();
-        let state = Arc::new(Mutex::new(app_state));
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let command_shell_id = crate::tools::shell::default_shell_id();
-        #[cfg(windows)]
-        let plan_bash_command = "[Console]::Out.Write('plan-bash')";
-        #[cfg(not(windows))]
-        let plan_bash_command = "printf plan-bash";
-
-        for (tool_name, args, expected) in [
-            (
-                "Write",
-                json!({ "path": "ignored.txt", "content": "no" }),
-                "WRITE_DISABLED_IN_PLAN",
-            ),
-            (
-                "Edit",
-                json!({ "path": "ignored.txt", "tag": "ABCD", "ops": "PUT 1.=1:\n+b\n" }),
-                "EDIT_DISABLED_IN_PLAN",
-            ),
-            ("plugin_demo_run", json!({}), "PLUGIN_DISABLED_IN_PLAN"),
-            ("UnknownTool", json!({}), "TOOL_DISABLED_IN_PLAN"),
-        ] {
-            let result = handle_request(
-                state.clone(),
-                "tools.execute",
-                json!({
-                    "sessionId": session_id,
-                    "toolCallId": format!("{tool_name}-call"),
-                    "toolName": tool_name,
-                    "args": args,
-                    "mode": "agent"
-                }),
-                tx.clone(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(result["errorCode"], expected, "{tool_name}");
-            assert_eq!(result["ok"], false);
-        }
-
-        let bash = handle_request(
-            state.clone(),
-            "tools.execute",
-            json!({
-                "sessionId": session_id,
-                "toolCallId": "bash-auto",
-                "toolName": "Bash",
-                "args": { "command": plan_bash_command },
-                "expectedCommandShellId": command_shell_id,
-                "expectedCommandShellDialect": crate::tools::shell::dialect_for_id(command_shell_id),
-                "mode": "agent"
-            }),
-            tx.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(bash["ok"], true);
-        assert_eq!(bash["content"]["stdout"], "plan-bash");
-
-        sessions::configure_session_with_thinking(
-            &state.lock().await.db,
-            &session_id,
-            "plan",
-            None,
-            None,
-            None,
-            Some("ask"),
-        )
-        .unwrap();
-        #[cfg(windows)]
-        let ask_bash_command = "[Console]::Out.Write('ask-bash')";
-        #[cfg(not(windows))]
-        let ask_bash_command = "printf ask-bash";
-        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
-        let pending_state = state.clone();
-        let pending_task = tokio::spawn(async move {
-            handle_request(
-                pending_state,
-                "tools.execute",
-                json!({
-                    "sessionId": session_id,
-                    "toolCallId": "bash-ask",
-                    "toolName": "Bash",
-                    "args": { "command": ask_bash_command },
-                    "expectedCommandShellId": command_shell_id,
-                    "expectedCommandShellDialect": crate::tools::shell::dialect_for_id(command_shell_id),
-                    "mode": "agent"
-                }),
-                notify_tx,
-            )
-            .await
-        });
-        let notification = notify_rx.recv().await.unwrap();
-        let notification: Value = serde_json::from_str(&notification).unwrap();
-        assert_eq!(notification["method"], "permissions.request");
-        let request_id = notification["params"]["requestId"].as_str().unwrap();
-        handle_request(
-            state,
-            "permissions.resolve",
-            json!({ "requestId": request_id, "decision": "allow-once" }),
-            tx,
-        )
-        .await
-        .unwrap();
-        let pending_result = pending_task.await.unwrap().unwrap();
-        assert_eq!(pending_result["ok"], true);
-    }
-
-    #[tokio::test]
-    async fn goal_authorization_reuses_the_durable_contract_mode_hard_deny() {
-        let data_dir = tempfile::tempdir().unwrap();
-        let project = data_dir.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        let mut app_state = AppState::open(data_dir.path()).unwrap();
-        app_state.handshook = true;
-        let session = sessions::create_session(
-            &app_state.db,
-            Some("Goal".into()),
-            Some("goal".into()),
-            None,
-            None,
-            Some(project.to_string_lossy().into_owned()),
-        )
-        .unwrap();
-        let session_id = session.id.clone();
-        // `auto` is the strongest permission mode; the deny must still win.
-        sessions::configure_session_with_thinking(
-            &app_state.db,
-            &session_id,
-            "goal",
-            None,
-            None,
-            None,
-            Some("auto"),
-        )
-        .unwrap();
-        let state = Arc::new(Mutex::new(app_state));
-        let (tx, _rx) = mpsc::unbounded_channel();
-
-        for (tool_name, args, expected) in [
-            (
-                "Write",
-                json!({ "path": "ignored.txt", "content": "no" }),
-                "WRITE_DISABLED_IN_PLAN",
-            ),
-            (
-                "Edit",
-                json!({ "path": "ignored.txt", "tag": "ABCD", "ops": "PUT 1.=1:\n+b\n" }),
-                "EDIT_DISABLED_IN_PLAN",
-            ),
-            ("plugin_demo_run", json!({}), "PLUGIN_DISABLED_IN_PLAN"),
-            ("UnknownTool", json!({}), "TOOL_DISABLED_IN_PLAN"),
-        ] {
-            let result = handle_request(
-                state.clone(),
-                "tools.execute",
-                json!({
-                    "sessionId": session_id,
-                    "toolCallId": format!("goal-{tool_name}-call"),
-                    "toolName": tool_name,
-                    "args": args,
-                    // A sidecar claiming Agent cannot widen the durable mode.
-                    "mode": "agent"
-                }),
-                tx.clone(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(result["errorCode"], expected, "{tool_name}");
-            assert_eq!(result["ok"], false);
-        }
-
-        // Bash still follows the permission mode rather than the allowlist.
-        #[cfg(windows)]
-        let goal_bash_command = "[Console]::Out.Write('goal-bash')";
-        #[cfg(not(windows))]
-        let goal_bash_command = "printf goal-bash";
-        let command_shell_id = crate::tools::shell::default_shell_id();
-        let bash = handle_request(
-            state.clone(),
-            "tools.execute",
-            json!({
-                "sessionId": session_id,
-                "toolCallId": "goal-bash-auto",
-                "toolName": "Bash",
-                "args": { "command": goal_bash_command },
-                "expectedCommandShellId": command_shell_id,
-                "expectedCommandShellDialect": crate::tools::shell::dialect_for_id(command_shell_id),
-                "mode": "agent"
-            }),
-            tx.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(bash["ok"], true);
-        assert_eq!(bash["content"]["stdout"], "goal-bash");
     }
 
     #[tokio::test]
