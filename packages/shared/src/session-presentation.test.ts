@@ -11,6 +11,7 @@ function session(overrides: Partial<SessionSummary> & { id: string }): SessionSu
   return {
     title: overrides.id,
     messageCount: 1,
+    agentId: "agent",
     mode: "agent",
     thinkingLevel: "off",
     permissionMode: "inherit",

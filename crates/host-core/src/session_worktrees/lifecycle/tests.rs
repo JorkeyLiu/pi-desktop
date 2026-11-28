@@ -35,7 +35,7 @@ async fn new_session(env: &Env, project: &Path) -> String {
         &st.db,
         sessions::SessionCreateOptions {
             title: Some("Isolated".into()),
-            mode: None,
+            agent_id: None,
             provider_id: None,
             model_id: None,
             project_path: Some(project.to_string_lossy().into_owned()),
@@ -253,7 +253,7 @@ fn new_session_blocking(db: &Database, project: &Path) -> String {
         db,
         sessions::SessionCreateOptions {
             title: None,
-            mode: None,
+            agent_id: None,
             provider_id: None,
             model_id: None,
             project_path: Some(project.to_string_lossy().into_owned()),

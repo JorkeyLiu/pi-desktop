@@ -241,7 +241,7 @@ See [ADR tray-session-shortcuts](/adr/tray-session-shortcuts).
 ### 2.1 Purpose
 
 Global controls bar: task title and window actions. Project scope remains
-available in the title tooltip. The active session's Agent/Plan/Goal control and
+available in the title tooltip. The active session's primary-Agent picker and
 model selection belong to the Composer. (Settings is reached from the command
 palette / application menu, not the top bar.)
 
@@ -266,7 +266,7 @@ localized action label.
 The conversation top bar renders for the chat route only; Scheduled, Plugins,
 and Settings keep the frameless drag band. It owns the task title and
 window actions only. Project scope remains in the title tooltip instead of adding
-another visible label. The Composer owns the Agent/Plan/Goal control and the
+another visible label. The Composer owns the primary-Agent picker and the
 combined model × reasoning selection (§11).
 
 ### 2.3 Layout
@@ -1004,7 +1004,7 @@ pending action cards remain reachable outside a hidden process. See
 |---|---|
 | Empty | Restrained hero + optional onboarding checklist in a scrollable content region, with a bottom-reserved home composer and no starter-card or contextual quick-action layer (D111/D204/D206). An open project underlines the project name, including before its first session exists; the control opens a searchable switcher of the sidebar's open projects, with clone-git-project and open-project actions. |
 | Streaming | Auto-scroll follows while pinned; new tokens append |
-| Active progress | Immediately after send, before the first assistant or tool event, a compact localized `Working…` status with elapsed time appears inline. Its model elapsed labels use the carried-unit format in §9.1. When the runtime names a quiet interval, that same row identifies starting, waiting for the model, preparing the next request, compacting context, recovering an empty response, or retrying. A `waiting-subagents` phase draws no row here: the Composer's session-wide subagent dock (§9.9) already lists every live child's status and elapsed time, so the transcript never restates that aggregate wait. It remains visible through thinking, tool execution, completed-tool gaps, and partial answers until the turn ends. Runtime phases take precedence over the Planning/Goal or Working fallback. Pending permissions, questions, and plan/goal approvals suppress the row; history reading never shows live status; no large generic progress card is rendered. The row lives in the reserved tail lane, so it appears and clears mid-turn without changing the transcript's content height. A retrying row remains compact at rest; hovering or focusing it reveals an error-styled tooltip with the localized error summary, stable code/HTTP status, and bounded provider message. The tooltip mixes the error tint over `--ds-bg-elevated-opaque` so transcript text does not show through. |
+| Active progress | Immediately after send, before the first assistant or tool event, a compact localized `Working…` status with elapsed time appears inline. Its model elapsed labels use the carried-unit format in §9.1. When the runtime names a quiet interval, that same row identifies starting, waiting for the model, preparing the next request, compacting context, recovering an empty response, or retrying. A `waiting-subagents` phase draws no row here: the Composer's session-wide subagent dock (§9.9) already lists every live child's status and elapsed time, so the transcript never restates that aggregate wait. It remains visible through thinking, tool execution, completed-tool gaps, and partial answers until the turn ends. Runtime phases take precedence over the Planning/Goal or Working fallback. Pending permissions and questions suppress the row (historical: plan/goal approvals also suppressed it before removal); history reading never shows live status; no large generic progress card is rendered. The row lives in the reserved tail lane, so it appears and clears mid-turn without changing the transcript's content height. A retrying row remains compact at rest; hovering or focusing it reveals an error-styled tooltip with the localized error summary, stable code/HTTP status, and bounded provider message. The tooltip mixes the error tint over `--ds-bg-elevated-opaque` so transcript text does not show through. |
 | Turn outcome | After a failed turn, a session-scoped recovery card summarizes the interruption and tool evidence. Completed turns use the existing transcript and message-scoped InlineReviewCard without an extra success card; failed turns can continue through one localized prompt without losing the transcript. |
 | Session switch | A first-opened session paints at its latest record; a revisited pane paints at its own retained position. Bounded first commit and full-history expansion show the same position: no post-paint height correction may shift the visible rows, in either direction |
 | Turn start (send / retry / regenerate) | Re-pins and positions the latest content before paint, even if the user had scrolled up; the later persisted user-message event does not flash the transcript at its top, and the composer collapse / indicator layout clamps during the send never release follow mode |
@@ -1910,7 +1910,7 @@ storage but compose into one assistant turn until the next user message.
 | Turn start | Send / retry / regenerate re-pins follow mode and jumps to bottom |
 | Thinking-only streaming | Transcript opens; the latest thinking disclosure opens unless the user has taken it over; no empty answer bubble; the tail status continues to identify the running turn |
 | Running fallback | Compact animated-dot Working row throughout the running turn when no specific runtime phase or planning state is known, including pauses after partial output or completed tools |
-| Running planning | Compact animated-dot Planning / Goal row in that same slot throughout the planning turn; a runtime phase takes precedence, and pending user interaction or turn completion hides it. The Composer mode chip pulses |
+| Running planning *(historical — Plan/Goal removed by D670 / ADR 0343)* | Compact animated-dot Planning / Goal row in that same slot throughout the planning turn; a runtime phase takes precedence, and pending user interaction or turn completion hides it. The Composer mode chip pulses |
 | Idle | Scrollable; no auto-scroll |
 | Permission pending | PermissionCard inserted inline; transcript continues after resolution |
 | Context checkpoint | Existing transcript remains visible; compaction adds one divider row after the message it covers and one warning toast |
@@ -2977,7 +2977,7 @@ the record it came with.
 | AskTool | the questions the call asked and the answers it recorded, under the session-language history title: one numbered question per entry with its selected answers or `Skipped`. A question's own Markdown is rendered as the content it is, and the payload's `questions`/`answers` arrays are never printed as JSON |
 | Skill | the loaded document as a card: the skill's name, the `location`/`references` it reported, and its body as Markdown. A failed call is an `Error` note instead |
 | ScheduledTaskList/Create/Update/Delete | one row per automation under the `Scheduled task` heading: title, cadence, its clock, the weekly days **named in the session language** (the schema numbers them from Monday = 0, so a bare index is never printed), and enabled/paused |
-| ToolSearch, EnterPlanMode/SubmitPlan, NewContext, BrowserPreview, GenerateImages | the names they activated or matched, each name set listed once and read in the session language (the legacy `addedToolNames` carrier is used only when the row reports no `activated` list), the mode the tool's own name states (`Plan`, `Goal`), or the prompts and written images the call carried |
+| ToolSearch, NewContext, BrowserPreview, GenerateImages | the names they activated or matched, each name set listed once and read in the session language (the legacy `addedToolNames` carrier is used only when the row reports no `activated` list), or the prompts and written images the call carried. Historical `EnterPlanMode`/`SubmitPlan`/`EnterGoalMode`/`SubmitGoal` rows keep their stored rendering as transcript history (D670 / ADR 0343) |
 | any host `notice` | `Note` — an error, warning or truncation notice stays visible after the blocks it qualifies; a routine informational notice is not printed in a successful row's body |
 | any failure | `Error` — message plus code, listed first. A failure explains itself with the envelope's own sentence when `details` does not restate it; a text block that merely re-serializes `details` is never printed as a reason. The record it came with is listed beside its `Raw` disclosure — except when that record is only the refusal verdict the sentence already states (an all-false `accepted`/`success`/`ok`, nothing else): then the sentence is the whole body, and no verdict field or payload is drawn. A failed `SubagentHandoff` always keeps just that sentence, even when its record carries further diagnostics: for that built-in alone no field, reason code or payload is ever drawn. A failure that recorded no result states the `code` and `message` the row carries, or — recording neither — one localized sentence saying no reason was reported: it never opens on an empty body |
 | Browser plugin (`plugin_pi_browser_Browser` only) | the curated per-action result: `navigate` title/address fields, `snapshot` page tree, `screenshot` captured image, `click`/`fill` target, `evaluate`/`cdp` returned value (`null`/`false`/`0`/`""` preserved), `console` entries — beside one closed `Raw` disclosure of the untouched payload on success (skipped past the size bound). A failed or denied call prints only its `Error` note: never input, state, result, raw or images, even when the record echoes arguments |
@@ -3695,7 +3695,7 @@ fields. It is never a JSON dump.
 
 ---
 
-## 10A. ContractApprovalCard (Plan / Goal)
+## 10A. ContractApprovalCard (Plan / Goal) *(historical — removed by D670 / ADR 0343; no approval card exists; section preserved as record)*
 
 ### 10A.1 Purpose
 
@@ -3767,7 +3767,7 @@ reasoning-level control.
 
 ```text
 +----------------------------------------------------------+
-| [Agent/Plan/Goal] [permission mode]     | [ring %] [model · reasoning ▾] |
+| [primary Agent] [permission mode]     | [ring %] [model · reasoning ▾] |
 | queued messages (optional; one row per item) | [⏹ Stop / → Send] (one submit slot) |
 | textarea (auto-growing, 1 line → max 7)                         |
 | placeholder: welcome → command/file hint → keyboard hint        |
@@ -3791,21 +3791,18 @@ reasoning-level control.
   layer.
 - Border: border-default top
 - Padding: px-4 py-3 inner textarea
-- Font: text-sm for Agent, Plan, and Goal; mode changes semantics and tool
-  controls, not the typography
-- The Agent/Plan/Goal mode chip reserves one fixed 88px width, sized from the
+- Font: text-sm for the primary-Agent picker; the pick changes persona only,
+  not the typography or the harness
+- The primary-Agent picker reserves one fixed 88px width, sized from the
   longest built-in label in English and zh-CN ("Agent" / "智能体"). Its label
   stays single-line and ellipsizes if a future locale exceeds that budget, so
-  switching modes never reflows the adjacent Composer controls. Cycling the
-  chip cross-fades the icon and label in place. While the live turn is
-  `planning`, the chip pulses on its icon (purple) instead of leaving a
-  second status row parked above the composer; a staged mode choice still
-  updates the chip immediately and does not start that pulse until the
-  in-flight turn actually projects `planning`.
-- The permission chip remains visible in Agent, Plan, and Goal for a stable
-  toolbar rhythm. Agent and Plan expose the effective selectable permission;
-  Goal displays the localized Auto label as a disabled, non-opening chip while
-  the approval card remains the separate place for choosing execution policy.
+  switching Agents never reflows the adjacent Composer controls. Changing the
+  pick cross-fades the icon and label in place and applies to the next turn;
+  the picker stays usable during a run (the change is staged, not live).
+- The permission chip remains visible for a stable toolbar rhythm and always
+  opens the effective selectable permission. There is no separate place for
+  choosing execution policy anymore: the removed Goal approval card is
+  history (D670 / ADR 0343).
   The permission menu stays 120px wide; its Chinese Composer short label for
   Accept edits is `允许编辑` / `允許編輯` so the option remains single-line
   beside its selection indicator.
@@ -3884,8 +3881,8 @@ reasoning-level control.
 
 ### 11.3a Session SubagentDock
 
-- The Composer stack places the session-wide subagent dock above the Plan/Goal
-  approval surfaces while the active session has at least one running child
+- The Composer stack places the session-wide subagent dock above the inline
+  approval surfaces *(historical reference: the removed Plan/Goal approval surfaces)* while the active session has at least one running child
   agent. Its list is the transcript's own live set — the same projection and
   liveness trace the transcript renders — so the dock appears and disappears on
   the same evidence, covers every active child of the current session across
@@ -3955,10 +3952,10 @@ reasoning-level control.
 | Running | textarea and mode/model × reasoning/permission controls remain editable for the next turn; the single submit slot shows Stop only with an empty draft | Send queues text or attachments; Stop when both are empty |
 | Context checkpoint | Same as Running until durable checkpoint completion; intermediate `turn_end` does not reactivate controls. A retained-tail fallback remains Running and shows a warning toast | Same single-slot Stop/Send behavior as Running |
 | Permission pending | textarea disabled (per [03-permission-ux.md](03-permission-ux.md) §7) | Send disabled; Stop remains active whenever the running empty-draft condition is met |
-| Plan / Goal / planning | textarea active while idle; contract badge and permission chip visible; mode chip pulses while the live turn projects `planning` | inspect, send, or submit a contract |
-| Plan / Goal / awaiting approval | approval surface shows only the title and artifact opener for the exact `.pi/<kind>/*.md` approval; draft is preserved read-only and composer controls remain blocked for that session | approve or reject |
-| Plan / queued or running | Agent badge remains selected; queue/running state is visible; draft and next-turn controls remain editable | Stop; Send queues the next prompt; no replay control |
-| Plan / Goal / planning after rejected, expired, or interrupted proposal | contract chip remains visible and editable | send a later prompt; submit a new contract; no execution action |
+| Plan / Goal / planning *(historical — removed)* | textarea active while idle; contract badge and permission chip visible; mode chip pulses while the live turn projects `planning` | inspect, send, or submit a contract |
+| Plan / Goal / awaiting approval *(historical — removed)* | approval surface shows only the title and artifact opener for the exact `.pi/<kind>/*.md` approval; draft is preserved read-only and composer controls remain blocked for that session | approve or reject |
+| Plan / queued or running *(historical — removed)* | Agent badge remains selected; queue/running state is visible; draft and next-turn controls remain editable | Stop; Send queues the next prompt; no replay control |
+| Plan / Goal / planning after rejected, expired, or interrupted proposal *(historical — removed)* | contract chip remains visible and editable | send a later prompt; submit a new contract; no execution action |
 | No workspace | textarea active, warning banner "No project — tools limited" | Send enabled |
 
 ### 11.5 Interactions
@@ -4099,29 +4096,28 @@ reasoning-level control.
   the selected model's catalog/binding levels whenever the session snapshot has
   no usable thinking menu (`supportsReasoning: false`, a missing level list, or
   an empty list), so changing a level during a turn cannot collapse the submenu
-  to Off-only. An active pending Plan or Goal approval still disables these
-  controls. Approval actions are the exception while awaiting approval. The
-  Composer-left Agent/Plan/Goal chip is the sole mode
-  control and cycles Agent → Plan → Goal → Agent on click. The Composer-right
-  model × reasoning chip owns both selections. Palette and Composer slash mode commands use the
-  same active-session configuration path; after host confirmation resolves an
-  approval, the approval surface is removed rather than remaining as a terminal
-  action card.
+  to Off-only. A running turn still disables these controls; there is no
+  pending-approval gate anymore. The Composer-left primary-Agent picker is
+  the sole Agent control and opens the catalog (builtin `agent` plus
+  user-owned personas); the Composer-right model × reasoning chip owns both
+  selections. Palette and Composer slash commands use the same active-session
+  configuration path.
 - New Task reveals the empty home on the first frame, so the previous
   conversation does not linger while the durable row is created. The home
   composer may briefly have no `activeSessionId` during that create. Its idle
-  mode, model × reasoning, and permission triggers remain enabled; once
+  primary-Agent, model × reasoning, and permission triggers remain enabled; once
   selected, the configuration applies directly to that session. A new task
   appears in the sidebar from the `session.create` summary before it carries
-  input, and a running turn or pending approval still gates those controls.
+  input, and a running turn still gates those controls.
 - App launch restores the last selected available project, then the last
   selected existing ordinary session that belongs to it, loading that
-  transcript without replaying prompts or resuming agent execution. A pending
-  Plan keeps startup priority without replacing the remembered session, and a
-  session without a project path is restored when the host restored no
-  workspace. Explicitly clearing the project, or closing or deleting the
-  remembered session, clears that preference; missing projects and stale or
-  archived selections fall back to the available workspace or the empty home.
+  transcript without replaying prompts or resuming agent execution. Legacy
+  pending Plan/Goal rows resolve to the ordinary agent at migration time, so
+  no pending contract keeps startup priority anymore; a session without a
+  project path is restored when the host restored no workspace. Explicitly
+  clearing the project, or closing or deleting the remembered session, clears
+  that preference; missing projects and stale or archived selections fall
+  back to the available workspace or the empty home.
 - While the home composer has no active session, its Thinking trigger resolves
   capabilities from the exact model selected in the model menu (using the
   cached catalog record), not from that provider's default model. Selecting a
@@ -4214,12 +4210,12 @@ reasoning-level control.
 - The combined menu closes on outside mousedown or Escape. In a submenu,
   Up/Down moves the highlighted row, Enter selects from the model search/list,
   and Left returns to the root.
-- The permission chip remains visible beside the mode selector. Agent and Plan
+- *(Historical — superseded by D670 / ADR 0343.)* The permission chip remains visible beside the mode selector. Agent and Plan
   show the effective Ask / Accept edits / Auto posture. Goal keeps the same
   geometry but is fixed to the localized Auto label and cannot open a menu;
   its approval card remains the separate place for choosing execution policy.
   The control does not imply that Write/Edit/plugin tools are available.
-- Goal shares the Plan approval surface (D198). The bar reads its copy from the
+- *(Historical — superseded by D670 / ADR 0343.)* Goal shares the Plan approval surface (D198). The bar reads its copy from the
   proposal's `kind`, so a goal contract shows the matching approval label and
   artifact opener while the layout and remembered permission split-button stay
   identical. The bar sits in the transparent composer dock, so it paints
@@ -4342,14 +4338,14 @@ has four presentation states:
 - When the bound work session is waiting on the user, the bar keeps a
   persistent waiting line and Details shows the pending request (the asktool
   question as bounded plain text, the tool awaiting permission, or the plan
-  awaiting approval) with an action that opens the exact bound session and
+  awaiting approval *(historical — Plan/Goal removed)*) with an action that opens the exact bound session and
   closes Details. Another session's request is never attributed to the bound
   session, and with no backend waiting evidence nothing is shown. These
   surfaces carry no decision: nothing in the bar or Details can answer or
-  approve a permission, Plan, or AskTool request. The voice path may resolve
+  approve a permission or AskTool request *(historical: formerly also Plan)*. The voice path may resolve
   the bound session's single open AskTool question by selecting among that
-  question's own option labels; a permission or Plan/Goal approval is still
-  only ever made here, in the desktop UI.
+  question's own option labels; a permission approval is still
+  only ever made here, in the desktop UI *(historical: formerly also Plan/Goal approvals)*.
 - The configurable toggle shortcut retains deliberate direct start from idle
   and end during a call. Direct start also defaults to the current Composer
   session and leaves bounded-context consent off. The startup-cancel shortcut
@@ -4389,8 +4385,9 @@ Anatomy:
   `argument-hint` ghost text + description, project source before
   user-global), app commands (builtin slash aliases), plugin commands,
   extension commands, connected MCP servers, then Skills.
-  The core aliases remain `/new`, `/compact`, `/agent-mode`, `/plan-mode`, and
-  `/goal-mode`; matched characters highlight in accent.
+  The core aliases are `/new` and `/compact` alongside the Switch-to-Agent
+  `/agent-mode` (the former `/plan-mode` and `/goal-mode` mode-switch aliases
+  are removed — D670 / ADR 0343); matched characters highlight in accent.
 - Catalog discovery refreshes MCP records and initializes enabled in-scope
   servers through the existing runtime connection path, including on cold start.
   Failed handshakes retain the runtime's explicit retry policy.
@@ -4472,11 +4469,15 @@ Anatomy:
   main resolves each link to another conversation in the same project into a
   bounded excerpt attachment (§20B). An unknown id, a self-reference, and a
   conversation in another project stay plaintext.
-- The Agent/Plan/Goal mode aliases can prefix a prompt in the same draft:
-  `/agent-mode <prompt>`, `/plan-mode <prompt>`, and `/goal-mode <prompt>` apply
-  the mode first, then send `<prompt>` plus any serialized references through
-  the normal prompt path so the user turn remains in the transcript.
-  An alias-only mode command remains local. The composer is cleared only after
+- Primary-Agent selection is a picker: choosing another Agent applies its persona
+  to the next turn through the normal prompt path so the user turn remains in
+  the transcript. The Switch-to-Agent `/agent-mode` alias (`builtin.mode.agent`)
+  resets the idle session to the builtin `agent` (or the configured default);
+  sent alone it remains local without creating an empty transcript turn, and
+  with a prompt body the body is sent as the visible user turn (§7 of
+  `04-builtin-commands.md`). The former `/plan-mode` and `/goal-mode` aliases
+  are removed (D670 / ADR 0343).
+  An alias-only command remains local. The composer is cleared only after
   the local action or prompt dispatch is accepted; a failed dispatch retains
   the complete visible draft and references for retry.
 - Accepted prompt dispatch retains a renderer-only, session/turn-scoped
@@ -4737,7 +4738,7 @@ Guidance surfaces when key data is absent. Must always provide an **action link*
 |---|---|---|
 | No sessions | "Start your first conversation" | "New Task" button → focus composer |
 | No provider | "No model provider configured" | "Add provider" link → Settings → Agent → Providers |
-| No project (Agent, Plan, or Goal) | "No project open — workspace tools unavailable" | "Open folder" button → ProjectPicker |
+| No project (any primary Agent) | "No project open — workspace tools unavailable" | "Open folder" button → ProjectPicker |
 | Session empty (first message) | Contextual placeholder guidance (`chat.placeholder`, command/file hint, or keyboard hint) | N/A |
 | Home empty (first message) | Contextual placeholder guidance (`chat.placeholderHome`, home command/file hint, or keyboard hint) | N/A |
 
@@ -4782,10 +4783,9 @@ Guidance surfaces when key data is absent. Must always provide an **action link*
 |   Category: Session                          |
 |     ▸ New Task                               |
 |     ▸ Delete Current Session                 |
-|   Category: Mode                             |
-|     ▸ Switch to Plan                         |
-|     ▸ Switch to Goal                         |
-|     ▸ Switch to Agent                        |
+|   Category: Primary Agent                    |
+|     ▸ Select Primary Agent                   |
+|     ▸ Reset to Builtin Agent                 |
 |   Category: Turn                             |
 |     ▸ Abort Active Turn                      |
 | ...                                          |
@@ -5215,7 +5215,7 @@ Sidebar footer                                        Popover (360px max)
   an unfocused current session enters the inbox and receives a native banner.
   Clicking the banner restores/shows and focuses the main window before
   emitting `notification.activated` for the matching session.
-- Aborted turns, interactive permission/ask/Plan prompts, scheduled reminders,
+- Aborted turns, interactive permission/ask prompts (historical: formerly also Plan prompts), scheduled reminders,
   and plugin notifications do not enter this inbox. Interactive prompts may
   use the source-aware native surface while the app is focused on a different
   session.

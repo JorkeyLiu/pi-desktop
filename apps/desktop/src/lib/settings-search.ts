@@ -13,7 +13,7 @@ export type SettingsTabId =
   | "agent"
   | "skills"
   | "mcp"
-  | "subagents"
+  | "agents"
   | "projects"
   | "sync"
   | "remoteHosts"
@@ -71,6 +71,91 @@ export type SettingsNavEntry = {
   /** Localized Experimental badge shown beside the rail row and page title. */
   experimentalBadgeKey?: string;
 };
+
+/**
+ * Row keys rendered inside the Primary-agent view of the merged Agent
+ * destination. The page reuses them to select the view a search anchor
+ * belongs to, so they stay the single source of truth for both the index
+ * below and the in-page switch.
+ */
+export const PRIMARY_AGENT_VIEW_KEYS = [
+  "primaryAgent.title",
+  "primaryAgent.description",
+  "primaryAgent.name",
+  "primaryAgent.prompt",
+  "primaryAgent.scopeGlobal",
+  "primaryAgent.scopeProject",
+  "primaryAgent.scopeBuiltin",
+  "primaryAgent.empty",
+] as const;
+
+/** Row keys rendered inside the Subagent view of the merged Agent destination. */
+export const SUBAGENT_VIEW_KEYS = [
+  "settings.subagentsGlobalPath",
+  "settings.subagentsOnlyGlobal",
+  "settings.globalScopeDescription",
+  "settings.subagentWakeTitle",
+  "settings.subagentWakeKind",
+  "settings.subagentWakeKindDesc",
+  "settings.subagentWakeKindTime",
+  "settings.subagentWakeKindToolCalls",
+  "settings.subagentWakeKindContextTokens",
+  "settings.subagentWakeUnitTokens",
+  "settings.subagentWakeKindOff",
+  "settings.subagentExecutionTitle",
+  "settings.subagentAvailableTitle",
+  "settings.subagentSelfHandoffTitle",
+  "settings.subagentSelfHandoffKind",
+  "settings.subagentSelfHandoffKindContextTokens",
+  "settings.subagentSelfHandoffUnitKTokens",
+  "settings.subagentSelfHandoffKindToolCalls",
+  "settings.subagentSelfHandoffKindRuntime",
+  "settings.subagentSelfHandoffKindOff",
+  "extensions.subagents.add",
+  "extensions.subagents.edit",
+  "extensions.subagents.remove",
+  "extensions.subagents.reveal",
+  "extensions.subagents.copy",
+  "extensions.subagents.sourceBuiltin",
+  "extensions.subagents.presetExplorerName",
+  "extensions.subagents.presetReviewerName",
+  "extensions.subagents.presetTestRunnerName",
+  "extensions.subagents.presetFixerName",
+  "extensions.subagents.presetUiDesignerName",
+  "extensions.subagents.tools",
+] as const;
+
+/**
+ * The single Agent destination: primary agents and subagents are peer views
+ * behind an in-page switch, not separate rail rows.
+ */
+export const AGENTS_VIEW_LABEL_KEYS = {
+  primary: "settings.agentsPrimaryView",
+  subagent: "settings.agentsSubView",
+} as const;
+
+export type AgentsView = keyof typeof AGENTS_VIEW_LABEL_KEYS;
+
+/**
+ * The view a search anchor belongs to, or null when the anchor is not an
+ * Agent row (rail label hit or unrelated destination).
+ */
+export function agentsViewForAnchor(anchor: string | null): AgentsView | null {
+  if (!anchor) return null;
+  if (
+    anchor === AGENTS_VIEW_LABEL_KEYS.primary ||
+    (PRIMARY_AGENT_VIEW_KEYS as readonly string[]).includes(anchor)
+  ) {
+    return "primary";
+  }
+  if (
+    anchor === AGENTS_VIEW_LABEL_KEYS.subagent ||
+    (SUBAGENT_VIEW_KEYS as readonly string[]).includes(anchor)
+  ) {
+    return "subagent";
+  }
+  return null;
+}
 
 export const SETTINGS_NAV: SettingsNavEntry[] = [
   {
@@ -139,7 +224,7 @@ export const SETTINGS_NAV: SettingsNavEntry[] = [
       "settings.permissionModeAcceptEdits",
       "settings.permissionModeAuto",
       "settings.defaultsTitle",
-      "settings.mode",
+      "settings.defaultAgent",
       "settings.commandShell",
       "settings.linkOpenTarget",
       "settings.enterToSend",
@@ -254,44 +339,17 @@ export const SETTINGS_NAV: SettingsNavEntry[] = [
       "extensions.mcp.remove",
     ],
   },
+
   {
-    id: "subagents",
-    labelKey: "settings.nav.subagents",
-    titleKey: "settings.subagents",
+    id: "agents",
+    labelKey: "settings.nav.agents",
+    titleKey: "settings.nav.agents",
     group: "agent",
     keywordKeys: [
-      "settings.subagentsGlobalPath",
-      "settings.subagentsOnlyGlobal",
-      "settings.globalScopeDescription",
-      "settings.subagentWakeTitle",
-      "settings.subagentWakeKind",
-      "settings.subagentWakeKindDesc",
-      "settings.subagentWakeKindTime",
-      "settings.subagentWakeKindToolCalls",
-      "settings.subagentWakeKindContextTokens",
-      "settings.subagentWakeUnitTokens",
-      "settings.subagentWakeKindOff",
-      "settings.subagentExecutionTitle",
-      "settings.subagentAvailableTitle",
-      "settings.subagentSelfHandoffTitle",
-      "settings.subagentSelfHandoffKind",
-      "settings.subagentSelfHandoffKindContextTokens",
-      "settings.subagentSelfHandoffUnitKTokens",
-      "settings.subagentSelfHandoffKindToolCalls",
-      "settings.subagentSelfHandoffKindRuntime",
-      "settings.subagentSelfHandoffKindOff",
-      "extensions.subagents.add",
-      "extensions.subagents.edit",
-      "extensions.subagents.remove",
-      "extensions.subagents.reveal",
-      "extensions.subagents.copy",
-      "extensions.subagents.sourceBuiltin",
-      "extensions.subagents.presetExplorerName",
-      "extensions.subagents.presetReviewerName",
-      "extensions.subagents.presetTestRunnerName",
-      "extensions.subagents.presetFixerName",
-      "extensions.subagents.presetUiDesignerName",
-      "extensions.subagents.tools",
+      ...PRIMARY_AGENT_VIEW_KEYS,
+      ...SUBAGENT_VIEW_KEYS,
+      AGENTS_VIEW_LABEL_KEYS.primary,
+      AGENTS_VIEW_LABEL_KEYS.subagent,
     ],
   },
   {
@@ -364,18 +422,26 @@ export const SETTINGS_NAV: SettingsNavEntry[] = [
 ];
 
 /**
- * Retired destinations that older builds, deep links, and plugin surfaces can
- * still name. Their content now renders inside General, so the id keeps
- * working instead of dead-ending on an empty page.
+ * Retired destination ids that older builds, deep links, stored preferences,
+ * and plugin surfaces can still name. Voice/shortcuts render inside General;
+ * the former primary-agents/subagents rail rows render as views of the merged
+ * Agent destination, so each id keeps working instead of dead-ending.
  */
-export const SETTINGS_LEGACY_TAB_ALIASES: Partial<Record<SettingsTabId, SettingsTabId>> = {
+export type RetiredSettingsTabId = "primaryAgents" | "subagents";
+
+export const SETTINGS_LEGACY_TAB_ALIASES: Partial<
+  Record<SettingsTabId | RetiredSettingsTabId, SettingsTabId>
+> = {
   voice: "general",
   shortcuts: "general",
+  primaryAgents: "agents",
+  subagents: "agents",
 };
 
 /** The destination actually rendered for a stored or deep-linked tab id. */
-export function resolveSettingsTab(tab: SettingsTabId): SettingsTabId {
-  return SETTINGS_LEGACY_TAB_ALIASES[tab] ?? tab;
+export function resolveSettingsTab(tab: SettingsTabId | RetiredSettingsTabId): SettingsTabId {
+  // Retired ids are all aliased above, so the fallback only sees live ids.
+  return SETTINGS_LEGACY_TAB_ALIASES[tab] ?? (tab as SettingsTabId);
 }
 
 /**

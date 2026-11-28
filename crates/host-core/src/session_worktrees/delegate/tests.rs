@@ -34,7 +34,7 @@ async fn env() -> Env {
             &st.db,
             crate::sessions::SessionCreateOptions {
                 title: Some("Isolated".into()),
-                mode: None,
+                agent_id: None,
                 provider_id: None,
                 model_id: None,
                 project_path: Some(project.to_string_lossy().into_owned()),

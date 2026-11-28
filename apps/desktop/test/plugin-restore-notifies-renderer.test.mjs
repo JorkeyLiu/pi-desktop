@@ -112,7 +112,6 @@ test("startup plugin restore notifies the renderer after every enabled plugin lo
     },
     startHost: async () => {},
     startSidecar: async () => {},
-    drainApprovedPlanExecutions: async () => {},
     applyNetworkProxyFromAppSettings: async () => {},
     plugins,
     setCurrentWorkspacePath: () => {},

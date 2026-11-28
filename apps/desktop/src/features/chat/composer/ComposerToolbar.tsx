@@ -2,13 +2,14 @@ import type { Dispatch, SetStateAction } from "react";
 import type { TFunction } from "i18next";
 import {
   keybindingDisplayParts,
-  type Mode,
   type PermissionMode,
+  type PrimaryAgentId,
   type ShortcutPlatform,
   type SessionThinkingLevel,
   type PluginComposerTransformMeta,
 } from "@pi-desktop/shared";
 import type { AppState } from "../../../stores/app-store";
+import { ComposerAgentPicker } from "./ComposerAgentPicker";
 import { ComposerPermissionPicker } from "./ComposerPermissionPicker";
 import { ContextUsageInspector } from "../../../components/ContextUsageInspector";
 import { ComposerControlSlots } from "./ComposerControlSlots";
@@ -23,13 +24,8 @@ import {
   ComposerSendButton,
   composerPrimaryAction,
 } from "./ComposerPrimaryAction";
-import { ModeIcon } from "./ComposerModeIcon";
 import { LiveVoiceControls } from "../../voice/live/LiveVoiceControls";
 import { ComposerModelPicker } from "./ComposerModelPicker";
-import {
-  MODE_LABEL_KEYS,
-  nextMode,
-} from "./model";
 import type { useComposerModelMenu } from "./hooks/useComposerModelMenu";
 
 type ModelMenuController = ReturnType<typeof useComposerModelMenu>;
@@ -37,8 +33,8 @@ type ContextUsage = Parameters<typeof ContextUsageInspector>[0];
 
 export type ComposerToolbarProps = {
   t: TFunction;
-  mode: Mode;
-  planningLive: boolean;
+  agentId: PrimaryAgentId;
+  projectPath?: string;
   providerId?: string;
   modelId?: string;
   thinkingLevel: SessionThinkingLevel;
@@ -73,11 +69,11 @@ export type ComposerToolbarProps = {
   workSessionLabel?: string;
 };
 
-/** Composer controls: mode, permission, model, plugin actions, and send/stop. */
+/** Composer controls: agent, permission, model, plugin actions, and send/stop. */
 export function ComposerToolbar({
   t,
-  mode,
-  planningLive,
+  agentId,
+  projectPath,
   providerId,
   modelId,
   thinkingLevel,
@@ -132,57 +128,39 @@ export function ComposerToolbar({
           </TooltipButton>
         </div>
         {localToolsAllowed ? <LiveVoiceControls t={t} workSessionId={workSessionId} /> : null}
-        <TooltipButton
-          type="button"
-          className="icon-btn mode-chip composer-mode-chip"
-          data-mode={mode}
-          data-planning={planningLive ? "true" : undefined}
-          tooltip={planningLive ? t(`${mode}.planning`) : t("settings.mode")}
-          ariaLabel={planningLive ? t(`${mode}.planning`) : t("settings.mode")}
-          disabled={controlsBlocked}
-          onClick={async () => {
+        <ComposerAgentPicker
+          t={t}
+          agentId={agentId}
+          projectPath={projectPath}
+          controlsBlocked={controlsBlocked}
+          providerId={providerId}
+          modelId={modelId}
+          thinkingLevel={thinkingLevel}
+          configureActiveSession={configureActiveSession}
+          showToast={showToast}
+          onCloseOtherMenus={() => {
             modelMenu.setOpen(false);
             setPermissionOpen(false);
-            const next: Mode = nextMode(mode);
+          }}
+        />
+        <ComposerPermissionPicker t={t}
+          composerPermissionMode={composerPermissionMode}
+          permissionOpen={permissionOpen} setPermissionOpen={setPermissionOpen}
+          controlsBlocked={controlsBlocked} onCloseOtherMenus={() => modelMenu.setOpen(false)}
+          onSelect={async (candidate) => {
             try {
               await configureActiveSession({
-                mode: next,
+                agentId,
                 providerId,
                 modelId,
                 thinkingLevel,
+                permissionMode: candidate,
               });
             } catch (error) {
               showToast(error instanceof Error ? error.message : String(error), {
                 variant: "error",
               });
             }
-          }}
-        >
-          <span className="composer-mode-chip-face" key={mode}>
-            <ModeIcon mode={mode} />
-            <span className="composer-mode-chip-label text-sm">
-              {t(MODE_LABEL_KEYS[mode])}
-            </span>
-          </span>
-        </TooltipButton>
-        <ComposerPermissionPicker t={t} mode={mode}
-          composerPermissionMode={composerPermissionMode}
-          permissionOpen={permissionOpen} setPermissionOpen={setPermissionOpen}
-          controlsBlocked={controlsBlocked} onCloseOtherMenus={() => modelMenu.setOpen(false)}
-          onSelect={async (candidate) => {
-                try {
-                  await configureActiveSession({
-                    mode,
-                    providerId,
-                    modelId,
-                    thinkingLevel,
-                    permissionMode: candidate,
-                  });
-                } catch (error) {
-                  showToast(error instanceof Error ? error.message : String(error), {
-                    variant: "error",
-                  });
-                }
           }} />
         {localToolsAllowed ? <ComposerControlSlots side="left" /> : null}
       </div>

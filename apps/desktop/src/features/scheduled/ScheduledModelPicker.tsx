@@ -31,7 +31,7 @@ export function ScheduledModelPicker({ value, disabled, onChange }: {
     provider ? providerModels[provider.id] : undefined);
   const thinkingLevel = thinkingLevelForProvider(thinkingProvider, value.thinkingLevel ?? "off");
   const controller = useComposerModelMenu({
-    mode: "agent", activeSessionId: null, provider, modelId: value.modelId,
+    agentId: "agent", activeSessionId: null, provider, modelId: value.modelId,
     thinkingProvider, thinkingLevel, controlsBlocked: disabled,
     configureActiveSession: async configuration => {
       onChange({providerId: configuration.providerId ?? value.providerId,

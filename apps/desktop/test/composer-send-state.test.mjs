@@ -51,10 +51,11 @@ const queuedPromptsLib = await read("../src/lib/queued-prompts.ts");
 
 test("composer send/stop button follows draft content and the visible session's run state", () => {
   const composerRight = toolbar.match(/<div className="composer-right">[\s\S]*?<\/div>\s*<\/div>/)?.[0] ?? "";
-  // Plan mode widens the running condition: `runActive` folds an in-flight
-  // plan execution into the session's own `isRunning`. The single submit slot
-  // switches to Stop only when that session is running and the draft is empty;
-  // the switching policy lives in one shared primitive used by both composers.
+  // The running condition is the session's own `isRunning`: with Plan/Goal
+  // removed there is no in-flight plan execution to fold in. The single
+  // submit slot switches to Stop only when that session is running and the
+  // draft is empty; the switching policy lives in one shared primitive
+  // used by both composers.
   assert.match(
     primaryActionModule,
     /export function composerPrimaryAction\([\s\S]*?return running && \(!hasDraft \|\| !canSend\) \? "stop" : "send";/,
@@ -71,7 +72,8 @@ test("composer send/stop button follows draft content and the visible session's 
     2,
     "Stop and Send should be the two mutually exclusive branches of one slot",
   );
-  assert.match(composer, /const runActive = isRunning \|\| executionActive;/);
+  assert.match(composer, /const runActive = isRunning;/);
+  assert.doesNotMatch(composer, /executionActive/);
   assert.match(composer, /const isRunning = useAppStore\(\(s\) => s\.isRunning\);/);
   assert.match(submitSlot, /stopGenerating/);
   assert.match(submitSlot, /onClick=\{\(\) => void abort\(\)\}/);
@@ -102,8 +104,9 @@ test("composer send/stop button follows draft content and the visible session's 
     2,
     "one Stop branch and one Send branch, never a second submit control",
   );
-  assert.match(composer, /const inputBlocked = approvalPending \|\| pasting \|\| nativeInputBlocked;/);
-  assert.match(composer, /const controlsBlocked = approvalPending \|\| nativeSession \|\| !sessionAllows\(capabilitySession, "canConfigureModel"\);/);
+  assert.match(composer, /const inputBlocked = pasting \|\| nativeInputBlocked;/);
+  assert.doesNotMatch(composer, /approvalPending/);
+  assert.match(composer, /const controlsBlocked = nativeSession \|\| !sessionAllows\(capabilitySession, "canConfigureModel"\);/);
   assert.match(composer, /contentEditable=\{!inputBlocked\}/);
   assert.match(composer, /disabled=\{controlsBlocked\}/);
   assert.match(composer, /sendBlocked[\s\S]*\(!modelReady/);

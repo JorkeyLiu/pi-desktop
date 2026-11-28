@@ -372,7 +372,7 @@ test("wake settings render a single kind row with mandatory result helper and se
     assert.doesNotMatch(offHtml, /type="number"/);
     const { searchSettings } = await vite.ssrLoadModule("/src/lib/settings-search.ts");
     const hits = searchSettings("wake", (key) => i18n.t(key));
-    assert.ok(hits.some((hit) => hit.tab === "subagents"));
+    assert.ok(hits.some((hit) => hit.tab === "agents")); // merged Agent destination
   } finally { await vite.close(); }
 });
 

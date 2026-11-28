@@ -1,5 +1,5 @@
 /** Shared public types grouped by the owning application domain. */
-import type { Mode } from "./common.js";
+import type { Mode, PrimaryAgentId } from "./common.js";
 import type { GlobalPermissionMode } from "./permissions.js";
 import type { SessionThinkingLevel } from "./models.js";
 
@@ -127,7 +127,17 @@ export type ScheduledTask = {
   title: string;
   prompt: string;
   cadence: ScheduledTaskCadence;
-  mode: Mode;
+  /**
+   * Primary Agent persona a scheduled run uses. Scheduled runs always open
+   * ordinary Agent conversations; legacy plan/goal/chat values read as
+   * `agent`. Absent means the builtin default.
+   */
+  agentId?: PrimaryAgentId;
+  /**
+   * @deprecated Removed as a product concept. Reads map onto `agentId`;
+   * retained so older automation documents still parse.
+   */
+  mode?: Mode;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;

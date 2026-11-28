@@ -54,9 +54,9 @@ export type SubmittedComposerDraft = {
 
 export type SessionConfiguration = Pick<
   SessionSummary,
-  "mode" | "providerId" | "modelId" | "thinkingLevel"
+  "agentId" | "providerId" | "modelId" | "thinkingLevel"
 > &
-  Partial<Pick<SessionSummary, "permissionMode">>;
+  Partial<Pick<SessionSummary, "mode" | "permissionMode">>;
 
 export type SessionSelection = { id: string; intent: number };
 

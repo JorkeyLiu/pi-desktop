@@ -114,9 +114,8 @@ required for flat identity fields.
    engineering terms (`host`/`backend`/`repo refresh`/`workspace` where the UI
    already says project). Status, empty states, errors, and setup hints explain
     what happened and what to do next (D149)
-10. Agent/Plan/Goal selector, contract states, title/artifact-opener/
-    remembered approval-mode actions, Bash/Auto mutation warning,
-    shell catalog/unavailable state, fail-closed recovery, and shared
-    Plan/Goal error codes
+10. Primary-Agent selector, Bash/Auto mutation warning,
+    shell catalog/unavailable state, and fail-closed recovery
     have matching keys in every shipped locale; no Chat operating-mode key or
-    command is shipped
+    command is shipped. *(Historical — D670 / ADR 0343: Agent/Plan/Goal selector,
+    contract states, approval-mode actions, and Plan/Goal error codes removed.)*

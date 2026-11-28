@@ -1,43 +1,31 @@
-import { readComposerSource } from "./helpers/source-contracts.mjs";
+import { readComposerModule } from "./helpers/source-contracts.mjs";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-const composerSource = await readComposerSource();
+const pickerSource = await readComposerModule("ComposerPermissionPicker.tsx");
 
-test("Agent and Plan permission menus present only effective selectable modes", () => {
-  const permissionControlSource = composerSource.slice(
-    composerSource.indexOf('className="composer-permission"'),
-    composerSource.indexOf('<div className="composer-right">'),
-  );
-
-  assert.match(
-    permissionControlSource,
-    /\["ask", "accept-edits", "auto"\] as const/,
-  );
-  assert.match(
-    permissionControlSource,
-    /aria-checked=\{composerPermissionMode === candidate\}/,
-  );
-  assert.match(
-    permissionControlSource,
-    /\{t\(PERMISSION_MODE_I18N_KEYS\[candidate\]\)\}/,
-  );
-  assert.doesNotMatch(permissionControlSource, /permissionInherit/);
-  assert.doesNotMatch(permissionControlSource, /\["inherit",/);
+test("permission menu presents only effective selectable modes", () => {
+  assert.match(pickerSource, /\["ask", "accept-edits", "auto"\] as const/);
+  assert.match(pickerSource, /aria-checked=\{composerPermissionMode === candidate\}/);
+  assert.match(pickerSource, /\{t\(PERMISSION_MODE_I18N_KEYS\[candidate\]\)\}/);
+  assert.doesNotMatch(pickerSource, /permissionInherit/);
+  assert.doesNotMatch(pickerSource, /\["inherit",/);
 });
 
-test("Goal keeps the permission chip visible but fixes it to Full auto", () => {
-  const permissionControlSource = composerSource.slice(
-    composerSource.indexOf('className="composer-permission"'),
-    composerSource.indexOf('<div className="composer-right">'),
-  );
+test("permission picker stays independent of the selected agent", () => {
+  // No Plan/Goal operating mode remains: selecting an agent never forces or
+  // locks the permission mode, so the picker has no mode prop and no
+  // mode-based gating — only the shared blocked state disables it.
+  assert.doesNotMatch(pickerSource, /mode === "(goal|plan)"/);
+  assert.doesNotMatch(pickerSource, /"(goal|plan)" \?/);
+  assert.doesNotMatch(pickerSource, /\bmode\b.*[Pp]lan|[Pp]lan.*\bmode\b/);
+  assert.match(pickerSource, /disabled=\{controlsBlocked\}/);
+});
 
-  assert.match(
-    composerSource,
-    /const composerPermissionMode: Exclude<PermissionMode, "inherit"> =\s*\n\s*mode === "goal" \? "auto" : effectivePermissionMode;/,
-  );
-  assert.match(permissionControlSource, /mode === "goal" \? undefined : "menu"/);
-  assert.match(permissionControlSource, /disabled=\{controlsBlocked \|\| mode === "goal"\}/);
-  assert.match(permissionControlSource, /permissionOpen && mode !== "goal"/);
+test("the permission chip carries a fixed Shield leading icon", () => {
+  assert.match(pickerSource, /IconShield/);
+  assert.match(pickerSource, /<IconShield size=\{14\}/);
+  assert.doesNotMatch(pickerSource, /IconBot/);
+  assert.doesNotMatch(pickerSource, /IconUser/);
+  assert.equal(pickerSource.match(/IconShield/g)?.length, 2);
 });

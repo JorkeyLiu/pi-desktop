@@ -16,7 +16,6 @@ import {
   applyMessageUpdate,
   type AgentEvent,
   type AgentEventEnvelope,
-  type PlanExecution,
   type UiMessage,
 } from "@pi-desktop/shared";
 import { DesktopAgentRuntime } from "./runtime.js";
@@ -663,23 +662,6 @@ describe("thinking attempt teardown", () => {
     });
   }
 
-  const planExecution: PlanExecution = {
-    id: "execution-1",
-    proposalId: "proposal-1",
-    sessionId: "session-1",
-    kind: "plan",
-    plan: "# Approved\n\nDo the work.",
-    title: "Approved plan",
-    question: "Proceed?",
-    artifact: {
-      relativePath: ".pi/plan/proposal-1.md",
-      sha256: "abc123",
-      sizeBytes: 24,
-    },
-    targetPermissionMode: "auto",
-    state: "running",
-  };
-
   type BubbleEvent = Extract<
     AgentEvent,
     { type: "message_start" } | { type: "message_update" } | { type: "message_end" }
@@ -764,7 +746,7 @@ describe("thinking attempt teardown", () => {
       run: async ({ runtime, agent, send }) => {
         const silent = settledContent([thinkingBlock("plan")], "stop");
         let attempts = 0;
-        agent.continue = vi.fn(async () => {
+        const attemptSilent = async () => {
           attempts += 1;
           if (attempts === 2) {
             // The production re-run loop raised this before it continued.
@@ -774,7 +756,7 @@ describe("thinking attempt teardown", () => {
             ).toBe(true);
           }
           agent.state.messages = [
-            { role: "user", content: "execute the approved plan", timestamp: 1 },
+            { role: "user", content: "hello", timestamp: 1 },
             ...(attempts === 1 ? [silent] : []),
           ];
           await streamAttempt(send, "plan");
@@ -791,9 +773,12 @@ describe("thinking attempt teardown", () => {
           });
           await send({ type: "turn_end" });
           await send({ type: "agent_end", messages: [] });
-        });
-        await runtime.executeApprovedPlan(planExecution, "turn-silent");
-        expect(agent.continue).toHaveBeenCalledTimes(2);
+        };
+        agent.prompt = vi.fn(attemptSilent);
+        agent.continue = vi.fn(attemptSilent);
+        await runtime.prompt("hello", "user-1", "turn-silent");
+        expect(agent.prompt).toHaveBeenCalledTimes(1);
+        expect(agent.continue).toHaveBeenCalledTimes(1);
       },
     },
     {
@@ -805,7 +790,11 @@ describe("thinking attempt teardown", () => {
           "stop",
         );
         let attempts = 0;
-        agent.continue = vi.fn(async () => {
+        const attemptProgress = async () => {
+          // The prompt entry resets this production-dead flag; arm it here so
+          // the re-run machinery is exercised the way approved-plan execution
+          // once did.
+          (runtime as unknown as { autonomousExecution: boolean }).autonomousExecution = true;
           attempts += 1;
           if (attempts === 2) {
             // The production re-run loop raised this before it continued.
@@ -815,7 +804,7 @@ describe("thinking attempt teardown", () => {
             ).toBe(true);
           }
           agent.state.messages = [
-            { role: "user", content: "execute the approved plan", timestamp: 1 },
+            { role: "user", content: "hello", timestamp: 1 },
             ...(attempts === 1 ? [progress] : []),
           ];
           await streamAttempt(send, "plan");
@@ -832,9 +821,12 @@ describe("thinking attempt teardown", () => {
           });
           await send({ type: "turn_end" });
           await send({ type: "agent_end", messages: [] });
-        });
-        await runtime.executeApprovedPlan(planExecution, "turn-progress");
-        expect(agent.continue).toHaveBeenCalledTimes(2);
+        };
+        agent.prompt = vi.fn(attemptProgress);
+        agent.continue = vi.fn(attemptProgress);
+        await runtime.prompt("hello", "user-1", "turn-progress");
+        expect(agent.prompt).toHaveBeenCalledTimes(1);
+        expect(agent.continue).toHaveBeenCalledTimes(1);
       },
     },
     {

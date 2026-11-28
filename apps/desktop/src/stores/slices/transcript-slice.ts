@@ -148,7 +148,6 @@ export function createTranscriptSlice({
       if (!prepared || state.activeSessionId !== prepared.activeSessionId || state.isRunning) return false;
       const sessionId = state.activeSessionId;
       if (!sessionId) return false;
-      if (state.pendingPlans[sessionId]?.status === "pending") return false;
       const prompt = content.trim();
       const userIndex = state.messages.findIndex(
         (message) => message.id === messageId,
@@ -258,7 +257,6 @@ export function createTranscriptSlice({
       if (state.isRunning) return;
       const sessionId = state.activeSessionId;
       if (!sessionId) return;
-      if (state.pendingPlans[sessionId]?.status === "pending") return;
       let userIndex = -1;
       for (let i = state.messages.length - 1; i >= 0; i -= 1) {
         const candidate = state.messages[i];

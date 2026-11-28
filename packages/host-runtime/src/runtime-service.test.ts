@@ -36,8 +36,6 @@ class FakeHost implements RuntimeHostLink {
         return { ok: true } as T;
       case "session.saveInflightMessage":
         return { ok: true } as T;
-      case "plans.abort":
-        return {} as T;
       default:
         throw new Error(`unexpected host call ${method}`);
     }
@@ -363,6 +361,7 @@ describe("RuntimeService prompt lifecycle", () => {
     expect(ended[0]?.reason).toBe("aborted");
     expect(ended[0]?.errorCode).toBe("AGENT_SIDECAR_CRASHED");
     expect(service.isBusy("s1")).toBe(false);
+    expect(host.calls.some((call) => call.method.startsWith("plans."))).toBe(false);
   });
 
   it("steers only the live turn and refuses once it ended", async () => {

@@ -509,7 +509,8 @@ type PlanProposalStatus =
 type PlanExecutionState =
   | "queued" | "running" | "completed" | "interrupted";
 
-// Same shape for SubmitPlan and SubmitGoal; the tool name selects the kind.
+// Historical (removed by D670 / ADR 0343 — legacy type residue): same shape
+// for SubmitPlan and SubmitGoal; the tool name selects the kind.
 type SubmitPlanInput = {
   title: string;
   markdown: string;
@@ -1136,7 +1137,7 @@ type ToolTokenUsage = {
 
 type SessionDetail = SessionSummary & {
   messages: UiMessage[];
-  /** Authoritative metadata for SubmitPlan/SubmitGoal calls in this page. */
+  /** Historical (removed by D670 / ADR 0343): authoritative metadata for SubmitPlan/SubmitGoal calls in this page. */
   planHistory?: Array<{ proposal: PlanProposal; superseded: boolean }>;
   /** Zero-based start offset when the renderer received a bounded page. */
   messageStart?: number;
@@ -1374,7 +1375,7 @@ Message-scoped assistant Fork/Edit uses this option so the child receives a
 new session id and therefore cannot reuse or mutate the source pi runtime or
 its provider cache.
 
-Protocol version 9 adds the checkpoint Plan contract: `SubmitPlan`, unique
+Protocol version 9 added the checkpoint Plan contract *(historical — Plan/Goal removed by D670 / ADR 0343)*: `SubmitPlan`, unique
 `.pi/plan/*.md` artifact metadata, approve/reject-only responses, absolute
 expiry, `plan_approvals` execution fields, shell catalog/identity fields, and
 streamed stdout/stderr events. A v7 or older host, and any incompatible v8
@@ -1701,7 +1702,7 @@ above.
 - Protocol v6 added durable context checkpoints plus the manual/lifecycle
   channels. A v5 peer is rejected because silently omitting a checkpoint can
   make the next provider request unsafe (ADR 0030).
-- Protocol v9 supersedes the earlier v7 Plan contract. It adds `SubmitPlan`,
+- Protocol v9 superseded the earlier v7 Plan contract *(historical — Plan/Goal removed by D670 / ADR 0343)*. It adds `SubmitPlan`,
   exact unique artifact metadata, approve/reject-only resolution, 30-minute
   absolute expiry, `plan_approvals` execution states, shell selection and
   pinned ID/dialect, and streamed command output. A v7/v8 peer is rejected

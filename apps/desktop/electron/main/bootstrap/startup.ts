@@ -92,7 +92,6 @@ export type StartupDependencies = {
   prewarmPluginLauncher: () => void;
   registerIpc: () => IpcInvoker;
   bootBackends: () => Promise<void>;
-  planUiProbe: { install: () => void };
   applyApplicationMenuSettings: (settings?: {
     language?: unknown;
     theme?: unknown;
@@ -157,7 +156,6 @@ export function registerApplicationStartup(deps: StartupDependencies): void {
       prewarmPluginLauncher,
       registerIpc,
       bootBackends,
-      planUiProbe,
       applyApplicationMenuSettings,
       applyDeveloperMode,
       applyPreventScreenSleep,
@@ -295,7 +293,6 @@ export function registerApplicationStartup(deps: StartupDependencies): void {
         data: String(error),
       });
     }
-    if (!bootError) planUiProbe.install();
     const scheduledRunner = createScheduledRunner({
       getHost,
       execute: (id) => invokeIpc(IPC.invoke.scheduledExecute, [id, true]),

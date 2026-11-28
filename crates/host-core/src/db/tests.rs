@@ -400,6 +400,14 @@ fn schema_version(conn: &Connection) -> i64 {
         .unwrap()
 }
 
+/// Fresh test databases already carry the v25 `agent_id` column. Rename
+/// it back to `mode` to simulate a genuine pre-v25 file before stamping an
+/// older `user_version` and migrating forward.
+fn backdate_sessions_to_mode_column(db: &Database) {
+    db.conn()
+        .execute_batch("ALTER TABLE sessions RENAME COLUMN agent_id TO mode;")
+        .unwrap();
+}
 fn insert_raw_app_settings(db: &Database, raw: &str) {
     db.conn()
         .execute(
@@ -651,11 +659,12 @@ fn kv_roundtrip_and_delete() {
 }
 
 #[test]
-fn migrates_v7_chat_modes_settings_and_scheduled_values_to_plan() {
+fn migrates_v7_chat_modes_settings_and_scheduled_values_to_agent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pi.sqlite");
     {
         let db = Database::open(&path).unwrap();
+        backdate_sessions_to_mode_column(&db);
         db.conn()
             .execute(
                 "INSERT INTO sessions (id, mode, created_at, updated_at)
@@ -711,20 +720,21 @@ fn migrates_v7_chat_modes_settings_and_scheduled_values_to_plan() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, SCHEMA_VERSION);
-    let mode: String = db
+    // The full chain lands on the v25 primary-Agent identity: the legacy
+    // `chat` session, setting, and scheduled config values all resolve to
+    // the builtin `agent`, with the legacy keys removed.
+    let agent_id: String = db
         .conn()
         .query_row(
-            "SELECT mode FROM sessions WHERE id = 'legacy-session'",
+            "SELECT agent_id FROM sessions WHERE id = 'legacy-session'",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(mode, "plan");
-    assert_eq!(
-        db.get_setting("app").unwrap().unwrap()["defaultMode"],
-        serde_json::json!("plan")
-    );
+    assert_eq!(agent_id, "agent");
     let settings = db.get_setting("app").unwrap().unwrap();
+    assert_eq!(settings["defaultAgentId"], serde_json::json!("agent"));
+    assert!(settings.get("defaultMode").is_none());
     assert_eq!(settings["theme"], serde_json::json!("dark"));
     assert_eq!(settings["notification"]["mode"], "silent");
     assert_eq!(
@@ -746,11 +756,9 @@ fn migrates_v7_chat_modes_settings_and_scheduled_values_to_plan() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&config).unwrap()["mode"],
-        "plan"
-    );
     let config_value = serde_json::from_str::<Value>(&config).unwrap();
+    assert_eq!(config_value["agentId"], "agent");
+    assert!(config_value.get("mode").is_none());
     assert_eq!(config_value["notification"]["mode"], "silent");
     assert_eq!(
         config_value["plugin"],
@@ -791,6 +799,7 @@ fn migrates_v8_approvals_without_expiring_new_work() {
     let path = dir.path().join("pi.sqlite");
     {
         let db = Database::open(&path).unwrap();
+        backdate_sessions_to_mode_column(&db);
         db.conn()
             .execute(
                 "INSERT INTO sessions (id, mode, created_at, updated_at)
@@ -898,6 +907,7 @@ fn v8_migration_rejects_malformed_app_settings_and_preserves_source() {
     let path = dir.path().join("pi.sqlite");
     {
         let db = Database::open(&path).unwrap();
+        backdate_sessions_to_mode_column(&db);
         db.conn()
             .execute(
                 "INSERT INTO sessions (id, mode, created_at, updated_at)
@@ -964,6 +974,7 @@ fn v8_migration_rejects_invalid_session_mode_and_preserves_source() {
     let path = dir.path().join("pi.sqlite");
     {
         let db = Database::open(&path).unwrap();
+        backdate_sessions_to_mode_column(&db);
         db.conn()
             .execute(
                 "INSERT INTO sessions (id, mode, created_at, updated_at)
@@ -1120,7 +1131,8 @@ fn migration_accepts_current_platform_shell_when_catalog_marks_it_unavailable() 
         .unwrap();
     let settings = serde_json::from_str::<Value>(&raw).unwrap();
     assert_eq!(settings["defaultCommandShell"], shell_id);
-    assert_eq!(settings["defaultMode"], "plan");
+    assert_eq!(settings["defaultAgentId"], "agent");
+    assert!(settings.get("defaultMode").is_none());
 }
 
 #[test]
@@ -1129,6 +1141,7 @@ fn boot_interrupts_pending_and_queued_plan_work_without_replaying_it() {
     let path = dir.path().join("pi.sqlite");
     {
         let db = Database::open(&path).unwrap();
+        backdate_sessions_to_mode_column(&db);
         db.conn()
             .execute(
                 "INSERT INTO sessions (id, mode, permission_mode, created_at, updated_at)
@@ -1307,10 +1320,9 @@ fn migrates_v9_running_turns_before_creating_single_turn_index() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&config).unwrap()["mode"],
-        "plan"
-    );
+    let config_value = serde_json::from_str::<Value>(&config).unwrap();
+    assert_eq!(config_value["agentId"], "agent");
+    assert!(config_value.get("mode").is_none());
     drop(db);
     assert_readable_migration_backup(&path, 9);
 }
@@ -1323,7 +1335,8 @@ fn migrates_v10_approvals_by_labelling_them_plan_contracts() {
         let db = Database::open(&path).unwrap();
         db.conn()
             .execute_batch(
-                "ALTER TABLE plan_approvals DROP COLUMN kind;
+                "ALTER TABLE sessions RENAME COLUMN agent_id TO mode;
+                     ALTER TABLE plan_approvals DROP COLUMN kind;
                      INSERT INTO sessions (id, mode, created_at, updated_at)
                      VALUES ('legacy-session', 'plan', 1, 1);
                      INSERT INTO plan_approvals
@@ -1408,6 +1421,7 @@ fn migrates_v12_by_dropping_a2a_tables() {
 fn goal_is_a_valid_persisted_session_mode() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("pi.sqlite")).unwrap();
+    backdate_sessions_to_mode_column(&db);
     db.conn()
         .execute(
             "INSERT INTO sessions (id, mode, created_at, updated_at)

@@ -51,6 +51,7 @@ const registerImports = {
   "./notification-ipc": { registerNotificationIpc: noopRegister },
   "./plugin-ipc": { registerPluginIpc: noopRegister },
   "./plugin-ui-ipc": { registerPluginUiIpc: noopRegister },
+  "./primary-agent-ipc": { registerPrimaryAgentIpc: noopRegister },
   "./jev-ipc": { registerJevIpc: noopRegister },
   "./provider-ipc": { registerProviderIpc: noopRegister },
   "./scheduled-ipc": { registerScheduledIpc: noopRegister },

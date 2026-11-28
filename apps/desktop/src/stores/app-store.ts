@@ -1,9 +1,5 @@
 import { create } from "zustand";
-import type {
-  AppSettings,
-  ModelInfo,
-  PlanningState,
-} from "@pi-desktop/shared";
+import type { AppSettings, ModelInfo } from "@pi-desktop/shared";
 import {
   migrateKeybindingOverrides,
   normalizeMode,
@@ -31,10 +27,6 @@ import {
   WORK_PANEL_DEFAULT_WIDTH,
   WORK_PANEL_MIN_WIDTH,
 } from "../lib/work-panel-resize";
-import {
-  isPendingPlan,
-  latestPlanProposal,
-} from "../lib/plan-mode-state";
 import { settleBootstrapRequests } from "../lib/bootstrap-result";
 import {
   createSessionRuntime,
@@ -100,7 +92,6 @@ import {
   viewingSessionIdForPrompt,
   messageErrorFromUnknown,
   assistantErrorMessage,
-  sessionModeForPlanningState,
   openPlanArtifact,
   decorateSessions,
   retainProjectPath,
@@ -186,8 +177,6 @@ export const useAppStore = create<AppState>((set, get) => {
     runtime: sessionRuntime,
     decorateSessions,
     withoutRecordKey,
-    sessionModeForPlanningState,
-    openPlanArtifact,
     rememberSessionCompactions,
     commitForkedSession,
     persistSessionAndSelect,
@@ -240,7 +229,6 @@ export const useAppStore = create<AppState>((set, get) => {
     set,
     runtime: sessionRuntime,
     withoutRecordKey,
-    sessionModeForPlanningState,
     openPlanArtifact,
     notifyInteractivePrompt,
     flushPendingSessionConfiguration,
@@ -296,7 +284,6 @@ export const useAppStore = create<AppState>((set, get) => {
         api.getOnboarding(),
         api.listPlugins(),
         api.listNotifications({ limit: 200 }),
-        api.pendingPlans(),
       ]);
       const bootstrapResult = await settleBootstrapRequests(
         settingsRequest,
@@ -316,7 +303,6 @@ export const useAppStore = create<AppState>((set, get) => {
         onboarding,
         plugins,
         notifications,
-        pendingPlansResult,
       ] = bootstrapResult.snapshot;
       if (version.protocolVersion !== PROTOCOL_VERSION) {
         set({
@@ -362,28 +348,6 @@ export const useAppStore = create<AppState>((set, get) => {
         ? upsertWorkspace(openProjects, currentWorkspace)
         : openProjects;
       const hydratedSessions = decorateSessions(sessions.sessions, get().sessionMeta);
-      const latestPlanCheckpoints = Object.fromEntries(
-        hydratedSessions.flatMap((session) => {
-          const proposal = latestPlanProposal(
-            pendingPlansResult.plans,
-            session.id,
-          );
-          return proposal ? [[session.id, proposal] as const] : [];
-        }),
-      );
-      const activePendingPlans = pendingPlansResult.plans.filter(isPendingPlan);
-      const pendingPlans = Object.fromEntries(
-        activePendingPlans.map((proposal) => [proposal.sessionId, proposal]),
-      );
-      const planningStates: Record<string, PlanningState> = Object.fromEntries(
-        hydratedSessions.map((session) => [
-          session.id,
-          session.mode === "plan" ? ("planning" as const) : ("inactive" as const),
-        ]),
-      );
-      for (const proposal of activePendingPlans) {
-        planningStates[proposal.sessionId] = "awaiting_approval";
-      }
       if (generation !== bootstrapGeneration) return;
       set({
         ready: true,
@@ -399,26 +363,16 @@ export const useAppStore = create<AppState>((set, get) => {
         openProjects: hydratedProjects,
         onboarding,
         plugins: plugins.plugins,
-        planningStates,
-        pendingPlans,
-        planCheckpoints: latestPlanCheckpoints,
         notifications: notifications.notifications,
         unreadNotificationCount: notifications.unreadCount,
         sessionOutcomes: latestSessionOutcomes(notifications.notifications),
       });
 
-      // The artifact's surface depends on which plugin views are launchable, and
-      // the launcher list is only read after `ready`. Resolve it before the
-      // restore, so the approval artifact does not fall back to the host file tab
-      // and then take a second tab from `selectSession`.
+      // The work panel's surface depends on which plugin views are launchable,
+      // and the launcher list is only read after `ready`. Resolve it before
+      // the restore, so the first paint does not take a second tab from
+      // `selectSession`.
       await get().refreshPluginViews();
-      for (const proposal of activePendingPlans) {
-        openPlanArtifact(
-          proposal,
-          get().openWorkPanelTabForSession,
-          get().pluginViews,
-        );
-      }
       saveSidebarPreferences(preferencesFromState(get()));
       if (currentWorkspace?.path) {
         rememberProject({
@@ -428,44 +382,35 @@ export const useAppStore = create<AppState>((set, get) => {
         });
       }
       // Codex opens an empty draft home ("What can I help you build?") rather than
-      // restoring a prior transcript as the first paint. A live host plan is
-      // the exception: its owning session must be visible so approval can be
-      // restored after a renderer reload.
-      const livePlanSessionId = activePendingPlans[0]?.sessionId;
-      if (livePlanSessionId) {
-        // The plan keeps launch priority, but showing it is not a user choice:
-        // it must not replace the remembered ordinary session selection.
-        await get().selectSession(livePlanSessionId, { rememberSelection: false });
+      // restoring a prior transcript as the first paint.
+      const restoredSessionId = restorableSessionId(
+        loadLastSelectedSession(),
+        hydratedSessions,
+        currentWorkspace?.path,
+        get().sessionMeta,
+      );
+      if (restoredSessionId) {
+        await get().selectSession(restoredSessionId);
       } else {
-        const restoredSessionId = restorableSessionId(
-          loadLastSelectedSession(),
-          hydratedSessions,
-          currentWorkspace?.path,
-          get().sessionMeta,
-        );
-        if (restoredSessionId) {
-          await get().selectSession(restoredSessionId);
-        } else {
-          clearLastSelectedSession();
-          // App startup keeps the home composer unpersisted. Explicit New Task
-          // actions use the durable empty-session slot below, but launch itself
-          // must not create a history row merely because the app was opened.
-          set((s) => {
-            const stack = s.navStack.slice(0, s.navIndex + 1);
-            const nextStack = [...stack, { page: "chat" as const }].slice(-50);
-            return {
-              ...switchWorkPanelSession(s, undefined),
-              ...clearSessionPanes(),
-              activeSessionId: undefined,
-              draftConfiguration: null,
-              messages: [],
-              page: "chat" as const,
-              navStack: nextStack,
-              navIndex: nextStack.length - 1,
-              isRunning: false,
-            };
-          });
-        }
+        clearLastSelectedSession();
+        // App startup keeps the home composer unpersisted. Explicit New Task
+        // actions use the durable empty-session slot below, but launch itself
+        // must not create a history row merely because the app was opened.
+        set((s) => {
+          const stack = s.navStack.slice(0, s.navIndex + 1);
+          const nextStack = [...stack, { page: "chat" as const }].slice(-50);
+          return {
+            ...switchWorkPanelSession(s, undefined),
+            ...clearSessionPanes(),
+            activeSessionId: undefined,
+            draftConfiguration: null,
+            messages: [],
+            page: "chat" as const,
+            navStack: nextStack,
+            navIndex: nextStack.length - 1,
+            isRunning: false,
+          };
+        });
       }
       // The startup conversation is now known, so the remembered right panel
       // can be projected onto it: ordered tabs and the active tab per session,

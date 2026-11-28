@@ -119,8 +119,7 @@ handler is logged, never fatal. This is the same channel that finally makes
 
 ### Query
 - The command palette only queries contributions that are enabled + loaded successfully
-- Agent sees registered tools; Plan receives no plugin tools regardless of risk
-  or grant state
+- Every primary Agent sees registered tools under the normal permission policy *(historical — D670 / ADR 0343: Plan received no plugin tools regardless of risk or grant state; no contract modes exist)*
 
 ### Deregistration
 - Remove everything on disable/unload/uninstall, including stopping resident
@@ -248,7 +247,7 @@ permission gate and result envelope stay in host-core:
 
 1. Model calls `plugin_<pluginIdSafe>_<toolName>`; the sidecar forwards it
    to host `tools.execute` like any built-in tool.
-2. host-core resolves the durable operating mode first. In Agent it runs the
+2. host-core resolves the durable session configuration first and runs the
    normal permission flow (risk, session grants, no automatic deadline), then emits
    notification
    `plugins.execute`
@@ -259,8 +258,7 @@ permission gate and result envelope stay in host-core:
    `(sessionId, toolCallId)` identity, with no live-turn prerequisite: an ended,
    missing, or absent turn correlation does not refuse a legitimate call, and
    no tool name is exempt from the same path.
-3. Plan calls fail at the host policy step with `PLUGIN_DISABLED_IN_PLAN`; they
-   never reach Electron or the plugin runtime. Agent calls continue with
+3. *(Historical — D670 / ADR 0343: Plan calls failed at the host policy step with `PLUGIN_DISABLED_IN_PLAN`.)* Calls continue with
    Electron main executing the registered plugin tool JS and answering via RPC
    `plugins.resolveExecution` `{ executionId, ok, content, errorCode? }`.
 4. host-core resolves the pending execution and returns a standard

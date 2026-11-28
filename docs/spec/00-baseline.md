@@ -140,10 +140,8 @@
 11. Host services transport: **Rust sidecar + stdio JSON-RPC (NDJSON)**
 12. Storage ownership: **Rust host-core owns SQLite exclusively**
 13. MVP domain: **local coding agent**
-14. Default mode: **Agent**
-15. Product operating selector: **Agent | Plan**; the internal `page = "chat"`
-    value remains a conversation-surface implementation detail, not an
-    operating mode
+14. Default primary Agent: **builtin `agent`** (original PI-Desktop prompt)
+15. Product operating model: **one open common harness, no modes**. Every primary Agent runs the same tools, MCP, permission mechanism, model selection, and normal termination/cancellation. A primary Agent is only a user-owned Markdown persona prompt (`~/.agents/agents/*.md` global, `<project>/.agents/agents/*.md` project; project shadows global, user shadows builtin). Plan and Goal are removed as modes, tools, approval workflows, settings, and product entry points (D670 / ADR 0343, superseding D188 / D189 / D198 and frozen items 44–46 below without rewriting their history)
 16. Agent tools: **Read / Glob / Grep / Write / Edit / Bash**
 17. Local permission approvals: **no automatic deadline; explicit decision or cancellation required**
 18. Session grant scope: **by toolName**
@@ -194,28 +192,9 @@
      checkpoints, and one overflow retry. The model can request a new window through
      `new_context`; every compaction adds a transcript row and one warning.
      No user-facing settings**
-44. Plan tools and policy: **Read / Glob / Grep / BrowserPreview / Bash plus
-    `EnterPlanMode` and `SubmitPlan`; Write/Edit/plugin and
-    unknown tools are denied. Bash follows `ask`, `accept-edits`, or `auto`, so
-    Plan is planning intent, not a strict read-only security profile.**
-45. Plan checkpoint: **`SubmitPlan(title, markdown, question)` causes host-core
-    to preserve the exact Markdown bytes in a new unique
-    `<workspaceRoot>/.pi/plan/*.md` artifact, while title/question remain
-    structured fields in the existing `plan_approvals` row. The row records the
-    artifact path/hash/size and execution fields. Approve/reject are the only
-    actions; approval explicitly selects `ask`, `accept-edits`, or `auto` with
-    Ask as the UI default, opens the artifact for review, and expires after 30
-    absolute minutes with `PLAN_APPROVAL_TIMEOUT`.**
-46. Plan recovery and shells: **a startup transaction marks prior pending,
-    queued, and running Plan work interrupted before serving RPC, with no
-    replay; an already-approved interrupted execution leaves the session Agent.
-    Configuration is idle-only and each session has one running turn.
-    The renderer may stage one latest next-turn configuration while a turn is
-    running, but it submits that choice only after the host reports idle.
-    `defaultCommandShell` selects the platform catalog entry; unavailable
-    persisted choices fall back to the first available platform shell, each
-    turn pins effective ID/dialect, and host rejects stale identity before
-    streaming output under the 60-second default timeout.**
+44. *(superseded by D670 / ADR 0343)* **Plan tools and policy (historical): Read / Glob / Grep / BrowserPreview / Bash plus `EnterPlanMode` and `SubmitPlan`; Write/Edit/plugin and unknown tools denied. Bash followed `ask`, `accept-edits`, or `auto`. Retained to explain the supersession chain; the current product has one open harness with no mode-specific tool policy.**
+45. *(superseded by D670 / ADR 0343)* **Plan checkpoint (historical): `SubmitPlan(title, markdown, question)` preserved exact Markdown bytes in `<workspaceRoot>/.pi/plan/*.md` with title/question in `plan_approvals`; approve/reject only with explicit permission selection defaulting to Ask, artifact opened for review, 30 absolute minutes expiry with `PLAN_APPROVAL_TIMEOUT`. Retained as history.**
+46. *(superseded by D670 / ADR 0343)* **Plan recovery and shells (historical): a startup transaction marked prior pending, queued, and running Plan work interrupted without replay; approved interrupted execution left the session Agent; configuration idle-only, one running turn per session, staged next-turn configuration; `defaultCommandShell` catalog selection with fallback, turn-pinned identity, stale-identity rejection, 60-second default timeout. The shell catalog, fallback, pinned identity, and timeout semantics carry over to the single harness; only the Plan-specific recovery clauses are superseded.**
 
 ## Source of Truth
 
@@ -239,9 +218,12 @@ details:
 6. focused migration, policy, streaming, timeout, recovery, and rendered
    EN/zh-CN verification
 
-The frozen protocol remains v9 and storage schema remains v10. Future changes
-must preserve the automated M6 scenarios E2E-104 through E2E-117 or update the
-relevant decision record before changing the contract.
+> Superseded in turn by D670 / ADR 0343: Plan and Goal are removed as product
+> concepts and the M6 scenarios E2E-104 through E2E-117 are superseded lanes
+> retained as history. The schema v24 → v25 migration resolves legacy
+> plan/goal/chat sessions to the ordinary agent (`agent_id = 'agent'`) with
+> rows and transcript history preserved; legacy approval tables may remain
+> inert. See the E2E-PRIMARY-AGENT user path for the current contract.
 > D623 / ADR 0064 amends the inline automatic compaction trigger to 90% of
 > the derived hard budget. The hard limit remains the final provider-request
 > guard; no background compaction or storage/protocol change is introduced.

@@ -9,7 +9,7 @@ import { repositoryRoot } from "../../../scripts/e2e/boot.mjs";
 const root = repositoryRoot();
 const { build } = createRequire(join(root, "packages/agent-runtime/package.json"))("esbuild");
 
-test("session launch resolves Jev credentials only for opted-in Agent mode", async () => {
+ test("session launch resolves Jev credentials only when Jev is enabled", async () => {
   const temp = await mkdtemp(join(root, "apps/desktop/.jev-launch-test-"));
   const priorHome = process.env.HOME;
   process.env.HOME = temp;
@@ -117,9 +117,9 @@ test("session launch resolves Jev credentials only for opted-in Agent mode", asy
     assert.equal("jevApiKey" in disabledAgent.sidecarParams, false);
     assert.deepEqual(keyReads, []);
 
-    const plan = await launch("plan", true);
-    assert.equal("jevApiKey" in plan.sidecarParams, false);
-    assert.deepEqual(keyReads, []);
+    const legacyPlan = await launch("plan", true);
+    assert.equal(legacyPlan.sidecarParams.jevApiKey, "jev-launch-fixture-key");
+    assert.deepEqual(keyReads, [{ secretRef: "secret:app:typesafe-jev" }]);
 
     failJevSecretRead = true;
     const unavailable = await launch("agent", true);

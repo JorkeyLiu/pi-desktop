@@ -30,13 +30,16 @@ import {
   type ToolsOutputParams,
 } from "./index.js";
 
-describe("Plan protocol contracts", () => {
-  it("uses protocol v11/schema v16 and exposes the plan, schedule, and shell channels", () => {
+describe("Primary Agent protocol contracts", () => {
+  it("uses protocol v11/schema v16 and exposes the primary-agent, schedule, and shell channels", () => {
     expect(PROTOCOL_VERSION).toBe(11);
     expect(SCHEMA_VERSION).toBe(16);
-    expect(IPC_WHITELIST.has(IPC.invoke.plansPending)).toBe(true);
-    expect(IPC_WHITELIST.has(IPC.invoke.plansResolve)).toBe(true);
-    expect(IPC_WHITELIST.has(IPC.event.plansChanged)).toBe(true);
+    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentList)).toBe(true);
+    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentCatalog)).toBe(true);
+    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentCreate)).toBe(true);
+    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentUpdate)).toBe(true);
+    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentRead)).toBe(true);
+    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentRemove)).toBe(true);
     expect(IPC.invoke.commandShellList).toBe("pi-desktop/commandShell/list");
     expect(IPC_WHITELIST.has(IPC.invoke.commandShellList)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.invoke.scheduledList)).toBe(true);
@@ -92,15 +95,16 @@ describe("Plan protocol contracts", () => {
     }
   });
 
-  it("maps legacy Chat values to Plan while keeping Agent as fallback", () => {
-    expect(normalizeMode("chat")).toBe("plan");
-    expect(normalizeMode("plan")).toBe("plan");
-    expect(normalizeMode("goal")).toBe("goal");
+  it("maps every legacy mode value onto the ordinary Agent identity", () => {
+    expect(normalizeMode("chat")).toBe("agent");
+    expect(normalizeMode("plan")).toBe("agent");
+    expect(normalizeMode("goal")).toBe("agent");
     expect(normalizeMode("agent")).toBe("agent");
     expect(normalizeMode(undefined)).toBe("agent");
+    expect(normalizeMode("code-reviewer")).toBe("code-reviewer");
   });
 
-  it("pairs each contract mode with its proposal kind and back (D198)", () => {
+  it("keeps the legacy contract-kind helpers reading as compat shims (D198)", () => {
     expect(PROPOSAL_KINDS).toEqual(["plan", "goal"]);
     expect(proposalKindForMode("plan")).toBe("plan");
     expect(proposalKindForMode("goal")).toBe("goal");
@@ -114,13 +118,13 @@ describe("Plan protocol contracts", () => {
     expect(normalizeProposalKind("goal")).toBe("goal");
   });
 
-  it("keeps scheduled mode as a normalized wire projection", () => {
+  it("keeps scheduled runs on the ordinary Agent identity", () => {
     const task: ScheduledTask = {
       id: "task-1",
-      title: "Plan task",
+      title: "Agent task",
       prompt: "inspect",
       cadence: "manual",
-      mode: normalizeMode("chat"),
+      agentId: "agent",
       enabled: true,
       permissionMode: "accept-edits",
       thinkingLevel: "high",
@@ -130,7 +134,7 @@ describe("Plan protocol contracts", () => {
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
-    expect(task.mode).toBe("plan");
+    expect(task.agentId).toBe("agent");
     expect(task).toMatchObject({
       permissionMode: "accept-edits",
       thinkingLevel: "high",

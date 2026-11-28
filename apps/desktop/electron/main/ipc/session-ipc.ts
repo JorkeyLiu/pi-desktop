@@ -11,6 +11,7 @@ import {
   isModelConfigImportSource,
   type ModelConfigImportDraft,
   type Mode,
+  type PrimaryAgentId,
   type SessionThinkingLevel,
 } from "@pi-desktop/shared";
 import {
@@ -582,7 +583,9 @@ export function registerSessionIpc({
     async (
       id: string,
       config: {
-        mode: Mode;
+        agentId?: PrimaryAgentId;
+        /** @deprecated Wire echo; new callers send `agentId`. */
+        mode?: Mode;
         providerId?: string;
         modelId?: string;
         thinkingLevel?: SessionThinkingLevel;

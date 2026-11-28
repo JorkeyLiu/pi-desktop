@@ -38,6 +38,7 @@ const session = {
   id: "ses_01J",
   title: "Fix the failing test",
   projectId: "proj_1",
+  agentId: "agent",
   mode: "agent",
   status: "idle",
   planningState: "inactive",

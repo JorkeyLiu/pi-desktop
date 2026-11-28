@@ -1,4 +1,6 @@
-# 10. Session, Plan, and Goal State Machine
+# 10. Session, Plan, and Goal State Machine *(historical — superseded by D670 / ADR 0343; sessions carry `agent_id`, Plan/Goal removed as product paths; body below is the pre-removal record)*
+
+> **Current contract (D670 / ADR 0343):** every session runs on one open harness under a primary Agent (user-owned Markdown persona prompt; builtin id `agent`). Plan and Goal no longer exist as modes, tools, approval workflows, settings, or product entry points. The state machine below is preserved as history.
 
 ## 0. Durable operating mode versus live planning state
 

@@ -1,4 +1,4 @@
-use super::{json, plan_rpc_err, rpc_err, AppState, JsonRpcError, Value};
+use super::{json, rpc_err, AppState, JsonRpcError, Value};
 use crate::{scheduled, sessions};
 
 #[cfg(test)]
@@ -157,11 +157,6 @@ fn handle_with_workspace_policy(
                 scheduled::automation::reschedule(&st.db, id, now)
                     .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             }
-            // Both contract modes need a human to approve their proposal (D198),
-            // so neither can run unattended.
-            if sessions::is_contract_mode(&task.mode) {
-                return Err(plan_rpc_err("PLAN_REQUIRES_INTERACTIVE_SESSION"));
-            }
             let settings = st
                 .db
                 .get_setting("app")
@@ -169,7 +164,7 @@ fn handle_with_workspace_policy(
                 .unwrap_or_else(|| json!({}));
             let options = sessions::SessionCreateOptions {
                 title: Some(task.title.clone()),
-                mode: Some("agent".into()),
+                agent_id: Some("agent".into()),
                 thinking_level: task.thinking_level.clone(),
                 provider_id: task.provider_id.clone().or_else(|| {
                     settings
@@ -216,7 +211,7 @@ fn handle_with_workspace_policy(
                         sessions::create_session(
                             &st.db,
                             options.title,
-                            options.mode,
+                            options.agent_id,
                             options.provider_id,
                             options.model_id,
                             options.project_path,

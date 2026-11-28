@@ -455,7 +455,7 @@ fn write_and_index(
         let tx = db.conn().unchecked_transaction()?;
         tx.execute(
             "INSERT INTO sessions (
-                id, title, project_id, provider_id, model_id, mode,
+                id, title, project_id, provider_id, model_id, agent_id,
                 thinking_level, permission_mode, source, last_seq,
                 created_at, updated_at
             ) VALUES (?1, ?2, ?3, NULL, NULL, 'agent', 'off', 'inherit',
@@ -697,7 +697,7 @@ pub fn import_batch(db: &Database, plugin_id: &str, params: &Value) -> Result<Va
         for item in &prepared {
             tx.execute(
                 "INSERT INTO sessions (
-                    id, title, project_id, provider_id, model_id, mode,
+                    id, title, project_id, provider_id, model_id, agent_id,
                     thinking_level, permission_mode, source, last_seq,
                     created_at, updated_at
                 ) VALUES (?1, ?2, ?3, NULL, NULL, 'agent', 'off', 'inherit',

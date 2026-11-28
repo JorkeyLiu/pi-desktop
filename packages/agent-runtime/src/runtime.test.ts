@@ -145,8 +145,7 @@ import type {
   ContextCompactionRecord,
   ContextCompactionSettings,
   CommandShellOption,
-  Mode,
-  PlanExecution,
+  PrimaryAgentId,
   SessionThinkingLevel,
   SubagentDefinition,
   UiMessage,
@@ -185,7 +184,8 @@ const commandShell: CommandShellOption = {
 function createRuntime(
   overrides: Partial<{
     provider: RuntimeProviderConfig;
-    mode: Mode | "chat";
+    agentId?: PrimaryAgentId;
+    primaryAgentPrompt?: string;
     thinkingLevel: SessionThinkingLevel;
     history: UiMessage[];
     compaction: ContextCompactionRecord;
@@ -214,7 +214,8 @@ function createRuntime(
   return new DesktopAgentRuntime({
     host: (overrides.host ?? { call: vi.fn(), onNotification: vi.fn(() => () => {}) }) as never,
     sessionId: "session-1",
-    mode: overrides.mode === "chat" ? "plan" : overrides.mode ?? "agent",
+    agentId: overrides.agentId,
+    primaryAgentPrompt: overrides.primaryAgentPrompt,
     jevApiKey: overrides.jevApiKey,
     turnId: overrides.turnId,
     provider: overrides.provider ?? provider,
@@ -333,7 +334,7 @@ function runtimeMatches(
   overrides: Partial<RuntimeMatchConfig> = {},
 ): boolean {
   return runtime.matches({
-    mode: runtime.getMode(),
+    agentId: runtime.getAgentId(),
     provider: (runtime as any).provider,
     thinkingLevel: (runtime as any).thinkingLevel,
     pluginTools: (runtime as any).pluginTools,
@@ -457,7 +458,6 @@ describe("custom system prompt files (issue #542)", () => {
     expect(prompt).toContain("Complete the requested work and relevant checks");
     expect(prompt).toContain("Before each tool batch, briefly state its purpose");
     expect(prompt).toContain("Editing workflow: inside the advertised workspace");
-    expect(prompt).toContain("You are operating in Agent mode.");
 
     await runtime.dispose();
   });
@@ -542,7 +542,7 @@ describe("DesktopAgentRuntime configuration matching", () => {
     const runtime = createRuntime();
 
     expect(runtimeMatches(runtime)).toBe(true);
-    expect(runtimeMatches(runtime, { mode: "plan" })).toBe(false);
+    expect(runtimeMatches(runtime, { agentId: "someone-else" })).toBe(false);
     expect(
       runtimeMatches(runtime, {
         provider: { ...provider, authKind: "api_key" },
@@ -666,7 +666,7 @@ describe("DesktopAgentRuntime configuration matching", () => {
   });
 
   it("exposes bounded, scopeable search parameters to the model", async () => {
-    const runtime = createRuntime({ mode: "chat" });
+    const runtime = createRuntime();
     const tools = (runtime as any).agent.state.tools as Array<any>;
     const byName = (name: string) => tools.find((tool) => tool.name === name);
 
@@ -2472,7 +2472,7 @@ describe("DesktopAgentRuntime live activity", () => {
 });
 
 describe("DesktopAgentRuntime deferred tool catalog", () => {
-  it("offers Jev only in Agent mode when an API key is supplied", async () => {
+  it("offers Jev for every primary Agent identity when an API key is supplied", async () => {
     type ToolResult = {
       content: Array<{ type: "text"; text: string }>;
       details: { activated: string[]; addedToolNames: string[] };
@@ -2524,16 +2524,18 @@ describe("DesktopAgentRuntime deferred tool catalog", () => {
       await enabled.dispose();
     }
 
-    for (const mode of ["plan", "goal"] as const) {
-      const restricted = createRuntime({ mode, jevApiKey: "fixture-key" });
+    // Legacy plan/goal normalize onto the ordinary Agent and user-owned ids
+    // pass through: the harness is open, so Jev is offered for all of them.
+    for (const agentId of ["plan", "goal", "custom-reviewer"] as const) {
+      const legacy = createRuntime({ agentId, jevApiKey: "fixture-key" });
       try {
-        const view = restricted as unknown as RuntimeTestView;
-        expect(view.agent.state.systemPrompt).not.toContain("JevClassify");
-        expect(view.agent.state.tools.map((tool) => tool.name)).not.toContain(
-          "JevClassify",
+        const view = legacy as unknown as RuntimeTestView;
+        expect(view.agent.state.systemPrompt).toContain("JevClassify");
+        expect(view.agent.state.tools.map((tool) => tool.name)).toContain(
+          "ToolSearch",
         );
       } finally {
-        await restricted.dispose();
+        await legacy.dispose();
       }
     }
 
@@ -2579,8 +2581,6 @@ describe("DesktopAgentRuntime deferred tool catalog", () => {
       "TodoWrite",
       "asktool",
       "Skill",
-      "EnterPlanMode",
-      "EnterGoalMode",
       "new_context",
       "ToolSearch",
     ]);
@@ -2751,95 +2751,6 @@ describe("DesktopAgentRuntime deferred tool catalog", () => {
     await runtime.dispose();
   });
 
-  it("normalizes legacy chat onto the Plan core", async () => {
-    const runtime = createRuntime({
-      mode: "chat",
-      pluginTools: [
-        { name: "plugin_demo_run", description: "demo", parameters: {} },
-      ],
-      pluginSkills: [{ id: "demo.skill", name: "Demo skill" }],
-    });
-    const names = (runtime as any).agent.state.tools.map(
-      (tool: any) => tool.name,
-    );
-
-    expect(names).toEqual(
-      expect.arrayContaining([
-        "Read",
-        "Glob",
-        "Grep",
-        "BrowserPreview",
-        "Bash",
-        "SubmitPlan",
-      ]),
-    );
-    expect(names).toEqual(expect.arrayContaining(["Write", "Edit"]));
-    expect(names).not.toContain("Skill");
-    expect(names).not.toContain("PluginCheck");
-    expect(names).not.toContain("plugin_demo_run");
-    expect(names).not.toContain("PluginScaffold");
-    expect(names).not.toContain("PluginPack");
-    expect(names).not.toContain("TodoWrite");
-
-    await runtime.dispose();
-  });
-
-  it("hides plugin tools without plan-safe actions in Plan mode", async () => {
-    const runtime = createRuntime({
-      mode: "plan",
-      pluginTools: [
-        {
-          name: "plugin_demo_mutate",
-          description: "mutates state",
-          parameters: {},
-        },
-      ],
-    });
-    const names = (runtime as any).agent.state.tools.map(
-      (tool: any) => tool.name,
-    );
-    expect(names).not.toContain("plugin_demo_mutate");
-    await runtime.dispose();
-  });
-
-  it("exposes plugin tools with plan-safe actions in Plan mode", async () => {
-    const runtime = createRuntime({
-      mode: "plan",
-      pluginTools: [
-        {
-          name: "plugin_demo_browser",
-          description: "browser",
-          parameters: {
-            type: "object",
-            properties: {
-              action: { type: "string", enum: ["navigate", "click"] },
-            },
-          },
-          planSafeActions: ["navigate"],
-        },
-        {
-          name: "plugin_demo_other",
-          description: "unrelated plugin tool",
-          parameters: {},
-          // Empty array is treated as Plan-denied.
-          planSafeActions: [],
-        },
-      ],
-    });
-    const tools = (runtime as any).agent.state.tools as Array<{
-      name: string;
-      description: string;
-    }>;
-    const names = tools.map((tool) => tool.name);
-    expect(names).toContain("plugin_demo_browser");
-    expect(names).not.toContain("plugin_demo_other");
-    const browser = tools.find((tool) => tool.name === "plugin_demo_browser");
-    expect(browser?.description).toMatch(
-      /plan mode: only navigate actions/,
-    );
-    await runtime.dispose();
-  });
-
   it("activates matching tools for the next model turn", async () => {
     const runtime = createRuntime();
     const agent = (runtime as any).agent;
@@ -2910,8 +2821,8 @@ describe("DesktopAgentRuntime deferred tool catalog", () => {
   });
 });
 
-describe("DesktopAgentRuntime mode and tool composition", () => {
-  it("switches one pi Agent between Agent and Plan tool sets", async () => {
+describe("DesktopAgentRuntime primary Agent identity and tool composition", () => {
+  it("keeps one open tool catalog across primary Agent switches", async () => {
     const runtime = createRuntime({
       pluginTools: [
         {
@@ -2923,6 +2834,7 @@ describe("DesktopAgentRuntime mode and tool composition", () => {
     });
     const agent = (runtime as any).agent;
     const initialAgent = agent;
+    expect(runtime.getAgentId()).toBe("agent");
     const agentTools = agent.state.tools.map((tool: any) => tool.name);
     expect(agentTools).toEqual(
       expect.arrayContaining([
@@ -2932,92 +2844,82 @@ describe("DesktopAgentRuntime mode and tool composition", () => {
         "Write",
         "Edit",
         "Bash",
-        "EnterPlanMode",
         "ToolSearch",
       ]),
     );
+    expect(agentTools).not.toContain("EnterPlanMode");
+    expect(agentTools).not.toContain("EnterGoalMode");
     expect(agentTools).not.toContain("SubmitPlan");
     expect(agentTools).not.toContain("SubmitGoal");
 
-    runtime.setMode("plan");
+    runtime.setPrimaryAgent("custom-reviewer");
+    expect(runtime.getAgentId()).toBe("custom-reviewer");
     expect((runtime as any).agent).toBe(initialAgent);
-    expect(runtime.getMode()).toBe("plan");
-    const planTools = agent.state.tools.map((tool: any) => tool.name);
-    expect(planTools).toEqual(
+    const switchedTools = agent.state.tools.map((tool: any) => tool.name);
+    expect(switchedTools).toEqual(
       expect.arrayContaining([
         "Read",
         "Glob",
         "Grep",
-        "BrowserPreview",
+        "Write",
+        "Edit",
         "Bash",
-        "SubmitPlan",
+        "ToolSearch",
       ]),
     );
-    expect(planTools).toEqual(expect.arrayContaining(["Write", "Edit"]));
-    expect(planTools).not.toContain("plugin_demo_run");
-    expect(planTools).not.toContain("EnterPlanMode");
-    expect(planTools).not.toContain("SubmitGoal");
-    expect(agent.state.systemPrompt).toContain("SubmitPlan");
-    expect(agent.state.systemPrompt).toContain("Do not use Write, Edit, Task");
-    expect(agent.state.systemPrompt).toContain("plan-safe actions");
-    expect(agent.state.systemPrompt).not.toContain("plugin_demo_run");
-    expect(agent.state.systemPrompt).not.toContain("PluginCheck");
+    expect(switchedTools).not.toContain("plugin_demo_run");
 
-    runtime.setMode("agent");
-    expect((runtime as any).agent).toBe(initialAgent);
-    expect(agent.state.tools.map((tool: any) => tool.name)).toContain("EnterPlanMode");
     await runtime.dispose();
   });
 
-  it("gives Goal mode the read-only core, guarded editing declarations, and SubmitGoal", async () => {
+  it("normalizes legacy plan/goal/chat identities onto the ordinary Agent", async () => {
+    for (const agentId of ["plan", "goal", "chat", "agent"]) {
+      const runtime = createRuntime({ agentId });
+      try {
+        expect(runtime.getAgentId()).toBe("agent");
+      } finally {
+        await runtime.dispose();
+      }
+    }
+    const custom = createRuntime({ agentId: "custom-reviewer" });
+    try {
+      expect(custom.getAgentId()).toBe("custom-reviewer");
+    } finally {
+      await custom.dispose();
+    }
+  });
+
+  it("carries the selected persona prompt into the composed system prompt", async () => {
     const runtime = createRuntime({
-      mode: "goal",
-      pluginTools: [
-        {
-          name: "plugin_demo_run",
-          description: "demo",
-          parameters: { type: "object", properties: {} },
-        },
-      ],
+      primaryAgentPrompt: "You are the release captain.",
     });
-    const agent = (runtime as any).agent;
-    const goalTools = agent.state.tools.map((tool: any) => tool.name);
-
-    expect(goalTools).toEqual(
-      expect.arrayContaining([
-        "Read",
-        "Glob",
-        "Grep",
-        "BrowserPreview",
-        "Bash",
-        "SubmitGoal",
-      ]),
-    );
-    expect(goalTools).not.toContain("TodoWrite");
-    expect(goalTools).toEqual(expect.arrayContaining(["Write", "Edit"]));
-    expect(goalTools).not.toContain("plugin_demo_run");
-    expect(goalTools).not.toContain("SubmitPlan");
-    expect(goalTools).not.toContain("EnterGoalMode");
-    expect(runtime.getStatus().planningState).toBe("planning");
-    expect(agent.state.systemPrompt).toContain("SubmitGoal");
-    expect(agent.state.systemPrompt).toContain("acceptance criteria");
-
-    await runtime.dispose();
+    try {
+      expect((runtime as any).agent.state.systemPrompt).toContain(
+        "You are the release captain.",
+      );
+      expect(
+        runtimeMatches(runtime, {
+          primaryAgentPrompt: "You are the release captain.",
+        }),
+      ).toBe(true);
+      expect(
+        runtimeMatches(runtime, { primaryAgentPrompt: "Someone else." }),
+      ).toBe(false);
+    } finally {
+      await runtime.dispose();
+    }
   });
 });
 
 describe("DesktopAgentRuntime tool schema completeness (#864)", () => {
   it("declares required for every object schema handed to the provider", async () => {
-    // Plan mode keeps the read-only core (Read, Glob, Grep, BrowserPreview)
-    // active instead of deferring it behind ToolSearch, and a plan-safe plugin
-    // tool joins that same core set.
+    // Plugin tools join the shared catalog even while deferred behind
+    // ToolSearch, so their wire schema still has to declare `required`.
     const runtime = createRuntime({
-      mode: "plan",
       pluginTools: [
         {
           name: "plugin_demo_read",
           description: "demo",
-          planSafeActions: ["read"],
           // A manifest that spells out no `required` at all, like the built-ins
           // whose canonical argument is declared optional.
           parameters: { type: "object", properties: {} },
@@ -3028,9 +2930,8 @@ describe("DesktopAgentRuntime tool schema completeness (#864)", () => {
       name: string;
       parameters?: { type?: unknown; required?: unknown };
     };
-    const declarations = (
-      (runtime as any).agent.state.tools as Array<unknown>
-    ).map(
+    const catalog = (runtime as any).toolCatalog as Map<string, unknown>;
+    const declarations = [...catalog.values()].map(
       (tool) => toToolDeclaration(tool as never) as unknown as WireTool,
     );
     const byName = new Map<string, WireTool>();
@@ -3111,364 +3012,7 @@ describe("DesktopAgentRuntime tool schema completeness (#864)", () => {
   });
 });
 
-describe("DesktopAgentRuntime plan transitions", () => {
-  it.each(["plan", "goal"] as const)(
-    "continues the %s user turn after a missing-workspace submission",
-    async (kind) => {
-      const host = {
-        call: vi.fn(async (method: string) => {
-          if (method === "plans.submit") {
-            throw Object.assign(new Error("PLAN_WORKSPACE_REQUIRED"), {
-              data: { errorCode: "PLAN_WORKSPACE_REQUIRED" },
-            });
-          }
-          return undefined;
-        }),
-      };
-      const runtime = createRuntime({ host, mode: kind });
-      const requests: AgentMessage[][] = [];
-      const internals = runtime as unknown as {
-        agent: Agent;
-        models: {
-          streamSimple: (
-            model: unknown,
-            context: { messages: AgentMessage[] },
-          ) => ReturnType<typeof createAssistantMessageEventStream>;
-        };
-      };
-      internals.models = {
-        streamSimple: (_model, context) => {
-          requests.push([...context.messages]);
-          const submit = requests.length % 2 === 1;
-          const message = assistantMessage({
-            content: submit
-              ? [
-                  {
-                    type: "toolCall",
-                    id: `submit-${requests.length}`,
-                    name: kind === "plan" ? "SubmitPlan" : "SubmitGoal",
-                    arguments: {
-                      title: "Proposal",
-                      markdown: "# Proposal",
-                      question: "Proceed?",
-                    },
-                  },
-                ]
-              : [
-                  {
-                    type: "text",
-                    text: "Bind a project workspace before submitting. Here is the proposal.",
-                  },
-                ],
-            stopReason: submit ? "toolUse" : "stop",
-          }) as unknown as AssistantMessage;
-          const stream = createAssistantMessageEventStream();
-          queueMicrotask(() => {
-            stream.push({ type: "start", partial: message });
-            stream.push({
-              type: "done",
-              reason: submit ? "toolUse" : "stop",
-              message,
-            });
-            stream.end(message);
-          });
-          return stream;
-        },
-      };
-      try {
-        await runtime.prompt(
-          "Propose the work before changing anything.",
-          "user-1",
-          "turn-1",
-        );
-        expect(requests).toHaveLength(2);
-        const result = requests[1].find(
-          (message) => message.role === "toolResult",
-        );
-        expect(result).toMatchObject({ isError: true, toolCallId: "submit-1" });
-        expect(JSON.stringify(result)).toContain(
-          "Bind this session to a project workspace",
-        );
-        expect(internals.agent.state.messages.at(-1)).toMatchObject({
-          role: "assistant",
-          content: [
-            {
-              type: "text",
-              text: expect.stringContaining("Here is the proposal"),
-            },
-          ],
-        });
-        expect(runtime.getStatus().planningState).toBe("planning");
-        await runtime.prompt("Continue.", "user-2", "turn-2");
-        expect(requests).toHaveLength(4);
-        expect(internals.agent.state.messages.at(-1)).toMatchObject({
-          role: "assistant",
-        });
-      } finally {
-        await runtime.dispose();
-      }
-    },
-  );
-
-  it.each(["PLAN_ARTIFACT_WRITE_FAILED", "PLAN_SESSION_NOT_FOUND"])(
-    "still terminates submission for %s",
-    async (errorCode) => {
-      const host = { call: vi.fn().mockRejectedValue({ data: { errorCode } }) };
-      const runtime = createRuntime({ host, mode: "plan", turnId: "turn-1" });
-      const { agent } = runtime as unknown as { agent: Agent };
-      try {
-        const tool = agent.state.tools.find(
-          (entry) => entry.name === "SubmitPlan",
-        );
-        if (!tool) throw new Error("Missing submit tool");
-        const result = await tool.execute("submit", {
-          title: "Plan",
-          markdown: "# Plan",
-          question: "Proceed?",
-        });
-        expect(result).toMatchObject({
-          isError: true,
-          terminate: true,
-          details: { errorCode },
-        });
-        expect(runtime.getStatus().planningState).toBe("planning");
-      } finally {
-        await runtime.dispose();
-      }
-    },
-  );
-
-  it("guards transition batches and terminates after durable plan submission", async () => {
-    const host = { call: vi.fn() };
-    const runtime = createRuntime({ host, turnId: "turn-1" });
-    const agent = (runtime as any).agent;
-    const beforeToolCall = agent.beforeToolCall as Function;
-
-    const mixedBatch = {
-      assistantMessage: {
-        content: [
-          { type: "toolCall", id: "enter-call", name: "EnterPlanMode", arguments: {} },
-          { type: "toolCall", id: "read-call", name: "Read", arguments: { path: "a.txt" } },
-        ],
-      },
-      toolCall: { id: "enter-call", name: "EnterPlanMode", arguments: {} },
-      args: {},
-      context: {},
-    };
-    await expect(beforeToolCall(mixedBatch)).resolves.toMatchObject({ block: true });
-
-    host.call.mockResolvedValueOnce({ ok: true, state: "planning" });
-    const enterTool = agent.state.tools.find((tool: any) => tool.name === "EnterPlanMode");
-    const enterResult = await enterTool.execute("enter-call", {});
-    expect(enterResult.terminate).toBeUndefined();
-    expect(runtime.getMode()).toBe("plan");
-    expect(agent.state.tools.map((tool: any) => tool.name)).toContain("SubmitPlan");
-    expect(host.call).toHaveBeenNthCalledWith(1, "plans.enter", {
-      sessionId: "session-1",
-      turnId: "turn-1",
-      toolCallId: "enter-call",
-      kind: "plan",
-    });
-
-    const exactMarkdown = "  # Implement it\n\n1. Make the change.  \n";
-    const proposal = {
-      id: "proposal-1",
-      sessionId: "session-1",
-      turnId: "durable-turn-1",
-      toolCallId: "submit-call-1",
-      kind: "plan",
-      title: "Implement it",
-      markdown: exactMarkdown,
-      plan: exactMarkdown,
-      question: "Approve implementation?",
-      artifact: {
-        relativePath: ".pi/plan/proposal-1.md",
-        sha256: "abc123",
-        sizeBytes: 31,
-      },
-      version: 1,
-      status: "pending",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    };
-    host.call.mockResolvedValueOnce({ status: "pending", proposal });
-    const submitTool = agent.state.tools.find((tool: any) => tool.name === "SubmitPlan");
-    expect(submitTool.description).toContain("immutable historical checkpoints");
-    expect(submitTool.description).toContain("new full snapshot in this turn");
-    const submitResult = await submitTool.execute("submit-call-1", {
-      title: proposal.title,
-      markdown: proposal.markdown,
-      question: proposal.question,
-    });
-    expect(submitResult.terminate).toBe(true);
-    expect(runtime.getMode()).toBe("plan");
-    expect(runtime.getStatus().planningState).toBe("awaiting_approval");
-    expect(agent.state.tools.map((tool: any) => tool.name)).toContain("SubmitPlan");
-    expect(host.call).toHaveBeenLastCalledWith(
-      "plans.submit",
-      expect.objectContaining({
-        sessionId: "session-1",
-        toolCallId: "submit-call-1",
-        kind: "plan",
-        title: proposal.title,
-        markdown: proposal.markdown,
-        question: proposal.question,
-      }),
-    );
-    expect(host.call).toHaveBeenCalledTimes(2);
-
-    await runtime.dispose();
-  });
-
-  it("routes the Goal contract through the same host approval with kind goal", async () => {
-    const host = { call: vi.fn() };
-    const runtime = createRuntime({ host, turnId: "turn-1" });
-    const agent = (runtime as any).agent;
-
-    host.call.mockResolvedValueOnce({ ok: true, state: "planning" });
-    const enterTool = agent.state.tools.find(
-      (tool: any) => tool.name === "EnterGoalMode",
-    );
-    await enterTool.execute("enter-goal-call", {});
-    expect(runtime.getMode()).toBe("goal");
-    expect(host.call).toHaveBeenNthCalledWith(1, "plans.enter", {
-      sessionId: "session-1",
-      turnId: "turn-1",
-      toolCallId: "enter-goal-call",
-      kind: "goal",
-    });
-
-    const markdown = "# Goal\n\nCheckout works.\n\n## Acceptance criteria\n- tests pass\n";
-    const proposal = {
-      id: "proposal-goal-1",
-      sessionId: "session-1",
-      turnId: "durable-turn-1",
-      toolCallId: "submit-goal-call",
-      kind: "goal",
-      title: "Checkout works",
-      markdown,
-      plan: markdown,
-      question: "Approve this goal?",
-      artifact: {
-        relativePath: ".pi/goal/proposal-goal-1.md",
-        sha256: "def456",
-        sizeBytes: 42,
-      },
-      version: 1,
-      status: "pending",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    host.call.mockResolvedValueOnce({ status: "pending", proposal });
-    const submitTool = agent.state.tools.find(
-      (tool: any) => tool.name === "SubmitGoal",
-    );
-    expect(submitTool.description).toContain("acceptance criteria");
-    const submitResult = await submitTool.execute("submit-goal-call", {
-      title: proposal.title,
-      markdown: proposal.markdown,
-      question: proposal.question,
-    });
-
-    expect(submitResult.terminate).toBe(true);
-    expect(runtime.getMode()).toBe("goal");
-    expect(runtime.getStatus().planningState).toBe("awaiting_approval");
-    expect(host.call).toHaveBeenLastCalledWith(
-      "plans.submit",
-      expect.objectContaining({
-        sessionId: "session-1",
-        toolCallId: "submit-goal-call",
-        kind: "goal",
-        markdown: proposal.markdown,
-      }),
-    );
-
-    await runtime.dispose();
-  });
-
-  it("blocks a submit tool that does not belong to the active contract mode", async () => {
-    const runtime = createRuntime({ mode: "goal" });
-    const beforeToolCall = (runtime as any).agent.beforeToolCall as Function;
-
-    await expect(
-      beforeToolCall({
-        assistantMessage: {
-          content: [
-            { type: "toolCall", id: "s1", name: "SubmitPlan", arguments: {} },
-          ],
-        },
-        toolCall: { id: "s1", name: "SubmitPlan", arguments: {} },
-        args: {},
-        context: {},
-      }),
-    ).resolves.toMatchObject({
-      block: true,
-      reason: "SubmitPlan is available only in Plan mode.",
-    });
-
-    await expect(
-      beforeToolCall({
-        assistantMessage: {
-          content: [
-            { type: "toolCall", id: "e1", name: "EnterGoalMode", arguments: {} },
-          ],
-        },
-        toolCall: { id: "e1", name: "EnterGoalMode", arguments: {} },
-        args: {},
-        context: {},
-      }),
-    ).resolves.toMatchObject({ block: true });
-
-    await runtime.dispose();
-  });
-
-  it("executes an approved plan in the same runtime without a visible user event", async () => {
-    const onEvent = vi.fn();
-    const runtime = createRuntime({ onEvent });
-    const agent = (runtime as any).agent;
-    const originalAgent = agent;
-    agent.continue = vi.fn(async () => undefined);
-    agent.waitForIdle = vi.fn(async () => undefined);
-    runtime.setMode("plan");
-
-    const execution: PlanExecution = {
-      id: "execution-1",
-      proposalId: "proposal-1",
-      sessionId: "session-1",
-      kind: "plan",
-      plan: "# Approved\n\nUse the exact snapshot.",
-      title: "Approved plan",
-      question: "Proceed?",
-      artifact: {
-        relativePath: ".pi/plan/proposal-1.md",
-        sha256: "abc123",
-        sizeBytes: 31,
-      },
-      targetPermissionMode: "auto",
-      state: "running",
-    };
-
-    const result = await runtime.executeApprovedPlan(execution, "execution-turn-1");
-
-    expect(result).toEqual({ turnId: "execution-turn-1" });
-    expect((runtime as any).agent).toBe(originalAgent);
-    expect(runtime.getMode()).toBe("agent");
-    expect(runtime.getStatus().planningState).toBe("inactive");
-    expect(agent.continue).toHaveBeenCalledOnce();
-    const internal = (runtime as any).fullEntries.at(-1).message;
-    expect(internal.role).toBe("user");
-    expect(internal.content).toContain(execution.artifact.relativePath);
-    expect(internal.content).toContain(execution.plan);
-    expect(
-      onEvent.mock.calls.some(
-        ([envelope]) => (envelope as any).event?.message?.role === "user",
-      ),
-    ).toBe(false);
-
-    await runtime.dispose();
-  });
-
+describe("DesktopAgentRuntime request accounting", () => {
   it("counts request system prompt and tools once despite system transcript rows", async () => {
     const runtime = createRuntime();
     const internal = runtime as any;
@@ -3506,454 +3050,6 @@ describe("DesktopAgentRuntime plan transitions", () => {
   });
 
 
-  it("does not continue an approved plan when preflight cannot clear hardLimit", async () => {
-    const onEvent = vi.fn();
-    const runtime = createRuntime({ onEvent });
-    const internal = runtime as any;
-    const agent = internal.agent;
-    agent.continue = vi.fn(async () => undefined);
-    vi.spyOn(internal, "automaticCompactionNeeded").mockReturnValue(true);
-    vi.spyOn(internal, "automaticCompactionWouldExceedHardLimit").mockReturnValue(true);
-    const runCompaction = vi.spyOn(internal, "runCompaction").mockResolvedValue(false);
-    const execution: PlanExecution = {
-      id: "oversized-plan",
-      proposalId: "proposal-oversized",
-      sessionId: "session-1",
-      kind: "plan",
-      plan: "# Very large approved snapshot",
-      title: "Oversized plan",
-      question: "Proceed?",
-      artifact: {
-        relativePath: ".pi/plan/proposal-oversized.md",
-        sha256: "abc123",
-        sizeBytes: 31,
-      },
-      targetPermissionMode: "auto",
-      state: "running",
-    };
-
-    await runtime.executeApprovedPlan(execution, "execution-turn-oversized");
-
-    expect(runCompaction).toHaveBeenCalledWith(
-      "threshold",
-      false,
-      "active_turn",
-    );
-    expect((runtime as any).fullEntries.at(-1).message.content).toContain(
-      execution.plan,
-    );
-    expect(onEvent.mock.calls.map(([envelope]) => (envelope as any).event)).toContainEqual(
-      expect.objectContaining({
-        type: "error",
-        error: expect.objectContaining({ code: "CONTEXT_COMPACTION_FAILED" }),
-      }),
-    );
-    await runtime.dispose();
-  });
-
-  it("re-runs a silent turn during approved plan execution", async () => {
-    const onEvent = vi.fn();
-    const runtime = createRuntime({ onEvent });
-    const agent = (runtime as any).agent;
-    const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
-    // The shape that ended a real plan execution: a conclusion written into
-    // reasoning, empty visible text, no tool call. Recovery is armed inside
-    // `message_end`, so an entry point that never acts on it leaves the run
-    // with no `turn_end`, no `agent_end`, and nothing for the user to retry.
-    const silentMessage = assistantMessage({
-      content: [{ type: "thinking", thinking: "the plan is already done" }],
-    });
-    const recoveredMessage = assistantMessage({
-      content: [{ type: "text", text: "Implemented the approved plan." }],
-    });
-
-    let attempts = 0;
-    agent.waitForIdle = vi.fn(async () => undefined);
-    agent.continue = vi.fn(async () => {
-      attempts += 1;
-      if (attempts === 1) {
-        agent.state.messages = [
-          { role: "user", content: "execute the approved plan", timestamp: 1 },
-          silentMessage,
-        ];
-      } else {
-        // The silent assistant is popped before the re-run, and the nudge is
-        // on the prompt that re-run actually sends.
-        expect(agent.state.messages.filter((message: any) => message.role !== "system")).toHaveLength(1);
-        expect(agent.state.systemPrompt).toContain("<no_output_recovery>");
-      }
-      await handleAgentEvent({ type: "agent_start" });
-      await handleAgentEvent({ type: "turn_start" });
-      await handleAgentEvent({
-        type: "message_start",
-        message: { role: "assistant", content: [] },
-      });
-      await handleAgentEvent({
-        type: "message_end",
-        message: attempts === 1 ? silentMessage : recoveredMessage,
-      });
-      await handleAgentEvent({ type: "turn_end" });
-      await handleAgentEvent({ type: "agent_end", messages: [] });
-    });
-
-    const execution: PlanExecution = {
-      id: "execution-silent",
-      proposalId: "proposal-silent",
-      sessionId: "session-1",
-      kind: "plan",
-      plan: "# Approved\n\nDo the work.",
-      title: "Approved plan",
-      question: "Proceed?",
-      artifact: {
-        relativePath: ".pi/plan/proposal-silent.md",
-        sha256: "abc123",
-        sizeBytes: 24,
-      },
-      targetPermissionMode: "auto",
-      state: "running",
-    };
-
-    await runtime.executeApprovedPlan(execution, "execution-turn-silent");
-
-    const events = onEvent.mock.calls.map(([envelope]) => (envelope as any).event);
-    expect(agent.continue).toHaveBeenCalledTimes(2);
-    // The run closes exactly once, carrying the recovered text; the empty turn
-    // leaves neither a bubble nor an error row behind.
-    expect(events.filter((event) => event.type === "turn_end")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "agent_end")).toHaveLength(1);
-    expect(events.at(-1)?.type).toBe("agent_end");
-    expect(events.some((event) => event.type === "error")).toBe(false);
-    expect(
-      events.filter(
-        (event) =>
-          event.type === "message_end" && event.message?.status === "complete",
-      ),
-    ).toHaveLength(1);
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "message_end",
-        message: expect.objectContaining({
-          status: "complete",
-          content: "Implemented the approved plan.",
-        }),
-      }),
-    );
-    // One-shot: the nudge does not ride along on later turns.
-    expect(agent.state.systemPrompt).not.toContain("<no_output_recovery>");
-
-    await runtime.dispose();
-  });
-
-  it("re-runs a progress-only turn once during approved plan execution", async () => {
-    const onEvent = vi.fn();
-    const runtime = createRuntime({ onEvent });
-    const agent = (runtime as any).agent;
-    const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
-    const progressMessage = assistantMessage({
-      content: [
-        { type: "text", text: "Staged YAML complete. Writing Owner Note now." },
-      ],
-    });
-    const recoveredMessage = assistantMessage({
-      content: [{ type: "text", text: "Implemented the approved plan." }],
-    });
-
-    let attempts = 0;
-    agent.waitForIdle = vi.fn(async () => undefined);
-    agent.continue = vi.fn(async () => {
-      attempts += 1;
-      if (attempts === 1) {
-        agent.state.messages = [
-          { role: "user", content: "execute the approved plan", timestamp: 1 },
-          progressMessage,
-        ];
-      } else {
-        // The progress assistant is visible in the reused bubble but must be
-        // removed before continue() rebuilds the model context.
-        expect(agent.state.messages.filter((message: any) => message.role !== "system")).toHaveLength(1);
-        expect(agent.state.messages.filter((message: AgentMessage) => message.role !== "system").at(-1)?.role).toBe("user");
-        expect(agent.state.systemPrompt).toContain("<progress_only_recovery>");
-      }
-      await handleAgentEvent({ type: "agent_start" });
-      await handleAgentEvent({ type: "turn_start" });
-      await handleAgentEvent({
-        type: "message_start",
-        message: { role: "assistant", content: [] },
-      });
-      await handleAgentEvent({
-        type: "message_end",
-        message: attempts === 1 ? progressMessage : recoveredMessage,
-      });
-      await handleAgentEvent({ type: "turn_end" });
-      await handleAgentEvent({ type: "agent_end", messages: [] });
-    });
-
-    const execution: PlanExecution = {
-      id: "execution-progress",
-      proposalId: "proposal-progress",
-      sessionId: "session-1",
-      kind: "plan",
-      plan: "# Approved\n\nDo the work.",
-      title: "Approved plan",
-      question: "Proceed?",
-      artifact: {
-        relativePath: ".pi/plan/proposal-progress.md",
-        sha256: "abc123",
-        sizeBytes: 24,
-      },
-      targetPermissionMode: "auto",
-      state: "running",
-    };
-
-    await runtime.executeApprovedPlan(execution, "execution-turn-progress");
-
-    const events = onEvent.mock.calls.map(([envelope]) => (envelope as any).event);
-    expect(agent.continue).toHaveBeenCalledTimes(2);
-    expect(events.filter((event) => event.type === "agent_start")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "turn_start")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "message_start")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "turn_end")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "agent_end")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "error")).toHaveLength(0);
-    expect(
-      events.filter((event) => event.type === "message_update")[1]?.message
-        ?.content,
-    ).toBe("Staged YAML complete. Writing Owner Note now.");
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "message_end",
-        message: expect.objectContaining({
-          status: "complete",
-          content: "Implemented the approved plan.",
-        }),
-      }),
-    );
-    expect(agent.state.systemPrompt).not.toContain("<progress_only_recovery>");
-    expect((runtime as any).progressTurnRerunInProgress).toBe(false);
-    expect((runtime as any).pendingProgressTurnRerun).toBe(false);
-
-    await runtime.dispose();
-  });
-
-  it("chains silent recovery after a progress-only turn", async () => {
-    const onEvent = vi.fn();
-    const runtime = createRuntime({ onEvent });
-    const agent = (runtime as any).agent;
-    const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
-    const progressMessage = assistantMessage({
-      content: [{ type: "text", text: "Writing the remaining note." }],
-    });
-    const silentMessage = assistantMessage({
-      content: [{ type: "thinking", thinking: "the work is complete" }],
-    });
-    const finalMessage = assistantMessage({
-      content: [{ type: "text", text: "Implemented the approved plan." }],
-    });
-
-    let attempts = 0;
-    agent.waitForIdle = vi.fn(async () => undefined);
-    agent.continue = vi.fn(async () => {
-      attempts += 1;
-      if (attempts === 1) {
-        agent.state.messages = [
-          { role: "user", content: "execute the approved plan", timestamp: 1 },
-        ];
-      } else {
-        expect(agent.state.messages.filter((message: any) => message.role !== "system")).toHaveLength(1);
-        expect(agent.state.messages.filter((message: AgentMessage) => message.role !== "system").at(-1)?.role).toBe("user");
-        expect(agent.state.systemPrompt).toContain(
-          attempts === 2 ? "<progress_only_recovery>" : "<no_output_recovery>",
-        );
-      }
-      const message =
-        attempts === 1 ? progressMessage : attempts === 2 ? silentMessage : finalMessage;
-      agent.state.messages = [...agent.state.messages, message];
-      await handleAgentEvent({ type: "agent_start" });
-      await handleAgentEvent({ type: "turn_start" });
-      await handleAgentEvent({
-        type: "message_start",
-        message: { role: "assistant", content: [] },
-      });
-      await handleAgentEvent({ type: "message_end", message });
-      await handleAgentEvent({ type: "turn_end" });
-      await handleAgentEvent({ type: "agent_end", messages: [] });
-    });
-
-    const execution: PlanExecution = {
-      id: "execution-progress-silent",
-      proposalId: "proposal-progress-silent",
-      sessionId: "session-1",
-      kind: "plan",
-      plan: "# Approved\n\nDo the work.",
-      title: "Approved plan",
-      question: "Proceed?",
-      artifact: {
-        relativePath: ".pi/plan/proposal-progress-silent.md",
-        sha256: "abc123",
-        sizeBytes: 24,
-      },
-      targetPermissionMode: "auto",
-      state: "running",
-    };
-
-    await runtime.executeApprovedPlan(execution, "execution-turn-progress-silent");
-
-    const events = onEvent.mock.calls.map(([envelope]) => (envelope as any).event);
-    expect(agent.continue).toHaveBeenCalledTimes(3);
-    expect(events.filter((event) => event.type === "agent_start")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "turn_start")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "message_start")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "turn_end")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "agent_end")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "error")).toHaveLength(0);
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "message_end",
-        message: expect.objectContaining({
-          status: "complete",
-          content: "Implemented the approved plan.",
-        }),
-      }),
-    );
-    expect(agent.state.systemPrompt).not.toContain("<progress_only_recovery>");
-    expect(agent.state.systemPrompt).not.toContain("<no_output_recovery>");
-
-    await runtime.dispose();
-  });
-
-  it("does not re-run a normal approved plan final report", async () => {
-    const onEvent = vi.fn();
-    const runtime = createRuntime({ onEvent });
-    const agent = (runtime as any).agent;
-    const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
-    const finalMessage = assistantMessage({
-      content: [{ type: "text", text: "Implemented the approved plan." }],
-    });
-
-    agent.waitForIdle = vi.fn(async () => undefined);
-    agent.continue = vi.fn(async () => {
-      agent.state.messages = [
-        { role: "user", content: "execute the approved plan", timestamp: 1 },
-        finalMessage,
-      ];
-      await handleAgentEvent({ type: "agent_start" });
-      await handleAgentEvent({ type: "turn_start" });
-      await handleAgentEvent({
-        type: "message_start",
-        message: { role: "assistant", content: [] },
-      });
-      await handleAgentEvent({ type: "message_end", message: finalMessage });
-      await handleAgentEvent({ type: "turn_end" });
-      await handleAgentEvent({ type: "agent_end", messages: [] });
-    });
-
-    const execution: PlanExecution = {
-      id: "execution-final",
-      proposalId: "proposal-final",
-      sessionId: "session-1",
-      kind: "plan",
-      plan: "# Approved\n\nDo the work.",
-      title: "Approved plan",
-      question: "Proceed?",
-      artifact: {
-        relativePath: ".pi/plan/proposal-final.md",
-        sha256: "abc123",
-        sizeBytes: 24,
-      },
-      targetPermissionMode: "auto",
-      state: "running",
-    };
-
-    await runtime.executeApprovedPlan(execution, "execution-turn-final");
-
-    const events = onEvent.mock.calls.map(([envelope]) => (envelope as any).event);
-    expect(agent.continue).toHaveBeenCalledOnce();
-    expect(events.filter((event) => event.type === "agent_end")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "error")).toHaveLength(0);
-    expect(agent.state.systemPrompt).not.toContain("<progress_only_recovery>");
-
-    await runtime.dispose();
-  });
-
-  it("starts each approved plan execution from clean recovery state", async () => {
-    const runtime = createRuntime();
-    const agent = (runtime as any).agent;
-    // A run-end suppression left over from a previous turn would swallow this
-    // execution's own `turn_end` and `agent_end`, ending it invisibly.
-    (runtime as any).suppressSilentTurnRunEnd = true;
-    (runtime as any).silentTurnRerunAttempted = true;
-    (runtime as any).pendingSilentTurnRerun = true;
-    (runtime as any).suppressProgressTurnRunEnd = true;
-    (runtime as any).progressTurnRerunAttempted = true;
-    (runtime as any).pendingProgressTurnRerun = true;
-    (runtime as any).progressTurnRerunInProgress = true;
-    agent.continue = vi.fn(async () => undefined);
-    agent.waitForIdle = vi.fn(async () => undefined);
-
-    const execution: PlanExecution = {
-      id: "execution-clean",
-      proposalId: "proposal-clean",
-      sessionId: "session-1",
-      kind: "plan",
-      plan: "# Approved\n\nDo the work.",
-      title: "Approved plan",
-      question: "Proceed?",
-      artifact: {
-        relativePath: ".pi/plan/proposal-clean.md",
-        sha256: "abc123",
-        sizeBytes: 24,
-      },
-      targetPermissionMode: "auto",
-      state: "running",
-    };
-
-    await runtime.executeApprovedPlan(execution, "execution-turn-clean");
-
-    expect((runtime as any).suppressSilentTurnRunEnd).toBe(false);
-    expect((runtime as any).silentTurnRerunAttempted).toBe(false);
-    expect((runtime as any).pendingSilentTurnRerun).toBe(false);
-    expect((runtime as any).suppressProgressTurnRunEnd).toBe(false);
-    expect((runtime as any).progressTurnRerunAttempted).toBe(false);
-    expect((runtime as any).pendingProgressTurnRerun).toBe(false);
-    expect((runtime as any).progressTurnRerunInProgress).toBe(false);
-
-    await runtime.dispose();
-  });
-
-  it("tells an approved goal execution to verify every acceptance criterion", async () => {
-    const runtime = createRuntime({ mode: "goal" });
-    const agent = (runtime as any).agent;
-    agent.continue = vi.fn(async () => undefined);
-    agent.waitForIdle = vi.fn(async () => undefined);
-
-    const execution: PlanExecution = {
-      id: "execution-goal-1",
-      proposalId: "proposal-goal-1",
-      sessionId: "session-1",
-      kind: "goal",
-      plan: "# Goal\n\nCheckout works.\n\n## Acceptance criteria\n- tests pass\n",
-      title: "Checkout works",
-      question: "Approve this goal?",
-      artifact: {
-        relativePath: ".pi/goal/proposal-goal-1.md",
-        sha256: "def456",
-        sizeBytes: 42,
-      },
-      targetPermissionMode: "auto",
-      state: "running",
-    };
-
-    await runtime.executeApprovedPlan(execution, "execution-turn-2");
-
-    expect(runtime.getMode()).toBe("agent");
-    const internal = (runtime as any).fullEntries.at(-1).message;
-    expect(internal.content).toContain("<approved-goal-markdown>");
-    expect(internal.content).toContain(execution.artifact.relativePath);
-    expect(internal.content).toContain("verify every acceptance criterion");
-    expect(internal.content).not.toContain("Execute the approved implementation plan");
-
-    await runtime.dispose();
-  });
 });
 
 describe("DesktopAgentRuntime thinking configuration", () => {
@@ -7687,7 +6783,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
     await runtime.dispose();
   });
 
-  it("rejects prompt() and executeApprovedPlan() as AGENT_BUSY before touching turn state", async () => {
+  it("rejects prompt() as AGENT_BUSY before touching turn state", async () => {
     const onEvent = vi.fn();
     const runtime = createRuntime({ onEvent, turnId: "turn-live" });
     const agent = (runtime as any).agent;
@@ -7699,20 +6795,6 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
     await expect(runtime.prompt("second prompt", "user-2", "turn-2")).rejects.toMatchObject({
       errorCode: "AGENT_BUSY",
     });
-    await expect(
-      runtime.executeApprovedPlan(
-        {
-          id: "plan-1",
-          sessionId: "session-1",
-          kind: "plan",
-          title: "t",
-          question: "q",
-          plan: "p",
-          artifact: { relativePath: ".pi/plan.md" },
-        } as unknown as PlanExecution,
-        "turn-3",
-      ),
-    ).rejects.toMatchObject({ errorCode: "AGENT_BUSY" });
 
     expect((runtime as any).turnId).toBe("turn-live");
     expect((runtime as any).turnEpoch).toBe(epochBefore);
@@ -8331,7 +7413,7 @@ describe("DesktopAgentRuntime subagents", () => {
     }
   });
 
-  it("offers Task as a core Agent-mode tool that advertises every definition", async () => {
+  it("offers Task as a core tool that advertises every definition", async () => {
     const runtime = createRuntime({ subagents: [explorer, pinned] });
     const tool = taskTool(runtime);
 
@@ -8586,31 +7668,52 @@ describe("DesktopAgentRuntime subagents", () => {
     await runtime.dispose();
   });
 
-  it("withholds undefined delegates but rejects declared Task execution in contract modes", async () => {
+  it("withholds undefined delegates but runs declared Task execution for every primary Agent", async () => {
     const withoutDefinitions = createRuntime();
     expect(taskTool(withoutDefinitions)).toBeUndefined();
     await withoutDefinitions.dispose();
 
-    // Plan and Goal are read-only contract negotiations (D198): a delegate
-    // with Bash or Edit would drive straight through them.
-    for (const mode of ["plan", "goal"] as const) {
-      const runtime = createRuntime({ mode, subagents: [explorer] });
-      expect(taskTool(runtime)).toBeDefined();
-      await expect(taskTool(runtime).execute("blocked-task", { agent: "explorer", task: "Inspect." }))
-        .rejects.toThrow(`not allowed in ${mode}`);
-      await runtime.dispose();
+    // The harness is open for every primary Agent identity: legacy plan/goal
+    // normalize onto the ordinary Agent, and a user-owned id passes through.
+    // Delegation runs everywhere; there is no contract mode to reject it.
+    for (const agentId of ["plan", "goal", "custom-reviewer"] as const) {
+      const runtime = createRuntime({ agentId, subagents: [explorer] });
+      subagentRuns.calls.length = 0;
+      subagentRuns.deferred = true;
+      subagentRuns.resolveRun = undefined;
+      try {
+        expect(taskTool(runtime)).toBeDefined();
+        const started = await taskTool(runtime).execute("task-1", {
+          agent: "explorer",
+          task: "Inspect.",
+        });
+        const delegationId = (started.details as any).delegationId as string;
+        expect(delegationId).toBeDefined();
+        subagentRuns.resolveRun!({
+          agentName: "explorer",
+          status: "completed",
+          report: "done",
+          turns: 1,
+          toolCalls: 0,
+        });
+        const record = (runtime as any).delegations.get(delegationId);
+        await record.completion;
+      } finally {
+        await runtime.dispose();
+        subagentRuns.deferred = false;
+      }
     }
   });
 
-  it("rebuilds the Task catalog on a mode switch", async () => {
+  it("rebuilds the Task catalog on a primary Agent switch", async () => {
     const runtime = createRuntime({ subagents: [explorer] });
 
-    const staleTask = taskTool(runtime);
-    runtime.setMode("plan");
     expect(taskTool(runtime)).toBeDefined();
-    await expect(staleTask.execute("stale-task", { agent: "explorer", task: "Inspect." }))
-      .rejects.toThrow("not allowed in plan");
-    runtime.setMode("agent");
+    runtime.setPrimaryAgent("custom-reviewer");
+    expect(runtime.getAgentId()).toBe("custom-reviewer");
+    expect(taskTool(runtime)).toBeDefined();
+    runtime.setPrimaryAgent("agent");
+    expect(runtime.getAgentId()).toBe("agent");
     expect(taskTool(runtime)).toBeDefined();
 
     await runtime.dispose();
@@ -11229,13 +10332,13 @@ describe("DesktopAgentRuntime deferred tool restore (#225)", () => {
     await runtime.dispose();
   });
 
-  it("restores the activation again after a mode round trip", async () => {
+  it("restores the activation again after a primary Agent round trip", async () => {
     const runtime = createRuntime({ history: [assistantRow, searchRow()] });
     (runtime as any).resetDeferredToolsForPrompt();
     expect(hasTool(runtime, "BrowserPreview")).toBe(true);
 
-    runtime.setMode("plan");
-    runtime.setMode("agent");
+    runtime.setPrimaryAgent("custom-reviewer");
+    runtime.setPrimaryAgent("agent");
 
     expect(hasTool(runtime, "BrowserPreview")).toBe(true);
     await runtime.dispose();

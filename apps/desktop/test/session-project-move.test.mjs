@@ -200,10 +200,6 @@ test("session move and prompt setup share a per-session critical section", () =>
   )?.[0] ?? "";
   assert.match(promptHandler, /acquireSessionOperation\(req\.sessionId\)/);
   assert.match(promptHandler, /finally \{[\s\S]*?releaseSessionOperation\(\)/);
-  const planDispatch = main.match(
-    /async function dispatchApprovedPlan\([\s\S]*?\n\}\n\nasync function drainApprovedPlanExecutions/,
-  )?.[0] ?? "";
-  assert.match(planDispatch, /acquireSessionOperation\(initial\.sessionId\)/);
   assert.match(sidebar, /window\.addEventListener\("dragend", clearDragState\)/);
 });
 

@@ -86,7 +86,7 @@ export function ScheduledExecutionSettings({
           }
           onChange={onWorkspaceChange}
         />
-        <ComposerPermissionPicker t={t} mode="agent"
+        <ComposerPermissionPicker t={t}
           composerPermissionMode={permissionMode}
           permissionOpen={permissionOpen} setPermissionOpen={setPermissionOpen}
           controlsBlocked={busy} onCloseOtherMenus={() => {}}

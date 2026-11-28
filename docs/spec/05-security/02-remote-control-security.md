@@ -274,7 +274,6 @@ than raw SSH stderr, tokens, password/private-key paths or forwarded URLs.
 | Stop, interrupt, or cancel a session turn | no | yes | optional | yes |
 | Resolve tool approval (`allow-once`, `deny`) | no | no by default | yes | yes |
 | Resolve tool approval with `allow-session` | no | no | policy | yes |
-| Resolve Plan/Goal approval with permission mode | no | no by default | explicit policy | yes |
 | Answer an input request | no | yes | optional | yes |
 | Upload an attachment | no | yes | optional | yes |
 | Revoke membership | no | no | no | yes |
@@ -412,9 +411,10 @@ NOT expose:
 Approval requests contain a bounded, redacted summary. The client submits a
 decision for a live request; it does not submit a tool invocation to be
 executed after approval. The decision vocabulary is the local one:
-`allow-once`, `allow-session`, and `deny` for tools; `approve` with an
-explicit permission mode, or `reject`, for Plan and Goal contracts. The Host
-verifies request id, Session id, turn id, principal role, expiry, allowed
+`allow-once`, `allow-session`, and `deny` for tools. The Plan/Goal contract
+decision vocabulary (`approve` with an explicit permission mode, or `reject`)
+was removed with the contract pipeline (D670 / ADR 0343). The Host verifies
+request id, Session id, turn id, principal role, expiry, allowed
 decision, permission-mode selection, and current state in one operation.
 
 Pending requests are Host state. Rust host-core keeps the pending permission

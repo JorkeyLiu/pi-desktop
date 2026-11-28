@@ -67,12 +67,11 @@ PI-Desktop =
 2. Configure provider/API key
 3. Open a project workspace
 4. Create a session and send a task
-5. Choose Agent, Plan, or Goal; optionally inspect the project and submit a
-   Markdown checkpoint
-6. Approve or reject the checkpoint and choose the execution permission mode
-7. Approve local tool execution when required
-8. Review diffs, command output in the transcript, browser previews, and files in the work panel
-9. Restart the app; interrupted contract work is not replayed
+5. Choose a primary Agent (or keep the builtin `agent`); pick the model and
+   permission mode in the composer runtime controls
+6. Send the task; approve local tool execution when required
+7. Review diffs, command output in the transcript, browser previews, and files in the work panel
+8. Restart the app; ordinary sessions resume without replaying turns
 
 ## Quality principles
 

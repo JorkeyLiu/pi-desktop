@@ -229,7 +229,7 @@ function runtimeFor(
   return new DesktopAgentRuntime({
     host: host as never,
     sessionId: "session-parallel",
-    mode: "agent",
+    agentId: "agent",
     turnId: "turn-parallel",
     provider: providerFor(port),
     commandShell,
@@ -510,7 +510,7 @@ describe("same-turn tool batch execution", () => {
     }
   });
 
-  it("still rejects a mode transition mixed with an ordinary call before execution", async () => {
+  it("errors an unknown transition tool while the ordinary call in the batch still runs", async () => {
     const requests: ChatRequest[] = [];
     const { port } = await fixture((body, res) => {
       requests.push(body);
@@ -525,18 +525,22 @@ describe("same-turn tool batch execution", () => {
     });
     const harness = hostHarness();
     const runtime = runtimeFor(port, harness.host, vi.fn());
+    const running = runtime.prompt("Try the mixed transition.", "user-1", "turn-parallel");
     try {
-      await runtime.prompt("Try the mixed transition.", "user-1", "turn-parallel");
+      await harness.startedSignal("read").promise;
+      harness.release("read", "read-output");
+      await running;
       expect(requests).toHaveLength(2);
-      expect(harness.host.call.mock.calls.some(([method]) => method === "tools.execute")).toBe(false);
       expect(harness.host.call.mock.calls.some(([method]) => method === "plans.enter")).toBe(false);
-      expect(runtime.getMode()).toBe("agent");
+      expect(runtime.getAgentId()).toBe("agent");
       const agent = (runtime as unknown as {
         agent: { state: { messages: Array<{ role: string; toolCallId?: string; isError?: boolean }> } };
       }).agent;
       const results = agent.state.messages.filter((message) => message.role === "toolResult");
       expect(results.map((message) => message.toolCallId)).toEqual(["enter", "read"]);
-      expect(results.every((message) => message.isError)).toBe(true);
+      const byId = new Map(results.map((message) => [message.toolCallId, message]));
+      expect(byId.get("enter")?.isError).toBe(true);
+      expect(byId.get("read")?.isError).toBe(false);
     } finally {
       harness.releaseAll();
       await runtime.dispose();

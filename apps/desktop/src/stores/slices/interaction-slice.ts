@@ -1,8 +1,4 @@
-import i18n from "i18next";
-import type {
-  AskToolResolution,
-  PlanResolveRequest,
-} from "@pi-desktop/shared";
+import type { AskToolResolution } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
 import {
   headAsk,
@@ -17,7 +13,6 @@ import type { InteractionRuntime } from "../runtime/interaction-runtime";
 import type { SessionRuntime } from "../runtime/session-runtime";
 import type { StoreAccess } from "./types";
 
-const PLAN_APPROVAL_TIMEOUT = "PLAN_APPROVAL_TIMEOUT";
 const TOAST_DURATION_MS = 4000;
 const TOAST_ERROR_DURATION_MS = 8000;
 const TOAST_STACK_LIMIT = 4;
@@ -43,7 +38,6 @@ export function createInteractionSlice({
   | "navForward"
   | "resolvePermission"
   | "resolveAsk"
-  | "resolvePlan"
   | "showToast"
   | "dismissToast"
   | "dismissAssistantErrorMessage"
@@ -147,54 +141,6 @@ export function createInteractionSlice({
             resolution.requestId,
           ),
         }));
-      }
-    },
-
-    resolvePlan: async (resolution: PlanResolveRequest) => {
-      const activeRequest = interactionRuntime.planResolutionRequests.get(
-        resolution.proposalId,
-      );
-      if (activeRequest) return activeRequest;
-      const pending = get().pendingPlans[resolution.sessionId];
-      if (
-        !pending ||
-        pending.status !== "pending" ||
-        pending.id !== resolution.proposalId
-      ) {
-        throw new Error(i18n.t("errors.planApprovalUnavailable"));
-      }
-      const request = (async () => {
-        try {
-          const result = await api.resolvePlan(resolution);
-          get().handlePlansChanged({
-            sessionId: resolution.sessionId,
-            state: result.state,
-            proposal: result.proposal,
-            proposalId: result.proposal.id,
-            action: result.action,
-            targetPermissionMode: result.targetPermissionMode,
-          });
-          return result;
-        } catch (error) {
-          if ((error as { code?: unknown })?.code === PLAN_APPROVAL_TIMEOUT) {
-            await get().restorePendingPlan(resolution.sessionId);
-          }
-          throw error;
-        }
-      })();
-      interactionRuntime.planResolutionRequests.set(
-        resolution.proposalId,
-        request,
-      );
-      try {
-        return await request;
-      } finally {
-        if (
-          interactionRuntime.planResolutionRequests.get(resolution.proposalId) ===
-          request
-        ) {
-          interactionRuntime.planResolutionRequests.delete(resolution.proposalId);
-        }
       }
     },
 

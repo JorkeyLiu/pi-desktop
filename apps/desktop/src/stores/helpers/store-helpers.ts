@@ -1,15 +1,12 @@
 import type {
   AgentPromptAttachment,
   AppError,
-  Mode,
   PlanProposal,
-  PlanningState,
   ProjectWorkspace,
-  ProposalKind,
   SessionSummary,
   UiMessage,
 } from "@pi-desktop/shared";
-import { isRenderableAttachment, modeForProposalKind } from "@pi-desktop/shared";
+import { isRenderableAttachment } from "@pi-desktop/shared";
 import type { ComposerDraftSnapshot } from "../../lib/composer-smart-stop";
 import { normalizeProjectPath } from "../../lib/sidebar-session-groups";
 import {
@@ -113,14 +110,6 @@ export function assistantErrorMessage(error: AppError): UiMessage {
   };
 }
 
-/** Project planning state and proposal kind determine the durable mode shown in the sidebar. */
-export function sessionModeForPlanningState(
-  state: PlanningState,
-  kind: ProposalKind | undefined,
-): Mode {
-  if (state === "inactive") return "agent";
-  return modeForProposalKind(kind ?? "plan");
-}
 
 export function openPlanArtifact(
   proposal: PlanProposal,

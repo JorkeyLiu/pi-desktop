@@ -137,7 +137,10 @@ test("the hard boundary is enforced by the host, with a model-side escape hatch"
     runtime,
     /messages: \[\s*\.\.\.context\.messages,\s*\{\s*role: "system",\s*content: "",\s*sections: \{ \[CONTEXT_BUDGET_SECTION\]: reminder \}/,
   );
-  assert.match(hostPermissions, /"new_context"/);
+  // `new_context` is sidecar-side and never reaches the host permission gate:
+  // with session modes removed there is no contract-mode allowlist left to
+  // keep in sync, so the host carries no reference to the tool.
+  assert.doesNotMatch(hostPermissions, /plan_mode_allows|is_contract_mode/);
 });
 
 test("a delegate gets the session's turn-boundary budget protection (ADR 0299)", () => {

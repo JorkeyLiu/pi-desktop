@@ -20,6 +20,12 @@ pub struct ScheduledTask {
     pub title: String,
     pub prompt: String,
     pub cadence: String,
+    /// Primary Agent persona a scheduled run uses. Scheduled runs always open
+    /// ordinary Agent conversations; legacy plan/goal/chat values read as
+    /// `agent`. Absent (pre-v25 documents) means the builtin default.
+    pub agent_id: String,
+    /// Deprecated echo of `agent_id`. Mode was removed as a product concept;
+    /// retained so older automation documents still parse.
     pub mode: String,
     pub enabled: bool,
     pub created_at: String,
@@ -76,7 +82,7 @@ fn normalize_cadence(value: Option<&str>) -> String {
     }
 }
 
-fn normalize_mode(value: Option<&Value>) -> String {
+fn normalize_agent(value: Option<&Value>) -> String {
     sessions::normalize_mode(value.and_then(Value::as_str))
 }
 
@@ -87,8 +93,14 @@ fn config_input(value: &Value) -> Option<&Value> {
         .or_else(|| value.get("config"))
 }
 
-fn explicit_mode(value: &Value) -> Option<&Value> {
-    value.get("mode").or_else(|| value.get("operatingMode"))
+/// Explicit persona selection on the task document. `agentId` is canonical;
+/// the legacy `mode` / `operatingMode` aliases are accepted for documents an
+/// older client wrote and canonicalized on write.
+fn explicit_agent(value: &Value) -> Option<&Value> {
+    value
+        .get("agentId")
+        .or_else(|| value.get("mode"))
+        .or_else(|| value.get("operatingMode"))
 }
 
 fn config_value(value: Option<&Value>) -> Value {
@@ -106,25 +118,26 @@ fn config_json_value(raw: &str) -> Value {
     config_value(Some(&Value::String(raw.to_string())))
 }
 
-fn mode_from_config(config: &Value) -> String {
-    normalize_mode(config.get("mode").or_else(|| config.get("operatingMode")))
+fn agent_from_config(config: &Value) -> String {
+    normalize_agent(explicit_agent(config))
 }
 
-fn task_mode(value: &Value) -> String {
-    if let Some(mode) = explicit_mode(value) {
-        return normalize_mode(Some(mode));
+fn task_agent_id(value: &Value) -> String {
+    if let Some(agent) = explicit_agent(value) {
+        return normalize_agent(Some(agent));
     }
-    mode_from_config(&config_value(config_input(value)))
+    agent_from_config(&config_value(config_input(value)))
 }
 
-fn config_with_mode(mut config: Value, mode: &str) -> String {
+fn config_with_agent(mut config: Value, agent_id: &str) -> String {
     if !config.is_object() {
         config = json!({});
     }
-    config
-        .as_object_mut()
-        .expect("config_json is an object")
-        .insert("mode".into(), Value::String(mode.into()));
+    let object = config.as_object_mut().expect("config_json is an object");
+    object.insert("agentId".into(), Value::String(agent_id.into()));
+    // Legacy keys never survive a host write; reads still accept them.
+    object.remove("mode");
+    object.remove("operatingMode");
     config.to_string()
 }
 
@@ -133,7 +146,7 @@ fn task_config_json(value: &Value) -> String {
     if automation::validate_execution_input(value).is_ok() {
         automation::configure_execution(&mut config, value);
     }
-    config_with_mode(config, &task_mode(value))
+    config_with_agent(config, &task_agent_id(value))
 }
 
 fn merge_config(base: &mut Value, incoming: &Value) {
@@ -162,7 +175,7 @@ fn updated_config_json(db: &Database, id: &str, params_json: &Value) -> Result<O
         return Ok(None);
     };
 
-    if explicit_mode(params_json).is_none() && config_input(params_json).is_none() {
+    if explicit_agent(params_json).is_none() && config_input(params_json).is_none() {
         return Ok(Some(raw));
     }
 
@@ -170,10 +183,10 @@ fn updated_config_json(db: &Database, id: &str, params_json: &Value) -> Result<O
     if let Some(input) = config_input(params_json) {
         merge_config(&mut config, &config_value(Some(input)));
     }
-    let mode = explicit_mode(params_json)
-        .map(|value| normalize_mode(Some(value)))
-        .unwrap_or_else(|| mode_from_config(&config));
-    Ok(Some(config_with_mode(config, &mode)))
+    let agent_id = explicit_agent(params_json)
+        .map(|value| normalize_agent(Some(value)))
+        .unwrap_or_else(|| agent_from_config(&config));
+    Ok(Some(config_with_agent(config, &agent_id)))
 }
 
 fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask> {
@@ -202,7 +215,8 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask> {
         title: row.get(1)?,
         prompt: row.get(2)?,
         cadence,
-        mode: mode_from_config(&config_json_value(&row.get::<_, String>(4)?)),
+        agent_id: agent_from_config(&config_json_value(&row.get::<_, String>(4)?)),
+        mode: agent_from_config(&config_json_value(&row.get::<_, String>(4)?)),
         enabled: row.get::<_, i64>(5)? != 0,
         created_at: ms_to_ts(row.get(6)?),
         updated_at: ms_to_ts(row.get(7)?),
@@ -282,10 +296,10 @@ pub fn create_task(db: &Database, params_json: &Value) -> Result<ScheduledTask> 
         .take(80)
         .collect();
     let cadence = normalize_cadence(params_json.get("cadence").and_then(|v| v.as_str()));
-    let mode = task_mode(params_json);
+    let agent_id = task_agent_id(params_json);
     let mut config = config_value(config_input(params_json));
     automation::configure(&mut config, params_json, &cadence, now_ms())?;
-    let config_json = config_with_mode(config, &mode);
+    let config_json = config_with_agent(config, &agent_id);
     let id = Uuid::new_v4().to_string();
     let now = now_ms();
     let enabled = params_json
@@ -566,7 +580,7 @@ mod tests {
         let db = test_db();
         let task = create_task(&db, &json!({ "prompt": "run tests", "cadence": "daily" })).unwrap();
         assert_eq!(task.cadence, "daily");
-        assert_eq!(task.mode, "agent");
+        assert_eq!(task.agent_id, "agent");
         let config: String = db
             .conn()
             .query_row(
@@ -575,10 +589,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&config).unwrap()["mode"],
-            "agent"
-        );
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["agentId"], "agent");
+        assert!(config.get("mode").is_none());
+        assert!(config.get("operatingMode").is_none());
         assert!(task.enabled);
         assert_eq!(task.title, "run tests");
 
@@ -622,7 +636,7 @@ mod tests {
         let task = get_task(&db, "t1").unwrap().unwrap();
         assert_eq!(task.title, "Nightly");
         assert!(!task.enabled);
-        assert_eq!(task.mode, "agent");
+        assert_eq!(task.agent_id, "agent");
         assert_eq!(task.permission_mode.as_deref(), Some("auto"));
         assert_eq!(task.provider_id.as_deref(), Some("provider-imported"));
         assert_eq!(task.model_id.as_deref(), Some("model-imported"));
@@ -633,18 +647,19 @@ mod tests {
     }
 
     #[test]
-    fn mode_roundtrips_crud_and_import_in_config_json() {
+    fn agent_id_roundtrips_crud_and_import_in_config_json() {
         let db = test_db();
+        // Legacy `mode` / `chat` values canonicalize to the builtin agent.
         let created = create_task(
             &db,
             &json!({
-                "prompt": "plan this",
+                "prompt": "do this",
                 "mode": "chat",
                 "configJson": { "cron": "0 * * * *" }
             }),
         )
         .unwrap();
-        assert_eq!(created.mode, "plan");
+        assert_eq!(created.agent_id, "agent");
         let created_id = created.id.clone();
         let config: String = db
             .conn()
@@ -655,13 +670,17 @@ mod tests {
             )
             .unwrap();
         let config: Value = serde_json::from_str(&config).unwrap();
-        assert_eq!(config["mode"], "plan");
+        assert_eq!(config["agentId"], "agent");
+        assert!(config.get("mode").is_none());
         assert_eq!(config["cron"], "0 * * * *");
 
-        let updated = update_task(&db, &json!({ "id": created_id.clone(), "mode": "agent" }))
-            .unwrap()
-            .unwrap();
-        assert_eq!(updated.mode, "agent");
+        let updated = update_task(
+            &db,
+            &json!({ "id": created_id.clone(), "agentId": "agent" }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated.agent_id, "agent");
         let config: String = db
             .conn()
             .query_row(
@@ -670,10 +689,9 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&config).unwrap()["mode"],
-            "agent"
-        );
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["agentId"], "agent");
+        assert!(config.get("mode").is_none());
 
         let imported = json!([{
             "id": "legacy-plan",
@@ -681,7 +699,10 @@ mod tests {
             "configJson": { "mode": "chat", "notify": true }
         }]);
         assert_eq!(import_tasks(&db, imported.as_array().unwrap()).unwrap(), 1);
-        assert_eq!(get_task(&db, "legacy-plan").unwrap().unwrap().mode, "plan");
+        assert_eq!(
+            get_task(&db, "legacy-plan").unwrap().unwrap().agent_id,
+            "agent"
+        );
         let config: String = db
             .conn()
             .query_row(
@@ -691,7 +712,8 @@ mod tests {
             )
             .unwrap();
         let config: Value = serde_json::from_str(&config).unwrap();
-        assert_eq!(config["mode"], "plan");
+        assert_eq!(config["agentId"], "agent");
+        assert!(config.get("mode").is_none());
         assert_eq!(config["notify"], true);
     }
 

@@ -20,7 +20,7 @@ is v16 (see `00-baseline.md`).
 | [00-baseline.md](00-baseline.md) | Frozen baseline |
 | [08-meta/decisions-log.md](08-meta/decisions-log.md) | Frozen detail decisions |
 | [01-product/00-overview.md](01-product/00-overview.md) | Overview |
-| [01-product/01-product-scope.md](01-product/01-product-scope.md) | Current product scope and operating modes |
+| [01-product/01-product-scope.md](01-product/01-product-scope.md) | Current product scope (one open harness, no modes) |
 | [02-architecture/01-architecture.md](02-architecture/01-architecture.md) | Architecture |
 | [02-architecture/05-remote-agent-control.md](02-architecture/05-remote-agent-control.md) | Remote Agent Host and Gateway target |
 | [03-runtime/05-host-core-rust.md](03-runtime/05-host-core-rust.md) | Rust host core |
@@ -29,7 +29,7 @@ is v16 (see `00-baseline.md`).
 | [04-ux/02-i18n-english-first.md](04-ux/02-i18n-english-first.md) | i18n policy |
 | [04-ux/07-ui-design-system.md](04-ux/07-ui-design-system.md) | Design system (tokens, motion, density) |
 | [04-ux/01-ui-ia.md](04-ux/01-ui-ia.md) | Shipped shell and destination map |
-| [../project/plan-mode-implementation-plan.md](../project/plan-mode-implementation-plan.md) | Plan operating-state implementation plan |
+| [../project/plan-mode-implementation-plan.md](../project/plan-mode-implementation-plan.md) | Plan operating-state implementation plan (historical — superseded by D670 / ADR 0343) |
 | [07-plugins/01-plugin-system.md](07-plugins/01-plugin-system.md) | Plugin system |
 | [06-delivery/03-ai-development-workflow.md](06-delivery/03-ai-development-workflow.md) | AI dev workflow rules |
 | [06-delivery/04-e2e-test-plan.md](06-delivery/04-e2e-test-plan.md) | E2E test plan & scenarios |
@@ -85,17 +85,9 @@ docs/spec/
 4. pi agent engine in Node sidecar
 5. Host RPC = stdio JSON-RPC NDJSON
 6. SQLite owned by Rust only
-7. Default mode = Agent; operating selector = Agent | Plan | Goal. Plan and Goal
-   are contract states of the same Agent and are not strict read-only security
-   profiles because Bash follows the selected permission mode
-8. SubmitPlan writes exact Markdown bytes to a new host-owned
-   `.pi/plan/*.md` artifact; title/question stay structured in
-   `plan_approvals`, approval opens the artifact, is approve/reject only, and
-   expires after 30 absolute minutes with `PLAN_APPROVAL_TIMEOUT`
-9. Protocol v11 and storage schema v16 are authoritative for Plan/Goal
-   checkpoints, `plan_approvals` execution fields, startup interruption, shell
-   identity, and host-owned session collaboration. v11 withdraws the A2A method
-   domain added in v10.
+7. One open common harness, no modes: every primary Agent runs the same tools, MCP, permission mechanism, model selection, and normal termination/cancellation. A primary Agent is only a user-owned Markdown persona prompt (builtin `agent` retains the original PI-Desktop prompt; `~/.agents/agents/*.md` global, `<project>/.agents/agents/*.md` project; project shadows global, user shadows builtin). Plan and Goal are removed (D670 / ADR 0343)
+8. *(superseded by D670 / ADR 0343 — historical)* SubmitPlan wrote exact Markdown bytes to a host-owned `.pi/plan/*.md` artifact with structured title/question in `plan_approvals`, approve/reject-only approval, and a 30-minute `PLAN_APPROVAL_TIMEOUT`
+9. Protocol v11 and storage schema v25 (v24 → v25 resolves legacy plan/goal/chat sessions to the ordinary agent with history preserved; legacy approval tables may remain inert). v11 withdraws the A2A method domain added in v10.
 10. Local permission approvals have no automatic deadline; Bash timeout 60s by
     default
 11. Local user-installable plugins (market later)

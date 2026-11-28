@@ -59,7 +59,7 @@ MVP passes when:
 - [x] Paths outside the workspace are permission-gated — auto:host-core tests
   (outside-path prompt/deny/allow and Auto execution)
 
-### M6. Plan checkpoint and shell execution
+### M6. Plan checkpoint and shell execution *(historical — superseded by D670 / ADR 0343; Plan/Goal removed as product paths)*
 - [x] One pi Agent owns Agent, planning, approval, and post-approval execution —
   auto:agent-runtime + `test:e2e:plan`/`test:e2e:plan-ui`
 - [x] Goal reuses the same host-owned approval pipeline, writes a distinct

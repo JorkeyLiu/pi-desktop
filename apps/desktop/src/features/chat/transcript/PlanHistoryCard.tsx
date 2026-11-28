@@ -11,7 +11,7 @@ import { disclosureKey, useAutomaticDisclosure } from "./disclosure";
 import { useMessageRevealRequest } from "./shared";
 import "../../../styles/plan-history.css";
 
-/** Historical submissions are read-only; approval remains in PlanApprovalBar. */
+/** Historical plan submissions are read-only; there is no approval surface. */
 export function PlanHistoryCard({ message, proposal, onUserInteraction }: {
   message: UiMessage; proposal: PlanProposal; onUserInteraction?: () => void;
 }) {

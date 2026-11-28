@@ -1981,7 +1981,7 @@ validation still needed.
   tab before navigating. 5) Switch to a second session and call Browser;
   verify it opens that session's own page, then switch back and verify the first
   page is retained. 6) Run Browser from a background session and verify it does
-  not steal focus. 7) Switch to Plan and call the plugin Browser tool. 8) Disable
+  not steal focus. 7) Switch primary Agent and call the plugin Browser tool (one open harness — no mode-specific deny). 8) Disable
   `pi.browser`. 9) Call `BrowserPreview` and click an http(s) transcript link.
   10) From a third-party or test caller, send
   `Network.getAllCookies` through `pi.browser.cdp`.
@@ -1991,8 +1991,8 @@ validation still needed.
   automatically and waits for readiness. A background session does not change
   the visible tab and receives `UNAVAILABLE` if it cannot be revealed. Plugin
   tool `plugin_pi_browser_Browser` can snapshot
-  after ToolSearch. Plan denies the plugin tool
-  (`PLUGIN_DISABLED_IN_PLAN`) while `BrowserPreview` remains callable. Disable
+  after ToolSearch. Plugin tools follow the normal permission policy under every primary Agent
+  (historical: Plan denied the plugin tool with `PLUGIN_DISABLED_IN_PLAN` — removed). Disable
   hides the view and tools; `BrowserPreview` errors; http(s) chips use
   `openExternal`. Cookie CDP is denied. Guest bounds stay inside the plugin
   view.
@@ -3368,8 +3368,8 @@ validation still needed.
   (46px), bg-primary surface, and bottom border; Windows/Linux reserve the
   same 120px native-control band at the right. On the chat route the
   conversation top bar renders with its title and actions only; it has no model
-  or Agent|Plan|Goal mode control. The
-  left-of-input Composer chip owns the active session's Agent/Plan/Goal switch,
+  or primary-Agent control. The
+  left-of-input Composer chip owns the active session's primary-Agent picker,
   and the Composer-right combined chip owns model and reasoning selection. The
   task title is the only visible title text and uses the available width,
   with an ellipsis only on overflow. Check an English title longer than 10
@@ -3418,18 +3418,21 @@ validation still needed.
   `apps/desktop/test/route-scroll.test.mjs`); full UI scenario Draft
 
 
-#### E2E-088: Composer Agent/Plan/Goal chip updates the session
+#### E2E-088: Composer primary-Agent picker updates the session
 
 - **Preconditions**: Chat route active; a session selected.
-- **Steps**: 1) Click the left-of-input Composer mode chip to enter Plan. 2)
-  Send a prompt that would normally require Write/Edit and observe behavior. 3)
-  Click the same Composer chip to return to Agent. 4) Begin a turn and try to
-  toggle mode mid-run or while a pending Plan approval is visible.
-- **Expected**: The Composer chip updates the active session `mode` (Plan and
-  Goal hard-deny Write/Edit and plugin tools while Bash follows the selected
-  permission mode; Agent allows its normal tools per permission settings). The
-  chip is disabled while a turn or active pending approval exists and re-enables
-  after the session returns idle/planning. No top-bar mode control is rendered.
+- **Steps**: 1) Click the left-of-input Composer primary-Agent picker and choose
+  a user-defined primary Agent. 2) Send a prompt and observe the turn uses the
+  selected persona prompt. 3) Mid-run, open the picker and choose a different
+  primary Agent; confirm the change is staged for the next turn. 4) Confirm the
+  model and permission controls still gate execution independently of the
+  selected primary Agent.
+- **Expected**: The picker updates the active session `agentId` (the ADE harness
+  — same tools, MCP, permissions mechanism, model selection — applies to every
+  primary Agent; no Agent/Plan/Goal modes exist and tool access is never gated
+  by the selected persona). The picker is disabled while a turn is running and
+  re-enables after the session returns idle. A mid-run pick is staged and takes
+  effect on the next turn. No top-bar primary-Agent control is rendered.
 - **Specs linked**: `04-ux/08-component-spec.md` (§2, §11),
   `03-runtime/03-tools-and-permissions.md` (§10),
   `03-runtime/04-data-storage.md` (§8)
@@ -3441,17 +3444,17 @@ validation still needed.
 
 - **Preconditions**: Provider configured; a new project or new session flow is
   visible while the destination `activeSessionId` is still resolving.
-- **Steps**: 1) Inspect the Composer mode, model × reasoning, and permission
-  controls during the empty/home transition. 2) Click the mode control and
-  confirm it advances to the next mode. 3) Open the combined chip, enter the
-  Reasoning level submenu, and select a supported level. 4) Open permission
-  mode and select Auto. 5) Inspect the destination session
-  after navigation completes.
+- **Steps**: 1) Inspect the Composer primary-Agent picker, model × reasoning, and
+  permission controls during the empty/home transition. 2) Click the
+  primary-Agent picker and confirm it lists the available primary Agents. 3)
+  Open the combined chip, enter the Reasoning level submenu, and select a
+  supported level. 4) Open permission mode and select Auto. 5) Inspect the
+  destination session after navigation completes.
 - **Expected**: None of the idle configuration triggers is disabled merely
   because the destination session has not been projected yet. New Task has
   already selected or created the durable empty row, and the first
   configuration action applies to that session without waiting for a message;
-  no second click is required. Running turns and pending approvals still
+  no second click is required. Running turns still
   disable the controls. Behind that transition the chat area follows the
   cold-switch rule: the currently visible pane keeps showing its own session
   until the destination commits, the only wait affordance is the thin progress
@@ -3486,8 +3489,9 @@ validation still needed.
   localized command/file or keyboard hint with an opacity fade; no timer-driven
   changes occur. The keyboard hint includes Shift+Enter and a submit hint, while the
   command/file hint includes `/` and `@`. The slash menu still contains `/new`,
-  `/compact`, `/agent-mode`, `/plan-mode`, and `/goal-mode`, followed by a
-  Skills group at the bottom. Selecting a Skill inserts `/skill:<id>`; sending
+  `/compact`, and the Switch-to-Agent `/agent-mode`, followed by a Skills group
+  at the bottom (the former `/plan-mode` and `/goal-mode` mode-switch aliases
+  are removed — D670 / ADR 0343). Selecting a Skill inserts `/skill:<id>`; sending
   it keeps the typed command chip visible and the model calls `Skill` with the
   original ID before answering. Verify builtin, plugin, and user Skill prefixes,
   multiple inline references, and a prompt template sharing the unprefixed
@@ -3509,6 +3513,101 @@ validation still needed.
   fixtures; no provider required). Full provider/session scenario Draft;
   targeted runs do not replace the full E2E
 
+#### E2E-PRIMARY-AGENT-SELECT: Composer picker lists and switches primary Agents
+
+- **Preconditions**: Chat route active; builtin `agent` plus one global
+  (`~/.agents/agents/`) and one project (`<project>/.agents/agents/`) user
+  definition exist.
+- **Steps**: 1) Open the Composer primary-Agent picker and record the listed
+  entries. 2) Select the project user Agent and send a prompt; observe the turn.
+  3) Mid-run, open the picker and select the global user Agent. 4) After the
+  turn completes, send a follow-up prompt.
+- **Expected**: The picker lists the builtin `agent` and all valid user
+  definitions with their scope badges. The selected session `agentId` applies
+  to the next turn: the follow-up turn uses the newly picked persona prompt
+  while the in-flight turn keeps its original persona. Tool access, MCP
+  servers, model selection, and permission mode are identical regardless of
+  the selected primary Agent.
+- **Specs linked**: `04-ux/08-component-spec.md` (§2, §11),
+  `03-runtime/02-agent-runtime.md` (§5b), ADR 0343
+- **Acceptance**: C, E
+- **Milestone**: M2
+- **Status**: Draft
+
+#### E2E-PRIMARY-AGENT-EDIT: User creates, edits, and removes a primary Agent
+
+- **Preconditions**: Settings → Agent/智能体 entry with the 主代理 / Primary Agent view active.
+- **Steps**: 1) Create a new primary Agent with a name, description, and a
+  short Markdown persona prompt; save. 2) Reopen it, edit the prompt, and save
+  again. 3) Attempt to save a prompt body over 32KiB and a 65th definition
+  file. 4) Delete the definition and confirm removal.
+- **Expected**: Only `id`/`name`/`description`/`prompt`/`scope` are editable —
+  no model, tool, or permission controls exist on the view. Valid definitions
+  persist as `<scope-dir>/<id>.md` with `name`/`description` frontmatter and
+  appear in the Composer picker. Oversize bodies (>32KiB) and catalog sizes
+  (>64 files) are rejected with a local diagnostic; symlinks and unreadable
+  files are skipped non-fatally. Deletion removes the file and the picker
+  entry; sessions that referenced it fall back per E2E-PRIMARY-AGENT-FALLBACK.
+- **Specs linked**: `04-ux/06-settings-ia.md` (Agent / 智能体 entry, 主代理 view),
+  `03-runtime/02-agent-runtime.md` (§5b), ADR 0343
+- **Acceptance**: C (settings), E
+- **Milestone**: M2
+- **Status**: Draft
+
+#### E2E-PRIMARY-AGENT-SCOPE: Project shadows global shadows builtin
+
+- **Preconditions**: A user definition with id `coach` exists globally
+  (`~/.agents/agents/coach.md`) and a different `coach.md` exists in the
+  project (`.agents/agents/coach.md`); builtin `agent` is untouched.
+- **Steps**: 1) Open the Composer picker inside the project and inspect the
+  `coach` entry. 2) Open the picker outside any project (global context) and
+  inspect it again. 3) Send one prompt in each context.
+- **Expected**: Inside the project the project-level `coach` wins; outside, the
+  global `coach` wins; a user id identical to `agent` never overrides the
+  builtin default unless explicitly selected. Scope badges distinguish
+  project / global / builtin entries, and each turn uses the winning
+  definition's persona prompt.
+- **Specs linked**: `03-runtime/02-agent-runtime.md` (§5b), ADR 0343
+- **Acceptance**: C, E
+- **Milestone**: M2
+- **Status**: Draft
+
+#### E2E-PRIMARY-AGENT-FALLBACK: Unknown or deleted id falls back to builtin
+
+- **Preconditions**: A session whose `agentId` points at a user definition;
+  the definition file is then deleted outside the app (or the id is unknown).
+- **Steps**: 1) Reload the session list so the catalog no longer contains the
+  id. 2) Open the session and inspect the picker state. 3) Send a prompt.
+- **Expected**: The picker shows the builtin `agent` as active with a
+  diagnostic that the previously selected definition is missing; launch never
+  fails and the turn runs with the builtin PI-Desktop persona prompt. The
+  stale `agentId` is repaired to `agent` on the next persist.
+- **Specs linked**: `03-runtime/02-agent-runtime.md` (§5b), ADR 0343
+- **Acceptance**: C, E, Quality
+- **Milestone**: M2
+- **Status**: Draft
+
+#### E2E-PRIMARY-AGENT-MIGRATE: Legacy plan/goal/chat state resolves to agent
+
+- **Preconditions**: A pre-redesign database with plan, goal, and chat
+  sessions (including pending approvals and `SubmitPlan` artifacts), a stored
+  `defaultMode`, and scheduled items with mode/operatingMode keys.
+- **Steps**: 1) Open the app on the migrated database and list sessions. 2)
+  Open a former plan session with a pending approval and a former goal
+  session; send a prompt in each. 3) Check scheduled items and the default
+  for new sessions. 4) Inspect the legacy plan/goal tables and artifact files.
+- **Expected**: Every legacy session opens as an ordinary agent session
+  (`sessions.mode` → `agentId`, `defaultMode` → `defaultAgentId`, scheduled
+  mode keys → `agentId`); rows and transcript history are preserved. No user
+  artifact file is deleted; legacy plan/goal tables remain inert for
+  non-destructive upgrade. There is no approval surface and no mode-specific
+  tool gating on any migrated session.
+- **Specs linked**: `03-runtime/02-agent-runtime.md` (§5b),
+  `03-runtime/04-data-storage.md` (§8), ADR 0343
+- **Acceptance**: E, Quality
+- **Milestone**: M2
+- **Status**: Draft
+
 ##### Connected MCP slash selection (#1377)
 
 - Restart Desktop with an enabled saved MCP server. Without visiting MCP
@@ -3523,7 +3622,7 @@ validation still needed.
   instruction, exact server IDs, and task; persisted command metadata retains
   the typed text. All six fixture tools are activated without ToolSearch; a
   similarly named server remains unselected. Steering activates only for the
-  request consuming the queued message. Plan and Host permissions still apply.
+  request consuming the queued message. Host permissions still apply.
 - Submit a server/tool command with no task text or attachment. Main rejects it
   before opening or persisting a turn; adding task text or an attachment allows
   the selected tools to be offered to the model.
@@ -3814,7 +3913,8 @@ validation still needed.
 - **Milestone**: M3
 - **Status**: Draft
 
-#### E2E-018: Plan denies workspace mutation and plugin tools
+#### E2E-018: Plan denies workspace mutation and plugin tools (SUPERSEDED — D670 / ADR 0343)
+> Superseded: Plan mode and its tool denials were removed; every primary Agent uses the one open harness. Body kept as history.
 
 - **Preconditions**: Plan mode active with Auto selected and a plugin agent tool registered.
 - **Steps**: 1) Ask the Agent to call Write, Edit, and the plugin tool. 2) Ask it
@@ -3832,7 +3932,7 @@ validation still needed.
 
 #### E2E-019: Workspace-outside paths follow permission mode
 
-- **Preconditions**: Agent or Plan mode; project open; a readable file exists
+- **Preconditions**: An agent session; project open; a readable file exists
   outside both the session project and scratch roots.
 - **Steps**: 1) With Ask selected, ask the agent to `Read` the external file and
   observe the inline permission card. 2) Deny once and verify no content is
@@ -5305,8 +5405,8 @@ window; opening a normal panel afterward must still work.
 
 #### E2E-049: Background sessions keep their originating workspace
 
-- **Preconditions**: Projects A and B are retained; each contains a session in
-  Agent mode; both workspaces contain different marker files with the same
+- **Preconditions**: Projects A and B are retained; each contains an agent
+  session; both workspaces contain different marker files with the same
   relative name.
 - **Steps**: 1) In session A, start a turn that reads the marker and performs a
   permission-gated long-running tool. 2) While A is running, activate project
@@ -8630,7 +8730,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `provider-retry.test.ts`, `runtime.test.ts`, `subagent.test.ts`.
   Other scenario variants remain Draft.
 
-#### E2E-1174: Return a paired tool denial in Plan/Goal
+#### E2E-1174: Return a paired tool denial in Plan/Goal (SUPERSEDED — D670 / ADR 0343)
+> Superseded: Plan/Goal mode denials were removed with the modes; body kept as history.
 
 - Seed earlier tool-call history, then switch an Agent session to Plan or Goal.
   A loopback Responses gateway emits Edit, Write or Task only if that tool is
@@ -8904,9 +9005,11 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: Unit-covered (`provider-retry.test.ts`, `runtime.test.ts`,
   `subagent.test.ts`); full provider/UI journey Draft
 
-## 7A. M6 Plan and shell scenarios
+## 7A. M6 Plan (SUPERSEDED — D670 / ADR 0343) and shell scenarios
+> Plan scenarios E2E-104–E2E-111a are superseded (modes removed; bodies kept as history). Shell scenarios E2E-112–E2E-116 remain valid.
 
-#### E2E-104: Legacy contract values migrate to schema v11
+#### E2E-104: Legacy contract values migrate to schema v11 (SUPERSEDED — D670 / ADR 0343)
+> Superseded: legacy modes no longer migrate to `plan`; use E2E-PRIMARY-AGENT-MIGRATE. Body kept as history.
 
 - **Preconditions**: Schema-v8 fixtures contain sessions, app defaults, and
   scheduled records with legacy `chat` values plus transcripts and permissions;
@@ -8937,7 +9040,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   exact readable backups, fail-closed rollback, restart, transcript, settings,
   scheduled-mode, approval-field, and index tests
 
-#### E2E-105: Plan policy remains host-authoritative
+#### E2E-105: Plan policy remains host-authoritative (SUPERSEDED — D670 / ADR 0343)
+> Superseded: Plan mode and its tool policy were removed; body kept as history.
 
 - **Preconditions**: A project-bound session is idle in Plan with BrowserPreview,
   a plugin tool, and a forged `requestedMode = "agent"` fixture.
@@ -8956,7 +9060,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: Automated (passed 2026-08-04): `test:e2e:plan` plus host-core
   permission/policy and agent-runtime tool-composition tests
 
-#### E2E-PLAN-WORKSPACE: Missing workspace does not strand a contract turn
+#### E2E-PLAN-WORKSPACE: Missing workspace does not strand a contract turn (SUPERSEDED — D670 / ADR 0343)
+> Superseded: the Plan/Goal contract entry was removed with the modes; body kept as history.
 
 - **Preconditions**: Isolated host, active global workspace, temporary session
   without a persisted project workspace; repeat for Plan and Goal.
@@ -8972,7 +9077,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: Automated by `scripts/e2e-plan.mjs` and the runtime Plan transition
   tests with a scripted provider boundary.
 
-#### E2E-106: SubmitPlan rejects into editable planning and resubmits a new artifact
+#### E2E-106: SubmitPlan rejects into editable planning and resubmits a new artifact (SUPERSEDED — D670 / ADR 0343)
+> Superseded: `SubmitPlan` and plan artifacts were removed; body kept as history.
 
 - **Preconditions**: A project-bound session is idle in Plan with a provider;
   `.pi/plan/` is absent or empty and the workspace permits host artifact
@@ -9031,7 +9137,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Steps**:
   1. Inspect the computed background of `.composer-dock-docked` (fully transparent) and the `.thread-scroll` mask with two different `--composer-dock-height` values, in both built-in themes and a custom theme.
   2. Scroll a long transcript until a row crosses the Composer boundary.
-  3. Inspect `.plan-approval-bar` in the composer dock styles.
+  3. *(historical — approval bar removed with Plan/Goal; D670 / ADR 0343)* Inspect `.plan-approval-bar` in the composer dock styles.
   4. Inspect `.run-activity-error-popover.message-error` in the transcript styles.
   5. Hover or focus a retrying active-turn row in a live session.
 - **Expected**:
@@ -9042,7 +9148,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     scrollport's bottom edge, so a transcript pinned to its end keeps its last
     row fully opaque and the conversation pane's own surface - including a
     contributed theme's background - stays visible behind the dock.
-  - The Plan/Goal approval bar paints `--ds-bg-composer` with `--ds-shadow-composer` rather than the in-flow `--ds-tile` wash, so it remains a readable plate over the transparent composer dock.
+  - *(historical — approval bar removed)* The Plan/Goal approval bar paints `--ds-bg-composer` with `--ds-shadow-composer` rather than the in-flow `--ds-tile` wash, so it remains a readable plate over the transparent composer dock.
   - The retry hover tooltip mixes the error tint over `--ds-bg-elevated-opaque`, so transcript text does not show through.
   - The retry tooltip is capped to the room above the tail status row and
     scrolls the remainder, so a long provider message keeps its first lines
@@ -9053,7 +9159,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Milestone**: M6
 - **Status detail**: Source contracts assert the CSS tokens. Live hover remains a visual check.
 
-#### E2E-107: Plan approval uses one absolute 30-minute expiry
+#### E2E-107: Plan approval uses one absolute 30-minute expiry (SUPERSEDED — D670 / ADR 0343)
+> Superseded: Plan approval was removed with the modes; body kept as history.
 
 - **Preconditions**: A pending Plan request exists with a controllable clock.
 - **Steps**: 1) Record `createdAt` and `expiresAt`. 2) Reload the renderer and
@@ -9075,7 +9182,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   test cover the absolute deadline, timeout persistence, and fail-closed
   resolution. No terminal-card reload hydration is claimed.
 
-#### E2E-108: Startup fence interrupts pending Plan work
+#### E2E-108: Startup fence interrupts pending Plan work (SUPERSEDED — D670 / ADR 0343)
+> Superseded: pending Plan work no longer exists; body kept as history.
 
 - **Preconditions**: A Plan request is pending with a live approval waiter and
   running planning turn; host and renderer can restart independently.
@@ -9098,7 +9206,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   Host restart and host-core recovery tests verify interrupted durable state;
   the pending renderer-reload assertion is covered by the E2E-107 UI lane.
 
-#### E2E-109: Approved Plan execution is not replayed after restart
+#### E2E-109: Approved Plan execution is not replayed after restart (SUPERSEDED — D670 / ADR 0343)
+> Superseded: approved Plan execution was removed with the modes; body kept as history.
 
 - **Preconditions**: A Plan request has been approved with Ask and is captured
   once in `queued` and once in `running` state.
@@ -9119,7 +9228,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: Automated (passed 2026-08-04): `test:e2e:plan` restarts real queued
   and claimed executions and verifies no replay plus Agent retention
 
-#### E2E-110: Scheduled Plan is rejected before any work
+#### E2E-110: Scheduled Plan is rejected before any work (SUPERSEDED — D670 / ADR 0343)
+> Superseded: scheduled Plan work was removed with the modes; body kept as history.
 
 - **Preconditions**: A scheduled task is Plan and an unattended runner is
   available; provider, artifact, and queue writes can be observed.
@@ -9137,7 +9247,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   rejection before side effects and explicit Agent execution independent of the
   global default
 
-#### E2E-111: Active-turn, pending-approval, and configuration boundaries are enforced
+#### E2E-111: Active-turn, pending-approval, and configuration boundaries are enforced (SUPERSEDED — D670 / ADR 0343)
+> Superseded: mode/approval boundaries were removed with the modes (see E2E-088); body kept as history.
 
 - **Preconditions**: A session has one active Agent turn and another session is
   idle; a Plan run can be made pending/queued/running.
@@ -9164,7 +9275,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   boundaries and `test:e2e:plan-ui` verifies pending-only gating plus editable
   rejected/terminal states during the current renderer lifetime
 
-#### E2E-111a: A staged mode switch does not move the live planning indicator mid-turn
+#### E2E-111a: A staged mode switch does not move the live planning indicator mid-turn (SUPERSEDED — D670 / ADR 0343)
+> Superseded: mode switches were removed (see E2E-PRIMARY-AGENT-SELECT for staged picks); body kept as history.
 
 - **Preconditions**: A project-bound session is running an Agent turn with a
   provider; the renderer shows the working indicator and no
@@ -9308,57 +9420,40 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   descendant process tree and verifies no late marker/output; host-core tests
   verify cancellation registry cleanup
 
-#### E2E-117: Agent/Plan/Goal UX and locales contain no Chat controls
+#### E2E-117: Primary-Agent picker UX and locales contain no Chat/mode controls
 
 - **Preconditions**: App can run in English and zh-CN with an idle session,
-  Plan artifact fixture, shell settings, and global search's Commands section
-  available.
-- **Steps**: 1) Inspect Agent/Plan/Goal, permission, artifact approval, and shell
-  controls in English. 2) Enter Plan and inspect planning/approval/queue/
-  terminal states while the renderer remains alive. 3) Approve and reject a
-  proposal, confirming that the approval surface disappears after host
-  confirmation. 4) Inspect the Commands section and confirm it contains exactly
-  `builtin.session.new`, `builtin.agent.compact`, and the three
-  `builtin.mode.*` commands, with only `/new`, `/compact`, `/agent-mode`,
-  `/plan-mode`, and `/goal-mode` in the builtin `/` group. Confirm the removed
-  command IDs and `newChat` / `openProject` / `openSettings` dispatch aliases are
-  absent. Use `/plan-mode` / `/agent-mode` slash aliases to switch the active
-  idle session, confirming the Composer chip changes immediately. Type a prompt
-  after either alias in the same draft and send it; confirm the mode changes and
-  the prompt remains as a visible user turn. Send an alias alone and confirm it
-  remains a local mode switch without creating an empty transcript turn. If
-  prompt dispatch fails, confirm the complete draft remains editable. 5) Reload
-  after a terminal proposal and inspect the session while asserting that
-  Electron Main and Host process identities did not change. 6) Repeat in
-  zh-CN. 7) Search visible commands for the removed Chat mode and
-  request-changes controls. Host/app restart recovery is exercised separately
-  by E2E-108 and E2E-109.
-- **Expected**: Agent is the default; the left-of-input Composer chip is the
-  sole active-session Agent/Plan/Goal control; Plan and Goal show
-  Ask/Accept edits/Auto, the submitted title, an artifact opener,
-  remembered approval mode, approve/reject only, shell catalog/fallback status,
-  and localized failed-closed states. No
-  Chat mode, `/chat-mode`, request-changes action, inline Markdown/hash/size
-  requirement, or stale actionable queue is exposed; terminal checkpoint
-  metadata may remain non-actionable only for the current renderer lifetime,
-  while the composer approval surface is removed after host-confirmed
-  resolution.
-  Renderer reload does not rehydrate rejected, expired, approved/completed, or
-  interrupted terminal cards. Host/app restart does not replay work or restore
-  stale actions, and the UI is not required to present the interrupted terminal
-  snapshot; `page = "chat"` remains an internal route.
+  shell settings, and global search's Commands section available.
+- **Steps**: 1) Inspect the primary-Agent picker, permission, and shell
+  controls in English. 2) Switch the primary Agent via the picker on the idle
+  session and send a prompt; confirm the turn uses the new persona and no
+  approval surface appears. 3) Inspect the Commands section and confirm it
+  contains `builtin.session.new`, `builtin.agent.compact`, and the Switch-to-Agent
+  `builtin.mode.agent`, with `/new`, `/compact`, and `/agent-mode` in the builtin
+  `/` group. Confirm the removed command IDs (`builtin.mode.plan`,
+  `builtin.mode.goal`), `/plan-mode`, `/goal-mode`, and the `newChat` /
+  `openProject` / `openSettings` dispatch aliases are absent. Type a prompt and
+  send it; confirm the prompt remains as
+  a visible user turn. If prompt dispatch fails, confirm the complete draft
+  remains editable. 4) Reload and inspect the session while asserting that
+  Electron Main and Host process identities did not change. 5) Repeat in
+  zh-CN. 6) Search visible commands for the removed Chat mode and
+  request-changes controls.
+- **Expected**: The builtin `agent` is the default primary Agent; the
+  left-of-input Composer picker is the sole primary-Agent control — no
+  Agent/Plan/Goal mode control, no approval surface, and no mode-specific tool
+  gating. Shell catalog/fallback status and localized failed-closed states
+  remain. No Chat mode, `/chat-mode`, request-changes action, inline
+  Markdown/hash/size requirement, or stale actionable queue is exposed;
+  `page = "chat"` remains an internal route.
 - **Specs linked**: `01-product/01-product-scope.md`, `04-ux/01-ui-ia.md`,
   `04-ux/04-builtin-commands.md`, `04-ux/03-permission-ux.md`,
   `04-ux/06-settings-ia.md`, `04-ux/08-component-spec.md`,
-  `04-ux/02-i18n-english-first.md`, ADR 0053, ADR 0054
+  `04-ux/02-i18n-english-first.md`, ADR 0343
 - **Acceptance**: C (conversation), Quality
 - **Milestone**: M6
-- **Status**: Automated (passed 2026-08-04): raw-CDP
-  `test:e2e:plan-ui` uses an env-gated Electron Main probe against the existing
-  Host, asserts stable Electron/Host PIDs, covers pending restore, live terminal
-  controls, rejected and approved/completed terminal-card absence after
-  renderer reload, EN/zh-CN, and 1280×800 / 900×700 rendering. E2E-108/E2E-109
-  cover Host restart interruption, stale-action rejection, and no replay.
+- **Status**: Draft (rewritten per D670 / ADR 0343; the prior `test:e2e:plan-ui`
+  automation covered removed modes — E2E-104–E2E-111a keep that history).
 
 #### E2E-118: A regenerated turn keeps its final answer after the branch archive
 
@@ -9919,7 +10014,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Milestone**: M5
 - **Status**: Unit-covered (`runtime.test.ts`); full provider/UI journey Draft
 
-#### E2E-146a: Approved Plan/Goal progress text continues once
+#### E2E-146a: Approved Plan/Goal progress text continues once (SUPERSEDED — D670 / ADR 0343)
+> Superseded: approved Plan/Goal execution was removed with the modes; body kept as history.
 
 - **Preconditions**: A project-bound session has an approved Plan or Goal and a
   deterministic provider fixture. One fixture ends with short forward-looking
@@ -10893,7 +10989,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      Restart the application and confirm the same most-recently-used order
      survives the restart.
   4. Start an Agent answer. While it streams, type the next draft and change
-     Thinking, permission mode, and Agent/Plan/Goal. Confirm every selection is
+     Thinking, permission mode, and primary Agent. Confirm every selection is
      editable, Stop remains present, and Send cannot dispatch.
   5. Stop after partial output. Confirm the partial answer remains, the queued
      configuration becomes durable only after termination, and the next turn
@@ -10909,8 +11005,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     most-recently-used history across restarts; typing a query still ranks
     relevance first. Escape and focus loss hide it without closing the main
     application.
-  - No running turn observes the staged mode/model/thinking/permission change,
-    and a second prompt cannot be sent concurrently.
+  - No running turn observes the staged primary-Agent/model/thinking/permission
+    change, and a second prompt cannot be sent concurrently.
   - Changing Thinking during a stream keeps the selected model's enabled levels
     visible. The submenu never collapses to Off-only, including for unpinned
     sessions that inherit the app default model.
@@ -10931,7 +11027,9 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: Unit/source-contract covered; full cross-platform UI journey Draft
   (run only in a capable environment when this surface changes)
 
-#### E2E-121: Goal approval resumes autonomous acceptance-criteria execution
+#### E2E-121: Goal approval resumes autonomous acceptance-criteria execution *(SUPERSEDED by D670 / ADR 0343 — Goal removed as a product path; kept as history)*
+
+> Superseded: Goal mode, `EnterGoalMode`/`SubmitGoal`, and contract-mode approvals were removed; body kept as history.
 
 - **Preconditions**: A project-bound session has a configured provider and is
   idle in Agent mode; the workspace permits host artifact creation and has no
@@ -11842,19 +11940,19 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | A — App startup | E2E-001, E2E-002, E2E-003, E2E-004, E2E-067, E2E-076, E2E-079, E2E-092, E2E-097, E2E-143, E2E-150, E2E-168, E2E-204 |
 | A / C / F / Quality — Tray session navigation | E2E-TRAY-bounded-session-navigation |
 | B — Model config | E2E-005, E2E-PROVIDER-custom-endpoint-no-api-key, E2E-006, E2E-007, E2E-038, E2E-050, E2E-052, E2E-055, E2E-066, E2E-080, E2E-082, E2E-102c, E2E-102d, E2E-102e, E2E-151, E2E-154, E2E-163, E2E-166, E2E-172, E2E-174, E2E-197, E2E-005G, E2E-005J, E2E-199, E2E-201, E2E-202, E2E-203, E2E-205, E2E-206, E2E-209, E2E-PLUGIN-provider-catalog-add-service |
-| C — Conversation & stream | E2E-CHAT-long-history-stream-keeps-responsive, E2E-CHAT-running-status-survives-output-pauses, E2E-008, E2E-008d, E2E-008e, E2E-008g, E2E-008a, E2E-009, E2E-010, E2E-011, E2E-011a, E2E-011b, E2E-011d, E2E-011e, E2E-011g, E2E-031, E2E-040, E2E-047, E2E-048, E2E-048A, E2E-049, E2E-052, E2E-053, E2E-054, E2E-055, E2E-059, E2E-059a, E2E-060c, E2E-060d, E2E-061, E2E-061a, E2E-062, E2E-064, E2E-065, E2E-068, E2E-071, E2E-073, E2E-074, E2E-075, E2E-081, E2E-083, E2E-084, E2E-086, E2E-087, E2E-088, E2E-088b, E2E-089, E2E-090, E2E-COMPOSER-narrow-controls, E2E-094, E2E-095, E2E-096, E2E-097, E2E-098, E2E-099, E2E-102, E2E-102a, E2E-102b, E2E-102c, E2E-102d, E2E-102g, E2E-106, E2E-109, E2E-111, E2E-114, E2E-116, E2E-117, E2E-118, E2E-119, E2E-120, E2E-121, E2E-218, E2E-259, E2E-219, E2E-AGENTS-001, E2E-142, E2E-144, E2E-145, E2E-146, E2E-146a, E2E-147, E2E-151, E2E-154, E2E-155, E2E-158, E2E-159, E2E-161, E2E-162, E2E-166, E2E-172, E2E-173, E2E-174, E2E-177, E2E-178, E2E-179, E2E-180, E2E-182, E2E-183, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-198, E2E-199, E2E-202, E2E-203, E2E-207, E2E-207f, E2E-208, E2E-CHAT-content-width-handles, E2E-250, E2E-102i, E2E-PLUGIN-session-orchestrator-real-workers, E2E-SUBAGENT-settlement-updates-before-parent-poll, E2E-SUBAGENT-resume-a-settled-delegation |
+| C — Conversation & stream | E2E-CHAT-long-history-stream-keeps-responsive, E2E-CHAT-running-status-survives-output-pauses, E2E-008, E2E-008d, E2E-008e, E2E-008g, E2E-008a, E2E-009, E2E-010, E2E-011, E2E-011a, E2E-011b, E2E-011d, E2E-011e, E2E-011g, E2E-031, E2E-040, E2E-047, E2E-048, E2E-048A, E2E-049, E2E-052, E2E-053, E2E-054, E2E-055, E2E-059, E2E-059a, E2E-060c, E2E-060d, E2E-061, E2E-061a, E2E-062, E2E-064, E2E-065, E2E-068, E2E-071, E2E-073, E2E-074, E2E-075, E2E-081, E2E-083, E2E-084, E2E-086, E2E-087, E2E-088, E2E-088b, E2E-PRIMARY-AGENT-SELECT, E2E-PRIMARY-AGENT-SCOPE, E2E-PRIMARY-AGENT-FALLBACK, E2E-PRIMARY-AGENT-MIGRATE, E2E-089, E2E-090, E2E-COMPOSER-narrow-controls, E2E-094, E2E-095, E2E-096, E2E-097, E2E-098, E2E-099, E2E-102, E2E-102a, E2E-102b, E2E-102c, E2E-102d, E2E-102g, E2E-114, E2E-116, E2E-117, E2E-118, E2E-119, E2E-120, E2E-121, E2E-218, E2E-259, E2E-219, E2E-AGENTS-001, E2E-142, E2E-144, E2E-145, E2E-146, E2E-147, E2E-151, E2E-154, E2E-155, E2E-158, E2E-159, E2E-161, E2E-162, E2E-166, E2E-172, E2E-173, E2E-174, E2E-177, E2E-178, E2E-179, E2E-180, E2E-182, E2E-183, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-198, E2E-199, E2E-202, E2E-203, E2E-207, E2E-207f, E2E-208, E2E-CHAT-content-width-handles, E2E-250, E2E-102i, E2E-PLUGIN-session-orchestrator-real-workers, E2E-SUBAGENT-settlement-updates-before-parent-poll, E2E-SUBAGENT-resume-a-settled-delegation |
 | C — Conversation & stream (composer drafts) | E2E-011c, E2E-011c-1, E2E-011c-2 |
 | D — Workspace | E2E-012, E2E-013, E2E-022B, E2E-024I, E2E-047, E2E-049, E2E-057, E2E-058, E2E-060, E2E-068, E2E-075, E2E-078, E2E-153, E2E-158, E2E-182, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-252 |
 | C / D / Quality — Project session history resets after collapse | E2E-263 |
 | D — Workspace (project ordering) | E2E-253 |
-| E — Tools & permissions | E2E-008a, E2E-014, E2E-015, E2E-016, E2E-017, E2E-018, E2E-019, E2E-024I, E2E-024K, E2E-040, E2E-049, E2E-074, E2E-093, E2E-097, E2E-099, E2E-100, E2E-101, E2E-102, E2E-102d, E2E-102e, E2E-102g, E2E-103, E2E-105, E2E-106, E2E-107, E2E-111, E2E-112, E2E-113, E2E-114, E2E-115, E2E-116, E2E-119, E2E-121, E2E-122, E2E-142, E2E-145, E2E-147, E2E-155, E2E-158, E2E-166, E2E-181, E2E-PLUGIN-imported-pi-package-skills |
-| F — Persistence | E2E-020, E2E-021, E2E-021a, E2E-038, E2E-SETTINGS-inline-capability-imports, E2E-040, E2E-042, E2E-047, E2E-048, E2E-051, E2E-054, E2E-056, E2E-061, E2E-062, E2E-064, E2E-066, E2E-068, E2E-071, E2E-072, E2E-073, E2E-082, E2E-084, E2E-096, E2E-098, E2E-102, E2E-102b, E2E-102c, E2E-102d, E2E-102g, E2E-102i, E2E-103, E2E-AGENTS-001, E2E-061a, E2E-073a, E2E-104, E2E-106, E2E-107, E2E-108, E2E-109, E2E-110, E2E-112, E2E-118, E2E-119, E2E-120, E2E-121, E2E-123, E2E-142, E2E-146, E2E-146a, E2E-148, E2E-151, E2E-158, E2E-160, E2E-168, E2E-171, E2E-177, E2E-178, E2E-183, E2E-186, E2E-005J, E2E-PROVIDER-custom-endpoint-no-api-key, E2E-PLUGIN-session-orchestrator-real-workers, E2E-PLUGIN-provider-catalog-add-service, E2E-SESSION-outbox-unclassifiable-failure-does-not-stall-the-queue |
+| E — Tools & permissions | E2E-008a, E2E-014, E2E-015, E2E-016, E2E-017, E2E-019, E2E-024I, E2E-024K, E2E-040, E2E-049, E2E-074, E2E-093, E2E-097, E2E-099, E2E-100, E2E-101, E2E-102, E2E-102d, E2E-102e, E2E-102g, E2E-103, E2E-112, E2E-113, E2E-114, E2E-115, E2E-116, E2E-119, E2E-121, E2E-122, E2E-142, E2E-145, E2E-147, E2E-155, E2E-158, E2E-166, E2E-181, E2E-PLUGIN-imported-pi-package-skills |
+| F — Persistence | E2E-020, E2E-021, E2E-021a, E2E-038, E2E-SETTINGS-inline-capability-imports, E2E-040, E2E-042, E2E-047, E2E-048, E2E-051, E2E-054, E2E-056, E2E-061, E2E-062, E2E-064, E2E-066, E2E-068, E2E-071, E2E-072, E2E-073, E2E-082, E2E-084, E2E-096, E2E-098, E2E-102, E2E-102b, E2E-102c, E2E-102d, E2E-102g, E2E-102i, E2E-103, E2E-AGENTS-001, E2E-061a, E2E-073a, E2E-112, E2E-PRIMARY-AGENT-MIGRATE, E2E-118, E2E-119, E2E-120, E2E-121, E2E-123, E2E-142, E2E-146, E2E-148, E2E-151, E2E-158, E2E-160, E2E-168, E2E-171, E2E-177, E2E-178, E2E-183, E2E-186, E2E-005J, E2E-PROVIDER-custom-endpoint-no-api-key, E2E-PLUGIN-session-orchestrator-real-workers, E2E-PLUGIN-provider-catalog-add-service, E2E-SESSION-outbox-unclassifiable-failure-does-not-stall-the-queue |
 | F — Persistence (project ordering) | E2E-251 |
 | G / Security — Fetch redirect policy | E2E-PLUGIN-fetch-redirect-policy |
-| G — Plugins | E2E-022, E2E-022A, E2E-022B, E2E-022C, E2E-023, E2E-024, E2E-024B, E2E-024C, E2E-024D, E2E-024AA, E2E-024E, E2E-024W, E2E-024F, E2E-024G, E2E-024H, E2E-024I, E2E-024J, E2E-024K, E2E-024L, E2E-024M, E2E-024N, E2E-024O, E2E-024P, E2E-025, E2E-026, E2E-105, E2E-117, E2E-120, E2E-122, E2E-123, E2E-024Q, E2E-148, E2E-152, E2E-153, E2E-PLUGIN-imported-pi-package-skills, E2E-PLUGIN-imported-pi-package-wrapper, E2E-PLUGIN-import-extension-installs-dependencies, E2E-PLUGIN-import-extension-reports-missing-dependency, E2E-PLUGIN-global-shortcut-owns-only-its-own-command, E2E-PLUGIN-permission-gate-for-real-time-capabilities, E2E-PLUGIN-background-audio-and-realtime-connection, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-PLUGIN-provider-catalog-add-service |
-| H — Diagnostics | E2E-027, E2E-031, E2E-034, E2E-042, E2E-096, E2E-098, E2E-104, E2E-107, E2E-108, E2E-109, E2E-110, E2E-113, E2E-115, E2E-116, E2E-118, E2E-121, E2E-146, E2E-146a, E2E-155, E2E-159, E2E-176, E2E-194, E2E-195 |
-| Security | E2E-SETTINGS-inline-capability-imports, E2E-028, E2E-029, E2E-030, E2E-024J, E2E-024K, E2E-024M, E2E-049, E2E-068, E2E-086, E2E-102c, E2E-102d, E2E-102e, E2E-105, E2E-106, E2E-107, E2E-108, E2E-109, E2E-110, E2E-112, E2E-113, E2E-115, E2E-116, E2E-117, E2E-119, E2E-121, E2E-122, E2E-123, E2E-142, E2E-148, E2E-151, E2E-153, E2E-158, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-196c, E2E-196b, E2E-196, E2E-PROVIDER-custom-endpoint-no-api-key, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-PLUGIN-provider-catalog-add-service |
-| Quality | E2E-SETTINGS-inline-capability-imports, E2E-CHAT-long-history-stream-keeps-responsive, E2E-CHAT-running-status-survives-output-pauses, E2E-032, E2E-033, E2E-039, E2E-043, E2E-044, E2E-045, E2E-046, E2E-047, E2E-048, E2E-048A, E2E-049, E2E-050, E2E-053, E2E-055, E2E-056, E2E-057, E2E-058, E2E-059, E2E-060, E2E-061, E2E-062, E2E-063, E2E-064, E2E-065, E2E-066, E2E-067, E2E-068, E2E-069, E2E-070, E2E-071, E2E-072, E2E-073, E2E-074, E2E-075, E2E-076, E2E-077, E2E-078, E2E-079, E2E-080, E2E-081, E2E-082, E2E-083, E2E-084, E2E-085, E2E-086, E2E-092, E2E-093, E2E-094, E2E-095, E2E-096, E2E-097, E2E-098, E2E-099, E2E-100, E2E-101, E2E-102, E2E-102a, E2E-102b, E2E-102c, E2E-102d, E2E-102e, E2E-103, E2E-AGENTS-001, E2E-021a, E2E-024N, E2E-059a, E2E-060b, E2E-060c, E2E-061a, E2E-073a, E2E-111, E2E-114, E2E-117, E2E-118, E2E-119, E2E-120, E2E-122, E2E-123, E2E-142, E2E-143, E2E-144, E2E-145, E2E-146, E2E-147, E2E-148, E2E-150, E2E-151, E2E-153, E2E-155, E2E-158, E2E-159, E2E-160, E2E-161, E2E-162, E2E-163, E2E-168, E2E-172, E2E-173, E2E-174, E2E-011g, E2E-176, E2E-177, E2E-178, E2E-179, E2E-180, E2E-181, E2E-182, E2E-183, E2E-186, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-194, E2E-195, E2E-196a, E2E-196b, E2E-196c, E2E-198, E2E-199, E2E-200, E2E-196, E2E-201, E2E-204, E2E-202, E2E-203, E2E-205, E2E-206, E2E-207, E2E-207f, E2E-208, E2E-209, E2E-210, E2E-UPDATE-preference-and-once-only-reminder, E2E-218, E2E-259, E2E-219, E2E-250, E2E-252, E2E-102i, E2E-SUBAGENT-settlement-updates-before-parent-poll, E2E-PLUGIN-imported-pi-package-skills, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-SUBAGENT-resume-a-settled-delegation, E2E-PLUGIN-provider-catalog-add-service |
+| G — Plugins | E2E-022, E2E-022A, E2E-022B, E2E-022C, E2E-023, E2E-024, E2E-024B, E2E-024C, E2E-024D, E2E-024AA, E2E-024E, E2E-024W, E2E-024F, E2E-024G, E2E-024H, E2E-024I, E2E-024J, E2E-024K, E2E-024L, E2E-024M, E2E-024N, E2E-024O, E2E-024P, E2E-025, E2E-026, E2E-117, E2E-120, E2E-122, E2E-123, E2E-024Q, E2E-148, E2E-152, E2E-153, E2E-PLUGIN-imported-pi-package-skills, E2E-PLUGIN-imported-pi-package-wrapper, E2E-PLUGIN-import-extension-installs-dependencies, E2E-PLUGIN-import-extension-reports-missing-dependency, E2E-PLUGIN-global-shortcut-owns-only-its-own-command, E2E-PLUGIN-permission-gate-for-real-time-capabilities, E2E-PLUGIN-background-audio-and-realtime-connection, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-PLUGIN-provider-catalog-add-service |
+| H — Diagnostics | E2E-027, E2E-031, E2E-034, E2E-042, E2E-096, E2E-098, E2E-113, E2E-115, E2E-116, E2E-118, E2E-121, E2E-146, E2E-155, E2E-159, E2E-176, E2E-194, E2E-195 |
+| Security | E2E-SETTINGS-inline-capability-imports, E2E-028, E2E-029, E2E-030, E2E-024J, E2E-024K, E2E-024M, E2E-049, E2E-068, E2E-086, E2E-102c, E2E-102d, E2E-102e, E2E-112, E2E-113, E2E-115, E2E-116, E2E-117, E2E-119, E2E-121, E2E-122, E2E-123, E2E-142, E2E-148, E2E-151, E2E-153, E2E-158, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-196c, E2E-196b, E2E-196, E2E-PROVIDER-custom-endpoint-no-api-key, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-PLUGIN-provider-catalog-add-service |
+| Quality | E2E-SETTINGS-inline-capability-imports, E2E-CHAT-long-history-stream-keeps-responsive, E2E-CHAT-running-status-survives-output-pauses, E2E-032, E2E-033, E2E-039, E2E-043, E2E-044, E2E-045, E2E-046, E2E-047, E2E-048, E2E-048A, E2E-049, E2E-050, E2E-053, E2E-055, E2E-056, E2E-057, E2E-058, E2E-059, E2E-060, E2E-061, E2E-062, E2E-063, E2E-064, E2E-065, E2E-066, E2E-067, E2E-068, E2E-069, E2E-070, E2E-071, E2E-072, E2E-073, E2E-074, E2E-075, E2E-076, E2E-077, E2E-078, E2E-079, E2E-080, E2E-081, E2E-082, E2E-083, E2E-084, E2E-085, E2E-086, E2E-092, E2E-093, E2E-094, E2E-095, E2E-096, E2E-097, E2E-098, E2E-099, E2E-100, E2E-101, E2E-102, E2E-102a, E2E-102b, E2E-102c, E2E-102d, E2E-102e, E2E-103, E2E-AGENTS-001, E2E-021a, E2E-024N, E2E-059a, E2E-060b, E2E-060c, E2E-061a, E2E-073a, E2E-PRIMARY-AGENT-FALLBACK, E2E-114, E2E-117, E2E-118, E2E-119, E2E-120, E2E-122, E2E-123, E2E-142, E2E-143, E2E-144, E2E-145, E2E-146, E2E-147, E2E-148, E2E-150, E2E-151, E2E-153, E2E-155, E2E-158, E2E-159, E2E-160, E2E-161, E2E-162, E2E-163, E2E-168, E2E-172, E2E-173, E2E-174, E2E-011g, E2E-176, E2E-177, E2E-178, E2E-179, E2E-180, E2E-181, E2E-182, E2E-183, E2E-186, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-194, E2E-195, E2E-196a, E2E-196b, E2E-196c, E2E-198, E2E-199, E2E-200, E2E-196, E2E-201, E2E-204, E2E-202, E2E-203, E2E-205, E2E-206, E2E-207, E2E-207f, E2E-208, E2E-209, E2E-210, E2E-UPDATE-preference-and-once-only-reminder, E2E-218, E2E-259, E2E-219, E2E-250, E2E-252, E2E-102i, E2E-SUBAGENT-settlement-updates-before-parent-poll, E2E-PLUGIN-imported-pi-package-skills, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-SUBAGENT-resume-a-settled-delegation, E2E-PLUGIN-provider-catalog-add-service |
 | Quality (sidebar menu placement) | E2E-021c |
 | Quality (project ordering) | E2E-253 |
 | C — Conversation & stream (IME slash alias) | E2E-255 |
@@ -11903,15 +12001,15 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 |---|---|
 | Post-MVP experimental interaction maintenance | E2E-LIVE-VOICE-four-stage-ui |
 | M1 | E2E-001, E2E-002, E2E-003, E2E-028, E2E-029 |
-| M2 | E2E-004, E2E-005, E2E-006, E2E-007, E2E-008, E2E-008d, E2E-008e, E2E-008g, E2E-009, E2E-010, E2E-011, E2E-011a, E2E-011b, E2E-011d, E2E-011e, E2E-011g, E2E-020, E2E-021, E2E-021a, E2E-027, E2E-031, E2E-042, E2E-087, E2E-088, E2E-088b, E2E-089, E2E-090, E2E-COMPOSER-narrow-controls, E2E-144, E2E-005J, E2E-201, E2E-202, E2E-207, E2E-206 |
+| M2 | E2E-004, E2E-005, E2E-006, E2E-007, E2E-008, E2E-008d, E2E-008e, E2E-008g, E2E-009, E2E-010, E2E-011, E2E-011a, E2E-011b, E2E-011d, E2E-011e, E2E-011g, E2E-020, E2E-021, E2E-021a, E2E-027, E2E-031, E2E-042, E2E-087, E2E-088, E2E-088b, E2E-PRIMARY-AGENT-SELECT, E2E-PRIMARY-AGENT-EDIT, E2E-PRIMARY-AGENT-SCOPE, E2E-PRIMARY-AGENT-FALLBACK, E2E-PRIMARY-AGENT-MIGRATE, E2E-089, E2E-090, E2E-COMPOSER-narrow-controls, E2E-144, E2E-005J, E2E-201, E2E-202, E2E-207, E2E-206 |
 | M2 (sidebar menu placement) | E2E-021c |
-| M3 | E2E-012, E2E-013, E2E-014, E2E-015, E2E-016, E2E-017, E2E-018, E2E-019, E2E-040 |
+| M3 | E2E-012, E2E-013, E2E-014, E2E-015, E2E-016, E2E-017, E2E-019, E2E-040 |
 | M4 | E2E-022, E2E-023, E2E-024, E2E-025, E2E-026, E2E-030, E2E-038 |
-| M5 | E2E-CHAT-long-history-stream-keeps-responsive, E2E-CHAT-running-status-survives-output-pauses, E2E-008a, E2E-032, E2E-033, E2E-034, E2E-039, E2E-043, E2E-044, E2E-045, E2E-046, E2E-047, E2E-048, E2E-048A, E2E-049, E2E-050, E2E-051, E2E-052, E2E-053, E2E-054, E2E-055, E2E-056, E2E-057, E2E-058, E2E-059, E2E-060, E2E-061, E2E-062, E2E-063, E2E-064, E2E-065, E2E-066, E2E-067, E2E-068, E2E-069, E2E-070, E2E-071, E2E-072, E2E-073, E2E-074, E2E-075, E2E-076, E2E-077, E2E-078, E2E-079, E2E-080, E2E-081, E2E-082, E2E-083, E2E-084, E2E-085, E2E-086, E2E-092, E2E-093, E2E-096, E2E-097, E2E-098, E2E-099, E2E-100, E2E-101, E2E-102, E2E-102a, E2E-102b, E2E-102c, E2E-102d, E2E-102e, E2E-AGENTS-001, E2E-059a, E2E-060b, E2E-060c, E2E-061a, E2E-073a, E2E-094, E2E-095, E2E-143, E2E-145, E2E-146, E2E-146a, E2E-147, E2E-177, E2E-178, E2E-180, E2E-181, E2E-182, E2E-183, E2E-186, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-194, E2E-195, E2E-204, E2E-208, E2E-CHAT-content-width-handles, E2E-250, E2E-252, E2E-102i, E2E-BROWSER-capture-resize |
+| M5 | E2E-CHAT-long-history-stream-keeps-responsive, E2E-CHAT-running-status-survives-output-pauses, E2E-008a, E2E-032, E2E-033, E2E-034, E2E-039, E2E-043, E2E-044, E2E-045, E2E-046, E2E-047, E2E-048, E2E-048A, E2E-049, E2E-050, E2E-051, E2E-052, E2E-053, E2E-054, E2E-055, E2E-056, E2E-057, E2E-058, E2E-059, E2E-060, E2E-061, E2E-062, E2E-063, E2E-064, E2E-065, E2E-066, E2E-067, E2E-068, E2E-069, E2E-070, E2E-071, E2E-072, E2E-073, E2E-074, E2E-075, E2E-076, E2E-077, E2E-078, E2E-079, E2E-080, E2E-081, E2E-082, E2E-083, E2E-084, E2E-085, E2E-086, E2E-092, E2E-093, E2E-096, E2E-097, E2E-098, E2E-099, E2E-100, E2E-101, E2E-102, E2E-102a, E2E-102b, E2E-102c, E2E-102d, E2E-102e, E2E-AGENTS-001, E2E-059a, E2E-060b, E2E-060c, E2E-061a, E2E-073a, E2E-094, E2E-095, E2E-143, E2E-145, E2E-146, E2E-147, E2E-177, E2E-178, E2E-180, E2E-181, E2E-182, E2E-183, E2E-186, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-194, E2E-195, E2E-204, E2E-208, E2E-CHAT-content-width-handles, E2E-250, E2E-252, E2E-102i, E2E-BROWSER-capture-resize |
 | M5 (project ordering) | E2E-253 |
 | M2 (IME slash alias) | E2E-255 |
 | M5 (Skill residency) | E2E-254 |
-| M6 | E2E-104, E2E-105, E2E-106, E2E-107, E2E-108, E2E-109, E2E-110, E2E-111, E2E-112, E2E-113, E2E-114, E2E-115, E2E-116, E2E-117, E2E-118, E2E-119, E2E-120, E2E-103, E2E-172 |
+| M6 | E2E-112, E2E-113, E2E-114, E2E-115, E2E-116, E2E-117, E2E-118, E2E-119, E2E-120, E2E-103, E2E-172 |
 | M6+ | E2E-121, E2E-122, E2E-148, E2E-150, E2E-151, E2E-154, E2E-155, E2E-158, E2E-159, E2E-160, E2E-161, E2E-162, E2E-163, E2E-166, E2E-168, E2E-173, E2E-174, E2E-176, E2E-179, E2E-196a, E2E-196b, E2E-196c, E2E-198, E2E-199, E2E-200, E2E-202, E2E-203, E2E-205, E2E-209, E2E-SETTINGS-inline-capability-imports, E2E-210, E2E-UPDATE-preference-and-once-only-reminder, E2E-212, E2E-213, E2E-214, E2E-215, E2E-216, E2E-217, E2E-218, E2E-259, E2E-219, E2E-257, E2E-SUBAGENT-settlement-updates-before-parent-poll, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-SUBAGENT-resume-a-settled-delegation |
 | M6+ (Session Orchestrator) | E2E-PLUGIN-session-orchestrator-real-workers |
 | M6+ (Selected model order) | E2E-MODEL-selected-order-persists |
@@ -12046,8 +12144,8 @@ This test plan spec is accepted when:
   exposes the localized accessible name 插件.
 - Empty-thread hero and supporting line are localized Chinese copy; project
   name remains a dotted-underline action when a workspace is open.
-- Composer omits the 本地 workspace label and shows Agent/Plan/Goal plus the
-  active model ID; both locales expose the Plan and Goal approval copy.
+- Composer omits the 本地 workspace label and shows the primary-Agent picker plus
+  the active model ID; neither locale exposes Plan or Goal approval copy.
 ### US-UI-06 First-message session titles
 - Sending the first prompt in an ordinary local session immediately shows a
   normalized 48-character fallback title.
@@ -12326,8 +12424,8 @@ This test plan spec is accepted when:
   pill with icon.
   pill with icon.
 - Rail order is exactly General / 常规 under muted Preferences / 偏好, then
-  Chat / 对话, Models / 模型, Instructions / 指令, Skills / 技能, MCP,
-  Subagents / 子智能体 under Agent / 智能体, Projects / 项目 under
+  Chat / 对话, Agent / 智能体, Models / 模型, Instructions / 指令, Skills / 技能,
+  MCP under Agent / 智能体, Projects / 项目 under
   Workspace / 工作区, and Cloud sync / 云同步, Remote hosts / 远程主机,
   Info / 信息 under System / 系统 — without divider lines, duplicate
   destinations, retired Live voice / Keyboard shortcuts / Import rows, or
@@ -12336,7 +12434,7 @@ This test plan spec is accepted when:
 - General content: large title and an **Appearance** card with working
   system/light/dark controls, then the network, storage, and power cards, and
   finally the Live Voice settings section and the Keyboard shortcuts card.
-  Chat holds Permissions, Defaults with the default mode, command shell, link
+  Chat holds Permissions, Defaults with the default primary Agent, command shell, link
   target, thinking and context display, Enter-to-send, message-while-running,
   retry, streaming, and large-paste rows; Context management has no settings
   card. Plugin Themes entries stay in a trailing Extensions group.
@@ -12894,12 +12992,12 @@ This test plan spec is accepted when:
   sidebar running halo is scoped to a running row: with nothing running, no
   sidebar row submits frames. GPU measurements must distinguish app frame
   submissions from whole-system load.
-- Repeat with the three other idle-reachable indicators, one per idle window:
-  leave a session parked on a tool approval request, turn plan mode on, and
-  raise a backend warning banner. After 3.2 seconds none of the permission dot,
-  the plan-mode chip, or the warning dot has an active animation, and recording
-  an otherwise idle native macOS window shows no continuous frames from them.
-  Under reduced motion all three are static from the first painted frame.
+- Repeat with the two other idle-reachable indicators, one per idle window:
+  leave a session parked on a tool approval request and raise a backend warning
+  banner. After 3.2 seconds neither the permission dot nor the warning dot has
+  an active animation, and recording an otherwise idle native macOS window shows
+  no continuous frames from them. Under reduced motion both are static from the
+  first painted frame.
 - **Specs linked**: `04-ux/07-ui-design-system.md` §4.5, `04-ux/08-component-spec.md` §3.4/§3.5, decisions-log D135
 - **Status**: Partially automated — `scripts/e2e-sidebar-pending-marker.mjs` renders the real Sidebar and store in Electron and checks the selected-only hollow mark and the empty gutter on unselected idle rows, filled/halo geometry, the 24 px hit target, click-without-select for the toggle, row selection through running/permission/outcome marks without flipping the stored flag, run override and survival, a mark that stays visible on an unselected row and clears with no dot left behind, outcome/permission precedence, real Tab focus with a painted focus outline plus Enter and Space activation, relaunch persistence, and the reduced-motion static halo; `apps/desktop/test/sidebar-session-status.test.mjs`, `app-store-sidebar.test.mjs`, `idle-status-animations.test.mjs`, and `sidebar-preferences.test.mjs` cover precedence, the action-boundary guard, motion bounds, and preference sanitization
 
@@ -12942,8 +13040,8 @@ This test plan spec is accepted when:
 ### US-UI-71 Composer runtime chip descenders (D150)
 - Open empty home and a docked thread with a model ID that contains descenders
   (for example `gpt`, `gemini`, or any id with `g`/`y`/`p`/`q`/`j`).
-- Inspect Agent/Plan/Goal, Thinking (when present), permission mode, and the
-  model chip in light and dark.
+- Inspect the primary-Agent picker, Thinking (when present), permission mode,
+  and the model chip in light and dark.
 - Expect every chip label to show full glyph ink — bottoms of `g`/`y`/`p` are not
   clipped by the 28px capsule — while long model IDs still ellipsize horizontally.
 - **Specs linked**: `04-ux/07-ui-design-system.md` §8.2, `04-ux/08-component-spec.md` §11.5, decisions-log D150
@@ -12972,15 +13070,15 @@ This test plan spec is accepted when:
 - **Milestone**: M5
 - **Status**: Partially automated (radius token and shared-control source test)
 
-### US-UI-73 Composer mode selector has stable width
+### US-UI-73 Composer primary-Agent picker has stable width
 - Open the empty home and a docked thread in both English and zh-CN.
-- Switch the Composer mode chip through Agent/Plan/Goal several times.
-- Expect the mode chip to keep one fixed width sized for the longest built-in
-  label (English "Agent" / zh-CN "智能体"); the adjacent Thinking and
-  permission controls, send button, and composer shell do not move or resize.
-- In Goal, expect the permission chip to remain visible with the same geometry,
-  show Full auto / 全自动, and stay disabled without opening a permission menu.
-  The Plan/Goal approval card remains the separate execution-policy control.
+- Switch the Composer primary-Agent picker between the builtin agent and a
+  user primary Agent with a long name several times.
+- Expect the picker to keep one fixed width sized for the longest entry; the
+  adjacent Thinking and permission controls, send button, and composer shell do
+  not move or resize.
+- The permission chip remains visible with the same geometry throughout; no
+  approval card exists.
 - **Specs linked**: `04-ux/08-component-spec.md` §11.3
 - **Milestone**: M5
 - **Status**: Partially automated (renderer style/source contract)
@@ -17540,21 +17638,21 @@ plugin-form fixtures in an isolated temporary directory at runtime.
   handles `before_agent_start` by appending a marker to the system prompt,
   `tool_call` by blocking `bash` with a reason, and `tool_result` by
   replacing `fx_add` output.
-- **Steps**: 1) Start a turn in Agent mode whose fixture model calls `fx_add`
+- **Steps**: 1) Start a turn under the primary Agent whose fixture model calls `fx_add`
   then `bash`. 2) Inspect the provider request. 3) Inspect the tool results.
-  4) Switch to Plan mode and repeat. 5) Register a second extension declaring
+  4) *(removed — Plan mode no longer exists; D670 / ADR 0343)* 5) Register a second extension declaring
   a tool named `read`.
 - **Expected**: The system prompt carries the marker; `fx_add` executes in the
   sidecar with no permission prompt and its result is the replaced value;
   `bash` is blocked with the extension's reason and the block is visible in
   the transcript; an audit line records extension id, tool name, and duration
-  and no parameters; in Plan mode `fx_add` follows the non-core mode gate;
+  and no parameters; `fx_add` follows the normal permission policy under one open harness;
   the `read` collision is rejected with a diagnostic and the core tool is
   unchanged.
 - **Specs linked**: `07-plugins/16-trusted-extensions.md` §6, §7; ADR 0214
 - **Acceptance**: B (agent), Security, Quality
 - **Milestone**: Post-MVP (R7 v1)
-- **Status**: Partially automated (`pnpm test:e2e:trusted-extensions`); Agent-mode tool dispatch, ToolSearch deferral, hooks, blocking, and result replacement pass, while Plan-mode gating and core-tool collision remain additional validation.
+- **Status**: Partially automated (`pnpm test:e2e:trusted-extensions`); primary-Agent tool dispatch, ToolSearch deferral, hooks, blocking, and result replacement pass *(historical: Plan-mode gating removed with contract modes)*, while core-tool collision remains additional validation.
 
 #### E2E-HOOKS-prompt-chain: Multiple extensions preserve prompt additions
 
@@ -17788,7 +17886,8 @@ plugin-form fixtures in an isolated temporary directory at runtime.
 - **Milestone**: M6+
 - **Status**: Source-contract covered; desktop hover/focus automation pending
 
-#### E2E-PLAN-005: Plan-mode plugin tools with `planSafeActions` are read-only (D384)
+#### E2E-PLAN-005: Plan-mode plugin tools with `planSafeActions` are read-only (D384) (SUPERSEDED — D670 / ADR 0343)
+> Superseded: Plan mode and `planSafeActions` gating were removed; body kept as history.
 
 - **Preconditions**: PI-Desktop is built with the bundled Browser
   plugin (`pi.browser`) enabled and a workspace that exposes one
@@ -20123,7 +20222,8 @@ registry-only installation and credential isolation.
   Runtime tests separately cover exhausted parent 429 and Stop racing settlement.
 
 
-#### E2E-PLAN-HISTORY: Immutable submissions retain current status in chat
+#### E2E-PLAN-HISTORY: Immutable submissions retain current status in chat (SUPERSEDED — D670 / ADR 0343)
+> Superseded: Plan/Goal submission history was removed with the modes; body kept as history.
 
 Run `node scripts/e2e-plan-history.mjs` against the committed candidate host.
 Use an isolated Electron profile/workspace and the production session IPC,

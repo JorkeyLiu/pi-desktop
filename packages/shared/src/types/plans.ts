@@ -1,4 +1,11 @@
-/** Shared public types grouped by the owning application domain. */
+/**
+ * Shared public types grouped by the owning application domain.
+ *
+ * @deprecated Plan and Goal were removed as product concepts and no new
+ * approvals are produced. These types remain so older transcripts and the
+ * untouched `plan_approvals` table rows still parse; new code must not
+ * reference them.
+ */
 import type { Mode } from "./common.js";
 import type { GlobalPermissionMode } from "./permissions.js";
 

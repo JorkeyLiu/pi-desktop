@@ -143,15 +143,15 @@ notification.list
 5. unseen completed/failed turns create exactly one durable notification
    through the `session.endTurn` transaction; results already visible in the
    focused current chat and aborted turns create none
-6. a durable Plan or Goal session cannot authorize Write/Edit/plugin tools through
+6. *(historical — superseded by D670 / ADR 0343; no contract-mode tool deny exists)* a durable Plan or Goal session cannot authorize Write/Edit/plugin tools through
    a conflicting request mode, and Plan/Goal Bash follows the resolved permission
    mode
-7. SubmitPlan writes exact Markdown bytes to a new `.pi/plan/*.md` artifact and
+7. *(historical — superseded by D670 / ADR 0343; SubmitPlan/SubmitGoal removed)* SubmitPlan writes exact Markdown bytes to a new `.pi/plan/*.md` artifact and
    stores durable path/hash/size plus structured title/question in
    `plan_approvals`; approval is approve/reject-only, session/turn/version
    scoped, and expires at 30 absolute minutes with
    `PLAN_APPROVAL_TIMEOUT`
-8. Pending/queued/running Plan or Goal work is interrupted on host restart with no
+8. *(historical — superseded by D670 / ADR 0343; Plan/Goal removed as product paths)* Pending/queued/running Plan or Goal work is interrupted on host restart with no
    replay; approved interruptions leave the session Agent
 9. Shell selection/fallback, stale ID/dialect rejection, stdout/stderr
    streaming, 60s timeout, bounded override, and process-tree abort are

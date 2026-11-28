@@ -105,8 +105,10 @@ Progress:
   and tag-workflow feed assets (manual delivery, D120 / ADR 0022)
 - [x] full DMG signing and notarization with pre-upload verification
 
-### M6 — Plan Operating State
-Status: **Complete (2026-08-05)**
+### M6 — Plan Operating State *(superseded by D670 / ADR 0343 — historical)*
+Status: **Complete (2026-08-05); superseded 2026-11-28 — Plan and Goal are
+removed as product concepts. Deliverables and exit criteria below are retained
+as history, not rewritten.**
 
 Goal: replace the former Chat operating profile with host-authoritative Plan
 and Goal contract states on the same pi Agent, including a separate approval

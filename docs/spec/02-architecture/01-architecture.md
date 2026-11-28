@@ -120,6 +120,10 @@ specified but unscheduled.
 
 ## 4. Request path (conversation + tool)
 
+*(D670 / ADR 0343: there are no Agent/Plan/Goal modes. The session carries a
+primary-Agent id; host policy is the single tool-permission policy. The
+Plan/Goal tool gating, submit tools, and approval transitions in this section
+are historical and removed.)*
 ```text
 1. UI submits prompt
 2. Electron main routes to agent sidecar
@@ -127,16 +131,16 @@ specified but unscheduled.
 4. UI renders text deltas
 5. On tool call:
  5.1 pi requests tool execution via host bridge
-  5.2 Rust resolves the durable session mode and evaluates the authoritative
-      Plan/Goal/Agent tool policy before permission modes
-  5.3 UI confirms if required, including a separate Plan/Goal approval request and
-      the selected shell identity for Bash
+ 5.2 Rust resolves the durable session's primary Agent and evaluates the single
+      tool-permission policy
+ 5.3 UI confirms if required, including the selected shell identity for Bash
  5.4 Rust resolves the durable session's project and executes the tool in that
      workspace sandbox (never whichever sidebar tab is currently active)
  5.5 result returns to pi runtime
 6. turn ends; session persistence updates
 ```
 
+*(Historical — contract approval flow removed by D670 / ADR 0343.)*
 When the same Agent calls `SubmitPlan`, host-core preserves the exact Markdown
 bytes in a new immutable `<workspaceRoot>/.pi/plan/*.md` artifact, records its
 relative path/hash/size and structured title/question in `plan_approvals`, and
@@ -148,6 +152,7 @@ interrupts pending approvals and queued/running execution fields before RPC
 service, with no replay; an already-approved interrupted execution leaves the
 session in Agent.
 
+*(Historical — Plan state/approval UI removed by D670 / ADR 0343.)*
 The renderer may display Plan state and approval UI, but it is only a projection
 of live host/runtime events for the current renderer lifetime. It retains the
 latest proposal/execution snapshot per session in renderer memory; a renderer

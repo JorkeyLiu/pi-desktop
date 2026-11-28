@@ -77,8 +77,6 @@ pub struct NormalizedTodos {
 pub enum TodoRefusal {
     /// Unknown session, or a row already marked deleted.
     SessionNotFound,
-    /// The durable mode is not `agent` (Plan/Goal never own a checklist).
-    SessionNotAgent,
     /// The call carried no `turnId`.
     TurnMissing,
     /// The turn is unknown or belongs to another session, so the caller
@@ -283,13 +281,12 @@ fn read_tx(tx: &Transaction<'_>, session_id: &str) -> Result<Option<TodoSnapshot
 
 /// Replace a session's checklist from one `TodoWrite` call.
 ///
-/// The session's live state, its durable `agent` mode, and the ownership of the
-/// calling turn are re-read *inside* the writing transaction. Permission
-/// evaluation, the user's approval, and tool admission all await between the RPC
-/// entry point and this call, so anything that authorized the call may have
-/// moved on: a soft-deleted session or a switched mode must not still be able to
-/// write, and a turn that is not this session's own must not be attributed to
-/// it.
+/// The session's live state and the ownership of the calling turn are re-read
+/// *inside* the writing transaction. Permission evaluation, the user's
+/// approval, and tool admission all await between the RPC entry point and this
+/// call, so anything that authorized the call may have moved on: a
+/// soft-deleted session must not still be able to write, and a turn that is
+/// not this session's own must not be attributed to it.
 ///
 /// The turn's own state is deliberately not part of that gate. A `TodoWrite`
 /// that is still in flight when its turn settles — a settled approval, a slow
@@ -319,21 +316,18 @@ fn replace_tx(
     turn_id: Option<&str>,
     normalized: &NormalizedTodos,
 ) -> Result<TodoSnapshot, TodoWriteError> {
-    let session: Option<(String, Option<i64>)> = tx
+    let session: Option<Option<i64>> = tx
         .query_row(
-            "SELECT mode, deleted_at FROM sessions WHERE id = ?1",
+            "SELECT deleted_at FROM sessions WHERE id = ?1",
             params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()?;
-    let Some((mode, deleted_at)) = session else {
+    let Some(deleted_at) = session else {
         return Err(TodoWriteError::Refused(TodoRefusal::SessionNotFound));
     };
     if deleted_at.is_some() {
         return Err(TodoWriteError::Refused(TodoRefusal::SessionNotFound));
-    }
-    if crate::sessions::normalize_mode(Some(&mode)) != "agent" {
-        return Err(TodoWriteError::Refused(TodoRefusal::SessionNotAgent));
     }
 
     let Some(turn_id) = turn_id else {
@@ -676,25 +670,6 @@ mod tests {
             refusal(replace_for_turn(&db, "missing", Some(&turn), &payload).unwrap_err()),
             TodoRefusal::SessionNotFound
         );
-        // Plan and Goal never write a checklist.
-        for mode in ["plan", "goal"] {
-            let planned = sessions::create_session(
-                &db,
-                Some("plan".into()),
-                Some(mode.into()),
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            let planned_turn = sessions::begin_turn(&db, &planned.id, None, None).unwrap();
-            assert_eq!(
-                refusal(
-                    replace_for_turn(&db, &planned.id, Some(&planned_turn), &payload).unwrap_err()
-                ),
-                TodoRefusal::SessionNotAgent
-            );
-        }
         // A missing, unknown, or foreign turn stays a refusal: the call cannot
         // be attributed to one of this session's own turns.
         assert_eq!(

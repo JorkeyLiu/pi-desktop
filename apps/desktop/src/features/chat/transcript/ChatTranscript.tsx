@@ -1,7 +1,6 @@
 import { memo, useMemo, useRef, type MouseEvent as ReactMouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { PlanningState, UiMessage } from "@pi-desktop/shared";
-import { proposalKindForMode } from "@pi-desktop/shared";
 import { ConversationMinimap } from "../../../components/ConversationMinimap";
 import { PermissionCard } from "../../../components/PermissionCard";
 import { Button, TooltipButton } from "../../../components/ui";
@@ -100,20 +99,6 @@ function TranscriptBody({
   const { t } = useTranslation();
   const openSelectedTextMenu = useTranscriptMenu();
   const transcriptRunning = isRunning && !readingWindow;
-  const approvalPending = useAppStore((state) =>
-    Boolean(
-      sessionId && state.pendingPlans[sessionId]?.status === "pending",
-    ),
-  );
-  // Plan and Goal both project `planning`; the durable mode names which
-  // contract is being written, so the indicator can use that kind's copy.
-  const planningKind = useAppStore(
-    (state) =>
-      proposalKindForMode(
-        state.sessions.find((session) => session.id === sessionId)?.mode ??
-          "agent",
-      ) ?? "plan",
-  );
   const agentActivity = useAppStore((state) =>
     sessionId ? state.agentStatuses[sessionId]?.activity : undefined,
   );
@@ -149,7 +134,6 @@ function TranscriptBody({
     isRunning: transcriptRunning,
     pendingPermission,
     askPending,
-    approvalPending,
     planningState,
     paneVisible,
     searchTarget,
@@ -176,8 +160,7 @@ function TranscriptBody({
   const showStatus =
     transcriptRunning &&
     !pendingPermission &&
-    !askPending &&
-    !approvalPending;
+    !askPending;
   const showRunActivity = showStatus && hasSpecializedActivity;
   const showWorking =
     showStatus &&
@@ -310,7 +293,7 @@ function TranscriptBody({
               {showRunActivity && specializedActivity ? (
                 <RunActivityIndicator activity={specializedActivity} />
               ) : null}
-              {showPlanning ? <PlanningIndicator kind={planningKind} /> : null}
+              {showPlanning ? <PlanningIndicator /> : null}
               {showWorking ? <WorkingIndicator /> : null}
             </div>
           ) : null}

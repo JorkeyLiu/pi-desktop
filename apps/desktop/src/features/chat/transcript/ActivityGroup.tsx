@@ -14,7 +14,6 @@ import { useTranslation } from "react-i18next";
 import type {
   AgentActivity,
   AgentActivityAgent,
-  ProposalKind,
 } from "@pi-desktop/shared";
 import {
   PROVIDER_RETRY_MAX_RETRIES,
@@ -454,14 +453,13 @@ export function RunActivityIndicator({ activity }: { activity: AgentActivity }) 
   );
 }
 
-export function PlanningIndicator({ kind }: { kind: ProposalKind }) {
+export function PlanningIndicator() {
   const { t } = useTranslation();
   return (
     <div
       className="planning-state-indicator"
       role="status"
       aria-live="polite"
-      data-kind={kind}
       data-testid="planning-indicator"
     >
       <span className="working-indicator-mark" aria-hidden="true">
@@ -469,7 +467,7 @@ export function PlanningIndicator({ kind }: { kind: ProposalKind }) {
         <span />
         <span />
       </span>
-      <span>{t(`${kind}.planning`)}</span>
+      <span>{t("chat.planning")}</span>
     </div>
   );
 }

@@ -74,7 +74,7 @@ const fixtureChannels = {
   sessionCreate: "pi-desktop/session/create",
   sessionDelete: "pi-desktop/session/delete",
   sessionConfigure: "pi-desktop/session/configure",
-  plansResolve: "pi-desktop/plans/resolve",
+  // plansResolve was removed with Plan/Goal modes; plans/pending + plans/resolve no longer exist.
   agentPrompt: "pi-desktop/agent/prompt",
 };
 
@@ -207,7 +207,7 @@ test("local MCP control server authenticates, discovers, and invokes desktop ope
   assert.ok(toolNames.includes("pi_desktop_invoke"));
   assert.ok(toolNames.includes("pi_control_describe"));
   assert.ok(toolNames.includes("pi_project_open"));
-  assert.ok(toolNames.includes("pi_plans_resolve"));
+  assert.equal(toolNames.includes("pi_plans_resolve"), false);
   assert.ok(toolNames.includes("pi_session_configure"));
 
   const opened = await post(
@@ -279,61 +279,6 @@ test("local MCP control server authenticates, discovers, and invokes desktop ope
     { "Mcp-Session-Id": sessionId },
   );
   assert.equal(calls.at(-1).channel, "pi-desktop/session/delete");
-
-  const refusedPlan = await post(
-    info.url,
-    info.token,
-    {
-      jsonrpc: "2.0",
-      id: 7,
-      method: "tools/call",
-      params: {
-        name: "pi_plans_resolve",
-        arguments: {
-          proposalId: "proposal-1",
-          sessionId: "session-1",
-          turnId: "turn-1",
-          toolCallId: "tool-1",
-          action: "reject",
-        },
-      },
-    },
-    { "Mcp-Session-Id": sessionId },
-  );
-  assert.equal(refusedPlan.body.result.isError, true);
-  assert.equal(calls.some((call) => call.channel === "pi-desktop/plans/resolve"), false);
-
-  await post(
-    info.url,
-    info.token,
-    {
-      jsonrpc: "2.0",
-      id: 8,
-      method: "tools/call",
-      params: {
-        name: "pi_plans_resolve",
-        arguments: {
-          proposalId: "proposal-1",
-          sessionId: "session-1",
-          turnId: "turn-1",
-          toolCallId: "tool-1",
-          action: "reject",
-          confirm: true,
-        },
-      },
-    },
-    { "Mcp-Session-Id": sessionId },
-  );
-  assert.deepEqual(calls.at(-1), {
-    channel: "pi-desktop/plans/resolve",
-    args: [{
-      proposalId: "proposal-1",
-      sessionId: "session-1",
-      turnId: "turn-1",
-      toolCallId: "tool-1",
-      action: "reject",
-    }],
-  });
 
   const refusedConfigure = await post(
     info.url,

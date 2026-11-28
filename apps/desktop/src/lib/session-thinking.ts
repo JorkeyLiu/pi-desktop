@@ -21,6 +21,7 @@ export type SessionThinkingSnapshot = {
 };
 
 export type OptimisticSessionConfiguration = {
+  agentId?: unknown;
   providerId?: string;
   modelId?: string;
   thinkingLevel?: SessionThinkingLevel;

@@ -92,18 +92,18 @@ export function createSessionCoordination({
     sessionId + ":" + toolCallId;
 
   /**
-   * The composite (sessionId, turnId) key. Plan submission tracking, turn
-   * settlements and turn finalizations all address a turn through this one rule,
-   * so no module joins the two ids on its own. A session id never contains a
+   * The composite (sessionId, turnId) key. Turn settlements, abort locks and
+   * turn finalizations all address a turn through this one rule, so no module
+   * joins the two ids on its own. A session id never contains a
    * colon, which is what lets the busy check below find a session's turns by
    * prefix.
    */
-  const planSubmissionTurnKey = (sessionId: string, turnId: string) =>
+  const turnKey = (sessionId: string, turnId: string) =>
     sessionId + ":" + turnId;
 
   function waitForTurnSettlement(sessionId: string, turnId: string): Promise<void> {
     if (activeTurns.get(sessionId) !== turnId) return Promise.resolve();
-    const key = planSubmissionTurnKey(sessionId, turnId);
+    const key = turnKey(sessionId, turnId);
     return new Promise((resolve) => {
       const waiters = turnSettlements.get(key) ?? new Set<() => void>();
       waiters.add(resolve);
@@ -132,7 +132,7 @@ export function createSessionCoordination({
   function lockAbortReason(sessionId: string, turnId: string | null | undefined): void {
     if (!isActiveTurn(sessionId, turnId)) return;
     pendingAbortReasons.set(
-      planSubmissionTurnKey(sessionId.trim(), String(turnId).trim()),
+      turnKey(sessionId.trim(), String(turnId).trim()),
       "aborted",
     );
   }
@@ -151,7 +151,7 @@ export function createSessionCoordination({
     const id = sessionId.trim();
     const turn = turnId.trim();
     if (!id || !turn) return undefined;
-    return pendingAbortReasons.get(planSubmissionTurnKey(id, turn));
+    return pendingAbortReasons.get(turnKey(id, turn));
   }
 
   /** Drop a turn's lock. Called from that turn's own teardown, by identity. */
@@ -160,7 +160,7 @@ export function createSessionCoordination({
     const id = sessionId.trim();
     const turn = turnId.trim();
     if (!id || !turn) return;
-    pendingAbortReasons.delete(planSubmissionTurnKey(id, turn));
+    pendingAbortReasons.delete(turnKey(id, turn));
   }
   /**
    * Drop a turn's records when it can no longer finalize itself: its settlement
@@ -168,7 +168,7 @@ export function createSessionCoordination({
    * newer turn on the same session keeps its own records. Idempotent.
    */
   function releaseTurnClaims(sessionId: string, turnId: string): void {
-    const key = planSubmissionTurnKey(sessionId.trim(), turnId.trim());
+    const key = turnKey(sessionId.trim(), turnId.trim());
     pendingAbortReasons.delete(key);
     const waiters = turnSettlements.get(key);
     if (!waiters) return;
@@ -188,7 +188,7 @@ export function createSessionCoordination({
     turnId: string | null | undefined,
   ): boolean {
     if (!isActiveTurn(sessionId, turnId)) return false;
-    const key = planSubmissionTurnKey(sessionId.trim(), String(turnId).trim());
+    const key = turnKey(sessionId.trim(), String(turnId).trim());
     return !pendingAbortReasons.has(key) && !turnFinalizations.has(key);
   }
 
@@ -256,7 +256,7 @@ export function createSessionCoordination({
     acquireSessionOperation,
     addActiveTurnUsage,
     activeToolCallKey,
-    planSubmissionTurnKey,
+    turnKey,
     waitForTurnSettlement,
     shouldCreateTaskNotification,
     isActiveTurn,

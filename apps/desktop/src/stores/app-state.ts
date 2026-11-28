@@ -15,10 +15,7 @@ import type {
   OnboardingState,
   PermissionMode,
   PlanProposal,
-  PlanResolveRequest,
-  PlanResolutionResult,
   PlanningState,
-  PlanningStateEvent,
   PluginSummary,
   PluginTheme,
   PluginViewMeta,
@@ -118,11 +115,13 @@ export type RefreshSessionsOptions = {
 
 /** Toolbar selections retained on the unpersisted new-task draft. */
 export type DraftSessionConfiguration = {
-  mode: Mode;
+  agentId: string;
   thinkingLevel: SessionThinkingLevel;
   providerId?: string;
   modelId?: string;
   permissionMode?: PermissionMode;
+  /** Deprecated wire echo; renderer code reads `agentId`. */
+  mode?: Mode;
 };
 
 
@@ -258,11 +257,13 @@ export type AppState = {
   forkSession: (id: string) => Promise<void>;
   forkAssistantMessage: (messageId: string, sourceSessionId?: string) => Promise<void>;
   configureActiveSession: (config: {
-    mode: Mode;
+    agentId: string;
     providerId?: string;
     modelId?: string;
     thinkingLevel: SessionThinkingLevel;
     permissionMode?: PermissionMode;
+    /** Deprecated wire echo; renderer code passes `agentId`. */
+    mode?: Mode;
   }) => Promise<void>;
   /** Returns true once accepted unless concurrent smart Stop restores it. */
   sendPrompt: (
@@ -403,9 +404,8 @@ export type AppState = {
   restorePendingPlan: (sessionId: string) => Promise<PendingPlanRefreshResult>;
   /** Re-read a session's open ask / permission cards from Main (reload recovery). */
   restorePendingInteractive: (sessionId: string) => Promise<void>;
-  refreshPlanCheckpoints: () => Promise<void>;
+  refreshInteractiveCards: () => Promise<void>;
   handleAgentEvent: (envelope: AgentEventEnvelope) => void;
-  handlePlansChanged: (event: PlanningStateEvent) => void;
   /** Open (or switch to) the one secondary window; `chat` closes it. */
   setPage: (page: AppState["page"]) => void;
   setSettingsTab: (tab: AppState["settingsTab"]) => void;
@@ -424,7 +424,6 @@ export type AppState = {
     sessionId: string,
     resolution: AskToolResolution,
   ) => Promise<void>;
-  resolvePlan: (resolution: PlanResolveRequest) => Promise<PlanResolutionResult>;
   showToast: (message: string, options?: ToastOptions) => void;
   dismissToast: (id: number) => void;
   composerPrefill: ComposerPrefill | null;

@@ -183,8 +183,8 @@ does not turn temporary thread pressure into a host process exit.
 | `WRITE_DISABLED_IN_CHAT` | no | historical (pre-D188 Chat profile); registered for stored transcripts, no longer emitted |
 | `BASH_DISABLED_IN_CHAT` | no | historical (pre-D188 Chat profile); registered for stored transcripts, no longer emitted |
 
-The `_IN_PLAN` suffix and the `PLAN_` prefix are historical: both contract modes
-(Plan and Goal) share these codes rather than duplicating a `_IN_GOAL` set
+*(Superseded by D670 / ADR 0343: Plan/Goal removed as product paths. The host never emits these codes for mode denial; the constants remain registered only as wire-compat residue for stored transcripts.)* The `_IN_PLAN` suffix and the `PLAN_` prefix are historical: both contract modes
+(Plan and Goal) shared these codes rather than duplicating a `_IN_GOAL` set
 (**D198**). The renderer picks its wording from the proposal's `kind`, so one
 code can surface as either "Plan" or "Goal" copy.
 
@@ -532,11 +532,11 @@ Examples:
 
 1. Every IPC failure returns `AppError.code`
 2. No raw untyped string-only failures on main paths
-3. Plan/Goal hard-denies use explicit tool-specific codes; Bash is never denied
+3. *(historical — D670 / ADR 0343; no contract-mode deny exists)* Plan/Goal hard-denies use explicit tool-specific codes; Bash is never denied
    by either contract mode solely because of the operating mode and instead
    follows permission policy
 4. Host numeric codes map to stable string codes
-5. Invalid shell settings, no-effective-shell/stale-pin, artifact-write,
+5. *(historical — D670 / ADR 0343; Plan/Goal approval paths removed)* Invalid shell settings, no-effective-shell/stale-pin, artifact-write,
    expiry, scheduled-rejection, and restart-interruption paths map to stable
    codes; only the documented pre-turn catalog fallback is allowed and no work
    is replayed

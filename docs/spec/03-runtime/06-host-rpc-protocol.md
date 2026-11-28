@@ -617,7 +617,7 @@ deletes per 60 seconds. P2/P3 methods are not present in protocol v11.
   `message.usage`. The user-facing dashboard is plugin `pi.token-insights`
   (D335 / ADR 0173), not a Settings destination.
 
-### Plan and Goal state and approvals
+### Plan and Goal state and approvals *(historical — removed by D670 / ADR 0343; `plans.*` RPC and `plan_approvals` rows are inert legacy)*
 
 Both contract kinds share these methods; the optional `kind`
 (`plan | goal`, default `plan` so a pre-D198 sidecar still works) selects which
@@ -647,11 +647,11 @@ contract is being negotiated.
 
 - `scheduled.list` / `scheduled.create` / `scheduled.update` /
   `scheduled.delete`
-- `scheduled.import` — imports task records and normalizes their persisted mode
+- `scheduled.import` — imports task records and normalizes their persisted mode *(historical mode normalization; v25 migrates scheduled `mode` to `agentId`)*
 - `scheduled.run` / `scheduled.finishRun` / `scheduled.listRuns`
 
-The wire `ScheduledTask.mode` is a normalized projection of the durable
-`config_json.mode`; create, update, and import map legacy `chat` to `plan` and
+The wire `ScheduledTask.mode` was a normalized projection of the durable
+`config_json.mode` *(historical — v25 migrates scheduled `mode`/`operatingMode` to `agentId`)*; create, update, and import map legacy `chat` to `plan` and
 default missing values to `agent`. `scheduled.run` reads the selected task's
 persisted mode; a `plan` or `goal` task fails with
 `PLAN_REQUIRES_INTERACTIVE_SESSION` before creating a session or run. It never
@@ -1030,7 +1030,7 @@ without executing the operation. Relative `..` and symlink escapes use the
 same classification. Bash's working directory and implicit recursive walks do
 not inherit this exception.
 
-Before generic permission evaluation, host-core applies the mode policy:
+Before generic permission evaluation, host-core applied the mode policy *(historical — no contract-mode deny exists; one open harness under the normal permission policy)*:
 
 - Plan and Goal allow `Read`, `Glob`, `Grep`, `BrowserPreview`, `Bash`, and the
   kind's submit tool (`SubmitPlan` / `SubmitGoal`) as applicable to the live
@@ -1081,7 +1081,7 @@ type ToolsExecuteResult = {
 }
 ```
 
-### 5.1 Plan and Goal submission and approval contracts
+### 5.1 Plan and Goal submission and approval contracts *(historical — removed by D670 / ADR 0343)*
 
 `SubmitPlan` and `SubmitGoal` are handled as host transitions before generic
 tool execution. The host preserves the exact Markdown bytes in a new unique
@@ -1216,7 +1216,7 @@ method: "tools.output"
 params: ToolsOutputParams
 ```
 
-`plans.changed` is emitted for Plan or Goal entry, submission, resolution,
+`plans.changed` was emitted for Plan or Goal entry, submission, resolution, *(historical — removed by D670 / ADR 0343)*
 execution claim/finish, and abort. Its top-level params are exactly the fields
 shown; fields not applicable to a transition are omitted, and `kind` names the
 contract so the renderer can pick the right mode chip and approval copy without
@@ -1225,7 +1225,7 @@ host emits `targetPermissionMode` and `execution` as JSON `null` when no value
 exists. Electron forwards this notification unchanged through
 the shared `IPC.event.plansChanged` renderer channel.
 
-`plans.resolve` accepts only an authenticated, still-pending request whose
+*(Historical — this `plans.resolve` paragraph is the pre-removal record.)* `plans.resolve` accepts only an authenticated, still-pending request whose
 proposal, session, turn, tool-call, and version match. `approve` requires an
 explicit permission mode and atomically commits the `plan_approvals` row to
 `status = approved`, assigns `execution_id`, sets `execution_state = queued`,
@@ -1235,7 +1235,7 @@ as the next approval default. Ask remains the product default. The same Agent th
 request with Agent tools.
 
 `reject` records `rejected` and leaves the session in its contract mode (Plan or
-Goal). The absolute
+Goal) *(historical)*. The absolute
 30-minute deadline records `expired` with `PLAN_APPROVAL_TIMEOUT`. Abort, host
 restart, sidecar restart, or persistence failure records `interrupted`. Before
 serving RPC after startup, the host transactionally interrupts prior pending
@@ -1422,16 +1422,16 @@ Tool outcomes (`TOOL_DENIED`, `TOOL_TIMEOUT`, `PATH_OUTSIDE_WORKSPACE`,
    the source and its regenerate revisions unchanged
 9. Forking through a message excludes every later source row and rejects an
    unknown message without creating a child
-10. A forged `requestedMode` cannot authorize a tool against the durable mode;
+10. *(historical — D670 / ADR 0343)* A forged `requestedMode` cannot authorize a tool against the durable mode;
     Plan and Goal deny Write/Edit/plugin/unknown tools and apply permission
     prompts to Bash according to `ask`/`accept-edits`/`auto`
-11. SubmitPlan and SubmitGoal write exact Markdown bytes to a unique
+11. *(historical — D670 / ADR 0343)* SubmitPlan and SubmitGoal write exact Markdown bytes to a unique
     `.pi/plan/*.md` or `.pi/goal/*.md` file with
     hash/size and structured title/question fields; only matching
     approve/reject responses can resolve the live `plan_approvals` row, and a
     submit tool run against the other kind fails with `PLAN_KIND_MISMATCH`
     without writing an artifact
-12. Plan and Goal expiry, abort, crash, scheduled rejection, and stale responses
+12. *(historical — D670 / ADR 0343)* Plan and Goal expiry, abort, crash, scheduled rejection, and stale responses
     produce the documented durable statuses and events
 13. Bash validates the pinned shell ID/dialect, streams stdout/stderr, enforces
     the 60s default/bounded override, and shuts down the complete process tree
@@ -1442,9 +1442,9 @@ Agent mode advertises on-demand ScheduledTaskList, ScheduledTaskCreate,
 ScheduledTaskUpdate and ScheduledTaskDelete tools. They run through
 `tools.execute`, including existing permissions and audit records, and reuse
 the scheduled RPC domain handlers. List is low risk; mutations require normal
-approval in Ask/Accept Edits. Plan/Goal deny all four even under Auto.
+approval in Ask/Accept Edits. *(Historical: Plan/Goal denied all four even under Auto — removed with contract modes.)*
 
-The Host rechecks durable session mode and derives project scope from the
+The Host rechecks durable session configuration and derives project scope from the
 calling session, never the foreground workspace or model-supplied paths.
 Create binds that scope; list filters it; update/delete require matching scope.
 Unknown fields, invalid cadence, empty title/prompt, invalid time and invalid

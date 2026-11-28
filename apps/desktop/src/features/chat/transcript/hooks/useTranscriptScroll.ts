@@ -66,7 +66,6 @@ type UseTranscriptScrollOptions = {
   isRunning: boolean;
   pendingPermission?: PendingPermission;
   askPending: boolean;
-  approvalPending: boolean;
   planningState?: PlanningState;
   paneVisible: boolean;
   searchTarget: TranscriptSearchTarget | null;
@@ -87,7 +86,6 @@ export function useTranscriptScroll({
   isRunning,
   pendingPermission,
   askPending,
-  approvalPending,
   planningState,
   paneVisible,
   searchTarget,
@@ -720,7 +718,6 @@ export function useTranscriptScroll({
     isRunning,
     pendingPermission?.requestId,
     askPending,
-    approvalPending,
     planningState,
     scheduleFollowScroll,
   ]);

@@ -1,5 +1,7 @@
 # 04. Data Storage (Schema v23)
 
+> **Supersession note (D670 / ADR 0343):** Plan and Goal are removed as modes, tools, approval workflows, settings, and product entry points. Schema v25 renames `sessions.mode` to `agent_id` (plan/goal/chat migrate to ordinary agent sessions) and scheduled `mode`/`operatingMode` to `agentId`; `plan_approvals` tables remain inert for non-destructive upgrade and no user artifact files are deleted. The mode / contract-mode / approval write paths below are the pre-removal historical record.
+
 ## 0. Ownership decision
 
 **Rust host-core owns SQLite exclusively (D002), and the transcript file
@@ -631,7 +633,7 @@ CREATE INDEX idx_session_import_origins_plugin
   row while retaining the exact `project_id`, provider/model, mode, thinking,
   and permission configuration. No parent/child column is stored: the result
   is an independent session, not a durable navigation tree.
-- `mode` is the authoritative operating mode. `plan` and `goal` mean the same pi
+- `mode` is the authoritative operating mode *(historical — v25 renames to `agent_id`; see banner)*. `plan` and `goal` mean the same pi
   Agent is negotiating a contract of that kind; neither ever selects another
   runtime. A live `pending` row
   in `plan_approvals` projects `awaiting_approval`; `execution_state` values
@@ -643,8 +645,8 @@ CREATE INDEX idx_session_import_origins_plugin
   returns live planning to editable state. The renderer may retain the latest
   proposal/execution snapshot per session only for its current lifetime from
   live Host events; `plans.pending` rehydrates only pending rows.
-- New sessions default to `agent`. Imported legacy `chat` values are normalized
-  to `plan`; forked sessions copy the durable mode but never copy pending,
+- New sessions default to `agent` *(historical default; current: primary Agent via `agent_id`, builtin `agent`)*. Imported legacy `chat` values were normalized
+  to `plan` *(pre-v25 record)*; forked sessions copy the durable mode but never copy pending,
   queued, or running approval rows.
 - A message-scoped fork copies only the canonical prefix through the selected
   message. Assistant Edit uses that child and records the original/edited
@@ -680,7 +682,7 @@ CREATE INDEX idx_turns_session ON turns(session_id, started_at DESC);
 CREATE INDEX idx_turns_ended_at ON turns(ended_at DESC);
 ```
 
-### 4.6a plan_approvals — immutable checkpoint and execution fields (schema v11)
+### 4.6a plan_approvals — immutable checkpoint and execution fields (schema v11) *(historical — tables inert since D670 / ADR 0343)*
 
 The host writes each submitted Markdown snapshot to a new unique file under the
 proposal kind's directory: `<workspaceRoot>/.pi/plan/` for a plan and
@@ -1294,13 +1296,13 @@ controller are reused with a task-draft configuration callback. Both manual and
 automatic runs apply the saved level. Missing or cleared levels retain the
 legacy `off` behavior; no database migration is required.
 
-Scheduled task `config_json.mode` is a durable operating-mode value. There is
+Scheduled task `config_json.mode` was a durable operating-mode value *(historical — v25 migrates scheduled `mode`/`operatingMode` to `agentId`)*. There is
 intentionally no physical `scheduled_tasks.mode` column. The v7→v8
 and v9/v10→v11 migration paths map legacy `chat` values to `plan`; new scheduled
 tasks default to `agent`, and create/update/import normalize the same values.
 The top-level wire `ScheduledTask.mode` is only a normalized projection of this
 JSON value.
-A scheduled or unattended run whose mode is a contract mode (Plan or Goal) is
+A scheduled or unattended run whose mode was a contract mode (Plan or Goal) was *(historical — Plan/Goal removed; no contract-mode runs exist)*
 explicitly rejected before provider work, `.pi/<kind>/*.md` creation, approval,
 or queue insertion with `PLAN_REQUIRES_INTERACTIVE_SESSION` — one shared code
 for both kinds. It cannot display an approval card or auto-approve a proposal in
@@ -1421,8 +1423,8 @@ is the source of truth, the index is derived and self-healing.
 | context checkpoint (`session.appendCompaction`) | append typed checkpoint line after its referenced message boundary | — (checkpoint is not searchable transcript content) |
 | tool succeeded (Write/Edit) | — | upsert `artifacts` + `audit_log` row, same tx as result persistence |
 | turn terminal via `session.endTurn` | `completed`/`error`: remove the in-flight checkpoint only when its id is already indexed; otherwise leave it for the outbox or boot (D327). `recoverInflight`: append the leftover as `complete` when the turn is `completed`, otherwise as `aborted`, when its final row never landed | update `turns`; for completed/error insert one notification and prune to 200 in the same tx; aborted inserts none; a promoted checkpoint gets an index row under the turn |
-| plan/goal submission | host writes the exact Markdown bytes to a new unique `<workspaceRoot>/.pi/<kind>/*.md` file | insert one `plan_approvals(pending)` row with the kind, structured title/question, artifact path/hash/size, and expiry before emitting the approval request |
-| plan/goal approval | verify the immutable artifact path/hash/size | atomically resolve `plan_approvals`, update `sessions.mode` and explicit `permission_mode`, and set `execution_state = 'queued'`; reject/expiry stay in the contract mode |
+| plan/goal submission *(historical — removed)* | host writes the exact Markdown bytes to a new unique `<workspaceRoot>/.pi/<kind>/*.md` file | insert one `plan_approvals(pending)` row with the kind, structured title/question, artifact path/hash/size, and expiry before emitting the approval request |
+| plan/goal approval *(historical — removed)* | verify the immutable artifact path/hash/size | atomically resolve `plan_approvals`, update `sessions.mode` and explicit `permission_mode`, and set `execution_state = 'queued'`; reject/expiry stay in the contract mode |
 | transcript truncate / retry / edit (`session.truncateFrom`) | host-owned suffix cut: abort leftover running turn, archive discarded regenerate tail, atomic prefix rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx via `replace_messages`: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; drop inflight checkpoint |
 | message delete / unanswered smart Stop (`session.replaceMessages`) | atomic transcript rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; smart Stop keeps its structured composer snapshot only in renderer memory |
 
@@ -1675,7 +1677,7 @@ schema field. Host settings reads normalize a missing, malformed, or
 out-of-range value to 600, and settings writes validate the integer range of
 1–1,000,000. Existing databases therefore gain the default lazily without a
 destructive migration or a second settings store.
-- Plan and Goal artifacts are never reconstructed from transcript content. On
+- Plan and Goal artifacts are never reconstructed from transcript content *(historical — D670 / ADR 0343)*. On
   startup,
   one transaction marks every `pending` approval and every `queued` or
   `running` execution state in `plan_approvals` as `interrupted`; associated
@@ -1778,15 +1780,15 @@ columns for anything the host filters, joins, sums, or indexes.
     defaulting to `plan`, and malformed app settings/scheduled config,
     invalid modes, or invalid default shells fail closed with the pre-migration
     schema intact
-17. SubmitPlan and SubmitGoal write exact Markdown bytes to a unique
+17. *(historical — D670 / ADR 0343)* SubmitPlan and SubmitGoal write exact Markdown bytes to a unique
     `.pi/plan/*.md` or `.pi/goal/*.md` file
     with SHA-256 and size; title/question stay structured and renderer reload
     retains only the pending row and original absolute deadline
-18. Full process restart marks pending/queued/running approval rows interrupted,
+18. *(historical — D670 / ADR 0343)* Full process restart marks pending/queued/running approval rows interrupted,
     aborts associated turns, performs no replay, keeps pending sessions in their
     contract mode,
     keeps already-approved interrupted sessions Agent, and rejects stale responses
-19. A scheduled or unattended Plan **or Goal** run fails before provider/artifact/
+19. *(historical — D670 / ADR 0343)* A scheduled or unattended Plan **or Goal** run fails before provider/artifact/
     queue work with `PLAN_REQUIRES_INTERACTIVE_SESSION`; no background path
     auto-approves either kind
 20. Schema v14 plugin imports have host-generated session ids, one origin row per

@@ -116,11 +116,11 @@ const explorer: SubagentDefinition = {
   source: "builtin",
 };
 
-function createRuntime(mode: "agent" | "plan" = "agent") {
+function createRuntime(agentId: string = "agent") {
   return new DesktopAgentRuntime({
     host: { call: vi.fn(), onNotification: vi.fn(() => () => {}) } as never,
     sessionId: "session-1",
-    mode,
+    agentId,
     turnId: "parent-turn",
     provider,
     commandShell,
@@ -203,22 +203,27 @@ describe("TaskSteer registration", () => {
     }
   });
 
-  it("is rejected in Plan mode without execution", async () => {
-    const runtime = createRuntime("plan");
-    try {
-      // The declaration stays visible for conversation compatibility...
-      expect(() => tool(runtime, "TaskSteer")).not.toThrow();
-      // ...but the call is rejected before it reaches any delegation.
-      await expect(
-        tool(runtime, "TaskSteer").execute("steer-1", {
+  it("reaches delegation validation for every primary Agent identity", async () => {
+    // No contract mode rejects steering: legacy plan normalizes onto the
+    // ordinary Agent and a user-owned id passes through. An unknown id is a
+    // tool-error receipt, and nothing is spawned, resumed, or stopped.
+    for (const agentId of ["agent", "plan", "custom-reviewer"] as const) {
+      const runtime = createRuntime(agentId);
+      try {
+        // The declaration stays visible for conversation compatibility...
+        expect(() => tool(runtime, "TaskSteer")).not.toThrow();
+        // ...and the call reaches delegation validation instead of a
+        // contract-mode rejection.
+        const receipt = await tool(runtime, "TaskSteer").execute("steer-1", {
           delegationId: "whatever",
           message: "hi",
-        }),
-      ).rejects.toThrow(/plan mode/);
-      expect(subagentRuns.calls).toHaveLength(0);
-      expect(subagentRuns.steered).toHaveLength(0);
-    } finally {
-      await runtime.dispose();
+        });
+        expect(errorText(receipt)).toContain("whatever");
+        expect(subagentRuns.calls).toHaveLength(0);
+        expect(subagentRuns.steered).toHaveLength(0);
+      } finally {
+        await runtime.dispose();
+      }
     }
   });
 });

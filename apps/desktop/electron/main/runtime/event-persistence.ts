@@ -12,11 +12,6 @@ export type EventPersistenceDependencies = {
   activeTurns: Map<string, string>;
   activeToolCalls: Map<string, any>;
   activeToolCallKey: (sessionId: string, toolCallId: string) => string;
-  approvedExecutionIdsBySession: Map<string, string>;
-  approvedExecutionTurns: Map<string, any>;
-  pendingExecutionFinishes: Map<string, any>;
-  planSubmissionTurnIds: Set<string>;
-  planSubmissionTurnKey: (sessionId: string, turnId: string) => string;
   inflightCheckpointer: InflightCheckpointer;
   persistenceOutbox: PersistenceOutbox;
   addActiveTurnUsage: (sessionId: string, usage: any) => void;
@@ -28,7 +23,6 @@ export type EventPersistenceDependencies = {
    * returning early does not stop this function from running.
    */
   isStaleTerminalEvent: (envelope: AgentEventEnvelope) => boolean;
-  finishApprovedExecution: (...args: any[]) => Promise<void>;
   emitAgentEvent: (envelope: AgentEventEnvelope) => void;
 };
 
@@ -38,18 +32,12 @@ export function createEventPersistence({
   activeTurns,
   activeToolCalls,
   activeToolCallKey,
-  approvedExecutionIdsBySession,
-  approvedExecutionTurns,
-  pendingExecutionFinishes,
-  planSubmissionTurnIds,
-  planSubmissionTurnKey,
   inflightCheckpointer,
   persistenceOutbox,
   addActiveTurnUsage,
   logger,
   finishTurn,
   isStaleTerminalEvent,
-  finishApprovedExecution,
   emitAgentEvent,
 }: EventPersistenceDependencies): {
   subagentTagged: (message: UiMessage, envelope: AgentEventEnvelope) => UiMessage;
@@ -92,26 +80,6 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     }
   }
 
-  const executionId = (() => {
-    const candidate = approvedExecutionIdsBySession.get(envelope.sessionId);
-    if (!candidate) return undefined;
-    if (pendingExecutionFinishes.get(candidate)?.status === "interrupted") {
-      return undefined;
-    }
-    const executionTurn = approvedExecutionTurns.get(candidate);
-    return executionTurn?.turnId === (envelope.turnId || turnId)
-      ? candidate
-      : undefined;
-  })();
-  if (
-    event.type === "planning_state" &&
-    event.state === "awaiting_approval" &&
-    (envelope.turnId || turnId)
-  ) {
-    planSubmissionTurnIds.add(
-      planSubmissionTurnKey(envelope.sessionId, envelope.turnId || turnId!),
-    );
-  }
   if (
     event.type === "message_start" &&
     event.message.role === "assistant" &&
@@ -145,14 +113,6 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
       turnId: envelope.turnId ?? turnId,
       ...toolCallLineage(envelope),
     });
-    if (
-      (event.toolName === "SubmitPlan" || event.toolName === "SubmitGoal") &&
-      (envelope.turnId || turnId)
-    ) {
-      planSubmissionTurnIds.add(
-        planSubmissionTurnKey(envelope.sessionId, envelope.turnId || turnId!),
-      );
-    }
   }
   if (event.type === "error") {
     // Async provider failures must close the durable turn / scheduled run the
@@ -176,13 +136,7 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
       event.error.code,
       { turnId: envelope.turnId ?? "" },
     );
-    trackWrite(turnFinalization
-      .then(() =>
-        executionId
-          ? finishApprovedExecution(executionId, "interrupted", event.error.code)
-          : undefined,
-      )
-      .catch((error: unknown) => {
+    trackWrite(turnFinalization.catch((error: unknown) => {
         logger.app("persistence", "warn", "turn finalization failed", {
           sessionId: envelope.sessionId,
           data: String(error),
@@ -200,11 +154,7 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     // The finalizer's promise can reject — its body attempts the durable end and
     // its release handler no longer swallows a throwing body — so the chain is
     // observed even when no approved execution follows this turn.
-    trackWrite(turnFinalization
-      .then(() =>
-        executionId ? finishApprovedExecution(executionId, "completed") : undefined,
-      )
-      .catch((error: unknown) => {
+    trackWrite(turnFinalization.catch((error: unknown) => {
         logger.app("persistence", "warn", "turn finalization failed", {
           sessionId: envelope.sessionId,
           data: String(error),

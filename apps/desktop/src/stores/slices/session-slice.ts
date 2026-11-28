@@ -1,20 +1,11 @@
 import i18n from "i18next";
 import type {
-  Mode,
   PendingInteractiveRequests,
-  PlanProposal,
-  ProposalKind,
   SessionDetail,
   SessionSummary,
   UiMessage,
 } from "@pi-desktop/shared";
-import { MAIN_HISTORY_SCOPE } from "@pi-desktop/shared";
-import {
-  isActivePlanExecution,
-  isPendingPlan,
-  latestPlanProposal,
-  terminalizeMissingPlan,
-} from "../../lib/plan-mode-state";
+import { BUILTIN_PRIMARY_AGENT_ID, MAIN_HISTORY_SCOPE } from "@pi-desktop/shared";
 import {
   EMPTY_SESSION_WINDOW,
   sessionIsReusableEmpty,
@@ -67,15 +58,6 @@ export type SessionSliceDependencies = StoreAccess & {
     meta: Record<string, SessionMeta>,
   ) => SessionSummary[];
   withoutRecordKey: <T>(record: Record<string, T>, key: string) => Record<string, T>;
-  sessionModeForPlanningState: (
-    state: AppState["planningStates"][string],
-    kind: ProposalKind | undefined,
-  ) => Mode;
-  openPlanArtifact: (
-    proposal: PlanProposal,
-    openWorkPanelTabForSession: AppState["openWorkPanelTabForSession"],
-    pluginViews: AppState["pluginViews"],
-  ) => void;
   rememberSessionCompactions: (
     sessionId: string,
     session:
@@ -152,25 +134,23 @@ export function createSessionSlice({
   runtime,
   decorateSessions,
   withoutRecordKey,
-  sessionModeForPlanningState,
-  openPlanArtifact,
   rememberSessionCompactions,
   commitForkedSession,
   persistSessionAndSelect,
-}: SessionSliceDependencies): Pick<
-  AppState,
-  | "refreshSessions"
-  | "restorePendingInteractive"
-  | "restorePendingPlan"
-  | "refreshPlanCheckpoints"
+ }: SessionSliceDependencies): Pick<
+   AppState,
+   | "refreshSessions"
+   | "restorePendingInteractive"
+   | "restorePendingPlan"
+  | "refreshInteractiveCards"
   | "prefetchSession"
   | "selectSession"
-  | "newSession"
-  | "forkSession"
-  | "forkAssistantMessage"
-  | "configureActiveSession"
-  | "abortSession"
-> {
+   | "newSession"
+   | "forkSession"
+   | "forkAssistantMessage"
+   | "configureActiveSession"
+   | "abortSession"
+ > {
   const pendingInteractiveRestoreGenerations = new Map<string, number>();
 
   const refreshSessionList = createRefreshCoordinator(async () => {
@@ -198,80 +178,10 @@ export function createSessionSlice({
     },
 
     restorePendingPlan: async (sessionId) => {
-      if (!sessionId) return "unavailable";
-      const generation = runtime.nextPlanSyncGeneration(sessionId);
-      try {
-        const result = await api.pendingPlans(sessionId);
-        if (generation !== runtime.planSyncGeneration(sessionId)) return "unavailable";
-        const existingCheckpoint = get().planCheckpoints[sessionId];
-        const wasPending = existingCheckpoint?.status === "pending";
-        const proposal = latestPlanProposal(result.plans, sessionId);
-        const durableMode = get().sessions.find(
-          (session) => session.id === sessionId,
-        )?.mode;
-        const nextState =
-          result.state ??
-          (proposal?.status === "pending"
-            ? "awaiting_approval"
-            : durableMode === "plan" || durableMode === "goal"
-              ? "planning"
-              : "inactive");
-        const nextKind: ProposalKind | undefined =
-          result.kind ??
-          proposal?.kind ??
-          (durableMode === "plan" || durableMode === "goal"
-            ? durableMode
-            : undefined);
-        const checkpoint =
-          proposal ??
-          (existingCheckpoint?.status === "pending" &&
-          nextState === "awaiting_approval"
-            ? existingCheckpoint
-            : terminalizeMissingPlan(existingCheckpoint, nextState));
-        const activeProposal =
-          nextState === "awaiting_approval" && isPendingPlan(checkpoint)
-            ? checkpoint
-            : undefined;
-        const executionActive = isActivePlanExecution(checkpoint);
-        const planRunSettled = Boolean(activeProposal || executionActive || wasPending);
-        set((state) => ({
-          planningStates: {
-            ...state.planningStates,
-            [sessionId]: nextState,
-          },
-          planCheckpoints: checkpoint
-            ? { ...state.planCheckpoints, [sessionId]: checkpoint }
-            : state.planCheckpoints,
-          pendingPlans: activeProposal
-            ? { ...state.pendingPlans, [sessionId]: activeProposal }
-            : withoutRecordKey(state.pendingPlans, sessionId),
-          runningSessions: planRunSettled
-            ? { ...state.runningSessions, [sessionId]: executionActive }
-            : state.runningSessions,
-          isRunning:
-            state.activeSessionId === sessionId && planRunSettled
-              ? executionActive
-              : state.isRunning,
-          sessions: state.sessions.map((session) =>
-            session.id === sessionId
-              ? {
-                  ...session,
-                  mode: sessionModeForPlanningState(nextState, nextKind),
-                }
-              : session,
-          ),
-        }));
-        if (checkpoint && activeProposal) {
-          openPlanArtifact(
-            checkpoint,
-            get().openWorkPanelTabForSession,
-            get().pluginViews,
-          );
-        }
-        return activeProposal ? "pending" : "terminal";
-      } catch {
-        return "unavailable";
-      }
+      // Plan/Goal checkpoints were removed: there is no pending proposal to
+      // restore, so every session reads as settled. The entry point stays so
+      // existing callers keep compiling while they migrate off it.
+      return sessionId ? "terminal" : "unavailable";
     },
 
     /**
@@ -360,13 +270,12 @@ export function createSessionSlice({
       });
     },
 
-    refreshPlanCheckpoints: async () => {
+    refreshInteractiveCards: async () => {
       const sessionIds = get().sessions.map((session) => session.id);
       await Promise.allSettled(
         sessionIds.map(async (sessionId) => {
-          await get().restorePendingPlan(sessionId);
           // A sidecar restart or reload is when a forgotten card has to come
-          // back, so both reads run in the same per-session batch.
+          // back.
           await get().restorePendingInteractive(sessionId);
         }),
       );
@@ -604,7 +513,6 @@ export function createSessionSlice({
           runtime.liveSessionTranscripts.delete(id);
         }
         rememberSessionCompactions(id, detail.session);
-        void get().restorePendingPlan(id);
         // Opening a session is where its unanswered cards become visible again
         // after a renderer reload; the live stream only re-delivers new ones.
         void get().restorePendingInteractive(id);
@@ -612,8 +520,7 @@ export function createSessionSlice({
         if (
           selected &&
           sessionAllows(selected, "canConfigureModel") &&
-          sessionNeedsModelPin(selected) &&
-          get().pendingPlans[id]?.status !== "pending"
+          sessionNeedsModelPin(selected)
         ) {
           const pin = pinnedSessionModelBinding({
             session: selected,
@@ -632,14 +539,14 @@ export function createSessionSlice({
             }));
             if (get().activeSessionId === id) {
               void get().configureActiveSession({
-                mode: selected.mode,
+                agentId: selected.agentId,
                 providerId: pin.providerId,
                 modelId: pin.modelId,
                 thinkingLevel: selected.thinkingLevel,
               });
             } else {
               void api.configureSession(id, {
-                mode: selected.mode,
+                agentId: selected.agentId,
                 providerId: pin.providerId,
                 modelId: pin.modelId,
               });
@@ -824,6 +731,7 @@ export function createSessionSlice({
       if (!sessionId) {
         set((state) => ({
           draftConfiguration: {
+            agentId: config.agentId ?? get().settings?.defaultAgentId ?? BUILTIN_PRIMARY_AGENT_ID,
             mode: config.mode,
             thinkingLevel: config.thinkingLevel,
             providerId:
@@ -836,7 +744,6 @@ export function createSessionSlice({
         return;
       }
       if (!sessionAllows(get().sessions.find((session) => session.id === sessionId), "canConfigureModel")) return;
-      if (get().pendingPlans[sessionId]?.status === "pending") return;
       if (
         get().runningSessions[sessionId] ||
         runtime.sessionConfigurationFlushes.has(sessionId)
@@ -873,10 +780,6 @@ export function createSessionSlice({
               }
             : session,
         ),
-        planningStates: {
-          ...state.planningStates,
-          [sessionId]: result.session.mode === "plan" ? "planning" : "inactive",
-        },
       }));
     },
 

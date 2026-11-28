@@ -14,6 +14,7 @@ function session(id: string): SessionSummary {
     id,
     title: id,
     messageCount: 1,
+    agentId: "agent",
     mode: "agent",
     thinkingLevel: "off",
     permissionMode: "inherit",

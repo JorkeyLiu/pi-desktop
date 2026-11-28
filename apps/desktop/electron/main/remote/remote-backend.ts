@@ -18,8 +18,6 @@ import type {
   AgentStatus,
   AgentStopResponse,
   AskToolResolution,
-  PlanResolutionResult,
-  PlanResolveRequest,
   QueuedTurnSummary,
   RacpApprovalResult,
   RacpRequestContext,
@@ -88,8 +86,6 @@ const HANDLED_CHANNELS: ReadonlySet<string> = new Set([
   IPC.invoke.sessionDelete,
   IPC.invoke.toolResolvePermission,
   IPC.invoke.askToolResolve,
-  IPC.invoke.plansResolve,
-  IPC.invoke.plansPending,
   IPC.invoke.fsList,
   IPC.invoke.fsRead,
   IPC.invoke.workspaceDiff,
@@ -241,7 +237,6 @@ export function createRemoteBackend(options: RemoteBackendOptions): RemoteBacken
           isRunning: session.status === "running",
           ...(session.activeTurnId ? { currentTurnId: session.activeTurnId } : {}),
           pendingToolConfirmations: session.status === "waiting_permission" ? 1 : 0,
-          planningState: session.planningState,
         };
         return { status };
       }
@@ -352,52 +347,6 @@ export function createRemoteBackend(options: RemoteBackendOptions): RemoteBacken
         });
         return { ok: true };
       }
-      case IPC.invoke.plansResolve: {
-        const resolution = args[0] as PlanResolveRequest;
-        const result = await client.request<RacpApprovalResult>("approval/respond", {
-          approvalId: resolution.proposalId,
-          // Contract decisions ("approve"/"reject") equal the plan actions.
-          decision: resolution.action,
-          ...(resolution.action === "approve"
-            ? { permissionMode: resolution.targetPermissionMode }
-            : {}),
-          context: context(),
-        });
-        // The authoritative proposal and planning state arrive on the following
-        // `session.changed` event, which the event bridge forwards; this return
-        // value only dismisses the card optimistically without throwing.
-        const now = new Date().toISOString();
-        return {
-          ok: result.status === "resolved",
-          proposal: {
-            id: resolution.proposalId,
-            sessionId: resolution.sessionId,
-            turnId: resolution.turnId,
-            toolCallId: resolution.toolCallId,
-            kind: "plan",
-            title: "",
-            markdown: "",
-            // `plan` is the host's persisted-Markdown alias of `markdown`; empty
-            // is fine — the authoritative snapshot arrives on the follow-up
-            // `session.changed` event and replaces this placeholder.
-            plan: "",
-            question: "",
-            version: resolution.version ?? 1,
-            status: resolution.action === "approve" ? "approved" : "rejected",
-            createdAt: now,
-            updatedAt: now,
-          },
-          state: "inactive",
-          action: resolution.action,
-          ...(resolution.action === "approve"
-            ? { targetPermissionMode: resolution.targetPermissionMode }
-            : {}),
-        } satisfies PlanResolutionResult;
-      }
-      case IPC.invoke.plansPending:
-        // Pending plan cards are restored from the attach snapshot's approvals by
-        // the event bridge, so this on-demand fetch stays empty for remote hosts.
-        return { plans: [] };
       default:
         throw Object.assign(new Error(`remote backend has no handler for ${channel}`), {
           errorCode: ErrorCodes.INTERNAL,

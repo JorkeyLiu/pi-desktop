@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { portalToBody } from "../../lib/portal-visibility";
 import { useTranslation } from "react-i18next";
 import type { ProjectWorkspace, SessionCollaborationSummary, SessionReference } from "@pi-desktop/shared";
+import { BUILTIN_PRIMARY_AGENT_ID, normalizeAgentId } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
 import { IconArrowUpRight, IconBranch, IconClock, IconFolder } from "../../components/icons";
 import { observeSessionCollaboration } from "./session-collaboration-reader";
@@ -96,11 +97,10 @@ export function SessionHoverCard({
     return () => observer.disconnect();
   }, [target]);
 
-  const modeKey = session.mode === "plan" ? "chat.modePlan"
-    : session.mode === "goal" ? "chat.modeGoal"
-      : session.permissionMode === "auto" ? "chat.permissionAuto"
-        : session.permissionMode === "accept-edits" ? "chat.permissionAcceptEdits"
-          : session.permissionMode === "ask" ? "chat.permissionAsk" : "chat.modeAgent";
+  const agentId = normalizeAgentId(session.agentId);
+  const agentLabel = agentId === BUILTIN_PRIMARY_AGENT_ID
+    ? t("primaryAgent.builtinName")
+    : agentId;
   const result = summary ? currentCollaborationResult(summary) : undefined;
   const modelLabel = summary?.modelName || summary?.providerName;
   const timestamp = (value: string | undefined) => formatSessionTimestamp(value, i18n.language);
@@ -143,7 +143,7 @@ export function SessionHoverCard({
             {t("sessionCollaboration.sessionTask")}
           </span>
         ) : null}
-        <span className="sidebar-session-hover-card-tag sidebar-session-hover-card-tag-accent">{t(modeKey)}</span>
+        <span className="sidebar-session-hover-card-tag sidebar-session-hover-card-tag-accent">{agentLabel}</span>
         <span className="sidebar-session-hover-card-status" data-status={readState === "ready" ? summary?.status : readState}>
           {readState === "ready" && summary
             ? t(collaborationStatusKey(summary.status))
