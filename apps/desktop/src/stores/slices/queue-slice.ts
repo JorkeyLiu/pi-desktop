@@ -200,10 +200,22 @@ export function createQueueSlice({
     );
     message.steering = true;
     runtime.insertOptimisticUserMessage(sessionId, message);
+    // Carry the send-time model selection into the running turn: the user
+    // switched models mid-turn, so the turn's next provider request answers
+    // with the newly selected binding. Queue rows and queue configuration
+    // are untouched; only the steer itself carries this snapshot.
+    const steerSession = get().sessions.find((row) => row.id === sessionId);
+    const steerSelection = steerSession?.providerId && steerSession?.modelId
+      ? {
+        providerId: steerSession.providerId, modelId: steerSession.modelId,
+        thinkingLevel: steerSession.thinkingLevel,
+      }
+      : undefined;
     try {
       await api.steer({
         sessionId, expectedTurnId, content, messageId: message.id,
         attachments: draft ? promptAttachmentsFromDraft(draft.fileReferences) : [],
+        ...(steerSelection ? { modelSelection: steerSelection } : {}),
       });
       return "accepted";
     } catch (error) {

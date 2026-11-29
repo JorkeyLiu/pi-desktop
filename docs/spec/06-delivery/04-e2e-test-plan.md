@@ -422,6 +422,35 @@
   staging/paste path is covered by `pnpm test:e2e:composer-paste`. The
   full Electron send/steer/restart driver remains documented and pending.
 
+### E2E-CHAT-switch-and-steer-binding
+
+- **Preconditions:** Isolated desktop profile and data directory; two local
+OpenAI-compatible HTTP fixtures (providers A and B) that record each
+request's model identity; the session persisted on A with send-while-running
+in immediate mode; no live or paid provider.
+- **Steps:** 1) Send one prompt and confirm the first request reaches
+fixture A. 2) While that turn still runs, switch the session model to B and
+send immediately (ordinary send, not the explicit queue path); confirm the
+steer is accepted into the same turn id, the next request reaches fixture B
+with B's auth/transport/thinking binding, and no Host queue row is created.
+3) Steer twice before the next request boundary (B then back to A) and
+confirm the next request reaches A: the latest steer before the boundary
+wins while dispatched requests keep their original binding. 4) Take the
+explicit queue path instead and confirm the queued message waits for the
+next turn under the persisted selection.
+- **Expected:** The first request keeps A's binding; every naturally
+occurring provider request after an immediate steer uses the selection the
+steer carried. Queue configuration is untouched by steers. A failed binding
+resolution refuses the steer outright: nothing reaches the running turn,
+the renderer reports the reason and keeps the draft.
+- **Specs linked**: `04-ux/09-interaction-patterns.md`,
+`03-runtime/02-agent-runtime.md`, `03-runtime/01-ipc-protocol.md`.
+- **Acceptance**: D (steering), E (provider requests)
+- **Status**: Documented and pending. The request-boundary switch is covered
+without Electron by the `steer model binding` block in
+`packages/agent-runtime/src/runtime.test.ts`; the full Electron
+switch/send/queue driver awaits a runnable UI harness.
+
 ### E2E-WORKTREE-isolated-session-lifecycle
 
 - **Preconditions:** Isolated desktop profile and data directory, git 2.29+, a

@@ -989,8 +989,12 @@ it cannot be dragged or resized, and it never reaches the platform titlebar.
   own session and a concise error is shown. New text typed after submission
   takes precedence over restoration. The running turn is not marked failed.
 - File/image chips use the existing attachment checks and the active model's
-  capability. Queued configuration changes apply to the next ordinary turn;
-  steering keeps the current configuration and sends slash-prefixed text
+  capability. Queued configuration changes apply to the next ordinary turn. A
+  steer carries the send-time model selection into the running turn: when it
+  differs from the persisted session, the turn's next provider request answers
+  with the newly selected provider/model/thinking binding in the same turn,
+  while the explicit queue path and the queued next turn still follow the
+  persisted selection. Steering sends slash-prefixed text
   literally, without dispatching local mode or extension commands.
 - Stop retains all accepted steering input as history. Smart Stop does not
   remove the latest steering row or restore the original prompt over it,

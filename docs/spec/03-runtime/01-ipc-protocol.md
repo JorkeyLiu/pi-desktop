@@ -258,6 +258,17 @@ type AgentSteerRequest = {
  content: string;
  messageId?: string;
  attachments?: AgentPromptAttachment[];
+ /**
+  * Renderer-observed model selection at send time. Main resolves a changed
+  * selection to a full provider binding and delivers it with the steer, so
+  * the running turn's next provider request uses it. Absent or unchanged
+  * keeps the running binding; it never creates Host queue rows.
+  */
+ modelSelection?: {
+  providerId?: string;
+  modelId?: string;
+  thinkingLevel?: SessionThinkingLevel;
+ };
 };
 ```
 
@@ -270,9 +281,17 @@ fails with `TURN_NOT_FOUND`; it never falls back to starting or queueing a turn.
 An empty payload fails with `INVALID_ARGUMENT`.
 
 The internal `agent.steeringContext` and `agent.steer` methods use only an
-existing runtime. They do not run launch configuration, `runtimeFor`, or
-`session.beginTurn`. Steering cannot change the active model, permission mode,
-workspace, or approved execution. Slash text is literal input on this channel.
+existing runtime. They do not run `runtimeFor` or `session.beginTurn`.
+Steering cannot change permission mode, workspace, or approved execution.
+When the request carries a changed `modelSelection`, main resolves it through
+the normal launch path (refreshing vendor-auth bindings as a launch does) and
+attaches the resulting `provider` binding and `thinkingLevel` to the
+sidecar `agent.steer` call; the running turn adopts them at its next
+provider-request boundary. Resolution failure refuses this steer with
+`MODEL_NOT_CONFIGURED` before the sidecar takes the message: nothing is
+injected into the running turn, the renderer shows the reason and keeps
+the draft, and no queue row is created. Slash text is literal input on this
+channel.
 
 Accepted input is echoed as ordinary user message events with the current
 `turnId`, main-prepared attachment refs, and `UiMessage.steering: true`. This

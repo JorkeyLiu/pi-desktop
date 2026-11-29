@@ -16,6 +16,7 @@ import {
   type RuntimePrompt,
   type RuntimePromptAttachment,
   type RuntimeProviderConfig,
+  type SteerModelBinding,
 } from "./runtime.js";
 import type { PluginSkillDef } from "./plugin-skills-prompt.js";
 import type { SessionMessageOrigin, TrustedExtensionSpec } from "@pi-desktop/shared";
@@ -527,10 +528,29 @@ async function handle(method: string, params: any): Promise<unknown> {
       }
       const expectedTurnId = String(params.expectedTurnId ?? "");
       if (method === "agent.steeringContext") return runtime.steeringContext(expectedTurnId);
+      const providerInput = params.provider as RuntimeProviderConfig | undefined;
+      let steerBinding: SteerModelBinding | undefined;
+      // A steer may carry the send-time model selection resolved by Electron
+      // main. A malformed binding never blocks the steer itself: it is
+      // ignored and the running binding stays.
+      if (providerInput && typeof providerInput.modelId === "string" && providerInput.modelId.length > 0) {
+        steerBinding = {
+          provider: withVendorAuth(String(params.sessionId ?? ""), {
+            ...providerInput,
+            supportsReasoning: providerInput.supportsReasoning === true,
+            supportedThinkingLevels: normalizeSupportedThinkingLevels(
+              providerInput.supportedThinkingLevels,
+              providerInput.supportsReasoning === true,
+            ),
+          }),
+          thinkingLevel: normalizeThinkingLevel(params.thinkingLevel),
+        };
+      }
       return runtime.steer(
         { text: String(params.content ?? ""), attachments: params.attachments, mcpServerIds: parseMcpServerIds(params.mcpServerIds), mcpToolNames: parseMcpToolNames(params.mcpToolNames) },
         expectedTurnId,
         params.message,
+        steerBinding,
       );
     }
     case "agent.compact": {

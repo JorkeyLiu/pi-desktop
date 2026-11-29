@@ -101,6 +101,17 @@ from pi's steering queue so it cannot execute independently on a later turn.
 An ordinary follow-up stays in the separate Host-owned FIFO until durable turn
 finalization. A steering failure must not terminate the active run.
 
+  A steer may carry the send-time model selection resolved by Electron main
+  into a full provider binding (provider/model/auth/transport/thinking). The
+  runtime adopts it at the next provider-request boundary (`prepareRequest`):
+  the in-flight request keeps its binding, the returned model persists in the
+  loop config for the rest of the turn, and the runtime fields and agent state
+  move to the same binding a steering continuation would start from. Multiple
+  steers collapse to the latest selection at the request boundary, so the
+  latest steer before the boundary wins; dispatched requests keep per-request
+  attribution. The pending binding clears when the turn settles, aborts, or
+  disposes, so it never leaks into the next turn.
+
 ### 4.1 Session title generation
 
 When the first prompt is sent in an ordinary local session whose title is still

@@ -393,6 +393,16 @@ export type RuntimePrompt = {
 };
 
 /**
+ * Model binding a steer carries into the running turn. Electron main resolves
+ * it from the renderer's send-time selection; the runtime adopts it at the
+ * next provider-request boundary of the same durable turn.
+ */
+export type SteerModelBinding = {
+  provider: RuntimeProviderConfig;
+  thinkingLevel: SessionThinkingLevel;
+};
+
+/**
  * The user's own words plus one quoted block per referenced conversation. The
  * visible prompt is never rewritten: references are additive, and the model
  * must receive this text — a reference accounted for by compaction but absent
@@ -2045,6 +2055,14 @@ export class DesktopAgentRuntime {
   private steeringContinuation = false;
   private steeringWaitAbort?: AbortController;
   private pendingSteering = new Map<AgentMessage, { id: string; toolNames: string[] }>();
+  /**
+   * Model binding a steer carried into the running turn. Applied once at the
+   * next provider-request boundary (`prepareRequest`): the in-flight request
+   * keeps its original binding, and the latest steer before the boundary wins.
+   * Cleared when the turn settles, aborts, or disposes so it never leaks into
+   * the next turn.
+   */
+  private pendingSteerBinding?: SteerModelBinding;
   private pendingOverflow = false;
   private overflowRecoveryAttempted = false;
   private overflowRecoveryInProgress = false;
@@ -2143,7 +2161,6 @@ export class DesktopAgentRuntime {
     this.model = model;
     const models = createProviderModels(this.provider, model);
     this.models = models;
-    const runtimeApiKey = providerRequestKey(this.provider);
 
     this.transcriptHistory = [...(opts.history ?? [])];
     this.fullEntries = this.historyToEntries(this.transcriptHistory);
@@ -2339,7 +2356,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       },
       // A vendor account has no long-lived key. Leaving it unset keeps pi-ai
       // from overriding the auth the provider just resolved for this request.
-      getApiKey: async () => runtimeApiKey || undefined,
+      getApiKey: async () => providerRequestKey(this.provider) || undefined,
       // The provider's rule that a tool-call id is unique is enforced here, on
       // the last view before the wire: the request is the only place it can be
       // guaranteed for both a rebuilt context and one that grew in this process.
@@ -2353,7 +2370,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           convertToLlm(this.dropDuplicateToolCalls(messages)), this.reasoningReplayIdentity(),
         );
       },
-      prepareRequest: ({ context }) => this.prepareToolDeclarations(context),
+      prepareRequest: ({ context }) => this.prepareRequestUpdate(context),
       prepareNextTurnWithContext: (context, signal) =>
         this.prepareNextTurn(context, signal),
       afterToolCall: async (context) => this.afterToolCall(context),
@@ -2486,6 +2503,58 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       this.agent.state.messages.push(message);
     }
     return { context: { ...context, messages, tools } };
+  }
+
+  /**
+   * Per-request update immediately before a conversational provider request.
+   * Tool declarations ride every request as before; a steer-carried model
+   * binding is adopted here, at the request boundary, so the in-flight
+   * request is untouched and the latest steer before the boundary wins. The
+   * returned model persists in pi-agent-core's loop config for the rest of
+   * the turn, and `applySteerBinding` keeps the runtime fields and agent
+   * state on the same binding a steering continuation would start from.
+   */
+  private prepareRequestUpdate(context: AgentContext): AgentLoopTurnUpdate {
+    const base = this.prepareToolDeclarations(context);
+    const pending = this.pendingSteerBinding;
+    if (!pending) return base;
+    this.pendingSteerBinding = undefined;
+    this.applySteerBinding(pending.provider, pending.thinkingLevel);
+    return {
+      ...base,
+      model: this.model,
+      thinkingLevel: agentThinkingLevel(this.thinkingLevel),
+    };
+  }
+
+  /**
+   * Adopt a steered provider/model/auth/transport/thinking binding mid-turn.
+   * Mirrors construction: the thinking intent folds into the provider row,
+   * then the pi-ai model and registry are rebuilt so the next request signs
+   * and streams with the new binding end to end.
+   */
+  private applySteerBinding(
+    provider: RuntimeProviderConfig,
+    thinkingLevel: SessionThinkingLevel,
+  ): void {
+    this.provider = provider;
+    const thinkingIntent = resolveThinkingIntent(provider, thinkingLevel);
+    this.thinkingLevel = thinkingIntent.level;
+    if (thinkingIntent.modelConfig !== provider.modelConfig) {
+      const thinkingCapabilities = capabilitiesFromModelConfig(
+        thinkingIntent.modelConfig,
+      );
+      this.provider = {
+        ...provider,
+        modelConfig: thinkingIntent.modelConfig,
+        supportsReasoning: thinkingCapabilities.supportsReasoning,
+        supportedThinkingLevels: [...thinkingCapabilities.supportedThinkingLevels],
+      };
+    }
+    this.model = buildProviderModel(this.provider);
+    this.models = createProviderModels(this.provider, this.model);
+    this.agent.state.model = this.model;
+    this.agent.state.thinkingLevel = agentThinkingLevel(this.thinkingLevel);
   }
 
   private setAgentTools(tools: AgentTool[]): void {
@@ -8824,6 +8893,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         )
           break;
         this.acceptingSteering = false;
+        // The durable turn settled: a steer-carried binding must not leak
+        // into the next turn. (The `break` continuation path above keeps the
+        // turn open, so pending input there still applies mid-turn.)
+        this.pendingSteerBinding = undefined;
         this.retainPendingSteering();
         this.autonomousExecution = false;
         this.clearAgentActivity();
@@ -9189,8 +9262,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return { projectPath: this.projectPath, ...(this.remoteWorkspace ? { remoteWorkspace: this.remoteWorkspace } : {}) };
   }
 
-  steer(input: RuntimePrompt, expectedTurnId: string, message: UiMessage): { accepted: boolean; turnId: string } {
+  steer(input: RuntimePrompt, expectedTurnId: string, message: UiMessage, binding?: SteerModelBinding): { accepted: boolean; turnId: string } {
     this.steeringContext(expectedTurnId);
+    // A steer may carry the send-time model selection resolved by Electron
+    // main. Stash it for the next provider-request boundary of this same
+    // durable turn: the in-flight request keeps its binding, the latest steer
+    // before the boundary wins, and steering mechanics are untouched.
+    if (binding && typeof binding.provider?.modelId === "string" && binding.provider.modelId.length > 0) {
+      this.pendingSteerBinding = binding;
+    }
     const queued: AgentMessage = { role: "user", content: promptContent(input), timestamp: Date.now() };
     const toolNames = this.selectedMcpTools(input);
     this.pendingSteering.set(queued, { id: message.id, toolNames });
@@ -9251,6 +9331,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       ? this.activeTurnSettlements.get(turnId)
       : undefined;
     this.acceptingSteering = false;
+    this.pendingSteerBinding = undefined;
     this.gracefulStopRequested = false;
     this.runCancelled = true;
     this.steeringWaitAbort?.abort();
@@ -9324,6 +9405,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     this.streamSink.dispose();
     this.disposed = true;
     this.acceptingSteering = false;
+    this.pendingSteerBinding = undefined;
     this.runCancelled = true;
     this.steeringWaitAbort?.abort();
     this.resolvePendingAskTools();

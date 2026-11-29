@@ -5,7 +5,7 @@ import type { ContextCompactionFallback, ContextCompactionMark, ContextCompactio
 import type { AgentStatus } from "./sessions.js";
 import type { MessageUsage, ToolTokenUsage, UiMessage, VoiceOrigin } from "./messages.js";
 import type { PermissionDecision, Risk } from "./permissions.js";
-import type { ThinkingLevel } from "./models.js";
+import type { SessionThinkingLevel, ThinkingLevel } from "./models.js";
 import type { RacpPermissionMode } from "../racp.js";
 
 export type AgentPromptRequest = {
@@ -80,6 +80,19 @@ export type AgentSteerRequest = Pick<
   "sessionId" | "content" | "attachments" | "messageId" | "voiceOrigin"
 > & {
   expectedTurnId: string;
+  /**
+   * Renderer-observed model selection at send time. Electron main resolves a
+   * changed selection to a full provider binding and delivers it with the
+   * steer, so the running turn's next provider request uses it; an absent or
+   * unchanged selection keeps the running binding. It never creates Host
+   * queue rows and never changes queue configuration; the explicit queue path
+   * and the queued next turn still follow the persisted selection.
+   */
+  modelSelection?: {
+    providerId?: string;
+    modelId?: string;
+    thinkingLevel?: SessionThinkingLevel;
+  };
 };
 
 export type AgentPromptResponse = {

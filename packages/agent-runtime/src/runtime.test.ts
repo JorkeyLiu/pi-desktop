@@ -32,9 +32,11 @@ import {
   type PluginToolDef,
   type RuntimeMatchConfig,
   type RuntimeProviderConfig,
+  type SteerModelBinding,
 } from "./runtime.js";
 import { estimateOutputCapInputTokens } from "./output-cap.js";
 import { genericModelConfig } from "./model-capabilities.js";
+import { providerRequestKey } from "./provider-binding.js";
 
 import { COMPACTION_SUMMARY_MAX_RETRIES } from "./compaction-summary-input.js";
 import { loadInstructionChain, type ProjectInstructions } from "./project-instructions.js";
@@ -14113,6 +14115,188 @@ describe("parent generation throughput", () => {
       await runtime.dispose();
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe("DesktopAgentRuntime steer model binding", () => {
+  const providerB: RuntimeProviderConfig = {
+    ...provider,
+    id: "other",
+    name: "Other",
+    modelId: "other-model",
+    baseUrl: "http://127.0.0.1:9999/v2",
+    apiKey: "other-key",
+    authKind: "key",
+  };
+  const providerC: RuntimeProviderConfig = {
+    ...provider,
+    id: "third",
+    name: "Third",
+    modelId: "third-model",
+    baseUrl: "http://127.0.0.1:9998/v2",
+    apiKey: "third-key",
+    authKind: "key",
+  };
+
+  function steerUiMessage(id: string, text: string): UiMessage {
+    return {
+      id,
+      role: "user",
+      content: text,
+      createdAt: new Date().toISOString(),
+      steering: true,
+    } as UiMessage;
+  }
+
+  /**
+   * One live turn whose first provider request stays open until the test
+   * steers: the deferred round-1 stream keeps the run alive so every steer
+   * lands mid-turn, and the next request boundary adopts the latest binding.
+   * Records the pi-ai model id per provider request for attribution, plus
+   * every transport registry the binding switch rebuilds.
+   */
+  async function steeredTurn(steers: Array<{ text: string; binding?: SteerModelBinding }>) {
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ onEvent });
+    const modelIds: string[] = [];
+    const requests: AgentMessage[][] = [];
+    let releaseRound1!: () => void;
+    const round1Gate = new Promise<void>((resolve) => {
+      releaseRound1 = resolve;
+    });
+    const internals = runtime as unknown as {
+      models: {
+        streamSimple: (
+          model: unknown,
+          context: { messages: AgentMessage[] },
+        ) => ReturnType<typeof createAssistantMessageEventStream>;
+      };
+    };
+    const fakeModels = {
+      streamSimple: (model: unknown, context: { messages: AgentMessage[] }) => {
+        modelIds.push((model as { id: string }).id);
+        requests.push([...context.messages]);
+        const message = assistantMessage({
+          content: [{ type: "text", text: `reply-${requests.length}` }],
+        }) as unknown as AssistantMessage;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(async () => {
+          if (modelIds.length === 1) await round1Gate;
+          stream.push({ type: "start", partial: message });
+          stream.push({ type: "done", reason: "stop", message });
+          stream.end(message);
+        });
+        return stream;
+      },
+    };
+    // A steered binding rebuilds the live transport registry, as in
+    // production; every rebuild is recorded so the test can attribute the
+    // new transport to the steered provider, while the stubbed transport
+    // keeps every request observable. Request attribution still reads the
+    // real per-request loop model, which the binding switch updates.
+    const assignedRegistries: unknown[] = [];
+    Object.defineProperty(internals, "models", {
+      configurable: true,
+      get: () => fakeModels,
+      set: (value: unknown) => {
+        assignedRegistries.push(value);
+      },
+    });
+    const running = runtime.prompt("Start.", "initial-user", "active-turn");
+    try {
+      await vi.waitFor(() => expect(requests.length).toBe(1));
+      const accepted = steers.map((item, index) =>
+        runtime.steer({ text: item.text }, "active-turn", steerUiMessage(`steer-${index}`, item.text), item.binding),
+      );
+      for (const result of accepted) expect(result.turnId).toBe("active-turn");
+      expect(runtime.getStatus().currentTurnId).toBe("active-turn");
+      releaseRound1();
+      await vi.waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(2));
+      await running;
+      return { runtime, modelIds, requests, assignedRegistries };
+    } catch (error) {
+      await runtime.abort().catch(() => undefined);
+      await running.catch(() => undefined);
+      throw error;
+    }
+  }
+
+  function rebuiltRegistry(assignedRegistries: unknown[]) {
+    // Each binding switch rebuilds the live transport registry exactly once.
+    expect(assignedRegistries).toHaveLength(1);
+    return assignedRegistries[0] as {
+      getModel(provider: string, id: string): { id: string; provider: string } | undefined;
+    };
+  }
+
+  it("answers a mid-turn steer with the next request on the steered binding", async () => {
+    const { runtime, modelIds, requests, assignedRegistries } = await steeredTurn([
+      {
+        text: "Switch now.",
+        binding: { provider: providerB, thinkingLevel: "high" },
+      },
+    ]);
+    try {
+      // The in-flight first request keeps the original binding; the next
+      // request boundary moves to the steered binding in the same turn.
+      expect(modelIds[0]).toBe("local-model");
+      expect(modelIds[1]).toBe("other-model");
+      expect(JSON.stringify(requests[1])).toContain("Switch now.");
+      expect((runtime as any).provider.id).toBe("other");
+      expect((runtime as any).provider.modelId).toBe("other-model");
+      expect((runtime as any).provider.baseUrl).toBe("http://127.0.0.1:9999/v2");
+      expect(((runtime as any).agent.state.model as { id: string }).id).toBe("other-model");
+      expect(((runtime as any).agent.state.model as { provider: string }).provider).toBe("other");
+      expect((runtime as any).agent.state.thinkingLevel).toBe("high");
+      // Transport: the rebuilt registry serves the steered provider/model,
+      // not the original row.
+      const rebuilt = rebuiltRegistry(assignedRegistries);
+      expect(rebuilt.getModel("other", "other-model")?.id).toBe("other-model");
+      expect(rebuilt.getModel("local", "local-model")).toBeUndefined();
+      // Auth: the per-request key read now resolves the steered key.
+      expect(providerRequestKey((runtime as any).provider)).toBe("other-key");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+  it("lets the latest steer before the request boundary win", async () => {
+    const { runtime, modelIds, assignedRegistries } = await steeredTurn([
+      {
+        text: "Switch to B.",
+        binding: { provider: providerB, thinkingLevel: "high" },
+      },
+      {
+        text: "Actually C.",
+        binding: { provider: providerC, thinkingLevel: "low" },
+      },
+    ]);
+    try {
+      expect(modelIds[0]).toBe("local-model");
+      expect(modelIds[1]).toBe("third-model");
+      expect((runtime as any).provider.id).toBe("third");
+      expect((runtime as any).provider.baseUrl).toBe("http://127.0.0.1:9998/v2");
+      expect((runtime as any).agent.state.thinkingLevel).toBe("low");
+      const rebuilt = rebuiltRegistry(assignedRegistries);
+      expect(rebuilt.getModel("third", "third-model")?.id).toBe("third-model");
+      expect(rebuilt.getModel("local", "local-model")).toBeUndefined();
+      expect(providerRequestKey((runtime as any).provider)).toBe("third-key");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("keeps the running binding when the steer carries none", async () => {
+    const { runtime, modelIds, assignedRegistries } = await steeredTurn([{ text: "Keep going." }]);
+    try {
+      expect(modelIds[0]).toBe("local-model");
+      expect(modelIds[1]).toBe("local-model");
+      expect((runtime as any).provider.id).toBe("local");
+      expect(((runtime as any).agent.state.model as { id: string }).id).toBe("local-model");
+      // No binding switch, so the transport registry is never rebuilt.
+      expect(assignedRegistries).toHaveLength(0);
+    } finally {
+      await runtime.dispose();
     }
   });
 });

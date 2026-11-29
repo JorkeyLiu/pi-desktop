@@ -251,12 +251,67 @@ export function registerAgentIpc({
       steerContent,
       prepared,
     );
+    // A steer carries the renderer's send-time model selection. When it
+    // differs from the persisted session, resolve the full provider binding
+    // (provider/model/auth/transport/thinking) so the running turn's next
+    // provider request uses the newly selected binding. This never creates a
+    // Host queue row and never changes queue configuration: the explicit
+    // queue path and the queued next turn still follow the persisted
+    // selection. A binding that cannot be resolved refuses this steer: the
+    // message must never reach the running turn under the wrong binding.
+    let steerBindingParams: { provider?: unknown; thinkingLevel?: unknown } | undefined;
+    const steerSelection = req.modelSelection;
+    if (
+      steerSelection &&
+      (steerSelection.providerId !== undefined ||
+        steerSelection.modelId !== undefined ||
+        steerSelection.thinkingLevel !== undefined)
+    ) {
+      try {
+        const persistedSession = session.session as unknown as {
+          providerId?: string;
+          modelId?: string;
+          thinkingLevel?: unknown;
+        } | undefined;
+        const differs =
+          (steerSelection.providerId !== undefined && steerSelection.providerId !== persistedSession?.providerId) ||
+          (steerSelection.modelId !== undefined && steerSelection.modelId !== persistedSession?.modelId) ||
+          (steerSelection.thinkingLevel !== undefined && steerSelection.thinkingLevel !== persistedSession?.thinkingLevel);
+        if (differs && persistedSession?.providerId && persistedSession?.modelId) {
+          const settings = await host.call<any>("settings.get");
+          const launch = await resolveAgentRuntimeLaunch(req.sessionId, session.session, settings, {
+            ...(steerSelection.providerId !== undefined ? { providerId: steerSelection.providerId } : {}),
+            ...(steerSelection.modelId !== undefined ? { modelId: steerSelection.modelId } : {}),
+            ...(steerSelection.thinkingLevel !== undefined ? { thinkingLevel: steerSelection.thinkingLevel } : {}),
+          });
+          steerBindingParams = {
+            provider: launch.sidecarParams.provider,
+            thinkingLevel: launch.sidecarParams.thinkingLevel,
+          };
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        logger.app("session", "warn", "steer model binding resolution failed; refusing steer", {
+          sessionId: req.sessionId,
+          data: reason,
+        });
+        // Fail closed: the running turn must never answer a message the user
+        // addressed to a binding that could not be resolved. Refuse before
+        // the sidecar takes the message, so nothing is injected into the
+        // turn and the renderer keeps the draft via its undelivered path.
+        throw Object.assign(
+          new Error(`The selected model could not be used (${reason}); the message was not sent.`),
+          { errorCode: ErrorCodes.MODEL_NOT_CONFIGURED },
+        );
+      }
+    }
     // Revalidate inside the runtime after all file/host IO. A stale target must
     // never turn into a normal prompt or alter the next turn's configuration.
     return sidecar.call<{ accepted: boolean; turnId: string }>("agent.steer", {
       sessionId: req.sessionId, expectedTurnId: req.expectedTurnId, message,
       content: steerModelContent,
       ...(mcpExpansion ? { mcpServerIds: mcpExpansion.mcpServerIds, mcpToolNames: mcpExpansion.mcpToolNames } : {}),
+      ...(steerBindingParams ?? {}),
       attachments: prepared.filter((attachment) => attachment.inlineData).map((attachment) => ({
         path: attachment.message.ref, name: attachment.message.name, kind: attachment.message.kind,
         mimeType: attachment.message.mimeType, size: attachment.message.size, data: attachment.inlineData,
