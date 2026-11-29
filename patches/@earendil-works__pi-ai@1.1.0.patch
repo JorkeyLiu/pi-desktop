@@ -1,5 +1,5 @@
 diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
-index 38571b3..27867e8 100644
+index 38571b31e143e913c2bf59dad73382982e93664a..27867e896c0ba13b843baddc6d2a4b87e5c8e4ab 100644
 --- a/dist/api/anthropic-messages.js
 +++ b/dist/api/anthropic-messages.js
 @@ -1,3 +1,6 @@
@@ -238,7 +238,7 @@ index 38571b3..27867e8 100644
              if (blocks.length === 0)
                  continue;
 diff --git a/dist/api/azure-openai-responses.js b/dist/api/azure-openai-responses.js
-index 4615b1e..66929ee 100644
+index 4615b1e502429ca4fb911dd8318658265b429c8d..66929eeaf79f297544f34a2430745854bc4aacee 100644
 --- a/dist/api/azure-openai-responses.js
 +++ b/dist/api/azure-openai-responses.js
 @@ -1,3 +1,5 @@
@@ -339,7 +339,7 @@ index 4615b1e..66929ee 100644
      const samplingParams = resolveSamplingParams(model, reasoningEffort ?? "off", options?.samplingParams);
      if (samplingParams) {
 diff --git a/dist/api/mistral-conversations.js b/dist/api/mistral-conversations.js
-index 2fc3ad3..b2bd5e6 100644
+index 2fc3ad343af090a919f5b71454b29f23b009fc21..b2bd5e6bcbbbb45aba2d2ae3e2c471c8f482543f 100644
 --- a/dist/api/mistral-conversations.js
 +++ b/dist/api/mistral-conversations.js
 @@ -658,6 +658,9 @@ function toChatMessages(messages, supportsImages) {
@@ -353,7 +353,7 @@ index 2fc3ad3..b2bd5e6 100644
                      id: block.id,
                      type: "function",
 diff --git a/dist/api/openai-codex-responses.js b/dist/api/openai-codex-responses.js
-index 6ee63ec..d8f572c 100644
+index 6ee63ec3201e788c1843bb077ae263f91fc671ca..d8f572c2f0c9da27bd09d19393f8238c6fdd793a 100644
 --- a/dist/api/openai-codex-responses.js
 +++ b/dist/api/openai-codex-responses.js
 @@ -411,6 +411,12 @@ function buildRequestBody(model, context, options, cacheSessionId, grammarToolIn
@@ -370,7 +370,7 @@ index 6ee63ec..d8f572c 100644
          const effort = options.reasoningEffort === "none"
              ? model.thinkingLevelMap?.off === undefined
 diff --git a/dist/api/openai-completions.js b/dist/api/openai-completions.js
-index a60f393..f03916c 100644
+index a60f39352b776d71497e55b33b3334bacfbeb2f5..f03916cdd6e0b0646f9590e983d9d7d6e12fbf41 100644
 --- a/dist/api/openai-completions.js
 +++ b/dist/api/openai-completions.js
 @@ -1044,21 +1044,27 @@ export function convertMessages(model, context, compat, options) {
@@ -469,7 +469,7 @@ index a60f393..f03916c 100644
          openRouterRouting: model.compat.openRouterRouting ?? {},
          vercelGatewayRouting: model.compat.vercelGatewayRouting ?? detected.vercelGatewayRouting,
 diff --git a/dist/api/openai-responses-shared.js b/dist/api/openai-responses-shared.js
-index f413fe5..af7832b 100644
+index f413fe5f2a1abcac39c38bbd4a77b38c349a5918..af7832b03b722013d7fcbc01423d6b36dd8c146b 100644
 --- a/dist/api/openai-responses-shared.js
 +++ b/dist/api/openai-responses-shared.js
 @@ -1,3 +1,4 @@
@@ -644,7 +644,7 @@ index f413fe5..af7832b 100644
          else if (event.type === "error") {
              throw new Error(`Error Code ${event.code}: ${event.message}` || "Unknown error");
 diff --git a/dist/api/openai-responses.js b/dist/api/openai-responses.js
-index 2a6b4e4..9e44070 100644
+index 2a6b4e408498e33fd7685471559fbd4696755f0a..9e44070d8dfb4fc66471590c7f86109a70a106ca 100644
 --- a/dist/api/openai-responses.js
 +++ b/dist/api/openai-responses.js
 @@ -1,3 +1,5 @@
@@ -745,7 +745,7 @@ index 2a6b4e4..9e44070 100644
      const samplingParams = resolveSamplingParams(model, reasoningEffort ?? "off", options?.samplingParams);
      if (samplingParams) {
 diff --git a/dist/api/simple-options.js b/dist/api/simple-options.js
-index 4e36f35..c817c2e 100644
+index 4e36f350e95fb4743014dcf3c6ab512eab988214..c817c2e4a4e4e79f8849572250a5fc447961c02e 100644
 --- a/dist/api/simple-options.js
 +++ b/dist/api/simple-options.js
 @@ -5,7 +5,7 @@ const MIN_MAX_TOKENS = 1;
@@ -758,7 +758,7 @@ index 4e36f35..c817c2e 100644
  }
  export function resolveSamplingParams(model, thinkingLevel, requestParams) {
 diff --git a/dist/auth/oauth/anthropic.js b/dist/auth/oauth/anthropic.js
-index 0823512..713d38a 100644
+index 0823512eb83d74167335cde72ae21ea32384572e..713d38af669ce449634969207065ea2ff5bbb3cc 100644
 --- a/dist/auth/oauth/anthropic.js
 +++ b/dist/auth/oauth/anthropic.js
 @@ -4,6 +4,7 @@
@@ -915,7 +915,7 @@ index 0823512..713d38a 100644
      return {
          type: "oauth",
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 75c0d7b..b0bf697 100644
+index 75c0d7ba79dbf893724a302829011bc0f8ded282..b0bf6975cb155df67e7cad59e4c65d751f47ec8b 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
 @@ -33,4 +33,7 @@ export * from "./utils/transcript.ts";
@@ -928,7 +928,7 @@ index 75c0d7b..b0bf697 100644
  //# sourceMappingURL=index.d.ts.map
 \ No newline at end of file
 diff --git a/dist/index.js b/dist/index.js
-index 4fafdda..2e4ed41 100644
+index 4fafddad713ac5811fe2b1dfea629b4b8f6627e1..2e4ed41e548807b836625b35ba753a8422aea160 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -20,4 +20,6 @@ export * from "./utils/transcript.js";
@@ -940,14 +940,14 @@ index 4fafdda..2e4ed41 100644
  //# sourceMappingURL=index.js.map
 \ No newline at end of file
 diff --git a/dist/providers/data/deepseek.json b/dist/providers/data/deepseek.json
-index 1443bb5..5fc0625 100644
+index 1443bb592b2913ba09579f3f555a2b09456e63cf..5fc0625778014863aa267ac5186db2cdf356d789 100644
 --- a/dist/providers/data/deepseek.json
 +++ b/dist/providers/data/deepseek.json
 @@ -1 +1 @@
 -{"openai-completions":{"chat:deepseek-flash":{"id":"deepseek-flash","name":"DeepSeek V4.1 Flash","api":"openai-completions","baseUrl":"https://api.deepseek.com","provider":"deepseek","reasoning":true,"thinkingLevelMap":{"minimal":null,"low":"low","medium":null,"high":"high","max":"max"},"input":["text","image"],"cost":{"input":0.3,"output":1.2,"cacheRead":0.006,"cacheWrite":0},"contextWindow":1000000,"maxTokens":384000,"compat":{"supportsStore":false,"supportsDeveloperRole":false,"maxTokensField":"max_tokens","requiresReasoningContentOnAssistantMessages":true,"thinkingFormat":"deepseek","supportsStrictMode":true},"inputLimits":{"images":{"resize":{"maxWidth":2000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}}},"type":"chat"},"chat:deepseek-v4-pro":{"id":"deepseek-v4-pro","name":"DeepSeek V4 Pro","api":"openai-completions","baseUrl":"https://api.deepseek.com","provider":"deepseek","reasoning":true,"input":["text"],"cost":{"input":1.32,"output":3.96,"cacheRead":0.044,"cacheWrite":0},"contextWindow":1000000,"maxTokens":384000,"compat":{"supportsStore":false,"supportsDeveloperRole":false,"maxTokensField":"max_tokens","requiresReasoningContentOnAssistantMessages":true,"thinkingFormat":"deepseek","supportsStrictMode":true,"supportsMidConvoSystemMessages":true},"thinkingLevelMap":{"minimal":null,"low":null,"medium":null,"high":"high","max":"max"},"type":"chat"}}}
 +{"openai-completions":{"chat:deepseek-flash":{"id":"deepseek-flash","name":"DeepSeek V4.1 Flash","api":"openai-completions","baseUrl":"https://api.deepseek.com","provider":"deepseek","reasoning":true,"thinkingLevelMap":{"minimal":null,"low":"low","medium":null,"high":"high","max":"max"},"input":["text","image"],"cost":{"input":0.3,"output":1.2,"cacheRead":0.006,"cacheWrite":0},"contextWindow":1000000,"maxTokens":384000,"compat":{"supportsStore":false,"supportsDeveloperRole":false,"maxTokensField":"max_tokens","requiresReasoningContentOnAssistantMessages":true,"thinkingFormat":"deepseek","supportsStrictMode":true,"supportsMidConvoSystemMessages":true},"inputLimits":{"images":{"resize":{"maxWidth":2000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}}},"type":"chat"},"chat:deepseek-v4-pro":{"id":"deepseek-v4-pro","name":"DeepSeek V4 Pro","api":"openai-completions","baseUrl":"https://api.deepseek.com","provider":"deepseek","reasoning":true,"input":["text"],"cost":{"input":1.32,"output":3.96,"cacheRead":0.044,"cacheWrite":0},"contextWindow":1000000,"maxTokens":384000,"compat":{"supportsStore":false,"supportsDeveloperRole":false,"maxTokensField":"max_tokens","requiresReasoningContentOnAssistantMessages":true,"thinkingFormat":"deepseek","supportsStrictMode":true,"supportsMidConvoSystemMessages":true},"thinkingLevelMap":{"minimal":null,"low":null,"medium":null,"high":"high","max":"max"},"type":"chat"}}}
 diff --git a/dist/types.d.ts b/dist/types.d.ts
-index b01603b..39a6d0a 100644
+index b01603bff2e8dbaedcd4aa9ef5b2d3d1192697f8..39a6d0aaa60b65bf783f9c6a14f950e6e04b9fd5 100644
 --- a/dist/types.d.ts
 +++ b/dist/types.d.ts
 @@ -288,6 +288,30 @@ export interface ToolCall {
@@ -1033,7 +1033,7 @@ index b01603b..39a6d0a 100644
       * Maps pi thinking levels to provider/model-specific values.
       * Missing keys use provider defaults. null marks a level as unsupported.
 diff --git a/dist/utils/assistant-message-frame.d.ts b/dist/utils/assistant-message-frame.d.ts
-index 0820719..0584f68 100644
+index 08207197acab532d0f5f596363700a2d15a687d8..0584f6898e1d842c4414869b9080505b63c3a7b7 100644
 --- a/dist/utils/assistant-message-frame.d.ts
 +++ b/dist/utils/assistant-message-frame.d.ts
 @@ -1,4 +1,4 @@
@@ -1055,7 +1055,7 @@ index 0820719..0584f68 100644
  /**
   * Encodes one assistant stream. `partial` remains a shared live accumulator;
 diff --git a/dist/utils/assistant-message-frame.js b/dist/utils/assistant-message-frame.js
-index c0e0019..a86f593 100644
+index c0e00197b2bdd4c815106daa036d844c07aca800..a86f5939accd25110d7a4d1e0d268646691d321d 100644
 --- a/dist/utils/assistant-message-frame.js
 +++ b/dist/utils/assistant-message-frame.js
 @@ -1,15 +1,30 @@
@@ -1210,7 +1210,7 @@ index c0e0019..a86f593 100644
                  if (frame.content.type !== "text") {
                      throw new Error(`text_start frame contains ${frame.content.type} content`);
 diff --git a/dist/utils/estimate.d.ts b/dist/utils/estimate.d.ts
-index 6dcca6e..5ccaaf2 100644
+index 6dcca6eff16b95b83e047a6e27b65d9d7694bf2c..5ccaaf2358a0afeea3ce354e5799255ae8508f3d 100644
 --- a/dist/utils/estimate.d.ts
 +++ b/dist/utils/estimate.d.ts
 @@ -1,4 +1,4 @@
@@ -1231,7 +1231,7 @@ index 6dcca6e..5ccaaf2 100644
  //# sourceMappingURL=estimate.d.ts.map
 \ No newline at end of file
 diff --git a/dist/utils/estimate.js b/dist/utils/estimate.js
-index 45be26d..59a980b 100644
+index 45be26d820bb38ab85340e7afb8cb4682db2e6b7..59a980b63c5a27e595ee0e81e5134a2b6c705bbd 100644
 --- a/dist/utils/estimate.js
 +++ b/dist/utils/estimate.js
 @@ -1,95 +1,114 @@
@@ -1406,7 +1406,7 @@ index 45be26d..59a980b 100644
 \ No newline at end of file
 diff --git a/dist/utils/hosted-search.d.ts b/dist/utils/hosted-search.d.ts
 new file mode 100644
-index 0000000..a76ae52
+index 0000000000000000000000000000000000000000..a76ae5269313931b8476e1f153e76792875ad54c
 --- /dev/null
 +++ b/dist/utils/hosted-search.d.ts
 @@ -0,0 +1,10 @@
@@ -1422,7 +1422,7 @@ index 0000000..a76ae52
 +export declare function validateHostedSearchMessages(messages: readonly Message[]): void;
 diff --git a/dist/utils/hosted-search.js b/dist/utils/hosted-search.js
 new file mode 100644
-index 0000000..b98cb8d
+index 0000000000000000000000000000000000000000..b98cb8d128310273014e4490e9c26144f45b56af
 --- /dev/null
 +++ b/dist/utils/hosted-search.js
 @@ -0,0 +1,97 @@
@@ -1525,7 +1525,7 @@ index 0000000..b98cb8d
 +}
 diff --git a/dist/utils/local-request-error.d.ts b/dist/utils/local-request-error.d.ts
 new file mode 100644
-index 0000000..a72f65b
+index 0000000000000000000000000000000000000000..a72f65b33c64b89f118a59bd286e62624711fd90
 --- /dev/null
 +++ b/dist/utils/local-request-error.d.ts
 @@ -0,0 +1,15 @@
@@ -1546,7 +1546,7 @@ index 0000000..a72f65b
 +export declare function prepareLocalRequest<T>(phase: LocalRequestErrorPhase, prepare: () => T): T;
 diff --git a/dist/utils/local-request-error.js b/dist/utils/local-request-error.js
 new file mode 100644
-index 0000000..4d276dd
+index 0000000000000000000000000000000000000000..4d276ddc8caee98dfeeeeaa9bcd234ad63dc414b
 --- /dev/null
 +++ b/dist/utils/local-request-error.js
 @@ -0,0 +1,38 @@
@@ -1590,7 +1590,7 @@ index 0000000..4d276dd
 +}
 diff --git a/dist/utils/local-request-stream.d.ts b/dist/utils/local-request-stream.d.ts
 new file mode 100644
-index 0000000..879b78c
+index 0000000000000000000000000000000000000000..879b78cbecb0cc2c4322049ed2c7d61f77be9375
 --- /dev/null
 +++ b/dist/utils/local-request-stream.d.ts
 @@ -0,0 +1,3 @@
@@ -1599,7 +1599,7 @@ index 0000000..879b78c
 +export declare function withLocalRequestErrors(model: Model<Api>, options: { signal?: AbortSignal } | undefined, prepare: () => AssistantMessageEventStream): AssistantMessageEventStream;
 diff --git a/dist/utils/local-request-stream.js b/dist/utils/local-request-stream.js
 new file mode 100644
-index 0000000..5c63b88
+index 0000000000000000000000000000000000000000..5c63b882ae4cb618e964c5d2ce8d3c18e0fe4688
 --- /dev/null
 +++ b/dist/utils/local-request-stream.js
 @@ -0,0 +1,24 @@
@@ -1627,3 +1627,109 @@ index 0000000..5c63b88
 +        return stream;
 +    }
 +}
+diff --git a/dist/utils/validation.js b/dist/utils/validation.js
+index 22fbd2d607914ebecaf0021c70cf250949fb4885..dc66986867bd30f8ce590985bd2e77a495e0e80b 100644
+--- a/dist/utils/validation.js
++++ b/dist/utils/validation.js
+@@ -256,6 +256,89 @@ function formatValidationPath(error) {
+     const path = error.instancePath.replace(/^\//, "").replace(/\//g, ".");
+     return path || "root";
+ }
++function getValueAtValidationPointer(value, pointer) {
++    if (!pointer) {
++        return value;
++    }
++    let current = value;
++    for (const rawSegment of pointer.split("/").slice(1)) {
++        if (typeof current !== "object" || current === null) {
++            return undefined;
++        }
++        const segment = rawSegment.replace(/~1/g, "/").replace(/~0/g, "~");
++        if (!(segment in Object(current))) {
++            return undefined;
++        }
++        current = current[segment];
++    }
++    return current;
++}
++function formatValidationValue(value) {
++    const json = JSON.stringify(value);
++    return json === undefined ? String(value) : json;
++}
++function formatLiteralMismatch(path, group, toolArguments) {
++    let allowedValues;
++    if (group.length === 1 &&
++        group[0].keyword === "enum" &&
++        Array.isArray(group[0].params?.allowedValues)) {
++        allowedValues = group[0].params.allowedValues;
++    }
++    else {
++        const constErrors = group.filter((error) => error.keyword === "const");
++        if (constErrors.length === 0) {
++            return undefined;
++        }
++        const instancePath = constErrors[0].instancePath;
++        const collapsible = group.every((error) => error.keyword === "const" ||
++            ((error.keyword === "anyOf" || error.keyword === "oneOf") &&
++                error.instancePath === instancePath));
++        if (!collapsible) {
++            return undefined;
++        }
++        allowedValues = [];
++        for (const error of constErrors) {
++            if (!error.params || !("allowedValue" in error.params)) {
++                return undefined;
++            }
++            allowedValues.push(error.params.allowedValue);
++        }
++    }
++    if (allowedValues.length === 0) {
++        return undefined;
++    }
++    const expected = allowedValues.length === 1
++        ? formatValidationValue(allowedValues[0])
++        : `one of ${allowedValues.map(formatValidationValue).join(", ")}`;
++    const received = formatValidationValue(getValueAtValidationPointer(toolArguments, group[0].instancePath));
++    return `  - ${path}: expected ${expected}; received ${received}`;
++}
++function formatValidationErrors(errors, toolArguments) {
++    const groups = new Map();
++    for (const error of errors) {
++        const path = formatValidationPath(error);
++        const group = groups.get(path);
++        if (group) {
++            group.push(error);
++        }
++        else {
++            groups.set(path, [error]);
++        }
++    }
++    const lines = [];
++    for (const [path, group] of groups) {
++        const collapsed = formatLiteralMismatch(path, group, toolArguments);
++        if (collapsed) {
++            lines.push(collapsed);
++        }
++        else {
++            for (const error of group) {
++                lines.push(`  - ${formatValidationPath(error)}: ${error.message}`);
++            }
++        }
++    }
++    return lines.join("\n") || "Unknown validation error";
++}
+ /**
+  * Finds a tool by name and validates the tool call arguments against its TypeBox schema
+  * @param tools Array of tool definitions
+@@ -299,10 +382,7 @@ export function validateToolArguments(tool, toolCall) {
+     if (validator.Check(args)) {
+         return args;
+     }
+-    const errors = validator
+-        .Errors(args)
+-        .map((error) => `  - ${formatValidationPath(error)}: ${error.message}`)
+-        .join("\n") || "Unknown validation error";
++    const errors = formatValidationErrors(validator.Errors(args), toolCall.arguments);
+     const errorMessage = `Validation failed for tool "${toolCall.name}":\n${errors}\n\nReceived arguments:\n${JSON.stringify(toolCall.arguments, null, 2)}`;
+     throw new Error(errorMessage);
+ }

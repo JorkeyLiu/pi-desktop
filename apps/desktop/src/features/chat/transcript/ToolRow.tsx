@@ -273,12 +273,14 @@ function HostToolRow({
     status !== "running" &&
     status !== "denied";
   // A tool call never opens itself — except a checklist, which is the work the
-  // user is watching live, and whose own body is what shows that progress. That
-  // default is a derived default: once the user collapses the row, their choice
-  // is what survives, so a streaming update never reopens it.
+  // user is watching live, and whose own body is what shows that progress.
+  // A failed checklist is the exception to that exception: its body is the
+  // validation error, not the live work, so it stays collapsed until asked.
+  // That default is a derived default: once the user collapses the row, their
+  // choice is what survives, so a streaming update never reopens it.
   const revealRequest = useMessageRevealRequest(message.id);
   const disclosure = useAutomaticDisclosure(
-    action === "todo",
+    action === "todo" && runOutcome(message) !== "failed",
     revealRequest,
     disclosureKey("tool", message.id),
   );

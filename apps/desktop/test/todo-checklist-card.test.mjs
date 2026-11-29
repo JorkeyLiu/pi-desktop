@@ -195,3 +195,74 @@ test("an expanded checklist row renders the checklist without a frame header", a
   assert.match(html, /tool-todo-symbol/);
   assert.match(html, /tool-todo-priority/);
 });
+
+/*
+ * A failed TodoWrite validation starts collapsed: the long validation error
+ * stays one click away instead of dumping on the reader, while the header
+ * keeps its enabled disclosure. A successful write keeps opening itself, and
+ * running rows keep the live checklist open through the same default.
+ */
+test("a failed TodoWrite validation starts collapsed with an enabled disclosure", async (t) => {
+  const ssr = await slotSsr(t);
+  const { ToolRow } = await ssr.load("/src/features/chat/transcript/ToolRow.tsx");
+  const todos = [
+    { content: "Read the row", status: "in_progress", priority: "medium" },
+  ];
+  const failed = {
+    id: "todo-failed",
+    role: "tool",
+    content: "",
+    createdAt: "2026-10-20T00:00:00.000Z",
+    status: "complete",
+    toolName: "TodoWrite",
+    toolCallId: "call-todo-failed",
+    toolStatus: "error",
+    isError: true,
+    toolArgs: { todos },
+    toolResult: {
+      content: [
+        {
+          type: "text",
+          text: "TodoWrite validation failed: todos[0].status must be one of pending, in_progress, completed, cancelled",
+        },
+      ],
+      details: {
+        error:
+          "TodoWrite validation failed: todos[0].status must be one of pending, in_progress, completed, cancelled",
+      },
+      isError: true,
+    },
+  };
+  const collapsed = ssr.render(createElement(ToolRow, { message: failed }));
+  const head = collapsed.match(/<button class="tool-row-header"[^>]*>/)?.[0];
+  assert.ok(head, "the failed checklist row renders its header toggle");
+  assert.ok(head.includes('aria-expanded="false"'), "the failed row starts collapsed");
+  assert.ok(!head.includes("disabled"), "the collapsed row keeps an enabled toggle");
+  assert.ok(head.includes("aria-controls="), "the collapsed row still names its body");
+  const controls = head.match(/aria-controls="([^"]+)"/)?.[1];
+  assert.ok(controls, "the collapsed failed row names the body it controls");
+  assert.doesNotMatch(collapsed, /tool-row-body/, "no failed body is dumped on the reader");
+  // The success control: the same checklist shape keeps opening itself.
+  const ok = ssr.render(
+    createElement(ToolRow, {
+      message: message(
+        {
+          text: "Checklist updated: 0/1 completed; current: Read the row",
+          revision: 11,
+          summary: { completed: 0, total: 1, inProgress: 1, cancelled: 0 },
+          warnings: [],
+          todos,
+        },
+        { todos },
+      ),
+    }),
+  );
+  assert.match(ok, /aria-expanded="true"/, "a successful write keeps opening itself");
+  // Manual expansion still reaches the reason: the presentation the disclosure
+  // would open on is exactly the validation error note.
+  const { buildToolPresentation } = await ssr.load("/src/lib/tool-presentation.ts");
+  const blocks = buildToolPresentation(failed);
+  assert.equal(blocks.length, 1, "the failed body is the error note alone");
+  assert.equal(blocks[0].role, "error");
+  assert.match(blocks[0].text, /TodoWrite validation failed/);
+});

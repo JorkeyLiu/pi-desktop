@@ -125,4 +125,54 @@ describe("TodoWrite Agent user path", () => {
       await runtime.dispose();
     }
   });
+  it("feeds an invalid TodoWrite literal back as one concise error and never runs the host tool", async () => {
+    const requests: Context[] = [];
+    const hostCall = vi.fn(async () => undefined);
+    const runtime = new DesktopAgentRuntime({
+      host: { call: hostCall as never },
+      sessionId: "todo-session",
+      mode: "agent",
+      provider: { id: "local", name: "Local", baseUrl: "http://127.0.0.1:11434/v1", modelId: "local-model", apiKey: "", authKind: "none", supportsReasoning: false, supportedThinkingLevels: ["off"] },
+      commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
+      thinkingLevel: "off",
+      onEvent: () => undefined,
+    });
+    let round = 0;
+    const streamSimple = (_model: unknown, context: Context) => {
+      requests.push({ ...context, messages: [...context.messages] });
+      round += 1;
+      const toolCall: ToolCall | undefined = round === 1
+        ? { type: "toolCall" as const, id: "write-todos-bad", name: "TodoWrite", arguments: { todos: [{ content: "Write the migration", status: "in_progress" }, { content: "Verify the checklist", status: "pending", priority: "completed" }] } }
+        : undefined;
+      const message: AssistantMessage = {
+        role: "assistant", api: "openai-completions", provider: "local", model: "local-model",
+        content: toolCall ? [toolCall] : [{ type: "text", text: "Noted the correction." }],
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: toolCall ? "toolUse" : "stop", timestamp: round,
+      };
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        stream.push({ type: "start", partial: message });
+        stream.push({ type: "done", reason: toolCall ? "toolUse" : "stop", message });
+        stream.end(message);
+      });
+      return stream;
+    };
+    // Only the external provider transport is scripted; validation,
+    // execution, host forwarding, and tool-result replay stay production.
+    (runtime as unknown as { models: { streamSimple: typeof streamSimple } }).models = { streamSimple };
+    try {
+      await runtime.prompt("Track the implementation steps.", "user-todo-bad", "turn-todo-bad");
+      expect(requests.length).toBeGreaterThanOrEqual(2);
+      const replay = requests[1]!.messages.find((message) => message.role === "toolResult" && (message as { toolCallId?: string }).toolCallId === "write-todos-bad");
+      expect(replay).toMatchObject({ isError: true });
+      const blocks = (replay as { content: Array<{ text?: string }> }).content;
+      const replayText = blocks.map((block) => block.text ?? "").join("\n");
+      expect(replayText).toContain('todos.1.priority: expected one of "high", "medium", "low"; received "completed"');
+      expect(replayText).not.toContain("must be equal to constant");
+      expect(hostCall).not.toHaveBeenCalledWith("tools.execute", expect.anything());
+    } finally {
+      await runtime.dispose();
+    }
+  });
 });
