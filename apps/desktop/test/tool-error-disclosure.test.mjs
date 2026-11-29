@@ -484,9 +484,17 @@ test("an accepted handoff and a successful call keep their presentation", async 
       },
     });
     const html = render([taskCall(), acceptedHandoff(), glob], "glob-1");
-    // The accepted submission is still a context checkpoint.
+    // The accepted submission is still a context checkpoint: the h1 anchor
+    // lives on the checkpoint row, not on an ordinary tool row.
     assert.match(html, /transcript-handoff-row/);
-    assert.doesNotMatch(html, /data-message-id="h1"/);
+    assert.match(
+      html,
+      /<div(?=[^>]*class="transcript-handoff-row")(?=[^>]*data-message-id="h1")[^>]*>/,
+    );
+    assert.doesNotMatch(
+      html,
+      /<div(?=[^>]*data-message-id="h1")(?=[^>]*class="tool-row(\s|"))[^>]*>/,
+    );
     // The successful call's body is its payload, with no failure note added.
     const body = rowBody(html, "glob-1");
     assert.ok(body, "the successful row's disclosure did not open");
