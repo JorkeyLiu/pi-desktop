@@ -42,6 +42,13 @@ export interface RacpSessionCatalog {
   deriveTitle(sessionId: string, title: string): Promise<boolean>;
   delete(sessionId: string): Promise<void>;
   compact(sessionId: string): Promise<{ accepted: boolean }>;
+  /**
+   * Queue a task-context rebuild for an idle or active session. The Host's
+   * runtime installs the checkpoint at a safe boundary, so `accepted` reports
+   * admission only. Optional: a Host that does not implement the queue omits
+   * it and the operation answers `CAPABILITY_UNAVAILABLE`.
+   */
+  rebuildContext?(sessionId: string): Promise<{ accepted: boolean }>;
 }
 
 export type ProjectBrowseEntry = { name: string; path: string };

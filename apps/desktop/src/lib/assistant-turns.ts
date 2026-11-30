@@ -8,6 +8,7 @@ import { addUsage, hostedSearchRounds } from "@pi-desktop/shared";
 import { isDelegationStartTool } from "./tool-display";
 import { isUserOriginTaskMarker } from "./subagent-actions";
 import { delegationIdForMessage } from "./subagent-panel";
+import { projectableCompactionMarks } from "./context-rebuild";
 import { messageContentFacts } from "./transcript-summary";
 
 export type AssistantActivityItem =
@@ -279,7 +280,9 @@ function chainLatestCalls(
  * `compactions` (oldest first) each produce a divider row right after the
  * message they cover, mirroring how the runtime splices its checkpoint entry
  * after the same anchor. A mark whose anchor is no longer in the transcript —
- * rewritten, forked away — has nowhere to sit and is dropped.
+ * rewritten, forked away — has nowhere to sit and is dropped. A rebuilt
+ * checkpoint is drawn only as its newest instance; every ordinary compaction
+ * keeps its row.
  */
 export function buildTranscriptEntries(
   messages: UiMessage[],
@@ -291,7 +294,10 @@ export function buildTranscriptEntries(
   const runs = collectSubagentRuns(messages);
   const visible = messages.filter(isTranscriptRow);
   const anchored = new Map<string, ContextCompactionMark[]>();
-  for (const mark of compactions) {
+  // Rebuilds describe the same earlier region each time, so only the newest
+  // one is drawn; ordinary compaction rows all stay. Selection happens here,
+  // before anchoring, so an orphaned anchor drops the same way it always has.
+  for (const mark of projectableCompactionMarks(compactions)) {
     const marks = anchored.get(mark.throughMessageId);
     if (marks) marks.push(mark);
     else anchored.set(mark.throughMessageId, [mark]);

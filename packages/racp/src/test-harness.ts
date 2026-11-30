@@ -170,6 +170,10 @@ export function fakeOperations(sessions: Map<string, SessionSummary>): RacpHostO
       async compact() {
         return { accepted: true };
       },
+      async rebuildContext() {
+        // Admission only: the fake Host has no runtime boundary to wait for.
+        return { accepted: true };
+      },
     },
     projects: {
       async list() {

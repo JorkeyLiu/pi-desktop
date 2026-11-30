@@ -18,6 +18,9 @@ export async function runPaletteCommand(commandId: string): Promise<void> {
     case "builtin.agent.compact":
       await store.compactContext();
       break;
+    case "builtin.agent.rebuildContext":
+      await store.rebuildContext();
+      break;
     case "builtin.mode.agent": {
       const activeSession = store.activeSessionId
         ? store.sessions.find((session) => session.id === store.activeSessionId)

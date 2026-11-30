@@ -1,7 +1,7 @@
 /** Shared public types grouped by the owning application domain. */
 import type { AppError } from "../errors.js";
 import type { PlanExecution, PlanningStateEvent } from "./plans.js";
-import type { ContextCompactionFallback, ContextCompactionMark, ContextCompactionReason } from "./sessions.js";
+import type { ContextCompactionFallback, ContextCompactionMark, ContextCompactionReason, ContextCompactionStrategy } from "./sessions.js";
 import type { AgentStatus } from "./sessions.js";
 import type { MessageUsage, ToolTokenUsage, UiMessage, VoiceOrigin } from "./messages.js";
 import type { PermissionDecision, Risk } from "./permissions.js";
@@ -161,6 +161,21 @@ export type AgentCompactRequest = {
 };
 
 export type AgentCompactResponse = {
+  accepted: boolean;
+};
+
+/**
+ * Ask the runtime to rebuild this session's model context deterministically
+ * from the raw task flow, ignoring earlier checkpoints. The reply only reports
+ * that the request was accepted and queued: the rebuild runs at the next safe
+ * turn boundary, or immediately when the session is idle, and reports through
+ * `compaction_start` / `compaction_end` with `strategy: "task_flow"`.
+ */
+export type AgentRebuildContextRequest = {
+  sessionId: string;
+};
+
+export type AgentRebuildContextResponse = {
   accepted: boolean;
 };
 
@@ -340,11 +355,20 @@ export type AgentEvent =
   | {
       type: "compaction_start";
       reason: ContextCompactionReason;
+      /**
+       * Compaction family this request belongs to. `task_flow` marks a
+       * deterministic rebuild: the start event is emitted when the rebuild
+       * actually runs at its safe boundary, never when the request is queued.
+       */
+      strategy?: ContextCompactionStrategy;
     }
   | {
       type: "compaction_end";
       reason: ContextCompactionReason;
       ok: boolean;
+      /** Present whenever the start named a family; `task_flow` end failures
+       * already carry it, so the renderer never leaves the queued state. */
+      strategy?: ContextCompactionStrategy;
       tokensBefore?: number;
       firstKeptMessageId?: string;
       willRetry: boolean;

@@ -2,6 +2,12 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const enEntries: ChangelogEntry[] = [
   {
+    version: "0.21.0",
+    highlights: [
+      "Rebuild a conversation's model context from its real task flow on demand: original user and assistant text in order, tool activity reduced to short historical records, the latest committed checklist and loaded skills kept, and no model-generated summary; automatic and manual compaction are unchanged.",
+    ],
+  },
+  {
     version: "0.20.1",
     date: "2026-10-13",
     highlights: [

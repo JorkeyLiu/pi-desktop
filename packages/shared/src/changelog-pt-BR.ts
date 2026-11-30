@@ -2,6 +2,12 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const ptBREntries: ChangelogEntry[] = [
   {
+    "version": "0.21.0",
+    "highlights": [
+      "Reconstrua sob demanda o contexto de modelo de uma conversa a partir do seu fluxo de tarefas real: os textos originais do usuário e do assistente são preservados na ordem, a atividade de ferramentas é reduzida a breves registros históricos, a última lista de tarefas confirmada e as habilidades carregadas são mantidas, e nenhum resumo gerado pelo modelo é produzido; a compactação automática e manual permanece inalterada.",
+    ],
+  },
+  {
     "version": "0.20.1",
     "date": "2026-10-13",
     "highlights": [

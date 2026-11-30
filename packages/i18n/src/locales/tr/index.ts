@@ -504,6 +504,21 @@ export const tr = {
     compactionRowSummary: "özet ≈{{tokens}} token",
     compactionRowNoSummary: "özet oluşturulmadı",
     compactionRowSummaryFailed: "özet oluşturulamadı · son bağlam korundu",
+    contextRebuildRow: "Bağlam yeniden oluşturuldu",
+    contextRebuildRowDetail: "kontrol noktası #{{times}}",
+    contextRebuildBoundary: "Sınır",
+    contextRebuildBoundaryValue: "Önceki turlar görev akışından yeniden oluşturuldu",
+    contextRebuildSourceMessages: "Okunan konuşma iletileri",
+    contextRebuildPreservedUsers: "Korunan kullanıcı iletileri",
+    contextRebuildPreservedAssistants: "Korunan asistan iletileri",
+    contextRebuildToolReceipts: "Makbuza çevrilen araç çağrıları",
+    contextRebuildDelegations: "Makbuza çevrilen devirler",
+    contextRebuildDroppedThinking: "Atılan düşünme blokları",
+    contextRebuildDroppedMessages: "Katlanıp çıkarılan iletiler",
+    contextRebuildAction: "Bağlamı yeniden oluştur",
+    contextRebuildActionTitle: "Model bağlamını görev akışından yeniden oluşturur; modelden özet istemez",
+    contextRebuildQueued: "Yeniden oluşturma sıraya alındı; sonraki güvenli sınırda çalışır",
+    contextRebuildApplying: "Bağlam yeniden oluşturuluyor…",
     subagentHandoffCheckpoint: "Bağlam devri",
     subagentHandoffCheckpointCount: "Bağlam devri · #{{times}}",
     subagentHandoffCheckpointBody: "Devir özeti",
@@ -2276,6 +2291,9 @@ sklm: {
       remoteUnavailable: "Uzak çalışma alanları için harici uygulamada açma kullanılamaz.",
     },
   },
+  commands: {
+    rebuildContext: "Bağlamı görev akışından yeniden oluştur",
+  },
   palette: {
   },
   search: {
@@ -2870,6 +2888,15 @@ importConfirm: "İçe aktarılan uzantılar ajan sürecinde, ajanın kendi araç
   },
   toast: {
     dismiss: "Bildirimi kapat",
+  },
+  contextRebuild: {
+    completed: "Bağlam görev akışından yeniden oluşturuldu",
+    failed: "Bağlam yeniden oluşturma başarısız",
+    queued: "Bağlam yeniden oluşturma sıraya alındı; sonraki güvenli sınırda çalışır",
+    alreadyPending: "Bu oturum için zaten sırada bir bağlam yeniden oluşturma var",
+    rejected: "Çalışma zamanı bağlam yeniden oluşturmayı kabul etmedi",
+    unsupported: "Bu oturum bağlamını yeniden oluşturamaz",
+    nothingToRebuild: "Henüz yeniden oluşturulacak bir şey yok",
   },
   contextCompaction: {
     completed: "Sohbet bağlamı sıkıştırıldı",

@@ -56,7 +56,7 @@ describe("pi-host operations over host-core", () => {
     let busy = false;
     const operations = createHostOperations({
       getHost: () => fakeHost(calls, root),
-      runtime: { compact: async () => ({ accepted: true }), isBusy: () => busy },
+      runtime: { compact: async () => ({ accepted: true }), rebuildContext: async () => ({ accepted: true }), isBusy: () => busy },
       browseRoot: root,
     });
     const listed = await operations.sessions.list();
@@ -77,7 +77,7 @@ describe("pi-host operations over host-core", () => {
     const { mkdir } = await import("node:fs/promises");
     await mkdir(join(root, "work", "app"), { recursive: true });
     await mkdir(join(root, ".hidden"), { recursive: true });
-    const operations = createHostOperations({ getHost: () => fakeHost([], root), runtime: { compact: async () => ({ accepted: true }), isBusy: () => false }, browseRoot: root });
+    const operations = createHostOperations({ getHost: () => fakeHost([], root), runtime: { compact: async () => ({ accepted: true }), rebuildContext: async () => ({ accepted: true }), isBusy: () => false }, browseRoot: root });
     const registered = await operations.projects.register(join(root, "work", "app"));
     expect(registered).toMatchObject({ id: "8", label: "app" });
     await expect(operations.projects.register(join(root, "missing"))).rejects.toMatchObject({ code: "REMOTE_PATH_NOT_FOUND" });
@@ -103,7 +103,7 @@ describe("pi-host operations over host-core", () => {
     await symlink(outside, join(root, "escape"), "dir");
     const operations = createHostOperations({
       getHost: () => fakeHost([], root),
-      runtime: { compact: async () => ({ accepted: true }), isBusy: () => false },
+      runtime: { compact: async () => ({ accepted: true }), rebuildContext: async () => ({ accepted: true }), isBusy: () => false },
       browseRoot: linkedRoot,
     });
     const top = await operations.projects.browse();
@@ -122,7 +122,7 @@ describe("pi-host operations over host-core", () => {
     dirs.push(root);
     const { writeFile } = await import("node:fs/promises");
     await writeFile(join(root, "README.md"), "hello", "utf8");
-    const operations = createHostOperations({ getHost: () => fakeHost([], root), runtime: { compact: async () => ({ accepted: true }), isBusy: () => false } });
+    const operations = createHostOperations({ getHost: () => fakeHost([], root), runtime: { compact: async () => ({ accepted: true }), rebuildContext: async () => ({ accepted: true }), isBusy: () => false } });
     expect((await operations.workspace.list("s1", "")).entries.map((entry) => entry.name)).toEqual(["README.md"]);
     expect(await operations.workspace.read("s1", "README.md")).toMatchObject({ kind: "text", content: "hello" });
     await expect(operations.workspace.read("s1", "../../etc/passwd")).rejects.toMatchObject({ code: "REMOTE_PATH_FORBIDDEN" });
@@ -130,5 +130,25 @@ describe("pi-host operations over host-core", () => {
     await expect(operations.workspace.list("s9", "")).rejects.toBeInstanceOf(RacpError);
     const diff = await operations.workspace.diff("s1");
     expect(diff.repo).toBe(false);
+  });
+  it("forwards a queued task-context rebuild past an active turn and keeps the Host admission", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-host-ops-")));
+    dirs.push(root);
+    const rebuilds: string[] = [];
+    const operations = createHostOperations({
+      getHost: () => fakeHost([], root),
+      runtime: {
+        // An active turn must not refuse the request: the runtime queues the
+        // rebuild and installs its checkpoint at a safe boundary.
+        isBusy: () => true,
+        compact: async () => ({ accepted: true }),
+        rebuildContext: async (sessionId: string) => {
+          rebuilds.push(sessionId);
+          return { accepted: false };
+        },
+      },
+    });
+    await expect(operations.sessions.rebuildContext("s1")).resolves.toEqual({ accepted: false });
+    expect(rebuilds).toEqual(["s1"]);
   });
 });

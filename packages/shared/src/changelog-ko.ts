@@ -2,6 +2,12 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const koEntries: ChangelogEntry[] = [
   {
+    "version": "0.21.0",
+    "highlights": [
+      "대화의 모델 컨텍스트를 실제 작업 흐름에서 요청 시 다시 구성합니다. 사용자와 어시스턴트의 원문은 원래 순서대로 유지되고, 도구 활동은 짧은 과거 기록으로 축약되며, 마지막으로 확정된 체크리스트와 불러온 스킬은 유지되고, 모델이 생성한 요약은 사용되지 않습니다. 자동 및 수동 압축은 그대로 유지됩니다.",
+    ],
+  },
+  {
     "version": "0.20.1",
     "date": "2026-10-13",
     "highlights": [

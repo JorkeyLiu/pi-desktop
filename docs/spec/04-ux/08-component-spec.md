@@ -2369,6 +2369,13 @@ Single message render — either user (plaintext) or assistant (markdown streami
   the panel adds one muted summary line for the compaction count and newest
   summary's estimated token cost; the transcript still shows one row per
   compaction (D203).
+- The panel carries one Rebuild context action for the visible session. It
+  requests a task-flow rebuild (**D671**, ADR 0344): an idle session starts at
+  once, a streaming session is accepted and queued to the next safe turn
+  boundary instead of being refused, and the action keeps a queued state until
+  the matching `compaction_end` settles it. A failed or oversized rebuild
+  reports the failure while the active context stays unchanged, and the action
+  never asks for a summary or a model call.
 - Gap: 12px vertical padding between consecutive message rows (denser than
   consumer chat, closer to WorkBuddy task transcript); assistant turns add a
   little extra bottom air so a completed answer separates from the next prompt
@@ -2400,7 +2407,19 @@ message its checkpoint covers.
   steps up to `--ds-text-secondary`. Margins match the transcript's row rhythm.
 - `role="separator"`. No actions, no hover state, no selection, no disclosure.
   Nothing about a checkpoint is editable, so the row is informational only.
-
+- The newest successful task-flow rebuild is drawn by its own rebuild row, not
+  by this compaction row; earlier compaction rows keep the label and detail
+  described above, and a later rebuild removes and rewrites no row (**D671**,
+  ADR 0344).
+- The rebuild row uses the same centred-muted label and vertical rhythm, and it
+  is a labelled `role="group"` rather than a separator because it carries a
+  disclosure. The collapsed line states only what the row is and which
+  checkpoint it installed (the checkpoint generation); opening it states the
+  rebuild boundary and then the counts the row presents — messages read,
+  preserved user and assistant turns, ordinary tool receipts, and, when non-zero,
+  delegation receipts, dropped thinking, and dead messages. Counts the row does
+  not present are omitted rather than estimated, and no before/after token pair
+  is persisted or shown.
 ### 8.4b Delegated-task handoff checkpoint
 
 A delegate's accepted self-handoff, drawn inside the delegation's own

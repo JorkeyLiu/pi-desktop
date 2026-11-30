@@ -507,6 +507,21 @@ export const en = {
     compactionRowSummary: "summary ≈{{tokens}} tokens",
     compactionRowNoSummary: "no summary generated",
     compactionRowSummaryFailed: "summary generation failed · recent context retained",
+    contextRebuildRow: "Context rebuilt",
+    contextRebuildRowDetail: "checkpoint #{{times}}",
+    contextRebuildBoundary: "Boundary",
+    contextRebuildBoundaryValue: "Earlier turns rebuilt from the task flow",
+    contextRebuildSourceMessages: "Transcript messages read",
+    contextRebuildPreservedUsers: "User messages kept",
+    contextRebuildPreservedAssistants: "Assistant messages kept",
+    contextRebuildToolReceipts: "Tool calls folded into receipts",
+    contextRebuildDelegations: "Delegations folded into receipts",
+    contextRebuildDroppedThinking: "Reasoning blocks dropped",
+    contextRebuildDroppedMessages: "Messages folded away",
+    contextRebuildAction: "Rebuild context",
+    contextRebuildActionTitle: "Rebuild the model context from the task flow without asking the model for a summary",
+    contextRebuildQueued: "Rebuild queued; it runs at the next safe boundary",
+    contextRebuildApplying: "Rebuilding context…",
     subagentHandoffCheckpoint: "Context handoff",
     subagentHandoffCheckpointCount: "Context handoff · #{{times}}",
     subagentHandoffCheckpointBody: "Handoff summary",
@@ -2290,6 +2305,9 @@ sklm: {
       remoteUnavailable: "Opening in an external app is unavailable for remote workspaces.",
     },
   },
+  commands: {
+    rebuildContext: "Rebuild context from the task flow",
+  },
   palette: {
   },
   search: {
@@ -2888,6 +2906,15 @@ importConfirm: "Imported extensions run inside the agent process with the same a
   },
   toast: {
     dismiss: "Dismiss notification",
+  },
+  contextRebuild: {
+    completed: "Context rebuilt from the task flow",
+    failed: "Context rebuild failed",
+    queued: "Context rebuild queued; it runs at the next safe boundary",
+    alreadyPending: "A context rebuild is already queued for this session",
+    rejected: "The runtime did not accept the context rebuild",
+    unsupported: "This session cannot rebuild its context",
+    nothingToRebuild: "There is nothing to rebuild yet",
   },
   contextCompaction: {
     completed: "Conversation context compacted",

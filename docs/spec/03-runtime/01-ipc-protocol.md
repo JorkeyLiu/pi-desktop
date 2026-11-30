@@ -502,6 +502,42 @@ landed, because the sidecar persists through host-core whether or not Electron
 received the reply. A verdict the sidecar itself reported (for example
 `CONTEXT_COMPACTION_FAILED`) is never reconciled this way.
 
+### 5.4a rebuildContext
+
+```ts
+type AgentRebuildContextRequest = { sessionId: string };
+type AgentRebuildContextResponse = { accepted: boolean };
+```
+
+`pi-desktop/agent/rebuildContext` requests a manual task-flow context rebuild
+for one session (**D671**, ADR 0344, runtime §5.1a). It reuses the §5.4 error
+envelope and the same provider/session configuration requirement; the sidecar
+handler is `agent.rebuildContext`.
+
+An active turn is not a refusal here. The request is accepted
+(`accepted: true`) and the rebuild is queued to the next safe turn boundary,
+after the running assistant turn and its tool results settle and before the
+next provider request, so no context is swapped under a live stream. An idle
+session rebuilds at once.
+
+The call is not a status poll: it resolves once the request is admitted, not
+when the checkpoint exists, because a streaming session admits a rebuild long
+before its safe boundary arrives. The installed checkpoint is reported as the
+`compaction_start` / `compaction_end` pair with `strategy: "task_flow"` (runtime
+§5.1a). It needs no provider-inclusive budget at all: `agent.compact` spends a
+model request, while this call only acknowledges a queue, so it keeps the
+ordinary transport deadline. An uncertain deadline is reconciled against a
+landed task-flow checkpoint rather
+than the acknowledgement: the host re-reads the session and reports success only
+when a `strategy: "task_flow"` checkpoint it did not see before is now present.
+A refusal the handler itself reported, such as `CAPABILITY_UNAVAILABLE` or a
+session that cannot launch, is never reconciled this way.
+
+The response reports admission only. The checkpoint's details, the projection
+counts, and the replay tail are the durable `details` described in runtime
+§5.1a; the request and the event names are the whole IPC contract, and a rebuild
+that fails installs nothing, with no in-memory switch and no summary fallback.
+
 ### 5.5 Plan and Goal checkpoint approval
 
 Contract approval is separate from a tool permission. Plan and Goal share this
@@ -851,14 +887,18 @@ type AgentEvent =
   | ({ type: "planning_state" } & Omit<PlanningStateEvent, "sessionId">)
   | { type: "tool_permission_request"; request: ToolPermissionRequest }
   | { type: "compaction_start";
-     reason: "manual" | "threshold" | "overflow" }
+     reason: "manual" | "threshold" | "overflow";
+     strategy?: "summary" | "fresh_window" | "task_flow" }
  | { type: "compaction_end";
      reason: "manual" | "threshold" | "overflow";
+     strategy?: "summary" | "fresh_window" | "task_flow";
      ok: boolean; tokensBefore?: number; firstKeptMessageId?: string;
      willRetry: boolean; fallback?: "retained_tail";
      mark?: { id: string; throughMessageId: string;
               generation: number; summaryTokens: number;
               summarized: boolean;
+              strategy?: "summary" | "fresh_window" | "task_flow";
+              taskFlow?: TaskFlowStats;
               fallback?: "retained_tail" };
      error?: { code: string; message: string } }
  | { type: "error"; error: AppError }
@@ -933,13 +973,24 @@ distinguish (D203).
 `compaction_end.mark` is present whenever a checkpoint was installed. It is the
 renderer's whole view of that compaction: `id`, the `throughMessageId` anchor the
 transcript row sits after, `generation` (how many checkpoints this session has
-installed), `summaryTokens` (the summary's estimated context cost), and
-`summarized` (`false` when the window rolled over without asking the model for a
-summary), and `fallback` (`"retained_tail"` when summary generation failed and
-the checkpoint carries only a recovery notice plus a retained tail; the row
-labels it as a failed summary, never as a summary of N tokens). The record itself is not carried — its summary and retained tail are
-far larger than an event should be — and is instead read from
-`SessionDetail.compactions` on session open or fork.
+installed), `summaryTokens` (the summary's estimated context cost), `summarized`
+(`false` when the window rolled over without asking the model for a summary),
+`fallback` (`"retained_tail"` when summary generation failed and the checkpoint
+carries only a recovery notice plus a retained tail; the row labels it as a
+failed summary, never as a summary of N tokens), `strategy` (the checkpoint
+family, absent on records written before it was stamped, where an absent value
+reads as `summary`), and `taskFlow` (`version: 1` counts, present only on a
+`task_flow` mark and never conversation text; runtime §5.1a defines them). The
+record itself is not carried — its summary and retained tail are far larger
+than an event should be — and is instead read from `SessionDetail.compactions`
+on session open or fork.
+
+`strategy` names the family on both events too: a `task_flow` rebuild is the one
+family whose `compaction_start` is not emitted when the request arrives, because
+the request is admitted and queued and the pair is emitted only when the rebuild
+runs at its safe boundary. Both events then carry `strategy: "task_flow"`, so a
+queued request whose turn is aborted or disposed settles through an `ok: false`
+end carrying the `TURN_ABORTED` code instead of leaving the renderer waiting.
 
 Automatic summary failures may still produce a successful lifecycle event with
 `fallback: "retained_tail"`; this means a durable, aggressively bounded tail

@@ -136,6 +136,7 @@ test("handles() covers exactly the channels the remote profile serves", () => {
     IPC.invoke.agentStop,
     IPC.invoke.agentAbort,
     IPC.invoke.agentCompact,
+    IPC.invoke.agentRebuildContext,
     IPC.invoke.agentGetStatus,
     IPC.invoke.agentSteer,
     IPC.invoke.sessionGet,
@@ -154,6 +155,50 @@ test("handles() covers exactly the channels the remote profile serves", () => {
   // Unrelated desktop channels remain local.
   assert.equal(backend.handles(IPC.invoke.appSettings ?? "pi-desktop/settings/get"), false);
   assert.equal(backend.handles("pi-desktop/anything/unknown"), false);
+});
+
+test("agentRebuildContext forwards the Host's session/rebuildContext and reports admission only", async () => {
+  const { backend, client } = makeBackend({
+    "session/rebuildContext": () => ({ accepted: true }),
+  });
+  const result = await backend.invoke(IPC.invoke.agentRebuildContext, [
+    { sessionId: REMOTE_SESSION_ID },
+  ]);
+  // Admission, never installation: the desktop invents no checkpoint identity
+  // the Host has not reported, and the Host's compaction event is the only
+  // signal that the rebuild applied.
+  assert.deepEqual(result, { accepted: true });
+  assert.deepEqual(client.calls.map((call) => call.method), ["session/rebuildContext"]);
+  assert.deepEqual(client.calls[0].params, { sessionId: HOST_SESSION_ID });
+  // A desktop-owned id never reaches the remote backend: the router keeps
+  // local calls local instead of silently serving them through RACP.
+  await assert.rejects(
+    backend.invoke(IPC.invoke.agentRebuildContext, [{ sessionId: "local-session" }]),
+    (error) => error.errorCode === "INTERNAL",
+  );
+});
+
+test("agentRebuildContext propagates a Host refusal instead of faking admission", async () => {
+  const { backend } = makeBackend({
+    // The Host admitted no queue slot; the desktop must not upgrade this into
+    // an "accepted" answer the renderer would then wait on forever.
+    "session/rebuildContext": () => ({ accepted: false }),
+  });
+  assert.deepEqual(
+    await backend.invoke(IPC.invoke.agentRebuildContext, [{ sessionId: REMOTE_SESSION_ID }]),
+    { accepted: false },
+  );
+  // A Host that cannot offer the capability fails the call outright, so the
+  // renderer sees an error rather than a silent no-op.
+  const { backend: unavailable } = makeBackend({
+    "session/rebuildContext": () => {
+      throw Object.assign(new Error("not offered"), { errorCode: "CAPABILITY_UNAVAILABLE" });
+    },
+  });
+  await assert.rejects(
+    unavailable.invoke(IPC.invoke.agentRebuildContext, [{ sessionId: REMOTE_SESSION_ID }]),
+    (error) => error.errorCode === "CAPABILITY_UNAVAILABLE",
+  );
 });
 
 test("agentPrompt starts a turn with reject_if_busy and returns the local response shape", async () => {

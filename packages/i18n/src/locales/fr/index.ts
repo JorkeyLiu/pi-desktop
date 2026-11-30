@@ -492,6 +492,21 @@ export const fr = {
     "compactionRowSummary": "résumé ≈{{tokens}} jetons",
     "compactionRowNoSummary": "aucun résumé généré",
     "compactionRowSummaryFailed": "échec de la génération du résumé · contexte récent conservé",
+    "contextRebuildRow": "Contexte reconstruit",
+    "contextRebuildRowDetail": "point de contrôle n° {{times}}",
+    "contextRebuildBoundary": "Limite",
+    "contextRebuildBoundaryValue": "Les tours précédents ont été reconstruits à partir du flux de tâches",
+    "contextRebuildSourceMessages": "Messages de conversation lus",
+    "contextRebuildPreservedUsers": "Messages utilisateur conservés",
+    "contextRebuildPreservedAssistants": "Messages de l'assistant conservés",
+    "contextRebuildToolReceipts": "Appels d'outils convertis en reçus",
+    "contextRebuildDelegations": "Délégations converties en reçus",
+    "contextRebuildDroppedThinking": "Blocs de raisonnement supprimés",
+    "contextRebuildDroppedMessages": "Messages repliés puis écartés",
+    "contextRebuildAction": "Reconstruire le contexte",
+    "contextRebuildActionTitle": "Reconstruit le contexte du modèle à partir du flux de tâches, sans demander de résumé au modèle",
+    "contextRebuildQueued": "Reconstruction en file d'attente ; elle s'exécutera à la prochaine limite sûre",
+    "contextRebuildApplying": "Reconstruction du contexte…",
     "subagentHandoffCheckpoint": "Passation de contexte",
     "subagentHandoffCheckpointCount": "Passation de contexte · #{{times}}",
     "subagentHandoffCheckpointBody": "Résumé de la passation",
@@ -2267,6 +2282,9 @@ sklm: {
       "remoteUnavailable": "L’ouverture dans une application externe est indisponible pour les espaces de travail distants."
     }
   },
+  "commands": {
+    "rebuildContext": "Reconstruire le contexte à partir du flux de tâches",
+  },
   "palette": {
   },
   "search": {
@@ -2841,6 +2859,15 @@ sklm: {
   },
   "toast": {
     "dismiss": "Ignorer la notification"
+  },
+  "contextRebuild": {
+    "completed": "Contexte reconstruit à partir du flux de tâches",
+    "failed": "La reconstruction du contexte a échoué",
+    "queued": "Reconstruction du contexte en file d'attente ; elle s'exécutera à la prochaine limite sûre",
+    "alreadyPending": "Une reconstruction du contexte est déjà en file d'attente pour cette session",
+    "rejected": "Le runtime n'a pas accepté la reconstruction du contexte",
+    "unsupported": "Cette session ne peut pas reconstruire son contexte",
+    "nothingToRebuild": "Il n'y a encore rien à reconstruire",
   },
   "contextCompaction": {
     "completed": "Contexte de la conversation compacté",

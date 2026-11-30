@@ -8133,3 +8133,56 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `crates/host-core/src/db/primary_agent_migration.rs`, the updated
   runtime/UX/settings/E2E specs, and the E2E-PRIMARY-AGENT user path. No
   user artifact files are deleted by the migration.
+
+## 2026-11-30 — Manual task-flow context rebuild (D671)
+
+- D671 adds `builtin.agent.rebuildContext` / `/rebuild` and one Rebuild action
+  in the composer context inspector; both are the only triggers, and no
+  automatic trigger, threshold, setting, schedule, or model tool is added. A
+  rebuild reprojects the session's original raw transcript — every original
+  user message and parent assistant text message kept in its original order and
+  role, historical thinking and ordinary tool calls/results (including `Task`
+  instructions and reports) collapsed into short execution records, only the
+  latest successful `TodoWrite` state, successful `Skill` and `asktool`
+  call/result pairs kept whole, hosted web-search rounds receipted, and
+  system-journal declarations and tool activation preserved — and installs it
+  as one checkpoint whose `details` carry `strategy: "task_flow"`,
+  `retainedTailShape: "task_flow_v1"` beside the `retainedTail` that replays
+  the projection, and the `taskFlow` statistics (`version: 1` plus counts only,
+  never conversation text; a receipt count covers only generated receipt
+  labels, so original user and assistant text is never shortened).
+- No model summary is requested: the path makes no provider request, creates no
+  task database or graph, and the summary family's `session_before_compact` /
+  `session_compact` extension hooks are not emitted for it. Private
+  conversation content therefore stays local, and no real provider is needed
+  to test it.
+- A request made while a turn streams is accepted and queued to the next safe
+  boundary instead of reporting `AGENT_BUSY`. The reply reports admission only;
+  `compaction_start` (`reason: "manual"`, `strategy: "task_flow"`) is emitted
+  when the rebuild runs at that boundary, and `compaction_end` carries the
+  same strategy with the installed mark or an error. A queued rebuild cleared
+  by abort or dispose settles as `ok: false` under `TURN_ABORTED`, and there
+  is no separate failure event type.
+- The original transcript is never rewritten and the durable checkpoint chain
+  keeps every record; only the newest successful rebuild is drawn as a
+  rebuild row (counts only, with no persisted before/after token pair), while
+  earlier compaction rows keep their presentation. An oversized projection or
+  a checkpoint the host refuses to persist installs nothing: no in-memory
+  switch and no summary fallback, only a reported failure.
+- Transports: `pi-desktop/agent/rebuildContext`, the sidecar's
+  `agent.rebuildContext`, and RACP `session/rebuildContext` for a controller,
+  whose handler answers `CAPABILITY_UNAVAILABLE` when a Host's operations
+  object omits the rebuild hook; the `pi-host` Host provides the hook, so its
+  remote callers queue normally. `/compact`, automatic compaction with its 90 %
+  trigger and
+  retained-tail fallback, `new_context`, the budget formulas, settings, and
+  the storage schema are unchanged; `details` remains open-ended JSON, so no
+  migration runs.
+- Evidence: ADR 0344 and the updated `03-runtime/02-agent-runtime.md` §5.1a,
+  `03-runtime/01-ipc-protocol.md` §5.4a,
+  `03-runtime/19-remote-agent-control-protocol.md` §6.2,
+  `03-runtime/04-data-storage.md` §2, `04-ux/04-builtin-commands.md`,
+  `04-ux/08-component-spec.md`, and E2E-REBUILD-task-flow-user-path (PASS on the
+  final tree; its run record states the scope). The in-app product changelog
+  catalog carries this change in its `0.21` highlights across all ten shipped
+  locales.

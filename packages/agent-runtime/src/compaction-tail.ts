@@ -36,6 +36,31 @@ import { isRecord, truncateMessageText } from "./agent-messages.js";
  */
 export const COMPACTION_RETAINED_TAIL_SHAPE = "recent_window";
 
+/**
+ * `details` marker for a tail that is a whole projected task flow rather than
+ * the contiguous recent window of a failed summary. The projection already
+ * decided every message in it, so a restore must replay all of it verbatim.
+ */
+export const TASK_FLOW_RETAINED_TAIL_SHAPE = "task_flow_v1";
+
+/** Tail shapes whose persisted window is replayed verbatim. */
+const REPLAYED_TAIL_SHAPES: ReadonlySet<string> = new Set([
+  COMPACTION_RETAINED_TAIL_SHAPE,
+  TASK_FLOW_RETAINED_TAIL_SHAPE,
+]);
+
+/**
+ * The replay shape a checkpoint recorded, or `undefined` when its tail keeps
+ * the pre-marker normalization (at most the latest user message).
+ */
+export function replayedTailShape(details: unknown): string | undefined {
+  if (!isRecord(details)) return undefined;
+  const shape = details.retainedTailShape;
+  return typeof shape === "string" && REPLAYED_TAIL_SHAPES.has(shape)
+    ? shape
+    : undefined;
+}
+
 /** Appended when one message alone exceeds the tail budget. */
 export const CHECKPOINT_TRUNCATION_MARKER =
   "\n\n[checkpoint truncated: this message crossed the retained context budget]\n\n";

@@ -15,6 +15,7 @@ import type {
   AgentPromptRequest,
   AgentPromptResponse,
   AgentQueuePushRequest,
+  AgentRebuildContextResponse,
   AgentStatus,
   AgentStopResponse,
   AskToolResolution,
@@ -76,6 +77,7 @@ const HANDLED_CHANNELS: ReadonlySet<string> = new Set([
   IPC.invoke.agentStop,
   IPC.invoke.agentAbort,
   IPC.invoke.agentCompact,
+  IPC.invoke.agentRebuildContext,
   IPC.invoke.agentGetStatus,
   IPC.invoke.agentSteer,
   IPC.invoke.sessionGet,
@@ -226,6 +228,18 @@ export function createRemoteBackend(options: RemoteBackendOptions): RemoteBacken
       case IPC.invoke.agentCompact: {
         await client.request("session/compact", { sessionId: hostIdFor(args) });
         return { accepted: true } satisfies AgentCompactResponse;
+      }
+      case IPC.invoke.agentRebuildContext: {
+        // The Host queues the rebuild and installs its checkpoint at a safe
+        // boundary; `accepted` is admission, and the Host's compaction event
+        // is the only signal that the rebuild applied. A Host that reports a
+        // refusal is not upgraded into an admission here: the renderer has to
+        // see the same answer the Host gave.
+        const accepted = await client.request<{ accepted?: boolean }>(
+          "session/rebuildContext",
+          { sessionId: hostIdFor(args) },
+        );
+        return { accepted: accepted?.accepted === true } satisfies AgentRebuildContextResponse;
       }
       case IPC.invoke.agentGetStatus: {
         const remoteSessionId = remoteIdFor(args);

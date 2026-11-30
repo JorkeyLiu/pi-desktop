@@ -492,6 +492,21 @@ export const de = {
     "compactionRowSummary": "Zusammenfassung ≈{{tokens}} Token",
     "compactionRowNoSummary": "keine Zusammenfassung generiert",
     "compactionRowSummaryFailed": "Zusammenfassung fehlgeschlagen · aktueller Kontext beibehalten",
+    "contextRebuildRow": "Kontext neu aufgebaut",
+    "contextRebuildRowDetail": "Kontrollpunkt Nr. {{times}}",
+    "contextRebuildBoundary": "Grenze",
+    "contextRebuildBoundaryValue": "Frühere Runden wurden aus dem Aufgabenfluss neu aufgebaut",
+    "contextRebuildSourceMessages": "Gelesene Gesprächsnachrichten",
+    "contextRebuildPreservedUsers": "Beibehaltene Nutzernachrichten",
+    "contextRebuildPreservedAssistants": "Beibehaltene Assistentennachrichten",
+    "contextRebuildToolReceipts": "Zu Belegen zusammengefasste Werkzeugaufrufe",
+    "contextRebuildDelegations": "Zu Belegen zusammengefasste Delegationen",
+    "contextRebuildDroppedThinking": "Verworfene Denkblöcke",
+    "contextRebuildDroppedMessages": "Zusammengefaltete Nachrichten",
+    "contextRebuildAction": "Kontext neu aufbauen",
+    "contextRebuildActionTitle": "Baut den Modellkontext aus dem Aufgabenfluss neu auf, ohne das Modell um eine Zusammenfassung zu bitten",
+    "contextRebuildQueued": "Neuaufbau eingereiht; er läuft an der nächsten sicheren Grenze",
+    "contextRebuildApplying": "Kontext wird neu aufgebaut…",
     "subagentHandoffCheckpoint": "Kontext-Übergabe",
     "subagentHandoffCheckpointCount": "Kontext-Übergabe · #{{times}}",
     "subagentHandoffCheckpointBody": "Übergabe-Zusammenfassung",
@@ -2267,6 +2282,9 @@ sklm: {
       "remoteUnavailable": "Öffnen in einer externen App ist für Remote-Arbeitsbereiche nicht verfügbar."
     }
   },
+  "commands": {
+    "rebuildContext": "Kontext aus dem Aufgabenfluss neu aufbauen",
+  },
   "palette": {
   },
   "search": {
@@ -2841,6 +2859,15 @@ sklm: {
   },
   "toast": {
     "dismiss": "Benachrichtigung verwerfen"
+  },
+  "contextRebuild": {
+    "completed": "Kontext aus dem Aufgabenfluss neu aufgebaut",
+    "failed": "Kontext-Neuaufbau fehlgeschlagen",
+    "queued": "Kontext-Neuaufbau eingereiht; er läuft an der nächsten sicheren Grenze",
+    "alreadyPending": "Für diese Sitzung ist bereits ein Kontext-Neuaufbau eingereiht",
+    "rejected": "Die Laufzeit hat den Kontext-Neuaufbau nicht angenommen",
+    "unsupported": "Diese Sitzung kann ihren Kontext nicht neu aufbauen",
+    "nothingToRebuild": "Es gibt noch nichts neu aufzubauen",
   },
   "contextCompaction": {
     "completed": "Konversationskontext kompaktiert",

@@ -12,7 +12,7 @@ import {
   type PreparedSubagentAttachment,
 } from "../prompt-attachments";
 import { resolveSessionReferences } from "../session-references";
-import { resolveSessionMessageInput } from "@pi-desktop/host-runtime";
+import { resolveSessionMessageInput, taskFlowCheckpointId } from "@pi-desktop/host-runtime";
 import type { AgentExtensionBridge } from "../agent-extensions";
 import type { AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
@@ -928,6 +928,56 @@ export function registerAgentIpc({
     return result;
   });
 
+  handle(IPC.invoke.agentRebuildContext, async (req: { sessionId: string }) => {
+    rejectNativeAgentOperation(req.sessionId);
+    if (!host || !sidecar) throw new Error("backend unavailable");
+    // No busy guard on purpose: the runtime queues the rebuild and installs
+    // the checkpoint at its own safe boundary, so an active turn is never
+    // preempted. `accepted` therefore reports admission only.
+    const settings = await host.call<any>("settings.get");
+    const detail = await host.call<{ session?: any }>("session.get", {
+      id: req.sessionId,
+    });
+    if (!detail.session) {
+      throw Object.assign(new Error("Session not found"), {
+        errorCode: ErrorCodes.NOT_FOUND,
+      });
+    }
+    // The launch keeps the session's own project root and recorded permission
+    // mode, exactly like a manual compaction; the rebuild changes neither.
+    const launch = await resolveAgentRuntimeLaunch(
+      req.sessionId,
+      detail.session,
+      settings,
+    );
+    sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
+    const startedWith = taskFlowCheckpointId(detail.session);
+    let result: { accepted?: boolean };
+    try {
+      result = await sidecar.call("agent.rebuildContext", launch.sidecarParams);
+    } catch (error) {
+      if (!isRpcTimeoutError(error)) throw error;
+      // Only an uncertain transport deadline may reconcile, and only against
+      // a task-flow checkpoint: the request can be admitted long before its
+      // checkpoint exists, so a matching id — never the acknowledgement — is
+      // the evidence that the queued rebuild applied.
+      const settled = await host.call<{ session?: unknown }>("session.get", {
+        id: req.sessionId,
+      });
+      const landed = taskFlowCheckpointId(settled.session);
+      if (landed === null || landed === startedWith) throw error;
+      logger.app("session", "warn", "task-context rebuild outlived its transport deadline; the checkpoint landed", {
+        sessionId: req.sessionId,
+        data: { compactionId: landed },
+      });
+      return { accepted: true };
+    }
+    logger.app("session", "info", "task-context rebuild queued", {
+      sessionId: req.sessionId,
+      data: { providerId: launch.providerId, modelId: launch.modelId },
+    });
+    return { accepted: result?.accepted !== false };
+  });
   handle(IPC.invoke.agentAbort, async (req: { sessionId: string; turnId?: string }) => {
     if (!sidecar) throw new Error("sidecar unavailable");
     // Prompt admission holds this same session operation until the sidecar has

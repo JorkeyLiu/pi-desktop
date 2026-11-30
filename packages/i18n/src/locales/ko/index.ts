@@ -504,6 +504,21 @@ export const ko = {
     compactionRowSummary: "요약 약 {{tokens}}토큰",
     compactionRowNoSummary: "생성된 요약 없음",
     compactionRowSummaryFailed: "요약 생성 실패 · 최근 컨텍스트 유지됨",
+    contextRebuildRow: "컨텍스트 다시 만들어짐",
+    contextRebuildRowDetail: "체크포인트 #{{times}}",
+    contextRebuildBoundary: "경계",
+    contextRebuildBoundaryValue: "이전 턴은 작업 흐름에서 다시 만들어졌습니다",
+    contextRebuildSourceMessages: "읽은 대화 메시지",
+    contextRebuildPreservedUsers: "보존한 사용자 메시지",
+    contextRebuildPreservedAssistants: "보존한 어시스턴트 메시지",
+    contextRebuildToolReceipts: "영수증으로 접은 도구 호출",
+    contextRebuildDelegations: "영수증으로 접은 위임",
+    contextRebuildDroppedThinking: "버린 사고 블록",
+    contextRebuildDroppedMessages: "접어서 제외한 메시지",
+    contextRebuildAction: "컨텍스트 다시 만들기",
+    contextRebuildActionTitle: "모델에 요약을 요청하지 않고 작업 흐름에서 모델 컨텍스트를 다시 만듭니다",
+    contextRebuildQueued: "다시 만들기가 대기열에 등록되었습니다. 다음 안전 지점에서 실행됩니다",
+    contextRebuildApplying: "컨텍스트를 다시 만드는 중…",
     subagentHandoffCheckpoint: "컨텍스트 인계",
     subagentHandoffCheckpointCount: "컨텍스트 인계 · #{{times}}",
     subagentHandoffCheckpointBody: "인계 요약",
@@ -2282,6 +2297,9 @@ sklm: {
       remoteUnavailable: "원격 작업 공간에서는 외부 앱으로 열 수 없습니다.",
     },
   },
+  commands: {
+    rebuildContext: "작업 흐름에서 컨텍스트 다시 만들기",
+  },
   palette: {
   },
   search: {
@@ -2876,6 +2894,15 @@ importConfirm: "가져온 확장은 에이전트 프로세스 안에서 에이�
   },
   toast: {
     dismiss: "알림 닫기",
+  },
+  contextRebuild: {
+    completed: "작업 흐름에서 컨텍스트를 다시 만들었습니다",
+    failed: "컨텍스트 다시 만들기에 실패했습니다",
+    queued: "컨텍스트 다시 만들기가 대기열에 등록되었습니다. 다음 안전 지점에서 실행됩니다",
+    alreadyPending: "이 세션에는 이미 대기 중인 컨텍스트 다시 만들기가 있습니다",
+    rejected: "런타임이 컨텍스트 다시 만들기를 수락하지 않았습니다",
+    unsupported: "이 세션은 컨텍스트를 다시 만들 수 없습니다",
+    nothingToRebuild: "아직 다시 만들 내용이 없습니다",
   },
   contextCompaction: {
     completed: "대화 컨텍스트가 압축됨",

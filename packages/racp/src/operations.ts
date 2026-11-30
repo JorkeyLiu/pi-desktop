@@ -350,6 +350,12 @@ export function createOperations(): Map<RacpOperation, OperationHandler> {
     const input = check(SessionIdParams, params);
     return context.operations.sessions.compact(input.sessionId);
   });
+  handlers.set("session/rebuildContext", async (context, params) => {
+    const input = check(SessionIdParams, params);
+    const rebuild = context.operations.sessions.rebuildContext;
+    if (!rebuild) throw new RacpError("CAPABILITY_UNAVAILABLE", "task-context rebuild is not offered by this Host");
+    return rebuild.call(context.operations.sessions, input.sessionId);
+  });
 
   handlers.set("workspace/list", async (context, params) => {
     const input = check(WorkspacePathParams, params);

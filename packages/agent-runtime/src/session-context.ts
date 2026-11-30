@@ -13,6 +13,7 @@ import { readSystemMessage } from "./system-transcript-journal.js";
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { contextCompactionStrategy } from "@pi-desktop/shared";
 import {
   createBranchSummaryMessage,
   createCompactionSummaryMessage,
@@ -57,7 +58,30 @@ export function sessionEntryToContextMessages(
   switch (entry.type) {
     case "message":
       return isContextMessage(entry.message) ? [entry.message] : [];
-    case "compaction":
+    case "compaction": {
+      const hasSystemJournal = Boolean(
+        entry.details &&
+          typeof entry.details === "object" &&
+          "systemMessageJson" in entry.details,
+      );
+      // A task-flow checkpoint is a deterministic projection of the raw
+      // conversation: its `summary` is a fixed marker the model must never
+      // read, and its tail already carries every preserved message in order,
+      // so neither the marker nor retained reasoning is replayed.
+      if (contextCompactionStrategy(entry.details) === "task_flow") {
+        const systemMessageJson = (entry.details as { systemMessageJson?: unknown })
+          .systemMessageJson;
+        return [
+          ...(hasSystemJournal && typeof systemMessageJson === "string"
+            ? [readSystemMessage(systemMessageJson)]
+            : []),
+          ...entry.retainedTail.filter(
+            (message) =>
+              isContextMessage(message) &&
+              !(message.role === "system" && hasSystemJournal),
+          ),
+        ];
+      }
       return [
         ...(entry.details && typeof entry.details === "object" && "systemMessageJson" in entry.details
           ? [readSystemMessage(entry.details.systemMessageJson)] : []),
@@ -76,6 +100,7 @@ export function sessionEntryToContextMessages(
         ...entry.retainedTail.filter((message) => isContextMessage(message) &&
           !(message.role === "system" && entry.details && typeof entry.details === "object" && "systemMessageJson" in entry.details)),
       ];
+    }
     case "branch_summary":
       return entry.summary
         ? [

@@ -43,6 +43,12 @@ import {
   mergePlanCheckpoint,
 } from "../../lib/plan-mode-state";
 import { formatToolValue } from "../../lib/tool-display";
+import {
+  contextRebuildOutcome,
+  isTaskFlowCompaction,
+  pendingContextRebuild,
+  startsContextRebuild,
+} from "../../lib/context-rebuild";
 import type { AppState } from "../app-state";
 import type { SessionRuntime } from "../runtime/session-runtime";
 import type { StoreAccess } from "./types";
@@ -251,6 +257,65 @@ export function createEventsSlice({
           },
         }));
       }
+      // A rebuild the runtime accepted moves to "applying" on that session's
+      // own task-flow start event — emitted when the rebuild actually runs at
+      // its safe boundary — and settles on its task-flow end event. The reply
+      // to the request only says "queued": it never clears this state and
+      // never reports success.
+      const rebuildPending = pendingContextRebuild(
+        get().pendingContextRebuilds,
+        envelope.sessionId,
+      );
+      if (rebuildPending && startsContextRebuild(event, rebuildPending)) {
+        // A idle session's rebuild owns the run state it starts; one that
+        // lands inside a live turn does not, so the turn keeps running.
+        const ownsRun = get().runningSessions[envelope.sessionId] !== true;
+        set((state) => {
+          const pending = state.pendingContextRebuilds[envelope.sessionId];
+          if (pending?.requestId !== rebuildPending.requestId) return state;
+          if (pending.phase === "applying" && pending.ownsRun === ownsRun) {
+            return state;
+          }
+          return {
+            pendingContextRebuilds: {
+              ...state.pendingContextRebuilds,
+              [envelope.sessionId]: { ...pending, phase: "applying", ownsRun },
+            },
+          };
+        });
+      }
+      // Only the task-flow family settles a rebuild; an ordinary compaction
+      // finishing beside it is a different request and leaves it queued.
+      const rebuildOutcome = contextRebuildOutcome(event);
+      if (rebuildPending && rebuildOutcome) {
+        set((state) => {
+          const pending = state.pendingContextRebuilds[envelope.sessionId];
+          if (pending?.requestId !== rebuildPending.requestId) return state;
+          const pendingContextRebuilds = withoutRecordKey(
+            state.pendingContextRebuilds,
+            envelope.sessionId,
+          );
+          if (pending.ownsRun === false) return { pendingContextRebuilds };
+          return {
+            pendingContextRebuilds,
+            runningSessions: {
+              ...state.runningSessions,
+              [envelope.sessionId]: false,
+            },
+            ...(state.activeSessionId === envelope.sessionId
+              ? { isRunning: false }
+              : {}),
+          };
+        });
+        const failure =
+          event.type === "compaction_end" ? event.error : undefined;
+        get().showToast(
+          rebuildOutcome === "completed"
+            ? i18n.t("contextRebuild.completed")
+            : failure?.message || i18n.t("contextRebuild.failed"),
+          { variant: rebuildOutcome === "completed" ? "info" : "error" },
+        );
+      }
       if (
         event.type === "agent_start" ||
         event.type === "turn_start" ||
@@ -270,7 +335,13 @@ export function createEventsSlice({
             envelope.sessionId,
           ),
         }));
-      } else if (event.type === "compaction_end" && event.reason === "manual") {
+      } else if (
+        event.type === "compaction_end" &&
+        event.reason === "manual" &&
+        // A task-flow rebuild releases the run state it owns itself, and when
+        // it lands inside a live turn that turn must keep running.
+        !isTaskFlowCompaction(event)
+      ) {
         set((state) => ({
           runningSessions: {
             ...state.runningSessions,
@@ -446,6 +517,9 @@ export function createEventsSlice({
           set({ isRunning: true });
           break;
         case "compaction_end":
+          // A task-flow rebuild owns its own pending state and its own toasts;
+          // the ordinary compaction copy would contradict that outcome.
+          if (isTaskFlowCompaction(event)) break;
           if (event.reason === "manual") set({ isRunning: false });
           if (event.ok) {
             get().showToast(i18n.t("contextCompaction.longThreadWarning"), {

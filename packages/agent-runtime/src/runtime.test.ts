@@ -6927,6 +6927,7 @@ describe("DesktopAgentRuntime inline context compaction", () => {
           generation: 1,
           summaryTokens: 7,
           summarized: true,
+          strategy: "summary",
         },
       }),
     );

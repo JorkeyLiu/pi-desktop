@@ -214,6 +214,60 @@ export type ContextCompactionStatus = {
 };
 
 /**
+ * Which compaction family produced a checkpoint.
+ *
+ * `summary` spends a model request on a summary of the range behind the
+ * boundary, `fresh_window` rolls the window over without summarizing it, and
+ * `task_flow` rebuilds a deterministic prefix from the raw conversation: real
+ * user and assistant text in order, with tool traffic folded into historical
+ * receipts. A task-flow checkpoint never asks the model for a replacement
+ * summary.
+ */
+export type ContextCompactionStrategy =
+  | "summary"
+  | "fresh_window"
+  | "task_flow";
+
+/**
+ * Countable facts about a task-flow rebuild. Counts and a version only: the
+ * record must never carry conversation text, and every surface renders the
+ * same numbers for the same checkpoint.
+ */
+export type TaskFlowStats = {
+  version: 1;
+  /** Messages read from the raw transcript. */
+  sourceMessages: number;
+  /** Messages the projection produced. */
+  projectedMessages: number;
+  /** User messages preserved with their original role and order. */
+  preservedUsers: number;
+  /** Assistant messages preserved with their original role and order. */
+  preservedAssistants: number;
+  /** Thinking blocks dropped from before the boundary. */
+  droppedThinking: number;
+  /** Ordinary tool calls folded into historical receipts. */
+  toolReceipts: number;
+  /** Hosted web search rounds folded into metadata receipts. */
+  hostedSearchReceipts: number;
+  /** Delegation calls (Task/TaskWait/TaskList/TaskSteer/TaskStop) receipted. */
+  delegations: number;
+  /** Successful `Skill` call/result pairs kept verbatim. */
+  skillCalls: number;
+  /** Successful `asktool` call/result pairs kept verbatim. */
+  askToolCalls: number;
+  /** Successful `TodoWrite` calls folded into one committed list. */
+  todoWrites: number;
+  /** Transcript messages that contributed nothing to the projection. */
+  droppedMessages: number;
+  /**
+   * Generated historical receipts shortened to their fixed label budget.
+   * Original user and assistant text is never truncated; only this module's
+   * own receipt lines are capped.
+   */
+  truncatedReceipts: number;
+};
+
+/**
  * One compaction, as the transcript renders it — Codex emits a
  * `ContextCompaction` turn item per compaction and this is its equivalent.
  *
@@ -227,6 +281,10 @@ export type ContextCompactionMark = ContextCompactionStatus & {
   throughMessageId: string;
   /** False when the window rolled over without asking for a summary. */
   summarized: boolean;
+  /** Checkpoint family; absent on records written before it was stamped. */
+  strategy?: ContextCompactionStrategy;
+  /** Deterministic rebuild counts, present only for a `task_flow` mark. */
+  taskFlow?: TaskFlowStats;
   /**
    * Present when summary generation failed and the checkpoint carries only a
    * recovery notice plus a retained tail; the row must not present that

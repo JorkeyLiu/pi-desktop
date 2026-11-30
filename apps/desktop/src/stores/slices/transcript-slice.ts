@@ -24,6 +24,7 @@ import type { AppState, SessionHistoryWindow } from "../app-state";
 import type { SessionRuntime } from "../runtime/session-runtime";
 import { prepareTranscriptAction } from "../runtime/transcript-action";
 import type { StoreAccess } from "./types";
+import { createRebuildSlice } from "./rebuild-slice";
 
 export type TranscriptSliceDependencies = StoreAccess & {
   runtime: SessionRuntime;
@@ -57,6 +58,7 @@ export function createTranscriptSlice({
 }: TranscriptSliceDependencies): Pick<
   AppState,
   | "compactContext"
+  | "rebuildContext"
   | "retryAssistantMessage"
   | "editUserMessage"
   | "prepareUserMessageEdit"
@@ -74,6 +76,8 @@ export function createTranscriptSlice({
       ?? { id: state.activeSessionId ?? "" }, "canEditMessages");
   };
   return {
+    ...createRebuildSlice({ get, set, withoutRecordKey }),
+
     compactContext: async () => {
       const state = get();
       const sessionId = state.activeSessionId;

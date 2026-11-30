@@ -2,6 +2,12 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const frEntries: ChangelogEntry[] = [
   {
+    "version": "0.21.0",
+    "highlights": [
+      "Reconstruire à la demande le contexte de modèle d'une conversation à partir de son déroulement réel des tâches : les textes originaux de l'utilisateur et de l'assistant sont conservés dans leur ordre, l'activité des outils est réduite à de brefs enregistrements historiques, la dernière liste de tâches validée et les compétences chargées sont conservées, et aucun résumé généré par le modèle n'est produit ; la compaction automatique et manuelle reste inchangée.",
+    ],
+  },
+  {
     "version": "0.20.1",
     "date": "2026-10-13",
     "highlights": [

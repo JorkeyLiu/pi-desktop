@@ -492,6 +492,21 @@ export const es = {
     "compactionRowSummary": "resumen ≈{{tokens}} tokens",
     "compactionRowNoSummary": "no se generó ningún resumen",
     "compactionRowSummaryFailed": "falló la generación del resumen · se conservó el contexto reciente",
+    "contextRebuildRow": "Contexto reconstruido",
+    "contextRebuildRowDetail": "punto de control n.º {{times}}",
+    "contextRebuildBoundary": "Límite",
+    "contextRebuildBoundaryValue": "Los turnos anteriores se reconstruyeron desde el flujo de tareas",
+    "contextRebuildSourceMessages": "Mensajes de la conversación leídos",
+    "contextRebuildPreservedUsers": "Mensajes del usuario conservados",
+    "contextRebuildPreservedAssistants": "Mensajes del asistente conservados",
+    "contextRebuildToolReceipts": "Llamadas de herramientas convertidas en recibos",
+    "contextRebuildDelegations": "Delegaciones convertidas en recibos",
+    "contextRebuildDroppedThinking": "Bloques de razonamiento descartados",
+    "contextRebuildDroppedMessages": "Mensajes plegados y descartados",
+    "contextRebuildAction": "Reconstruir contexto",
+    "contextRebuildActionTitle": "Reconstruye el contexto del modelo desde el flujo de tareas, sin pedir un resumen al modelo",
+    "contextRebuildQueued": "Reconstrucción en cola; se ejecutará en el próximo límite seguro",
+    "contextRebuildApplying": "Reconstruyendo el contexto…",
     "subagentHandoffCheckpoint": "Traspaso de contexto",
     "subagentHandoffCheckpointCount": "Traspaso de contexto · #{{times}}",
     "subagentHandoffCheckpointBody": "Resumen del traspaso",
@@ -2267,6 +2282,9 @@ sklm: {
       "remoteUnavailable": "La apertura en una aplicación externa no está disponible para espacios de trabajo remotos."
     }
   },
+  "commands": {
+    "rebuildContext": "Reconstruir el contexto desde el flujo de tareas",
+  },
   "palette": {
   },
   "search": {
@@ -2841,6 +2859,15 @@ sklm: {
   },
   "toast": {
     "dismiss": "Descartar notificación"
+  },
+  "contextRebuild": {
+    "completed": "Contexto reconstruido desde el flujo de tareas",
+    "failed": "No se pudo reconstruir el contexto",
+    "queued": "Reconstrucción del contexto en cola; se ejecutará en el próximo límite seguro",
+    "alreadyPending": "Ya hay una reconstrucción del contexto en cola para esta sesión",
+    "rejected": "El runtime no aceptó la reconstrucción del contexto",
+    "unsupported": "Esta sesión no puede reconstruir su contexto",
+    "nothingToRebuild": "Todavía no hay nada que reconstruir",
   },
   "contextCompaction": {
     "completed": "Contexto de conversación compactado",

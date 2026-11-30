@@ -114,6 +114,9 @@ export const IPC = {
     liveVoiceWidgetOwnerState: "pi-desktop/voice/live/widget/ownerState",
     liveVoiceWidgetVisibility: "pi-desktop/voice/live/widget/visibility",
     agentCompact: "pi-desktop/agent/compact",
+    /** Rebuild the model context from the raw task flow; see
+     * `AgentRebuildContextRequest`. */
+    agentRebuildContext: "pi-desktop/agent/rebuildContext",
     agentAbort: "pi-desktop/agent/abort",
     agentStopSubagents: "pi-desktop/agent/stop-subagents",
     /** User text steered into one live delegate; see `AgentSteerSubagentRequest`. */

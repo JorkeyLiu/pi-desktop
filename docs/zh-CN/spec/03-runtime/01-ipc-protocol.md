@@ -366,6 +366,33 @@ type AgentCompactResponse = { accepted: boolean };
 通过 host-core 持久化。sidecar 自己给出的判定（例如 `CONTEXT_COMPACTION_FAILED`）
 绝不会用这种方式被改写。
 
+### 5.4a rebuildContext
+
+```ts
+type AgentRebuildContextRequest = { sessionId: string };
+type AgentRebuildContextResponse = { accepted: boolean };
+```
+
+`pi-desktop/agent/rebuildContext` 为单个会话请求一次手动任务流上下文重建
+（**D671**、ADR 0344、运行时 §5.1a）。它沿用 §5.4 的错误信封与相同的
+provider/会话配置前提；sidecar 处理器是 `agent.rebuildContext`。
+
+活动回合在这里不是拒绝条件。请求会被接受（`accepted: true`），重建排队到下一个安全
+回合边界——运行中的助手回合与其工具结果落定之后、下一次提供商请求之前——因此不会在
+活跃流之下切换上下文。空闲会话立即重建。
+
+该调用不是状态轮询：它在请求被接纳时返回，而不是在检查点存在时——流式会话会在安全边界
+之前很久就接纳重建。安装后的检查点通过带 `strategy: "task_flow"` 的
+`compaction_start` / `compaction_end` 事件对报告（运行时 §5.1a）。它完全不需要包含
+提供商调用的预算：`agent.compact` 要花一次模型请求，而该调用只确认排队，因此沿用普通
+传输超时。不确定的超时只对一个新落地的
+task-flow 检查点核对——宿主重读会话，仅当出现它此前未见过的 `strategy: "task_flow"`
+检查点时才报告成功。处理器自己报告的拒绝（如 `CAPABILITY_UNAVAILABLE` 或无法启动的
+会话）绝不这样核对。
+
+响应只报告接纳。检查点细节、投影计数与重放尾部就是运行时 §5.1a 描述的持久化
+`details`；请求与事件名构成完整的 IPC 契约，失败的重建不安装任何内容，也没有内存切换
+或摘要回退。
 ### 5.5 Plan 和 Goal 检查点批准
 
 合同批准与工具许可是分开的。 Plan 和 Goal 分享此内容
@@ -666,14 +693,18 @@ type AgentEvent =
   | ({ type: "planning_state" } & Omit<PlanningStateEvent, "sessionId">)
   | { type: "tool_permission_request"; request: ToolPermissionRequest }
   | { type: "compaction_start";
-     reason: "manual" | "threshold" | "overflow" }
+     reason: "manual" | "threshold" | "overflow";
+     strategy?: "summary" | "fresh_window" | "task_flow" }
  | { type: "compaction_end";
      reason: "manual" | "threshold" | "overflow";
+     strategy?: "summary" | "fresh_window" | "task_flow";
      ok: boolean; tokensBefore?: number; firstKeptMessageId?: string;
      willRetry: boolean; fallback?: "retained_tail";
      mark?: { id: string; throughMessageId: string;
               generation: number; summaryTokens: number;
               summarized: boolean;
+              strategy?: "summary" | "fresh_window" | "task_flow";
+              taskFlow?: TaskFlowStats;
               fallback?: "retained_tail" };
      error?: { code: string; message: string } }
  | { type: "error"; error: AppError }
@@ -711,6 +742,13 @@ type AgentEvent =
 `"retained_tail"`；转录行将其标为摘要生成失败，而不是 N tokens 的摘要）。记录本身不被携带——它的摘要和保留尾部被携带
 远远大于事件应有的大小——而是从
 `SessionDetail.compactions` 会话打开或分叉。
+
+`strategy` 同时命名两个事件上的检查点家族：它在早于该标记写入的记录上缺席，缺席即读作
+`summary`。`task_flow` 重建是唯一一个不在请求到达时发出 `compaction_start` 的家族：
+请求先被接纳并排队，事件对只在重建于安全边界运行时发出。两个事件随后都携带
+`strategy: "task_flow"`，因此被中止或销毁的排队请求会以 `ok: false` 且代码
+`TURN_ABORTED` 的结束事件落定，而不是让渲染器一直等待。`mark.taskFlow` 只出现在
+`task_flow` 标记上，保存投影的 `version: 1` 计数——绝不是对话文本；字段含义见运行时 §5.1a。
 
 自动摘要失败仍可能产生成功的生命周期事件
 `fallback: "retained_tail"`；这意味着有一个耐用的、有边界的尾巴

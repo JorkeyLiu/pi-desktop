@@ -15,7 +15,11 @@ import {
 } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
 import { formatToolDuration } from "../lib/tool-display";
-import { TooltipButton } from "./ui";
+import { Button, TooltipButton } from "./ui";
+import {
+  contextRebuildAvailability,
+  pendingContextRebuild,
+} from "../lib/context-rebuild";
 import {
   aggregateToolTokenUsage,
   calculateCacheRate,
@@ -71,6 +75,16 @@ export function ContextUsageInspector({
     state.activeSessionId
       ? state.sessionHistory[state.activeSessionId]
       : undefined,
+  );
+  // A rebuild belongs to the session whose inspector is open: its pending state
+  // and its transcript both come from that session, never from a neighbour.
+  const rebuildPending = useAppStore((state) =>
+    pendingContextRebuild(state.pendingContextRebuilds, state.activeSessionId),
+  );
+  const rebuildAvailability = contextRebuildAvailability(
+    session,
+    sessionId,
+    sessionMessages.length > 0,
   );
   const isSessionRunning = useAppStore((state) =>
     state.activeSessionId
@@ -441,6 +455,34 @@ export function ContextUsageInspector({
             {t("chat.usageCompaction", { times: compaction.generation })}
           </span>
           <strong title={compaction.summarized && !compaction.fallback && compaction.summary?.trim() ? compaction.summary : undefined}>~{formatCompactTokenCount(compaction.summaryTokens)}</strong>
+        </div>
+      ) : null}
+      {rebuildAvailability !== "unsupported" ? (
+        <div
+          className="context-inspector-rebuild"
+          data-rebuild-state={rebuildPending?.phase ?? "idle"}
+        >
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="context-inspector-rebuild-action"
+            disabled={rebuildAvailability === "empty"}
+            title={t("chat.contextRebuildActionTitle")}
+            aria-label={t("chat.contextRebuildActionTitle")}
+            onClick={() => void useAppStore.getState().rebuildContext()}
+          >
+            {t("chat.contextRebuildAction")}
+          </Button>
+          {rebuildPending ? (
+            <span className="context-inspector-rebuild-state" role="status">
+              {t(
+                rebuildPending.phase === "applying"
+                  ? "chat.contextRebuildApplying"
+                  : "chat.contextRebuildQueued",
+              )}
+            </span>
+          ) : null}
         </div>
       ) : null}
     </div>

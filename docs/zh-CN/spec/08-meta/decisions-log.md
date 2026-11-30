@@ -5464,3 +5464,37 @@ Markdown 源码，不是 `text/html` 负载；对禁用行内 HTML 的外部编�
 - 新增面向渲染器的两个通道 `pi-desktop/fs/readUserLink` 与 `pi-desktop/fs/saveCopyUserLink`。两者都以 `handleWithEvent` + `assertMainWindowSender` 注册，插件面板与其它 webContents 调不通；任何通道都不存在 `userClicked` 式手势标记。代理、插件与普通引用补全保持既有限制；远端会话直接拒绝，不回退本机磁盘。
 - 只打开已存在的普通文件：`realpath` 规范化、open-fd `fstat`，沿用 512 KiB 文本 / 5 MiB 图片分类上限（资源边界，不是过滤）。存副本在主进程侧复核来源。失败按缺失 / 非普通文件 / 远端 / 读取失败在九种语言报准确文案，不再沿用限制文案。
 - 证据：`packages/host-runtime/src/workspace-files.test.ts`（用户链接用例）、`apps/desktop/test/user-link-file-access.test.mjs`、ADR 0342，以及更新后的 `01-ipc-protocol.md` §13a、`08-component-spec.md` §8.3、`01-security.md` §4、E2E-USERLINK-outside-root-file-view。主机协议与 schema 版本不变；非应用发版，不记 changelog。
+
+## 2026-11-30 — 手动任务流上下文重建（D671）
+
+- D671 新增 `builtin.agent.rebuildContext` / `/rebuild` 以及输入框上下文检查器中的一个
+  重建动作；二者是唯一触发点，不新增任何自动触发、阈值、设置、定时任务或模型工具。
+  重建重新投影会话的原始转录——每条原始用户消息与父会话助手文本消息保持原顺序与原角色，
+  历史思考与普通工具调用/结果（包括 `Task` 指令与报告）折叠为简短执行记录，只保留最近
+  一次成功的 `TodoWrite` 状态，成功的 `Skill` 与 `asktool` 调用/结果对整体保留，托管
+  搜索轮次记为回执，系统日志的声明与工具启用状态保留——并作为一个检查点安装，其
+  `details` 携带 `strategy: "task_flow"`、`retainedTailShape: "task_flow_v1"` 与重放
+  该投影的 `retainedTail`，以及 `taskFlow` 统计（`version: 1` 加纯计数，绝不携带对话
+  文本；回执计数只覆盖生成的标签，因此原始用户与助手文本永不被缩短）。
+- 不请求模型摘要：该路径不发提供商请求、不建立任务数据库或任务图，摘要家族的
+  `session_before_compact` / `session_compact` 扩展钩子也不会为重建发出。因此私有会话
+  内容留在本地，测试也不需要真实提供商。
+- 回合流式进行期间发出的请求会被接受并排队到下一个安全边界，而不是返回 `AGENT_BUSY`。
+  答复只报告接纳；重建在边界运行时才发出 `compaction_start`（`reason: "manual"`、
+  `strategy: "task_flow"`），`compaction_end` 携带同一策略并带已安装的标记或错误。
+  被中止或销毁清掉的排队重建以 `ok: false` 与 `TURN_ABORTED` 落定，且没有单独失败事件类型。
+- 原始转录永不被改写，持久检查点链保留每一条记录；只有最近一次成功的重建被绘制为重建行
+  （仅计数，无持久化的前后 token 对），更早的压缩行保持原有呈现。超大投影或宿主拒绝
+  持久化的检查点都不安装任何内容：不切换到内存中的投影、不摘要回退，只报告失败。
+- 传输：`pi-desktop/agent/rebuildContext`、sidecar 的 `agent.rebuildContext`，以及面向
+  controller 的 RACP `session/rebuildContext`——当其操作对象未提供重建钩子时，处理器
+  回答 `CAPABILITY_UNAVAILABLE`；`pi-host` 宿主提供该钩子，因此其远端调用正常排队。`/compact`、带 90 % 触发
+  与保留尾部回退的自动压缩、`new_context`、预算公式、设置与存储 schema 均不变；
+  `details` 仍是开放式 JSON，因此不执行迁移。
+- 证据：ADR 0344 与更新后的 `03-runtime/02-agent-runtime.md` §5.1a、
+  `03-runtime/01-ipc-protocol.md` §5.4a、
+  `03-runtime/19-remote-agent-control-protocol.md` §6.2、
+  `03-runtime/04-data-storage.md` §2、`04-ux/04-builtin-commands.md`、
+  `04-ux/08-component-spec.md`，以及 E2E-REBUILD-task-flow-user-path（已在最终树上 PASS；
+  其运行记录说明覆盖范围）。应用内产品 changelog 清单已在全部十种发布语言的 `0.21`
+  高亮中包含本次变更。

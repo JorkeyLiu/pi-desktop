@@ -40,8 +40,6 @@ describe("Primary Agent protocol contracts", () => {
     expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentUpdate)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentRead)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentRemove)).toBe(true);
-    expect(IPC.invoke.commandShellList).toBe("pi-desktop/commandShell/list");
-    expect(IPC_WHITELIST.has(IPC.invoke.commandShellList)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.invoke.scheduledList)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.invoke.scheduledCreate)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.invoke.scheduledUpdate)).toBe(true);
@@ -55,7 +53,13 @@ describe("Primary Agent protocol contracts", () => {
     expect(IPC_WHITELIST.has(IPC.invoke.providersRefreshModelCatalog)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.invoke.windowSetWorkPanelChatWidth)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.event.windowWorkPanelResize)).toBe(true);
+    expect(IPC.invoke.agentRebuildContext).toBe(
+      "pi-desktop/agent/rebuildContext",
+    );
+    expect(IPC_WHITELIST.has(IPC.invoke.agentRebuildContext)).toBe(true);
     expect(IPC.invoke.appOpenFeedback).toBe("pi-desktop/app/openFeedback");
+    expect(IPC.invoke.commandShellList).toBe("pi-desktop/commandShell/list");
+    expect(IPC_WHITELIST.has(IPC.invoke.commandShellList)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.invoke.appOpenFeedback)).toBe(true);
     expect(IPC.invoke.fsOpen).toBe("pi-desktop/fs/open");
     expect(IPC_WHITELIST.has(IPC.invoke.fsOpen)).toBe(true);

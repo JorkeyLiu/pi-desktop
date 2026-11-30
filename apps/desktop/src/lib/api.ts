@@ -11,6 +11,8 @@ import type {
   AgentEventEnvelope,
   AgentCompactRequest,
   AgentCompactResponse,
+  AgentRebuildContextRequest,
+  AgentRebuildContextResponse,
   AgentContinueSubagentRequest,
   AgentContinueSubagentResponse,
   AgentPromptRequest,
@@ -1064,6 +1066,13 @@ export const api = {
     invoke<SpeechSynthesizeResult>(IPC.invoke.speechSynthesize, req),
   compact: (req: AgentCompactRequest) =>
     invoke<AgentCompactResponse>(IPC.invoke.agentCompact, req),
+  /**
+   * Ask the runtime to rebuild the session's context from the task flow.
+   * `accepted` only means the request was queued for the next safe boundary;
+   * the outcome arrives as the session's own task-flow compaction events.
+   */
+  rebuildContext: (req: AgentRebuildContextRequest) =>
+    invoke<AgentRebuildContextResponse>(IPC.invoke.agentRebuildContext, req),
   abort: (sessionId: string) =>
     invoke(IPC.invoke.agentAbort, { sessionId }),
   stopSubagents: (req: AgentStopSubagentsRequest) =>

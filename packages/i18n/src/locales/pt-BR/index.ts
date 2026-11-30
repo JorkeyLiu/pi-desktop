@@ -494,6 +494,21 @@ export const ptBR = {
     compactionRowSummary: "resumo ≈{{tokens}} tokens",
     compactionRowNoSummary: "Nenhum resumo gerado",
     compactionRowSummaryFailed: "Falha ao gerar o resumo · contexto recente mantido",
+    contextRebuildRow: "Contexto reconstruído",
+    contextRebuildRowDetail: "checkpoint nº {{times}}",
+    contextRebuildBoundary: "Limite",
+    contextRebuildBoundaryValue: "Os turnos anteriores foram reconstruídos a partir do fluxo de tarefas",
+    contextRebuildSourceMessages: "Mensagens de conversa lidas",
+    contextRebuildPreservedUsers: "Mensagens do usuário preservadas",
+    contextRebuildPreservedAssistants: "Mensagens do assistente preservadas",
+    contextRebuildToolReceipts: "Chamadas de ferramenta convertidas em recibos",
+    contextRebuildDelegations: "Delegações convertidas em recibos",
+    contextRebuildDroppedThinking: "Blocos de raciocínio descartados",
+    contextRebuildDroppedMessages: "Mensagens recolhidas e descartadas",
+    contextRebuildAction: "Reconstruir contexto",
+    contextRebuildActionTitle: "Reconstrói o contexto do modelo a partir do fluxo de tarefas, sem pedir um resumo ao modelo",
+    contextRebuildQueued: "Reconstrução na fila; ela roda no próximo limite seguro",
+    contextRebuildApplying: "Reconstruindo o contexto…",
     subagentHandoffCheckpoint: "Passagem de contexto",
     subagentHandoffCheckpointCount: "Passagem de contexto · #{{times}}",
     subagentHandoffCheckpointBody: "Resumo da passagem",
@@ -2232,6 +2247,9 @@ export const ptBR = {
       remoteUnavailable: "A abertura em um app externo está indisponível para espaços de trabalho remotos."
     }
   },
+  commands: {
+    rebuildContext: "Reconstruir o contexto a partir do fluxo de tarefas",
+  },
   palette: {
   },
   search: {
@@ -2810,6 +2828,15 @@ export const ptBR = {
   },
   toast: {
     dismiss: "Dispensar notificação"
+  },
+  contextRebuild: {
+    completed: "Contexto reconstruído a partir do fluxo de tarefas",
+    failed: "Falha ao reconstruir o contexto",
+    queued: "Reconstrução do contexto na fila; ela roda no próximo limite seguro",
+    alreadyPending: "Já existe uma reconstrução de contexto na fila para esta sessão",
+    rejected: "O runtime não aceitou a reconstrução do contexto",
+    unsupported: "Esta sessão não pode reconstruir o contexto",
+    nothingToRebuild: "Ainda não há nada para reconstruir",
   },
   contextCompaction: {
     completed: "Contexto de conversa compactado",

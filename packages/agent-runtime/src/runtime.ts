@@ -77,6 +77,7 @@ import type {
   ContextCompactionFallback,
   CommandShellOption,
   ContextCompactionReason,
+  ContextCompactionStrategy,
   ContextCompactionRecord,
   ContextCompactionSettings,
   MessageUsage,
@@ -333,8 +334,10 @@ import {
   CHECKPOINT_TRUNCATION_MARKER,
   COMPACTION_RETAINED_TAIL_SHAPE,
   replayRetainedTail,
+  replayedTailShape,
   selectRecentTail,
 } from "./compaction-tail.js";
+import { TaskFlowRebuildQueue } from "./task-flow-rebuild.js";
 import {
   mergeProviderHeaders,
   providerHeadersEqual,
@@ -1192,10 +1195,10 @@ function retainedTailForContext(
   details?: unknown,
 ): AgentMessage[] | undefined {
   if (!Array.isArray(value)) return undefined;
-  if (
-    isRecord(details) &&
-    details.retainedTailShape === COMPACTION_RETAINED_TAIL_SHAPE
-  ) {
+  // Both replayed shapes keep their whole persisted window: the recent window
+  // of a failed summary, and a task-flow projection that already decided every
+  // message in it.
+  if (replayedTailShape(details)) {
     return replayRetainedTail(value) ?? [];
   }
   const messages = value
@@ -2078,6 +2081,46 @@ export class DesktopAgentRuntime {
   private compactionAborted = false;
   /** Set by the `new_context` tool, consumed at the next turn boundary. */
   private pendingModelCompaction = false;
+
+  /**
+   * The manual task-flow rebuild queue. Lifecycle lives in its own module so
+   * this file stays a wiring layer; see `task-flow-rebuild.ts`.
+   */
+  private readonly taskFlowRebuild = new TaskFlowRebuildQueue({
+    isDisposed: () => this.disposed,
+    isBusy: () =>
+      this.agent.state.isStreaming ||
+      this.compactionInProgress ||
+      this.getStatus().isRunning,
+    emit: (event) => this.emit(event),
+    emitFailure: (message, tokensBefore) =>
+      this.emitCompactionFailure("manual", tokensBefore, message, "task_flow"),
+    rawMessages: () =>
+      this.fullEntries
+        .filter((entry) => entry.type === "message")
+        .map((entry) => entry.message),
+    throughEntryId: () => this.fullEntries.at(-1)?.id,
+    beforeTokens: () => this.contextBudget(this.liveSessionContext().messages).tokens,
+    isCompactionEnabled: () => this.compactionEnabled,
+    reasoningIdentity: () => this.reasoningReplayIdentity(),
+    createCheckpoint: ({ preparation, throughMessageId, summary, details }) =>
+      this.createCheckpoint(
+        preparation as ShapedPreparation,
+        throughMessageId,
+        summary,
+        undefined,
+        details,
+      ),
+    persistCheckpoint: (checkpoint) =>
+      this.persistCheckpoint(
+        checkpoint,
+        "manual",
+        false,
+        true,
+        undefined,
+        "task_flow",
+      ),
+  });
   /** One-shot request to finish the current turn at the next boundary. */
   private gracefulStopRequested = false;
   /** Codex's `claim_*` flags: one of each reminder per context window. */
@@ -2506,20 +2549,40 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   }
 
   /**
-   * Per-request update immediately before a conversational provider request.
-   * Tool declarations ride every request as before; a steer-carried model
-   * binding is adopted here, at the request boundary, so the in-flight
-   * request is untouched and the latest steer before the boundary wins. The
-   * returned model persists in pi-agent-core's loop config for the rest of
-   * the turn, and `applySteerBinding` keeps the runtime fields and agent
-   * state on the same binding a steering continuation would start from.
+   * Per-request update immediately before a conversational provider request,
+   * including the first request of a fresh `prompt()` or `continue()` whose
+   * loop has no completed turn to prepare. Tool declarations ride every
+   * request as before; a steer-carried model binding is adopted here, at the
+   * request boundary, so the in-flight request is untouched and the latest
+   * steer before the boundary wins.
+   *
+   * A queued task-flow rebuild is drained here as well. `prepareNextTurn` only
+   * runs after a completed turn, so a rebuild queued while a turn streams
+   * would otherwise miss the first request of a keep-open steering
+   * continuation and answer one request on the old context. Draining before
+   * the hook lets the SAME request see the projection; the returned model
+   * persists in pi-agent-core's loop config for the rest of the turn, and
+   * `applySteerBinding` keeps the runtime fields and agent state on the same
+   * binding a steering continuation would start from.
    */
-  private prepareRequestUpdate(context: AgentContext): AgentLoopTurnUpdate {
-    const base = this.prepareToolDeclarations(context);
+  private async prepareRequestUpdate(
+    context: AgentContext,
+  ): Promise<AgentLoopTurnUpdate> {
+    // Adopt the binding first: the projection this boundary installs replays
+    // reasoning for the model the request is about to be sent to, and the
+    // steer text below is carried by the same request.
     const pending = this.pendingSteerBinding;
+    if (pending) {
+      this.pendingSteerBinding = undefined;
+      this.applySteerBinding(pending.provider, pending.thinkingLevel);
+    }
+    if (this.taskFlowRebuild.queued) {
+      await this.drainTaskFlowRebuild("next model request");
+      this.absorbUnpersistedUserInput(context.messages);
+      context = this.rebuiltAgentContext();
+    }
+    const base = this.prepareToolDeclarations(context);
     if (!pending) return base;
-    this.pendingSteerBinding = undefined;
-    this.applySteerBinding(pending.provider, pending.thinkingLevel);
     return {
       ...base,
       model: this.model,
@@ -7078,6 +7141,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     turn: PrepareNextTurnContext,
     _signal?: AbortSignal,
   ): Promise<AgentLoopTurnUpdate> {
+    // A queued task-flow rebuild installs before this boundary's model request.
+    // Its failure is not silently replaced by an automatic summary: if the
+    // rebuilt context still cannot fit, the turn stops with the same explicit
+    // failure the compaction guard already reports.
+    await this.drainTaskFlowRebuild("next model request");
     let context = this.rebuiltAgentContext();
     const budget = this.contextBudget(context.messages);
     const hardLimitReached = budget.tokens >= budget.hardLimit;
@@ -7183,6 +7251,57 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return contextBudgetReminder(remaining);
   }
 
+  /**
+   * Request a deterministic task-flow rebuild of this session's model context.
+   *
+   * The reply reports acceptance only; the queue installs the checkpoint at
+   * the next safe boundary and reports progress with `strategy: "task_flow"`.
+   */
+  async rebuildContext(): Promise<boolean> {
+    return this.taskFlowRebuild.request();
+  }
+
+  /** Drain a queued rebuild at a safe turn boundary. */
+  private async applyPendingTaskFlowRebuild(): Promise<boolean> {
+    return this.taskFlowRebuild.applyIfPending();
+  }
+
+  /**
+   * Install a queued rebuild before a model request. An applied projection is
+   * the caller's to switch in; a failure is not silently replaced by an
+   * automatic summary, so a rebuilt context that still cannot fit stops with
+   * the explicit failure the compaction guard already reports.
+   */
+  private async drainTaskFlowRebuild(boundary: string): Promise<void> {
+    if (!this.taskFlowRebuild.queued) return;
+    if (await this.applyPendingTaskFlowRebuild()) return;
+    const rebuilt = this.contextBudget(this.liveSessionContext().messages);
+    if (rebuilt.tokens >= rebuilt.hardLimit) {
+      throw new Error(
+        `CONTEXT_COMPACTION_FAILED: a queued context rebuild could not create a checkpoint before the ${boundary}`,
+      );
+    }
+  }
+
+  /**
+   * A request hook is the last chance to include input the transcript does not
+   * hold yet. User rows pi already appended always reached `fullEntries` first
+   * through its `message_end` event; anything left here was admitted without
+   * that event and must still be part of the checkpoint this boundary installs.
+   * Matching is by object identity, so a row already persisted is never
+   * replayed twice.
+   */
+  private absorbUnpersistedUserInput(messages: readonly AgentMessage[]): void {
+    for (const message of messages) {
+      if (message.role !== "user") continue;
+      if (this.fullEntries.some((entry) => entry.type === "message" && entry.message === message)) {
+        continue;
+      }
+      const id = this.pendingSteering.get(message)?.id ?? randomUUID();
+      this.appendLiveEntry(id, message);
+    }
+  }
+
   private async runCompaction(
     reason: ContextCompactionReason,
     willRetry: boolean,
@@ -7233,6 +7352,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     reason: ContextCompactionReason,
     tokensBefore: number | undefined,
     message: string,
+    strategy?: ContextCompactionStrategy,
   ): void {
     // A checkpoint cut short by the user's Stop is not a failed compaction;
     // it reports under the abort code so the turn reads as stopped.
@@ -7241,6 +7361,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       type: "compaction_end",
       reason,
       ok: false,
+      ...(strategy ? { strategy } : {}),
       ...(tokensBefore !== undefined ? { tokensBefore } : {}),
       willRetry: false,
       error: aborted
@@ -7621,6 +7742,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     willRetry: boolean,
     mustFitSafeBudget: boolean,
     fallback?: ContextCompactionFallback,
+    strategy?: ContextCompactionStrategy,
   ): Promise<CheckpointPersistResult> {
     const systemMessage = systemTranscriptCheckpoint(this.agent.state.messages);
     checkpoint = {
@@ -7643,7 +7765,12 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.emitCompactionFailure(reason, checkpoint.tokensBefore, message);
+      this.emitCompactionFailure(
+        reason,
+        checkpoint.tokensBefore,
+        message,
+        strategy,
+      );
       return "failed";
     }
 
@@ -7660,6 +7787,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       type: "compaction_end",
       reason,
       ok: true,
+      ...(strategy ? { strategy } : {}),
       tokensBefore: checkpoint.tokensBefore,
       firstKeptMessageId: checkpoint.firstKeptMessageId,
       willRetry,
@@ -8898,6 +9026,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         // turn open, so pending input there still applies mid-turn.)
         this.pendingSteerBinding = undefined;
         this.retainPendingSteering();
+        // The terminal boundary drains a queued rebuild while the session is
+        // still idle-safe, so a request accepted mid-turn does not wait for an
+        // unrelated later prompt. This runs inside the awaited `agent_end`
+        // listener, which the vendor delivers before `finishRun()` clears
+        // `isStreaming`; no further loop event can follow, so the run flag is
+        // not a gate here.
+        if (this.taskFlowRebuild.queued) {
+          await this.applyPendingTaskFlowRebuild();
+        }
         this.autonomousExecution = false;
         this.clearAgentActivity();
         this.reportMutationTermination();
@@ -9326,6 +9463,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   }
 
   async abort(): Promise<void> {
+    // A queued rebuild would otherwise wait for a turn that never resumes.
+    this.taskFlowRebuild.cancel();
     const turnId = this.turnId;
     const settlement = turnId
       ? this.activeTurnSettlements.get(turnId)
@@ -9402,6 +9541,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     const runner = this.extensionRunner;
     this.extensionRunner = undefined;
     const closingExtensions = runner?.dispose();
+    // Emit the queued rebuild's terminal event while the sink is still open.
+    this.taskFlowRebuild.cancel();
     this.streamSink.dispose();
     this.disposed = true;
     this.acceptingSteering = false;

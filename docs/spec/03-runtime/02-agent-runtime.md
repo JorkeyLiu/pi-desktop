@@ -106,11 +106,13 @@ finalization. A steering failure must not terminate the active run.
   runtime adopts it at the next provider-request boundary (`prepareRequest`):
   the in-flight request keeps its binding, the returned model persists in the
   loop config for the rest of the turn, and the runtime fields and agent state
-  move to the same binding a steering continuation would start from. Multiple
-  steers collapse to the latest selection at the request boundary, so the
-  latest steer before the boundary wins; dispatched requests keep per-request
-  attribution. The pending binding clears when the turn settles, aborts, or
-  disposes, so it never leaks into the next turn.
+  move to the same binding a steering continuation would start from. That
+  boundary covers every request of the turn, including the first request of a
+  continuation pi starts without a completed turn to prepare. Multiple steers
+  collapse to the latest selection at the request boundary, so the latest steer
+  before the boundary wins; dispatched requests keep per-request attribution.
+  The pending binding clears when the turn settles, aborts, or disposes, so it
+  never leaks into the next turn.
 
 ### 4.1 Session title generation
 
@@ -621,6 +623,91 @@ summary were always empty (D618).
 A delegate (§5f) runs the same derivation against its own resolved model and
 compacts at its own turn boundaries, without a durable checkpoint chain of
 its own (ADR 0299).
+
+### 5.1a Task-flow context rebuild (D671, ADR 0344)
+
+A task-flow rebuild is a manual, deterministic second projection of the same
+transcript: it installs a model-context checkpoint built from the rows the
+session already holds, without asking the model for a summary. The only
+triggers are the builtin command `builtin.agent.rebuildContext` (`/rebuild`)
+and the Rebuild action in the composer context inspector. Automatic
+compaction, provider overflow recovery, `new_context`, and `/compact` keep
+their existing behavior; a rebuild adds no threshold, setting, schedule, or
+model tool.
+
+The projection is read from the original raw transcript, never from an earlier
+checkpoint, so a rebuild after any number of summaries still sees every user,
+assistant, and tool row. Retention is explicit:
+
+- every original user message and every parent assistant text message is kept
+  as itself, in transcript order and with its own role;
+- historical thinking, and ordinary tool calls and results — arguments and
+  results, including a subagent `Task` instruction and its report — become a
+  short execution record naming the tool and its outcome;
+- only the latest successful session checklist (`TodoWrite`) state is kept;
+- a successful `Skill` load and a successful `asktool` question are kept as
+  complete call/result pairs, because a loaded body or an answered question is
+  instruction, not execution noise;
+- the chronological system journal keeps its declarations and tool
+  activation/removal state, so the next request carries the effective tool set
+  without invented historical instructions (§7.0.0).
+
+**Boundary and queueing.** An idle request runs immediately. A request made
+while a turn streams is accepted, recorded as queued, and runs at the rebuild's
+own safe boundary: after the current provider request and its tool calls have
+fully settled, and before the next model request of that turn — including the
+first request of a continuation the loop starts without a new user prompt — so
+no context is swapped under a live stream and no extra model request is made
+for the rebuild. The runtime drains the queue at that request boundary rather
+than at one fixed loop hook, so an ordinary completed turn and a keep-open
+steering continuation both install the projection on the request that follows.
+A turn that makes no further request keeps its terminal drain: the accepted
+rebuild still applies and persists once the run settles. Input the runtime
+retained for the continuation stays a post-boundary row and appears exactly
+once; the checkpoint anchor is a transcript entry that already existed, never a
+row the request hook wrote. The IPC and RACP replies report acceptance only;
+whether the projection installed arrives as the events below. A queued rebuild
+is not `AGENT_BUSY`.
+
+**Events.** A rebuild reports through the compaction pair and adds no event type
+of its own. `compaction_start` with `reason: "manual"` and
+`strategy: "task_flow"` is emitted when the rebuild actually runs at its safe
+boundary, never when the request is queued. `compaction_end` carries the same
+`strategy`: `ok: true` with the installed `mark`, or `ok: false` with an
+`error`. A queued rebuild cleared by abort or dispose settles as `ok: false`
+under the `TURN_ABORTED` code, so no pending request outlives its turn.
+
+**Persistence.** A successful rebuild appends one ordinary checkpoint through
+host-core and installs its projection for the next provider request. Its opaque
+`details` carry `strategy: "task_flow"`, `retainedTailShape: "task_flow_v1"`
+beside the `retainedTail` that replays the projection — a restore replays the
+whole projected tail verbatim instead of narrowing it — and the `taskFlow`
+projection statistics: `version: 1` plus counts only. The counts cover the
+messages read from the raw transcript and the messages projected, the user and
+assistant messages preserved, and the thinking blocks, ordinary tool receipts,
+hosted-search receipts, delegation receipts, retained `Skill` / `asktool`
+pairs, checklist writes, dead messages, and shortened receipt labels the
+projection folded, kept, or dropped. They never carry conversation text, and
+the receipt count covers only the projection's own generated receipt labels
+shortened to their fixed budget — original user and assistant text is never
+shortened. The host stays opaque to those details, as it is for the compaction
+family; a record without the marker keeps reading as the `summary` family.
+
+The projection applies through this dedicated path, and the summary family's
+trusted-extension hooks — `session_before_compact` and `session_compact` — are
+not emitted for a rebuild. No provider request is issued for one.
+
+An oversized projection, or a checkpoint the host refuses to persist, installs
+nothing: the active context, the checkpoint chain, and the transcript stay as
+they were, no in-memory projection is switched in, and no summary fallback is
+attempted. The failure is reported as the `compaction_end` failure above.
+
+**What it never does.** A rebuild makes no provider request, builds no task
+database or graph, rewrites no transcript row, and deletes no earlier
+checkpoint. The renderer draws one rebuild row for the newest successful rebuild
+only; earlier ordinary compaction rows keep their existing presentation. All
+conversation content stays local to the app and the host: this path has no
+network or provider boundary.
 
 ## 5b. Primary Agent selection (no operating modes)
 

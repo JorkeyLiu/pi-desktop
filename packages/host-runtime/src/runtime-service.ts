@@ -20,6 +20,7 @@ import {
 import type { LaunchResolver } from "./launch-resolver.js";
 import { resolveSessionMessageInput } from "./session-message-input.js";
 import { TurnEventPipeline } from "./turn-events.js";
+import { taskFlowCheckpointId } from "./task-flow-checkpoint.js";
 
 /** host-core as the turn lifecycle drives it. `HostProcess` satisfies it. */
 export type RuntimeHostLink = {
@@ -647,6 +648,43 @@ export class RuntimeService implements RuntimePort {
     }
   }
 
+  /**
+   * Queue a task-context rebuild for the session.
+   *
+   * Unlike `compact` there is deliberately no busy guard: the runtime queues
+   * the request and installs its checkpoint at a safe boundary, so an active
+   * turn is never preempted. The answer reports admission only; the
+   * compaction event is the signal that the checkpoint was installed.
+   */
+  async rebuildContext(sessionId: string): Promise<{ accepted: boolean }> {
+    const host = this.requireHost();
+    const sidecar = this.requireSidecar();
+    const settings = await host.call<Record<string, unknown>>("settings.get");
+    const detail = await host.call<{ session?: Record<string, unknown> | null }>("session.get", { id: sessionId });
+    if (!detail.session) throw typedError("Session not found", ErrorCodes.NOT_FOUND);
+    const launch = await this.options.launch.resolve(sessionId, detail.session, settings ?? {});
+    sidecar.setProjectInstructionRoot(sessionId, launch.projectPath);
+    const startedWith = taskFlowCheckpointId(detail.session);
+    try {
+      const result = await sidecar.call<{ accepted?: boolean }>("agent.rebuildContext", launch.sidecarParams);
+      return { accepted: result?.accepted !== false };
+    } catch (error) {
+      if (!isRpcTimeoutError(error)) throw error;
+      // Only an uncertain transport deadline reconciles, and only against a
+      // task-flow checkpoint: another checkpoint must not be read as evidence
+      // that a queued rebuild applied.
+      const settled = await host.call<{ session?: Record<string, unknown> | null }>("session.get", {
+        id: sessionId,
+      });
+      const landed = taskFlowCheckpointId(settled.session);
+      if (landed === null || landed === startedWith) throw error;
+      this.options.log("warn", "task-context rebuild outlived its transport deadline; the checkpoint landed", {
+        sessionId,
+        compactionId: landed,
+      });
+      return { accepted: true };
+    }
+  }
   async getStatus(sessionId: string): Promise<AgentStatus> {
     const result = await this.requireSidecar().call<{ status?: AgentStatus }>("agent.getStatus", { sessionId });
     return result?.status ?? { sessionId, isRunning: false, pendingToolConfirmations: 0 };

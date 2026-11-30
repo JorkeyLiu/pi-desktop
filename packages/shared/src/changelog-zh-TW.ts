@@ -2,6 +2,12 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const zhTWEntries: ChangelogEntry[] = [
   {
+    version: "0.21.0",
+    highlights: [
+      "可以依需求從真實的執行流程重建對話的模型上下文：依原始順序保留使用者與助手的原文，把工具活動壓縮為簡短的歷史紀錄，保留最近一次提交的清單與已載入的技能，不產生任何模型摘要；自動壓縮與手動壓縮維持不變。",
+    ],
+  },
+  {
     version: "0.20.1",
     date: "2026-10-13",
     highlights: [

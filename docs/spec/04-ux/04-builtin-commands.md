@@ -2,7 +2,7 @@
 
 ## 1. Goal
 
-Define the three first-party command palette entries available without plugins.
+Define the four first-party command palette entries available without plugins.
 The same entries are available in the composer `/` menu.
 
 Shortcut: **Cmd/Ctrl + Shift + P** (D014)
@@ -15,7 +15,7 @@ builtin.<domain>.<action>
 
 ## 3. Core builtin catalog
 
-The builtin registry intentionally contains exactly these three commands. Plugin
+The builtin registry intentionally contains exactly these four commands. Plugin
 commands extend the searchable command list dynamically; app navigation,
 project management, settings, plugin management, and diagnostics are not
 builtin command contracts.
@@ -25,10 +25,11 @@ builtin command contracts.
 | `builtin.session.new` | New Task | new, chat, task | Session | low | reuse the latest empty session in the current group or create a durable empty session, then focus the composer |
 | `builtin.agent.compact` | Compact Conversation Context | compact, context, tokens | Session | low | create a model-context checkpoint for the idle active session |
 | `builtin.mode.agent` | Switch to Agent | mode, agent | Session | low | reset the idle session's primary Agent to the builtin `agent` (provider, model, and thinking level unchanged); with no active session, set the next-session default (`defaultAgentId`) |
+| `builtin.agent.rebuildContext` | Rebuild Context from Transcript | rebuild, context, task flow, reproject | Session | low | reproject an idle session's model context from its original transcript as a deterministic task-flow checkpoint (**D671**, ADR 0344) |
 
 ## 4. Visibility and execution rules
 
-- The three IDs are the complete first-party registry. Removed IDs are not
+- The four IDs are the complete first-party registry. Removed IDs are not
   palette results and are not renderer dispatch cases; plugin commands remain
   independently discoverable.
 - `New Task` uses the current project or temporary group. It selects the
@@ -38,6 +39,12 @@ builtin command contracts.
 - `Compact Conversation Context` is available while the active session is idle;
   an active turn or checkpoint remains busy according to the existing compaction
   contract.
+- `Rebuild Context from Transcript` shares the idle path with compaction but is
+  not refused while a turn streams: it is accepted and runs at the next safe
+  turn boundary. It issues no provider request, is separate from `/compact`, and
+  appends one checkpoint stamped `details.strategy = "task_flow"` with its
+  `taskFlow` projection counts and the `task_flow_v1` replay tail (**D671**,
+  ADR 0344).
 - `Switch to Agent` uses the same active-session configuration path as the
   Composer primary-Agent picker. It resets an idle session's `agentId` to the
   builtin `agent` immediately, leaving provider, model, and thinking level
@@ -63,7 +70,7 @@ type CommandExecutionResult =
 
 ## 6. Acceptance
 
-1. The builtin registry contains exactly three unique, prefixed IDs.
+1. The builtin registry contains exactly four unique, prefixed IDs.
 2. Palette search matches each title and keyword set.
 3. The Switch-to-Agent command resets an idle session's `agentId` to the
    builtin `agent` immediately (or the next-session default with no active
@@ -73,6 +80,10 @@ type CommandExecutionResult =
 5. Removed IDs (`builtin.mode.plan`, `builtin.mode.goal`) and the legacy
    `newChat`, `openProject`, and `openSettings` dispatch aliases do not appear
    in the registry or renderer switch.
+6. Rebuild is accepted during an active turn by queueing to the next safe
+   boundary, appends one checkpoint stamped `details.strategy = "task_flow"`
+   whose `taskFlow` counts match the projection, reports through the compaction
+   event pair, and never falls back to a summary.
 
 ## 7. Composer slash aliases (D123, ADR 0024, ADR 0106)
 
@@ -85,11 +96,13 @@ in the same registry that feeds palette search
 | `/new` | `builtin.session.new` |
 | `/compact` | `builtin.agent.compact` |
 | `/agent-mode` | `builtin.mode.agent` |
+| `/rebuild` | `builtin.agent.rebuildContext` |
 
 Aliases share one namespace with template and plugin command names; builtin
 aliases win collisions, then project templates, then user templates, then
-plugin commands. Selecting an alias inserts `/alias `; sending `/new` or
-`/compact` alone executes locally without creating an empty prompt. The
+plugin commands. Selecting an alias inserts `/alias `; sending `/new`,
+`/compact`, or `/rebuild` alone executes locally without creating an empty
+prompt. The
 `/agent-mode` alias also supports a prompt body: `/agent-mode <prompt>` resets
 the idle session's primary Agent to the builtin `agent` (or the next-session
 default) and sends `<prompt>` through the normal prompt path. An alias sent

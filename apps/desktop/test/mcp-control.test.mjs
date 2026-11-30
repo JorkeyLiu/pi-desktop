@@ -9,6 +9,8 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 register(pathToFileURL(join(here, "helpers/ts-import-hooks.mjs")));
 const {
+  MCP_CONTROL_BLOCKED_CHANNEL_KEYS,
+  MCP_CONTROL_CATALOG_CHANNEL_KEYS,
   McpControlServer,
   createMcpControlController,
   boundMcpResult,
@@ -868,4 +870,24 @@ test("plugin-only session collaboration operations stay off the external MCP sur
     result: { ok: true, channel: "pi-desktop/app/getVersion" },
   });
   assert.deepEqual(calls.at(-1), { channel: "pi-desktop/app/getVersion", args: [] });
+});
+
+test("the local MCP surface exposes the rebuild as one write operation", () => {
+  // The local control surface does not special-case the rebuild: it is one
+  // reviewed write operation over the same IPC channel the desktop command
+  // uses, so a remote session keeps routing through the remote backend.
+  const operations = createMcpControlOperations({
+    agentRebuildContext: "pi-desktop/agent/rebuildContext",
+  });
+  assert.deepEqual(operations, [
+    {
+      id: "agent/rebuildContext",
+      channel: "pi-desktop/agent/rebuildContext",
+      description: "Queue a task-context rebuild for a session; the runtime installs it at a safe boundary.",
+      risk: "write",
+      argumentShape: ["request"],
+    },
+  ]);
+  assert.equal(MCP_CONTROL_BLOCKED_CHANNEL_KEYS.includes("agentRebuildContext"), false);
+  assert.equal(MCP_CONTROL_CATALOG_CHANNEL_KEYS.includes("agentRebuildContext"), true);
 });

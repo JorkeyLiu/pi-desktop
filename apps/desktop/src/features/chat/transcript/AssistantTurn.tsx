@@ -10,6 +10,7 @@ import type {
   ContextCompactionMark,
 } from "@pi-desktop/shared";
 import { formatCompactTokenCount } from "@pi-desktop/shared";
+import { checkpointStrategy, sameContextRebuildStats } from "../../../lib/context-rebuild";
 import {
   reuseReadonlyMap,
   type AssistantTurnEntry,
@@ -37,6 +38,7 @@ import { activityItemsEqual } from "./ActivityGroup";
 import { GeneratedImages } from "./GeneratedImages";
 import { MessageRow } from "./MessageRow";
 import { useTranscriptMenu } from "./TranscriptMenu";
+import { ContextRebuildRow, isContextRebuildMark } from "./ContextRebuildRow";
 import {
   getAssistantTurnSummary,
   getAssistantTurnContent,
@@ -99,7 +101,9 @@ export function compactionMarksEqual(
     previous.generation === next.generation &&
     previous.summaryTokens === next.summaryTokens &&
     previous.summarized === next.summarized &&
-    previous.fallback === next.fallback
+    previous.fallback === next.fallback &&
+    checkpointStrategy(previous) === checkpointStrategy(next) &&
+    sameContextRebuildStats(previous, next)
   );
 }
 
@@ -149,7 +153,11 @@ export function TranscriptEntryView({
     );
   }
   if (entry.kind === "compaction") {
-    return <CompactionRow mark={entry.mark} />;
+    return isContextRebuildMark(entry.mark) ? (
+      <ContextRebuildRow mark={entry.mark} />
+    ) : (
+      <CompactionRow mark={entry.mark} />
+    );
   }
   return <MessageRow message={entry.message} isRunning={isRunning} />;
 }

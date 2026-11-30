@@ -1,0 +1,171 @@
+# ADR 0344: A manual task-flow rebuild reprojects the transcript instead of summarizing it
+
+- Status: Accepted
+- Date: 2026-11-30
+- Related: ADR 0030 · ADR 0049 · ADR 0061 · ADR 0064 · ADR 0282 · ADR 0302 ·
+  ADR 0106 (the builtin catalog it extends) · ADR 0121 · ADR 0184 · ADR 0223 ·
+  [D671](../spec/08-meta/decisions-log.md) ·
+  [02-agent-runtime §5.1a](../spec/03-runtime/02-agent-runtime.md) ·
+  [01-ipc-protocol §5.4a](../spec/03-runtime/01-ipc-protocol.md) ·
+  [19-remote-agent-control-protocol §6.2](../spec/03-runtime/19-remote-agent-control-protocol.md) ·
+  [04-builtin-commands](../spec/04-ux/04-builtin-commands.md) ·
+  [E2E task-flow scenario](../spec/06-delivery/04-e2e-test-plan.md)
+
+## Context
+
+The shipped context path has one projection: a checkpoint that carries a
+model-generated summary plus a bounded retained tail (ADR 0030 / 0049 / 0064,
+amended by ADR 0282 / 0302). It is the right answer for an unattended budget
+boundary, but it is not the only answer a user may want. A finished
+conversation often already has the shape a task needs: what the user asked, what
+the assistant answered, which skills were loaded, which questions were answered,
+and what the session checklist said. Summarizing that again costs a provider
+request, is non-deterministic, and can lose exactly the user wording a
+continuation depends on.
+
+The user's control was narrow. `/compact` always summarized; automatic
+compaction and `new_context` were not user-triggered at all; and nothing in the
+product could rebuild the model context from the transcript the transcript
+already holds. Adding a *second* automatic projection would be another hidden
+policy on top of a budget already tuned against one number, so the missing
+capability belongs to the user, not to a new trigger.
+
+## Decision
+
+1. **The rebuild is manual and user-invoked.** Two entry points exist and
+   nothing else: the builtin command `builtin.agent.rebuildContext` with its
+   composer alias `/rebuild` (ADR 0106 catalog), and one Rebuild action in the
+   context usage inspector. There is no automatic trigger, no threshold, no
+   setting, no scheduled rebuild, and no model tool that requests one.
+2. **The projection is deterministic and read from the original transcript.**
+   A rebuild reprojects the session's raw transcript and ignores every earlier
+   checkpoint, including earlier rebuilds, so repeated rebuilds converge on the
+   same projection instead of layering projections.
+3. **Retention is explicit and ordered.** Every original user message and every
+   parent assistant text message is retained as itself, in transcript order and
+   with its own role. Historical thinking, and ordinary tool calls and results —
+   arguments and results, including a subagent `Task` instruction and its
+   report — collapse into a short execution record that names the tool and its
+   outcome. Only the latest successful session checklist (`TodoWrite`) state is
+   retained. A successful `Skill` load and a successful `asktool` question are
+   retained as complete call/result pairs, because the loaded body and the
+   user's answer are instruction, not execution noise. The chronological system
+   journal keeps its declarations and tool activation/removal state, so the next
+   request keeps the effective tool set without inventing historical
+   instructions.
+4. **No summary request is made, and the summary hooks do not fire.** A rebuild
+   issues no provider request, creates no task database or graph, and derives
+   nothing that the transcript does not already contain. It applies through its
+   own deterministic path, so the summary family's trusted-extension hooks —
+   `session_before_compact` and `session_compact` — are never emitted for it.
+   Private conversation content therefore never leaves the machine through this
+   path.
+5. **A streaming session queues instead of refusing.** A rebuild requested
+   during an active turn is accepted (the reply reports admission only) and runs
+   at the next safe boundary — after the running assistant turn and its tool
+   results settle, before the next provider request — the boundary automatic
+   compaction already uses. No mid-stream context swap happens and an idle
+   request runs immediately. The outcome is reported as a compaction event pair:
+   `compaction_start` with `reason: "manual"` and `strategy: "task_flow"` is
+   emitted only when the rebuild actually applies at that boundary, never while
+   the request is queued; the pair ends with `compaction_end` carrying the same
+   strategy, `ok: true` and the installed mark, or `ok: false` with an `error`.
+   There is no separate failure event type. A queued rebuild cleared by abort or
+   dispose settles as `compaction_end` `ok: false` with the `TURN_ABORTED` code,
+   so no pending request outlives its turn.
+6. **The result is an ordinary checkpoint with a named strategy.** The rebuilt
+   projection is appended through host-core as a normal checkpoint whose opaque
+   `details` carry `strategy: "task_flow"`, `retainedTailShape:
+   "task_flow_v1"` beside the `retainedTail` the rebuild replayed — a restore
+   therefore replays the whole projection verbatim instead of narrowing it — and
+   the `taskFlow` projection statistics. Those statistics are a `version: 1` and
+   counts only: how many messages the raw transcript contributed and the
+   projection produced, how many user and assistant messages were preserved, and
+   how much thinking, ordinary tool traffic, hosted-search rounds, delegation
+   calls, successful `Skill` / `asktool` pairs, checklist writes, dead messages,
+   and shortened receipt labels were folded, kept, or dropped — the exact field
+   names in [runtime §5.1a](../spec/03-runtime/02-agent-runtime.md). They never
+   carry conversation text, and shortened receipts never shorten an original
+   user or assistant message. The host stays opaque to every detail, exactly as
+   it is for the compaction family; a record without the marker still reads as
+   the `summary` family.
+7. **Failure installs nothing.** An oversized projection or a failed host
+   append leaves the active context exactly as it was: there is no in-memory
+   switch, no summary fallback, no partial checkpoint, and no fabricated
+   success. The failure is reported as the `compaction_end` failure above and the
+   transcript is untouched. A restart replays the last successfully appended
+   checkpoint, which is the previous context when the rebuild failed.
+8. **The transcript is never rewritten.** The visible transcript keeps every row
+   it had, the durable checkpoint chain keeps every record, and no earlier
+   compaction is deleted or edited by a rebuild. The renderer draws one rebuild
+   row for the newest successful rebuild only, listing the recorded counts rather
+   than a persisted before/after token pair; earlier ordinary compaction rows
+   keep their existing presentation, and a further rebuild adds a row without
+   rewriting an older one.
+9. **Every transport names the same operation.** The renderer reaches it through
+   `pi-desktop/agent/rebuildContext`, the sidecar exposes `agent.rebuildContext`,
+   the host reconciles an uncertain transport deadline against a landed
+   task-flow checkpoint the way it does for a manual compaction, and remote
+   clients use RACP `session/rebuildContext` under the `controller` role. The
+   remote catalog advertises the operation, and a Host whose operations object
+   remote catalog advertises the operation, and a Host whose operations object
+   does not provide the rebuild hook answers `CAPABILITY_UNAVAILABLE` rather
+   than pretending to queue it; the `pi-host` Host provides the hook, so its
+   remote callers queue normally.
+10. **Everything that existed keeps its contract.** `/compact` keeps its
+    fail-fast summary behavior, automatic compaction keeps its 90 % trigger and
+    retained-tail fallback, `new_context` keeps its boundary semantics, the
+    budget formulas and settings are unchanged, session-scoped compaction
+    counts and the checkpoint chain are unchanged, and no storage schema version
+    moves because `details` is open-ended JSON.
+
+## Consequences
+
+- A user who wants the conversation itself as the context pays no provider
+  request, gets the same projection every time, and keeps their own wording.
+- The transcript remains the single source of truth: a rebuild adds a
+  projection, never a second durable description of the same work.
+- The projected context is smaller than the transcript but can drop detail a
+  summary would have paraphrased. That is the user's explicit choice; the
+  original transcript stays readable, and `/compact` remains available.
+- Automatic compaction still applies to whatever a rebuild installed, because
+  the rebuild is a checkpoint like any other. A session that is large enough to
+  cross the threshold can therefore be summarized immediately after a rebuild;
+  the rebuild does not disable or reorder that guard.
+- The renderer distinguishes the newest rebuild from older compaction rows, so
+  the row a user sees describes the context actually in force, and its expanded
+  detail states only the counts the checkpoint recorded.
+- A queued rebuild is a user action awaiting a boundary, not a running turn: it
+  stays visible as queued and never reports `AGENT_BUSY` for an active turn.
+- A Host that does not implement the operation is distinguishable from a Host
+  that queued it: the remote caller sees `CAPABILITY_UNAVAILABLE`, not a silent
+  no-op.
+
+## Alternatives
+
+- **Reuse `/compact` with a strategy switch.** A setting or hidden default would
+  silently turn a summary request into a deterministic projection (or the
+  reverse) while both share one command, one deadline, and one failure contract.
+  A separate command keeps each contract honest.
+- **Rebuild automatically at a threshold or in the background.** A second
+  automatic projection is another hidden policy on the same budget, and it would
+  change behavior for users who never asked for it.
+- **Store a task graph or task database.** A rebuild would then have two sources
+  of truth to reconcile after every transcript rewrite, regeneration, and
+  restore. Projecting on demand from the transcript has no drift to reconcile.
+- **Reuse the retained-tail fallback.** That path exists to keep a session alive
+  after a failed summary, and it records failure semantics (`details.fallback`,
+  `details.failureReason`). A user-invoked projection is not a degradation, so it
+  stamps its own `strategy` instead.
+
+## Verification
+
+The E2E scenario `E2E-REBUILD-task-flow-user-path` records the real user path,
+repeated rebuilds, a queued trigger during streaming, restart/restore, the
+retained Skill / asktool / checklist / chain-access content, tool-pair and
+provider safety, the statistics and event contract above, the
+`CAPABILITY_UNAVAILABLE` remote answer, the "no raw data lost" transcript check,
+and the unchanged automatic-compaction behavior. Its run record in the E2E plan
+is the evidence of record; the journey passed, and a queued rebuild installs at
+the request boundary described in §5.1a for both an ordinary completed turn and
+a keep-open steering continuation.

@@ -40,7 +40,7 @@ function projectSummary(row: ProjectRow): RacpProjectSummary {
 
 export type HostOperationsDeps = {
   getHost: () => HostRpc | null;
-  runtime: Pick<RuntimeService, "compact" | "isBusy">;
+  runtime: Pick<RuntimeService, "compact" | "isBusy" | "rebuildContext">;
   /** `pi-host` boots the sidecar's session cleanup on delete; the runtime link is optional at boot. */
   disposeSession?: (sessionId: string) => Promise<void>;
   revokeDevice?: (deviceId: string) => Promise<boolean>;
@@ -159,6 +159,16 @@ export function createSessionCatalog(deps: HostOperationsDeps): RacpSessionCatal
     async compact(sessionId) {
       try {
         return await deps.runtime.compact(sessionId);
+      } catch (error) {
+        hostError(error);
+      }
+    },
+    async rebuildContext(sessionId) {
+      // No busy check on purpose: the runtime queues the rebuild and installs
+      // its checkpoint at a safe boundary, so an active turn is never
+      // preempted. The reply reports admission only.
+      try {
+        return await deps.runtime.rebuildContext(sessionId);
       } catch (error) {
         hostError(error);
       }

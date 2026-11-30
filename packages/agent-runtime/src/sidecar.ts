@@ -10,6 +10,7 @@ import { ParentHostProxy } from "./parent-host-proxy.js";
 import { hydrateAttachmentHistory } from "./attachment-history.js";
 import { classifyAgentError } from "./agent-errors.js";
 import { readLocalRequestErrorDetails } from "./local-request-errors.js";
+import { admitTaskFlowRebuild } from "./sidecar-rebuild-admission.js";
 import {
   DesktopAgentRuntime,
   type PluginToolDef,
@@ -557,6 +558,19 @@ async function handle(method: string, params: any): Promise<unknown> {
       const runtime = await runtimeFor(params);
       await runtime.compactManually();
       return { accepted: true };
+    }
+    case "agent.rebuildContext": {
+      // A rebuild queues on the session's live runtime and installs at that
+      // runtime's own safe boundary, so admission must not pass through the
+      // launch path: its busy guard refuses an active turn, and its config
+      // comparison can relaunch a runtime mid-turn. Reuse the running runtime
+      // as-is; only a session that never launched creates one here.
+      const rebuild = await admitTaskFlowRebuild(
+        runtimes,
+        String(params.sessionId ?? ""),
+        () => runtimeFor(params),
+      );
+      return { accepted: rebuild.accepted };
     }
     case "agent.abort": {
       const sessionId = String(params.sessionId);

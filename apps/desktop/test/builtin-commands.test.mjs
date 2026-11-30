@@ -15,10 +15,10 @@ const coreIds = [
   "builtin.session.new",
   "builtin.agent.compact",
   "builtin.mode.agent",
+  "builtin.agent.rebuildContext",
 ];
 
-const coreAliases = ["new", "compact", "agent-mode"];
-
+const coreAliases = ["new", "compact", "agent-mode", "rebuild"];
 // Plan/Goal operating modes are removed: a primary Agent is only a
 // user-owned Markdown persona prompt, so the mode-switch commands and their
 // composer slash aliases must not exist in the registry or dispatch. Spec
@@ -44,7 +44,7 @@ const removedIds = [
   "builtin.app.toggleDevtools",
 ];
 
-test("builtin registry exposes exactly the three core commands and aliases", () => {
+test("builtin registry exposes exactly the four core commands and aliases", () => {
   const ids = [...registry.matchAll(/\bid: "([^"]+)"/g)].map((match) => match[1]);
   const aliases = [...registry.matchAll(/slash: "([^"]+)"/g)].map((match) => match[1]);
 

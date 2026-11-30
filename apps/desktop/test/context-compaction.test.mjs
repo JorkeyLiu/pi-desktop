@@ -37,6 +37,10 @@ const [
   compactionTail,
   subagentProgress,
   subagentResume,
+  racpSchema,
+  taskFlowCheckpoint,
+  runtimeService,
+  remoteBackend,
 ] = await Promise.all([
   read("../../../packages/shared/src/protocol.ts"),
   readSharedTypesSource(),
@@ -62,6 +66,10 @@ const [
   read("../../../packages/agent-runtime/src/compaction-tail.ts"),
   read("../../../packages/agent-runtime/src/subagent-progress.ts"),
   read("../../../packages/agent-runtime/src/subagent-resume.ts"),
+  read("../../../packages/shared/src/racp.ts"),
+  read("../../../packages/host-runtime/src/task-flow-checkpoint.ts"),
+  read("../../../packages/host-runtime/src/runtime-service.ts"),
+  read("../electron/main/remote/remote-backend.ts"),
 ]);
 
 test("context compaction is wired through protocol v11 and the manual IPC path", () => {
@@ -275,23 +283,29 @@ test("compaction runs inline at the hard boundary, never ahead of it", () => {
 
 test("compaction lifecycle keeps the renderer busy until its actual terminal event", () => {
   assert.doesNotMatch(types, /ContextCompactionPhase/);
+  // The run-state lifecycle lives in the events slice: a compaction start is a
+  // running session, and only its own terminal event clears that state.
+  assert.match(events, /event\.type === "compaction_start"\s*\)/);
   assert.match(
-    store,
-    /event\.type === "compaction_start"\s*\)/,
+    events,
+    /case "compaction_end":[\s\S]{0,400}?if \(event\.reason === "manual"\) set\(\{ isRunning: false \}\)/,
   );
   assert.match(
-    store,
-    /event\.type === "compaction_end" && event\.reason === "manual"/,
+    events,
+    /event\.type === "compaction_end" &&\s*event\.reason === "manual" &&[\s\S]{0,400}?!isTaskFlowCompaction\(event\)/,
   );
   assert.match(
-    store,
+    events,
     /case "compaction_start":\s*set\(\{ isRunning: true \}\)/,
   );
+  // A task-flow rebuild settles through its own pending record, so the
+  // ordinary compaction copy never speaks for it.
   assert.match(
-    store,
-    /case "compaction_end":[\s\S]*event\.reason === "manual"\) set\(\{ isRunning: false \}\)/,
+    events,
+    /case "compaction_end":[\s\S]{0,300}?if \(isTaskFlowCompaction\(event\)\) break;/,
   );
-  assert.match(store, /contextCompaction\.recovered/);
+  assert.match(store, /pendingContextRebuilds: ContextRebuildPendingMap/);
+  assert.match(events, /contextCompaction\.recovered/);
 });
 
 test("every compaction announces itself once, on top of the specific toasts", () => {
@@ -344,11 +358,9 @@ test("a failed compaction checkpoint still restores a non-empty context", () => 
     /COMPACTION_RETAINED_TAIL_SHAPE = "recent_window"/,
   );
   // The shape marker is what keeps a rebuild from narrowing the window back to
-  // one user message, so the read gate has to test it.
-  assert.match(
-    runtime,
-    /details\.retainedTailShape === COMPACTION_RETAINED_TAIL_SHAPE/,
-  );
+  // one user message, so the restore gate reads it through the shared set.
+  assert.match(runtime, /if \(replayedTailShape\(details\)\)/);
+  assert.match(compactionTail, /REPLAYED_TAIL_SHAPES\.has\(shape\)/);
   // Only a range the planner cannot split falls back at all; a prompt that is
   // merely too large is summarized in chunks (#827).
   assert.match(runtime, /private planSummaryRequests\(/);
@@ -409,4 +421,50 @@ test("the transcript shows one row per compaction, the inspector the newest", ()
   assert.match(inspector, /chat\.usageCompaction/);
   assert.match(enLocale, /usageCompaction:/);
   assert.match(enLocale, /compactionRow:/);
+});
+
+test("task-context rebuild is queued on every transport and never mistaken for applied", () => {
+  // One channel name across local IPC, the control plane, and RACP: a queued
+  // rebuild must not drift into a second spelling per transport.
+  assert.match(protocol, /agentRebuildContext:\s*"pi-desktop\/agent\/rebuildContext"/);
+  assert.match(main, /handle\(IPC\.invoke\.agentRebuildContext/);
+  assert.match(main, /sidecar\.call\("agent\.rebuildContext"/);
+  // The local handler has no idle guard: the runtime queues the request and
+  // installs the checkpoint at its own safe boundary.
+  const rebuild = main.slice(
+    main.indexOf("handle(IPC.invoke.agentRebuildContext,"),
+    main.indexOf("\n  handle(", main.indexOf("handle(IPC.invoke.agentRebuildContext,") + 1),
+  );
+  assert.doesNotMatch(rebuild, /activeTurns\.has\(req\.sessionId\)/);
+  assert.match(rebuild, /rejectNativeAgentOperation\(req\.sessionId\)/);
+  assert.match(rebuild, /resolveAgentRuntimeLaunch/);
+  assert.match(rebuild, /setProjectInstructionRoot/);
+  // Only an uncertain transport deadline reconciles, and only against a
+  // task-flow checkpoint: admission is not installation.
+  assert.match(rebuild, /if \(!isRpcTimeoutError\(error\)\) throw error;/);
+  assert.match(rebuild, /taskFlowCheckpointId\(detail\.session\)/);
+  assert.match(rebuild, /taskFlowCheckpointId\(settled\.session\)/);
+  assert.match(rebuild, /landed === null \|\| landed === startedWith/);
+  assert.match(taskFlowCheckpoint, /strategy === "task_flow"/);
+  // The same queued semantics exist on the Host runtime path.
+  assert.match(runtimeService, /async rebuildContext\(sessionId: string\)/);
+  assert.match(runtimeService, /sidecar\.call<\{ accepted\?: boolean \}>\("agent\.rebuildContext"/);
+  assert.doesNotMatch(
+    runtimeService.slice(
+      runtimeService.indexOf("async rebuildContext("),
+      runtimeService.indexOf("async getStatus("),
+    ),
+    /activeTurns\.has\(sessionId\)/,
+  );
+  // The command entry is discoverable as `/rebuild` and its title is an i18n
+  // key the renderer resolves.
+  assert.match(commands, /id: "builtin\.agent\.rebuildContext"/);
+  assert.match(commands, /slash: "rebuild"/);
+  assert.match(commands, /title: "commands\.rebuildContext"/);
+  // Remote parity: the desktop forwards the same method, and the Host profile
+  // requires a controller role while never claiming the rebuild applied.
+  assert.match(remoteBackend, /IPC\.invoke\.agentRebuildContext/);
+  assert.match(remoteBackend, /"session\/rebuildContext"/);
+  assert.match(remoteBackend, /accepted\?\.accepted === true/);
+  assert.match(racpSchema, /"session\/rebuildContext": \{ role: "controller", profile: "remote-host", mutation: true \}/);
 });

@@ -2,6 +2,8 @@ import type {
   ContextCompactionFallback,
   ContextCompactionMark,
   ContextCompactionRecord,
+  ContextCompactionStrategy,
+  TaskFlowStats,
 } from "./types.js";
 
 /**
@@ -38,13 +40,59 @@ export function estimateSummaryTokens(summary: string): number {
 }
 
 /**
- * Whether the checkpoint's summary came from the model. The no-summary family
- * stamps `strategy: "fresh_window"` into the same opaque `details` value and
- * fills the summary with a fixed rollover marker instead.
+ * Which compaction family wrote this checkpoint.
+ *
+ * Records written before the strategy was stamped into `details` carry no
+ * marker at all; they were all model summaries, so `summary` is the tolerant
+ * default rather than a guess about a newer family.
  */
-export function checkpointSummarized(details: unknown): boolean {
+export function contextCompactionStrategy(
+  details: unknown,
+): ContextCompactionStrategy {
   const value = (details as { strategy?: unknown } | null | undefined)?.strategy;
-  return value !== "fresh_window";
+  return value === "fresh_window" || value === "task_flow"
+    ? value
+    : "summary";
+}
+
+/** Whether the checkpoint's summary came from the model. */
+export function checkpointSummarized(details: unknown): boolean {
+  return contextCompactionStrategy(details) === "summary";
+}
+
+const TASK_FLOW_COUNT_FIELDS = [
+  "sourceMessages",
+  "projectedMessages",
+  "preservedUsers",
+  "preservedAssistants",
+  "droppedThinking",
+  "toolReceipts",
+  "hostedSearchReceipts",
+  "delegations",
+  "skillCalls",
+  "askToolCalls",
+  "todoWrites",
+  "droppedMessages",
+  "truncatedReceipts",
+] as const;
+/**
+ * The deterministic rebuild counts of a `task_flow` checkpoint, or `undefined`
+ * for any other record. Validation is structural because `details` comes back
+ * from the host as opaque JSON, and a malformed value must not reach the UI as
+ * a stats object.
+ */
+export function taskFlowStats(details: unknown): TaskFlowStats | undefined {
+  const value = (details as { taskFlow?: unknown } | null | undefined)?.taskFlow;
+  if (typeof value !== "object" || value === null) return undefined;
+  const stats = value as Record<string, unknown>;
+  if (stats.version !== 1) return undefined;
+  for (const field of TASK_FLOW_COUNT_FIELDS) {
+    const count = stats[field];
+    if (typeof count !== "number" || !Number.isFinite(count) || count < 0) {
+      return undefined;
+    }
+  }
+  return value as TaskFlowStats;
 }
 
 /**
@@ -63,12 +111,16 @@ export function contextCompactionMark(
   record: ContextCompactionRecord,
 ): ContextCompactionMark {
   const fallback = checkpointFallback(record.details);
+  const strategy = contextCompactionStrategy(record.details);
+  const taskFlow = strategy === "task_flow" ? taskFlowStats(record.details) : undefined;
   return {
     id: record.id,
     throughMessageId: record.throughMessageId,
     generation: checkpointGeneration(record.details),
     summaryTokens: estimateSummaryTokens(record.summary ?? ""),
     summarized: checkpointSummarized(record.details),
+    strategy,
+    ...(taskFlow ? { taskFlow } : {}),
     ...(fallback ? { fallback } : {}),
   };
 }

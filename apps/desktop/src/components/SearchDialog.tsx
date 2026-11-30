@@ -298,6 +298,14 @@ export function SearchDialog({ open, onClose }: { open: boolean; onClose: () => 
     }
   };
 
+  /**
+   * A builtin command's palette title is its own user-visible string. Older
+   * builtins carry an English literal; newer ones carry a `commands.*` key so
+   * every locale states the same command in its own words.
+   */
+  const commandLabel = (command: CommandItem) =>
+    command.title.startsWith("commands.") ? t(command.title) : command.title;
+
   const runActive = () => {
     if (active === 0) return void run(null);
     for (const row of rows) {
@@ -507,7 +515,7 @@ export function SearchDialog({ open, onClose }: { open: boolean; onClose: () => 
                   >
                     <IconSliders size={15} className="search-item-icon" />
                     <span className="search-item-title">
-                      {highlightMatch(command.title, query)}
+                      {highlightMatch(commandLabel(command), query)}
                     </span>
                     {command.source === "plugin" && (
                       <span className="search-item-badge">{t("plugins.title")}</span>

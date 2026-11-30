@@ -42,6 +42,7 @@ import type {
 } from "../lib/sidebar-preferences";
 import type { PermissionQueues } from "../lib/pending-permissions";
 import type { AskQueues } from "../lib/pending-asks";
+import type { ContextRebuildPendingMap } from "../lib/context-rebuild";
 import type {
   QueuedPromptDirection,
   QueuedPrompts,
@@ -173,6 +174,12 @@ export type AppState = {
   sessionOutcomes: Record<string, SidebarSessionOutcome>;
   /** Every checkpoint a session has installed, oldest first. */
   sessionCompactions: Record<string, (ContextCompactionMark & { summary?: string })[]>;
+  /**
+   * Rebuilds the runtime accepted that have not reported a task-flow
+   * checkpoint outcome yet, keyed by session. A reply to the request only
+   * marks the rebuild queued; that session's own compaction events settle it.
+   */
+  pendingContextRebuilds: ContextRebuildPendingMap;
   providers: ProviderPublic[];
   recentModels: RecentModel[];
   rememberModel: (model: { providerId?: string; modelId?: string }) => void;
@@ -290,6 +297,8 @@ export type AppState = {
   refreshQueuedPrompts: (sessionId: string) => Promise<void>;
   applyQueueChanged: (event: AgentQueueChangedEvent) => void;
   compactContext: () => Promise<void>;
+  /** Ask the runtime to rebuild this session's context from the task flow. */
+  rebuildContext: () => Promise<void>;
   retryAssistantMessage: (messageId: string) => Promise<void>;
   /** Read canonical text before opening a user-message editor. */
   prepareUserMessageEdit: (messageId: string, signal?: AbortSignal) => Promise<UiMessage | null>;

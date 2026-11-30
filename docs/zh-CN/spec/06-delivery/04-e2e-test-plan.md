@@ -6255,6 +6255,7 @@ eleven-tool-round desktop paths are verified by
 | 品质（崩溃上报） | E2E-PLUGIN-crash-report-names-the-exit-code |
 | F — 持久化（存储的模型绑定数组） | E2E-PROVIDER-stored-binding-array-reads-entry-by-entry |
 | 品质（存储的模型绑定数组） | E2E-PROVIDER-stored-binding-array-reads-entry-by-entry |
+| C / E / F / 安全 / 品质 —— 任务流上下文重建 | E2E-REBUILD-task-flow-user-path |
 
 `US-UI-*` 视觉场景（§UI shell 视觉场景）追踪到
 [决策日志 §D](/zh-CN/spec/08-meta/decisions-log) 中的法典平价决策
@@ -10175,3 +10176,117 @@ host-created files. The full app's file-preview viewer is covered separately.
 - **关联规格**：`04-ux/06-settings-ia.md`、`04-ux/09-interaction-patterns.md`、ADR 0294、D659、issue #1653。
 - **验收**：仅在 Host 项目激活成功后，渲染层才恢复该规范化路径的本地归档元数据。
 - **状态**：`apps/desktop/test/app-store-sidebar.test.mjs` 与 `apps/desktop/test/project-create-dialog.test.mjs` 有源码契约覆盖；完整 UI 场景仍为草稿，仅在明确请求且环境可用时运行。
+## 任务流上下文重建（D671 / ADR 0344）
+
+手动重建重新投影原始转录，而不是生成摘要。运行时契约见
+[03-runtime/02-agent-runtime §5.1a](/zh-CN/spec/03-runtime/02-agent-runtime)，
+协议见 [01-ipc-protocol §5.4a](/zh-CN/spec/03-runtime/01-ipc-protocol)，
+决策记录见 [ADR 0344](/adr/0344-task-flow-context-rebuild)。
+
+### E2E-REBUILD-task-flow-user-path
+
+- **前提条件：** 使用工作树构建的 Desktop、Host 与 sidecar，隔离的临时
+  HOME/数据/配置目录与临时项目，以及本地 SSE 模型夹具。不使用真实提供商、付费
+  API、用户正在运行的桌面实例或任何外网出口。夹具会话在同一份转录中包含：两个
+  用户回合、一条助手回答、一条历史思考行、一次普通工具调用及其结果、一次成功的
+  `Skill` 加载、一次成功的 `asktool` 提问、多次 `TodoWrite` 写入（最后一次成功）、
+  一次已完成的子代理 `Task` 指令及其报告，以及一个更早的普通压缩检查点。
+- **步骤：**
+  1. 写入该会话，让更早的压缩安装其标记，然后在空闲时通过渲染控件在输入框执行
+     `/rebuild`。
+  2. 发送一条回答会流式输出的提示，在回答仍在流式时从上下文检查器请求重建，
+     并让该回合结束。
+  3. 在第一次投影安装后再重建第二次与第三次。
+  4. 使用同一隔离配置与数据退出并重启，然后继续该会话。
+  5. 读取持久检查点记录、夹具收到的每一次请求，以及渲染出的转录行。
+- **预期：** 每次重建追加一个检查点，其 `details.strategy` 为 `task_flow`、
+  `retainedTailShape` 为 `task_flow_v1` 并带重放的 `retainedTail`、`taskFlow` 统计为
+  `version: 1` 计数且与投影相符；不为其发出任何摘要请求，夹具不会因任何重建收到模型
+  请求。注册了 `session_before_compact` 与 `session_compact` 的插件不会被重建调用。
+  每次重建后的下一次请求携带全部原始用户消息与全部父会话助手回答，保持原顺序与角色；
+  历史思考、托管搜索轮次与普通工具对只作为简短执行记录出现；只保留最近一次成功的清单
+  状态；`Skill` 正文与 `asktool` 回答以完整调用/结果对出现；系统日志的声明与工具启用
+  状态保留；不存在提供商无法接受的工具调用或未配对工具结果；回执计数绝不缩短原始用户
+  或助手文本。流式期间发出的重建只返回接纳且此时还没有 `compaction_start`，因此回合
+  落定前不安装任何内容；随后在安全边界收到 `reason: "manual"`、`strategy: "task_flow"`
+  的 `compaction_start`，不会有回答被中途替换，`compaction_end` 报告已安装的标记。在
+  排队期间中止或退出以 `ok: false` 且 `TURN_ABORTED` 代码落定，而不会停在静默的待处理
+  状态。重复重建再次读取原始转录，绝不重放更早的摘要，并对保留行与计数得到一致结果。
+  重启后继续请求精确重放最新检查点。转录仍保留全部原始用户、助手、思考与工具行，更早
+  的压缩标记保持原有呈现，只有最新重建被绘制为重建行，持久检查点链仍保留每一条记录。
+  超大投影与宿主追加拒绝都不安装任何内容：活动上下文、检查点链与转录保持不变，失败以
+  `compaction_end` `ok: false` 带错误到达，不执行摘要回退，也不出现伪造的成功。远端
+  `session/rebuildContext` 在提供重建钩子的宿主上对 controller 应用相同规则，在操作
+  对象省略该钩子的宿主上回答 `CAPABILITY_UNAVAILABLE`。`/compact`、自动阈值压缩与
+  `new_context` 的行为与本次修改前完全一致。所有会话内容留在本地：重建不发网络请求，
+  夹具只会收到运行时正常情况下本就会发送的请求。
+- **关联规格：** `03-runtime/02-agent-runtime.md` §5.1a、
+  `03-runtime/01-ipc-protocol.md` §5.4a、
+  `03-runtime/19-remote-agent-control-protocol.md` §6.2、
+  `03-runtime/04-data-storage.md` §2、`04-ux/04-builtin-commands.md` §3/§6/§7、
+  `04-ux/08-component-spec.md` §8.4a 与上下文检查器、ADR 0344。
+- **验收标准：** C — 对话与流式；E — 工具与权限；F — 持久化；安全；品质
+- **状态：** 对下方记录的这条旅程 PASS，而不是对每一条提议断言 PASS。超大投影与排队期间
+  中止只由运行时测试覆盖，远端操作由宿主契约测试覆盖而非远端 E2E；运行记录说明实际执行
+  与未执行的部分。
+
+### E2E-REBUILD-task-flow-user-path — 运行记录
+
+- **被测源码：** 基于基线 `572149ef4d7b5463e63c88ad764e9c0124903eff` 的脏工作树，
+  含已跟踪改动与本次运行加载的未跟踪特性文件；工作树 diff `sha256
+  787bdee64fcc1a35e5659af9108e3d7eca462e4049926b2af047a1d57091c41f`。
+- **命令：** `PI_ELECTRON_BINARY=<electron binary> node
+  scripts/e2e-taskflow-rebuild.mjs`，sidecar 与 host 用同一工作树构建。
+- **环境：** node 24.12、darwin-arm64、Electron 43.6；桌面二进制只读借用自既有安装，
+  cargo 宿主在本工作树构建（`sha256
+  a4505bb4b3d7f8a837ac26ecbb840bbc435394a34f5bbeefa655d93be6deec68`）；隔离的数据、
+  配置与项目目录；本地 SSE 模型夹具；不使用真实提供商、付费账户、网络出口或用户桌面状态。
+- **结果：** 该旅程 PASS：
+  - 命令面板暴露内置命令 id，`/rebuild` 可从输入框执行，产生两个不同的重建标记（generation 2）；
+  - 流式期间从检查器发出的请求被作为排队接受，回合落定前不安装任何内容，其检查点在回合后落地；
+  - 下一次请求携带 10 条投影消息，保留的工具调用是 `tf-call-skill` 与 `tf-call-ask`，
+    普通工具行不再以原始形式保留；
+  - 重启后会话持有 3 条检查点记录，最新策略为 `task_flow`。
+- **同样通过（独立的真实 UI 夹具）：** `node --test
+  apps/desktop/test/context-rebuild-user-path.test.mjs`——待处理、应用中、成功、失败、
+  普通摘要不受影响、过期会话、最新标记、恢复、远端，以及原生 en+zh 界面，含 8 张截图。
+- **此处未执行：** 超大投影与排队期间中止（仅运行时测试）；远端
+  `session/rebuildContext`（宿主契约测试，不是远端 E2E）。完整运行时套件在排队修正之前
+  通过，事后未整体重跑；修正后的证据是 15 个纯投影测试、11 个运行时公共测试与 376 个
+  相关回归测试。
+
+- **重建切片归入转录切片后的最终重跑：** PASS。同一命令，在仓库根执行
+  `node scripts/e2e-taskflow-rebuild.mjs`；桌面 JS 构建由本工作树重新构建，cargo 宿主也在本
+  工作树构建；Electron 二进制由 runner 自行解析，未传覆盖变量。被测源码是本工作树 HEAD
+  `572149ef4d7b5463e63c88ad764e9c0124903eff` 的脏工作树——即本任务开始时的同一提交。runner
+  报告的 `base e98d83a05f7ed048a1d54611e169dca450b59579`（`origin/main`）只是其对照引用，
+  不是实现基线。运行时记录的证据：89 条工作树状态条目、已跟踪 diff `sha256
+  d7faf05fa813890f6a91393e55be8a095e6135e30ce65253932bf6b15652567e`、未跟踪特性文件在其
+  排序后逐文件 `sha256` 集合上的 `sha256
+  dd8cce5a7401097f9e47d8859594e303bd0c4a05ad00ec12c1a79ebb12b90adb`。两个哈希均在记录本次
+  重跑的文档编辑之前生成，因此描述的是代码，而不是本记录。
+- **同一接线后的完整桌面套件：** 4887 个测试，4880 通过，7 失败。这 7 个都是转录文件打开、
+  链接打开、跳转控件与折叠行测试中既有的基线失败，不受本特性影响；引入失败为 0，上一轮唯一
+  的引入失败（内置目录新增第四条命令）现已通过。特性自身检查 `builtin-commands`、真实 store
+  的 UI 夹具、上下文压缩契约、typecheck、lint 与 `pnpm build` 均通过。UI 夹具在 runner 设置
+  `CONTEXT_REBUILD_SHOT_DIR` 时沿用该目录，否则把 8 张截图写入操作系统临时目录，因此运行不再
+  在工作树留下 PNG。
+- **仅文档的后续：** 本记录不改变任何可执行源码，无需再次运行 E2E。
+- **请求边界排空之后的重跑（重建时机修正）：** PASS。同一命令，在仓库根执行 `node
+  scripts/e2e-taskflow-rebuild.mjs`，并设置 `PI_TASKFLOW_BASE_REF=572149ef4`；桌面 JS 构建与
+  智能体运行时构建都由本工作树重新构建，Electron 二进制与既有 cargo 宿主由 runner 自行解析。
+  被测源码是本工作树 HEAD `572149ef4d7b5463e63c88ad764e9c0124903eff` 的脏工作树——即本任务
+  自身的基线。runner 报告的运行时证据：89 条工作树状态条目、已跟踪 diff `sha256
+  77babef1cba9c11d0bfbb8569f72c78f9af4ce770831b0c4a04165324b450729`；该哈希在本记录编辑
+  之前生成，因此描述的是代码，而不是本记录。环境：node 24.12.0、darwin-arm64、本工作树自带
+  的 Electron；宿主二进制 `sha256
+  a4505bb4b3d7f8a837ac26ecbb840bbc435394a34f5bbeefa655d93be6deec68`（本次修正未改动
+  host-core）；数据、profile 与项目目录都隔离在操作系统临时根下；本地 SSE 模型夹具。没有真实
+  提供商、付费账户、网络出站或用户桌面状态。
+  结果证据与既有旅程一致：两个不同的重建标记（generation 2）、一次流中排队请求的检查点在回合
+  落定后安装、下一次请求携带 10 条投影消息且只保留 `tf-call-skill` 与 `tf-call-ask` 两个调用、
+  重启后 3 条记录且最新策略为 `task_flow`。
+- **同一源码上的检查：** 智能体运行时整包套件通过（132 个文件、1834 个测试）；投影/重建/补充
+  指令三个聚焦文件通过（28 个测试，含新增的保持回合开启续跑首个请求的真实循环回归）；
+  `pnpm build:js`、桌面 typecheck 与 `pnpm lint` 均通过。桌面 E2E 证据即上述运行；本次修正未
+  重跑完整桌面单元套件，其既有基线仍为 4887 个测试与 7 个已知失败。

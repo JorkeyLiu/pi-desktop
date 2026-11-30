@@ -12086,6 +12086,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | C — Conversation & stream (loop context ownership) | E2E-RUNTIME-loop-context-ownership |
 | Quality (loop context ownership) | E2E-RUNTIME-loop-context-ownership |
 | G — Plugin host lifecycle (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
+| C / E / F / Security / Quality — Task-flow context rebuild | E2E-REBUILD-task-flow-user-path |
 | Quality (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
 
 The `US-UI-*` visual scenarios (§UI shell visual scenarios) trace to the
@@ -20773,3 +20774,172 @@ row; and a valid append after those refusals lands last in transcript order.
   i64`, and the four new outbox cases failed against the old outbox.
 - **Environment**: macOS host, isolated temporary data directory, no
   `verify:ui:*`, no user desktop instance, no paid provider, no network.
+## Task-flow context rebuild (D671 / ADR 0344)
+
+A manual rebuild reprojects the original transcript instead of summarizing it.
+The runtime contract is
+[03-runtime/02-agent-runtime §5.1a](../03-runtime/02-agent-runtime.md), the
+protocol is
+[01-ipc-protocol §5.4a](../03-runtime/01-ipc-protocol.md), and the decision
+record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
+
+### E2E-REBUILD-task-flow-user-path
+
+- **Preconditions:** Built Desktop, Host, and sidecar from the working tree,
+  isolated temporary HOME/data/profile and a temporary project, and a local SSE
+  model fixture. No real provider, paid API, user desktop instance, or network
+  egress is used. The fixture session holds, in one transcript, two user turns,
+  an assistant answer, a historical thinking row, an ordinary tool call with its
+  result, a successful `Skill` load, a successful `asktool` question, several
+  `TodoWrite` writes whose last write succeeded, one completed subagent `Task`
+  instruction with its report, and one earlier ordinary compaction checkpoint.
+- **Steps:**
+  1. Seed the session, let the earlier compaction install its marker, then run
+     `/rebuild` from the composer while idle through the rendered control.
+  2. Send a prompt whose answer streams, request a rebuild from the context
+     usage inspector while the answer is still streaming, and let the turn
+     finish.
+  3. Rebuild a second and a third time after the first projection installed.
+  4. Quit and relaunch with the same isolated profile and data, then continue
+     the session.
+  5. Read the durable checkpoint records, every request the fixture received,
+     and the rendered transcript rows.
+- **Expected:** Each rebuild appends one checkpoint whose `details.strategy` is
+  `task_flow`, whose `retainedTailShape` is `task_flow_v1` beside the replayed
+  `retainedTail`, and whose `taskFlow` statistics are `version: 1` counts
+  matching the projection; no summary request is issued for it, and the fixture
+  receives no model request from any rebuild. A plugin registered for
+  `session_before_compact` and `session_compact` is not called by a rebuild. The
+  next request after each rebuild carries every original user message and every
+  parent assistant answer with its original order and role; historical thinking,
+  hosted-search rounds, and the ordinary tool pair appear only as short
+  execution records; only the latest successful checklist state is present; the
+  `Skill` body and the `asktool` answer appear as their complete call/result
+  pairs; the system journal's declaration and tool activation survive; no
+  provider-invalid tool call or unmatched tool result exists; and the receipt
+  count never shortens an original user or assistant message. A rebuild
+  requested mid-stream returns admission with no `compaction_start` yet, so
+  nothing installs before the turn settles; `compaction_start` with
+  `reason: "manual"` and `strategy: "task_flow"` then arrives at the safe
+  boundary, no answer is swapped out unterminated, and `compaction_end`
+  reports the installed mark. Aborting or quitting while a rebuild is queued
+  settles it as `compaction_end` `ok: false` with the `TURN_ABORTED` code, never
+  as a silent pending state. Repeated rebuilds read the original transcript
+  again, never replay an earlier summary, and agree on the retained rows and
+  counts. After relaunch the continuation replays the newest checkpoint exactly.
+  The transcript still holds every original user, assistant, thinking, and tool
+  row, the earlier compaction marker keeps its prior presentation, only the
+  newest rebuild is drawn as a rebuild row, and the durable checkpoint chain
+  still carries every record. An oversized projection and a host append refusal
+  each install nothing: the active context, the chain, and the transcript stay
+  unchanged, the failure arrives as `compaction_end` `ok: false` with an error,
+  no summary fallback runs, and no fabricated success appears. The remote
+  `session/rebuildContext` operation applies the same rules to a controller on a
+  Host that offers the rebuild hook, and answers `CAPABILITY_UNAVAILABLE` on a
+  Host whose operations object omits it. `/compact`, automatic threshold
+  compaction, and `new_context` behave exactly as they did before this change.
+  All conversation content stays local: the rebuild makes no network call, and
+  the fixture sees only the requests the runtime would send normally.
+- **Specs linked:** `03-runtime/02-agent-runtime.md` §5.1a,
+  `03-runtime/01-ipc-protocol.md` §5.4a,
+  `03-runtime/19-remote-agent-control-protocol.md` §6.2,
+  `03-runtime/04-data-storage.md` §2, `04-ux/04-builtin-commands.md` §3/§6/§7,
+  `04-ux/08-component-spec.md` §8.4a and the context inspector, ADR 0344.
+- **Acceptance criterion:** C — Conversation & stream; E — Tools & permissions;
+  F — Persistence; Security; Quality
+- **Status:** PASS for the journey recorded below, not for every proposed
+  bullet. Oversize projection and abort-while-queued were exercised by runtime
+  tests only, and the remote operation by host contract tests rather than a
+  remote E2E; the run record states what was and was not executed.
+
+### E2E-REBUILD-task-flow-user-path — run record
+
+- **Tested source:** dirty worktree at base
+  `572149ef4d7b5463e63c88ad764e9c0124903eff`, tracked edits plus the untracked
+  feature files the run loaded; worktree diff `sha256
+  787bdee64fcc1a35e5659af9108e3d7eca462e4049926b2af047a1d57091c41f`.
+- **Command:** `PI_ELECTRON_BINARY=<electron binary> node
+  scripts/e2e-taskflow-rebuild.mjs`, with the sidecar and host built from the
+  same worktree.
+- **Environment:** node 24.12, darwin-arm64, Electron 43.6; the desktop binary
+  was borrowed read-only from an existing install and the cargo host was built
+  in this worktree (`sha256
+  a4505bb4b3d7f8a837ac26ecbb840bbc435394a34f5bbeefa655d93be6deec68`); isolated
+  data, profile, and project directories; a local SSE model fixture; no real
+  provider, paid account, network egress, or user desktop state.
+- **Result:** PASS for the journey:
+  - the palette exposes the builtin command id and `/rebuild` runs from the
+    composer, producing two distinct rebuild marks (generation 2);
+  - an inspector request during streaming is accepted as queued, installs
+    nothing before the turn settles, and its checkpoint lands after the turn;
+  - the next request carries the 10 projected messages, the surviving tool calls
+    are `tf-call-skill` and `tf-call-ask`, and no ordinary tool row survives
+    raw;
+  - after a restart the session holds 3 checkpoint records and the newest
+    strategy is `task_flow`.
+- **Also green, separate real UI fixture:** `node --test
+  apps/desktop/test/context-rebuild-user-path.test.mjs` — pending, applying,
+  success, failure, plain summary unaffected, stale session, newest marker,
+  restore, remote, and native en+zh surfaces, with 8 screenshots.
+- **Not executed here:** oversize projection and abort while queued (runtime
+  tests only); remote `session/rebuildContext` (host contract tests, not a remote
+  E2E). The full runtime suite passed before the queue correction and was not
+  re-run after it; post-fix evidence is 15 pure projection tests, 11 runtime
+  public tests, and 376 related regression tests.
+
+- **Final rerun after the rebuild slice moved under the transcript slice:**
+  PASS. Same command from the repository root,
+  `node scripts/e2e-taskflow-rebuild.mjs`, with the desktop JS build rebuilt
+  from this worktree and the cargo host built here; the runner resolved the
+  Electron binary itself, so no override was passed. Tested source is the dirty
+  worktree at HEAD `572149ef4d7b5463e63c88ad764e9c0124903eff`, the same commit
+  this task started from. The runner's reported `base
+  e98d83a05f7ed048a1d54611e169dca450b59579` (`origin/main`) is only its
+  comparison ref, not the implementation base. Evidence recorded at run time:
+  89 worktree status entries, tracked diff `sha256
+  d7faf05fa813890f6a91393e55be8a095e6135e30ce65253932bf6b15652567e`, untracked
+  feature files `sha256
+  dd8cce5a7401097f9e47d8859594e303bd0c4a05ad00ec12c1a79ebb12b90adb` over their
+  sorted per-file `sha256` set. Both hashes were generated before the
+  documentation edit that records this rerun, so they describe the code, not
+  this record.
+- **Full desktop suite after the same wiring:** 4887 tests, 4880 pass, 7 fail.
+  All 7 are the known pre-existing baseline failures in transcript file-open,
+  link-open, jump-control, and row-collapse tests, unaffected by this feature;
+  introduced failures are 0, and the earlier run's only introduced failure
+  (the builtin catalog now owning a fourth command) is green. The feature's own
+  checks — `builtin-commands`, the real-store UI fixture, the context-compaction
+  contract, typecheck, lint, and `pnpm build` — passed. The UI fixture keeps
+  `CONTEXT_REBUILD_SHOT_DIR` when the runner sets it and otherwise writes its 8
+  screenshots to an OS temporary directory, so a run no longer leaves PNGs in
+  the checkout.
+- **Documentation-only follow-up:** this record changes no executable source
+  and required no further E2E run.
+- **Rerun after the request-boundary drain (rebuild timing correction):** PASS.
+  Same command from the repository root, `node
+  scripts/e2e-taskflow-rebuild.mjs`, with `PI_TASKFLOW_BASE_REF=572149ef4`; the
+  desktop JS build and the agent runtime build were rebuilt from this worktree
+  and the runner resolved the Electron binary and the existing cargo host
+  itself. Tested source is this dirty worktree at HEAD
+  `572149ef4d7b5463e63c88ad764e9c0124903eff`, i.e. this task's own base. The
+  runner reported 89 worktree status entries and tracked diff `sha256
+  77babef1cba9c11d0bfbb8569f72c78f9af4ce770831b0c4a04165324b450729` at run
+  time; that hash was produced before this record edit, so it describes the
+  code, not this record. Environment: node 24.12.0, darwin-arm64, the
+  worktree's own Electron; host binary `sha256
+  a4505bb4b3d7f8a837ac26ecbb840bbc435394a34f5bbeefa655d93be6deec68`
+  (host-core unchanged by this correction); isolated data, profile, and project
+  directories under an OS temporary root; a local SSE model fixture. No real
+  provider, paid account, network egress, or user desktop state.
+  Result evidence matches the earlier journey: two distinct rebuild marks
+  (generation 2), a queued mid-stream request whose checkpoint lands after the
+  turn, the next request carrying the 10 projected messages with only
+  `tf-call-skill` and `tf-call-ask` kept as calls, and after restart 3 records
+  with the newest strategy `task_flow`.
+- **Checks for the same source:** the full agent-runtime suite passed (132
+  files, 1834 tests), the focused projection/rebuild/steer files passed (28
+  tests, including the new real-loop regression for the keep-open continuation
+  first request), `pnpm build:js`, the desktop typecheck, and `pnpm lint`
+  passed. The desktop E2E proof is the run above; the full desktop unit suite
+  was not re-run for this correction and its recorded baseline remains 4887
+  tests with the 7 known failures.

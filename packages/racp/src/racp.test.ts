@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AgentEventEnvelope, RacpEventEnvelope, RacpInitializeResult, RacpSessionSnapshot, RacpTurn, UiMessage } from "@pi-desktop/shared";
 
 import { hashToken, newPairingToken } from "./auth.js";
-import { OWNER_TOKEN, VIEWER_TOKEN, flush, harness } from "./test-harness.js";
+import { OWNER_TOKEN, VIEWER_TOKEN, fakeOperations, flush, harness } from "./test-harness.js";
 
 function envelope(sessionId: string, turnId: string, event: AgentEventEnvelope["event"]): AgentEventEnvelope {
   return { sessionId, turnId, ts: Date.parse("2026-09-18T00:00:01.000Z"), event };
@@ -323,6 +323,24 @@ describe("RACP-WS remote-host profile", () => {
     await flush();
     expect(events.filter((event) => event.scope === "host").map((event) => event.kind)).toEqual(["session.created", "session.changed", "session.created", "session.changed"]);
     await expect(client.request("session/get", { sessionId: "nope" })).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+
+  it("queues a task-context rebuild and reports admission only", async () => {
+    const h = await harness();
+    const { client } = await h.connect(OWNER_TOKEN);
+    const created = await client.request<{ session: { id: string } }>("session/create", {});
+    // The Host installs the checkpoint at its own safe boundary; the answer
+    // here is admission, so it must not wait for the compaction event.
+    await expect(client.request("session/rebuildContext", { sessionId: created.session.id })).resolves.toEqual({ accepted: true });
+    expect(h.sessions.has(created.session.id)).toBe(true);
+  });
+
+  it("reports an unavailable rebuild capability instead of pretending it applied", async () => {
+    const operations = fakeOperations(new Map());
+    delete operations.sessions.rebuildContext;
+    const h = await harness({ operations: { sessions: operations.sessions } });
+    const { client } = await h.connect(OWNER_TOKEN);
+    await expect(client.request("session/rebuildContext", { sessionId: "nope" })).rejects.toMatchObject({ code: "CAPABILITY_UNAVAILABLE" });
   });
 
   it("derives the Host-owned first-prompt title and reports a refusal", async () => {

@@ -306,6 +306,18 @@ Rules:
   the fallback tail is only a model-context recovery view. `details` also
   carries the checkpoint generation and the compaction family, both opaque to
   the host.
+  A task-flow rebuild (**D671**, ADR 0344) appends a checkpoint of the same
+  shape whose `details` carry `strategy: "task_flow"`, the
+  `retainedTailShape: "task_flow_v1"` marker beside the `retainedTail` that
+  replays the projection, and the `taskFlow` projection counts (`version: 1`
+  plus numbers only, never conversation text; runtime §5.1a). The shape marker
+  makes a restore replay the whole projected tail verbatim instead of narrowing
+  it to a recent user-message window, and a receipt count there covers only the
+  projection's own generated labels — original user and assistant messages are
+  stored unshortened. A rebuild reads the original transcript rather than
+  earlier checkpoints, so earlier summaries stay stored and readable but never
+  feed a later rebuild. Every detail is opaque to the host, so no record schema
+  version or migration follows.
 - Writers append with flush + fsync (message durability ≈ WAL
   `synchronous=NORMAL`); full transcript rewrites (regenerate/edit, revision
   switch, import) go through a sibling temp file + atomic rename. A normal

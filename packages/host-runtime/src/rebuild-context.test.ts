@@ -1,0 +1,151 @@
+import { describe, expect, it } from "vitest";
+
+import type { LaunchResolver } from "./launch-resolver.js";
+import {
+  RuntimeService,
+  type RuntimeHostLink,
+  type RuntimeSidecarLink,
+} from "./runtime-service.js";
+import { taskFlowCheckpointId } from "./task-flow-checkpoint.js";
+
+class HostDouble implements RuntimeHostLink {
+  session: Record<string, unknown> = {
+    id: "s1",
+    mode: "agent",
+    permissionMode: "ask",
+    providerId: "p1",
+    modelId: "m1",
+  };
+  reads = 0;
+
+  async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    if (method === "settings.get") return {} as T;
+    if (method === "session.get") {
+      this.reads += 1;
+      return { session: { ...this.session, id: params.id } } as T;
+    }
+    throw new Error(`unexpected host call ${method}`);
+  }
+  isAvailable(): boolean {
+    return true;
+  }
+  onNotification(): () => void {
+    return () => undefined;
+  }
+  onExit(): () => void {
+    return () => undefined;
+  }
+}
+
+class SidecarDouble implements RuntimeSidecarLink {
+  calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  error: Error | null = null;
+  /** Runs inside the failing call, e.g. to persist a checkpoint first. */
+  beforeCall: (() => void) | null = null;
+
+  async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    this.calls.push({ method, params });
+    if (method !== "agent.rebuildContext") throw new Error(`unexpected sidecar call ${method}`);
+    this.beforeCall?.();
+    if (this.error) throw this.error;
+    return { accepted: true } as T;
+  }
+  onNotification(): () => void {
+    return () => undefined;
+  }
+  onExit(): () => void {
+    return () => undefined;
+  }
+  setProjectInstructionRoot(): void {}
+  clearProjectInstructionRoot(): void {}
+  clearVendorAuthBindings(): void {}
+}
+
+const launch: LaunchResolver = {
+  async resolve(sessionId, session) {
+    return {
+      providerId: String(session.providerId ?? "p1"),
+      modelId: String(session.modelId ?? "m1"),
+      projectPath: "/work/project",
+      sidecarParams: { sessionId, mode: "agent" },
+    };
+  },
+};
+
+function build() {
+  const host = new HostDouble();
+  const sidecar = new SidecarDouble();
+  const logs: Array<{ level: string; message: string }> = [];
+  const service = new RuntimeService({
+    getHost: () => host,
+    getSidecar: () => sidecar,
+    launch,
+    log: (level, message) => logs.push({ level, message }),
+    now: () => Date.parse("2026-09-18T00:00:00.000Z"),
+  });
+  service.attachHost(host);
+  service.attachSidecar(sidecar);
+  return { host, sidecar, service, logs };
+}
+
+const checkpoint = (id: string, strategy?: string) => ({
+  id,
+  summary: "s",
+  throughMessageId: "m1",
+  tokensBefore: 1,
+  createdAt: "2026-09-18T00:00:00.000Z",
+  ...(strategy ? { details: { strategy } } : {}),
+});
+
+describe("task-flow checkpoint identity", () => {
+  it("ignores every checkpoint that is not a task-flow rebuild", () => {
+    expect(taskFlowCheckpointId({})).toBeNull();
+    expect(taskFlowCheckpointId({ compaction: checkpoint("c-1") })).toBeNull();
+    expect(taskFlowCheckpointId({ compaction: checkpoint("c-2", "fresh_window") })).toBeNull();
+    expect(taskFlowCheckpointId({ compaction: checkpoint("c-3", "task_flow") })).toBe("c-3");
+  });
+});
+
+describe("RuntimeService task-context rebuild", () => {
+  it("queues the rebuild without a busy guard and reports admission only", async () => {
+    const { host, sidecar, service } = build();
+    await expect(service.rebuildContext("s1")).resolves.toEqual({ accepted: true });
+    expect(sidecar.calls.map((call) => call.method)).toEqual(["agent.rebuildContext"]);
+    // Admission is not installation: a single durable read identifies the
+    // checkpoint the reconcile would compare, and no event is invented here.
+    expect(host.reads).toBe(1);
+  });
+
+  it("reconciles an uncertain deadline only against a newly landed task-flow checkpoint", async () => {
+    const { host, sidecar, service, logs } = build();
+    host.session = { ...host.session, compaction: checkpoint("c-old", "task_flow") };
+    sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
+    sidecar.beforeCall = () => {
+      host.session = { ...host.session, compaction: checkpoint("c-new", "task_flow") };
+    };
+    await expect(service.rebuildContext("s1")).resolves.toEqual({ accepted: true });
+    expect(logs).toContainEqual({
+      level: "warn",
+      message: "task-context rebuild outlived its transport deadline; the checkpoint landed",
+    });
+  });
+
+  it("keeps reporting the timeout when another checkpoint landed", async () => {
+    const { host, sidecar, service } = build();
+    host.session = { ...host.session, compaction: checkpoint("c-old", "task_flow") };
+    sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
+    sidecar.beforeCall = () => {
+      // A manual compaction installed after the deadline is not evidence that
+      // the queued rebuild applied.
+      host.session = { ...host.session, compaction: checkpoint("c-other", "codex") };
+    };
+    await expect(service.rebuildContext("s1")).rejects.toThrow("sidecar RPC timeout: agent.rebuildContext");
+  });
+
+  it("keeps reporting the timeout when the same checkpoint is still installed", async () => {
+    const { host, sidecar, service } = build();
+    host.session = { ...host.session, compaction: checkpoint("c-old", "task_flow") };
+    sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
+    await expect(service.rebuildContext("s1")).rejects.toThrow("sidecar RPC timeout: agent.rebuildContext");
+  });
+});

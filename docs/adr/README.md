@@ -386,3 +386,4 @@ Each ADR includes:
 | plugin-fetch-redirect-policy | [Host-enforced plugin fetch redirect policy](plugin-fetch-redirect-policy.md) | Accepted (implementation candidate for #1475) |
 
 | local-agent-remote-workspace-tools | [Local Agent and model requests for remote workspaces](local-agent-remote-workspace-tools.md) | Accepted for implementation |
+| 0344 | [A manual task-flow rebuild reprojects the transcript instead of summarizing it](0344-task-flow-context-rebuild.md) | Accepted (extends the ADR 0106 catalog and leaves ADR 0030 / 0049 / 0064 / 0302 behavior unchanged) |

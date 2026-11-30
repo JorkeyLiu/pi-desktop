@@ -497,6 +497,21 @@ export const zhTW = {
     compactionRowSummary: "摘要 ≈{{tokens}} tokens",
     compactionRowNoSummary: "未生成摘要",
     compactionRowSummaryFailed: "摘要生成失敗 · 已保留近期上下文",
+    contextRebuildRow: "上下文已重建",
+    contextRebuildRowDetail: "檢查點 #{{times}}",
+    contextRebuildBoundary: "邊界",
+    contextRebuildBoundaryValue: "較早的對話已依任務流重建",
+    contextRebuildSourceMessages: "讀取的對話訊息",
+    contextRebuildPreservedUsers: "保留的使用者訊息",
+    contextRebuildPreservedAssistants: "保留的助理訊息",
+    contextRebuildToolReceipts: "已摺疊為回執的工具呼叫",
+    contextRebuildDelegations: "已摺疊為回執的委派",
+    contextRebuildDroppedThinking: "捨棄的思考區塊",
+    contextRebuildDroppedMessages: "被摺疊掉的訊息",
+    contextRebuildAction: "重建上下文",
+    contextRebuildActionTitle: "依任務流重建模型上下文，不請求模型產生摘要",
+    contextRebuildQueued: "重建已排入佇列，將於下一個安全邊界執行",
+    contextRebuildApplying: "正在重建上下文…",
     subagentHandoffCheckpoint: "上下文交接",
     subagentHandoffCheckpointCount: "上下文交接 · 第 {{times}} 次",
     subagentHandoffCheckpointBody: "交接摘要",
@@ -2260,6 +2275,9 @@ sklm: {
       remoteUnavailable: "遠端工作區不支援使用外部應用程式開啟。",
     },
   },
+  commands: {
+    rebuildContext: "從任務流重建上下文",
+  },
   palette: {
   },
   search: {
@@ -2835,6 +2853,15 @@ sklm: {
   },
   toast: {
     dismiss: "關閉通知",
+  },
+  contextRebuild: {
+    completed: "已從任務流重建上下文",
+    failed: "上下文重建失敗",
+    queued: "上下文重建已排入佇列，將於下一個安全邊界執行",
+    alreadyPending: "此工作階段已有一個上下文重建在佇列中",
+    rejected: "執行環境未接受本次上下文重建",
+    unsupported: "此工作階段無法重建上下文",
+    nothingToRebuild: "尚無可重建的內容",
   },
   contextCompaction: {
     completed: "對話上下文已壓縮",

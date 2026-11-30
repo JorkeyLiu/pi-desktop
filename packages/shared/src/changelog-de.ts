@@ -2,6 +2,12 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const deEntries: ChangelogEntry[] = [
   {
+    "version": "0.21.0",
+    "highlights": [
+      "Den Modellkontext einer Unterhaltung auf Anforderung aus ihrem tatsächlichen Aufgabenverlauf neu aufbauen: Originaltexte von Nutzer und Assistent bleiben in ihrer Reihenfolge erhalten, Werkzeugaktivität wird zu kurzen Verlaufsnotizen zusammengefasst, die zuletzt gespeicherte Checkliste und geladene Skills bleiben erhalten, und es wird keine Modellzusammenfassung erzeugt; automatische und manuelle Verdichtung bleiben unverändert.",
+    ],
+  },
+  {
     "version": "0.20.1",
     "date": "2026-10-13",
     "highlights": [

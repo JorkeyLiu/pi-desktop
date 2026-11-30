@@ -7,6 +7,8 @@ import {
   checkpointSummarized,
   contextCompactionMark,
   estimateSummaryTokens,
+  contextCompactionStrategy,
+  taskFlowStats,
 } from "./context-compaction.js";
 
 function record(
@@ -46,6 +48,116 @@ describe("checkpointSummarized", () => {
   });
 });
 
+describe("contextCompactionStrategy", () => {
+  it("defaults records written before the marker to the summary family", () => {
+    expect(contextCompactionStrategy(undefined)).toBe("summary");
+    expect(contextCompactionStrategy({ generation: 2 })).toBe("summary");
+    expect(contextCompactionStrategy("details")).toBe("summary");
+  });
+
+  it("reads the stamped families and rejects unknown ones", () => {
+    expect(contextCompactionStrategy({ strategy: "fresh_window" })).toBe(
+      "fresh_window",
+    );
+    expect(contextCompactionStrategy({ strategy: "task_flow" })).toBe(
+      "task_flow",
+    );
+    expect(contextCompactionStrategy({ strategy: "invented" })).toBe("summary");
+  });
+
+  it("treats a task-flow checkpoint as carrying no model summary", () => {
+    expect(checkpointSummarized({ strategy: "task_flow" })).toBe(false);
+  });
+});
+
+describe("taskFlowStats", () => {
+  const stats = {
+    version: 1,
+    sourceMessages: 10,
+    projectedMessages: 6,
+    preservedUsers: 3,
+    preservedAssistants: 3,
+    droppedThinking: 2,
+    toolReceipts: 4,
+    hostedSearchReceipts: 1,
+    delegations: 2,
+    skillCalls: 1,
+    askToolCalls: 1,
+    todoWrites: 1,
+    droppedMessages: 1,
+    truncatedReceipts: 0,
+  };
+
+  it("returns the counts of a well-formed task_flow record", () => {
+    expect(taskFlowStats({ strategy: "task_flow", taskFlow: stats })).toEqual(
+      stats,
+    );
+  });
+
+  it("refuses a malformed or foreign stats object", () => {
+    expect(taskFlowStats({ strategy: "summary", taskFlow: stats })).toEqual(
+      stats,
+    );
+    expect(taskFlowStats(undefined)).toBeUndefined();
+    expect(taskFlowStats({ taskFlow: "stats" })).toBeUndefined();
+    expect(taskFlowStats({ taskFlow: { ...stats, version: 2 } })).toBeUndefined();
+    expect(
+      taskFlowStats({ taskFlow: { ...stats, toolReceipts: -1 } }),
+    ).toBeUndefined();
+    expect(
+      taskFlowStats({ taskFlow: { ...stats, truncatedReceipts: undefined } }),
+    ).toBeUndefined();
+    // A record still using the removed field name is not a valid stats object.
+    const legacy = { ...stats } as Record<string, unknown>;
+    delete legacy.truncatedReceipts;
+    legacy.truncated = 0;
+    expect(taskFlowStats({ taskFlow: legacy })).toBeUndefined();
+  });
+});
+
+describe("contextCompactionMark for task flow", () => {
+  it("stamps the strategy and the deterministic counts", () => {
+    const mark = contextCompactionMark(
+      record({
+        summary: "[task-flow rebuild]",
+        details: {
+          generation: 4,
+          strategy: "task_flow",
+          taskFlow: {
+            version: 1,
+            sourceMessages: 10,
+            projectedMessages: 6,
+            preservedUsers: 3,
+            preservedAssistants: 3,
+            droppedThinking: 2,
+            toolReceipts: 4,
+            hostedSearchReceipts: 1,
+            delegations: 2,
+            skillCalls: 1,
+            askToolCalls: 1,
+            todoWrites: 1,
+            droppedMessages: 1,
+            truncatedReceipts: 0,
+          },
+        },
+      }),
+    );
+
+    expect(mark.strategy).toBe("task_flow");
+    expect(mark.summarized).toBe(false);
+    expect(mark.generation).toBe(4);
+    expect(mark.taskFlow).toMatchObject({ preservedUsers: 3, droppedThinking: 2 });
+  });
+
+  it("omits malformed counts rather than passing them to the renderer", () => {
+    expect(
+      contextCompactionMark(
+        record({ details: { strategy: "task_flow", taskFlow: { version: 1 } } }),
+      ),
+    ).not.toHaveProperty("taskFlow");
+  });
+});
+
 describe("contextCompactionMark", () => {
   it("describes one compaction for its transcript row and the inspector", () => {
     expect(contextCompactionMark(record({ details: { generation: 3 } }))).toEqual({
@@ -54,6 +166,7 @@ describe("contextCompactionMark", () => {
       generation: 3,
       summaryTokens: 100,
       summarized: true,
+      strategy: "summary",
     });
   });
 
