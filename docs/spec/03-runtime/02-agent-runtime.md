@@ -658,6 +658,27 @@ rows is explicit:
   activation/removal state, so the next request carries the effective tool set
   without invented historical instructions (§7.0.0).
 
+**Context boundary notice.** The model reads exactly one fixed notice at the
+boundary the rebuild created. It sits at the end of the projected history and
+before the first message recorded after the rebuild boundary, so every later
+request carries it once at that seam instead of once per rebuild or beside
+each later raw row. The text is a fixed literal, never model output, and it
+states the reading rules for the rebuilt range: earlier messages were rebuilt
+deterministically into historical records; the original user and assistant
+messages are retained as themselves; earlier tool calls and their
+results appear as receipts and earlier reasoning was not retained; those
+receipts describe completed calls and are not calls awaiting action; and
+messages after the notice are the unmodified raw transcript. It is not a
+summary, carries no conversation content, and costs no provider request —
+it only tells the model how to read the rebuilt range. A second or third
+rebuild moves that one notice to the newest boundary instead of adding
+another, and undo installs a raw restored view, which carries no notice at
+all; an actual compaction that replaces the rebuild view drops it with the
+replayed tail. The notice is the last message of the replayed `retainedTail`,
+reaches the model in the same user-role runtime frame as a compaction summary,
+and its own text says it is runtime context rather than a user instruction. It
+adds no `details` field and moves no storage schema version.
+
 **Boundary and queueing.** An idle request runs immediately. A request made
 while a turn streams is accepted, recorded as queued, and runs at the rebuild's
 own safe boundary: after the current provider request and its tool calls have
@@ -698,8 +719,19 @@ pairs, checklist writes, dead messages, and shortened receipt labels the
 projection folded, kept, or dropped. They never carry conversation text, and
 the receipt count covers only the projection's own generated receipt labels
 shortened to their fixed budget — original user and assistant text is never
-shortened. The host stays opaque to those details, as it is for the compaction
-family; a record without the marker keeps reading as the `summary` family.
+shortened. Every appended checkpoint, including an ordinary `summary`,
+`fresh_window`, or retained-tail fallback checkpoint, also carries an optional
+`details.contextUsage` of `{version: 1, beforeTokens, afterTokens, measurement:
+"estimate"}`. Both numbers come from the runtime's own context-budget estimator
+over the current request input and the candidate request input, including the
+system prompt and tool definitions; they are never provider-billed usage or
+message counts. The metric is additive: records written before it existed carry
+none, a missing or malformed value is treated as absent rather than as zero, and
+the host stores it as opaque detail without a schema version. The host stays
+opaque to those details, as it is for the compaction family; a record without
+the marker keeps reading as the `summary` family. The `compaction_end` mark is
+built only after the append succeeds, so a refused, oversized, or failed
+checkpoint emits no estimate.
 
 The projection applies through this dedicated path, and the summary family's
 trusted-extension hooks — `session_before_compact` and `session_compact` — are
@@ -714,10 +746,12 @@ attempted. The failure is reported as the `compaction_end` failure above.
 database or graph, rewrites no transcript row, and deletes no earlier
 checkpoint. The renderer draws at most one rebuild row, for the one active
 rebuild; a later rebuild moves that row, undo removes it, and no older rebuild
-row resurfaces. The inverse checkpoint draws no rebuild row and does not enter
-the ordinary compaction history; earlier compaction rows keep their existing
-presentation. All conversation content stays local to the app and the host:
-this path has no network or provider boundary.
+row resurfaces. That row is one static label: it states the checkpoint's
+rounded estimated reduction when `contextUsage` recorded one, and the plain
+label when an older record has no usable metric. The inverse checkpoint draws
+no rebuild row and does not enter the ordinary compaction history; earlier
+compaction rows keep their existing presentation. All conversation content stays
+local to the app and the host: this path has no network or provider boundary.
 
 ### 5.1b Undo context rebuild (D672, ADR 0344)
 
@@ -755,7 +789,9 @@ row, checkpoint record, or earlier compaction is deleted or edited. Its opaque
 `details` carry `strategy: "context_restore"`, identity metadata for the single
 rebuild it inverts, and the replayable tail snapshot. The detail keys are
 runtime-owned; the metadata names no older task-flow checkpoint to restore, and
-the host stays opaque to it. The inverse is not an actual compaction, is
+the host stays opaque to it. Like every installed checkpoint, the inverse also
+carries the common optional `details.contextUsage` estimate from the current
+projection to the restored one. The inverse is not an actual compaction, is
 excluded from the ordinary compaction count, and draws no rebuild row. The whole
 projection is re-estimated before persistence and install; if it would
 immediately recompact or exceed the safe budget, the undo is refused. An

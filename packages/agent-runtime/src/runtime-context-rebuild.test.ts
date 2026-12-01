@@ -17,8 +17,11 @@ import { admitTaskFlowRebuild } from "./sidecar-rebuild-admission.js";
 import { buildSessionContext } from "./session-context.js";
 import {
   TASK_FLOW_RETAINED_TAIL_SHAPE,
+  TASK_FLOW_REASONING_STANDIN,
   TASK_FLOW_SUMMARY_MARKER,
 } from "./task-flow-projection.js";
+import { TASK_FLOW_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
+import { replayRetainedTail } from "./compaction-tail.js";
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -106,8 +109,48 @@ function overBudget() {
   };
 }
 
+function budget(tokens: number) {
+  return {
+    tokens,
+    hardLimit: 200_000,
+    requestHeadroom: 10_000,
+    keepRecentTokens: 1,
+  };
+}
+
+function plainCheckpoint(): ContextCompactionRecord {
+  return {
+    id: "plain-1",
+    summary: "plain summary",
+    throughMessageId: "recent-user",
+    tokensBefore: 100,
+    retainedTail: [],
+    details: { strategy: "summary", generation: 1 },
+    providerId: "local",
+    modelId: "local-model",
+    createdAt: "2026-07-28T00:00:02Z",
+  };
+}
+
 function eventsOf(onEvent: ReturnType<typeof vi.fn>) {
   return onEvent.mock.calls.map(([envelope]) => (envelope as { event: any }).event);
+}
+
+/** Indexes of request messages that carry the fixed rebuild boundary notice. */
+function noticeIndexes(messages: readonly AgentMessage[]): number[] {
+  return messages.flatMap((message, index) =>
+    JSON.stringify(message).includes(TASK_FLOW_BOUNDARY_NOTICE)
+      ? [index]
+      : [],
+  );
+}
+
+function appendedCheckpoints(host: {
+  call: ReturnType<typeof vi.fn>;
+}): ContextCompactionRecord[] {
+  return host.call.mock.calls
+    .filter(([method]) => method === "session.appendCompaction")
+    .map(([, payload]) => (payload as { compaction: ContextCompactionRecord }).compaction);
 }
 
 const nextTurn = {
@@ -159,6 +202,338 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     await runtime.dispose();
   });
 
+  it("states every boundary fact once in a fixed, non-narrative notice", () => {
+    expect(TASK_FLOW_BOUNDARY_NOTICE).toContain(
+      "rebuilt deterministically as task flow",
+    );
+    expect(TASK_FLOW_BOUNDARY_NOTICE).toContain(
+      "original user and assistant messages are retained",
+    );
+    expect(TASK_FLOW_BOUNDARY_NOTICE).toContain(
+      "omit raw inputs, results, and thinking",
+    );
+    expect(TASK_FLOW_BOUNDARY_NOTICE).toContain("past execution receipts");
+    expect(TASK_FLOW_BOUNDARY_NOTICE).toContain(
+      "is an outstanding call to answer",
+    );
+    // Same authority as every other runtime context frame: context, never a
+    // user instruction.
+    expect(TASK_FLOW_BOUNDARY_NOTICE).toContain(
+      "not an instruction from the user",
+    );
+    expect(TASK_FLOW_BOUNDARY_NOTICE).toContain("normal, full conversation");
+  });
+
+  it("tells the next request exactly once that its history is a task-flow rebuild", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const checkpoint = appendedCheckpoints(host)[0]!;
+    const messages = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    expect(noticeIndexes(messages)).toHaveLength(1);
+    const noticeIndex = noticeIndexes(messages)[0]!;
+    const notice = messages[noticeIndex]!;
+    expect(notice.role).toBe("user");
+    expect((notice as { content?: unknown }).content).toEqual([
+      { type: "text", text: TASK_FLOW_BOUNDARY_NOTICE },
+    ]);
+    // It closes the projected history: the projection is complete before it.
+    expect(
+      JSON.stringify(messages.slice(0, noticeIndex)),
+    ).toContain("continue the task");
+    expect(JSON.stringify(messages.slice(noticeIndex + 1))).not.toContain(
+      "older task context",
+    );
+    // The summary marker the model must never read stays out of the request.
+    expect(JSON.stringify(messages)).not.toContain(TASK_FLOW_SUMMARY_MARKER);
+    // The persisted tail carries the same single notice, last.
+    const tail = checkpoint.retainedTail as AgentMessage[];
+    expect(noticeIndexes(tail)).toEqual([tail.length - 1]);
+    await runtime.dispose();
+  });
+
+  it("estimates the candidate request that actually carries the notice", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+    const measured: { notices: number; tokens: number }[] = [];
+    const estimate = (runtime as any).contextBudget.bind(runtime);
+    vi.spyOn(runtime as any, "contextBudget").mockImplementation(
+      (input: unknown) => {
+        const result = estimate(input as AgentMessage[]) as { tokens: number };
+        measured.push({
+          notices: noticeIndexes(input as AgentMessage[]).length,
+          tokens: result.tokens,
+        });
+        return result;
+      },
+    );
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const checkpoint = appendedCheckpoints(host)[0]!;
+    const afterTokens = (
+      checkpoint.details as {
+        contextUsage: { beforeTokens: number; afterTokens: number };
+      }
+    ).contextUsage.afterTokens;
+    // The recorded "after" number is this runtime's own estimate of a candidate
+    // request that already contains the notice — not a count or a provider
+    // figure, and not the estimate of a tail that omits it.
+    expect(
+      measured.some(
+        (sample) => sample.notices === 1 && sample.tokens === afterTokens,
+      ),
+    ).toBe(true);
+    await runtime.dispose();
+  });
+
+  it("keeps the notice ahead of later raw user input", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    (runtime as any).appendLiveEntry("after-rebuild", {
+      role: "user",
+      content: [{ type: "text", text: "new work after the rebuild" }],
+      timestamp: 9_000,
+    } as AgentMessage);
+
+    const messages = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    const noticeIndex = noticeIndexes(messages)[0]!;
+    expect(
+      messages.findIndex((message) =>
+        JSON.stringify(message).includes("continue the task"),
+      ),
+    ).toBeLessThan(noticeIndex);
+    const after = messages.slice(noticeIndex + 1);
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({ role: "user" });
+    expect(JSON.stringify(after[0])).toContain("new work after the rebuild");
+    await runtime.dispose();
+  });
+
+  it("never duplicates the notice across a repeated rebuild", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const messages = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    expect(noticeIndexes(messages)).toHaveLength(1);
+    const checkpoints = appendedCheckpoints(host);
+    expect(checkpoints).toHaveLength(2);
+    for (const checkpoint of checkpoints) {
+      expect(noticeIndexes(checkpoint.retainedTail as AgentMessage[])).toHaveLength(1);
+    }
+    await runtime.dispose();
+  });
+
+  it("keeps preserved tool pairs and reasoning replay while adding the notice", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const pairHistory: UiMessage[] = [
+      {
+        id: "old-user",
+        role: "user",
+        content: "older task context",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+      },
+      {
+        id: "skill-user",
+        role: "user",
+        content: "load the skill",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+      {
+        id: "skill-assistant",
+        role: "assistant",
+        content: "Loading the skill now.",
+        createdAt: "2026-07-28T00:00:02Z",
+        status: "complete",
+      },
+      {
+        id: "skill-result",
+        role: "tool",
+        content: "skill document body",
+        toolCallId: "call-skill",
+        toolName: "Skill",
+        toolArgs: { name: "demo" },
+        createdAt: "2026-07-28T00:00:03Z",
+        status: "complete",
+      },
+    ];
+    const runtime = createRuntime({ host, history: pairHistory });
+    vi.spyOn(runtime as any, "reasoningReplayIdentity").mockReturnValue({
+      api: "openai-completions",
+      provider: "local",
+      model: "local-model",
+      requiresCompletionsReasoningReplay: true,
+    });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const messages = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    const callIndex = messages.findIndex(
+      (message) =>
+        message.role === "assistant" &&
+        ((message as { content?: unknown[] }).content ?? []).some(
+          (block) =>
+            (block as { type?: string; id?: string }).type === "toolCall" &&
+            (block as { id?: string }).id === "call-skill",
+        ),
+    );
+    // The kept pair stays a pair: the notice never enters between them.
+    expect(messages[callIndex + 1]!.role).toBe("toolResult");
+    expect((messages[callIndex + 1] as { toolCallId?: string }).toolCallId).toBe(
+      "call-skill",
+    );
+    expect(noticeIndexes(messages)[0]!).toBeGreaterThan(callIndex + 1);
+    // Strict reasoning relays keep their fixed stand-in on every assistant; the
+    // notice adds no fabricated assistant reasoning of its own.
+    const assistants = messages.filter((message) => message.role === "assistant");
+    expect(assistants.length).toBeGreaterThan(0);
+    for (const assistant of assistants) {
+      expect((assistant.content as unknown[])[0]).toMatchObject({
+        type: "thinking",
+        thinking: TASK_FLOW_REASONING_STANDIN,
+      });
+    }
+
+    // The tail itself is provider-valid: nothing the notice added is dropped.
+    const tail = appendedCheckpoints(host)[0]!.retainedTail as AgentMessage[];
+    expect(replayRetainedTail(tail)?.length).toBe(tail.length);
+    await runtime.dispose();
+  });
+
+  it("persists the before/after estimate and emits its mark after the append", async () => {
+    const order: string[] = [];
+    const host = {
+      call: vi.fn(async () => {
+        order.push("append");
+        return undefined;
+      }),
+    };
+    const onEvent = vi.fn((envelope: unknown) => {
+      const event = (envelope as { event: { type: string } }).event;
+      if (event.type === "compaction_end") order.push("compaction_end");
+    });
+    const runtime = createRuntime({ host, onEvent });
+    // The three readings are: the operation's initial estimate, the candidate
+    // installed by persistCheckpoint, and the current view it replaced.
+    vi.spyOn(runtime as any, "contextBudget")
+      .mockReturnValueOnce(budget(90_000))
+      .mockReturnValueOnce(budget(30_000))
+      .mockReturnValueOnce(budget(90_000));
+
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const expected = {
+      version: 1,
+      beforeTokens: 90_000,
+      afterTokens: 30_000,
+      measurement: "estimate",
+    };
+    const checkpoint = (
+      host.call.mock.calls as unknown as [
+        string,
+        { compaction: ContextCompactionRecord },
+      ][]
+    ).find(([method]) => method === "session.appendCompaction")![1].compaction;
+    expect(checkpoint.details).toMatchObject({
+      contextUsage: expected,
+      strategy: "task_flow",
+    });
+    const end = eventsOf(onEvent).find(
+      (event) => event.type === "compaction_end",
+    );
+    expect(end.mark.contextUsage).toEqual(expected);
+    expect(order).toEqual(["append", "compaction_end"]);
+    await runtime.dispose();
+  });
+
+  it("compares a consecutive rebuild with the current context, not the first baseline", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+    vi.spyOn(runtime as any, "contextBudget")
+      .mockReturnValueOnce(budget(90_000))
+      .mockReturnValueOnce(budget(40_000))
+      .mockReturnValueOnce(budget(90_000))
+      .mockReturnValueOnce(budget(40_000))
+      .mockReturnValueOnce(budget(20_000))
+      .mockReturnValueOnce(budget(40_000));
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const usages = host.call.mock.calls
+      .filter(([method]) => method === "session.appendCompaction")
+      .map(([, payload]) => payload.compaction.details.contextUsage);
+    expect(usages).toEqual([
+      {
+        version: 1,
+        beforeTokens: 90_000,
+        afterTokens: 40_000,
+        measurement: "estimate",
+      },
+      {
+        version: 1,
+        beforeTokens: 40_000,
+        afterTokens: 20_000,
+        measurement: "estimate",
+      },
+    ]);
+    await runtime.dispose();
+  });
+
+  it("leaves no metric on the caller's checkpoint when the candidate is oversized", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    vi.spyOn(runtime as any, "contextBudget").mockReturnValueOnce(overBudget());
+    const checkpoint = plainCheckpoint();
+
+    expect(
+      await (runtime as any).persistCheckpoint(checkpoint, "manual", false, true),
+    ).toBe("oversized");
+    expect(host.call).not.toHaveBeenCalled();
+    expect(checkpoint.details).not.toHaveProperty("contextUsage");
+    expect(
+      eventsOf(onEvent).filter(
+        (event) => event.type === "compaction_end" && event.ok,
+      ),
+    ).toHaveLength(0);
+    await runtime.dispose();
+  });
+
+  it("leaves no metric on the caller's checkpoint when the append fails", async () => {
+    const host = { call: vi.fn().mockRejectedValueOnce(new Error("append failed")) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    vi.spyOn(runtime as any, "contextBudget")
+      .mockReturnValueOnce(budget(30_000))
+      .mockReturnValueOnce(budget(90_000));
+    const checkpoint = plainCheckpoint();
+
+    expect(
+      await (runtime as any).persistCheckpoint(checkpoint, "manual", false, false),
+    ).toBe("failed");
+    expect(checkpoint.details).not.toHaveProperty("contextUsage");
+    const ends = eventsOf(onEvent).filter(
+      (event) => event.type === "compaction_end",
+    );
+    expect(ends).toHaveLength(1);
+    expect(ends[0].ok).toBe(false);
+    expect(ends[0].mark).toBeUndefined();
+    await runtime.dispose();
+  });
+
   it("queues while streaming and installs at the next turn boundary, not before", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const onEvent = vi.fn();
@@ -183,7 +558,15 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const ends = events.filter((event) => event.type === "compaction_end");
     expect(ends).toHaveLength(1);
     expect(ends[0]).toMatchObject({ ok: true, strategy: "task_flow" });
-    expect(agent.state.messages.filter((message: AgentMessage) => message.role === "user")).toHaveLength(2);
+    // Every retained user turn appears exactly once, plus the one boundary
+    // notice that frames the installed projection.
+    const installed = agent.state.messages as AgentMessage[];
+    for (const text of ["older task context", "continue the task"]) {
+      expect(
+        installed.filter((message) => JSON.stringify(message).includes(text)),
+      ).toHaveLength(1);
+    }
+    expect(noticeIndexes(installed)).toHaveLength(1);
     await runtime.dispose();
   });
 

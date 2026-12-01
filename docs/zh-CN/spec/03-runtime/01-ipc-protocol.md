@@ -664,6 +664,8 @@ type AgentEvent =
               summarized: boolean;
               strategy?: "summary" | "fresh_window" | "task_flow" | "context_restore";
               taskFlow?: TaskFlowStats;
+              contextUsage?: { version: 1; beforeTokens: number;
+                              afterTokens: number; measurement: "estimate" };
               fallback?: "retained_tail" };
      error?: { code: string; message: string } }
  | { type: "error"; error: AppError }
@@ -710,8 +712,12 @@ type AgentEvent =
 只在操作于安全边界运行时发出。两个事件随后都携带该操作的 `strategy`，因此被中止或
 销毁的排队请求会以 `ok: false` 且代码 `TURN_ABORTED` 的结束事件落定，而不是让渲染器
 一直等待。`mark.taskFlow` 只出现在 `task_flow` 标记上，保存投影的 `version: 1`
-计数——绝不是对话文本；字段含义见运行时 §5.1a。
-
+计数——绝不是对话文本；字段含义见运行时 §5.1a。`contextUsage` 是已安装检查点可选的
+请求输入前后估算——`version: 1`、`beforeTokens`、`afterTokens` 与
+`measurement: "estimate"`——只要记录携带它就出现在任何检查点家族上，普通压缩也不
+例外。两个数值均来自运行时自身的上下文预算估算器，覆盖当前与候选请求输入（含系统
+提示与工具定义），绝不来自提供商计费用量或消息计数；旧记录或格式错误的值按缺失处理，
+而不是伪造的零。标记只在追加成功后构建，因此被拒绝或失败的检查点不会发出估算。
 自动摘要失败仍可能产生成功的生命周期事件
 `fallback: "retained_tail"`；这意味着有一个耐用的、有边界的尾巴
 检查点已安装，运行可能会继续，但历史记录会减少

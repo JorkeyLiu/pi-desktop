@@ -3,6 +3,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   activeTaskFlowRebuild,
   canUndoContextRebuild,
+  contextCompactionMark,
   type CommandShellOption,
   type ContextCompactionRecord,
   type PrimaryAgentId,
@@ -15,6 +16,7 @@ import type { RuntimeProviderConfig } from "./runtime.js";
 import { admitContextUndo } from "./sidecar-rebuild-admission.js";
 import { buildSessionContext } from "./session-context.js";
 import { TASK_FLOW_SUMMARY_MARKER } from "./task-flow-projection.js";
+import { TASK_FLOW_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -104,6 +106,15 @@ const taskFlowStats: TaskFlowStats = {
   droppedMessages: 0,
   truncatedReceipts: 0,
 };
+
+function budget(tokens: number) {
+  return {
+    tokens,
+    hardLimit: 200_000,
+    requestHeadroom: 10_000,
+    keepRecentTokens: 1,
+  };
+}
 
 function summaryCheckpoint(
   id: string,
@@ -198,7 +209,16 @@ function appendedCheckpoints(host: {
 }
 
 function tailJson(tail: unknown[] | undefined): string {
-    return JSON.stringify(tail ?? []);
+  return JSON.stringify(tail ?? []);
+}
+
+/** Indexes of request messages that carry the fixed rebuild boundary notice. */
+function noticeIndexes(messages: readonly AgentMessage[]): number[] {
+  return messages.flatMap((message, index) =>
+    JSON.stringify(message).includes(TASK_FLOW_BOUNDARY_NOTICE)
+      ? [index]
+      : [],
+  );
 }
 
 describe("DesktopAgentRuntime context undo", () => {
@@ -236,6 +256,75 @@ describe("DesktopAgentRuntime context undo", () => {
 
     expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(false);
     expect(await runtime.undoContextRebuild()).toBe(false);
+    await runtime.dispose();
+  });
+
+  it("records the restored context estimate on the undo checkpoint and event", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    vi.spyOn(runtime as any, "contextBudget")
+      // Rebuild: operation estimate, candidate, then the current view it replaced.
+      .mockReturnValueOnce(budget(90_000))
+      .mockReturnValueOnce(budget(40_000))
+      .mockReturnValueOnce(budget(90_000))
+      // Undo: current view, candidate check, candidate installed, current view.
+      .mockReturnValueOnce(budget(40_000))
+      .mockReturnValueOnce(budget(85_000))
+      .mockReturnValueOnce(budget(85_000))
+      .mockReturnValueOnce(budget(40_000));
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    expect(await runtime.undoContextRebuild()).toBe(true);
+
+    const expected = {
+      version: 1,
+      beforeTokens: 40_000,
+      afterTokens: 85_000,
+      measurement: "estimate",
+    };
+    const restore = appendedCheckpoints(host)[1]!;
+    expect(restore.details).toMatchObject({ contextUsage: expected });
+    const end = eventsOf(onEvent).find(
+      (event) =>
+        event.type === "compaction_end" &&
+        event.strategy === "context_restore" &&
+        event.ok,
+    );
+    expect(end.mark.contextUsage).toEqual(expected);
+    await runtime.dispose();
+  });
+
+  it("loads a legacy rebuild without a metric and measures only the new undo", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const baseline = summaryCheckpoint("s1", "pre-b", "earlier work summarized");
+    const legacy = taskFlowCheckpoint("r1", "post-a", [
+      userMessage("post-a", "raw after compaction"),
+    ]);
+    expect(contextCompactionMark(legacy)).not.toHaveProperty("contextUsage");
+    const runtime = createRuntime({
+      host,
+      history: compactedHistory,
+      compaction: legacy,
+      compactions: [baseline, legacy],
+    });
+    expect(activeTaskFlowRebuild((runtime as any).compactionChain)?.id).toBe("r1");
+    vi.spyOn(runtime as any, "contextBudget")
+      .mockReturnValueOnce(budget(40_000))
+      .mockReturnValueOnce(budget(85_000))
+      .mockReturnValueOnce(budget(85_000))
+      .mockReturnValueOnce(budget(40_000));
+
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    const restore = appendedCheckpoints(host)[0]!;
+    expect(restore.details).toMatchObject({
+      contextUsage: {
+        version: 1,
+        beforeTokens: 40_000,
+        afterTokens: 85_000,
+        measurement: "estimate",
+      },
+    });
     await runtime.dispose();
   });
 
@@ -575,6 +664,37 @@ describe("DesktopAgentRuntime context undo", () => {
     const tail = appendedCheckpoints(host)[1]!.retainedTail as unknown[];
     expect(tail.filter((message) => JSON.stringify(message).includes("steer admitted after the rebuild")))
       .toHaveLength(1);
+    await runtime.dispose();
+  });
+
+  it("removes the rebuild boundary notice with the undo", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    expect(noticeIndexes((runtime as any).liveSessionContext().messages)).toHaveLength(1);
+    expect(await runtime.undoContextRebuild()).toBe(true);
+
+    expect(noticeIndexes((runtime as any).liveSessionContext().messages)).toEqual([]);
+    const restore = appendedCheckpoints(host)[1]!;
+    expect(tailJson(restore.retainedTail as unknown[])).not.toContain(
+      TASK_FLOW_BOUNDARY_NOTICE,
+    );
+    await runtime.dispose();
+  });
+
+  it("drops the notice when a real compaction replaces the rebuild", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    expect(noticeIndexes((runtime as any).liveSessionContext().messages)).toHaveLength(1);
+    const compacted = summaryCheckpoint("s1", "recent-user", "the model summarized");
+    expect(
+      await (runtime as any).persistCheckpoint(compacted, "manual", false, false),
+    ).toBe("persisted");
+
+    expect(noticeIndexes((runtime as any).liveSessionContext().messages)).toEqual([]);
     await runtime.dispose();
   });
 });

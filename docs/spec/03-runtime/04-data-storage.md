@@ -307,7 +307,15 @@ Rules:
   an LLM-generated summary; the complete transcript remains authoritative and
   the fallback tail is only a model-context recovery view. `details` also
   carries the checkpoint generation and the compaction family, both opaque to
-  the host.
+  the host. Every checkpoint family may additionally carry
+  `details.contextUsage`, an optional
+  `{version: 1, beforeTokens, afterTokens, measurement: "estimate"}` estimate of
+  the request input the checkpoint replaced and the one it installed. Both
+  numbers come from the runtime's own context-budget estimator, including the
+  system prompt and tool definitions; they are never provider-billed usage,
+  cache totals, or message counts. Older records carry none, a missing or
+  malformed value reads as absent rather than zero, and the host stores it as
+  opaque detail with no record-schema version or migration.
   A task-flow rebuild (**D671**, ADR 0344) appends a checkpoint of the same
   shape whose `details` carry `strategy: "task_flow"`, the
   `retainedTailShape: "task_flow_v1"` marker beside the `retainedTail` that
@@ -316,10 +324,13 @@ Rules:
   makes a restore replay the whole projected tail verbatim instead of narrowing
   it to a recent user-message window, and a receipt count there covers only the
   projection's own generated labels — original user and assistant messages are
-  stored unshortened. A rebuild reads from the most recent **actual compaction**
-  checkpoint — `summary`, `fresh_window`, or retained-tail fallback — carried
-  forward as its summary/window, plus the raw transcript rows after that
-  boundary; with no actual compaction it reads the full raw transcript. Earlier
+  stored unshortened. The tail ends with one fixed runtime boundary notice,
+  persisted in that same `retainedTail` field and replayed with it; no new
+  detail key or schema version is added. A rebuild reads from the most recent
+  **actual compaction** checkpoint — `summary`, `fresh_window`, or
+  retained-tail fallback — carried forward as its summary/window, plus the raw
+  transcript rows after that boundary; with no actual compaction it reads the
+  full raw transcript. Earlier
   summaries stay stored and readable but never feed a later rebuild, and earlier
   `task_flow` / `context_restore` records are never a source, so a rebuild after
   a compaction cannot resurrect raw rows from before that boundary.

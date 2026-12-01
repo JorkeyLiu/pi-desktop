@@ -10,7 +10,11 @@ import type {
   ContextCompactionMark,
 } from "@pi-desktop/shared";
 import { formatCompactTokenCount } from "@pi-desktop/shared";
-import { checkpointStrategy, sameContextRebuildStats } from "../../../lib/context-rebuild";
+import {
+  checkpointStrategy,
+  sameContextRebuildMetrics,
+  sameContextRebuildStats,
+} from "../../../lib/context-rebuild";
 import {
   reuseReadonlyMap,
   type AssistantTurnEntry,
@@ -103,7 +107,8 @@ export function compactionMarksEqual(
     previous.summarized === next.summarized &&
     previous.fallback === next.fallback &&
     checkpointStrategy(previous) === checkpointStrategy(next) &&
-    sameContextRebuildStats(previous, next)
+    sameContextRebuildStats(previous, next) &&
+    sameContextRebuildMetrics(previous, next)
   );
 }
 

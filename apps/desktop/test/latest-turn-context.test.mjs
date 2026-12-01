@@ -212,3 +212,118 @@ test("latest turn inspector keeps last-request usage beside the turn sum", () =>
   assert.equal(inspector?.turnUsage.cacheReadTokens, 51_500);
   assert.equal(inspector?.turnUsage.inputTokens, 57_300);
 });
+
+// --- The leading figure's denominator follows the current request ---
+// A checkpoint estimate describes the request the session is about to send,
+// so its percentage must be measured against the model that request will use.
+// The last measured turn may belong to a model the user has since switched
+// away from, and a session with nothing measured yet still has a binding.
+
+const largeProviderModels = {
+  large: [
+    {
+      modelId: "large-model",
+      displayName: "Large model",
+      providerId: "large",
+      contextWindow: 1_000_000,
+      capabilities: ["text"],
+      source: "discovered",
+    },
+  ],
+};
+const largeProviders = [{ id: "large", models: [] }];
+const smallProviderModels = {
+  small: [
+    {
+      modelId: "small-model",
+      displayName: "Small model",
+      providerId: "small",
+      contextWindow: 128_000,
+      capabilities: ["text"],
+      source: "discovered",
+    },
+  ],
+};
+const smallProviders = [{ id: "small", models: [] }];
+const taskFlowMark = (id, throughMessageId, generation, beforeTokens, afterTokens) => ({
+  id,
+  throughMessageId,
+  generation,
+  summaryTokens: 0,
+  summarized: false,
+  strategy: "task_flow",
+  contextUsage: {
+    version: 1,
+    beforeTokens,
+    afterTokens,
+    measurement: "estimate",
+  },
+});
+
+test("an estimate is measured against the current session model, not the last measured turn", async () => {
+  const { calculateContextUsage } = await import("../src/lib/context-usage.ts");
+  const inspector = latestTurnContextInspector(
+    [
+      message("u1", "user", "hi"),
+      message("a1", "assistant", "measured", {
+        providerId: "small",
+        modelId: "small-model",
+        usage: { inputTokens: 100_000, outputTokens: 4_000, totalTokens: 104_000 },
+      }),
+      message("u2", "user", "rebuild please"),
+    ],
+    { ...smallProviderModels, ...largeProviderModels },
+    [...smallProviders, ...largeProviders],
+    [taskFlowMark("cp-1", "a1", 1, 100_000, 72_000)],
+    { providerId: "large", modelId: "large-model" },
+  );
+
+  assert.equal(inspector?.contextWindow, 1_000_000);
+  const estimate = calculateContextUsage(
+    { inputTokens: 72_000, outputTokens: 0, totalTokens: 72_000 },
+    inspector.contextWindow,
+  );
+  assert.equal(estimate.usedPercent, 7);
+  assert.notEqual(estimate.usedPercent, 56);
+});
+
+test("an estimate without any provider measurement uses the session binding, not the default window", () => {
+  const inspector = latestTurnContextInspector(
+    [message("u1", "user", "hi"), message("a1", "assistant", "unmeasured")],
+    largeProviderModels,
+    largeProviders,
+    [taskFlowMark("cp-2", "a1", 1, 100_000, 72_000)],
+    { providerId: "large", modelId: "large-model" },
+  );
+
+  assert.equal(inspector?.usage.totalTokens, 0);
+  assert.equal(inspector?.contextWindow, 1_000_000);
+  assert.notEqual(inspector?.contextWindow, 128_000);
+});
+
+test("a newer provider measurement returns the denominator of the model it measured", () => {
+  const inspector = latestTurnContextInspector(
+    [
+      message("u1", "user", "hi"),
+      message("a1", "assistant", "measured", {
+        providerId: "small",
+        modelId: "small-model",
+        usage: { inputTokens: 10_000, outputTokens: 500, totalTokens: 10_500 },
+      }),
+      message("u2", "user", "rebuild please"),
+      message("a2", "assistant", "measured again", {
+        providerId: "small",
+        modelId: "small-model",
+        usage: { inputTokens: 20_000, outputTokens: 800, totalTokens: 20_800 },
+      }),
+    ],
+    smallProviderModels,
+    smallProviders,
+    [taskFlowMark("cp-3", "a1", 1, 100_000, 72_000)],
+    { providerId: "large", modelId: "large-model" },
+  );
+
+  assert.equal(inspector?.estimate, undefined);
+  assert.equal(inspector?.contextWindow, 128_000);
+  assert.equal(inspector?.usage.totalTokens, 20_800);
+});

@@ -273,6 +273,18 @@ export type TaskFlowStats = {
 };
 
 /**
+ * Before/after model-input context estimates stamped when a checkpoint was
+ * installed. Both numbers come from the same runtime estimator over the
+ * current request and the candidate request, never from provider billed usage
+ * or message counts. Absent on checkpoints written before this metric existed.
+ */
+export type ContextUsageEstimate = {
+  version: 1;
+  beforeTokens: number;
+  afterTokens: number;
+  measurement: "estimate";
+};
+/**
  * One compaction, as the transcript renders it — Codex emits a
  * `ContextCompaction` turn item per compaction and this is its equivalent.
  *
@@ -290,6 +302,11 @@ export type ContextCompactionMark = ContextCompactionStatus & {
   strategy?: ContextCompactionStrategy;
   /** Deterministic rebuild counts, present only for a `task_flow` mark. */
   taskFlow?: TaskFlowStats;
+  /**
+   * Before/after model-input estimate of the checkpoint that was installed.
+   * Absent on older records and on malformed details; never defaulted to zero.
+   */
+  contextUsage?: ContextUsageEstimate;
   /**
    * `context_restore` only: the rebuild this inverse checkpoint reverted. Audit
    * metadata — an undo always returns to the latest real compaction, never to

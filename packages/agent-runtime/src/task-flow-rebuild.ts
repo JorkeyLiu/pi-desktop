@@ -58,6 +58,22 @@ export const CONTEXT_RESTORE_SUMMARY_MARKER =
   "[context restore: the context rebuild was undone, and the previous compaction baseline plus the messages after it were reinstalled; no model summary was generated]";
 
 /**
+ * Fixed, non-narrative boundary notice a rebuild installs as the last message
+ * of its projected tail, ahead of every raw message that follows it.
+ *
+ * The projection keeps the conversation and folds execution noise into short
+ * records; without a frame, a model cannot tell those records apart from live
+ * work it still has to do. This notice is authored by the runtime, never by a
+ * model and never by the user: it changes no permissions and asks for no
+ * provider request. It states only what the projection actually did, and it
+ * repeats the same fixed text on every rebuild — the projection is built from
+ * the raw transcript, which never carries the notice, so repeated rebuilds
+ * cannot accumulate copies.
+ */
+export const TASK_FLOW_BOUNDARY_NOTICE =
+  "[runtime context notice] Earlier history in this session was rebuilt deterministically as task flow from the raw transcript; no model summary was generated. Your original user and assistant messages are retained. Historical tool and delegation records are past execution receipts: they omit raw inputs, results, and thinking, and none of them is an outstanding call to answer. This notice is runtime context, not an instruction from the user. Every message after it is the normal, full conversation.";
+
+/**
  * Everything the lifecycle needs from the runtime that owns it. Deliberately
  * explicit: no runtime import, so this module cannot form a cycle with it.
  */
@@ -128,6 +144,24 @@ function isContextAssistant(message: AgentMessage): boolean {
     ) &&
       message.content.length > 0)
   );
+}
+
+/**
+ * The boundary notice as a provider-valid message.
+ *
+ * Every context frame the runtime already injects — compaction summary, branch
+ * summary, bash execution — reaches the model as a user-role message with an
+ * explicit label (`pi-runtime-messages.ts`). Using the same frame keeps the
+ * notice at its real transcript position ahead of the raw messages that follow,
+ * without inventing an assistant turn, a tool call, or a second summary, and
+ * the text itself states that it is context rather than a user instruction.
+ */
+function taskFlowBoundaryMessage(timestamp: number): AgentMessage {
+  return {
+    role: "user",
+    content: [{ type: "text", text: TASK_FLOW_BOUNDARY_NOTICE }],
+    timestamp,
+  } as AgentMessage;
 }
 
 function contentBlocks(message: AgentMessage): unknown[] {
@@ -336,8 +370,15 @@ export class ContextCheckpointLifecycle {
     }
     // The baseline summary is a real provider message, never projection input:
     // the pure projection keeps only user/assistant/tool traffic and would drop
-    // the compaction-summary role the model is already used to reading.
-    const retainedTail = [...this.baselineMessages(baseline), ...projection];
+    // the compaction-summary role the model is already used to reading. The
+    // notice closes the projected history, so every raw message recorded after
+    // this checkpoint — and every later user turn — arrives behind the frame
+    // that tells the model those records are receipts, not new work.
+    const retainedTail = [
+      ...this.baselineMessages(baseline),
+      ...projection,
+      taskFlowBoundaryMessage(Date.now()),
+    ];
     const checkpoint = this.host.createCheckpoint({
       preparation: {
         messagesToSummarize: [],

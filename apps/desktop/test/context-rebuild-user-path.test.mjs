@@ -27,7 +27,7 @@ import { flushSync } from "react-dom";
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 import { catalogs, flattenCatalog } from "@pi-desktop/i18n";
-import { contextCompactionMark, IPC } from "@pi-desktop/shared";
+import { contextCompactionMark, formatCompactTokenCount, IPC } from "@pi-desktop/shared";
 import "../../apps/desktop/src/styles/tokens.css";
 import "../../apps/desktop/src/styles/base.css";
 import "../../apps/desktop/src/styles/messages.css";
@@ -35,6 +35,7 @@ import "../../apps/desktop/src/styles/ui-kit.css";
 import { ContextUsageInspector } from "../../apps/desktop/src/components/ContextUsageInspector";
 import { TranscriptHistory } from "../../apps/desktop/src/features/chat/transcript/AssistantTurn";
 import { buildTranscriptEntries } from "../../apps/desktop/src/lib/assistant-turns";
+import { latestTurnContextInspector } from "../../apps/desktop/src/lib/latest-turn-context";
 import { runPaletteCommand } from "../../apps/desktop/src/lib/commands";
 import { useAppStore } from "../../apps/desktop/src/stores/app-store";
 
@@ -110,15 +111,21 @@ const usage = {
   inputTokens: 1200, outputTokens: 320, cacheReadTokens: 800, cacheWriteTokens: 0,
   reasoningTokens: 40, totalTokens: 1520,
 };
+const emptyUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 const stats = (overrides) => Object.assign({
   version: 1, sourceMessages: 8, projectedMessages: 6, preservedUsers: 3,
   preservedAssistants: 3, droppedThinking: 2, toolReceipts: 1, hostedSearchReceipts: 0,
   delegations: 1, skillCalls: 0, askToolCalls: 0, todoWrites: 0, droppedMessages: 1,
   truncatedReceipts: 0,
 }, overrides || {});
+const contextEstimate = (beforeTokens, afterTokens, overrides) => Object.assign({
+  version: 1, beforeTokens: beforeTokens, afterTokens: afterTokens, measurement: "estimate",
+}, overrides || {});
+const rebuiltMetric = contextEstimate(100000, 72000);
+const restoredMetric = contextEstimate(100000, 98000);
 const taskFlowMark = (id, generation, overrides) => Object.assign({
   id: id, throughMessageId: "m3", generation: generation, summaryTokens: 0,
-  summarized: false, strategy: "task_flow", taskFlow: stats(),
+  summarized: false, strategy: "task_flow", taskFlow: stats(), contextUsage: rebuiltMetric,
 }, overrides || {});
 const summaryMark = (id, generation, summaryTokens) => ({
   id: id, throughMessageId: "m3", generation: generation,
@@ -130,8 +137,10 @@ const summaryMark = (id, generation, summaryTokens) => ({
 const restoreMark = (id, generation, undoOf) => ({
   id: id, throughMessageId: "m3", generation: generation, summaryTokens: 0,
   summarized: false, strategy: "context_restore", undoOf: undoOf,
+  contextUsage: restoredMetric,
 });
 
+const commandRoot = document.getElementById("root");
 const rootNode = createRoot(document.getElementById("root"));
 const transcriptHost = document.createElement("section");
 transcriptHost.className = "chat-transcript";
@@ -146,13 +155,94 @@ const statusLine = () => document.querySelector(".context-inspector-actions-stat
 const rebuildRows = () => Array.from(document.querySelectorAll(".transcript-rebuild-row"));
 const compactionRows = () => Array.from(document.querySelectorAll(".transcript-compaction-row"));
 const state = () => (footer() ? footer().getAttribute("data-rebuild-state") : "missing");
+// The inspector is mounted with a fixed 128k window, so the estimate figures
+// below are the numbers the shared estimator derives from that window.
+const INSPECTOR_WINDOW = 128000;
+const estimateLabel = () => document.querySelector(".context-inspector-estimate");
+const inspectorRoot = () => document.querySelector(".context-inspector");
+const ringValue = () => document.querySelector(".context-inspector-ring-value").textContent;
+const windowPercent = () => document.querySelector(".context-inspector-window-percent").textContent;
+const providerValues = () => document.querySelector(".context-inspector-summary-values[data-provider-measured]");
 
-function mountInspector() {
+// One shared reading of what the leading figures must say for an installed
+// estimate: the panel is labelled as an estimate, the trigger ring and the
+// window row lead with the checkpoint's after value, and the provider
+// breakdown is untouched.
+function expectEstimate(afterTokens) {
+  const root = inspectorRoot();
+  check(root, "inspector root missing");
+  if (afterTokens === null) {
+    check(root.getAttribute("data-estimate") === "false",
+      "no estimate may be marked absent: " + root.getAttribute("data-estimate")
+      + " after=" + root.getAttribute("data-estimate-after")
+      + " marks=" + JSON.stringify((useAppStore.getState().sessionCompactions.s1 || []).map(function (mark) {
+        return [mark.id, mark.strategy, mark.contextUsage];
+      })));
+    check(!estimateLabel(), "an estimate label must never appear without an estimate");
+    return;
+  }
+  check(root.getAttribute("data-estimate") === "true",
+    "the estimate must be marked installed, saw " + root.getAttribute("data-estimate")
+    + " marks=" + JSON.stringify((useAppStore.getState().sessionCompactions.s1 || []).map(function (mark) {
+      return [mark.id, mark.strategy, mark.contextUsage];
+    })));
+  check(Number(root.getAttribute("data-estimate-after")) === afterTokens,
+    "the estimate must carry the checkpoint after value, saw " + root.getAttribute("data-estimate-after"));
+  check(estimateLabel() && estimateLabel().textContent === i18n.t("chat.usageRebuildEstimate"),
+    "the panel must say the leading figure is estimated: " + (estimateLabel() && estimateLabel().textContent));
+  const usedPercent = Math.round((afterTokens / INSPECTOR_WINDOW) * 100);
+  check(ringValue() === (100 - usedPercent) + "%",
+    "the ring must show the estimated remaining capacity, saw " + ringValue());
+  check(windowPercent() === usedPercent + "%",
+    "the window row must show the estimated usage, saw " + windowPercent());
+  // The trigger's accessible sentence names the estimate instead of passing the
+  // checkpoint figure off as a provider measurement.
+  const expectedAria = i18n.t("chat.usageContextAriaEstimated", {
+    percent: 100 - usedPercent,
+    count: formatCompactTokenCount(INSPECTOR_WINDOW - afterTokens),
+    state: i18n.t("chat.usageContextAriaRemaining"),
+  });
+  check(document.querySelector(".context-inspector-trigger").getAttribute("aria-label") === expectedAria,
+    "the trigger aria must name the estimate: " + document.querySelector(".context-inspector-trigger").getAttribute("aria-label"));
+}
+
+// The rebuild trace is one centred static line: no disclosure, no caret, no
+// checkpoint marker, and the rounded saving only when the checkpoint recorded
+// an improved estimate.
+function expectStaticMarker(savings) {
+  const rows = rebuildRows();
+  check(rows.length === 1, "exactly one rebuild line expected, saw " + rows.length);
+  const row = rows[0];
+  check(row.getAttribute("role") === "separator", "the rebuild line must be a static separator");
+  check(!row.querySelector("button"), "the rebuild line must expose no control");
+  check(!row.querySelector("[aria-expanded]"), "the rebuild line must expose no disclosure state");
+  check(!row.querySelector(".transcript-rebuild-caret, .transcript-rebuild-head, .transcript-rebuild-body"),
+    "the rebuild line must not keep the old disclosure surfaces");
+  const label = row.querySelector(".transcript-rebuild-label");
+  check(label, "the rebuild line must keep its label");
+  check(label.textContent.indexOf("#") < 0, "the rebuild line must not print a checkpoint number: " + label.textContent);
+  check(label.textContent === (savings === null
+    ? i18n.t("chat.contextRebuildRow")
+    : i18n.t("chat.contextRebuildSavings", { percent: savings })),
+    "marker label must read " + (savings === null ? "the plain row" : savings + "% savings") + ": " + label.textContent);
+  check(row.getAttribute("data-estimate-savings") === (savings === null ? null : String(savings)),
+    "marker must record the rounded saving it printed, saw " + row.getAttribute("data-estimate-savings"));
+  return label.textContent;
+}
+
+
+function mountInspector(measuredUsage) {
+  const shownUsage = measuredUsage || usage;
   flushSync(function () {
     rootNode.render(React.createElement(ContextUsageInspector, {
-      usage: usage, turnUsage: usage, contextWindow: 128000, tools: [],
+      usage: shownUsage, turnUsage: shownUsage, contextWindow: 128000, tools: [],
     }));
   });
+  // A marker-only screenshot hides the inspector host and its app root; every
+  // later mount brings both back before reading anything.
+  commandRoot.style.display = "";
+  const host = document.querySelector(".context-inspector");
+  if (host) host.style.display = "";
   // Click-toggled: open once, and never toggle it closed on a later remount for
   // another session.
   if (!document.querySelector(".context-inspector-popover")) {
@@ -313,20 +403,30 @@ const probe = {
       "ordinary compaction copy must not fire for a rebuild");
     check(useAppStore.getState().runningSessions.s1 === true, "the rebuild in a live turn must not end the turn");
     renderTranscript();
-    const rows = rebuildRows();
-    check(rows.length === 1, "exactly one rebuild marker expected, saw " + rows.length);
-    check(rows[0].getAttribute("data-checkpoint-id") === "cp1", "marker must name the installed checkpoint");
-    check(rows[0].querySelector(".transcript-rebuild-label").textContent === i18n.t("chat.contextRebuildRow"),
-      "marker label must be localized");
+    // The installed checkpoint's own estimate governs the ring and the panel
+    // immediately, before the next provider measurement arrives.
+    expectStaticMarker(28);
+    expectEstimate(72000);
+    check(providerValues() && providerValues().getAttribute("data-provider-measured") === "true",
+      "the provider breakdown must stay the provider's own measurement");
+    check(providerValues().textContent.indexOf(formatCompactTokenCount(usage.inputTokens)) >= 0,
+      "the provider input figure must survive the estimate: " + providerValues().textContent);
+    check(providerValues().textContent.indexOf(i18n.t("chat.usageCacheRead")) >= 0,
+      "the provider cache statistics must survive the estimate: " + providerValues().textContent);
     // A rebuild in effect is exactly what makes undo available.
     check(undoBtn().disabled === false, "undo must be available after a rebuild");
     check(undoBtn().getAttribute("title") === i18n.t("chat.contextUndoActionTitle"), "undo title must be localized");
     expectStatus("chat.contextUndoAvailable");
     check(rebuildBtn().disabled === false, "a new rebuild stays available");
     if (withEvidence) {
-      const rows2 = rows[0];
-      const headRect = rows2.getBoundingClientRect();
-      check(headRect.width > 0 && headRect.height > 0, "the collapsed marker must occupy layout");
+      const row = rebuildRows()[0];
+      const rowRect = row.getBoundingClientRect();
+      check(rowRect.width > 0 && rowRect.height > 0, "the static marker must occupy layout");
+      // Centred: the label sits in the middle of the transcript column.
+      const labelRect = row.querySelector(".transcript-rebuild-label").getBoundingClientRect();
+      const rowCenter = rowRect.left + rowRect.width / 2;
+      check(Math.abs(labelRect.left + labelRect.width / 2 - rowCenter) <= 2,
+        "the rebuild label must be centred in the row");
       const footerRect = footer().getBoundingClientRect();
       check(footerRect.width > 0 && footerRect.height > 0, "the footer must occupy layout");
       const undoRect = undoBtn().getBoundingClientRect();
@@ -336,7 +436,7 @@ const probe = {
         undoRect.top + undoRect.height / 2);
       check(hit && undoBtn().contains(hit), "the undo control must be visible where it is laid out");
     }
-    return rows.length;
+    return expectStaticMarker(28);
   },
   async undoQueued() {
     await click(undoBtn());
@@ -377,16 +477,22 @@ const probe = {
       "undo completed toast expected: " + JSON.stringify(toastsText()));
     check(!toastsText().some((text) => text.indexOf(i18n.t("contextCompaction.longThreadWarning")) === 0),
       "the inverse record must not speak the ordinary compaction copy");
+    mountInspector();
     renderTranscript();
     check(rebuildRows().length === 0, "the rebuild line must be gone after undo");
     check(compactionRows().length === 0, "an inverse record must never render a compaction row");
+    // The inverse checkpoint carries the restored context estimate, so the ring
+    // and the panel return to it immediately instead of waiting for a provider.
+    expectEstimate(98000);
     check(undoBtn().disabled, "undo must be unavailable once the line is gone");
     expectStatus("chat.contextUndoUnavailable");
     check(rebuildBtn().disabled === false, "a fresh rebuild stays available after undo");
-    return { rows: rebuildRows().length, undoDisabled: undoBtn().disabled };
+    return { rows: rebuildRows().length, undoDisabled: undoBtn().disabled,
+      estimate: inspectorRoot().getAttribute("data-estimate-after") };
   },
   async undoFailure() {
     // A failed undo keeps the rebuild: the runtime wrote no inverse checkpoint.
+    mountInspector();
     await click(rebuildBtn());
     check(rebuildCalls().length === 2, "second rebuild request expected");
     send("s1", { type: "compaction_start", reason: "manual", strategy: "task_flow" });
@@ -406,6 +512,8 @@ const probe = {
     renderTranscript();
     check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp3",
       "a failed undo must keep the rebuild in effect");
+    expectStaticMarker(28);
+    expectEstimate(72000);
     check(undoBtn().disabled === false, "a failed undo leaves the control available");
     return lastToast();
   },
@@ -435,6 +543,12 @@ const probe = {
       "ordinary compaction label text changed");
     check(summaryRow.querySelector(".transcript-compaction-detail").textContent.includes("120"),
       "ordinary summary detail changed");
+    // The ordinary checkpoint replaced the rebuilt window, so its estimate must
+    // not survive as an override: the provider measurement leads again.
+    expectEstimate(null);
+    check(providerValues() && providerValues().getAttribute("data-provider-measured") === "true",
+      "the provider breakdown returns after an ordinary compaction");
+    check(ringValue() === "98%", "the ring must lead with the provider measurement again, saw " + ringValue());
     // Settle the queued rebuild through its own family.
     send("s1", { type: "compaction_start", reason: "manual", strategy: "task_flow" });
     send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
@@ -444,6 +558,8 @@ const probe = {
     renderTranscript();
     check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp4",
       "the settled rebuild must be the one in effect");
+    expectStaticMarker(28);
+    expectEstimate(72000);
     check(undoBtn().disabled === false, "undo is available again");
     return useAppStore.getState().pendingContextRebuilds;
   },
@@ -455,6 +571,8 @@ const probe = {
       willRetry: false, error: { code: "CONTEXT_COMPACTION_FAILED", message: "summary exploded" } });
     await settle();
     renderTranscript();
+    expectStaticMarker(28);
+    expectEstimate(72000);
     check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp4",
       "a failed compaction must keep the rebuild line");
     check(undoBtn().disabled === false, "a failed compaction must keep undo available");
@@ -476,6 +594,8 @@ const probe = {
     check(rows[0].getAttribute("data-checkpoint-id") === "cpB", "the newest rebuild is the line");
     check(compactionRows().length === 1, "ordinary compaction history must still render exactly once");
     check(undoBtn().disabled === false, "the line is undoable");
+    expectStaticMarker(28);
+    expectEstimate(72000);
     // One undo ends the line at the compaction baseline: the earlier rebuild is
     // not a level to walk back to, so it must never resurface.
     send("s1", { type: "compaction_start", reason: "manual", strategy: "context_restore" });
@@ -486,6 +606,7 @@ const probe = {
     check(rebuildRows().length === 0, "undo must remove the line, not walk back to an earlier rebuild");
     check(compactionRows().length === 1, "the compaction baseline stays as history");
     check(undoBtn().disabled, "a second undo must be unavailable with nothing in effect");
+    expectEstimate(98000);
     const before = undoCalls().length;
     toasts.length = 0;
     await useAppStore.getState().undoContextRebuild();
@@ -496,12 +617,15 @@ const probe = {
   async reloadRestored() {
     const record = {
       id: "cp-restored", throughMessageId: "m3", summary: "Task flow checkpoint rebuilt", retainedTail: [],
-      details: { strategy: "task_flow", generation: 6, taskFlow: stats() },
+      details: { strategy: "task_flow", generation: 6, taskFlow: stats(), contextUsage: rebuiltMetric },
       providerId: "p", modelId: "m", createdAt: at,
     };
     const restored = contextCompactionMark(record);
     check(restored.strategy === "task_flow", "a durable task-flow record must restore its strategy");
     check(restored.taskFlow && restored.taskFlow.sourceMessages === 8, "a durable record must restore its counts");
+    // The mapper must carry the persisted details.contextUsage onto the mark.
+    check(restored.contextUsage && restored.contextUsage.afterTokens === 72000,
+      "a durable record must restore its context estimate: " + JSON.stringify(restored.contextUsage));
     useAppStore.setState({
       activeSessionId: "s1",
       sessionCompactions: { s1: [summaryMark("cp-base", 5, 90), restored] },
@@ -510,22 +634,22 @@ const probe = {
     });
     renderTranscript();
     check(rebuildRows().length === 1, "a restored checkpoint must render its line");
+    expectStaticMarker(28);
+    expectEstimate(72000);
     check(undoBtn().disabled === false, "availability must be restored from the persisted chain");
-    // Close and reopen the panel: the same mapping decides, so the control comes
-    // back exactly as the chain says.
+    // Close and reopen the panel: the same mapping decides, so the control and
+    // the estimate come back exactly as the chain says.
     flushSync(function () { document.querySelector(".context-inspector-trigger").click(); });
     check(!document.querySelector(".context-inspector-popover"), "the panel must close");
     mountInspector();
     renderTranscript();
     check(rebuildRows().length === 1, "reopening must not drop the rebuild line");
     check(undoBtn().disabled === false, "reopening must keep undo available");
-    const head = rebuildRows()[0].querySelector(".transcript-rebuild-head");
-    flushSync(function () { head.click(); });
-    const body = rebuildRows()[0].querySelector(".transcript-rebuild-body");
-    check(body && body.querySelector('[data-fact="sourceMessages"]'), "restored marker must expand its counts");
+    expectEstimate(72000);
     check(!document.body.textContent.includes("Task flow checkpoint rebuilt"),
       "the persisted fixed marker must not surface as a narrative");
-    return { rows: rebuildRows().length, undoDisabled: undoBtn().disabled };
+    return { rows: rebuildRows().length, undoDisabled: undoBtn().disabled,
+      savings: rebuildRows()[0].getAttribute("data-estimate-savings") };
   },
   async remoteSession() {
     useAppStore.setState({
@@ -602,6 +726,124 @@ const probe = {
     check(rebuildCalls().length + undoCalls().length === before, "an empty transcript must send no request");
     check(lastToast().message === i18n.t("contextRebuild.nothingToUndo"), "nothing-to-undo toast expected");
     return lastToast();
+  },
+  // An old checkpoint, or one whose metric cannot be read, keeps the plain
+  // label: no fabricated figure, no negative saving.
+  async estimateFallback() {
+    const baseMessages = [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")];
+    useAppStore.setState({
+      activeSessionId: "s1",
+      sessions: [session("s1")],
+      messages: baseMessages,
+      sessionCompactions: { s1: [summaryMark("cp-base", 1, 90), taskFlowMark("cp-old", 2, { contextUsage: undefined })] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    renderTranscript();
+    mountInspector();
+    expectStaticMarker(null);
+    expectEstimate(null);
+    // Every way a persisted metric can be unreadable: another version, another
+    // measurement, a negative or non-numeric count. None of them may leave a
+    // number on the marker, and none may install an estimate.
+    const unreadable = [
+      { version: 2, beforeTokens: 100000, afterTokens: 72000, measurement: "estimate" },
+      { version: 1, beforeTokens: 100000, afterTokens: 72000, measurement: "billed" },
+      { version: 1, beforeTokens: 100000, afterTokens: -1, measurement: "estimate" },
+      { version: 1, beforeTokens: "100000", afterTokens: 72000, measurement: "estimate" },
+    ];
+    const labels = [];
+    for (const contextUsage of unreadable) {
+      useAppStore.setState({
+        sessionCompactions: { s1: [summaryMark("cp-base", 1, 90), taskFlowMark("cp-bad", 2, { contextUsage: contextUsage })] },
+      });
+      renderTranscript();
+      mountInspector();
+      labels.push(expectStaticMarker(null));
+      expectEstimate(null);
+    }
+    check(labels.every((text) => text === i18n.t("chat.contextRebuildRow")),
+      "every unreadable metric must keep the plain label: " + JSON.stringify(labels));
+    // A readable pair that did not improve still describes the installed
+    // context, so the panel may estimate it; the marker may never print an
+    // equal or negative saving.
+    const notImproved = [100000, 120000];
+    for (const afterTokens of notImproved) {
+      useAppStore.setState({
+        sessionCompactions: { s1: [summaryMark("cp-base", 1, 90), taskFlowMark("cp-flat", 2,
+          { contextUsage: contextEstimate(100000, afterTokens) })] },
+      });
+      renderTranscript();
+      mountInspector();
+      labels.push(expectStaticMarker(null));
+      expectEstimate(afterTokens);
+    }
+    return { plain: labels[0], tried: labels.length };
+  },
+  // A rebuild can be the only thing the composer knows: no provider measurement
+  // exists yet, so the ring and the panel lead with the checkpoint estimate and
+  // the provider breakdown says it has nothing rather than borrowing it.
+  async estimateWithoutProviderUsage() {
+    useAppStore.setState({
+      activeSessionId: "s1",
+      sessions: [session("s1")],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { s1: [taskFlowMark("cp-only", 1)] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    renderTranscript();
+    mountInspector(emptyUsage);
+    expectStaticMarker(28);
+    expectEstimate(72000);
+    check(providerValues() && providerValues().getAttribute("data-provider-measured") === "false",
+      "with no provider measurement the breakdown must say so");
+    check(providerValues().textContent === i18n.t("chat.usageProviderUnavailable"),
+      "the provider row must not be filled from the estimate: " + providerValues().textContent);
+    // The composer's own inspector source exists for the estimate alone.
+    const composer = latestTurnContextInspector(
+      useAppStore.getState().messages,
+      {},
+      [],
+      useAppStore.getState().sessionCompactions.s1,
+    );
+    check(composer && composer.estimate && composer.estimate.afterTokens === 72000,
+      "the composer source must carry the estimate without provider usage");
+    check(composer.usage.totalTokens === 0, "the composer source must not invent provider usage");
+    return { ring: ringValue(), provider: providerValues().textContent };
+  },
+  // A provider measurement newer than the checkpoint boundary wins again, so an
+  // installed estimate can never permanently shadow later usage.
+  async newerProviderUsageSupersedes() {
+    const measured = Object.assign({}, usage, { providerId: "p", modelId: "m" });
+    useAppStore.setState({
+      activeSessionId: "s1",
+      sessions: [session("s1")],
+      messages: [
+        message("m1", "user", "first"),
+        message("m2", "assistant", "answer"),
+        message("m3", "user", "second"),
+        Object.assign(message("m4", "assistant", "measured after the rebuild"), { usage: measured }),
+      ],
+      sessionCompactions: { s1: [taskFlowMark("cpU", 2)] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    renderTranscript();
+    mountInspector(measured);
+    expectStaticMarker(28);
+    expectEstimate(null);
+    check(ringValue() === "98%", "a newer provider measurement must lead again, saw " + ringValue());
+    check(windowPercent() === "2%", "the window row must return to the measured usage, saw " + windowPercent());
+    check(providerValues() && providerValues().getAttribute("data-provider-measured") === "true",
+      "the provider breakdown must stay measured");
+    // The boundary ages out of the visible window: every retained message is
+    // then newer than the checkpoint, so the measurement still leads.
+    useAppStore.setState({
+      messages: [Object.assign(message("m5", "assistant", "measured after the rebuild"), { usage: measured })],
+    });
+    renderTranscript();
+    mountInspector(measured);
+    expectEstimate(null);
+    check(ringValue() === "98%", "an aged-out boundary must let the measurement lead, saw " + ringValue());
+    return { ring: ringValue(), estimate: inspectorRoot().getAttribute("data-estimate") };
   },
   // Two panel states behind the "compact visibility" screenshots: an ordinary
   // compaction succeeds and the rebuild line is gone, then a failed compaction
@@ -730,6 +972,45 @@ const probe = {
     check(compressLabel(), "command label must exist");
     return lastToast();
   },
+  // The marker scene puts the transcript line alone at the top of the page: the
+  // inspector's own root container is hidden so the taller panel cannot push
+  // the row below the fold, and the page is unscrolled so the measured viewport
+  // rectangle is the rectangle to clip. Geometry travels back to the runner,
+  // which captures exactly that region instead of a blank full-window frame.
+  async markerScreenshot(locale) {
+    await i18n.changeLanguage(locale);
+    await settle();
+    useAppStore.setState({
+      activeSessionId: "s1",
+      sessions: [session("s1")],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { s1: [summaryMark("cp-base", 1, 90), taskFlowMark("cp-shot", 2)] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    commandRoot.style.display = "none";
+    document.scrollingElement.scrollTop = 0;
+    renderTranscript();
+    await settle();
+    const label = expectStaticMarker(28);
+    const row = rebuildRows()[0];
+    const rect = row.getBoundingClientRect();
+    check(rect.width > 0 && rect.height > 0, "the marker must occupy layout");
+    check(rect.top >= 0 && rect.bottom <= window.innerHeight,
+      "the marker scene must keep the row inside the viewport: " + JSON.stringify(rect));
+    check(rebuildRows().length === 1, "the marker scene holds exactly one rebuild line");
+    // The row is the whole subject, so the capture region is its own box plus a
+    // few pixels of surrounding page.
+    return {
+      label: label,
+      rect: {
+        x: Math.max(0, Math.floor(rect.x) - 12),
+        y: Math.max(0, Math.floor(rect.y) - 12),
+        width: Math.min(window.innerWidth, Math.ceil(rect.width) + 24),
+        height: Math.ceil(rect.height) + 24,
+      },
+      viewport: [window.innerWidth, window.innerHeight],
+    };
+  },
 };
 function compressLabel() {
   return i18n.t("commands.undoRebuildContext");
@@ -771,7 +1052,7 @@ test("context rebuild user path: both controls, undo lifecycle, single rebuild l
     });
     await writeFile(
       join(temp, "index.html"),
-      '<!doctype html><meta charset="utf-8"><div id="root"></div><link rel="stylesheet" href="renderer.css"><script type="module" src="renderer.js"></script>',
+      '<!doctype html><meta charset="utf-8"><script>window.__earlyErrors=[];window.addEventListener("unhandledrejection",function(e){var r=e.reason;window.__earlyErrors.push((r&&r.stack)||String(r));});</script><div id="root"></div><link rel="stylesheet" href="renderer.css"><script type="module" src="renderer.js"></script>',
     );
     console.log(`REBUILD_SHOTS_DIR ${shots}`);
     await writeFile(join(temp, "main.cjs"), `
@@ -810,10 +1091,50 @@ async function capture(win, name) {
   if (!painted(image)) throw new Error("screenshot " + name + " never painted");
   await writeFile(path.join(shotDir, "context-rebuild-" + name + ".png"), image.toPNG());
 }
+
+// How many distinguishable tones the frame holds. A uniform app background is a
+// single tone; rendered text and its antialiasing are many.
+function toneCount(image) {
+  const bitmap = image.toBitmap ? image.toBitmap() : image.getBitmap();
+  const tones = new Set();
+  for (let index = 0; index + 2 < bitmap.length; index += 4 * 13) {
+    tones.add((bitmap[index] >> 4) + "/" + (bitmap[index + 1] >> 4) + "/" + (bitmap[index + 2] >> 4));
+  }
+  return tones.size;
+}
+// A clipped capture of one transcript line: the probe reports the row's viewport
+// rectangle, so the frame holds exactly that region and is judged by content
+// instead of by the app's background. Each attempt waits two animation frames,
+// never a timer, so the frame that was measured is the frame that is saved.
+async function captureClip(win, name, region) {
+  let image = null;
+  let tones = 0;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await win.webContents.executeJavaScript("new Promise(function (resolve) { requestAnimationFrame(function () { requestAnimationFrame(function () { resolve(1); }); }); })");
+    image = await win.webContents.capturePage(region);
+    tones = toneCount(image);
+    if (tones >= 3 && image.toPNG().length > 1200) break;
+  }
+  if (tones < 3) throw new Error("screenshot " + name + " holds no rendered text (tones " + tones + ")");
+  const png = image.toPNG();
+  await writeFile(path.join(shotDir, "context-rebuild-" + name + ".png"), png);
+  return { name: name, region: region, bytes: png.length, tones: tones };
+}
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ show: true, width: 900, height: 760, x: -2000, y: 0,
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
+  // Every rendered error is evidence: a screen that logs an error is not a
+  // passing screen. The one exception is the sandbox bootstrap rejecting a URL
+  // promise before any page script runs; it reproduces on the untouched base
+  // revision, so it belongs to the harness environment, not this UI.
+  const consoleErrors = [];
+  const BOOTSTRAP_NOISE = /Failed to construct 'URL': Invalid URL/;
+  win.webContents.on("console-message", (event) => {
+    if (event.level === "error" && !BOOTSTRAP_NOISE.test(event.message)) {
+      consoleErrors.push(event.message);
+    }
+  });
   try {
     await win.loadFile(path.join(__dirname, "index.html"));
     // An offscreen window paints its first frame late, so settle the compositor
@@ -842,6 +1163,11 @@ app.whenReady().then(async () => {
       await capture(win, locale + "-undo");
       // Leave the session clean for the next locale.
       await run("window.probe.multipleRebuilds()");
+      // The static marker alone, centred, in each locale. The capture is clipped
+      // to the row rectangle the probe measured, so the subject fills the image.
+      const markerScene = await run("window.probe.markerScreenshot(" + JSON.stringify(locale) + ")");
+      results[locale + ":marker"] = markerScene;
+      results[locale + ":marker:capture"] = await captureClip(win, locale + "-marker", markerScene.rect);
     }
     results.undoFailure = await run("window.probe.undoFailure()");
     results.plain = await run("window.probe.plainCompaction()");
@@ -851,6 +1177,12 @@ app.whenReady().then(async () => {
     results.remote = await run("window.probe.remoteSession()");
     results.native = await run("window.probe.nativeSession()");
     results.empty = await run("window.probe.emptySession()");
+    results.estimateOnly = await run("window.probe.estimateWithoutProviderUsage()");
+    await capture(win, "estimate-only");
+    results.fallback = await run("window.probe.estimateFallback()");
+    await capture(win, "estimate-fallback");
+    results.superseded = await run("window.probe.newerProviderUsageSupersedes()");
+    await capture(win, "estimate-superseded");
     results.keyboard = await run("window.probe.keyboardSetup()");
     win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Tab" });
     win.webContents.sendInputEvent({ type: "keyUp", keyCode: "Tab" });
@@ -872,7 +1204,8 @@ app.whenReady().then(async () => {
     await capture(win, "compacted");
     results.failedCompact = await run("window.probe.failedCompactState()");
     await capture(win, "compact-failed");
-    console.log("REBUILD_PROBE " + JSON.stringify({ passed: true, results: results }));
+    if (consoleErrors.length) throw new Error("renderer console errors: " + JSON.stringify(consoleErrors));
+    console.log("REBUILD_PROBE " + JSON.stringify({ passed: true, consoleErrors: consoleErrors.length, results: results }));
     app.exit(0);
   } catch (error) {
     console.error(error && error.stack ? error.stack : String(error));

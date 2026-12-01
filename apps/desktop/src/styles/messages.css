@@ -1344,6 +1344,13 @@
   font-variant-numeric: tabular-nums;
 }
 
+.context-inspector-estimate {
+  margin-top: 6px;
+  color: var(--ds-text-muted);
+  font-size: var(--text-2xs);
+  line-height: var(--leading-compact);
+}
+
 /* Sections inside the popover are set apart by space alone (D297). */
 .context-inspector-window,
 .context-inspector-kpis,
@@ -1626,124 +1633,27 @@
 }
 
 /* A task-context rebuild is a checkpoint the runtime installed from the raw
-   conversation, not a summary it wrote: the row borrows the compaction
-   divider's centred, muted language and adds one disclosure over the counts
-   the checkpoint recorded. Its head keeps the label and the checkpoint
-   generation on one line, and the caret stays hidden until the row is
-   engaged, exactly as the handoff checkpoint row does. */
+   conversation, not a summary it wrote. It is one centred static divider with
+   the rounded saving when the checkpoint recorded an improved estimate; an
+   older or malformed checkpoint keeps the plain label. There is nothing to
+   expand: the checkpoint holds no narrative, only deterministic counts that
+   are no longer shown. */
 .transcript-rebuild-row {
   min-width: 0;
   margin: 14px 0;
   color: var(--ds-text-muted);
   font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
-}
-
-.transcript-rebuild-head {
-  position: relative;
-  display: flex;
-  width: 100%;
-  min-width: 0;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  overflow: hidden;
-  padding: 2px 22px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: none;
-  color: inherit;
-  font: inherit;
-  font-variant-numeric: inherit;
-  cursor: pointer;
-}
-
-.transcript-rebuild-head:hover {
-  color: var(--ds-text-secondary);
-}
-
-.transcript-rebuild-head:focus-visible {
-  outline: 1.5px solid color-mix(in oklab, var(--ds-text-muted) 70%, transparent);
-  outline-offset: -2px;
+  text-align: center;
 }
 
 .transcript-rebuild-label {
-  flex: 0 0 auto;
+  display: inline-block;
   max-width: 100%;
   overflow: hidden;
   color: var(--ds-text-secondary);
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.transcript-rebuild-detail {
-  flex: 0 0 auto;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.transcript-rebuild-caret {
-  position: absolute;
-  top: 50%;
-  inset-inline-end: 6px;
-  display: inline-flex;
-  width: 12px;
-  align-items: center;
-  justify-content: center;
-  opacity: 0;
-  transform: translateY(-50%);
-  transition:
-    opacity var(--motion-duration-fast) var(--motion-ease-out),
-    transform var(--motion-duration-fast) var(--motion-ease-out);
-}
-
-.transcript-rebuild-head:hover .transcript-rebuild-caret,
-.transcript-rebuild-head:focus-visible .transcript-rebuild-caret,
-.transcript-rebuild-head[aria-expanded="true"] .transcript-rebuild-caret {
-  opacity: 1;
-}
-
-.transcript-rebuild-head[aria-expanded="true"] .transcript-rebuild-caret {
-  transform: translateY(-50%) rotate(90deg);
-}
-
-/* The expanded body states measurable facts only: a tile of label/count pairs
-   the checkpoint itself recorded, never a generated narrative about the
-   conversation. */
-.transcript-rebuild-body {
-  max-width: var(--chat-prose-max-width, 720px);
-  margin: 8px auto 0;
-  color: var(--ds-text-secondary);
-  font-size: var(--text-xs);
-  line-height: var(--leading-compact);
-  text-align: left;
-}
-
-.transcript-rebuild-facts {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 4px 16px;
-  margin: 0;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--ds-tile);
-}
-
-.transcript-rebuild-fact {
-  display: contents;
-}
-
-.transcript-rebuild-facts dt {
-  color: var(--ds-text-muted);
-}
-
-.transcript-rebuild-facts dd {
-  margin: 0;
-  color: var(--ds-text-primary);
-  font-variant-numeric: tabular-nums;
-  text-align: end;
 }
 
 @media (prefers-reduced-motion: reduce) {

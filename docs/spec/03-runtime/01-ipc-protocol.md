@@ -824,6 +824,8 @@ type AgentEvent =
               summarized: boolean;
               strategy?: "summary" | "fresh_window" | "task_flow" | "context_restore";
               taskFlow?: TaskFlowStats;
+              contextUsage?: { version: 1; beforeTokens: number;
+                              afterTokens: number; measurement: "estimate" };
               fallback?: "retained_tail" };
      error?: { code: string; message: string } }
  | { type: "error"; error: AppError }
@@ -907,7 +909,15 @@ family, absent on records written before it was stamped, where an absent value
 reads as `summary`; `context_restore` is the inverse snapshot of a task-flow
 rebuild and names no older rebuild to restore), and `taskFlow` (`version: 1`
 counts, present only on a `task_flow` mark and never conversation text; runtime
-§5.1a defines them). The
+§5.1a defines them). `contextUsage` is the optional before/after model-input
+estimate of the installed checkpoint — `version: 1`, `beforeTokens`, and
+`afterTokens` with `measurement: "estimate"` — and appears on every checkpoint
+family whose record carries it, ordinary compaction included. Both numbers come
+from the runtime's own context-budget estimator over the current and candidate
+request input, including system prompt and tool definitions, never from
+provider-billed usage or message counts; an older or malformed record has no
+value rather than a fabricated zero. The mark is built only after the append
+succeeds, so a refused or failed checkpoint emits no estimate. The
 record itself is not carried — its summary and retained tail are far larger
 than an event should be — and is instead read from `SessionDetail.compactions`
 on session open or fork. A `context_restore` mark installs the inverse but is

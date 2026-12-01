@@ -2281,15 +2281,23 @@ Single message render — either user (plaintext) or assistant (markdown streami
   (D157).
 - Assistant meta: optional model badge under the answer. The compact
   Codex-style context inspector lives in the composer right toolbar,
-  immediately left of the model × reasoning chip, and always mirrors the
+- Assistant meta: optional model badge under the answer. The compact
+  Codex-style context inspector lives in the composer right toolbar,
+  immediately left of the model × reasoning chip, and otherwise mirrors the
   newest assistant turn that reported usage (D347). Occupancy, remaining
-  capacity, used/window counts, turn total, and provider
-  input/output/cache/reasoning/hit-rate are that turn's newest usage-bearing
+  capacity, and used/window counts are that turn's newest usage-bearing
   assistant message (the last model request), using
   `input + output + cacheRead + cacheWrite` (D355; `output` already carries the
   reasoning tokens, so `reasoningTokens` is never added again). They are not
-  the sum of every model call in the visual tool-loop. It is hidden until that
-  usage exists. The trigger keeps a small capacity ring beside the
+  the sum of every model call in the visual tool-loop. After a task-flow
+  rebuild or its undo, while its persisted checkpoint estimate is newer than
+  any provider measurement, those same leading figures use the checkpoint's
+  after estimate instead. The turn total and provider
+  input/output/cache/reasoning/hit-rate values always remain the last actual
+  provider measurement and are never replaced by the estimate; when no
+  measurement exists they state that rather than a synthetic zero. The
+  inspector is hidden until usage exists or an installed checkpoint estimate
+  supplies a current figure.
   percentage and omits the redundant `Context` label; the leading figure
   (ring arc, percentage, token label, popover heading, tooltip, and
   `aria-label`) follows `settings.contextUsageDisplay` — `"remaining"`
@@ -2336,11 +2344,15 @@ Single message render — either user (plaintext) or assistant (markdown streami
   changes (sidebar and work-panel toggle, resize, and entrance animation
   are observed through a pane `ResizeObserver`, since none of them emit
   resize or scroll events) so no clipping ancestor or native surface can
-  hide it (D103, D184, D244, D347). When the active session has an
-  installed context checkpoint,
-  the panel adds one muted summary line for the compaction count and newest
-  summary's estimated token cost; the transcript still shows one row per
-  compaction (D203).
+  hide it (D103, D184, D244, D347). A newer provider measurement supersedes
+  the checkpoint estimate, returning the leading figures to actual usage.
+  When the active session has an installed context checkpoint, the panel adds
+  one muted summary line for the compaction count and newest summary's
+  estimated token cost; while the checkpoint estimate governs, the panel also
+  labels its leading figures as estimated after rebuild. That estimate is read
+  from the persisted checkpoint chain on session open, so a reload keeps it
+  until a newer provider measurement exists. The transcript still shows one
+  row per compaction (D203).
 - The panel keeps one cohesive action footer with two separate controls for the
   visible session — Rebuild context and Undo rebuild. Neither control appears in
   the chat stream or on a rebuild row. Both request operations under **D671**
@@ -2395,14 +2407,13 @@ message its checkpoint covers.
   compaction rows keep the label and detail described above (**D671**, amended
   by **D672**, ADR 0344).
 - The rebuild row uses the same centred-muted label and vertical rhythm, and it
-  is a labelled `role="group"` rather than a separator because it carries a
-  disclosure. The collapsed line states only what the row is and which
-  checkpoint it installed (the checkpoint generation); opening it states the
-  rebuild boundary and then the counts the row presents — messages read,
-  preserved user and assistant turns, ordinary tool receipts, and, when non-zero,
-  delegation receipts, dropped thinking, and dead messages. Counts the row does
-  not present are omitted rather than estimated, and no before/after token pair
-  is persisted or shown.
+  is one static `role="separator"`: no disclosure, caret, expanded statistics,
+  or checkpoint generation number. When the checkpoint's persisted
+  `details.contextUsage` estimate records a reduction, the label states that
+  reduction rounded to a whole percent; an older or metric-less checkpoint
+  keeps the plain rebuild label instead of inventing a figure. No projection
+  counts are shown in the row; the `taskFlow` statistics remain persisted for
+  diagnostics only.
 ### 8.4b Delegated-task handoff checkpoint
 
 A delegate's accepted self-handoff, drawn inside the delegation's own

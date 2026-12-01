@@ -4,6 +4,7 @@ import type {
   ContextCompactionRecord,
   ContextCompactionStrategy,
   TaskFlowStats,
+  ContextUsageEstimate,
 } from "./types.js";
 
 /**
@@ -98,6 +99,29 @@ export function taskFlowStats(details: unknown): TaskFlowStats | undefined {
 }
 
 /**
+ * Before/after model-input context estimates of one checkpoint, read from the
+ * opaque details the host persists verbatim. A missing or malformed value is
+ * reported as absent: older checkpoints never carried this metric, and a
+ * renderer must not turn that into a fabricated 0 or 0%.
+ */
+export function contextUsageEstimate(
+  details: unknown,
+): ContextUsageEstimate | undefined {
+  const value = (details as { contextUsage?: unknown } | null | undefined)
+    ?.contextUsage;
+  if (typeof value !== "object" || value === null) return undefined;
+  const usage = value as Record<string, unknown>;
+  if (usage.version !== 1 || usage.measurement !== "estimate") return undefined;
+  for (const field of ["beforeTokens", "afterTokens"] as const) {
+    const tokens = usage[field];
+    if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) {
+      return undefined;
+    }
+  }
+  return value as ContextUsageEstimate;
+}
+
+/**
  * Whether the checkpoint is the retained-tail recovery written after summary
  * generation failed (ADR 0049). Its `summary` is a carried-forward earlier
  * summary plus a fixed recovery notice, never a fresh model summary.
@@ -116,6 +140,7 @@ export function contextCompactionMark(
   const strategy = contextCompactionStrategy(record.details);
   const taskFlow = strategy === "task_flow" ? taskFlowStats(record.details) : undefined;
   const undoOf = strategy === "context_restore" ? checkpointUndoOf(record.details) : undefined;
+  const contextUsage = contextUsageEstimate(record.details);
   return {
     id: record.id,
     throughMessageId: record.throughMessageId,
@@ -125,6 +150,7 @@ export function contextCompactionMark(
     strategy,
     ...(taskFlow ? { taskFlow } : {}),
     ...(undoOf ? { undoOf } : {}),
+    ...(contextUsage ? { contextUsage } : {}),
     ...(fallback ? { fallback } : {}),
   };
 }

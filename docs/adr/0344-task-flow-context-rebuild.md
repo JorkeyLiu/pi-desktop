@@ -117,6 +117,18 @@ capability belongs to the user, not to a new trigger.
    journal keeps its declarations and tool activation/removal state, so the next
    request keeps the effective tool set without inventing historical
    instructions.
+
+   At the end of that projection, and before the first message recorded after
+   the rebuild boundary, the model reads one fixed notice. It is a literal, not
+   model output, and it states how to read the earlier range: those messages
+   were rebuilt into historical records, so earlier tool calls and results
+   appear as receipts for completed calls — not as calls awaiting action —
+   earlier reasoning was not retained, and the messages after the notice are
+   the full raw transcript. Repeated rebuilds move that one notice to the
+   newest boundary; undo restores raw rows and carries none, and an actual
+   compaction that replaces the rebuild view drops it with the replayed tail.
+   The notice is the last message of that replayed tail, so the existing record
+   carries it and no new detail key is introduced.
 4. **No summary request is made, and the summary hooks do not fire.** A rebuild
    issues no provider request, creates no task database or graph, and derives
    nothing that the transcript does not already contain. It applies through its
@@ -162,11 +174,16 @@ capability belongs to the user, not to a new trigger.
 8. **The transcript is never rewritten.** The visible transcript keeps every row
    it had, the durable checkpoint chain keeps every record, and no earlier
    compaction is deleted or edited by a rebuild. The renderer draws one rebuild
-   row for the newest active rebuild only, listing the recorded counts rather
-   than a persisted before/after token pair; earlier ordinary compaction rows
-   keep their existing presentation. *(D672 supersedes "a further rebuild adds a
-   row": the one row moves to the newer checkpoint, undo removes it, and no
-   older rebuild row resurfaces.)*
+   row for the newest active rebuild only, as one centred static label between
+   the rows it separates. Its `details.contextUsage` estimate is the same
+   runtime estimator over the before and after request input, including the
+   system prompt and tool definitions; when that estimate records a reduction,
+   the label adds the rounded percentage saved, and an older or metric-less
+   checkpoint keeps the plain label instead of inventing a figure. The row
+   carries no disclosure, caret, expanded statistics, or checkpoint generation
+   number; earlier ordinary compaction rows keep their existing presentation.
+   *(D672 supersedes "a further rebuild adds a row": the one row moves to the
+   newer checkpoint, undo removes it, and no older rebuild row resurfaces.)*
 9. **Every transport names the same operation.** The renderer reaches it through
    `pi-desktop/agent/rebuildContext`, the sidecar exposes `agent.rebuildContext`,
    the host reconciles an uncertain transport deadline against a landed
@@ -197,8 +214,9 @@ capability belongs to the user, not to a new trigger.
   cross the threshold can therefore be summarized immediately after a rebuild;
   the rebuild does not disable or reorder that guard.
 - The renderer distinguishes the newest rebuild from older compaction rows, so
-  the row a user sees describes the context actually in force, and its expanded
-  detail states only the counts the checkpoint recorded.
+  the row a user sees describes the context actually in force, and its one-line
+  label states either the rounded estimated reduction that checkpoint recorded
+  or the plain rebuild label when it has no usable metric.
 - A queued rebuild is a user action awaiting a boundary, not a running turn: it
   stays visible as queued and never reports `AGENT_BUSY` for an active turn.
 - A Host that does not implement the operation is distinguishable from a Host
@@ -227,9 +245,13 @@ capability belongs to the user, not to a new trigger.
 The E2E scenario `E2E-REBUILD-task-flow-user-path` records the real user path,
 repeated rebuilds, a queued trigger during streaming, restart/restore, the
 retained Skill / asktool / checklist / chain-access content, tool-pair and
-provider safety, the statistics and event contract above, the
-`CAPABILITY_UNAVAILABLE` remote answer, the "no raw data lost" transcript check,
-and the unchanged automatic-compaction behavior. Its run record in the E2E plan
+provider safety, the statistics and event contract above, the fixed
+model-visible boundary notice, the `CAPABILITY_UNAVAILABLE` remote answer, the
+"no raw data lost" transcript check, and the unchanged automatic-compaction
+behavior. Its run record in the E2E plan
 is the evidence of record; the journey passed, and a queued rebuild installs at
 the request boundary described in §5.1a for both an ordinary completed turn and
-a keep-open steering continuation.
+a keep-open steering continuation. The static-label and checkpoint-estimate
+revision is specified in the same scenario; its run result is pending the UI
+and validation execution, and the existing PASS records describe the earlier
+expanded-count presentation.

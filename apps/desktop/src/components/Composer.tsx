@@ -115,17 +115,6 @@ export function Composer({
   const sessionCompactions = useAppStore((s) =>
     s.activeSessionId ? s.sessionCompactions[s.activeSessionId] : undefined,
   );
-  // One inspector in the composer toolbar, always the newest turn with usage.
-  const composerContextUsage = useMemo(
-    () =>
-      latestTurnContextInspector(
-        liveMessages,
-        providerModels,
-        providers,
-        sessionCompactions,
-      ),
-    [liveMessages, providerModels, providers, sessionCompactions],
-  );
   const configureActiveSession = useAppStore((s) => s.configureActiveSession);
   const showToast = useAppStore((s) => s.showToast);
   const composerPrefill = useAppStore((s) => s.composerPrefill);
@@ -286,6 +275,21 @@ export function Composer({
   });
   const provider = providers.find(candidate => candidate.id === selectedModel.providerId);
   const modelId = selectedModel.modelId;
+  // One inspector in the composer toolbar, always the newest turn with usage.
+  // The session's current binding also supplies the denominator of a rebuilt
+  // checkpoint's estimate, so switching model before a rebuild reads the right
+  // window instead of the window of the last measured turn.
+  const composerContextUsage = useMemo(
+    () =>
+      latestTurnContextInspector(
+        liveMessages,
+        providerModels,
+        providers,
+        sessionCompactions,
+        { providerId: provider?.id, modelId },
+      ),
+    [liveMessages, providerModels, providers, sessionCompactions, provider?.id, modelId],
+  );
   const selectedModelCatalog = provider ? providerModels[provider.id] : undefined;
   const catalogThinkingProvider = thinkingProviderForModel(
     provider,

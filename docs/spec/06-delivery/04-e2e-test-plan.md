@@ -20981,12 +20981,30 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   `task_flow`, whose `retainedTailShape` is `task_flow_v1` beside the replayed
   `retainedTail`, and whose `taskFlow` statistics are `version: 1` counts
   matching the projection; no summary request is issued for it, and the fixture
-  receives no model request from any rebuild. A plugin registered for
+  receives no model request from any rebuild. Every installed checkpoint in the
+  chain, including the earlier ordinary compaction and the undo, also carries
+  `details.contextUsage` as `{version: 1, beforeTokens, afterTokens,
+  measurement: "estimate"}`: both numbers come from the runtime's context-budget
+  estimator over the before and after request input, including the system prompt
+  and tool definitions, never from provider-billed usage or message counts. An
+  oversized, refused, or failed append installs no checkpoint and emits no
+  metric. A plugin registered for
   `session_before_compact` and `session_compact` is not called by a rebuild. The
   next request after each rebuild carries the latest actual compaction prefix
   (the `summary` / `fresh_window` / fallback checkpoint) plus every raw row
   recorded after its boundary; with no actual compaction it carries the full raw
   transcript. Raw rows from before that compaction boundary never reappear.
+  Immediately after that projected history, and before the first row recorded
+  after the rebuild boundary, each such request carries exactly one fixed
+  model-visible boundary notice: it states that the earlier range was rebuilt
+  into historical records, that earlier tool calls and results appear as
+  receipts for completed calls rather than as calls awaiting action, that
+  earlier reasoning was not retained, and that the messages after the notice
+  are the unmodified raw transcript. The notice is a fixed literal: the
+  fixture receives no extra model request for it, it is not a generated
+  summary, and it carries no conversation content. A second or third rebuild
+  still leaves exactly one notice at the newest boundary instead of stacking
+  another.
   Historical thinking, hosted-search rounds, and the ordinary tool pair in the
   projected range appear only as short execution records; only the latest
   successful checklist state is present; the `Skill` body and the `asktool`
@@ -21001,25 +21019,39 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   operation is queued settles it as `compaction_end` `ok: false` with the
   `TURN_ABORTED` code, never as a silent pending state. Repeated rebuilds read
   the same baseline again, never an earlier rebuild or `context_restore`
-  checkpoint, and agree on the retained rows and counts. Exactly one rebuild
-  row is drawn and it moves to the newest active rebuild; no second or older
-  rebuild row appears. After relaunch the continuation replays the newest
-  checkpoint exactly, and the footer's undo availability matches the durable
-  chain.
+  checkpoint, and agree on the retained rows and counts. The persisted
+  `taskFlow` counts are not shown in the row. Exactly one static rebuild row is
+  drawn and it moves to the newest active rebuild; no second or older rebuild
+  row appears, and the row has no disclosure, caret, expanded statistics, or
+  checkpoint generation. Its label states the rounded estimated reduction when
+  the checkpoint's `contextUsage` records one, and the plain rebuild label when
+  the record is older or has no usable metric. After relaunch the continuation
+  replays the newest checkpoint exactly, including the single boundary notice it
+  persisted, the footer's undo availability matches
+  the durable chain, and the composer ring and context panel lead with that
+  checkpoint's after estimate while their provider breakdown keeps the last
+  actual measurement. Once a later request reports provider usage, those leading
+  figures return to the provider measurement; cache, billed input/output, turn
+  total, and reasoning values are never synthesized from the estimate.
   Undo requested while idle installs one `context_restore` checkpoint and a
   `compaction_start` / `compaction_end` pair with `strategy: "context_restore"`;
   a request made while streaming is admitted and queued to the same boundary.
   The next request after undo is the latest actual compaction prefix plus every
   raw row after it, or the full raw transcript when no actual compaction exists.
   It is never the earlier rebuild projection: after two rebuilds, one undo
-  returns the baseline, not the first rebuild, and no rebuild row remains. A
+  returns the baseline, not the first rebuild, and no rebuild row remains. The
+  restored request carries no rebuild boundary notice, because its view is the
+  raw transcript. The inverse still carries the common estimate, so after undo
+  the composer ring and context panel lead with its restored after value until
+  a newer provider measurement exists, while no row is drawn for the inverse. A
   second undo is unavailable until a new rebuild installs another active line.
   The inverse checkpoint draws no rebuild row and is excluded from the ordinary
   compaction count; earlier compaction rows keep their presentation. The
   original transcript still holds every original user, assistant, thinking,
   and tool row, and undo rolls back no tool or workspace effect. A successful
   actual compaction after a rebuild clears the active line and undo
-  availability; a failed or cancelled compaction leaves both untouched. A
+  availability and replaces the replayed tail, so no rebuild boundary notice
+  survives it; a failed or cancelled compaction leaves both untouched. A
   rebuild after a successful compaction uses that compaction's prefix plus
   later raw rows, and its undo returns that same prefix plus later raw rows,
   never pre-compaction raw rows. An inverse that would immediately recompact,
@@ -21041,14 +21073,16 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   `04-ux/08-component-spec.md` §8.4a and the context inspector, ADR 0344.
 - **Acceptance criterion:** C — Conversation & stream; E — Tools & permissions;
   F — Persistence; Security; Quality
-- **Status:** PASS for the rebuild-only journey and for the undo /
-  compaction-bounded-baseline extension. The historical records below cover the
-  earlier rebuild-only runs, and the current-extension run record follows this
-  scenario. Oversize projection, whole-projection budget refusal, and
-  abort-while-queued were exercised by runtime tests only; the remote
+- **Status:** NOT RUN for the static rebuild-marker and checkpoint-estimate
+  revision; its acceptance is the behavior in the Expected section above, and
+  execution is pending the UI and validation agents. The records below are
+  historical evidence from earlier trees: the rebuild-only journey and the
+  undo / compaction-bounded-baseline extension each passed their own runs and
+  are retained unchanged. Oversize projection, whole-projection budget refusal,
+  and abort-while-queued were exercised by runtime tests only; the remote
   operations by host contract tests rather than a remote E2E; failed-compaction
   retention by unit and UI fixtures. The records state what was and was not
-  executed.
+  executed for those revisions.
 
 ### E2E-REBUILD-task-flow-user-path — run record
 

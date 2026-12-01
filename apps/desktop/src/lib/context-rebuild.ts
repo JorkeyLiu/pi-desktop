@@ -1,11 +1,13 @@
 import {
   activeTaskFlowRebuild,
   canUndoContextRebuild as sharedCanUndoContextRebuild,
+  checkpointGeneration,
   contextLifecycle,
   type ContextCompactionMark,
   type ContextCompactionStrategy,
   type SessionSummary,
   type TaskFlowStats,
+  type UiMessage,
 } from "@pi-desktop/shared";
 import { sessionAllows } from "./remote-session-safety";
 
@@ -97,6 +99,157 @@ export function sameContextRebuildStats(
   return (Object.keys(left) as (keyof TaskFlowStats)[]).every(
     (field) => left[field] === right[field],
   );
+}
+
+/**
+ * The additive checkpoint metric the runtime records for the context that is
+ * actually installed now. It is an estimate from the same token estimator as
+ * the before/after request input, never a provider usage report.
+ */
+export type ContextRebuildMetric = {
+  version: 1;
+  beforeTokens: number;
+  afterTokens: number;
+  measurement: "estimate";
+};
+
+export type ContextRebuildEstimate = ContextRebuildMetric & {
+  /** Checkpoint identity, so equal token counts from another mark are distinct. */
+  markId: string;
+  generation: number;
+  /** Persisted request boundary the checkpoint was filed against. */
+  boundaryMessageId: string;
+  /** Rounded savings only when the checkpoint actually recorded a reduction. */
+  savingsPercent?: number;
+};
+
+function positiveFinite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
+}
+
+/** Read the metric structurally: older records and malformed JSON have none. */
+export function contextRebuildMetric(
+  mark: ContextCompactionMark,
+): ContextRebuildMetric | undefined {
+  const strategy = checkpointStrategy(mark);
+  if (strategy !== TASK_FLOW_STRATEGY && strategy !== CONTEXT_RESTORE_STRATEGY) {
+    return undefined;
+  }
+  const value = record(mark)?.contextUsage;
+  if (typeof value !== "object" || value === null) return undefined;
+  const metric = value as Record<string, unknown>;
+  if (metric.version !== 1 || metric.measurement !== "estimate") return undefined;
+  const beforeTokens = positiveFinite(metric.beforeTokens);
+  const afterTokens = positiveFinite(metric.afterTokens);
+  if (!beforeTokens || !afterTokens) return undefined;
+  return { version: 1, beforeTokens, afterTokens, measurement: "estimate" };
+}
+
+/** Whether two marks carry the same current-context metric. */
+export function sameContextRebuildMetrics(
+  previous: ContextCompactionMark,
+  next: ContextCompactionMark,
+): boolean {
+  const left = contextRebuildMetric(previous);
+  const right = contextRebuildMetric(next);
+  if (!left || !right) return left === right;
+  return (
+    left.beforeTokens === right.beforeTokens &&
+    left.afterTokens === right.afterTokens
+  );
+}
+
+/**
+ * Round the checkpoint's own before/after estimate to a whole percent. No
+ * figure is invented for an old, malformed, equal, or worse metric.
+ */
+export function contextRebuildSavingsPercent(
+  metric: ContextRebuildMetric,
+): number | undefined {
+  if (metric.beforeTokens <= metric.afterTokens) return undefined;
+  const ratio = 1 - metric.afterTokens / metric.beforeTokens;
+  return Math.max(0, Math.min(100, Math.round(ratio * 100)));
+}
+
+/**
+ * The checkpoint whose estimate governs the current model request.
+ *
+ * A real compaction starts a new baseline and clears any earlier rebuild or
+ * undo. A rebuild moves the current line; its undo installs the inverse record
+ * that restores the previous context. Only the newest of those two families
+ * may supply a figure, so a newer ordinary compaction can never leave an old
+ * rebuild estimate shadowing the window it replaced.
+ */
+function currentCheckpointMark(
+  marks: readonly ContextCompactionMark[] | undefined,
+): ContextCompactionMark | undefined {
+  let candidate: ContextCompactionMark | undefined;
+  for (const mark of marks ?? []) {
+    const strategy = checkpointStrategy(mark);
+    if (
+      strategy === undefined ||
+      strategy === "summary" ||
+      strategy === "fresh_window"
+    ) {
+      candidate = undefined;
+      continue;
+    }
+    if (strategy === TASK_FLOW_STRATEGY || strategy === CONTEXT_RESTORE_STRATEGY) {
+      candidate = mark;
+    }
+  }
+  return candidate;
+}
+
+/**
+ * Whether a provider measurement is newer than the checkpoint boundary.
+ *
+ * The boundary is the persisted message id the checkpoint was filed against.
+ * When it is still in the visible window, a usage-bearing message at or before
+ * that index predates the installed context and the estimate must win. When
+ * the boundary has aged out of the window, every retained message is newer
+ * than it, so a provider measurement may take over again; a stale metric can
+ * never permanently shadow later usage just because it is still in the chain.
+ */
+function providerUsageAfterCheckpoint(
+  messages: readonly UiMessage[],
+  mark: ContextCompactionMark,
+): boolean {
+  let usageIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    if (!message.parentToolCallId && message.usage) {
+      usageIndex = index;
+      break;
+    }
+  }
+  if (usageIndex < 0) return false;
+  const boundaryIndex = messages.findIndex(
+    (message) => message.id === mark.throughMessageId,
+  );
+  return boundaryIndex < 0 || usageIndex > boundaryIndex;
+}
+
+/** The estimate currently governing the composer ring and context panel. */
+export function currentContextEstimate(
+  messages: readonly UiMessage[] | undefined,
+  marks: readonly ContextCompactionMark[] | undefined,
+): ContextRebuildEstimate | undefined {
+  const mark = currentCheckpointMark(marks);
+  if (!mark || providerUsageAfterCheckpoint(messages ?? [], mark)) {
+    return undefined;
+  }
+  const metric = contextRebuildMetric(mark);
+  if (!metric) return undefined;
+  return {
+    ...metric,
+    markId: mark.id,
+    generation: checkpointGeneration(mark),
+    boundaryMessageId: mark.throughMessageId,
+    savingsPercent: contextRebuildSavingsPercent(metric),
+  };
 }
 
 /**

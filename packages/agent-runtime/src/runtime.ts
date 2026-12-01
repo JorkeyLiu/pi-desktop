@@ -80,6 +80,7 @@ import type {
   ContextCompactionStrategy,
   ContextCompactionRecord,
   ContextCompactionSettings,
+  ContextUsageEstimate,
   MessageUsage,
   Mode,
   MessageAttachment,
@@ -7572,6 +7573,25 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     };
   }
 
+  /**
+   * Attach the opaque before/after estimate without mutating the caller's
+   * record. A failed append must leave no metric behind: nothing was installed.
+   */
+  private withContextUsageEstimate(
+    checkpoint: ContextCompactionRecord,
+    contextUsage: ContextUsageEstimate,
+  ): ContextCompactionRecord {
+    const base = isRecord(checkpoint.details)
+      ? checkpoint.details
+      : checkpoint.details === undefined
+        ? {}
+        : { value: checkpoint.details };
+    return {
+      ...checkpoint,
+      details: { ...base, contextUsage },
+    };
+  }
+
   private async persistCheckpoint(
     checkpoint: ContextCompactionRecord,
     reason: ContextCompactionReason,
@@ -7590,6 +7610,16 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     ) {
       return "oversized";
     }
+    // Both readings come from this runtime's current estimator: the context in
+    // force now, and the candidate about to replace it. Provider usage and
+    // message counts are never substitutes for either number.
+    const beforeBudget = this.contextBudget(this.liveSessionContext().messages);
+    checkpoint = this.withContextUsageEstimate(checkpoint, {
+      version: 1,
+      beforeTokens: beforeBudget.tokens,
+      afterTokens: compactedBudget.tokens,
+      measurement: "estimate",
+    });
     try {
       await this.host.call("session.appendCompaction", {
         sessionId: this.sessionId,

@@ -8137,6 +8137,17 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 
 ## 2026-11-30 — Manual task-flow context rebuild (D671)
 
+*(The row presentation below is amended by ADR 0344's current Decision 8: the
+rebuild marker is one centred static label, and the installed checkpoint may
+persist an optional `details.contextUsage` estimate of `{version: 1,
+beforeTokens, afterTokens, measurement: "estimate"}` taken from the runtime's
+own context-budget estimator including the system prompt and tool definitions.
+When that estimate records a reduction the label states it rounded to a whole
+percent, an older record without a usable metric keeps the plain label, the
+row carries no disclosure, caret, expanded statistics, or checkpoint
+generation, and the persisted `taskFlow` counts are diagnostics rather than
+row content. The rest of this record stands.)*
+
 - D671 adds `builtin.agent.rebuildContext` / `/rebuild` and one Rebuild action
   in the composer context inspector; both are the only triggers, and no
   automatic trigger, threshold, setting, schedule, or model tool is added. A

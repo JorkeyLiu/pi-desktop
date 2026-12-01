@@ -6,6 +6,7 @@ import {
   compactionRecordId,
   checkpointSummarized,
   contextCompactionMark,
+  contextUsageEstimate,
   estimateSummaryTokens,
   contextCompactionStrategy,
   taskFlowStats,
@@ -112,6 +113,84 @@ describe("taskFlowStats", () => {
     delete legacy.truncatedReceipts;
     legacy.truncated = 0;
     expect(taskFlowStats({ taskFlow: legacy })).toBeUndefined();
+  });
+});
+
+describe("contextUsageEstimate", () => {
+  const usage = {
+    version: 1,
+    beforeTokens: 90_000,
+    afterTokens: 30_000,
+    measurement: "estimate",
+  } as const;
+
+  it("reads a well-formed estimate from opaque details", () => {
+    expect(
+      contextUsageEstimate({ strategy: "task_flow", contextUsage: usage }),
+    ).toEqual(usage);
+  });
+
+  it("omits missing, legacy, and malformed estimates instead of inventing values", () => {
+    expect(contextUsageEstimate(undefined)).toBeUndefined();
+    expect(contextUsageEstimate({ strategy: "task_flow" })).toBeUndefined();
+    expect(contextUsageEstimate("details")).toBeUndefined();
+    expect(contextUsageEstimate({ contextUsage: null })).toBeUndefined();
+    expect(
+      contextUsageEstimate({ contextUsage: { ...usage, version: 2 } }),
+    ).toBeUndefined();
+    expect(
+      contextUsageEstimate({
+        contextUsage: { ...usage, measurement: "billed" },
+      }),
+    ).toBeUndefined();
+    expect(
+      contextUsageEstimate({ contextUsage: { ...usage, beforeTokens: -1 } }),
+    ).toBeUndefined();
+    expect(
+      contextUsageEstimate({
+        contextUsage: { ...usage, afterTokens: Number.NaN },
+      }),
+    ).toBeUndefined();
+    expect(
+      contextUsageEstimate({
+        contextUsage: { ...usage, beforeTokens: "90000" },
+      }),
+    ).toBeUndefined();
+  });
+
+  it("carries a valid estimate through the mark for rebuild and undo", () => {
+    expect(
+      contextCompactionMark(
+        record({ details: { strategy: "task_flow", contextUsage: usage } }),
+      ).contextUsage,
+    ).toEqual(usage);
+    const restore = contextCompactionMark(
+      record({
+        details: {
+          strategy: "context_restore",
+          contextUsage: { ...usage, beforeTokens: 30_000, afterTokens: 90_000 },
+        },
+      }),
+    );
+    expect(restore.contextUsage).toEqual({
+      version: 1,
+      beforeTokens: 30_000,
+      afterTokens: 90_000,
+      measurement: "estimate",
+    });
+    expect(
+      contextCompactionMark(record({ details: { strategy: "task_flow" } })),
+    ).not.toHaveProperty("contextUsage");
+    expect(
+      contextCompactionMark(
+        record({
+          details: {
+            strategy: "task_flow",
+            contextUsage: { ...usage, version: 2 },
+          },
+        }),
+      ),
+    ).not.toHaveProperty("contextUsage");
   });
 });
 

@@ -19,6 +19,7 @@ import { Button, TooltipButton } from "./ui";
 import {
   canUndoContextRebuild,
   contextRebuildAvailability,
+  currentContextEstimate,
   latestWindowCompactionMark,
   pendingContextOperation,
 } from "../lib/context-rebuild";
@@ -42,6 +43,12 @@ import { useSessionTiming } from "../features/chat/context-usage/useSessionTimin
 
 const CONTEXT_RING_RADIUS = 9;
 const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
+// A checkpoint estimate is not a provider measurement. It never enters the
+// provider breakdown, turn total, or cache statistics below; those keep the
+// last real usage report even while the leading figures use the estimate.
+function hasProviderTokenUsage(usage: MessageUsage): boolean {
+  return contextOccupancyTokens(usage) > 0 || usage.cost !== undefined;
+}
 
 export function ContextUsageInspector({
   usage,
@@ -75,6 +82,10 @@ export function ContextUsageInspector({
     state.sessions.find((candidate) => candidate.id === state.activeSessionId),
   );
   const sessionMessages = useAppStore((state) => state.messages);
+  // The installed checkpoint describes the context of the next request. Its
+  // estimate governs the ring and the panel immediately, including after undo
+  // and after a reload from the persisted checkpoint chain.
+  const estimate = currentContextEstimate(sessionMessages, sessionMarks);
   const sessionHistory = useAppStore((state) =>
     state.activeSessionId
       ? state.sessionHistory[state.activeSessionId]
@@ -133,12 +144,27 @@ export function ContextUsageInspector({
     modelRequestActivity,
   });
   const context = calculateContextUsage(usage, contextWindow);
+  // The rebuilt checkpoint records the same estimator over the before/after
+  // request input. Only the leading capacity figures use its after value;
+  // provider totals below stay the provider's own last measurement.
+  const estimatedContext = estimate
+    ? calculateContextUsage(
+        {
+          inputTokens: estimate.afterTokens,
+          outputTokens: 0,
+          totalTokens: estimate.afterTokens,
+        },
+        contextWindow,
+      )
+    : undefined;
+  const leadingContext = estimatedContext ?? context;
+  const providerUsageMeasured = hasProviderTokenUsage(usage);
   // The display preference flips the leading figure only; capacity colors
   // still follow remaining space so the warning state keeps one meaning.
   const usageDisplay = useAppStore((state) =>
     resolveContextUsageDisplay(state.settings?.contextUsageDisplay),
   );
-  const display = contextUsageView(context, usageDisplay);
+  const display = contextUsageView(leadingContext, usageDisplay);
   // Occupancy, turn total, and provider cache/input/output are the last
   // model request. Summing every tool-loop call inflates cache read past
   // the window (OpenCode last-message accounting).
@@ -179,14 +205,15 @@ export function ContextUsageInspector({
     0,
   );
   const level =
-    context.remainingPercent <= 10
+    leadingContext.remainingPercent <= 10
       ? "critical"
-      : context.remainingPercent <= 25
+      : leadingContext.remainingPercent <= 25
         ? "warning"
         : "comfortable";
   // One accessible sentence serves both display modes: the localized `state`
   // phrase carries "remaining"/"used", so the key stays literal for the
-  // tooltip contract while `percent`/`count` stay numeric.
+  // tooltip contract while `percent`/`count` stay numeric. An installed
+  // estimate says so explicitly instead of borrowing the provider wording.
   const ariaArguments = {
     percent: display.percent,
     count: formatCompactTokenCount(display.tokens),
@@ -195,6 +222,9 @@ export function ContextUsageInspector({
         ? t("chat.usageContextAriaUsed")
         : t("chat.usageContextAriaRemaining"),
   };
+  const contextAriaKey = estimate
+    ? "chat.usageContextAriaEstimated"
+    : "chat.usageContextAria";
 
   const closeInspector = useCallback(() => {
     setOpen(false);
@@ -262,7 +292,9 @@ export function ContextUsageInspector({
   }, [
     compaction,
     actionsBusy,
-    context.usedTokens,
+    estimate?.markId,
+    estimate?.afterTokens,
+    leadingContext.usedTokens,
     contextWindow,
     open,
     toolRows.length,
@@ -364,22 +396,34 @@ export function ContextUsageInspector({
           {display.percent}%
         </strong>
       </div>
+      {estimate ? (
+        <div
+          className="context-inspector-estimate"
+          data-estimate-after={estimate.afterTokens}
+        >
+          {t("chat.usageRebuildEstimate")}
+        </div>
+      ) : null}
       <div className="context-inspector-window">
         <span>{t("chat.usageContextWindow")}</span>
         <strong>
           {t("chat.usageContextTokens", {
-            used: formatCompactTokenCount(context.usedTokens),
+            used: formatCompactTokenCount(leadingContext.usedTokens),
             window: formatCompactTokenCount(contextWindow),
           })}
         </strong>
         <span className="context-inspector-window-percent">
-          {context.usedPercent}%
+          {leadingContext.usedPercent}%
         </span>
       </div>
       <div className="context-inspector-kpis">
         <div>
           <span>{t("chat.usageTurnTotal")}</span>
-          <strong>{formatCompactTokenCount(turnTotal)}</strong>
+          <strong>
+            {providerUsageMeasured
+              ? formatCompactTokenCount(turnTotal)
+              : t("chat.usageTimingUnavailable")}
+          </strong>
         </div>
         <div>
           <span>{t("chat.usageThroughputLabel")}</span>
@@ -436,33 +480,42 @@ export function ContextUsageInspector({
       <div className="context-inspector-summary">
         <div className="context-inspector-summary-row">
           <strong>{t("chat.usageProviderUsage")}</strong>
-          <span className="context-inspector-summary-values">
-            <span>
-              {t("chat.usageInput")} {formatCompactTokenCount(usage.inputTokens)}
-            </span>
-            <span>
-              {t("chat.usageOutput")} {formatCompactTokenCount(usage.outputTokens)}
-            </span>
-            {usage.cacheReadTokens !== undefined ? (
-              <span>
-                {t("chat.usageCacheRead")} {formatCompactTokenCount(usage.cacheReadTokens)}
-              </span>
-            ) : null}
-            {cacheRate !== undefined ? (
-              <span>
-                {t("chat.usageCacheRate")} {cacheRate}%
-              </span>
-            ) : null}
-            {usage.cacheWriteTokens !== undefined ? (
-              <span>
-                {t("chat.usageCacheWrite")} {formatCompactTokenCount(usage.cacheWriteTokens)}
-              </span>
-            ) : null}
-            {usage.reasoningTokens !== undefined ? (
-              <span>
-                {t("chat.usageReasoning")} {formatCompactTokenCount(usage.reasoningTokens)}
-              </span>
-            ) : null}
+          <span
+            className="context-inspector-summary-values"
+            data-provider-measured={providerUsageMeasured ? "true" : "false"}
+          >
+            {providerUsageMeasured ? (
+              <>
+                <span>
+                  {t("chat.usageInput")} {formatCompactTokenCount(usage.inputTokens)}
+                </span>
+                <span>
+                  {t("chat.usageOutput")} {formatCompactTokenCount(usage.outputTokens)}
+                </span>
+                {usage.cacheReadTokens !== undefined ? (
+                  <span>
+                    {t("chat.usageCacheRead")} {formatCompactTokenCount(usage.cacheReadTokens)}
+                  </span>
+                ) : null}
+                {cacheRate !== undefined ? (
+                  <span>
+                    {t("chat.usageCacheRate")} {cacheRate}%
+                  </span>
+                ) : null}
+                {usage.cacheWriteTokens !== undefined ? (
+                  <span>
+                    {t("chat.usageCacheWrite")} {formatCompactTokenCount(usage.cacheWriteTokens)}
+                  </span>
+                ) : null}
+                {usage.reasoningTokens !== undefined ? (
+                  <span>
+                    {t("chat.usageReasoning")} {formatCompactTokenCount(usage.reasoningTokens)}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              <span>{t("chat.usageProviderUnavailable")}</span>
+            )}
           </span>
         </div>
         <div className="context-inspector-summary-row">
@@ -544,13 +597,15 @@ export function ContextUsageInspector({
       className="context-inspector"
       data-level={level}
       data-open={open ? "true" : "false"}
+      data-estimate={estimate ? "true" : "false"}
+      data-estimate-after={estimate ? String(estimate.afterTokens) : undefined}
     >
       <TooltipButton
         ref={triggerRef}
         type="button"
         className="context-inspector-trigger"
-        tooltip={t("chat.usageContextAria", ariaArguments)}
-        ariaLabel={t("chat.usageContextAria", ariaArguments)}
+        tooltip={t(contextAriaKey, ariaArguments)}
+        ariaLabel={t(contextAriaKey, ariaArguments)}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
