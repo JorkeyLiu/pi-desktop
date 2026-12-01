@@ -3769,12 +3769,29 @@ reasoning-level control.
 - Padding: px-4 py-3 inner textarea
 - Font: text-sm for the primary-Agent picker; the pick changes persona only,
   not the typography or the harness
-- The primary-Agent picker reserves one fixed 88px width, sized from the
-  longest built-in label in English and zh-CN ("Agent" / "智能体"). Its label
-  stays single-line and ellipsizes if a future locale exceeds that budget, so
-  switching Agents never reflows the adjacent Composer controls. Changing the
-  pick cross-fades the icon and label in place and applies to the next turn;
-  the picker stays usable during a run (the change is staged, not live).
+- The primary-Agent trigger keeps the ordinary `mode-chip` footprint in the
+  toolbar row, sized by its content (icon, one display-name label, chevron).
+  Its label is single-line and ellipsized, so a long or Chinese display name
+  shortens inside the chip instead of widening the toolbar; the responsive
+  rules below move the chip with the rest of the controls. Changing the pick
+  cross-fades the icon and label in place and applies to the next turn;
+  the picker stays usable during a run (the change is staged, not live) and
+  is blocked only when the session itself cannot configure its model.
+- The picker resolves the catalog on mount, on project change, on an id
+  change, and when the host publishes a primary-Agent catalog change, so the
+  chip paints the definition's display name before the menu is ever opened.
+  Opening re-reads the list in place: the already-resolved label stays on the
+  chip while the reply is pending, and a reply that belongs to an earlier
+  project, earlier id, or a disposed picker is discarded instead of repainting
+  the list or the label.
+- The menu is a portaled fixed layer `min(300px, 100vw - 24px)` wide,
+  `min(520px, 100vh - 92px)` tall, opening above the trigger and following it
+  when the composer row moves. One option list bounded to 280px is the only
+  scroll container; the management footer stays outside it. Each row keeps the
+  name on one ellipsized line, the description on at most two, a scope badge,
+  and one fixed trailing selection slot. A trigger click or `Escape` closes the
+  menu and returns focus to the trigger, and the footer's manage action opens
+  the Agent settings destination.
 - The permission chip remains visible for a stable toolbar rhythm and always
   opens the effective selectable permission. There is no separate place for
   choosing execution policy anymore: the removed Goal approval card is

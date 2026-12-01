@@ -9,7 +9,7 @@ import type {
   SessionSummary,
 } from "@pi-desktop/agent-host";
 import { RacpError } from "@pi-desktop/agent-host";
-import type { RacpItemSummary, RacpPermissionMode, UiMessage, VoiceOrigin } from "@pi-desktop/shared";
+import { normalizeAgentId, type RacpItemSummary, type RacpPermissionMode, type UiMessage, type VoiceOrigin } from "@pi-desktop/shared";
 
 /** Rust host-core over stdio JSON-RPC, as the ports below need it. */
 export type HostRpc = {
@@ -21,6 +21,12 @@ export type HostSessionRecord = {
   title?: string;
   projectId?: string;
   projectPath?: string;
+  /**
+   * Primary Agent identity, as the host stores it. Older host builds omit it
+   * and only echo the legacy `mode`, so the summary falls back to `mode`.
+   */
+  agentId?: string;
+  /** @deprecated Legacy echo; new code reads `agentId`. */
   mode?: string;
   permissionMode?: string;
   planningState?: string;
@@ -44,6 +50,10 @@ export function requireHostRpc(getHost: () => HostRpc | null): HostRpc {
 }
 
 export function toSessionSummary(record: HostSessionRecord): SessionSummary {
+  // The Agent identity is the stored id, never the legacy mode echo: a custom
+  // definition must survive create/configure/launch unchanged. The echo stays
+  // in the legacy vocabulary so older RACP clients keep parsing it.
+  const agentId = normalizeAgentId(record.agentId ?? record.mode);
   const mode = record.mode === "plan" || record.mode === "goal" ? record.mode : "agent";
   const permissionMode: RacpPermissionMode =
     record.permissionMode === "accept-edits" || record.permissionMode === "auto" ? record.permissionMode : "ask";
@@ -57,6 +67,7 @@ export function toSessionSummary(record: HostSessionRecord): SessionSummary {
     ...(record.projectId ? { projectId: record.projectId } : {}),
     workspaceIdentity: sessionWorkspaceIdentity(record),
     ...(record.projectPath ? { workspaceLabel: basename(record.projectPath) } : {}),
+    agentId,
     mode,
     permissionMode,
     planningState,

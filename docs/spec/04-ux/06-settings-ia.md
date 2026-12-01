@@ -360,23 +360,50 @@ in-page segmented/tab switch — 主代理 / Primary Agent and 子代理 / Subag
 not a further navigation level (D670 / ADR 0343).
 
 The 主代理 view owns the primary-Agent catalog. It lists the resolved
-catalog: the builtin `agent` (marked as the product default prompt) plus
-every adopted user file with its name, scope badge (global
-`~/.agents/agents` or project `<project>/.agents/agents`), and diagnostics
-for files that were not adopted. Project entries shadow global ones by id;
-user entries shadow the builtin by id. Selecting an entry shows its
-description and full persona prompt (read-only preview).
+catalog in builtin / global / project groups: the builtin `agent` (marked as
+the product default prompt) plus every adopted user file with its display
+name, scope badge (global `~/.agents/agents` or project
+`<project>/.agents/agents`), description, and source file path. Each row
+carries Edit plus a row menu with reveal and delete; nothing on the view
+previews or edits another definition's prompt without opening its sheet.
+Project entries shadow global ones by id, user entries shadow the builtin by
+id, and a file that was not adopted appears only as an entry in the
+diagnostics note.
+- Identity is the file, not the display name. A definition's id is derived
+  from the Markdown file name it lives in and an edit never renames it;
+  `name` and `description` are display text only, so a Chinese, translated,
+  shortened, or empty name keeps the same file and id, and a file name with
+  no usable ASCII slug gets a stable `agent-<hash>` id instead of being
+  dropped. Editing the display name is an ordinary save and never renames
+  the file or the id; a definition may be named `Plan`, `Goal`, or `Chat`,
+  because only those words as ids are refused — a file whose stem would
+  produce one is instead listed under a generated handle with a diagnostic.
+  The view has no id field because nothing about identity is user-editable.
 - Create/edit/remove user definitions from this view: the host derives file
   paths from scope and id (callers never supply paths), caps each file at
   32 KiB and the catalog at 64 adopted definitions, rejects symlinks, and
   reports per-file diagnostics without failing the catalog.
+- Scope is explicit in both directions. A create chooses global or project;
+  an edit or delete writes the stored record's own scope and the project
+  captured when the sheet opened, so a project switch during an edit never
+  retargets the write and a same-id global definition is left untouched. An
+  edit rewrites only `name`, `description`, and the prompt body, preserving
+  every other frontmatter line the user wrote. With no project selected the
+  project scope is unavailable rather than silently defaulted.
+- A host validation failure is reported in localized copy; a write that
+  returns no record and a delete the host refused are failures, never
+  completed actions. Files that were not adopted are summarized in one
+  diagnostics note whose tooltip lists each path and reason.
 - The view exposes no tools, model, permission, or thinking controls: those
   stay in the composer runtime controls and the Chat Defaults card.
   Subagent tool/model/scope configuration stays independent on the 子代理
   view (§ Agent capability destinations).
-- The Chat Defaults card's default-primary-Agent row and the composer's
-  primary-Agent picker read the same catalog; an id that stops resolving
-  falls back to the builtin `agent` with a diagnostic.
+- The Chat Defaults card's default-primary-Agent row reads the explicit
+  global catalog — builtin plus global definitions only, even while a project
+  is open — and keeps a stored id that no longer resolves visible as an
+  orphan option. The composer's primary-Agent picker reads the catalog for
+  the session's project and falls back to the builtin `agent` when an id
+  stops resolving.
 
 ### Live Voice (inside General)
 

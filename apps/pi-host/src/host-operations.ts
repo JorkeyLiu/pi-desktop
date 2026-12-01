@@ -15,7 +15,7 @@ import {
   type RuntimeService,
 } from "@pi-desktop/host-runtime";
 import type { RacpHostOperations, RacpProjectCatalog, RacpSessionCatalog, RacpWorkspaceAccess } from "@pi-desktop/racp";
-import type { RacpProjectSummary } from "@pi-desktop/shared";
+import { normalizeAgentId, type RacpProjectSummary } from "@pi-desktop/shared";
 
 /** A project row as host-core lists it. */
 type ProjectRow = { id: number; path: string; name: string; pinned?: boolean };
@@ -32,6 +32,19 @@ function hostError(error: unknown): never {
   if (code === "INVALID_PARAMS" || code === "INVALID_ARGUMENT") throw new RacpError("INVALID_ARGUMENT", message);
   if (code === "HOST_UNAVAILABLE") throw new RacpError("AGENT_UNAVAILABLE", message, { retriable: true });
   throw new RacpError("INTERNAL", message, { details: code ? { code } : undefined });
+}
+
+/**
+ * The configured default primary Agent, for a session created without an
+ * explicit identity. Every entrypoint applies the same default the desktop's
+ * new-session path applies, so a remote client never silently opens the
+ * builtin persona while the user's default is a custom Agent.
+ */
+async function configuredDefaultAgentId(host: HostRpc): Promise<string> {
+  const settings = await host
+    .call<{ defaultAgentId?: unknown; defaultMode?: unknown } | null>("settings.get")
+    .catch(hostError);
+  return normalizeAgentId(settings?.defaultAgentId ?? settings?.defaultMode);
 }
 
 function projectSummary(row: ProjectRow): RacpProjectSummary {
@@ -96,10 +109,13 @@ export function createSessionCatalog(deps: HostOperationsDeps): RacpSessionCatal
     async create(input, _principal: Principal) {
       const host = requireHost(getHost);
       const projectPath = await projectPathFor(input.projectId, host);
+      // Explicit identity wins, then the legacy mode input, then the configured
+      // default Agent — the same precedence the desktop's new-session path uses.
+      const agentId = normalizeAgentId(input.agentId ?? input.mode ?? (await configuredDefaultAgentId(host)));
       const result = await host
         .call<{ session?: HostSessionRecord | null }>("session.create", {
           ...(input.title ? { title: input.title } : {}),
-          ...(input.mode ? { mode: input.mode } : {}),
+          agentId,
           ...(input.providerId ? { providerId: input.providerId } : {}),
           ...(input.modelId ? { modelId: input.modelId } : {}),
           ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
@@ -109,7 +125,13 @@ export function createSessionCatalog(deps: HostOperationsDeps): RacpSessionCatal
       if (!result.session) throw new RacpError("INTERNAL", "session.create returned no session");
       if (input.permissionMode) {
         await host
-          .call("session.configure", { id: result.session.id, mode: result.session.mode ?? input.mode ?? "agent", permissionMode: input.permissionMode })
+          .call("session.configure", {
+            id: result.session.id,
+            // Repeating the created identity keeps a custom Agent from collapsing
+            // when only a permission mode is applied.
+            agentId: normalizeAgentId(result.session.agentId ?? agentId),
+            permissionMode: input.permissionMode,
+          })
           .catch(hostError);
       }
       return get(host, result.session.id);
@@ -118,10 +140,14 @@ export function createSessionCatalog(deps: HostOperationsDeps): RacpSessionCatal
       const host = requireHost(getHost);
       if (deps.runtime.isBusy(sessionId)) throw new RacpError("CONFLICT", "the session has an active turn");
       const current = await get(host, sessionId);
+      // Absent Agent field keeps the session's identity: a model, provider,
+      // thinking, or permission change never moves a custom Agent back to the
+      // builtin. The legacy mode input is only an input fallback.
+      const agentId = normalizeAgentId(input.agentId ?? input.mode ?? current.agentId);
       await host
         .call("session.configure", {
           id: sessionId,
-          mode: input.mode ?? current.mode,
+          agentId,
           ...(input.providerId !== undefined ? { providerId: input.providerId } : {}),
           ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
           ...(input.thinkingLevel !== undefined ? { thinkingLevel: input.thinkingLevel } : {}),

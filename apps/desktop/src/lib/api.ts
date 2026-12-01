@@ -119,6 +119,7 @@ import type {
   PrimaryAgentDefinition,
   PrimaryAgentId,
   PrimaryAgentScopeQuery,
+  PrimaryAgentTarget,
   PrimaryAgentUpsertInput,
   RemoteHostProjectsResult,
   RemoteHostBrowseProjectsResult,
@@ -1355,7 +1356,11 @@ export const api = {
   // --- Primary Agents the user owns (prompt-only Markdown personas) --------
   // Catalog merges builtin + global + project definitions (project shadows
   // global shadows builtin). `projectPath` selects the project scope and
-  // falls back to the active workspace root when omitted.
+  // falls back to the active workspace root when omitted; `projectPath: null`
+  // asks for the global catalog explicitly (the settings default row must not
+  // inherit the open project's local definitions). Writes carry the record's
+  // own stored scope so an update can never retarget a same-id definition at
+  // another scope, and a host that returns no record is a failure.
   listPrimaryAgents: (query?: PrimaryAgentScopeQuery) =>
     invoke<{ agents: PrimaryAgentDefinition[] }>(
       IPC.invoke.primaryAgentList,
@@ -1367,9 +1372,9 @@ export const api = {
       query ?? {},
     ),
   createPrimaryAgent: (agent: PrimaryAgentUpsertInput) =>
-    invoke<{ agent: PrimaryAgentDefinition }>(IPC.invoke.primaryAgentCreate, agent),
-  updatePrimaryAgent: (id: PrimaryAgentId, agent: Omit<PrimaryAgentUpsertInput, "id">) =>
-    invoke<{ agent: PrimaryAgentDefinition }>(IPC.invoke.primaryAgentUpdate, {
+    invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentCreate, agent),
+  updatePrimaryAgent: (id: PrimaryAgentId, agent: PrimaryAgentUpsertInput) =>
+    invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentUpdate, {
       id,
       ...agent,
     }),
@@ -1379,11 +1384,16 @@ export const api = {
       IPC.invoke.primaryAgentRead,
       { id, ...(query ?? {}) },
     ),
-  removePrimaryAgent: (id: PrimaryAgentId, query?: PrimaryAgentScopeQuery & { scope?: "global" | "project" }) =>
-    invoke<{ ok: boolean }>(IPC.invoke.primaryAgentRemove, { id, ...(query ?? {}) }),
+  removePrimaryAgent: (id: PrimaryAgentId, target?: PrimaryAgentTarget) =>
+    invoke<{ ok: boolean }>(IPC.invoke.primaryAgentRemove, { id, ...(target ?? {}) }),
   /** Reveal resolves the file on the host side; no renderer path is sent. */
-  revealPrimaryAgent: (id: PrimaryAgentId, query?: PrimaryAgentScopeQuery & { scope?: "global" | "project" }) =>
-    invoke<{ ok: boolean }>(IPC.invoke.primaryAgentReveal, { id, ...(query ?? {}) }),
+  revealPrimaryAgent: (id: PrimaryAgentId, target?: PrimaryAgentTarget) =>
+    invoke<{ ok: boolean }>(IPC.invoke.primaryAgentReveal, { id, ...(target ?? {}) }),
+  /** That catalog changed somewhere in the app; no unrelated surface refetches. */
+  onPrimaryAgentChanged: (listener: () => void) => {
+    if (!window.piDesktop?.on) return () => undefined;
+    return window.piDesktop.on(IPC.event.primaryAgentChanged, () => listener());
+  },
   openPluginPanel: (id: string) => invoke(IPC.invoke.pluginOpenPanel, id),
   togglePluginLauncher: () => invoke(IPC.invoke.pluginLauncherToggle),
   dismissPluginLauncher: () => invoke(IPC.invoke.pluginLauncherDismiss),

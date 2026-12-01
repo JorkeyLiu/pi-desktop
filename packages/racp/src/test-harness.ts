@@ -1,4 +1,4 @@
-import type { AskToolResolution } from "@pi-desktop/shared";
+import { normalizeAgentId, type AskToolResolution } from "@pi-desktop/shared";
 import { RacpError, AgentHost, type ApprovalPort, type Principal, type RuntimePort, type SessionPort, type SessionSummary, type TurnStartRequest } from "@pi-desktop/agent-host";
 
 import { DeviceTokenAuthenticator, MemoryCredentialStore, hashToken, newDeviceToken, type ConnectionAuth } from "./auth.js";
@@ -88,11 +88,16 @@ export class FakeRuntime implements RuntimePort {
   }
 }
 
-export function summary(id: string, permissionMode: SessionSummary["permissionMode"] = "ask"): SessionSummary {
+export function summary(
+  id: string,
+  permissionMode: SessionSummary["permissionMode"] = "ask",
+  agentId: SessionSummary["agentId"] = "agent",
+): SessionSummary {
   return {
     id,
     title: `Session ${id}`,
     projectId: "proj",
+    agentId,
     mode: "agent",
     permissionMode,
     createdAt: "2026-09-18T00:00:00.000Z",
@@ -134,14 +139,28 @@ export function fakeOperations(sessions: Map<string, SessionSummary>): RacpHostO
       },
       async create(input) {
         counter += 1;
-        const created = { ...summary(`s${counter + 1}`), title: input.title ?? "New session", ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}) };
+        const created = {
+          ...summary(`s${counter + 1}`),
+          title: input.title ?? "New session",
+          // The Host resolves the identity from `agentId`, falling back to the
+          // deprecated mode alias and normalizing legacy modes onto the
+          // builtin persona.
+          agentId: normalizeAgentId(input.agentId ?? input.mode),
+          ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+        };
         sessions.set(created.id, created);
         return created;
       },
       async configure(sessionId, input) {
         const current = sessions.get(sessionId);
         if (!current) throw new RacpError("NOT_FOUND", "session");
-        const next = { ...current, ...(input.mode ? { mode: input.mode } : {}), ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}) };
+        // An absent Agent field keeps the stored identity, so a model or
+        // permission change never moves a custom Agent onto the builtin.
+        const next = {
+          ...current,
+          agentId: normalizeAgentId(input.agentId ?? input.mode ?? current.agentId),
+          ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+        };
         sessions.set(sessionId, next);
         return next;
       },

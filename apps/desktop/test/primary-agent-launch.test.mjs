@@ -1,114 +1,163 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import {
+  BUILTIN_PRIMARY_AGENT_PROMPT,
+  resolvePrimaryAgentFromCatalog,
+} from "@pi-desktop/shared";
 import { repositoryRoot } from "../../../scripts/e2e/boot.mjs";
 
 const root = repositoryRoot();
 const { build } = createRequire(join(root, "packages/agent-runtime/package.json"))("esbuild");
 
-test("session launch resolves the selected primary Agent prompt, falling back to builtin", async () => {
-  const temp = await mkdtemp(join(root, "apps/desktop/.primary-agent-launch-test-"));
-  const priorHome = process.env.HOME;
-  process.env.HOME = temp;
-  try {
-    const bundle = join(temp, "session-launch.mjs");
-    await build({
-      entryPoints: [join(root, "apps/desktop/electron/main/runtime/session-launch.ts")],
-      outfile: bundle,
-      bundle: true,
-      platform: "node",
-      format: "esm",
-      packages: "external",
-      nodePaths: [join(root, "apps/desktop/node_modules")],
-    });
-    const { createSessionLaunchRuntime } = await import(pathToFileURL(bundle).href);
-    const provider = {
-      id: "fixture-provider",
-      name: "Fixture provider",
-      authKind: "none",
-      apiStyle: "openai-completions",
-      baseUrl: "http://127.0.0.1:11434/v1",
-      enabled: true,
-      defaultModelId: "fixture-model",
-      models: [],
-    };
-    const logs = [];
-    const catalogCalls = [];
-    let catalogBehavior = "custom";
-    const host = {
-      isAvailable: () => true,
-      async call(method, input) {
-        if (method === "commandShells.list") {
-          const shell = {
-            id: "bash",
-            label: "Bash",
-            dialect: "posix",
-            available: true,
-            isDefault: true,
-          };
-          return { configuredId: "bash", effective: shell, fallback: false, choices: [shell] };
-        }
-        if (method === "providers.list") return { providers: [provider] };
-        if (method === "providers.getSecret") return { value: "" };
-        if (method === "skills.disabledBuiltins") return { disabled: [] };
-        if (method === "skills.active") return { skills: [] };
-        if (method === "mcp.active") return { servers: [] };
-        if (method === "agents.active") return { subagents: [] };
-        if (method === "agents.disabledBuiltins") return { disabled: [] };
-        if (method === "secrets.getForRuntime") return { value: "" };
-        if (method === "primaryAgents.catalog") {
-          catalogCalls.push(input);
-          if (catalogBehavior === "unavailable") throw new Error("catalog down");
+/**
+ * Bundle one launch entry so the test drives the real `createSessionLaunchRuntime`
+ * with only the host process and the filesystem as boundaries. The entry also
+ * re-exports the remote-host bootstrap setter, so a remote launch can be
+ * exercised with an injected adapter instead of a live SSH host.
+ */
+async function bundle(dir) {
+  const entry = join(dir, "entry.ts");
+  await writeFile(
+    entry,
+    [
+      `export { createSessionLaunchRuntime } from ${JSON.stringify(join(root, "apps/desktop/electron/main/runtime/session-launch.ts"))};`,
+      `export { setActiveRemoteHostsBoot } from ${JSON.stringify(join(root, "apps/desktop/electron/main/bootstrap/remote-hosts.ts"))};`,
+    ].join("\n"),
+  );
+  const outfile = join(dir, "launch.mjs");
+  await build({
+    entryPoints: [entry],
+    outfile,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    packages: "external",
+    nodePaths: [join(root, "apps/desktop/node_modules")],
+  });
+  return import(pathToFileURL(outfile).href);
+}
+
+const provider = {
+  id: "fixture-provider",
+  name: "Fixture provider",
+  authKind: "none",
+  apiStyle: "openai-completions",
+  baseUrl: "http://127.0.0.1:11434/v1",
+  enabled: true,
+  defaultModelId: "fixture-model",
+  models: [],
+};
+
+function harness({ module, remoteBoot } = {}) {
+  const logs = [];
+  const catalogCalls = [];
+  let catalogBehavior = "custom";
+  const host = {
+    isAvailable: () => true,
+    async call(method, input) {
+      if (method === "commandShells.list") {
+        const shell = {
+          id: "bash",
+          label: "Bash",
+          dialect: "posix",
+          available: true,
+          isDefault: true,
+        };
+        return { configuredId: "bash", effective: shell, fallback: false, choices: [shell] };
+      }
+      if (method === "providers.list") return { providers: [provider] };
+      if (method === "providers.getSecret") return { value: "" };
+      if (method === "skills.disabledBuiltins") return { disabled: [] };
+      if (method === "skills.active") return { skills: [] };
+      if (method === "mcp.active") return { servers: [] };
+      if (method === "agents.active") return { subagents: [] };
+      if (method === "agents.disabledBuiltins") return { disabled: [] };
+      if (method === "secrets.getForRuntime") return { value: "" };
+      if (method === "settings.get") return { defaultAgentId: "agent" };
+      if (method === "primaryAgents.catalog") {
+        catalogCalls.push(input);
+        if (catalogBehavior === "unavailable") throw new Error("catalog down");
+        if (catalogBehavior === "builtin-only") {
           return {
             agents: [
               {
-                id: "custom-reviewer",
-                name: "Reviewer",
-                description: "Reviews code.",
-                prompt: "You are a meticulous reviewer.",
-                scope: "project",
+                id: "agent",
+                name: "Agent",
+                description: "Builtin",
+                prompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+                scope: "builtin",
               },
             ],
             diagnostics: [],
           };
         }
-        throw new Error("Unexpected fixture Host method: " + method);
-      },
-    };
-    const dependencies = {
-      runtimeState: {
-        host,
-        sidecar: { setVendorAuthBindings() {} },
-        agentHostBridge: null,
-      },
-      logger: { app(...args) { logs.push(args); } },
-      userMcp: { setRecords() {}, async toolsForProject() { return []; } },
-      plugins: {
-        getTools: () => [],
-        getSkills: () => [],
-        listLoaded: () => [],
-        getAgentExtensions: () => [],
-      },
-      sessionProjects: new Map(),
-      dataDir: temp,
-      vendorOAuth: { async bindingFor() { return undefined; } },
-      modelsDevCatalog: {
-        async ensureLoaded() {},
-        configureAccount() {},
-        findModel() { return undefined; },
-      },
-      getWorkspacePath: () => null,
-      pluginActiveInProject: () => true,
-      bindingForModel: () => undefined,
-      effectiveSubagentModelConfig: () => ({ modelConfig: undefined, capabilities: {} }),
-      normalizeThinkingLevel: () => "off",
-    };
-    const launchRuntime = createSessionLaunchRuntime(dependencies);
-    const launch = (session, settings) =>
-      launchRuntime.resolveAgentRuntimeLaunch(
+        return {
+          agents: [
+            {
+              id: "custom-reviewer",
+              name: "Reviewer",
+              description: "Reviews code.",
+              prompt: "You are a meticulous reviewer.",
+              scope: "project",
+              aliases: ["code-reviewer"],
+            },
+            // A user definition shadowing the builtin id: the catalog is the
+            // authority even for `agent`, so launch must not short-circuit it.
+            {
+              id: "agent",
+              name: "Release captain",
+              description: "Ships releases.",
+              prompt: "You are the release captain.",
+              scope: "global",
+            },
+          ],
+          diagnostics: [],
+        };
+      }
+      throw new Error("Unexpected fixture Host method: " + method);
+    },
+  };
+  const runtime = module.createSessionLaunchRuntime({
+    runtimeState: {
+      host,
+      sidecar: { setVendorAuthBindings() {} },
+      agentHostBridge: null,
+    },
+    logger: { app(...args) { logs.push(args); } },
+    userMcp: { setRecords() {}, async toolsForProject() { return []; } },
+    plugins: {
+      getTools: () => [],
+      getSkills: () => [],
+      listLoaded: () => [],
+      getAgentExtensions: () => [],
+    },
+    sessionProjects: new Map(),
+    dataDir: "/tmp/pi-desktop-launch-fixture",
+    vendorOAuth: { async bindingFor() { return undefined; } },
+    modelsDevCatalog: {
+      async ensureLoaded() {},
+      configureAccount() {},
+      findModel() { return undefined; },
+    },
+    getWorkspacePath: () => null,
+    pluginActiveInProject: () => true,
+    bindingForModel: () => undefined,
+    effectiveSubagentModelConfig: () => ({ modelConfig: undefined, capabilities: {} }),
+    normalizeThinkingLevel: () => "off",
+  });
+  if (remoteBoot && module.setActiveRemoteHostsBoot) module.setActiveRemoteHostsBoot(remoteBoot);
+  return {
+    logs,
+    catalogCalls,
+    setCatalogBehavior(value) {
+      catalogBehavior = value;
+    },
+    launch: (session, settings) =>
+      runtime.resolveAgentRuntimeLaunch(
         "session-fixture",
         { providerId: provider.id, modelId: provider.defaultModelId, ...session },
         {
@@ -117,47 +166,159 @@ test("session launch resolves the selected primary Agent prompt, falling back to
           jevEnabled: false,
           ...settings,
         },
-      );
-
-    const baseSettings = { defaultAgentId: "custom-reviewer" };
-    const selected = await launch({ projectPath: "/proj" }, baseSettings);
-    assert.equal(selected.sidecarParams.agentId, "custom-reviewer");
-    // Deprecated echo for older runners; new code reads `agentId`.
-    assert.equal(selected.sidecarParams.mode, "custom-reviewer");
-    assert.equal(selected.sidecarParams.primaryAgentPrompt, "You are a meticulous reviewer.");
-    assert.deepEqual(catalogCalls, [{ projectPath: "/proj" }]);
-
-    catalogCalls.length = 0;
-    const missing = await launch({ projectPath: "/proj" }, { defaultAgentId: "deleted-agent" });
-    assert.equal(missing.sidecarParams.agentId, "agent");
-    assert.equal("primaryAgentPrompt" in missing.sidecarParams, false);
-    assert.ok(
-      logs.some(
-        (entry) =>
-          entry[2] === "primary agent not found; using builtin agent" &&
-          entry[3]?.data?.agentId === "deleted-agent",
       ),
-      "a missing selection falls back to builtin with a diagnostic",
-    );
+  };
+}
 
-    logs.length = 0;
-    catalogBehavior = "unavailable";
-    const offline = await launch({ projectPath: "/proj" }, baseSettings);
-    assert.equal(offline.sidecarParams.agentId, "agent");
-    assert.equal("primaryAgentPrompt" in offline.sidecarParams, false);
-    assert.ok(
-      logs.some((entry) => entry[2] === "primary agent catalog unavailable; using builtin agent"),
-      "an unreadable catalog falls back to builtin with a diagnostic",
-    );
+test("session launch resolves the selected primary Agent and always states an explicit persona", async () => {
+  const temp = await mkdtemp(join(root, "apps/desktop/.primary-agent-launch-test-"));
+  const priorHome = process.env.HOME;
+  process.env.HOME = temp;
+  const personal = join(temp, "proj");
+  await mkdir(join(personal, ".pi"), { recursive: true });
+  await mkdir(join(temp, ".pi", "agent"), { recursive: true });
+  // A retired SYSTEM.md must never reach a Desktop launch again, while the
+  // additive APPEND_SYSTEM.md layer stays honoured.
+  await writeFile(join(temp, ".pi", "agent", "SYSTEM.md"), "MARKER-RETIRED-SYSTEM-GLOBAL");
+  await writeFile(join(temp, ".pi", "agent", "APPEND_SYSTEM.md"), "MARKER-APPEND-GLOBAL");
+  await writeFile(join(personal, ".pi", "SYSTEM.md"), "MARKER-RETIRED-SYSTEM-PROJECT");
+  await writeFile(join(personal, ".pi", "APPEND_SYSTEM.md"), "MARKER-APPEND-PROJECT");
+  try {
+    const module = await bundle(temp);
 
-    catalogCalls.length = 0;
-    const builtin = await launch({ projectPath: "/proj" }, { defaultAgentId: "agent" });
-    assert.equal(builtin.sidecarParams.agentId, "agent");
-    assert.equal("primaryAgentPrompt" in builtin.sidecarParams, false);
-    assert.deepEqual(catalogCalls, [], "the builtin agent launches without a catalog read");
+    // 1. A user definition shadowing the builtin id is honoured: the builtin
+    //    id is not a short-circuit and the catalog is always read.
+    {
+      const h = harness({ module });
+      const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "agent" });
+      assert.equal(launch.sidecarParams.agentId, "agent");
+      assert.equal(launch.sidecarParams.primaryAgentPrompt, "You are the release captain.");
+      assert.deepEqual(h.catalogCalls, [{ projectPath: personal }], "the builtin id reads the catalog");
+    }
+
+    // 2. A selected user definition resolves to its prompt, once.
+    {
+      const h = harness({ module });
+      const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "custom-reviewer" });
+      assert.equal(launch.sidecarParams.agentId, "custom-reviewer");
+      assert.equal(launch.sidecarParams.mode, "custom-reviewer");
+      assert.equal(launch.sidecarParams.primaryAgentPrompt, "You are a meticulous reviewer.");
+    }
+
+    // 3. A stored legacy alias resolves to the definition that owns it.
+    {
+      const h = harness({ module });
+      const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "code-reviewer" });
+      assert.equal(launch.sidecarParams.agentId, "custom-reviewer");
+      assert.equal(launch.sidecarParams.primaryAgentPrompt, "You are a meticulous reviewer.");
+    }
+
+    // 4. A deleted/unknown id states the original builtin product prompt
+    //    explicitly — with SYSTEM.md on disk the persona is still the builtin.
+    {
+      const h = harness({ module });
+      const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "deleted-agent" });
+      assert.equal(launch.sidecarParams.agentId, "agent");
+      assert.equal(launch.sidecarParams.primaryAgentPrompt, BUILTIN_PRIMARY_AGENT_PROMPT);
+      assert.ok(
+        h.logs.some(
+          (entry) =>
+            entry[2] === "primary agent not found; using builtin agent" &&
+            entry[3]?.data?.agentId === "deleted-agent",
+        ),
+        "a missing selection falls back to builtin with a diagnostic",
+      );
+      for (const entry of h.logs) {
+        const serialized = JSON.stringify(entry);
+        assert.ok(!serialized.includes(BUILTIN_PRIMARY_AGENT_PROMPT), "logs never carry the prompt");
+        assert.ok(!serialized.includes("MARKER-RETIRED-SYSTEM"), "logs never name a context file");
+      }
+    }
+
+    // 5. An unreadable catalog states the same explicit builtin prompt.
+    {
+      const h = harness({ module });
+      h.setCatalogBehavior("unavailable");
+      const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "custom-reviewer" });
+      assert.equal(launch.sidecarParams.agentId, "agent");
+      assert.equal(launch.sidecarParams.primaryAgentPrompt, BUILTIN_PRIMARY_AGENT_PROMPT);
+      assert.ok(
+        h.logs.some((entry) => entry[2] === "primary agent catalog unavailable; using builtin agent"),
+        "an unreadable catalog falls back to builtin with a diagnostic",
+      );
+    }
+
+    // 6. The appended layers are separate: retired SYSTEM.md content reaches
+    //    nothing, project APPEND wins its kind, and the legacy keys are gone.
+    {
+      const h = harness({ module });
+      const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "custom-reviewer" });
+      const params = launch.sidecarParams;
+      assert.equal(params.appendSystemPrompt, "MARKER-APPEND-PROJECT");
+      assert.equal("customSystemPrompt" in params, false, "no retired SYSTEM.md carrier");
+      assert.equal("systemPrompt" in params, false, "no retired SYSTEM.md carrier");
+      const serialized = JSON.stringify(params);
+      assert.ok(!serialized.includes("MARKER-RETIRED-SYSTEM"), "SYSTEM.md never reaches a launch");
+      // The persona is exactly the selected prompt, never doubled or appended to.
+      assert.equal(params.primaryAgentPrompt, "You are a meticulous reviewer.");
+    }
+
+    // 7. Without a project APPEND the global one still applies.
+    {
+      const h = harness({ module });
+      const launch = await h.launch({ projectPath: "/nonexistent-project" }, { defaultAgentId: "agent" });
+      assert.equal(launch.sidecarParams.appendSystemPrompt, "MARKER-APPEND-GLOBAL");
+      assert.ok(!JSON.stringify(launch.sidecarParams).includes("MARKER-RETIRED-SYSTEM"));
+    }
+
+    // 8. A remote workspace is never scanned as a local project directory: the
+    //    Agent catalog resolves globally and APPEND uses the global layer even
+    //    though the same path exists locally with its own `.pi` files.
+    {
+      const remotePath = join(temp, "remote-workspace");
+      await mkdir(join(remotePath, ".pi"), { recursive: true });
+      await writeFile(join(remotePath, ".pi", "APPEND_SYSTEM.md"), "MARKER-REMOTE-MUST-NOT-SCAN");
+      await writeFile(join(remotePath, ".pi", "SYSTEM.md"), "MARKER-REMOTE-MUST-NOT-SCAN");
+      const remoteBoot = {
+        workspaceCommandShell: async () => ({
+          id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true,
+        }),
+        workspaceFiles: async () => ({ entries: [] }),
+      };
+      const h = harness({ module, remoteBoot });
+      const launch = await h.launch(
+        {
+          projectPath: remotePath,
+          remoteWorkspace: { hostKey: "fixture-host", path: remotePath },
+        },
+        { defaultAgentId: "custom-reviewer" },
+      );
+      assert.deepEqual(h.catalogCalls, [{}], "a remote project reads the global Agent catalog");
+      assert.equal(launch.sidecarParams.appendSystemPrompt, "MARKER-APPEND-GLOBAL");
+      const serialized = JSON.stringify(launch.sidecarParams);
+      assert.ok(!serialized.includes("MARKER-REMOTE-MUST-NOT-SCAN"), "a remote root is never scanned locally");
+    }
   } finally {
     if (priorHome === undefined) delete process.env.HOME;
     else process.env.HOME = priorHome;
     await rm(temp, { recursive: true, force: true });
   }
+});
+
+test("the shared catalog resolution is the single authority for fallbacks", () => {
+  // The Desktop launcher delegates to this exact function, so the fallback
+  // contract is pinned once, next to the other launch assertions.
+  assert.deepEqual(resolvePrimaryAgentFromCatalog(undefined, "custom"), {
+    agentId: "agent",
+    primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+    fallbackReason: "unavailable",
+  });
+  assert.deepEqual(
+    resolvePrimaryAgentFromCatalog({ agents: [], diagnostics: [] }, "custom"),
+    {
+      agentId: "agent",
+      primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+      fallbackReason: "missing",
+    },
+  );
 });

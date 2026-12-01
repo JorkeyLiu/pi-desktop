@@ -9,7 +9,8 @@ describe("host ports", () => {
       title: "Fix build",
       projectId: "proj",
       projectPath: "/home/user/work/pi",
-      mode: "plan",
+      agentId: "researcher",
+      mode: "agent",
       permissionMode: "accept-edits",
       planningState: "awaiting_approval",
       createdAt: "2026-09-18T00:00:00.000Z",
@@ -20,14 +21,27 @@ describe("host ports", () => {
       projectId: "proj",
       workspaceIdentity: expect.stringMatching(/^[a-f0-9]{64}$/u),
       workspaceLabel: "pi",
-      mode: "plan",
+      agentId: "researcher",
+      mode: "agent",
       permissionMode: "accept-edits",
       planningState: "awaiting_approval",
       createdAt: "2026-09-18T00:00:00.000Z",
       updatedAt: "2026-09-18T00:00:00.000Z",
     });
     expect(JSON.stringify(summary)).not.toContain("/home/user/work/pi");
+    expect(
+      toSessionSummary({ id: "x", agentId: "coach", mode: "agent", permissionMode: "yolo", planningState: "?" }),
+    ).toMatchObject({
+      agentId: "coach",
+      mode: "agent",
+      permissionMode: "ask",
+      planningState: "inactive",
+    });
+    // Legacy plan/goal echoes normalize onto the builtin Agent identity.
+    expect(toSessionSummary({ id: "x", mode: "plan" })).toMatchObject({ agentId: "agent", mode: "plan" });
+    // A host build that predates `agentId` still has its legacy echo read.
     expect(toSessionSummary({ id: "x", mode: "weird", permissionMode: "yolo", planningState: "?" })).toMatchObject({
+      agentId: "weird",
       mode: "agent",
       permissionMode: "ask",
       planningState: "inactive",

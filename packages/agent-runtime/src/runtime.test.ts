@@ -197,7 +197,7 @@ function createRuntime(
     remoteWorkspace: { hostKey: string; path: string };
     workspaceRoot: string;
     scratchDir: string;
-    customSystemPrompt: import("./custom-system-prompt.js").CustomSystemPrompt;
+    appendSystemPrompt?: string;
     projectInstructions: import("./project-instructions.js").ProjectInstructions;
     projectMemory: string;
     pluginTools: PluginToolDef[];
@@ -231,7 +231,7 @@ function createRuntime(
     remoteWorkspace: overrides.remoteWorkspace,
     workspaceRoot: overrides.workspaceRoot,
     scratchDir: overrides.scratchDir,
-    customSystemPrompt: overrides.customSystemPrompt,
+    appendSystemPrompt: overrides.appendSystemPrompt,
     pluginTools: overrides.pluginTools,
     subagents: overrides.subagents,
     subagentProviders: overrides.subagentProviders,
@@ -342,7 +342,7 @@ function runtimeMatches(
     pluginTools: (runtime as any).pluginTools,
     pluginSkills: (runtime as any).pluginSkills,
     projectInstructions: (runtime as any).baseProjectInstructions,
-    customSystemPrompt: (runtime as any).customSystemPrompt,
+    appendSystemPrompt: (runtime as any).appendSystemPrompt,
     projectMemory: (runtime as any).projectMemory,
     projectPath: (runtime as any).projectPath,
     workspaceRoot: (runtime as any).workspaceRoot,
@@ -440,7 +440,7 @@ describe("system transcript reconstruction", () => {
   });
 });
 
-describe("custom system prompt files (issue #542)", () => {
+describe("primary Agent persona and APPEND_SYSTEM.md (SYSTEM.md retired)", () => {
   const persona = "You are Custom, a specialized assistant.";
   const appendix = "MARKER-XYZ-123 Always end with the marker.";
 
@@ -449,9 +449,7 @@ describe("custom system prompt files (issue #542)", () => {
   }
 
   it("replaces only the persona, keeping operational rules", async () => {
-    const runtime = createRuntime({
-      customSystemPrompt: { replace: persona },
-    });
+    const runtime = createRuntime({ primaryAgentPrompt: persona });
     const prompt = promptOf(runtime);
 
     expect(prompt).toContain(persona);
@@ -464,9 +462,29 @@ describe("custom system prompt files (issue #542)", () => {
     await runtime.dispose();
   });
 
-  it("appends APPEND_SYSTEM.md after the base prompt and before project instructions", async () => {
+  it("states the selected persona exactly once", async () => {
+    const runtime = createRuntime({ primaryAgentPrompt: persona });
+    const prompt = promptOf(runtime);
+
+    expect(prompt.split(persona)).toHaveLength(2);
+
+    await runtime.dispose();
+  });
+
+  it("keeps the original builtin persona when no Agent prompt is selected", async () => {
+    const runtime = createRuntime();
+    const prompt = promptOf(runtime);
+
+    expect(prompt).toContain("You are PI-Desktop, a coding agent.");
+    expect(prompt).not.toContain(persona);
+    expect(prompt).not.toContain("MARKER-XYZ-123");
+
+    await runtime.dispose();
+  });
+
+  it("places the appendix after operational rules and before project instructions", async () => {
     const runtime = createRuntime({
-      customSystemPrompt: { append: appendix },
+      appendSystemPrompt: appendix,
       projectInstructions: {
         entries: [{ source: "AGENTS.md", content: "Run unit tests." }],
       },
@@ -477,7 +495,7 @@ describe("custom system prompt files (issue #542)", () => {
     expect(prompt).toContain("You are PI-Desktop");
     expect(prompt).toContain("Run unit tests.");
     expect(prompt.indexOf(appendix)).toBeGreaterThan(
-      prompt.indexOf("You are PI-Desktop"),
+      prompt.indexOf("Editing workflow: inside the advertised workspace"),
     );
     expect(prompt.indexOf("Run unit tests.")).toBeGreaterThan(
       prompt.indexOf(appendix),
@@ -486,9 +504,10 @@ describe("custom system prompt files (issue #542)", () => {
     await runtime.dispose();
   });
 
-  it("applies replace and append together", async () => {
+  it("applies the selected Agent persona and the appendix independently", async () => {
     const runtime = createRuntime({
-      customSystemPrompt: { replace: persona, append: appendix },
+      primaryAgentPrompt: persona,
+      appendSystemPrompt: appendix,
     });
     const prompt = promptOf(runtime);
 
@@ -499,36 +518,51 @@ describe("custom system prompt files (issue #542)", () => {
     await runtime.dispose();
   });
 
-  it("keeps the default prompt without custom files", async () => {
-    const runtime = createRuntime();
-    const prompt = promptOf(runtime);
+  it("never reads a synthetic SYSTEM.md beside the workspace or project", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-desktop-runtime-persona-"));
+    try {
+      const workspaceRoot = join(root, "workspace");
+      const projectPath = join(root, "project");
+      await mkdir(join(workspaceRoot, ".pi"), { recursive: true });
+      await mkdir(join(projectPath, ".pi"), { recursive: true });
+      await writeFile(join(workspaceRoot, ".pi", "SYSTEM.md"), "WORKSPACE-PERSONA-SENTINEL");
+      await writeFile(join(projectPath, ".pi", "SYSTEM.md"), "PROJECT-PERSONA-SENTINEL");
+      const runtime = createRuntime({ workspaceRoot, projectPath });
+      const prompt = promptOf(runtime);
 
-    expect(prompt).toContain("You are PI-Desktop");
-    expect(prompt).not.toContain("MARKER-XYZ-123");
+      // The runtime consumes an explicit persona and explicit appendix text;
+      // it has no file-based persona path left to fall back to.
+      expect(prompt).not.toContain("SENTINEL");
+      expect(prompt).toContain("You are PI-Desktop, a coding agent.");
+      expect(prompt).not.toContain("WORKSPACE-PERSONA-SENTINEL");
+      expect(prompt).not.toContain("PROJECT-PERSONA-SENTINEL");
+
+      await runtime.dispose();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("retires the runtime when the appendix content changes", async () => {
+    const runtime = createRuntime({ appendSystemPrompt: appendix });
+    expect(runtimeMatches(runtime, { appendSystemPrompt: appendix })).toBe(true);
+    expect(
+      runtimeMatches(runtime, { appendSystemPrompt: `  ${appendix}  ` }),
+    ).toBe(true);
+    expect(
+      runtimeMatches(runtime, { appendSystemPrompt: "Different appendix." }),
+    ).toBe(false);
+    expect(runtimeMatches(runtime, { appendSystemPrompt: undefined })).toBe(false);
 
     await runtime.dispose();
   });
 
-  it("retires the runtime when custom prompt content changes", async () => {
-    const runtime = createRuntime({
-      customSystemPrompt: { append: appendix },
-    });
-    expect(
-      runtimeMatches(runtime, { customSystemPrompt: { append: appendix } }),
-    ).toBe(true);
-    expect(
-      runtimeMatches(runtime, {
-        customSystemPrompt: { append: "Different appendix." },
-      }),
-    ).toBe(false);
-    expect(
-      runtimeMatches(runtime, { customSystemPrompt: undefined }),
-    ).toBe(false);
-    expect(
-      runtimeMatches(runtime, { customSystemPrompt: { replace: persona } }),
-    ).toBe(false);
+  it("retires the runtime when the appendix appears or disappears", async () => {
+    const withoutAppendix = createRuntime();
+    expect(runtimeMatches(withoutAppendix, { appendSystemPrompt: undefined })).toBe(true);
+    expect(runtimeMatches(withoutAppendix, { appendSystemPrompt: appendix })).toBe(false);
 
-    await runtime.dispose();
+    await withoutAppendix.dispose();
   });
 });
 

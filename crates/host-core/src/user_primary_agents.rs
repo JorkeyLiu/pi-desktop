@@ -7,26 +7,65 @@
 //! (project). The Markdown body is the complete persona prompt; frontmatter
 //! `name` is optional (filename fallback) and `description` is optional.
 //!
-//! Precedence is project > global > builtin. The builtin default id is
-//! `agent`. Invalid files produce diagnostics and do not fail the catalog
-//! (or the session launch that reads it).
+//! Identity and display text are separate facts. A definition's `id` comes
+//! from the file it lives in — the only fact the registry can keep stable
+//! while the user edits the persona — while frontmatter `name` is arbitrary
+//! display text that is never authoritative for identity. A file's display
+//! name can therefore be renamed, translated, or emptied without moving the
+//! Agent, renaming its file, or orphaning a session that references it. Ids are
+//! derived at creation and never renamed by an edit; the Settings UI has no id
+//! field because there is nothing user-editable about identity.
+//!
+//! Ids that earlier builds derived from the frontmatter name stay addressable
+//! as bounded legacy aliases (`aliases` on the record). They come from three
+//! places: the id the old build would derive from the *current* display name
+//! of a file this build did not write, the app-local compatibility record
+//! written when Settings edits a definition (see `aliases`), and the ownership
+//! marker that stops a definition this build created from competing for a
+//! manual file's name-derived reference. A canonical id always outranks an
+//! alias, and an ambiguous address resolves to nothing rather than to the
+//! wrong persona.
+//!
+//! Precedence is project > global > builtin, and it applies inside each kind of
+//! address: a project definition shadows a global one with the same id, a
+//! canonical id never loses to an alias, and scopes are addressed explicitly so
+//! an update can never write the other scope's file. Invalid files produce
+//! diagnostics and do not fail the catalog (or the session launch that reads
+//! it).
+//!
+//! Two legacy session words never identify a user definition: `plan`, `goal`,
+//! and `chat` are folded onto the builtin `agent` by every client-side
+//! compatibility boundary, so a definition is never listed under one of them
+//! (`identity`). `agent` itself stays available, because a user file with that
+//! id is the documented way to override the builtin persona.
 
-use crate::agent_capabilities::{
-    capability_dir, file_timestamp, parse_front_matter, slugify, sorted_files, valid_capability_id,
-    CapabilityLevel,
-};
+mod aliases;
+mod document;
+mod identity;
+mod scan;
+
+#[cfg(test)]
+mod tests;
+
+use crate::agent_capabilities::{capability_dir, sorted_files, CapabilityLevel};
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
+
+use aliases::{aliases_for, AliasStore};
+use document::{
+    display_text, render_document, update_document, MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS,
+};
+use identity::{digest, hint, normalize_new, normalize_reference};
+use scan::{
+    builtin_definition, legacy_reference, parse_record, path_project, project_dir, ScannedAgent,
+};
 
 pub const BUILTIN_PRIMARY_AGENT_ID: &str = "agent";
 const MAX_USER_PRIMARY_AGENTS: usize = 64;
 pub const MAX_PRIMARY_AGENT_BYTES: usize = 32 * 1024;
-const MAX_ID_CHARS: usize = 64;
-const MAX_NAME_CHARS: usize = 80;
-const MAX_DESCRIPTION_CHARS: usize = 400;
 const PRIMARY_AGENT_LEAF: &str = "agents";
 
 /// Builtin default persona. Mirrors `DEFAULT_RUNTIME_SYSTEM_PROMPT` in
@@ -49,6 +88,11 @@ pub struct UserPrimaryAgentRecord {
     /// Absolute file path for file-backed definitions; absent for builtin.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Ids earlier builds derived from the frontmatter display name, or that
+    /// Settings remembered while editing this definition. Every listed id
+    /// resolves back to this definition and nothing else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     #[serde(default)]
     pub size_bytes: u64,
     pub created_at: String,
@@ -65,8 +109,9 @@ pub struct PrimaryAgentDiagnostic {
 
 /// Create/update payload. `scope` selects the file location for create
 /// (`global` default, or `project` with `projectPath`); update keeps the
-/// stored scope unless both are given. File paths are always derived —
-/// callers never supply one.
+/// stored scope unless both are given. `id` is a create-only hint: an update
+/// may repeat the definition's own id (or one of its aliases) but may not
+/// rename it. File paths are always derived — callers never supply one.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserPrimaryAgentInput {
@@ -80,150 +125,15 @@ pub struct UserPrimaryAgentInput {
     pub project_path: Option<String>,
 }
 
-pub struct UserPrimaryAgentRegistry;
-
-fn clip(value: &str, max_chars: usize) -> String {
-    let trimmed = value.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    trimmed.chars().take(max_chars).collect()
-}
-
-fn normalize_id(value: &str) -> String {
-    let slug = slugify(value, MAX_ID_CHARS);
-    if valid_capability_id(&slug, MAX_ID_CHARS) {
-        slug
-    } else {
-        String::new()
-    }
-}
-
-fn parse_record(
-    path: &std::path::Path,
-    scope: &str,
-    diagnostics: &mut Vec<PrimaryAgentDiagnostic>,
-) -> Option<UserPrimaryAgentRecord> {
-    let display = path.to_string_lossy().to_string();
-    let reject = |message: &str, diagnostics: &mut Vec<PrimaryAgentDiagnostic>| {
-        diagnostics.push(PrimaryAgentDiagnostic {
-            path: display.clone(),
-            scope: scope.to_string(),
-            message: message.to_string(),
-        });
-        None
-    };
-    // Symlinks (including ones that escape the agents directory) are never
-    // followed: the scan only adopts regular files it lists itself.
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink() {
-        return reject("symbolic links are not adopted", diagnostics);
-    }
-    if metadata.len() > MAX_PRIMARY_AGENT_BYTES as u64 {
-        return reject("file exceeds the 32KB persona prompt bound", diagnostics);
-    }
-    let raw = fs::read_to_string(path).ok()?;
-    if raw.len() > MAX_PRIMARY_AGENT_BYTES {
-        return reject("file exceeds the 32KB persona prompt bound", diagnostics);
-    }
-    let (front, body) = parse_front_matter(&raw);
-    let prompt = body.trim();
-    if prompt.is_empty() {
-        return reject("empty persona prompt", diagnostics);
-    }
-    let stem = path.file_stem()?.to_str().unwrap_or_default();
-    let front_name = front.get("name").map(String::as_str).unwrap_or_default();
-    let mut id = normalize_id(front_name);
-    if id.is_empty() {
-        id = normalize_id(stem);
-    }
-    if id.is_empty() {
-        return reject("unusable file name for agent id", diagnostics);
-    }
-    let fallback = stem;
-    let updated_at = file_timestamp(path);
-    Some(UserPrimaryAgentRecord {
-        name: {
-            let name = clip(
-                if front_name.trim().is_empty() {
-                    fallback
-                } else {
-                    front_name
-                },
-                MAX_NAME_CHARS,
-            );
-            if name.is_empty() {
-                id.clone()
-            } else {
-                name
-            }
-        },
-        description: clip(
-            front
-                .get("description")
-                .map(String::as_str)
-                .unwrap_or_default(),
-            MAX_DESCRIPTION_CHARS,
-        ),
-        prompt: prompt.to_string(),
-        scope: scope.to_string(),
-        path: Some(display),
-        size_bytes: raw.len() as u64,
-        created_at: updated_at.clone(),
-        updated_at,
-        id,
-    })
-}
-
-fn render_document(name: &str, description: &str, prompt: &str) -> String {
-    let mut output = String::from("---\n");
-    output.push_str(&format!("name: {name}\n"));
-    if !description.trim().is_empty() {
-        output.push_str(&format!(
-            "description: {}\n",
-            description.replace('\n', " ")
-        ));
-    }
-    output.push_str("---\n\n");
-    output.push_str(prompt.trim());
-    output.push('\n');
-    output
-}
-
-fn builtin_definition() -> UserPrimaryAgentRecord {
-    let now = Utc::now().to_rfc3339();
-    UserPrimaryAgentRecord {
-        id: BUILTIN_PRIMARY_AGENT_ID.into(),
-        name: "Agent".into(),
-        description: "The default primary Agent persona.".into(),
-        prompt: BUILTIN_PRIMARY_AGENT_PROMPT.into(),
-        scope: "builtin".into(),
-        path: None,
-        size_bytes: BUILTIN_PRIMARY_AGENT_PROMPT.len() as u64,
-        created_at: now.clone(),
-        updated_at: now,
-    }
-}
-
-/// Best-effort project root for a file inside `<project>/.agents/agents/`.
-fn path_project(path: &std::path::Path) -> Option<&str> {
-    let dot_agents = path.parent()?.parent()?;
-    if dot_agents.file_name()?.to_str()? != ".agents" {
-        return None;
-    }
-    dot_agents.parent()?.to_str()
-}
-
-fn project_dir(project_path: Option<&str>) -> Option<std::path::PathBuf> {
-    let path = project_path
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-    capability_dir(CapabilityLevel::Project, Some(path), PRIMARY_AGENT_LEAF).ok()
+pub struct UserPrimaryAgentRegistry {
+    aliases: AliasStore,
 }
 
 impl UserPrimaryAgentRegistry {
-    pub fn new() -> Self {
-        Self
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            aliases: AliasStore::new(data_dir),
+        }
     }
 
     fn scan_level(
@@ -232,7 +142,7 @@ impl UserPrimaryAgentRegistry {
         project_path: Option<&str>,
         scope: &str,
         diagnostics: &mut Vec<PrimaryAgentDiagnostic>,
-    ) -> Vec<UserPrimaryAgentRecord> {
+    ) -> Vec<ScannedAgent> {
         let dir = match level {
             CapabilityLevel::Global => {
                 capability_dir(CapabilityLevel::Global, None, PRIMARY_AGENT_LEAF).ok()
@@ -242,14 +152,33 @@ impl UserPrimaryAgentRegistry {
         let Some(dir) = dir else {
             return Vec::new();
         };
+        let stored = self.aliases.load();
         let mut records = Vec::new();
         let mut seen = HashSet::new();
         for path in sorted_files(&dir, "md") {
-            let Some(record) = parse_record(&path, scope, diagnostics) else {
+            let Some(mut agent) = parse_record(&path, scope, diagnostics) else {
                 continue;
             };
-            if seen.insert(record.id.clone()) {
-                records.push(record);
+            agent.stored_aliases =
+                aliases_for(&stored, scope, project_path, &agent.record.id, agent.digest);
+            if aliases::owned(&stored, scope, project_path, &agent.record.id, agent.digest) {
+                // This build wrote these bytes, so no stored reference can
+                // predate the definition: its display name is display text
+                // only and must not compete with a manual file's reference.
+                agent.legacy_alias = None;
+            }
+            if seen.insert(agent.record.id.clone()) {
+                records.push(agent);
+            } else {
+                let display = path.to_string_lossy().to_string();
+                diagnostics.push(PrimaryAgentDiagnostic {
+                    path: display,
+                    scope: scope.to_string(),
+                    message: format!(
+                        "duplicate id \"{}\" in this scope; a file that already owns the id was adopted first",
+                        agent.record.id
+                    ),
+                });
             }
         }
         records
@@ -259,40 +188,46 @@ impl UserPrimaryAgentRegistry {
         &self,
         project_path: Option<&str>,
         diagnostics: &mut Vec<PrimaryAgentDiagnostic>,
-    ) -> Vec<UserPrimaryAgentRecord> {
+    ) -> Vec<ScannedAgent> {
         // Project shadows global by id; user files shadow the builtin by id.
-        let mut merged: std::collections::BTreeMap<String, UserPrimaryAgentRecord> =
-            std::collections::BTreeMap::new();
-        for record in self.scan_level(CapabilityLevel::Global, None, "global", diagnostics) {
-            merged.insert(record.id.clone(), record);
+        let mut merged: BTreeMap<String, ScannedAgent> = BTreeMap::new();
+        for agent in self.scan_level(CapabilityLevel::Global, None, "global", diagnostics) {
+            merged.insert(agent.record.id.clone(), agent);
         }
-        for record in self.scan_level(
+        for agent in self.scan_level(
             CapabilityLevel::Project,
             project_path,
             "project",
             diagnostics,
         ) {
-            merged.insert(record.id.clone(), record);
+            merged.insert(agent.record.id.clone(), agent);
         }
-        let mut records: Vec<_> = merged.into_values().collect();
-        records.sort_by(|a, b| a.id.cmp(&b.id));
-        records
+        merged.into_values().collect()
     }
 
     /// Resolved definitions: builtin plus user files, project shadowing
     /// global, user shadowing the builtin by id. Sorted by id.
-    pub fn list(&self, project_path: Option<&str>) -> Result<Vec<UserPrimaryAgentRecord>> {
-        let mut diagnostics = Vec::new();
-        let mut agents = vec![builtin_definition()];
-        for record in self.merged(project_path, &mut diagnostics) {
-            if let Some(slot) = agents.iter_mut().find(|agent| agent.id == record.id) {
-                *slot = record;
+    fn catalog_records(
+        &self,
+        project_path: Option<&str>,
+        diagnostics: &mut Vec<PrimaryAgentDiagnostic>,
+    ) -> Vec<UserPrimaryAgentRecord> {
+        let mut agents = self.merged(project_path, diagnostics);
+        aliases::resolve(&mut agents);
+        let mut resolved = vec![builtin_definition()];
+        for agent in agents {
+            if let Some(slot) = resolved.iter_mut().find(|slot| slot.id == agent.record.id) {
+                *slot = agent.record;
             } else {
-                agents.push(record);
+                resolved.push(agent.record);
             }
         }
-        agents.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(agents)
+        resolved.sort_by(|a, b| a.id.cmp(&b.id));
+        resolved
+    }
+
+    pub fn list(&self, project_path: Option<&str>) -> Result<Vec<UserPrimaryAgentRecord>> {
+        Ok(self.catalog_records(project_path, &mut Vec::new()))
     }
 
     /// `list` plus the per-file diagnostics collected along the way.
@@ -301,45 +236,66 @@ impl UserPrimaryAgentRegistry {
         project_path: Option<&str>,
     ) -> Result<(Vec<UserPrimaryAgentRecord>, Vec<PrimaryAgentDiagnostic>)> {
         let mut diagnostics = Vec::new();
-        let mut agents = vec![builtin_definition()];
-        for record in self.merged(project_path, &mut diagnostics) {
-            if let Some(slot) = agents.iter_mut().find(|agent| agent.id == record.id) {
-                *slot = record;
-            } else {
-                agents.push(record);
-            }
-        }
-        agents.sort_by(|a, b| a.id.cmp(&b.id));
+        let agents = self.catalog_records(project_path, &mut diagnostics);
         Ok((agents, diagnostics))
     }
 
-    /// Persona prompt for a session launch. Unknown ids fall back to the
-    /// builtin, so an invalid file never fails the launch. Used by the
-    /// launch path; kept alongside the catalog for that integration.
-    #[allow(dead_code)]
-    pub fn resolve_prompt(
+    /// Resolve one stored reference: canonical ids first (unique after the
+    /// scope merge), then the bounded aliases that survived `resolve`.
+    ///
+    /// The two passes are what make this rule independent of catalog sort
+    /// order, so Settings, a stored session id, and the launcher (which reads
+    /// this catalog) all resolve the same reference to the same definition.
+    fn lookup(&self, id: &str, project_path: Option<&str>) -> Option<UserPrimaryAgentRecord> {
+        let wanted = normalize_reference(id);
+        if wanted.is_empty() {
+            return None;
+        }
+        let mut agents = self.merged(project_path, &mut Vec::new());
+        aliases::resolve(&mut agents);
+        if let Some(agent) = agents.iter().find(|agent| agent.record.id == wanted) {
+            return Some(agent.record.clone());
+        }
+        agents
+            .into_iter()
+            .find(|agent| agent.record.aliases.iter().any(|alias| alias == &wanted))
+            .map(|agent| agent.record)
+    }
+
+    /// Addresses already claimed inside one scope: canonical ids plus the
+    /// aliases that resolve there. Scopes are addressed independently, so a
+    /// project definition may deliberately override a global one.
+    fn scope_addresses(
         &self,
-        agent_id: Option<&str>,
+        level: CapabilityLevel,
         project_path: Option<&str>,
-    ) -> Result<String> {
-        let wanted = agent_id
-            .map(str::trim)
-            .map(str::to_lowercase)
-            .filter(|value| !value.is_empty());
-        let agents = self.list(project_path)?;
-        let builtin = BUILTIN_PRIMARY_AGENT_PROMPT.to_string();
-        let Some(wanted) = wanted else {
-            return Ok(builtin);
-        };
-        Ok(agents
-            .iter()
-            .find(|agent| agent.id == wanted)
-            .map(|agent| agent.prompt.clone())
-            .unwrap_or(builtin))
+    ) -> HashSet<String> {
+        let mut agents = self.scan_level(level, project_path, level.as_str(), &mut Vec::new());
+        aliases::scope_addresses(level.as_str(), &mut agents)
+    }
+
+    /// Record for exactly this file, with the same alias rules the catalog
+    /// applies. Scope precedence is irrelevant here: the caller just wrote this
+    /// path and wants the definition it produced.
+    fn record_at(
+        &self,
+        path: &Path,
+        level: CapabilityLevel,
+        project_path: Option<&str>,
+        scope_name: &str,
+    ) -> Option<UserPrimaryAgentRecord> {
+        let mut agents = self.scan_level(level, project_path, scope_name, &mut Vec::new());
+        aliases::resolve(&mut agents);
+        let display = path.to_string_lossy();
+        agents
+            .into_iter()
+            .find(|agent| agent.record.path.as_deref() == Some(display.as_ref()))
+            .map(|agent| agent.record)
     }
 
     fn target_dir(input: &UserPrimaryAgentInput) -> Result<(CapabilityLevel, Option<String>)> {
         match input.scope.as_deref().map(str::trim) {
+            None | Some("") | Some("global") => Ok((CapabilityLevel::Global, None)),
             Some("project") => {
                 let project = input
                     .project_path
@@ -351,77 +307,71 @@ impl UserPrimaryAgentRegistry {
                     })?;
                 Ok((CapabilityLevel::Project, Some(project.to_string())))
             }
-            _ => Ok((CapabilityLevel::Global, None)),
+            Some(other) => bail!("PRIMARY_AGENT_INVALID: unknown scope \"{other}\""),
         }
     }
 
-    fn find(&self, id: &str, project_path: Option<&str>) -> Result<Option<UserPrimaryAgentRecord>> {
-        // Project resolution wins: a shadowed global file stays untouched.
-        if let Some(project) = project_path
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            let mut diagnostics = Vec::new();
-            if let Some(record) = self
-                .scan_level(
-                    CapabilityLevel::Project,
-                    Some(project),
-                    "project",
-                    &mut diagnostics,
-                )
-                .into_iter()
-                .find(|record| record.id == id)
-            {
-                return Ok(Some(record));
+    /// Collision-resistant handle for a new file: the display-name hint when
+    /// that address is free in this scope, otherwise the hint with a numeric
+    /// suffix. Two Agents may share a display name, so an already-used handle
+    /// never blocks a new definition.
+    fn unique_id(&self, hint: &str, taken: &HashSet<String>) -> Result<String> {
+        for attempt in 1..=MAX_USER_PRIMARY_AGENTS {
+            let candidate = aliases::suffixed(hint, attempt);
+            if !taken.contains(&candidate) {
+                return Ok(candidate);
             }
         }
-        let mut diagnostics = Vec::new();
-        Ok(self
-            .scan_level(CapabilityLevel::Global, None, "global", &mut diagnostics)
-            .into_iter()
-            .find(|record| record.id == id))
+        bail!("PRIMARY_AGENT_INVALID: no free id for this primary agent name")
     }
 
     pub fn create(&self, input: UserPrimaryAgentInput) -> Result<UserPrimaryAgentRecord> {
         let (level, project) = Self::target_dir(&input)?;
-        let raw_id = input
-            .id
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .or(input.name.as_deref())
-            .unwrap_or_default();
-        let id = normalize_id(raw_id);
-        if id.is_empty() {
-            bail!("PRIMARY_AGENT_INVALID: a usable id or name is required");
-        }
         let project_ref = project.as_deref();
-        if self
-            .merged(project_ref, &mut Vec::new())
-            .iter()
-            .any(|record| record.id == id)
-            && self.find(&id, project_ref)?.is_some()
-        {
-            bail!("PRIMARY_AGENT_INVALID: a primary agent named \"{id}\" already exists");
-        }
-        if self.merged(project_ref, &mut Vec::new()).len() >= MAX_USER_PRIMARY_AGENTS {
-            bail!("PRIMARY_AGENT_INVALID: at most {MAX_USER_PRIMARY_AGENTS} primary agents");
-        }
         let prompt = input.prompt.as_deref().map(str::trim).unwrap_or_default();
         if prompt.is_empty() {
             bail!("PRIMARY_AGENT_INVALID: prompt is required");
         }
-        let name = clip(
-            input
-                .name
-                .as_deref()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or(&id),
-            MAX_NAME_CHARS,
-        );
-        let description = clip(
+        if self.merged(project_ref, &mut Vec::new()).len() >= MAX_USER_PRIMARY_AGENTS {
+            bail!("PRIMARY_AGENT_INVALID: at most {MAX_USER_PRIMARY_AGENTS} primary agents");
+        }
+        let requested = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let name_input = input
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let taken = self.scope_addresses(level, project_ref);
+        let id = match requested {
+            // An explicit identity is honored or rejected, never rewritten.
+            Some(raw) => {
+                let id = normalize_new(raw)?;
+                if taken.contains(&id) {
+                    bail!(
+                        "PRIMARY_AGENT_INVALID: a primary agent with id \"{id}\" already exists in this scope"
+                    );
+                }
+                id
+            }
+            // The display name only suggests the new file's handle.
+            None => {
+                let hint = name_input.map(hint).ok_or_else(|| {
+                    anyhow::anyhow!("PRIMARY_AGENT_INVALID: a name or id is required")
+                })?;
+                self.unique_id(&hint, &taken)?
+            }
+        };
+        let name = display_text(name_input.unwrap_or(id.as_str()), MAX_NAME_CHARS, "name")?;
+        let name = if name.is_empty() { id.clone() } else { name };
+        let description = display_text(
             input.description.as_deref().unwrap_or_default(),
             MAX_DESCRIPTION_CHARS,
-        );
+            "description",
+        )?;
         let dir = match level {
             CapabilityLevel::Global => {
                 capability_dir(CapabilityLevel::Global, None, PRIMARY_AGENT_LEAF)?
@@ -435,8 +385,21 @@ impl UserPrimaryAgentRegistry {
             bail!("PRIMARY_AGENT_INVALID: document exceeds {MAX_PRIMARY_AGENT_BYTES} bytes");
         }
         let path = dir.join(format!("{id}.md"));
+        if path.exists() {
+            // Never overwrite a file this registry did not adopt.
+            bail!("PRIMARY_AGENT_INVALID: {id}.md already exists");
+        }
         fs::write(&path, &document).with_context(|| format!("write {}", path.display()))?;
-        self.find(&id, project_ref)?
+        // Ownership marker: this definition exists only in this build, so a
+        // scan must not resurrect a name-derived reference for it. Losing the
+        // marker does not lose the persona, so a write failure is only warned.
+        if let Err(error) =
+            self.aliases
+                .record(level.as_str(), project_ref, &id, digest(&document), &[])
+        {
+            tracing::warn!(%error, id = %id, "primary agent ownership marker not persisted");
+        }
+        self.record_at(&path, level, project_ref, level.as_str())
             .ok_or_else(|| anyhow::anyhow!("PRIMARY_AGENT_INVALID: created agent was not found"))
     }
 
@@ -445,60 +408,88 @@ impl UserPrimaryAgentRegistry {
         id: &str,
         input: UserPrimaryAgentInput,
     ) -> Result<Option<UserPrimaryAgentRecord>> {
-        let id = normalize_id(id);
-        if id.is_empty() {
+        if normalize_reference(id).is_empty() {
             bail!("PRIMARY_AGENT_INVALID: id is required");
         }
-        // An explicit scope selects the file; otherwise the resolved (project
-        // first) record decides.
         let scope_hint = input.scope.as_deref().map(str::trim);
         let project_hint = input
             .project_path
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let current = if scope_hint.is_some() || project_hint.is_some() {
-            let (level, project) = Self::target_dir(&input)?;
-            let mut diagnostics = Vec::new();
-            let project_ref = project.as_deref();
-            self.scan_level(
-                level,
-                project_ref,
-                if project_ref.is_some() {
-                    "project"
-                } else {
-                    "global"
-                },
-                &mut diagnostics,
-            )
-            .into_iter()
-            .find(|record| record.id == id)
-        } else {
-            self.find(&id, None)?
+        // An explicit scope selects the file, and a record resolved through the
+        // other scope is never written: a project definition is not silently
+        // turned into a global file or vice versa.
+        let current = match scope_hint {
+            Some("project") => {
+                let project = project_hint.ok_or_else(|| {
+                    anyhow::anyhow!("PRIMARY_AGENT_INVALID: project scope needs projectPath")
+                })?;
+                self.lookup(id, Some(project))
+                    .filter(|record| record.scope == "project")
+            }
+            // Explicit global scope resolves against the global directory only,
+            // so a project definition that shadows the id is never written.
+            Some("global") => self
+                .lookup(id, None)
+                .filter(|record| record.scope == "global"),
+            // No scope means "the definition this reference resolves to", with
+            // the catalog's own precedence; the resolved record's scope is the
+            // one written, never a default.
+            None => self.lookup(id, project_hint),
+            Some(other) => bail!("PRIMARY_AGENT_INVALID: unknown scope \"{other}\""),
         };
         let Some(current) = current else {
             return Ok(None);
         };
-        let next_id = input
+        let current_path = PathBuf::from(&current.path.clone().unwrap_or_default());
+        let level = if current.scope == "project" {
+            CapabilityLevel::Project
+        } else {
+            CapabilityLevel::Global
+        };
+        let project_ref = if level == CapabilityLevel::Project {
+            project_hint.or_else(|| path_project(&current_path))
+        } else {
+            None
+        };
+        // Identity is not user-editable. A payload may repeat the definition's
+        // own id or one of its aliases; anything else would be a rename, and a
+        // rename is refused rather than performed as a partial write.
+        let requested_reference = input
             .id
             .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .map(normalize_id)
+            .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| current.id.clone());
-        if next_id != current.id && self.find(&next_id, project_hint)?.is_some() {
-            bail!("PRIMARY_AGENT_INVALID: a primary agent named \"{next_id}\" already exists");
+            .map(normalize_reference)
+            .filter(|value| !value.is_empty());
+        if let Some(requested) = requested_reference.as_deref() {
+            let own =
+                current.id == requested || current.aliases.iter().any(|alias| alias == requested);
+            if !own {
+                bail!(
+                    "PRIMARY_AGENT_INVALID: primary agent ids are fixed at creation; \"{requested}\" cannot rename \"{}\"",
+                    current.id
+                );
+            }
         }
         let name = input
             .name
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .map(|value| clip(value, MAX_NAME_CHARS))
+            .map(|value| display_text(value, MAX_NAME_CHARS, "name"))
+            .transpose()?
             .unwrap_or_else(|| current.name.clone());
+        let name = if name.is_empty() {
+            current.id.clone()
+        } else {
+            name
+        };
         let description = input
             .description
             .as_deref()
-            .map(|value| clip(value, MAX_DESCRIPTION_CHARS))
+            .map(|value| display_text(value, MAX_DESCRIPTION_CHARS, "description"))
+            .transpose()?
             .unwrap_or_else(|| current.description.clone());
         let prompt = input
             .prompt
@@ -507,35 +498,47 @@ impl UserPrimaryAgentRegistry {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| current.prompt.clone());
-        let document = render_document(&name, &description, &prompt);
+        // Keep every frontmatter line this edit does not touch: user-authored
+        // keys and comments survive a name/description/prompt change.
+        let current_raw = fs::read_to_string(&current_path).unwrap_or_default();
+        let document = update_document(&current_raw, &name, &description, &prompt);
         if document.len() > MAX_PRIMARY_AGENT_BYTES {
             bail!("PRIMARY_AGENT_INVALID: document exceeds {MAX_PRIMARY_AGENT_BYTES} bytes");
         }
-        let current_path = std::path::PathBuf::from(&current.path.clone().unwrap_or_default());
-        let dir = current_path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("PRIMARY_AGENT_INVALID: stored path has no parent"))?;
-        let next_path = dir.join(format!("{next_id}.md"));
-        fs::write(&next_path, &document)?;
-        if next_path != current_path {
-            fs::remove_file(&current_path).ok();
+        fs::write(&current_path, &document)
+            .with_context(|| format!("write {}", current_path.display()))?;
+        // A display-name edit is what makes a name-derived reference
+        // unrecoverable later, so the references this definition answers to
+        // right now are remembered against the document just written. Losing
+        // this metadata would break stored session references; failing the
+        // persona update over it would be worse, so a write failure is
+        // reported but does not undo the saved persona.
+        //
+        // An address another definition in this scope already owns is not
+        // recorded: two claims on one address make it ambiguous, and refusing
+        // both is the wrong outcome for the definition that owned it first.
+        let own_addresses: HashSet<&str> = current.aliases.iter().map(String::as_str).collect();
+        let claimed_by_others: HashSet<String> = self
+            .scope_addresses(level, project_ref)
+            .into_iter()
+            .filter(|address| address != &current.id && !own_addresses.contains(address.as_str()))
+            .collect();
+        let mut remembered: Vec<String> = current.aliases.clone();
+        remembered.extend(legacy_reference(&current.name, &current.id));
+        remembered.extend(requested_reference);
+        remembered.retain(|alias| !claimed_by_others.contains(alias));
+        if let Err(error) = self.aliases.record(
+            &current.scope,
+            project_ref,
+            &current.id,
+            digest(&document),
+            &remembered,
+        ) {
+            tracing::warn!(%error, id = %current.id, "primary agent alias metadata not persisted");
         }
         // Re-read from the level just written: the same id may also exist
         // shadowed at the other level, and the stored scope decides.
-        let mut diagnostics = Vec::new();
-        let (level, scope_name) = match current.scope.as_str() {
-            "project" => (CapabilityLevel::Project, "project"),
-            _ => (CapabilityLevel::Global, "global"),
-        };
-        let project_ref = if current.scope == "project" {
-            project_hint.or_else(|| path_project(&current_path))
-        } else {
-            None
-        };
-        Ok(self
-            .scan_level(level, project_ref, scope_name, &mut diagnostics)
-            .into_iter()
-            .find(|record| record.id == next_id))
+        Ok(self.record_at(&current_path, level, project_ref, level.as_str()))
     }
 
     pub fn read(
@@ -543,11 +546,10 @@ impl UserPrimaryAgentRegistry {
         id: &str,
         project_path: Option<&str>,
     ) -> Result<Option<(UserPrimaryAgentRecord, String)>> {
-        let id = normalize_id(id);
-        Ok(self
-            .find(&id, project_path)?
-            .map(|record| (record.prompt.clone(), record))
-            .map(|(prompt, record)| (record, prompt)))
+        Ok(self.lookup(id, project_path).map(|record| {
+            let prompt = record.prompt.clone();
+            (record, prompt)
+        }))
     }
 
     pub fn remove(
@@ -556,29 +558,14 @@ impl UserPrimaryAgentRegistry {
         scope: Option<&str>,
         project_path: Option<&str>,
     ) -> Result<bool> {
-        let id = normalize_id(id);
-        if id.is_empty() {
-            return Ok(false);
-        }
         let current = match scope.map(str::trim) {
-            Some("project") => {
-                let mut diagnostics = Vec::new();
-                self.scan_level(
-                    CapabilityLevel::Project,
-                    project_path,
-                    "project",
-                    &mut diagnostics,
-                )
-                .into_iter()
-                .find(|record| record.id == id)
-            }
-            Some("global") => {
-                let mut diagnostics = Vec::new();
-                self.scan_level(CapabilityLevel::Global, None, "global", &mut diagnostics)
-                    .into_iter()
-                    .find(|record| record.id == id)
-            }
-            _ => self.find(&id, project_path)?,
+            Some("project") => self
+                .lookup(id, project_path)
+                .filter(|record| record.scope == "project"),
+            Some("global") => self
+                .lookup(id, None)
+                .filter(|record| record.scope == "global"),
+            _ => self.lookup(id, project_path),
         };
         let Some(record) = current else {
             return Ok(false);
@@ -586,209 +573,31 @@ impl UserPrimaryAgentRegistry {
         if record.scope == "builtin" || record.path.is_none() {
             return Ok(false);
         }
-        fs::remove_file(record.path.unwrap_or_default()).ok();
-        Ok(true)
-    }
-}
-
-impl Default for UserPrimaryAgentRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent_capabilities::test_support::with_global_agents;
-    use tempfile::tempdir;
-
-    fn write(dir: &std::path::Path, name: &str, content: &str) {
-        fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join(name), content).unwrap();
-    }
-
-    #[test]
-    fn builtin_is_the_only_seed() {
-        let registry = UserPrimaryAgentRegistry::new();
-        let agents = with_global_agents(tempdir().unwrap().path(), || registry.list(None).unwrap());
-        assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].id, "agent");
-        assert_eq!(agents[0].scope, "builtin");
-        assert_eq!(agents[0].prompt, BUILTIN_PRIMARY_AGENT_PROMPT);
-    }
-
-    #[test]
-    fn user_file_shadows_builtin_by_id() {
-        let global = tempdir().unwrap();
-        let dir = global.path().join("agents");
-        write(
-            &dir,
-            "agent.md",
-            "---\ndescription: Mine\n---\n\nCustom persona.\n",
-        );
-        let registry = UserPrimaryAgentRegistry::new();
-        let agents = with_global_agents(global.path(), || registry.list(None).unwrap());
-        assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].scope, "global");
-        assert_eq!(agents[0].prompt, "Custom persona.");
-    }
-
-    #[test]
-    fn project_shadows_global() {
-        let global = tempdir().unwrap();
-        let project = tempdir().unwrap();
-        write(
-            &global.path().join("agents"),
-            "scout.md",
-            "---\ndescription: g\n---\n\nGlobal scout.\n",
-        );
-        write(
-            &project.path().join(".agents").join("agents"),
-            "scout.md",
-            "---\ndescription: p\n---\n\nProject scout.\n",
-        );
-        let registry = UserPrimaryAgentRegistry::new();
-        let agents = with_global_agents(global.path(), || {
-            registry
-                .list(Some(project.path().to_str().unwrap()))
-                .unwrap()
-        });
-        let scout = agents.iter().find(|agent| agent.id == "scout").unwrap();
-        assert_eq!(scout.scope, "project");
-        assert_eq!(scout.prompt, "Project scout.");
-        // Without the project only the global file resolves.
-        let agents = with_global_agents(global.path(), || registry.list(None).unwrap());
-        let scout = agents.iter().find(|agent| agent.id == "scout").unwrap();
-        assert_eq!(scout.scope, "global");
-    }
-
-    #[test]
-    fn invalid_files_produce_diagnostics_not_failures() {
-        let global = tempdir().unwrap();
-        let dir = global.path().join("agents");
-        write(&dir, "empty.md", "---\nname: empty\n---\n\n   \n");
-        write(&dir, "ok.md", "---\ndescription: d\n---\n\nPersona.\n");
-        let registry = UserPrimaryAgentRegistry::new();
-        let (agents, diagnostics) =
-            with_global_agents(global.path(), || registry.catalog(None).unwrap());
-        assert!(agents.iter().any(|agent| agent.id == "ok"));
-        assert!(!agents.iter().any(|agent| agent.id == "empty"));
-        assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].scope, "global");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinks_are_rejected() {
-        use std::os::unix::fs::symlink;
-        let global = tempdir().unwrap();
-        let dir = global.path().join("agents");
-        fs::create_dir_all(&dir).unwrap();
-        let outside = tempdir().unwrap();
-        let target = outside.path().join("evil.md");
-        fs::write(&target, "---\ndescription: x\n---\n\nEscape.\n").unwrap();
-        symlink(&target, dir.join("link.md")).unwrap();
-        let registry = UserPrimaryAgentRegistry::new();
-        let (agents, diagnostics) =
-            with_global_agents(global.path(), || registry.catalog(None).unwrap());
-        assert!(!agents.iter().any(|agent| agent.id == "link"));
-        assert!(diagnostics.iter().any(|d| d.path.ends_with("link.md")));
-    }
-
-    #[test]
-    fn oversized_files_are_rejected() {
-        let global = tempdir().unwrap();
-        let dir = global.path().join("agents");
-        let big = format!(
-            "---\ndescription: d\n---\n\n{}",
-            "x".repeat(MAX_PRIMARY_AGENT_BYTES)
-        );
-        write(&dir, "big.md", &big);
-        let registry = UserPrimaryAgentRegistry::new();
-        let (agents, diagnostics) =
-            with_global_agents(global.path(), || registry.catalog(None).unwrap());
-        assert!(!agents.iter().any(|agent| agent.id == "big"));
-        assert_eq!(diagnostics.len(), 1);
-    }
-
-    #[test]
-    fn resolve_prompt_falls_back_to_builtin() {
-        let registry = UserPrimaryAgentRegistry::new();
-        let prompt = with_global_agents(tempdir().unwrap().path(), || {
-            registry.resolve_prompt(Some("missing"), None).unwrap()
-        });
-        assert_eq!(prompt, BUILTIN_PRIMARY_AGENT_PROMPT);
-    }
-
-    #[test]
-    fn create_update_read_remove_round_trip() {
-        let global = tempdir().unwrap();
-        let registry = UserPrimaryAgentRegistry::new();
-        let created = with_global_agents(global.path(), || {
-            registry
-                .create(UserPrimaryAgentInput {
-                    name: Some("Scout".into()),
-                    description: Some("Finds things.".into()),
-                    prompt: Some("You scout.".into()),
-                    ..Default::default()
-                })
-                .unwrap()
-        });
-        assert_eq!(created.id, "scout");
-        assert_eq!(created.scope, "global");
-        let (record, body) = with_global_agents(global.path(), || {
-            registry.read("scout", None).unwrap().unwrap()
-        });
-        assert_eq!(record.prompt, "You scout.");
-        assert_eq!(body, "You scout.");
-        let updated = with_global_agents(global.path(), || {
-            registry
-                .update(
-                    "scout",
-                    UserPrimaryAgentInput {
-                        prompt: Some("You scout harder.".into()),
-                        ..Default::default()
-                    },
-                )
-                .unwrap()
-                .unwrap()
-        });
-        assert_eq!(updated.prompt, "You scout harder.");
-        let removed = with_global_agents(global.path(), || {
-            registry.remove("scout", Some("global"), None).unwrap()
-        });
-        assert!(removed);
-    }
-
-    #[test]
-    fn create_rejects_blank_prompt_and_duplicates() {
-        let global = tempdir().unwrap();
-        let registry = UserPrimaryAgentRegistry::new();
-        let blank = with_global_agents(global.path(), || {
-            registry.create(UserPrimaryAgentInput {
-                name: Some("blank".into()),
-                prompt: Some("   ".into()),
-                ..Default::default()
-            })
-        });
-        assert!(blank.is_err());
-        with_global_agents(global.path(), || {
-            registry
-                .create(UserPrimaryAgentInput {
-                    name: Some("dup".into()),
-                    prompt: Some("one".into()),
-                    ..Default::default()
-                })
-                .unwrap()
-        });
-        let dup = with_global_agents(global.path(), || {
-            registry.create(UserPrimaryAgentInput {
-                name: Some("dup".into()),
-                prompt: Some("two".into()),
-                ..Default::default()
-            })
-        });
-        assert!(dup.is_err());
+        let path = record.path.unwrap_or_default();
+        // A file that is already gone was not removed by this call; any other
+        // failure is a real error and must not be reported as success.
+        let removed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).with_context(|| format!("remove {path}")),
+        };
+        // The remembered references belonged to this definition; a leftover
+        // entry could re-attach to a different file that later takes the id.
+        let project = if record.scope == "project" {
+            project_path
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| path_project(Path::new(&path)).map(str::to_string))
+        } else {
+            None
+        };
+        if let Err(error) = self
+            .aliases
+            .forget(&record.scope, project.as_deref(), &record.id)
+        {
+            tracing::warn!(%error, id = %record.id, "primary agent alias metadata not cleared");
+        }
+        Ok(removed)
     }
 }

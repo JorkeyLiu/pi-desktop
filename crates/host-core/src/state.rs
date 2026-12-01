@@ -130,7 +130,7 @@ impl AppState {
         let mcp_servers = McpServerRegistry::new(data_dir);
         let user_skills = UserSkillRegistry::new(data_dir);
         let user_subagents = UserSubagentRegistry::new(data_dir);
-        let user_primary_agents = UserPrimaryAgentRegistry::new();
+        let user_primary_agents = UserPrimaryAgentRegistry::new(data_dir);
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             db,

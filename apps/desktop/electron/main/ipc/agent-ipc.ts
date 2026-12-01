@@ -19,6 +19,7 @@ import type { Logger } from "../logger";
 import type { PersistenceOutbox } from "../persistence-outbox";
 import type { ComposerCommandService } from "./composer-ipc";
 import type { IpcRegistrar } from "./types";
+import type { NativePiAgentPrompt } from "../runtime/primary-agent-launch";
 
 export type AgentIpcDependencies = {
   registrar: IpcRegistrar;
@@ -48,6 +49,16 @@ export type AgentIpcDependencies = {
   optionalWorkspaceRoot: () => Promise<string | null>;
   composerCommandService: Pick<ComposerCommandService, "buildComposerCommands">;
   loadComposerTemplatesCached: (root: string | null) => Promise<ComposerTemplate[]>;
+  /**
+   * Resolve the persona for a continued native (imported pi) session. A
+   * native session has no Desktop row, so the caller passes the configured
+   * default and the resolver answers with the global catalog's definition or
+   * the explicit builtin product prompt — persona only: additive
+   * `APPEND_SYSTEM.md` belongs to the host adapter, which resolves it from the
+   * session's validated cwd. Kept as a dependency so the prompt IPC path never
+   * reaches the filesystem or the pi SDK for a persona.
+   */
+  resolveNativeAgentPrompt: (configuredAgentId?: string) => Promise<NativePiAgentPrompt>;
 };
 
 /**
@@ -156,6 +167,7 @@ export function registerAgentIpc({
   optionalWorkspaceRoot,
   composerCommandService,
   loadComposerTemplatesCached,
+  resolveNativeAgentPrompt,
 }: AgentIpcDependencies): void {
   let host: HostProcess | null = null;
   let sidecar: AgentSidecar | null = null;
@@ -312,11 +324,31 @@ export function registerAgentIpc({
           errorCode: ErrorCodes.INVALID_ARGUMENT,
         });
       }
+      // A native session has no Desktop row, so there is no stored Agent
+      // identity and no product Agent selector: the configured default applies,
+      // resolved against the global catalog — its cwd is not a Desktop project
+      // and is never scanned as a local directory. Only the persona crosses
+      // this seam: the host adapter resolves additive `APPEND_SYSTEM.md` from
+      // the session's validated cwd with its own project-over-global order,
+      // so Desktop never supplies a global append value here.
+      if (!host) throw new Error("host unavailable");
+      const nativeSettings = await host
+        .call<{ defaultAgentId?: unknown; defaultMode?: unknown }>("settings.get")
+        .catch(() => undefined);
+      const configuredAgentId =
+        typeof nativeSettings?.defaultAgentId === "string"
+          ? nativeSettings.defaultAgentId
+          : typeof nativeSettings?.defaultMode === "string"
+            ? nativeSettings.defaultMode
+            : undefined;
+      const nativeAgent = await resolveNativeAgentPrompt(configuredAgentId);
       setNotificationViewingSessionId(req.sessionId);
       return sidecar.call("agent.prompt", {
         sessionId: req.sessionId,
         content: req.content,
         userMessageId: req.messageId,
+        agentId: nativeAgent.agentId,
+        primaryAgentPrompt: nativeAgent.primaryAgentPrompt,
       });
     }
     if (!host) throw new Error("host unavailable");

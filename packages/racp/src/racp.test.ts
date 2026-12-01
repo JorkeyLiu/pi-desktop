@@ -311,8 +311,12 @@ describe("RACP-WS remote-host profile", () => {
     await client.request("events/subscribe", { scope: "host" });
     const created = await client.request<{ session: { id: string; title: string; permissionMode: string } }>("session/create", { title: "Remote job", permissionMode: "accept-edits" });
     expect(created.session.permissionMode).toBe("accept-edits");
-    const configured = await client.request<{ session: { mode: string } }>("session/configure", { sessionId: created.session.id, mode: "plan" });
-    expect(configured.session.mode).toBe("plan");
+    const configured = await client.request<{ session: { agentId?: string; mode?: string } }>("session/configure", { sessionId: created.session.id, mode: "plan" });
+    // The deprecated input is still accepted: it fills the identity, legacy
+    // modes collapse onto the builtin persona, and the deprecated echo stays
+    // present in its own vocabulary for older clients.
+    expect(configured.session.agentId).toBe("agent");
+    expect(configured.session.mode).toBe("agent");
     const forked = await client.request<{ session: { id: string } }>("session/fork", { sessionId: created.session.id });
     expect(forked.session.id).toBe(`${created.session.id}-fork`);
     await client.request("session/rename", { sessionId: created.session.id, title: "Renamed" });
@@ -325,6 +329,44 @@ describe("RACP-WS remote-host profile", () => {
     await expect(client.request("session/get", { sessionId: "nope" })).rejects.toMatchObject({ code: "NOT_FOUND" });
   });
 
+  it("carries a custom primary Agent identity across create, configure, fork, get, and list", async () => {
+    const h = await harness();
+    const { client } = await h.connect(OWNER_TOKEN);
+    const created = await client.request<{ session: { id: string; agentId?: string; mode?: string } }>("session/create", {
+      title: "Custom",
+      agentId: "researcher",
+    });
+    expect(created.session.agentId).toBe("researcher");
+    // The deprecated echo stays present and keeps its legacy vocabulary.
+    expect(created.session.mode).toBe("agent");
+    // A configure that names no Agent keeps the stored identity, so a
+    // permission/model edit never moves the session onto another persona.
+    const configured = await client.request<{ session: { agentId?: string } }>("session/configure", {
+      sessionId: created.session.id,
+      permissionMode: "auto",
+    });
+    expect(configured.session.agentId).toBe("researcher");
+    const forked = await client.request<{ session: { agentId?: string } }>("session/fork", { sessionId: created.session.id });
+    expect(forked.session.agentId).toBe("researcher");
+    const fetched = await client.request<{ session: { agentId?: string; mode?: string } }>("session/get", { sessionId: created.session.id });
+    expect(fetched.session).toMatchObject({ agentId: "researcher", mode: "agent" });
+    const listed = await client.request<{ sessions: Array<{ id: string; agentId?: string }> }>("session/list", {});
+    expect(listed.sessions.find((session) => session.id === created.session.id)?.agentId).toBe("researcher");
+    // An explicit switch still moves the session.
+    const switched = await client.request<{ session: { agentId?: string } }>("session/configure", {
+      sessionId: created.session.id,
+      agentId: "coach",
+    });
+    expect(switched.session.agentId).toBe("coach");
+    // Legacy mode input keeps the same wire acceptance and collapses onto the
+    // builtin persona instead of failing.
+    const legacy = await client.request<{ session: { id: string; agentId?: string; mode?: string } }>("session/create", {
+      title: "Legacy",
+      mode: "plan",
+    });
+    expect(legacy.session.agentId).toBe("agent");
+    expect(legacy.session.mode).toBe("agent");
+  });
   it("queues a task-context rebuild and reports admission only", async () => {
     const h = await harness();
     const { client } = await h.connect(OWNER_TOKEN);

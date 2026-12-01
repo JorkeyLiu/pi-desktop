@@ -83,6 +83,33 @@ creation. Active calls are owned by their originating connection and cancelled
 when it closes. Arguments/results are bounded to 1 MiB; operations are not
 replayed. Install a matching Host bundle before using this new workflow.
 
+## Session primary Agent identity
+
+`session/create` and `session/configure` accept `agentId` — any catalog id, with
+`agent` naming the builtin persona. A create without it applies the Host's
+configured `defaultAgentId`, the same default Desktop's new-session path uses.
+A configure without it keeps the session's stored identity, so changing model,
+provider, thinking, or permission never moves a custom Agent back to the builtin.
+Fork copies the source identity; session summaries, `session/list`, `session/get`
+and queued turns all report the same `agentId`.
+
+The deprecated `mode` field is still accepted on input (`agent`/`plan`/`goal`)
+and still echoed on summaries so older clients keep parsing. Legacy modes collapse
+onto the builtin `agent` — plan/goal are not separate product modes — and the
+echo keeps its old vocabulary (`agent`/`plan`/`goal`) rather than carrying a
+catalog id. New clients read `agentId`.
+
+The persona is a user-owned Markdown definition resolved by Rust host-core from
+`~/.agents/agents/*.md` and `<project>/.agents/agents/*.md`; it is the only
+persona source, so a definition cannot be overridden by a second prompt store. At
+launch the headless resolver reads `primaryAgents.catalog`, resolves the stored
+id (canonical id first, then a catalog-listed alias), and always passes an
+explicit persona prompt to the sidecar. An unknown id or an unreadable catalog
+fails to the builtin persona with an explicit prompt; a definition with an empty
+prompt keeps its identity and uses the builtin text. `APPEND_SYSTEM.md`
+(`<workspace>/.pi/` over `~/.pi/agent/`) is appended as ordinary user
+instructions and never replaces the persona; `SYSTEM.md` is retired.
+
 ## Legacy remote-Agent provider import operational behavior
 
 The UI sends only IDs to Main. Main sends a version-1 payload over SSH stdin to

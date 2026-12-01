@@ -24,7 +24,6 @@ import {
   SessionManager,
   SettingsManager,
   createAgentSession,
-  hasTrustRequiringProjectResources,
   parseSessionEntries,
   type AgentSession,
   type AgentSessionEvent,
@@ -34,12 +33,21 @@ import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type {
   AgentEvent,
   AgentEventEnvelope,
+  PrimaryAgentId,
   SessionDetail,
   SessionSearchPage,
   SessionSummary,
   ThinkingLevel,
   UiMessage,
 } from "@pi-desktop/shared";
+import { normalizeAgentId } from "@pi-desktop/shared";
+import {
+  appendSystemPromptDirs,
+  loadAppendSystemPrompt,
+  type AppendSystemPromptDirs,
+} from "./append-system-prompt.js";
+import { DEFAULT_RUNTIME_SYSTEM_PROMPT } from "./mode-prompts.js";
+import { nativePiProjectTrustRequired } from "./native-pi-trust.js";
 import {
   NativePiSessionLease,
   guardNativePiSessionManager,
@@ -321,6 +329,90 @@ export function nativePiService(options: { agentDir?: string; sessionRoot?: stri
   return service;
 }
 
+/**
+ * Persona and additive instructions supplied for one native turn.
+ *
+ * Desktop resolves the primary Agent prompt and sends it with every prompt.
+ * A caller that supplies nothing still gets the builtin product persona. The
+ * additive layer is resolved here because which `APPEND_SYSTEM.md` applies
+ * depends on project trust, which only this adapter can check: pi's own
+ * precedence is a trusted `<cwd>/.pi/APPEND_SYSTEM.md`, otherwise the global
+ * `<agentDir>/APPEND_SYSTEM.md`. An explicit `appendSystemPrompt` is only a
+ * fallback for a caller that resolved its own additive layer and never
+ * shadows a trusted project file. `SYSTEM.md` is retired and never read.
+ */
+export type NativePiPromptPersona = {
+  agentId?: PrimaryAgentId;
+  primaryAgentPrompt?: string;
+  appendSystemPrompt?: string;
+};
+
+/** The persona a native session resource loader is bound to. */
+export type ResolvedNativePiPersona = {
+  agentId: PrimaryAgentId;
+  primaryAgentPrompt: string;
+  appendSystemPrompt?: string;
+};
+
+/** Where one native turn's persona and additive instructions come from. */
+type NativePiPersonaSources = {
+  cwd: string;
+  /** pi agent dir; its `APPEND_SYSTEM.md` is the global layer. */
+  agentDir: string;
+  /**
+   * False while the project is untrusted, so the project `.pi` layer is
+   * never offered to the file reader. The caller authorizes trust first.
+   */
+  projectAppendReadable: boolean;
+};
+
+/**
+ * pi's append discovery order, with the retired `SYSTEM.md` gone entirely:
+ * the trusted project layer wins over the global one, and an untrusted
+ * project layer is not offered to the reader at all.
+ */
+async function nativeAppendSystemPrompt(
+  sources: NativePiPersonaSources,
+): Promise<string | undefined> {
+  const dirs: AppendSystemPromptDirs = {
+    ...(sources.projectAppendReadable
+      ? { project: appendSystemPromptDirs(sources.cwd).project }
+      : {}),
+    global: sources.agentDir,
+  };
+  return loadAppendSystemPrompt(sources.cwd, dirs).catch(() => undefined);
+}
+
+/**
+ * Resolve one turn's persona and additive instructions. Only `APPEND_SYSTEM.md`
+ * is read, through the shared loader, so the Desktop and native entries
+ * cannot drift.
+ */
+async function resolveNativePiPersona(
+  sources: NativePiPersonaSources,
+  persona: NativePiPromptPersona | undefined,
+): Promise<ResolvedNativePiPersona> {
+  const fileAppend = (await nativeAppendSystemPrompt(sources))?.trim();
+  const append = fileAppend || persona?.appendSystemPrompt?.trim();
+  return {
+    agentId: normalizeAgentId(persona?.agentId),
+    primaryAgentPrompt:
+      persona?.primaryAgentPrompt?.trim() || DEFAULT_RUNTIME_SYSTEM_PROMPT,
+    ...(append ? { appendSystemPrompt: append } : {}),
+  };
+}
+
+/** True when a bound persona already matches the persona a prompt asks for. */
+function sameNativePiPersona(
+  current: ResolvedNativePiPersona,
+  next: ResolvedNativePiPersona,
+): boolean {
+  return (
+    current.agentId === next.agentId &&
+    current.primaryAgentPrompt === next.primaryAgentPrompt &&
+    (current.appendSystemPrompt ?? "") === (next.appendSystemPrompt ?? "")
+  );
+}
 class NativePiRuntime {
   private unsubscribe?: () => void;
   private turnId?: string;
@@ -334,6 +426,8 @@ class NativePiRuntime {
     private readonly session: AgentSession,
     private readonly lease: NativePiSessionLease,
     private readonly notify: NativePiRuntimeNotifier,
+    /** Persona and append source this session's resource loader is bound to. */
+    readonly persona: ResolvedNativePiPersona,
   ) {
     this.unsubscribe = session.subscribe((event) => this.onEvent(event));
   }
@@ -520,7 +614,6 @@ export class NativePiSessionService {
     }
     const modelRuntime = await this.modelRuntimeFactory().catch(() => undefined);
     this.modelRuntime = modelRuntime;
-    const trustStore = new ProjectTrustStore(this.agentDir);
     const summaries = await Promise.all(
       walkJsonl(root).map(async (candidate) => {
         try {
@@ -541,7 +634,7 @@ export class NativePiSessionService {
           const cwd = typeof header.cwd === "string" ? header.cwd : "";
           this.records.set(id, { id, path, nativeId: header.id, cwd });
           let reason = this.structuralReadOnlyReason(snap, header, cwd);
-          if (!reason && hasTrustRequiringProjectResources(cwd) && trustStore.get(cwd) !== true) {
+          if (!reason && !this.projectTrust(cwd).granted) {
             reason = "project-untrusted";
           }
           if (
@@ -714,7 +807,7 @@ export class NativePiSessionService {
     }));
     const context = manager.buildSessionContext();
     let reason = this.structuralReadOnlyReason(snap, header, record.cwd);
-    if (!reason && hasTrustRequiringProjectResources(record.cwd) && new ProjectTrustStore(this.agentDir).get(record.cwd) !== true) {
+    if (!reason && !this.projectTrust(record.cwd).granted) {
       reason = "project-untrusted";
     }
     if (!reason && (!context.model || !this.modelRuntime?.getModel(context.model.provider, context.model.modelId) ||
@@ -977,7 +1070,7 @@ export class NativePiSessionService {
     title: string,
   ): SessionDetail {
     let reason = this.structuralReadOnlyReason(snap, header, record.cwd);
-    if (!reason && hasTrustRequiringProjectResources(record.cwd) && new ProjectTrustStore(this.agentDir).get(record.cwd) !== true) {
+    if (!reason && !this.projectTrust(record.cwd).granted) {
       reason = "project-untrusted";
     }
     if (
@@ -1011,14 +1104,46 @@ export class NativePiSessionService {
     } as SessionDetail;
   }
 
-  async prompt(id: string, content: string, notify: NativePiRuntimeNotifier, userMessageId?: string): Promise<{ accepted: true; turnId: string }> {
+  async prompt(
+    id: string,
+    content: string,
+    notify: NativePiRuntimeNotifier,
+    userMessageId?: string,
+    persona?: NativePiPromptPersona,
+  ): Promise<{ accepted: true; turnId: string }> {
     let runtime = this.runtimes.get(id);
     if (runtime?.isRunning || this.opening.has(id)) {
       throw Object.assign(new Error("session already has an active turn"), { errorCode: "AGENT_BUSY" });
     }
+    // Authorize the project before anything touches it: the persona
+    // resolution below may read `.pi/APPEND_SYSTEM.md`, and a runtime must not
+    // be reused or opened for an untrusted project either. This keeps the
+    // refusal ahead of every project-local read and fails closed on a project
+    // whose trust was revoked while a runtime was still live.
+    const record = this.record(id);
+    const trust = this.projectTrust(record.cwd);
+    if (!trust.granted) {
+      throw Object.assign(new Error("Native Pi project resources are not trusted"), {
+        errorCode: "NATIVE_PI_PROJECT_UNTRUSTED",
+      });
+    }
+    // The persona and the additive instructions are bound to the session-owned
+    // resource loader, so a different Agent or a changed APPEND_SYSTEM.md has
+    // to rebind it. Recreating the session is safe at this point: the transcript
+    // is the native JSONL file (nothing in it is lost), and the busy guard above
+    // already refused a live turn.
+    const nextPersona = await resolveNativePiPersona(
+      { cwd: record.cwd, agentDir: this.agentDir, projectAppendReadable: trust.granted },
+      persona,
+    );
+    if (runtime && !sameNativePiPersona(runtime.persona, nextPersona)) {
+      runtime.dispose();
+      this.runtimes.delete(id);
+      runtime = undefined;
+    }
     if (!runtime) {
       this.opening.add(id);
-      try { runtime = await this.openRuntime(id, notify); }
+      try { runtime = await this.openRuntime(id, notify, nextPersona); }
       finally { this.opening.delete(id); }
     }
     const turnId = randomUUID();
@@ -1106,7 +1231,26 @@ export class NativePiSessionService {
     return undefined;
   }
 
-  private async openRuntime(id: string, notify: NativePiRuntimeNotifier): Promise<NativePiRuntime> {
+  /**
+   * One project's trust state. `required` mirrors pi's trust-gated resource
+   * list without the retired `SYSTEM.md`; `granted` is true when nothing is
+   * gated or an explicit acceptance is stored. Every caller that would read a
+   * project-local resource consults this, so the native adapter has one trust
+   * decision instead of four parallel computations.
+   */
+  private projectTrust(cwd: string): { required: boolean; granted: boolean } {
+    const required = nativePiProjectTrustRequired(cwd);
+    return {
+      required,
+      granted: !required || new ProjectTrustStore(this.agentDir).get(cwd) === true,
+    };
+  }
+
+  private async openRuntime(
+    id: string,
+    notify: NativePiRuntimeNotifier,
+    persona: ResolvedNativePiPersona,
+  ): Promise<NativePiRuntime> {
     const record = this.record(id);
     const snap = nativePiSnapshot(record.path);
     const entries = parseSessionEntries(snap.bytes.toString("utf8"));
@@ -1115,8 +1259,7 @@ export class NativePiSessionService {
     const structuralReason = this.structuralReadOnlyReason(snap, header, record.cwd);
     if (structuralReason) throw Object.assign(new Error(`Native Pi session is read-only: ${structuralReason}`), { errorCode: `NATIVE_PI_${structuralReason.toUpperCase().replaceAll("-", "_")}` });
 
-    const trustStore = new ProjectTrustStore(this.agentDir);
-    if (hasTrustRequiringProjectResources(record.cwd) && trustStore.get(record.cwd) !== true) {
+    if (!this.projectTrust(record.cwd).granted) {
       throw Object.assign(new Error("Native Pi project resources are not trusted"), { errorCode: "NATIVE_PI_PROJECT_UNTRUSTED" });
     }
     const contextManager = SessionManager.inMemory(record.cwd, undefined, entries);
@@ -1138,7 +1281,21 @@ export class NativePiSessionService {
       const manager = SessionManager.open(record.path);
       this.guardManagerWrites(manager, lease, (_message, entryId) => runtime?.rememberMessage(entryId));
       const settingsManager = SettingsManager.create(record.cwd, this.agentDir, { projectTrusted: true });
-      const resourceLoader = new DefaultResourceLoader({ cwd: record.cwd, agentDir: this.agentDir, settingsManager });
+      // Bind the persona and the append layer explicitly. A `systemPrompt`
+      // source makes pi skip its own `SYSTEM.md` discovery — the retired file
+      // is never read, not merely overridden — and an explicit append array,
+      // even an empty one, makes it skip `APPEND_SYSTEM.md` discovery so the
+      // shared loader's result is added exactly once. Both sources survive
+      // every later `reload()`, because the loader keeps them for its lifetime.
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: record.cwd,
+        agentDir: this.agentDir,
+        settingsManager,
+        systemPrompt: persona.primaryAgentPrompt,
+        appendSystemPrompt: persona.appendSystemPrompt
+          ? [persona.appendSystemPrompt]
+          : [],
+      });
       await resourceLoader.reload();
       const created = await createAgentSession({
         cwd: record.cwd,
@@ -1154,7 +1311,7 @@ export class NativePiSessionService {
       // The persistent manager has already parsed the complete native branch;
       // AgentSession owns all later appends to that same file.
       session = created.session;
-      runtime = new NativePiRuntime(id, session, lease, notify);
+      runtime = new NativePiRuntime(id, session, lease, notify, persona);
       const unsupported = async (): Promise<never> => {
         throw Object.assign(new Error("Native Pi session control is unsupported"), { errorCode: "NATIVE_PI_UNSUPPORTED" });
       };

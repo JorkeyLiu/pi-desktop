@@ -7,17 +7,28 @@ import test from "node:test";
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const { createSessionLaunchRuntime } = await import("../electron/main/runtime/session-launch.ts");
 
-// Issue #542: pi CLI's SYSTEM.md / APPEND_SYSTEM.md must be discovered at
-// launch with pi's precedence (project .pi/ over ~/.pi/agent/) and reach the
-// sidecar params that compose the system prompt. The global directory is the
-// developer's real ~/.pi/agent — the assertions are therefore relative to a
-// recorded baseline, never to an empty home, so leftover files on a dev
-// machine do not fail the suite.
-const workspace = mkdtempSync(join(tmpdir(), "pi-csp-ws-"));
+// User-owned instructions are additive only: `APPEND_SYSTEM.md` reaches the
+// launch as its own layer, while `SYSTEM.md` is retired and reaches nothing.
+// The persona comes from the primary Agent catalog, so the Host response is
+// modelled here instead of left to the resolver's failure path.
+//
+// Both layers are synthetic: `HOME` points at a temp directory, so the
+// developer's real `~/.pi/agent` is never read.
+const home = mkdtempSync(join(tmpdir(), "pi-append-home-"));
+const workspace = mkdtempSync(join(tmpdir(), "pi-append-ws-"));
+const priorHome = process.env.HOME;
+process.env.HOME = home;
 
 test.after(() => {
+  if (priorHome === undefined) delete process.env.HOME;
+  else process.env.HOME = priorHome;
+  rmSync(home, { recursive: true, force: true });
   rmSync(workspace, { recursive: true, force: true });
 });
+
+mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+writeFileSync(join(home, ".pi", "agent", "APPEND_SYSTEM.md"), "MARKER-APPEND-GLOBAL");
+writeFileSync(join(home, ".pi", "agent", "SYSTEM.md"), "MARKER-RETIRED-SYSTEM-GLOBAL");
 
 const shell = { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true };
 const provider = {
@@ -27,10 +38,11 @@ const provider = {
 };
 
 function launchRuntime() {
-  return createSessionLaunchRuntime({
+  const catalogCalls = [];
+  const runtime = createSessionLaunchRuntime({
     runtimeState: { host: {
       isAvailable: () => true,
-      call: async (method) => {
+      call: async (method, input) => {
         if (method === "commandShells.list") return { configuredId: "bash", effective: shell, fallback: false, choices: [shell] };
         if (method === "providers.list") return { providers: [provider] };
         if (method === "providers.getSecret") return {};
@@ -39,6 +51,21 @@ function launchRuntime() {
         if (method === "skills.active") return { skills: [] };
         if (method === "mcp.active") return { servers: [] };
         if (method === "project.memory.get") return {};
+        if (method === "primaryAgents.catalog") {
+          catalogCalls.push(input);
+          return {
+            agents: [
+              {
+                id: "custom-reviewer",
+                name: "Reviewer",
+                description: "Reviews code.",
+                prompt: "You are a meticulous reviewer.",
+                scope: "global",
+              },
+            ],
+            diagnostics: [],
+          };
+        }
         throw new Error(`Unexpected host call ${method}`);
       },
     } },
@@ -51,39 +78,45 @@ function launchRuntime() {
     effectiveSubagentModelConfig: () => ({}),
     normalizeThinkingLevel: () => "off",
   });
+  return { runtime, catalogCalls };
 }
 
 async function launchParams(runtime) {
   const launch = await runtime.resolveAgentRuntimeLaunch("session", {
     providerId: provider.id, modelId: "parent", projectPath: workspace,
-  }, {});
+  }, { defaultAgentId: "custom-reviewer" });
   return launch.sidecarParams;
 }
 
-// The global (~/.pi/agent) precedence and per-kind independence are covered
-// against injectable directories in packages/agent-runtime/src/custom-system-prompt.test.ts;
-// this suite covers the real user path through the launch: files on disk in
-// <workspace>/.pi reach sidecarParams and win per kind, and removing them
-// reverts to whatever the global layer provides.
-test("launch discovers project custom system prompt files (issue #542)", async () => {
-  const runtime = launchRuntime();
+test("launch reads the Agent catalog and carries APPEND_SYSTEM.md without SYSTEM.md", async () => {
+  const { runtime, catalogCalls } = launchRuntime();
 
-  // Baseline: no project files yet; may be undefined or the developer's real
-  // global files — both are valid starting points for the assertions below.
-  const baseline = (await launchParams(runtime)).customSystemPrompt;
+  // Only the global additive layer exists: it applies, the persona comes from
+  // the selected definition, and the catalog was actually asked.
+  const globalOnly = await launchParams(runtime);
+  assert.deepEqual(catalogCalls[0], { projectPath: workspace }, "the launch resolves the Agent catalog");
+  assert.equal(globalOnly.primaryAgentPrompt, "You are a meticulous reviewer.");
+  assert.equal(globalOnly.appendSystemPrompt, "MARKER-APPEND-GLOBAL");
 
-  // Project .pi/SYSTEM.md wins the replace kind over any global file.
+  // Project .pi/APPEND_SYSTEM.md wins the additive layer over the global file.
   mkdirSync(join(workspace, ".pi"), { recursive: true });
-  writeFileSync(join(workspace, ".pi", "SYSTEM.md"), "MARKER-PROJECT-PERSONA");
-  assert.equal((await launchParams(runtime)).customSystemPrompt?.replace, "MARKER-PROJECT-PERSONA");
-
-  // Project .pi/APPEND_SYSTEM.md wins the append kind independently.
   writeFileSync(join(workspace, ".pi", "APPEND_SYSTEM.md"), "MARKER-PROJECT-APPEND");
-  const both = (await launchParams(runtime)).customSystemPrompt;
-  assert.equal(both?.replace, "MARKER-PROJECT-PERSONA");
-  assert.equal(both?.append, "MARKER-PROJECT-APPEND");
+  const projectAppend = await launchParams(runtime);
+  assert.equal(projectAppend.appendSystemPrompt, "MARKER-PROJECT-APPEND");
 
-  // Deleting the project files reverts the launch to the global-only state.
+  // A project .pi/SYSTEM.md is retired: it reaches no launch parameter at any
+  // level, and the persona is untouched by it.
+  writeFileSync(join(workspace, ".pi", "SYSTEM.md"), "MARKER-RETIRED-SYSTEM-PROJECT");
+  const retired = await launchParams(runtime);
+  assert.equal(retired.appendSystemPrompt, "MARKER-PROJECT-APPEND");
+  assert.equal(retired.primaryAgentPrompt, "You are a meticulous reviewer.");
+  assert.equal("customSystemPrompt" in retired, false, "SYSTEM.md has no launch carrier");
+  assert.equal("systemPrompt" in retired, false, "SYSTEM.md has no launch carrier");
+  const serialized = JSON.stringify(retired);
+  assert.ok(!serialized.includes("MARKER-RETIRED-SYSTEM"), "SYSTEM.md never reaches a launch");
+
+  // Deleting the project files reverts to the global additive layer.
   rmSync(join(workspace, ".pi"), { recursive: true, force: true });
-  assert.deepEqual((await launchParams(runtime)).customSystemPrompt, baseline);
+  const backToGlobal = await launchParams(runtime);
+  assert.equal(backToGlobal.appendSystemPrompt, "MARKER-APPEND-GLOBAL");
 });

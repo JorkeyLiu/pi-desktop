@@ -148,15 +148,26 @@ test("queue remove/prioritize preserve the Desktop opaque host turnId contract",
 
 test("native prompt only dispatches sidecar and cannot create a host queue entry", async () => {
   const handlers = new Map();
-  const forbidden = () => assert.fail("native prompt reached Desktop host/queue");
-  const backend = new Proxy({}, { get: () => forbidden });
+  // The native branch reads settings only to learn the configured Agent; every
+  // other Host access (queue, session, turn) remains forbidden here.
+  const hostCalls = [];
+  const host = {
+    call: async (method) => {
+      hostCalls.push(method);
+      if (method === "settings.get") return {};
+      assert.fail("native prompt reached Desktop host/queue");
+    },
+  };
+  const forbidden = () => assert.fail("native prompt reached Desktop queue");
   const calls = [];
   registerAgentIpc({
     registrar: { handle: (channel, handler) => handlers.set(channel, handler) },
-    getHost: () => backend, getAgentHostBridge: () => backend, setNotificationViewingSessionId() {},
+    getHost: () => host, getAgentHostBridge: () => new Proxy({}, { get: forbidden }), setNotificationViewingSessionId() {},
     getSidecar: () => ({ call: async (...args) => { calls.push(args); return { accepted: true, turnId: "native-turn" }; } }),
+    resolveNativeAgentPrompt: async () => ({ agentId: "agent", primaryAgentPrompt: "persona" }),
   });
   await handlers.get(IPC.invoke.agentPrompt)({ sessionId: "native-pi:fixture", content: "prompt", messageId: "optimistic" });
+  assert.deepEqual(hostCalls, ["settings.get"], "only the persona settings read reaches the Host");
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], "agent.prompt");
   assert.equal(calls[0][1].userMessageId, "optimistic");

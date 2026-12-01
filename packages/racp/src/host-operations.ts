@@ -2,6 +2,7 @@ import type { Principal, SessionSummary } from "@pi-desktop/agent-host";
 import type {
   FsEntry,
   FsReadResult,
+  PrimaryAgentId,
   RacpProjectSummary,
   WorkspaceDiff,
   WorkspaceToolExecute, WorkspaceToolAbort, WorkspaceToolResult, CommandShellOption, WorkspaceFilesRequest,
@@ -17,6 +18,13 @@ import type {
 export type SessionCreateInput = {
   title?: string;
   projectId?: string;
+  /**
+   * Primary Agent identity for the new session. A Host with no explicit value
+   * applies its configured `defaultAgentId`, so every entrypoint opens the
+   * same Agent persona the user selected as default.
+   */
+  agentId?: PrimaryAgentId;
+  /** @deprecated Use `agentId`; legacy modes normalize onto the Agent identity. */
   mode?: "agent" | "plan" | "goal";
   providerId?: string;
   modelId?: string;
@@ -25,6 +33,13 @@ export type SessionCreateInput = {
 };
 
 export type SessionConfigureInput = {
+  /**
+   * Primary Agent identity to switch the session to. Absent keeps the session's
+   * current identity: model, provider, thinking, and permission changes never
+   * move a session off its custom Agent.
+   */
+  agentId?: PrimaryAgentId;
+  /** @deprecated Use `agentId`; legacy modes normalize onto the Agent identity. */
   mode?: "agent" | "plan" | "goal";
   providerId?: string;
   modelId?: string;

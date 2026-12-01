@@ -10,13 +10,16 @@ import { api } from "../../lib/api";
 import { useAppStore } from "../../stores/app-store";
 import { SettingsRow } from "../../features/settings/primitives";
 import { SettingsMenuSelect } from "./SettingsMenuSelect";
+import { primaryAgentErrorMessage } from "./primary-agent-errors";
 
 /**
- * Default primary Agent for new sessions (Settings > Chat). The catalog
- * covers builtin plus global definitions; a stored id that no longer resolves
- * (e.g. a removed project agent) is kept as an orphan option so the row
- * still shows the effective value. Writes sync the deprecated `defaultMode`
- * echo for older hosts.
+ * Default primary Agent for new sessions (Settings > Chat). The catalog here
+ * is explicitly the global one (`projectPath: null`): the default applies to
+ * every project, so the row lists builtin plus global definitions only and
+ * never inherits the open project's local ones. A stored id that no longer
+ * resolves (e.g. a removed project agent) is kept as an orphan option so the
+ * row still shows the effective value. Writes sync the deprecated
+ * `defaultMode` echo for older hosts.
  */
 export function DefaultAgentRow({
   settings,
@@ -32,22 +35,30 @@ export function DefaultAgentRow({
 
   useEffect(() => {
     let cancelled = false;
-    api
-      .primaryAgentCatalog({})
-      .then((catalog) => {
-        if (!cancelled) setAgents(catalog.agents ?? []);
-      })
-      .catch((error) => {
-        if (!cancelled) {
-          showToast(error instanceof Error ? error.message : String(error), {
-            variant: "error",
-          });
-        }
-      });
+    const load = () =>
+      api
+        .primaryAgentCatalog({ projectPath: null })
+        .then((catalog) => {
+          if (cancelled) return;
+          // Belt and braces: a host that answers with project rows anyway must
+          // not leak a project-only definition into a global default list.
+          setAgents(
+            (catalog.agents ?? []).filter(
+              (agent) => agent.scope === "builtin" || agent.scope === "global",
+            ),
+          );
+        })
+        .catch((error) => {
+          if (cancelled) return;
+          showToast(primaryAgentErrorMessage(error, t), { variant: "error" });
+        });
+    void load();
+    const offPrimaryAgentChanged = api.onPrimaryAgentChanged(() => void load());
     return () => {
       cancelled = true;
+      offPrimaryAgentChanged();
     };
-  }, [showToast]);
+  }, [showToast, t]);
 
   const current = normalizeAgentId(settings.defaultAgentId ?? settings.defaultMode);
   const options =

@@ -152,3 +152,134 @@ composer runtime controls the user already operates per turn.
    `07-plugins/09-plugin-command-palette.md`,
    `07-plugins/12-plugin-ipc-and-host-services.md`, `spec/README.md`,
    and the decisions log (D670).
+
+## Amendment (2026-11-30): identity, display header, and scope addressing
+
+This amendment refines decisions 2 and 4. The persona-only model is unchanged;
+the facts below were implied rather than stated, and the registry,
+launcher, picker, and Settings page all depend on them.
+
+1. **Identity comes from the file name, never from the display name.** A
+   definition's `id` is derived from the Markdown file stem it lives in
+   (`<scope-dir>/<id>.md`) when the file is adopted, and an edit never renames
+   it. Frontmatter `name` and `description` are display text only: a Chinese,
+   translated, shortened, or empty display name keeps the same file and id,
+   and the file name is the display-name fallback when frontmatter `name` is
+   missing or empty. A stem with no usable ASCII slug — Chinese and other
+   Unicode names, punctuation-only names — gets a stable `agent-<hash>`
+   handle derived from that stem instead of being dropped or transliterated.
+   An id supplied on create is honored or rejected, never rewritten, and a
+   value the grammar cannot express cannot escape the scope directory.
+   `plan`, `goal`, and `chat` stay reserved as identities because every
+   stored-reference boundary folds them onto the builtin `agent`; `agent`
+   itself is available, and a user file with that id overrides the builtin
+   persona — session launch reads the catalog for that id like any other.
+   Those three words are ordinary *display* text, though: a definition named
+   `Plan` is stored under a generated handle, a file stem that would only slug
+   to a reserved word is adopted the same way and reported as a diagnostic,
+   and an explicitly requested reserved id is refused instead. The display
+   name stays editable, and changing it never changes identity; the write
+   API refuses a payload that names an id other than the stored canonical id
+   or one of its aliases instead of performing a rename.
+2. **Only `name` and `description` are the document header.** The Markdown
+   body is the whole persona prompt. An edit rewrites those two header values
+   and the body, and leaves every other frontmatter line — unknown keys,
+   comments, ordering, quoting — exactly as the user wrote it; a `name` or
+   `description` stored as a block scalar is replaced together with its
+   continuation lines so none are orphaned.
+   The two header values are written as plain scalars when that text already
+   round-trips, and as a double-quoted scalar with `\` and `"` escaped when it
+   does not; the reader decodes a balanced quoted scalar exactly and otherwise
+   keeps the value the shared parser produced, so quotes at the edges of a
+   name or description survive a save. This is the document's own shallow
+   header format, not a general YAML serializer: only these two fields are
+   emitted, a bare block scalar indicator is rejected as a value, and no
+   nested map, sequence, or anchor is produced.
+3. **Scope is addressed explicitly.** Reads, writes, and deletes name the
+   scope they mean and, for project scope, its project path. An explicit
+   global request neither lists nor writes the open project's definitions;
+   an update carries the stored record's own scope, so a project definition is
+   never turned into a global file or the mirror case, and a same-id
+   definition in the other scope is left untouched. The default-agent row is a
+   global choice and lists builtin plus global definitions only.
+
+Legacy references stay addressable through two routes. A definition answers
+to the id an earlier build would have derived from its current frontmatter
+display name, so a stored session, scheduled task, or saved default that
+still carries that id keeps its persona. A display name is editable, and
+after the user renames it in Settings no scan can reconstruct the old id, so
+the registry also keeps one app-local compatibility file,
+`<data-dir>/agent-capabilities/primary-agent-aliases.json`. That file records
+which definition owns an address when this build creates one, and the
+unambiguous aliases that resolved to a definition at the moment it was written.
+That file is capped (256 entries, four remembered references per definition
+plus an ownership marker), written when a definition is created or edited,
+dropped when it is deleted, and bound to a digest of the exact document it
+was recorded against. It is host-internal metadata with no user-visible
+header field and is not a configuration surface: an absent or unreadable file
+costs aliases, never a persona. A canonical id outranks any alias in every
+scope; an alias whose digest no longer matches the file on disk, because the
+file was rewritten outside the app, stops applying instead of pointing at a
+different persona; and an address two definitions claim resolves to nothing
+rather than to whichever file was scanned first. A stored reference therefore
+falls back to the builtin persona instead of silently switching to another
+prompt.
+
+Evidence: `crates/host-core/src/user_primary_agents.rs` and
+`crates/host-core/src/user_primary_agents/{identity,scan,aliases,document}.rs`
+with their registry tests, `packages/shared/src/primary-agents.ts`,
+`apps/desktop/electron/main/runtime/primary-agent-launch.ts`,
+`04-ux/06-settings-ia.md`, `04-ux/08-component-spec.md` (§11),
+E2E-PRIMARY-AGENT-SETTINGS, and E2E-PRIMARY-AGENT-MENU.
+
+## Amendment (2026-11-30): persona layering, and SYSTEM.md retirement
+
+This amendment states the prompt layering the persona-only model implies. One
+persona, one resolution, one additive user layer:
+
+1. **The primary Agent is the only persona layer.** A launch composes the
+   selected definition's prompt at the head of the system prompt. The builtin
+   product prompt fills that same slot explicitly when the catalog has no
+   definition for the requested id — including the builtin id itself, which a
+   user definition may shadow — and never surfaces as an omission the runtime
+   reinterprets. `packages/shared/src/primary-agents.ts` owns the single
+   resolution function (`resolvePrimaryAgentFromCatalog`), so Desktop, the
+   headless Host, and the native imported-pi adapter resolve identity and
+   fallback the same way; a read failure or a deleted id yields the original
+   builtin prompt, not a blank one.
+2. **`SYSTEM.md` is retired across ADE.** Desktop session launches, headless
+   launches, and native imported pi sessions no longer discover, read, replace,
+   or fall back to `SYSTEM.md`. There is no compatibility switch and no
+   residual native exemption: the native adapter receives the resolved persona
+   and the additive text explicitly, so the upstream pi loader performs no
+   discovery of its own. A file left on disk by an earlier build is inert.
+3. **Platform operational rules always stay.** The persona slot owns the
+   voice only. Collaboration, search, the edit contract, shell guidance,
+   scratch mechanics, delegation steering, and skill instructions are composed
+   by the runtime after the persona and are not removable by a definition or a
+   context file.
+4. **`APPEND_SYSTEM.md` is additive and a separate layer.** It is discovered
+   once per launch at `<workspace>/.pi/APPEND_SYSTEM.md` (project, wins) and
+   `~/.pi/agent/APPEND_SYSTEM.md` (global), capped at 64 KiB, absent when
+   whitespace-only, and placed before the project instruction chain so the
+   user's own `AGENTS.md` keeps the last word. A change retires the runtime
+   through the reuse match; the file is not re-read per tool call.
+5. **The workspace instruction chain is unchanged.** `AGENTS.md`, project
+   instructions, and project memory keep their existing positions and
+   precedence; this amendment removes a persona source, not a workspace rule
+   source.
+
+Compatibility: a user who configured behavior only through `SYSTEM.md` must
+copy or import that text into a named primary Agent definition (Settings →
+Agent → Primary Agent, `~/.agents/agents/*.md`), where the persona is editable,
+stored, and visible. The app deletes or rewrites no user file, performs no
+automatic migration or clear, and does not imply the original file stays
+independently active: it simply has no effect.
+
+Evidence: `packages/shared/src/primary-agents.ts`,
+`packages/agent-runtime/src/append-system-prompt.ts` and the composition order
+in `packages/agent-runtime/src/runtime.ts` (`composeSystemPrompt`),
+`apps/desktop/electron/main/runtime/{primary-agent-launch,session-launch}.ts`,
+the native branch of `apps/desktop/electron/main/ipc/agent-ipc.ts`,
+`apps/desktop/test/{primary-agent-launch,custom-system-prompt-launch,native-pi-agent-prompt}.test.mjs`,
+and `03-runtime/02-agent-runtime.md` §7.

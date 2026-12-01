@@ -110,11 +110,16 @@ const controller: Principal = { subject: "phone", roles: ["controller"] };
 const approver: Principal = { subject: "reviewer", roles: ["approver"] };
 const viewer: Principal = { subject: "watcher", roles: ["viewer"] };
 
-function summary(id: string, permissionMode: SessionSummary["permissionMode"] = "ask"): SessionSummary {
+function summary(
+  id: string,
+  permissionMode: SessionSummary["permissionMode"] = "ask",
+  agentId: SessionSummary["agentId"] = "agent",
+): SessionSummary {
   return {
     id,
     title: `Session ${id}`,
     projectId: "proj",
+    agentId,
     mode: "agent",
     permissionMode,
     createdAt: "2026-09-10T00:00:00.000Z",

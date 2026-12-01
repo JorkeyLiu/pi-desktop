@@ -5,36 +5,34 @@
  * persona is the user-owned primary Agent prompt selected at launch. It
  * replaces only the product persona block: the runtime's operational rules
  * (tool guidance, collaboration, scratch and delegation mechanics) always
- * stay in the composed prompt. There are no mode branches.
+ * stay in the composed prompt. There are no mode branches and no file-based
+ * persona layer (`SYSTEM.md` is retired), so an absent or blank prompt means
+ * the original builtin product persona and nothing else.
  */
-export const DEFAULT_RUNTIME_SYSTEM_PROMPT =
-  "You are PI-Desktop, a coding agent. Answer in the user's language. Be concise, direct, and actionable.";
+import { BUILTIN_PRIMARY_AGENT_PROMPT } from "@pi-desktop/shared";
+
+/**
+ * The builtin product persona. Re-exported under its historical name for
+ * existing imports; the text itself lives once, in the shared constant every
+ * entry point (Desktop, headless CLI, native pi adapter) resolves.
+ */
+export const DEFAULT_RUNTIME_SYSTEM_PROMPT = BUILTIN_PRIMARY_AGENT_PROMPT;
 
 export type PrimaryAgentPromptOptions = {
   /**
-   * Resolved primary Agent persona for this session. The builtin default is
-   * {@link DEFAULT_RUNTIME_SYSTEM_PROMPT}; a user-owned Markdown file
-   * shadows it by id. Absent/blank falls back to the builtin.
+   * Resolved primary Agent persona for this session, already made explicit by
+   * the launcher. Absent/blank falls back to the builtin product persona.
    */
   primaryAgentPrompt?: string;
-  /**
-   * Append-only session additions (custom APPEND_SYSTEM.md, optional tools,
-   * project instructions, memory, resumable delegation state), already
-   * joined by the caller.
-   */
-  append?: string;
 };
 
 /**
- * Compose the persona replacement from a single selected primary Agent
- * prompt while preserving the common runtime/tool instructions carried by
- * `basePrompt`.
+ * Compose the persona block from a single selected primary Agent prompt while
+ * preserving the common runtime/tool instructions carried by `basePrompt`.
  */
 export function composePrimaryAgentSystemPrompt(
   options: PrimaryAgentPromptOptions = {},
   basePrompt = DEFAULT_RUNTIME_SYSTEM_PROMPT,
 ): string {
-  const persona = options.primaryAgentPrompt?.trim() || basePrompt.trim();
-  const append = options.append?.trim();
-  return [persona, append].filter(Boolean).join("\n\n");
+  return options.primaryAgentPrompt?.trim() || basePrompt.trim();
 }

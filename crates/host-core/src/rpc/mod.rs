@@ -11003,3 +11003,7 @@ mod update_settings_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "user_primary_agents_rpc_tests.rs"]
+mod user_primary_agents_rpc_tests;

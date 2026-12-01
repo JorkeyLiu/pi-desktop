@@ -165,9 +165,8 @@ export function SettingsPage() {
   // Arriving from the global search dialog: scroll to and flash the row
   // whose title matches the pending anchor key. This runs after the
   // destination reset and before paint, so a category change does not flash
-  // the top. Rows are located by their translated title so async tab content
-  // (providers, import) needs no per-row wiring; a short retry window covers
-  // late mounts.
+  // (providers, import, capability pages) needs no per-row wiring; a short
+  // retry window covers late mounts.
   useLayoutEffect(() => {
     if (!settingsAnchor) return;
     const target = t(settingsAnchor).trim();
@@ -175,8 +174,11 @@ export function SettingsPage() {
     let timer: number | undefined;
     const tryFind = (attempt: number) => {
       if (cancelled) return;
+      // Settings rows, card headings, and the section headings / scope group
+      // labels / notes that the capability pages (skills, MCP, subagents,
+      // primary agents) render outside their editor sheets.
       const titles = document.querySelectorAll<HTMLElement>(
-        ".settings-content .settings-row-title, .settings-content .settings-card-heading, .settings-content .about-update-title",
+        ".settings-content .settings-row-title, .settings-content .settings-card-heading, .settings-content .about-update-title, .settings-content .settings-subsection-title, .settings-content .agent-capability-group-label, .settings-content .agent-capability-empty-message, .settings-content .agent-capability-scope-note",
       );
       const match = [...titles].find(
         (node) => node.textContent?.trim() === target,
@@ -185,6 +187,8 @@ export function SettingsPage() {
         const row =
           match.closest<HTMLElement>(".settings-row") ??
           match.closest<HTMLElement>(".settings-card-block") ??
+          match.closest<HTMLElement>(".agent-capability-group") ??
+          match.closest<HTMLElement>(".agent-capability-empty") ??
           match;
         row.scrollIntoView({ block: "center" });
         row.classList.add("settings-anchor-flash");

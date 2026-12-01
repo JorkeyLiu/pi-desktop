@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { PrimaryAgentCatalog, PrimaryAgentDefinition } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
@@ -26,14 +26,26 @@ import {
   emptyPrimaryAgentDraft,
   type PrimaryAgentDraft,
 } from "./PrimaryAgentEditorSheet";
+import { primaryAgentErrorMessage } from "./primary-agent-errors";
 import { IconBot, IconFolderOpen, IconPencil, IconPlus, IconTrash } from "../icons";
 import { TooltipButton } from "../ui";
 
 const EMPTY_CATALOG: PrimaryAgentCatalog = { agents: [], diagnostics: [] };
 
+/**
+ * One open create/edit session.
+ *
+ * The destination and the project are captured when the sheet opens, not read
+ * from page state when it saves: a project switch mid-edit must never retarget
+ * the write at the newly selected project. `editing.scope` supplies the stored
+ * record's scope, `projectPath` the project that owns it (null for a global
+ * record), and `token` retires an async read whose context is gone.
+ */
 type EditorState = {
   draft: PrimaryAgentDraft;
   editing: PrimaryAgentDefinition | null;
+  projectPath: string | null;
+  token: number;
 };
 
 function agentLabel(agent: PrimaryAgentDefinition): string {
@@ -64,13 +76,25 @@ export function AgentPrimaryAgentsPage() {
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [saving, setSaving] = useState(false);
   const { armed, setArmed } = useArmedDelete();
+  /** Monotonic guard: only the latest open-editor read may populate the sheet. */
+  const readToken = useRef(0);
 
   const projectAvailable = selectedProjectPath !== null;
 
+  const reportError = useCallback(
+    (error: unknown) => {
+      showToast(primaryAgentErrorMessage(error, t), { variant: "error" });
+    },
+    [showToast, t],
+  );
+
   const fetchCatalog = useCallback(async (): Promise<PrimaryAgentCatalog> => {
-    const catalog = await api.primaryAgentCatalog(
-      selectedProjectPath ? { projectPath: selectedProjectPath } : {},
-    );
+    // The picker's selection states the scope: `projectPath: null` asks for
+    // builtin + global even when this window has a project open. An omitted
+    // key would silently resolve against the active workspace root instead.
+    const catalog = await api.primaryAgentCatalog({
+      projectPath: selectedProjectPath ?? null,
+    });
     return { agents: catalog.agents ?? [], diagnostics: catalog.diagnostics ?? [] };
   }, [selectedProjectPath]);
 
@@ -79,9 +103,12 @@ export function AgentPrimaryAgentsPage() {
     loading,
     refreshing,
     reload: load,
-  } = useHostCollection(fetchCatalog, EMPTY_CATALOG, (error) =>
-    showToast(error instanceof Error ? error.message : String(error), { variant: "error" }),
-  );
+  } = useHostCollection(fetchCatalog, EMPTY_CATALOG, reportError);
+
+  // Definitions change from other surfaces too (composer picker, another
+  // settings window); that catalog event refreshes this list without making
+  // unrelated capability pages refetch.
+  useEffect(() => api.onPrimaryAgentChanged(() => void load()), [load]);
 
   const visible = useMemo(
     () =>
@@ -103,98 +130,122 @@ export function AgentPrimaryAgentsPage() {
     [options, selectedProjectPath],
   );
 
-  const openCreate = () =>
+  const openCreate = () => {
+    const projectPath = projectAvailable ? selectedProjectPath : null;
     setEditor({
-      draft: emptyPrimaryAgentDraft(projectAvailable ? "project" : "global"),
+      draft: emptyPrimaryAgentDraft(projectPath ? "project" : "global"),
       editing: null,
+      projectPath,
+      token: ++readToken.current,
     });
+  };
 
   const openEdit = async (agent: PrimaryAgentDefinition) => {
+    const projectPath = agent.scope === "project" ? selectedProjectPath : null;
+    const token = ++readToken.current;
     setBusyId(agent.id);
     try {
-      const result = await api.readPrimaryAgent(
-        agent.id,
-        agent.scope === "project" && selectedProjectPath
-          ? { projectPath: selectedProjectPath }
-          : {},
-      );
+      const result = await api.readPrimaryAgent(agent.id, {
+        projectPath,
+      });
+      // The project or the sheet changed while the read was in flight: this
+      // answer no longer belongs to the current editing context.
+      if (token !== readToken.current) return;
+      if (!result.agent) {
+        showToast(t("primaryAgent.errorNotFound"), { variant: "error" });
+        await load();
+        return;
+      }
       setEditor({
-        draft: draftFromPrimaryAgent(result.agent ?? agent),
-        editing: result.agent ?? agent,
+        draft: draftFromPrimaryAgent(result.agent),
+        editing: result.agent,
+        projectPath,
+        token,
       });
     } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+      if (token === readToken.current) reportError(error);
     } finally {
-      setBusyId(null);
+      if (token === readToken.current) setBusyId(null);
     }
   };
 
   const save = async () => {
     if (!editor) return;
-    const { draft, editing } = editor;
+    const { draft, editing, projectPath } = editor;
     const payload = {
       name: draft.name.trim(),
       description: draft.description.trim(),
       prompt: draft.prompt,
     };
+    // The stored record keeps its scope; only create chooses one.
+    const scope: "global" | "project" = editing
+      ? editing.scope === "project"
+        ? "project"
+        : "global"
+      : draft.scope;
+    if (scope === "project" && !projectPath) {
+      showToast(t("primaryAgent.errorProjectRequired"), { variant: "error" });
+      return;
+    }
     setSaving(true);
     try {
-      if (editing) {
-        await api.updatePrimaryAgent(editing.id, {
-          ...payload,
-          ...(editing.scope === "project" && selectedProjectPath
-            ? { projectPath: selectedProjectPath }
-            : {}),
-        });
-        showToast(t("primaryAgent.saved", { name: payload.name }), { variant: "success" });
-      } else {
-        if (draft.scope === "project" && !selectedProjectPath) return;
-        await api.createPrimaryAgent({
-          ...payload,
-          scope: draft.scope,
-          ...(draft.scope === "project" && selectedProjectPath
-            ? { projectPath: selectedProjectPath }
-            : {}),
-        });
-        showToast(t("primaryAgent.created", { name: payload.name }), { variant: "success" });
+      const result = editing
+        ? await api.updatePrimaryAgent(editing.id, { ...payload, scope, projectPath })
+        : await api.createPrimaryAgent({ ...payload, scope, projectPath });
+      // A null record means the host wrote nothing (the definition moved or
+      // disappeared): that is a failure, never a success toast.
+      if (!result.agent) {
+        showToast(t("primaryAgent.errorNotFound"), { variant: "error" });
+        await load();
+        return;
       }
+      showToast(
+        editing
+          ? t("primaryAgent.saved", { name: payload.name })
+          : t("primaryAgent.created", { name: payload.name }),
+        { variant: "success" },
+      );
       await load();
       setEditor(null);
     } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+      reportError(error);
     } finally {
       setSaving(false);
     }
   };
 
   const reveal = async (agent: PrimaryAgentDefinition) => {
+    const projectPath = agent.scope === "project" ? selectedProjectPath : null;
     try {
       await api.revealPrimaryAgent(agent.id, {
-        ...(agent.scope === "project" ? { scope: "project" as const } : { scope: "global" as const }),
-        ...(agent.scope === "project" && selectedProjectPath
-          ? { projectPath: selectedProjectPath }
-          : {}),
+        scope: agent.scope === "project" ? "project" : "global",
+        projectPath,
       });
     } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+      reportError(error);
     }
   };
 
   const remove = async (agent: PrimaryAgentDefinition) => {
+    const projectPath = agent.scope === "project" ? selectedProjectPath : null;
     setBusyId(agent.id);
     try {
-      await api.removePrimaryAgent(agent.id, {
-        ...(agent.scope === "project" ? { scope: "project" as const } : { scope: "global" as const }),
-        ...(agent.scope === "project" && selectedProjectPath
-          ? { projectPath: selectedProjectPath }
-          : {}),
+      const result = await api.removePrimaryAgent(agent.id, {
+        scope: agent.scope === "project" ? "project" : "global",
+        projectPath,
       });
       await load();
+      // The host reports a file it could not delete, or one that was already
+      // gone, through `ok`: that must not be announced as a deleted row.
+      if (!result.ok) {
+        showToast(t("primaryAgent.errorNotFound"), { variant: "error" });
+        return;
+      }
       showToast(t("settings.capabilityDeleted", { name: agentLabel(agent) }), {
         variant: "success",
       });
     } catch (error) {
-      showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+      reportError(error);
     } finally {
       setBusyId(null);
       setArmed(null);
@@ -309,6 +360,9 @@ export function AgentPrimaryAgentsPage() {
               value={selectedProjectPath}
               options={options}
               label={t("primaryAgent.projectPicker")}
+              // The open sheet captured its project: switching it here could
+              // only confuse which project the sheet would write to.
+              disabled={editor !== null}
               onChange={setSelectedProjectPath}
             />
           }
@@ -382,7 +436,10 @@ export function AgentPrimaryAgentsPage() {
           saving={saving}
           projectAvailable={projectAvailable}
           onClose={() => {
-            if (!saving) setEditor(null);
+            if (!saving) {
+              readToken.current += 1;
+              setEditor(null);
+            }
           }}
           onSave={() => void save()}
         />
