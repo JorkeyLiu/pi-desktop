@@ -4,13 +4,13 @@ import {
   catalogs,
   en,
   flattenCatalog,
+  isAppLocale,
   listedLocales,
+  resolveAppLanguage,
+  resolveAppLanguageSetting,
   resolveLocale,
   supportedLocales,
   zhCN,
-  zhTW,
-  ko,
-  ptBR,
 } from "../src/index.ts";
 
 function placeholders(value) {
@@ -246,73 +246,83 @@ test("import, project, and temporary-session copy is catalog-backed", () => {
   }
 });
 
-test("locale resolution maps variants onto shipped catalogs and falls back to English", () => {
+test("locale resolution folds every tag into the shipped pair", () => {
+  // Chinese in any script or region reads Simplified Chinese.
   assert.equal(resolveLocale("zh-CN"), "zh-CN");
-  assert.equal(resolveLocale("zh-TW"), "zh-TW");
-  assert.equal(resolveLocale("zh-Hant"), "zh-TW");
-  assert.equal(resolveLocale("zh_Hant_TW"), "zh-TW");
-  assert.equal(resolveLocale("zh-HK"), "zh-TW");
+  assert.equal(resolveLocale("zh-TW"), "zh-CN");
+  assert.equal(resolveLocale("zh-Hant"), "zh-CN");
+  assert.equal(resolveLocale("zh_Hant_TW"), "zh-CN");
+  assert.equal(resolveLocale("zh-HK"), "zh-CN");
+  assert.equal(resolveLocale("zh-MO"), "zh-CN");
   assert.equal(resolveLocale("zh"), "zh-CN");
+  // Every other language reads English.
+  assert.equal(resolveLocale("en"), "en");
   assert.equal(resolveLocale("en-US"), "en");
-  assert.equal(resolveLocale("tr"), "tr");
-  assert.equal(resolveLocale("tr-TR"), "tr");
-  assert.equal(resolveLocale("tr_TR"), "tr");
-  assert.equal(resolveLocale("es-MX"), "es");
-  assert.equal(resolveLocale("fr-CA"), "fr");
-  assert.equal(resolveLocale("de-DE"), "de");
-  assert.equal(resolveLocale("ko"), "ko");
-  assert.equal(resolveLocale("ko-KR"), "ko");
-  assert.equal(resolveLocale("ko_KR"), "ko");
-  assert.equal(resolveLocale("pt"), "pt-BR");
-  assert.equal(resolveLocale("pt-BR"), "pt-BR");
-  assert.equal(resolveLocale("pt_BR"), "pt-BR");
-  assert.equal(resolveLocale("pt-PT"), "pt-BR");
+  assert.equal(resolveLocale("tr"), "en");
+  assert.equal(resolveLocale("tr-TR"), "en");
+  assert.equal(resolveLocale("es-MX"), "en");
+  assert.equal(resolveLocale("fr-CA"), "en");
+  assert.equal(resolveLocale("de-DE"), "en");
+  assert.equal(resolveLocale("ko-KR"), "en");
+  assert.equal(resolveLocale("pt-BR"), "en");
+  assert.equal(resolveLocale("ja-JP"), "en");
+  assert.equal(resolveLocale(""), "en");
   assert.equal(resolveLocale(), "en");
 });
 
-test("the locale registry lists English first, then other locales by English name", () => {
+test("a stored language setting keeps its reading whatever the OS locale is", () => {
+  // A shipped choice is itself.
+  assert.equal(resolveAppLanguage("en", "zh-CN"), "en");
+  assert.equal(resolveAppLanguage("zh-CN", "en-US"), "zh-CN");
+  // Traditional Chinese reads Simplified Chinese, not the OS locale.
+  assert.equal(resolveAppLanguage("zh-TW", "en-US"), "zh-CN");
+  assert.equal(resolveAppLanguage("zh-Hant", "en-US"), "zh-CN");
+  // A language the shell stopped shipping reads English, not the OS locale.
+  assert.equal(resolveAppLanguage("tr", "zh-CN"), "en");
+  assert.equal(resolveAppLanguage("de", "zh-CN"), "en");
+  assert.equal(resolveAppLanguage("pt-BR", "zh-CN"), "en");
+  assert.equal(resolveAppLanguage("ko-KR", "zh-CN"), "en");
+  // auto, absent, and values the shell never wrote follow the OS locale.
+  assert.equal(resolveAppLanguage("auto", "zh-Hant-TW"), "zh-CN");
+  assert.equal(resolveAppLanguage(undefined, "de-DE"), "en");
+  assert.equal(resolveAppLanguage(null, "zh-CN"), "zh-CN");
+  assert.equal(resolveAppLanguage("xx-YY", "zh-CN"), "zh-CN");
+});
+
+test("the settings picker selection is always a value the registry can resolve", () => {
+  assert.equal(resolveAppLanguageSetting("en"), "en");
+  assert.equal(resolveAppLanguageSetting("zh-CN"), "zh-CN");
+  assert.equal(resolveAppLanguageSetting("zh-TW"), "zh-CN");
+  assert.equal(resolveAppLanguageSetting("zh-Hant"), "zh-CN");
+  assert.equal(resolveAppLanguageSetting("tr"), "en");
+  assert.equal(resolveAppLanguageSetting("auto"), "auto");
+  assert.equal(resolveAppLanguageSetting(undefined), "auto");
+  assert.equal(resolveAppLanguageSetting(""), "auto");
+  assert.equal(resolveAppLanguageSetting("xx-YY"), "auto");
+  for (const stored of ["en", "zh-CN", "zh-TW", "tr", "auto", "", "xx-YY"]) {
+    const selected = resolveAppLanguageSetting(stored);
+    assert.ok(selected === "auto" || isAppLocale(selected), stored);
+  }
+});
+
+test("the locale registry ships English and Simplified Chinese only", () => {
   assert.deepEqual(
     supportedLocales.map((locale) => locale.id),
-    ["en", "zh-CN", "zh-TW", "de", "es", "tr", "fr", "ko", "pt-BR"],
+    ["en", "zh-CN"],
   );
   assert.deepEqual(
     listedLocales().map((locale) => locale.id),
-    ["en", "zh-CN", "zh-TW", "fr", "de", "ko", "pt-BR", "es", "tr"],
+    ["en", "zh-CN"],
   );
-  assert.equal(localeInfoNative("de"), "Deutsch");
-  assert.equal(localeInfoNative("es"), "Español");
-  assert.equal(localeInfoNative("fr"), "Français");
-  assert.equal(localeInfoNative("tr"), "Türkçe");
-  assert.equal(localeInfoNative("ko"), "한국어");
-  assert.equal(localeInfoNative("pt-BR"), "Português (Brasil)");
-  assert.equal(english["settings.languageSearchPlaceholder"], "Search languages…");
-  assert.equal(english["settings.themeSearchPlaceholder"], "Search themes…");
-  assert.equal(english["settings.languageAutoDesc"], "Currently {{state}}");
-  const turkish = flattenCatalog(catalogs.tr);
-  const traditional = flattenCatalog(zhTW);
-  assert.equal(turkish["settings.language"], "Dil");
-  assert.equal(turkish["settings.languageAuto"], "Sistem dilini kullan");
-  assert.equal(turkish["settings.languageSearchPlaceholder"], "Dil ara…");
-  assert.notEqual(turkish["app.tagline"], english["app.tagline"]);
-  assert.equal(traditional["settings.language"], "語言");
-  assert.equal(traditional["settings.languageAuto"], "跟隨系統");
-  assert.equal(traditional["nav.projects"], "專案");
-  assert.equal(traditional["nav.temporarySessions"], "臨時對話");
-  assert.match(traditional["app.tagline"], /程式設計/);
-  assert.equal(flattenCatalog(catalogs.es)["settings.language"], "Idioma");
-  assert.equal(flattenCatalog(catalogs.fr)["settings.language"], "Langue");
-  assert.equal(flattenCatalog(catalogs.de)["settings.language"], "Sprache");
-  assert.equal(flattenCatalog(ko)["settings.language"], "언어");
-  assert.equal(flattenCatalog(ko)["settings.languageAuto"], "시스템 언어 사용");
-  assert.equal(flattenCatalog(ko)["nav.projects"], "프로젝트");
-  assert.equal(flattenCatalog(ko)["nav.temporarySessions"], "임시 대화");
-  assert.notEqual(flattenCatalog(ko)["app.tagline"], english["app.tagline"]);
-  const brazilian = flattenCatalog(catalogs["pt-BR"]);
-  assert.equal(brazilian["settings.language"], "Idioma");
-  assert.equal(brazilian["settings.languageAuto"], "Usar idioma do sistema");
-  assert.equal(brazilian["nav.projects"], "Projetos");
-  assert.equal(brazilian["nav.temporarySessions"], "Conversas temporárias");
-  assert.notEqual(brazilian["app.tagline"], english["app.tagline"]);
+  assert.deepEqual(Object.keys(catalogs).sort(), ["en", "zh-CN"]);
+  assert.equal(localeInfoNative("en"), "English");
+  assert.equal(localeInfoNative("zh-CN"), "简体中文");
+  const chinese = flattenCatalog(zhCN);
+  assert.equal(chinese["settings.language"], "语言");
+  assert.equal(chinese["settings.languageAuto"], "跟随系统");
+  assert.equal(chinese["nav.projects"], "项目");
+  assert.equal(chinese["nav.temporarySessions"], "临时对话");
+  assert.notEqual(chinese["app.tagline"], english["app.tagline"]);
 });
 
 function localeInfoNative(id) {
@@ -376,27 +386,13 @@ test("primary Agent definition notices describe adopted files instead of skipped
   );
 
   const chinese = flattenCatalog(zhCN);
-  const traditional = flattenCatalog(zhTW);
   assert.equal(chinese["primaryAgent.diagnosticsNote"], "{{count}} 条智能体定义提示");
   assert.equal(
     chinese["primaryAgent.diagnosticsNote_other"],
     "{{count}} 条智能体定义提示，请查看列出的文件",
   );
-  assert.equal(traditional["primaryAgent.diagnosticsNote"], "{{count}} 則智慧體定義提示");
-  assert.equal(
-    traditional["primaryAgent.diagnosticsNote_other"],
-    "{{count}} 則智慧體定義提示，請查看列出的檔案",
-  );
   for (const key of keys) {
     assert.match(chinese[key], /提示/);
     assert.doesNotMatch(chinese[key], /跳过/);
-    assert.match(traditional[key], /提示/);
-    assert.doesNotMatch(traditional[key], /跳過/);
-  }
-
-  // The remaining catalogs carry the English wording for this block.
-  for (const id of ["de", "es", "fr", "ko", "pt-BR", "tr"]) {
-    const flat = flattenCatalog(catalogs[id]);
-    for (const key of keys) assert.equal(flat[key], english[key], `${id}: ${key}`);
   }
 });

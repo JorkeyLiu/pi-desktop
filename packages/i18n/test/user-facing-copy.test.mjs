@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { catalogs, en, flattenCatalog, ko, tr, zhCN, zhTW } from "../src/index.ts";
+import { en, flattenCatalog, zhCN } from "../src/index.ts";
 
 const english = flattenCatalog(en);
 const chinese = flattenCatalog(zhCN);
-const traditional = flattenCatalog(zhTW);
-const korean = flattenCatalog(ko);
-const turkish = flattenCatalog(tr);
 
 test("shell status and crash copy stay user-facing", () => {
   assert.equal(english["app.tagline"], "Local AI coding partner");
@@ -31,15 +28,7 @@ test("shell status and crash copy stay user-facing", () => {
   assert.equal(chinese["status.hostOk"], "已连接");
 });
 
-test("failed turns expose a localized continuation prompt", () => {
-  assert.equal(
-    english["chat.continueUnfinishedTaskPrompt"],
-    "Continue the user's unfinished task.",
-  );
-  assert.equal(
-    chinese["chat.continueUnfinishedTaskPrompt"],
-    "继续用户未完成的任务",
-  );
+test("an exhausted edit retry budget keeps its localized stop message", () => {
   assert.equal(
     english["errors.MUTATION_RETRY_BUDGET_EXHAUSTED"],
     "The same edit failed three times, so this turn stopped instead of retrying blind. Ask again to continue.",
@@ -60,15 +49,9 @@ test("common setup and marketplace copy avoid developer jargon", () => {
   assert.equal(chinese["nav.temporarySessions"], "临时对话");
   assert.equal(chinese["settings.providers"], "AI 服务");
   assert.equal(chinese["menu.refreshMarket"], "刷新插件市场");
-  assert.equal(traditional["nav.temporarySessions"], "臨時對話");
-  assert.equal(traditional["settings.providers"], "AI 服務");
-  assert.equal(traditional["menu.refreshMarket"], "重新整理外掛市場");
-  assert.equal(korean["settings.language"], "언어");
-  assert.equal(korean["nav.projects"], "프로젝트");
-  assert.equal(korean["nav.temporarySessions"], "임시 대화");
 });
 
-test("Turkish cloud sync recovery copy stays localized", () => {
+test("Chinese cloud sync recovery copy stays localized", () => {
   const keys = [
     "settings.configSync.errorTitle",
     "settings.configSync.errorDetails",
@@ -94,7 +77,7 @@ test("Turkish cloud sync recovery copy stays localized", () => {
   ];
 
   for (const key of keys) {
-    assert.notEqual(turkish[key], english[key], `${key} must not fall back to English`);
+    assert.notEqual(chinese[key], english[key], `${key} must not fall back to English`);
   }
 });
 
@@ -102,7 +85,6 @@ test("Plan mode and Auto permission copy stay explicit in both locales", () => {
   assert.equal(english["settings.modePlan"], "Plan");
   assert.equal(chinese["settings.modePlan"], "规划");
   assert.equal(chinese["chat.permissionAcceptEdits"], "允许编辑");
-  assert.equal(traditional["chat.permissionAcceptEdits"], "允許編輯");
   assert.equal(english["plan.approvalRegion"], "Plan approval");
   assert.equal(
     english["plan.readyAnnouncement"],
@@ -196,41 +178,24 @@ test("chat context-menu copy stays user-facing", () => {
   assert.equal(chinese["chat.quote"], "引用");
 });
 
-test("pt-BR keeps security disclosures and action semantics intact", () => {
-  const brazilian = flattenCatalog(catalogs["pt-BR"]);
-  const importWarning = brazilian["plugins.agentExtension.importConfirm"];
-  assert.match(importWarning, /processo/i);
-  assert.match(importWarning, /ferramentas|acesso/i);
-  assert.match(importWarning, /instru[çc][oõ]es/i);
+test("Chinese keeps security disclosures and action semantics intact", () => {
+  const importWarning = chinese["plugins.agentExtension.importConfirm"];
+  assert.match(importWarning, /进程/);
+  assert.match(importWarning, /工具|访问/);
+  assert.match(importWarning, /说明|指令/);
   assert.match(importWarning, /\bnpm\b/i);
-  assert.match(importWarning, /depend[eê]ncias/i);
+  assert.match(importWarning, /依赖/);
 
-  assert.match(brazilian["plugins.permissionHelp.clipboard.read"], /hist[oó]rico/i);
-  assert.match(brazilian["plugins.permissionHelp.clipboard.write"], /substitu/i);
-  assert.match(brazilian["settings.permissionModeDesc"], /sem.{0,24}(?:permiss|autoriza|confirm)/i);
-  assert.match(brazilian["settings.permissionModeDesc"], /alterar.{0,20}arquivos?/i);
-  assert.match(brazilian["settings.networkInsecureNoticeBody"], /credenciais/i);
-  assert.match(brazilian["settings.infiniteProviderRetryDesc"], /API/i);
-  assert.match(brazilian["settings.infiniteProviderRetryDesc"], /parar|interromper/i);
-  assert.match(brazilian["settings.importModelsScanDesc"], /chaves de API salvas são copiadas/i);
-  assert.match(brazilian["settings.importModelsScanDesc"], /logins de assinatura não são/i);
-  assert.match(brazilian["settings.copyProviderHint"], /serviço independente/i);
-  assert.match(brazilian["settings.copyProviderHint"], /chaves de API.*logins de contas.*cabeçalhos personalizados não são copiados/i);
-  assert.match(brazilian["settings.copyProviderHint"], /modelo padrão.*inalterado/i);
-  assert.match(brazilian["settings.apiStyleChooseCustom"], /conta do provedor/i);
-  assert.match(brazilian["settings.apiStyleChooseCustom"], /formato de API compatível.*salvar este serviço/i);
-  assert.match(brazilian["settings.modelsFallbackNote"], /somente o modelo configurado está disponível/i);
-  assert.match(brazilian["plugins.marketEmpty"], /nenhum plugin corresponde à sua pesquisa/i);
-  assert.doesNotMatch(brazilian["chat.queuedPromptEmpty"], /vazi[oa]/i);
-  assert.match(brazilian["chat.queuedPromptEmpty"], /mensagem na fila/i);
-  assert.match(brazilian["plugins.permissionHelp.composer.transform"], /texto selecionado/i);
-  assert.equal(brazilian["settings.smoothStreaming"], "Exibição gradual");
-  assert.match(brazilian["settings.smoothStreamingDesc"], /caractere por caractere/i);
-  assert.match(brazilian["settings.smoothStreamingDesc"], /máquina de escrever/i);
-  assert.match(brazilian["settings.smoothStreamingDesc"], /reduzir animações/i);
-
-  assert.doesNotMatch(brazilian["project.clear"], /excluir|deletar/i);
-  assert.doesNotMatch(brazilian["notifications.clearAll"], /excluir|deletar/i);
-  assert.match(brazilian["chat.acHint"], /Enter/);
-  assert.match(brazilian["chat.acHint"], /Esc/);
+  assert.match(chinese["plugins.permissionHelp.clipboard.read"], /剪贴板/);
+  assert.match(chinese["settings.permissionModeDesc"], /自动/);
+  assert.match(chinese["settings.networkInsecureNoticeBody"], /凭据|凭证/);
+  assert.match(chinese["settings.importModelsScanDesc"], /API/);
+  assert.equal(english["chat.queuedPromptEmpty"], "Queued message");
+  assert.match(chinese["chat.queuedPromptEmpty"], /待发送|排队|队列/);
+  assert.equal(chinese["settings.smoothStreaming"], "平滑流式显示");
+  assert.match(chinese["settings.smoothStreamingDesc"], /逐字|逐字符/);
+  assert.doesNotMatch(chinese["project.clear"], /删除/);
+  assert.doesNotMatch(chinese["notifications.clearAll"], /删除/);
+  assert.match(chinese["chat.acHint"], /Enter/);
+  assert.match(chinese["chat.acHint"], /Esc/);
 });

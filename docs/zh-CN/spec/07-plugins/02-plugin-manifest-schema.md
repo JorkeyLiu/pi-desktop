@@ -97,9 +97,10 @@ locale 声明。扩展页、插件启动器和市场（从 catalog 条目读取�
 
 规则：
 
-1. `en` 与 `zh-CN` 是契约 locale。所有中文壳 locale（`zh`、`zh-CN`、`zh-Hans`、
-   `zh-SG`）读 `zh-CN`，其余读 `en`。插件不必为其他已发布壳 locale 提供翻译，
-   因此 `zh-TW` 读英文，而不是拿半份 `zh-CN` 猜测（ADR 0182）。
+1. `en` 与 `zh-CN` 是契约 locale，也是仅有的两个已发布外壳 locale。所有中文操作系统
+   语言都归一化为 `zh-CN` 外壳 locale —— 包括 `zh-TW`、`zh-Hant`、`zh-HK` 和
+   `zh-MO` —— 因此读取 `zh-CN`；其余读 `en`。插件不必再提供任何其他语言的翻译，
+   外部插件的 locale 块也不会被剪除（ADR 0345）。
 2. 插件仓库的校验器要求两个 locale 与三个字段齐全，但宿主是宽容的：缺 locale、
    缺字段或空字符串会按字段依次回退到另一个契约 locale，再回退到作者扁平的
    `name` / `description`。

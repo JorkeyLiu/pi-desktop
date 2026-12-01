@@ -113,20 +113,13 @@ test("plugin content is offset below the strict 46px host drag band", () => {
   assert.match(preloadSource, /isDevelopmentPanel/);
   assert.match(preloadSource, /safe-area-hint/);
   assert.match(preloadSource, /顶部 46px 为拖拽区/);
-  assert.match(preloadSource, /外掛面板視窗控制項/);
-  assert.match(preloadSource, /頂部 46px 為拖曳區/);
-  assert.match(preloadSource, /플러그인 패널 창 컨트롤/);
-  assert.match(preloadSource, /상단 46px는 드래그 전용/);
-  assert.match(preloadSource, /locale\.startsWith\("ko"\)/);
-  assert.match(preloadSource, /locale\.startsWith\("tr"\)/);
-  assert.match(preloadSource, /locale\.startsWith\("de"\)/);
-  assert.match(preloadSource, /locale\.startsWith\("es"\)/);
-  assert.match(preloadSource, /locale\.startsWith\("fr"\)/);
-  assert.match(preloadSource, /locale\.startsWith\("pt"\)/);
-  assert.match(preloadSource, /Controles de janela do painel do plugin/);
-  assert.match(preloadSource, /os 46px superiores são apenas para arrastar/);
-  assert.match(preloadSource, /locale === "zh-tw"/);
-  assert.match(preloadSource, /locale === "zh-hant"/);
+  // Plugin panel chrome ships the same two languages as the shell: any Chinese
+  // tag reads Simplified Chinese and every other tag reads English.
+  assert.match(preloadSource, /locale === "zh" \|\| locale\.startsWith\("zh-"\)/);
+  assert.match(preloadSource, /Plugin panel window controls/);
+  for (const retired of ["ko", "tr", "de", "es", "fr", "pt", "zh-tw", "zh-hant"]) {
+    assert.doesNotMatch(preloadSource, new RegExp(`locale\\.startsWith\\("${retired}"\\)`), retired);
+  }
   assert.match(preloadSource, /--pi-plugin-panel-theme=/);
   assert.match(preloadSource, /PLUGIN_PANEL_LOCALE_ARGUMENT_PREFIX/);
   assert.match(preloadSource, /function chromeLabels\(input = panelLocale\(\)\)/);

@@ -87,8 +87,9 @@ Windows 可执行文件和原生窗口图标中使用 `build/icon.ico`。渲染�
 - `Resources/app.asar` — Electron Main、preload、渲染器输出以及仅
   运行时解析的生产模块。 Renderer 库已存在
   在 Vite 输出中，并且不会再次复制为原始包树。
-- Chromium 语言环境包适用于英语、简体中文、繁体中文和土耳其语。产品目录
-  保持捆绑状态，独立于 Chromium 区域设置。
+- 两个已发布外壳语言的 Chromium 语言环境包：英语和简体中文。产品目录
+  保持捆绑状态，独立于 Chromium 区域设置，打包集合跟随已发布语言注册表
+  （ADR 0345）。
 - 应用程序图标 `build/icon.icns` 和 `build/icon.ico`（源自规范
   `build/icon_1024.png`，由 `scripts/make-icon.py` 生成）。
 
@@ -108,7 +109,7 @@ Windows 可执行文件和原生窗口图标中使用 `build/icon.ico`。渲染�
 |---|---|
 | `apps/desktop/resources/models.dev/api.json` | 打标签前从 https://models.dev/api.json 刷新；发布工作流按该快照原样打包 |
 | `packages/shared/src/changelog-en.ts` | 英文条目按最新优先排列（事实来源，ADR 0009） |
-| `packages/shared/src/changelog-zh-CN.ts`、`changelog-zh-TW.ts`、`changelog-tr.ts`、`changelog-de.ts`、`changelog-es.ts`、`changelog-fr.ts`、`changelog-ko.ts`、`changelog-pt-BR.ts` | 版本集合与亮点条数与英文一致；新增的已发货语言还需在 `packages/shared/src/changelog.ts` 注册 |
+| `packages/shared/src/changelog-zh-CN.ts` | 版本集合与亮点条数与英文一致；两个已发布目录是仅有的更新日志表，新增的已发布语言还需在 `packages/shared/src/changelog.ts` 注册 |
 | `packages/shared/src/changelog.test.ts` | 该版本加入最新优先清单的首位 |
 | `package.json`、`apps/*/package.json`、`packages/*/package.json`、`docs/package.json` | 版本号一致（`docs` 是第三个工作区根，不在 `apps`/`packages` 之下） |
 | `Cargo.toml` 的 `[workspace.package]`、`Cargo.lock` 的 `host-core` | 版本号一致 |
@@ -123,9 +124,9 @@ Windows 可执行文件和原生窗口图标中使用 `build/icon.ico`。渲染�
    不要把单行压缩 JSON 的 diff 当成“文件不存在”。
 2. 在 `node scripts/release.mjs <version>` / `git tag` **之前**编辑
    `packages/shared/src/changelog-en.ts`：
-   - 在 `en` 和每个已发货产品语言下各添加**最新优先**的条目（`zh-CN` / `zh-TW`
-     位于 `changelog-zh-CN.ts` / `changelog-zh-TW.ts`；其余语言目录是同级的
-     `packages/shared/src/changelog-*.ts` 文件）。
+   - 在 `en` 和每个已发布产品语言下各添加**最新优先**的条目（`zh-CN`
+     位于 `changelog-zh-CN.ts`；两个已发布目录是仅有的
+     `packages/shared/src/changelog-*.ts` 表）。
    - 稳定版使用相同的 `version` 字符串（semver，**不带**前导 `v`，与
      `apps/desktop` / `APP_VERSION` 一致）。
    - 可选的 ISO `date`（`YYYY-MM-DD`）。
@@ -397,7 +398,7 @@ framework/runtime、区域设置和未打包的本机大小。将它们与
 ASAR 中的树
 - 所需的第三方许可和通知文件保留在 ASAR 中或
   `Resources/licenses` 当其非运行时包树被修剪时
-- 仅配置的英语、简体中文、繁体中文和土耳其语 Chromium 语言环境包
+- 仅配置的英语和简体中文 Chromium 语言环境包
 
 第一个经过审核的优化包建立了平台基线。保留
 针对每个平台进行测量，而不是将一项预算应用于不同的平台

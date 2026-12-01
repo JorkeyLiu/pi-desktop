@@ -215,10 +215,10 @@ Each ADR includes:
 | 0179 | Import model configuration from local agent stores | Accepted |
 | 0180 | Custom global UI type scale | Accepted |
 | 0181 | Main-owned picker capabilities | Accepted |
-| 0182 | Traditional Chinese shell locale | Accepted (amends 0160) |
-| 0183 | P0 international shell locales | Accepted (amends 0160 / 0182) |
+| 0182 | Traditional Chinese shell locale | Accepted (amends 0160; superseded in part by 0345) |
+| 0183 | P0 international shell locales | Accepted (amends 0160 / 0182; superseded in part by 0345) |
 | 0184 | Dock the context usage inspector in the composer toolbar | Accepted (amends 0047 / 0103) |
-| 0185 | Korean shell locale | Accepted (amends 0160 / 0183) |
+| 0185 | Korean shell locale | Accepted (amends 0160 / 0183; superseded in part by 0345) |
 | 0186 | Summarize First-Turn Session Titles with a Main-Owned One-Shot | Superseded by 0323 |
 | 0187 | Focus-Aware Native Task Notifications | Accepted (amends 0107 / D117) |
 | 0188 | Preserve distinct credentials during model configuration import | Accepted (amends 0179 / D342) |
@@ -346,7 +346,7 @@ Each ADR includes:
 | 0303 | [A skill package carries resources far above the document cap](0303-skill-package-resource-limits.md) | Accepted for implementation (amends ADR 0300) |
 | 0304 | [Trust the network endpoints the user enters themselves](0304-user-supplied-endpoint-trust.md) | Accepted for implementation (amends ADR 0243 / 0245 / 0247; follows ADR 0142 / 0257 / 0300) |
 | 0305 | [Keep scheduled-task execution settings task-owned](0305-scheduled-task-execution-settings.md) | Accepted for implementation (amends scheduled-desktop-automations) |
-| 0306 | [Brazilian Portuguese (pt-BR) shell locale](0306-portuguese-brazil-shell-locale.md) | Accepted (amends ADR 0160 / 0183 / 0185) |
+| 0306 | [Brazilian Portuguese (pt-BR) shell locale](0306-portuguese-brazil-shell-locale.md) | Accepted (amends ADR 0160 / 0183 / 0185; superseded in part by 0345) |
 | 0307 | [Sync the API-key service catalog with pi-ai's built-in providers](0307-pi-ai-api-key-provider-sync.md) | Accepted (amends ADR 0012 / 0020 / 0116 / 0155) |
 | 0308 | [Remove the Pull Requests destination and listing tool](0308-remove-pull-requests-destination.md) | Accepted |
 | 0309 | [Remove bundled macOS first-launch guidance](0309-remove-macos-first-launch-artifacts.md) | Accepted (D634; amends D457 / ADR 0296) |
@@ -387,3 +387,4 @@ Each ADR includes:
 
 | local-agent-remote-workspace-tools | [Local Agent and model requests for remote workspaces](local-agent-remote-workspace-tools.md) | Accepted for implementation |
 | 0344 | [A manual task-flow rebuild reprojects the transcript instead of summarizing it](0344-task-flow-context-rebuild.md) | Accepted (amended by D672: undo rebuild and a compaction-bounded baseline; extends the ADR 0106 catalog and leaves ADR 0030 / 0049 / 0064 / 0302 behavior unchanged) |
+| 0345 | [English and Simplified Chinese shell locales](0345-bilingual-shell-locales.md) | Accepted (D674; supersedes the shipped-locale clauses of 0182 / 0183 / 0185 / 0306) |

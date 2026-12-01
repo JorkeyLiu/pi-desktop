@@ -29,6 +29,7 @@ import {
   type UpdatePreference,
   type UpdateState,
 } from "@pi-desktop/shared";
+import { resolveLocale } from "@pi-desktop/i18n";
 import type { Logger } from "./logger";
 import { parseAllowedExternalUrl } from "./safe-open-external";
 import {
@@ -269,7 +270,9 @@ export class AppUpdaterController {
   /** Localized product notes for a discovered version, if catalogued. */
   private notesFor(version: string | undefined): string | undefined {
     if (!version) return undefined;
-    return formatChangelogNotes(version, this.getLocale());
+    // A stored locale the shell no longer ships still reads the catalog it
+    // effectively shows, so release notes follow the UI language.
+    return formatChangelogNotes(version, resolveLocale(this.getLocale()));
   }
 
   private ensureSettingsLoaded(): Promise<void> {

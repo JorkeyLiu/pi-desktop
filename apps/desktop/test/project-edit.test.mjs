@@ -13,7 +13,6 @@ const [
   ipcSource,
   enSource,
   zhSource,
-  trSource,
 ] =
   await Promise.all([
     read("../src/components/Sidebar.tsx"),
@@ -25,7 +24,6 @@ const [
     read("../electron/main/ipc/workspace-ipc.ts"),
     read("../../../packages/i18n/src/locales/en/index.ts"),
     read("../../../packages/i18n/src/locales/zh-CN/index.ts"),
-    read("../../../packages/i18n/src/locales/tr/index.ts"),
   ]);
 
 test("project rows expose an edit action in both project surfaces", () => {
@@ -84,7 +82,7 @@ test("project group update is available through the host RPC and preload API", (
   assert.match(ipcSource, /\.\.\.\(safePrimary \? \{ primary: safePrimary \} : \{\}\)/);
 });
 
-for (const [locale, source] of [["en", enSource], ["zh-CN", zhSource], ["tr", trSource]]) {
+for (const [locale, source] of [["en", enSource], ["zh-CN", zhSource]]) {
   test(`project edit labels are present in ${locale}`, () => {
     for (const key of [
       "edit",

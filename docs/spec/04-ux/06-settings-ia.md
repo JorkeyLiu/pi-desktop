@@ -144,10 +144,14 @@ behavior), so the app sidebar, chat shell, and work panel stay behind it:
     sizes to the current label, capped by the settings control column, and
     shows the current native name, or Match system. The menu pins Auto at the
     top with the detected language inline (e.g. "Currently 简体中文"), then
-    lists every shipped locale with its native name (endonym, never translated)
-    and English name for search and sort. Selection updates `settings.language`.
-    Adding a locale is a catalog plus a registry row; the picker does not
-    hard-code the option list.
+    lists the shipped locales — English and 简体中文 — by native name (endonym,
+    never translated) with English names for search and sort. Selection updates
+    `settings.language`. The picker does not hard-code the option list; adding a
+    locale is a catalog plus a registry row. A stored selection for a locale
+    that is no longer shipped is presented as its effective language, never as
+    a phantom option: `zh-TW` shows 简体中文 and `tr` / `de` / `es` / `fr` /
+    `ko` / `pt-BR` show English, with the stored value left untouched
+    (ADR 0345).
   - **Font**: a searchable picker row (trigger shows the current family rendered
     in that face) offering the System default and installed system families
     enumerated by Electron main; the app ships no fonts of its own (ADR 0298),
@@ -168,8 +172,10 @@ behavior), so the app sidebar, chat shell, and work panel stay behind it:
     In/Out/Reset stays independent. The UI never asks for a px value
     (D343 / ADR 0180)
   - **Auto language detection** resolves the OS locale through the main process
-    (`app.getLocale()`) rather than the renderer's `navigator.language`, and the
-    Auto option shows the detected language inline (e.g. "Currently 简体中文")
+    (`app.getLocale()`) rather than the renderer's `navigator.language`; every
+    Chinese tag — including `zh-TW`, `zh-Hant`, `zh-HK`, and `zh-MO` — resolves
+    to 简体中文 and every other tag to English. The Auto option shows the
+    detected language inline (e.g. "Currently 简体中文").
   - native select triggers and their opened option lists use the active theme's
     readable foreground/background pairing on macOS, Windows, and Linux; the
     shared native-select contract applies to every app surface
@@ -875,8 +881,8 @@ ownership:
 
 - The 子代理 / Subagent view opens with an **Execution management** section
   (zh-CN 运行管理), whose heading is the section's only heading: it holds two
-  program-owned rows — check subagent progress (zh-CN 主动检查子代理,
-  zh-TW 主動檢查子代理) and self-handoff (zh-CN 子代理自交接) — each a
+  program-owned rows — check subagent progress (zh-CN 主动检查子代理) and
+  self-handoff (zh-CN 子代理自交接) — each a
   full-width shaded row with its feature name as the row's left label and the
   controls on the right, stacked at every width, above the Available subagents
   section (search, create, and the Built-in / Global groups). Both rows use the
@@ -903,8 +909,8 @@ ownership:
   both rows, in the same order (context size, tool calls, elapsed runtime, off —
   from the shared `settings.subagentSelfHandoffKind*` copy), and the units are
   shared too. The
-  context trigger is labelled as a context size/count (zh-CN 上下文数,
-  zh-TW 上下文數) and edited in the literal unit `k tokens`; the time trigger is
+  context trigger is labelled as a context size/count (English Context size,
+  zh-CN 上下文数) and edited in the literal unit `k tokens`; the time trigger is
   edited in `minutes` while the wake section keeps persisting seconds.
 - Check subagent progress is the persistent program-owned `AppSettings.subagentWakeup`
   (`{ kind: "time" | "tool-calls" | "context-tokens" | "off", value?: number }`,

@@ -1,8 +1,7 @@
 import i18n from "i18next";
 import {
   flattenCatalog,
-  isAppLocale,
-  resolveLocale,
+  resolveAppLanguage as resolveStoredLanguage,
   type AppLocale,
 } from "@pi-desktop/i18n/locale-info";
 import type { AppSettings } from "@pi-desktop/shared";
@@ -18,20 +17,23 @@ export type AppLanguageSetting = NonNullable<AppSettings["language"]>;
  * `app.getLocale()` exposed synchronously by the preload bridge.
  */
 export function resolveOsLocale(): string {
-  return (
-    window.piDesktop?.locale ||
-    navigator.language ||
-    (navigator as { userLanguage?: string }).userLanguage ||
-    "en-US"
-  );
+  const bridged =
+    typeof window === "undefined" ? undefined : window.piDesktop?.locale;
+  const navigatorLocale =
+    typeof navigator === "undefined"
+      ? undefined
+      : navigator.language ||
+        (navigator as { userLanguage?: string }).userLanguage;
+  return bridged || navigatorLocale || "en-US";
 }
 
-/** Concrete locale for a stored language setting; `auto`/absent follows the OS. */
-export function resolveAppLanguage(
-  language: AppSettings["language"],
-): AppLocale {
-  if (language && language !== "auto" && isAppLocale(language)) return language;
-  return resolveLocale(resolveOsLocale());
+/**
+ * Concrete locale for a stored language setting. `auto`/absent follows the OS
+ * locale; a stored locale the shell no longer ships keeps the registry's
+ * deterministic reading instead of falling back to the OS.
+ */
+export function resolveAppLanguage(language: AppSettings["language"]): AppLocale {
+  return resolveStoredLanguage(language, resolveOsLocale());
 }
 
 let languageRequest = 0;

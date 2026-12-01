@@ -3503,8 +3503,8 @@ validation still needed.
   until the destination commits, the only wait affordance is the thin progress
   track, nothing is dimmed, and prompt submission stays inert until the visible
   pane is the active session, so a prompt cannot reach the session being left.
-  In zh-CN/zh-TW, the Composer permission menu renders the Accept edits option
-  as `允许编辑` / `允許編輯` and keeps it on one line.
+  In English and zh-CN, the Composer permission menu renders the Accept edits
+  option as `Accept edits` / `允许编辑` and keeps it on one line.
 - **Specs linked**: `04-ux/08-component-spec.md` (§11),
   `04-ux/09-interaction-patterns.md` (§5A), ADR 0137
 - **Acceptance**: C (new project/session composer)
@@ -4396,9 +4396,11 @@ validation still needed.
 
 #### E2E-091: Appearance card selects searchable theme and language pickers
 
-- **Preconditions**: App running on macOS; the harness can exercise English,
-  Simplified Chinese, Traditional Chinese, Turkish, German, Spanish, French,
-  Korean, and Brazilian Portuguese system locales.
+- **Preconditions**: App running on macOS; the harness can exercise an English
+  system locale, Chinese system locales (`zh-CN`, `zh-TW`, `zh-Hant`, `zh-HK`,
+  `zh-MO`), and non-Chinese system locales (for example German, Turkish, and
+  Brazilian Portuguese). A profile copy carrying stored `AppSettings.language`
+  values from the previous locale set (`zh-TW`, `de`) is available.
 - **Steps**:
   1) Open Settings → General.
   2) In the Appearance card, open the Theme picker. Confirm System, Light, and
@@ -4406,33 +4408,54 @@ validation still needed.
      and the UI switches to dark.
   3) Select Light and confirm the UI switches to light.
   4) In the Language row, open the searchable picker. Confirm Auto is pinned
-     at the top with the detected native name and that English, 简体中文,
-     繁體中文, Türkçe, Deutsch, Español, Français, 한국어, and Português (Brasil)
-     are listed by native name. With Simplified Chinese selected as the OS
-     locale, selecting Auto applies Simplified Chinese; with Traditional Chinese
-     selected, Auto applies Traditional Chinese; with Brazilian Portuguese
-     selected, Auto applies pt-BR.
-  5) Select English, 简体中文, 繁體中文, Türkçe, Deutsch, Español, Français,
-     한국어, and Português (Brasil) in turn and confirm shell chrome switches
-     to each locale without a reload. Confirm `zh-Hant` and `zh-HK` resolve to
-     繁體中文, `de-DE` to Deutsch, `es-MX` to Español, `fr-CA` to Français,
-     `ko-KR` to 한국어, and `pt`, `pt-BR`, `pt_BR`, and `pt-PT` to pt-BR.
-  6) Type a native name or English name into the language search and confirm
-     unmatched locales disappear. Type a theme name into the theme search and
+     at the top with the detected native name and that exactly English and
+     简体中文 are listed by native name. With Simplified Chinese as the OS
+     locale, selecting Auto applies Simplified Chinese; with `zh-TW`,
+     `zh-Hant`, `zh-HK`, or `zh-MO`, Auto applies Simplified Chinese too; with
+     German, Turkish, or Brazilian Portuguese, Auto applies English.
+  5) Select English and 简体中文 in turn and confirm shell chrome switches to
+     each locale without a reload, including application-menu and window-control
+     labels.
+  6) Change the OS locale while `settings.language` holds an explicit old
+     value: a stored `zh-TW` reads Simplified Chinese, a stored `de`, `es`,
+     `fr`, `ko`, `pt-BR`, or `tr` reads English regardless of the OS locale, the
+     picker shows that effective language instead of a removed option, and the
+     stored value is not rewritten.
+  7) Type a native name or English name into the language search and confirm
+     unmatched options disappear. Type a theme name into the theme search and
      confirm unmatched options disappear.
 - **Expected**: Theme and Language are searchable picker rows (not a card grid
   and not a native select); each closed trigger sizes to the current label,
   capped by the settings control column, without overflowing the row. Theme lists System, Light, and Dark,
-  then any plugin themes after a divider. Auto resolves the OS locale through
-  the main process (`app.getLocale()`), passes it safely through the sandboxed
-  preload bridge, and reflects the detected native name inline in the menu;
-  zh-TW, Turkish, German, Spanish, French, Korean, and Brazilian Portuguese
-  are complete shell catalogs, including release-note copy; switching options
-  updates the live UI without a reload.
+  then any plugin themes after a divider. Language lists Auto, English, and
+  简体中文 only, so no removed language is offered. Auto resolves the OS locale
+  through the main process (`app.getLocale()`), passes it safely through the
+  sandboxed preload bridge, and reflects the detected native name inline in the
+  menu; every Chinese tag resolves to the Simplified Chinese catalog and every
+  other tag to English, and both shipped catalogs are complete, including
+  release-note copy. Old stored ids stay readable without a migration, and
+  switching options updates the live UI without a reload.
 - **Specs linked**: `04-ux/06-settings-ia.md`, `04-ux/02-i18n-english-first.md`
 - **Acceptance**: A (core shell), H (localization)
 - **Milestone**: M4
-- **Status**: Partially automated in `scripts/e2e-settings-scroll.mjs` for pt-BR picker selection and live copy; the full locale list and OS Auto-resolution matrix remain documented.
+- **Status**: Partially automated. `pnpm test:e2e:language`
+  (`scripts/e2e-language-selection.mjs`) boots isolated Electron with a
+  temporary profile and exercises the production settings store and save
+  path, the i18n bootstrap, and the real language row, stubbing only the
+  preload/host boundary: restored stored preferences (`zh-TW` reads
+  Simplified Chinese, `tr` reads English) and live picker selections
+  (English, and Auto with a `zh-Hant-TW` OS locale resolving Simplified
+  Chinese) are covered. Built shell boot is covered separately by
+  `pnpm test:e2e:boot`. Not automated: the full real-host matrix for every
+  language tag, live application-menu and window-control labels, language
+  and theme search filtering, the theme picker steps, and a packaged profile
+  carrying old settings. `pnpm test:e2e:settings-scroll`
+  (`scripts/e2e-settings-scroll.mjs`) covers the bilingual picker inside the
+  mounted Settings plate: Simplified Chinese is chosen through the real
+  searchable picker, `zh-CN` persists through the settings save path, the
+  switch renders Simplified Chinese navigation, row, and option copy from the
+  shipped catalog without a reload, and the closed trigger stays inside its
+  row without horizontal scrolling.
 
 #### E2E-091a: Theme changes keep the Windows frameless background aligned
 
@@ -7109,8 +7132,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 #### E2E-067B: Shipped-locale update notes and full changelog dialog (D164/D345/D349)
 
 - **Preconditions**: The shipped `packages/shared` CHANGELOG contains aligned
-  `en`, `zh-CN`, `zh-TW`, `ko`, and `pt-BR` stable history; product language
-  can be switched.
+  `en` and `zh-CN` stable history; product language can be switched.
   For the compact update path, use a packaged or fixture updater state with a
   catalogued `availableVersion`.
 - **Steps**: 1) With no available update, open Settings → Info and open Release
@@ -7118,14 +7140,18 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   and close behavior by close control, Escape, and backdrop. 3) Force or wait
   for update discovery so status is manual `available`, in-app `downloading`,
   or `downloaded`; inspect the ambient banner and Settings Updates row, then
-  reopen Release notes. 4) Switch UI language to zh-CN, then zh-TW, then ko,
-  then pt-BR and re-inspect without invoking a new check. 5) Repeat the compact
-  update path with a version absent from the catalog.
+  reopen Release notes. 4) Switch UI language to English, then zh-CN, and
+  re-inspect without invoking a new check. 5) Repeat the compact update path
+  with a version absent from the catalog. 6) Optional legacy check: open the
+  notes on a profile whose stored `AppSettings.language` is `zh-TW` or `de`,
+  and confirm they render in the effective language while the picker offers no
+  removed option.
 - **Expected**: `UpdateState.releaseNotes` is plain multi-line product
   highlights selected by Main from the shipped-locale catalog — never a
   renderer-supplied URL. Both surfaces show a localized "What's new" block
   when notes exist and hide it when they do not. Locale change refreshes notes
-  for the same version. The Release notes action remains available in every
+  for the same version in either shipped locale. The Release notes action remains
+  available in every
   updater state and opens a localized, newest-first modal containing every
   shipped stable entry, with current and available versions identified when
   present. The modal traps focus, restores it after close, and does not expose
@@ -9914,8 +9940,9 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   1. Open Settings → Subagents. Confirm an **Execution management** section
      (zh-CN 运行管理) sits above **Available subagents**, that its heading is the
      only heading over the two program-owned rows, and that the check-progress
-     row (left label zh-CN 主动检查子代理 / zh-TW 主動檢查子代理) comes first with
-     the self-handoff row (left label zh-CN 子代理自交接) second. Confirm no
+     row (left label Check subagent progress / zh-CN 主动检查子代理) comes
+     first with the self-handoff row (left label Subagent self-handoff /
+     zh-CN 子代理自交接) second. Confirm no
      feature name appears a second time above or outside a row, and that search
      and create belong to the agent list below them. Open both selectors and
      confirm they offer the same option texts in the same order: context size,
@@ -9948,10 +9975,10 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      `100` seconds: the field reads `1.5` and `1.67` minutes, and leaving it
      writes nothing.
   7. Repeat step 6 for a stored self-handoff value of `1500` tokens.
-  8. Switch the UI language to zh-CN and zh-TW: the context trigger reads
-     上下文数 / 上下文數, and both fields still show `k tokens`; repeat for the
-     other locales and confirm a natural context size/count label and the same
-     literal unit.
+  8. Switch the UI language to zh-CN, then English: the context trigger reads
+     上下文数 in Simplified Chinese and Context size in English, both fields
+     still show `k tokens`, and the selector keeps the same option order and
+     the same reserved columns in both locales.
   9. Select **Off** on each card: the numeric field disappears and the section
      persists `{ kind: "off" }` with no value.
   10. Fail one save (host refusal) and confirm the selector reverts to the
@@ -18018,8 +18045,8 @@ plugin-form fixtures in an isolated temporary directory at runtime.
   saved executable and repeat. 5) Repeat with Cancel in the message box, picker,
   and invalid-selection warning. 6) Make saving the path fail while keeping the
   plugin destination writable and retry with a valid selection. 7) With working
-  npm, force an ordinary registry/network failure. Repeat dialog checks in all
-  eight shipped locales.
+  npm, force an ordinary registry/network failure. Repeat dialog checks in both
+  shipped locales, English and Simplified Chinese.
 - **Expected**: Only structured npm/Node unavailability prompts for a path.
   Native copy explains trusted Node.js, installing Node.js if absent, and remembering
   the selection; hidden directories are visible. Invalid selections are rejected

@@ -81,7 +81,6 @@ async function startRenderer(): Promise<void> {
         ),
       },
       "zh-CN": { remote: remoteZh },
-      "zh-TW": { remote: remoteZh },
     },
     interpolation: { escapeValue: false },
   });

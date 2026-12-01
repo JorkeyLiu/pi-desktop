@@ -1,6 +1,6 @@
 # ADR 0306: Brazilian Portuguese (pt-BR) shell locale
 
-- Status: Accepted
+- Status: Accepted (superseded in part by ADR 0345: the Brazilian Portuguese shell catalog, changelog catalog, and Electron locale packs are retired)
 - Date: 2026-09-23
 - Decision owners: PI-Desktop desktop/i18n maintainers
 - Related: ADR 0160, ADR 0182, ADR 0183, ADR 0185, D314, D605
