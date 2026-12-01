@@ -1084,13 +1084,19 @@ agent-runtime 自己补上该身份，覆盖 `openai-completions`、`anthropic-m
 ## 7. 系统提示组成
 
 ```text
-[base product prompt in English]
-+ [operating-state prompt: agent/plan/goal]
+[primary Agent persona: builtin product prompt, or the selected user definition]
++ [platform operational rules: collaboration, search, edit contract, shell, scratch, delegation]
 + [workspace info]
 + [tool instructions]
-+ [project instruction chain, when present]
-+ [optional user custom instructions]
++ [APPEND_SYSTEM.md, when present — additive user layer]
++ [project instruction chain (AGENTS.md), when present — keeps the last word]
 ```
+
+主代理（Primary Agent）人格提示是唯一的人格来源。`SYSTEM.md` 不再属于任何提示层：
+它在桌面端、无头启动和原生导入会话中均已退役，不再被读取或作为回退（详见
+[ADR 0343](/adr/0343-primary-agent-persona-prompts)）。当 Agent 目录缺失、不可读或
+没有所请求 id 的定义时，启动会显式使用原始内置产品提示；磁盘上遗留的 `SYSTEM.md`
+没有任何作用，应用也不会删除或迁移用户文件。
 
 基本提示明确指出协作规则，因为省略它们
 是产生静默会话的原因：“更喜欢简洁、可操作的答案”
@@ -1298,7 +1304,7 @@ sidecar 从不直接读取工作区指令。改变的根链
 
 对隔离会话（ADR 0329），启动元数据另带 `workspaceRoot`，即其 git worktree：指令链及其
 路径解析都以它为根，代理因此遵循 worktree 自己的 `AGENTS.md`。`projectPath` 仍是记忆、
-技能、插件、MCP 服务器、子代理定义、自定义系统提示和分组上下文的项目身份。系统提示会
+技能、插件、MCP 服务器、子代理定义、追加的 `APPEND_SYSTEM.md` 层和分组上下文的项目身份。系统提示会
 增加一段简短的隔离工作区说明（只在 worktree 中工作、使用 `PI_PORT` 端口块、把切换分支和
 合并留给用户，以及如何解决合并冲突）。
 

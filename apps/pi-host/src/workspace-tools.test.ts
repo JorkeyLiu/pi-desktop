@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { HostRpc } from "@pi-desktop/host-runtime";
 import { createWorkspaceTools } from "./workspace-tools.js";
+import type { WorkspaceToolExecute } from "@pi-desktop/shared";
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -25,6 +26,20 @@ describe("owner workspace tools", () => {
     await expect(tools.execute(input(link), owner)).rejects.toMatchObject({ code: "CONFLICT" });
     await tools.execute(input(link), { ...owner, deviceId: "another-device" });
     expect(calls[1]?.params.sessionId).not.toBe(calls[0]?.params.sessionId);
+  });
+  it("has no model or Agent switching tool on the model-issued tool surface", async () => {
+    const dir = await directory();
+    let calls = 0;
+    const host: HostRpc = { async call<T>() { calls++; return {} as T; } };
+    const tools = createWorkspaceTools(() => host);
+    // A session's persona and model are fixed for the turn; the model gets only
+    // the six workspace tools, so a self-switch request has nowhere to land.
+    for (const toolName of ["SetModel", "SwitchModel", "Model", "SetAgent", "SwitchAgent", "Agent", "Mode"]) {
+      await expect(
+        tools.execute({ ...input(dir), toolName: toolName as WorkspaceToolExecute["toolName"] }, owner),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    }
+    expect(calls).toBe(0);
   });
   it("rejects unknown tools, relative paths, oversized args and unavailable roots without RPC", async () => {
     let calls = 0;

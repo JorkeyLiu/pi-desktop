@@ -1,5 +1,10 @@
 import { shell } from "electron";
-import { IPC, type PrimaryAgentScopeQuery, type PrimaryAgentUpsertInput } from "@pi-desktop/shared";
+import {
+  IPC,
+  type PrimaryAgentScopeQuery,
+  type PrimaryAgentTarget,
+  type PrimaryAgentUpsertInput,
+} from "@pi-desktop/shared";
 import type { HostProcess } from "../host-process";
 import type { Logger } from "../logger";
 import type { IpcRegistrar } from "./types";
@@ -37,30 +42,41 @@ export function registerPrimaryAgentIpc({
     });
   };
 
-  /** Project scope for reads. Renderer paths never reach the filesystem; the registry derives the file. */
-  const projectQuery = async (
-    projectPath?: string,
-  ): Promise<PrimaryAgentScopeQuery> => {
-    const trimmed = projectPath?.trim();
+  /**
+   * Project scope for reads and writes. `projectPath: null` is an explicit
+   * global request and never falls back to the active project; a missing key
+   * keeps the historical "active workspace root" default. Renderer paths never
+   * reach the filesystem; the registry derives the file.
+   */
+  const scopeQuery = async (
+    request?: PrimaryAgentScopeQuery | null,
+  ): Promise<{ projectPath?: string }> => {
+    if (request && "projectPath" in request && request.projectPath === null) return {};
+    const trimmed = request?.projectPath?.trim();
     if (trimmed) return { projectPath: trimmed };
     const root = await optionalWorkspaceRoot().catch(() => null);
     return root?.trim() ? { projectPath: root.trim() } : {};
   };
 
-  handle(IPC.invoke.primaryAgentList, async (query: PrimaryAgentScopeQuery = {}) => {
+  /** Only that catalog changed: unrelated capability surfaces must not refetch. */
+  const notifyCatalogChanged = () => {
+    sendToRenderer(IPC.event.primaryAgentChanged, { reason: "primaryAgent" });
+  };
+
+  handle(IPC.invoke.primaryAgentList, async (query?: PrimaryAgentScopeQuery | null) => {
     if (!host) throw new Error("host unavailable");
-    return host.call("primaryAgents.list", await projectQuery(query.projectPath));
+    return host.call("primaryAgents.list", await scopeQuery(query));
   });
 
   /**
    * The effective catalog: builtin plus the global and project definitions,
    * merged with project shadowing global shadowing builtin. The renderer
    * needs this to list every candidate and to resolve the prompt that wins
-   * each id.
+   * each id. `projectPath: null` answers the global catalog.
    */
-  handle(IPC.invoke.primaryAgentCatalog, async (query: PrimaryAgentScopeQuery = {}) => {
+  handle(IPC.invoke.primaryAgentCatalog, async (query?: PrimaryAgentScopeQuery | null) => {
     if (!host) throw new Error("host unavailable");
-    const resolved = await projectQuery(query.projectPath);
+    const resolved = await scopeQuery(query);
     const result = await host.call<{
       agents: unknown[];
       diagnostics: unknown[];
@@ -73,52 +89,58 @@ export function registerPrimaryAgentIpc({
 
   handle(
     IPC.invoke.primaryAgentCreate,
-    async (agent: PrimaryAgentUpsertInput & { projectPath?: string }) => {
+    async (agent: PrimaryAgentUpsertInput | undefined) => {
       if (!host) throw new Error("host unavailable");
       const { projectPath, ...rest } = agent ?? {};
-      const query = await projectQuery(projectPath);
+      // An explicit scope decides the file; the project only matters for one.
+      const scope = await scopeQuery({ projectPath: projectPath ?? null });
       const res = await host.call("primaryAgents.create", {
-        agent: { ...rest, ...query },
+        agent: { ...rest, ...scope },
       });
-      sendToRenderer(IPC.event.pluginChanged, { reason: "primaryAgent" });
+      notifyCatalogChanged();
       return res;
     },
   );
 
   handle(
     IPC.invoke.primaryAgentUpdate,
-    async (payload: { id: string } & PrimaryAgentUpsertInput) => {
+    async (payload: (PrimaryAgentUpsertInput & { id: string }) | undefined) => {
       if (!host) throw new Error("host unavailable");
       const { id, ...agent } = payload ?? {};
       if (!id?.trim()) throw new Error("primary agent id required");
+      // `scope` and `projectPath` travel verbatim: the record's own stored
+      // scope selects the file, so an update cannot retarget a same-id
+      // definition at the other scope. The host returns null when the record
+      // is gone; the renderer treats that as a failure, not a success.
       const res = await host.call("primaryAgents.update", { id, agent });
-      sendToRenderer(IPC.event.pluginChanged, { reason: "primaryAgent" });
+      notifyCatalogChanged();
       return res;
     },
   );
 
   handle(
     IPC.invoke.primaryAgentRead,
-    async (payload: { id: string; projectPath?: string }) => {
+    async (payload: ({ id: string } & PrimaryAgentScopeQuery) | undefined) => {
       if (!host) throw new Error("host unavailable");
       if (!payload?.id?.trim()) throw new Error("primary agent id required");
-      const query = await projectQuery(payload.projectPath);
-      return host.call("primaryAgents.read", { id: payload.id, ...query });
+      return host.call("primaryAgents.read", {
+        id: payload.id,
+        ...(await scopeQuery({ projectPath: payload.projectPath ?? null })),
+      });
     },
   );
 
   handle(
     IPC.invoke.primaryAgentRemove,
-    async (payload: { id: string; scope?: string; projectPath?: string }) => {
+    async (payload: ({ id: string } & PrimaryAgentTarget) | undefined) => {
       if (!host) throw new Error("host unavailable");
       if (!payload?.id?.trim()) throw new Error("primary agent id required");
-      const query = await projectQuery(payload.projectPath);
       const res = await host.call("primaryAgents.remove", {
         id: payload.id,
         ...(payload.scope ? { scope: payload.scope } : {}),
-        ...query,
+        ...(await scopeQuery({ projectPath: payload.projectPath ?? null })),
       });
-      sendToRenderer(IPC.event.pluginChanged, { reason: "primaryAgent" });
+      notifyCatalogChanged();
       return res;
     },
   );
@@ -130,16 +152,15 @@ export function registerPrimaryAgentIpc({
    */
   handle(
     IPC.invoke.primaryAgentReveal,
-    async (payload: { id: string; scope?: string; projectPath?: string }) => {
+    async (payload: ({ id: string } & PrimaryAgentTarget) | undefined) => {
       if (!host) throw new Error("host unavailable");
       if (!payload?.id?.trim()) throw new Error("primary agent id required");
-      const query = await projectQuery(payload.projectPath);
       const res = await host.call<{
         agent: { path?: string } | null;
       }>("primaryAgents.read", {
         id: payload.id,
         ...(payload.scope ? { scope: payload.scope } : {}),
-        ...query,
+        ...(await scopeQuery({ projectPath: payload.projectPath ?? null })),
       });
       const path = res.agent?.path;
       if (!path) {

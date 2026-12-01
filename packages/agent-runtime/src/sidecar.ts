@@ -22,7 +22,6 @@ import {
 import type { PluginSkillDef } from "./plugin-skills-prompt.js";
 import type { SessionMessageOrigin, TrustedExtensionSpec } from "@pi-desktop/shared";
 import type { ProjectInstructions } from "./project-instructions.js";
-import type { CustomSystemPrompt } from "./custom-system-prompt.js";
 import {
   normalizeSupportedThinkingLevels,
   normalizeThinkingLevel,
@@ -139,7 +138,8 @@ type RuntimeParams = {
   remoteWorkspace?: { hostKey: string; path: string };
   /** An isolated session's worktree root, supplied by Electron main (ADR 0329). */
   workspaceRoot?: string;
-  customSystemPrompt?: CustomSystemPrompt;
+  /** Additive `APPEND_SYSTEM.md` instructions resolved by Electron main. */
+  appendSystemPrompt?: string;
   projectInstructions?: ProjectInstructions;
   projectMemory?: string;
   compactionSettings?: ContextCompactionSettings;
@@ -254,7 +254,7 @@ async function runtimeFor(
     subagentModelKeys,
     jevApiKey: params.jevApiKey,
     projectInstructions: params.projectInstructions,
-    customSystemPrompt: params.customSystemPrompt,
+    appendSystemPrompt: params.appendSystemPrompt,
     projectMemory: params.projectMemory,
     projectPath: params.projectPath,
     remoteWorkspace: params.remoteWorkspace,
@@ -345,7 +345,7 @@ async function runtimeFor(
     projectPath: params.projectPath,
     remoteWorkspace: params.remoteWorkspace,
     workspaceRoot: params.workspaceRoot,
-    customSystemPrompt: params.customSystemPrompt,
+    appendSystemPrompt: params.appendSystemPrompt,
     projectInstructions: params.projectInstructions,
     projectMemory: params.projectMemory,
     scratchDir:
@@ -470,9 +470,22 @@ async function handle(method: string, params: any): Promise<unknown> {
       const content = String(params.content ?? "");
       if (sessionId.startsWith(NATIVE_PI_SESSION_PREFIX)) {
         const service = await getNativePiService();
-        return service.prompt(sessionId, content, (envelope) =>
-          notify("native.agent.event", envelope),
+        return service.prompt(
+          sessionId,
+          content,
+          (envelope) => notify("native.agent.event", envelope),
           typeof params.userMessageId === "string" ? params.userMessageId : undefined,
+          {
+            agentId: params.agentId as PrimaryAgentId | undefined,
+            primaryAgentPrompt:
+              typeof params.primaryAgentPrompt === "string"
+                ? params.primaryAgentPrompt
+                : undefined,
+            appendSystemPrompt:
+              typeof params.appendSystemPrompt === "string"
+                ? params.appendSystemPrompt
+                : undefined,
+          },
         );
       }
       const turnId =

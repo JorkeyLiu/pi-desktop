@@ -3,6 +3,7 @@ import type {
   AgentContinueSubagentResponse,
   AgentPromptAttachment,
   AskToolResolution,
+  PrimaryAgentId,
   VoiceOrigin,
   RacpItemSummary,
   RacpPermissionMode,
@@ -146,6 +147,16 @@ export type SessionSummary = {
   workspaceLabel?: string;
   /** Private session-root identity used only for final local admission checks. */
   workspaceIdentity?: string | null;
+  /**
+   * Primary Agent persona identity for the session. One open harness runs
+   * under this user-owned Agent; the builtin default is `agent` and a custom
+   * id names a catalog definition.
+   */
+  agentId: PrimaryAgentId;
+  /**
+   * @deprecated Plan/Goal were removed as product concepts. Legacy echo kept
+   * for older payloads; new code reads `agentId`.
+   */
   mode: "agent" | "plan" | "goal";
   permissionMode: RacpPermissionMode;
   planningState?: RacpPlanningState;

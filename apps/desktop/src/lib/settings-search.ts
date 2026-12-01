@@ -77,12 +77,15 @@ export type SettingsNavEntry = {
  * destination. The page reuses them to select the view a search anchor
  * belongs to, so they stay the single source of truth for both the index
  * below and the in-page switch.
+ *
+ * Only content the page renders outside the editor sheet belongs here: the
+ * sheet's own name/persona-prompt fields are closed until an agent is edited,
+ * and an anchor pointing at them would scroll nowhere. The section heading,
+ * scope notes, and the scope group labels are always on screen.
  */
 export const PRIMARY_AGENT_VIEW_KEYS = [
   "primaryAgent.title",
   "primaryAgent.description",
-  "primaryAgent.name",
-  "primaryAgent.prompt",
   "primaryAgent.scopeGlobal",
   "primaryAgent.scopeProject",
   "primaryAgent.scopeBuiltin",

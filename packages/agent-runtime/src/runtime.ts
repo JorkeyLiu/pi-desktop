@@ -304,7 +304,6 @@ import {
 } from "./model-capabilities.js";
 import type { ProjectInstructions } from "./project-instructions.js";
 import { projectInstructionsPrompt } from "./project-instructions-prompt.js";
-import type { CustomSystemPrompt } from "./custom-system-prompt.js";
 import { projectMemoryPrompt } from "./project-memory-prompt.js";
 import {
   pluginSkillsPrompt,
@@ -951,9 +950,13 @@ export type AgentRuntimeOptions = {
   infiniteProviderRetry?: boolean;
   /** TypeSafe Jev credential, resolved by Electron main only when enabled. */
   jevApiKey?: string;
-  systemPrompt?: string;
-  /** pi-compatible SYSTEM.md / APPEND_SYSTEM.md resolved for the session (issue #542). */
-  customSystemPrompt?: CustomSystemPrompt;
+  /**
+   * Additive user instructions from `APPEND_SYSTEM.md`, resolved by the
+   * launcher. They sit after the platform/operational rules and before the
+   * project instruction chain. `SYSTEM.md` is retired: it is never read here,
+   * and the persona comes only from `primaryAgentPrompt`.
+   */
+  appendSystemPrompt?: string;
   /** Session-bound workspace root used for path-scoped instruction requests. */
   projectPath?: string;
   /** Remote tool root. Model requests and runtime state remain on this machine. */
@@ -1036,7 +1039,7 @@ export type AgentRuntimeDiagnostic = {
 
 export type RuntimeMatchConfig = {
   agentId?: PrimaryAgentId;
-  /** Persona replacement compared verbatim; blank normalizes to absent. */
+  /** Explicit persona compared verbatim; blank normalizes to the builtin. */
   primaryAgentPrompt?: string;
   /** @deprecated Use `agentId`. */
   mode?: Mode;
@@ -1046,7 +1049,7 @@ export type RuntimeMatchConfig = {
   pluginTools?: PluginToolDef[];
   pluginSkills?: PluginSkillDef[];
   trustedExtensions?: TrustedExtensionSpec[];
-  customSystemPrompt?: CustomSystemPrompt;
+  appendSystemPrompt?: string;
   projectInstructions?: ProjectInstructions;
   projectMemory?: string;
   projectPath?: string;
@@ -1796,7 +1799,7 @@ export class DesktopAgentRuntime {
   private onDiagnostic: (diagnostic: AgentRuntimeDiagnostic) => void;
   private streamSink: StreamCoalescer;
   private baseSystemPrompt: string;
-  private customSystemPrompt?: CustomSystemPrompt;
+  private appendSystemPrompt?: string;
   private currentAssistant?: UiMessage;
   /** Calls whose identity settled while their arguments were still streaming. */
   private readonly toolArgsPreparation = createToolArgsPreparation();
@@ -2188,7 +2191,7 @@ export class DesktopAgentRuntime {
     this.attachmentsDir = opts.attachmentsDir;
     // Remote workspaces are never isolated (ADR 0329).
     this.workspaceRoot = opts.remoteWorkspace ? undefined : opts.workspaceRoot?.trim() || undefined;
-    this.customSystemPrompt = opts.customSystemPrompt;
+    this.appendSystemPrompt = opts.appendSystemPrompt?.trim() || undefined;
     this.baseProjectInstructions = opts.projectInstructions;
     this.projectInstructions = opts.projectInstructions;
     this.projectMemory = opts.projectMemory?.trim() || undefined;
@@ -2212,8 +2215,8 @@ export class DesktopAgentRuntime {
       rebuildChainsFromTranscript(this.transcriptHistory),
     );
     this.recoveredDelegations.hydrate(this.transcriptHistory);
-    // Parts: [0] is the product persona; [1:] are operational rules a custom
-    // SYSTEM.md must not remove (tool guidance, delegation, scratch, skills).
+    // Parts: [0] is the selected primary Agent persona; [1:] are the operational
+    // rules no persona may remove (tool guidance, delegation, scratch, skills).
     const defaultSystemPromptParts = [
       DEFAULT_RUNTIME_SYSTEM_PROMPT,
       // Workflow rules.
@@ -2246,18 +2249,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       // Isolated session (ADR 0329).
       ...(this.workspaceRoot ? [isolatedWorkspaceGuidance()] : []),
     ];
-    // A custom SYSTEM.md replaces only the product persona line, never the
-    // operational rules in the default parts: tool guidance, delegation
-    // steering and scratch mechanics keep the desktop working (issue #542).
+    // The selected primary Agent owns the persona block, and nothing else
+    // supplies one: `SYSTEM.md` is retired and never consulted. The operational
+    // rules in the default parts always stay — tool guidance, delegation
+    // steering and scratch mechanics keep the desktop working.
     this.baseSystemPrompt = [
-      composePrimaryAgentSystemPrompt(
-        { primaryAgentPrompt: opts.primaryAgentPrompt },
-        (
-          opts.customSystemPrompt?.replace ??
-          opts.systemPrompt ??
-          DEFAULT_RUNTIME_SYSTEM_PROMPT
-        ),
-      ),
+      composePrimaryAgentSystemPrompt({
+        primaryAgentPrompt: this.primaryAgentPrompt,
+      }),
       ...defaultSystemPromptParts.slice(1),
     ].join("\n\n");
     this.refreshToolDeclarationPolicy();
@@ -2653,7 +2652,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       } : {}),
       ...pluginSkillsPromptSections(this.pluginSkills),
       context: [
-        ...(this.customSystemPrompt?.append ? [this.customSystemPrompt.append] : []),
+        ...(this.appendSystemPrompt ? [this.appendSystemPrompt] : []),
         ...(optionalToolsPrompt ? [optionalToolsPrompt] : []),
         ...(projectPrompt ? [projectPrompt] : []),
         ...(memoryPrompt ? [memoryPrompt] : []),
@@ -2863,10 +2862,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       safeJson(this.commandShell) === safeJson(config.commandShell) &&
       safeJson(this.baseProjectInstructions ?? null) ===
         safeJson(config.projectInstructions ?? null) &&
-      // Editing SYSTEM.md / APPEND_SYSTEM.md retires the runtime so the next
-      // prompt recomposes from the fresh content.
-      safeJson(this.customSystemPrompt ?? null) ===
-        safeJson(config.customSystemPrompt ?? null) &&
+      // Editing APPEND_SYSTEM.md retires the runtime so the next prompt
+      // recomposes from the fresh content. `SYSTEM.md` is not a persona layer
+      // any more; the persona comparison above covers the selected Agent.
+      (this.appendSystemPrompt ?? "") === (config.appendSystemPrompt?.trim() ?? "") &&
       (this.projectMemory ?? "") === (config.projectMemory?.trim() ?? "") &&
       (this.projectPath ?? "") === (config.remoteWorkspace?.path ?? config.projectPath?.trim() ?? "") &&
       safeJson(this.remoteWorkspace ?? null) === safeJson(config.remoteWorkspace ?? null) &&

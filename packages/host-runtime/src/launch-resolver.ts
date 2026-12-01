@@ -6,14 +6,18 @@ import {
   OAUTH_AUTH_KIND,
   isActiveInProject,
   isCommandShellCatalog,
-  normalizeMode,
+  normalizeAgentId,
   normalizeSubagentWakeupSettings,
   normalizeSubagentSelfHandoffSettings,
   resolveBindingLimits,
+  resolvePrimaryAgentFromCatalog,
   trustedExtensionAgentKeyFromProviderId,
   type CommandShellCatalog,
   type ModelBinding,
   type Mode,
+  type PrimaryAgentCatalog,
+  type PrimaryAgentDefinition,
+  type PrimaryAgentId,
   type SessionThinkingLevel,
   type SubagentWakeupSettings,
   type SubagentSelfHandoffSettings,
@@ -23,6 +27,7 @@ import {
 import {
   capabilitiesFromModelConfig,
   genericModelConfig,
+  loadAppendSystemPrompt,
   loadInstructionChain,
   loadSubagentDefinitions,
   modelConfigWithBinding,
@@ -54,6 +59,12 @@ export type HostProviderRecord = {
 };
 
 export type LaunchOverrides = {
+  /**
+   * Primary Agent identity for this launch. Newer callers pass `agentId`; the
+   * legacy `mode` field is still accepted as an input fallback.
+   */
+  agentId?: PrimaryAgentId;
+  /** @deprecated Use `agentId`; legacy session modes normalize to it. */
   mode?: Mode;
   turnId?: string;
   providerId?: string;
@@ -68,7 +79,14 @@ export type ResolvedLaunch = {
   projectPath?: string;
   sidecarParams: Record<string, unknown> & {
     sessionId: string;
+    /** Primary Agent identity the session runs under. */
+    agentId: PrimaryAgentId;
+    /** @deprecated Echo of `agentId` for older runners; new code reads `agentId`. */
     mode: Mode;
+    /** Explicit persona prompt: builtin text or the selected definition's body. */
+    primaryAgentPrompt: string;
+    /** `APPEND_SYSTEM.md` text for this workspace, when the user wrote one. */
+    appendSystemPrompt?: string;
     provider: RuntimeProviderConfig & { supportsVision?: boolean };
   };
 };
@@ -185,6 +203,46 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
       throw launchError("No available command shell is configured for this session", "SHELL_NOT_FOUND");
     }
     return catalog;
+  }
+
+  /**
+   * Resolve the primary Agent persona for this launch from the host catalog.
+   *
+   * The catalog is the only authority, including for the builtin id: a user
+   * definition that shadows `agent` must supply its prompt. The shared
+   * resolver decides the (identity, persona) pair from the requested id, and
+   * an unreadable catalog answers the explicit builtin persona instead of
+   * failing the launch — a persona fallback never blocks a session.
+   */
+  async function resolvePrimaryAgentIdentity(
+    projectPath: string | undefined,
+    requestedAgentId: PrimaryAgentId,
+  ) {
+    let catalog: PrimaryAgentCatalog | undefined;
+    try {
+      // The session's own project path is the only scope input; the host
+      // resolves global definitions plus that project, never the active desktop
+      // workspace.
+      const result = await requireHost().call<{
+        agents?: PrimaryAgentDefinition[];
+        diagnostics?: PrimaryAgentCatalog["diagnostics"];
+      }>("primaryAgents.catalog", projectPath ? { projectPath } : {});
+      catalog = { agents: result.agents ?? [], diagnostics: result.diagnostics ?? [] };
+    } catch (error) {
+      if (!isHostUnavailable(error)) {
+        log("warn", "primary agent catalog unreadable; using the builtin persona", {
+          error: String(error),
+        });
+      }
+    }
+    const resolved = resolvePrimaryAgentFromCatalog(catalog, requestedAgentId);
+    if (resolved.fallbackReason) {
+      log("warn", "primary agent fell back to the builtin persona", {
+        requestedAgentId,
+        fallbackReason: resolved.fallbackReason,
+      });
+    }
+    return resolved;
   }
 
   function catalogModelConfig(provider: HostProviderRecord, modelId: string, baseUrl: string | undefined) {
@@ -308,6 +366,25 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
       }
     }
 
+    // Primary Agent identity: the explicit selection wins, then the session's
+    // stored id, then the configured default. The legacy mode fields stay as
+    // input fallbacks only — a stored `plan`/`goal` value folds onto the
+    // builtin identity and never outranks a real selection.
+    const requestedAgentId = normalizeAgentId(
+      overrides.agentId ??
+        session.agentId ??
+        settings.defaultAgentId ??
+        overrides.mode ??
+        session.mode ??
+        settings.defaultMode,
+    );
+    const primaryAgent = await resolvePrimaryAgentIdentity(projectPath, requestedAgentId);
+    // `APPEND_SYSTEM.md` is the one context file that participates in the
+    // persona: it is appended after the composed prompt and before the project
+    // instruction chain, so the user's own AGENTS.md chain keeps the last
+    // word. `SYSTEM.md` replacement is not part of a primary Agent persona on a
+    // headless Host, where the catalog owns the identity.
+    const appendSystemPrompt = await loadAppendSystemPrompt(projectPath);
     const userSkills = (await activeUserSkills(projectPath)).filter((skill) => isActiveInProject(skill, projectPath ?? null));
     const pluginSkills = userSkills.map((skill) => ({ id: skill.id, name: skill.name, description: skill.description }));
 
@@ -371,15 +448,19 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
       log("warn", "subagent definitions have problems", { sessionId, diagnostics: subagentDiagnostics });
     }
 
-    const sessionMode = typeof session.mode === "string" ? session.mode : undefined;
-    const defaultMode = typeof settings.defaultMode === "string" ? settings.defaultMode : undefined;
     return {
       providerId: provider.id,
       modelId,
       projectPath,
       sidecarParams: {
         sessionId,
-        mode: normalizeMode(overrides.mode ?? sessionMode ?? defaultMode ?? "agent"),
+        agentId: primaryAgent.agentId,
+        // Deprecated echo for older runners; new code reads `agentId`.
+        mode: primaryAgent.agentId,
+        // The persona is always explicit: the selected definition's body, or
+        // the builtin product prompt when nothing resolved.
+        primaryAgentPrompt: primaryAgent.primaryAgentPrompt,
+        ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
         ...(overrides.turnId ? { turnId: overrides.turnId } : {}),
         thinkingLevel,
         infiniteProviderRetry: settings.infiniteProviderRetry === true,

@@ -1,73 +1,140 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 import {
   BUILTIN_PRIMARY_AGENT_ID,
-  migratePrimaryAgentSettings,
-  normalizePrimaryAgentRef,
-  parsePrimaryAgentMarkdown,
-  primaryAgentIdFromFile,
-  resolvePrimaryAgentCatalog,
+  BUILTIN_PRIMARY_AGENT_PROMPT,
+  MAX_PRIMARY_AGENTS,
+  MAX_PRIMARY_AGENT_BYTES,
+  PRIMARY_AGENT_ID_PATTERN,
+  isValidPrimaryAgentId,
+  resolvePrimaryAgentFromCatalog,
+  type PrimaryAgentCatalog,
   type PrimaryAgentDefinition,
 } from "./primary-agents.js";
 
-const builtin: PrimaryAgentDefinition = {
-  id: BUILTIN_PRIMARY_AGENT_ID,
-  name: "Agent",
-  description: "Default primary agent.",
-  prompt: "You are PI-Desktop, a coding agent.",
-  scope: "builtin",
-};
-
-describe("primary agent markdown", () => {
-  it("derives the id from the file name when frontmatter is absent", () => {
-    const { agent } = parsePrimaryAgentMarkdown("Code-Reviewer.md", "Review code carefully.", "global");
-    expect(agent?.id).toBe("code-reviewer");
-    expect(agent?.name).toBe("Code-Reviewer");
-    expect(agent?.prompt).toBe("Review code carefully.");
+describe("primary agent id grammar", () => {
+  it("accepts the ids the host derives from file names", () => {
+    for (const id of [
+      BUILTIN_PRIMARY_AGENT_ID,
+      "code-reviewer",
+      "scout-2",
+      `agent-${"0".repeat(16)}`,
+      "a".repeat(64),
+    ]) {
+      expect(isValidPrimaryAgentId(id)).toBe(true);
+    }
   });
 
-  it("reads optional frontmatter and rejects empty prompts", () => {
-    const { agent } = parsePrimaryAgentMarkdown(
-      "helper.md",
-      '---\nname: Helper\ndescription: Helps out\n---\nDo helpful things.',
-      "project",
+  it("rejects forms the host never emits", () => {
+    for (const id of [
+      "",
+      "Code-Reviewer",
+      "code_reviewer",
+      "-code",
+      "测试",
+      "a".repeat(65),
+    ]) {
+      expect(isValidPrimaryAgentId(id)).toBe(false);
+    }
+  });
+
+  it("matches the host bounds", () => {
+    expect(MAX_PRIMARY_AGENTS).toBe(64);
+    expect(MAX_PRIMARY_AGENT_BYTES).toBe(32 * 1024);
+    expect(PRIMARY_AGENT_ID_PATTERN.test("a".repeat(64))).toBe(true);
+    expect(PRIMARY_AGENT_ID_PATTERN.test("a".repeat(65))).toBe(false);
+  });
+});
+
+describe("resolvePrimaryAgentFromCatalog", () => {
+  const builtinRow: PrimaryAgentDefinition = {
+    id: BUILTIN_PRIMARY_AGENT_ID,
+    name: "Agent",
+    description: "Default primary agent.",
+    prompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+    scope: "builtin",
+  };
+  const catalog = (agents: PrimaryAgentDefinition[]): PrimaryAgentCatalog => ({ agents, diagnostics: [] });
+  const researcher: PrimaryAgentDefinition = {
+    id: "researcher",
+    name: "Researcher",
+    description: "Finds primary sources.",
+    prompt: "You are a careful researcher.",
+    scope: "global",
+    aliases: ["research"],
+  };
+
+  it("resolves a canonical id to the definition's own id and prompt", () => {
+    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, researcher]), "researcher")).toEqual({
+      agentId: "researcher",
+      primaryAgentPrompt: "You are a careful researcher.",
+    });
+  });
+
+  it("resolves a catalog-listed alias to the canonical definition", () => {
+    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, researcher]), "research")).toEqual({
+      agentId: "researcher",
+      primaryAgentPrompt: "You are a careful researcher.",
+    });
+  });
+
+  it("folds stored legacy modes onto the builtin persona", () => {
+    for (const legacy of ["plan", "goal", "chat", ""]) {
+      expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, researcher]), legacy)).toEqual({
+        agentId: BUILTIN_PRIMARY_AGENT_ID,
+        primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+      });
+    }
+  });
+
+  it("honors a user definition that shadows the builtin id", () => {
+    const shadow: PrimaryAgentDefinition = {
+      id: BUILTIN_PRIMARY_AGENT_ID,
+      name: "House style",
+      description: "",
+      prompt: "You are the team's own agent.",
+      scope: "project",
+    };
+    expect(resolvePrimaryAgentFromCatalog(catalog([shadow, researcher]), BUILTIN_PRIMARY_AGENT_ID)).toEqual({
+      agentId: BUILTIN_PRIMARY_AGENT_ID,
+      primaryAgentPrompt: "You are the team's own agent.",
+    });
+  });
+
+  it("falls back explicitly when the catalog cannot be read", () => {
+    expect(resolvePrimaryAgentFromCatalog(undefined, "researcher")).toEqual({
+      agentId: BUILTIN_PRIMARY_AGENT_ID,
+      primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+      fallbackReason: "unavailable",
+    });
+  });
+
+  it("falls back explicitly when no definition answers the id", () => {
+    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow]), "missing-agent")).toEqual({
+      agentId: BUILTIN_PRIMARY_AGENT_ID,
+      primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+      fallbackReason: "missing",
+    });
+  });
+
+  it("keeps the matched identity but never returns a blank prompt", () => {
+    const blank: PrimaryAgentDefinition = { ...researcher, prompt: "   " };
+    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, blank]), "researcher")).toEqual({
+      agentId: "researcher",
+      primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+    });
+  });
+});
+
+describe("builtin persona parity", () => {
+  it("matches the host's BUILTIN_PRIMARY_AGENT_PROMPT literal", () => {
+    const source = readFileSync(
+      new URL("../../../crates/host-core/src/user_primary_agents.rs", import.meta.url),
+      "utf8",
     );
-    expect(agent?.id).toBe("helper");
-    expect(agent?.description).toBe("Helps out");
-    expect(parsePrimaryAgentMarkdown("empty.md", "   \n", "global").agent).toBeNull();
-  });
-
-  it("derives ids from stems", () => {
-    expect(primaryAgentIdFromFile("My Agent.md")).toBe("my-agent");
-  });
-});
-
-describe("primary agent catalog precedence", () => {
-  it("resolves project > global > builtin by id", () => {
-    const catalog = resolvePrimaryAgentCatalog({
-      builtin,
-      global: [{ ...builtin, prompt: "global override", scope: "global" }],
-      project: [{ ...builtin, prompt: "project override", scope: "project" }],
-    });
-    expect(catalog.agents.find((entry) => entry.id === "agent")?.prompt).toBe("project override");
-  });
-});
-
-describe("primary agent migration", () => {
-  it("maps legacy plan/goal/chat to the builtin agent", () => {
-    expect(normalizePrimaryAgentRef("plan")).toBe("agent");
-    expect(normalizePrimaryAgentRef("goal")).toBe("agent");
-    expect(normalizePrimaryAgentRef("chat")).toBe("agent");
-    expect(normalizePrimaryAgentRef("code-reviewer")).toBe("code-reviewer");
-  });
-
-  it("migrates legacy defaultMode settings", () => {
-    expect(migratePrimaryAgentSettings({ defaultMode: "plan" })).toEqual({
-      agentId: "agent",
-      changed: true,
-    });
-    expect(migratePrimaryAgentSettings({ defaultAgentId: "helper" })).toEqual({
-      agentId: "helper",
-      changed: false,
-    });
+    const literal = source.match(/pub const BUILTIN_PRIMARY_AGENT_PROMPT: &str =\s*"((?:[^"\\]|\\.)*)";/);
+    expect(literal, "host-core no longer declares BUILTIN_PRIMARY_AGENT_PROMPT").not.toBeNull();
+    expect(JSON.parse(`"${literal![1]}"`)).toBe(BUILTIN_PRIMARY_AGENT_PROMPT);
   });
 });

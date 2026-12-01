@@ -1,6 +1,14 @@
 import { join } from "node:path";
 import { dialog, shell, type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron";
-import { err, ErrorCodes, IPC, ok, type AppSettings, type Result } from "@pi-desktop/shared";
+import {
+  err,
+  ErrorCodes,
+  IPC,
+  ok,
+  type AppSettings,
+  type PrimaryAgentCatalog,
+  type Result,
+} from "@pi-desktop/shared";
 import type { AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
 import type { HostProcess } from "../host-process";
@@ -8,6 +16,7 @@ import { ROUTE_LOCAL, type BackendRouter } from "../remote/backend-router";
 import { registerAgentExtensionIpc } from "../agent-extensions-ipc";
 import { readNpmPath, writeNpmPath } from "../npm-preferences";
 import { registerAgentIpc } from "./agent-ipc";
+import { resolveNativePiAgentPrompt } from "../runtime/primary-agent-launch";
 import { registerAppIpc } from "./app-ipc";
 import { registerDiagnosticsIpc } from "./diagnostics-ipc";
 import { registerMarketIpc } from "./market-ipc";
@@ -417,6 +426,38 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     optionalWorkspaceRoot,
     composerCommandService,
     loadComposerTemplatesCached,
+    // A continued native (imported pi) session has no Desktop session row, so
+    // it has no stored Agent identity and no product Agent selector: the
+    // configured default is resolved against the global catalog. Only the
+    // persona is resolved here; the host adapter owns additive APPEND_SYSTEM.md
+    // against the session's validated cwd. One-shot title/classifier/plugin
+    // callers are unaffected.
+    resolveNativeAgentPrompt: (configuredAgentId) =>
+      resolveNativePiAgentPrompt({
+        configuredAgentId,
+        loadCatalog: async () => {
+          const currentHost = getHost();
+          if (!currentHost) return undefined;
+          const catalog = await currentHost.call<PrimaryAgentCatalog>("primaryAgents.catalog", {});
+          return catalog && Array.isArray(catalog.agents) ? catalog : undefined;
+        },
+        logger: {
+          unavailable: (error) =>
+            logger.app(
+              "session",
+              "warn",
+              "primary agent catalog unavailable for native session; using builtin agent",
+              { data: { scope: "global", ...(error ? { error: String(error) } : {}) } },
+            ),
+          missing: () =>
+            logger.app(
+              "session",
+              "warn",
+              "primary agent not found for native session; using builtin agent",
+              { data: { scope: "global" } },
+            ),
+        },
+      }),
   });
 
   registerPluginIpc({

@@ -1352,6 +1352,8 @@ export class AgentHost {
       title: summary.title,
       ...(summary.projectId ? { projectId: summary.projectId } : {}),
       ...(summary.workspaceLabel ? { workspaceLabel: summary.workspaceLabel } : {}),
+      agentId: summary.agentId,
+      // Deprecated echo for older clients; new code reads `agentId`.
       mode: summary.mode,
       status: state.status,
       planningState: state.planningState,

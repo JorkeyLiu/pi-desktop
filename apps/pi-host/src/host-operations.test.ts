@@ -12,27 +12,77 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-function fakeHost(calls: Array<{ method: string; params: unknown }>, projectPath: string) {
-  const sessions = new Map<string, Record<string, unknown>>([["s1", { id: "s1", title: "One", mode: "agent", permissionMode: "ask", projectPath }]]);
+type FakeHostOptions = {
+  /** Configured default primary Agent, as `settings.get` reports it. */
+  defaultAgentId?: string;
+  /** Legacy configured default, for an older settings row that has no `defaultAgentId`. */
+  defaultMode?: string;
+  /** Seed `s1` with a custom Agent instead of the builtin row. */
+  s1AgentId?: string;
+};
+
+function fakeHost(
+  calls: Array<{ method: string; params: unknown }>,
+  projectPath: string,
+  options: FakeHostOptions = {},
+) {
+  const sessions = new Map<string, Record<string, unknown>>([
+    ["s1", { id: "s1", title: "One", agentId: options.s1AgentId ?? "agent", permissionMode: "ask", projectPath }],
+  ]);
+  let nextId = 2;
   return {
     async call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
       calls.push({ method, params });
       switch (method) {
+        case "settings.get":
+          // host-core reports the raw configured row; the caller normalizes it.
+          return {
+            ...(options.defaultAgentId ? { defaultAgentId: options.defaultAgentId } : {}),
+            ...(options.defaultMode ? { defaultMode: options.defaultMode } : {}),
+          } as T;
         case "session.list":
           return { sessions: [...sessions.values()] } as T;
         case "session.get":
           return { session: sessions.get(String(params.id)) ?? null } as T;
         case "session.create": {
-          const created = { id: "s2", title: params.title ?? "New", mode: params.mode ?? "agent", permissionMode: "ask", projectPath: params.projectPath };
-          sessions.set("s2", created);
+          // host-core stores `agentId` (or the legacy `mode` alias) verbatim.
+          const created = {
+            id: `s${nextId++}`,
+            title: params.title ?? "New",
+            agentId: params.agentId ?? params.mode ?? "agent",
+            permissionMode: params.permissionMode ?? "ask",
+            ...(params.projectPath ? { projectPath: params.projectPath } : {}),
+          };
+          sessions.set(created.id, created);
           return { session: created } as T;
         }
         case "session.configure": {
           const current = sessions.get(String(params.id));
           if (!current) throw Object.assign(new Error("session not found"), { errorCode: "NOT_FOUND" });
-          const next = { ...current, ...(params.permissionMode ? { permissionMode: params.permissionMode } : {}), mode: params.mode };
+          const next = {
+            ...current,
+            // host-core requires the identity on every configure call.
+            ...(params.agentId !== undefined || params.mode !== undefined
+              ? { agentId: params.agentId ?? params.mode }
+              : {}),
+            ...(params.permissionMode ? { permissionMode: params.permissionMode } : {}),
+            ...(params.modelId ? { modelId: params.modelId } : {}),
+            ...(params.providerId ? { providerId: params.providerId } : {}),
+          };
           sessions.set(String(params.id), next);
           return { session: next } as T;
+        }
+        case "session.fork": {
+          const source = sessions.get(String(params.sessionId));
+          if (!source) throw Object.assign(new Error("session not found"), { errorCode: "NOT_FOUND" });
+          // host-core copies the Agent identity from the source session.
+          const forked = {
+            ...source,
+            id: `s${nextId++}`,
+            title: params.title ? String(params.title) : `${String(source.title)} (fork)`,
+          };
+          sessions.set(forked.id, forked);
+          return { session: forked } as T;
         }
         case "session.rename":
         case "session.delete":
@@ -150,5 +200,101 @@ describe("pi-host operations over host-core", () => {
     });
     await expect(operations.sessions.rebuildContext("s1")).resolves.toEqual({ accepted: false });
     expect(rebuilds).toEqual(["s1"]);
+  });
+
+  it("carries an explicit primary Agent id through create and its follow-up configure", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-host-ops-")));
+    dirs.push(root);
+    const calls: Array<{ method: string; params: unknown }> = [];
+    const operations = createHostOperations({
+      getHost: () => fakeHost(calls, root),
+      runtime: { compact: async () => ({ accepted: true }), rebuildContext: async () => ({ accepted: true }), isBusy: () => false },
+    });
+    const created = await operations.sessions.create(
+      { title: "Custom", projectId: "7", agentId: "researcher", permissionMode: "auto" },
+      { subject: "d", roles: ["owner"] },
+    );
+    expect(created.agentId).toBe("researcher");
+    // The deprecated echo stays present and keeps its legacy vocabulary.
+    expect(created.mode).toBe("agent");
+    expect(calls.find((call) => call.method === "session.create")?.params).toMatchObject({
+      agentId: "researcher",
+      projectPath: root,
+    });
+    expect(calls.find((call) => call.method === "session.configure")?.params).toMatchObject({
+      agentId: "researcher",
+      permissionMode: "auto",
+    });
+    // An explicit identity needs no settings lookup.
+    expect(calls.some((call) => call.method === "settings.get")).toBe(false);
+  });
+
+  it("applies the configured default Agent when the client names none", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-host-ops-")));
+    dirs.push(root);
+    const calls: Array<{ method: string; params: unknown }> = [];
+    const operations = createHostOperations({
+      getHost: () => fakeHost(calls, root, { defaultAgentId: "researcher" }),
+      runtime: { compact: async () => ({ accepted: true }), rebuildContext: async () => ({ accepted: true }), isBusy: () => false },
+    });
+    const created = await operations.sessions.create({ title: "T", projectId: "7" }, { subject: "d", roles: ["owner"] });
+    expect(created.agentId).toBe("researcher");
+    expect(calls.find((call) => call.method === "session.create")?.params).toMatchObject({ agentId: "researcher" });
+  });
+
+  it("folds a legacy mode input onto the builtin identity instead of failing", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-host-ops-")));
+    dirs.push(root);
+    const calls: Array<{ method: string; params: unknown }> = [];
+    const operations = createHostOperations({
+      // An older settings row carries only `defaultMode`.
+      getHost: () => fakeHost(calls, root, { defaultMode: "plan" }),
+      runtime: { compact: async () => ({ accepted: true }), rebuildContext: async () => ({ accepted: true }), isBusy: () => false },
+    });
+    const created = await operations.sessions.create(
+      { title: "Legacy", projectId: "7", mode: "goal" },
+      { subject: "d", roles: ["owner"] },
+    );
+    expect(created.agentId).toBe("agent");
+    expect(created.mode).toBe("agent");
+    // The legacy field never reaches host-core under its own name.
+    expect(calls.find((call) => call.method === "session.create")?.params).not.toMatchObject({ mode: expect.anything() });
+  });
+
+  it("keeps a custom Agent through model and permission changes", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-host-ops-")));
+    dirs.push(root);
+    const calls: Array<{ method: string; params: unknown }> = [];
+    const operations = createHostOperations({
+      getHost: () => fakeHost(calls, root, { s1AgentId: "coach" }),
+      runtime: { compact: async () => ({ accepted: true }), rebuildContext: async () => ({ accepted: true }), isBusy: () => false },
+    });
+    const configured = await operations.sessions.configure("s1", { modelId: "gpt-x", permissionMode: "auto" });
+    expect(configured.agentId).toBe("coach");
+    expect(calls.find((call) => call.method === "session.configure")?.params).toMatchObject({
+      agentId: "coach",
+      modelId: "gpt-x",
+      permissionMode: "auto",
+    });
+    const switched = await operations.sessions.configure("s1", { agentId: "researcher" });
+    expect(switched.agentId).toBe("researcher");
+  });
+
+  it("preserves the Agent identity on fork and in session listings", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-host-ops-")));
+    dirs.push(root);
+    const calls: Array<{ method: string; params: unknown }> = [];
+    // One host instance: fork writes a row the later listing must read back.
+    const host = fakeHost(calls, root, { s1AgentId: "coach" });
+    const operations = createHostOperations({
+      getHost: () => host,
+      runtime: { compact: async () => ({ accepted: true }), rebuildContext: async () => ({ accepted: true }), isBusy: () => false },
+    });
+    expect((await operations.sessions.list())[0]).toMatchObject({ agentId: "coach", mode: "agent" });
+    const forked = await operations.sessions.fork("s1", { title: "Fork" });
+    expect(forked).toMatchObject({ agentId: "coach", title: "Fork" });
+    expect(calls.find((call) => call.method === "session.fork")?.params).toEqual({ sessionId: "s1", title: "Fork" });
+    // A read of the fork reports the same identity the create path stored.
+    expect((await operations.sessions.list()).find((session) => session.id === forked.id)?.agentId).toBe("coach");
   });
 });

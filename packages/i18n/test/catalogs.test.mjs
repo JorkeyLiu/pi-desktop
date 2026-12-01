@@ -357,3 +357,46 @@ test("inline review cards expose localized accessible labels", () => {
     "该文件在此消息之后又发生了变化，已跳过回退。",
   );
 });
+
+test("primary Agent definition notices describe adopted files instead of skipped ones", () => {
+  const keys = ["primaryAgent.diagnosticsNote", "primaryAgent.diagnosticsNote_other"];
+  for (const [id, catalog] of Object.entries(catalogs)) {
+    const flat = flattenCatalog(catalog);
+    for (const key of keys) {
+      assert.equal(typeof flat[key], "string", `${id}: ${key}`);
+      assert.ok(flat[key].includes("{{count}}"), `${id}: ${key} must interpolate the count`);
+      assert.doesNotMatch(flat[key], /skip/i, `${id}: ${key} must not claim files were skipped`);
+    }
+  }
+
+  assert.equal(english["primaryAgent.diagnosticsNote"], "{{count}} agent definition notice");
+  assert.equal(
+    english["primaryAgent.diagnosticsNote_other"],
+    "{{count}} agent definition notices; review the listed files",
+  );
+
+  const chinese = flattenCatalog(zhCN);
+  const traditional = flattenCatalog(zhTW);
+  assert.equal(chinese["primaryAgent.diagnosticsNote"], "{{count}} 条智能体定义提示");
+  assert.equal(
+    chinese["primaryAgent.diagnosticsNote_other"],
+    "{{count}} 条智能体定义提示，请查看列出的文件",
+  );
+  assert.equal(traditional["primaryAgent.diagnosticsNote"], "{{count}} 則智慧體定義提示");
+  assert.equal(
+    traditional["primaryAgent.diagnosticsNote_other"],
+    "{{count}} 則智慧體定義提示，請查看列出的檔案",
+  );
+  for (const key of keys) {
+    assert.match(chinese[key], /提示/);
+    assert.doesNotMatch(chinese[key], /跳过/);
+    assert.match(traditional[key], /提示/);
+    assert.doesNotMatch(traditional[key], /跳過/);
+  }
+
+  // The remaining catalogs carry the English wording for this block.
+  for (const id of ["de", "es", "fr", "ko", "pt-BR", "tr"]) {
+    const flat = flattenCatalog(catalogs[id]);
+    for (const key of keys) assert.equal(flat[key], english[key], `${id}: ${key}`);
+  }
+});

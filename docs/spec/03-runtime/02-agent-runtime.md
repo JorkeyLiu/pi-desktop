@@ -743,6 +743,46 @@ is retained in git, not rewritten.)*
   and scheduled `mode` / `operatingMode` keys resolve to the ordinary agent
   through the schema v24 → v25 migration with rows and transcript history
   preserved; legacy approval tables may remain inert.
+- Identity and display text are separate facts. A definition's `id` is derived
+  from the Markdown file name it lives in, and an edit never renames it;
+  frontmatter `name` / `description` are display text only, so a Chinese,
+  translated, shortened, or empty display name keeps the same file and id, and
+  a file name with no usable ASCII slug gets a stable `agent-<hash>` id.
+  Changing the display name never changes identity, and an update that names a
+  different id is refused instead of applied as a rename. `plan` / `goal` /
+  `chat` are reserved as ids only: a definition displayed as `Plan` is stored
+  under a generated handle, a file stem that would have slugged to a reserved
+  word is adopted the same way with a diagnostic, and an explicitly requested
+  reserved id is rejected with an error.
+  Launch resolves the stored `agent_id` by canonical id first and then by the
+  definition's legacy aliases — ids an earlier build derived from the display
+  name — so a stored reference keeps its persona. A canonical id outranks any
+  alias in every scope, and an address two definitions claim resolves to
+  nothing and falls back to the builtin prompt. The builtin id is not a launch
+  short-circuit: a user definition that shadows `agent` supplies the prompt.
+- A renamed display name would otherwise lose its legacy reference, so the
+  registry keeps one capped app-local compatibility file,
+  `<data-dir>/agent-capabilities/primary-agent-aliases.json` (256 entries,
+  four remembered references per definition plus an ownership marker). It
+  records which definition owns an address when this build creates one and the
+  unambiguous aliases that resolved to it at write time, each bound to a digest
+  of the exact document; a delete drops its entries, and an external rewrite
+  changes the digest so the stale alias is ignored instead of pointing at
+  different bytes. It is host-internal metadata with no user-visible header
+  field: a missing or unreadable file loses aliases, never a persona.
+- The two owned header fields are written as plain scalars when the text
+  round-trips and as a bounded double-quoted scalar (`\` and `"` escaped)
+  otherwise; a balanced quoted value is decoded exactly and any other value
+  keeps the shared parser's reading, so quotes at a display name's edges
+  survive a save. This is the registry's own shallow header format, not a
+  general YAML serializer.
+- Scope is addressed explicitly. Reads, writes, and deletes name their scope
+  and, for project scope, its project path; the file inside the scope
+  directory is derived from scope and id, so a caller-supplied file path is
+  never written. An update carries the stored record's scope and cannot
+  retarget a same-id definition at the other scope, and an edit rewrites
+  `name`, `description`, and the body while preserving the user's other
+  frontmatter lines.
 - Historical contract submissions (`SubmitPlan`/`SubmitGoal` rows) remain
   readable as transcript history with their stored status; there is no live
   approval surface anymore and no new submission tool.
@@ -1857,13 +1897,16 @@ gains no affinity header or body key.
 ## 7. System prompt composition
 
 ```text
-[base product prompt in English]
-+ [operating-state prompt: agent/plan/goal]
+[primary Agent persona: builtin product prompt, or the selected user definition]
++ [platform operational rules: collaboration, search, edit contract, shell, scratch, delegation]
 + [workspace info]
 + [tool instructions]
-+ [project instruction chain, when present]
-+ [optional user custom instructions]
++ [APPEND_SYSTEM.md, when present — additive user layer]
++ [project instruction chain (AGENTS.md), when present — keeps the last word]
 ```
+
+The persona slot is the only place a persona comes from. `SYSTEM.md` is not a
+layer: it is retired, so no composition path reads it (§7.0.1).
 
 ### 7.0.0 Chronological system state (issue #1285)
 
@@ -1942,30 +1985,38 @@ UUID/vendor-name mismatch. The same rule applies when `seedDelegateMessages`
 rebuilds a Task(resume) history: tag restored assistants and synthetic
 tool-call carriers with `model.provider` / `model.id`, not the account row id.
 
-### 7.0.1 User custom system prompt files (issue #542)
+### 7.0.1 Additive user instruction file (issue #542)
 
-The `[optional user custom instructions]` layer is the pi-compatible file pair
-`SYSTEM.md` / `APPEND_SYSTEM.md`, discovered per session launch from
-`<workspace>/.pi/` (project) and `~/.pi/agent/` (global), each kind picking a
-single winner with project over global, exactly like pi CLI. A change to the
-resolved content retires the runtime through the reuse match, so the next
-prompt recomposes; the files are not re-read per tool call like the project
-instruction chain. Native-pi sessions keep resolving them through the upstream
-`DefaultResourceLoader` as before.
+The `[APPEND_SYSTEM.md, when present]` layer is the only user-owned context
+file: `APPEND_SYSTEM.md`, discovered per session launch from
+`<workspace>/.pi/` (project, wins) and `~/.pi/agent/` (global), one file per
+launch. A change to the resolved content retires the runtime through the reuse
+match, so the next prompt recomposes; the file is not re-read per tool call
+like the project instruction chain.
 
-Two deliberate deviations from pi CLI's semantics:
+`SYSTEM.md` is retired across ADE. Desktop session launches, headless launches,
+and native imported pi sessions no longer discover, read, replace, or fall
+back to it, and there is no compatibility switch that restores it. The persona
+comes from the primary Agent catalog only (ADR 0343): the selected definition's
+prompt, or the explicit original builtin product prompt when the catalog is
+missing, unreadable, or has no row for the requested id. A `SYSTEM.md` file left
+on disk by an earlier build therefore has no effect. A user who configured
+behavior that way copies or imports the text into a named primary Agent
+definition; the app deletes or rewrites no user file.
 
-- `SYSTEM.md` replaces only the base product persona line, not the whole
-  prompt: the operational rules below (collaboration, search, edit contract,
-  scratch, delegation, skills) are desktop mechanics a persona file must not
-  remove.
-- `APPEND_SYSTEM.md` is appended after the composed base prompt and before
-  the project instruction chain, matching pi's ordering, so the user's own
+Two deliberate properties of this layering:
+
+- The persona slot owns the voice only. The operational rules below
+  (collaboration, search, edit contract, shell, scratch, delegation, skills)
+  are desktop mechanics no definition or context file removes.
+- `APPEND_SYSTEM.md` is appended after the composed base prompt and before the
+  project instruction chain, matching pi's ordering, so the user's own
   `AGENTS.md` keeps the last word.
 
-Both files are capped at 64 KiB, and a whitespace-only file counts as absent.
-Native `SYSTEM.md` / `APPEND_SYSTEM.md` resolution in a native-pi session is
-unaffected: it stays with the upstream loader.
+The file is capped at 64 KiB, and a whitespace-only file counts as absent.
+A native-pi session resolves its persona and additive text on the Desktop side
+and hands both to the upstream loader explicitly, which is why no native
+exemption remains: the loader performs no `SYSTEM.md` discovery of its own.
 
 The base prompt states collaboration rules explicitly, because omitting them
 is what produced silent sessions: "prefer concise, actionable answers" was the
@@ -2180,9 +2231,10 @@ For an isolated session (ADR 0329) the launch metadata carries a separate
 `workspaceRoot`, its git worktree: the instruction chain and its path
 resolution are rooted there, so the agent follows the worktree's own
 `AGENTS.md` files. `projectPath` stays the project identity for memory,
-skills, plugins, MCP servers, subagent definitions, the custom system prompt,
-and group context. The system prompt adds a short isolated-workspace note
-(work only in the worktree, use the `PI_PORT` block, leave branch changes and
+skills, plugins, MCP servers, subagent definitions, the additive
+`APPEND_SYSTEM.md` layer, and group context. The system prompt adds a short
+isolated-workspace note (work only in the worktree, use the `PI_PORT` block,
+leave branch changes and
 merging to the user, and how to resolve a merge conflict).
 
 ## 8. Concurrency

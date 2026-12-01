@@ -14,7 +14,7 @@ import {
   type McpServerRecord,
   type ModelBinding,
   type Mode,
-  type PrimaryAgentDefinition,
+  type PrimaryAgentCatalog,
   type PrimaryAgentId,
   type Risk,
   type SessionThinkingLevel,
@@ -26,7 +26,7 @@ import {
 import {
   capabilitiesFromModelConfig,
   resolveThinkingIntent,
-  loadCustomSystemPrompt,
+  loadAppendSystemPrompt,
   loadInstructionChain,
   loadSubagentDefinitions,
   modelConfigWithBinding,
@@ -49,6 +49,10 @@ import type { RuntimeProvider } from "./provider-catalog";
 import type { LoadedSkillDocument } from "../skill-document";
 import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts";
 import { loadRemoteWorkspaceInstructions } from "../remote/remote-workspace-instructions.js";
+import {
+  resolvePrimaryAgentLaunch,
+  type PrimaryAgentLaunchResolution,
+} from "./primary-agent-launch.js";
 
 const ErrorCodes = {
   ...SharedErrorCodes,
@@ -298,44 +302,42 @@ export function createSessionLaunchRuntime({
     return root;
   }
   /**
-   * Resolve the selected primary Agent against the catalog for this
-   * session's project and return the persona prompt to launch with. Only
-   * the prompt crosses the core seam: model, permission, tools, MCP, and
-   * subagent configuration never vary by Agent. A missing selection or an
-   * unreadable catalog falls back to the builtin default with a diagnostic.
+   * Resolve the selected primary Agent against the catalog for this session's
+   * project and return the persona prompt to launch with. The catalog is the
+   * only authority — including for the builtin id, which a user definition may
+   * shadow — and the original builtin product prompt is the explicit fallback
+   * when the catalog cannot answer. A remote workspace is never scanned as a
+   * local directory: its Agent scope is the global level. See
+   * `resolvePrimaryAgentLaunch` for the exact contract.
    */
-  async function resolvePrimaryAgentLaunch(
+  async function primaryAgentLaunch(
     sessionId: string,
     agentId: PrimaryAgentId,
     scopeProjectPath: string | undefined,
-  ): Promise<{ agentId: PrimaryAgentId; primaryAgentPrompt?: string }> {
-    const builtin = normalizeAgentId(undefined);
-    if (agentId === builtin) return { agentId };
-    let agents: PrimaryAgentDefinition[] = [];
-    try {
-      const catalog = await runtimeState.host!.call<{
-        agents?: PrimaryAgentDefinition[];
-      }>(
-        "primaryAgents.catalog",
-        scopeProjectPath ? { projectPath: scopeProjectPath } : {},
-      );
-      agents = catalog.agents ?? [];
-    } catch {
-      logger.app("session", "warn", "primary agent catalog unavailable; using builtin agent", {
-        sessionId,
-        data: { agentId },
-      });
-      return { agentId: builtin };
-    }
-    const selected = agents.find((agent) => agent.id === agentId);
-    if (!selected) {
-      logger.app("session", "warn", "primary agent not found; using builtin agent", {
-        sessionId,
-        data: { agentId },
-      });
-      return { agentId: builtin };
-    }
-    return { agentId: selected.id, primaryAgentPrompt: selected.prompt };
+  ): Promise<PrimaryAgentLaunchResolution> {
+    return resolvePrimaryAgentLaunch({
+      agentId,
+      projectPath: scopeProjectPath,
+      loadCatalog: async (projectPath) => {
+        const catalog = await runtimeState.host!.call<PrimaryAgentCatalog>(
+          "primaryAgents.catalog",
+          projectPath ? { projectPath } : {},
+        );
+        return catalog && Array.isArray(catalog.agents) ? catalog : undefined;
+      },
+      logger: {
+        unavailable: (error) =>
+          logger.app("session", "warn", "primary agent catalog unavailable; using builtin agent", {
+            sessionId,
+            data: { agentId, ...(error ? { error: String(error) } : {}) },
+          }),
+        missing: () =>
+          logger.app("session", "warn", "primary agent not found; using builtin agent", {
+            sessionId,
+            data: { agentId },
+          }),
+      },
+    });
   }
 
   async function resolveAgentRuntimeLaunch(
@@ -486,9 +488,13 @@ export function createSessionLaunchRuntime({
         remoteBoot!.workspaceFiles, remoteWorkspace, projectInstructions,
       );
     }
-    // pi-compatible SYSTEM.md / APPEND_SYSTEM.md (issue #542): resolved once
-    // per launch; a change retires the runtime through the reuse match.
-    const customSystemPrompt = await loadCustomSystemPrompt(localInstructionRoot);
+    // APPEND_SYSTEM.md only (issue #542): additive user instructions, resolved
+    // once per launch and in a separate layer from the primary Agent persona.
+    // A change retires the runtime through the reuse match. `SYSTEM.md` is
+    // retired: the persona comes from the Agent catalog, never a context file.
+    // A remote workspace root is not a local directory, so its project layer
+    // is never scanned; `localInstructionRoot` is already undefined there.
+    const appendSystemPrompt = await loadAppendSystemPrompt(localInstructionRoot);
     let projectMemory: string | undefined;
     if (projectPath) {
       try {
@@ -730,7 +736,14 @@ export function createSessionLaunchRuntime({
       overrides.agentId ?? overrides.mode ?? session.agentId ?? session.mode ??
         settings.defaultAgentId ?? settings.defaultMode ?? "agent",
     );
-    const primaryAgent = await resolvePrimaryAgentLaunch(sessionId, agentId, projectPath);
+    // A remote workspace is never scanned as a local project directory: the
+    // Agent catalog resolves at the global level, which is the documented
+    // fallback when no remote registry exists.
+    const primaryAgent = await primaryAgentLaunch(
+      sessionId,
+      agentId,
+      remoteWorkspace ? undefined : projectPath,
+    );
     let jevApiKey: string | undefined;
     if (settings.jevEnabled === true) {
       try {
@@ -757,9 +770,9 @@ export function createSessionLaunchRuntime({
         agentId: primaryAgent.agentId,
         // Deprecated echo for older runners; new code reads `agentId`.
         mode: primaryAgent.agentId,
-        ...(primaryAgent.primaryAgentPrompt
-          ? { primaryAgentPrompt: primaryAgent.primaryAgentPrompt }
-          : {}),
+        // The persona is always an explicit value: the builtin product prompt
+        // when no definition resolved, never an omission the runtime reinterpreted.
+        primaryAgentPrompt: primaryAgent.primaryAgentPrompt,
         ...(overrides.turnId ? { turnId: overrides.turnId } : {}),
         thinkingLevel,
         infiniteProviderRetry: settings.infiniteProviderRetry === true,
@@ -782,7 +795,7 @@ export function createSessionLaunchRuntime({
         projectPath,
         ...(remoteWorkspace ? { remoteWorkspace } : {}),
         ...(workspaceRoot ? { workspaceRoot } : {}),
-        customSystemPrompt,
+        appendSystemPrompt,
         projectInstructions,
         projectMemory,
         provider: {

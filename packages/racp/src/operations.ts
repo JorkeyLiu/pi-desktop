@@ -70,6 +70,12 @@ const HistoryParams = Type.Object({
 const SessionCreateParams = Type.Object({
   title: Type.Optional(Type.String()),
   projectId: Type.Optional(Type.String()),
+  /**
+   * Primary Agent identity for the new session. Absent lets the Host apply its
+   * configured `defaultAgentId`, exactly as the desktop's new-session path does.
+   */
+  agentId: Type.Optional(Type.String({ minLength: 1 })),
+  /** @deprecated Use `agentId`; legacy modes normalize onto the Agent identity. */
   mode: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("plan"), Type.Literal("goal")])),
   providerId: Type.Optional(Type.String()),
   modelId: Type.Optional(Type.String()),
@@ -78,6 +84,13 @@ const SessionCreateParams = Type.Object({
 });
 const SessionConfigureParams = Type.Object({
   sessionId: Type.String({ minLength: 1 }),
+  /**
+   * Primary Agent identity to switch to. Absent keeps the session's current
+   * identity, so configuring a model or permission never overwrites a custom
+   * Agent.
+   */
+  agentId: Type.Optional(Type.String({ minLength: 1 })),
+  /** @deprecated Use `agentId`; legacy modes normalize onto the Agent identity. */
   mode: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("plan"), Type.Literal("goal")])),
   providerId: Type.Optional(Type.String()),
   modelId: Type.Optional(Type.String()),

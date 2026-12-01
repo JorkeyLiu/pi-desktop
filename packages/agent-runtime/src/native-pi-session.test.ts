@@ -2,13 +2,39 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpath
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AgentSession, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
-import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import {
+  AgentSession,
+  ModelRuntime,
+  ProjectTrustStore,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import { createAssistantMessageEventStream, getSystemMessageText, type AssistantMessage, type SystemMessage } from "@earendil-works/pi-ai";
 import { NativePiSessionService } from "./native-pi-session.js";
 import {
   acquireNativePiSessionLease,
   guardNativePiSessionManager,
 } from "./native-pi-session-lease.js";
+
+/**
+ * Record the layers the shared append loader was asked to read, so a test can
+ * prove an untrusted project's `.pi` layer is never offered to the reader.
+ * Every call still delegates to the real loader.
+ */
+const appendReads = vi.hoisted(() => ({ projectDirs: [] as string[] }));
+
+vi.mock("./append-system-prompt.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./append-system-prompt.js")>();
+  return {
+    ...actual,
+    loadAppendSystemPrompt: (
+      workspaceRoot?: string | null,
+      dirs?: Parameters<typeof actual.loadAppendSystemPrompt>[1],
+    ) => {
+      if (dirs?.project) appendReads.projectDirs.push(dirs.project);
+      return actual.loadAppendSystemPrompt(workspaceRoot, dirs);
+    },
+  };
+});
 
 const roots: string[] = [];
 
@@ -1188,5 +1214,276 @@ describe("native settlement and reclaim boundaries", () => {
     writeFileSync(lockPath, JSON.stringify({ ...record, pid: 2147483647 }));
     writeFileSync(f.file, f.text.replace('"hello"', '"changed"'));
     expect((await service.list())[0].readOnlyReason).toBe("busy");
+  });
+});
+
+/**
+ * The system prompt the model request actually carried. Pi keeps it as
+ * structured sections rather than plain content, so render it the way the
+ * provider adapter does.
+ */
+function requestSystemPrompt(context: { messages: readonly unknown[] }): string {
+  return systemMessages(context)
+    .map((message) => getSystemMessageText(message))
+    .join("\n\n");
+}
+
+/** The active head: pi's last system message is the prompt the turn runs with. */
+function lastSystemPrompt(context: { messages: readonly unknown[] }): string {
+  const messages = systemMessages(context);
+  const active = messages.at(-1);
+  return active ? getSystemMessageText(active) : "";
+}
+
+function systemMessages(context: { messages: readonly unknown[] }): SystemMessage[] {
+  return (context.messages as SystemMessage[]).filter(
+    (message) => message.role === "system",
+  );
+}
+
+describe("native persona binding and SYSTEM.md retirement", () => {
+  it("never discovers a retired SYSTEM.md and defaults to the builtin persona", async () => {
+    const f = await configuredFixture();
+    // A global sentinel in the pi agent dir and a project one under the
+    // session cwd: pi's own loader would pick either up, so both must stay out
+    // of every request, on the first open and after later prompts.
+    writeFileSync(join(f.agentDir, "SYSTEM.md"), "GLOBAL-SYSTEM-SENTINEL");
+    mkdirSync(join(f.project, ".pi"), { recursive: true });
+    writeFileSync(join(f.project, ".pi", "SYSTEM.md"), "PROJECT-SYSTEM-SENTINEL");
+    const requests: string[] = [];
+    vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation((_model, context) => {
+      requests.push(requestSystemPrompt(context));
+      return fauxStream();
+    });
+    const service = new NativePiSessionService(f);
+    try {
+      const [summary] = await service.list();
+      await service.prompt(summary.id, "first", () => {});
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+      await service.prompt(summary.id, "second", () => {});
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+
+      expect(requests).toHaveLength(2);
+      for (const prompt of requests) {
+        expect(prompt).toContain("You are PI-Desktop, a coding agent.");
+        expect(prompt).not.toContain("SYSTEM-SENTINEL");
+      }
+    } finally {
+      service.disposeAll();
+    }
+  });
+
+  it("uses an explicit caller appendix only when no append layer holds a file", async () => {
+    const f = await configuredFixture();
+    const persona = "You are the fixture release captain.";
+    const appendix = "FIXTURE-APPENDIX: end with the marker.";
+    writeFileSync(join(f.project, "AGENTS.md"), "PROJECT-AGENTS-MARKER: run focused checks.\n");
+    const requests: string[] = [];
+    vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation((_model, context) => {
+      requests.push(requestSystemPrompt(context));
+      return fauxStream();
+    });
+    const service = new NativePiSessionService(f);
+    try {
+      const [summary] = await service.list();
+      await service.prompt(summary.id, "persona", () => {}, undefined, {
+        primaryAgentPrompt: persona,
+        appendSystemPrompt: appendix,
+      });
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+
+      expect(requests).toHaveLength(1);
+      const prompt = requests[0];
+      expect(prompt.split(persona)).toHaveLength(2);
+      expect(prompt).not.toContain("You are PI-Desktop");
+      expect(prompt.indexOf(persona)).toBeLessThan(prompt.indexOf(appendix));
+      expect(prompt.indexOf("PROJECT-AGENTS-MARKER")).toBeGreaterThan(
+        prompt.indexOf(appendix),
+      );
+      expect(prompt.split(appendix)).toHaveLength(2);
+    } finally {
+      service.disposeAll();
+    }
+  });
+
+  it("binds a trusted project APPEND_SYSTEM.md over the global layer and a caller appendix", async () => {
+    const f = await configuredFixture();
+    mkdirSync(join(f.project, ".pi"), { recursive: true });
+    writeFileSync(join(f.project, ".pi", "APPEND_SYSTEM.md"), "PROJECT-APPEND-MARKER");
+    writeFileSync(join(f.project, ".pi", "SYSTEM.md"), "PROJECT-SYSTEM-SENTINEL");
+    writeFileSync(join(f.agentDir, "APPEND_SYSTEM.md"), "GLOBAL-APPEND-MARKER");
+    // The project holds a trust-gated APPEND layer, so nothing of it is read
+    // without an explicit acceptance.
+    new ProjectTrustStore(f.agentDir).set(f.project, true);
+    const requests: string[] = [];
+    vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation((_model, context) => {
+      requests.push(requestSystemPrompt(context));
+      return fauxStream();
+    });
+    const service = new NativePiSessionService(f);
+    try {
+      const [summary] = await service.list();
+      await service.prompt(summary.id, "trusted project append", () => {}, undefined, {
+        primaryAgentPrompt: "You are the fixture release captain.",
+        appendSystemPrompt: "CALLER-APPEND-MARKER",
+      });
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+
+      expect(requests).toHaveLength(1);
+      const prompt = requests[0];
+      expect(prompt).toContain("You are the fixture release captain.");
+      // pi's own precedence, restored: the project layer wins, the global one
+      // is not merged, and a caller-resolved appendix cannot shadow the
+      // trusted project file. One addendum, not two.
+      expect(prompt.split("PROJECT-APPEND-MARKER")).toHaveLength(2);
+      expect(prompt).not.toContain("GLOBAL-APPEND-MARKER");
+      expect(prompt).not.toContain("CALLER-APPEND-MARKER");
+      expect(prompt).not.toContain("PROJECT-SYSTEM-SENTINEL");
+    } finally {
+      service.disposeAll();
+    }
+  });
+
+  it("uses the global APPEND_SYSTEM.md when the project layer holds none", async () => {
+    const f = await configuredFixture();
+    writeFileSync(join(f.agentDir, "APPEND_SYSTEM.md"), "GLOBAL-APPEND-MARKER");
+    const requests: string[] = [];
+    vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation((_model, context) => {
+      requests.push(requestSystemPrompt(context));
+      return fauxStream();
+    });
+    const service = new NativePiSessionService(f);
+    try {
+      const [summary] = await service.list();
+      await service.prompt(summary.id, "global append", () => {});
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+
+      expect(requests).toHaveLength(1);
+      const prompt = requests[0];
+      expect(prompt).toContain("You are PI-Desktop, a coding agent.");
+      expect(prompt.split("GLOBAL-APPEND-MARKER")).toHaveLength(2);
+    } finally {
+      service.disposeAll();
+    }
+  });
+
+  it("refuses an untrusted project before reading its APPEND_SYSTEM.md", async () => {
+    const f = await configuredFixture();
+    mkdirSync(join(f.project, ".pi"), { recursive: true });
+    writeFileSync(join(f.project, ".pi", "APPEND_SYSTEM.md"), "UNTRUSTED-APPEND-MARKER");
+    appendReads.projectDirs.splice(0);
+    const requests: string[] = [];
+    vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation((_model, context) => {
+      requests.push(requestSystemPrompt(context));
+      return fauxStream();
+    });
+    const service = new NativePiSessionService(f);
+    try {
+      const [summary] = await service.list();
+      expect(summary.readOnlyReason).toBe("project-untrusted");
+      expect(summary.capabilities?.canPrompt).toBe(false);
+
+      await expect(
+        service.prompt(summary.id, "untrusted project", () => {}),
+      ).rejects.toMatchObject({ errorCode: "NATIVE_PI_PROJECT_UNTRUSTED" });
+      // The refusal precedes every project-local read and every request.
+      expect(requests).toEqual([]);
+      expect(appendReads.projectDirs).toEqual([]);
+      expect(service.status(summary.id).status.isRunning).toBe(false);
+
+      // Positive control: the same project layer is reachable once the trust
+      // decision exists, so "never offered" above is not vacuous.
+      appendReads.projectDirs.splice(0);
+      new ProjectTrustStore(f.agentDir).set(f.project, true);
+      await service.prompt(summary.id, "trusted project", () => {});
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+      expect(appendReads.projectDirs).toEqual([join(f.project, ".pi")]);
+      expect(requests.at(-1)).toContain("UNTRUSTED-APPEND-MARKER");
+    } finally {
+      service.disposeAll();
+    }
+  });
+
+  it("rebinds the persona on the next prompt without losing the transcript", async () => {
+    const f = await configuredFixture();
+    const firstPersona = "You are the fixture planner.";
+    const secondPersona = "You are the fixture reviewer.";
+    const requests: string[] = [];
+    const activePrompts: string[] = [];
+    vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation((_model, context) => {
+      requests.push(requestSystemPrompt(context));
+      activePrompts.push(lastSystemPrompt(context));
+      return fauxStream();
+    });
+    const service = new NativePiSessionService(f);
+    try {
+      const [summary] = await service.list();
+      await service.prompt(summary.id, "first turn", () => {}, undefined, {
+        primaryAgentPrompt: firstPersona,
+        appendSystemPrompt: "FIRST-APPENDIX",
+      });
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+      await service.prompt(summary.id, "second turn", () => {}, undefined, {
+        primaryAgentPrompt: secondPersona,
+        appendSystemPrompt: "SECOND-APPENDIX",
+      });
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+
+      expect(requests).toHaveLength(2);
+      expect(activePrompts[0]).toContain(firstPersona);
+      expect(activePrompts[0]).toContain("FIRST-APPENDIX");
+      // The live session is rebound to the new Agent: the prompt the model is
+      // working from carries only the second persona and its appendix.
+      expect(activePrompts[1]).toContain(secondPersona);
+      expect(activePrompts[1]).toContain("SECOND-APPENDIX");
+      expect(activePrompts[1]).not.toContain(firstPersona);
+      expect(activePrompts[1]).not.toContain("FIRST-APPENDIX");
+      expect(activePrompts[1].split(secondPersona)).toHaveLength(2);
+
+      // The rebind recreates the session, not the transcript. pi records each
+      // turn's system message in the native file, so the earlier persona stays
+      // as replay history ahead of the new prompt — history is not rewritten.
+      const text = readFileSync(f.file, "utf8");
+      expect(text.startsWith(f.text)).toBe(true);
+      expect(text).toContain("first turn");
+      expect(text).toContain("second turn");
+      expect(requests[1]).toContain(firstPersona);
+      expect(service.detail(summary.id)!.messages.filter((m) => m.content === "first turn")).toHaveLength(1);
+    } finally {
+      service.disposeAll();
+    }
+  });
+
+  it("prompts a project whose only .pi resource is the retired SYSTEM.md", async () => {
+    const f = await configuredFixture();
+    mkdirSync(join(f.project, ".pi"), { recursive: true });
+    writeFileSync(join(f.project, ".pi", "SYSTEM.md"), "PROJECT-SYSTEM-SENTINEL");
+    vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation(() => fauxStream());
+    const service = new NativePiSessionService(f);
+    try {
+      const [summary] = await service.list();
+      expect(summary.capabilities?.canPrompt).toBe(true);
+      expect(service.detail(summary.id)?.readOnlyReason).toBeUndefined();
+      await service.prompt(summary.id, "retired persona only", () => {}, undefined, {
+        primaryAgentPrompt: "You are the fixture reviewer.",
+        appendSystemPrompt: "FIXTURE-APPENDIX",
+      });
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+      expect(service.detail(summary.id)!.messages.filter((m) => m.content === "retired persona only")).toHaveLength(1);
+
+      // The remaining trust boundary is untouched: a project-local extension
+      // still refuses to open without a trust decision.
+      service.disposeAll();
+      mkdirSync(join(f.project, ".pi", "extensions"), { recursive: true });
+      writeFileSync(join(f.project, ".pi", "extensions", "fixture.js"), "export default function() {}");
+      await expect(
+        service.prompt(summary.id, "gated", () => {}, undefined, {
+          primaryAgentPrompt: "You are the fixture reviewer.",
+          appendSystemPrompt: "FIXTURE-APPENDIX",
+        }),
+      ).rejects.toMatchObject({ errorCode: "NATIVE_PI_PROJECT_UNTRUSTED" });
+    } finally {
+      service.disposeAll();
+    }
   });
 });

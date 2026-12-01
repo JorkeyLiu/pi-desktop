@@ -138,7 +138,7 @@ const launch: LaunchResolver = {
   },
 };
 
-function build() {
+function build(launchResolver: LaunchResolver = launch) {
   const host = new FakeHost();
   const sidecar = new FakeSidecar();
   const events: AgentEventEnvelope[] = [];
@@ -147,7 +147,7 @@ function build() {
   const service = new RuntimeService({
     getHost: () => host,
     getSidecar: () => sidecar,
-    launch,
+    launch: launchResolver,
     log: (level, message) => logs.push({ level, message }),
     now: () => Date.parse("2026-09-18T00:00:00.000Z"),
   });
@@ -233,6 +233,26 @@ describe("RuntimeService prompt lifecycle", () => {
     const userRow = (events[0]!.event as { message: UiMessage }).message;
     expect(userRow.role).toBe("user");
     expect(host.messages.get("s1")?.[0]?.id).toBe(userRow.id);
+  });
+
+  it("hands the session's primary Agent identity to the launch resolver on every turn", async () => {
+    // Every turn resolves through the stored summary, so a custom Agent survives
+    // the queued follow-up turn as well as the first one.
+    const seen: Array<Record<string, unknown>> = [];
+    const recording: LaunchResolver = {
+      async resolve(sessionId, session, settings, overrides) {
+        seen.push(session);
+        return launch.resolve(sessionId, session, settings, overrides);
+      },
+    };
+    const { host, sidecar, service } = build(recording);
+    host.session = { ...host.session, agentId: "researcher" };
+    await service.prompt({ sessionId: "s1", content: "hello", effectivePermissionMode: "ask", principal: owner });
+    expect(seen[0]?.agentId).toBe("researcher");
+    sidecar.notify?.("agent.event", { sessionId: "s1", turnId: "turn-1", ts: 1, event: { type: "agent_end", messageIds: [] } });
+    await settle();
+    await service.prompt({ sessionId: "s1", content: "follow up", effectivePermissionMode: "ask", principal: owner });
+    expect(seen[1]?.agentId).toBe("researcher");
   });
 
   it("keeps a client-chosen UUID as the durable user row id", async () => {

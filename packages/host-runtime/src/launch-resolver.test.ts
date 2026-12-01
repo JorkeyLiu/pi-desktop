@@ -1,11 +1,38 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  BUILTIN_PRIMARY_AGENT_PROMPT,
+  DEFAULT_SUBAGENT_WAKEUP_TIME_SECONDS,
+  type PrimaryAgentDefinition,
+} from "@pi-desktop/shared";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SUBAGENT_WAKEUP_TIME_SECONDS } from "@pi-desktop/shared";
 
 import { createHeadlessLaunchResolver, type HostProviderRecord } from "./launch-resolver.js";
 
 type Call = { method: string; params: Record<string, unknown> };
 
-function hostWith(providers: HostProviderRecord[], secrets: Record<string, string> = {}) {
+type HostOptions = {
+  /** Effective primary Agent catalog rows; the builtin row by default. */
+  agents?: PrimaryAgentDefinition[];
+  /** Throw this host error code from `primaryAgents.catalog` instead. */
+  catalogError?: string;
+};
+
+const builtinAgent: PrimaryAgentDefinition = {
+  id: "agent",
+  name: "Agent",
+  description: "Default primary agent.",
+  prompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+  scope: "builtin",
+};
+
+function hostWith(
+  providers: HostProviderRecord[],
+  secrets: Record<string, string> = {},
+  options: HostOptions = {},
+) {
   const calls: Call[] = [];
   return {
     calls,
@@ -34,6 +61,11 @@ function hostWith(providers: HostProviderRecord[], secrets: Record<string, strin
             return { context: null } as T;
           case "project.memory.get":
             return { memory: { content: "remember me" } } as T;
+          case "primaryAgents.catalog":
+            if (options.catalogError) {
+              throw Object.assign(new Error("catalog failed"), { errorCode: options.catalogError });
+            }
+            return { agents: options.agents ?? [builtinAgent], diagnostics: [] } as T;
           default:
             throw new Error(`unexpected ${method}`);
         }
@@ -207,5 +239,118 @@ describe("createHeadlessLaunchResolver", () => {
     await expect(resolver.resolve("s1", {}, {})).rejects.toMatchObject({ errorCode: "MODEL_NOT_CONFIGURED" });
     const offline = createHeadlessLaunchResolver({ getHost: () => null, dataDir: "/data", log: () => undefined });
     await expect(offline.resolve("s1", {}, {})).rejects.toMatchObject({ errorCode: "HOST_UNAVAILABLE" });
+  });
+});
+
+describe("headless primary Agent identity", () => {
+  const researcher: PrimaryAgentDefinition = {
+    id: "researcher",
+    name: "Researcher",
+    description: "Finds primary sources.",
+    prompt: "You are a careful researcher.",
+    scope: "global",
+  };
+
+  async function withWorkspace(files: Record<string, string>): Promise<{
+    root: string;
+    cleanup: () => Promise<void>;
+  }> {
+    const root = await mkdtemp(join(tmpdir(), "pi-headless-agent-"));
+    for (const [name, content] of Object.entries(files)) {
+      const target = join(root, name);
+      await mkdir(join(target, ".."), { recursive: true });
+      await writeFile(target, content);
+    }
+    return { root, cleanup: () => rm(root, { recursive: true, force: true }) };
+  }
+
+  it("resolves a custom Agent from the catalog and passes its persona explicitly", async () => {
+    const { host, calls } = hostWith([provider], { p1: "sk-test" }, { agents: [builtinAgent, researcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "researcher" }, {});
+    expect(launch.sidecarParams.agentId).toBe("researcher");
+    expect(launch.sidecarParams.mode).toBe("researcher");
+    expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are a careful researcher.");
+    expect(calls.find((call) => call.method === "primaryAgents.catalog")?.params).toEqual({});
+  });
+
+  it("honors a user definition that shadows the builtin id", async () => {
+    const shadow: PrimaryAgentDefinition = {
+      id: "agent",
+      name: "House style",
+      description: "",
+      prompt: "You are the team's own agent.",
+      scope: "project",
+    };
+    const { host } = hostWith([provider], { p1: "sk-test" }, { agents: [shadow, researcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a" }, {});
+    expect(launch.sidecarParams.agentId).toBe("agent");
+    expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are the team's own agent.");
+  });
+
+  it("falls back to the explicit builtin persona when no definition matches", async () => {
+    const { host } = hostWith([provider], { p1: "sk-test" }, { agents: [builtinAgent, researcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "gone" }, {});
+    expect(launch.sidecarParams.agentId).toBe("agent");
+    expect(launch.sidecarParams.primaryAgentPrompt).toBe(BUILTIN_PRIMARY_AGENT_PROMPT);
+  });
+
+  it("falls back to the explicit builtin persona when the catalog cannot be read", async () => {
+    const { host } = hostWith([provider], { p1: "sk-test" }, { catalogError: "INTERNAL" });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "researcher" }, {});
+    expect(launch.sidecarParams.agentId).toBe("agent");
+    expect(launch.sidecarParams.primaryAgentPrompt).toBe(BUILTIN_PRIMARY_AGENT_PROMPT);
+  });
+
+  it("keeps the session's stored identity over a legacy mode override", async () => {
+    const { host } = hostWith([provider], { p1: "sk-test" }, { agents: [builtinAgent, researcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve(
+      "s1",
+      { providerId: "p1", modelId: "gpt-a", agentId: "researcher", mode: "plan" },
+      { defaultMode: "goal" },
+      { mode: "goal" },
+    );
+    expect(launch.sidecarParams.agentId).toBe("researcher");
+    expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are a careful researcher.");
+  });
+
+  it("applies the configured default Agent when the session stores none", async () => {
+    const { host } = hostWith([provider], { p1: "sk-test" }, { agents: [builtinAgent, researcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve(
+      "s1",
+      { providerId: "p1", modelId: "gpt-a" },
+      { defaultAgentId: "researcher" },
+    );
+    expect(launch.sidecarParams.agentId).toBe("researcher");
+    expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are a careful researcher.");
+  });
+
+  it("carries APPEND_SYSTEM.md and AGENTS.md alongside the resolved persona", async () => {
+    const workspace = await withWorkspace({
+      "AGENTS.md": "Project rule: cite every source.",
+      ".pi/APPEND_SYSTEM.md": "Always answer in the user's language.",
+    });
+    try {
+      const { host } = hostWith([provider], { p1: "sk-test" }, { agents: [builtinAgent, researcher] });
+      const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+      const launch = await resolver.resolve(
+        "s1",
+        { providerId: "p1", modelId: "gpt-a", agentId: "researcher", projectPath: workspace.root },
+        {},
+      );
+      expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are a careful researcher.");
+      expect(launch.sidecarParams.appendSystemPrompt).toBe("Always answer in the user's language.");
+      expect(
+        (launch.sidecarParams.projectInstructions as { entries: Array<{ source: string; content: string }> })
+          .entries.some((entry) => entry.content === "Project rule: cite every source."),
+      ).toBe(true);
+    } finally {
+      await workspace.cleanup();
+    }
   });
 });

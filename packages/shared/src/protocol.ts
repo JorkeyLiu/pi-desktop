@@ -461,6 +461,12 @@ export const IPC = {
     menuCommand: "pi-desktop/menu/event/command",
     traySessionActivated: "pi-desktop/tray/event/sessionActivated",
     notificationChanged: "pi-desktop/notification/event/changed",
+    /**
+     * A user-owned primary Agent definition was created, updated, or removed.
+     * Scoped to that catalog so a persona edit does not make unrelated
+     * capability surfaces (plugins, skills, MCP, subagents) refetch.
+     */
+    primaryAgentChanged: "pi-desktop/primaryAgent/event/changed",
     sessionsChanged: "pi-desktop/session/event/changed",
     remoteInteractions: "pi-desktop/remote/event/interactions",
     notificationActivated: "pi-desktop/notification/event/activated",

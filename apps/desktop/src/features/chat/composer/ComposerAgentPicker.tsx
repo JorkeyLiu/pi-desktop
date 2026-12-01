@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { TFunction } from "i18next";
 import type {
   PrimaryAgentDefinition,
@@ -30,6 +30,15 @@ export type ComposerAgentPickerProps = {
   onCloseOtherMenus: () => void;
 };
 
+/**
+ * Optional host event surface. The picker subscribes as soon as the IPC layer
+ * publishes its own primary-Agent catalog event, so a definition edited
+ * elsewhere refreshes the chip without opening the menu.
+ */
+type PrimaryAgentCatalogEvents = {
+  onPrimaryAgentChanged?: (listener: () => void) => () => void;
+};
+
 function scopeBadgeKey(scope: PrimaryAgentScope): string {
   if (scope === "global") return "primaryAgent.scopeGlobal";
   if (scope === "project") return "primaryAgent.scopeProject";
@@ -44,6 +53,11 @@ function agentLabel(agent: PrimaryAgentDefinition): string {
  * Primary Agent selector for the composer toolbar. A primary Agent is only
  * a user-owned Markdown persona prompt — selecting one never changes the
  * model, permission mode, tools, MCP, or subagent configuration.
+ *
+ * The catalog is resolved on mount, on project change, and when the active id
+ * changes, so the chip paints the definition's name before the menu ever opens.
+ * Opening refreshes the list in place: the already-resolved label stays on the
+ * chip while the reply is pending instead of falling back to the raw id.
  */
 export function ComposerAgentPicker({
   t,
@@ -59,32 +73,61 @@ export function ComposerAgentPicker({
 }: ComposerAgentPickerProps) {
   const [open, setOpen] = useState(false);
   const [agents, setAgents] = useState<PrimaryAgentDefinition[] | null>(null);
-  const [loading, setLoading] = useState(false);
   const setSettingsTab = useAppStore((s) => s.setSettingsTab);
+  const requestRef = useRef(0);
+  const lastAgentIdRef = useRef(agentId);
 
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    setLoading(true);
+  /*
+   * One catalog read at a time: a reply from an earlier request (previous
+   * project, previous id, disposed picker) never overwrites the current one.
+   */
+  const refresh = useCallback(() => {
+    const request = requestRef.current + 1;
+    requestRef.current = request;
     api
       .primaryAgentCatalog(projectPath ? { projectPath } : {})
       .then((catalog) => {
-        if (cancelled) return;
+        if (request !== requestRef.current) return;
         setAgents(catalog.agents);
       })
       .catch((error) => {
-        if (cancelled) return;
+        if (request !== requestRef.current) return;
         showToast(error instanceof Error ? error.message : String(error), {
           variant: "error",
         });
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
+  }, [projectPath, showToast]);
+
+  /* Resolve the catalog on mount and after every project change; disposing a
+     request invalidates its late reply. */
+  useEffect(() => {
+    refresh();
     return () => {
-      cancelled = true;
+      requestRef.current += 1;
     };
-  }, [open, projectPath, showToast]);
+  }, [refresh]);
+
+  /* An id selected in another session or draft must resolve its name without
+     opening the menu. This effect only runs when the id actually changes. */
+  useEffect(() => {
+    if (lastAgentIdRef.current === agentId) return;
+    lastAgentIdRef.current = agentId;
+    refresh();
+  }, [agentId, refresh]);
+
+  /* Opening re-reads the list so an edit made elsewhere shows up immediately;
+     the previous catalog and its labels stay on screen until the reply lands. */
+  useEffect(() => {
+    if (!open) return;
+    refresh();
+  }, [open, refresh]);
+
+  const onPrimaryAgentChanged = (api as PrimaryAgentCatalogEvents)
+    .onPrimaryAgentChanged;
+  useEffect(() => {
+    if (!onPrimaryAgentChanged) return;
+    return onPrimaryAgentChanged(() => refresh());
+  }, [onPrimaryAgentChanged, refresh]);
 
   const selected = agents?.find((agent) => agent.id === agentId);
   const chipLabel = selected
@@ -135,7 +178,6 @@ export function ComposerAgentPicker({
           disabled={controlsBlocked}
           onClick={() => {
             onCloseOtherMenus();
-            setAgents(null);
             setOpen((value) => !value);
           }}
         >
@@ -145,45 +187,51 @@ export function ComposerAgentPicker({
         </TooltipButton>
       )}
     >
-      {loading || agents === null ? (
+      {agents === null ? (
         <div className="composer-agent-status" role="status">
           {t("common.loading")}
         </div>
       ) : (
-        agents.map((agent) => (
-          <button
-            key={`${agent.scope}:${agent.id}`}
-            type="button"
-            role="menuitemradio"
-            aria-checked={agent.id === agentId}
-            disabled={controlsBlocked}
-            className={`composer-plus-item ${agent.id === agentId ? "active" : ""}`}
-            title={agent.description || undefined}
-            onClick={() => void select(agent)}
-          >
-            <span className="flex-1 text-left">
-              <span className="composer-agent-name">{agentLabel(agent)}</span>
-              {agent.description ? (
-                <span className="composer-agent-description">{agent.description}</span>
-              ) : null}
-            </span>
-            <span className="composer-agent-scope">{t(scopeBadgeKey(agent.scope))}</span>
-            {agent.id === agentId ? <IconCheck size={13} /> : null}
-          </button>
-        ))
+        <div className="composer-agent-list">
+          {agents.map((agent) => (
+            <button
+              key={`${agent.scope}:${agent.id}`}
+              type="button"
+              role="menuitemradio"
+              aria-checked={agent.id === agentId}
+              disabled={controlsBlocked}
+              className={`composer-plus-item composer-agent-item ${agent.id === agentId ? "active" : ""}`}
+              title={agent.description || undefined}
+              onClick={() => void select(agent)}
+            >
+              <span className="composer-agent-copy">
+                <span className="composer-agent-name">{agentLabel(agent)}</span>
+                {agent.description ? (
+                  <span className="composer-agent-description">{agent.description}</span>
+                ) : null}
+              </span>
+              <span className="composer-agent-scope">{t(scopeBadgeKey(agent.scope))}</span>
+              <span className="composer-agent-check" aria-hidden="true">
+                {agent.id === agentId ? <IconCheck size={13} /> : null}
+              </span>
+            </button>
+          ))}
+        </div>
       )}
-      <button
-        type="button"
-        role="menuitem"
-        disabled={controlsBlocked}
-        className="composer-plus-item composer-agent-manage"
-        onClick={() => {
-          setOpen(false);
-          setSettingsTab("agents");
-        }}
-      >
-        <span className="flex-1 text-left">{t("primaryAgent.manage")}</span>
-      </button>
+      <div className="composer-agent-footer">
+        <button
+          type="button"
+          role="menuitem"
+          disabled={controlsBlocked}
+          className="composer-plus-item composer-agent-manage"
+          onClick={() => {
+            setOpen(false);
+            setSettingsTab("agents");
+          }}
+        >
+          <span className="flex-1 text-left">{t("primaryAgent.manage")}</span>
+        </button>
+      </div>
     </AnchoredMenu>
   );
 }
