@@ -1294,6 +1294,19 @@ Minimal interface:
   `session/get` and must never enter the renderer's live transcript cache.
   Both channels are explicitly included in the preload IPC allowlist.
 - `session/delete`
+- `session/deleteMessages({ sessionId, messageId }) -> SessionDeleteMessagesResult`
+  forwards to the host method of the same name and returns
+  `{ ok, sessionId, deletedIds, keptCount, lastSeq }`. The renderer ships only
+  the target id; the host reads the canonical transcript, selects the range,
+  and rewrites it itself. A user target removes that turn through the row
+  before the next user turn, any other role removes only itself, and a range
+  carrying a protected collaboration `session_message` is refused with
+  `PERMISSION_DENIED`. Electron main flushes that session's persistence
+  outbox before the host call and drops the session agent only after the host
+  succeeds; a failed call keeps the outbox and the agent. The channel is
+  local-only, so `guardRemoteInvocation` rejects a `remote:` session id with
+  `CAPABILITY_UNAVAILABLE`. No transcript snapshot crosses IPC in either
+  direction.
 - `session/rename({ id, title }) -> { ok: boolean }` trims the title and
   accepts 1–80 Unicode code points. Blank or overlong titles are rejected as
   `INVALID_PARAMS`; a successful rename changes only session metadata and does

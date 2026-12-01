@@ -276,8 +276,10 @@ Rules:
   (revision switch) and `archive_discarded_regenerate_branch` (regenerate,
   edit) each write the full `revision` line *before* the rewrite that stops
   holding the branch, and `archive_dropped_live_branches` — reached through
-  `replace_messages` — does the same when a rewrite deletes the root turn
-  itself (message delete, smart Stop). A branch that is no longer live
+  every host transcript rewrite (`rewrite_transcript`, and therefore
+  `replace_messages` / `delete_messages` / `truncate_from` / revision paths) —
+  does the same when a rewrite deletes the root turn itself (message delete by
+  id, smart Stop). A branch that is no longer live
   therefore always ends with a stored payload, and a reader only ever resolves
   a reference for the branch that is live right now. A new path that drops a
   branch from the transcript without archiving it first would strand that
@@ -1455,7 +1457,8 @@ is the source of truth, the index is derived and self-healing.
 | plan/goal submission *(historical — removed)* | host writes the exact Markdown bytes to a new unique `<workspaceRoot>/.pi/<kind>/*.md` file | insert one `plan_approvals(pending)` row with the kind, structured title/question, artifact path/hash/size, and expiry before emitting the approval request |
 | plan/goal approval *(historical — removed)* | verify the immutable artifact path/hash/size | atomically resolve `plan_approvals`, update `sessions.mode` and explicit `permission_mode`, and set `execution_state = 'queued'`; reject/expiry stay in the contract mode |
 | transcript truncate / retry / edit (`session.truncateFrom`) | host-owned suffix cut: abort leftover running turn, archive discarded regenerate tail, atomic prefix rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx via `replace_messages`: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; drop inflight checkpoint |
-| message delete / unanswered smart Stop (`session.replaceMessages`) | atomic transcript rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; smart Stop keeps its structured composer snapshot only in renderer memory |
+| unanswered smart Stop (`session.replaceMessages`) | atomic transcript rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; smart Stop keeps its structured composer snapshot only in renderer memory |
+| message delete by id (`session.deleteMessages`, D673) | host-owned bounded delete: read the canonical transcript under the RPC lock, resolve the target, select the user row through the row before the next user row (any other role: itself only), refuse that range with `PERMISSION_DENIED` when any selected row carries a protected collaboration `session_message`, then atomic transcript rewrite (temp + rename) that stores any regenerate family the cut drops; preserve only a checkpoint whose boundary remains | single tx through the same body as `replace_messages`: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; no transcript snapshot crosses JSON-RPC |
 
 | session fork (`session.fork`) | write a new transcript with remapped message/tool-call ids; copy/remap the checkpoint only when its boundary is included | single tx: clone session configuration, insert child index rows, set `last_seq`; remove child file on failure |
 | regenerate branch save | append revision line (with `revisionIndex`: a refresh line for that existing variant) | index row with `message_count` (+ `is_active` flip); a refresh only updates `message_count` |

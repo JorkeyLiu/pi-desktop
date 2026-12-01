@@ -6348,18 +6348,47 @@ window; opening a normal panel afterward must still work.
 - **Preconditions**: A session has three completed turns. The renderer has
   assistant and tool outputs for all three turns, while persistence is missing
   at least one output because its outbox append is still pending.
-- **Steps**: Delete the middle user turn, then reload the session after the
-  transcript replacement completes.
-- **Expected**: The deleted user turn and its outputs remain absent. The first
-  and third turns retain their user, assistant, and tool messages before and
-  after reload. A pending append cannot run after transcript replacement and
-  restore the deleted turn.
-- **Specs linked**: `03-runtime/04-data-storage.md`,
-  `03-runtime/06-host-rpc-protocol.md`, ADR 0060
+- **Steps**: 1) Delete the middle user turn from the live transcript with the
+  turn's Delete action while the first and third turns are visible. 2) Reload
+  the session. 3) Delete the third turn's assistant row and reload again.
+- **Expected**: Electron main asks the host with `sessionId` and `messageId`
+  only — no transcript snapshot crosses IPC in either direction. The middle
+  user turn and its assistant/tool outputs disappear from the host transcript
+  and from the renderer's window; the first and third turns keep their user,
+  assistant, and tool messages before and after reload. The patched window
+  keeps its own paging metadata and never claims to be the whole transcript.
+  A host refusal restores the optimistic rows with its typed error and leaves
+  newer rows of the same session untouched, and a pending outbox append can
+  neither restore the deleted turn nor delete a row appended after the call.
+  Deleting an assistant or tool row removes only that row.
+- **Host boundary observed**: `session.deleteMessages` on the built host
+  binary removed `u2` with its `a2`, then `a3` alone; the on-disk
+  `<data_dir>/sessions/<id>.jsonl` no longer carried those ids; an unknown id
+  answered `NOT_FOUND` and a blank id `INVALID_PARAMS` without changing the
+  transcript; the deletion survived a host restart.
+- **Specs linked**: `03-runtime/04-data-storage.md` §5,
+  `03-runtime/06-host-rpc-protocol.md`, `03-runtime/01-ipc-protocol.md` §7,
+  ADR 0060, D673
 - **Acceptance**: C (chat stream), F (persistence), Quality
 - **Milestone**: M6+
-- **Status**: Unit-covered (`delete-message-preserves-transcript.test.mjs`,
-  `persistence-outbox.test.mjs`); complete desktop journey remains Draft
+- **Status**: Host boundary PASS on the built host binary (record below);
+  desktop behavior covered by
+  `apps/desktop/test/delete-message-preserves-transcript.test.mjs` and
+  `apps/desktop/test/session-delete-messages-ipc.test.mjs`. The rendered
+  Electron journey is **NOT RUN**: `verify:ui:*` requires an explicit request
+  in the task, and no dedicated Electron deletion script exists yet.
+- **Tested source**: dirty worktree on `jorkey/fix/delete-messages-by-id`,
+  base `ba2d62673c7646765accc5c5c186d833fd4917f7`; code diff over
+  `apps/`, `crates/`, and `packages/` `sha256
+  419b9f0f3c1d9b94a5a0c69763135ef1fc3ffa56d0ca0775322f21676849b0f5`
+  (the documentation record below was written after that run).
+- **E2E suites / Result**: `session.deleteMessages` host-boundary run PASS
+  (`node --test` desktop suites 15/15 PASS for the same code).
+- **Environment**: node v24.12.0, darwin-arm64, debug `pi-desktop-host-core`
+  built from this worktree (`sha256
+  926cbf689a71f2f012091bf12324cb2aff7b70a9356de16c0150c498365f3674`),
+  isolated temporary data directory, no Desktop window, no provider, no
+  network call.
 
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
@@ -12111,6 +12140,9 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | G — Plugins (session import visibility) | E2E-257 |
 | Quality (plugin session import visibility) | E2E-257 |
 | Quality (Windows updater cache) | E2E-260 |
+| C — Conversation & stream (delete a user turn by message id) | E2E-CHAT-delete-turn-preserves-other-live-outputs |
+| F — Persistence (delete a user turn by message id) | E2E-CHAT-delete-turn-preserves-other-live-outputs |
+| Quality (delete a user turn by message id) | E2E-CHAT-delete-turn-preserves-other-live-outputs |
 | G — Plugins (Session Orchestrator) | E2E-PLUGIN-session-orchestrator-real-workers |
 | Security (Session Orchestrator) | E2E-PLUGIN-session-orchestrator-real-workers |
 | Quality (Session Orchestrator) | E2E-PLUGIN-session-orchestrator-real-workers |

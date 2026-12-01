@@ -3141,6 +3141,24 @@ async fn handle_request(
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             Ok(json!({ "ok": true }))
         }
+        "session.deleteMessages" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
+            let message_id = params
+                .get("messageId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "messageId required", "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            // Reuse the shared session error mapper: it emits NOT_FOUND,
+            // INVALID_PARAMS and PERMISSION_DENIED dynamically (1007 / 1002 /
+            // 1003), keeping the protected-session refusal typed without
+            // adding a literal code the registry test would flag.
+            let deleted = sessions::delete_messages(&st.db, session_id, message_id)
+                .map_err(session_collaboration_rpc_err)?;
+            serde_json::to_value(deleted).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+        }
         "session.truncateFrom" => {
             let session_id = params
                 .get("sessionId")
@@ -9719,6 +9737,81 @@ mod tests {
         sessions::end_turn(&st.db, &first, "aborted", None, None, false).unwrap();
     }
 
+    #[tokio::test]
+    async fn delete_messages_rpc_accepts_only_ids_and_reports_not_found() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let session = sessions::create_session(
+            &app_state.db,
+            Some("Delete".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let message = |id: &str, role: &str, ts: &str| {
+            let mut row: sessions::UiMessage = serde_json::from_value(json!({
+                "id": id,
+                "role": role,
+                "content": "content",
+                "createdAt": ts
+            }))
+            .unwrap();
+            row.role = role.into();
+            row
+        };
+        for row in [
+            message("u1", "user", "2025-05-01T00:00:00Z"),
+            message("a1", "assistant", "2025-05-01T00:00:01Z"),
+            message("u2", "user", "2025-05-01T00:00:02Z"),
+        ] {
+            sessions::append_message(&app_state.db, &session.id, &row, None).unwrap();
+        }
+        let state = Arc::new(Mutex::new(app_state));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let deleted = handle_request(
+            state.clone(),
+            "session.deleteMessages",
+            json!({ "sessionId": session.id, "messageId": "u2" }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted["ok"], json!(true));
+        assert_eq!(deleted["deletedIds"], json!(["u2"]));
+        assert_eq!(deleted["keptCount"], json!(2));
+        assert_eq!(deleted["lastSeq"], json!(2));
+        assert!(deleted.get("messages").is_none());
+
+        let detail = handle_request(
+            state.clone(),
+            "session.get",
+            json!({ "id": session.id, "messageLimit": 10 }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = detail["session"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["u1", "a1"]);
+
+        let missing = handle_request(
+            state,
+            "session.deleteMessages",
+            json!({ "sessionId": session.id, "messageId": "gone" }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.data.unwrap()["errorCode"], "NOT_FOUND");
+    }
     #[tokio::test]
     async fn truncate_from_rpc_cuts_without_shipping_the_kept_prefix() {
         let data_dir = tempfile::tempdir().unwrap();

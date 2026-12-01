@@ -313,6 +313,14 @@ export type MessageRevisionSummary = {
   createdAt: string;
   messageCount: number;
 };
+/** Host-owned result of a bounded message deletion; no transcript payload. */
+export type SessionDeleteMessagesResult = {
+  ok: boolean;
+  sessionId: string;
+  deletedIds: string[];
+  keptCount: number;
+  lastSeq: number;
+};
 
 export type AgentStatus = {
   sessionId: string;

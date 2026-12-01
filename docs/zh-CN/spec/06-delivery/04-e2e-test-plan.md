@@ -2954,12 +2954,16 @@ MainChat 弥补了缺口。 Maximized/fullscreen 调用保留最新的
 #### E2E-CHAT-delete-turn-preserves-other-live-outputs：删除回合后保留其他实时输出
 
 - **前提条件**：会话有三个已完成的回合。渲染器包含这三个回合的助手和工具输出，但由于 outbox 追加仍在等待，持久化内容至少缺少一条输出。
-- **步骤**：删除中间的用户回合；转录替换完成后重新加载会话。
-- **预期**：被删除的用户回合及其输出仍然不存在；第一个和第三个回合的用户、助手和工具消息在删除前后及重新加载后都保留。待处理的追加不能在转录替换后执行并恢复被删除的回合。
-- **关联规范**：`03-runtime/04-data-storage.md`、`03-runtime/06-host-rpc-protocol.md`、ADR 0060
+- **步骤**：1) 在转录中用该回合的删除操作删除中间的用户回合，此时第一个和第三个回合可见。2) 重新加载会话。3) 删除第三回合的助手行并再次重新加载。
+- **预期**：Electron 主进程只带 `sessionId` 与 `messageId` 请求主机——两个方向都没有转录本快照经过 IPC。中间的用户回合及其助手/工具输出从主机转录和渲染器窗口中消失；第一个与第三个回合在重新加载前后都保留其用户、助手和工具消息。被修补的窗口保留自己的分页元数据，绝不声称自己是完整转录。主机拒绝时按类型化错误恢复乐观行，且不触碰同一会话更新的行；待处理的 outbox 追加既不能恢复被删除的回合，也不能删除调用之后追加的行。删除助手或工具行只删除该行。
+- **观察到的宿主边界**：在构建出的主机二进制上调用 `session.deleteMessages`，先删除了 `u2` 及其 `a2`，随后单独删除 `a3`；磁盘上的 `<data_dir>/sessions/<id>.jsonl` 不再包含这些 id；未知 id 返回 `NOT_FOUND`，空白 id 返回 `INVALID_PARAMS`，且都不改变转录；删除在主机重启后仍然生效。
+- **关联规范**：`03-runtime/04-data-storage.md` §5、`03-runtime/06-host-rpc-protocol.md`、`03-runtime/01-ipc-protocol.md` §7、ADR 0060、D673
 - **验收**：C（聊天流）、F（持久化）、质量
 - **里程碑**：M6+
-- **状态**：单元已覆盖（`delete-message-preserves-transcript.test.mjs`、`persistence-outbox.test.mjs`）；完整桌面旅程仍为草稿
+- **状态**：宿主边界在构建出的主机二进制上 **PASS**（记录见下）；桌面行为由 `apps/desktop/test/delete-message-preserves-transcript.test.mjs` 与 `apps/desktop/test/session-delete-messages-ipc.test.mjs` 覆盖。真实 Electron 旅程 **NOT RUN**：`verify:ui:*` 需要任务中明确要求，且尚不存在专门的 Electron 删除脚本。
+- **测试源**：`jorkey/fix/delete-messages-by-id` 分支的脏工作树，基线 `ba2d62673c7646765accc5c5c186d833fd4917f7`；`apps/`、`crates/`、`packages/` 的代码 diff `sha256 419b9f0f3c1d9b94a5a0c69763135ef1fc3ffa56d0ca0775322f21676849b0f5`（本文档记录写于该次运行之后）。
+- **E2E 套件 / 结果**：`session.deleteMessages` 宿主边界运行 PASS（同一代码的桌面 `node --test` 套件 15/15 PASS）。
+- **环境**：node v24.12.0、darwin-arm64、由本工作树构建的 debug `pi-desktop-host-core`（`sha256 926cbf689a71f2f012091bf12324cb2aff7b70a9356de16c0150c498365f3674`），隔离的临时数据目录，无 Desktop 窗口、无提供商、无网络调用。
 
 #### E2E-CHAT-copy-formula-as-tex：复制渲染后的公式得到源码
 
@@ -6173,6 +6177,9 @@ eleven-tool-round desktop paths are verified by
 | C — 对话与流式（会话列表响应性） | E2E-SESSION-list-refresh-keeps-desktop-responsive |
 | 品质（会话列表响应性） | E2E-SESSION-list-refresh-keeps-desktop-responsive |
 | 品质（Windows 更新缓存） | E2E-260 |
+| C — 对话与流式（按消息 id 删除用户回合） | E2E-CHAT-delete-turn-preserves-other-live-outputs |
+| F——持久化（按消息 id 删除用户回合） | E2E-CHAT-delete-turn-preserves-other-live-outputs |
+| 品质（按消息 id 删除用户回合） | E2E-CHAT-delete-turn-preserves-other-live-outputs |
 | 安全性（导入扩展依赖） | E2E-PLUGIN-import-extension-installs-dependencies、E2E-PLUGIN-import-extension-reports-missing-dependency |
 | 品质（导入扩展依赖） | E2E-PLUGIN-import-extension-installs-dependencies、E2E-PLUGIN-import-extension-reports-missing-dependency |
 | F / G / 安全性 / 品质 — 导入扩展的 npm 恢复 | E2E-PLUGIN-import-extension-recovers-missing-npm |

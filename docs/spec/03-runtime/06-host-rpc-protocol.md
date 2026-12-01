@@ -434,8 +434,8 @@ to later refresh and inference; the vendor picker does not collect them.
   ids and non-negative `tokensBefore`; it does not insert a message/search row
   or change the visible transcript projection
 - `session.replaceMessages` — atomic transcript rewrite (temp-file rename +
-  one index transaction, D119) used by message delete and unanswered
-  renderer smart-stop undo; it preserves the
+  one index transaction, D119) used by unanswered renderer smart-stop undo;
+  it preserves the
   newest checkpoint only while both its boundary and optional first-kept id
   remain valid in the rewritten prefix, and it carries each surviving message's
   owning `turn_id` across the rewrite. It is only safe from a caller that owns
@@ -453,6 +453,20 @@ to later refresh and inference; the vendor picker does not collect them.
   is the pager stamp for the upcoming user prompt, or null when the discarded
   tail has no user root. No transcript snapshot is in the request or the
   result. Additive on protocol v11 (ADR 0216)
+- `session.deleteMessages` — host-owned bounded delete of one message from
+  the canonical transcript: `{ sessionId, messageId }` and nothing else. A
+  user target removes that row and every following row up to (but not
+  including) the next user row; any other role removes only itself. Under the
+  state lock it reads the transcript itself, refuses the selected range as a
+  whole with `PERMISSION_DENIED` when any of its rows carries a collaboration
+  `session_message` binding, and rewrites the kept rows through the same
+  atomic path as `session.replaceMessages` (temp-file rename + one index
+  transaction, D119), storing any regenerate family the cut drops. Returns
+  `{ ok, sessionId, deletedIds, keptCount, lastSeq }`. No transcript snapshot
+  crosses the process boundary in either direction, so a large transcript
+  cannot hit the NDJSON line limit or the 130 s client deadline. An unknown
+  session or message id is `NOT_FOUND`, a blank id is `INVALID_PARAMS`-class.
+  Additive on protocol v11 (D673)
 
 - `session.saveRevision` — archive a regenerate branch under
   `(sessionId, rootUserId)`. With `revisionIndex`, refresh that existing

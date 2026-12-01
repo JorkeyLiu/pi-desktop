@@ -1001,6 +1001,15 @@ ID、或会话无法解析出默认目标时，得到 `supportsReasoning: false`
   未过滤读取，绝不会变成静默过滤读取。委派 id 会先裁剪并限制在 512 个字符内；空或其它无效 id
   回落到旧式读取，而不是返回空委派分页。
 - `session/delete`
+- `session/deleteMessages({ sessionId, messageId }) -> SessionDeleteMessagesResult`
+  转发到同名主机方法，返回 `{ ok, sessionId, deletedIds, keptCount, lastSeq }`。
+  渲染器只发送目标 id；主机自己读取规范转录本、选中范围并重写。目标是用户行时，
+  删除该回合直到下一条用户行之前的所有行；其他角色只删除自身；范围内只要有行
+  携带受保护的协作 `session_message`，就以 `PERMISSION_DENIED` 拒绝。Electron
+  主进程在主机调用前排空该会话的持久化 outbox，只在主机成功后才丢弃该会话代理；
+  失败则保留 outbox 与代理。该通道为本地独占，`guardRemoteInvocation` 会以
+  `CAPABILITY_UNAVAILABLE` 拒绝 `remote:` 会话 id。两个方向都不经 IPC 传输转录本
+  快照。
 - `session/rename`
 - `session/deriveTitle({ id, title }) -> { updated: boolean }` 应用确定性的首条提示兜底标题。
   只有当存储标题仍是可识别的占位标题且标题来源为 `default` 时，host-core 才接受它；该写入

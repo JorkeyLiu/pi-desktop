@@ -15,6 +15,7 @@ import type {
   AgentRebuildContextResponse,
   UiMessage,
   MessageRevisionSummary,
+  SessionDeleteMessagesResult,
   AgentPromptRequest,
   AgentPromptResponse,
   AgentSteerRequest,
@@ -1015,6 +1016,11 @@ export const api = {
     ),
   replaceSessionMessages: (sessionId: string, messages: UiMessage[]) =>
     invoke(IPC.invoke.sessionReplaceMessages, { sessionId, messages }),
+  deleteSessionMessages: (sessionId: string, messageId: string) =>
+    invoke<SessionDeleteMessagesResult>(IPC.invoke.sessionDeleteMessages, {
+      sessionId,
+      messageId,
+    }),
   saveSessionRevision: (input: {
     sessionId: string;
     rootUserId: string;

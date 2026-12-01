@@ -13,6 +13,7 @@ import {
   type Mode,
   type PrimaryAgentId,
   type SessionThinkingLevel,
+  type SessionDeleteMessagesResult,
 } from "@pi-desktop/shared";
 import {
   convertSession,
@@ -471,6 +472,36 @@ export function registerSessionIpc({
       } finally {
         releaseSessionOperation();
       }
+    },
+  );
+  handle(
+    IPC.invoke.sessionDeleteMessages,
+    async (input: { sessionId: string; messageId: string }) => {
+      if (!host) throw new Error("host unavailable");
+      const sessionId = String(input?.sessionId || "");
+      const messageId = String(input?.messageId || "");
+      if (!sessionId) throw new Error("sessionId required");
+      if (!messageId) throw new Error("messageId required");
+      rejectNativeMutation(sessionId, "message deletion");
+      // Land pending appends before the host reads its canonical transcript.
+      // Drop the queue only after deletion succeeds: a failed delete keeps its
+      // retryable rows instead of losing them to a pre-emptive drop.
+      await persistenceOutbox.flush(() => host);
+      const result = await host.call<SessionDeleteMessagesResult>(
+        "session.deleteMessages",
+        { sessionId, messageId },
+      );
+      await persistenceOutbox.dropSession(sessionId);
+      // Drop the live pi-agent so the next prompt reseeds from the authoritative
+      // transcript instead of replaying the deleted rows in memory.
+      if (sidecar) {
+        sidecar.clearProjectInstructionRoot(sessionId);
+        sidecar.clearVendorAuthBindings(sessionId);
+        await sidecar
+          .call("agent.disposeSession", { sessionId })
+          .catch(() => undefined);
+      }
+      return result;
     },
   );
   handle(
