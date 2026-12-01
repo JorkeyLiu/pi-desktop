@@ -4,31 +4,20 @@ import {
   formatChangelogNotes,
   getChangelogEntry,
   normalizeChangelogVersion,
-  resolveChangelogLocale,
 } from "./changelog.js";
 import { loadChangelogCatalog } from "./changelog-loader.js";
 
 const STABLE_FROM = "0.1.1";
 
 describe("changelog catalog", () => {
-  it("keeps shipped locale version sets and highlight counts aligned", () => {
+  it("ships English and Simplified Chinese notes with aligned versions", () => {
+    expect(Object.keys(CHANGELOG)).toEqual(["en", "zh-CN"]);
     const en = CHANGELOG.en;
     const zh = CHANGELOG["zh-CN"];
-    for (const catalog of [
-      zh,
-      CHANGELOG["zh-TW"],
-      CHANGELOG.tr,
-      CHANGELOG.de,
-      CHANGELOG.es,
-      CHANGELOG.fr,
-      CHANGELOG.ko,
-      CHANGELOG["pt-BR"],
-    ]) {
-      expect(catalog.map((e) => e.version)).toEqual(en.map((e) => e.version));
-      for (let i = 0; i < en.length; i += 1) {
-        expect(catalog[i]?.highlights.length).toBe(en[i]?.highlights.length);
-        expect(en[i]?.highlights.length).toBeGreaterThan(0);
-      }
+    expect(zh.map((e) => e.version)).toEqual(en.map((e) => e.version));
+    for (let i = 0; i < en.length; i += 1) {
+      expect(zh[i]?.highlights.length).toBe(en[i]?.highlights.length);
+      expect(en[i]?.highlights.length).toBeGreaterThan(0);
     }
   });
 
@@ -136,23 +125,10 @@ describe("changelog catalog", () => {
     }
   });
 
-  it("normalizes versions and resolves locales", () => {
+  it("normalizes versions", () => {
     expect(normalizeChangelogVersion(" v0.2.7 ")).toBe("0.2.7");
-    expect(resolveChangelogLocale("zh-CN")).toBe("zh-CN");
-    expect(resolveChangelogLocale("zh-TW")).toBe("zh-TW");
-    expect(resolveChangelogLocale("zh-Hant")).toBe("zh-TW");
-  expect(resolveChangelogLocale("zh_HK")).toBe("zh-TW");
-  expect(resolveChangelogLocale("tr-TR")).toBe("tr");
-  expect(resolveChangelogLocale("de-DE")).toBe("de");
-  expect(resolveChangelogLocale("es-MX")).toBe("es");
-  expect(resolveChangelogLocale("fr-CA")).toBe("fr");
-  expect(resolveChangelogLocale("ko-KR")).toBe("ko");
-  expect(resolveChangelogLocale("ko_KR")).toBe("ko");
-  expect(resolveChangelogLocale("pt")).toBe("pt-BR");
-  expect(resolveChangelogLocale("pt-BR")).toBe("pt-BR");
-  expect(resolveChangelogLocale("pt_BR")).toBe("pt-BR");
-    expect(resolveChangelogLocale("en-US")).toBe("en");
-    expect(resolveChangelogLocale()).toBe("en");
+    expect(normalizeChangelogVersion("V0.2.7")).toBe("0.2.7");
+    expect(normalizeChangelogVersion(null)).toBe("");
   });
 
   it("looks up and formats notes with English fallback", () => {
@@ -165,12 +141,18 @@ describe("changelog catalog", () => {
     );
     expect(formatChangelogNotes("9.9.9", "en")).toBeUndefined();
     expect(formatChangelogNotes("0.2.0-rc.6", "en")).toBeUndefined();
+
+    const localized = formatChangelogNotes("0.2.7", "zh-CN");
+    expect(localized?.split("\n").length).toBe(
+      getChangelogEntry("0.2.7", "zh-CN")?.highlights.length,
+    );
+    expect(localized).not.toBe(notes);
   });
 
-  it("loads and caches the catalog for the resolved locale", async () => {
-    const catalog = await loadChangelogCatalog("fr-CA");
+  it("loads and caches the catalog for a shipped locale", async () => {
+    const catalog = await loadChangelogCatalog("zh-CN");
 
-    expect(catalog).toBe(CHANGELOG.fr);
-    expect(await loadChangelogCatalog("fr")).toBe(catalog);
+    expect(catalog).toBe(CHANGELOG["zh-CN"]);
+    expect(await loadChangelogCatalog("zh-CN")).toBe(catalog);
   });
 });

@@ -6,8 +6,12 @@ const markdownSource = await readFile(
   new URL("../src/components/Markdown.tsx", import.meta.url),
   "utf8",
 );
-const koreanCatalog = await readFile(
-  new URL("../../../packages/i18n/src/locales/ko/index.ts", import.meta.url),
+const englishCatalog = await readFile(
+  new URL("../../../packages/i18n/src/locales/en/index.ts", import.meta.url),
+  "utf8",
+);
+const chineseCatalog = await readFile(
+  new URL("../../../packages/i18n/src/locales/zh-CN/index.ts", import.meta.url),
   "utf8",
 );
 
@@ -41,6 +45,7 @@ test("Korean ships every chat link setting and menu label", () => {
     "linkCopied",
     "linkCopyFailed",
   ]) {
-    assert.match(koreanCatalog, new RegExp(`\\b${key}:`), key);
+    assert.match(englishCatalog, new RegExp(`\\b${key}:`), `en ${key}`);
+    assert.match(chineseCatalog, new RegExp(`\\b${key}:`), `zh-CN ${key}`);
   }
 });

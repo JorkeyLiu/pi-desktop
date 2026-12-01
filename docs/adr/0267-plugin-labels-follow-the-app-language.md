@@ -1,6 +1,6 @@
 # ADR 0267: Plugin Labels Follow the App Language
 
-- **Status**: Accepted
+- **Status**: Accepted (the `zh-TW` → English mapping is superseded in part by ADR 0345)
 - **Date**: 2026-09-16
 - **Related**: [ADR 0009](0009-english-first-globalization.md) ·
   [ADR 0160](0160-shipped-locale-registry-and-language-picker.md) ·

@@ -376,8 +376,8 @@ async function main() {
       const zhRow = (await host.call("plugins.list")).plugins.find(
         (candidate) => candidate.id === "e2e.labels",
       );
-      // A plugin is not required to translate itself into every shell locale:
-      // zh-TW reads the English entry rather than half a zh-CN guess (ADR 0182).
+      // A plugin is not required to translate itself into every locale tag: an
+      // unsupported tag reads the plugin's English entry, never half a guess.
       await host.call("plugins.setLocale", { locale: "zh-TW" });
       const twRow = (await host.call("plugins.list")).plugins.find(
         (candidate) => candidate.id === "e2e.labels",

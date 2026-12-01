@@ -5,6 +5,7 @@ export const enEntries: ChangelogEntry[] = [
     version: "0.21.0",
     highlights: [
       "Rebuild a conversation's model context from its real task flow on demand: original user and assistant text in order, tool activity reduced to short historical records, the latest committed checklist and loaded skills kept, and no model-generated summary; automatic and manual compaction are unchanged; a session holds a single rebuild, so one undo returns to the pre-rebuild baseline until a new rebuild is installed, and the context inspector's rebuild and undo actions follow that same state.",
+      "The interface now ships in English and Simplified Chinese only; a saved Traditional Chinese setting opens in Simplified Chinese, and a saved setting for a language that is no longer shipped opens in English.",
     ],
   },
   {

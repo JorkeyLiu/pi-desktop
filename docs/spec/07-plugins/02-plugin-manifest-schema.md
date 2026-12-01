@@ -118,11 +118,12 @@ language:
 
 Rules:
 
-1. `en` and `zh-CN` are the contract locales. Every Chinese shell locale
-   (`zh`, `zh-CN`, `zh-Hans`, `zh-SG`) reads `zh-CN`; every other locale reads
-   `en`. A plugin is not required to translate itself into the other shipped
-   shell locales, so `zh-TW` reads English rather than half a `zh-CN` guess
-   (ADR 0182).
+1. `en` and `zh-CN` are the contract locales, and they are also the only two
+   shipped shell locales. Every Chinese OS language is normalized to the
+   `zh-CN` shell locale — including `zh-TW`, `zh-Hant`, `zh-HK`, and `zh-MO` —
+   so it reads `zh-CN`; every other locale reads `en`. A plugin is not required
+   to translate itself into any additional language, and external plugin
+   locale blocks are not pruned (ADR 0345).
 2. Both locales and all three fields are required by the plugin repository's
    validator, but the host is permissive: a missing locale, a missing field, or
    an empty string falls back per field to the other contract locale, and from

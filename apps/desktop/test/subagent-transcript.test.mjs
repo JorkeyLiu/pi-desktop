@@ -55,11 +55,6 @@ const chineseCatalogSource = await readFile(
   new URL("../../../packages/i18n/src/locales/zh-CN/index.ts", import.meta.url),
   "utf8",
 );
-const turkishCatalogSource = await readFile(
-  new URL("../../../packages/i18n/src/locales/tr/index.ts", import.meta.url),
-  "utf8",
-);
-
 test("a delegation card reads its outcome from the lifecycle rows", () => {
   // `Task` returns as soon as the delegate starts, so its own payload says
   // `running` forever. Treating that as "no status" made every card claim
@@ -428,7 +423,6 @@ test("a card states its own delegation status, with no aggregate count", () => {
   for (const [locale, source] of [
     ["en", englishCatalogSource],
     ["zh-CN", chineseCatalogSource],
-    ["tr", turkishCatalogSource],
   ]) {
     for (const status of [
       "running",

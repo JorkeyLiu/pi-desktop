@@ -12,13 +12,13 @@ import type { AppSettings } from "@pi-desktop/shared";
 import {
   listedLocales,
   localeInfo,
+  resolveAppLanguageSetting,
   type AppLanguageSetting,
-  type AppLocale,
 } from "@pi-desktop/i18n";
 import { cx } from "../ui";
 import { IconCheck, IconChevronDown, IconSearch } from "../icons";
 import { AnchoredMenu } from "./AnchoredMenu";
-import { resolveAppLanguage } from "../../lib/app-language";
+import { resolveAppLanguage } from "../../lib/renderer-language";
 
 type LanguageOption = {
   id: AppLanguageSetting;
@@ -38,13 +38,14 @@ export function LanguageRow({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [activeId, setActiveId] = useState<AppLanguageSetting>(
-    settings.language ?? "auto",
+    resolveAppLanguageSetting(settings.language),
   );
   const optionRefs = useRef(new Map<string, HTMLButtonElement>());
 
   const detected = resolveAppLanguage("auto");
   const detectedInfo = localeInfo(detected);
-  const selectedId: AppLanguageSetting = settings.language ?? "auto";
+  // A stored locale the shell no longer ships selects the locale it reads.
+  const selectedId = resolveAppLanguageSetting(settings.language);
   const autoLabel = t("settings.languageAuto");
 
   const options = useMemo<LanguageOption[]>(() => {
@@ -90,7 +91,7 @@ export function LanguageRow({
   const triggerLabel =
     selectedId === "auto"
       ? autoLabel
-      : (selected?.nativeName ?? localeInfo(selectedId as AppLocale).nativeName);
+      : (selected?.nativeName ?? localeInfo(selectedId).nativeName);
 
   const close = () => {
     setOpen(false);

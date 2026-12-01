@@ -1,6 +1,6 @@
 # ADR 0182: Traditional Chinese shell locale
 
-- Status: Accepted
+- Status: Accepted (superseded in part by ADR 0345: the Traditional Chinese shell, changelog, and Electron locale pack are retired, and Chinese OS tags resolve to the Simplified Chinese catalog)
 - Date: 2026-09-08
 - Decision owners: PI-Desktop desktop/i18n maintainers
 - Related: ADR 0160, D314, E2E-091

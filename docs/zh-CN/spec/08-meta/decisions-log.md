@@ -60,6 +60,7 @@
 | D668 | 已发送图片共用一个查看浮层；文件页新增存副本 | **修订 D320 / D334：已发送消息的可查看图片附件改在应用内共享图片浮层中打开——与输入框预览同一浮层（自然尺寸、适应、缩放/平移、多图切换、下载、Esc 与焦点恢复）——不再走宿主文件查看器，字节仍走既有受限 `fs/readImageDataUrl` 通道。主转录与子智能体转录共用同一打开路由，浮层与文件页的分流不会在两处漂移。`@pi-desktop/shared` 中的 `VIEWABLE_IMAGE_MIME` 扩展名/MIME 单表判定“能否作为图片查看”，宿主文件页预览与聊天转录都走它；可查看宽于可发模型，SVG 获得图片芯片、悬停卡与共享浮层点击，同时仍是永不作为内联模型字节发送的文件附件。新增 `pi-desktop/fs/saveCopy`：用户在保存对话框自选目标后复制字节，不执行；沿用 `fs/read` 的 realpath 限制并加常规文件检查，远端会话只能保存本地存储的文件，否则 `INVALID_ARGUMENT`——渲染器显示不可用说明而不给出必定失败的按钮，远端永不调用 `shell.openPath`。文件页 binary、tooLarge 与错误态获得下载（允许时）与打开（本地会话、媒体后缀白名单）；HTML、URL 与显示位置行为不变。不改主机协议或 schema 版本。见 `04-ux/08-component-spec.md` §8.3 / §11.8、`03-runtime/01-ipc-protocol.md` §13a、`03-runtime/svg-attachment-input.md`，以及 E2E-187 / E2E-060 / E2E-ATTACHMENTS-svg-file-fallback。** | 已发送图片打开的是简陋的宿主文件页，而输入框有完整浮层；binary、超大与失败态没有出口；远端下载按钮注定失败；SVG 把“能看”与“能发给模型”混为一谈。 |
 | D669 | 用户点击的文件走出限制范围直接打开（用户链接能力） | **修订 D320 / D334 / D668：聊天里点击的绝对本地路径，直接在宿主文件选项卡的用户链接模式打开该确切文件，即使位于一切限制根之外——无确认、无内容或敏感路径审查，点击即授权。新增主窗口独占的两个通道 `pi-desktop/fs/readUserLink` 与 `pi-desktop/fs/saveCopyUserLink`，替代绝对本地点击的访问限制上报；不在任何既有通道上加手势标记。普通 `fsRead`、`fsResolveRef`、`fsReadImageDataUrl`、`fsOpen`、`fsReveal`、`fsSaveCopy` 的限制不变；远端会话直接拒绝，不回退本机；只打开已存在的普通文件（`realpath` 后 open-fd `fstat`）；512 KiB 文本 / 5 MiB 图片上限照常约束读取。缺失、相对与简写永远不会成为用户链接，失败按缺失 / 非普通文件 / 远端 / 读取失败在九种语言报准确文案。见 ADR 0342、`03-runtime/01-ipc-protocol.md` §13a、`04-ux/08-component-spec.md` §8.3、`05-security/01-security.md` §4，以及 E2E-USERLINK-outside-root-file-view。** | 代理补全的引用必须继续受限，因为写出路径的是代理而不是用户；用户自己的点击是渲染器能诚实表达的唯一授权。 |
 | D673 | 消息删除由主机拥有并按消息 id 界定范围 | **修订 D199 / D390 与 `06-host-rpc-protocol.md` 的消息删除条款：删除一条消息不再由渲染器携带转录本快照并写回，也就不会与宿主重放。Electron 主进程先排空该会话的持久化 outbox，再调用 `session.deleteMessages`（参数只有 `{ sessionId, messageId }`）；host-core 在 RPC 锁内自行读取规范转录本，删除用户目标直到下一条用户行之前（其他角色只删自身），选中范围内只要有行携带受保护的协作 `session_message` 就整段以 `PERMISSION_DENIED` 拒绝，并经与 `session.replaceMessages` 相同的原子路径重写保留行——临时文件重命名加一项索引事务，为被丢弃的重新生成家族存档，按每条幸存消息所属的 `turn_id` 重建索引行，并重置 `last_seq`。结果只携带 `{ ok, sessionId, deletedIds, keptCount, lastSeq }`。渲染器从缓存窗口中乐观移除这些行，保留该窗口元数据而不冒充完整转录，且只在自身乐观行仍为当前内容时回滚，因此迟到的失败不会覆盖同一会话更新的行。`pi-desktop/session/deleteMessages` 加入本地独占守卫集合；`remote:` id 仍为 `CAPABILITY_UNAVAILABLE`。不改协议版本、schema 或 RACP。见 `03-runtime/01-ipc-protocol.md` §7、`03-runtime/04-data-storage.md` §5，以及 E2E-CHAT-delete-turn-preserves-other-live-outputs。** | 渲染器侧的读取-修改-写入会删除快照与重写之间追加的助手或工具行，而大转录本在同一条删除路径上会触及 NDJSON 行上限与 130 秒客户端期限。 |
+| D674 | 双语外壳语言（英语 + 简体中文） | **取代 ADR 0182 / 0183 / 0185 / 0306（D314 / D346 / D349 / D605）的已发布语言条款：`en` 与 `zh-CN` 是仅有的已发布外壳语言，因此只保留这两份外壳目录、产品更新日志目录以及打包的 Electron/Chromium 语言环境包。英语仍是源、默认与回退。跟随系统把每个中文操作系统标签（`zh`、`zh-CN`、`zh-Hans`、`zh-SG`、`zh-TW`、`zh-Hant`、`zh-HK`、`zh-MO`）解析为 `zh-CN`，其他标签解析为 `en`。已保存的 `AppSettings.language` 在读取时归一化：`zh-TW` 读取 `zh-CN`，`tr` / `de` / `es` / `fr` / `ko` / `pt-BR` 读取 `en` 且与操作系统区域设置无关，因此无需数据库迁移、协议、IPC 或 schema 变更，旧 id 原样留在存储中。选择器只列出跟随系统、English 与简体中文，并按有效语言呈现已移除的存量 id。i18next + react-i18next、目录/插值一致性校验以及 `en` + `zh-CN` 插件身份契约保持不变；已安装插件的 locale 块不被剪除。见 ADR 0345、`04-ux/02-i18n-english-first.md`、`04-ux/06-settings-ia.md`、`06-delivery/06-release-runbook.md`、`07-plugins/02-plugin-manifest-schema.md`，以及 E2E-091。** | 九套手工维护的外壳目录、更新日志表与语言环境包，为没有人持续维护的语言付出了翻译审查与发布成本；两种维护中的语言覆盖了已发布用户群，而读取时归一化保证任何既有选择仍然安全。 |
 
 ## B. 辅助实现默认值
 
@@ -5570,3 +5571,22 @@ afterTokens, measurement: "estimate"}`，两个数值取自运行时自身的上
 - 证据：`03-runtime/01-ipc-protocol.md` §7、`03-runtime/06-host-rpc-protocol.md`、
   `03-runtime/04-data-storage.md` §5、`packages/shared/src/types/sessions.ts`，以及
   E2E-CHAT-delete-turn-preserves-other-live-outputs。
+
+## 2026-12-01 — 双语外壳语言（D674）
+
+- 已发布外壳集合为 `en` + `zh-CN`。渲染器注册表只列出这两种，本地名称为 English 与
+  简体中文，并且只随包发布这两份外壳目录、产品更新日志目录与 Electron/Chromium
+  语言环境包。因此语言选择器只提供跟随系统、English 与简体中文。
+- 跟随系统通过主进程解析操作系统区域设置：每个中文标签（`zh`、`zh-CN`、`zh-Hans`、
+  `zh-SG`、`zh-TW`、`zh-Hant`、`zh-HK`、`zh-MO`）解析为 `zh-CN`，其他任何标签
+  解析为 `en`。
+- 已保存的 `AppSettings.language` 在读取时归一化。`zh-TW` 解析为 `zh-CN`，已移除的
+  非中文 id（`tr`、`de`、`es`、`fr`、`ko`、`pt-BR`）即使操作系统区域设置为中文也解析为
+  `en`，已保存的值永不被改写，选择器按有效语言呈现而不是给出已移除选项。无迁移、
+  协议、IPC 或 schema 变更。
+- 插件身份契约不变（`en` + `zh-CN`，ADR 0267）：插件界面在每个中文操作系统语言下
+  收到 `zh-CN`，其他语言收到 `en`，已安装插件声明的 locale 块仍可读取。
+- 证据：ADR 0345、`04-ux/02-i18n-english-first.md` §1/§3.1/§6、
+  `04-ux/06-settings-ia.md`（常规 → 外观 → 语言与自动检测）、
+  `06-delivery/06-release-runbook.md` §3/§4.1/§5.1、
+  `07-plugins/02-plugin-manifest-schema.md` §3.1，以及 E2E-091。

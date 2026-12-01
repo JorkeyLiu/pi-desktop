@@ -4,8 +4,8 @@ import type { ChangelogEntry } from "@pi-desktop/shared";
 import {
   loadChangelogCatalog,
   normalizeChangelogVersion,
-  resolveChangelogLocale,
 } from "@pi-desktop/shared/changelog-loader";
+import { resolveLocale } from "@pi-desktop/i18n";
 import { OverlayBackdrop, Badge, cx, portalOverlay, TooltipButton } from "./ui";
 import { useEscapeOwner, useSecondaryWindowActive } from "../lib/secondary-window-context";
 import { IconClose } from "./icons";
@@ -26,9 +26,7 @@ export function ReleaseNotesDialog({
     locale: string;
     entries: readonly ChangelogEntry[];
   } | null>(null);
-  const locale = resolveChangelogLocale(
-    i18n.resolvedLanguage ?? i18n.language,
-  );
+  const locale = resolveLocale(i18n.resolvedLanguage ?? i18n.language);
   const entries = loadedCatalog?.locale === locale ? loadedCatalog.entries : null;
   const normalizedCurrent = normalizeChangelogVersion(currentVersion);
   const normalizedAvailable = normalizeChangelogVersion(availableVersion);

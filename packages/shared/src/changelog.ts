@@ -1,20 +1,13 @@
-import { deEntries } from "./changelog-de.js";
 import { enEntries } from "./changelog-en.js";
-import { esEntries } from "./changelog-es.js";
-import { frEntries } from "./changelog-fr.js";
 import { zhCNEntries } from "./changelog-zh-CN.js";
-import { zhTWEntries } from "./changelog-zh-TW.js";
-import { koEntries } from "./changelog-ko.js";
-import { ptBREntries } from "./changelog-pt-BR.js";
-import { trEntries } from "./changelog-tr.js";
-import { normalizeChangelogVersion, resolveChangelogLocale } from "./changelog-runtime.js";
+import { normalizeChangelogVersion } from "./changelog-runtime.js";
 
-export { normalizeChangelogVersion, resolveChangelogLocale } from "./changelog-runtime.js";
+export { normalizeChangelogVersion } from "./changelog-runtime.js";
 
 /**
  * Shipped-locale product changelog for PI-Desktop app releases.
  *
- * English is the source of truth (ADR 0009). The translated catalogs mirror
+ * English is the source of truth (ADR 0009). The translated catalog mirrors
  * the same versions and bullet counts so in-app "what's new" can follow the
  * active UI locale without a network fetch or renderer-supplied feed URL.
  *
@@ -23,7 +16,7 @@ export { normalizeChangelogVersion, resolveChangelogLocale } from "./changelog-r
  * Stable product versions only — omit pre-releases.
  */
 
-export type ChangelogLocale = "en" | "zh-CN" | "zh-TW" | "tr" | "de" | "es" | "fr" | "ko" | "pt-BR";
+export type ChangelogLocale = "en" | "zh-CN";
 
 export type ChangelogEntry = {
   /** Semver without a leading `v`, matching apps/desktop package version. */
@@ -38,13 +31,6 @@ export type ChangelogEntry = {
 export const CHANGELOG: Record<ChangelogLocale, readonly ChangelogEntry[]> = {
   en: enEntries,
   "zh-CN": zhCNEntries,
-  "zh-TW": zhTWEntries,
-  tr: trEntries,
-  de: deEntries,
-  es: esEntries,
-  fr: frEntries,
-  ko: koEntries,
-  "pt-BR": ptBREntries,
 };
 
 export function getChangelogEntry(
@@ -63,9 +49,8 @@ export function getChangelogEntry(
  */
 export function formatChangelogNotes(
   version: string | null | undefined,
-  localeInput?: string | null,
+  locale: ChangelogLocale = "en",
 ): string | undefined {
-  const locale = resolveChangelogLocale(localeInput);
   const entry =
     getChangelogEntry(version, locale) ??
     (locale === "en" ? undefined : getChangelogEntry(version, "en"));

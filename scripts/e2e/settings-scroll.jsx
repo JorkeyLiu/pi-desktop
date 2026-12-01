@@ -95,7 +95,7 @@ await i18n.use(initReactI18next).init({
   keySeparator: false,
   resources: {
     en: { translation: flattenCatalog(catalogs.en) },
-    "pt-BR": { translation: flattenCatalog(catalogs["pt-BR"]) },
+    "zh-CN": { translation: flattenCatalog(catalogs["zh-CN"]) },
   },
   interpolation: { escapeValue: false },
 });
@@ -230,8 +230,9 @@ async function exerciseUpdatePreference() {
   return { updatePreference: settings.updatePreference, updateMode: updateState.mode };
 }
 
-async function exerciseBrazilianPortuguese() {
+async function exerciseSimplifiedChinese() {
   await select("General");
+  const zhCopy = flattenCatalog(catalogs["zh-CN"]);
   const trigger = document.querySelector(".settings-language-trigger");
   assert(trigger instanceof HTMLButtonElement, "Language picker trigger must render");
   flushSync(() => trigger.click());
@@ -241,30 +242,53 @@ async function exerciseBrazilianPortuguese() {
   assert(search instanceof HTMLInputElement, "Language picker search must render");
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
   assert(setter, "Language search input must expose its value setter");
-  setter.call(search, "Português (Brasil)");
+  setter.call(search, "简体中文");
   search.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
 
   const option = [...document.querySelectorAll(".settings-language-option")]
-    .find((candidate) => candidate.textContent?.includes("Português (Brasil)"));
-  assert(option instanceof HTMLButtonElement, "Brazilian Portuguese must be searchable");
+    .find((candidate) => candidate.querySelector(".settings-language-option-native")
+      ?.textContent?.trim() === "简体中文");
+  assert(option instanceof HTMLButtonElement, "Simplified Chinese must be searchable");
   const languageChanged = new Promise((resolve) => i18n.once("languageChanged", resolve));
   flushSync(() => option.click());
   await languageChanged;
   await settle();
 
-  assert(settings.language === "pt-BR", "Choosing Portuguese must persist pt-BR");
-  assert(useAppStore.getState().settings?.language === "pt-BR", "App settings must retain pt-BR");
-  assert(document.documentElement.lang === "pt-BR", "Document language must update to pt-BR");
-  assert(navButton("Geral"), "Settings navigation must switch to Brazilian Portuguese");
+  assert(settings.language === "zh-CN", `Choosing Simplified Chinese must persist zh-CN, got ${settings.language}`);
+  assert(useAppStore.getState().settings?.language === "zh-CN", "App settings must retain zh-CN");
+  assert(document.documentElement.lang === "zh-CN", "Document language must update to zh-CN");
+  assert(
+    navButton(zhCopy["settings.nav.general"]),
+    "Settings navigation must switch to Simplified Chinese",
+  );
   assert(!navButton("General"), "English navigation must be replaced after switching locales");
-  const languageTitle = [...document.querySelectorAll(".settings-row-title")]
-    .find((node) => node.textContent?.trim() === "Idioma");
-  assert(languageTitle, "The language setting label must be translated");
+  const rowTitle = (key) => [...document.querySelectorAll(".settings-row-title")]
+    .find((node) => node.textContent?.trim() === zhCopy[key]);
+  assert(rowTitle("settings.language"), "The language setting label must be translated");
+  assert(rowTitle("settings.theme"), "The theme setting label must be translated");
   const selectedLabel = document.querySelector(".settings-language-trigger-label");
-  assert(selectedLabel?.textContent?.trim() === "Português (Brasil)", "Picker must show the selected native name");
+  assert(selectedLabel?.textContent?.trim() === "简体中文", "Picker must show the selected native name");
+
+  // Layout invariants: the closed trigger stays inside its settings row, and
+  // Simplified Chinese labels do not introduce horizontal scrolling.
+  const closedTrigger = document.querySelector(".settings-language-trigger");
+  const row = closedTrigger?.closest(".settings-row");
+  assert(closedTrigger instanceof HTMLButtonElement && row instanceof HTMLElement,
+    "Language picker must stay mounted inside a settings row");
+  const rowBounds = row.getBoundingClientRect();
+  const triggerBounds = closedTrigger.getBoundingClientRect();
+  assert(
+    triggerBounds.left >= rowBounds.left - 1 && triggerBounds.right <= rowBounds.right + 1,
+    "Language trigger must stay inside its settings row",
+  );
+  assert(
+    pane().scrollWidth <= pane().clientWidth + 2,
+    "Localized labels must not introduce horizontal scrolling",
+  );
   return { locale: i18n.language, language: settings.language, label: selectedLabel.textContent.trim() };
 }
+
 async function exerciseProxyDraftRestoration() {
   await select("General");
   // General hosts the two sections that used to own rail rows of their own.
@@ -465,6 +489,6 @@ window.settingsScrollProbe = async () => {
   }
   checks.push(await exerciseUpdatePreference());
   checks.push(await exerciseSendWhileRunning());
-  checks.push(await exerciseBrazilianPortuguese());
+  checks.push(await exerciseSimplifiedChinese());
   return { ok: true, checks };
 };

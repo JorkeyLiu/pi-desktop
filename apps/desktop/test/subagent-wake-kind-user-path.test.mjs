@@ -131,14 +131,7 @@ window.wakeProbe = async () => {
   // execution cards show the literal k tokens unit.
   const contextLabels = {
     en: "Context size",
-    de: "Kontextgröße",
-    es: "Tamaño del contexto",
-    fr: "Taille du contexte",
-    ko: "컨텍스트 크기",
-    "pt-BR": "Tamanho do contexto",
-    tr: "Bağlam boyutu",
     "zh-CN": "上下文数",
-    "zh-TW": "上下文數",
   };
   for (const [locale, label] of Object.entries(contextLabels)) {
     const catalog = flattenCatalog(catalogs[locale]);
@@ -152,14 +145,7 @@ window.wakeProbe = async () => {
   // carries it.
   const wakeTitles = {
     en: "Check subagent progress",
-    de: "Fortschritt der Subagenten prüfen",
-    es: "Comprobar el progreso del subagente",
-    fr: "Vérifier la progression du subagent",
-    ko: "하위 에이전트 진행 확인",
-    "pt-BR": "Verificar o progresso do subagente",
-    tr: "Alt ajan ilerlemesini denetle",
     "zh-CN": "主动检查子代理",
-    "zh-TW": "主動檢查子代理",
   };
   for (const [locale, title] of Object.entries(wakeTitles)) {
     check(flattenCatalog(catalogs[locale])["settings.subagentWakeTitle"] === title, locale + " wake title: " + flattenCatalog(catalogs[locale])["settings.subagentWakeTitle"]);

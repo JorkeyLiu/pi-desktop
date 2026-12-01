@@ -16,7 +16,7 @@ import {
   type KeybindingOverrides,
   type NativeMenuAction,
 } from "@pi-desktop/shared";
-import { catalogs, resolveLocale } from "@pi-desktop/i18n";
+import { catalogs, resolveAppLanguage, resolveLocale } from "@pi-desktop/i18n";
 import { installApplicationMenu } from "../application-menu";
 import { isWindowFullScreen, setWindowFullScreen } from "../window-fullscreen";
 import { createTraySessions } from "../tray-sessions";
@@ -576,12 +576,13 @@ export function createApplicationLifecycle({
     keybindings?: unknown;
     developerMode?: unknown;
   } | null) {
-    const locale =
-      typeof settings?.language === "string" &&
-      settings.language &&
-      settings.language !== "auto"
-        ? settings.language
-        : app.getLocale();
+    // Native labels, release notes and plugin labels all read the shipped
+    // locale the renderer shows, so a stored locale the shell no longer ships
+    // keeps its deterministic reading here too.
+    const locale = resolveAppLanguage(
+      typeof settings?.language === "string" ? settings.language : null,
+      app.getLocale(),
+    );
     if (locale !== appearanceState.updaterLocale) {
       appearanceState.updaterLocale = locale;
       refreshReleaseNotes();
