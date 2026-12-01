@@ -21,8 +21,9 @@ pub struct ScheduledTask {
     pub prompt: String,
     pub cadence: String,
     /// Primary Agent persona a scheduled run uses. Scheduled runs always open
-    /// ordinary Agent conversations; legacy plan/goal/chat values read as
-    /// `agent`. Absent (pre-v25 documents) means the builtin default.
+    /// ordinary Agent conversations; legacy plan/goal/chat values read as the
+    /// builtin default instance. Absent (pre-v25 documents) also means the
+    /// builtin default.
     pub agent_id: String,
     /// Deprecated echo of `agent_id`. Mode was removed as a product concept;
     /// retained so older automation documents still parse.
@@ -580,7 +581,7 @@ mod tests {
         let db = test_db();
         let task = create_task(&db, &json!({ "prompt": "run tests", "cadence": "daily" })).unwrap();
         assert_eq!(task.cadence, "daily");
-        assert_eq!(task.agent_id, "agent");
+        assert_eq!(task.agent_id, sessions::BUILTIN_PRIMARY_AGENT_ID);
         let config: String = db
             .conn()
             .query_row(
@@ -590,7 +591,7 @@ mod tests {
             )
             .unwrap();
         let config: Value = serde_json::from_str(&config).unwrap();
-        assert_eq!(config["agentId"], "agent");
+        assert_eq!(config["agentId"], sessions::BUILTIN_PRIMARY_AGENT_ID);
         assert!(config.get("mode").is_none());
         assert!(config.get("operatingMode").is_none());
         assert!(task.enabled);
@@ -636,7 +637,7 @@ mod tests {
         let task = get_task(&db, "t1").unwrap().unwrap();
         assert_eq!(task.title, "Nightly");
         assert!(!task.enabled);
-        assert_eq!(task.agent_id, "agent");
+        assert_eq!(task.agent_id, sessions::BUILTIN_PRIMARY_AGENT_ID);
         assert_eq!(task.permission_mode.as_deref(), Some("auto"));
         assert_eq!(task.provider_id.as_deref(), Some("provider-imported"));
         assert_eq!(task.model_id.as_deref(), Some("model-imported"));
@@ -649,7 +650,7 @@ mod tests {
     #[test]
     fn agent_id_roundtrips_crud_and_import_in_config_json() {
         let db = test_db();
-        // Legacy `mode` / `chat` values canonicalize to the builtin agent.
+        // Legacy `mode` / `chat` values canonicalize to the builtin default.
         let created = create_task(
             &db,
             &json!({
@@ -659,7 +660,7 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(created.agent_id, "agent");
+        assert_eq!(created.agent_id, sessions::BUILTIN_PRIMARY_AGENT_ID);
         let created_id = created.id.clone();
         let config: String = db
             .conn()
@@ -670,17 +671,17 @@ mod tests {
             )
             .unwrap();
         let config: Value = serde_json::from_str(&config).unwrap();
-        assert_eq!(config["agentId"], "agent");
+        assert_eq!(config["agentId"], sessions::BUILTIN_PRIMARY_AGENT_ID);
         assert!(config.get("mode").is_none());
         assert_eq!(config["cron"], "0 * * * *");
 
         let updated = update_task(
             &db,
-            &json!({ "id": created_id.clone(), "agentId": "agent" }),
+            &json!({ "id": created_id.clone(), "agentId": sessions::BUILTIN_PRIMARY_AGENT_ID }),
         )
         .unwrap()
         .unwrap();
-        assert_eq!(updated.agent_id, "agent");
+        assert_eq!(updated.agent_id, sessions::BUILTIN_PRIMARY_AGENT_ID);
         let config: String = db
             .conn()
             .query_row(
@@ -690,7 +691,7 @@ mod tests {
             )
             .unwrap();
         let config: Value = serde_json::from_str(&config).unwrap();
-        assert_eq!(config["agentId"], "agent");
+        assert_eq!(config["agentId"], sessions::BUILTIN_PRIMARY_AGENT_ID);
         assert!(config.get("mode").is_none());
 
         let imported = json!([{
@@ -701,7 +702,7 @@ mod tests {
         assert_eq!(import_tasks(&db, imported.as_array().unwrap()).unwrap(), 1);
         assert_eq!(
             get_task(&db, "legacy-plan").unwrap().unwrap().agent_id,
-            "agent"
+            sessions::BUILTIN_PRIMARY_AGENT_ID
         );
         let config: String = db
             .conn()
@@ -712,7 +713,7 @@ mod tests {
             )
             .unwrap();
         let config: Value = serde_json::from_str(&config).unwrap();
-        assert_eq!(config["agentId"], "agent");
+        assert_eq!(config["agentId"], sessions::BUILTIN_PRIMARY_AGENT_ID);
         assert!(config.get("mode").is_none());
         assert_eq!(config["notify"], true);
     }

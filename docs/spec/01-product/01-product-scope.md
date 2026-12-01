@@ -42,7 +42,7 @@ Install or develop local plugins for commands, panels, tools, skills, themes,
 MCP servers, resident services, and message-bus integrations.
 
 ### F. User-owned primary Agents *(replaces approved plans and goals — D670 / ADR 0343)*
-Choose a primary Agent persona for the session: the builtin `agent` or a
+Choose a primary Agent persona for the session: the builtin `default` or a
 user-authored Markdown prompt from `~/.agents/agents/*.md` (global) or
 `<project>/.agents/agents/*.md` (project; shadows global). Every primary
 Agent runs the same open harness — same tools, MCP, permission mechanism,
@@ -71,7 +71,7 @@ across devices without synchronizing conversation history or source files.
 - Secure API key storage
 - Streaming output + abort
 - Workspace binding
-- User-owned primary Agents: builtin `agent` plus Markdown persona prompts from `~/.agents/agents/*.md` and `<project>/.agents/agents/*.md`, all on one open harness (D670 / ADR 0343)
+- User-owned primary Agents: builtin `default` plus Markdown persona prompts from `~/.agents/agents/*.md` and `<project>/.agents/agents/*.md`, all on one open harness (D670 / ADR 0343)
 - Builtin tools: Read / Write / Edit / Glob / Bash (+ Grep)
 - Tool-call visualization
 - Permission confirmations
@@ -109,12 +109,15 @@ There is no product mode selector. Every primary Agent runs one open common
 harness — the same tools, MCP, permission mechanism, model selection, and
 normal termination/cancellation — under the session's selected permission
 policy. A primary Agent is only a user-owned Markdown persona prompt:
-builtin `agent` (original PI-Desktop prompt), `~/.agents/agents/*.md`
-(global), or `<project>/.agents/agents/*.md` (project; shadows global;
-user files shadow the builtin by id). Definitions carry only `id`, `name`,
-`description`, `prompt`, `scope` — no tools, model, permission, or thinking
-configuration. Model choice and execution permission stay in the composer
-runtime controls.
+builtin `default` (original PI-Desktop prompt, displayed as Default),
+`~/.agents/agents/*.md` (global), or `<project>/.agents/agents/*.md`
+(project; shadows global; user files shadow the builtin by id, so a
+`default.md` supplies the prompt under the same id). Definitions carry only
+`id`, `name`, `description`, `prompt`, `scope` — no tools, model, permission,
+or thinking configuration. The document's frontmatter `id` is the sole
+identity; the `.md` file name is arbitrary, and an optional `name` is display
+text, so a document without one shows its id. Model choice and execution
+permission stay in the composer runtime controls.
 
 Legacy persisted `plan` / `goal` / `chat` values resolve to the ordinary
 agent (`agent_id = 'agent'`) with rows and transcript history preserved

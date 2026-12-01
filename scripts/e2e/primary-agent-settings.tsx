@@ -1,47 +1,111 @@
 /**
  * Real Primary-agent settings UI, with only the host IPC boundary as a
- * fixture. Covers the defects the audit found:
+ * fixture. Covers the final contract end to end:
  *
- * - F4: the global default row lists builtin + global definitions while a
- *   project is open, and asks the catalog for them explicitly.
- * - F2/F15: editing a project definition sends its stored scope and the
- *   project captured when the sheet opened, so a project switch mid-edit can
- *   never retarget the write, and the same-id global definition survives.
- * - F3: a host `{agent: null}` / `{ok: false}` answer is an error toast, never
- *   a success toast.
- * - F15: a stale read whose editing context changed cannot populate the sheet.
- * - F18: name/prompt labels, aria-invalid + aria-describedby errors outside
- *   the label, and the scope group's accessible name.
+ * - explicit global catalog while a project is open, localized builtin label,
+ *   and an explicit default that clears remembered picks without rewriting
+ *   existing sessions;
+ * - Name / ID / Description / Body order with stable `label[for]` ids,
+ *   accessible scope, and both invalid fields announced outside their labels;
+ * - an external ID-only document that stays unnamed on load, body-only and
+ *   reversible ID saves, explicit name writes/clears, and user-input-only
+ *   bidirectional suggestions with a dirty peer lock;
+ * - inline same-scope and host-side duplicate failures that keep the sheet
+ *   open, while a cross-scope id succeeds;
+ * - capability state: disabled rows stay visible in Settings but leave the
+ *   mounted active picker, a failed toggle rolls back, project overrides can
+ *   be reset, and global/project move menus use the shared vocabulary;
+ * - stale reads, null update answers, and refused deletes remain failures.
  */
 import { createRoot } from "react-dom/client";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { en } from "@pi-desktop/i18n";
 import { AgentPrimaryAgentsPage } from "../../apps/desktop/src/components/settings/AgentPrimaryAgentsPage";
+import { AgentSkillsPage } from "../../apps/desktop/src/components/settings/AgentSkillsPage";
 import { DefaultAgentRow } from "../../apps/desktop/src/components/settings/DefaultAgentRow";
+import { ComposerAgentPicker } from "../../apps/desktop/src/features/chat/composer/ComposerAgentPicker";
+import { preferredPrimaryAgentId } from "../../apps/desktop/src/lib/primary-agent-preferences";
 import { useAppStore } from "../../apps/desktop/src/stores/app-store";
 
 declare global {
   var primaryAgentSettingsProbe: () => Promise<unknown>;
-  var fixtureSwitchProject: (path: string) => void;
+  var fixtureSwitchProject: (path: string) => Promise<void>;
 }
+
+const PROJECT_A = "/fixture/project-a";
+const PROJECT_B = "/fixture/project-b";
+
+type AgentRecord = {
+  id: string;
+  name?: string;
+  scope: string;
+  projectPath?: string;
+  enabled?: boolean;
+  description: string;
+  prompt: string;
+  source?: { scope: string; path: string };
+};
+
+type SkillRecord = {
+  id: string;
+  name: string;
+  scope: string;
+  projectPath?: string;
+  enabled?: boolean;
+  description: string;
+  body: string;
+};
+
+type FixtureState = {
+  requests: {
+    catalog: Record<string, unknown>[];
+    create: Record<string, unknown>[];
+    update: Record<string, unknown>[];
+    remove: Record<string, unknown>[];
+    reveal: Record<string, unknown>[];
+    setEnabled: Record<string, unknown>[];
+    resetEnabled: Record<string, unknown>[];
+    transfer: Record<string, unknown>[];
+  };
+  records: { global: AgentRecord[]; projects: Record<string, AgentRecord[]> };
+  overrides: Record<string, Record<string, boolean>>;
+  skillRequests: Record<string, Record<string, unknown>[]>;
+  skillRecords: { global: SkillRecord[]; projects: Record<string, SkillRecord[]> };
+  skillOverrides: Record<string, Record<string, boolean>>;
+};
 
 const i18n = createInstance();
 await i18n.init({ lng: "en", resources: { en: { translation: en } }, initImmediate: false });
+const t = i18n.t.bind(i18n);
 useAppStore.setState({
-  sessions: [],
+  sessions: [
+    {
+      id: "existing-session",
+      title: "Existing session",
+      projectPath: PROJECT_A,
+      agentId: "default",
+      source: "pi-native",
+      createdAt: 0,
+      updatedAt: 0,
+    },
+  ],
+  settings: { defaultAgentId: "default", defaultMode: "default" },
+  lastPrimaryAgentId: "default",
   toasts: [],
-  openProjectPaths: ["/fixture/project-a"],
-  projectMeta: {},
+  openProjectPaths: [PROJECT_A, PROJECT_B],
+  projectMeta: {
+    [PROJECT_A]: { name: "Project A", primaryAgentId: "code-reviewer" },
+  },
   runningSessions: { background: false },
 } as never);
-useAppStore.setState({ workspace: { path: "/fixture/project-a" } } as never);
+useAppStore.setState({ workspace: { path: PROJECT_A } } as never);
 
 createRoot(document.getElementById("root")!).render(
   <I18nextProvider i18n={i18n}>
     <aside className="fixture-controls">
       <strong>Primary-agent settings regression</strong>
-      <small>Real Agent settings UI · mocked host IPC boundary</small>
+      <small>Real settings + picker UI · mocked host IPC boundary</small>
     </aside>
     <main className="fixture-page">
       <section id="primary-agents">
@@ -49,8 +113,26 @@ createRoot(document.getElementById("root")!).render(
       </section>
       <section id="default-agent">
         <DefaultAgentRow
-          settings={{ defaultAgentId: "agent" } as never}
-          saveSettings={async () => undefined}
+          settings={{ defaultAgentId: "default" } as never}
+          saveSettings={async (patch) => {
+            const settings = { ...useAppStore.getState().settings, ...patch };
+            useAppStore.setState({ settings } as never);
+          }}
+        />
+      </section>
+      <section id="skills">
+        <AgentSkillsPage />
+      </section>
+      <section id="composer-agent">
+        <ComposerAgentPicker
+          t={t as never}
+          agentId="planner"
+          projectPath={PROJECT_A}
+          controlsBlocked={false}
+          thinkingLevel="medium" as never
+          configureActiveSession={async () => ({ ok: true })}
+          showToast={() => undefined}
+          onCloseOtherMenus={() => undefined}
         />
       </section>
     </main>
@@ -67,8 +149,25 @@ async function until<T>(read: () => T | null | false, label: string): Promise<T>
   throw new Error(`Timed out: ${label}`);
 }
 
+async function untilAsync<T>(read: () => Promise<T | null | false>, label: string): Promise<T> {
+  const deadline = performance.now() + 6000;
+  while (performance.now() < deadline) {
+    const value = await read();
+    if (value) return value;
+    await new Promise(requestAnimationFrame);
+  }
+  throw new Error(`Timed out: ${label}`);
+}
+
 const tick = () =>
   new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+
+/** Anchored menus close when their trigger is outside the viewport. */
+async function reveal(element: HTMLElement) {
+  element.scrollIntoView({ block: "center", inline: "nearest" });
+  await tick();
+  return element;
+}
 
 function button(label: string) {
   return (
@@ -80,7 +179,22 @@ function button(label: string) {
 }
 
 async function click(label: string) {
-  (await until(() => button(label), label)).click();
+  const target = await reveal(await until(() => button(label), label));
+  target.click();
+  await tick();
+}
+
+function sheetButton(label: string) {
+  return (
+    [...document.querySelectorAll<HTMLButtonElement>(".ext-sheet-actions button")].find(
+      (node) => node.textContent?.trim() === label,
+    ) ?? null
+  );
+}
+
+async function clickSheet(label: string) {
+  if (label === "Save") useAppStore.setState({ toasts: [] });
+  (await until(() => sheetButton(label), `sheet button ${label}`)).click();
   await tick();
 }
 
@@ -94,16 +208,67 @@ function row(name: string) {
 }
 
 async function rowNamed(name: string) {
-  return until(() => row(name), `row ${name}`);
+  return reveal(await until(() => row(name), `row ${name}`));
 }
 
-async function openRowEditor(name: string) {
-  const target = await rowNamed(name);
-  const edit = target.querySelector<HTMLButtonElement>(
-    "button[aria-label^='Edit ']",
+function skillRow(name: string) {
+  return (
+    [...document.querySelectorAll<HTMLElement>("#skills .agent-capability-row")].find(
+      (node) => node.querySelector(".agent-capability-name")?.textContent?.trim() === name,
+    ) ?? null
   );
+}
+
+async function skillRowNamed(name: string) {
+  return reveal(await until(() => skillRow(name), `skills row ${name}`));
+}
+
+async function openSkillRowEditor(name: string) {
+  const target = await skillRowNamed(name);
+  const edit = target.querySelector<HTMLButtonElement>("button[aria-label^='Actions for ']");
+  if (!edit) throw new Error(`no edit button on skill ${name}`);
+  edit.click();
+  await until(() => skillSheetOpen(), `skill sheet for ${name}`);
+  await tick();
+}
+
+async function openSkillRowMenu(name: string) {
+  await closeMenus();
+  const target = await skillRowNamed(name);
+  const trigger = target.querySelector<HTMLButtonElement>(
+    "button[aria-haspopup='menu'][aria-label^='Actions for ']",
+  );
+  if (!trigger) throw new Error(`no row menu on skill ${name}`);
+  trigger.click();
+  await until(
+    () => document.querySelector(".agent-capability-menu.is-open"),
+    `skill row menu ${name}`,
+  ).catch(() => {
+    throw new Error(
+      `skill menu missing: expanded=${trigger.getAttribute("aria-expanded")} ` +
+        `labels=${[...target.querySelectorAll("button")].map((node) => node.getAttribute("aria-label")).join("|")}`,
+    );
+  });
+  return [...document.querySelectorAll<HTMLButtonElement>(".agent-capability-menu [role='menuitem']")];
+}
+
+async function clickManagementMode(label: string) {
+  const segment = await reveal(await until(() => {
+    const found = [
+      ...document.querySelectorAll<HTMLButtonElement>("#skills .settings-segment button"),
+    ].find((node) => node.textContent?.trim().startsWith(label));
+    return found ?? null;
+  }, `skills mode ${label}`));
+  segment.click();
+  await tick();
+}
+
+async function openRowEditor(name: string, waitForSheet = true) {
+  const target = await rowNamed(name);
+  const edit = target.querySelector<HTMLButtonElement>("button[aria-label^='Edit ']");
   if (!edit) throw new Error(`no edit button on ${name}`);
   edit.click();
+  if (waitForSheet) await until(() => sheetOpen(), `sheet for ${name}`);
   await tick();
 }
 
@@ -113,7 +278,9 @@ function setValue(
   prototype: typeof HTMLInputElement.prototype | typeof HTMLTextAreaElement.prototype,
 ) {
   const element = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
-  if (!element) throw new Error(`missing control ${selector}`);
+  if (!element) {
+    throw new Error(`missing control ${selector}`);
+  }
   Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(element, value);
   element.dispatchEvent(new Event("input", { bubbles: true }));
   return element;
@@ -123,32 +290,117 @@ const setInput = (selector: string, value: string) =>
   setValue(selector, value, HTMLInputElement.prototype);
 const setPrompt = (selector: string, value: string) =>
   setValue(selector, value, HTMLTextAreaElement.prototype);
+type DescriptionMetrics = {
+  tag: string;
+  rows: number;
+  height: number;
+  minHeight: string;
+  hasSharedClass: boolean;
+};
+
+function descriptionMetrics(selector: string): DescriptionMetrics {
+  const element = document.querySelector<HTMLTextAreaElement>(selector);
+  if (!element) throw new Error(`missing description ${selector}`);
+  const height = Math.round(element.getBoundingClientRect().height * 10) / 10;
+  return {
+    tag: element.tagName,
+    rows: element.rows,
+    height,
+    minHeight: getComputedStyle(element).minHeight,
+    hasSharedClass: element.classList.contains("field-textarea"),
+  };
+}
+
 
 const sheetOpen = () => Boolean(document.querySelector("#primary-agent-sheet-title"));
+const skillSheetOpen = () => Boolean(document.querySelector("#skill-sheet-title"));
 
 async function sheetClosed() {
   await until(() => !sheetOpen(), "sheet closed");
 }
 
-function sheetName() {
-  return document.querySelector<HTMLInputElement>("#primary-agent-name")?.value ?? null;
+const sheetName = () =>
+  document.querySelector<HTMLInputElement>("#primary-agent-name")?.value ?? null;
+const sheetId = () =>
+  document.querySelector<HTMLInputElement>("#primary-agent-id")?.value ?? null;
+
+function sheetFieldOrder() {
+  return [...document.querySelectorAll<HTMLLabelElement>(".ext-sheet-body label[for]")].map(
+    (node) => ({ text: node.textContent?.trim() ?? "", for: node.htmlFor }),
+  );
 }
 
-async function openDefaultAgentMenu() {
-  await click("Default agent");
-  return until(
-    () => {
-      const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')];
-      return options.length > 0 ? options : null;
-    },
-    "default agent options",
+async function skillSheetClosed() {
+  await until(() => !skillSheetOpen(), "skill sheet closed");
+}
+
+function skillFieldOrder() {
+  return [...document.querySelectorAll<HTMLLabelElement>(".ext-sheet-body label[for]")].map(
+    (node) => ({ text: node.textContent?.trim() ?? "", for: node.htmlFor }),
   );
 }
 
 async function closeMenus() {
-  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await tick();
+}
+
+async function openRowMenu(name: string) {
+  await closeMenus();
+  const target = await rowNamed(name);
+  const trigger = target.querySelector<HTMLButtonElement>(
+    "button[aria-label^='Agent actions for ']",
+  );
+  if (!trigger) throw new Error(`no row menu on ${name}`);
+  trigger.click();
+  await until(
+    () => document.querySelector(".agent-capability-menu.is-open"),
+    `row menu ${name}`,
+  );
+  return [...document.querySelectorAll<HTMLButtonElement>(".agent-capability-menu [role='menuitem']")];
+}
+
+function menuLabels(items: readonly HTMLButtonElement[]) {
+  return items.map((item) => item.textContent?.trim() ?? "");
+}
+
+async function clickMenuItem(label: string) {
+  const items = await until(() => {
+    const found = [
+      ...document.querySelectorAll<HTMLButtonElement>(".agent-capability-menu [role='menuitem']"),
+    ];
+    return found.length > 0 ? found : null;
+  }, `menu item ${label}`);
+  const item = items.find((node) => node.textContent?.trim() === label);
+  if (!item) throw new Error(`missing menu item ${label}`);
+  item.click();
+  await tick();
+}
+
+async function openDefaultAgentMenu() {
+  await closeMenus();
+  const trigger = await reveal(await until(
+    () =>
+      document.querySelector<HTMLButtonElement>(
+        ".settings-default-agent-select button[aria-label='Default agent']",
+      ),
+    "default agent trigger",
+  ));
+  trigger.click();
+  const found = await until(() => {
+    const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+    return options.length > 0 ? options : null;
+  }, "default agent options").catch(() => {
+    throw new Error(
+      `default agent options missing: expanded=${trigger.getAttribute("aria-expanded")} ` +
+        `disabled=${trigger.disabled} connected=${trigger.isConnected} ` +
+        `options=${document.querySelectorAll('[role="option"]').length} ` +
+        `defaultMenus=${document.querySelectorAll(".settings-default-agent-select").length} ` +
+        `trigger=${trigger.outerHTML.slice(0, 240)}`,
+    );
+  });
+  return found;
 }
 
 function optionLabels(options: readonly HTMLButtonElement[]) {
@@ -157,10 +409,80 @@ function optionLabels(options: readonly HTMLButtonElement[]) {
   );
 }
 
-/**
- * The bridge only carries `invoke` in this fixture (no `on`), so the probe's
- * own fixture channels bypass `api` and unwrap the `{ ok, data }` envelope.
- */
+async function chooseDefaultOption(label: string) {
+  const options = await openDefaultAgentMenu();
+  const option = options.find((item) => optionLabels([item])[0] === label);
+  if (!option) throw new Error(`missing default option ${label}`);
+  option.click();
+  await tick();
+}
+
+async function openPickerMenu() {
+  await closeMenus();
+  const trigger = await reveal(await until(
+    () =>
+      document.querySelector<HTMLButtonElement>(
+        '.composer-agent button[aria-label^="Select agent:"]',
+      ),
+    "composer agent trigger",
+  ));
+  const deadline = performance.now() + 6000;
+  while (performance.now() < deadline) {
+    if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
+    const options = [
+      ...document.querySelectorAll<HTMLButtonElement>(".composer-agent-menu [role='menuitemradio']"),
+    ];
+    if (options.length > 0) return options;
+    await new Promise(requestAnimationFrame);
+  }
+  throw new Error("Timed out: composer agent options");
+}
+
+function pickerLabels(options: readonly HTMLButtonElement[]) {
+  return options.map(
+    (option) => option.querySelector(".composer-agent-name")?.textContent?.trim() ?? "",
+  );
+}
+
+async function clickScopeSegment(label: string) {
+  const segment = await until(() => {
+    const found = [
+      ...document.querySelectorAll<HTMLButtonElement>('.ext-sheet-body .settings-segment button'),
+    ].find((node) => node.textContent?.trim() === label);
+    return found ?? null;
+  }, `scope segment ${label}`);
+  segment.click();
+  await tick();
+}
+
+async function chooseMoveDestination(label: string) {
+  const trigger = await until(
+    () =>
+      document.querySelector<HTMLButtonElement>(
+        '.agent-capability-move-picker button[aria-label="Destination project"]',
+      ),
+    "move destination trigger",
+  );
+  const deadline = performance.now() + 6000;
+  while (performance.now() < deadline) {
+    if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
+    const found = [
+      ...document.querySelectorAll<HTMLButtonElement>(".settings-menu-select-menu [role='option']"),
+    ];
+    if (found.length > 0) {
+      const option = found.find((node) => node.textContent?.trim() === label);
+      if (!option) throw new Error(`missing move destination ${label}: ${found.map((node) => node.textContent?.trim()).join(", ")}`);
+      option.click();
+      await tick();
+      return;
+    }
+    await new Promise(requestAnimationFrame);
+  }
+  throw new Error("Timed out: move destinations");
+}
+
+const hasKey = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
+
 type FixtureBridge = {
   invoke: (
     channel: string,
@@ -178,226 +500,712 @@ async function fixtureInvoke<T>(channel: string, payload?: unknown): Promise<T> 
   return result.data as T;
 }
 
-async function fixtureState() {
-  return fixtureInvoke<{
-    requests: { catalog: unknown[]; update: unknown[]; remove: unknown[] };
-    records: Record<string, unknown>;
-  }>("fixture/state");
-}
+const fixtureState = () => fixtureInvoke<FixtureState>("fixture/state");
+const applyTrap = (patch: Record<string, unknown>) => fixtureInvoke("fixture/trap", patch);
 
-async function applyTrap(patch: Record<string, unknown>) {
-  await fixtureInvoke("fixture/trap", patch);
-}
+const globalRecord = (state: FixtureState, id: string) =>
+  state.records.global.find((agent) => agent.id === id);
+const projectRecord = (state: FixtureState, projectPath: string, id: string) =>
+  (state.records.projects[projectPath] ?? []).find((agent) => agent.id === id);
+const skillGlobalRecord = (state: FixtureState, id: string) =>
+  state.skillRecords.global.find((skill) => skill.id === id);
+const skillProjectRecord = (state: FixtureState, projectPath: string, id: string) =>
+  (state.skillRecords.projects[projectPath] ?? []).find((skill) => skill.id === id);
 
-globalThis.fixtureSwitchProject = (path: string) => {
+async function switchProject(path: string) {
+  const before = (await fixtureState()).requests.catalog.length;
   useAppStore.setState({ workspace: { path } } as never);
-};
+  await untilAsync(
+    () => fixtureState().then((value) => value.requests.catalog.length > before),
+    `catalog reload for ${path}`,
+  );
+  await tick();
+}
+globalThis.fixtureSwitchProject = switchProject;
 
 globalThis.primaryAgentSettingsProbe = async () => {
+  try {
   const checks: Record<string, boolean> = {};
   const notes: Record<string, unknown> = {};
   const toasts = () => useAppStore.getState().toasts.map((toast) => ({ ...toast }));
   const clearToasts = () => useAppStore.setState({ toasts: [] });
+  const waitToast = (variant: "success" | "error", label: string) =>
+    until(() => toasts().find((toast) => toast.variant === variant), label);
 
-  // --- F4: global default options, explicit global catalog request ----------
+  // --- builtin, provenance, and explicit global catalog --------------------
+  await rowNamed("Default");
   await rowNamed("Global planner");
   await rowNamed("Project reviewer");
+  const offRow = await rowNamed("Disabled agent");
+  checks.builtinIsLocalizedDefault = Boolean(row("Default"));
+  checks.disabledRowVisibleDimmed = offRow.classList.contains("is-off");
+
+  let state = await fixtureState();
   let options = await openDefaultAgentMenu();
   const defaultLabels = optionLabels(options);
   notes.defaultLabels = defaultLabels;
   checks.defaultRowBuiltinAndGlobalOnly =
-    defaultLabels.includes("Agent") && defaultLabels.includes("Global planner") &&
-    !defaultLabels.includes("Project reviewer");
-  await closeMenus();
-  let state = await fixtureState();
-  notes.catalogRequests = state.requests.catalog;
-  // The renderer→main payload for the default row is exactly
-  // `{ projectPath: null }`: an omitted key would resolve against the active
-  // project on the host, which is the defect this stage exists for.
+    defaultLabels.includes("Default") &&
+    defaultLabels.includes("Global planner") &&
+    !defaultLabels.includes("Project reviewer") &&
+    !defaultLabels.includes("Disabled agent");
   checks.defaultRowAskedForGlobalExplicitly = state.requests.catalog.some(
     (request) => JSON.stringify(request) === JSON.stringify({ projectPath: null }),
   );
+  await closeMenus();
 
-  // --- F15: a stale read cannot populate a newer editing context ------------
+  let pickerOptions = await openPickerMenu();
+  notes.initialPickerLabels = pickerLabels(pickerOptions);
+  checks.pickerInitiallyExcludesDisabled =
+    pickerLabels(pickerOptions).includes("Default") &&
+    !pickerLabels(pickerOptions).includes("Global planner") &&
+    !pickerLabels(pickerOptions).includes("Disabled agent");
+  await closeMenus();
+
+  // --- explicit default wins over remembered picks -------------------------
+  await chooseDefaultOption("Global planner");
+  await until(
+    () =>
+      useAppStore.getState().settings?.defaultAgentId === "planner" &&
+      useAppStore.getState().lastPrimaryAgentId === undefined,
+    "explicit default applied",
+  );
+  const afterDefault = useAppStore.getState();
+  notes.memoryAfterDefault = {
+    lastPrimaryAgentId: afterDefault.lastPrimaryAgentId,
+    projectMeta: afterDefault.projectMeta,
+  };
+  checks.explicitDefaultClearsRememberedPicks =
+    afterDefault.lastPrimaryAgentId === undefined &&
+    afterDefault.projectMeta[PROJECT_A]?.primaryAgentId === undefined &&
+    afterDefault.projectMeta[PROJECT_A]?.name === "Project A";
+  checks.explicitDefaultDirectsFutureSessions =
+    preferredPrimaryAgentId(afterDefault, PROJECT_A) === "planner" &&
+    preferredPrimaryAgentId(afterDefault, null) === "planner" &&
+    preferredPrimaryAgentId(afterDefault, PROJECT_B) === "planner";
+  checks.existingSessionAgentUntouched =
+    afterDefault.sessions.find((session) => session.id === "existing-session")?.agentId ===
+    "default";
+  await closeMenus();
+
+  // --- stale read cannot populate a newer editing context ------------------
   await applyTrap({ readDelay: { "global:planner": 140 } });
-  await openRowEditor("Global planner");
+  await openRowEditor("Global planner", false);
   await openRowEditor("Project reviewer");
   await until(() => sheetName() === "Project reviewer", "newer sheet wins");
   await tick();
   await new Promise((resolve) => setTimeout(resolve, 200));
   checks.staleReadDiscarded = sheetName() === "Project reviewer";
-  notes.sheetAfterStaleRead = sheetName();
-  // The sheet shows the project definition, and the project picker is frozen
-  // for as long as the sheet is open.
   checks.projectPickerDisabledWhileEditing = Boolean(
     document.querySelector<HTMLButtonElement>('button[aria-label="Project"]')?.disabled,
   );
+  await applyTrap({ readDelay: {} });
 
-  // --- F18 (editing): explicit labels and a static scope --------------------
-  checks.editingNameLabel = Boolean(
-    document.querySelector('label[for="primary-agent-name"]'),
-  );
-  checks.editingPromptLabel = Boolean(
-    document.querySelector('label[for="primary-agent-prompt"]'),
-  );
+  // --- rendered field order and accessible scope ---------------------------
+  const editFields = sheetFieldOrder();
+  notes.editFields = editFields;
+  checks.editFieldOrder =
+    JSON.stringify(editFields.map((field) => field.text)) ===
+      JSON.stringify(["Name", "ID", "Description", "Body"]) &&
+    JSON.stringify(editFields.map((field) => field.for)) ===
+      JSON.stringify([
+        "primary-agent-name",
+        "primary-agent-id",
+        "primary-agent-description",
+        "primary-agent-prompt",
+      ]);
+  const agentDescription = descriptionMetrics("#primary-agent-description");
+  notes.agentDescription = agentDescription;
+  checks.agentDescriptionMultilineSharedSize =
+    agentDescription.tag === "TEXTAREA" &&
+    agentDescription.rows === 2 &&
+    agentDescription.hasSharedClass &&
+    agentDescription.minHeight === "68px" &&
+    agentDescription.height >= 66 &&
+    agentDescription.height <= 70;
+
   const staticScope = document.querySelector<HTMLElement>(".ext-sheet-static");
   const scopeLabel = document.querySelector("#primary-agent-scope-label");
   checks.editingScopeNamed = Boolean(
-    staticScope && scopeLabel && document.getElementById(staticScope.getAttribute("aria-labelledby") ?? "") === scopeLabel,
+    staticScope &&
+      scopeLabel &&
+      document.getElementById(staticScope.getAttribute("aria-labelledby") ?? "") === scopeLabel,
   );
 
-  // --- F2/F15: a project switch mid-edit cannot retarget the save -----------
+  // --- stored scope and captured project survive a mid-edit switch ---------
   clearToasts();
   setPrompt("#primary-agent-prompt", "Edited project prompt");
-  globalThis.fixtureSwitchProject("/fixture/project-b");
+  await globalThis.fixtureSwitchProject(PROJECT_B);
   await tick();
-  await click("Save");
-  // Either answer is observed here so a wrong destination still reports its
-  // checks instead of timing out on the sheet staying open.
-  await until(
-    () => toasts().some((toast) => toast.variant === "success" || toast.variant === "error"),
-    "project save answer",
-  );
-  await tick();
+  await clickSheet("Save");
+  await waitToast("success", "project save answer");
   checks.projectSaveToastedSuccess = toasts().some(
-    (toast) => toast.variant === "success" && toast.message === "Saved Project reviewer",
+    (toast) => toast.variant === "success" && toast.message === "Saved code-reviewer",
   );
   checks.projectSaveHadNoError = !toasts().some((toast) => toast.variant === "error");
-  if (sheetOpen()) {
-    await click("Cancel");
-  }
+  if (sheetOpen()) await clickSheet("Cancel");
   await sheetClosed();
   state = await fixtureState();
-  notes.lastUpdate = state.requests.update.at(-1);
-  // The update payload is flat: `{ id, scope, projectPath, ...fields }`.
-  const update = state.requests.update.at(-1) as {
-    id: string;
-    scope?: string;
-    projectPath?: string | null;
-    prompt?: string;
-  };
-  checks.saveCarriedStoredScope = update?.scope === "project";
-  checks.saveKeptCapturedProject = update?.projectPath === "/fixture/project-a";
-  checks.saveKeptPrompt = update?.prompt === "Edited project prompt";
-  const records = state.records as {
-    global: { id: string; prompt: string }[];
-    projects: Record<string, { id: string; prompt: string }[]>;
-  };
-  checks.globalRecordPreserved =
-    records.global.find((agent) => agent.id === "reviewer")?.prompt === "Global prompt";
+  const scopeUpdate = state.requests.update.at(-1) as Record<string, unknown>;
+  notes.scopeUpdate = scopeUpdate;
+  checks.saveCarriedStoredScope = scopeUpdate?.targetId === "code-reviewer" && scopeUpdate?.scope === "project";
+  checks.saveKeptCapturedProject = scopeUpdate?.projectPath === PROJECT_A;
+  checks.saveKeptPrompt = scopeUpdate?.prompt === "Edited project prompt";
+  checks.saveOmittedUntouchedName = !hasKey(scopeUpdate, "name");
+  checks.globalRecordPreserved = globalRecord(state, "code-reviewer")?.prompt === "Global reviewer body";
   checks.projectRecordUpdated =
-    records.projects["/fixture/project-a"]?.find((agent) => agent.id === "reviewer")
-      ?.prompt === "Edited project prompt";
-  checks.otherProjectUntouched =
-    (records.projects["/fixture/project-b"] ?? []).every(
-      (agent) => agent.id !== "reviewer",
-    );
-  globalThis.fixtureSwitchProject("/fixture/project-a");
-  await tick();
+    projectRecord(state, PROJECT_A, "code-reviewer")?.prompt === "Edited project prompt";
+  checks.otherProjectUntouched = (state.records.projects[PROJECT_B] ?? []).length === 0;
+  await globalThis.fixtureSwitchProject(PROJECT_A);
+  await until(() => row("Project reviewer"), "project A restored");
 
-  // --- F3: a null update answer is a failure, not a save --------------------
+  // --- a null update answer is a failure, never a save ---------------------
   await rowNamed("Project reviewer");
   clearToasts();
-  await applyTrap({ updateNullFor: "reviewer" });
+  await applyTrap({ updateNullFor: "code-reviewer" });
   await openRowEditor("Project reviewer");
   setPrompt("#primary-agent-prompt", "Should not persist");
-  await click("Save");
-  // Observe either answer: a mutant that announces the null record as a save
-  // must report a check failure, not hang waiting for an error toast.
-  await until(
-    () => toasts().some((toast) => toast.variant === "error" || toast.variant === "success"),
-    "null-update answer",
-  );
+  await clickSheet("Save");
+  await waitToast("error", "null update answer");
   checks.nullUpdateIsError = toasts().some((toast) => toast.variant === "error");
   checks.nullUpdateHasNoSuccess = !toasts().some((toast) => toast.variant === "success");
   checks.nullUpdateToastLocalized = toasts().some(
     (toast) => toast.variant === "error" && toast.message === "This agent no longer exists.",
   );
-  notes.nullUpdateToasts = toasts();
-  if (sheetOpen()) {
-    await click("Cancel");
-  }
+  if (sheetOpen()) await clickSheet("Cancel");
   await sheetClosed();
   await applyTrap({ updateNullFor: null });
 
-  // --- F3: remove must not report success when the host says ok:false ------
-  await rowNamed("Project reviewer");
+  // --- a refused delete is not announced as success ------------------------
   clearToasts();
   await applyTrap({ removeOk: false });
   await click("Agent actions for Project reviewer");
-  await click("Delete");
-  await click("Click again to delete");
-  await until(() => toasts().length > 0, "remove failure toast");
+  await clickMenuItem("Delete");
+  await clickMenuItem("Click again to delete");
+  await waitToast("error", "remove failure toast");
   checks.removeFailureIsError = toasts().some((toast) => toast.variant === "error");
   checks.removeFailureHasNoSuccess = !toasts().some((toast) => toast.variant === "success");
   checks.removeFailureKeepsRow = Boolean(await rowNamed("Project reviewer"));
-  notes.removeToasts = toasts();
   await applyTrap({ removeOk: true });
 
-  // --- A real delete still reports success --------------------------------
+  // A real delete keeps the same-id global definition.
   clearToasts();
   await click("Agent actions for Project reviewer");
-  await click("Delete");
-  await click("Click again to delete");
-  await until(
-    () => toasts().some((toast) => toast.variant === "success"),
-    "remove success toast",
-  );
+  await clickMenuItem("Delete");
+  await clickMenuItem("Click again to delete");
+  await waitToast("success", "remove success toast");
   checks.removeSuccessToasted = toasts().some(
     (toast) => toast.variant === "success" && toast.message === "Deleted Project reviewer",
   );
-  await tick();
   state = await fixtureState();
-  notes.lastRemove = state.requests.remove.at(-1);
-  const removeRequest = state.requests.remove.at(-1) as {
-    id: string;
-    scope?: string;
-    projectPath?: string | null;
-  };
+  const removeRequest = state.requests.remove.at(-1) as Record<string, unknown>;
   checks.removeCarriedScope =
-    removeRequest?.scope === "project" && removeRequest?.projectPath === "/fixture/project-a";
-  const afterRemove = state.records as {
-    global: { id: string }[];
-    projects: Record<string, { id: string }[]>;
-  };
-  checks.globalRecordSurvivedRemove = afterRemove.global.some(
-    (agent) => agent.id === "reviewer",
-  );
-  checks.projectRecordRemoved =
-    (afterRemove.projects["/fixture/project-a"] ?? []).every(
-      (agent) => agent.id !== "reviewer",
-    ) && Boolean(document.querySelector(".agent-capability-row"));
+    removeRequest?.scope === "project" && removeRequest?.projectPath === PROJECT_A;
+  checks.globalRecordSurvivedRemove = Boolean(globalRecord(state, "code-reviewer"));
+  checks.projectRecordRemoved = !projectRecord(state, PROJECT_A, "code-reviewer");
 
-  // --- F18 (create): empty submit marks the controls, scope group named ----
+  // --- create sheet: rendered field order and both invalid fields ----------
+  await globalThis.fixtureSwitchProject(PROJECT_B);
+  await until(() => !row("Project reviewer"), "project B selected");
   await click("New agent");
   await until(() => sheetOpen(), "create sheet");
-  const scopeGroup = document.querySelector<HTMLElement>(
-    '[role="group"][aria-label="Scope"]',
+  const createFields = sheetFieldOrder();
+  notes.createFields = createFields;
+  checks.createFieldOrder =
+    JSON.stringify(createFields.map((field) => field.text)) ===
+      JSON.stringify(["Name", "ID", "Description", "Body"]) &&
+    JSON.stringify(createFields.map((field) => field.for)) ===
+      JSON.stringify([
+        "primary-agent-name",
+        "primary-agent-id",
+        "primary-agent-description",
+        "primary-agent-prompt",
+      ]);
+  checks.scopeGroupNamed = Boolean(
+    document.querySelector('[role="group"][aria-label="Scope"]'),
   );
-  checks.scopeGroupNamed = Boolean(scopeGroup);
-  await click("Save");
+  await clickSheet("Save");
   const nameInput = document.querySelector<HTMLInputElement>("#primary-agent-name");
+  const idInput = document.querySelector<HTMLInputElement>("#primary-agent-id");
   const promptInput = document.querySelector<HTMLTextAreaElement>("#primary-agent-prompt");
-  const nameError = document.querySelector("#primary-agent-name-error");
-  const promptError = document.querySelector("#primary-agent-prompt-error");
-  checks.nameAriaInvalid = nameInput?.getAttribute("aria-invalid") === "true";
+  const idError = document.querySelector("#primary-agent-id-error");
+  const bodyError = document.querySelector("#primary-agent-prompt-error");
+  checks.nameIsOptionalOnEmptySubmit = nameInput?.getAttribute("aria-invalid") !== "true";
+  checks.idAriaInvalid = idInput?.getAttribute("aria-invalid") === "true";
   checks.promptAriaInvalid = promptInput?.getAttribute("aria-invalid") === "true";
-  checks.nameDescribedBy =
-    nameInput?.getAttribute("aria-describedby") === "primary-agent-name-error" &&
-    Boolean(nameError);
+  checks.idDescribedBy =
+    idInput?.getAttribute("aria-describedby") === "primary-agent-id-error" && Boolean(idError);
   checks.promptDescribedBy =
     promptInput?.getAttribute("aria-describedby") === "primary-agent-prompt-error" &&
-    Boolean(promptError);
-  checks.errorsOutsideLabels = [nameError, promptError].every(
+    Boolean(bodyError);
+  checks.errorsOutsideLabels = [idError, bodyError].every(
     (error) => Boolean(error) && !error!.closest("label"),
   );
-  checks.createLabels = Boolean(
-    document.querySelector('label[for="primary-agent-name"]') &&
-      document.querySelector('label[for="primary-agent-prompt"]'),
-  );
-  await click("Cancel");
+  await clickSheet("Cancel");
   await sheetClosed();
+
+  // --- ID-only external document: no name on load or body-only save --------
+  const unnamedRow = await rowNamed("code-reviewer");
+  checks.unnamedRecordRendersId = Boolean(unnamedRow);
+  await openRowEditor("code-reviewer");
+  checks.noNameSuggestionOnLoad = sheetName() === "" && sheetId() === "code-reviewer";
+  setPrompt("#primary-agent-prompt", "Global reviewer body edited");
+  await clickSheet("Save");
+  await waitToast("success", "body-only save answer");
+  state = await fixtureState();
+  const bodyUpdate = state.requests.update.at(-1) as Record<string, unknown>;
+  notes.bodyUpdate = bodyUpdate;
+  checks.bodyOnlySaveOmitsName =
+    bodyUpdate?.targetId === "code-reviewer" &&
+    bodyUpdate?.id === "code-reviewer" &&
+    !hasKey(bodyUpdate, "name");
+  checks.unnamedRecordStaysUnnamed = !hasKey(globalRecord(state, "code-reviewer") ?? {}, "name");
+  await sheetClosed();
+
+  // --- reversible identity edit keeps the file path and invents no name ----
+  const originalPath = globalRecord(state, "code-reviewer")?.source?.path;
+  await openRowEditor("code-reviewer");
+  setInput("#primary-agent-id", "renamed-reviewer");
+  await clickSheet("Save");
+  await waitToast("success", "rename save answer");
+  state = await fixtureState();
+  const renameUpdate = state.requests.update.at(-1) as Record<string, unknown>;
+  notes.renameUpdate = renameUpdate;
+  checks.renameTargetsOriginalId = renameUpdate?.targetId === "code-reviewer";
+  checks.renameCarriesDesiredId = renameUpdate?.id === "renamed-reviewer";
+  checks.renameOmitsName = !hasKey(renameUpdate, "name");
+  checks.renameKeepsFilePath = globalRecord(state, "renamed-reviewer")?.source?.path === originalPath;
+  await sheetClosed();
+
+  await openRowEditor("renamed-reviewer");
+  setInput("#primary-agent-id", "code-reviewer");
+  await clickSheet("Save");
+  await waitToast("success", "reversible rename answer");
+  state = await fixtureState();
+  checks.reversibleIdEdit =
+    Boolean(globalRecord(state, "code-reviewer")) && !globalRecord(state, "renamed-reviewer");
+  await sheetClosed();
+
+  // --- manual name writes and an explicit clear ----------------------------
+  await openRowEditor("code-reviewer");
+  setInput("#primary-agent-name", "Code Reviewer");
+  await clickSheet("Save");
+  await waitToast("success", "manual name answer");
+  state = await fixtureState();
+  const nameUpdate = state.requests.update.at(-1) as Record<string, unknown>;
+  checks.manualNameWritten = nameUpdate?.name === "Code Reviewer";
+  checks.manualNameRecorded = globalRecord(state, "code-reviewer")?.name === "Code Reviewer";
+  await sheetClosed();
+
+  await openRowEditor("Code Reviewer");
+  setInput("#primary-agent-name", "");
+  await clickSheet("Save");
+  await waitToast("success", "clear name answer");
+  state = await fixtureState();
+  const clearUpdate = state.requests.update.at(-1) as Record<string, unknown>;
+  checks.explicitClearSendsEmptyName = clearUpdate?.name === "";
+  checks.explicitClearRemovesName = !hasKey(globalRecord(state, "code-reviewer") ?? {}, "name");
+  await sheetClosed();
+
+  // --- row menu reveal uses the shared reveal verb and explicit scope ------
+  let menuItems = await openRowMenu("code-reviewer");
+  notes.globalMenuLabels = menuLabels(menuItems);
+  checks.globalMenuHasSharedLabels =
+    menuLabels(menuItems).includes("Show in folder") &&
+    menuLabels(menuItems).includes("Move to project…");
+  await clickMenuItem("Show in folder");
+  state = await fixtureState();
+  const revealRequest = state.requests.reveal.at(-1) as Record<string, unknown>;
+  checks.revealCarriedScope =
+    revealRequest?.id === "code-reviewer" &&
+    revealRequest?.scope === "global" &&
+    revealRequest?.projectPath === null;
+
+  // --- create: id -> name, name -> id, dirty lock, and manual clear ---------
+  await click("New agent");
+  await until(() => sheetOpen(), "suggestion sheet");
+  setInput("#primary-agent-id", "issue-triage");
+  checks.idToNameSuggestion = sheetName() === "Issue Triage";
+  setPrompt("#primary-agent-prompt", "Triage body");
+  await clickSheet("Save");
+  await waitToast("success", "id-to-name create answer");
+  state = await fixtureState();
+  const firstCreate = state.requests.create.at(-1) as Record<string, unknown>;
+  checks.explicitIdCreate = firstCreate?.id === "issue-triage";
+  checks.suggestedNameNotPersisted = !hasKey(firstCreate, "name");
+  await sheetClosed();
+
+  await click("New agent");
+  await until(() => sheetOpen(), "name-to-id sheet");
+  setInput("#primary-agent-name", "Release Notes");
+  checks.nameToIdSuggestion = sheetId() === "release-notes";
+  setPrompt("#primary-agent-prompt", "Release body");
+  await clickSheet("Save");
+  await waitToast("success", "name-to-id create answer");
+  state = await fixtureState();
+  const secondCreate = state.requests.create.at(-1) as Record<string, unknown>;
+  checks.nameToIdCreate = secondCreate?.id === "release-notes" && secondCreate?.name === "Release Notes";
+  await sheetClosed();
+
+  await click("New agent");
+  await until(() => sheetOpen(), "dirty peer sheet");
+  setInput("#primary-agent-id", "manual-peer");
+  setInput("#primary-agent-name", "Custom Name");
+  checks.manualNameLocksIdSuggestion = sheetId() === "manual-peer";
+  setInput("#primary-agent-name", "");
+  setInput("#primary-agent-id", "after-clear");
+  checks.manualClearLocksSuggestion = sheetName() === "" && sheetId() === "after-clear";
+  await clickSheet("Cancel");
+  await sheetClosed();
+
+  // --- duplicate ids: same scope inline, cross scope succeeds --------------
+  await globalThis.fixtureSwitchProject(PROJECT_A);
+  await until(() => row("Project reviewer") === null, "project B cleared");
+  await click("New agent");
+  await until(() => sheetOpen(), "duplicate sheet");
+  await clickScopeSegment("Global");
+  setInput("#primary-agent-id", "planner");
+  setPrompt("#primary-agent-prompt", "Duplicate body");
+  await clickSheet("Save");
+  await until(() => document.querySelector("#primary-agent-id-error"), "local duplicate error");
+  checks.sameScopeDuplicateInline =
+    sheetOpen() &&
+    document.querySelector("#primary-agent-id-error")?.textContent?.includes("already exists") ===
+      true;
+  state = await fixtureState();
+  checks.sameScopeDuplicateNotSent = !state.requests.create.some(
+    (request) => request.id === "planner",
+  );
+  setInput("#primary-agent-id", "planner-alt");
+  await clickSheet("Save");
+  await waitToast("success", "duplicate retry answer");
+  await sheetClosed();
+
+  await applyTrap({ createDuplicateFor: "host-duplicate" });
+  await click("New agent");
+  await until(() => sheetOpen(), "host duplicate sheet");
+  await clickScopeSegment("Global");
+  setInput("#primary-agent-id", "host-duplicate");
+  setPrompt("#primary-agent-prompt", "Host duplicate body");
+  await clickSheet("Save");
+  await until(() => document.querySelector("#primary-agent-id-error"), "host duplicate error");
+  checks.hostDuplicateInline =
+    sheetOpen() &&
+    document.querySelector("#primary-agent-id-error")?.textContent?.includes("already exists") ===
+      true;
+  await applyTrap({ createDuplicateFor: null });
+  setInput("#primary-agent-id", "host-duplicate-fixed");
+  await clickSheet("Save");
+  await waitToast("success", "host duplicate retry answer");
+  await sheetClosed();
+
+  await globalThis.fixtureSwitchProject(PROJECT_B);
+  await until(() => row("planner-alt"), "project B duplicate scope ready");
+  await click("New agent");
+  await until(() => sheetOpen(), "cross-scope sheet");
+  setInput("#primary-agent-id", "planner");
+  setPrompt("#primary-agent-prompt", "Project planner body");
+  await clickSheet("Save");
+  await waitToast("success", "cross-scope create answer");
+  state = await fixtureState();
+  const crossCreate = state.requests.create.at(-1) as Record<string, unknown>;
+  checks.crossScopeCreateSucceeds =
+    crossCreate?.id === "planner" &&
+    crossCreate?.scope === "project" &&
+    crossCreate?.projectPath === PROJECT_B;
+
+  // --- inherited/override provenance, reset, and toggle rollback -----------
+  await globalThis.fixtureSwitchProject(PROJECT_A);
+  const plannerRow = await rowNamed("Global planner");
+  checks.overrideBadgeVisible = [...plannerRow.querySelectorAll(".agent-capability-badge")].some(
+    (badge) => badge.textContent?.includes("Overridden for this project"),
+  );
+  checks.restoreInheritanceButtonVisible = Boolean(
+    [...plannerRow.querySelectorAll("button")].find(
+      (node) => node.textContent?.trim() === "Restore inheritance",
+    ),
+  );
+  const restoreButton = [...plannerRow.querySelectorAll("button")].find(
+    (node) => node.textContent?.trim() === "Restore inheritance",
+  );
+  if (!restoreButton) throw new Error("Restore inheritance button missing");
+  restoreButton.click();
+  await untilAsync(() => fixtureState().then((value) => value.requests.resetEnabled.length > 0), "reset request");
+  state = await fixtureState();
+  const resetRequest = state.requests.resetEnabled.at(-1) as Record<string, unknown>;
+  checks.resetSentGlobalWithProject =
+    resetRequest?.id === "planner" &&
+    resetRequest?.level === "global" &&
+    resetRequest?.projectPath === PROJECT_A;
+  await until(() => !row("Global planner")?.classList.contains("is-off"), "inheritance restored");
+  checks.overrideBadgeCleared = ![
+    ...(row("Global planner")?.querySelectorAll(".agent-capability-badge") ?? []),
+  ].some((badge) => badge.textContent?.includes("Overridden for this project"));
+
+  pickerOptions = await openPickerMenu();
+  checks.pickerOfferedRestoredAgent = pickerLabels(pickerOptions).includes("Global planner");
+  await closeMenus();
+
+  const toggle = (await rowNamed("Global planner")).querySelector<HTMLButtonElement>(
+    'button[role="switch"]',
+  );
+  if (!toggle) throw new Error("planner toggle missing");
+  toggle.click();
+  await untilAsync(() => fixtureState().then((value) => value.requests.setEnabled.length > 0), "toggle request");
+  state = await fixtureState();
+  const enabledRequest = state.requests.setEnabled.at(-1) as Record<string, unknown>;
+  checks.toggleSentProjectOverride =
+    enabledRequest?.id === "planner" &&
+    enabledRequest?.enabled === false &&
+    enabledRequest?.level === "global" &&
+    enabledRequest?.projectPath === PROJECT_A;
+  await until(() => row("Global planner")?.classList.contains("is-off"), "planner disabled row");
+  checks.disabledRowStillInSettings = Boolean(row("Global planner"));
+  checks.savedSelectionNotRewritten =
+    useAppStore.getState().settings?.defaultAgentId === "planner" &&
+    useAppStore.getState().projectMeta[PROJECT_A]?.primaryAgentId === undefined;
+  const chip = document.querySelector<HTMLButtonElement>(
+    '.composer-agent button[aria-label^="Select agent:"]',
+  );
+  checks.disabledChipKeepsSavedLabel = chip?.getAttribute("aria-label")?.includes("Global planner") === true;
+  pickerOptions = await openPickerMenu();
+  checks.disabledAgentUnavailableInPicker =
+    !pickerLabels(pickerOptions).includes("Global planner") &&
+    !pickerLabels(pickerOptions).includes("Disabled agent");
+  await closeMenus();
+
+  await globalThis.fixtureSwitchProject(PROJECT_B);
+  await until(() => row("code-reviewer"), "rollback row ready");
+  await applyTrap({ setEnabledFailsFor: "code-reviewer" });
+  const rollbackToggle = (await rowNamed("code-reviewer")).querySelector<HTMLButtonElement>(
+    'button[role="switch"]',
+  );
+  if (!rollbackToggle) throw new Error("code-reviewer toggle missing");
+  rollbackToggle.click();
+  await untilAsync(() => fixtureState().then((value) => value.requests.setEnabled.length > 1), "failed toggle request");
+  await waitToast("error", "failed toggle answer");
+  checks.failedToggleRollsBack = Boolean(
+    await until(() => {
+      const target = row("code-reviewer");
+      return target && !target.classList.contains("is-off") ? target : null;
+    }, "failed toggle rollback"),
+  );
+  state = await fixtureState();
+  checks.rollbackRequestAddressedGlobalRow = (() => {
+    const request = state.requests.setEnabled.at(-1) as Record<string, unknown>;
+    return (
+      request?.id === "code-reviewer" &&
+      request?.enabled === false &&
+      request?.level === "global" &&
+      request?.projectPath === PROJECT_B
+    );
+  })();
+  await applyTrap({ setEnabledFailsFor: null });
+
+  // --- project row labels and one real global -> project move --------------
+  menuItems = await openRowMenu("Release Notes");
+  checks.projectMenuHasMoveToGlobal = menuLabels(menuItems).includes("Move to Global");
+  await closeMenus();
+
+  await globalThis.fixtureSwitchProject(PROJECT_A);
+  await until(() => row("Global planner"), "move source ready");
+  menuItems = await openRowMenu("Global planner");
+  notes.moveSourceMenuLabels = menuLabels(menuItems);
+  checks.globalMenuOffersMoveToProject = menuLabels(menuItems).includes("Move to project…");
+  await clickMenuItem("Move to project…");
+  await until(
+    () => document.querySelector(".agent-capability-move-picker"),
+    "move destination chooser",
+  );
+  await chooseMoveDestination("project-a");
+  await click("Move");
+  await untilAsync(() => fixtureState().then((value) => value.requests.transfer.length > 0), "transfer request");
+  state = await fixtureState();
+  const transferRequest = state.requests.transfer.at(-1) as Record<string, unknown>;
+  notes.transferRequest = transferRequest;
+  checks.transferPayload =
+    JSON.stringify(transferRequest) ===
+    JSON.stringify({
+      id: "planner",
+      from: { level: "global" },
+      to: { level: "project", projectPath: PROJECT_A },
+    });
+  checks.transferMovedRecord = Boolean(projectRecord(state, PROJECT_A, "planner")) && !globalRecord(state, "planner");
+
+  // --- Skills settings: shared field model, menus, save/reveal/scope --------
+  await skillRowNamed("Review Checklist");
+  await skillRowNamed("Disabled Skill");
+  checks.skillDisabledRowVisibleDimmed =
+    skillRow("Disabled Skill")?.classList.contains("is-off") === true;
+
+  let skillMenu = await openSkillRowMenu("Review Checklist");
+  notes.skillGlobalMenuLabels = menuLabels(skillMenu);
+  checks.skillGlobalMenuSharedLabels =
+    menuLabels(skillMenu).includes("Show in folder") &&
+    menuLabels(skillMenu).includes("Move to project…") &&
+    menuLabels(skillMenu).includes("Delete");
+  await clickMenuItem("Show in folder");
+  state = await fixtureState();
+  let skillReveal = state.skillRequests.reveal.at(-1) as Record<string, unknown>;
+  checks.skillMenuRevealPayload =
+    skillReveal?.id === "review-checklist" && skillReveal?.level === "global";
+
+  skillMenu = await openSkillRowMenu("Review Checklist");
+  checks.skillUnarmedDeleteLabel = menuLabels(skillMenu).includes("Delete");
+  await clickMenuItem("Delete");
+  skillMenu = [
+    ...document.querySelectorAll<HTMLButtonElement>(".agent-capability-menu [role='menuitem']"),
+  ];
+  checks.skillArmedDeleteLabel = menuLabels(skillMenu).includes("Click again to delete");
+  await closeMenus();
+
+  await openSkillRowEditor("Review Checklist");
+  const skillFields = skillFieldOrder();
+  notes.skillFields = skillFields;
+  checks.skillFieldOrder =
+    JSON.stringify(skillFields.map((field) => field.text)) ===
+      JSON.stringify(["Name", "Description", "Body"]) &&
+    skillFields.map((field) => field.for).join(",") ===
+      "skill-name,skill-description,skill-body";
+  checks.skillHasNoIdField =
+    document.querySelector("#skill-id") === null &&
+    !skillFields.some((field) => field.text === "ID");
+  const skillDescription = descriptionMetrics("#skill-description");
+  notes.skillDescription = skillDescription;
+  checks.skillDescriptionMatchesAgent =
+    skillDescription.tag === "TEXTAREA" &&
+    skillDescription.rows === 2 &&
+    skillDescription.hasSharedClass &&
+    skillDescription.minHeight === agentDescription.minHeight &&
+    skillDescription.minHeight === "68px" &&
+    Math.abs(skillDescription.height - agentDescription.height) <= 1 &&
+    skillDescription.height >= 66 &&
+    skillDescription.height <= 70;
+
+  checks.skillUsesSharedFieldShell =
+    document.querySelectorAll(".ext-sheet-body > div[class*='space-y-1']").length >= 3 &&
+    Boolean(document.querySelector(".ext-sheet-body > div[class*='space-y-1'] .ui-help-icon")) &&
+    (document.querySelector(".ext-byte-count")?.textContent?.trim() ?? "").includes("128 KB");
+
+  const updatesBeforeInvalidSave = (await fixtureState()).skillRequests.update.length;
+  setInput("#skill-name", "");
+  await clickSheet("Save");
+  await until(() => document.querySelector("#skill-name-error"), "skill name error");
+  checks.skillInvalidSaveStaysOpen =
+    skillSheetOpen() &&
+    document.querySelector("#skill-name-error")?.getAttribute("role") === "alert" &&
+    document.querySelector("#skill-name")?.getAttribute("aria-invalid") === "true" &&
+    document.querySelector("#skill-name")?.getAttribute("aria-describedby") ===
+      "skill-name-error";
+  state = await fixtureState();
+  checks.skillInvalidSaveNotSent = state.skillRequests.update.length === updatesBeforeInvalidSave;
+  setInput("#skill-name", "Review Checklist");
+  setPrompt("#skill-description", "Updated global skill");
+  setPrompt("#skill-body", "Updated body");
+  await clickSheet("Save");
+  await waitToast("success", "skill save answer");
+  await skillSheetClosed();
+  state = await fixtureState();
+  const skillUpdate = state.skillRequests.update.at(-1) as Record<string, unknown>;
+  notes.skillUpdate = skillUpdate;
+  checks.skillSavePayload =
+    skillUpdate?.id === "review-checklist" &&
+    skillUpdate?.name === "Review Checklist" &&
+    skillUpdate?.description === "Updated global skill" &&
+    skillUpdate?.body === "Updated body" &&
+    skillUpdate?.enabled === true &&
+    skillUpdate?.level === "global" &&
+    !hasKey(skillUpdate, "projectPath");
+
+  await openSkillRowEditor("Review Checklist");
+  await clickSheet("Show in folder");
+  state = await fixtureState();
+  skillReveal = state.skillRequests.reveal.at(-1) as Record<string, unknown>;
+  checks.skillSheetRevealPayload =
+    skillReveal?.id === "review-checklist" && skillReveal?.level === "global";
+  await clickSheet("Cancel");
+  await skillSheetClosed();
+
+  await clickManagementMode("Project");
+  await skillRowNamed("Project Note");
+  await skillRowNamed("Review Checklist");
+  const skillProjectMenu = await openSkillRowMenu("Project Note");
+  notes.skillProjectMenuLabels = menuLabels(skillProjectMenu);
+  checks.skillProjectMenuSharedLabels =
+    menuLabels(skillProjectMenu).includes("Show in folder") &&
+    menuLabels(skillProjectMenu).includes("Move to Global") &&
+    menuLabels(skillProjectMenu).includes("Delete");
+  await clickMenuItem("Show in folder");
+  state = await fixtureState();
+  skillReveal = state.skillRequests.reveal.at(-1) as Record<string, unknown>;
+  checks.skillProjectRevealPayload =
+    skillReveal?.id === "project-note" &&
+    skillReveal?.level === "project" &&
+    skillReveal?.projectPath === PROJECT_A;
+
+  const skillToggle = skillRow("Review Checklist")?.querySelector<HTMLButtonElement>(
+    'button[role="switch"]',
+  );
+  if (!skillToggle) throw new Error("skill override toggle missing");
+  skillToggle.click();
+  await untilAsync(
+    () => fixtureState().then((value) => value.skillRequests.setEnabled.length > 0),
+    "skill override request",
+  );
+  state = await fixtureState();
+  const skillToggleRequest = state.skillRequests.setEnabled.at(-1) as Record<string, unknown>;
+  checks.skillProjectOverridePayload =
+    skillToggleRequest?.id === "review-checklist" &&
+    skillToggleRequest?.enabled === false &&
+    skillToggleRequest?.level === "global" &&
+    skillToggleRequest?.projectPath === PROJECT_A;
+
+  const skillNew = await until(
+    () =>
+      document.querySelector<HTMLButtonElement>(
+        "#skills button[aria-label='Create in project']",
+      ),
+    "create project skill",
+  );
+  skillNew.click();
+  await until(() => skillSheetOpen(), "new skill sheet");
+  const createsBeforeCap = (await fixtureState()).skillRequests.create.length;
+  setInput("#skill-name", "Fixture Skill");
+  setPrompt("#skill-description", "When to use the fixture skill");
+  setPrompt("#skill-body", "x".repeat(128 * 1024 + 1));
+  await clickSheet("Save");
+  await until(() => document.querySelector("#skill-body-error"), "oversize skill body error");
+  checks.skillSizeCapEnforced =
+    skillSheetOpen() &&
+    document.querySelector("#skill-body")?.getAttribute("aria-invalid") === "true" &&
+    document.querySelector("#skill-body-error")?.getAttribute("role") === "alert" &&
+    (await fixtureState()).skillRequests.create.length === createsBeforeCap;
+  setPrompt("#skill-body", "Fixture body");
+  await clickSheet("Save");
+  await waitToast("success", "project skill create answer");
+  await skillSheetClosed();
+  state = await fixtureState();
+  const skillCreate = state.skillRequests.create.at(-1) as Record<string, unknown>;
+  notes.skillCreate = skillCreate;
+  checks.skillProjectCreatePayload =
+    skillCreate?.name === "Fixture Skill" &&
+    skillCreate?.description === "When to use the fixture skill" &&
+    skillCreate?.body === "Fixture body" &&
+    skillCreate?.enabled === true &&
+    skillCreate?.level === "project" &&
+    skillCreate?.projectPath === PROJECT_A &&
+    (skillCreate?.scope as { mode?: string } | undefined)?.mode === "projects" &&
+    Boolean(skillProjectRecord(state, PROJECT_A, "fixture-skill"));
 
   const failed = Object.entries(checks).filter(([, value]) => !value).map(([key]) => key);
   return { ok: failed.length === 0, checks, notes, failed };
+  } catch (error) {
+    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    return {
+      ok: false,
+      checks: {},
+      notes: { probeError: detail, stack: error instanceof Error ? error.stack : undefined },
+      failed: [detail],
+    };
+  }
 };

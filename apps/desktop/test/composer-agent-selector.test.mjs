@@ -42,10 +42,12 @@ test("the selector offers settings management for the primary Agent list", () =>
   assert.match(composerSource, /setSettingsTab\("agents"\)/);
 });
 
-test("the composer feeds the selector the active, draft, or default Agent", () => {
+test("the composer feeds the selector the active, draft, or remembered Agent", () => {
+  // One resolution owner: the composer passes the three sources to the shared
+  // helper instead of re-implementing the precedence inline.
   assert.match(
     composer,
-    /activeSession\?\.agentId \?\? draftConfiguration\?\.agentId \?\? settings\?\.defaultAgentId \?\? BUILTIN_PRIMARY_AGENT_ID/,
+    /composerPrimaryAgentId\(\s*activeSession\?\.agentId,\s*draftConfiguration\?\.agentId,\s*\{ settings, lastPrimaryAgentId, projectMeta \},\s*workspacePath,\s*\)/,
   );
   assert.match(toolbar, /<ComposerAgentPicker/);
   assert.match(toolbar, /agentId=\{agentId\}/);

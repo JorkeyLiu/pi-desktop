@@ -5,7 +5,7 @@ fn session(db: &Database, title: &str) -> String {
         db,
         sessions::SessionCreateOptions {
             title: Some(title.into()),
-            agent_id: Some("agent".into()),
+            agent_id: Some(sessions::BUILTIN_PRIMARY_AGENT_ID.into()),
             permission_mode: Some("ask".into()),
             ..Default::default()
         },

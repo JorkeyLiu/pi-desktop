@@ -44,19 +44,20 @@ composer runtime controls the user already operates per turn.
    Definitions carry exactly five fields — `id`, `name`, `description`,
    `prompt`, `scope` — and nothing else. No per-definition tools, model,
    permission, or thinking configuration. The Markdown body is the complete
-   persona prompt; optional frontmatter supplies `name` and `description`
-   (filename fallback for the name).
-3. **Builtin `agent` keeps the original PI-Desktop prompt.** The builtin
-   default id is `agent` and its prompt mirrors the existing default
+   persona prompt; optional frontmatter supplies `name` and `description`, and
+   an absent `name` renders as the definition's id.
+3. **Builtin `default` keeps the original PI-Desktop prompt.** The builtin
+   canonical id is `default` and its actual name is `Default` (localized
+   Default / 默认 / 預設), and its prompt mirrors the existing default
    runtime system prompt, so out-of-box behavior is unchanged.
 4. **User definitions live in agent files, with project shadowing
    global.** Global files live at `~/.agents/agents/*.md`; project files
    live at `<project>/.agents/agents/*.md`. Precedence is
    project > global > builtin, resolved by id; user files shadow the
    builtin by id. Caps: at most 64 adopted definitions, 32 KiB per file.
-   Symbolic links are never adopted; files without a usable persona prompt
-   produce per-file diagnostics and do not fail the catalog or the session
-   launch that reads it.
+   Symbolic links are never adopted; a file without a valid explicit `id` or
+   a persona prompt is skipped silently and never fails the catalog or the
+   session launch that reads it.
 5. **Plan and Goal are completely removed as product concepts.** No modes,
    no `EnterPlanMode`/`EnterGoalMode`/`SubmitPlan`/`SubmitGoal` tools, no
    `plan_approvals` approval workflow, no contract artifacts, no mode
@@ -153,84 +154,78 @@ composer runtime controls the user already operates per turn.
    `07-plugins/12-plugin-ipc-and-host-services.md`, `spec/README.md`,
    and the decisions log (D670).
 
-## Amendment (2026-11-30): identity, display header, and scope addressing
+## Amendment (2026-11-30, revised): document identity, optional display text, and scope addressing
 
-This amendment refines decisions 2 and 4. The persona-only model is unchanged;
-the facts below were implied rather than stated, and the registry,
-launcher, picker, and Settings page all depend on them.
+*(Revised before release: the first version of this amendment derived identity
+from the file name, generated an `agent-<hash>` handle for stems with no ASCII
+slug, and kept a `primary-agent-aliases.json` compatibility registry. Those
+mechanisms are removed; the persona-only model and scope addressing are
+unchanged.)*
 
-1. **Identity comes from the file name, never from the display name.** A
-   definition's `id` is derived from the Markdown file stem it lives in
-   (`<scope-dir>/<id>.md`) when the file is adopted, and an edit never renames
-   it. Frontmatter `name` and `description` are display text only: a Chinese,
-   translated, shortened, or empty display name keeps the same file and id,
-   and the file name is the display-name fallback when frontmatter `name` is
-   missing or empty. A stem with no usable ASCII slug — Chinese and other
-   Unicode names, punctuation-only names — gets a stable `agent-<hash>`
-   handle derived from that stem instead of being dropped or transliterated.
-   An id supplied on create is honored or rejected, never rewritten, and a
-   value the grammar cannot express cannot escape the scope directory.
-   `plan`, `goal`, and `chat` stay reserved as identities because every
-   stored-reference boundary folds them onto the builtin `agent`; `agent`
-   itself is available, and a user file with that id overrides the builtin
-   persona — session launch reads the catalog for that id like any other.
-   Those three words are ordinary *display* text, though: a definition named
-   `Plan` is stored under a generated handle, a file stem that would only slug
-   to a reserved word is adopted the same way and reported as a diagnostic,
-   and an explicitly requested reserved id is refused instead. The display
-   name stays editable, and changing it never changes identity; the write
-   API refuses a payload that names an id other than the stored canonical id
-   or one of its aliases instead of performing a rename.
-2. **Only `name` and `description` are the document header.** The Markdown
-   body is the whole persona prompt. An edit rewrites those two header values
-   and the body, and leaves every other frontmatter line — unknown keys,
-   comments, ordering, quoting — exactly as the user wrote it; a `name` or
-   `description` stored as a block scalar is replaced together with its
-   continuation lines so none are orphaned.
-   The two header values are written as plain scalars when that text already
-   round-trips, and as a double-quoted scalar with `\` and `"` escaped when it
-   does not; the reader decodes a balanced quoted scalar exactly and otherwise
-   keeps the value the shared parser produced, so quotes at the edges of a
-   name or description survive a save. This is the document's own shallow
-   header format, not a general YAML serializer: only these two fields are
-   emitted, a bare block scalar indicator is rejected as a value, and no
-   nested map, sequence, or anchor is produced.
-3. **Scope is addressed explicitly.** Reads, writes, and deletes name the
+This amendment refines decisions 2 and 4. The facts below were implied rather
+than stated, and the registry, launcher, picker, and Settings page depend on
+them.
+
+1. **Identity is the document's frontmatter `id`, and only that.** A user
+   definition is adopted only when its Markdown document states a valid,
+   explicit `id` and carries a persona prompt body. The `.md` file name is
+   arbitrary and never supplies, changes, or qualifies identity, so no id is
+   derived from the file name or the display name, and no hash handle, alias,
+   secondary id, or app-local ownership record exists. A document whose id is
+   missing, invalid, reserved, or repeated inside its own scope, or whose
+   prompt is empty, is skipped silently: an external document is not
+   application configuration, so scanning raises no error and offers no
+   adoption prompt. Scanning is read-only and rewrites nothing.
+2. **`plan`, `goal`, and `chat` stay reserved as ids**, because every
+   stored-reference boundary folds them onto the builtin primary Agent
+   (`default`); a document stating one is skipped, and an explicitly requested
+   reserved id is refused with an inline error for that save. As display text
+   those words are ordinary.
+3. **`name` is optional display text, never identity.** The Markdown body is
+   the whole persona prompt, and only `name` and `description` are header
+   display fields. An absent `name` stays absent on disk and renders as the
+   definition's id; no scan, load, suggestion, or save writes a name the user
+   did not enter. Only those two header values and the body are rewritten on
+   save, and every other frontmatter line — unknown keys, comments, ordering,
+   quoting — is preserved exactly; a `name` or `description` stored as a block
+   scalar is replaced together with its continuation lines. The values are
+   written as plain scalars when the text round-trips and as a bounded
+   double-quoted scalar (`\` and `"` escaped) otherwise, so quotes at a
+   value's edges survive a save. This is a shallow header format, not a
+   general YAML serializer.
+4. **The document keeps its original path across edits.** A create writes
+   `<id>.md` in the selected scope and may take a safe suffix on the physical
+   file name when that path is occupied by an unrelated file, while the stored
+   `id` keeps the exact requested value; ids are never auto-suffixed. An edit
+   never renames a file the user did not ask to rename. Settings offers Edit
+   and reveal for every user definition, GUI-created or hand-authored, and an
+   externally written document becomes editable only when the user opens the
+   sheet, edits, and saves it.
+5. **Selection resolves by exact id, highest scope first.** Project
+   definitions shadow global ones, and a user document overrides the builtin
+   under the same id, so a user `default.md` supplies the builtin persona.
+   Documents that repeat one id inside one scope are ambiguous: the whole
+   group is excluded and the id resolves to the next scope or the builtin
+   prompt. Changing an id on save changes identity without renaming the file or
+   rewriting stored session, scheduled-task, and default references, so a
+   stored old id falls back to the builtin persona. A save whose id duplicates
+   another adopted document in the same scope is refused with an inline error,
+   while the definition's own original file is excluded from that comparison.
+6. **Scope is addressed explicitly.** Reads, writes, and deletes name the
    scope they mean and, for project scope, its project path. An explicit
-   global request neither lists nor writes the open project's definitions;
-   an update carries the stored record's own scope, so a project definition is
+   global request neither lists nor writes the open project's definitions; an
+   update carries the stored record's own scope, so a project definition is
    never turned into a global file or the mirror case, and a same-id
    definition in the other scope is left untouched. The default-agent row is a
    global choice and lists builtin plus global definitions only.
 
-Legacy references stay addressable through two routes. A definition answers
-to the id an earlier build would have derived from its current frontmatter
-display name, so a stored session, scheduled task, or saved default that
-still carries that id keeps its persona. A display name is editable, and
-after the user renames it in Settings no scan can reconstruct the old id, so
-the registry also keeps one app-local compatibility file,
-`<data-dir>/agent-capabilities/primary-agent-aliases.json`. That file records
-which definition owns an address when this build creates one, and the
-unambiguous aliases that resolved to a definition at the moment it was written.
-That file is capped (256 entries, four remembered references per definition
-plus an ownership marker), written when a definition is created or edited,
-dropped when it is deleted, and bound to a digest of the exact document it
-was recorded against. It is host-internal metadata with no user-visible
-header field and is not a configuration surface: an absent or unreadable file
-costs aliases, never a persona. A canonical id outranks any alias in every
-scope; an alias whose digest no longer matches the file on disk, because the
-file was rewritten outside the app, stops applying instead of pointing at a
-different persona; and an address two definitions claim resolves to nothing
-rather than to whichever file was scanned first. A stored reference therefore
-falls back to the builtin persona instead of silently switching to another
-prompt.
-
 Evidence: `crates/host-core/src/user_primary_agents.rs` and
-`crates/host-core/src/user_primary_agents/{identity,scan,aliases,document}.rs`
+`crates/host-core/src/user_primary_agents/{identity,scan,document}.rs`
 with their registry tests, `packages/shared/src/primary-agents.ts`,
 `apps/desktop/electron/main/runtime/primary-agent-launch.ts`,
-`04-ux/06-settings-ia.md`, `04-ux/08-component-spec.md` (§11),
-E2E-PRIMARY-AGENT-SETTINGS, and E2E-PRIMARY-AGENT-MENU.
+`04-ux/06-settings-ia.md` (§ Agent / 智能体), E2E-PRIMARY-AGENT-EDIT,
+E2E-PRIMARY-AGENT-DOCUMENT, E2E-PRIMARY-AGENT-SETTINGS, and
+E2E-PRIMARY-AGENT-MENU.
 
 ## Amendment (2026-11-30): persona layering, and SYSTEM.md retirement
 

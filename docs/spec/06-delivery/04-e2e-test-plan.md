@@ -3558,7 +3558,7 @@ validation still needed.
 
 #### E2E-PRIMARY-AGENT-SELECT: Composer picker lists and switches primary Agents
 
-- **Preconditions**: Chat route active; builtin `agent` plus one global
+- **Preconditions**: Chat route active; builtin `default` plus one global
   (`~/.agents/agents/`) and one project (`<project>/.agents/agents/`) user
   definition exist.
 - **Steps**: 1) Record the Composer chip label, then open the primary-Agent
@@ -3566,7 +3566,7 @@ validation still needed.
   trigger. 2) Select the project user Agent and send a prompt; observe the
   turn. 3) Mid-run, open the picker and select the global user Agent. 4) After
   the turn completes, send a follow-up prompt.
-- **Expected**: The picker lists the builtin `agent` and all valid user
+- **Expected**: The picker lists the builtin `default` and all valid user
   definitions with their scope badges, opens above the trigger, and the chip
   shows the selected definition's display name before the menu is ever opened.
   The selected session `agentId` applies to the next turn: the follow-up turn
@@ -3582,54 +3582,98 @@ validation still needed.
   `pnpm test:e2e:composer-agent-layout`; per-turn persona execution remains a
   Draft provider scenario.
 
+#### E2E-PRIMARY-AGENT-MEMORY: Remembered Agent choice for new tasks
+
+- **Preconditions**: Builtin `default`, a global `nexus` definition, one project
+  definition in project A, a second project B, and a Settings default of
+  builtin.
+- **Steps**: 1) In project A, choose the global Agent without an active
+  session. 2) Reload the renderer and mount a fresh home composer in project A
+  and in project B. 3) Choose the project A definition, then mount fresh
+  composers in A and B. 4) Choose the global Agent again in project A and
+  mount a fresh composer in A. 5) Open an existing session in project A whose
+  stored `agentId` is builtin. 6) In Settings → Chat choose a different
+  default Agent.
+- **Expected**: A global/builtin choice is remembered for drafts and new
+  sessions in every project and survives reload; a project-scoped choice
+  stays only in that project; the latest explicit choice in the current
+  project wins over its older project pick. An existing session keeps its own
+  stored `agentId`, and rendering does not rewrite the remembered pick.
+  Changing the Settings default clears the remembered global and per-project
+  picks so future sessions use the new default, while existing sessions stay
+  untouched. The chip displays builtin `default` as Default / 默认 / 預設.
+- **Specs linked**: `04-ux/09-interaction-patterns.md` (§5A),
+  `04-ux/06-settings-ia.md` (Defaults card), ADR 0343
+- **Acceptance**: C, E
+- **Milestone**: M2
+- **Status**: Automated — remembered global/project choices, reload, fresh
+  composer and second-project resolution, project pick confinement, latest
+  global choice replacing a stale project pick, and existing-session
+  precedence are covered in `pnpm test:e2e:composer-agent-layout`; the explicit
+  Settings default clearing recall and future-session resolution are covered
+  in `pnpm test:e2e:primary-agent-settings`. Store-level regression is covered
+  by `apps/desktop/test/primary-agent-memory.test.mjs`.
+
 #### E2E-PRIMARY-AGENT-EDIT: User creates, edits, and removes a primary Agent
 
 - **Preconditions**: Settings → Agent/智能体 entry with the 主代理 / Primary Agent view active.
-- **Steps**: 1) Create a new primary Agent with a name, description, and a
-  short Markdown persona prompt; save. 2) Reopen it, change its name,
-  description, and prompt, and save. 3) Give one definition a Chinese display
-  name and give another a punctuation-only file name; confirm both are adopted.
-  4) Hand-edit an unknown frontmatter key and a comment into a definition file,
-  then save that definition from Settings. 5) Attempt to save a prompt body
-  over 32KiB and a 65th definition file. 6) Delete a definition, then make
-  another definition's file undeletable and delete it again.
-- **Expected**: Only `name`, `description`, `prompt`, and `scope` are editable —
-  no model, tool, or permission controls exist on the view, and there is no id
-  field. Identity comes from the file: valid definitions persist as
-  `<scope-dir>/<file-stem>.md`, an edit never renames the file, and
-  `name`/`description` stay display text, so a Chinese or translated name keeps
-  the same id while rendering as its own text. A file name with no usable
-  ASCII slug is adopted under a stable `agent-<hash>` id instead of being
-  dropped. Saving rewrites `name`, `description`, and the body and preserves
-  every other frontmatter line — unknown keys, comments, order, and quoting.
-  Renaming a definition leaves its file and id untouched, and a stored
-  session reference to the id an earlier build derived from the previous
-  display name still resolves to that persona after a host restart.
-  Oversize bodies (>32KiB), a 65th definition file, and unusable ids are
-  rejected with localized copy; symlinks and unreadable files are skipped
-  non-fatally and summarized in the diagnostics note. Deletion removes the
-  file and the picker entry, while a refused or already-missing file is
-  reported as a localized failure and never announced as deleted. Sessions
-  that referenced the deleted definition fall back per
-  E2E-PRIMARY-AGENT-FALLBACK.
+- **Steps**: 1) Create a primary Agent: type the required `ID`
+  `code-reviewer`, leave `Name` untouched, and observe the proposed Name
+  `Code Reviewer`; add a description and a short Markdown prompt, then save.
+  2) Reopen it and confirm the document states `id: code-reviewer` and no
+  `name`; change only the description and prompt and save. 3) On another
+  create, type the Name `Release Notes` first and confirm `ID` proposes
+  `release-notes`; edit the Name by hand and confirm the id stops following.
+  4) Change one definition's `ID` in the edit sheet and save. 5) Hand-edit an
+  unknown frontmatter key and a comment into a definition file, then edit and
+  save that definition from Settings. 6) Give one definition a Chinese name
+  and give another a punctuation-only file name. 7) Attempt to save a prompt
+  body over 32KiB, an invalid id, an id another document in the same scope
+  already states, and a 65th definition file. 8) Delete a definition, then
+  make another definition's file undeletable and delete it again. 9) Reveal a
+  GUI-created and a hand-created definition in their folders.
+- **Expected**: `id`, `name`, `description`, `scope`, and the prompt body are
+  the only editable facts — no model, tool, permission, or thinking controls
+  exist on the view. `ID` is visible and required on create and edit, `Name`
+  is optional, and a document saved without a name keeps that field absent
+  and renders its id instead. In the create sheet the two fields suggest
+  each other in both directions only while the peer is untouched by the user
+  (`code-reviewer` ↔ `Code Reviewer`); a programmatic change never counts as
+  a manual edit, loading a document generates nothing, clearing a field by
+  hand counts as that edit, and saving persists no suggestion the user did
+  not accept. Identity is the document's frontmatter `id`, never the file
+  name or the display name: the `.md` file name is arbitrary, and no
+  `agent-<hash>` handle or alias exists. A save writes the document's
+  original path and rewrites `description` and the body plus `name` only when
+  the user entered one, preserving unknown frontmatter keys, comments,
+  order, and quoting, and never adds a `name` the user left empty. Editing
+  `ID` changes identity without renaming the file and without rewriting
+  stored session, scheduled-task, or default references, so a session on the
+  old id falls back per E2E-PRIMARY-AGENT-FALLBACK. A same-scope id another
+  document already states is refused with an inline error on the sheet while
+  the definition's own file is excluded from that check, and ids are never
+  auto-suffixed. Oversize bodies (>32KiB), a 65th definition file, and
+  invalid ids are rejected with localized inline copy; invalid external
+  documents are skipped silently rather than reported as configuration
+  errors. Deletion removes the file and the picker entry, while a refused or
+  already-missing file is reported as a localized failure and never
+  announced as deleted. Reveal in folder opens the definition's own folder
+  for both GUI-created and hand-created documents.
 - **Specs linked**: `04-ux/06-settings-ia.md` (Agent / 智能体 entry, 主代理 view),
   `03-runtime/02-agent-runtime.md` (§5b), ADR 0343
 - **Acceptance**: C (settings), E
 - **Milestone**: M2
-- **Status**: Partially automated — the settings page, editor sheet, error
-  propagation, captured scope, and label/`aria-*` wiring are automated in
-  `pnpm test:e2e:primary-agent-settings`; identity, unicode stems, frontmatter
-  preservation, deletion failures, the caps, identity-stable renaming
-  (`display_name_change_keeps_identity`), and the remembered reference across
-  a rename and restart (`remembered_alias_survives_rename_and_restart`) are
-  covered by `cargo test -p host-core user_primary_agents`. The full editor
-  journey against a real host and profile remains Draft.
+- **Status**: Draft — the settings page and editor sheet are mounted by
+  `pnpm test:e2e:primary-agent-settings`, but explicit-ID creation, the
+  bidirectional suggestion rules, absent-name persistence, same-scope
+  duplicate rejection, id-edit identity semantics, and reveal are unverified
+  against a real host, and no coverage is claimed before that verification.
 
 #### E2E-PRIMARY-AGENT-SCOPE: Project shadows global shadows builtin
 
 - **Preconditions**: A user definition with id `coach` exists globally
   (`~/.agents/agents/coach.md`) and a different `coach.md` exists in the
-  project (`.agents/agents/coach.md`); builtin `agent` is untouched.
+  project (`.agents/agents/coach.md`); builtin `default` is untouched.
 - **Steps**: 1) Open the Composer picker inside the project and inspect the
   `coach` entry. 2) Open the picker outside any project (global context) and
   inspect it again. 3) Send one prompt in each context. 4) With a project open,
@@ -3637,8 +3681,9 @@ validation still needed.
   global `coach` definition, switch the selected project without reopening the
   sheet, and save.
 - **Expected**: Inside the project the project-level `coach` wins; outside, the
-  global `coach` wins; a user definition with id `agent` supplies the builtin
-  persona when `agent` is selected. Scope badges distinguish project / global /
+  global `coach` wins; a user `default.md` overrides the builtin persona under
+  the same id, and a user definition whose id is `agent` is an ordinary
+  persona of its own rather than an alias. Scope badges distinguish project / global /
   builtin entries, and each turn uses the winning definition's persona prompt.
   Scope is explicit in both directions: the default-Agent row lists builtin
   plus global definitions only even while a project is open, and a global or
@@ -3652,7 +3697,7 @@ validation still needed.
 - **Status**: Partially automated — host precedence and scope addressing are
   covered by `cargo test -p host-core user_primary_agents`
   (`project_definition_shadows_the_global_one_by_id`,
-  `agent_file_overrides_the_builtin_by_id`,
+  `default_file_overrides_the_builtin_by_id`,
   `update_scope_is_explicit_and_never_writes_the_other_scope`), the settings
   view's explicit-global list, captured project, and untouched other-scope
   record by `pnpm test:e2e:primary-agent-settings`, and launch resolution by
@@ -3666,20 +3711,53 @@ validation still needed.
 - **Steps**: 1) Reload the session list so the catalog no longer contains the
   id. 2) Open the session and inspect the picker state. 3) Send a prompt.
 - **Expected**: Launch never fails: the turn runs with the builtin PI-Desktop
-  persona prompt, and the fallback is logged with the stored id
-  (`primary agent not found` or `primary agent catalog unavailable`). The
-  picker keeps the stored id visible until the user picks another Agent, and
-  nothing silently switches to a different user persona. A stored id that is
-  only a legacy alias of an existing definition resolves to that definition's
-  persona instead of falling back.
+  persona prompt, and the fallback logs the stored id (`primary agent not
+  found` or `primary agent catalog unavailable`). The picker keeps the stored
+  id visible until the user picks another Agent, and nothing silently switches
+  to a different user persona. Resolution is by exact id only: no
+  filename-derived handle, deterministic hash id, alias, or remembered
+  ownership record exists, so no other definition can answer the stored id.
 - **Specs linked**: `03-runtime/02-agent-runtime.md` (§5b), ADR 0343
 - **Acceptance**: C, E, Quality
 - **Milestone**: M2
-- **Status**: Partially automated — unknown id, unreadable catalog, legacy
-  alias, and a user definition shadowing `agent` are covered by
-  `apps/desktop/test/primary-agent-launch.test.mjs`; alias-owner precedence is
-  covered by `cargo test -p host-core user_primary_agents`. Picker repair on
-  the next persist remains Draft.
+- **Status**: Draft — the alias-free fallback, picker state, and launch
+  diagnostic are not verified against the current identity contract.
+
+#### E2E-PRIMARY-AGENT-DOCUMENT: External documents are adopted, skipped, and edited in place
+
+- **Preconditions**: A global scope directory holding `ready.md` with
+  frontmatter `id: notes` and a prompt; `no-id.md` with a prompt and no `id`;
+  `bad-id.md` with an id the grammar rejects; `empty.md` with a valid id and
+  no prompt; `dup-a.md` and `dup-b.md` both stating `id: twin`; a symlink to a
+  valid document; and a valid document with no `name`. A project document also
+  states `id: twin`.
+- **Steps**: 1) Open Settings → Agent and inspect the 主代理 list. 2) Look for
+  the unadoptable documents in the list, any diagnostics banner, toast, or
+  error row, and in the app log. 3) Byte-compare every file before and after
+  opening the view. 4) Hand-edit `ready.md` in a text editor first, then open
+  its sheet in Settings, change description and prompt only, and save.
+  5) Inspect the saved file's path, its unknown keys, comments, and missing
+  `name`. 6) Reveal a GUI-created definition and this hand-created one in the
+  file manager.
+- **Expected**: `notes`, the document without a name, and the project `twin`
+  are listed, and the two global `twin` documents are not: a repeated id
+  inside one scope excludes the whole group and the next scope answers it.
+  Documents with a missing or invalid id, or no prompt, are skipped silently
+  and never surface as an application configuration error, diagnostics
+  banner, toast, or adoption prompt; a symlink is never adopted. Scanning is
+  read-only and rewrites no file, so no name, id, or file name is generated
+  for a document that lacks one. A document without a name renders its id and
+  stays without a name on disk. An external document is editable only after
+  the user opens the sheet and saves: the original path is kept, no file is
+  renamed, unknown frontmatter fields, comments, ordering, and quoting survive,
+  and a `name` the user did not enter is not added. Reveal in folder opens the
+  definition's own folder for GUI-created and hand-created documents alike.
+- **Specs linked**: `03-runtime/02-agent-runtime.md` (§5b),
+  `04-ux/06-settings-ia.md` (§ Agent / 智能体), ADR 0343
+- **Acceptance**: C, E, Quality
+- **Milestone**: M2
+- **Status**: Draft — adoption, silent skipping, read-only scanning, and
+  in-place editing are not verified against the current identity contract.
 
 #### E2E-PRIMARY-AGENT-MIGRATE: Legacy plan/goal/chat state resolves to agent
 
@@ -3732,7 +3810,9 @@ validation still needed.
   override. The chip paints the definition's display name before the menu
   opens and keeps it while the delayed reply is pending, a reply for a previous
   project or id is discarded, and a catalog-changed event refreshes the list.
-  A Chinese display name renders as its own text at every width. The footer
+  A Chinese display name renders as its own text at every width, and a
+  definition whose document states no `name` shows its id in the same slot.
+  The footer
   action opens Settings → Agent.
 - **Specs linked**: `04-ux/08-component-spec.md` (§11), ADR 0343
 - **Acceptance**: C (layout, accessibility), Quality
@@ -3740,9 +3820,12 @@ validation still needed.
 - **Status**: Automated in `pnpm test:e2e:composer-agent-layout`: an offscreen
   Electron window mounts the production `ComposerAgentPicker` with the
   production CSS, and the host `lib/api` catalog plus the app store are
-  fixtures. It is a component-level regression, not a full app, provider, or
-  host-RPC run, and passing it does not replace E2E-088 or
-  E2E-PRIMARY-AGENT-SELECT.
+  fixtures. The same run mounts the production `SessionHoverCard` and checks
+  the shared Agent identity rule: localized builtin name in en and zh-CN, a
+  user definition keeping its own name, the session's own project scope, and a
+  late catalog reply for a previous session discarded. It is a component-level
+  regression, not a full app, provider, or host-RPC run, and passing it does
+  not replace E2E-088 or E2E-PRIMARY-AGENT-SELECT.
 
 #### E2E-PRIMARY-AGENT-SETTINGS: Primary-agent settings CRUD safety and scope
 
@@ -3754,8 +3837,17 @@ validation still needed.
   and save. 3) Open the editor and let the host read answer after the editing
   context changed. 4) Save an edit whose host answer carries no record. 5)
   Delete the definition whose file deletion fails, then delete an ordinary one.
-  6) Submit an empty name and an empty prompt. 7) Search the settings page and
-  inspect the group headings and row actions.
+  6) Submit an empty ID and an empty prompt, then save a blank name alone.
+  7) Edit a definition with no `name`, change only its body or id, save, then
+  write and clear a name by hand; create definitions driving both suggestion
+  directions, including a manually cleared peer. 8) Retry a same-scope
+  duplicate and create the same id in another scope. 9) Reveal a row, toggle a
+  global definition in a project, restore inheritance, fail a toggle, and move
+  a global definition into a project. 10) Search the settings page and inspect
+  the group headings and row actions. 11) Open a global Skill, inspect its
+  editor fields, submit an empty name, save a valid edit, reveal it, and use
+  the project override; create a project Skill with an oversize body and then
+  a valid one.
 - **Expected**: The default-Agent row lists builtin plus global definitions
   only and asks the catalog for the global scope explicitly. The editor keeps
   the project captured when it opened and the stored record's own scope, so
@@ -3764,22 +3856,43 @@ validation still needed.
   sheet is open. A stale read never populates the sheet. A null update record
   and a refused delete each produce one localized error toast with no success
   toast and no deleted row; a real delete removes the project record and
-  reports success. Empty name and prompt are rejected locally with
+  reports success. An empty ID and an empty prompt are rejected locally with
   `aria-invalid` and `aria-describedby` pointing at a message outside the
-  label; the scope group keeps an accessible name and an edited definition
+  label, while a blank name is accepted, writes no `name`, and renders the
+  id; the scope group keeps an accessible name and an edited definition
   shows its stored scope as static text. Settings search keeps one Agent entry
-  covering both views, and its anchors land on text the page renders.
+  covering both views, and its anchors land on text the page renders. The
+  editor fields render in Name,
+  ID, Description, Body order; an absent name loads empty and stays absent on
+  body/id saves, a manual name is written and an explicit clear removes it,
+  and suggestions follow only untouched user input rather than a load or a
+  save. Same-scope duplicates fail inline and keep the sheet open while the
+  other scope accepts the id. Disabled rows stay visible and dimmed in
+  Settings but leave the active picker, preserve saved selections, and roll
+  back a failed toggle; reset clears only the project override, and reveal and
+  move use the shared capability copy and payloads. The Skill editor shares the
+  same field shell and renders Name, Description, Body with no ID; both editors'
+  descriptions are two-row textareas with the same 68px minimum height while
+  their body sizes stay distinct. A Skill name error is field-local, a valid
+  save carries the intended scope and enabled state, reveal uses the generic
+  capability copy, an oversize body stays in the sheet, and a project create
+  keeps its 128 KiB cap and project path.
 - **Specs linked**: `04-ux/06-settings-ia.md` (§ Agent / 智能体),
   `04-ux/08-component-spec.md` (§11), ADR 0343
 - **Acceptance**: C (settings), E, Quality
 - **Milestone**: M2
 - **Status**: Automated in `pnpm test:e2e:primary-agent-settings`: a
   non-interactive Electron window mounts the production
-  `AgentPrimaryAgentsPage`, `PrimaryAgentEditorSheet`, and `DefaultAgentRow`
-  against fixture `pi-desktop/primaryAgent/*` IPC handlers. The host boundary
-  is simulated, not real host-core; registry behavior is covered separately by
-  `cargo test -p host-core user_primary_agents`. It does not replace
-  E2E-PRIMARY-AGENT-EDIT.
+  `AgentPrimaryAgentsPage`, `PrimaryAgentEditorSheet`, `DefaultAgentRow`,
+  `ComposerAgentPicker`, `AgentSkillsPage`, and `SkillEditorSheet` against fixture
+  `pi-desktop/primaryAgent/*` and `pi-desktop/skills/*` IPC handlers. It also covers the localized builtin label, the explicit default
+  change clearing the remembered global/project picks while leaving existing
+  sessions untouched, the field order, shared field shell, and a11y wiring,
+  the optional-name and suggestion contract, duplicate handling, capability
+  toggle/reset/rollback, generic menu labels, and reveal/move/save payloads.
+  The host boundary is simulated, not real host-core; registry behavior is
+  covered separately by `cargo test -p host-core user_primary_agents`. It does
+  not replace E2E-PRIMARY-AGENT-EDIT.
 
 ##### Connected MCP slash selection (#1377)
 
@@ -9642,7 +9755,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   Electron Main and Host process identities did not change. 5) Repeat in
   zh-CN. 6) Search visible commands for the removed Chat mode and
   request-changes controls.
-- **Expected**: The builtin `agent` is the default primary Agent; the
+- **Expected**: The builtin `default` is the default primary Agent; the
   left-of-input Composer picker is the sole primary-Agent control — no
   Agent/Plan/Goal mode control, no approval surface, and no mode-specific tool
   gating. Shell catalog/fallback status and localized failed-closed states
@@ -12143,7 +12256,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | A — App startup | E2E-001, E2E-002, E2E-003, E2E-004, E2E-067, E2E-076, E2E-079, E2E-092, E2E-097, E2E-143, E2E-150, E2E-168, E2E-204 |
 | A / C / F / Quality — Tray session navigation | E2E-TRAY-bounded-session-navigation |
 | B — Model config | E2E-005, E2E-PROVIDER-custom-endpoint-no-api-key, E2E-006, E2E-007, E2E-038, E2E-050, E2E-052, E2E-055, E2E-066, E2E-080, E2E-082, E2E-102c, E2E-102d, E2E-102e, E2E-151, E2E-154, E2E-163, E2E-166, E2E-172, E2E-174, E2E-197, E2E-005G, E2E-005J, E2E-199, E2E-201, E2E-202, E2E-203, E2E-205, E2E-206, E2E-209, E2E-PLUGIN-provider-catalog-add-service |
-| C — Conversation & stream | E2E-CHAT-long-history-stream-keeps-responsive, E2E-CHAT-running-status-survives-output-pauses, E2E-008, E2E-008d, E2E-008e, E2E-008g, E2E-008a, E2E-009, E2E-010, E2E-011, E2E-011a, E2E-011b, E2E-011d, E2E-011e, E2E-011g, E2E-031, E2E-040, E2E-047, E2E-048, E2E-048A, E2E-049, E2E-052, E2E-053, E2E-054, E2E-055, E2E-059, E2E-059a, E2E-060c, E2E-060d, E2E-061, E2E-061a, E2E-062, E2E-064, E2E-065, E2E-068, E2E-071, E2E-073, E2E-074, E2E-075, E2E-081, E2E-083, E2E-084, E2E-086, E2E-087, E2E-088, E2E-088b, E2E-PRIMARY-AGENT-SELECT, E2E-PRIMARY-AGENT-SCOPE, E2E-PRIMARY-AGENT-FALLBACK, E2E-PRIMARY-AGENT-MIGRATE, E2E-PRIMARY-AGENT-MENU, E2E-089, E2E-090, E2E-COMPOSER-narrow-controls, E2E-094, E2E-095, E2E-096, E2E-097, E2E-098, E2E-099, E2E-102, E2E-102a, E2E-102b, E2E-102c, E2E-102d, E2E-102g, E2E-114, E2E-116, E2E-117, E2E-118, E2E-119, E2E-120, E2E-121, E2E-218, E2E-259, E2E-219, E2E-AGENTS-001, E2E-142, E2E-144, E2E-145, E2E-146, E2E-147, E2E-151, E2E-154, E2E-155, E2E-158, E2E-159, E2E-161, E2E-162, E2E-166, E2E-172, E2E-173, E2E-174, E2E-177, E2E-178, E2E-179, E2E-180, E2E-182, E2E-183, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-198, E2E-199, E2E-202, E2E-203, E2E-207, E2E-207f, E2E-208, E2E-CHAT-content-width-handles, E2E-250, E2E-102i, E2E-PLUGIN-session-orchestrator-real-workers, E2E-SUBAGENT-settlement-updates-before-parent-poll, E2E-SUBAGENT-resume-a-settled-delegation |
+| C — Conversation & stream | E2E-CHAT-long-history-stream-keeps-responsive, E2E-CHAT-running-status-survives-output-pauses, E2E-008, E2E-008d, E2E-008e, E2E-008g, E2E-008a, E2E-009, E2E-010, E2E-011, E2E-011a, E2E-011b, E2E-011d, E2E-011e, E2E-011g, E2E-031, E2E-040, E2E-047, E2E-048, E2E-048A, E2E-049, E2E-052, E2E-053, E2E-054, E2E-055, E2E-059, E2E-059a, E2E-060c, E2E-060d, E2E-061, E2E-061a, E2E-062, E2E-064, E2E-065, E2E-068, E2E-071, E2E-073, E2E-074, E2E-075, E2E-081, E2E-083, E2E-084, E2E-086, E2E-087, E2E-088, E2E-088b, E2E-PRIMARY-AGENT-SELECT, E2E-PRIMARY-AGENT-SCOPE, E2E-PRIMARY-AGENT-FALLBACK, E2E-PRIMARY-AGENT-MIGRATE, E2E-PRIMARY-AGENT-MENU, E2E-PRIMARY-AGENT-DOCUMENT, E2E-089, E2E-090, E2E-COMPOSER-narrow-controls, E2E-094, E2E-095, E2E-096, E2E-097, E2E-098, E2E-099, E2E-102, E2E-102a, E2E-102b, E2E-102c, E2E-102d, E2E-102g, E2E-114, E2E-116, E2E-117, E2E-118, E2E-119, E2E-120, E2E-121, E2E-218, E2E-259, E2E-219, E2E-AGENTS-001, E2E-142, E2E-144, E2E-145, E2E-146, E2E-147, E2E-151, E2E-154, E2E-155, E2E-158, E2E-159, E2E-161, E2E-162, E2E-166, E2E-172, E2E-173, E2E-174, E2E-177, E2E-178, E2E-179, E2E-180, E2E-182, E2E-183, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-198, E2E-199, E2E-202, E2E-203, E2E-207, E2E-207f, E2E-208, E2E-CHAT-content-width-handles, E2E-250, E2E-102i, E2E-PLUGIN-session-orchestrator-real-workers, E2E-SUBAGENT-settlement-updates-before-parent-poll, E2E-SUBAGENT-resume-a-settled-delegation |
 | C — Conversation & stream (composer drafts) | E2E-011c, E2E-011c-1, E2E-011c-2 |
 | D — Workspace | E2E-012, E2E-013, E2E-022B, E2E-024I, E2E-047, E2E-049, E2E-057, E2E-058, E2E-060, E2E-068, E2E-075, E2E-078, E2E-153, E2E-158, E2E-182, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-252 |
 | C / D / Quality — Project session history resets after collapse | E2E-263 |
@@ -12155,7 +12268,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | G — Plugins | E2E-022, E2E-022A, E2E-022B, E2E-022C, E2E-023, E2E-024, E2E-024B, E2E-024C, E2E-024D, E2E-024AA, E2E-024E, E2E-024W, E2E-024F, E2E-024G, E2E-024H, E2E-024I, E2E-024J, E2E-024K, E2E-024L, E2E-024M, E2E-024N, E2E-024O, E2E-024P, E2E-025, E2E-026, E2E-117, E2E-120, E2E-122, E2E-123, E2E-024Q, E2E-148, E2E-152, E2E-153, E2E-PLUGIN-imported-pi-package-skills, E2E-PLUGIN-imported-pi-package-wrapper, E2E-PLUGIN-import-extension-installs-dependencies, E2E-PLUGIN-import-extension-reports-missing-dependency, E2E-PLUGIN-global-shortcut-owns-only-its-own-command, E2E-PLUGIN-permission-gate-for-real-time-capabilities, E2E-PLUGIN-background-audio-and-realtime-connection, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-PLUGIN-provider-catalog-add-service |
 | H — Diagnostics | E2E-027, E2E-031, E2E-034, E2E-042, E2E-096, E2E-098, E2E-113, E2E-115, E2E-116, E2E-118, E2E-121, E2E-146, E2E-155, E2E-159, E2E-176, E2E-194, E2E-195 |
 | Security | E2E-SETTINGS-inline-capability-imports, E2E-028, E2E-029, E2E-030, E2E-024J, E2E-024K, E2E-024M, E2E-049, E2E-068, E2E-086, E2E-102c, E2E-102d, E2E-102e, E2E-112, E2E-113, E2E-115, E2E-116, E2E-117, E2E-119, E2E-121, E2E-122, E2E-123, E2E-142, E2E-148, E2E-151, E2E-153, E2E-158, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-196c, E2E-196b, E2E-196, E2E-PROVIDER-custom-endpoint-no-api-key, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-PLUGIN-provider-catalog-add-service |
-| Quality | E2E-SETTINGS-inline-capability-imports, E2E-CHAT-long-history-stream-keeps-responsive, E2E-CHAT-running-status-survives-output-pauses, E2E-032, E2E-033, E2E-039, E2E-043, E2E-044, E2E-045, E2E-046, E2E-047, E2E-048, E2E-048A, E2E-049, E2E-050, E2E-053, E2E-055, E2E-056, E2E-057, E2E-058, E2E-059, E2E-060, E2E-061, E2E-062, E2E-063, E2E-064, E2E-065, E2E-066, E2E-067, E2E-068, E2E-069, E2E-070, E2E-071, E2E-072, E2E-073, E2E-074, E2E-075, E2E-076, E2E-077, E2E-078, E2E-079, E2E-080, E2E-081, E2E-082, E2E-083, E2E-084, E2E-085, E2E-086, E2E-092, E2E-093, E2E-094, E2E-095, E2E-096, E2E-097, E2E-098, E2E-099, E2E-100, E2E-101, E2E-102, E2E-102a, E2E-102b, E2E-102c, E2E-102d, E2E-102e, E2E-103, E2E-AGENTS-001, E2E-021a, E2E-024N, E2E-059a, E2E-060b, E2E-060c, E2E-061a, E2E-073a, E2E-PRIMARY-AGENT-FALLBACK, E2E-PRIMARY-AGENT-MENU, E2E-PRIMARY-AGENT-SETTINGS, E2E-114, E2E-117, E2E-118, E2E-119, E2E-120, E2E-122, E2E-123, E2E-142, E2E-143, E2E-144, E2E-145, E2E-146, E2E-147, E2E-148, E2E-150, E2E-151, E2E-153, E2E-155, E2E-158, E2E-159, E2E-160, E2E-161, E2E-162, E2E-163, E2E-168, E2E-172, E2E-173, E2E-174, E2E-011g, E2E-176, E2E-177, E2E-178, E2E-179, E2E-180, E2E-181, E2E-182, E2E-183, E2E-186, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-194, E2E-195, E2E-196a, E2E-196b, E2E-196c, E2E-198, E2E-199, E2E-200, E2E-196, E2E-201, E2E-204, E2E-202, E2E-203, E2E-205, E2E-206, E2E-207, E2E-207f, E2E-208, E2E-209, E2E-210, E2E-UPDATE-preference-and-once-only-reminder, E2E-218, E2E-259, E2E-219, E2E-250, E2E-252, E2E-102i, E2E-SUBAGENT-settlement-updates-before-parent-poll, E2E-PLUGIN-imported-pi-package-skills, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-SUBAGENT-resume-a-settled-delegation, E2E-PLUGIN-provider-catalog-add-service |
+| Quality | E2E-SETTINGS-inline-capability-imports, E2E-CHAT-long-history-stream-keeps-responsive, E2E-CHAT-running-status-survives-output-pauses, E2E-032, E2E-033, E2E-039, E2E-043, E2E-044, E2E-045, E2E-046, E2E-047, E2E-048, E2E-048A, E2E-049, E2E-050, E2E-053, E2E-055, E2E-056, E2E-057, E2E-058, E2E-059, E2E-060, E2E-061, E2E-062, E2E-063, E2E-064, E2E-065, E2E-066, E2E-067, E2E-068, E2E-069, E2E-070, E2E-071, E2E-072, E2E-073, E2E-074, E2E-075, E2E-076, E2E-077, E2E-078, E2E-079, E2E-080, E2E-081, E2E-082, E2E-083, E2E-084, E2E-085, E2E-086, E2E-092, E2E-093, E2E-094, E2E-095, E2E-096, E2E-097, E2E-098, E2E-099, E2E-100, E2E-101, E2E-102, E2E-102a, E2E-102b, E2E-102c, E2E-102d, E2E-102e, E2E-103, E2E-AGENTS-001, E2E-021a, E2E-024N, E2E-059a, E2E-060b, E2E-060c, E2E-061a, E2E-073a, E2E-PRIMARY-AGENT-FALLBACK, E2E-PRIMARY-AGENT-MENU, E2E-PRIMARY-AGENT-DOCUMENT, E2E-PRIMARY-AGENT-SETTINGS, E2E-114, E2E-117, E2E-118, E2E-119, E2E-120, E2E-122, E2E-123, E2E-142, E2E-143, E2E-144, E2E-145, E2E-146, E2E-147, E2E-148, E2E-150, E2E-151, E2E-153, E2E-155, E2E-158, E2E-159, E2E-160, E2E-161, E2E-162, E2E-163, E2E-168, E2E-172, E2E-173, E2E-174, E2E-011g, E2E-176, E2E-177, E2E-178, E2E-179, E2E-180, E2E-181, E2E-182, E2E-183, E2E-186, E2E-187, E2E-USERLINK-outside-root-file-view, E2E-194, E2E-195, E2E-196a, E2E-196b, E2E-196c, E2E-198, E2E-199, E2E-200, E2E-196, E2E-201, E2E-204, E2E-202, E2E-203, E2E-205, E2E-206, E2E-207, E2E-207f, E2E-208, E2E-209, E2E-210, E2E-UPDATE-preference-and-once-only-reminder, E2E-218, E2E-259, E2E-219, E2E-250, E2E-252, E2E-102i, E2E-SUBAGENT-settlement-updates-before-parent-poll, E2E-PLUGIN-imported-pi-package-skills, E2E-PLUGIN-fs-root-follows-the-calling-session, E2E-SUBAGENT-resume-a-settled-delegation, E2E-PLUGIN-provider-catalog-add-service |
 | Quality (sidebar menu placement) | E2E-021c |
 | Quality (project ordering) | E2E-253 |
 | C — Conversation & stream (IME slash alias) | E2E-255 |
@@ -12207,7 +12320,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 |---|---|
 | Post-MVP experimental interaction maintenance | E2E-LIVE-VOICE-four-stage-ui |
 | M1 | E2E-001, E2E-002, E2E-003, E2E-028, E2E-029 |
-| M2 | E2E-004, E2E-005, E2E-006, E2E-007, E2E-008, E2E-008d, E2E-008e, E2E-008g, E2E-009, E2E-010, E2E-011, E2E-011a, E2E-011b, E2E-011d, E2E-011e, E2E-011g, E2E-020, E2E-021, E2E-021a, E2E-027, E2E-031, E2E-042, E2E-087, E2E-088, E2E-088b, E2E-PRIMARY-AGENT-SELECT, E2E-PRIMARY-AGENT-EDIT, E2E-PRIMARY-AGENT-SCOPE, E2E-PRIMARY-AGENT-FALLBACK, E2E-PRIMARY-AGENT-MIGRATE, E2E-PRIMARY-AGENT-MENU, E2E-PRIMARY-AGENT-SETTINGS, E2E-089, E2E-090, E2E-COMPOSER-narrow-controls, E2E-144, E2E-005J, E2E-201, E2E-202, E2E-207, E2E-206 |
+| M2 | E2E-004, E2E-005, E2E-006, E2E-007, E2E-008, E2E-008d, E2E-008e, E2E-008g, E2E-009, E2E-010, E2E-011, E2E-011a, E2E-011b, E2E-011d, E2E-011e, E2E-011g, E2E-020, E2E-021, E2E-021a, E2E-027, E2E-031, E2E-042, E2E-087, E2E-088, E2E-088b, E2E-PRIMARY-AGENT-SELECT, E2E-PRIMARY-AGENT-EDIT, E2E-PRIMARY-AGENT-SCOPE, E2E-PRIMARY-AGENT-FALLBACK, E2E-PRIMARY-AGENT-MIGRATE, E2E-PRIMARY-AGENT-MENU, E2E-PRIMARY-AGENT-DOCUMENT, E2E-PRIMARY-AGENT-SETTINGS, E2E-089, E2E-090, E2E-COMPOSER-narrow-controls, E2E-144, E2E-005J, E2E-201, E2E-202, E2E-207, E2E-206 |
 | M2 (sidebar menu placement) | E2E-021c |
 | M3 | E2E-012, E2E-013, E2E-014, E2E-015, E2E-016, E2E-017, E2E-019, E2E-040 |
 | M4 | E2E-022, E2E-023, E2E-024, E2E-025, E2E-026, E2E-030, E2E-038 |
@@ -13279,7 +13392,7 @@ This test plan spec is accepted when:
 
 ### US-UI-73 Composer primary-Agent picker has stable width
 - Open the empty home and a docked thread in both English and zh-CN.
-- Switch the Composer primary-Agent picker between the builtin agent and a
+- Switch the Composer primary-Agent picker between the builtin `default` and a
   user primary Agent with a long name several times.
 - Expect the picker to keep one fixed width sized for the longest entry; the
   adjacent Thinking and permission controls, send button, and composer shell do

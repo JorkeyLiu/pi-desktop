@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import {
+  DEFAULT_PRIMARY_AGENT_ID,
   ErrorCodes as SharedErrorCodes,
   isActiveInProject,
   isCommandShellCatalog,
@@ -734,7 +735,9 @@ export function createSessionLaunchRuntime({
     );
     const agentId = normalizeAgentId(
       overrides.agentId ?? overrides.mode ?? session.agentId ?? session.mode ??
-        settings.defaultAgentId ?? settings.defaultMode ?? "agent",
+        settings.defaultAgentId ??
+        settings.defaultMode ??
+        DEFAULT_PRIMARY_AGENT_ID,
     );
     // A remote workspace is never scanned as a local project directory: the
     // Agent catalog resolves at the global level, which is the documented

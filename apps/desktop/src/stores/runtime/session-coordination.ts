@@ -6,9 +6,9 @@ import type {
 } from "@pi-desktop/shared";
 import {
   contextCompactionMark,
-  normalizeAgentId,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
+import { preferredPrimaryAgentId } from "../../lib/primary-agent-preferences";
 import { sameComposerModelId } from "../../lib/composer-models";
 import { scheduleHomeDraftAdopt } from "../../lib/composer-draft-cache";
 import { resolveModelThinkingLevel } from "../../lib/model-thinking-preferences";
@@ -301,7 +301,7 @@ export function createSessionCoordination({
     let created: Awaited<ReturnType<typeof api.createSession>>;
     try {
       const createAgentId =
-        draftConfig?.agentId ?? normalizeAgentId(settings?.defaultAgentId ?? settings?.defaultMode);
+        draftConfig?.agentId ?? preferredPrimaryAgentId(state, projectPath);
       created = await api.createSession({
         title: untitledTaskTitle(),
         agentId: createAgentId,

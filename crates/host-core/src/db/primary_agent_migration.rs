@@ -1,7 +1,7 @@
 //! Schema v24 -> v25: Plan and Goal are removed as product concepts.
 //!
 //! The `sessions.mode` column becomes the primary Agent identity `agent_id`.
-//! Legacy `plan` / `goal` / `chat` values resolve to the builtin `agent`;
+//! Legacy `plan` / `goal` / `chat` values resolve to the builtin `default`;
 //! rows and transcript history are preserved — only the operating-profile
 //! discriminator changes meaning. App settings gain `defaultAgentId` from the
 //! legacy `defaultMode`, and scheduled-task configs gain `agentId` from the
@@ -12,8 +12,11 @@ use super::{create_migration_backup, now_ms, Connection, Context, Path, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value;
 
-pub(crate) const BUILTIN_PRIMARY_AGENT_ID: &str = "agent";
+pub(crate) use crate::user_primary_agents::BUILTIN_PRIMARY_AGENT_ID;
 
+/// Historical mode word normalization for this migration's own boundary:
+/// removed product modes resolve to the builtin instance, while `agent` names
+/// the Agent type and is preserved as an ordinary user definition id.
 fn normalize_agent_id(value: &str) -> String {
     let id = value.trim().to_lowercase();
     if id.is_empty() || matches!(id.as_str(), "plan" | "goal" | "chat") {
@@ -32,7 +35,10 @@ fn migrate_sessions_to_agent_id(tx: &Transaction<'_>) -> Result<()> {
         tx.execute_batch("ALTER TABLE sessions RENAME COLUMN mode TO agent_id;")?;
     }
     tx.execute(
-        "UPDATE sessions SET agent_id = 'agent' WHERE agent_id IN ('plan', 'goal', 'chat')",
+        &format!(
+            "UPDATE sessions SET agent_id = '{BUILTIN_PRIMARY_AGENT_ID}'
+             WHERE agent_id IN ('plan', 'goal', 'chat')"
+        ),
         [],
     )?;
     Ok(())
@@ -170,9 +176,10 @@ mod tests {
     #[test]
     fn normalize_maps_legacy_modes_to_builtin() {
         for legacy in ["plan", "goal", "chat", " Plan ", "", "  "] {
-            assert_eq!(normalize_agent_id(legacy), "agent");
+            assert_eq!(normalize_agent_id(legacy), BUILTIN_PRIMARY_AGENT_ID);
         }
         assert_eq!(normalize_agent_id("Co-Pilot"), "co-pilot");
+        // The Agent type word is an ordinary user id, never an alias.
         assert_eq!(normalize_agent_id("agent"), "agent");
     }
 
@@ -180,7 +187,10 @@ mod tests {
     fn settings_migrate_default_mode_to_default_agent_id() {
         let mut settings = serde_json::from_str::<Value>(r#"{"defaultMode": "plan"}"#).unwrap();
         assert!(migrate_primary_agent_settings(&mut settings));
-        assert_eq!(settings["defaultAgentId"], Value::String("agent".into()));
+        assert_eq!(
+            settings["defaultAgentId"],
+            Value::String(BUILTIN_PRIMARY_AGENT_ID.into())
+        );
         assert!(settings.get("defaultMode").is_none());
         // Second run is a no-op.
         assert!(!migrate_primary_agent_settings(&mut settings));

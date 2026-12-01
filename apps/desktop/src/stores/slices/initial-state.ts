@@ -44,6 +44,7 @@ export function createInitialState(): AppStateData {
     createProjectDialogOpen: false,
     createProjectDialogRemoteHostKey: undefined,
     activeProjectPath: undefined,
+    lastPrimaryAgentId: initialSidebarPreferences.lastPrimaryAgentId,
     projectMeta: initialSidebarPreferences.projectMeta,
     projectCollapsed: Object.fromEntries(
       Object.entries(initialSidebarPreferences.projectMeta)

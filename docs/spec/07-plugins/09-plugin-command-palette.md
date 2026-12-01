@@ -38,7 +38,7 @@ type PaletteCommand = {
 1. Built-in commands
  - New task
  - Compact conversation context
- - Select primary Agent (builtin `agent` or user-owned persona)
+ - Select primary Agent (builtin `default` or user-owned persona)
 2. Plugin `contributes.commands`
 3. Later: skill shortcuts / marketplace search entry
 

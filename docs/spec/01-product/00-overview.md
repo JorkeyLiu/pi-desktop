@@ -67,7 +67,7 @@ PI-Desktop =
 2. Configure provider/API key
 3. Open a project workspace
 4. Create a session and send a task
-5. Choose a primary Agent (or keep the builtin `agent`); pick the model and
+5. Choose a primary Agent (or keep the builtin `default`); pick the model and
    permission mode in the composer runtime controls
 6. Send the task; approve local tool execution when required
 7. Review diffs, command output in the transcript, browser previews, and files in the work panel

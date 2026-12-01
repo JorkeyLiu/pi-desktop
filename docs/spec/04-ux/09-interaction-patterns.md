@@ -1151,7 +1151,7 @@ Agent calls a permission-gated tool (including Bash under Ask or Accept edits)
 *(D670 / ADR 0343: the contract approval workflow below is removed. It is
 retained in git, not rewritten.)*
 
-1. The user picks a primary Agent — the builtin `agent` or a user-owned
+1. The user picks a primary Agent — the builtin `default` or a user-owned
    persona from the 主代理 / Primary Agent view catalog — while the session is idle or during
    a run. An idle pick applies to the next turn; a mid-run pick is staged
    and flushed after the terminal event. No tool surface, approval, or
@@ -1170,6 +1170,28 @@ The Composer-left primary-Agent picker is the only active-session Agent
 control. Model, thinking, permission, and shell configuration plus new
 prompts remain disabled only while a turn runs; nothing else gates sends.
 The renderer keeps no checkpoint/execution status per session.
+
+A definition's picker, composer-chip, and hover-card label is its stored
+`name` when the document states one and its `id` otherwise: `name` is
+optional display text, never identity, and rendering never derives or persists
+a name from the id or from the Markdown file name.
+
+A session's stored `agentId` always wins the composer chip, so reopening an
+existing session never rewrites its picked Agent. Only drafts and new sessions
+resolve the remembered choice: a project's explicit pick, then the last
+explicit builtin/global pick, then the Settings default. A project pick is
+confined to the project that owns it, and a later builtin/global choice in that
+project replaces the older project pick, so the latest explicit choice in the
+current project wins. The builtin primary Agent has the canonical id `default`
+and the actual name `Default`; every surface localizes its visible label as
+Default / 默认 / 預設, while a user definition keeps the name the user gave it,
+including a user `default.md` that overrides the builtin under the same id. A stored id resolves
+through the session's own catalog scope — one rule shared by the composer
+picker, Settings, and the session hover card — and an id the catalog does not
+answer stays explicit as stored; rendering never repairs, replaces, or
+persists it. Changing the Settings default is explicit: it clears the remembered global
+and per-project picks so future sessions follow the configured default, while
+existing sessions keep their own stored Agent.
 
 During project or session initialization, the home composer can render before
 an `activeSessionId` is projected. The idle primary-Agent, Thinking, and

@@ -35,12 +35,21 @@ export async function runPaletteCommand(commandId: string): Promise<void> {
           modelId: activeSession.modelId,
           thinkingLevel: activeSession.thinkingLevel,
         });
+        // The explicit command is also the latest choice for this project's
+        // future tasks, and replaces any older project-scoped pick there.
+        const current = useAppStore.getState();
+        current.rememberPrimaryAgent(
+          { id: BUILTIN_PRIMARY_AGENT_ID, scope: "builtin" },
+          current.workspace?.path,
+        );
       } else if (store.settings) {
         // Keep the command useful from the empty home, where no session has
-        // been created yet. The next session will inherit this default.
+        // been created yet. This is an explicit default change, so older
+        // remembered picks must not shadow it.
         const next = { ...store.settings, defaultAgentId: BUILTIN_PRIMARY_AGENT_ID };
         await api.setSettings(next);
         useAppStore.setState({ settings: next });
+        useAppStore.getState().resetPrimaryAgentDefaults();
       }
       break;
     }

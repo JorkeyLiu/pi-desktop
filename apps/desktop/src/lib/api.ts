@@ -117,10 +117,14 @@ import type {
   ReviewFileRollbackResult,
   ReviewRollbackResult,
   PrimaryAgentCatalog,
+  PrimaryAgentCreateInput,
   PrimaryAgentDefinition,
+  PrimaryAgentEnabledQuery,
   PrimaryAgentId,
+  PrimaryAgentMove,
   PrimaryAgentScopeQuery,
   PrimaryAgentTarget,
+  PrimaryAgentUpdatePayload,
   PrimaryAgentUpsertInput,
   RemoteHostProjectsResult,
   RemoteHostBrowseProjectsResult,
@@ -1382,9 +1386,12 @@ export const api = {
   // global shadows builtin). `projectPath` selects the project scope and
   // falls back to the active workspace root when omitted; `projectPath: null`
   // asks for the global catalog explicitly (the settings default row must not
-  // inherit the open project's local definitions). Writes carry the record's
-  // own stored scope so an update can never retarget a same-id definition at
-  // another scope, and a host that returns no record is a failure.
+  // inherit the open project's local definitions). Identity is the document's
+  // own `id`: an update addresses the record by its current id (`targetId`)
+  // and carries the desired id in the payload, so a save can rename identity
+  // without the channel ever guessing which document it edits. The record's
+  // own stored scope still selects the file. A host that returns no record is
+  // a failure.
   listPrimaryAgents: (query?: PrimaryAgentScopeQuery) =>
     invoke<{ agents: PrimaryAgentDefinition[] }>(
       IPC.invoke.primaryAgentList,
@@ -1395,11 +1402,17 @@ export const api = {
       IPC.invoke.primaryAgentCatalog,
       query ?? {},
     ),
-  createPrimaryAgent: (agent: PrimaryAgentUpsertInput) =>
+  /** Create requires an explicit id; the host never derives one. */
+  createPrimaryAgent: (agent: PrimaryAgentCreateInput) =>
     invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentCreate, agent),
-  updatePrimaryAgent: (id: PrimaryAgentId, agent: PrimaryAgentUpsertInput) =>
+  /**
+   * Save one definition: `targetId` is the id it has now, `agent.id` the id it
+   * should have after the write (absent keeps the current one). The file keeps
+   * its path; a rename rewrites the document's `id` field only.
+   */
+  updatePrimaryAgent: (targetId: PrimaryAgentId, agent: PrimaryAgentUpsertInput) =>
     invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentUpdate, {
-      id,
+      targetId,
       ...agent,
     }),
   /** The definition plus the Markdown persona prompt, for the editor. */
@@ -1413,6 +1426,34 @@ export const api = {
   /** Reveal resolves the file on the host side; no renderer path is sent. */
   revealPrimaryAgent: (id: PrimaryAgentId, target?: PrimaryAgentTarget) =>
     invoke<{ ok: boolean }>(IPC.invoke.primaryAgentReveal, { id, ...(target ?? {}) }),
+  /**
+   * Switch one definition on or off. The toggle is capability state, not
+   * frontmatter: global rows default on, a global row may carry one project's
+   * override, and a project row has one value for its own project. `query`
+   * carries that context like the skill toggle does.
+   */
+  setPrimaryAgentEnabled: (
+    id: PrimaryAgentId,
+    enabled: boolean,
+    query: PrimaryAgentEnabledQuery,
+  ) => invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentSetEnabled, {
+    id,
+    enabled,
+    ...(query ?? {}),
+  }),
+  /** Drop one project's override of a global definition, restoring inheritance. */
+  resetPrimaryAgentEnabled: (id: PrimaryAgentId, query: PrimaryAgentEnabledQuery) =>
+    invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentResetEnabled, {
+      id,
+      ...query,
+    }),
+  /**
+   * Move one definition to the other level. The document moves, keeping its
+   * content, id, and unknown frontmatter keys; a destination that already
+   * declares the same id rejects the move instead of overwriting a file.
+   */
+  transferPrimaryAgent: (move: PrimaryAgentMove) =>
+    invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentTransfer, move),
   /** That catalog changed somewhere in the app; no unrelated surface refetches. */
   onPrimaryAgentChanged: (listener: () => void) => {
     if (!window.piDesktop?.on) return () => undefined;

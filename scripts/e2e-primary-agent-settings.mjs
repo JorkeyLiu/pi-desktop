@@ -1,15 +1,20 @@
 #!/usr/bin/env node
 /**
- * Real Agent settings UI (AgentPrimaryAgentsPage + DefaultAgentRow) with only
- * the host IPC boundary as a fixture. Runs in an isolated Electron profile and
- * never attaches to the user's app, providers, network, or database.
+ * Real Agent settings UI (AgentPrimaryAgentsPage + DefaultAgentRow +
+ * ComposerAgentPicker) with only the host IPC boundary as a fixture. Runs in an
+ * isolated Electron profile and never attaches to the user's app, providers,
+ * network, or database.
  *
- * Fixture semantics mirror the host closely enough to catch the audited defects:
- * - catalog: `projectPath: null` means "global only"; a missing key falls back to
- *   the active project, so a regression that omits the project retargets the list;
- * - update/remove: an omitted scope writes the global record, so a regression
- *   retargets the write and the probe's record assertions fail;
- * - traps: a delayed read, a null update answer, and a `ok:false` remove answer.
+ * Fixture semantics mirror the final host contract:
+ * - the frontmatter `id` is the only identity; `name` is optional, and a write
+ *   only carries it when the editor received a real user edit;
+ * - update requests address the current document with `targetId` and carry the
+ *   desired `id` separately, leaving the file path untouched;
+ * - catalog lists disabled definitions for Settings but applies the shared
+ *   active filter to pickers; a project context resolves global enablement from
+ *   stored overrides;
+ * - traps cover delayed reads, null records, refused removals, host-side
+ *   duplicate rejection, and a failed toggle that must roll back locally.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -86,6 +91,7 @@ await writeFile(
   `const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('piDesktop', {
   invoke: (channel, ...args) => ipcRenderer.invoke(channel, ...args),
+  on: () => () => undefined,
 });`,
 );
 
@@ -100,37 +106,234 @@ app.setPath('crashDumps', path.join(__dirname, 'crashes'));
 app.disableHardwareAcceleration();
 
 const ACTIVE_PROJECT = '/fixture/project-a';
+const PROJECT_B = '/fixture/project-b';
 const BUILTIN = {
-  id: 'agent',
-  name: 'Agent',
+  id: 'default',
+  name: 'Default',
   scope: 'builtin',
   description: 'Built-in general agent.',
   prompt: 'You are the general agent.',
 };
 let records = {
   global: [
-    { id: 'reviewer', name: 'Global reviewer', scope: 'global', description: 'Global description', prompt: 'Global prompt' },
-    { id: 'planner', name: 'Global planner', scope: 'global', description: 'Global planning', prompt: 'Global plan prompt' },
+    {
+      id: 'code-reviewer',
+      scope: 'global',
+      description: 'Global reviewer',
+      prompt: 'Global reviewer body',
+      source: { scope: 'global', path: '/fixture/global/code-reviewer.md' },
+    },
+    {
+      id: 'planner',
+      name: 'Global planner',
+      scope: 'global',
+      description: 'Global planning',
+      prompt: 'Global plan body',
+      source: { scope: 'global', path: '/fixture/global/planner.md' },
+    },
+    {
+      id: 'disabled-agent',
+      name: 'Disabled agent',
+      scope: 'global',
+      enabled: false,
+      description: 'Switched off in capability state',
+      prompt: 'Disabled persona body',
+      source: { scope: 'global', path: '/fixture/global/disabled-agent.md' },
+    },
   ],
   projects: {
     '/fixture/project-a': [
-      { id: 'reviewer', name: 'Project reviewer', scope: 'project', description: 'Project description', prompt: 'Project prompt' },
+      {
+        id: 'code-reviewer',
+        name: 'Project reviewer',
+        scope: 'project',
+        projectPath: '/fixture/project-a',
+        description: 'Project reviewer description',
+        prompt: 'Project reviewer body',
+        source: { scope: 'project', path: '/fixture/project-a/.agents/agents/code-reviewer.md' },
+      },
     ],
-    '/fixture/project-b': [],
+    [PROJECT_B]: [],
   },
 };
-const traps = { readDelay: {}, updateNullFor: null, removeOk: true };
-const requests = { catalog: [], create: [], update: [], read: [], remove: [], reveal: [] };
+let overrides = {
+  '/fixture/project-a': { planner: false },
+  [PROJECT_B]: {},
+};
+const traps = {
+  readDelay: {},
+  updateNullFor: null,
+  removeOk: true,
+  createDuplicateFor: null,
+  setEnabledFailsFor: null,
+};
+const requests = {
+  catalog: [], create: [], update: [], read: [], remove: [], reveal: [],
+  setEnabled: [], resetEnabled: [], transfer: [],
+};
+const skillRecords = {
+  global: [
+    { id: 'review-checklist', name: 'Review Checklist', scope: 'global', enabled: true,
+      description: 'Global review skill', body: 'Check the diff.' },
+    { id: 'disabled-skill', name: 'Disabled Skill', scope: 'global', enabled: false,
+      description: 'Switched off skill', body: 'Do not run.' },
+  ],
+  projects: {
+    [ACTIVE_PROJECT]: [
+      { id: 'project-note', name: 'Project Note', scope: 'project', projectPath: ACTIVE_PROJECT,
+        enabled: true, description: 'Project note skill', body: 'Note the project.' },
+    ],
+    [PROJECT_B]: [],
+  },
+};
+const skillOverrides = { [ACTIVE_PROJECT]: {}, [PROJECT_B]: {} };
+const skillRequests = {
+  builtin: [], list: [], create: [], update: [], read: [], reveal: [],
+  setEnabled: [], resetEnabled: [],
+};
 const hasKey = (payload, key) => Object.prototype.hasOwnProperty.call(payload, key);
+const clone = (value) => JSON.parse(JSON.stringify(value));
+const sourceFor = (scope, id, projectPath) => scope === 'project'
+  ? { scope, path: projectPath + '/.agents/agents/' + id + '.md' }
+  : { scope, path: '/fixture/global/' + id + '.md' };
+const invalid = (message) => ({ ok: false, error: { code: 'PRIMARY_AGENT_INVALID', message } });
+
+const skillListFor = (payload) => payload.level === 'project'
+  ? skillRecords.projects[payload.projectPath || ACTIVE_PROJECT] || []
+  : skillRecords.global;
+const skillDecorate = (record, payload) => {
+  const out = clone(record);
+  out.body = out.body || '';
+  if (payload.level === 'global' && payload.projectPath) {
+    const overrides = skillOverrides[payload.projectPath] || {};
+    out.globalEnabled = record.enabled !== false;
+    if (hasKey(overrides, record.id)) {
+      out.enabledSource = 'override';
+      out.enabled = Boolean(overrides[record.id]);
+    } else {
+      out.enabledSource = 'inherited';
+      out.enabled = out.globalEnabled;
+    }
+  }
+  return out;
+};
+const skillSlugFor = (value) => String(value || '').trim().toLocaleLowerCase()
+  .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'skill';
+
+ipcMain.handle('pi-desktop/skill/builtin/list', (_event, payload) => {
+  skillRequests.builtin.push(clone(payload || {}));
+  return { ok: true, data: { builtins: [] } };
+});
+ipcMain.handle('pi-desktop/skill/list', (_event, payload) => {
+  const request = payload || {};
+  skillRequests.list.push(clone(request));
+  return {
+    ok: true,
+    data: { skills: skillListFor(request).map((record) => skillDecorate(record, request)) },
+  };
+});
+ipcMain.handle('pi-desktop/skill/read', (_event, payload) => {
+  const request = payload || {};
+  skillRequests.read.push(clone(request));
+  const record = skillListFor(request).find((entry) => entry.id === request.id);
+  return {
+    ok: true,
+    data: record ? { skill: skillDecorate(record, request), body: record.body } : { skill: null },
+  };
+});
+ipcMain.handle('pi-desktop/skill/create', (_event, payload) => {
+  const request = payload || {};
+  skillRequests.create.push(clone(request));
+  const list = skillListFor(request);
+  const id = skillSlugFor(request.name);
+  const record = {
+    id,
+    name: request.name,
+    scope: request.scope || 'global',
+    enabled: request.enabled !== false,
+    description: request.description || '',
+    body: request.body || '',
+  };
+  if (request.level === 'project') {
+    record.projectPath = request.projectPath || ACTIVE_PROJECT;
+    record.scope = 'project';
+  }
+  list.push(record);
+  return { ok: true, data: { skill: skillDecorate(record, request) } };
+});
+ipcMain.handle('pi-desktop/skill/update', (_event, payload) => {
+  const request = payload || {};
+  skillRequests.update.push(clone(request));
+  const record = skillListFor(request).find((entry) => entry.id === request.id);
+  if (!record) return { ok: true, data: { skill: null } };
+  for (const field of ['name', 'description', 'body', 'enabled', 'scope']) {
+    if (hasKey(request, field)) record[field] = request[field];
+  }
+  return { ok: true, data: { skill: skillDecorate(record, request) } };
+});
+ipcMain.handle('pi-desktop/skill/reveal', (_event, payload) => {
+  skillRequests.reveal.push(clone(payload || {}));
+  return { ok: true, data: { ok: true } };
+});
+ipcMain.handle('pi-desktop/skill/setEnabled', (_event, payload) => {
+  const request = payload || {};
+  skillRequests.setEnabled.push(clone(request));
+  const record = skillListFor(request).find((entry) => entry.id === request.id);
+  const next = Boolean(request.enabled);
+  if (request.level === 'global' && request.projectPath) {
+    const overrides = skillOverrides[request.projectPath] || {};
+    if (record && next === (record.enabled !== false)) delete overrides[request.id];
+    else overrides[request.id] = next;
+    skillOverrides[request.projectPath] = overrides;
+  } else if (record) {
+    record.enabled = next;
+  }
+  return { ok: true, data: { skill: null } };
+});
+ipcMain.handle('pi-desktop/skill/resetEnabled', (_event, payload) => {
+  const request = payload || {};
+  skillRequests.resetEnabled.push(clone(request));
+  const overrides = skillOverrides[request.projectPath || ACTIVE_PROJECT] || {};
+  delete overrides[request.id];
+  return { ok: true, data: { skill: null } };
+});
+
+const decorate = (record, projectPath) => {
+  const out = clone(record);
+  if (out.scope === 'builtin') {
+    out.enabled = true;
+    return out;
+  }
+  if (out.scope === 'global' && projectPath) {
+    const projectOverrides = overrides[projectPath] || {};
+    out.globalEnabled = out.enabled !== false;
+    if (hasKey(projectOverrides, out.id)) {
+      out.enabledSource = 'override';
+      out.enabled = Boolean(projectOverrides[out.id]);
+    } else {
+      out.enabledSource = 'inherited';
+      out.enabled = out.globalEnabled;
+    }
+  } else if (out.scope === 'project') {
+    out.enabled = out.enabled !== false;
+  }
+  return out;
+};
 
 const merged = (projectPath) => {
   const projectRows = records.projects[projectPath] || [];
   const shadowed = new Set(projectRows.map((agent) => agent.id));
-  return [BUILTIN, ...records.global.filter((agent) => !shadowed.has(agent.id)), ...projectRows];
+  return [
+    BUILTIN,
+    ...records.global
+      .filter((agent) => !shadowed.has(agent.id))
+      .map((agent) => decorate(agent, projectPath)),
+    ...projectRows.map((agent) => decorate(agent, projectPath)),
+  ];
 };
 
-// Host-style scope resolution: an explicit null asks for the global level, a
-// string names a project, and an omitted key falls back to the active project.
+// An explicit null is global; a string names a project; an omitted key falls
+// back to the active project, like the host's scope query.
 const readTarget = (payload) => {
   if (hasKey(payload, 'projectPath')) {
     if (payload.projectPath === null) return { scope: 'global', projectPath: null };
@@ -142,18 +345,21 @@ const readTarget = (payload) => {
 };
 
 const listFor = (scope, projectPath) =>
-  scope === 'global' ? records.global : records.projects[projectPath] || [];
+  scope === 'global' || scope === 'builtin'
+    ? records.global
+    : records.projects[projectPath] || [];
 
-// The stored record decides where a write lands. A missing scope keeps the
-// global record so a regression that drops it corrupts the wrong file.
-const writeTarget = (payload) => {
-  if (payload.scope === 'project') {
-    return { scope: 'project', projectPath: payload.projectPath || ACTIVE_PROJECT };
+const writeTarget = (payload) => payload.scope === 'project'
+  ? { scope: 'project', projectPath: payload.projectPath || ACTIVE_PROJECT }
+  : { scope: 'global', projectPath: null };
+
+const effectiveEnabled = (record, level, projectPath) => {
+  if (level === 'project') return record.enabled !== false;
+  if (projectPath && hasKey(overrides[projectPath] || {}, record.id)) {
+    return Boolean(overrides[projectPath][record.id]);
   }
-  return { scope: 'global', projectPath: null };
+  return record.enabled !== false;
 };
-
-const clone = (value) => JSON.parse(JSON.stringify(value));
 
 ipcMain.handle('pi-desktop/primaryAgent/catalog', (_event, payload) => {
   const request = payload || {};
@@ -183,29 +389,55 @@ ipcMain.handle('pi-desktop/primaryAgent/create', (_event, payload) => {
   requests.create.push(clone(request));
   const target = writeTarget(request);
   const list = listFor(target.scope, target.projectPath);
-  const name = String(request.name || '').trim();
-  const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'agent';
-  if (list.some((entry) => entry.id === id || entry.name === name)) {
-    return { ok: false, error: { code: 'PRIMARY_AGENT_INVALID', message: 'an agent with that name already exists' } };
+  const id = String(request.id || '').trim();
+  if (!id) return invalid('an id is required');
+  if (traps.createDuplicateFor === id) {
+    return invalid('a primary agent with id "' + id + '" already exists in this scope');
   }
-  const record = { id, name, scope: target.scope, description: request.description || '', prompt: request.prompt || '' };
+  if (list.some((entry) => entry.id === id)) {
+    return invalid('a primary agent with id "' + id + '" already exists in this scope');
+  }
+  const record = {
+    id,
+    scope: target.scope,
+    description: typeof request.description === 'string' ? request.description : '',
+    prompt: typeof request.prompt === 'string' ? request.prompt : '',
+    source: sourceFor(target.scope, id, target.projectPath),
+  };
+  if (hasKey(request, 'name')) record.name = request.name;
+  if (target.scope === 'project') record.projectPath = target.projectPath;
   list.push(record);
-  return { ok: true, data: { agent: clone(record) } };
+  return { ok: true, data: { agent: decorate(record, null) } };
 });
 
 ipcMain.handle('pi-desktop/primaryAgent/update', (_event, payload) => {
   const request = payload || {};
   requests.update.push(clone(request));
-  if (traps.updateNullFor && request.id === traps.updateNullFor) {
-    return { ok: true, data: { agent: null } };
-  }
+  const targetId = request.targetId || request.id;
+  if (traps.updateNullFor === targetId) return { ok: true, data: { agent: null } };
   const target = writeTarget(request);
-  const record = listFor(target.scope, target.projectPath).find((entry) => entry.id === request.id);
+  const list = listFor(target.scope, target.projectPath);
+  const record = list.find((entry) => entry.id === targetId);
   if (!record) return { ok: true, data: { agent: null } };
-  if (typeof request.name === 'string') record.name = request.name;
+  const desiredId = typeof request.id === 'string' && request.id.trim() ? request.id.trim() : targetId;
+  if (
+    traps.createDuplicateFor === desiredId &&
+    desiredId !== targetId
+  ) {
+    return invalid('a primary agent with id "' + desiredId + '" already exists in this scope');
+  }
+  if (desiredId !== targetId && list.some((entry) => entry.id === desiredId)) {
+    return invalid('a primary agent with id "' + desiredId + '" already exists in this scope');
+  }
+  record.id = desiredId;
+  // Absent name keeps the raw document's state; '' explicitly clears it.
+  if (hasKey(request, 'name')) {
+    if (request.name === '') delete record.name;
+    else record.name = request.name;
+  }
   if (typeof request.description === 'string') record.description = request.description;
   if (typeof request.prompt === 'string') record.prompt = request.prompt;
-  return { ok: true, data: { agent: clone(record) } };
+  return { ok: true, data: { agent: decorate(record, null) } };
 });
 
 ipcMain.handle('pi-desktop/primaryAgent/remove', (_event, payload) => {
@@ -221,8 +453,70 @@ ipcMain.handle('pi-desktop/primaryAgent/remove', (_event, payload) => {
 });
 
 ipcMain.handle('pi-desktop/primaryAgent/reveal', (_event, payload) => {
-  requests.reveal.push(clone(payload || {}));
+  const request = payload || {};
+  requests.reveal.push(clone(request));
   return { ok: true, data: { ok: true } };
+});
+
+ipcMain.handle('pi-desktop/primaryAgent/setEnabled', (_event, payload) => {
+  const request = payload || {};
+  requests.setEnabled.push(clone(request));
+  const { id, enabled, level } = request;
+  const projectPath = typeof request.projectPath === 'string' ? request.projectPath : null;
+  if (traps.setEnabledFailsFor === id) {
+    return invalid('Could not change this agent availability.');
+  }
+  if (level === 'global') {
+    const record = records.global.find((entry) => entry.id === id);
+    if (projectPath) {
+      if (!overrides[projectPath]) overrides[projectPath] = {};
+      const globalEnabled = record ? record.enabled !== false : true;
+      if (enabled === globalEnabled) delete overrides[projectPath][id];
+      else overrides[projectPath][id] = Boolean(enabled);
+    } else if (record) {
+      record.enabled = Boolean(enabled);
+    }
+  } else if (level === 'project') {
+    const record = (records.projects[projectPath] || []).find((entry) => entry.id === id);
+    if (record) record.enabled = Boolean(enabled);
+  }
+  return { ok: true, data: { agent: null } };
+});
+
+ipcMain.handle('pi-desktop/primaryAgent/resetEnabled', (_event, payload) => {
+  const request = payload || {};
+  requests.resetEnabled.push(clone(request));
+  const projectPath = typeof request.projectPath === 'string' ? request.projectPath : null;
+  if (projectPath && overrides[projectPath]) delete overrides[projectPath][request.id];
+  return { ok: true, data: { agent: null } };
+});
+
+ipcMain.handle('pi-desktop/primaryAgent/transfer', (_event, payload) => {
+  const move = payload || {};
+  requests.transfer.push(clone(move));
+  const from = move.from || {};
+  const to = move.to || {};
+  const fromPath = typeof from.projectPath === 'string' ? from.projectPath : null;
+  const toPath = typeof to.projectPath === 'string' ? to.projectPath : null;
+  const fromList = listFor(from.level, fromPath);
+  const toList = listFor(to.level, toPath);
+  const index = fromList.findIndex((entry) => entry.id === move.id);
+  if (index === -1) return invalid('This agent no longer exists.');
+  if (
+    toList !== fromList &&
+    toList.some((entry) => entry.id === move.id)
+  ) {
+    return invalid('An agent with that id already exists in the destination.');
+  }
+  const record = fromList.splice(index, 1)[0];
+  record.enabled = effectiveEnabled(record, from.level, fromPath);
+  for (const project of Object.keys(overrides)) delete overrides[project][move.id];
+  record.scope = to.level === 'project' ? 'project' : 'global';
+  if (record.scope === 'project') record.projectPath = toPath;
+  else delete record.projectPath;
+  record.source = sourceFor(record.scope, record.id, toPath);
+  toList.push(record);
+  return { ok: true, data: { agent: decorate(record, null) } };
 });
 
 ipcMain.handle('pi-desktop/project/list', () => ({
@@ -230,12 +524,19 @@ ipcMain.handle('pi-desktop/project/list', () => ({
   data: {
     projects: [
       { path: '/fixture/project-a', name: 'Project A', lastOpenedAt: 2, pinned: false },
-      { path: '/fixture/project-b', name: 'Project B', lastOpenedAt: 1, pinned: false },
+      { path: PROJECT_B, name: 'Project B', lastOpenedAt: 1, pinned: false },
     ],
   },
 }));
 
-ipcMain.handle('fixture/state', () => ({ ok: true, data: { requests: clone(requests), records: clone(records) } }));
+ipcMain.handle('fixture/state', () => ({
+  ok: true,
+  data: {
+    requests: clone(requests), records: clone(records), overrides: clone(overrides),
+    skillRequests: clone(skillRequests), skillRecords: clone(skillRecords),
+    skillOverrides: clone(skillOverrides),
+  },
+}));
 ipcMain.handle('fixture/trap', (_event, patch) => {
   for (const key of Object.keys(patch || {})) traps[key] = patch[key];
   return { ok: true, data: { traps: clone(traps) } };
@@ -263,7 +564,9 @@ app.whenReady().then(async () => {
     console.log('PRIMARY_AGENT_SETTINGS_PROBE ' + JSON.stringify(probe));
     app.exit(probe && probe.ok ? 0 : 1);
   } catch (error) {
-    console.error(error && error.stack || error);
+    console.error('PROBE_ERROR ' + (error && error.message || String(error)) +
+      ' keys=' + JSON.stringify(Object.getOwnPropertyNames(error || {})) +
+      ' detail=' + JSON.stringify(error, Object.getOwnPropertyNames(error || {})));
     app.exit(1);
   }
 });
@@ -284,10 +587,10 @@ let output = "";
 for (const stream of [child.stdout, child.stderr]) {
   stream.on("data", (data) => {
     output += data;
-    if (interactive) process.stdout.write(data);
+    if (interactive || process.env.PI_E2E_VERBOSE) process.stdout.write(data);
   });
 }
-const timeout = interactive ? null : setTimeout(() => child.kill("SIGTERM"), 90_000);
+const timeout = interactive ? null : setTimeout(() => child.kill("SIGTERM"), 120_000);
 const code = await new Promise((resolve, reject) => {
   child.once("error", reject);
   child.once("close", resolve);

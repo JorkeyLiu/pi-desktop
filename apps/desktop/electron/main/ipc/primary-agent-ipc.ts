@@ -1,9 +1,12 @@
 import { shell } from "electron";
 import {
   IPC,
+  type PrimaryAgentCreateInput,
+  type PrimaryAgentEnabledQuery,
+  type PrimaryAgentMove,
   type PrimaryAgentScopeQuery,
   type PrimaryAgentTarget,
-  type PrimaryAgentUpsertInput,
+  type PrimaryAgentUpdatePayload,
 } from "@pi-desktop/shared";
 import type { HostProcess } from "../host-process";
 import type { Logger } from "../logger";
@@ -89,7 +92,7 @@ export function registerPrimaryAgentIpc({
 
   handle(
     IPC.invoke.primaryAgentCreate,
-    async (agent: PrimaryAgentUpsertInput | undefined) => {
+    async (agent: PrimaryAgentCreateInput | undefined) => {
       if (!host) throw new Error("host unavailable");
       const { projectPath, ...rest } = agent ?? {};
       // An explicit scope decides the file; the project only matters for one.
@@ -104,15 +107,16 @@ export function registerPrimaryAgentIpc({
 
   handle(
     IPC.invoke.primaryAgentUpdate,
-    async (payload: (PrimaryAgentUpsertInput & { id: string }) | undefined) => {
+    async (payload: PrimaryAgentUpdatePayload | undefined) => {
       if (!host) throw new Error("host unavailable");
-      const { id, ...agent } = payload ?? {};
-      if (!id?.trim()) throw new Error("primary agent id required");
-      // `scope` and `projectPath` travel verbatim: the record's own stored
-      // scope selects the file, so an update cannot retarget a same-id
-      // definition at the other scope. The host returns null when the record
-      // is gone; the renderer treats that as a failure, not a success.
-      const res = await host.call("primaryAgents.update", { id, agent });
+      const { targetId, ...agent } = payload ?? {};
+      if (!targetId?.trim()) throw new Error("primary agent targetId required");
+      // `targetId` addresses the document as it exists now; `agent.id` is the
+      // desired id after the save. Keeping them separate lets an explicit edit
+      // rename identity without ever overwriting the wrong file. `scope` and
+      // `projectPath` travel verbatim so a same-id definition at the other
+      // scope is not modified.
+      const res = await host.call("primaryAgents.update", { targetId, agent });
       notifyCatalogChanged();
       return res;
     },
@@ -144,6 +148,59 @@ export function registerPrimaryAgentIpc({
       return res;
     },
   );
+
+  /**
+   * Toggle activation without touching the Markdown document. The query is
+   * the same `{ level, projectPath }` shape the skill toggle uses: a global
+   * row can carry one project's override, a project row has one value.
+   */
+  handle(
+    IPC.invoke.primaryAgentSetEnabled,
+    async (payload: ({ id: string; enabled: boolean } & PrimaryAgentEnabledQuery) | undefined) => {
+      if (!host) throw new Error("host unavailable");
+      if (!payload?.id?.trim()) throw new Error("primary agent id required");
+      const res = await host.call("primaryAgents.setEnabled", {
+        id: payload.id,
+        enabled: payload.enabled === true,
+        level: payload.level,
+        ...(payload.projectPath ? { projectPath: payload.projectPath } : {}),
+      });
+      notifyCatalogChanged();
+      return res;
+    },
+  );
+
+  /** Restore a global row's inherited toggle in one project. */
+  handle(
+    IPC.invoke.primaryAgentResetEnabled,
+    async (payload: ({ id: string } & PrimaryAgentEnabledQuery) | undefined) => {
+      if (!host) throw new Error("host unavailable");
+      if (!payload?.id?.trim()) throw new Error("primary agent id required");
+      if (payload.level !== "global" || !payload.projectPath?.trim()) {
+        throw new Error("primary agent reset requires a global row and projectPath");
+      }
+      const res = await host.call("primaryAgents.resetEnabled", {
+        id: payload.id,
+        level: payload.level,
+        projectPath: payload.projectPath,
+      });
+      notifyCatalogChanged();
+      return res;
+    },
+  );
+
+  /**
+   * Move one definition between levels. The host moves the actual file and
+   * refuses a destination that already declares the id; no renderer path is
+   * accepted, so a move cannot target an arbitrary location.
+   */
+  handle(IPC.invoke.primaryAgentTransfer, async (move: PrimaryAgentMove | undefined) => {
+    if (!host) throw new Error("host unavailable");
+    if (!move?.id?.trim()) throw new Error("primary agent id required");
+    const res = await host.call("primaryAgents.transfer", move);
+    notifyCatalogChanged();
+    return res;
+  });
 
   /**
    * Show a persona file in the OS file manager. The path always comes from

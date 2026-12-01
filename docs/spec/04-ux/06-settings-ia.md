@@ -285,7 +285,7 @@ operating behavior, and composer defaults below.
   a platform-drawn `<select>` popup, so every Settings picker opens the same
   way. The closed trigger sizes to the current label, capped by the settings
   control column.
-- **Defaults** card: the host-backed default primary Agent (`defaultAgentId`, resolved through the catalog with builtin `agent` as fallback),
+- **Defaults** card: the host-backed default primary Agent (`defaultAgentId`, resolved through the catalog with the builtin primary Agent — canonical id `default`, actual name `Default` — as fallback),
   command shell selection, Link open destination, context usage display
   (remaining or used), thinking display mode, Enter-to-send control, the
   **Message while the agent is running** row (`sendWhileRunningMode`), the
@@ -310,6 +310,14 @@ operating behavior, and composer defaults below.
   is remaining. The threshold controls when a text-only paste becomes a
   temporary session-scratch file; it defaults to 600 characters and accepts
   integer values from 1 through 1,000,000.
+  The default-Agent row shows the builtin primary Agent — canonical id
+  `default`, actual name `Default`, localized as Default / 默认 / 預設 — while
+  a user definition, including a user `default.md` that overrides that id,
+  keeps the name the user gave it.
+  Choosing a different default is an explicit change: it clears the
+  composer's remembered global and per-project picks, so future drafts and
+  new sessions follow the configured default instead of being shadowed by
+  older choices. Existing sessions keep their own stored Agent.
 - Composer text actions are contributed by explicitly installed plugins and
   appear only while their plugin is enabled and its `composer.transform`
   permission is granted. The host does not include a prompt-enhancement card or
@@ -366,40 +374,79 @@ in-page segmented/tab switch — 主代理 / Primary Agent and 子代理 / Subag
 not a further navigation level (D670 / ADR 0343).
 
 The 主代理 view owns the primary-Agent catalog. It lists the resolved
-catalog in builtin / global / project groups: the builtin `agent` (marked as
-the product default prompt) plus every adopted user file with its display
-name, scope badge (global `~/.agents/agents` or project
+catalog in builtin / global / project groups: the builtin primary Agent
+(canonical id `default`, actual name `Default`, marked as the product default
+prompt) plus every adopted user file with its display label — `name` when the
+document states one, otherwise its id — scope badge (global `~/.agents/agents` or project
 `<project>/.agents/agents`), description, and source file path. Each row
-carries Edit plus a row menu with reveal and delete; nothing on the view
+carries an availability switch, Edit, plus a row menu with a shared
+`Show in folder` action, a scope move, and Delete; nothing on the view
 previews or edits another definition's prompt without opening its sheet.
 Project entries shadow global ones by id, user entries shadow the builtin by
-id, and a file that was not adopted appears only as an entry in the
-diagnostics note.
-- Identity is the file, not the display name. A definition's id is derived
-  from the Markdown file name it lives in and an edit never renames it;
-  `name` and `description` are display text only, so a Chinese, translated,
-  shortened, or empty name keeps the same file and id, and a file name with
-  no usable ASCII slug gets a stable `agent-<hash>` id instead of being
-  dropped. Editing the display name is an ordinary save and never renames
-  the file or the id; a definition may be named `Plan`, `Goal`, or `Chat`,
-  because only those words as ids are refused — a file whose stem would
-  produce one is instead listed under a generated handle with a diagnostic.
-  The view has no id field because nothing about identity is user-editable.
-- Create/edit/remove user definitions from this view: the host derives file
-  paths from scope and id (callers never supply paths), caps each file at
-  32 KiB and the catalog at 64 adopted definitions, rejects symlinks, and
-  reports per-file diagnostics without failing the catalog.
+id, and a file that is not adoptable is skipped silently instead of being
+reported as a configuration error.
+- Availability is capability state, not document frontmatter. A global row
+  toggles this project's override when a project is selected and otherwise the
+  global default; a project row toggles its own record. A disabled definition
+  stays visible and dimmed in Settings but leaves the composer picker and
+  launch selection, without rewriting the saved default or an active run; a
+  failed request restores the previous switch state. The builtin default is
+  always enabled. An overridden global row shows `Overridden for this project`
+  and a `Restore inheritance` action that clears only this project's override.
+- Row menus use the shared capability copy: `Show in folder`,
+  `Move to project…`, `Move to Global`, and an armed `Delete` /
+  `Click again to delete`. A move carries the stored availability to the
+  destination and refuses a same-scope id collision instead of overwriting a
+  file.
+- Identity is the document's frontmatter `id`, never the file name and never
+  the display name. A definition is adopted only when its document states a
+  valid, explicit `id` and a persona prompt body; the Markdown file name is
+  arbitrary and OS-valid. External documents that state no id, an invalid or
+  reserved id, a repeated same-scope id, or no prompt are skipped silently:
+  they are user documents, not application configuration, so the view raises
+  no configuration error and offers no adoption prompt. Scanning is read-only.
+- Create/edit/remove user definitions from this view. The create and edit
+  sheet renders fields as Name, ID, Description, Body on one shared settings
+  field shell; the create sheet also offers global/project scope and the edit
+  sheet shows the stored scope. `ID` is required and is the only identity;
+  `Name` is optional, and a document without a name keeps that field absent.
+  The host writes the selected scope directory
+  (no caller-supplied path outside it is written), caps each file at 32 KiB
+  and the catalog at 64 adopted definitions, and rejects symlinks.
+- `ID` is the identity, so editing it changes which persona a session
+  resolves; the file is not renamed and stored session, scheduled-task, and
+  default references are not rewritten, so a reference to the old id falls
+  back to the builtin persona. A save whose id is already stated by another
+  adopted document in the same scope is refused with an inline error on the
+  sheet, while the definition's own original file never counts as that
+  duplicate. Ids are never auto-suffixed. A create writes `<id>.md`; when
+  that path is already occupied by an unrelated file the physical name may
+  take a safe suffix instead of overwriting it, and the document `id` still
+  keeps the requested value.
+- `ID` and `Name` suggest each other in the create sheet, in both directions,
+  only while the other field is still untouched by the user: a typed
+  `code-reviewer` proposes Name `Code Reviewer`, and a typed `Code Reviewer`
+  proposes id `code-reviewer`, each stopping once its peer was edited by hand.
+  A programmatic change never counts as a manual edit, loading an existing
+  document never generates a value, clearing a field by hand counts as that
+  edit, and a save never generates, fills, or persists a suggestion the user
+  did not accept.
+- External documents are editable from the view after the user opens the
+  sheet, edits, and saves; nothing is rewritten on load or scan. A save
+  writes the document's original path and rewrites only `description` and the
+  body plus `name` when the user entered one, preserving unknown frontmatter
+  fields, comments, order, and quoting, and never adds a `name` the user left
+  empty. An edit never renames the file. Reveal in folder is available for
+  every user definition, including one created in this view.
 - Scope is explicit in both directions. A create chooses global or project;
   an edit or delete writes the stored record's own scope and the project
   captured when the sheet opened, so a project switch during an edit never
-  retargets the write and a same-id global definition is left untouched. An
-  edit rewrites only `name`, `description`, and the prompt body, preserving
-  every other frontmatter line the user wrote. With no project selected the
-  project scope is unavailable rather than silently defaulted.
-- A host validation failure is reported in localized copy; a write that
-  returns no record and a delete the host refused are failures, never
-  completed actions. Files that were not adopted are summarized in one
-  diagnostics note whose tooltip lists each path and reason.
+  retargets the write and a same-id definition in the other scope is left
+  untouched. With no project selected the project scope is unavailable rather
+  than silently defaulted.
+- A host validation failure is reported in localized copy as feedback for
+  the save the user requested; a write that returns no record and a delete
+  the host refused are failures, never completed actions.
 - The view exposes no tools, model, permission, or thinking controls: those
   stay in the composer runtime controls and the Chat Defaults card.
   Subagent tool/model/scope configuration stays independent on the 子代理
@@ -408,8 +455,9 @@ diagnostics note.
   global catalog — builtin plus global definitions only, even while a project
   is open — and keeps a stored id that no longer resolves visible as an
   orphan option. The composer's primary-Agent picker reads the catalog for
-  the session's project and falls back to the builtin `agent` when an id
-  stops resolving.
+  the session's project, and both it and the session hover card show a stored
+  id that the catalog does not answer as that id — the launch path falls back
+  to the builtin persona, which never rewrites the stored preference.
 
 ### Live Voice (inside General)
 
@@ -780,6 +828,13 @@ ownership:
    booleans. Only overridden rows offer Restore inheritance, which atomically
    clears that one project's stored override and reloads; the reload result is
    the truth, not the mutation response.
+- Skill and primary-Agent sheets share the settings field shell: skills render
+  Name, Description, Body with no ID control, while Agents render Name, ID,
+  Description, Body. Both descriptions are two-row multiline controls with the
+  same 68px compact textarea metric; body keeps its own row count and class.
+  Row menus use one generic capability vocabulary for reveal, move, and the
+  armed delete across both surfaces, and each user definition can be revealed
+  whether it was created in Settings or came from an external document.
 - The MCP editor's optional connection timeout accepts 1–600 seconds. A blank
   value clears the server override and restores the default; saving a changed
   timeout refreshes that server's live connection.
@@ -1166,7 +1221,7 @@ ownership:
     value can leave a small-window model uncompactable or the guard disabled
 19. (SUPERSEDED — D670 / ADR 0343.) The default operating-mode selector
     (Agent / Plan / Goal) is removed; the default primary Agent resolves
-    through the catalog with fallback to the builtin `agent`.
+    through the catalog with fallback to the builtin `default`.
 20. Command shell selection persists a platform-valid catalog ID, exposes
     status only when it adds information (default, unavailable, fallback, or no
     effective shell), and never authorizes a stale ID/dialect

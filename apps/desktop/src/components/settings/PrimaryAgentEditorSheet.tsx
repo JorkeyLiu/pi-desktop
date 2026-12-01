@@ -1,49 +1,55 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { PrimaryAgentDefinition } from "@pi-desktop/shared";
-import { Button, HelpIcon, Input, SegmentedControl, Textarea, TooltipButton, portalOverlay } from "../ui";
-import { IconX } from "../icons";
+import { isValidPrimaryAgentId } from "@pi-desktop/shared";
+import {
+  Button,
+  Input,
+  SegmentedControl,
+  Textarea,
+  TooltipButton,
+  portalOverlay,
+} from "../ui";
+import { IconFolderOpen, IconX } from "../icons";
 import { useEscapeOwner, useSecondaryWindowActive } from "../../lib/secondary-window-context";
+import { CapabilitySheetField } from "./AgentCapabilityLayout";
+import {
+  draftFromPrimaryAgent,
+  editPrimaryAgentId,
+  editPrimaryAgentName,
+  emptyPrimaryAgentDraft,
+  primaryAgentDraftError,
+  type PrimaryAgentDraft,
+  type PrimaryAgentScopeSelection,
+} from "./primary-agent-draft";
 
-export type PrimaryAgentScopeSelection = "global" | "project";
+export type {
+  PrimaryAgentDraft,
+  PrimaryAgentScopeSelection,
+} from "./primary-agent-draft";
+export { draftFromPrimaryAgent, emptyPrimaryAgentDraft } from "./primary-agent-draft";
 
-export type PrimaryAgentDraft = {
-  name: string;
-  description: string;
-  prompt: string;
-  scope: PrimaryAgentScopeSelection;
-};
-
-export function emptyPrimaryAgentDraft(
-  scope: PrimaryAgentScopeSelection,
-): PrimaryAgentDraft {
-  return { name: "", description: "", prompt: "", scope };
-}
-
-export function draftFromPrimaryAgent(
-  agent: PrimaryAgentDefinition,
-): PrimaryAgentDraft {
-  return {
-    name: agent.name ?? "",
-    description: agent.description ?? "",
-    prompt: agent.prompt ?? "",
-    scope: agent.scope === "project" ? "project" : "global",
-  };
+/** I18n keys for every local drafting problem visible after a save attempt. */
+function draftErrorKeys(draft: PrimaryAgentDraft): { id?: string; body?: string } {
+  const keys: { id?: string; body?: string } = {};
+  const id = draft.id.trim();
+  if (!id) keys.id = "settings.capabilityIdRequired";
+  else if (!isValidPrimaryAgentId(id)) keys.id = "settings.capabilityIdInvalid";
+  if (!draft.prompt.trim()) keys.body = "settings.capabilityBodyRequired";
+  return keys;
 }
 
 /**
  * Create/edit sheet for one primary Agent. A primary Agent is only a
- * user-owned Markdown persona prompt, so the sheet exposes name,
+ * user-owned Markdown persona prompt, so the sheet exposes name, id,
  * description, persona prompt, and scope — never tools, model, permission,
- * or thinking controls. Update keeps the stored scope; only create chooses
- * it.
+ * or thinking controls.
  *
- * Labeling: the name, description, and prompt controls own explicit
- * `<label for>` associations, and a validation message is described by
- * `aria-describedby` / `aria-invalid` on the control while living outside
- * every label. The scope row is a plain field group: the segmented control
- * keeps its own accessible name, and a stored scope renders as static text
- * instead of a control that would imply it can be changed.
+ * Visible field order is Name, ID, Description, Body. ID is required and is
+ * the only identity; Name is optional, and a document that never had a name
+ * keeps it absent unless the user edits that field. The two fields suggest
+ * each other from user input only while the peer has not been edited by hand;
+ * loading a document and programmatic suggestions mark neither field dirty.
  */
 export function PrimaryAgentEditorSheet({
   draft,
@@ -51,8 +57,11 @@ export function PrimaryAgentEditorSheet({
   editing,
   saving,
   projectAvailable,
+  inlineError,
+  onClearInlineError,
   onClose,
   onSave,
+  onReveal,
 }: {
   draft: PrimaryAgentDraft;
   setDraft: (next: PrimaryAgentDraft) => void;
@@ -60,8 +69,12 @@ export function PrimaryAgentEditorSheet({
   saving: boolean;
   /** False when no project is selected: the project scope stays unavailable. */
   projectAvailable: boolean;
+  /** A host-side rejection of the last save, shown next to the ID control. */
+  inlineError?: string | null;
+  onClearInlineError?: () => void;
   onClose: () => void;
   onSave: () => void;
+  onReveal?: () => void;
 }) {
   const { t } = useTranslation();
   const secondaryWindowActive = useSecondaryWindowActive();
@@ -77,16 +90,24 @@ export function PrimaryAgentEditorSheet({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [saving, onClose, secondaryWindowActive]);
 
-  const nameError = attempted && !draft.name.trim() ? t("primaryAgent.nameRequired") : undefined;
-  const promptError =
-    attempted && !draft.prompt.trim() ? t("primaryAgent.promptRequired") : undefined;
+  const errors = attempted ? draftErrorKeys(draft) : {};
+  const idError = inlineError ?? (errors.id ? t(errors.id) : undefined);
+  const bodyError = errors.body ? t(errors.body) : undefined;
   const scopeLabel = editing
     ? t(editing.scope === "project" ? "primaryAgent.scopeProject" : "primaryAgent.scopeGlobal")
     : null;
+  // A stored document already owns its identity: name-to-id suggestions are
+  // reserved for creation, where neither field came from a document.
+  const allowSuggestions = editing === null;
+
+  const update = (next: PrimaryAgentDraft) => {
+    setDraft(next);
+    onClearInlineError?.();
+  };
 
   const save = () => {
     setAttempted(true);
-    if (!draft.name.trim() || !draft.prompt.trim()) return;
+    if (primaryAgentDraftError(draft)) return;
     onSave();
   };
 
@@ -122,25 +143,73 @@ export function PrimaryAgentEditorSheet({
         </div>
 
         <div className="ext-sheet-body">
-          <div className="block space-y-1.5">
-            <label className="block text-sm text-text-secondary" htmlFor="primary-agent-name">
-              {t("primaryAgent.name")}
-            </label>
+          <CapabilitySheetField
+            id="primary-agent-name"
+            label={t("settings.capabilityName")}
+            hint={t("primaryAgent.nameHint")}
+          >
             <Input
               id="primary-agent-name"
               value={draft.name}
               autoFocus={!editing}
               placeholder={t("primaryAgent.namePlaceholder")}
-              aria-invalid={nameError ? true : undefined}
-              aria-describedby={nameError ? "primary-agent-name-error" : undefined}
-              onChange={(event) => setDraft({ ...draft, name: event.target.value })}
+              onChange={(event) =>
+                update(editPrimaryAgentName(draft, event.target.value, allowSuggestions))
+              }
             />
-            {nameError ? (
-              <p id="primary-agent-name-error" className="ext-sheet-error" role="alert">
-                {nameError}
-              </p>
-            ) : null}
-          </div>
+          </CapabilitySheetField>
+
+          <CapabilitySheetField
+            id="primary-agent-id"
+            label={t("settings.capabilityId")}
+            hint={t("primaryAgent.idHint")}
+            error={idError}
+          >
+            <Input
+              id="primary-agent-id"
+              value={draft.id}
+              placeholder={t("primaryAgent.idPlaceholder")}
+              aria-invalid={idError ? true : undefined}
+              aria-describedby={idError ? "primary-agent-id-error" : undefined}
+              onChange={(event) =>
+                update(editPrimaryAgentId(draft, event.target.value, allowSuggestions))
+              }
+            />
+          </CapabilitySheetField>
+
+          <CapabilitySheetField
+            id="primary-agent-description"
+            label={t("settings.capabilityDescription")}
+            hint={t("primaryAgent.descriptionHint")}
+          >
+            <Textarea
+              id="primary-agent-description"
+              value={draft.description}
+              rows={2}
+              placeholder={t("primaryAgent.descriptionPlaceholder")}
+              onChange={(event) =>
+                update({ ...draft, description: event.target.value })
+              }
+            />
+          </CapabilitySheetField>
+
+          <CapabilitySheetField
+            id="primary-agent-prompt"
+            label={t("settings.capabilityBody")}
+            hint={t("primaryAgent.promptHint")}
+            error={bodyError}
+          >
+            <Textarea
+              id="primary-agent-prompt"
+              value={draft.prompt}
+              rows={10}
+              spellCheck={false}
+              placeholder={t("primaryAgent.promptPlaceholder")}
+              aria-invalid={bodyError ? true : undefined}
+              aria-describedby={bodyError ? "primary-agent-prompt-error" : undefined}
+              onChange={(event) => update({ ...draft, prompt: event.target.value })}
+            />
+          </CapabilitySheetField>
 
           <div className="block space-y-1.5">
             <div className="text-sm text-text-secondary" id="primary-agent-scope-label">
@@ -153,7 +222,9 @@ export function PrimaryAgentEditorSheet({
             ) : (
               <SegmentedControl
                 value={draft.scope}
-                onChange={(value) => setDraft({ ...draft, scope: value })}
+                onChange={(value) =>
+                  update({ ...draft, scope: value as PrimaryAgentScopeSelection })
+                }
                 options={[
                   { value: "global", label: t("primaryAgent.scopeGlobal") },
                   { value: "project", label: t("primaryAgent.scopeProject") },
@@ -166,44 +237,15 @@ export function PrimaryAgentEditorSheet({
               <p className="ext-sheet-note">{t("primaryAgent.scopeProjectUnavailable")}</p>
             ) : null}
           </div>
-
-          <div className="block space-y-1.5">
-            <label className="block text-sm text-text-secondary" htmlFor="primary-agent-description">
-              {t("primaryAgent.description")}
-            </label>
-            <Input
-              id="primary-agent-description"
-              value={draft.description}
-              placeholder={t("primaryAgent.descriptionPlaceholder")}
-              onChange={(event) =>
-                setDraft({ ...draft, description: event.target.value })
-              }
-            />
-          </div>
-
-          <div className="block space-y-1.5">
-            <div className="text-sm text-text-secondary">
-              <label htmlFor="primary-agent-prompt">{t("primaryAgent.prompt")}</label>
-              <HelpIcon label={t("primaryAgent.promptHint")} />
-            </div>
-            <Textarea
-              id="primary-agent-prompt"
-              value={draft.prompt}
-              rows={10}
-              placeholder={t("primaryAgent.promptPlaceholder")}
-              aria-invalid={promptError ? true : undefined}
-              aria-describedby={promptError ? "primary-agent-prompt-error" : undefined}
-              onChange={(event) => setDraft({ ...draft, prompt: event.target.value })}
-            />
-            {promptError ? (
-              <p id="primary-agent-prompt-error" className="ext-sheet-error" role="alert">
-                {promptError}
-              </p>
-            ) : null}
-          </div>
         </div>
 
         <div className="ext-sheet-actions">
+          {editing && onReveal ? (
+            <Button variant="ghost" onClick={onReveal}>
+              <IconFolderOpen size={13} />
+              {t("settings.capabilityReveal")}
+            </Button>
+          ) : null}
           <div className="ext-sheet-actions-end">
             <Button variant="secondary" onClick={onClose} disabled={saving}>
               {t("common.cancel")}

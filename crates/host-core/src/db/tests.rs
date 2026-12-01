@@ -1,4 +1,5 @@
 use super::*;
+use crate::user_primary_agents::BUILTIN_PRIMARY_AGENT_ID;
 
 #[test]
 fn project_memory_is_path_scoped_and_bounded() {
@@ -722,7 +723,7 @@ fn migrates_v7_chat_modes_settings_and_scheduled_values_to_agent() {
     assert_eq!(version, SCHEMA_VERSION);
     // The full chain lands on the v25 primary-Agent identity: the legacy
     // `chat` session, setting, and scheduled config values all resolve to
-    // the builtin `agent`, with the legacy keys removed.
+    // the builtin instance `default`, with the legacy keys removed.
     let agent_id: String = db
         .conn()
         .query_row(
@@ -731,9 +732,12 @@ fn migrates_v7_chat_modes_settings_and_scheduled_values_to_agent() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(agent_id, "agent");
+    assert_eq!(agent_id, BUILTIN_PRIMARY_AGENT_ID);
     let settings = db.get_setting("app").unwrap().unwrap();
-    assert_eq!(settings["defaultAgentId"], serde_json::json!("agent"));
+    assert_eq!(
+        settings["defaultAgentId"],
+        serde_json::json!(BUILTIN_PRIMARY_AGENT_ID)
+    );
     assert!(settings.get("defaultMode").is_none());
     assert_eq!(settings["theme"], serde_json::json!("dark"));
     assert_eq!(settings["notification"]["mode"], "silent");
@@ -757,7 +761,7 @@ fn migrates_v7_chat_modes_settings_and_scheduled_values_to_agent() {
         )
         .unwrap();
     let config_value = serde_json::from_str::<Value>(&config).unwrap();
-    assert_eq!(config_value["agentId"], "agent");
+    assert_eq!(config_value["agentId"], BUILTIN_PRIMARY_AGENT_ID);
     assert!(config_value.get("mode").is_none());
     assert_eq!(config_value["notification"]["mode"], "silent");
     assert_eq!(
@@ -1131,7 +1135,7 @@ fn migration_accepts_current_platform_shell_when_catalog_marks_it_unavailable() 
         .unwrap();
     let settings = serde_json::from_str::<Value>(&raw).unwrap();
     assert_eq!(settings["defaultCommandShell"], shell_id);
-    assert_eq!(settings["defaultAgentId"], "agent");
+    assert_eq!(settings["defaultAgentId"], BUILTIN_PRIMARY_AGENT_ID);
     assert!(settings.get("defaultMode").is_none());
 }
 
@@ -1255,9 +1259,11 @@ fn migrates_v9_running_turns_before_creating_single_turn_index() {
             .execute_batch("DROP INDEX idx_turns_one_running_session;")
             .unwrap();
         db.conn()
+            // A version-stamped pre-v25 fixture carries the historical
+            // discriminator value, which the v19 validator still accepts.
             .execute(
-                "INSERT INTO sessions (id, created_at, updated_at)
-                     VALUES ('migration-session', 1, 1)",
+                "INSERT INTO sessions (id, agent_id, created_at, updated_at)
+                     VALUES ('migration-session', 'agent', 1, 1)",
                 [],
             )
             .unwrap();
@@ -1321,7 +1327,7 @@ fn migrates_v9_running_turns_before_creating_single_turn_index() {
         )
         .unwrap();
     let config_value = serde_json::from_str::<Value>(&config).unwrap();
-    assert_eq!(config_value["agentId"], "agent");
+    assert_eq!(config_value["agentId"], BUILTIN_PRIMARY_AGENT_ID);
     assert!(config_value.get("mode").is_none());
     drop(db);
     assert_readable_migration_backup(&path, 9);

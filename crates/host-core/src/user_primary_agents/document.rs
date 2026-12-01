@@ -1,10 +1,11 @@
-//! Display text and the Markdown document the registry reads and writes.
+//! The Markdown document the registry reads and writes.
 //!
 //! The document is a small, deliberately shallow frontmatter block plus a
 //! Markdown body:
 //!
 //! ```text
 //! ---
+//! id: scout
 //! name: Scout
 //! description: Finds things.
 //! ---
@@ -12,20 +13,20 @@
 //! You scout.
 //! ```
 //!
-//! Readers use the shared `parse_front_matter` in `agent_capabilities` for the
-//! document body, and decode the two display fields this module owns (`name`
-//! and `description`) itself: the shared splitter strips YAML quoting at the
-//! edge of a value, so a display string that begins or ends with `"` or `'`
-//! would lose those characters. This module writes a display value as a plain
-//! scalar when the plain form already round-trips, and as a double-quoted
-//! scalar with `\` and `"` escaped otherwise; `read_scalar` decodes the quoted
-//! form exactly and falls back to the shared parser's value for everything
-//! else, which is exactly what every file written by an earlier build was read
-//! as (hand-written `name: "Reviewer"` included, as well as an unbalanced
-//! leading quote that the old reader dropped).
+//! `id` is the definition's identity and is always written; `name` and
+//! `description` are optional display text. Readers use the shared
+//! `parse_front_matter` in `agent_capabilities` for the document body, and
+//! decode the owned scalar fields (`id`, `name`, `description`) themselves:
+//! the shared splitter strips YAML quoting at the edge of a value, so a
+//! display string that begins or ends with `"` or `'` would lose those
+//! characters. This module writes a display value as a plain scalar when the
+//! plain form already round-trips, and as a double-quoted scalar with `\` and
+//! `"` escaped otherwise; `read_scalar` decodes the quoted form exactly and
+//! falls back to the shared parser's value for everything else (`name: "Scout"`
+//! from a hand-written file included).
 //!
 //! This format is the host's own shallow frontmatter, not a general YAML
-//! serializer: only the two owned scalar fields are written, nested maps and
+//! serializer: only the owned scalar fields are written, nested maps and
 //! block scalars are never emitted, and the quoted form decodes only `\`,
 //! `"`, `\n`, `\t`, and `\r`. Unknown escapes are kept verbatim rather than
 //! reinterpreted. A bare block scalar indicator as the whole value is rejected
@@ -231,9 +232,27 @@ pub(super) fn read_scalar(raw: &str, key: &str, shared: Option<&String>) -> Opti
         .or_else(|| shared.cloned())
 }
 
-pub(super) fn render_document(name: &str, description: &str, prompt: &str) -> String {
+/// One edit to the optional `name` field of an existing document.
+pub(super) enum NameEdit {
+    /// Leave the document's `name` line (or its absence) exactly as it is.
+    Keep,
+    /// Remove the field entirely.
+    Remove,
+    /// Replace it with this display text.
+    Set(String),
+}
+
+pub(super) fn render_document(
+    id: &str,
+    name: Option<&str>,
+    description: &str,
+    prompt: &str,
+) -> String {
     let mut output = String::from("---\n");
-    output.push_str(&format!("name: {}\n", scalar(name)));
+    output.push_str(&format!("id: {}\n", scalar(id)));
+    if let Some(name) = name {
+        output.push_str(&format!("name: {}\n", scalar(name)));
+    }
     if !description.trim().is_empty() {
         output.push_str(&format!("description: {}\n", scalar(description)));
     }
@@ -243,26 +262,35 @@ pub(super) fn render_document(name: &str, description: &str, prompt: &str) -> St
     output
 }
 
-/// Rewrite `name`, `description`, and the Markdown body of an existing user
-/// document while leaving every other frontmatter line — unknown keys,
-/// comments, ordering, quoting — exactly as the user wrote it. A field that
-/// uses a block scalar (`description: |`) is replaced together with its
-/// continuation lines instead of leaving them orphaned. A file with no
-/// readable frontmatter block is rendered fresh: there is nothing structured
-/// to preserve.
+/// Rewrite the owned fields (`id`, the requested `name` edit, `description`)
+/// and the Markdown body of an existing user document while leaving every
+/// other frontmatter line — unknown keys, comments, ordering, quoting —
+/// exactly as the user wrote it. A field that uses a block scalar
+/// (`description: |`) is replaced together with its continuation lines
+/// instead of leaving them orphaned. A file with no readable frontmatter
+/// block is rendered fresh: there is nothing structured to preserve, so a
+/// `NameEdit::Keep` becomes an absent name.
 pub(super) fn update_document(
     current: &str,
-    name: &str,
+    id: &str,
+    name: &NameEdit,
     description: &str,
     prompt: &str,
 ) -> String {
+    let render_fresh = || {
+        let name = match name {
+            NameEdit::Set(value) => Some(value.as_str()),
+            _ => None,
+        };
+        render_document(id, name, description, prompt)
+    };
     let text = current.trim_start_matches('\u{feff}');
     let mut lines = text.split_inclusive('\n');
     let Some(first) = lines.next() else {
-        return render_document(name, description, prompt);
+        return render_fresh();
     };
     if first.trim_end_matches(['\n', '\r']).trim() != "---" {
-        return render_document(name, description, prompt);
+        return render_fresh();
     }
     let mut block: Vec<String> = Vec::new();
     let mut closed = false;
@@ -274,10 +302,11 @@ pub(super) fn update_document(
         block.push(line.to_string());
     }
     if !closed {
-        return render_document(name, description, prompt);
+        return render_fresh();
     }
 
     let mut out: Vec<String> = Vec::new();
+    let mut wrote_id = false;
     let mut wrote_name = false;
     let mut wrote_description = false;
     let mut index = 0;
@@ -291,10 +320,9 @@ pub(super) fn update_document(
         match field.flatten() {
             Some((key, raw_value)) => {
                 let key = key.trim().to_lowercase();
-                if key == "name" || key == "description" {
-                    let block_scalar = is_block_scalar_indicator(raw_value.trim());
+                if matches!(key.as_str(), "id" | "name" | "description") {
                     index += 1;
-                    if block_scalar {
+                    if is_block_scalar_indicator(raw_value.trim()) {
                         // Drop the scalar's continuation lines: they belong to
                         // the value being replaced.
                         while index < block.len() {
@@ -307,13 +335,27 @@ pub(super) fn update_document(
                             }
                         }
                     }
-                    if key == "name" {
-                        out.push(format!("name: {}\n", scalar(name)));
-                        wrote_name = true;
-                    } else {
-                        wrote_description = true;
-                        if !description.trim().is_empty() {
-                            out.push(format!("description: {}\n", scalar(description)));
+                    match key.as_str() {
+                        "id" => {
+                            out.push(format!("id: {}\n", scalar(id)));
+                            wrote_id = true;
+                        }
+                        "name" => match name {
+                            NameEdit::Keep => {
+                                out.push(format!("{trimmed}\n"));
+                                wrote_name = true;
+                            }
+                            NameEdit::Remove => {}
+                            NameEdit::Set(value) => {
+                                out.push(format!("name: {}\n", scalar(value)));
+                                wrote_name = true;
+                            }
+                        },
+                        _ => {
+                            wrote_description = true;
+                            if !description.trim().is_empty() {
+                                out.push(format!("description: {}\n", scalar(description)));
+                            }
                         }
                     }
                     continue;
@@ -327,8 +369,13 @@ pub(super) fn update_document(
             }
         }
     }
-    if !wrote_name {
-        out.insert(0, format!("name: {}\n", scalar(name)));
+    if !wrote_id {
+        out.insert(0, format!("id: {}\n", scalar(id)));
+    }
+    if let NameEdit::Set(value) = name {
+        if !wrote_name {
+            out.insert(1, format!("name: {}\n", scalar(value)));
+        }
     }
     if !wrote_description && !description.trim().is_empty() {
         out.push(format!("description: {}\n", scalar(description)));

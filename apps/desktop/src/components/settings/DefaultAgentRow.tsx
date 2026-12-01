@@ -2,11 +2,13 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   BUILTIN_PRIMARY_AGENT_ID,
+  availablePrimaryAgents,
   normalizeAgentId,
   type AppSettings,
   type PrimaryAgentDefinition,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
+import { primaryAgentDisplayName } from "../../lib/primary-agent-display";
 import { useAppStore } from "../../stores/app-store";
 import { SettingsRow } from "../../features/settings/primitives";
 import { SettingsMenuSelect } from "./SettingsMenuSelect";
@@ -32,7 +34,9 @@ export function DefaultAgentRow({
   const showToast = useAppStore((state) => state.showToast);
   const [agents, setAgents] = useState<PrimaryAgentDefinition[] | null>(null);
   const [busy, setBusy] = useState(false);
-
+  const resetPrimaryAgentDefaults = useAppStore(
+    (state) => state.resetPrimaryAgentDefaults,
+  );
   useEffect(() => {
     let cancelled = false;
     const load = () =>
@@ -61,10 +65,14 @@ export function DefaultAgentRow({
   }, [showToast, t]);
 
   const current = normalizeAgentId(settings.defaultAgentId ?? settings.defaultMode);
+  // A switched-off definition stays in the management list but is not an
+  // active choice. The same shared filter governs this picker and the composer
+  // picker; an already-stored id still becomes an orphan option below.
+  const activeAgents = availablePrimaryAgents({ agents: agents ?? [], diagnostics: [] });
   const options =
-    agents?.map((agent) => ({
+    activeAgents.map((agent) => ({
       id: agent.id,
-      label: agent.name?.trim() || agent.id,
+      label: primaryAgentDisplayName(agent, t),
     })) ?? [];
   const effective =
     options.some((option) => option.id === current) || agents === null
@@ -81,9 +89,11 @@ export function DefaultAgentRow({
         onChange={(id) => {
           const next = normalizeAgentId(id, BUILTIN_PRIMARY_AGENT_ID);
           setBusy(true);
-          void saveSettings({ defaultAgentId: next, defaultMode: next }).finally(() =>
-            setBusy(false),
-          );
+          void saveSettings({ defaultAgentId: next, defaultMode: next })
+            // The explicit default must reach future sessions instead of being
+            // shadowed by an older project/global pick.
+            .then(() => resetPrimaryAgentDefaults())
+            .finally(() => setBusy(false));
         }}
         options={effective}
       />

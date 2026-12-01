@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { TFunction } from "i18next";
+import { availablePrimaryAgents } from "@pi-desktop/shared";
 import type {
   PrimaryAgentDefinition,
   PrimaryAgentScope,
   SessionThinkingLevel,
 } from "@pi-desktop/shared";
-import { BUILTIN_PRIMARY_AGENT_ID } from "@pi-desktop/shared";
 import { api } from "../../../lib/api";
+import {
+  primaryAgentCatalogScope,
+  primaryAgentDisplayLabel,
+  primaryAgentDisplayName,
+} from "../../../lib/primary-agent-display";
 import { useAppStore } from "../../../stores/app-store";
 import { AnchoredMenu } from "../../../components/settings/AnchoredMenu";
 import { TooltipButton } from "../../../components/ui";
@@ -45,9 +50,7 @@ function scopeBadgeKey(scope: PrimaryAgentScope): string {
   return "primaryAgent.scopeBuiltin";
 }
 
-function agentLabel(agent: PrimaryAgentDefinition): string {
-  return agent.name?.trim() || agent.id;
-}
+
 
 /**
  * Primary Agent selector for the composer toolbar. A primary Agent is only
@@ -74,6 +77,8 @@ export function ComposerAgentPicker({
   const [open, setOpen] = useState(false);
   const [agents, setAgents] = useState<PrimaryAgentDefinition[] | null>(null);
   const setSettingsTab = useAppStore((s) => s.setSettingsTab);
+  const rememberPrimaryAgent = useAppStore((s) => s.rememberPrimaryAgent);
+  const agentLabel = (agent: PrimaryAgentDefinition) => primaryAgentDisplayName(agent, t);
   const requestRef = useRef(0);
   const lastAgentIdRef = useRef(agentId);
 
@@ -85,7 +90,7 @@ export function ComposerAgentPicker({
     const request = requestRef.current + 1;
     requestRef.current = request;
     api
-      .primaryAgentCatalog(projectPath ? { projectPath } : {})
+      .primaryAgentCatalog(primaryAgentCatalogScope(projectPath))
       .then((catalog) => {
         if (request !== requestRef.current) return;
         setAgents(catalog.agents);
@@ -129,15 +134,16 @@ export function ComposerAgentPicker({
     return onPrimaryAgentChanged(() => refresh());
   }, [onPrimaryAgentChanged, refresh]);
 
-  const selected = agents?.find((agent) => agent.id === agentId);
-  const chipLabel = selected
-    ? agentLabel(selected)
-    : agentId === BUILTIN_PRIMARY_AGENT_ID || !agentId
-      ? t("primaryAgent.builtinName")
-      : agentId;
+  const chipLabel = primaryAgentDisplayLabel(agentId, agents ?? undefined, t);
+  // Management lists disabled definitions so they stay visible and editable;
+  // only the shared active filter decides what a user may select here. The
+  // chip still resolves the stored id against the full catalog, so disabling
+  // a selected persona never rewrites or relabels that saved choice.
+  const activeAgents = availablePrimaryAgents({ agents: agents ?? [], diagnostics: [] });
 
   const select = async (next: PrimaryAgentDefinition) => {
     if (next.id === agentId) {
+      rememberPrimaryAgent(next, projectPath);
       setOpen(false);
       return;
     }
@@ -149,6 +155,7 @@ export function ComposerAgentPicker({
         modelId,
         thinkingLevel,
       });
+      rememberPrimaryAgent(next, projectPath);
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error), {
         variant: "error",
@@ -193,7 +200,7 @@ export function ComposerAgentPicker({
         </div>
       ) : (
         <div className="composer-agent-list">
-          {agents.map((agent) => (
+          {activeAgents.map((agent) => (
             <button
               key={`${agent.scope}:${agent.id}`}
               type="button"

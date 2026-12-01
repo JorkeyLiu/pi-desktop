@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type { AppSettings, ModelInfo } from "@pi-desktop/shared";
 import {
+  DEFAULT_PRIMARY_AGENT_ID,
   migrateKeybindingOverrides,
   normalizeMode,
   PROTOCOL_VERSION,
@@ -264,8 +265,12 @@ export const useAppStore = create<AppState>((set, get) => {
           : settingsRaw;
         // First-run default per D003: Agent. Never force-rewrite an existing
         // user choice on boot.
-        if (settings && !settings.defaultMode) {
-          const next = { ...settings, defaultMode: "agent" as const };
+        if (settings && !settings.defaultAgentId) {
+          const next = {
+            ...settings,
+            defaultAgentId: DEFAULT_PRIMARY_AGENT_ID,
+            defaultMode: DEFAULT_PRIMARY_AGENT_ID,
+          };
           try {
             await api.setSettings(next);
             settings = next;

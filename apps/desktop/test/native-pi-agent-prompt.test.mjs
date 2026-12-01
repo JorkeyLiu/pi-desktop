@@ -14,7 +14,7 @@ const { resolveNativePiAgentPrompt } = await import("../electron/main/runtime/pr
 // cross this seam and pre-empt a project file.
 
 const builtinRow = {
-  id: "agent",
+  id: "default",
   name: "Release captain",
   description: "Ships releases.",
   prompt: "You are the release captain.",
@@ -117,14 +117,14 @@ function assertNoAppendOnSeam(h) {
 }
 
 test("a native pi prompt carries the catalog-resolved persona only", async () => {
-  const settings = { defaultAgentId: "agent" };
+  const settings = { defaultAgentId: "default" };
   const h = harness({ settings, catalog: { agents: [builtinRow, customRow], diagnostics: [] } });
   await h.prompt();
   const [{ method, payload }] = h.sidecarCalls;
   assert.equal(method, "agent.prompt");
   assert.deepEqual(h.catalogCalls, ["read"], "the native branch resolves the Agent catalog");
   assert.equal(payload.sessionId, "native-pi:fixture");
-  assert.equal(payload.agentId, "agent");
+  assert.equal(payload.agentId, "default");
   // A user definition shadowing the builtin id is honoured here too: the
   // native prompt never falls back to a context file for its persona.
   assert.equal(payload.primaryAgentPrompt, "You are the release captain.");
@@ -150,7 +150,7 @@ test("an unreadable native catalog states the explicit builtin product prompt", 
   const h = harness({ settings: { defaultAgentId: "custom-reviewer" }, catalog: new Error("host unavailable") });
   await h.prompt();
   const [{ payload }] = h.sidecarCalls;
-  assert.equal(payload.agentId, "agent");
+  assert.equal(payload.agentId, "default");
   assert.equal(payload.primaryAgentPrompt, BUILTIN_PRIMARY_AGENT_PROMPT);
   assert.deepEqual(h.logs, ["catalog unavailable"]);
   // The diagnostic names the fact, never the persona text it fell back to.

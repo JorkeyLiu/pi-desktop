@@ -1782,6 +1782,19 @@ fn require_id(params: &Value) -> Result<String, JsonRpcError> {
         .ok_or_else(|| rpc_err(1002, "id required", "INVALID_PARAMS"))
 }
 
+/// Identity an update addresses: `targetId` names the definition's current id,
+/// and the desired new id travels inside the agent payload. The historical
+/// top-level `id` key is still accepted as a target for non-Desktop callers.
+fn primary_agent_target_id(params: &Value) -> Result<String, JsonRpcError> {
+    params
+        .get("targetId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| require_id(params).ok())
+        .ok_or_else(|| rpc_err(1002, "targetId required", "INVALID_PARAMS"))
+}
+
 /// Read an `ActivationScope` from request params, accepting either a nested
 /// `scope` object or the flat `mode`/`projects` pair the renderer sends.
 fn parse_scope(params: &Value) -> Result<crate::activation::ActivationScope, JsonRpcError> {
@@ -2455,7 +2468,7 @@ async fn handle_request(
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             let mut settings = normalize_settings_value(stored.unwrap_or_else(|| {
                 json!({
-                    "defaultAgentId": "agent",
+                    "defaultAgentId": sessions::BUILTIN_PRIMARY_AGENT_ID,
                     "defaultCommandShell": tools::shell::default_shell_id(),
                     "theme": "dark",
                     "enterToSend": true,
@@ -5178,12 +5191,12 @@ async fn handle_request(
             Ok(json!({ "agent": agent }))
         }
         "primaryAgents.update" => {
-            let id = require_id(&params)?;
+            let target = primary_agent_target_id(&params)?;
             let input = parse_primary_agent_input(&params)?;
             let st = state.lock().await;
             let agent = st
                 .user_primary_agents
-                .update(&id, input)
+                .update(&target, input)
                 .map_err(primary_agent_err)?;
             Ok(json!({ "agent": agent }))
         }
@@ -5204,12 +5217,57 @@ async fn handle_request(
             let id = require_id(&params)?;
             let scope = params.get("scope").and_then(Value::as_str);
             let project_path = primary_agent_project(&params);
-            let st = state.lock().await;
+            let mut st = state.lock().await;
             let ok = st
                 .user_primary_agents
                 .remove(&id, scope, project_path.as_deref())
                 .map_err(primary_agent_err)?;
             Ok(json!({ "ok": ok }))
+        }
+        "primaryAgents.setEnabled" => {
+            let id = require_id(&params)?;
+            let (level, project_path) = parse_capability_query(&params)?;
+            let enabled = params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut st = state.lock().await;
+            let agent = st
+                .user_primary_agents
+                .set_enabled(&id, enabled, Some(level), project_path.as_deref())
+                .map_err(primary_agent_err)?;
+            Ok(json!({ "agent": agent }))
+        }
+        "primaryAgents.resetEnabled" => {
+            let id = require_id(&params)?;
+            let (level, project_path) = parse_capability_query(&params)?;
+            if level != CapabilityLevel::Global {
+                return Err(primary_agent_err(
+                    "primaryAgents.resetEnabled clears a project override of a global definition",
+                ));
+            }
+            let Some(project) = project_path else {
+                return Err(primary_agent_err(
+                    "projectPath required to reset a project primary agent override",
+                ));
+            };
+            let mut st = state.lock().await;
+            let agent = st
+                .user_primary_agents
+                .reset_project_override(&id, &project)
+                .map_err(primary_agent_err)?;
+            Ok(json!({ "agent": agent }))
+        }
+        "primaryAgents.transfer" => {
+            let id = require_id(&params)?;
+            let from = parse_capability_target(&params, "from")?;
+            let to = parse_capability_target(&params, "to")?;
+            let mut st = state.lock().await;
+            let agent = st
+                .user_primary_agents
+                .transfer(&id, &from, &to)
+                .map_err(primary_agent_err)?;
+            Ok(json!({ "agent": agent }))
         }
 
         "network.configureSystemProxyRelay" => {
@@ -9629,10 +9687,13 @@ mod tests {
                 }),
             )
             .unwrap();
-            assert_eq!(task.agent_id, "agent", "{mode}");
+            assert_eq!(task.agent_id, sessions::BUILTIN_PRIMARY_AGENT_ID, "{mode}");
             app_state
                 .db
-                .set_setting("app", &json!({ "defaultAgentId": "agent" }))
+                .set_setting(
+                    "app",
+                    &json!({ "defaultAgentId": sessions::BUILTIN_PRIMARY_AGENT_ID }),
+                )
                 .unwrap();
             let state = Arc::new(Mutex::new(app_state));
             let (tx, _rx) = mpsc::unbounded_channel();
@@ -9645,7 +9706,11 @@ mod tests {
             let st = state.lock().await;
             let agent =
                 sessions::session_mode(&st.db, result["sessionId"].as_str().unwrap()).unwrap();
-            assert_eq!(agent.as_deref(), Some("agent"), "{mode}");
+            assert_eq!(
+                agent.as_deref(),
+                Some(sessions::BUILTIN_PRIMARY_AGENT_ID),
+                "{mode}"
+            );
             let session_count: i64 = st
                 .db
                 .conn()
@@ -9685,10 +9750,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result["task"]["mode"], "agent");
+        assert_eq!(result["task"]["mode"], sessions::BUILTIN_PRIMARY_AGENT_ID);
         let st = state.lock().await;
         let mode = sessions::session_mode(&st.db, result["sessionId"].as_str().unwrap()).unwrap();
-        assert_eq!(mode.as_deref(), Some("agent"));
+        assert_eq!(mode.as_deref(), Some(sessions::BUILTIN_PRIMARY_AGENT_ID));
         assert!(result["runId"].as_str().is_some());
     }
 

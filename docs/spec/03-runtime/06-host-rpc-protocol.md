@@ -666,7 +666,7 @@ contract is being negotiated.
 
 The wire `ScheduledTask.mode` was a normalized projection of the durable
 `config_json.mode` *(historical — v25 migrates scheduled `mode`/`operatingMode` to `agentId`)*; create, update, and import map legacy `chat` to `plan` and
-default missing values to `agent`. `scheduled.run` reads the selected task's
+default missing values to the builtin `default`. `scheduled.run` reads the selected task's
 persisted mode; a `plan` or `goal` task fails with
 `PLAN_REQUIRES_INTERACTIVE_SESSION` before creating a session or run. It never
 uses `settings.defaultMode` as the task mode.

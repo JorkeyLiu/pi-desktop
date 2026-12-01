@@ -4111,7 +4111,7 @@ reasoning-level control.
   an empty list), so changing a level during a turn cannot collapse the submenu
   to Off-only. A running turn still disables these controls; there is no
   pending-approval gate anymore. The Composer-left primary-Agent picker is
-  the sole Agent control and opens the catalog (builtin `agent` plus
+  the sole Agent control and opens the catalog (builtin `default` plus
   user-owned personas); the Composer-right model × reasoning chip owns both
   selections. Palette and Composer slash commands use the same active-session
   configuration path.
@@ -4485,7 +4485,7 @@ Anatomy:
 - Primary-Agent selection is a picker: choosing another Agent applies its persona
   to the next turn through the normal prompt path so the user turn remains in
   the transcript. The Switch-to-Agent `/agent-mode` alias (`builtin.mode.agent`)
-  resets the idle session to the builtin `agent` (or the configured default);
+  resets the idle session to the builtin `default` (or the configured default);
   sent alone it remains local without creating an empty transcript turn, and
   with a prompt body the body is sent as the visible user turn (§7 of
   `04-builtin-commands.md`). The former `/plan-mode` and `/goal-mode` aliases

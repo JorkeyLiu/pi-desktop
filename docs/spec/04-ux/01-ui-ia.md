@@ -165,7 +165,7 @@ floating window over that home, tools and permissions inline.
   destination — centered empty-home content above a bottom-reserved composer
   (D111/D204/D206), bottom-docked in a transcript, with no project / Local / branch
   rail (D095).
-  Its left-of-input primary-Agent chip selects the session's primary Agent (builtin `agent` default or a user-defined persona). *(Historical — D670 / ADR 0343: the pre-removal chip cycled **Agent** / **Plan** / **Goal** operating modes and exposed host-written `.pi/plan|goal/*.md` artifact openers after submission.)* The conversation top bar
+  Its left-of-input primary-Agent chip selects the session's primary Agent (builtin `default` or a user-defined persona). *(Historical — D670 / ADR 0343: the pre-removal chip cycled **Agent** / **Plan** / **Goal** operating modes and exposed host-written `.pi/plan|goal/*.md` artifact openers after submission.)* The conversation top bar
   retains only the task title and window actions; the Composer owns model and
   reasoning selection as well as mode control.
 - **Backend status capsule**: appears under the titlebar while the backend

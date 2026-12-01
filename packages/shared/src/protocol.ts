@@ -380,6 +380,9 @@ export const IPC = {
     primaryAgentRead: "pi-desktop/primaryAgent/read",
     primaryAgentRemove: "pi-desktop/primaryAgent/remove",
     primaryAgentReveal: "pi-desktop/primaryAgent/reveal",
+    primaryAgentSetEnabled: "pi-desktop/primaryAgent/setEnabled",
+    primaryAgentResetEnabled: "pi-desktop/primaryAgent/resetEnabled",
+    primaryAgentTransfer: "pi-desktop/primaryAgent/transfer",
     marketRefresh: "pi-desktop/market/refresh",
     marketSearch: "pi-desktop/market/search",
     marketGetDetail: "pi-desktop/market/getDetail",
@@ -461,7 +464,8 @@ export const IPC = {
     traySessionActivated: "pi-desktop/tray/event/sessionActivated",
     notificationChanged: "pi-desktop/notification/event/changed",
     /**
-     * A user-owned primary Agent definition was created, updated, or removed.
+     * A user-owned primary Agent definition was created, updated, removed,
+     * toggled, or moved between levels.
      * Scoped to that catalog so a persona edit does not make unrelated
      * capability surfaces (plugins, skills, MCP, subagents) refetch.
      */
