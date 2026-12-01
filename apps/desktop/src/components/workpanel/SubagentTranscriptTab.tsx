@@ -1,5 +1,4 @@
 import { toolResultPayload } from "../../lib/tool-presentation";
-import { SubagentStopButton } from "../../features/chat/transcript/SubagentStopButton";
 import {
   collectDelegationStatuses,
   collectDelegationTimings,
@@ -11,19 +10,7 @@ import {
   formatThroughputRate,
   throughputPerSecond,
 } from "../../lib/generation-throughput";
-import {
-  captureContinueIdentity,
-  captureSteerIdentity,
-  shouldClearSteerDraft,
-  shouldShowSubagentContinue,
-  subagentSteerBlockedReason,
-} from "../../lib/subagent-actions";
-import {
-  subagentChainInstantiated,
-  subagentChainLatestDelegationId,
-} from "../../lib/subagent-chain";
-import { sessionAllows } from "../../lib/remote-session-safety";
-import { api } from "../../lib/api";
+import { subagentChainLatestDelegationId } from "../../lib/subagent-chain";
 import {
   isHistoryRevealPosition,
   isLaterRevealPosition,
@@ -42,23 +29,11 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useAppStore } from "../../stores/app-store";
-import { useChatSessionCapability } from "../../hooks/use-chat-session-capability";
 import { useFollowScroll } from "../../hooks/use-follow-scroll";
-import { useSubagentHistory } from "../../hooks/use-subagent-history";
 import { useTranscriptSearchFocus } from "../../hooks/use-transcript-search-focus";
-import { IconArrowDown, IconBot, IconImage } from "../icons";
-import { TooltipButton } from "../ui";
-import { ComposerInput } from "../../features/chat/composer/ComposerInput";
-import { ComposerShell } from "../../features/chat/composer/ComposerShell";
-import { useComposerAutosize } from "../../features/chat/composer/hooks/useComposerAutosize";
-import { useComposerTextDraft } from "../../features/chat/composer/hooks/useComposerTextDraft";
-import { useComposerImageAttachments } from "../../features/chat/composer/hooks/useComposerImageAttachments";
-import { useComposerImagePreview } from "../../features/chat/composer/hooks/useComposerImagePreview";
-import { ComposerImageStrip } from "../../features/chat/composer/ComposerImageStrip";
-import {
-  ComposerSendButton,
-  composerPrimaryAction,
-} from "../../features/chat/composer/ComposerPrimaryAction";
+import { useSubagentHistory } from "../../hooks/use-subagent-history";
+import { IconArrowDown, IconBot } from "../icons";
+import { Textarea, TooltipButton } from "../ui";
 import { DisclosureAnchorContext } from "../../lib/disclosure-anchor-context";
 import { TranscriptDisclosureProvider } from "../../features/chat/transcript/disclosure";
 import {
@@ -89,19 +64,16 @@ import { delegateModelId, delegateThinkingLevel } from "../../features/chat/tran
  * Every `Task` call of the delegation chain opens a turn: the prompt the
  * parent sent renders as a user row, and the rows the delegate produced under
  * that call render with the main transcript's own message-list language.
- * One unified composer serves both states: a live delegate steers text into
- * the child via `agent.steerSubagent` (never into the parent context), and a
- * settled instantiated delegate continues directly via
- * `agent.continueSubagent`. Every instantiated settled child continues, no
- * matter how it ended — outcome labels stay as history, never a permanent
- * cannot-continue state. There is no parent `Task(resume)` text prompt and no
- * ask-parent/follow-up distinction.
  *
- * The tab is its whole chain, not one run of it: status, transcript, Stop and
- * Send all resolve the chain's newest run, so a continuation opened elsewhere
- * (a new card, another tab) never strands this one. A user continuation owns
- * its own execution turn and therefore reads `running` while the parent is
- * idle — the parent's idleness is not evidence that the child ended.
+ * This view is read-only. A child's conversation is driven by the parent
+ * model alone — `Task` starts it, `TaskSteer` queues a follow-up into a
+ * running one, `Task(resume)` continues a settled one, `TaskStop` cancels one
+ * — so the composer here renders the chain's binding as a disabled surface
+ * and offers no send, steer, continue, or stop control.
+ *
+ * The tab is its whole chain, not one run of it: status and transcript resolve
+ * the chain's newest run, so a continuation opened elsewhere (a new card,
+ * another tab, a parent `Task(resume)`) never strands this one.
  */
 export function SubagentTranscriptTab({ delegationId }: { delegationId: string }) {
   return (
@@ -141,16 +113,6 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   // window, so the parent browsing around cannot empty this panel.
   const history = useSubagentHistory(activeSessionId ?? "", delegationId);
   const messages = history.messages;
-  const session = useAppStore((state) =>
-    state.sessions.find((item) => item.id === state.activeSessionId),
-  );
-  const source = session?.source;
-  const isRemote = source === "remote" || (activeSessionId?.startsWith("remote:") ?? false);
-  const isNative = source === "pi-native" || (activeSessionId?.startsWith("native-pi:") ?? false);
-  const readOnlySession = isRemote || isNative;
-  const canSteerParent = useChatSessionCapability("canSteer");
-  const canPromptParent = useChatSessionCapability("canPrompt");
-  const enterToSend = useAppStore((state) => state.settings?.enterToSend ?? true);
   const isRunning = useAppStore(
     (state) => (activeSessionId ? state.runningSessions[activeSessionId] ?? false : false),
   );
@@ -171,7 +133,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     [toolItems, isRunning],
   );
   // Chain-latest active delegation (F5): after d1 -> d2 the old tab follows
-  // the same chain, so status/send/stop/continue all target the latest id.
+  // the same chain, so status and transcript target the latest id.
   const activeDelegationId = useMemo(
     () => subagentChainLatestDelegationId(messages, delegationId),
     [messages, delegationId],
@@ -285,256 +247,6 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   // in-flight, and usage-less turns never contributed; `—` when the chain
   // reported no usable figure.
   const throughputRate = throughputPerSecond(chainMetrics?.throughput);
-  // A backend instance exists once a `Task` call of the chain carries a
-  // delegationId. Every instantiated settled child continues regardless of how
-  // it ended — a child stopped before its first transcript event included —
-  // while a denied never-started call or a missing Task chain has no instance.
-  const instantiated = useMemo(
-    () => subagentChainInstantiated(messages, activeDelegationId),
-    [messages, activeDelegationId],
-  );
-  // Every tab of a chain continues it: the action always targets the
-  // chain-latest run, so an older tab stays usable without opening a new card.
-  const continuable = shouldShowSubagentContinue({
-    outcome,
-    hasInstance: instantiated,
-    canPromptParent,
-    readOnlySession,
-  });
-  // The shared editor owns typing and caret; this surface owns submission.
-  const text = useComposerTextDraft();
-  const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string | null>(null);
-  const sendingRef = useRef(false);
-  // Every user edit bumps the revision. A send captures it, so a reply that
-  // lands after the user started the next message never wipes that message as
-  // if it were the text that was sent.
-  const draftRevisionRef = useRef(0);
-  const editDraft = (next: string) => {
-    draftRevisionRef.current += 1;
-    text.handleInput(next);
-  };
-  // Latest chain target as of the most recent render: a d1 -> d2 continuation
-  // arriving mid-dispatch moves the composer to d2, so the await below must
-  // not clear a draft that no longer belongs to the delegation it sent to.
-  const activeDelegationRef = useRef(activeDelegationId);
-  activeDelegationRef.current = activeDelegationId;
-  const showToast = useAppStore((state) => state.showToast);
-  // The main composer's attach gate, on this surface's session: reaching a
-  // remote or read-only conversation never offers a picker, and no model
-  // capability label is consulted — an image is either stageable here or not.
-  const attachmentsAllowed = useAppStore((state) =>
-    sessionAllows(
-      state.sessions.find((item) => item.id === state.activeSessionId) ??
-        (state.activeSessionId?.startsWith("remote:") ? { id: state.activeSessionId } : undefined),
-      "canAttach",
-    ),
-  );
-  // Images staged for this tab, and the same controller the main composer
-  // uses for its preview dialog: one safe data-URL read per staged image.
-  const images = useComposerImageAttachments({
-    sessionId: activeSessionId ?? null,
-    blocked: readOnlySession || !attachmentsAllowed,
-  });
-  const imagePreview = useComposerImagePreview({
-    references: images.references,
-    value: text.value,
-    sessionId: activeSessionId ?? "",
-    editorRef: text.ref,
-  });
-
-  // Stale identity/draft guards: a tab/session switch never carries the old
-  // draft, staged images, or error into the new context.
-  useEffect(() => {
-    sendingRef.current = false;
-    setSending(false);
-    draftRevisionRef.current += 1;
-    text.setValue("");
-    images.reset();
-    setSendError(null);
-  }, [delegationId, activeSessionId]);
-
-  // A steer targets the live child itself: only the delegate's own liveness
-  // and the session's permission matrix gate it, never a parent turn id.
-  const steerBlock = subagentSteerBlockedReason({
-    readOnlySession,
-    canSteerParent,
-    running,
-  });
-  const steerBlockedReason =
-    steerBlock === "read-only"
-      ? t("chat.subagentSteerReadOnly")
-      : steerBlock === "unavailable"
-        ? t("chat.subagentSteerUnavailable")
-        : null;
-  const steerEnabled = running && !steerBlockedReason && !sending;
-  // Settled send needs only local prompt rights, never a running parent turn;
-  // a live parent additionally guards with its current turn id.
-  const continueEnabled = !running && continuable && !sending;
-
-  // A send carries the text and the images staged for it. An image needs no
-  // words: the child model receives it as an image, so an empty draft is a
-  // complete request as long as one image is attached.
-  const sendSteer = async () => {
-    const content = text.value.trim();
-    const outgoing = images.attachments;
-    if ((!content && !outgoing.length) || sendingRef.current) return;
-    // Only the images this send carries may clear afterwards: an image staged
-    // while the request is in flight belongs to the next one.
-    const outgoingIds = images.references.map((reference) => reference.id);
-    // Capture turn identity, session, and the chain-latest delegation before
-    // the await so a tab/session switch during dispatch never steers the
-    // wrong child and never clears the new context's draft. The turn id is
-    // informational; steering targets the live child, so it is optional.
-    const capturedSessionId = useAppStore.getState().activeSessionId;
-    const capturedDelegationId = activeDelegationId;
-    const capturedRevision = draftRevisionRef.current;
-    const liveTurnId = capturedSessionId
-      ? useAppStore.getState().agentStatuses[capturedSessionId]?.currentTurnId
-      : undefined;
-    const target = useAppStore.getState().sessions.find((item) => item.id === capturedSessionId);
-    const captured = captureSteerIdentity({
-      sessionId: capturedSessionId ?? undefined,
-      turnId: liveTurnId,
-      source: target?.source,
-      sessionStartsWithRemote: capturedSessionId?.startsWith("remote:") ?? false,
-      sessionStartsWithNative: capturedSessionId?.startsWith("native-pi:") ?? false,
-      canSteer: sessionAllows(target ?? { id: capturedSessionId ?? "" }, "canSteer"),
-    });
-    if (!captured.ok) {
-      setSendError(
-        captured.reason === "read-only"
-          ? t("chat.subagentSteerReadOnly")
-          : t("chat.subagentSteerUnavailable"),
-      );
-      return;
-    }
-    const { sessionId, turnId } = captured;
-    sendingRef.current = true;
-    setSending(true);
-    setSendError(null);
-    const messageId = crypto.randomUUID();
-    try {
-      const response = await api.steerSubagent({
-        sessionId,
-        delegationId: capturedDelegationId,
-        ...(turnId ? { expectedTurnId: turnId } : {}),
-        content,
-        ...(outgoing.length ? { attachments: outgoing } : {}),
-        messageId,
-      });
-      // Echo is persisted backend and rendered in the chain; clear only on
-      // success, only while the composer still belongs to this session and
-      // still holds the text that was sent. A tab/session switch or text typed
-      // after the capture preserves the draft, and a failure always does.
-      if (
-        shouldClearSteerDraft({
-          sendSucceeded: true,
-          capturedSessionId: sessionId,
-          currentSessionId: useAppStore.getState().activeSessionId,
-          capturedDelegationId,
-          currentDelegationId: activeDelegationRef.current,
-          sendDelegationId: response.delegationId,
-          draftUnchanged: draftRevisionRef.current === capturedRevision,
-        })
-      ) {
-        text.setValue("");
-        // The images this steer carried are now the child's; an image staged
-        // during the flight stays in the composer for the next send.
-        images.discard(outgoingIds);
-      }
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      setSendError(detail);
-      showToast(detail, { variant: "error" });
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
-    }
-  };
-
-  const sendContinue = async () => {
-    const content = text.value.trim();
-    const outgoing = images.attachments;
-    if ((!content && !outgoing.length) || sendingRef.current) return;
-    const outgoingIds = images.references.map((reference) => reference.id);
-    // Capture session, live parent turn (when any), and the chain-latest
-    // delegation before the await so a tab/session switch or a d1 -> d2
-    // continuation during dispatch never continues the wrong delegate and
-    // never clears the new context's draft.
-    const capturedSessionId = useAppStore.getState().activeSessionId;
-    const liveTurnId = capturedSessionId
-      ? useAppStore.getState().agentStatuses[capturedSessionId]?.currentTurnId
-      : undefined;
-    const parentLive = capturedSessionId
-      ? (useAppStore.getState().runningSessions[capturedSessionId] ?? false)
-      : false;
-    const capturedDelegationId = activeDelegationId;
-    const capturedRevision = draftRevisionRef.current;
-    const target = useAppStore.getState().sessions.find((item) => item.id === capturedSessionId);
-    const captured = captureContinueIdentity({
-      sessionId: capturedSessionId ?? undefined,
-      // A live parent guards with its current turn; an idle parent omits it.
-      turnId: parentLive ? liveTurnId : undefined,
-      source: target?.source,
-      sessionStartsWithRemote: capturedSessionId?.startsWith("remote:") ?? false,
-      sessionStartsWithNative: capturedSessionId?.startsWith("native-pi:") ?? false,
-      canPrompt: sessionAllows(target ?? { id: capturedSessionId ?? "" }, "canPrompt"),
-    });
-    if (!captured.ok) {
-      setSendError(
-        captured.reason === "read-only"
-          ? t("chat.subagentSteerReadOnly")
-          : t("chat.subagentSteerUnavailable"),
-      );
-      return;
-    }
-    sendingRef.current = true;
-    setSending(true);
-    setSendError(null);
-    // One idempotent id per send attempt; a retry after failure mints its own.
-    const messageId = crypto.randomUUID();
-    try {
-      const response = await api.continueSubagent({
-        sessionId: captured.sessionId,
-        delegationId: capturedDelegationId,
-        content,
-        ...(outgoing.length ? { attachments: outgoing } : {}),
-        messageId,
-        ...(captured.turnId ? { expectedTurnId: captured.turnId } : {}),
-      });
-      // The continued run arrives backend-side as a new chain segment, so the
-      // composer's chain target moves to the delegation this send just opened:
-      // the accepted text clears there. A tab/session switch, text typed after
-      // the capture, or a failure preserves the draft.
-      if (
-        shouldClearSteerDraft({
-          sendSucceeded: true,
-          capturedSessionId: captured.sessionId,
-          currentSessionId: useAppStore.getState().activeSessionId,
-          capturedDelegationId,
-          currentDelegationId: activeDelegationRef.current,
-          sendDelegationId: response.delegationId,
-          draftUnchanged: draftRevisionRef.current === capturedRevision,
-        })
-      ) {
-        text.setValue("");
-        images.discard(outgoingIds);
-      }
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      setSendError(detail);
-      showToast(detail, { variant: "error" });
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
-    }
-  };
-
-  const sendComposer = () => {
-    if (running) void sendSteer();
-    else void sendContinue();
-  };
 
   // The forward boundary and follow's own re-pin both ask whether the range
   // this pane ends at is the chain's newest row. The reader's window can sit
@@ -942,55 +654,10 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   const modelLabel = [delegateSettings.modelId, delegateSettings.thinkingLevel]
     .filter(Boolean)
     .join(" · ");
-  // Explicit capability reasons: every blocked composer names its own cause
-  // without exposing harness internals. A delegation with no backend instance
-  // — a denied never-started call, or a tab whose Task chain is missing —
-  // names that instead of a cannot-continue line, because an instantiated
-  // settled child always continues; remote, native, and permission blocks keep
-  // their copy.
-  const readonlyReason = !running && !continuable
-    ? !instantiated
-      ? t("panel.subagentNoInstance")
-      : readOnlySession
-        ? t("chat.subagentSteerReadOnly")
-        : t("panel.subagentReadOnly")
-    : null;
-  const composerPlaceholder = running
-    ? (steerBlockedReason ?? t("chat.subagentSteerPlaceholder"))
-    : t("chat.subagentContinuePlaceholder");
-  const sendLabel = sending
-    ? running
-      ? t("chat.subagentSteerSending")
-      : t("chat.subagentContinueSending")
-    : running
-      ? t("chat.subagentSteerSend")
-      : t("chat.subagentContinueSend");
-  // An image-only request is a complete request: `hasContent` counts the text
-  // or a staged image, and nothing here consults the child model's declared
-  // vision support — the host delivers what the user attached.
-  const hasContent = text.value.trim().length > 0 || images.references.length > 0;
-  const sendDisabled = running
-    ? !steerEnabled || !hasContent
-    : !continueEnabled || !hasContent;
-  // A live run is stoppable even when its steer path is unavailable (no owner
-  // turn yet, or a read-only session): the Stop must not disappear behind a
-  // disabled send button.
-  const primaryAction = composerPrimaryAction(running, hasContent, !running || steerEnabled);
-  // A delegation that is neither live nor continuable has no submission path:
-  // its editor stays readable but frozen and names its own cause.
-  const readOnlyComposer = !running && !continuable;
-  const editorBlocked = readOnlyComposer ? true : running ? !steerEnabled : sending;
-  // The shared editor grows like the main composer instead of a fixed 2 rows.
-  useComposerAutosize(text.ref, text.value, "subagent-panel");
-  // A refusal from the attach path is the surface's own: a non-image pick, a
-  // blocked session, or the host's rejection reason.
-  const attachError = images.error
-    ? images.error.code === "not-an-image"
-      ? t("chat.subagentImagesOnly")
-      : images.error.code === "unavailable"
-        ? t("chat.subagentAttachUnavailable")
-        : (images.error.detail ?? null)
-    : null;
+  // A delegate is driven by the main agent and its Task tools. This footer is
+  // the same read-only composer the panel always had: it names that fact
+  // instead of offering a user-side send, continue, or stop control.
+  const readonlyReason = t("panel.subagentReadOnly");
 
   return (
     <DisclosureAnchorContext.Provider value={disclosureAnchorNotifier}>
@@ -1158,104 +825,25 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
           </section>
         ) : null}
         <footer className="subagent-transcript-composer" data-testid="subagent-panel-footer">
-          {/* The panel reuses the main composer's editor, box, and tokens; it
-            only owns what the panel decides, which is what to send. */}
-          <ComposerShell className="subagent-transcript-shell" gated={editorBlocked}>
-            <ComposerImageStrip
-              references={images.references}
-              sources={imagePreview.sources}
-              onOpen={(reference) => imagePreview.open(reference)}
-              onRemove={(id) => images.remove(id)}
-              onPreview={t("chat.imagePreview.title")}
-              onRemoveLabel={(name) => t("chat.removeFileReference", { name })}
-              failedLabel={t("chat.imagePreview.error")}
-            />
-            <ComposerInput
-              imagePreview={imagePreview}
-              inputRef={text.ref}
-              value={text.value}
-              placeholderText={
-                readOnlyComposer
-                  ? (readonlyReason ?? t("panel.subagentReadOnly"))
-                  : composerPlaceholder
-              }
-              placeholderKey={`subagent-${outcome}`}
-              inputBlocked={editorBlocked}
-              pasting={images.busy}
-              enterToSend={enterToSend}
-              runActive={running}
-              title={readOnlyComposer ? (readonlyReason ?? undefined) : undefined}
-              // Clipboard images are staged for the child; any other clipboard
-              // content falls through to the editor's own paste.
-              onPaste={(event) => {
-                const files = Array.from(event.clipboardData?.files ?? []);
-                if (!files.length) return;
-                event.preventDefault();
-                void images.paste(files);
-              }}
-              onSubmit={() => sendComposer()}
-              onInsertNewline={() => text.insertNewline()}
-              onInput={editDraft}
-              onCompositionStart={() => undefined}
-              onCompositionEnd={() => undefined}
-              onSettledInput={() => undefined}
-              onFocus={() => undefined}
-              onBlur={() => undefined}
-            />
-            {readOnlyComposer ? null : (
-              <div className="subagent-transcript-composer-controls composer-toolbar">
-                <div className="composer-left">
-                  {/* The panel's picker is image-only: a delegate input can
-                    carry images and nothing else, so the native dialog states
-                    that before a file is chosen. */}
-                  <TooltipButton
-                    type="button"
-                    className="icon-btn icon-btn-square"
-                    tooltip={t("chat.addImages")}
-                    ariaLabel={t("chat.addImages")}
-                    disabled={images.busy || !attachmentsAllowed || readOnlySession}
-                    onClick={() => void images.pick()}
-                  >
-                    <IconImage size={15} aria-hidden="true" />
-                  </TooltipButton>
-                </div>
-                {/* The static label describes what the next send will run as,
-                  so it sits with the action instead of the picker. */}
-                <div className="composer-right">
-                  <span
-                    className="subagent-transcript-model-static"
-                    aria-label={`${t("chat.model")}: ${delegateSettings.modelId || "—"}. ${t("chat.reasoningLevel")}: ${delegateSettings.thinkingLevel || "—"}`}
-                    title={modelLabel || undefined}
-                  >
-                    <span className="composer-model-thinking-icon" aria-hidden="true"><IconBot size={14} /></span>
-                    <span className="composer-model-thinking-model">{delegateSettings.modelId || "—"}</span>
-                    <span className="composer-model-thinking-dot" aria-hidden="true">·</span>
-                    <span className="composer-model-thinking-level">{delegateSettings.thinkingLevel || "—"}</span>
-                  </span>
-                  {primaryAction === "stop" ? (
-                    <SubagentStopButton delegationId={activeDelegationId} running compact />
-                  ) : (
-                    <ComposerSendButton
-                      tooltip={sendLabel}
-                      ariaLabel={sendLabel}
-                      disabled={sendDisabled}
-                      onClick={sendComposer}
-                    />
-                  )}
-                </div>
-              </div>
-            )}
-          </ComposerShell>
-          {attachError ? (
-            <div className="subagent-transcript-error" role="alert">
-              {attachError}
-            </div>
-          ) : null}
-          {readOnlyComposer || !sendError ? null : (
-            <div className="subagent-transcript-error" role="alert">
-              {sendError}
-            </div>
-          )}
+          <Textarea
+            disabled
+            rows={2}
+            aria-label={readonlyReason}
+            placeholder={readonlyReason}
+            title={readonlyReason}
+          />
+          <div className="subagent-transcript-composer-controls">
+            <span
+              className="subagent-transcript-model-static"
+              aria-label={`${t("chat.model")}: ${delegateSettings.modelId || "—"}. ${t("chat.reasoningLevel")}: ${delegateSettings.thinkingLevel || "—"}`}
+              title={modelLabel || undefined}
+            >
+              <span className="composer-model-thinking-icon" aria-hidden="true"><IconBot size={14} /></span>
+              <span className="composer-model-thinking-model">{delegateSettings.modelId || "—"}</span>
+              <span className="composer-model-thinking-dot" aria-hidden="true">·</span>
+              <span className="composer-model-thinking-level">{delegateSettings.thinkingLevel || "—"}</span>
+            </span>
+          </div>
         </footer>
       </div>
     </DisclosureAnchorContext.Provider>

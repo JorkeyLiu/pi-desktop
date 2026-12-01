@@ -246,7 +246,7 @@ E2E 从工作检出运行，并使用其中已经准备好的宿主开发环境�
 - Plan host/runtime：`pnpm test:e2e` 和 `pnpm test:e2e:plan`。
 - Plan UI：`pnpm test:e2e:plan` 和 `pnpm test:e2e:plan-ui`。
 - host/sidecar 监督、崩溃恢复或重启：`pnpm test:e2e` 和 `pnpm test:e2e:supervision`。
-- 子代理生命周期：`pnpm test:e2e:subagent-lifecycle`（真实 host-core/sidecar/Main 上的程序等待各阶段），以及 `pnpm test:e2e` 和 `pnpm test:e2e:subagents`。
+- 子代理生命周期：`pnpm test:e2e`、`pnpm test:e2e:subagents`，以及父级中止级联的 `node scripts/e2e-subagent-parent-error.mjs`（真实 host-core/sidecar/Main）；程序等待、引导与续接各阶段由 `packages/agent-runtime/src/runtime.test.ts` 与 `packages/agent-runtime/src/subagent-steer.test.ts` 在运行时层覆盖。
 - 导入扩展依赖安装或 registry 边界改动：`pnpm test:e2e:plugin-import-deps`。
 - 受信任扩展或插件扩展改动：`pnpm test:e2e:trusted-extensions`。
 - 会话通信 / Session Orchestrator：`pnpm test:e2e:collaboration`。
@@ -5032,11 +5032,11 @@ eleven-tool-round desktop paths are verified by
   和 `subagent-transcript.test.mjs` + `assistant-turns.test.mjs`（嵌套、
   单一报告打印、记忆、每次 `Task` 调用只接纳一张卡片、链原始标题），加上
   `subagent-topology.test.mjs` 和 `subagent-task-title.test.mjs`（委托检测、
-  结构化结果）。`node scripts/e2e-tool-cards.mjs` 在真实渲染器中渲染并驱动卡片
-  及其同级停止控件，`node scripts/e2e-subagent-dock.mjs` 覆盖 Composer 停靠栏的
-  指标与其会话级操作（只加载构建后的渲染器样式表，不追加源样式分片，因此测到的
-  是用户实际运行的导入顺序）；两者都在当前的详情文案修正前通过，重新验证仍然待
-  办。满
+  结构化结果）。`node scripts/e2e-tool-cards.mjs` 在真实渲染器中渲染并驱动委派卡片，
+  断言其进度指标、每次 `Task` 调用只出一张卡片、且卡片不带停止控件也不可展开；
+  Composer 停靠栏的渲染指标由 `apps/desktop/test/subagent-dock-rendering.test.mjs`
+  固定（只加载构建后的渲染器样式表，不追加源样式分片，因此测到的是用户实际运行的
+  导入顺序），包括它没有任何按 ID 或会话级的停止控件。满
   多提供商扇出和渲染的跨轮旅程仍然是手动的。
 
 #### E2E-SUBAGENT-legacy-turn-limit-frontmatter-is-ignored
@@ -5148,7 +5148,7 @@ eleven-tool-round desktop paths are verified by
 #### E2E-SUBAGENT-recovered-history-after-restart
 
 - **先决条件**：一个使用确定性本地传输的会话：一个委派以 `completed` 结算、一个失败，还有一个在关闭应用时
-  仍在运行；另有一条由用户通道（`source: "user"`）启动的链；以及一个委派数超过 100 的会话用于上限步骤。
+  仍在运行；另有一条以 `toolArgs.source: "user"` 持久化的历史链行（旧版用户通道的行形状）；以及一个委派数超过 100 的会话用于上限步骤。
   重启后转录仍保留全部 `Task` 行，且没有预设任何新的提供商请求。
 - **步骤**：
   1. 在一个委派仍在工作时关闭应用，重启后打开同一会话。
@@ -5157,7 +5157,7 @@ eleven-tool-round desktop paths are verified by
      本会话从未有过的 id 调用。
   4. 发送一轮普通父级对话，并把转录与重启前取得的副本比较。
   5. 发送一轮，把仍在运行的恢复 id 作为 `Task.resume` 传入。
-  6. 恢复的运行结算后再调用 `TaskList`，并检查用户通道续跑的记录。
+  6. 恢复的运行结算后再调用 `TaskList`，并检查那条历史 `source: "user"` 记录如何呈现。
   7. 在委派数超过 100 的会话上重复步骤 1 与 2。
 - **预期**：重启后 `TaskList` 列出本会话真正跑过的委派，每个委派一行，且都带 `recovered: true`；心跳措辞写明
   这里没有为它运行任何执行，因此没有任何一行声称是实时运行，仍在运行的那条读作 `interrupted` 而不是
@@ -5168,7 +5168,7 @@ eleven-tool-round desktop paths are verified by
   恢复条目是只读的，因此没有报告被再次交付、没有凭据被消费、也没有委派被标记为已交付。步骤 5 通过既有的
   `Task(resume)` 路径在这条被中断的链上启动新运行 —— 这是它唯一的续跑方式 —— 没有这次调用，它永远不会
   有任何幻影执行。步骤 6 把恢复后的运行作为普通实时记录（不带 `recovered` 标记）列在仍为恢复状态的历史
-  旁边，而用户通道续跑既不出现在父级列表里，也不进入等待。步骤 7 最多列出最新的 100 个委派；更早的只是
+  旁边，而那条历史 `source: "user"` 行只是一条记录：它不出现在父级的实时列表里，也不进入任何等待。步骤 7 最多列出最新的 100 个委派；更早的只是
   不被列出，也不会因为落到这个上限之外而改变任何 id 的回答。
 - **链接规格**：`03-runtime/02-agent-runtime.md` §5f、
   `03-runtime/04-data-storage.md` §4.7a/§4.7b、ADR 0089、ADR 0279、ADR 0335

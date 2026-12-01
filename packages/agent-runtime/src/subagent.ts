@@ -235,17 +235,6 @@ export type SubagentRunOptions = {
   initialMessages?: AgentMessage[];
 
   /**
-   * Image blocks this run's opening user turn carries.
-   *
-   * Only a direct user continuation sets them: the user's own input may be
-   * images only, and the parent's `Task` brief never carries attachments. The
-   * bytes are inlined regardless of what the child model's capability
-   * metadata claims — the delegate's real endpoint is the authority, and a
-   * refusal must surface as a provider error, not a silent text-only turn.
-   */
-  initialImages?: ImageContent[];
-
-  /**
    * Self-handoff trigger for this run (`AppSettings.subagentSelfHandoff`).
    * Absent or `off` attaches no handoff tool and changes nothing about the
    * run; every other kind adds one runtime-owned tool and one transient
@@ -496,7 +485,7 @@ export class SubagentRun {
     try {
       const initialTaskMessage: AgentMessage = {
         role: "user",
-        content: this.initialTaskContent(),
+        content: this.opts.task,
         timestamp: Date.now(),
       };
       const agentState = this.agent.state;
@@ -621,25 +610,6 @@ export class SubagentRun {
 
   private modelBinding() {
     return this.bindingFor(this.provider, this.thinkingLevel);
-  }
-
-  /**
-   * The opening user turn's content.
-   *
-   * A text-only input stays a plain string, exactly as before images existed.
-   * With images it becomes a block list: the text block first (omitted when the
-   * input was images only, because providers reject an empty text block), then
-   * one image block per attachment. The bytes travel to whatever endpoint this
-   * run is bound to; nothing here consults a capability label.
-   */
-  private initialTaskContent(): UserMessage["content"] {
-    const images = this.opts.initialImages ?? [];
-    if (images.length === 0) return this.opts.task;
-    const text = this.opts.task.trim() ? this.opts.task : "";
-    return [
-      ...(text ? [{ type: "text" as const, text }] : []),
-      ...images,
-    ];
   }
 
   /** True once `run()` settled; steering afterwards must be rejected, not queued. */

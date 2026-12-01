@@ -311,22 +311,6 @@ describe("TaskSteer ownership", () => {
     }
   });
 
-  it("rejects user-controlled runs", async () => {
-    const runtime = createRuntime();
-    try {
-      const delegationId = await startRunning(runtime);
-      (runtime as any).delegations.get(delegationId).userOrigin = true;
-      const receipt = await tool(runtime, "TaskSteer").execute("steer-1", {
-        delegationId,
-        message: "from the model",
-      });
-      expect(errorText(receipt)).toContain("user-controlled");
-      expect(subagentRuns.steered).toHaveLength(0);
-    } finally {
-      await runtime.dispose();
-    }
-  });
-
   it("rejects settled and stopping delegations with resume guidance", async () => {
     const runtime = createRuntime();
     try {
@@ -482,14 +466,6 @@ describe("TaskSteer coded rejections", () => {
     expect(
       codeOf(() =>
         validateModelSteer({ kind: "delegate", delegationId: "d-9" }, lookup, {
-          delegationId: "d-1",
-          message: "hi",
-        }),
-      ),
-    ).toBe("DELEGATION_NOT_OWNED");
-    expect(
-      codeOf(() =>
-        validateModelSteer({ kind: "parent" }, () => ({ ...live, userOrigin: true }), {
           delegationId: "d-1",
           message: "hi",
         }),

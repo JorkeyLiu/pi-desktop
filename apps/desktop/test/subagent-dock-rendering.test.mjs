@@ -4,9 +4,7 @@
  *
  * The dock is rendered from its real module against the real store, so the
  * collapsed summary, the row content, the localized figures and the action
- * gating are checked as the renderer produces them. Whether the composer still
- * mounts the todo dock, and how the controls behave when clicked, are proved in
- * a browser by `scripts/e2e-subagent-dock.mjs`.
+ * gating are checked as the renderer produces them.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -142,8 +140,8 @@ test("the dock lists every running child with the original title, in one collaps
     assert.match(html, />explorer</);
     assert.match(html, />auditor</);
     assert.match(plain(html), /Running · 30s/);
-    // The row's own stop control is the shared one, named per child.
-    assert.match(html, /aria-label="Stop explorer"/);
+    // No user-side stop control: the dock reports the child, it never stops it.
+    assert.doesNotMatch(html, /aria-label="Stop/);
     // A long brief is never promoted to a title.
     assert.doesNotMatch(html, /a long brief/);
     assertNoNestedButtons(html);
@@ -168,32 +166,33 @@ test("no running child renders nothing at all", async () => {
 });
 
 
-test("the header is one disclosure and offers no dock-wide stop", async () => {
+test("the header is one disclosure and the dock offers no stop control", async () => {
   const { server, useAppStore, render } = await setup();
   try {
     seed(useAppStore, {});
     const html = render();
     const header = html.match(/<div class="subagent-dock-header">[\s\S]*?<\/div>/)?.[0] ?? "";
     assert.ok(header);
-    // The disclosure is the header's only control: stopping is per child, in
-    // the row of the child it stops.
+    // The disclosure is the header's only control: the dock has no stop action
+    // of its own and no per-row control either — stopping a child belongs to
+    // the parent model's `TaskStop`.
     assert.equal(buttons(header).length, 1, "the header holds the disclosure only");
     assert.match(header, /class="[^"]*subagent-dock-toggle[^"]*"[^>]*aria-expanded="false"/);
     assert.doesNotMatch(html, /Stop all subagents/);
     assert.doesNotMatch(header, /stop-btn/);
-    // The disclosure never wraps the row's stop controls either.
+    // The disclosure never wraps a control of its own.
     const toggleMarkup =
       html.match(/<button[^>]*subagent-dock-toggle[^>]*>[\s\S]*?<\/button>/)?.[0] ?? "";
     assert.notEqual(toggleMarkup, "");
     assert.equal(buttons(toggleMarkup).length, 1);
-    // Only the two rows carry stop actions, one each.
-    assert.equal((html.match(/class="stop-btn"/g) ?? []).length, 2);
+    // No row carries a stop action: the dock is a read-only status surface.
+    assert.doesNotMatch(html, /class="stop-btn"/);
   } finally {
     await server.close();
   }
 });
 
-test("the whole row body is the open control and the stop control is its sibling", async () => {
+test("the whole row body is the row's one control", async () => {
   const { server, useAppStore, render } = await setup();
   try {
     seed(useAppStore, {});
@@ -201,7 +200,7 @@ test("the whole row body is the open control and the stop control is its sibling
     const firstRow = html.match(/<div class="subagent-dock-row"[\s\S]*?<\/div>/)?.[0] ?? "";
     assert.notEqual(firstRow, "");
     const rowButtons = buttons(firstRow);
-    assert.equal(rowButtons.length, 2, "one row action plus one stop action");
+    assert.equal(rowButtons.length, 1, "the row holds its open action only");
     assert.match(rowButtons[0], /class="[^"]*subagent-dock-row-main[^"]*"/);
     assert.equal(rowButtons[0].includes("disabled"), false);
     assert.match(firstRow, /role="listitem"/);
@@ -442,7 +441,8 @@ test("a child whose handle has not landed lists as creating with its actions dis
     const html = render();
     assert.match(html, /Starting subagent…/);
     assert.match(html, />explorer</);
-    // No delegation id yet: neither action can target it.
+    // No delegation id yet: the row cannot open, and it has no stop control
+    // even once it can.
     assert.doesNotMatch(html, /class="stop-btn"/);
     assert.match(
       html,
@@ -483,9 +483,9 @@ test("the dock keeps the todo dock's disclosure contract in the stylesheet", asy
     css,
     /\.subagent-dock\.is-expanded \.subagent-dock-list\s*\{[\s\S]*?max-height:[\s\S]*?overflow-y:\s*auto;[\s\S]*?overscroll-behavior:\s*contain;/,
   );
-  // The row action fills the row and the stop control keeps its own box. The
-  // action is qualified by its own row, so the shared button rules that load
-  // after this partial cannot repaint its geometry or its fill.
+  // The row action fills the row and owns its own geometry. The action is
+  // qualified by its own row, so the shared button rules that load after this
+  // partial cannot repaint its box or its fill.
   assert.match(
     css,
     /\.subagent-dock-row > \.subagent-dock-row-main \{[^}]*flex: 1 1 auto;/,
@@ -502,7 +502,7 @@ test("the dock keeps the todo dock's disclosure contract in the stylesheet", asy
   // The header is its own surface: the expanded rows start below a deliberate
   // gap, so the header's hover fill never touches the first row's tile.
   assert.match(css, /\.subagent-dock-list \{[^}]*padding: 8px 10px 10px;/);
-  // The header is the disclosure and nothing else: no reserved stop slot.
+  // The header is the disclosure and nothing else: no reserved action slot.
   assert.doesNotMatch(css, /\.subagent-dock-header\s*\{[\s\S]{0,120}?padding-right:\s*6px;/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.subagent-dock-content/);
 });
@@ -531,7 +531,7 @@ test("the whole row paints the hover and keyboard focus surface, not the inner b
   assert.match(resting, /background:\s*var\(--ds-tile\);/, `the resting row paints the quiet tile (got "${resting}")`);
   assert.doesNotMatch(resting, /--ds-accent/, "the resting row must not be tinted by the accent");
   // Hovering the row's open action lights the row itself, so one fill covers the
-  // symbol on the left, the whole body and the gap the stop control sits in.
+  // symbol on the left across the whole row body.
   const hoverSelector = ".subagent-dock-row:has(.subagent-dock-row-main:hover:not(:disabled))";
   const hover = blocksFor(css, hoverSelector);
   assert.equal(hover.length, 1, "the open action's hover fill is not moved out to the row");
@@ -542,16 +542,15 @@ test("the whole row paints the hover and keyboard focus surface, not the inner b
   const focus = blocksFor(css, focusSelector);
   assert.equal(focus.length, 1, "keyboard focus on the open action does not light the row");
   assert.match(focus[0], rowFill, `the focused row paints the row fill (got "${focus[0]}")`);
-  // The stop control is in neither selector: pointing at or focusing Stop never
-  // lights the row, and the row never wakes on a bare pointer over it.
-  assert.doesNotMatch(hover[0] + focus[0], /stop-btn/);
+  // No stop-control selector can light the row: nothing outside the open action
+  // repaints it.
   assert.equal(
     blocksFor(css, ".subagent-dock-row:hover").length,
     0,
     "the row must not light up for any pointer over it, only for its open action",
   );
   // The button inside stays transparent in every state, so no second rectangle is
-  // painted: the row's own fill is the only surface, including behind the stop.
+  // painted: the row's own fill is the only surface behind it.
   const main = blocksFor(css, ".subagent-dock-row > .subagent-dock-row-main");
   assert.equal(main.length, 1);
   assert.match(main[0], /background: transparent;/);
@@ -578,8 +577,10 @@ test("the whole row paints the hover and keyboard focus surface, not the inner b
     ),
     /outline:\s*2px solid/,
   );
+  // The shared Stop control keeps its own hover for the surfaces that still
+  // mount it; the dock is not one of them.
   const stopHover = blocksFor(css, ".stop-btn:hover");
-  assert.equal(stopHover.length, 1, "the stop control keeps its own hover");
+  assert.equal(stopHover.length, 1, "the shared stop control keeps its own hover");
   assert.match(stopHover[0], /^background:/);
   // The row owns the fill transition, and reduced motion drops it.
   assert.match(blocksFor(css, ".subagent-dock-row")[0] ?? "", /transition: background-color/);

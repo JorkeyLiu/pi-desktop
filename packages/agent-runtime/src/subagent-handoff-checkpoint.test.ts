@@ -624,7 +624,6 @@ function startResumedRun(options: {
   replay: AgentMessage[];
   directives: AgentMessage[];
   task: string;
-  initialImages?: unknown[];
   handoffGenerationBase?: number;
   onHandoffInstalled?: (installed: InstalledSubagentHandoff) => Promise<void>;
   selfHandoff?: { kind: "tool-calls"; value: number };
@@ -644,7 +643,6 @@ function startResumedRun(options: {
     selfHandoff: options.selfHandoff ?? { kind: "tool-calls", value: 1 },
     initialMessages: options.replay,
     handoffDirectives: options.directives,
-    ...(options.initialImages ? { initialImages: options.initialImages as never } : {}),
     ...(options.handoffGenerationBase !== undefined
       ? { handoffGenerationBase: options.handoffGenerationBase }
       : {}),

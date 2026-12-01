@@ -192,6 +192,7 @@ import {
 import { PathMutex } from "./path-lock.js";
 import { DelegationChainRegistry } from "./delegation-chain.js";
 import {
+  isUserOriginTaskRow,
   rebuildChainsFromTranscript,
   type DelegationChain,
 } from "./delegation-history.js";
@@ -247,12 +248,10 @@ import { createThinkingPhaseTracker } from "./thinking-phase.js";
 import { GenerationThroughputSampler } from "./generation-throughput.js";
 import {
   applyDelegationActivity,
-  applyValidatedSteer,
   finalizeWaitResult,
   listDelegationRecords,
   settleDelegationRecord,
   stopSubagentRecords,
-  validateSubagentSteer,
 } from "./subagent-control.js";
 import {
   mergeDelegationViews,
@@ -268,15 +267,7 @@ import {
   seedResumedDelegateContext,
   type ResumeModelContext,
 } from "./subagent-resume.js";
-import {
-  buildContinueSpawnEmissions,
-  delegateNeedsWorktree,
-  isUserContinueTaskRow,
-  mapContinueSpawnError,
-  prepareSubagentContinue,
-  resolveContinueSpawnTarget,
-   scopeDelegateTools,
- } from "./subagent-continue.js";
+import { delegateNeedsWorktree, scopeDelegateTools } from "./subagent-scope.js";
  import {
    applyModelSteer,
    isCodedSteerError,
@@ -659,14 +650,11 @@ export type DelegationRecord = {
   /** Accepted child-steer message ids: a retried id is already applied. */
   steeredMessageIds?: Set<string>;
   /**
-   * Live parent turn that receives this run's report, captured once at spawn.
-   * Absent when the run is independent — started or continued while the parent
-   * turn was between turns — and therefore never wakes, joins, or bills a
-   * parent turn. The user's intervention does not change this relation.
+   * Live parent turn that receives this run's report, captured once at spawn
+   * from the turn whose `Task` call started it. A run never wakes, joins, or
+   * bills any other turn.
    */
   parentTurnId?: string;
-  /** True when the user asked for this run directly (`source: "user"`). */
-  userOrigin?: boolean;
 };
 
 
@@ -1841,23 +1829,6 @@ export class DesktopAgentRuntime {
   /** Row ids already in `transcriptHistory` from live delegate events, so a
    * retried stream appends once. */
   private readonly appendedDelegationRowIds = new Set<string>();
-  /** User-origin continuation idempotency: caller messageId -> new run id. */
-  private readonly continuedSubagentIds = new Map<string, string>();
-  /** Origin claimed by `continueSubagent`, keyed by its `Task(resume)` call.
-   * Presence marks a direct user continuation; `parentTurnId` names the live
-   * parent turn it reports back to (absent between turns), and `rowTurnId` is
-   * the transcript attribution the run's rows carry — minted locally when no
-   * turn is open, never a durable parent turn reservation. */
-  private readonly continueOriginByToolCall = new Map<
-    string,
-    { parentTurnId?: string; rowTurnId: string }
-  >();
-  /**
-   * Image blocks claimed by `continueSubagent`, keyed by its `Task(resume)`
-   * call. The bytes never travel through tool arguments or a tool result, so
-   * the model-visible and persisted forms stay refs only.
-   */
-  private readonly continueImagesByToolCall = new Map<string, ImageContent[]>();
   /** Name and arguments of a delegate's in-flight call: `tool_end` carries the
    * result only, and the row a resume replays needs both. */
   private readonly delegateToolCalls = new Map<
@@ -3199,10 +3170,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       // report, and replaying a delegate's messages would both contradict that
       // and reintroduce the context cost delegation exists to avoid.
       if (m.parentToolCallId) continue;
-      // A user-origin continuation marker is ledger, not a parent call: the
-      // parent never issued this `Task`, so its model context must not see
-      // it. Chain replay still finds it through the chain's tool call ids.
-      if (isUserContinueTaskRow(m)) continue;
+      // A user-origin continuation marker written by an earlier app version is
+      // ledger, not a parent call: the parent never issued this `Task`, so its
+      // model context must not see it. Chain replay still finds it through the
+      // chain's tool call ids.
+      if (isUserOriginTaskRow(m)) continue;
       const timestamp = Date.parse(m.createdAt) || Date.now();
       if (m.role === "system" && m.modelSystem) {
         toolCarrier = undefined;
@@ -4634,12 +4606,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             `Resuming a subagent cannot change its model. Omit \`model\` to continue ${resume}, or start a new delegation to pick a different model.`,
           );
         }
-        // A user continuation may be images only. Its claim was placed by the
-        // same tool call id just before this spawn, so an empty brief is legal
-        // exactly when that claim carries an image; a model-issued Task still
-        // needs words.
-        const claimedInputImages = this.continueImagesByToolCall.get(toolCallId);
-        if (!task && !claimedInputImages?.length) {
+        if (!task) {
           return this.subagentToolError(
             toolCallId,
             `Delegating to ${definition.name} needs a non-empty \`task\` brief.`,
@@ -4729,15 +4696,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               this.resumeModelContext(),
             )
           : undefined;
-        // A direct continuation (`continueSubagent`) starts the chain's next run
-        // from outside the parent turn: it claims its origin before spawning, so
-        // an ended, cancelled, or errored parent turn is history for it, never a
-        // refusal. A parent-issued `Task(resume)` still needs its live turn.
-        const independentContinuation = this.continueOriginByToolCall.has(toolCallId);
+        // A spawn belongs to the parent turn that issued it: if that turn was
+        // cancelled, errored, or replaced while authorization yielded, the
+        // spawn is refused rather than started under a turn that is gone.
         if (
           this.disposed ||
-          (!independentContinuation &&
-            (this.runCancelled || this.turnHadError || resumeEpoch !== this.turnEpoch))
+          this.runCancelled ||
+          this.turnHadError ||
+          resumeEpoch !== this.turnEpoch
         ) {
           return this.subagentToolError(toolCallId, "The parent turn ended before delegation could resume.");
         }
@@ -4863,17 +4829,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           ...(providerKey ? { latestModelKey: providerKey } : {}),
           resumedFrom: resumedChain,
         });
-        // A direct user continuation claims its origin before spawning, so the
-        // record is tagged at creation — a fast settle cannot beat the claim.
-        const claimed = this.continueOriginByToolCall.get(toolCallId);
-        if (claimed) this.continueOriginByToolCall.delete(toolCallId);
-        // Rows this run writes are attributed to its claimed transcript turn,
-        // or the live parent turn that issued this `Task` call.
-        const rowTurnId = claimed?.rowTurnId ?? this.turnId;
-        // Same claim discipline for the continuation's own images: read once per
-        // spawn, so a stale entry can never attach to a later run.
-        const claimedImages = this.continueImagesByToolCall.get(toolCallId);
-        if (claimedImages) this.continueImagesByToolCall.delete(toolCallId);
+        // Rows this run writes are attributed to the live parent turn that
+        // issued this `Task` call.
+        const rowTurnId = this.turnId;
         const record: DelegationRecord = {
           delegationId,
           parentToolCallId: toolCallId,
@@ -4894,12 +4852,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           lastPhase: "waiting-model",
           startedEpoch: this.turnEpoch,
           reportDelivered: false,
-          // A parent `Task` reports to the turn running it; a direct user
-          // continuation reports to the turn the user intervened in only when
-          // that turn is still live. Between turns the run is independent and
-          // never wakes a parent.
-          parentTurnId: claimed ? claimed.parentTurnId : this.turnId,
-          ...(claimed ? { userOrigin: true } : {}),
+          // The run reports to the turn whose `Task` call started it.
+          parentTurnId: this.turnId,
           delegateSessionId: chain.delegateSessionId,
           ...(worktreeKey ? { worktreeKey } : {}),
           ...(resumedChain ? { resumedFrom: resume } : {}),
@@ -4993,9 +4947,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             onHandoffInstalled: (installed) =>
               this.persistInstalledHandoffCheckpoint(record, chain, installed),
             ...(initialMessages ? { initialMessages } : {}),
-            // A user continuation's own images open the new run's turn; the
-            // parent's `Task` brief never carries attachments.
-            ...(claimedImages?.length ? { initialImages: claimedImages } : {}),
           });
         } catch {
           // A constructor/scope failure happens after registry allocation. Make
@@ -5280,8 +5231,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   /**
    * Abort running delegations. `onlyCurrentTurn` limits it to the children
    * attached to the live parent turn, so a parent failure cannot cancel a
-   * run the user intervened in independently; user Stop and dispose pass no
-   * filter because they mean every child.
+   * run an earlier turn started; user Stop and dispose pass no filter because
+   * they mean every child.
    */
   private abortRunningDelegations(
     parentErrorInterrupted = false,
@@ -5309,8 +5260,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * `TaskWait`. A delegate that finished in a few hundred milliseconds is
    * "done and unpublished", not "unfinished"; keying the idle resume on
    * running delegates alone dropped such reports (#226). Stopped and aborted
-   * runs are not auto-delivered. Independent runs never pend here: their
-   * reports belong to their own history, not the parent's context.
+   * runs are not auto-delivered. A run started by an earlier turn never pends
+   * here: its report belongs to that turn's history, not this context.
    */
   private pendingCurrentTurnDelegations(): DelegationRecord[] {
     return [...this.delegations.values()].filter(
@@ -5328,8 +5279,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * that maps a query to runs, so the outer `TaskWait` snapshot and the
    * inner wait always name the same targets. Explicit ids resolve through
    * the live registry whichever turn or input started the run (a settled
-   * report stays a cheap re-read by id); an id-less query keeps the
-   * current-turn pending set, so independent runs never leak into the
+   * current-turn pending set, so another turn's runs never leak into the
    * default wait or the idle auto-resume.
    */
   private recordsForProgramWait(query: { ids?: readonly string[] }): DelegationRecord[] {
@@ -5344,8 +5294,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
 
   private abortDelegationsFromPreviousTurns(): void {
     for (const record of this.runningDelegations()) {
-      // A run with no live parent turn is independent: new parent work must
-      // never silently abort the user's own followup.
+      // A run with no recorded parent turn cannot report anywhere; leave it
+      // rather than aborting work this turn never owned.
       if (record.parentTurnId === undefined) continue;
       if (record.parentTurnId !== this.turnId) record.abort();
     }
@@ -5354,7 +5304,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   /**
    * Parent fatal error: abort the children attached to this turn so the
    * session can go idle and Continue is not rejected as `AGENT_BUSY` (D352).
-   * Independent runs survive — a parent failure is not their failure.
+   * Runs an earlier turn left behind survive — a parent failure is not their
+   * failure.
    */
   private terminateParentTurn(): void {
     this.turnHadError = true;
@@ -5789,222 +5740,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     };
   }
 
-  /** Shared cancellation path for TaskStop and explicit desktop controls. */
+  /** Shared cancellation path for `TaskStop`. */
   async stopSubagents(ids: string[] = []) {
     return stopSubagentRecords([...this.delegations.values()], ids);
-  }
-
-  /**
-   * Steer one live delegate with user text — a direct intervention in the
-   * child's own conversation, independent of the parent turn the caller last
-   * saw. `expectedParentTurnId` is informational, never a gate: the input
-   * enters only the child's context, never the parent's, and never changes who
-   * the run reports to. Images reach the child's endpoint as blocks; no
-   * capability label gates them, and a refusal surfaces as a provider error
-   * rather than a text-only turn the user did not ask for.
-   */
-  steerSubagent(request: {
-    delegationId: string;
-    /** The turn the caller saw; informational only. */
-    expectedParentTurnId?: string;
-    text: string;
-    /** Image blocks for the child's own endpoint; this call carries no refs. */
-    images?: ImageContent[];
-    /** Durable refs the echoed child row keeps (the renderer's transcript). */
-    attachments?: MessageAttachment[];
-    messageId?: string;
-  }): { accepted: true; delegationId: string; turnId?: string } {
-    const delegationId =
-      typeof request.delegationId === "string" ? request.delegationId.trim() : "";
-    const record = delegationId ? this.delegations.get(delegationId) : undefined;
-    // The echo belongs to the run's own transcript turn: the live parent turn
-    // it reports to, or the turn it was started in when independent.
-    const ownerTurnId = record?.parentTurnId ?? record?.taskTurnId;
-    const validated = validateSubagentSteer(
-      record
-        ? {
-            delegationId: record.delegationId,
-            parentToolCallId: record.parentToolCallId,
-            agentName: record.agentName,
-            status: record.status,
-            stopRequested: record.stopRequested,
-            settled: record.run?.isSettled?.() === true,
-            hasLiveLoop: typeof record.run?.steer === "function",
-          }
-        : undefined,
-      {
-        delegationId: request.delegationId,
-        text: request.text,
-        messageId: request.messageId,
-        ...(request.images?.length ? { images: request.images } : {}),
-        ...(request.attachments?.length ? { attachments: request.attachments } : {}),
-      },
-      record ? (record.steeredMessageIds ??= new Set()) : undefined,
-    );
-    if (validated.outcome === "already-applied") {
-      return {
-        accepted: true as const,
-        delegationId: validated.delegationId,
-        ...(ownerTurnId ? { turnId: ownerTurnId } : {}),
-      };
-    }
-    // The echo is emitted only on the accepted path, exactly once per id.
-    const target = record!;
-    applyValidatedSteer(validated, {
-      sessionId: this.sessionId,
-      ...(ownerTurnId ? { ownerTurnId } : {}),
-      parentToolCallId: target.parentToolCallId,
-      agentName: target.agentName,
-      steerLoop: (text, images, rowId) => target.run!.steer(text, images, rowId),
-      markSteered: (id) => {
-        (target.steeredMessageIds as Set<string>).add(id);
-      },
-      appendRow: (envelope, message) => this.appendDelegationRow(target, envelope, message),
-      emit: (envelope) => this.onEvent(envelope),
-    });
-    return {
-      accepted: true as const,
-      delegationId: validated.delegationId,
-      ...(ownerTurnId ? { turnId: ownerTurnId } : {}),
-    };
-  }
-
-  /**
-   * Continue one settled delegate as a new run of the same chain, authorized
-   * directly by the user. The run is an ordinary child of the session:
-   * `Task(resume)` spawning is reused, and only its report destination differs
-   * — the live parent turn if one is open, otherwise none, so an ended parent
-   * is never woken, restarted, or billed. No durable turn is begun here.
-   */
-  async continueSubagent(request: {
-    delegationId: string;
-    /** The turn the caller saw; informational only. */
-    expectedParentTurnId?: string;
-    text: string;
-    /**
-     * Image blocks for the continued run's opening turn. Claimed internally by
-     * `toolCallId`, so they never appear in tool arguments or a tool result.
-     */
-    images?: ImageContent[];
-    /** Durable refs the echoed child row keeps for the transcript. */
-    attachments?: MessageAttachment[];
-    messageId?: string;
-  }): Promise<{
-    accepted: true;
-    delegationId: string;
-    /** Transcript turn the new run's rows carry; informational attribution. */
-    turnId?: string;
-  }> {
-    const prepared = prepareSubagentContinue(
-      {
-        delegationId: request.delegationId,
-        text: request.text,
-        messageId: request.messageId,
-        expectedParentTurnId: request.expectedParentTurnId,
-        ...(request.images?.length ? { images: request.images } : {}),
-        ...(request.attachments?.length ? { attachments: request.attachments } : {}),
-      },
-      {
-        turnId: this.turnId,
-        disposed: this.disposed,
-        runCancelled: this.runCancelled,
-        turnHadError: this.turnHadError,
-        isRunning: this.getStatus().isRunning,
-        lookupChain: (id) => this.delegationChains.lookup(id),
-        runningDelegationIds: this.runningDelegationIds(),
-        seenContinuations: this.continuedSubagentIds,
-      },
-    );
-    if (prepared.outcome === "already-applied") {
-      const prior = this.delegations.get(prepared.newDelegationId);
-      const turnId = prior?.taskTurnId ?? this.turnId;
-      // A retry of an already-applied continuation reports the identity the
-      // original acceptance produced; nothing about it revives or
-      // re-authorizes the run.
-      return {
-        accepted: true as const,
-        delegationId: prepared.newDelegationId,
-        ...(turnId ? { turnId } : {}),
-      };
-    }
-    const { validated, parentTurnId } = prepared;
-    const { definition, taskTool } = resolveContinueSpawnTarget({
-      definitions: this.subagents,
-      nameOf: (candidate) => candidate.name,
-      agentName: validated.chain.agentName,
-      taskTool: this.toolCatalog.get(SUBAGENT_TOOL_NAME),
-    });
-    // The run's rows are attributed to the live parent turn when it reports
-    // there, else to a locally minted transcript turn. Neither reserves a
-    // durable turn nor changes the session's parent turn state.
-    const rowTurnId = parentTurnId ?? randomUUID();
-    // Claim origin before spawning: the spawn reads and consumes the claim
-    // when it creates the record, so a fast settle is tagged in time.
-    this.continueOriginByToolCall.set(validated.toolCallId, {
-      ...(parentTurnId ? { parentTurnId } : {}),
-      rowTurnId,
-    });
-    // The continuation's images ride the same claim: the spawn reads them by
-    // tool call id, so no byte enters tool arguments or the tool result.
-    if (validated.images.length) {
-      this.continueImagesByToolCall.set(validated.toolCallId, validated.images);
-    }
-    let outcome: unknown;
-    try {
-      outcome = await taskTool.execute(validated.toolCallId, {
-        agent: definition.name,
-        task: validated.text,
-        resume: validated.delegationId,
-      });
-    } catch (error) {
-      this.continueOriginByToolCall.delete(validated.toolCallId);
-      this.continueImagesByToolCall.delete(validated.toolCallId);
-      throw error;
-    }
-    const details = (outcome as { details?: Record<string, unknown> })?.details;
-    const newDelegationId =
-      details && typeof details.delegationId === "string"
-        ? (details.delegationId as string)
-        : "";
-    if (!newDelegationId) {
-      this.continueOriginByToolCall.delete(validated.toolCallId);
-      this.continueImagesByToolCall.delete(validated.toolCallId);
-      const toolError =
-        details && typeof (details as { error?: unknown }).error === "string"
-          ? String((details as { error?: unknown }).error)
-          : "";
-      throw mapContinueSpawnError(toolError || "Delegation could not be continued.");
-    }
-    const record = this.delegations.get(newDelegationId);
-    const spawned = buildContinueSpawnEmissions({
-      sessionId: this.sessionId,
-      turnId: rowTurnId,
-      agentName: definition.name,
-      validated,
-      newDelegationId,
-    });
-    if (record) {
-      record.userOrigin = true;
-      record.taskMessage = spawned.taskMessage;
-    }
-    if (validated.idempotencyKey) {
-      this.continuedSubagentIds.set(validated.idempotencyKey, newDelegationId);
-    }
-    this.transcriptHistory.push(spawned.taskMessage);
-    if (record) {
-      this.appendDelegationRow(record, spawned.appendEnvelope, validated.childMessage);
-    } else {
-      this.transcriptHistory.push(validated.childMessage);
-    }
-    this.onEvent(spawned.markerStart);
-    this.onEvent(spawned.markerEnd);
-    this.onEvent(spawned.followupStart);
-    this.onEvent(spawned.followupEnd);
-    return {
-      accepted: true as const,
-      delegationId: newDelegationId,
-      turnId: rowTurnId,
-    };
   }
 
   /** `TaskStop`: stop running delegations (ADR 0089). */
@@ -6046,7 +5784,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
        description: [
          "Queue one follow-up message into a running subagent you started with Task, for use while it is still running.",
          "The message reaches the child at its next turn boundary without interrupting its current tool batch; the current batch runs to its barrier first. The receipt confirms queueing only, not consumption — check the child's next progress or TaskWait to see what it did with the message.",
-         "Use it only for a delegation in this session that is still running and that you started yourself. It cannot steer a settled or stopping delegation (continue those with Task(resume)), an unknown id, a delegation the user controls, or another agent's run.",
+         "Use it only for a delegation in this session that is still running and that you started yourself. It cannot steer a settled or stopping delegation (continue those with Task(resume)), an unknown id, or another agent's run.",
          "Exactly one target per call: pass the `delegationId` Task returned plus the non-empty `message` to queue. There is no broadcast and no exactly-once promise beyond the runtime's duplicate queueing guard.",
        ].join("\n\n"),
        parameters: Type.Object({
@@ -6100,7 +5838,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
        stopRequested: record.stopRequested,
        settled: record.run?.isSettled?.() === true,
        hasLiveLoop: typeof record.run?.steer === "function",
-       ...(record.userOrigin ? { userOrigin: true as const } : {}),
      };
    }
 
@@ -8973,15 +8710,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
                 endedAt,
                 ...(toolUsage ? { toolUsage } : {}),
               });
-              // A user-origin marker stays a marker: the snapshot rebuilds
-              // from the live tool call, which never carried `source: "user"`.
-              record.taskMessage = record.userOrigin
-                ? {
-                    ...snapshot,
-                    toolArgs: { ...(snapshot.toolArgs as Record<string, unknown> | undefined), source: "user" },
-                    steering: true,
-                  }
-                : snapshot;
+              record.taskMessage = snapshot;
               // A fast delegate may settle before its Task tool_end arrives.
               this.publishDelegationSettlement(record);
             }

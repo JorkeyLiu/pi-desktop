@@ -12,9 +12,10 @@
   `03-runtime/02-agent-runtime.md` Task tooling ·
   `03-runtime/03-tools-and-permissions.md` delegation tool scope ·
   `04-ux/08-component-spec.md` delegation rows
-- Supersedes: nothing. The user steer channel (`agent.steerSubagent`,
-  transcript-tab sidecar path) is unchanged; this ADR adds the parent
-  model's own channel beside it.
+- Supersedes: nothing. At the time of this decision the user steer channel
+  (`agent.steerSubagent`, transcript-tab sidecar path) existed beside this
+  one; it was removed afterwards, leaving `TaskSteer` the only steer
+  surface (see Update).
 
 ## Context
 
@@ -47,11 +48,12 @@ to end as follows:
   as `Task` / `TaskWait` / `TaskList` / `TaskStop`), parent-model only,
   current-runtime only, live-only. The lookup searches only this session's
   own registry: unknown, settled, stopping, loop-less, delegate-called, or
-  user-controlled (`userOrigin`) targets fail with a coded tool error and
-  no side effect. `expectedTurnId` is never consulted; a delegate's call
-  is classified by its tool-call ownership and is never authorized, and
-  the inherit-deny list keeps `TaskSteer` out of every delegate catalog so
-  nested steering stays impossible by construction.
+  user-owned target (`userOrigin` at the time; the flag itself no longer
+  exists, see Update) fails with a coded tool error and no side effect.
+  `expectedTurnId` is never consulted; a delegate's call is classified by
+  its tool-call ownership and is never authorized, and the inherit-deny
+  list keeps `TaskSteer` out of every delegate catalog so nested steering
+  stays impossible by construction.
 - **Receipt confirms queueing, never consumption.** A successful call
   returns `status: "queued"`, `delivery: "next_turn"`, `source: "model"`:
   the message reaches the child at its next turn boundary without
@@ -79,3 +81,22 @@ to end as follows:
   agent-runtime ownership untouched), no persisted format, and no plugin
   or protocol contract beyond the new tool declaration that old readers
   never see.
+
+## Update: user-direct child control removed
+
+The user-side steer, continue, and stop channels for one child
+(`agent.steerSubagent`, `agent.continueSubagent`, and `agent.stopSubagents`)
+were removed after this ADR landed. That changes the surrounding facts, not
+the decision above:
+
+- `TaskSteer` is now the only steer surface. There is no second user
+  channel to authorize, so the `userOrigin`-based rejection inside
+  `subagent-steer.ts` no longer exists: every steerable target is one this
+  parent model started, and the live-run check alone decides.
+- The transcript tab is read-only again, so no renderer path calls a child
+  directly. A settled chain continues through `Task(resume)`; a running one
+  is steered through `TaskSteer`; one child is cancelled through
+  `TaskStop` (which still calls the runtime's shared `stopSubagents`
+  kernel). Parent-level abort continues to cascade to the children.
+- The queued row keeps the persisted `user` role and steering table; the
+  model provenance still rides only the tool-result receipt.

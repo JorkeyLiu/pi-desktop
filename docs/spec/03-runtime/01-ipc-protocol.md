@@ -49,7 +49,6 @@ Examples:
 - `pi-desktop/agent/prompt`
 - `pi-desktop/agent/steer`
 - `pi-desktop/agent/stop`
-- `pi-desktop/agent/stop-subagents`
 - `pi-desktop/agent/abort`
 - `pi-desktop/agent/event/message`
 - `pi-desktop/agent/askTool/resolve`
@@ -333,128 +332,18 @@ cancel running tools, or open a second concurrent turn. An idle session returns
 The Host owns the persisted prompt queue. **Send now** uses queue promotion and
 steering into the active turn; it does not call this graceful-stop channel.
 
-### 5.2a stop-subagents
+### 5.2b Per-child control is model-owned
 
-`pi-desktop/agent/stop-subagents` accepts `{ sessionId, delegationIds? }` and
-returns `{ pending: string[] }`. Omitting IDs selects all currently running
-delegates in that session; an explicitly empty or malformed selection is
-rejected. The local Desktop route forwards to `agent.stopSubagents` on the
-existing sidecar runtime and never starts a runtime or prompts the model.
-Native/remote session controls are not exposed by this local route.
+There is no desktop channel that steers, continues, or stops one subagent
+directly. A child's conversation is driven by the parent model's own calls
+inside the agent runtime: `Task` starts it, `TaskSteer` queues a follow-up
+into a running one, `Task(resume)` continues a settled chain, and `TaskStop`
+cancels it. The runtime keeps the cancellation kernel behind `TaskStop`
+(`stopSubagents`), which stops the target child records themselves.
 
-It reuses `TaskStop` cancellation, waiting up to five seconds for termination.
-Unconfirmed IDs are returned in `pending`; their durable status stays running
-until settlement. The parent and unselected delegates remain active. Existing
-terminal Task snapshots carry settlement through the normal persistence and
-renderer event path; no synthetic tool call is added to model history.
-
-### 5.1b Steer a live subagent
-
-`pi-desktop/agent/steerSubagent` accepts `AgentSteerSubagentRequest`:
-
-```ts
-type AgentSteerSubagentRequest = {
-  sessionId: string;
-  /** `delegationId` returned by `Task` for the running delegate. */
-  delegationId: string;
-  /**
-   * The turn the caller saw. Informational only: the live child is the target,
-   * so a stale or ended parent turn never blocks communicating with a child
-   * that is still working.
-   */
-  expectedTurnId?: string;
-  /** The user's text for the child, with optional images. */
-  content: string;
-  attachments?: AgentPromptAttachment[];
-  messageId?: string;
-};
-```
-
-It returns `{ accepted: true, delegationId, turnId? }`. Main no longer gates
-the channel on a parent turn: the request reaches the sidecar whenever the
-session has a live runtime, and the runtime revalidates the target delegation
-after dispatch, so a child that already settled fails there with
-`DELEGATION_NOT_RUNNING` rather than steering the wrong child. This is input,
-not ownership: the child stays an ordinary child (status, `TaskList`,
-`TaskWait`, result history, accounting unchanged). Empty
-content (without an image) fails with `INVALID_ARGUMENT`; payloads are bounded
-(`delegationId` 128 chars, text 20,000 chars). A caller-provided UUID
-`messageId` dedups retries: a repeated id for the same delegation reports
-`already-applied`, so the child executes the steer exactly once and the echo is
-emitted exactly once; anything else mints runtime identity.
-
-The text enters only the named child's conversation through its retained loop
-handle, under the child's existing tools and permission scope. The runtime
-emits the attributed child echo itself (`parentToolCallId` / `agentName`);
-the parent's model-context rebuild skips tagged rows while chain replay keeps
-them, and nested `Task` / `asktool` stay denied. A settled delegate is a
-`DELEGATION_NOT_RUNNING` error naming `Task(resume)`; steering never queues
-onto a dead loop and never starts a runtime or prompts the parent model. This
-is an additive desktop channel; it does not change RACP, the host RPC version,
-or the storage schema.
-
-### 5.1c Continue a settled subagent directly
-
-`pi-desktop/agent/continueSubagent` accepts `AgentContinueSubagentRequest`:
-
-```ts
-type AgentContinueSubagentRequest = {
-  sessionId: string;
-  /** Any `delegationId` on the chain to continue. */
-  delegationId: string;
-  /** The user's followup text for the child. */
-  content: string;
-  /** Renderer-chosen id for idempotent retries (D288-style dedup). */
-  messageId?: string;
-  /** Stale guard naming the turn the caller saw; omitted on the idle path. */
-  expectedTurnId?: string;
-};
-```
-
-It returns `{ accepted: true, delegationId, turnId? }`. `expectedTurnId` is
-informational: a live parent passes its current turn as a stale guard, an idle
-parent omits it, and either way the server starts the chain's next run rather
-than choosing a report owner. The continued run is an ordinary child of the
-session: status, `TaskList` / `TaskWait`, result visibility and accounting are
-unchanged by who sent the text. A live parent that still expects THAT
-chain (the run is undelivered, not stopped/aborted, and its turn is alive)
-keeps its normal turn-local report delivery; a continuation after the parent
-turn ended runs independently and wakes, restarts, or re-prompts no parent —
-the next main execution reads its status/report through the ordinary subagent
-interfaces. A program wake, `any` threshold, or progress checkpoint never
-detaches unfinished delegates. A `TaskWait` wait carries no model timeout
-(`timeoutSeconds`) and no per-call wake override, and the model-facing
-`TaskList` is a snapshot read that never waits at all — legacy timing args in
-older provider tool calls are ignored. The continuation opens no parent turn
-and reserves no durable turn row, so a main prompt is admitted concurrently
-and neither turn cancels or corrupts the other; `AGENT_BUSY` stays reserved for
-a genuinely running main turn. The spawn reuses the `Task(resume)` tool path
-(same model, tools, permissions, worktree, chain budgets, idempotent UUID);
-a still-running chain is `CHAIN_BUSY`, and only a chain whose own `Task` rows
-are gone and cannot be rebuilt is `NOT_RESUMABLE` — `completed`, `failed`,
-`timed_out`, `interrupted`, `stopped`, and `aborted` chains are all continuable
-(ADR 0279 §15). A caller `messageId` dedups retries (`already-applied`);
-post-restart hydration rebuilds history from the transcript with no parent
-provider call. The persisted `Task` marker keeps the real invocation id with
-`toolArgs.resume` plus `toolArgs.source: "user"` and never enters the parent
-model context; the followup persists as an attributed child row. The child's
-own usage stays on its authoritative delegation/task history and a closed
-parent turn is never charged retroactively. Legacy persisted
-`details.delivery` / `details.executionTurnId` fields stay readable and map to
-these same ordinary-child semantics; nothing is rewritten or reset. Only an
-explicit parent `Task(resume)` starts the chain's next run from the parent's
-side.
-
-A continuation accepted after the parent turn ended needs no execution
-identity of its own. Its host-bound `tools.execute` calls carry the retained
-parent `turnId` for transcript attribution, and each call is admitted, dispatched
-and cancelled on `(sessionId, toolCallId)`: plugin and MCP dispatch therefore
-work while the parent turn is ended without opening, reusing, or impersonating
-a durable turn. An ended, stale, or missing turn correlation refuses nothing on
-its own; only an explicit stop of that call identity does, including a stop that
-arrived before the call was dispatched.
-This is an additive desktop channel; it does not change RACP, the host
-RPC version, or the storage schema.
+Parent-level control stays on this surface: `agent/stop` (graceful stop at the
+next turn boundary) and `agent/abort` (abort the turn, which cascades to the
+children it started).
 
 ### 5.3 abort
 

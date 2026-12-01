@@ -1,11 +1,11 @@
 /**
- * TaskSteer: the parent model's own steering channel.
+ * TaskSteer: the parent model's own steering channel, and the only one.
  *
- * The user steers a live child from its transcript tab through
- * `runtime.steerSubagent` (sidecar `agent.steerSubagent`). The parent model
- * had no equivalent: `Task(resume)` refuses a still-running delegation, so a
- * model that spotted a problem mid-run could only misuse `Task(resume)`.
- * `TaskSteer` closes that gap with its own authorization boundary.
+ * `Task(resume)` refuses a still-running delegation, so a model that spotted a
+ * problem mid-run could only misuse `Task(resume)`. `TaskSteer` closes that gap
+ * with its own authorization boundary. A child's conversation is never a
+ * surface the user drives directly: the user reads the transcript, and every
+ * input to the child is produced by the parent model.
  *
  * Rules, in order:
  *
@@ -14,11 +14,10 @@
  *   settled, stopping, or loop-less targets fail with a structured error
  *   and no side effect.
  * - Ownership: only the session's own registry is searched (cross-session
- *   steering is impossible by construction), the caller must be the parent
- *   model rather than a delegate, and user-controlled runs stay out of
- *   reach. A delegate's tool call can never steer its parent, a sibling,
- *   or any other run. `expectedTurnId` is never consulted: turn recency is
- *   not an ownership proof.
+ *   steering is impossible by construction), and the caller must be the
+ *   parent model rather than a delegate. A delegate's tool call can never
+ *   steer its parent, a sibling, or any other run. `expectedTurnId` is never
+ *   consulted: turn recency is not an ownership proof.
  * - Liveness: the existing `validateSubagentSteer` machinery decides
  *   whether the child loop can receive the message; a run that settles in
  *   the race reads as `DELEGATION_NOT_RUNNING`, never as a silent drop.
@@ -53,13 +52,10 @@ export type ModelSteerSource = typeof MODEL_STEER_SOURCE;
 export const MODEL_STEER_DELIVERY = "next_turn" as const;
 
 /**
- * A delegation as the model-steer decision reads it: the live-run facts
- * `validateSubagentSteer` needs, plus who controls the run.
+ * A delegation as the model-steer decision reads it: exactly the live-run
+ * facts `validateSubagentSteer` needs.
  */
-export type ModelSteerRecordState = SteerTargetState & {
-  /** True when the user started or continued this run directly. */
-  userOrigin?: boolean;
-};
+export type ModelSteerRecordState = SteerTargetState;
 
 /**
  * Who issued the `TaskSteer` call. The parent model owns its direct
@@ -117,14 +113,6 @@ export function validateModelSteer(
     throw codedError(
       `Unknown delegation "${delegationId}". Call TaskList to see them.`,
       "DELEGATION_NOT_FOUND",
-    );
-  }
-  if (record.userOrigin) {
-    throw codedError(
-      `Delegation "${delegationId}" is user-controlled; steer it from its own ` +
-        `transcript tab instead. TaskSteer only steers delegations this parent ` +
-        `agent started itself.`,
-      MODEL_STEER_OWNERSHIP_ERROR,
     );
   }
   const message = typeof request.message === "string" ? request.message : "";

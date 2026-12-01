@@ -30,7 +30,6 @@ import { useSubagentTaskTitles } from "../../../lib/subagent-title-provider";
 import { useSubagentChainMetrics } from "../../../lib/subagent-metrics-provider";
 import { delegateAgentName } from "./model";
 import { useSubagentChainKeys } from "../../../lib/subagent-chain-provider";
-import { SubagentStopButton } from "./SubagentStopButton";
 
 /**
  * One `Task` call, as the child's own card in the transcript.
@@ -326,16 +325,6 @@ export function SubagentTaskCard({
           )}
         </span>
       </button>
-      {/* A sibling of the card, never a button inside it: opening the child's
-          transcript and stopping the child it is running are two actions, and
-          stopping one delegation never reaches the card's own click. */}
-      {delegationId ? (
-        <SubagentStopButton
-          delegationId={delegationId}
-          running={running}
-          name={agentName}
-        />
-      ) : null}
     </div>
   );
 }

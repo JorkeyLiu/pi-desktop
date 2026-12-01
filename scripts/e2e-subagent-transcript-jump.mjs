@@ -5,12 +5,14 @@
  *
  * The fixture mounts the production `SubagentTranscriptTab` inside the work
  * panel's own body, so the probe reads the pane's real scrollport, its real
- * composer and the real floating control. The claim is one geometry contract:
- * the control is horizontally centred just above the transcript viewport's
- * bottom edge — always above the composer, at any composer height (empty draft,
- * multi-line draft, staged image) and any panel width — and it still appears on
- * a real upward gesture, returns to the newest row when clicked, and hands the
- * view back to follow mode afterwards.
+ * panel's own body, so the probe reads the pane's real scrollport, its real
+ * read-only footer composer and the real floating control. The claim is one
+ * geometry contract: the control is horizontally centred just above the
+ * transcript viewport's bottom edge — always above the fixed read-only footer,
+ * at any panel width — and it still appears on a real upward gesture, returns
+ * to the newest row when clicked, and hands the view back to follow mode
+ * afterwards. The footer cannot grow, so the same contract holds at every
+ * measured width.
  *
  * The same assertions run against whatever source tree `PI_SUBAGENT_JUMP_ROOT`
  * names, so a pre-fix checkout reports the same claims as failures from its own
@@ -112,8 +114,7 @@ app.whenReady().then(async () => {
   };
   try {
     for (const width of ${JSON.stringify(widths)}) {
-      // A fresh mount per width: the probe grows the composer, so the pane has
-      // to start from the same empty draft every time.
+      // A fresh mount per width keeps both measurements independent.
       await window.loadFile(path.join(__dirname, "index.html"));
       await window.webContents.executeJavaScript("window.addEventListener('error', event => console.error(event.error?.stack ?? event.message)); window.addEventListener('unhandledrejection', event => console.error(event.reason?.stack ?? String(event.reason)));");
       phases[width] = await run(width);

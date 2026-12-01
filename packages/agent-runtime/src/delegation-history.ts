@@ -223,6 +223,20 @@ export function taskObjectiveFromArgs(args: unknown): string {
   return task;
 }
 
+/**
+ * Whether a persisted `Task` row was written by a direct user continuation
+ * (`toolArgs.source === "user"`), not by a parent model `Task` call.
+ *
+ * Such rows only exist in transcripts written by earlier app versions; the
+ * runtime no longer creates them. They are still recognized so historical
+ * transcripts rebuild the parent context without replaying a user-origin
+ * marker as if the model had issued that `Task` call.
+ */
+export function isUserOriginTaskRow(message: UiMessage): boolean {
+  if (message.role !== "tool" || message.toolName !== "Task") return false;
+  const args = message.toolArgs as Record<string, unknown> | undefined;
+  return !!args && args.source === "user" && typeof args.resume === "string";
+}
 
 /**
  * One delivered instruction of a chain, with the persisted row that carried it.

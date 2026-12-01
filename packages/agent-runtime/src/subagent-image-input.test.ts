@@ -265,37 +265,4 @@ describe("subagent image inputs reach the provider body", () => {
       `data:image/png;base64,${PNG_BASE64}`,
     );
   });
-
-  it("opens a continued run with the image the user just attached", async () => {
-    await dataRoot();
-    const provider = textOnlyProvider();
-    const bodies: Array<Record<string, unknown>> = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_input: unknown, init?: RequestInit) => {
-        bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-        return chatStream();
-      }),
-    );
-    const run = new SubagentRun({
-      definition: explorerDefinition,
-      sessionId: "fixture-session",
-      parentToolCallId: "task-3",
-      // An image-only continuation: no text, one picture.
-      task: "",
-      provider,
-      thinkingLevel: "off",
-      systemPrompt: "Inspect",
-      tools: [],
-      onEvent: () => {},
-      initialImages: [{ type: "image", data: PNG_BASE64, mimeType: "image/png" }],
-    });
-    const result = await run.run();
-    expect(result.status).toBe("completed");
-    expect(bodies).toHaveLength(1);
-    const body = JSON.stringify(bodies[0]);
-    expect(body).toContain(`data:image/png;base64,${PNG_BASE64}`);
-    // The image is user input, not an empty text turn.
-    expect(body).not.toContain('"content":[{"type":"text","text":""}]');
-  });
 });

@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "./ui";
 import { IconBot, IconChevronDown, IconChevronUp } from "./icons";
-import { SubagentStopButton } from "../features/chat/transcript/SubagentStopButton";
 import { formatToolDuration } from "../lib/tool-display";
 import {
   dockSubagentDuration,
@@ -185,12 +184,6 @@ function SubagentDockRow({
           </span>
         </span>
       </Button>
-      <SubagentStopButton
-        delegationId={agent.delegationId}
-        running={actionable}
-        name={agent.role || title}
-        compact
-      />
     </div>
   );
 }

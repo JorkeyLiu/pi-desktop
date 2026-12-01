@@ -146,7 +146,7 @@ export function validateSubagentSteer(
 }
 
 /**
- * Shared cancellation for `TaskStop` and explicit desktop controls.
+ * Cancellation path behind `TaskStop`.
  * Mutates only the target records; the caller awaits their completion.
  */
 export async function stopSubagentRecords(

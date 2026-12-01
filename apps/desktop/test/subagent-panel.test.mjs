@@ -114,46 +114,37 @@ test("the delegation tab renders a message list with a child composer", () => {
   assert.match(rowsSource, /className="message-row assistant"/);
   assert.match(rowsSource, /data-message-id=\{unit\.messageId\}/);
   assert.match(rowsSource, /data-message-id=\{message\.id\}/);
-  // The child composer is the shared editor now, not a private textarea: the
-  // panel reuses the main composer's input, box, and draft hook.
-  assert.match(tabSource, /<ComposerShell className="subagent-transcript-shell"/);
-  assert.match(tabSource, /<ComposerInput/);
-  assert.match(tabSource, /useComposerTextDraft\(\)/);
-  assert.doesNotMatch(tabSource, /<Textarea/);
-  assert.doesNotMatch(tabSource, /<Textarea/);
-  assert.match(tabSource, /readonlyReason \?\? t\("panel\.subagentReadOnly"\)/);
-  assert.match(tabSource, /className="subagent-transcript-composer-controls composer-toolbar"/);
+  // The footer is the panel's read-only composer again: a disabled field that
+  // names the driver, and nothing that could steer, continue, or stop the
+  // child from the user side. The parent model owns those moves through its
+  // own Task tools, so this surface states the fact instead of duplicating it.
+  assert.match(
+    tabSource,
+    /<Textarea\s*\n\s*disabled\s*\n\s*rows=\{2\}\s*\n\s*aria-label=\{readonlyReason\}\s*\n\s*placeholder=\{readonlyReason\}\s*\n\s*title=\{readonlyReason\}\s*\n\s*\/>/,
+  );
+  assert.match(tabSource, /const readonlyReason = t\("panel\.subagentReadOnly"\);/);
+  assert.match(tabSource, /className="subagent-transcript-composer-controls"/);
   assert.match(tabSource, /subagent-transcript-model-static/);
   assert.doesNotMatch(tabSource, /subagent-transcript-model-picker/);
   assert.match(tabSource, /delegateModelId\(result\)/);
   assert.match(tabSource, /delegateThinkingLevel\(result\)/);
-  assert.match(tabSource, /<SubagentStopButton delegationId=\{activeDelegationId\} running compact \/>/);
-  assert.doesNotMatch(tabSource, /subagent-transcript-actions/);
+  // No user-direct child control survives: no steer/continue/stop submission
+  // path, no shared composer editor, no per-row stop button.
+  assert.doesNotMatch(tabSource, /api\.(steerSubagent|continueSubagent|stopSubagents)\(/);
+  assert.doesNotMatch(
+    tabSource,
+    /captureSteerIdentity|captureContinueIdentity|shouldShowSubagentContinue|shouldClearSteerDraft|subagentSteerBlockedReason/,
+  );
+  assert.doesNotMatch(tabSource, /subagentChainInstantiated/);
+  assert.doesNotMatch(tabSource, /SubagentStopButton/);
+  assert.doesNotMatch(tabSource, /ComposerShell|ComposerInput|ComposerImageStrip|ComposerSendButton/);
+  assert.doesNotMatch(tabSource, /useComposerTextDraft|useComposerImageAttachments/);
+  assert.doesNotMatch(tabSource, /panel\.subagentStale/);
+  assert.doesNotMatch(tabSource, /panel\.subagentNoInstance/);
+  assert.doesNotMatch(tabSource, /sendPrompt\(/);
+  // The binding stays visible, inert, beside the disabled field.
   assert.match(workPanelCss, /\.subagent-transcript-composer-controls \{/);
   assert.match(workPanelCss, /\.subagent-transcript-model-static \{/);
-  // Live send paths: a running delegate steers the child channel directly;
-  // a settled instantiated delegate continues directly through the backend —
-  // never a parent `Task(resume)` text prompt, never into the parent context.
-  assert.match(tabSource, /await api\.steerSubagent\(\{/);
-  assert.match(tabSource, /captureSteerIdentity\(\{/);
-  assert.match(tabSource, /shouldShowSubagentContinue\(\{/);
-  assert.match(tabSource, /captureContinueIdentity\(\{/);
-  assert.match(tabSource, /await api\.continueSubagent\(\{/);
-  assert.match(tabSource, /shouldClearSteerDraft\(\{/);
-  assert.doesNotMatch(tabSource, /shouldShowSubagentResume\(\{/);
-  assert.doesNotMatch(tabSource, /buildSubagentResumePrompt/);
-  assert.doesNotMatch(tabSource, /askParentToResume/);
-  assert.doesNotMatch(tabSource, /sendPrompt\(/);
-  // Display-only where no action exists: the blocked composer names its own
-  // capability reason (no-instance/remote), while an instantiated settled
-  // child always continues regardless of its outcome. The model picker never
-  // opens.
-  // The shared editor carries the reason as its hover title and its
-  // placeholder; there is no private textarea aria-label any more.
-  assert.match(tabSource, /title=\{readOnlyComposer \? \(readonlyReason \?\? undefined\) : undefined\}/);
-  assert.doesNotMatch(tabSource, /panel\.subagentStale/);
-  assert.match(tabSource, /panel\.subagentNoInstance/);
-  assert.match(tabSource, /subagentChainInstantiated\(/);
 });
 
 test("the tab owns one scroll surface and pins to the latest output", () => {

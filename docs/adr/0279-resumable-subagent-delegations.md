@@ -312,13 +312,23 @@ Decision now in force:
   and permission boundaries keep their existing behavior; a stale
   `expectedTurnId` is informational (the target is the live child) and a
   caller `messageId` still dedups retries.
-- **Provenance marker, legacy data readable.** A user-sent continuation keeps
-  `toolArgs.source: "user"` with `toolArgs.resume` on its `Task` marker so
-  history reconstruction can attribute it; that marker never enters parent
-  model context. Persisted `details.delivery` /
-  `details.executionTurnId` rows from older builds stay readable and map to
-  these ordinary-child semantics — no migration, rewrite, or reset, and no new
-  schema or event type.
+- **Provenance marker, legacy data readable.** A user-sent continuation used to
+  keep `toolArgs.source: "user"` with `toolArgs.resume` on its `Task` marker so
+  history reconstruction could attribute it. That channel is retired (§14), but
+  persisted rows of that shape stay readable: history renders them as ordinary
+  chain history and never replays their input as a live action. Persisted
+  `details.delivery` / `details.executionTurnId` rows from older builds stay
+  readable and map to these ordinary-child semantics — no migration, rewrite,
+  or reset, and no new schema or event type.
+
+**Retired 2026-11: the user-side continuation channel is removed.** The
+`agent.continueSubagent` IPC route, its sidecar method, and the transcript
+tab's continue composer no longer exist, so nothing outside a live parent turn
+can continue a chain. `Task(resume)` keeps every §15 continuation rule
+unchanged — the whole chain history, seed truncation, busy guard, model
+binding reauthorization and retained-work reuse — and the parent turn's own
+abort still cascades to its children. The paragraphs above describe the
+retired channel, not current behavior.
 
 ### 15. Chain continuability is not a function of the last outcome
 
@@ -363,13 +373,11 @@ and read-budget exclusions in §5, §7, and §8.
   Read metadata (up to `MAX_RESUMABLE_LISTED_FILES` files per chain) still shows
   in the listing and lifecycle details; the seed truncation is what keeps the
   resumed request safe.
-- **A direct continuation is an ordinary child run (§14).** A live parent that
-  still expects the chain keeps its normal turn-local delivery; a continuation
-  after the parent turn ended runs independently — no parent provider request,
-  parent context, parent accounting, or parent wake, so it cannot revive the
-  original parent's waiting or delivery. Either way `TaskList`, `TaskWait`,
-  status and history expose the run, and only a second concurrent run of the
-  same chain is refused.
+- **Continuation is the parent model's own `Task(resume)` call.** It runs as an
+  ordinary child run while its parent turn is live and keeps that turn's normal
+  delivery; `TaskList`, `TaskWait`, status and history expose the run, and only
+  a second concurrent run of the same chain is refused. There is no user-side
+  continuation channel, so no run can start after its parent turn ended.
 - **Busy guard, identity, auth, and prerequisites are unchanged.** One live
   record per chain, the same-session restriction, `Task.agent` matching, the
   model-binding reauthorization rules, and the no-`model`-with-`resume` rule all

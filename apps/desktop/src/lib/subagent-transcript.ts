@@ -125,10 +125,10 @@ export function buildSubagentTranscript(
         rows.push({ kind: "tool", message });
         continue;
       }
-      // Child steering echoes are attributed user rows: they enter only the
-      // child's conversation via `agent.steerSubagent` and are already part
-      // of chain replay (`selectChainRows`), so they render as the user side
-      // here without changing replay membership.
+      // Persistent user rows the chain replay already owns (`steering`
+      // echoes written by `TaskSteer`, and markers written by the retired
+      // direct continuation) render as the user side here without changing
+      // replay membership.
       if (message.role === "user") {
         const text = (message.content || "").trim();
         const attachments = message.attachments ?? [];
