@@ -117,6 +117,8 @@ export const IPC = {
     /** Rebuild the model context from the raw task flow; see
      * `AgentRebuildContextRequest`. */
     agentRebuildContext: "pi-desktop/agent/rebuildContext",
+    /** Undo the current rebuild; see `AgentUndoContextRebuildRequest`. */
+    agentUndoContextRebuild: "pi-desktop/agent/undoContextRebuild",
     agentAbort: "pi-desktop/agent/abort",
     agentStop: "pi-desktop/agent/stop",
     agentQueuePush: "pi-desktop/agent/queue/push",

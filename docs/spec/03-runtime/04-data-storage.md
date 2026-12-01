@@ -314,9 +314,26 @@ Rules:
   makes a restore replay the whole projected tail verbatim instead of narrowing
   it to a recent user-message window, and a receipt count there covers only the
   projection's own generated labels — original user and assistant messages are
-  stored unshortened. A rebuild reads the original transcript rather than
-  earlier checkpoints, so earlier summaries stay stored and readable but never
-  feed a later rebuild. Every detail is opaque to the host, so no record schema
+  stored unshortened. A rebuild reads from the most recent **actual compaction**
+  checkpoint — `summary`, `fresh_window`, or retained-tail fallback — carried
+  forward as its summary/window, plus the raw transcript rows after that
+  boundary; with no actual compaction it reads the full raw transcript. Earlier
+  summaries stay stored and readable but never feed a later rebuild, and earlier
+  `task_flow` / `context_restore` records are never a source, so a rebuild after
+  a compaction cannot resurrect raw rows from before that boundary.
+  A `context_restore` checkpoint (**D672**, ADR 0344) is the inverse of the one
+  active task-flow rebuild: its `details` carry `strategy:
+  "context_restore"`, identity metadata for the single rebuild it inverts, and
+  the replayable tail that restores the latest actual compaction prefix plus
+  every raw row after it (or the raw transcript when no actual compaction
+  exists). It names no older task-flow checkpoint as a restore target. The
+  record is appended like any checkpoint; no transcript row, checkpoint, or
+  earlier compaction is deleted or rewritten. Readers still return every
+  durable checkpoint oldest-first, so all appended records remain chain
+  history, but the renderer treats that history as storage rather than a
+  user-visible undo stack: it selects at most the one active rebuild, draws no
+  rebuild row for the inverse, and excludes `context_restore` from the ordinary
+  compaction count. Every detail is opaque to the host, so no record schema
   version or migration follows.
 - Writers append with flush + fsync (message durability ≈ WAL
   `synchronous=NORMAL`); full transcript rewrites (regenerate/edit, revision

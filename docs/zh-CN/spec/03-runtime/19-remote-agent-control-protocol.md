@@ -208,7 +208,8 @@ owner，工作区读取都按会话持久根、Host 忽略规则和 `PATH_OUTSID
 | `session/deriveTitle` | controller | 对仍未命名的会话应用 Host 确定性的首条提示标题；返回 `{ updated }`，永不覆盖重命名 |
 | `session/delete` | owner | 删除会话及其在 Host 上的 transcript |
 | `session/compact` | controller | 对活动会话执行手动上下文检查点 |
-| `session/rebuildContext` | controller | 对活动会话执行一次手动任务流上下文重建；流式进行中的会话将其排队到下一个安全边界而不是返回忙碌，答复只报告接纳，安装好的检查点以带 `strategy: "task_flow"` 的 `compaction_start` / `compaction_end` 事件对到达；操作对象未提供该重建钩子的宿主回答 `CAPABILITY_UNAVAILABLE`（ADR 0344） |
+| `session/rebuildContext` | controller | 对活动会话从最近一次实际压缩前缀及其后的原始行（没有实际压缩时为完整原始转录）执行一次手动任务流上下文重建；流式进行中的会话将其排队到下一个安全边界而不是返回忙碌，答复只报告接纳，安装好的检查点以带 `strategy: "task_flow"` 的 `compaction_start` / `compaction_end` 事件对到达；操作对象未提供该重建钩子的宿主回答 `CAPABILITY_UNAVAILABLE`（ADR 0344） |
+| `session/undoContextRebuild` | controller | 通过追加一个 `context_restore` 检查点反向撤销唯一活动任务流重建，恢复最近一次实际压缩前缀及其后全部原始行（没有实际压缩时为完整原始转录），绝不恢复更早的重建投影；流式进行中的会话将其排队到同一安全边界，答复只报告接纳，安装后的反向检查点以带 `strategy: "context_restore"` 的事件对到达。没有活动重建时通过普通错误信封拒绝。操作对象未提供该撤销钩子的宿主回答 `CAPABILITY_UNAVAILABLE`（D672、ADR 0344） |
 | `workspace/list` | viewer | 有界列出会话根下的条目，遵守 Host 忽略规则 |
 | `workspace/read` | viewer | 读取会话根下的一个有界文件，图片以 data URL 返回 |
 | `workspace/diff` | viewer | 返回会话根的工作树 diff，受 §6 上限约束；每个 `DiffFile` 保留必需的数字字段 `additions`/`deletions`，当上限或比较失败使这些数字只是占位值时设置附加字段 `countsKnown: false`；仅当 Git 自身的非工作树诊断与缺少 `.git` 标记一致时，无仓库的根才报告 `repo: false, clean: true`，其余任何模糊拒绝都报告 `repo: false, clean: false, reason: unreadable` |

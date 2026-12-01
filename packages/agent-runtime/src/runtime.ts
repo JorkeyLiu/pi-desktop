@@ -142,7 +142,10 @@ import {
   usageToPi,
 } from "./agent-messages.js";
 import { withExplicitRequired } from "./tool-schema.js";
-import { buildSessionContext } from "./session-context.js";
+import {
+  buildSessionContext,
+  sessionEntryToContextMessages,
+} from "./session-context.js";
 import { prepareCompaction } from "./pi-runtime-compaction-plan.js";
 import { compact } from "./pi-runtime-compaction-summary.js";
 import {
@@ -324,10 +327,11 @@ import {
   CHECKPOINT_TRUNCATION_MARKER,
   COMPACTION_RETAINED_TAIL_SHAPE,
   replayRetainedTail,
+  replayedTailAcceptsMarkerMessages,
   replayedTailShape,
   selectRecentTail,
 } from "./compaction-tail.js";
-import { TaskFlowRebuildQueue } from "./task-flow-rebuild.js";
+import { ContextCheckpointLifecycle } from "./task-flow-rebuild.js";
 import {
   mergeProviderHeaders,
   providerHeadersEqual,
@@ -963,6 +967,12 @@ export type AgentRuntimeOptions = {
   history?: UiMessage[];
   /** Latest host-owned checkpoint used only to rebuild model context. */
   compaction?: ContextCompactionRecord;
+  /**
+   * Every host-owned checkpoint, oldest first. The lifecycle selector needs the
+   * whole chain to know the latest real compaction, whether a rebuild is in
+   * effect, and whether an undo is available; `compaction` alone is legacy.
+   */
+  compactions?: ContextCompactionRecord[];
   compactionSettings?: ContextCompactionSettings;
   /**
    * Persistent delegation-wake defaults (AppSettings.subagentWakeup, already
@@ -1190,7 +1200,11 @@ function retainedTailForContext(
   // of a failed summary, and a task-flow projection that already decided every
   // message in it.
   if (replayedTailShape(details)) {
-    return replayRetainedTail(value) ?? [];
+    return (
+      replayRetainedTail(value, {
+        acceptMarkerMessages: replayedTailAcceptsMarkerMessages(details),
+      }) ?? []
+    );
   }
   const messages = value
     .filter(isRecord)
@@ -2025,6 +2039,12 @@ export class DesktopAgentRuntime {
   private readonly systemJournal = new SystemTranscriptJournal();
   private composedSections: Record<string, string> = {};
   private activeCompaction?: ContextCompactionRecord;
+  /**
+   * Every durable checkpoint this runtime knows, oldest first. The shared
+   * lifecycle selector reads it to decide the compaction baseline, the active
+   * rebuild, and whether an undo is available.
+   */
+  private readonly compactionChain: ContextCompactionRecord[];
   private compactionEnabled: boolean;
   private readonly compactionStrategy: CompactionStrategy;
   private pendingUserMessageId?: string;
@@ -2057,26 +2077,50 @@ export class DesktopAgentRuntime {
   private pendingModelCompaction = false;
 
   /**
-   * The manual task-flow rebuild queue. Lifecycle lives in its own module so
+   * The manual checkpoint queue: a rebuild and its inverse undo share one
+   * context line, so they share one queue. Lifecycle lives in its own module so
    * this file stays a wiring layer; see `task-flow-rebuild.ts`.
    */
-  private readonly taskFlowRebuild = new TaskFlowRebuildQueue({
+  private readonly contextCheckpoints = new ContextCheckpointLifecycle({
     isDisposed: () => this.disposed,
     isBusy: () =>
       this.agent.state.isStreaming ||
       this.compactionInProgress ||
       this.getStatus().isRunning,
     emit: (event) => this.emit(event),
-    emitFailure: (message, tokensBefore) =>
-      this.emitCompactionFailure("manual", tokensBefore, message, "task_flow"),
-    rawMessages: () =>
-      this.fullEntries
-        .filter((entry) => entry.type === "message")
-        .map((entry) => entry.message),
+    emitFailure: (strategy, message, tokensBefore) =>
+      this.emitCompactionFailure("manual", tokensBefore, message, strategy),
+    checkpoints: () => this.compactionChain,
+    rawMessagesAfter: (entryId) => {
+      const messages: AgentMessage[] = [];
+      const start =
+        entryId === undefined
+          ? 0
+          : this.fullEntries.findIndex((entry) => entry.id === entryId) + 1;
+      if (entryId !== undefined && start === 0) {
+        return { found: false, messages };
+      }
+      for (const entry of this.fullEntries.slice(start)) {
+        if (entry.type === "message") messages.push(entry.message);
+      }
+      return { found: true, messages };
+    },
+    checkpointContextMessages: (record) =>
+      sessionEntryToContextMessages(
+        this.compactionEntryFor(record),
+        this.reasoningReplayIdentity(),
+      ),
     throughEntryId: () => this.fullEntries.at(-1)?.id,
-    beforeTokens: () => this.contextBudget(this.liveSessionContext().messages).tokens,
+    beforeTokens: () =>
+      this.contextBudget(this.liveSessionContext().messages).tokens,
+    candidateBudget: (checkpoint) =>
+      this.contextBudget(
+        this.liveSessionContext(this.checkpointWithSystemJournal(checkpoint))
+          .messages,
+      ),
     isCompactionEnabled: () => this.compactionEnabled,
     reasoningIdentity: () => this.reasoningReplayIdentity(),
+    normalizeToolCalls: (messages) => this.dropDuplicateToolCalls(messages),
     createCheckpoint: ({ preparation, throughMessageId, summary, details }) =>
       this.createCheckpoint(
         preparation as ShapedPreparation,
@@ -2085,14 +2129,14 @@ export class DesktopAgentRuntime {
         undefined,
         details,
       ),
-    persistCheckpoint: (checkpoint) =>
+    persistCheckpoint: (checkpoint, strategy) =>
       this.persistCheckpoint(
         checkpoint,
         "manual",
         false,
         true,
         undefined,
-        "task_flow",
+        strategy,
       ),
   });
   /** One-shot request to finish the current turn at the next boundary. */
@@ -2182,6 +2226,14 @@ export class DesktopAgentRuntime {
     this.transcriptHistory = [...(opts.history ?? [])];
     this.fullEntries = this.historyToEntries(this.transcriptHistory);
     this.activeCompaction = opts.compaction;
+    // The chain is the shared lifecycle's only input: `compactions` carries
+    // every durable checkpoint (remote/sidecar parity), and a single
+    // `compaction` stays supported for callers that only load the latest.
+    this.compactionChain = opts.compactions?.length
+      ? [...opts.compactions]
+      : opts.compaction
+        ? [opts.compaction]
+        : [];
     this.delegationChains.hydrate(
       rebuildChainsFromTranscript(this.transcriptHistory),
     );
@@ -2546,8 +2598,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       this.pendingSteerBinding = undefined;
       this.applySteerBinding(pending.provider, pending.thinkingLevel);
     }
-    if (this.taskFlowRebuild.queued) {
-      await this.drainTaskFlowRebuild("next model request");
+    if (this.contextCheckpoints.queued) {
+      await this.drainContextOperation("next model request");
       this.absorbUnpersistedUserInput(context.messages);
       context = this.rebuiltAgentContext();
     }
@@ -3306,10 +3358,32 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       (entry) => entry.id === checkpoint.throughMessageId,
     );
     if (throughIndex < 0) return entries;
-    const compactionEntry: CompactionEntry = {
+    entries.splice(
+      throughIndex + 1,
+      0,
+      this.compactionEntryFor(checkpoint, throughIndex + 1),
+    );
+    // Inserting mid-path breaks the seq/position correspondence the rest of
+    // this file maintains. Renumber into fresh objects: `this.fullEntries`
+    // holds the live entries and must not be mutated through the copy.
+    return entries.map((entry, seq) =>
+      entry.seq === seq ? entry : { ...entry, seq },
+    );
+  }
+
+  /**
+   * The `Entry` one checkpoint compiles to, used both when splicing it into the
+   * live path and when replaying its own provider view (a rebuild's baseline,
+   * an undo's restored source).
+   */
+  private compactionEntryFor(
+    checkpoint: ContextCompactionRecord,
+    seq = 0,
+  ): CompactionEntry {
+    return {
       type: "compaction",
       id: checkpoint.id,
-      seq: throughIndex + 1,
+      seq,
       parentId: checkpoint.throughMessageId,
       timestamp: timestampMs(checkpoint.createdAt),
       summary: checkpoint.summary,
@@ -3325,13 +3399,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       fromHook: false,
       usage: checkpoint.usage as Usage | undefined,
     };
-    entries.splice(throughIndex + 1, 0, compactionEntry);
-    // Inserting mid-path breaks the seq/position correspondence the rest of
-    // this file maintains. Renumber into fresh objects: `this.fullEntries`
-    // holds the live entries and must not be mutated through the copy.
-    return entries.map((entry, seq) =>
-      entry.seq === seq ? entry : { ...entry, seq },
-    );
   }
 
   private appendLiveEntry(id: string, message: AgentMessage): void {
@@ -6881,7 +6948,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     // Its failure is not silently replaced by an automatic summary: if the
     // rebuilt context still cannot fit, the turn stops with the same explicit
     // failure the compaction guard already reports.
-    await this.drainTaskFlowRebuild("next model request");
+    await this.drainContextOperation("next model request");
     let context = this.rebuiltAgentContext();
     const budget = this.contextBudget(context.messages);
     const hardLimitReached = budget.tokens >= budget.hardLimit;
@@ -6994,23 +7061,35 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * the next safe boundary and reports progress with `strategy: "task_flow"`.
    */
   async rebuildContext(): Promise<boolean> {
-    return this.taskFlowRebuild.request();
-  }
-
-  /** Drain a queued rebuild at a safe turn boundary. */
-  private async applyPendingTaskFlowRebuild(): Promise<boolean> {
-    return this.taskFlowRebuild.applyIfPending();
+    return this.contextCheckpoints.request("rebuild");
   }
 
   /**
-   * Install a queued rebuild before a model request. An applied projection is
-   * the caller's to switch in; a failure is not silently replaced by an
-   * automatic summary, so a rebuilt context that still cannot fit stops with
-   * the explicit failure the compaction guard already reports.
+   * Undo the current task-flow rebuild.
+   *
+   * The inverse checkpoint reinstalls the latest real compaction's own view plus
+   * every raw message after it — never an earlier rebuild, because there is only
+   * one rebuild line. `strategy: "context_restore"` reports the operation, and
+   * the reply again means accepted, not applied.
    */
-  private async drainTaskFlowRebuild(boundary: string): Promise<void> {
-    if (!this.taskFlowRebuild.queued) return;
-    if (await this.applyPendingTaskFlowRebuild()) return;
+  async undoContextRebuild(): Promise<boolean> {
+    return this.contextCheckpoints.request("undo");
+  }
+
+  /** Drain a queued rebuild or undo at a safe turn boundary. */
+  private async applyPendingContextOperation(): Promise<boolean> {
+    return this.contextCheckpoints.applyIfPending();
+  }
+
+  /**
+   * Install a queued rebuild or undo before a model request. An applied
+   * projection is the caller's to switch in; a failure is not silently replaced
+   * by an automatic summary, so a context that still cannot fit stops with the
+   * explicit failure the compaction guard already reports.
+   */
+  private async drainContextOperation(boundary: string): Promise<void> {
+    if (!this.contextCheckpoints.queued) return;
+    if (await this.applyPendingContextOperation()) return;
     const rebuilt = this.contextBudget(this.liveSessionContext().messages);
     if (rebuilt.tokens >= rebuilt.hardLimit) {
       throw new Error(
@@ -7472,6 +7551,27 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     });
   }
 
+  /**
+   * Fold this turn's live system transcript into the checkpoint's details.
+   *
+   * Both the install path and the undo budget preview need the same folded
+   * shape: the system journal the projection skipped has to be part of the
+   * provider view the budget is measured on.
+   */
+  private checkpointWithSystemJournal(
+    checkpoint: ContextCompactionRecord,
+  ): ContextCompactionRecord {
+    const systemMessage = systemTranscriptCheckpoint(this.agent.state.messages);
+    if (!systemMessage) return checkpoint;
+    return {
+      ...checkpoint,
+      details: {
+        ...(isRecord(checkpoint.details) ? checkpoint.details : {}),
+        systemMessageJson: JSON.stringify(systemMessage),
+      },
+    };
+  }
+
   private async persistCheckpoint(
     checkpoint: ContextCompactionRecord,
     reason: ContextCompactionReason,
@@ -7480,11 +7580,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     fallback?: ContextCompactionFallback,
     strategy?: ContextCompactionStrategy,
   ): Promise<CheckpointPersistResult> {
-    const systemMessage = systemTranscriptCheckpoint(this.agent.state.messages);
-    checkpoint = {
-      ...checkpoint,
-      details: { ...(isRecord(checkpoint.details) ? checkpoint.details : {}), ...(systemMessage ? { systemMessageJson: JSON.stringify(systemMessage) } : {}) },
-    };
+    checkpoint = this.checkpointWithSystemJournal(checkpoint);
     const compactedBudget = this.contextBudget(
       this.liveSessionContext(checkpoint).messages,
     );
@@ -7511,6 +7607,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     }
 
     this.activeCompaction = checkpoint;
+    const existing = this.compactionChain.findIndex(
+      (record) => record.id === checkpoint.id,
+    );
+    if (existing >= 0) this.compactionChain.splice(existing, 1);
+    this.compactionChain.push(checkpoint);
     // A new window means both reminders are available again, matching Codex
     // resetting its `claim_*` flags when the context window turns over.
     this.contextReminderClaimed = false;
@@ -8760,8 +8861,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         // listener, which the vendor delivers before `finishRun()` clears
         // `isStreaming`; no further loop event can follow, so the run flag is
         // not a gate here.
-        if (this.taskFlowRebuild.queued) {
-          await this.applyPendingTaskFlowRebuild();
+        if (this.contextCheckpoints.queued) {
+          await this.applyPendingContextOperation();
         }
         this.autonomousExecution = false;
         this.clearAgentActivity();
@@ -9192,7 +9293,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
 
   async abort(): Promise<void> {
     // A queued rebuild would otherwise wait for a turn that never resumes.
-    this.taskFlowRebuild.cancel();
+    this.contextCheckpoints.cancel();
     const turnId = this.turnId;
     const settlement = turnId
       ? this.activeTurnSettlements.get(turnId)
@@ -9270,7 +9371,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     this.extensionRunner = undefined;
     const closingExtensions = runner?.dispose();
     // Emit the queued rebuild's terminal event while the sink is still open.
-    this.taskFlowRebuild.cancel();
+    this.contextCheckpoints.cancel();
     this.streamSink.dispose();
     this.disposed = true;
     this.acceptingSteering = false;

@@ -43,10 +43,29 @@ export const COMPACTION_RETAINED_TAIL_SHAPE = "recent_window";
  */
 export const TASK_FLOW_RETAINED_TAIL_SHAPE = "task_flow_v1";
 
+/**
+ * `details` marker for the tail of an inverse `context_restore` checkpoint:
+ * the latest real compaction's own view followed by the raw messages that came
+ * after it. Like a task-flow tail it is replayed verbatim, and it may open with
+ * the baseline's compaction-summary message.
+ */
+export const CONTEXT_RESTORE_RETAINED_TAIL_SHAPE = "context_restore_v1";
+
 /** Tail shapes whose persisted window is replayed verbatim. */
 const REPLAYED_TAIL_SHAPES: ReadonlySet<string> = new Set([
   COMPACTION_RETAINED_TAIL_SHAPE,
   TASK_FLOW_RETAINED_TAIL_SHAPE,
+  CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
+]);
+
+/**
+ * Tail shapes that may carry a `compactionSummary` message: a rebuild keeps the
+ * baseline checkpoint's real summary as a provider message instead of passing
+ * it through the pure text projection, which would drop the role.
+ */
+const MARKER_BEARING_TAIL_SHAPES: ReadonlySet<string> = new Set([
+  TASK_FLOW_RETAINED_TAIL_SHAPE,
+  CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
 ]);
 
 /**
@@ -141,9 +160,21 @@ function isReplayableAssistant(message: AgentMessage): boolean {
   );
 }
 
+/** Whether a tail shape replays a compaction-summary marker message verbatim. */
+export function replayedTailAcceptsMarkerMessages(details: unknown): boolean {
+  const shape = replayedTailShape(details);
+  return shape !== undefined && MARKER_BEARING_TAIL_SHAPES.has(shape);
+}
+
 /** Whether a persisted value is a message a tail can replay. */
-export function isRetainedTailMessage(value: unknown): value is AgentMessage {
+export function isRetainedTailMessage(
+  value: unknown,
+  acceptMarkerMessages = false,
+): value is AgentMessage {
   if (!isRecord(value)) return false;
+  if (value.role === "compactionSummary") {
+    return acceptMarkerMessages && typeof value.summary === "string";
+  }
   if (typeof value.role !== "string" || !RETAINED_TAIL_ROLES.has(value.role)) {
     return false;
   }
@@ -159,14 +190,19 @@ export function isRetainedTailMessage(value: unknown): value is AgentMessage {
  * opaque JSON by the time it comes back from the host, and a malformed entry
  * would reach the provider as a context message.
  */
-export function replayRetainedTail(value: unknown): AgentMessage[] | undefined {
+export function replayRetainedTail(
+  value: unknown,
+  options: { acceptMarkerMessages?: boolean } = {},
+): AgentMessage[] | undefined {
   if (!Array.isArray(value)) return undefined;
-  const messages = value.filter(isRetainedTailMessage).map((message) => {
-    const timestamp = (message as { timestamp?: unknown }).timestamp;
-    return typeof timestamp === "number" && Number.isFinite(timestamp)
-      ? message
-      : ({ ...message, timestamp: 0 } as AgentMessage);
-  });
+  const messages = value
+    .filter((message) => isRetainedTailMessage(message, options.acceptMarkerMessages))
+    .map((message) => {
+      const timestamp = (message as { timestamp?: unknown }).timestamp;
+      return typeof timestamp === "number" && Number.isFinite(timestamp)
+        ? message
+        : ({ ...message, timestamp: 0 } as AgentMessage);
+    });
   return pruneOrphanToolResults(messages.filter(isReplayableAssistant));
 }
 
@@ -251,7 +287,7 @@ export function selectRecentTail(
 
   let window = messages
     .slice(start)
-    .filter(isRetainedTailMessage)
+    .filter((message) => isRetainedTailMessage(message))
     .filter(isReplayableAssistant);
   if (options.latestUserGoal && !window.some((message) => message.role === "user")) {
     const latestUserIndex = findLatestUserIndex(messages);

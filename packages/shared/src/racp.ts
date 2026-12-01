@@ -601,6 +601,8 @@ export const RACP_OPERATIONS = {
   "session/compact": { role: "controller", profile: "remote-host", mutation: true },
   /** Queue a task-context rebuild; the Host installs its checkpoint at a safe boundary. */
   "session/rebuildContext": { role: "controller", profile: "remote-host", mutation: true },
+  /** Undo the newest installed task-context rebuild; the Host restores the previous projection. */
+  "session/undoContextRebuild": { role: "controller", profile: "remote-host", mutation: true },
   "workspace/list": { role: "viewer", profile: "remote-host", mutation: false },
   "workspace/read": { role: "viewer", profile: "remote-host", mutation: false },
   "workspace/diff": { role: "viewer", profile: "remote-host", mutation: false },

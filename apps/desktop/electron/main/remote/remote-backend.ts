@@ -78,6 +78,7 @@ const HANDLED_CHANNELS: ReadonlySet<string> = new Set([
   IPC.invoke.agentAbort,
   IPC.invoke.agentCompact,
   IPC.invoke.agentRebuildContext,
+  IPC.invoke.agentUndoContextRebuild,
   IPC.invoke.agentGetStatus,
   IPC.invoke.agentSteer,
   IPC.invoke.sessionGet,
@@ -240,6 +241,18 @@ export function createRemoteBackend(options: RemoteBackendOptions): RemoteBacken
           { sessionId: hostIdFor(args) },
         );
         return { accepted: accepted?.accepted === true } satisfies AgentRebuildContextResponse;
+      }
+      case IPC.invoke.agentUndoContextRebuild: {
+        // The undo travels as its own RACP operation so a remote Host answers
+        // with its own verdict: a refusal, or "there is nothing to undo", must
+        // reach the renderer as `accepted: false` rather than an error or a
+        // pretended undo. The Host owns the baseline (compact or raw) the
+        // inverse restores, and no stack crosses this boundary.
+        const accepted = await client.request<{ accepted?: boolean }>(
+          "session/undoContextRebuild",
+          { sessionId: hostIdFor(args) },
+        );
+        return { accepted: accepted?.accepted === true };
       }
       case IPC.invoke.agentGetStatus: {
         const remoteSessionId = remoteIdFor(args);

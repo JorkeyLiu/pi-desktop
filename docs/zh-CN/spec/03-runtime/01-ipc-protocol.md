@@ -306,7 +306,10 @@ type AgentRebuildContextResponse = { accepted: boolean };
 
 `pi-desktop/agent/rebuildContext` 为单个会话请求一次手动任务流上下文重建
 （**D671**、ADR 0344、运行时 §5.1a）。它沿用 §5.4 的错误信封与相同的
-provider/会话配置前提；sidecar 处理器是 `agent.rebuildContext`。
+provider/会话配置前提；sidecar 处理器是 `agent.rebuildContext`。投影从最近一次实际
+压缩检查点及其边界之后的原始转录行开始；没有实际压缩时从完整原始转录开始。更早的
+`task_flow` / `context_restore` 记录不是来源，因此压缩后的重建绝不复活该边界之前的
+原始行。
 
 活动回合在这里不是拒绝条件。请求会被接受（`accepted: true`），重建排队到下一个安全
 回合边界——运行中的助手回合与其工具结果落定之后、下一次提供商请求之前——因此不会在
@@ -316,14 +319,39 @@ provider/会话配置前提；sidecar 处理器是 `agent.rebuildContext`。
 之前很久就接纳重建。安装后的检查点通过带 `strategy: "task_flow"` 的
 `compaction_start` / `compaction_end` 事件对报告（运行时 §5.1a）。它完全不需要包含
 提供商调用的预算：`agent.compact` 要花一次模型请求，而该调用只确认排队，因此沿用普通
-传输超时。不确定的超时只对一个新落地的
-task-flow 检查点核对——宿主重读会话，仅当出现它此前未见过的 `strategy: "task_flow"`
-检查点时才报告成功。处理器自己报告的拒绝（如 `CAPABILITY_UNAVAILABLE` 或无法启动的
+传输超时。不确定的超时只核对新落地的 task-flow 检查点——宿主重读会话，仅当出现它此前
+未见过的 `strategy: "task_flow"` 检查点时才报告成功。处理器自己报告的拒绝（如
+`CAPABILITY_UNAVAILABLE` 或无法启动的
 会话）绝不这样核对。
 
 响应只报告接纳。检查点细节、投影计数与重放尾部就是运行时 §5.1a 描述的持久化
 `details`；请求与事件名构成完整的 IPC 契约，失败的重建不安装任何内容，也没有内存切换
 或摘要回退。
+
+### 5.4b undoContextRebuild
+
+```ts
+type AgentUndoContextRebuildRequest = { sessionId: string };
+type AgentUndoContextRebuildResponse = { accepted: boolean };
+```
+
+`pi-desktop/agent/undoContextRebuild` 反向撤销单个会话中唯一的活动任务流重建
+（**D672**、ADR 0344、运行时 §5.1b）。它沿用 §5.4 的错误信封与相同的
+provider/会话配置前提；sidecar 处理器是 `agent.undoContextRebuild`。
+
+活动回合在这里也不是拒绝条件：请求会被接受（`accepted: true`），并与
+rebuildContext 一样排队到同一个安全边界——运行中的助手回合及其工具结果落定之后、
+下一次提供商请求之前——因此不会在活跃流之下切换上下文；空闲会话立即应用。没有活动
+重建时，请求通过普通错误信封被拒绝且不追加任何内容，绝不伪造接纳。
+
+答复在接纳时返回，而不是在检查点存在时。安装后的反向检查点以带
+`strategy: "context_restore"` 的 `compaction_start` / `compaction_end` 事件对到达，
+绝不在排队时发出。它不需要提供商预算，沿用普通传输超时。不确定的超时只对一个新落地
+的 `context_restore` 检查点核对；处理器自己报告的拒绝绝不这样核对。
+
+响应只报告接纳。反向检查点的身份元数据与可重放尾部就是运行时 §5.1b 描述的持久化
+`details`；细节字段名由运行时拥有，撤销只追加一个检查点，不删除转录行或检查点历史。
+
 ### 5.5 Plan 和 Goal 检查点批准
 
 合同批准与工具许可是分开的。 Plan 和 Goal 分享此内容
@@ -625,16 +653,16 @@ type AgentEvent =
   | { type: "tool_permission_request"; request: ToolPermissionRequest }
   | { type: "compaction_start";
      reason: "manual" | "threshold" | "overflow";
-     strategy?: "summary" | "fresh_window" | "task_flow" }
+     strategy?: "summary" | "fresh_window" | "task_flow" | "context_restore" }
  | { type: "compaction_end";
      reason: "manual" | "threshold" | "overflow";
-     strategy?: "summary" | "fresh_window" | "task_flow";
+     strategy?: "summary" | "fresh_window" | "task_flow" | "context_restore";
      ok: boolean; tokensBefore?: number; firstKeptMessageId?: string;
      willRetry: boolean; fallback?: "retained_tail";
      mark?: { id: string; throughMessageId: string;
               generation: number; summaryTokens: number;
               summarized: boolean;
-              strategy?: "summary" | "fresh_window" | "task_flow";
+              strategy?: "summary" | "fresh_window" | "task_flow" | "context_restore";
               taskFlow?: TaskFlowStats;
               fallback?: "retained_tail" };
      error?: { code: string; message: string } }
@@ -670,16 +698,19 @@ type AgentEvent =
 已安装）、`summaryTokens`（摘要的估计上下文成本）以及
 `summarized`（当窗口滚动且未向模型询问时，`false`
 总结）以及 `fallback`（摘要生成失败、检查点只带恢复说明和保留尾部时为
-`"retained_tail"`；转录行将其标为摘要生成失败，而不是 N tokens 的摘要）。记录本身不被携带——它的摘要和保留尾部被携带
-远远大于事件应有的大小——而是从
-`SessionDetail.compactions` 会话打开或分叉。
+`"retained_tail"`；转录行将其标为摘要生成失败，而不是 N tokens 的摘要）。
+`strategy` 是检查点家族，在早于该标记写入的记录上缺席且缺席即读作 `summary`；
+`context_restore` 是任务流重建的反向快照，不指向任何更早的重建作为恢复目标。记录本身不被
+携带——它的摘要与保留尾部远大于事件应承担的大小——而是在会话打开或分叉时从
+`SessionDetail.compactions` 读取。`context_restore` 标记安装反向快照，但它不是实际
+压缩：读取方不把它计入普通压缩次数，也不绘制重建行。
 
-`strategy` 同时命名两个事件上的检查点家族：它在早于该标记写入的记录上缺席，缺席即读作
-`summary`。`task_flow` 重建是唯一一个不在请求到达时发出 `compaction_start` 的家族：
-请求先被接纳并排队，事件对只在重建于安全边界运行时发出。两个事件随后都携带
-`strategy: "task_flow"`，因此被中止或销毁的排队请求会以 `ok: false` 且代码
-`TURN_ABORTED` 的结束事件落定，而不是让渲染器一直等待。`mark.taskFlow` 只出现在
-`task_flow` 标记上，保存投影的 `version: 1` 计数——绝不是对话文本；字段含义见运行时 §5.1a。
+`strategy` 同时命名两个事件上的操作：`task_flow` 重建与 `context_restore` 撤销是唯一
+不在请求到达时发出 `compaction_start` 的两种操作，因为二者都先被接纳并排队，事件对
+只在操作于安全边界运行时发出。两个事件随后都携带该操作的 `strategy`，因此被中止或
+销毁的排队请求会以 `ok: false` 且代码 `TURN_ABORTED` 的结束事件落定，而不是让渲染器
+一直等待。`mark.taskFlow` 只出现在 `task_flow` 标记上，保存投影的 `version: 1`
+计数——绝不是对话文本；字段含义见运行时 §5.1a。
 
 自动摘要失败仍可能产生成功的生命周期事件
 `fallback: "retained_tail"`；这意味着有一个耐用的、有边界的尾巴

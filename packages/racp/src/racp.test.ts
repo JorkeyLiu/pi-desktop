@@ -385,6 +385,24 @@ describe("RACP-WS remote-host profile", () => {
     await expect(client.request("session/rebuildContext", { sessionId: "nope" })).rejects.toMatchObject({ code: "CAPABILITY_UNAVAILABLE" });
   });
 
+  it("queues the rebuild undo as its own operation and reports admission only", async () => {
+    const h = await harness();
+    const { client } = await h.connect(OWNER_TOKEN);
+    const created = await client.request<{ session: { id: string } }>("session/create", {});
+    // The Host owns the baseline the inverse restores (the checkpoint the
+    // rebuild replaced, or the raw transcript when none was compacted) and
+    // reports admission only; no undo stack crosses this boundary.
+    await expect(client.request("session/undoContextRebuild", { sessionId: created.session.id })).resolves.toEqual({ accepted: true });
+  });
+
+  it("reports an unavailable rebuild undo capability instead of pretending it applied", async () => {
+    const operations = fakeOperations(new Map());
+    delete operations.sessions.undoContextRebuild;
+    const h = await harness({ operations: { sessions: operations.sessions } });
+    const { client } = await h.connect(OWNER_TOKEN);
+    await expect(client.request("session/undoContextRebuild", { sessionId: "nope" })).rejects.toMatchObject({ code: "CAPABILITY_UNAVAILABLE" });
+  });
+
   it("derives the Host-owned first-prompt title and reports a refusal", async () => {
     const h = await harness();
     const { client, events } = await h.connect(OWNER_TOKEN);

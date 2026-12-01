@@ -4,7 +4,7 @@ export const esEntries: ChangelogEntry[] = [
   {
     "version": "0.21.0",
     "highlights": [
-      "Reconstruye a petición el contexto del modelo de una conversación a partir de su flujo de tareas real: se conservan los textos originales del usuario y del asistente en su orden, la actividad de herramientas se reduce a breves registros históricos, se mantienen la última lista de tareas confirmada y las habilidades cargadas, y no se genera ningún resumen del modelo; la compactación automática y manual no cambian.",
+      "Reconstruye a petición el contexto del modelo de una conversación a partir de su flujo de tareas real: se conservan los textos originales del usuario y del asistente en su orden, la actividad de herramientas se reduce a breves registros históricos, se mantienen la última lista de tareas confirmada y las habilidades cargadas, y no se genera ningún resumen del modelo; la compactación automática y manual no cambian; cada sesión mantiene una única reconstrucción, de modo que un solo Deshacer vuelve a la base anterior hasta instalar una nueva, y las acciones de reconstruir y deshacer del inspector de contexto siguen ese mismo estado.",
     ],
   },
   {

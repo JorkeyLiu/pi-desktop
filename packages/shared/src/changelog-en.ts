@@ -4,7 +4,7 @@ export const enEntries: ChangelogEntry[] = [
   {
     version: "0.21.0",
     highlights: [
-      "Rebuild a conversation's model context from its real task flow on demand: original user and assistant text in order, tool activity reduced to short historical records, the latest committed checklist and loaded skills kept, and no model-generated summary; automatic and manual compaction are unchanged.",
+      "Rebuild a conversation's model context from its real task flow on demand: original user and assistant text in order, tool activity reduced to short historical records, the latest committed checklist and loaded skills kept, and no model-generated summary; automatic and manual compaction are unchanged; a session holds a single rebuild, so one undo returns to the pre-rebuild baseline until a new rebuild is installed, and the context inspector's rebuild and undo actions follow that same state.",
     ],
   },
   {

@@ -70,6 +70,7 @@ const history: UiMessage[] = [
 function createRuntime(overrides: {
   history?: UiMessage[];
   compaction?: ContextCompactionRecord;
+  compactions?: ContextCompactionRecord[];
   host?: { call: ReturnType<typeof vi.fn>; onNotification?: ReturnType<typeof vi.fn> };
   onEvent?: (envelope: unknown) => void;
   provider?: RuntimeProviderConfig;
@@ -86,6 +87,7 @@ function createRuntime(overrides: {
     thinkingLevel: "medium" as SessionThinkingLevel,
     history: overrides.history ?? history,
     compaction: overrides.compaction,
+    compactions: overrides.compactions,
     projectPath: undefined,
     workspaceRoot: undefined,
     scratchDir: undefined,
@@ -263,7 +265,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       strategy: "task_flow",
       error: { code: "TURN_ABORTED" },
     });
-    expect((runtime as any).taskFlowRebuild.queued).toBe(false);
+    expect((runtime as any).contextCheckpoints.queued).toBe(false);
     await runtime.dispose();
   });
 
@@ -413,7 +415,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     agent.state.isStreaming = true;
 
     expect(await runtime.rebuildContext()).toBe(true);
-    expect((runtime as any).taskFlowRebuild.queued).toBe(true);
+    expect((runtime as any).contextCheckpoints.queued).toBe(true);
     expect(eventsOf(onEvent)).toHaveLength(0);
 
     // pi delivers `agent_end` to awaited listeners before `finishRun()` clears
@@ -429,7 +431,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(
       host.call.mock.calls.filter(([method]) => method === "session.appendCompaction"),
     ).toHaveLength(1);
-    expect((runtime as any).taskFlowRebuild.queued).toBe(false);
+    expect((runtime as any).contextCheckpoints.queued).toBe(false);
     await runtime.dispose();
   });
 
@@ -524,7 +526,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
         { provider: providerB, thinkingLevel: "high" },
       );
       expect(await runtime.rebuildContext()).toBe(true);
-      expect((runtime as any).taskFlowRebuild.queued).toBe(true);
+      expect((runtime as any).contextCheckpoints.queued).toBe(true);
       // The runtime retains input admitted after pi's last poll as the context
       // tail and clears pi's queue copy, exactly as the keep-open path does.
       await (runtime as any).retainPendingSteering();

@@ -1,0 +1,581 @@
+import { describe, expect, it, vi } from "vitest";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import {
+  activeTaskFlowRebuild,
+  canUndoContextRebuild,
+  type CommandShellOption,
+  type ContextCompactionRecord,
+  type PrimaryAgentId,
+  type SessionThinkingLevel,
+  type TaskFlowStats,
+  type UiMessage,
+} from "@pi-desktop/shared";
+import { DesktopAgentRuntime } from "./runtime.js";
+import type { RuntimeProviderConfig } from "./runtime.js";
+import { admitContextUndo } from "./sidecar-rebuild-admission.js";
+import { buildSessionContext } from "./session-context.js";
+import { TASK_FLOW_SUMMARY_MARKER } from "./task-flow-projection.js";
+
+const provider: RuntimeProviderConfig = {
+  id: "local",
+  name: "Local",
+  baseUrl: "http://127.0.0.1:11434/v1",
+  modelId: "local-model",
+  apiKey: "",
+  authKind: "none",
+  supportsReasoning: true,
+  supportedThinkingLevels: ["off", "low", "medium", "high"],
+  modelConfig: {
+    source: "generic",
+    name: "Local Catalog Model",
+    baseUrl: "https://catalog.invalid/v1",
+    reasoning: true,
+    thinkingLevelMap: { minimal: null, xhigh: null, max: null },
+    input: ["text", "image"],
+    cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 },
+    contextWindow: 256_000,
+    maxTokens: 32_000,
+  },
+};
+
+const commandShell: CommandShellOption = {
+  id: "bash",
+  label: "Bash",
+  dialect: "posix",
+  available: true,
+  isDefault: true,
+};
+
+const history: UiMessage[] = [
+  {
+    id: "old-user",
+    role: "user",
+    content: "older task context",
+    createdAt: "2026-07-28T00:00:00Z",
+    status: "complete",
+  },
+  {
+    id: "recent-user",
+    role: "user",
+    content: "continue the task",
+    createdAt: "2026-07-28T00:00:01Z",
+    status: "complete",
+  },
+];
+
+/** A history whose compaction anchor sits in the middle, not at the end. */
+const compactedHistory: UiMessage[] = [
+  {
+    id: "pre-a",
+    role: "user",
+    content: "pre compaction alpha",
+    createdAt: "2026-07-28T00:00:00Z",
+    status: "complete",
+  },
+  {
+    id: "pre-b",
+    role: "user",
+    content: "pre compaction beta",
+    createdAt: "2026-07-28T00:00:01Z",
+    status: "complete",
+  },
+  {
+    id: "post-a",
+    role: "user",
+    content: "raw after compaction",
+    createdAt: "2026-07-28T00:00:02Z",
+    status: "complete",
+  },
+];
+
+const taskFlowStats: TaskFlowStats = {
+  version: 1,
+  sourceMessages: 2,
+  projectedMessages: 2,
+  preservedUsers: 2,
+  preservedAssistants: 0,
+  droppedThinking: 0,
+  toolReceipts: 0,
+  hostedSearchReceipts: 0,
+  delegations: 0,
+  skillCalls: 0,
+  askToolCalls: 0,
+  todoWrites: 0,
+  droppedMessages: 0,
+  truncatedReceipts: 0,
+};
+
+function summaryCheckpoint(
+  id: string,
+  throughMessageId: string,
+  summary: string,
+): ContextCompactionRecord {
+  return {
+    id,
+    summary,
+    throughMessageId,
+    tokensBefore: 100,
+    retainedTail: [],
+    details: { strategy: "summary", generation: 1 },
+    providerId: "local",
+    modelId: "local-model",
+    createdAt: "2026-07-28T00:00:02Z",
+  };
+}
+
+function taskFlowCheckpoint(
+  id: string,
+  throughMessageId: string,
+  retainedTail: AgentMessage[],
+): ContextCompactionRecord {
+  return {
+    id,
+    summary: TASK_FLOW_SUMMARY_MARKER,
+    throughMessageId,
+    tokensBefore: 100,
+    retainedTail,
+    details: {
+      strategy: "task_flow",
+      taskFlow: taskFlowStats,
+      retainedTailShape: "task_flow_v1",
+      retainedTailMode: "completed_turn",
+      generation: 1,
+    },
+    providerId: "local",
+    modelId: "local-model",
+    createdAt: "2026-07-28T00:00:02Z",
+  };
+}
+
+function userMessage(id: string, text: string): AgentMessage {
+  return {
+    role: "user",
+    content: [{ type: "text", text }],
+    timestamp: 4,
+    id,
+  } as unknown as AgentMessage;
+}
+
+function createRuntime(
+  overrides: {
+    history?: UiMessage[];
+    compaction?: ContextCompactionRecord;
+    compactions?: ContextCompactionRecord[];
+    host?: {
+      call: ReturnType<typeof vi.fn>;
+      onNotification?: ReturnType<typeof vi.fn>;
+    };
+    onEvent?: (envelope: unknown) => void;
+  } = {},
+) {
+  return new DesktopAgentRuntime({
+    host: (overrides.host ?? {
+      call: vi.fn().mockResolvedValue(undefined),
+      onNotification: vi.fn(() => () => {}),
+    }) as never,
+    sessionId: "session-1",
+    provider,
+    commandShell,
+    thinkingLevel: "medium" as SessionThinkingLevel,
+    history: overrides.history ?? history,
+    compaction: overrides.compaction,
+    compactions: overrides.compactions,
+    pluginTools: [],
+    onEvent: overrides.onEvent ?? vi.fn(),
+  });
+}
+
+function eventsOf(onEvent: ReturnType<typeof vi.fn>) {
+  return onEvent.mock.calls.map(([envelope]) => (envelope as { event: any }).event);
+}
+
+function appendedCheckpoints(host: {
+  call: ReturnType<typeof vi.fn>;
+}): ContextCompactionRecord[] {
+  return host.call.mock.calls
+    .filter(([method]) => method === "session.appendCompaction")
+    .map(([, payload]) => (payload as { compaction: ContextCompactionRecord }).compaction);
+}
+
+function tailJson(tail: unknown[] | undefined): string {
+    return JSON.stringify(tail ?? []);
+}
+
+describe("DesktopAgentRuntime context undo", () => {
+  it("restores the raw history plus messages sent after the rebuild", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    (runtime as any).appendLiveEntry(
+      "after-rebuild",
+      userMessage("after-rebuild", "message sent after the rebuild"),
+    );
+
+    expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(true);
+    expect(await runtime.undoContextRebuild()).toBe(true);
+
+    const checkpoints = appendedCheckpoints(host);
+    expect(checkpoints).toHaveLength(2);
+    const restore = checkpoints[1]!;
+    expect(restore.details).toMatchObject({
+      strategy: "context_restore",
+      retainedTailShape: "context_restore_v1",
+      undoOf: checkpoints[0]!.id,
+    });
+    const tail = tailJson(restore.retainedTail as unknown[]);
+    expect(tail).toContain("older task context");
+    expect(tail).toContain("continue the task");
+    expect(tail).toContain("message sent after the rebuild");
+    // The restore marker is never replayed as a context message.
+    expect(
+      buildSessionContext((runtime as any).entriesWithCompaction()).messages.map(
+        (message) => message.role,
+      ),
+    ).not.toContain("compactionSummary");
+
+    expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(false);
+    expect(await runtime.undoContextRebuild()).toBe(false);
+    await runtime.dispose();
+  });
+
+  it("returns to the latest compaction baseline plus every later raw message", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const onEvent = vi.fn();
+    const baseline = summaryCheckpoint("s1", "pre-b", "earlier work summarized");
+    const runtime = createRuntime({
+      host,
+      onEvent,
+      history: compactedHistory,
+      compaction: baseline,
+      compactions: [baseline],
+    });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    (runtime as any).appendLiveEntry(
+      "since-rebuild",
+      userMessage("since-rebuild", "raw since the rebuild"),
+    );
+    expect(await runtime.undoContextRebuild()).toBe(true);
+
+    const restore = appendedCheckpoints(host)[1]!;
+    const tail = restore.retainedTail as unknown[];
+    expect((tail[0] as { role: string }).role).toBe("compactionSummary");
+    expect((tail[0] as { summary: string }).summary).toBe("earlier work summarized");
+    const serialized = tailJson(tail);
+    expect(serialized).toContain("raw after compaction");
+    expect(serialized).toContain("raw since the rebuild");
+    expect(serialized).not.toContain("pre compaction alpha");
+    expect(serialized).not.toContain("pre compaction beta");
+
+    const messages = buildSessionContext(
+      (runtime as any).entriesWithCompaction(),
+    ).messages;
+    expect(messages.map((message) => message.role)).toContain("compactionSummary");
+    expect(messages.map((message) => JSON.stringify(message))).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("earlier work summarized"),
+        expect.stringContaining("raw after compaction"),
+        expect.stringContaining("raw since the rebuild"),
+      ]),
+    );
+    expect(JSON.stringify(messages)).not.toContain("pre compaction alpha");
+    await runtime.dispose();
+  });
+
+  it("moves one rebuild line: a second rebuild is the undo target, never the first", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    expect(await runtime.rebuildContext()).toBe(true);
+    expect((runtime as any).compactionChain.map((record: ContextCompactionRecord) => record.id))
+      .toHaveLength(2);
+
+    expect(await runtime.undoContextRebuild()).toBe(true);
+
+    const restore = appendedCheckpoints(host)[2]!;
+    const tail = restore.retainedTail as unknown[];
+    expect(tail).toHaveLength(2);
+    expect(tailJson(tail)).toContain("older task context");
+    expect(tailJson(tail)).toContain("continue the task");
+    // No earlier rebuild snapshot is stacked into the restore.
+    expect((tail[0] as { role: string }).role).toBe("user");
+
+    // One undo ends the line: there is no earlier level to restore.
+    expect(await runtime.undoContextRebuild()).toBe(false);
+    expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(false);
+    expect(activeTaskFlowRebuild((runtime as any).compactionChain)).toBeUndefined();
+    await runtime.dispose();
+  });
+
+  it("invalidates the undo once a real compaction lands", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const compacted = summaryCheckpoint("s1", "recent-user", "the model summarized");
+    expect(
+      await (runtime as any).persistCheckpoint(compacted, "manual", false, false),
+    ).toBe("persisted");
+    expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(false);
+
+    expect(await runtime.undoContextRebuild()).toBe(false);
+    expect((runtime as any).activeCompaction.id).toBe("s1");
+    await runtime.dispose();
+  });
+
+  it("keeps the rebuild undoable when the compaction attempt fails", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    host.call.mockRejectedValueOnce(new Error("append failed"));
+    const failed = summaryCheckpoint("s2", "recent-user", "never landed");
+    expect(
+      await (runtime as any).persistCheckpoint(failed, "manual", false, false),
+    ).toBe("failed");
+
+    // A failed compaction never reaches the chain, so it cannot invalidate the
+    // rebuild it tried to replace.
+    expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(true);
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    await runtime.dispose();
+  });
+
+  it("rebuilds from the compaction baseline without resurrecting pre-compaction raw", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const baseline = summaryCheckpoint("s1", "pre-b", "earlier work summarized");
+    const runtime = createRuntime({
+      host,
+      history: compactedHistory,
+      compaction: baseline,
+      compactions: [baseline],
+    });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const rebuild = appendedCheckpoints(host)[0]!;
+    const tail = rebuild.retainedTail as unknown[];
+    expect((tail[0] as { role: string }).role).toBe("compactionSummary");
+    expect((tail[0] as { summary: string }).summary).toBe("earlier work summarized");
+    expect(tailJson(tail)).toContain("raw after compaction");
+    expect(tailJson(tail)).not.toContain("pre compaction alpha");
+    expect(tailJson(tail)).not.toContain("pre compaction beta");
+    await runtime.dispose();
+  });
+
+  it("restores undo from a hydrated checkpoint chain", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const baseline = summaryCheckpoint("s1", "pre-b", "earlier work summarized");
+    const rebuild = taskFlowCheckpoint("r1", "post-a", [
+      userMessage("post-a", "raw after compaction"),
+    ]);
+    const runtime = createRuntime({
+      host,
+      history: compactedHistory,
+      compaction: rebuild,
+      compactions: [baseline, rebuild],
+    });
+
+    expect(activeTaskFlowRebuild((runtime as any).compactionChain)?.id).toBe("r1");
+    expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(true);
+    expect(await runtime.undoContextRebuild()).toBe(true);
+
+    const restore = appendedCheckpoints(host)[0]!;
+    expect(restore.details).toMatchObject({ strategy: "context_restore", undoOf: "r1" });
+    const serialized = tailJson(restore.retainedTail as unknown[]);
+    expect(serialized).toContain("earlier work summarized");
+    expect(serialized).toContain("raw after compaction");
+    expect(serialized).not.toContain("pre compaction alpha");
+    expect(serialized).not.toContain("pre compaction beta");
+
+    // Remote parity: the sidecar chain admits undo on the live runtime, and
+    // admission never relaunches a session that has one.
+    const hydrated = createRuntime({
+      history: compactedHistory,
+      compaction: rebuild,
+      compactions: [baseline, rebuild],
+    });
+    const launch = vi.fn(async () => {
+      throw new Error("undo admission must not relaunch the runtime");
+    });
+    const admitted = await admitContextUndo(
+      new Map([["session-1", hydrated]]),
+      "session-1",
+      launch,
+    );
+    expect(admitted.accepted).toBe(true);
+    expect(admitted.runtime).toBe(hydrated);
+    expect(launch).not.toHaveBeenCalled();
+    await runtime.dispose();
+    await hydrated.dispose();
+  });
+
+  it("cancels a queued rebuild with the turn-abort code and leaves nothing installed", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    expect((runtime as any).contextCheckpoints.queued).toBe(true);
+    (runtime as any).contextCheckpoints.cancel();
+
+    const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({
+      reason: "manual",
+      ok: false,
+      strategy: "task_flow",
+      willRetry: false,
+      error: { code: "TURN_ABORTED", message: "Context rebuild was cancelled" },
+    });
+    expect((runtime as any).contextCheckpoints.queued).toBe(false);
+    expect(host.call).not.toHaveBeenCalled();
+    expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(false);
+    await runtime.dispose();
+  });
+
+  it("cancels a queued undo without touching the installed rebuild", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    (runtime as any).contextCheckpoints.cancel();
+
+    const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");
+    expect(ends.at(-1)).toMatchObject({
+      reason: "manual",
+      ok: false,
+      strategy: "context_restore",
+      error: { code: "TURN_ABORTED", message: "Context undo was cancelled" },
+    });
+    // The rebuild is still the active line: the inverse never applied.
+    expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(true);
+    agent.state.isStreaming = false;
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    await runtime.dispose();
+  });
+
+  it("refuses a different operation while one is queued", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+    const agent = (runtime as any).agent;
+
+    agent.state.isStreaming = true;
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    expect((runtime as any).contextCheckpoints.queuedOperation).toBe("undo");
+    expect(await runtime.rebuildContext()).toBe(false);
+    expect((runtime as any).contextCheckpoints.queuedOperation).toBe("undo");
+
+    agent.state.isStreaming = false;
+    // The queued undo still needs an installed rebuild, so it fails cleanly.
+    expect(await (runtime as any).applyPendingContextOperation()).toBe(false);
+    const ends = eventsOf(vi.fn());
+    expect(ends).toHaveLength(0);
+    await runtime.dispose();
+  });
+
+  it("coalesces a duplicate undo into the queued operation", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    const agent = (runtime as any).agent;
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    agent.state.isStreaming = true;
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    expect((runtime as any).contextCheckpoints.queued).toBe(true);
+
+    agent.state.isStreaming = false;
+    expect(await (runtime as any).applyPendingContextOperation()).toBe(true);
+    const checkpoints = appendedCheckpoints(host);
+    expect(checkpoints).toHaveLength(2);
+    expect(checkpoints[1]!.details).toMatchObject({ strategy: "context_restore" });
+    const starts = eventsOf(onEvent).filter((event) => event.type === "compaction_start");
+    expect(starts.at(-1)).toMatchObject({ strategy: "context_restore" });
+    await runtime.dispose();
+  });
+
+  it("refuses an undo whose restored context would immediately auto-compact", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    const generateCompaction = vi.spyOn(runtime as any, "generateCompaction");
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const rebuild = appendedCheckpoints(host)[0]!;
+    vi.spyOn(runtime as any, "contextBudget").mockReturnValue({
+      tokens: 210_000,
+      hardLimit: 224_000,
+      requestHeadroom: 32_000,
+      keepRecentTokens: 1,
+    });
+
+    expect(await runtime.undoContextRebuild()).toBe(false);
+
+    // 210k is past 90% of the 224k hard limit: the preview refuses before
+    // anything is appended, so the rebuild stays installed and visible.
+    expect(appendedCheckpoints(host)).toHaveLength(1);
+    expect((runtime as any).activeCompaction.id).toBe(rebuild.id);
+    expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(true);
+    const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");
+    expect(ends.at(-1)).toMatchObject({
+      reason: "manual",
+      ok: false,
+      strategy: "context_restore",
+      error: {
+        code: "CONTEXT_COMPACTION_FAILED",
+        message: expect.stringContaining("immediately require automatic compaction"),
+      },
+    });
+    expect(generateCompaction).not.toHaveBeenCalled();
+    await runtime.dispose();
+  });
+
+  it("appends the inverse checkpoint before installing it", async () => {
+    const observed: Array<string | undefined> = [];
+    let runtime: DesktopAgentRuntime | undefined;
+    const host = {
+      call: vi.fn(async (method: string) => {
+        if (method === "session.appendCompaction") {
+          observed.push((runtime as any)?.activeCompaction?.id);
+        }
+        return undefined;
+      }),
+    };
+    runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    expect(await runtime.undoContextRebuild()).toBe(true);
+
+    const checkpoints = appendedCheckpoints(host);
+    expect(observed).toEqual([undefined, checkpoints[0]!.id]);
+    expect((runtime as any).activeCompaction.id).toBe(checkpoints[1]!.id);
+    await runtime.dispose();
+  });
+
+  it("carries a pending unpersisted steer exactly once", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const steer = userMessage("steer-1", "steer admitted after the rebuild");
+    (runtime as any).absorbUnpersistedUserInput([steer]);
+    (runtime as any).absorbUnpersistedUserInput([steer]);
+    expect(await runtime.undoContextRebuild()).toBe(true);
+
+    const tail = appendedCheckpoints(host)[1]!.retainedTail as unknown[];
+    expect(tail.filter((message) => JSON.stringify(message).includes("steer admitted after the rebuild")))
+      .toHaveLength(1);
+    await runtime.dispose();
+  });
+});
+

@@ -179,6 +179,20 @@ export type AgentRebuildContextResponse = {
   accepted: boolean;
 };
 
+/**
+ * Undo the current task-flow rebuild. The reply reports acceptance, not
+ * application: the inverse checkpoint installs at the next safe turn boundary,
+ * or immediately when the session is idle, and reports through
+ * `compaction_start` / `compaction_end` with `strategy: "context_restore"`.
+ */
+export type AgentUndoContextRebuildRequest = {
+  sessionId: string;
+};
+
+export type AgentUndoContextRebuildResponse = {
+  accepted: boolean;
+};
+
 export type ToolPermissionRequest = {
   requestId: string;
   sessionId: string;

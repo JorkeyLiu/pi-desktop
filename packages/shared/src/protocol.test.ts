@@ -57,6 +57,10 @@ describe("Primary Agent protocol contracts", () => {
       "pi-desktop/agent/rebuildContext",
     );
     expect(IPC_WHITELIST.has(IPC.invoke.agentRebuildContext)).toBe(true);
+    expect(IPC.invoke.agentUndoContextRebuild).toBe(
+      "pi-desktop/agent/undoContextRebuild",
+    );
+    expect(IPC_WHITELIST.has(IPC.invoke.agentUndoContextRebuild)).toBe(true);
     expect(IPC.invoke.appOpenFeedback).toBe("pi-desktop/app/openFeedback");
     expect(IPC.invoke.commandShellList).toBe("pi-desktop/commandShell/list");
     expect(IPC_WHITELIST.has(IPC.invoke.commandShellList)).toBe(true);

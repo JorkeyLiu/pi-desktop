@@ -1459,17 +1459,38 @@
   font-weight: var(--font-weight-medium);
 }
 
-/* The rebuild action sits under the compaction line and states the same
-   session's pending state beside it, so the reader never has to guess whether
-   the click was accepted. */
-.context-inspector-rebuild {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+/* Both context actions sit in one footer under the statistics, behind a hairline
+   that separates "figures" from "controls". The two buttons share one row and
+   one width: rebuild is the gentle primary, undo the secondary, so neither
+   reads as a giant call to action inside a dense panel. The status line keeps
+   one reserved row, so a queued -> applying -> settled transition never
+   reflows the popover while the pointer is over it. */
+.context-inspector-actions {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ds-border-default);
 }
 
-.context-inspector-rebuild-state {
+.context-inspector-actions-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.context-inspector-actions .btn {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-inspector-actions-status {
+  display: block;
+  margin-top: 6px;
+  min-height: 1.4em;
   color: var(--ds-text-muted);
   font-size: var(--text-2xs);
 }

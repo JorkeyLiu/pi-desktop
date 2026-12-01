@@ -2341,13 +2341,22 @@ Single message render — either user (plaintext) or assistant (markdown streami
   the panel adds one muted summary line for the compaction count and newest
   summary's estimated token cost; the transcript still shows one row per
   compaction (D203).
-- The panel carries one Rebuild context action for the visible session. It
-  requests a task-flow rebuild (**D671**, ADR 0344): an idle session starts at
-  once, a streaming session is accepted and queued to the next safe turn
-  boundary instead of being refused, and the action keeps a queued state until
-  the matching `compaction_end` settles it. A failed or oversized rebuild
-  reports the failure while the active context stays unchanged, and the action
-  never asks for a summary or a model call.
+- The panel keeps one cohesive action footer with two separate controls for the
+  visible session — Rebuild context and Undo rebuild. Neither control appears in
+  the chat stream or on a rebuild row. Both request operations under **D671**
+  and **D672** (ADR 0344) and read their state from one shared rebuild-lifecycle
+  source that is restored on startup; neither keeps an independent optimistic
+  stack. An idle request starts at once, a streaming request is accepted and
+  queued to the next safe turn boundary instead of being refused, and each
+  control keeps a queued state until the matching `compaction_end` settles it.
+  Rebuild never asks for a summary or a model call. Undo is enabled exactly
+  while that shared source reports one active rebuild; it is disabled otherwise,
+  including after a successful actual compaction, and the footer explains that
+  the compaction replaced the view (the copy is UI-owned). Undo restores the
+  latest actual compaction prefix plus later raw rows, never an older rebuild
+  projection; after it settles no rebuild row remains and a second undo stays
+  disabled until a new rebuild. A failed, refused, or oversized operation of
+  either kind reports the failure while the active context stays unchanged.
 - Gap: 12px vertical padding between consecutive message rows (denser than
   consumer chat, closer to WorkBuddy task transcript); assistant turns add a
   little extra bottom air so a completed answer separates from the next prompt
@@ -2379,10 +2388,12 @@ message its checkpoint covers.
   steps up to `--ds-text-secondary`. Margins match the transcript's row rhythm.
 - `role="separator"`. No actions, no hover state, no selection, no disclosure.
   Nothing about a checkpoint is editable, so the row is informational only.
-- The newest successful task-flow rebuild is drawn by its own rebuild row, not
-  by this compaction row; earlier compaction rows keep the label and detail
-  described above, and a later rebuild removes and rewrites no row (**D671**,
-  ADR 0344).
+- At most one rebuild row is drawn: the one active task-flow rebuild. A later
+  rebuild moves that row to its new checkpoint, undo removes it, and no older
+  rebuild row resurfaces. A `context_restore` inverse checkpoint draws no
+  rebuild row and is excluded from the ordinary compaction count; earlier
+  compaction rows keep the label and detail described above (**D671**, amended
+  by **D672**, ADR 0344).
 - The rebuild row uses the same centred-muted label and vertical rhythm, and it
   is a labelled `role="group"` rather than a separator because it carries a
   disclosure. The collapsed line states only what the row is and which

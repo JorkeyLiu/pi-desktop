@@ -627,17 +627,23 @@ its own (ADR 0299).
 ### 5.1a Task-flow context rebuild (D671, ADR 0344)
 
 A task-flow rebuild is a manual, deterministic second projection of the same
-transcript: it installs a model-context checkpoint built from the rows the
-session already holds, without asking the model for a summary. The only
-triggers are the builtin command `builtin.agent.rebuildContext` (`/rebuild`)
-and the Rebuild action in the composer context inspector. Automatic
+transcript: it installs a model-context checkpoint built from the session's
+current baseline plus the raw rows after it, without asking the model for a
+summary. The rebuild triggers are the builtin command
+`builtin.agent.rebuildContext` (`/rebuild`) and the Rebuild action in the
+composer context inspector; undo has its own entry points in §5.1b. Automatic
 compaction, provider overflow recovery, `new_context`, and `/compact` keep
-their existing behavior; a rebuild adds no threshold, setting, schedule, or
-model tool.
+their existing behavior; neither operation adds a threshold, setting, schedule,
+or model tool.
 
-The projection is read from the original raw transcript, never from an earlier
-checkpoint, so a rebuild after any number of summaries still sees every user,
-assistant, and tool row. Retention is explicit:
+The projection starts from the baseline: the most recent actual compaction
+checkpoint — `summary`, `fresh_window`, or retained-tail fallback — carried
+forward as its summary/window, plus the raw transcript rows after its boundary;
+with no actual compaction the baseline is the full raw transcript. Earlier
+rebuild and `context_restore` checkpoints are never a source, so repeated
+rebuilds converge on the same baseline and a rebuild after a compaction never
+resurrects raw rows from before that boundary. Retention of the baseline's raw
+rows is explicit:
 
 - every original user message and every parent assistant text message is kept
   as itself, in transcript order and with its own role;
@@ -667,15 +673,16 @@ retained for the continuation stays a post-boundary row and appears exactly
 once; the checkpoint anchor is a transcript entry that already existed, never a
 row the request hook wrote. The IPC and RACP replies report acceptance only;
 whether the projection installed arrives as the events below. A queued rebuild
-is not `AGENT_BUSY`.
+is not `AGENT_BUSY`. Undo (§5.1b) is admitted and drained by the same boundary.
 
-**Events.** A rebuild reports through the compaction pair and adds no event type
-of its own. `compaction_start` with `reason: "manual"` and
-`strategy: "task_flow"` is emitted when the rebuild actually runs at its safe
-boundary, never when the request is queued. `compaction_end` carries the same
-`strategy`: `ok: true` with the installed `mark`, or `ok: false` with an
-`error`. A queued rebuild cleared by abort or dispose settles as `ok: false`
-under the `TURN_ABORTED` code, so no pending request outlives its turn.
+**Events.** A rebuild or undo reports through the compaction pair and adds no
+event type of its own. `compaction_start` with `reason: "manual"` and
+`strategy: "task_flow"` (rebuild) or `strategy: "context_restore"` (undo) is
+emitted when the operation actually runs at its safe boundary, never when the
+request is queued. `compaction_end` carries the same strategy: `ok: true` with
+the installed `mark`, or `ok: false` with an `error`. A queued operation cleared
+by abort or dispose settles as `ok: false` under the `TURN_ABORTED` code, so no
+pending request outlives its turn.
 
 **Persistence.** A successful rebuild appends one ordinary checkpoint through
 host-core and installs its projection for the next provider request. Its opaque
@@ -683,9 +690,10 @@ host-core and installs its projection for the next provider request. Its opaque
 beside the `retainedTail` that replays the projection — a restore replays the
 whole projected tail verbatim instead of narrowing it — and the `taskFlow`
 projection statistics: `version: 1` plus counts only. The counts cover the
-messages read from the raw transcript and the messages projected, the user and
-assistant messages preserved, and the thinking blocks, ordinary tool receipts,
-hosted-search receipts, delegation receipts, retained `Skill` / `asktool`
+messages read from the raw rows after the baseline boundary and the messages
+projected, the user and assistant messages preserved, and the thinking blocks,
+ordinary tool receipts, hosted-search receipts, delegation receipts, retained
+`Skill` / `asktool`
 pairs, checklist writes, dead messages, and shortened receipt labels the
 projection folded, kept, or dropped. They never carry conversation text, and
 the receipt count covers only the projection's own generated receipt labels
@@ -704,10 +712,68 @@ attempted. The failure is reported as the `compaction_end` failure above.
 
 **What it never does.** A rebuild makes no provider request, builds no task
 database or graph, rewrites no transcript row, and deletes no earlier
-checkpoint. The renderer draws one rebuild row for the newest successful rebuild
-only; earlier ordinary compaction rows keep their existing presentation. All
-conversation content stays local to the app and the host: this path has no
-network or provider boundary.
+checkpoint. The renderer draws at most one rebuild row, for the one active
+rebuild; a later rebuild moves that row, undo removes it, and no older rebuild
+row resurfaces. The inverse checkpoint draws no rebuild row and does not enter
+the ordinary compaction history; earlier compaction rows keep their existing
+presentation. All conversation content stays local to the app and the host:
+this path has no network or provider boundary.
+
+### 5.1b Undo context rebuild (D672, ADR 0344)
+
+Undo is the manual inverse of the one active task-flow rebuild. Its only entry
+points are the builtin command `builtin.agent.undoContextRebuild`
+(`/undo-rebuild`) and the Undo rebuild control in the context inspector's
+action footer. There is no automatic trigger, setting, schedule, or model tool.
+
+**One line, not a stack.** A successful rebuild moves the single logical rebuild
+line to its checkpoint; another rebuild replaces that line instead of adding an
+undo level. Undo is available exactly while the active projection is that one
+rebuild, including after restart because the shared lifecycle state is read
+from the durable checkpoint chain. It disappears once undone, so a second undo
+is unavailable until a new rebuild installs another active line.
+
+A successful actual compaction — `summary`, `fresh_window`, or retained-tail
+fallback — clears the active line and undo availability because the compaction
+is now the effective view; it does not restore raw rows from before that
+boundary. A failed or cancelled compaction leaves the active rebuild and undo
+availability untouched. A rebuild after a compaction starts from that latest
+actual compaction, never from pre-compaction raw rows.
+
+**Restore target.** Undo appends one `context_restore` checkpoint whose
+replayable tail is the current baseline plus every raw transcript row recorded
+after that baseline through the undo. The baseline is the most recent actual
+compaction checkpoint, or the full raw transcript when no actual compaction
+exists. It never restores the projection of an older rebuild: after two
+rebuilds, one undo returns the baseline, not the first rebuild. It never
+restores raw rows from before the latest compact boundary; there is no "full
+history despite compaction" mode. The original transcript stays viewable, and
+undo rolls back no tool call, executed command, or workspace effect.
+
+**Persistence and guard.** The inverse is one appended checkpoint; no transcript
+row, checkpoint record, or earlier compaction is deleted or edited. Its opaque
+`details` carry `strategy: "context_restore"`, identity metadata for the single
+rebuild it inverts, and the replayable tail snapshot. The detail keys are
+runtime-owned; the metadata names no older task-flow checkpoint to restore, and
+the host stays opaque to it. The inverse is not an actual compaction, is
+excluded from the ordinary compaction count, and draws no rebuild row. The whole
+projection is re-estimated before persistence and install; if it would
+immediately recompact or exceed the safe budget, the undo is refused. An
+oversized projection or a persistence failure leaves the active context,
+checkpoint chain, transcript, and undo availability exactly as they were, with
+no summary fallback.
+
+**Boundary and events.** Undo uses §5.1a's queue and drain: an idle request
+applies at once, and a streaming request is accepted and applied after the
+running provider request and its tool calls settle, before the next provider
+request — including a continuation the loop starts without a new prompt — or at
+the turn's terminal drain. The reply reports admission only, and the installed
+operation arrives as `compaction_start` / `compaction_end` with
+`strategy: "context_restore"`; a queued undo cleared by abort or dispose settles
+`ok: false` under `TURN_ABORTED`. A request with no active rebuild is refused
+through the ordinary error envelope and appends nothing, never a false
+acceptance. When a successful compaction removes an available undo, the UI
+explains that the compaction replaced the view; that copy is UI-owned.
 
 ## 5b. Primary Agent selection (no operating modes)
 

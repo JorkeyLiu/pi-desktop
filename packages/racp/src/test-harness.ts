@@ -193,6 +193,11 @@ export function fakeOperations(sessions: Map<string, SessionSummary>): RacpHostO
         // Admission only: the fake Host has no runtime boundary to wait for.
         return { accepted: true };
       },
+      async undoContextRebuild() {
+        // The inverse is likewise admission only; a Host with no installed
+        // rebuild left to undo answers `accepted: false` instead of an error.
+        return { accepted: true };
+      },
     },
     projects: {
       async list() {

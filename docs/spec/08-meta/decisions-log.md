@@ -8186,3 +8186,64 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   final tree; its run record states the scope). The in-app product changelog
   catalog carries this change in its `0.21` highlights across all ten shipped
   locales.
+
+## 2026-11-30 — Undoable single-line context rebuild (D672)
+
+- D672 extends D671 without changing its projection rules. The context
+  inspector's action footer keeps Rebuild and Undo rebuild as two separate
+  cohesive controls and never places them in the chat stream or on a rebuild
+  row. Both submit the same lifecycle, both are admitted while a turn streams,
+  and both emit `compaction_start` / `compaction_end` at the same safe boundary
+  — after the running provider and tool work completes, before the next
+  request, including a continuation or a terminal turn. Abort or dispose while
+  queued settles as `ok: false` under `TURN_ABORTED`. `/rebuild` is retained and
+  `/undo-rebuild` is added as `builtin.agent.undoContextRebuild`
+  (`commands.undoContextRebuild`), with
+  `pi-desktop/agent/undoContextRebuild`, the sidecar's
+  `agent.undoContextRebuild`, and RACP `session/undoContextRebuild`, which
+  answers `CAPABILITY_UNAVAILABLE` when a Host's operations object omits the
+  hook. With no active rebuild the request gets the ordinary error envelope,
+  appends nothing, and never reports acceptance.
+- There is exactly one logical rebuild line, and a repeat rebuild moves it to
+  the newest checkpoint: no stack, no levels, and no nested restore target.
+  Raw rows from before the boundary of the most recent actual compaction
+  (`summary`, `fresh_window`, or the fallback checkpoint) never reappear; the
+  rebuild projects that prefix plus every raw row recorded after it, or the
+  full raw transcript when no actual compaction exists.
+- Undo installs one `context_restore` checkpoint — a replayable tail snapshot
+  with identity metadata — and appends it. It deletes no transcript row and no
+  compaction chain entry, and it rolls back no tool or workspace effect; the
+  original transcript stays viewable. The next request is the latest actual
+  compaction prefix plus every raw row after it, or the full raw transcript.
+  After rebuild R1 then R2, one undo returns that baseline with the rows after
+  it, never R1. The restore target is only the current rebuild, so
+  `context_restore` carries no older task-flow target. Undo clears the single
+  active line, so a second undo is unavailable until a new rebuild installs
+  another one. The inverse checkpoint draws no rebuild row and is excluded
+  from the ordinary compaction count; ordinary compaction rows keep their
+  presentation and no older rebuild row resurfaces after an undo. Append
+  records remain storage history, not a user-facing undo stack.
+- The whole undo projection is budget-checked before it installs, and a
+  projection that would immediately recompact is refused. An oversized
+  projection, a budget refusal, or a persistence failure leaves the old active
+  context, the chain, and undo availability intact, and reports the failure
+  through `compaction_end` `ok: false` with no summary fallback and no
+  fabricated success.
+- A successful actual compaction — `summary`, `fresh_window`, or fallback —
+  invalidates the older rebuild and its undo availability and moves the
+  marker; it never restores earlier raw rows. A failed or cancelled compaction
+  leaves both untouched. Rebuild availability, undo availability, and the
+  single active line come from one shared lifecycle source restored on
+  startup, so no control keeps its own optimistic stack.
+- `/compact`, automatic threshold compaction, and `new_context` behave exactly
+  as before, and the storage schema is unchanged because `details` stays
+  open-ended JSON.
+- Evidence: the ADR 0344 amendment and the updated
+  `03-runtime/02-agent-runtime.md` §5.1a/§5.1b,
+  `03-runtime/01-ipc-protocol.md` §5.4a/§5.4b,
+  `03-runtime/19-remote-agent-control-protocol.md` §6.2,
+  `03-runtime/04-data-storage.md` §2, `04-ux/04-builtin-commands.md`, and
+  `04-ux/08-component-spec.md` §8.4a. E2E-REBUILD-task-flow-user-path records
+  the rebuild-only journey as historical PASS and the undo /
+  compaction-bounded-baseline extension as **PASS** on the production build
+  from this worktree, with its run record in that scenario.

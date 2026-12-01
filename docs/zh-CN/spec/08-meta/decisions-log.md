@@ -5498,3 +5498,43 @@ Markdown 源码，不是 `text/html` 负载；对禁用行内 HTML 的外部编�
   `04-ux/08-component-spec.md`，以及 E2E-REBUILD-task-flow-user-path（已在最终树上 PASS；
   其运行记录说明覆盖范围）。应用内产品 changelog 清单已在全部十种发布语言的 `0.21`
   高亮中包含本次变更。
+
+## 2026-11-30 — 可撤销的单线上下文重建（D672）
+
+- D672 扩展 D671 而不改变其投影规则。上下文检查器的动作页脚把一个重建与一个撤销重建
+  保留为两个独立而凝聚的控件，绝不放进聊天流或重建行。两者提交同一生命周期，流式回合中
+  发出的请求都被接纳，并在同一安全边界发出 `compaction_start` / `compaction_end`——
+  正在运行的提供方与工具工作完成之后、下一个请求之前，包括续跑回合与终止回合。排队期间
+  中止或销毁以 `ok: false` 与 `TURN_ABORTED` 落定。保留 `/rebuild`，新增
+  `/undo-rebuild`（`builtin.agent.undoContextRebuild`、`commands.undoContextRebuild`），
+  以及 `pi-desktop/agent/undoContextRebuild`、sidecar 的
+  `agent.undoContextRebuild` 与 RACP `session/undoContextRebuild`——当宿主操作对象省略
+  该钩子时回答 `CAPABILITY_UNAVAILABLE`。没有活动重建时请求以普通错误信封拒绝，不追加
+  任何记录，也绝不报告接纳。
+- 只有一条逻辑重建线，重复重建把它移动到最新检查点：没有栈、没有层级、没有嵌套的恢复
+  目标。最近一次实际压缩（`summary`、`fresh_window` 或回退检查点）边界之前的原始行绝不
+  重新出现；重建投影该前缀加其后记录的全部原始行，没有实际压缩时为完整原始转录。
+- 撤销安装一个 `context_restore` 检查点——带身份元数据的可重放尾部快照——并以追加方式
+  落盘。它不删除任何转录行或压缩链条目，也不回滚任何工具或工作区效果，原始转录仍可查看。
+  撤销后的下一个请求是最新实际压缩前缀加其后全部原始行，或完整原始转录。重建 R1 后再
+  重建 R2，一次撤销返回该基线与之后的原始行，绝不是 R1。恢复目标只有当前重建，
+  `context_restore` 不携带更早的任务流目标。撤销清除唯一活动线，因此在新重建安装另一条
+  线之前第二次撤销不可用。反向检查点不绘制重建行，也不计入普通压缩次数；普通压缩行保持
+  原有呈现，撤销之后不会有更早的重建行重新出现。追加记录仍是存储历史，不是面向用户的
+  撤销栈。
+- 撤销的整份投影在安装前做预算检查，会立即再次压缩的投影被拒绝。超大投影、预算拒绝或
+  持久化失败都保持旧的活动上下文、检查点链与撤销可用性不变，并通过
+  `compaction_end` `ok: false` 报告失败，不回退摘要，也不伪造成功。
+- 一次成功的实际压缩（`summary`、`fresh_window` 或回退）使更早的重建与其撤销可用性
+  失效并移动标记，绝不恢复更早的原始行；失败或被取消的压缩对两者都不作改动。重建可用性、
+  撤销可用性与唯一活动线都来自同一个共享生命周期来源，并在启动时恢复，因此没有控件保留
+  自己的乐观栈。
+- `/compact`、自动阈值压缩与 `new_context` 的行为与之前完全一致；`details` 仍是开放式
+  JSON，存储 schema 不变。
+- 证据：ADR 0344 的修订与更新后的 `03-runtime/02-agent-runtime.md` §5.1a/§5.1b、
+  `03-runtime/01-ipc-protocol.md` §5.4a/§5.4b、
+  `03-runtime/19-remote-agent-control-protocol.md` §6.2、
+  `03-runtime/04-data-storage.md` §2、`04-ux/04-builtin-commands.md` 与
+  `04-ux/08-component-spec.md` §8.4a。E2E-REBUILD-task-flow-user-path 把重建旅程记为
+  历史 PASS，把撤销与以实际压缩为基线的扩展记为本工作树生产构建上的 **PASS**（运行记录
+  见该场景）。

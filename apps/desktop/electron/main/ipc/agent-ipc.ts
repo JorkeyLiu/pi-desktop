@@ -10,7 +10,7 @@ import {
   type PreparedPromptAttachment,
 } from "../prompt-attachments";
 import { resolveSessionReferences } from "../session-references";
-import { resolveSessionMessageInput, taskFlowCheckpointId } from "@pi-desktop/host-runtime";
+import { contextRestoreCheckpointId, resolveSessionMessageInput, taskFlowCheckpointId } from "@pi-desktop/host-runtime";
 import type { AgentExtensionBridge } from "../agent-extensions";
 import type { AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
@@ -825,6 +825,57 @@ export function registerAgentIpc({
       return { accepted: true };
     }
     logger.app("session", "info", "task-context rebuild queued", {
+      sessionId: req.sessionId,
+      data: { providerId: launch.providerId, modelId: launch.modelId },
+    });
+    return { accepted: result?.accepted !== false };
+  });
+
+  handle(IPC.invoke.agentUndoContextRebuild, async (req: { sessionId: string }) => {
+    rejectNativeAgentOperation(req.sessionId);
+    if (!host || !sidecar) throw new Error("backend unavailable");
+    // The rebuild's inverse gets the same queued semantics: no busy guard, so
+    // the runtime restores the previous projection at its own safe boundary
+    // instead of preempting an active turn. `accepted` is admission only.
+    const settings = await host.call<any>("settings.get");
+    const detail = await host.call<{ session?: any }>("session.get", {
+      id: req.sessionId,
+    });
+    if (!detail.session) {
+      throw Object.assign(new Error("Session not found"), {
+        errorCode: ErrorCodes.NOT_FOUND,
+      });
+    }
+    // An undo changes neither the session's project root nor its recorded
+    // permission mode; the launch is the same one a manual rebuild uses.
+    const launch = await resolveAgentRuntimeLaunch(
+      req.sessionId,
+      detail.session,
+      settings,
+    );
+    sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
+    const startedWith = contextRestoreCheckpointId(detail.session);
+    let result: { accepted?: boolean };
+    try {
+      result = await sidecar.call("agent.undoContextRebuild", launch.sidecarParams);
+    } catch (error) {
+      if (!isRpcTimeoutError(error)) throw error;
+      // Only an uncertain transport deadline may reconcile, and only against
+      // the undo's own checkpoint: the request is admitted long before its
+      // checkpoint exists, so a matching `context_restore` id — never the
+      // acknowledgement — is the evidence that the queued undo applied.
+      const settled = await host.call<{ session?: unknown }>("session.get", {
+        id: req.sessionId,
+      });
+      const landed = contextRestoreCheckpointId(settled.session);
+      if (landed === null || landed === startedWith) throw error;
+      logger.app("session", "warn", "task-context rebuild undo outlived its transport deadline; the checkpoint landed", {
+        sessionId: req.sessionId,
+        data: { compactionId: landed },
+      });
+      return { accepted: true };
+    }
+    logger.app("session", "info", "task-context rebuild undo queued", {
       sessionId: req.sessionId,
       data: { providerId: launch.providerId, modelId: launch.modelId },
     });

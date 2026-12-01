@@ -4,7 +4,7 @@ export const deEntries: ChangelogEntry[] = [
   {
     "version": "0.21.0",
     "highlights": [
-      "Den Modellkontext einer Unterhaltung auf Anforderung aus ihrem tatsächlichen Aufgabenverlauf neu aufbauen: Originaltexte von Nutzer und Assistent bleiben in ihrer Reihenfolge erhalten, Werkzeugaktivität wird zu kurzen Verlaufsnotizen zusammengefasst, die zuletzt gespeicherte Checkliste und geladene Skills bleiben erhalten, und es wird keine Modellzusammenfassung erzeugt; automatische und manuelle Verdichtung bleiben unverändert.",
+      "Den Modellkontext einer Unterhaltung auf Anforderung aus ihrem tatsächlichen Aufgabenverlauf neu aufbauen: Originaltexte von Nutzer und Assistent bleiben in ihrer Reihenfolge erhalten, Werkzeugaktivität wird zu kurzen Verlaufsnotizen zusammengefasst, die zuletzt gespeicherte Checkliste und geladene Skills bleiben erhalten, und es wird keine Modellzusammenfassung erzeugt; automatische und manuelle Verdichtung bleiben unverändert; pro Sitzung gilt genau ein Neuaufbau, den ein einzelnes Rückgängig bis zu einem neuen Neuaufbau auf den Stand davor zurückführt, und die Aktionen für Neuaufbau und Rückgängig im Kontext-Inspektor folgen demselben Zustand.",
     ],
   },
   {

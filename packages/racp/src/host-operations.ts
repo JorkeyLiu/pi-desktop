@@ -64,6 +64,12 @@ export interface RacpSessionCatalog {
    * it and the operation answers `CAPABILITY_UNAVAILABLE`.
    */
   rebuildContext?(sessionId: string): Promise<{ accepted: boolean }>;
+  /**
+   * Undo the newest installed task-context rebuild. The Host restores the
+   * projection the rebuild replaced, one rebuild at a time; `accepted` reports
+   * admission only. Optional for the same reason as `rebuildContext`.
+   */
+  undoContextRebuild?(sessionId: string): Promise<{ accepted: boolean }>;
 }
 
 export type ProjectBrowseEntry = { name: string; path: string };

@@ -53,7 +53,7 @@ function projectSummary(row: ProjectRow): RacpProjectSummary {
 
 export type HostOperationsDeps = {
   getHost: () => HostRpc | null;
-  runtime: Pick<RuntimeService, "compact" | "isBusy" | "rebuildContext">;
+  runtime: Pick<RuntimeService, "compact" | "isBusy" | "rebuildContext" | "undoContextRebuild">;
   /** `pi-host` boots the sidecar's session cleanup on delete; the runtime link is optional at boot. */
   disposeSession?: (sessionId: string) => Promise<void>;
   revokeDevice?: (deviceId: string) => Promise<boolean>;
@@ -195,6 +195,17 @@ export function createSessionCatalog(deps: HostOperationsDeps): RacpSessionCatal
       // preempted. The reply reports admission only.
       try {
         return await deps.runtime.rebuildContext(sessionId);
+      } catch (error) {
+        hostError(error);
+      }
+    },
+    async undoContextRebuild(sessionId) {
+      // The rebuild's inverse is queued the same way: no busy check, admission
+      // only. `accepted: false` from the runtime means there was no installed
+      // rebuild left to undo, and it reaches the client as that, not as an
+      // error or a pretended undo.
+      try {
+        return await deps.runtime.undoContextRebuild(sessionId);
       } catch (error) {
         hostError(error);
       }

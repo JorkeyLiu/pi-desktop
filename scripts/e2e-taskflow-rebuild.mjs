@@ -23,6 +23,8 @@
 //   6. After a full quit and relaunch on the same data and profile, the newest
 //      checkpoint is still the installed one and the continuation replays it.
 //
+// The inverse of this feature is covered by `scripts/e2e-taskflow-undo.mjs`.
+//
 // Environment requirements (the runner refuses to run against an unbuilt tree
 // instead of reporting a fake pass):
 //   - a JS build of the Desktop at `apps/desktop/out/{main,renderer}`;
@@ -38,31 +40,31 @@
 // pins the reported base. The run prints one `RESULT {...}` JSON line with the
 // tested source, base, build hashes, host identity, and phase evidence.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 
-import { assertDesktopBuild, repositoryRoot, resolveElectronBinary } from "./e2e/boot.mjs";
-import { Host, resolveHostBinary } from "./e2e/host.mjs";
+import { repositoryRoot } from "./e2e/boot.mjs";
 import { waitFor } from "./e2e/wait.mjs";
+import {
+  captureProvenance,
+  createDesktopDriver,
+  createTaskflowWorkspace,
+  awaitCheckpoint,
+  removeTaskflowWorkspace,
+  requestText,
+  requireRunnableTree,
+  row,
+  seedSession,
+  startModelFixture,
+  toolCallIds,
+  toolRow,
+} from "./e2e/taskflow-harness.mjs";
 
 const SCENARIO = "E2E-REBUILD-task-flow-user-path";
+const TASK_FLOW = "task_flow";
 /** Phase evidence, printed with the final RESULT line. */
 const runResult = { scenario: SCENARIO, phases: {} };
 const root = repositoryRoot();
 const keep = process.env.PI_TASKFLOW_KEEP === "1";
-const tempRoot = mkdtempSync(join(tmpdir(), "pi-taskflow-rebuild-e2e-"));
-const dataDir = join(tempRoot, "data");
-const projectDir = join(tempRoot, "project");
-const profileDir = join(tempRoot, "profile");
-const homeDir = join(tempRoot, "home");
-for (const dir of [dataDir, projectDir, profileDir, homeDir]) mkdirSync(dir, { recursive: true });
+const paths = createTaskflowWorkspace("pi-taskflow-rebuild", keep);
 
 /** Fixture markers the projection must either carry or fold. */
 const EARLY_USER = "EARLY-USER: start the rebuild fixture and read notes.txt.";
@@ -84,129 +86,6 @@ const calls = {
   task: "tf-call-task",
 };
 
-function sha256(buffer) {
-  return createHash("sha256").update(buffer).digest("hex");
-}
-
-function git(args) {
-  return execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).trim();
-}
-
-/** The exact source, build, and host identity this run executes against. */
-function captureProvenance(electronBinary, hostBinary) {
-  const head = git(["rev-parse", "HEAD"]);
-  const candidates = [process.env.PI_TASKFLOW_BASE_REF, "origin/main", "origin/jorkey/integration", "jorkey/integration"].filter(Boolean);
-  let base = head;
-  let baseRef = "HEAD (no comparison ref resolved)";
-  for (const ref of candidates) {
-    try {
-      execFileSync("git", ["rev-parse", "--verify", `${ref}^{commit}`], { cwd: root, stdio: "ignore" });
-      const merged = git(["merge-base", "HEAD", ref]);
-      if (merged) {
-        base = merged;
-        baseRef = ref;
-        break;
-      }
-    } catch {
-      // A missing local comparison ref is not fatal; try the next one.
-    }
-  }
-  const status = git(["status", "--short"]).split("\n").filter(Boolean).length;
-  const diff = execFileSync("git", ["diff", "--binary"], { cwd: root, maxBuffer: 64 * 1024 * 1024 });
-  const appDir = join(root, "apps", "desktop");
-  return {
-    scenario: SCENARIO,
-    head,
-    base,
-    baseRef,
-    worktreeStatusEntries: status,
-    worktreeDiffSha256: sha256(diff),
-    mainSha256: sha256(readFileSync(join(appDir, "out/main/index.js"))),
-    rendererIndexSha256: sha256(readFileSync(join(appDir, "out/renderer/index.html"))),
-    hostBinary,
-    hostSha256: sha256(readFileSync(hostBinary)),
-    electronBinary,
-    node: process.version,
-    platform: `${process.platform}-${process.arch}`,
-    dataDir,
-    profileDir,
-    projectDir,
-  };
-}
-
-/**
- * Boot prerequisites. A tree without the Desktop build, the Electron binary, or
- * the Rust host cannot run this scenario; saying so is the honest result.
- */
-function requireRunnableTree() {
-  const built = assertDesktopBuild(root);
-  const { appDir, electronBinary } = resolveElectronBinary(root);
-  const hostBinary = resolveHostBinary();
-  return { appDir, electronBinary, hostBinary, mainPath: built.mainPath };
-}
-
-// --------------------------------------------------------------- model fixture
-const requests = [];
-let holdNext = false;
-let releaseHeldStream = null;
-const fixtureFailures = [];
-
-const modelServer = createServer(async (req, res) => {
-  try {
-    if (req.method === "GET" && req.url.endsWith("/models")) {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ data: [{ id: "taskflow-fixture", object: "model" }] }));
-      return;
-    }
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const payload = JSON.parse(Buffer.concat(chunks).toString());
-    requests.push(payload);
-    const hold = holdNext;
-    holdNext = false;
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    const base = { id: `taskflow-${requests.length}`, object: "chat.completion.chunk", created: 1, model: payload.model };
-    const emit = (delta, finish = null) =>
-      res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
-    emit({ role: "assistant", content: "Fixture answer for the rebuild session." });
-    if (hold) {
-      // A held stream is how the runner keeps a turn active long enough to
-      // request a rebuild from the middle of it.
-      await new Promise((release) => {
-        releaseHeldStream = release;
-      });
-    }
-    emit({}, "stop");
-    res.end("data: [DONE]\n\n");
-  } catch (error) {
-    fixtureFailures.push(String(error));
-    if (!res.headersSent) res.writeHead(500);
-    res.end();
-  }
-});
-await new Promise((done) => modelServer.listen(0, "127.0.0.1", done));
-const modelBaseUrl = `http://127.0.0.1:${modelServer.address().port}/v1`;
-
-// ------------------------------------------------------------------- seed data
-function isoNow(offsetMs = 0) {
-  return new Date(1_760_000_000_000 + offsetMs).toISOString();
-}
-
-/** One transcript row, in the shape the Host persists and the runtime reloads. */
-function row(id, role, content, extra = {}) {
-  return { id, role, content, createdAt: isoNow(0), status: "complete", ...extra };
-}
-
-function toolRow(id, toolName, toolCallId, toolArgs, toolResult) {
-  return row(id, "tool", "", {
-    toolName,
-    toolCallId,
-    toolStatus: "success",
-    toolArgs,
-    toolResult,
-  });
-}
-
 /**
  * The fixture transcript the ADR scenarios describe: two user turns, an answer,
  * an ordinary tool pair, two checklist writes whose last one committed, a
@@ -215,7 +94,7 @@ function toolRow(id, toolName, toolCallId, toolArgs, toolResult) {
  * transcript a user session would.
  */
 const fixtureRows = [
-  row("tf-user-1", "user", EARLY_USER, { createdAt: isoNow(1_000) }),
+  row("tf-user-1", "user", EARLY_USER, { createdAt: new Date(1_760_000_001_000).toISOString() }),
   toolRow("tf-row-read", "Read", calls.ordinary, { path: "notes.txt" }, { content: [{ type: "text", text: ORDINARY_RESULT }] }),
   toolRow(
     "tf-row-todo-stale",
@@ -243,7 +122,7 @@ const fixtureRows = [
       },
     },
   ),
-  row("tf-assistant-1", "assistant", ASSISTANT_TEXT, { createdAt: isoNow(2_000) }),
+  row("tf-assistant-1", "assistant", ASSISTANT_TEXT, { createdAt: new Date(1_760_000_002_000).toISOString() }),
   toolRow("tf-row-skill", "Skill", calls.skill, { name: "taskflow-demo" }, { content: [{ type: "text", text: SKILL_BODY }] }),
   toolRow(
     "tf-row-ask",
@@ -259,336 +138,8 @@ const fixtureRows = [
     { agent: "explorer", description: "Trace the rebuild path", task: "Trace how the rebuild reads the transcript." },
     { details: { delegationId: DELEGATION_ID, agent: "explorer", status: "completed", startedAt: 1_000, completedAt: 42_000 } },
   ),
-  row("tf-user-2", "user", SECOND_USER, { createdAt: isoNow(3_000) }),
+  row("tf-user-2", "user", SECOND_USER, { createdAt: new Date(1_760_000_003_000).toISOString() }),
 ];
-
-async function seedData(hostBinary) {
-  const host = new Host(hostBinary, dataDir, { quiet: true });
-  await host.start();
-  try {
-    const { provider } = await host.call("providers.create", {
-      name: "Task-flow rebuild fixture",
-      vendorKey: "custom",
-      type: "openai_compatible",
-      protocol: "openai_compatible",
-      baseUrl: modelBaseUrl,
-      authKind: "none",
-      defaultModelId: "taskflow-fixture",
-      apiStyle: "chat_completions",
-    });
-    await host.call("settings.set", {
-      language: "en",
-      theme: "dark",
-      defaultProviderId: provider.id,
-      defaultModelId: "taskflow-fixture",
-      defaultMode: "agent",
-      defaultPermissionMode: "auto",
-      autoGenerateTitle: false,
-    });
-    await host.call("workspace.set", { path: projectDir });
-    // `session.import` creates the row itself; a prior `session.create` would
-    // make the import a no-op and the fixture transcript would never land.
-    const sessionId = randomUUID();
-    const imported = await host.call("session.import", {
-      session: {
-        id: sessionId,
-        title: "Task-flow rebuild fixture",
-        messageCount: 0,
-        projectPath: projectDir,
-        modelId: "taskflow-fixture",
-        providerId: provider.id,
-        agentId: "agent",
-        mode: "agent",
-        thinkingLevel: "off",
-        permissionMode: "auto",
-        updatedAt: isoNow(4_000),
-        createdAt: isoNow(0),
-        scheduledRun: false,
-      },
-      messages: fixtureRows,
-    });
-    assert.equal(imported.imported, true, "fixture transcript imported");
-    const detail = await host.call("session.get", { id: sessionId });
-    assert.equal(detail.session.messageCount, fixtureRows.length, "fixture rows persisted");
-    return { sessionId, providerId: provider.id };
-  } finally {
-    await host.stop();
-  }
-}
-
-// ------------------------------------------------------------------ desktop run
-let child = null;
-let childOutput = "";
-let cdp = null;
-let cdpPort = 0;
-
-async function freePort() {
-  const server = createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = server.address().port;
-  server.close();
-  return port;
-}
-
-async function launchDesktop(tree) {
-  cdpPort = await freePort();
-  const env = {
-    ...process.env,
-    HOME: homeDir,
-    USERPROFILE: homeDir,
-    PI_DESKTOP_DATA_DIR: dataDir,
-    PI_DESKTOP_HOST_BIN: tree.hostBinary,
-    PI_DESKTOP_MCP_CONTROL: "0",
-    PI_DESKTOP_START_MAXIMIZED: "0",
-    ELECTRON_RENDERER_URL: "",
-    HTTP_PROXY: "",
-    HTTPS_PROXY: "",
-    ALL_PROXY: "",
-    NO_PROXY: "127.0.0.1,localhost",
-  };
-  delete env.ELECTRON_RUN_AS_NODE;
-  childOutput = "";
-  child = spawn(
-    tree.electronBinary,
-    [
-      `--remote-debugging-port=${cdpPort}`,
-      "--disable-backgrounding-occluded-windows",
-      "--disable-renderer-backgrounding",
-      `--user-data-dir=${profileDir}`,
-      ".",
-    ],
-    { cwd: tree.appDir, env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" },
-  );
-  for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => (childOutput += chunk));
-  cdp = await connect(cdpPort);
-  await waitFor(
-    () => cdp.evaluate('Boolean(window.__PI_DESKTOP__ && window.piDesktop && !document.querySelector(".app-shell.is-booting"))'),
-    120_000,
-    `desktop shell ready (output: ${childOutput.slice(-600)})`,
-  );
-}
-
-async function stopDesktop() {
-  try {
-    cdp?.ws.close();
-  } catch {
-    // The process teardown below is the authoritative cleanup.
-  }
-  cdp = null;
-  if (!child) return;
-  const dying = child;
-  child = null;
-  const exited = new Promise((done) => dying.once("exit", done));
-  dying.kill("SIGTERM");
-  await Promise.race([exited, delay(8_000)]);
-  if (dying.exitCode === null) {
-    dying.kill("SIGKILL");
-    await Promise.race([exited, delay(3_000)]);
-  }
-}
-
-/** Minimal CDP client: evaluate + input events over the renderer page. */
-async function connect(port) {
-  const listTargets = async () =>
-    (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json());
-  const findPage = (list) =>
-    list.find(
-      (entry) => entry.type === "page" && entry.url.includes("index.html") && !entry.url.includes("plugin"),
-    );
-  await waitFor(
-    async () => {
-      try {
-        return Boolean(findPage(await listTargets()));
-      } catch {
-        return false;
-      }
-    },
-    120_000,
-    `desktop CDP target on port ${port}`,
-  );
-  const target = findPage(await listTargets());
-  if (!target?.webSocketDebuggerUrl) {
-    throw new Error(`desktop CDP target on port ${port} has no debugger url`);
-  }
-  const ws = new WebSocket(target.webSocketDebuggerUrl);
-  await once(ws, "open");
-  let sequence = 0;
-  const pending = new Map();
-  const exceptions = [];
-  ws.onmessage = (event) => {
-    const message = JSON.parse(event.data);
-    if (message.id) {
-      const entry = pending.get(message.id);
-      if (!entry) return;
-      pending.delete(message.id);
-      clearTimeout(entry.timer);
-      if (message.error) entry.reject(new Error(JSON.stringify(message.error)));
-      else entry.resolve(message.result);
-      return;
-    }
-    if (message.method === "Runtime.exceptionThrown") {
-      exceptions.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
-    }
-  };
-  const send = (method, params = {}) =>
-    new Promise((resolveCall, rejectCall) => {
-      const id = ++sequence;
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        rejectCall(new Error(`CDP timeout ${method}`));
-      }, 90_000);
-      pending.set(id, { resolve: resolveCall, reject: rejectCall, timer });
-      ws.send(JSON.stringify({ id, method, params }));
-    });
-  await send("Runtime.enable");
-  await send("Page.enable");
-  const evaluate = async (expression) => {
-    const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
-    if (result.exceptionDetails) {
-      throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? "renderer evaluation failed");
-    }
-    return result.result.value;
-  };
-  return { ws, send, evaluate, exceptions };
-}
-
-/** Invoke one renderer-facing IPC channel through the real preload envelope. */
-async function invoke(channelExpression, payload) {
-  const expression = payload === undefined ? `${channelExpression}` : `${channelExpression}, ${JSON.stringify(payload)}`;
-  return cdp.evaluate(`(async () => {
-    const bridge = window.piDesktop;
-    const result = await bridge.invoke(${expression});
-    if (!result.ok) {
-      const error = new Error(result.error.message);
-      error.code = result.error.code;
-      throw error;
-    }
-    return result.data;
-  })()`);
-}
-
-async function sessionDetail(sessionId) {
-  const detail = await invoke("window.piDesktop.channels.invoke.sessionGet", { id: sessionId });
-  assert.ok(detail?.session, "session/get returned a session");
-  return detail.session;
-}
-
-/**
- * Record compaction lifecycle events on the real renderer event channel. This
- * is the "applied" evidence: the IPC acknowledgement is only admission.
- */
-async function installCompactionRecorder(sessionId) {
-  await cdp.evaluate(`(() => {
-    window.__TASKFLOW_EVENTS__ = [];
-    try { window.__TASKFLOW_UNSUB__?.(); } catch {}
-    window.__TASKFLOW_UNSUB__ = window.piDesktop.on(
-      window.piDesktop.channels.event.agentMessage,
-      (envelope) => {
-        if (!envelope || envelope.sessionId !== ${JSON.stringify(sessionId)}) return;
-        const event = envelope.event || {};
-        if (event.type !== "compaction_start" && event.type !== "compaction_end") return;
-        window.__TASKFLOW_EVENTS__.push({
-          at: Date.now(),
-          type: event.type,
-          reason: event.reason || null,
-          strategy: event.strategy || null,
-          ok: event.type === "compaction_end" ? event.ok === true : null,
-          mark: event.mark
-            ? {
-                id: event.mark.id,
-                strategy: event.mark.strategy || null,
-                throughMessageId: event.mark.throughMessageId || null,
-                taskFlow: event.mark.taskFlow || null,
-              }
-            : null,
-          error: event.error || null,
-        });
-      },
-    );
-    return true;
-  })()`);
-}
-
-async function compactionEvents() {
-  return cdp.evaluate("window.__TASKFLOW_EVENTS__ || []");
-}
-
-async function selectSession(sessionId) {
-  await cdp.evaluate(`window.__PI_DESKTOP__.selectSession(${JSON.stringify(sessionId)})`);
-}
-
-const composerReady = '.composer-input[contenteditable="true"]';
-
-async function focusComposer() {
-  await waitFor(() => cdp.evaluate(`Boolean(document.querySelector(${JSON.stringify(composerReady)}))`), 30_000, "composer ready");
-  await cdp.evaluate(`document.querySelector(${JSON.stringify(composerReady)}).focus()`);
-}
-
-async function pressEnter() {
-  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
-  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-}
-
-async function typeInComposer(text) {
-  await focusComposer();
-  await cdp.send("Input.insertText", { text });
-}
-
-/**
- * The documented user path: type `/rebuild` in the composer. The first Enter
- * belongs to the slash menu (it accepts the palette entry), so the submit is
- * the second one — a composer that already submitted ignores an empty Enter.
- */
-async function runRebuildCommand() {
-  await typeInComposer("/rebuild");
-  await pressEnter();
-  await delay(250);
-  await pressEnter();
-}
-
-async function sendPrompt(text) {
-  await typeInComposer(text);
-  await pressEnter();
-}
-
-/** Wait for a task-flow compaction end that records a checkpoint. */
-async function awaitTaskFlowCheckpoint(sinceIndex, label, timeoutMs = 60_000) {
-  let seen;
-  await waitFor(
-    async () => {
-      const events = await compactionEvents();
-      seen = events.slice(sinceIndex);
-      return seen.some((event) => event.type === "compaction_end" && event.strategy === "task_flow" && event.ok && event.mark?.id);
-    },
-    timeoutMs,
-    label,
-  );
-  const events = await compactionEvents();
-  const slice = events.slice(sinceIndex);
-  const start = slice.find((event) => event.type === "compaction_start" && event.strategy === "task_flow");
-  const end = slice.find((event) => event.type === "compaction_end" && event.strategy === "task_flow" && event.ok && event.mark?.id);
-  assert.ok(start, `${label}: compaction_start reported the task-flow strategy`);
-  assert.equal(start.reason, "manual", `${label}: the rebuild is a manual compaction`);
-  assert.equal(end.reason, "manual", `${label}: the rebuild end is a manual compaction`);
-  assert.ok(end.mark, `${label}: the applied event carries the installed mark`);
-  return { start, end, mark: end.mark };
-}
-
-/** Wire-level text of one provider request, flattened for marker assertions. */
-function requestText(payload) {
-  return JSON.stringify(payload.messages ?? []);
-}
-
-function toolCalls(payload) {
-  return (payload.messages ?? [])
-    .filter((message) => message.role === "assistant" && Array.isArray(message.tool_calls))
-    .flatMap((message) => message.tool_calls);
-}
-
-function toolCallIds(payload) {
-  return toolCalls(payload).map((call) => call.id);
-}
 
 /**
  * The projection contract on the wire: every user turn and every parent answer
@@ -622,53 +173,70 @@ function assertProjectedRequest(payload, label) {
   assert.ok(text.includes(ASKTOOL_ANSWER), `${label}: the real asktool answer survives verbatim`);
 }
 
-async function main() {
-  const tree = requireRunnableTree();
-  const seeded = await seedData(tree.hostBinary);
-  const { sessionId } = seeded;
-  runResult.seeded = { sessionId };
-  const result = runResult;
+let tree = null;
+let fixture = null;
+let driver = null;
 
+async function main() {
+  tree = requireRunnableTree();
+  fixture = await startModelFixture({ answer: "Fixture answer for the rebuild session." });
+  const { sessionId } = await seedSession({
+    hostBinary: tree.hostBinary,
+    dataDir: paths.dataDir,
+    projectDir: paths.projectDir,
+    modelBaseUrl: fixture.baseUrl,
+    title: "Task-flow rebuild fixture",
+    rows: fixtureRows,
+  });
+  runResult.seeded = { sessionId };
+  const requests = fixture.requests;
+  const result = runResult;
   const rendererExceptions = [];
-  await launchDesktop(tree);
+
+  driver = await createDesktopDriver({ tree, paths });
+  await driver.launch();
   try {
-    await selectSession(sessionId);
+    await driver.selectSession(sessionId);
     await waitFor(
       () =>
-        cdp.evaluate(
+        driver.evaluate(
           `Boolean(document.querySelector(${JSON.stringify(`[data-sidebar-session-row="${sessionId}"]`)}) || document.querySelector('[data-scroll-owner="transcript"]'))`,
         ),
       60_000,
       "session selected in the renderer",
     );
-    await installCompactionRecorder(sessionId);
+    await driver.installCompactionRecorder(sessionId);
 
-    const commands = await invoke("window.piDesktop.channels.invoke.composerCommands");
+    const commands = await driver.invoke("window.piDesktop.channels.invoke.composerCommands");
     const rebuildCommand = (commands?.commands ?? []).find((command) => command.name === "rebuild");
     assert.ok(rebuildCommand, "/rebuild is offered by the composer command service");
     assert.equal(rebuildCommand.id, "builtin.agent.rebuildContext", "/rebuild is the builtin rebuild command");
     result.phases.palette = { commandId: rebuildCommand.id, title: rebuildCommand.title };
 
-    // ------------------------------------------------- A. channel on an idle session
+    // ----------------------------------------------- A. channel on an idle session
     const requestsBeforeA = requests.length;
-    const eventsBeforeA = (await compactionEvents()).length;
-    const acceptedA = await invoke("window.piDesktop.channels.invoke.agentRebuildContext", { sessionId });
+    const eventsBeforeA = (await driver.compactionEvents()).length;
+    const acceptedA = await driver.invoke("window.piDesktop.channels.invoke.agentRebuildContext", { sessionId });
     assert.equal(typeof acceptedA?.accepted, "boolean", "the channel answers an admission flag");
     assert.equal(acceptedA.accepted, true, "an idle rebuild is admitted");
     // The acknowledgement is admission. Applied evidence is the event below,
     // and the durable checkpoint is asserted only after that event arrives.
-    const checkpointA = await awaitTaskFlowCheckpoint(eventsBeforeA, "first rebuild");
-    const settledA = await sessionDetail(sessionId);
+    const checkpointA = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeA, strategy: TASK_FLOW, label: "first rebuild" });
+    const settledA = await driver.sessionDetail(sessionId);
     assert.equal(settledA.compaction?.id, checkpointA.mark.id, "the installed mark is the durable checkpoint");
     assert.equal(requests.length, requestsBeforeA, "the rebuild issued no model request");
     const idA = checkpointA.mark.id;
 
-    // --------------------------------------- B. the user command path, second marker
-    const eventsBeforeB = (await compactionEvents()).length;
+    // ------------------------------------ B. the user command path, second marker
+    const eventsBeforeB = (await driver.compactionEvents()).length;
     const requestsBeforeB = requests.length;
-    await runRebuildCommand();
-    const checkpointB = await awaitTaskFlowCheckpoint(eventsBeforeB, "second rebuild from the inspector action");
-    const settledB = await sessionDetail(sessionId);
+    await driver.runSlashCommand("rebuild");
+    const checkpointB = await awaitCheckpoint(driver, {
+      sinceIndex: eventsBeforeB,
+      strategy: TASK_FLOW,
+      label: "second rebuild from the inspector action",
+    });
+    const settledB = await driver.sessionDetail(sessionId);
     assert.equal(settledB.compaction?.id, checkpointB.mark.id, "the inspector action installed its own checkpoint");
     assert.notEqual(checkpointB.mark.id, idA, "a repeated rebuild installs a new checkpoint id");
     assert.equal(requests.length, requestsBeforeB, "the repeated rebuild issued no model request");
@@ -680,37 +248,36 @@ async function main() {
       generations: settledB.compactions?.length ?? null,
     };
 
-    // ------------------------------- B2. a rebuild requested inside a live turn
-    holdNext = true;
-    await sendPrompt("Start a fixture turn that stays open.");
-    await waitFor(() => typeof releaseHeldStream === "function", 30_000, "fixture stream opened");
-    const release = releaseHeldStream;
-    releaseHeldStream = null;
-    const eventsBeforeQueue = (await compactionEvents()).length;
+    // ---------------------------- B2. a rebuild requested inside a live turn
+    fixture.holdNext();
+    await driver.sendPrompt("Start a fixture turn that stays open.");
+    const release = await fixture.heldRelease();
+    const eventsBeforeQueue = (await driver.compactionEvents()).length;
     // A composer that refuses input mid-stream must not weaken the scenario:
     // the channel is the same handler the command calls.
-    const queued = await invoke("window.piDesktop.channels.invoke.agentRebuildContext", { sessionId });
+    const queued = await driver.invoke("window.piDesktop.channels.invoke.agentRebuildContext", { sessionId });
     assert.equal(queued.accepted, true, "a rebuild requested mid-stream is admitted");
     // No checkpoint may install while the answer is still streaming.
-    await delay(1_500);
-    const during = (await compactionEvents()).slice(eventsBeforeQueue);
+    await new Promise((done) => setTimeout(done, 1_500));
+    const during = (await driver.compactionEvents()).slice(eventsBeforeQueue);
     assert.equal(
-      during.filter((event) => event.type === "compaction_end" && event.strategy === "task_flow").length,
+      during.filter((event) => event.type === "compaction_end" && event.strategy === TASK_FLOW).length,
       0,
       "a queued rebuild installs nothing before the turn settles",
     );
     release();
-    const checkpointQueue = await awaitTaskFlowCheckpoint(eventsBeforeQueue, "queued rebuild after the turn settled");
-    const settledQueue = await sessionDetail(sessionId);
+    const checkpointQueue = await awaitCheckpoint(driver, {
+      sinceIndex: eventsBeforeQueue,
+      strategy: TASK_FLOW,
+      label: "queued rebuild after the turn settled",
+    });
+    const settledQueue = await driver.sessionDetail(sessionId);
     assert.equal(settledQueue.compaction?.id, checkpointQueue.mark.id, "the queued rebuild installed at the boundary");
-    result.phases.queued = {
-      requestedVia: "channel (mid-stream)",
-      mark: checkpointQueue.mark.id,
-    };
+    result.phases.queued = { requestedVia: "channel (mid-stream)", mark: checkpointQueue.mark.id };
 
-    // ----------------------------- C. the next turn carries the projection
+    // ----------------------------------- C. the next turn carries the projection
     const requestsBeforeC = requests.length;
-    await sendPrompt("Continue the rebuild fixture task.");
+    await driver.sendPrompt("Continue the rebuild fixture task.");
     await waitFor(() => requests.length > requestsBeforeC, 60_000, "next turn reached the model fixture");
     const projectionRequest = requests[requestsBeforeC];
     assertProjectedRequest(projectionRequest, "next request after the rebuilds");
@@ -718,22 +285,23 @@ async function main() {
       messages: (projectionRequest.messages ?? []).length,
       toolCalls: toolCallIds(projectionRequest),
     };
-    rendererExceptions.push(...(cdp?.exceptions ?? []));
+    rendererExceptions.push(...driver.exceptions);
   } finally {
-    await stopDesktop();
+    await driver.stop();
   }
 
   // -------------------------------- D. relaunch on the same data and profile
-  await launchDesktop(tree);
+  driver = await createDesktopDriver({ tree, paths });
+  await driver.launch();
   try {
-    await installCompactionRecorder(sessionId);
-    await selectSession(sessionId);
-    const restored = await sessionDetail(sessionId);
+    await driver.installCompactionRecorder(sessionId);
+    await driver.selectSession(sessionId);
+    const restored = await driver.sessionDetail(sessionId);
     const markBeforeRestart = result.phases.queued.mark;
     assert.equal(restored.compaction?.id, markBeforeRestart, "the newest checkpoint survives the restart");
     const strategies = (restored.compactions ?? []).map((record) => record.details?.strategy ?? null);
     const requestsBeforeRestart = requests.length;
-    await sendPrompt("Continue after the restart.");
+    await driver.sendPrompt("Continue after the restart.");
     await waitFor(() => requests.length > requestsBeforeRestart, 60_000, "restored turn reached the model fixture");
     assertProjectedRequest(requests[requestsBeforeRestart], "request after relaunch");
     result.phases.restart = {
@@ -741,20 +309,20 @@ async function main() {
       records: (restored.compactions ?? []).length,
       newestRecordStrategy: strategies.at(-1) ?? null,
     };
-    rendererExceptions.push(...(cdp?.exceptions ?? []));
+    rendererExceptions.push(...driver.exceptions);
   } finally {
-    await stopDesktop();
+    await driver.stop();
   }
 
   assert.deepEqual(rendererExceptions, [], "the renderer raised no exception during the run");
-  assert.equal(fixtureFailures.length, 0, "the model fixture saw no request it could not answer");
+  assert.equal(fixture.failures.length, 0, "the model fixture saw no request it could not answer");
 }
 
 main()
   .then(() => {
     console.log(
       `RESULT ${JSON.stringify({
-        ...captureProvenance(requireRunnableTree().electronBinary, resolveHostBinary()),
+        ...captureProvenance({ scenario: SCENARIO, root, tree: tree ?? requireRunnableTree(), paths }),
         status: "PASS",
         evidence: runResult,
       })}`,
@@ -769,13 +337,16 @@ main()
   })
   .finally(async () => {
     try {
-      await stopDesktop();
+      await driver?.stop();
     } catch {
       // A failed teardown must not mask the run result.
     }
-    modelServer.closeAllConnections?.();
-    await new Promise((done) => modelServer.close(done)).catch(() => undefined);
+    try {
+      await fixture?.close();
+    } catch {
+      // Same: the RESULT line is authoritative.
+    }
     // Only an opted-in run keeps the temp root; a failed run must not leave
     // data, profile, and project trees behind.
-    if (!keep) rmSync(tempRoot, { recursive: true, force: true });
+    removeTaskflowWorkspace(paths);
   });

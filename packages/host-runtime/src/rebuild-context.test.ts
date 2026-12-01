@@ -6,7 +6,7 @@ import {
   type RuntimeHostLink,
   type RuntimeSidecarLink,
 } from "./runtime-service.js";
-import { taskFlowCheckpointId } from "./task-flow-checkpoint.js";
+import { contextRestoreCheckpointId, taskFlowCheckpointId } from "./task-flow-checkpoint.js";
 
 class HostDouble implements RuntimeHostLink {
   session: Record<string, unknown> = {
@@ -45,7 +45,7 @@ class SidecarDouble implements RuntimeSidecarLink {
 
   async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     this.calls.push({ method, params });
-    if (method !== "agent.rebuildContext") throw new Error(`unexpected sidecar call ${method}`);
+    if (method !== "agent.rebuildContext" && method !== "agent.undoContextRebuild") throw new Error(`unexpected sidecar call ${method}`);
     this.beforeCall?.();
     if (this.error) throw this.error;
     return { accepted: true } as T;
@@ -104,6 +104,13 @@ describe("task-flow checkpoint identity", () => {
     expect(taskFlowCheckpointId({ compaction: checkpoint("c-2", "fresh_window") })).toBeNull();
     expect(taskFlowCheckpointId({ compaction: checkpoint("c-3", "task_flow") })).toBe("c-3");
   });
+
+  it("recognizes the rebuild inverse and nothing else", () => {
+    expect(contextRestoreCheckpointId({})).toBeNull();
+    expect(contextRestoreCheckpointId({ compaction: checkpoint("c-1") })).toBeNull();
+    expect(contextRestoreCheckpointId({ compaction: checkpoint("c-2", "task_flow") })).toBeNull();
+    expect(contextRestoreCheckpointId({ compaction: checkpoint("c-3", "context_restore") })).toBe("c-3");
+  });
 });
 
 describe("RuntimeService task-context rebuild", () => {
@@ -147,5 +154,58 @@ describe("RuntimeService task-context rebuild", () => {
     host.session = { ...host.session, compaction: checkpoint("c-old", "task_flow") };
     sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
     await expect(service.rebuildContext("s1")).rejects.toThrow("sidecar RPC timeout: agent.rebuildContext");
+  });
+});
+
+describe("RuntimeService task-context rebuild undo", () => {
+  it("queues the inverse without a busy guard and reports admission only", async () => {
+    const { host, sidecar, service } = build();
+    await expect(service.undoContextRebuild("s1")).resolves.toEqual({ accepted: true });
+    expect(sidecar.calls.map((call) => call.method)).toEqual(["agent.undoContextRebuild"]);
+    expect(host.reads).toBe(1);
+  });
+
+  it("propagates the runtime's refusal instead of pretending the undo applied", async () => {
+    const { sidecar, service } = build();
+    // No installed rebuild is left to undo: the runtime answers `false`, and
+    // the transport repeats it rather than inventing a success.
+    sidecar.call = async <T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+      sidecar.calls.push({ method, params });
+      return { accepted: false } as T;
+    };
+    await expect(service.undoContextRebuild("s1")).resolves.toEqual({ accepted: false });
+  });
+
+  it("reconciles an uncertain deadline only against a newly landed inverse checkpoint", async () => {
+    const { host, sidecar, service, logs } = build();
+    host.session = { ...host.session, compaction: checkpoint("c-r2", "task_flow") };
+    sidecar.error = new Error("sidecar RPC timeout: agent.undoContextRebuild");
+    sidecar.beforeCall = () => {
+      host.session = { ...host.session, compaction: checkpoint("c-u1", "context_restore") };
+    };
+    await expect(service.undoContextRebuild("s1")).resolves.toEqual({ accepted: true });
+    expect(logs).toContainEqual({
+      level: "warn",
+      message: "task-context rebuild undo outlived its transport deadline; the checkpoint landed",
+    });
+  });
+
+  it("keeps reporting the timeout when a task-flow checkpoint landed instead", async () => {
+    const { host, sidecar, service } = build();
+    host.session = { ...host.session, compaction: checkpoint("c-r1", "task_flow") };
+    sidecar.error = new Error("sidecar RPC timeout: agent.undoContextRebuild");
+    sidecar.beforeCall = () => {
+      // A rebuild that landed after the deadline is not evidence that the
+      // queued undo applied.
+      host.session = { ...host.session, compaction: checkpoint("c-r2", "task_flow") };
+    };
+    await expect(service.undoContextRebuild("s1")).rejects.toThrow("sidecar RPC timeout: agent.undoContextRebuild");
+  });
+
+  it("keeps reporting the timeout when the same inverse checkpoint is still installed", async () => {
+    const { host, sidecar, service } = build();
+    host.session = { ...host.session, compaction: checkpoint("c-u1", "context_restore") };
+    sidecar.error = new Error("sidecar RPC timeout: agent.undoContextRebuild");
+    await expect(service.undoContextRebuild("s1")).rejects.toThrow("sidecar RPC timeout: agent.undoContextRebuild");
   });
 });

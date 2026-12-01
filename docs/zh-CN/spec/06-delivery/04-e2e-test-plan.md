@@ -6255,7 +6255,7 @@ eleven-tool-round desktop paths are verified by
 | 品质（崩溃上报） | E2E-PLUGIN-crash-report-names-the-exit-code |
 | F — 持久化（存储的模型绑定数组） | E2E-PROVIDER-stored-binding-array-reads-entry-by-entry |
 | 品质（存储的模型绑定数组） | E2E-PROVIDER-stored-binding-array-reads-entry-by-entry |
-| C / E / F / 安全 / 品质 —— 任务流上下文重建 | E2E-REBUILD-task-flow-user-path |
+| C / E / F / 安全 / 品质 —— 任务流上下文重建与撤销重建 | E2E-REBUILD-task-flow-user-path |
 
 `US-UI-*` 视觉场景（§UI shell 视觉场景）追踪到
 [决策日志 §D](/zh-CN/spec/08-meta/decisions-log) 中的法典平价决策
@@ -10178,9 +10178,10 @@ host-created files. The full app's file-preview viewer is covered separately.
 - **状态**：`apps/desktop/test/app-store-sidebar.test.mjs` 与 `apps/desktop/test/project-create-dialog.test.mjs` 有源码契约覆盖；完整 UI 场景仍为草稿，仅在明确请求且环境可用时运行。
 ## 任务流上下文重建（D671 / ADR 0344）
 
-手动重建重新投影原始转录，而不是生成摘要。运行时契约见
-[03-runtime/02-agent-runtime §5.1a](/zh-CN/spec/03-runtime/02-agent-runtime)，
-协议见 [01-ipc-protocol §5.4a](/zh-CN/spec/03-runtime/01-ipc-protocol)，
+手动重建以最新实际压缩为源重新投影，而不是生成摘要，且唯一的活动重建可以被撤销、
+回落到该基线与其后的原始行。运行时契约见
+[03-runtime/02-agent-runtime §5.1a/§5.1b](/zh-CN/spec/03-runtime/02-agent-runtime)，
+协议见 [01-ipc-protocol §5.4a/§5.4b](/zh-CN/spec/03-runtime/01-ipc-protocol)，
 决策记录见 [ADR 0344](/adr/0344-task-flow-context-rebuild)。
 
 ### E2E-REBUILD-task-flow-user-path
@@ -10196,39 +10197,57 @@ host-created files. The full app's file-preview viewer is covered separately.
      `/rebuild`。
   2. 发送一条回答会流式输出的提示，在回答仍在流式时从上下文检查器请求重建，
      并让该回合结束。
-  3. 在第一次投影安装后再重建第二次与第三次。
-  4. 使用同一隔离配置与数据退出并重启，然后继续该会话。
-  5. 读取持久检查点记录、夹具收到的每一次请求，以及渲染出的转录行。
+  3. 第一次投影安装后再重建第二次与第三次，确认重建行被移动而不是叠加。
+  4. 从动作页脚请求撤销重建，然后在任何新重建之前再尝试第二次撤销；再安装一次
+     新重建并再次撤销。
+  5. 在一次重建之后让一次实际压缩成功，另让一次压缩失败或被取消，读取两种情况
+     下的撤销可用性。
+  6. 使用同一隔离配置与数据退出并重启，检查恢复后的动作页脚状态，然后继续该
+     会话。
+  7. 读取持久检查点记录、夹具收到的每一次请求，以及渲染出的转录行。
 - **预期：** 每次重建追加一个检查点，其 `details.strategy` 为 `task_flow`、
   `retainedTailShape` 为 `task_flow_v1` 并带重放的 `retainedTail`、`taskFlow` 统计为
   `version: 1` 计数且与投影相符；不为其发出任何摘要请求，夹具不会因任何重建收到模型
   请求。注册了 `session_before_compact` 与 `session_compact` 的插件不会被重建调用。
-  每次重建后的下一次请求携带全部原始用户消息与全部父会话助手回答，保持原顺序与角色；
-  历史思考、托管搜索轮次与普通工具对只作为简短执行记录出现；只保留最近一次成功的清单
-  状态；`Skill` 正文与 `asktool` 回答以完整调用/结果对出现；系统日志的声明与工具启用
-  状态保留；不存在提供商无法接受的工具调用或未配对工具结果；回执计数绝不缩短原始用户
-  或助手文本。流式期间发出的重建只返回接纳且此时还没有 `compaction_start`，因此回合
-  落定前不安装任何内容；随后在安全边界收到 `reason: "manual"`、`strategy: "task_flow"`
-  的 `compaction_start`，不会有回答被中途替换，`compaction_end` 报告已安装的标记。在
-  排队期间中止或退出以 `ok: false` 且 `TURN_ABORTED` 代码落定，而不会停在静默的待处理
-  状态。重复重建再次读取原始转录，绝不重放更早的摘要，并对保留行与计数得到一致结果。
-  重启后继续请求精确重放最新检查点。转录仍保留全部原始用户、助手、思考与工具行，更早
-  的压缩标记保持原有呈现，只有最新重建被绘制为重建行，持久检查点链仍保留每一条记录。
-  超大投影与宿主追加拒绝都不安装任何内容：活动上下文、检查点链与转录保持不变，失败以
-  `compaction_end` `ok: false` 带错误到达，不执行摘要回退，也不出现伪造的成功。远端
-  `session/rebuildContext` 在提供重建钩子的宿主上对 controller 应用相同规则，在操作
-  对象省略该钩子的宿主上回答 `CAPABILITY_UNAVAILABLE`。`/compact`、自动阈值压缩与
-  `new_context` 的行为与本次修改前完全一致。所有会话内容留在本地：重建不发网络请求，
+  每次重建后的下一次请求携带最新实际压缩前缀（`summary` / `fresh_window` / 回退检查点），
+  以及其边界之后记录的全部原始行；没有任何实际压缩时携带全部原始转录。早于该压缩边界
+  的原始行绝不重新出现。历史思考、托管搜索轮次与普通工具对只作为简短执行记录出现；
+  只保留最近一次成功的清单状态；`Skill` 正文与 `asktool` 回答以完整调用/结果对出现；
+  系统日志的声明与工具启用状态保留；不存在提供商无法接受的工具调用或未配对工具结果；
+  回执计数绝不缩短原始用户或助手文本。流式期间发出的重建只返回接纳且此时还没有
+  `compaction_start`，因此回合落定前不安装任何内容；随后在安全边界收到
+  `reason: "manual"`、`strategy: "task_flow"` 的 `compaction_start`，不会有回答被中途
+  替换，`compaction_end` 报告已安装的标记。在排队期间中止或退出以 `ok: false` 且
+  `TURN_ABORTED` 代码落定，而不会停在静默的待处理状态。重复重建再次读取同一基线，
+  绝不读取更早的重建或 `context_restore` 检查点，并对保留行与计数得到一致结果。只绘制
+  一行重建行，并移动到最新活动重建，不会出现第二条或更早的重建行。重启后继续请求精确
+  重放最新检查点，动作页脚的撤销可用性与持久检查点链一致。空闲时发出的撤销安装一个
+  `context_restore` 检查点以及 `strategy: "context_restore"` 的
+  `compaction_start` / `compaction_end` 对；流式期间发出的请求被接纳并排队到同一边界。
+  撤销后的下一次请求是最新实际压缩前缀加其后全部原始行，或没有实际压缩时是全部原始
+  转录；绝不是更早的重建投影——重建两次后一次撤销返回基线而不是第一次重建，且不再
+  保留任何重建行。在新重建安装下一条活动线之前，第二次撤销不可用。反向检查点不绘制
+  重建行，也不计入普通压缩次数；更早的压缩行保持原有呈现。转录仍保留全部原始用户、
+  助手、思考与工具行，撤销不回滚任何工具或工作区效果。重建之后一次成功的实际压缩会
+  清除活动线与撤销可用性；失败或被取消的压缩对两者都不作改动。成功压缩之后的重建使用
+  该压缩前缀加更晚的原始行，其撤销返回同一前缀加更晚的原始行，绝不恢复压缩前的原始
+  行。会立即再次压缩的反向投影、超大投影与宿主追加拒绝都不安装任何内容：活动上下文、
+  检查点链、转录与撤销可用性保持不变，失败以 `compaction_end` `ok: false` 带错误到达，
+  不执行摘要回退，也不出现伪造的成功。远端 `session/rebuildContext` 与
+  `session/undoContextRebuild` 在提供相应钩子的宿主上对 controller 应用相同规则，在
+  操作对象省略钩子的宿主上回答 `CAPABILITY_UNAVAILABLE`。`/compact`、自动阈值压缩与
+  `new_context` 的行为与本次修改前完全一致。所有会话内容留在本地：操作不发网络请求，
   夹具只会收到运行时正常情况下本就会发送的请求。
-- **关联规格：** `03-runtime/02-agent-runtime.md` §5.1a、
-  `03-runtime/01-ipc-protocol.md` §5.4a、
+- **关联规格：** `03-runtime/02-agent-runtime.md` §5.1a/§5.1b、
+  `03-runtime/01-ipc-protocol.md` §5.4a/§5.4b、
   `03-runtime/19-remote-agent-control-protocol.md` §6.2、
   `03-runtime/04-data-storage.md` §2、`04-ux/04-builtin-commands.md` §3/§6/§7、
   `04-ux/08-component-spec.md` §8.4a 与上下文检查器、ADR 0344。
 - **验收标准：** C — 对话与流式；E — 工具与权限；F — 持久化；安全；品质
-- **状态：** 对下方记录的这条旅程 PASS，而不是对每一条提议断言 PASS。超大投影与排队期间
-  中止只由运行时测试覆盖，远端操作由宿主契约测试覆盖而非远端 E2E；运行记录说明实际执行
-  与未执行的部分。
+- **状态：** 既有重建旅程与“撤销重建 + 以实际压缩为基线”的扩展均 PASS。下方历史记录
+  覆盖此前的重建运行，当前扩展的运行记录接在本场景之后。超大投影、整份投影的预算拒绝与
+  排队期间中止只由运行时测试覆盖；远端操作由宿主契约测试覆盖而非远端 E2E；失败压缩的
+  保留行为由单元与 UI 夹具覆盖。运行记录说明实际执行与未执行的部分。
 
 ### E2E-REBUILD-task-flow-user-path — 运行记录
 
@@ -10290,3 +10309,33 @@ host-created files. The full app's file-preview viewer is covered separately.
   指令三个聚焦文件通过（28 个测试，含新增的保持回合开启续跑首个请求的真实循环回归）；
   `pnpm build:js`、桌面 typecheck 与 `pnpm lint` 均通过。桌面 E2E 证据即上述运行；本次修正未
   重跑完整桌面单元套件，其既有基线仍为 4887 个测试与 7 个已知失败。
+
+### E2E-REBUILD-task-flow-user-path — 当前扩展的运行记录
+
+- **状态：** 撤销与“以实际压缩为基线”的扩展 PASS。
+- **被测源码：** 本工作树的生产构建（分支 `jorkey/fix/context-inspector-action`，任务基线
+  `a6620326d`）；已跟踪 diff `sha256
+  9136eafa4fc957f0786f093dd8c99a4e4d74535114054d19e2d8ba579c0fe4b6` 只覆盖已跟踪改动，
+  本次运行加载的未跟踪新文件不在该哈希内。runner 报告的 `origin/main` `e98d83a05` 只是
+  对照引用，不是任务基线。
+- **命令：** `node scripts/e2e-taskflow-rebuild.mjs` 与
+  `node scripts/e2e-taskflow-undo.mjs` 均 PASS，产物都由同一源码构建：宿主 `sha256
+  75517f58ca3ec4c3c76d1b8ac5bc6358beda4c58ac95f8656195ee0d2b0224db`、
+  `main/index.js` `sha256
+  a1676e4ebcdc51a7d10684258e63b66ae68682cedbe1ae8000715c51b2a125c0`、渲染器 `sha256
+  9bb4cc8d0eca3cf62b969cf861b93675d2fcf607b34552efdc72732bab0fa36a`。
+- **环境：** node 24.12、darwin-arm64、Electron 43.6，本工作树自带的隔离数据、profile 与
+  项目目录，回环 SSE 模型夹具；不使用真实提供商、付费账户、网络出口或用户正在运行的应用。
+- **撤销证据：** 没有活动重建时请求返回 `ok: false` 且不追加任何内容；重建 R1、再重建 R2、
+  一次撤销恢复基线原始视图与其后原始行且没有折叠回执（8 条消息、`tf-call-read` 与清单对），
+  绝不是 R1；第二次撤销为 `ok: false`；流式期间发出的请求被接纳并在安全边界安装恢复；
+  重启后最新记录是 `context_restore`，链中共 5 条记录；一次成功的摘要压缩使撤销失效且
+  没有发出任何撤销用的提供商请求；压缩后对空尾部发起重建被拒绝，之后有新历史的重建仍绝不
+  复活压缩前的原始行。
+- **同样通过：** 真实 DOM 的 UI 夹具——双控件 167px、窄窗口 140px、无溢出、键盘可达、
+  重复撤销、失败摘要保持状态，9 张截图写入 scratch。单元套件：智能体运行时 1848、shared
+  1464、host 168、RACP 31、智能体宿主 65、`pi-host` 62 通过且有 1 个跳过；typecheck 与
+  lint PASS；3 条架构基线 Rust 欠账保持不变。文档检查已与基线比较过。
+- **此处未执行：** 失败压缩的保留行为由单元与 UI 夹具覆盖，而非真实的失败压缩 Electron
+  运行；整份投影的预算拒绝与排队期间中止仍属运行时测试覆盖。
+- **历史记录：** 上方 PASS 记录早于本次扩展，描述的是重建旅程，按原样保留。

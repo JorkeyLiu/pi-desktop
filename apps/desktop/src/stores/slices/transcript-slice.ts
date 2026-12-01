@@ -59,6 +59,7 @@ export function createTranscriptSlice({
   AppState,
   | "compactContext"
   | "rebuildContext"
+  | "undoContextRebuild"
   | "retryAssistantMessage"
   | "editUserMessage"
   | "prepareUserMessageEdit"

@@ -17,6 +17,10 @@ export const BUILTIN_COMMANDS: BuiltinCommandDef[] = [
   // command; the transcript compaction row is the completion signal. The title
   // is an i18n key the renderer resolves (`commands.rebuildContext`).
   { id: "builtin.agent.rebuildContext", title: "commands.rebuildContext", category: "Session", keywords: ["rebuild", "context", "task"], source: "builtin", slash: "rebuild" },
+  // A rebuild undo queues on the same runtime; its title is an i18n key
+  // (`commands.undoContextRebuild`) resolved by the renderer, and the
+  // transcript's rebuild marker disappearing is the completion signal.
+  { id: "builtin.agent.undoContextRebuild", title: "commands.undoContextRebuild", category: "Session", keywords: ["undo", "rebuild", "context", "restore"], source: "builtin", slash: "undo-rebuild" },
 ];
 
 /** Palette-shaped items (no slash field leaks into the palette contract). */

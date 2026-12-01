@@ -299,6 +299,12 @@ export type AppState = {
   compactContext: () => Promise<void>;
   /** Ask the runtime to rebuild this session's context from the task flow. */
   rebuildContext: () => Promise<void>;
+  /**
+   * Undo the context rebuild in force, restoring the context it replaced.
+   * Queued like the rebuild: the inverse lands at the runtime's next safe
+   * boundary, and is available only while a rebuild is in effect.
+   */
+  undoContextRebuild: () => Promise<void>;
   retryAssistantMessage: (messageId: string) => Promise<void>;
   /** Read canonical text before opening a user-message editor. */
   prepareUserMessageEdit: (messageId: string, signal?: AbortSignal) => Promise<UiMessage | null>;

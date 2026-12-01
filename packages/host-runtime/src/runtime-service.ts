@@ -15,7 +15,7 @@ import {
 import type { LaunchResolver } from "./launch-resolver.js";
 import { resolveSessionMessageInput } from "./session-message-input.js";
 import { TurnEventPipeline } from "./turn-events.js";
-import { taskFlowCheckpointId } from "./task-flow-checkpoint.js";
+import { contextRestoreCheckpointId, taskFlowCheckpointId } from "./task-flow-checkpoint.js";
 
 /** host-core as the turn lifecycle drives it. `HostProcess` satisfies it. */
 export type RuntimeHostLink = {
@@ -511,6 +511,44 @@ export class RuntimeService implements RuntimePort {
       const landed = taskFlowCheckpointId(settled.session);
       if (landed === null || landed === startedWith) throw error;
       this.options.log("warn", "task-context rebuild outlived its transport deadline; the checkpoint landed", {
+        sessionId,
+        compactionId: landed,
+      });
+      return { accepted: true };
+    }
+  }
+
+  /**
+   * Queue the undo of the newest installed task-context rebuild.
+   *
+   * The undo is the rebuild's inverse: it is queued by the same runtime and
+   * installs its `context_restore` checkpoint at the same safe boundary, so an
+   * active turn is never preempted and the answer reports admission only. As
+   * with `rebuildContext` there is deliberately no busy guard.
+   */
+  async undoContextRebuild(sessionId: string): Promise<{ accepted: boolean }> {
+    const host = this.requireHost();
+    const sidecar = this.requireSidecar();
+    const settings = await host.call<Record<string, unknown>>("settings.get");
+    const detail = await host.call<{ session?: Record<string, unknown> | null }>("session.get", { id: sessionId });
+    if (!detail.session) throw typedError("Session not found", ErrorCodes.NOT_FOUND);
+    const launch = await this.options.launch.resolve(sessionId, detail.session, settings ?? {});
+    sidecar.setProjectInstructionRoot(sessionId, launch.projectPath);
+    const startedWith = contextRestoreCheckpointId(detail.session);
+    try {
+      const result = await sidecar.call<{ accepted?: boolean }>("agent.undoContextRebuild", launch.sidecarParams);
+      return { accepted: result?.accepted !== false };
+    } catch (error) {
+      if (!isRpcTimeoutError(error)) throw error;
+      // Only an uncertain transport deadline reconciles, and only against the
+      // undo's own checkpoint strategy: the request is admitted long before its
+      // checkpoint exists, and another strategy's checkpoint proves nothing.
+      const settled = await host.call<{ session?: Record<string, unknown> | null }>("session.get", {
+        id: sessionId,
+      });
+      const landed = contextRestoreCheckpointId(settled.session);
+      if (landed === null || landed === startedWith) throw error;
+      this.options.log("warn", "task-context rebuild undo outlived its transport deadline; the checkpoint landed", {
         sessionId,
         compactionId: landed,
       });

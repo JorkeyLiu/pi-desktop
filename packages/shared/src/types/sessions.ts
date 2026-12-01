@@ -222,11 +222,16 @@ export type ContextCompactionStatus = {
  * user and assistant text in order, with tool traffic folded into historical
  * receipts. A task-flow checkpoint never asks the model for a replacement
  * summary.
+ *
+ * `context_restore` is the inverse checkpoint an undo appends. It reverts one
+ * task-flow rebuild back to the latest real compaction (or, when the session
+ * never compacted, to the raw history), and is never a summary of anything.
  */
 export type ContextCompactionStrategy =
   | "summary"
   | "fresh_window"
-  | "task_flow";
+  | "task_flow"
+  | "context_restore";
 
 /**
  * Countable facts about a task-flow rebuild. Counts and a version only: the
@@ -285,6 +290,12 @@ export type ContextCompactionMark = ContextCompactionStatus & {
   strategy?: ContextCompactionStrategy;
   /** Deterministic rebuild counts, present only for a `task_flow` mark. */
   taskFlow?: TaskFlowStats;
+  /**
+   * `context_restore` only: the rebuild this inverse checkpoint reverted. Audit
+   * metadata — an undo always returns to the latest real compaction, never to
+   * an earlier rebuild.
+   */
+  undoOf?: string;
   /**
    * Present when summary generation failed and the checkpoint carries only a
    * recovery notice plus a retained tail; the row must not present that

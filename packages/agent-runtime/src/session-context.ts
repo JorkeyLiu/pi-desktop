@@ -64,11 +64,14 @@ export function sessionEntryToContextMessages(
           typeof entry.details === "object" &&
           "systemMessageJson" in entry.details,
       );
-      // A task-flow checkpoint is a deterministic projection of the raw
-      // conversation: its `summary` is a fixed marker the model must never
-      // read, and its tail already carries every preserved message in order,
-      // so neither the marker nor retained reasoning is replayed.
-      if (contextCompactionStrategy(entry.details) === "task_flow") {
+      const strategy = contextCompactionStrategy(entry.details);
+      // A task-flow rebuild is a deterministic projection of the
+      // conversation, and its inverse restore is the compaction baseline plus
+      // the raw messages that came after it. Both carry a fixed, non-narrative
+      // summary marker the model must never read: the tail already holds every
+      // message they decided on, so neither the marker nor retained reasoning
+      // is replayed.
+      if (strategy === "task_flow" || strategy === "context_restore") {
         const systemMessageJson = (entry.details as { systemMessageJson?: unknown })
           .systemMessageJson;
         return [
@@ -84,7 +87,8 @@ export function sessionEntryToContextMessages(
       }
       return [
         ...(entry.details && typeof entry.details === "object" && "systemMessageJson" in entry.details
-          ? [readSystemMessage(entry.details.systemMessageJson)] : []),
+          ? [readSystemMessage(entry.details.systemMessageJson)]
+          : []),
         createCompactionSummaryMessage(
           entry.summary,
           entry.tokensBefore,

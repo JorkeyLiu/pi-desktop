@@ -401,7 +401,11 @@ type AgentRebuildContextResponse = { accepted: boolean };
 `pi-desktop/agent/rebuildContext` requests a manual task-flow context rebuild
 for one session (**D671**, ADR 0344, runtime §5.1a). It reuses the §5.4 error
 envelope and the same provider/session configuration requirement; the sidecar
-handler is `agent.rebuildContext`.
+handler is `agent.rebuildContext`. The projection starts from the most recent
+actual compaction checkpoint plus the raw transcript rows after its boundary,
+or from the full raw transcript when no actual compaction exists; earlier
+`task_flow` / `context_restore` records are not a source, so a rebuild after a
+compaction never resurrects raw rows from before that boundary.
 
 An active turn is not a refusal here. The request is accepted
 (`accepted: true`) and the rebuild is queued to the next safe turn boundary,
@@ -426,6 +430,38 @@ The response reports admission only. The checkpoint's details, the projection
 counts, and the replay tail are the durable `details` described in runtime
 §5.1a; the request and the event names are the whole IPC contract, and a rebuild
 that fails installs nothing, with no in-memory switch and no summary fallback.
+
+### 5.4b undoContextRebuild
+
+```ts
+type AgentUndoContextRebuildRequest = { sessionId: string };
+type AgentUndoContextRebuildResponse = { accepted: boolean };
+```
+
+`pi-desktop/agent/undoContextRebuild` inverts the one active task-flow rebuild
+for one session (**D672**, ADR 0344, runtime §5.1b). It reuses the §5.4 error
+envelope and the same provider/session configuration requirement; the sidecar
+handler is `agent.undoContextRebuild`.
+
+An active turn is not a refusal here either: the request is accepted
+(`accepted: true`) and queued to the same safe boundary as rebuildContext,
+after the running assistant turn and its tool results settle and before the
+next provider request, so no context is swapped under a live stream; an idle
+session applies at once. A request with no active rebuild is refused through
+the ordinary error envelope and appends nothing; it never reports a false
+acceptance.
+
+The reply resolves on admission, not on the checkpoint. The installed inverse
+arrives as the `compaction_start` / `compaction_end` pair with
+`strategy: "context_restore"`, never at queue time. It needs no provider budget
+and keeps the ordinary transport deadline. An uncertain deadline is reconciled
+against a newly landed `context_restore` checkpoint; a refusal the handler
+itself reported is never reconciled this way.
+
+The response reports admission only. The inverse's identity metadata and
+replayable tail are the durable `details` described in runtime §5.1b; the exact
+detail keys are runtime-owned, and undo appends one checkpoint without deleting
+transcript rows or checkpoint history.
 
 ### 5.5 Plan and Goal checkpoint approval
 
@@ -777,16 +813,16 @@ type AgentEvent =
   | { type: "tool_permission_request"; request: ToolPermissionRequest }
   | { type: "compaction_start";
      reason: "manual" | "threshold" | "overflow";
-     strategy?: "summary" | "fresh_window" | "task_flow" }
+     strategy?: "summary" | "fresh_window" | "task_flow" | "context_restore" }
  | { type: "compaction_end";
      reason: "manual" | "threshold" | "overflow";
-     strategy?: "summary" | "fresh_window" | "task_flow";
+     strategy?: "summary" | "fresh_window" | "task_flow" | "context_restore";
      ok: boolean; tokensBefore?: number; firstKeptMessageId?: string;
      willRetry: boolean; fallback?: "retained_tail";
      mark?: { id: string; throughMessageId: string;
               generation: number; summaryTokens: number;
               summarized: boolean;
-              strategy?: "summary" | "fresh_window" | "task_flow";
+              strategy?: "summary" | "fresh_window" | "task_flow" | "context_restore";
               taskFlow?: TaskFlowStats;
               fallback?: "retained_tail" };
      error?: { code: string; message: string } }
@@ -868,18 +904,23 @@ installed), `summaryTokens` (the summary's estimated context cost), `summarized`
 carries only a recovery notice plus a retained tail; the row labels it as a
 failed summary, never as a summary of N tokens), `strategy` (the checkpoint
 family, absent on records written before it was stamped, where an absent value
-reads as `summary`), and `taskFlow` (`version: 1` counts, present only on a
-`task_flow` mark and never conversation text; runtime §5.1a defines them). The
+reads as `summary`; `context_restore` is the inverse snapshot of a task-flow
+rebuild and names no older rebuild to restore), and `taskFlow` (`version: 1`
+counts, present only on a `task_flow` mark and never conversation text; runtime
+§5.1a defines them). The
 record itself is not carried — its summary and retained tail are far larger
 than an event should be — and is instead read from `SessionDetail.compactions`
-on session open or fork.
+on session open or fork. A `context_restore` mark installs the inverse but is
+not an actual compaction: readers exclude it from the ordinary compaction count
+and it draws no rebuild row.
 
-`strategy` names the family on both events too: a `task_flow` rebuild is the one
-family whose `compaction_start` is not emitted when the request arrives, because
-the request is admitted and queued and the pair is emitted only when the rebuild
-runs at its safe boundary. Both events then carry `strategy: "task_flow"`, so a
-queued request whose turn is aborted or disposed settles through an `ok: false`
-end carrying the `TURN_ABORTED` code instead of leaving the renderer waiting.
+`strategy` names the family on both events too: a `task_flow` rebuild and a
+`context_restore` undo are the families whose `compaction_start` is not emitted
+when the request arrives, because each is admitted and queued and the pair is
+emitted only when it runs at its safe boundary. Both events then carry the
+operation's strategy, so a queued request whose turn is aborted or disposed
+settles through an `ok: false` end carrying the `TURN_ABORTED` code instead of
+leaving the renderer waiting.
 
 Automatic summary failures may still produce a successful lifecycle event with
 `fallback: "retained_tail"`; this means a durable, aggressively bounded tail

@@ -12204,7 +12204,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | C — Conversation & stream (loop context ownership) | E2E-RUNTIME-loop-context-ownership |
 | Quality (loop context ownership) | E2E-RUNTIME-loop-context-ownership |
 | G — Plugin host lifecycle (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
-| C / E / F / Security / Quality — Task-flow context rebuild | E2E-REBUILD-task-flow-user-path |
+| C / E / F / Security / Quality — Task-flow context rebuild and undo rebuild | E2E-REBUILD-task-flow-user-path |
 | Quality (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
 
 The `US-UI-*` visual scenarios (§UI shell visual scenarios) trace to the
@@ -20912,12 +20912,12 @@ row; and a valid append after those refusals lands last in transcript order.
   `verify:ui:*`, no user desktop instance, no paid provider, no network.
 ## Task-flow context rebuild (D671 / ADR 0344)
 
-A manual rebuild reprojects the original transcript instead of summarizing it.
-The runtime contract is
-[03-runtime/02-agent-runtime §5.1a](../03-runtime/02-agent-runtime.md), the
-protocol is
-[01-ipc-protocol §5.4a](../03-runtime/01-ipc-protocol.md), and the decision
-record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
+A manual rebuild reprojects the current baseline instead of summarizing it, and the
+single active rebuild can be undone. The runtime contract is
+[03-runtime/02-agent-runtime §5.1a/§5.1b](../03-runtime/02-agent-runtime.md),
+the protocol is
+[01-ipc-protocol §5.4a/§5.4b](../03-runtime/01-ipc-protocol.md), and the
+decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
 
 ### E2E-REBUILD-task-flow-user-path
 
@@ -20935,10 +20935,15 @@ record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   2. Send a prompt whose answer streams, request a rebuild from the context
      usage inspector while the answer is still streaming, and let the turn
      finish.
-  3. Rebuild a second and a third time after the first projection installed.
-  4. Quit and relaunch with the same isolated profile and data, then continue
-     the session.
-  5. Read the durable checkpoint records, every request the fixture received,
+  3. Rebuild a second and a third time after the first projection installed;
+     check that the one rebuild row moved rather than stacked.
+  4. Request Undo rebuild from the action footer, then try a second undo before
+     any new rebuild; install one new rebuild and undo it again.
+  5. Let one actual compaction succeed after a rebuild, and separately let one
+     compaction fail or be cancelled; check the undo availability in both cases.
+  6. Quit and relaunch with the same isolated profile and data, inspect the
+     restored footer state, then continue the session.
+  7. Read the durable checkpoint records, every request the fixture received,
      and the rendered transcript rows.
 - **Expected:** Each rebuild appends one checkpoint whose `details.strategy` is
   `task_flow`, whose `retainedTailShape` is `task_flow_v1` beside the replayed
@@ -20946,47 +20951,72 @@ record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   matching the projection; no summary request is issued for it, and the fixture
   receives no model request from any rebuild. A plugin registered for
   `session_before_compact` and `session_compact` is not called by a rebuild. The
-  next request after each rebuild carries every original user message and every
-  parent assistant answer with its original order and role; historical thinking,
-  hosted-search rounds, and the ordinary tool pair appear only as short
-  execution records; only the latest successful checklist state is present; the
-  `Skill` body and the `asktool` answer appear as their complete call/result
-  pairs; the system journal's declaration and tool activation survive; no
-  provider-invalid tool call or unmatched tool result exists; and the receipt
-  count never shortens an original user or assistant message. A rebuild
-  requested mid-stream returns admission with no `compaction_start` yet, so
-  nothing installs before the turn settles; `compaction_start` with
-  `reason: "manual"` and `strategy: "task_flow"` then arrives at the safe
-  boundary, no answer is swapped out unterminated, and `compaction_end`
-  reports the installed mark. Aborting or quitting while a rebuild is queued
-  settles it as `compaction_end` `ok: false` with the `TURN_ABORTED` code, never
-  as a silent pending state. Repeated rebuilds read the original transcript
-  again, never replay an earlier summary, and agree on the retained rows and
-  counts. After relaunch the continuation replays the newest checkpoint exactly.
-  The transcript still holds every original user, assistant, thinking, and tool
-  row, the earlier compaction marker keeps its prior presentation, only the
-  newest rebuild is drawn as a rebuild row, and the durable checkpoint chain
-  still carries every record. An oversized projection and a host append refusal
-  each install nothing: the active context, the chain, and the transcript stay
+  next request after each rebuild carries the latest actual compaction prefix
+  (the `summary` / `fresh_window` / fallback checkpoint) plus every raw row
+  recorded after its boundary; with no actual compaction it carries the full raw
+  transcript. Raw rows from before that compaction boundary never reappear.
+  Historical thinking, hosted-search rounds, and the ordinary tool pair in the
+  projected range appear only as short execution records; only the latest
+  successful checklist state is present; the `Skill` body and the `asktool`
+  answer appear as their complete call/result pairs; the system journal's
+  declaration and tool activation survive; no provider-invalid tool call or
+  unmatched tool result exists; and the receipt count never shortens an original
+  user or assistant message. A rebuild requested mid-stream returns admission
+  with no `compaction_start` yet, so nothing installs before the turn settles;
+  `compaction_start` with `reason: "manual"` and `strategy: "task_flow"` then
+  arrives at the safe boundary, no answer is swapped out unterminated, and
+  `compaction_end` reports the installed mark. Aborting or quitting while an
+  operation is queued settles it as `compaction_end` `ok: false` with the
+  `TURN_ABORTED` code, never as a silent pending state. Repeated rebuilds read
+  the same baseline again, never an earlier rebuild or `context_restore`
+  checkpoint, and agree on the retained rows and counts. Exactly one rebuild
+  row is drawn and it moves to the newest active rebuild; no second or older
+  rebuild row appears. After relaunch the continuation replays the newest
+  checkpoint exactly, and the footer's undo availability matches the durable
+  chain.
+  Undo requested while idle installs one `context_restore` checkpoint and a
+  `compaction_start` / `compaction_end` pair with `strategy: "context_restore"`;
+  a request made while streaming is admitted and queued to the same boundary.
+  The next request after undo is the latest actual compaction prefix plus every
+  raw row after it, or the full raw transcript when no actual compaction exists.
+  It is never the earlier rebuild projection: after two rebuilds, one undo
+  returns the baseline, not the first rebuild, and no rebuild row remains. A
+  second undo is unavailable until a new rebuild installs another active line.
+  The inverse checkpoint draws no rebuild row and is excluded from the ordinary
+  compaction count; earlier compaction rows keep their presentation. The
+  original transcript still holds every original user, assistant, thinking,
+  and tool row, and undo rolls back no tool or workspace effect. A successful
+  actual compaction after a rebuild clears the active line and undo
+  availability; a failed or cancelled compaction leaves both untouched. A
+  rebuild after a successful compaction uses that compaction's prefix plus
+  later raw rows, and its undo returns that same prefix plus later raw rows,
+  never pre-compaction raw rows. An inverse that would immediately recompact,
+  an oversized projection, and a host append refusal each install nothing:
+  the active context, the chain, the transcript, and undo availability stay
   unchanged, the failure arrives as `compaction_end` `ok: false` with an error,
   no summary fallback runs, and no fabricated success appears. The remote
-  `session/rebuildContext` operation applies the same rules to a controller on a
-  Host that offers the rebuild hook, and answers `CAPABILITY_UNAVAILABLE` on a
-  Host whose operations object omits it. `/compact`, automatic threshold
-  compaction, and `new_context` behave exactly as they did before this change.
-  All conversation content stays local: the rebuild makes no network call, and
-  the fixture sees only the requests the runtime would send normally.
-- **Specs linked:** `03-runtime/02-agent-runtime.md` §5.1a,
-  `03-runtime/01-ipc-protocol.md` §5.4a,
+  `session/rebuildContext` and `session/undoContextRebuild` operations apply
+  the same rules to a controller on a Host that offers their hooks, and answer
+  `CAPABILITY_UNAVAILABLE` on a Host whose operations object omits them.
+  `/compact`, automatic threshold compaction, and `new_context` behave exactly
+  as they did before this change. All conversation content stays local: the
+  operations make no network call, and the fixture sees only the requests the
+  runtime would send normally.
+- **Specs linked:** `03-runtime/02-agent-runtime.md` §5.1a/§5.1b,
+  `03-runtime/01-ipc-protocol.md` §5.4a/§5.4b,
   `03-runtime/19-remote-agent-control-protocol.md` §6.2,
   `03-runtime/04-data-storage.md` §2, `04-ux/04-builtin-commands.md` §3/§6/§7,
   `04-ux/08-component-spec.md` §8.4a and the context inspector, ADR 0344.
 - **Acceptance criterion:** C — Conversation & stream; E — Tools & permissions;
   F — Persistence; Security; Quality
-- **Status:** PASS for the journey recorded below, not for every proposed
-  bullet. Oversize projection and abort-while-queued were exercised by runtime
-  tests only, and the remote operation by host contract tests rather than a
-  remote E2E; the run record states what was and was not executed.
+- **Status:** PASS for the rebuild-only journey and for the undo /
+  compaction-bounded-baseline extension. The historical records below cover the
+  earlier rebuild-only runs, and the current-extension run record follows this
+  scenario. Oversize projection, whole-projection budget refusal, and
+  abort-while-queued were exercised by runtime tests only; the remote
+  operations by host contract tests rather than a remote E2E; failed-compaction
+  retention by unit and UI fixtures. The records state what was and was not
+  executed.
 
 ### E2E-REBUILD-task-flow-user-path — run record
 
@@ -21079,3 +21109,44 @@ record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   passed. The desktop E2E proof is the run above; the full desktop unit suite
   was not re-run for this correction and its recorded baseline remains 4887
   tests with the 7 known failures.
+
+### E2E-REBUILD-task-flow-user-path — current-extension run record
+
+- **Status:** PASS for the undo and compaction-bounded-baseline extension.
+- **Tested source:** the production build of this worktree (branch
+  `jorkey/fix/context-inspector-action`, task base `a6620326d`); tracked diff
+  `sha256 9136eafa4fc957f0786f093dd8c99a4e4d74535114054d19e2d8ba579c0fe4b6`
+  covers tracked changes only, and the untracked feature files the run loaded
+  are not part of that hash. The runner's `origin/main` `e98d83a05` is its
+  comparison ref, not the task base.
+- **Commands:** `node scripts/e2e-taskflow-rebuild.mjs` and
+  `node scripts/e2e-taskflow-undo.mjs`, both PASS on artifacts built from that
+  source: host `sha256
+  75517f58ca3ec4c3c76d1b8ac5bc6358beda4c58ac95f8656195ee0d2b0224db`,
+  `main/index.js` `sha256
+  a1676e4ebcdc51a7d10684258e63b66ae68682cedbe1ae8000715c51b2a125c0`, renderer
+  `sha256 9bb4cc8d0eca3cf62b969cf861b93675d2fcf607b34552efdc72732bab0fa36a`.
+- **Environment:** node 24.12, darwin-arm64, Electron 43.6, the worktree's own
+  isolated data, profile, and project directories, and a loopback SSE model
+  fixture; no real provider, paid account, network egress, or running user app.
+- **Undo evidence:** a request with no active rebuild answers `ok: false` and
+  appends nothing; rebuild R1 then R2 then one undo restores the baseline raw
+  view with the later raw rows and no folded receipts (8 messages,
+  `tf-call-read` and the checklist pair), never R1; a second undo is
+  `ok: false`; a mid-stream request is admitted and the restore installs at the
+  safe boundary; after relaunch the newest record is `context_restore` with 5
+  records in the chain; a successful summary compaction invalidates undo and
+  issues no undo provider request; a post-compaction rebuild against an empty
+  tail is refused, and a later rebuild over new history still never resurrects
+  pre-compaction raw rows.
+- **Also green:** the real-DOM UI fixture — dual control 167px, narrow window
+  140px, no overflow, keyboard reach, repeated undo, failed summary keeping the
+  status, 9 screenshots written to scratch. Unit suites: agent runtime 1848,
+  shared 1464, host 168, RACP 31, agent host 65, `pi-host` 62 pass with 1 skip;
+  typecheck and lint PASS; the 3 architecture-baseline Rust debts are unchanged.
+  Docs checks were already compared against their baseline.
+- **Not executed here:** failed-compaction retention is covered by unit and UI
+  fixtures, not by an actual failed-compaction Electron run; whole-projection
+  budget refusal and abort-while-queued stay runtime-test coverage.
+- **Historical record:** the PASS records above predate this extension and
+  describe the rebuild-only journey; they are retained unchanged.

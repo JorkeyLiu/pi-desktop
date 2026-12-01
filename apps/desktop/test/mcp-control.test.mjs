@@ -890,4 +890,21 @@ test("the local MCP surface exposes the rebuild as one write operation", () => {
   ]);
   assert.equal(MCP_CONTROL_BLOCKED_CHANNEL_KEYS.includes("agentRebuildContext"), false);
   assert.equal(MCP_CONTROL_CATALOG_CHANNEL_KEYS.includes("agentRebuildContext"), true);
+
+  // The rebuild's inverse is a second reviewed write operation on its own
+  // channel; the control plane does not special-case it either.
+  const undo = createMcpControlOperations({
+    agentUndoContextRebuild: "pi-desktop/agent/undoContextRebuild",
+  });
+  assert.deepEqual(undo, [
+    {
+      id: "agent/undoContextRebuild",
+      channel: "pi-desktop/agent/undoContextRebuild",
+      description: "Undo the newest task-context rebuild for a session; the runtime restores the previous context at a safe boundary.",
+      risk: "write",
+      argumentShape: ["request"],
+    },
+  ]);
+  assert.equal(MCP_CONTROL_BLOCKED_CHANNEL_KEYS.includes("agentUndoContextRebuild"), false);
+  assert.equal(MCP_CONTROL_CATALOG_CHANNEL_KEYS.includes("agentUndoContextRebuild"), true);
 });

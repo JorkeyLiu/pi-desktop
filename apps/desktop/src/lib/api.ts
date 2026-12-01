@@ -589,6 +589,16 @@ export function validateSettingsWrite(settings: AppSettings): AppSettings {
   return settings;
 }
 
+/**
+ * The channel on which the renderer asks the host to undo a context rebuild.
+ *
+ * The shared IPC contract does not publish it yet, so the renderer names the
+ * channel here. `IPC.invoke.agentUndoContextRebuild` in `@pi-desktop/shared`
+ * carries the same value and replaces this literal verbatim once the transport
+ * lane publishes it.
+ */
+const AGENT_UNDO_CONTEXT_REBUILD = "pi-desktop/agent/undoContextRebuild";
+
 
 export const api = {
   getVersion: () => invoke<AppVersionInfo>(IPC.invoke.appGetVersion),
@@ -1042,6 +1052,14 @@ export const api = {
    */
   rebuildContext: (req: AgentRebuildContextRequest) =>
     invoke<AgentRebuildContextResponse>(IPC.invoke.agentRebuildContext, req),
+  /**
+   * Ask the runtime to undo the context rebuild in force for this session.
+   * `accepted` only means the request was queued for the next safe boundary;
+   * the outcome arrives as that session's own `context_restore` compaction
+   * events, and the inverse restores what the rebuild replaced.
+   */
+  undoContextRebuild: (req: AgentRebuildContextRequest) =>
+    invoke<AgentRebuildContextResponse>(AGENT_UNDO_CONTEXT_REBUILD, req),
   abort: (sessionId: string) =>
     invoke(IPC.invoke.agentAbort, { sessionId }),
   stop: (sessionId: string, turnId?: string) =>

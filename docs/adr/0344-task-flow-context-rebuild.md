@@ -1,15 +1,72 @@
 # ADR 0344: A manual task-flow rebuild reprojects the transcript instead of summarizing it
 
-- Status: Accepted
+- Status: Accepted (amended 2026-11-30 by D672: undo rebuild and a
+  compaction-bounded baseline)
 - Date: 2026-11-30
 - Related: ADR 0030 · ADR 0049 · ADR 0061 · ADR 0064 · ADR 0282 · ADR 0302 ·
   ADR 0106 (the builtin catalog it extends) · ADR 0121 · ADR 0184 · ADR 0223 ·
   [D671](../spec/08-meta/decisions-log.md) ·
-  [02-agent-runtime §5.1a](../spec/03-runtime/02-agent-runtime.md) ·
-  [01-ipc-protocol §5.4a](../spec/03-runtime/01-ipc-protocol.md) ·
+  [D672](../spec/08-meta/decisions-log.md) ·
+  [02-agent-runtime §5.1a/§5.1b](../spec/03-runtime/02-agent-runtime.md) ·
+  [01-ipc-protocol §5.4a/§5.4b](../spec/03-runtime/01-ipc-protocol.md) ·
   [19-remote-agent-control-protocol §6.2](../spec/03-runtime/19-remote-agent-control-protocol.md) ·
   [04-builtin-commands](../spec/04-ux/04-builtin-commands.md) ·
   [E2E task-flow scenario](../spec/06-delivery/04-e2e-test-plan.md)
+
+### Amendment: undo rebuild and a compaction-bounded baseline (D672, 2026-11-30)
+
+This amendment supersedes Decision 2's "original transcript, ignores every
+earlier checkpoint" independence and Decision 8's "a further rebuild adds a
+row", and extends Decisions 5, 6, and 9 to the inverse operation.
+
+The rebuild baseline is the most recent **actual compaction** checkpoint — a
+`summary`, `fresh_window`, or retained-tail fallback record — carried forward
+as its summary/window, plus the raw transcript rows after that boundary. With
+no actual compaction, the baseline is the full raw transcript. Earlier
+`task_flow` and `context_restore` records are never a source, so a rebuild after
+a compaction never resurrects raw rows from before that boundary, however many
+rebuilds ran before.
+
+Exactly one logical rebuild line exists. A rebuild moves that line to its new
+checkpoint; it never creates a stack or a second active row.
+
+Undo is manual too: `builtin.agent.undoContextRebuild` / `/undo-rebuild` and
+one Undo rebuild control in the context inspector's action footer. It inverts
+the one active rebuild in a single step by appending one `context_restore`
+checkpoint whose replayable tail is the current baseline plus every raw
+transcript row recorded after that baseline through the undo. It never
+restores an older rebuild projection: after two rebuilds, one undo returns the
+baseline, not the first rebuild. It deletes no transcript row or checkpoint
+and rolls back no tool or workspace effect; the original transcript stays
+readable. A second undo is unavailable until a new rebuild exists.
+
+The whole inverse projection is budget-checked before persistence and install.
+An inverse that would immediately recompact is refused; an oversized projection
+or a persistence failure leaves the active context, the checkpoint chain, the
+transcript, and undo availability exactly as they were, with no summary
+fallback.
+
+A successful actual compaction — `summary`, `fresh_window`, or retained-tail
+fallback — clears the one active rebuild and its undo availability; the
+compaction is the effective view and pre-compaction raw rows are not restored.
+A failed or cancelled compaction leaves both untouched. A rebuild after a
+compaction starts from that compaction's summary/window plus later raw rows.
+
+Both operations share the safe boundary and event pair Decision 5 defines: an
+active turn is accepted and queued, an idle request starts at once, and the
+installed operation reports `compaction_start` / `compaction_end` with
+`strategy: "task_flow"` or `strategy: "context_restore"` respectively. The
+renderer keeps both controls in one action footer outside the chat stream, reads
+their availability from one lifecycle source restored on startup, and draws at
+most the one active rebuild row; an inverse checkpoint draws no rebuild row and
+does not enter the ordinary compaction history. When a compaction removes undo,
+the UI explains it. The host keeps every appended record: checkpoint history is
+storage, not a user-visible undo stack. Exact `context_restore` detail keys are
+runtime-owned; they identify the single rebuild being inverted and carry no
+older task-flow restore target.
+
+Decision 10 and the existing `new_context`, automatic threshold, budget, and
+storage contracts are otherwise unchanged.
 
 ## Context
 
@@ -37,10 +94,17 @@ capability belongs to the user, not to a new trigger.
    composer alias `/rebuild` (ADR 0106 catalog), and one Rebuild action in the
    context usage inspector. There is no automatic trigger, no threshold, no
    setting, no scheduled rebuild, and no model tool that requests one.
-2. **The projection is deterministic and read from the original transcript.**
+   *(D672 adds only the inverse entry points: the builtin command
+   `builtin.agent.undoContextRebuild` with its alias `/undo-rebuild`, and one
+   Undo rebuild control beside the Rebuild control in the same action footer;
+   there is no undo trigger, threshold, setting, schedule, or model tool
+   either.)*
+2. **The projection is deterministic and read from the baseline.**
    A rebuild reprojects the session's raw transcript and ignores every earlier
    checkpoint, including earlier rebuilds, so repeated rebuilds converge on the
-   same projection instead of layering projections.
+   same projection instead of layering projections. *(D672 narrows this: the
+   baseline is the most recent actual compaction plus raw rows after it; only
+   task-flow and context-restore records are ignored.)*
 3. **Retention is explicit and ordered.** Every original user message and every
    parent assistant text message is retained as itself, in transcript order and
    with its own role. Historical thinking, and ordinary tool calls and results —
@@ -98,16 +162,16 @@ capability belongs to the user, not to a new trigger.
 8. **The transcript is never rewritten.** The visible transcript keeps every row
    it had, the durable checkpoint chain keeps every record, and no earlier
    compaction is deleted or edited by a rebuild. The renderer draws one rebuild
-   row for the newest successful rebuild only, listing the recorded counts rather
+   row for the newest active rebuild only, listing the recorded counts rather
    than a persisted before/after token pair; earlier ordinary compaction rows
-   keep their existing presentation, and a further rebuild adds a row without
-   rewriting an older one.
+   keep their existing presentation. *(D672 supersedes "a further rebuild adds a
+   row": the one row moves to the newer checkpoint, undo removes it, and no
+   older rebuild row resurfaces.)*
 9. **Every transport names the same operation.** The renderer reaches it through
    `pi-desktop/agent/rebuildContext`, the sidecar exposes `agent.rebuildContext`,
    the host reconciles an uncertain transport deadline against a landed
    task-flow checkpoint the way it does for a manual compaction, and remote
    clients use RACP `session/rebuildContext` under the `controller` role. The
-   remote catalog advertises the operation, and a Host whose operations object
    remote catalog advertises the operation, and a Host whose operations object
    does not provide the rebuild hook answers `CAPABILITY_UNAVAILABLE` rather
    than pretending to queue it; the `pi-host` Host provides the hook, so its

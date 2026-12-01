@@ -17,8 +17,10 @@ import { useAppStore } from "../stores/app-store";
 import { formatToolDuration } from "../lib/tool-display";
 import { Button, TooltipButton } from "./ui";
 import {
+  canUndoContextRebuild,
   contextRebuildAvailability,
-  pendingContextRebuild,
+  latestWindowCompactionMark,
+  pendingContextOperation,
 } from "../lib/context-rebuild";
 import {
   aggregateToolTokenUsage,
@@ -54,13 +56,15 @@ export function ContextUsageInspector({
   const { t, i18n } = useTranslation();
   const language = i18n.language || "en";
   const panelId = useId();
-  // The transcript shows one row per compaction; the inspector adds what those
-  // rows cannot — how much of the model context the newest summary occupies.
-  const compaction = useAppStore((state) =>
+  // The inspector reports the newest real compaction — the baseline a rebuild
+  // projects from and an undo returns to. A rebuild and its inverse are
+  // operations over that baseline, so neither replaces the figure shown here.
+  const sessionMarks = useAppStore((state) =>
     state.activeSessionId
-      ? state.sessionCompactions[state.activeSessionId]?.at(-1)
+      ? state.sessionCompactions[state.activeSessionId]
       : undefined,
   );
+  const compaction = latestWindowCompactionMark(sessionMarks);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -76,16 +80,39 @@ export function ContextUsageInspector({
       ? state.sessionHistory[state.activeSessionId]
       : undefined,
   );
-  // A rebuild belongs to the session whose inspector is open: its pending state
-  // and its transcript both come from that session, never from a neighbour.
-  const rebuildPending = useAppStore((state) =>
-    pendingContextRebuild(state.pendingContextRebuilds, state.activeSessionId),
+  // A rebuild and its undo belong to the session whose inspector is open: their
+  // pending state and their transcript both come from that session, never from
+  // a neighbour.
+  const contextPending = useAppStore((state) =>
+    pendingContextOperation(state.pendingContextRebuilds, state.activeSessionId),
   );
   const rebuildAvailability = contextRebuildAvailability(
     session,
     sessionId,
     sessionMessages.length > 0,
   );
+  // Both controls sit in one footer, and either request in flight covers them
+  // both: the runtime accepts one context operation per session, so offering a
+  // second while the first is queued or applying would only race it.
+  const undoAvailable = canUndoContextRebuild(sessionMarks);
+  const actionsBusy = contextPending !== undefined;
+  const actionsStatus = contextPending
+    ? t(
+        contextPending.operation === "undo"
+          ? contextPending.phase === "applying"
+            ? "chat.contextUndoApplying"
+            : "chat.contextUndoQueued"
+          : contextPending.phase === "applying"
+            ? "chat.contextRebuildApplying"
+            : "chat.contextRebuildQueued",
+      )
+    : rebuildAvailability === "unsupported"
+      ? t("contextRebuild.unsupported")
+      : undoAvailable
+        ? t("chat.contextUndoAvailable")
+        : rebuildAvailability === "empty"
+          ? t("contextRebuild.nothingToRebuild")
+          : t("chat.contextUndoUnavailable");
   const isSessionRunning = useAppStore((state) =>
     state.activeSessionId
       ? state.runningSessions[state.activeSessionId] ?? state.isRunning
@@ -234,6 +261,7 @@ export function ContextUsageInspector({
     return () => window.cancelAnimationFrame(frame);
   }, [
     compaction,
+    actionsBusy,
     context.usedTokens,
     contextWindow,
     open,
@@ -241,6 +269,7 @@ export function ContextUsageInspector({
     toolTotal,
     turnTotal,
     throughput,
+    undoAvailable,
     updatePopoverPosition,
   ]);
 
@@ -457,34 +486,56 @@ export function ContextUsageInspector({
           <strong title={compaction.summarized && !compaction.fallback && compaction.summary?.trim() ? compaction.summary : undefined}>~{formatCompactTokenCount(compaction.summaryTokens)}</strong>
         </div>
       ) : null}
-      {rebuildAvailability !== "unsupported" ? (
+      <div
+        className="context-inspector-actions"
+        data-rebuild-state={contextPending?.phase ?? "idle"}
+      >
         <div
-          className="context-inspector-rebuild"
-          data-rebuild-state={rebuildPending?.phase ?? "idle"}
+          className="context-inspector-actions-row"
+          role="group"
+          aria-label={t("chat.contextActionsLabel")}
         >
           <Button
             type="button"
-            variant="ghost"
+            variant="primary"
             size="sm"
             className="context-inspector-rebuild-action"
-            disabled={rebuildAvailability === "empty"}
+            disabled={actionsBusy || rebuildAvailability !== "available"}
             title={t("chat.contextRebuildActionTitle")}
             aria-label={t("chat.contextRebuildActionTitle")}
             onClick={() => void useAppStore.getState().rebuildContext()}
           >
             {t("chat.contextRebuildAction")}
           </Button>
-          {rebuildPending ? (
-            <span className="context-inspector-rebuild-state" role="status">
-              {t(
-                rebuildPending.phase === "applying"
-                  ? "chat.contextRebuildApplying"
-                  : "chat.contextRebuildQueued",
-              )}
-            </span>
-          ) : null}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            className="context-inspector-undo-action"
+            disabled={
+              actionsBusy ||
+              !undoAvailable ||
+              rebuildAvailability === "unsupported"
+            }
+            title={
+              undoAvailable
+                ? t("chat.contextUndoActionTitle")
+                : t("chat.contextUndoUnavailable")
+            }
+            aria-label={
+              undoAvailable
+                ? t("chat.contextUndoActionTitle")
+                : t("chat.contextUndoUnavailable")
+            }
+            onClick={() => void useAppStore.getState().undoContextRebuild()}
+          >
+            {t("chat.contextUndoAction")}
+          </Button>
         </div>
-      ) : null}
+        <span className="context-inspector-actions-status" role="status">
+          {actionsStatus}
+        </span>
+      </div>
     </div>
   ) : null;
 

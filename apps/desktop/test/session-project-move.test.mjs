@@ -209,3 +209,18 @@ test("drag ordering keeps priority buckets and rejects malformed ranks", () => {
   assert.match(sidebarPreferences, /Number\.isSafeInteger\(value\)/);
   assert.match(sidebarPreferences, /manualOrder\(meta\[ak\]\?\.order\)/);
 });
+
+test("the rebuild undo keeps the session's project and permission binding", () => {
+  const handler = main.match(
+    /IPC\.invoke\.agentUndoContextRebuild,[\s\S]*?\n  \}\);\n/,
+  )?.[0] ?? "";
+  assert.ok(handler.length > 0, "undo handler found");
+  // Only the model context moves: the undo relaunches through the session's
+  // own launch, so the project root, provider/model, permission mode, and
+  // native-session fence stay exactly as the rebuild left them.
+  assert.match(handler, /rejectNativeAgentOperation\(req\.sessionId\)/);
+  assert.match(handler, /resolveAgentRuntimeLaunch\(/);
+  assert.match(handler, /sidecar\.setProjectInstructionRoot\(req\.sessionId, launch\.workspaceRoot \?\? launch\.projectPath\)/);
+  assert.doesNotMatch(handler, /sessionProjects\.set/);
+  assert.doesNotMatch(handler, /clearProjectInstructionRoot|clearVendorAuthBindings|agent\.disposeSession/);
+});

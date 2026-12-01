@@ -1,50 +1,102 @@
 /**
- * The manual task-flow rebuild queue.
+ * The manual context checkpoint lifecycle: task-flow rebuild, and the undo that
+ * reverses it.
  *
- * A rebuild request is accepted immediately and runs either right away (idle
- * session) or at the next safe turn boundary (streaming, compacting, or an
- * active run). The replay itself is a pure projection owned by
- * `task-flow-projection.ts`; this module owns only the lifecycle: when it
- * runs, when it is coalesced, when it is cancelled, and which terminal event a
- * surface sees. Keeping that lifecycle here is what leaves `runtime.ts` a
- * registration layer instead of a second workflow engine.
+ * A rebuild is accepted immediately and runs either right away (idle session)
+ * or at the next safe turn boundary (streaming, compacting, or an active run).
+ * The replay itself is a pure projection owned by `task-flow-projection.ts`;
+ * the inverse snapshot is the latest real compaction's own view plus the raw
+ * messages after it. This module owns only the lifecycle: when either operation
+ * runs, when a duplicate is coalesced, when a request is cancelled, and which
+ * terminal event a surface sees.
+ *
+ * Rebuild and undo share one queue on purpose. They mutate the same single
+ * context line, so a rebuild and an undo must never interleave: a duplicate of
+ * the queued operation coalesces into it, a different operation is refused
+ * while one is queued or applying. Keeping that here is what leaves `runtime.ts`
+ * a registration layer instead of a second workflow engine.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AgentEvent, ContextCompactionRecord } from "@pi-desktop/shared";
+import type {
+  AgentEvent,
+  ContextCompactionRecord,
+  ContextCompactionStrategy,
+} from "@pi-desktop/shared";
+import { contextLifecycle } from "@pi-desktop/shared";
+import {
+  CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
+  TASK_FLOW_RETAINED_TAIL_SHAPE,
+} from "./compaction-tail.js";
+import {
+  automaticCompactionThresholdFor,
+  type ContextBudget,
+} from "./context-budget.js";
 import type { CompactionPreparation } from "./pi-runtime-types.js";
 import type { ReasoningReplayIdentity } from "./reasoning-replay.js";
 import {
   normalizeTaskFlowReasoningReplay,
   projectTaskFlow,
   TASK_FLOW_SUMMARY_MARKER,
-  TASK_FLOW_RETAINED_TAIL_SHAPE,
 } from "./task-flow-projection.js";
 
 /** What installing the checkpoint did. Mirrors the runtime persist result. */
-export type TaskFlowPersistResult = "persisted" | "oversized" | "failed";
+export type ContextCheckpointPersistResult = "persisted" | "oversized" | "failed";
 
 /**
- * Everything the queue needs from the runtime that owns it. Deliberately
+ * Which operation owns the shared queue. `rebuild` projects the conversation;
+ * `undo` reinstalls the compaction baseline plus the raw messages after it.
+ */
+export type ContextCheckpointOperation = "rebuild" | "undo";
+
+/**
+ * Fixed, non-narrative summary of an inverse restore. The host rejects an empty
+ * summary, and the model never reads this text: `session-context.ts` emits the
+ * restored tail instead of a compaction summary message.
+ */
+export const CONTEXT_RESTORE_SUMMARY_MARKER =
+  "[context restore: the context rebuild was undone, and the previous compaction baseline plus the messages after it were reinstalled; no model summary was generated]";
+
+/**
+ * Everything the lifecycle needs from the runtime that owns it. Deliberately
  * explicit: no runtime import, so this module cannot form a cycle with it.
  */
-export type TaskFlowRebuildHost = {
+export type ContextCheckpointHost = {
   /** True once the runtime is disposed; a request is refused, not queued. */
   isDisposed: () => boolean;
   /** True while a turn is streaming, compacting, or otherwise running. */
   isBusy: () => boolean;
   /** Emit one runtime event to the session's stream. */
   emit: (event: AgentEvent) => void;
-  /** Emit the failure `compaction_end` for this rebuild. */
-  emitFailure: (message: string, tokensBefore?: number) => void;
-  /** Raw transcript messages; never a compacted projection. */
-  rawMessages: () => AgentMessage[];
+  /** Emit the failure `compaction_end` for one operation. */
+  emitFailure: (
+    strategy: ContextCompactionStrategy,
+    message: string,
+    tokensBefore?: number,
+  ) => void;
+  /** Every durable checkpoint, oldest first. */
+  checkpoints: () => ContextCompactionRecord[];
+  /**
+   * Raw transcript messages after `entryId`, or the whole raw transcript when
+   * it is `undefined`. `found: false` means the anchor is gone from the
+   * transcript, so a projection must not guess where the baseline ended.
+   */
+  rawMessagesAfter: (entryId: string | undefined) => {
+    found: boolean;
+    messages: AgentMessage[];
+  };
+  /** Provider view of one checkpoint's own context: summary, tail, journal. */
+  checkpointContextMessages: (record: ContextCompactionRecord) => AgentMessage[];
   /** Durable last-entry id the checkpoint is filed against. */
   throughEntryId: () => string | undefined;
-  /** Estimated context size before this rebuild installed anything. */
+  /** Estimated context size before this operation installed anything. */
   beforeTokens: () => number;
+  /** Budget the candidate checkpoint would install. */
+  candidateBudget: (checkpoint: ContextCompactionRecord) => ContextBudget;
   isCompactionEnabled: () => boolean;
   reasoningIdentity: () => ReasoningReplayIdentity;
+  /** Provider-safe duplicate-tool-call removal for replayed raw messages. */
+  normalizeToolCalls: (messages: AgentMessage[]) => AgentMessage[];
   createCheckpoint: (input: {
     preparation: CompactionPreparation & { firstKeptEntryId?: string };
     throughMessageId: string;
@@ -53,96 +105,244 @@ export type TaskFlowRebuildHost = {
   }) => ContextCompactionRecord;
   persistCheckpoint: (
     checkpoint: ContextCompactionRecord,
-  ) => Promise<TaskFlowPersistResult>;
+    strategy: ContextCompactionStrategy,
+  ) => Promise<ContextCheckpointPersistResult>;
 };
 
+/** Roles a raw replayed context may carry. */
+const RAW_CONTEXT_ROLES = new Set(["user", "assistant", "toolResult"]);
+
+/** Assistant stop reasons a raw replay must drop (D446). */
+const DROPPED_STOP_REASONS = new Set(["error", "aborted", "deferred"]);
+
+function isContextRole(message: AgentMessage): boolean {
+  return RAW_CONTEXT_ROLES.has(message.role);
+}
+
+/** An assistant the provider would accept on the wire. */
+function isContextAssistant(message: AgentMessage): boolean {
+  return (
+    message.role !== "assistant" ||
+    (!DROPPED_STOP_REASONS.has(
+      (message as { stopReason?: string }).stopReason ?? "",
+    ) &&
+      message.content.length > 0)
+  );
+}
+
+function contentBlocks(message: AgentMessage): unknown[] {
+  const content: unknown = (message as { content?: unknown }).content;
+  return Array.isArray(content) ? content : [];
+}
+
 /**
- * One queued rebuild per session.
+ * One raw message as the provider must see it, or `undefined` when it was
+ * transcript bookkeeping rather than context. Assistant tool calls whose result
+ * never arrived are removed — a provider rejects a call without its result —
+ * but every answered pair survives exactly as it was sent.
+ */
+function replayableRawMessage(
+  message: AgentMessage,
+  results: ReadonlySet<string>,
+): AgentMessage | undefined {
+  if (
+    message.role === "system" ||
+    !isContextRole(message) ||
+    !isContextAssistant(message)
+  ) {
+    return undefined;
+  }
+  if (message.role === "toolResult") {
+    const id = (message as { toolCallId?: unknown }).toolCallId;
+    return typeof id === "string" && results.has(id) ? message : undefined;
+  }
+  if (message.role !== "assistant") return message;
+  const blocks = contentBlocks(message);
+  const kept = blocks.filter((block) => {
+    const value = block as { type?: unknown; id?: unknown };
+    return !(
+      value.type === "toolCall" &&
+      typeof value.id === "string" &&
+      !results.has(value.id)
+    );
+  });
+  if (kept.length === blocks.length) return message;
+  if (kept.length === 0) return undefined;
+  return { ...message, content: kept } as AgentMessage;
+}
+
+/**
+ * The raw tail of a transcript, filtered to what a provider request can carry:
+ * real messages and well-formed tool pairs, nothing synthesized.
+ */
+function replayableRawMessages(messages: readonly AgentMessage[]): AgentMessage[] {
+  const results = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "toolResult") continue;
+    const id = (message as { toolCallId?: unknown }).toolCallId;
+    if (typeof id === "string") results.add(id);
+  }
+  const replayed: AgentMessage[] = [];
+  for (const message of messages) {
+    const kept = replayableRawMessage(message, results);
+    if (kept) replayed.push(kept);
+  }
+  return replayed;
+}
+
+/**
+ * One queued operation per session.
  *
  * The request reply means "accepted", never "applied": the start event is
- * emitted only when the projection actually runs, and exactly one end event
- * follows every accepted request — applied, failed, or cancelled. A surface can
- * therefore hold a queued state until its terminal event arrives.
+ * emitted only when the operation actually runs, and exactly one end event
+ * follows every accepted request — applied, failed, or cancelled.
  */
-export class TaskFlowRebuildQueue {
-  private pending = false;
-  private inFlight = false;
+export class ContextCheckpointLifecycle {
+  private pending?: ContextCheckpointOperation;
+  private inFlight?: ContextCheckpointOperation;
 
-  constructor(private readonly host: TaskFlowRebuildHost) {}
+  constructor(private readonly host: ContextCheckpointHost) {}
 
-  /** True while a request waits for its boundary. */
+  /** True while an operation waits for its boundary. */
   get queued(): boolean {
+    return this.pending !== undefined;
+  }
+
+  /** The operation waiting for its boundary, when one is queued. */
+  get queuedOperation(): ContextCheckpointOperation | undefined {
     return this.pending;
   }
 
   /**
-   * Accept a rebuild. A duplicate request while one is queued or applying is
-   * coalesced into that request rather than starting a second rebuild.
+   * Accept one operation. A duplicate of the queued or applying operation is
+   * coalesced into it; a different operation is refused so rebuild and undo can
+   * never interleave on the same context line.
    */
-  async request(): Promise<boolean> {
+  async request(operation: ContextCheckpointOperation): Promise<boolean> {
     if (this.host.isDisposed()) return false;
-    if (this.pending || this.inFlight) return true;
-    this.pending = true;
+    if (this.inFlight) return this.inFlight === operation;
+    if (this.pending) return this.pending === operation;
+    this.pending = operation;
     if (this.host.isBusy()) return true;
     return this.applyIfPending();
   }
 
-  /** Install the queued rebuild; false when it produced nothing. */
+  /** Run the queued operation; false when it produced nothing. */
   async applyIfPending(): Promise<boolean> {
-    if (!this.pending) return false;
-    this.pending = false;
-    this.inFlight = true;
+    const operation = this.pending;
+    if (!operation) return false;
+    this.pending = undefined;
+    this.inFlight = operation;
     try {
-      return await this.run();
+      return operation === "undo" ? await this.runUndo() : await this.runRebuild();
     } finally {
-      this.inFlight = false;
+      this.inFlight = undefined;
     }
   }
 
   /**
-   * Drop a queued request that will never run, emitting its terminal event so
-   * a surface does not wait forever. A request already applying is left to
+   * Drop a queued operation that will never run, emitting its terminal event so
+   * a surface does not wait forever. An operation already applying is left to
    * finish and report for itself.
    */
   cancel(): void {
-    const wasQueued = this.pending;
-    this.pending = false;
-    if (!wasQueued || this.inFlight) return;
+    const operation = this.pending;
+    this.pending = undefined;
+    if (!operation || this.inFlight) return;
+    // The operation never ran: its terminal event carries the turn-abort error
+    // code and the operation's own strategy, so a surface can tell cancel from
+    // failure and from a normal compaction.
     this.host.emit({
       type: "compaction_end",
       reason: "manual",
       ok: false,
-      strategy: "task_flow",
+      strategy: strategyOf(operation),
       willRetry: false,
-      error: { code: "TURN_ABORTED", message: "Context rebuild was cancelled" },
+      error: {
+        code: "TURN_ABORTED",
+        message:
+          operation === "undo"
+            ? "Context undo was cancelled"
+            : "Context rebuild was cancelled",
+      },
     });
   }
 
-  private async run(): Promise<boolean> {
+  private start(operation: ContextCheckpointOperation): void {
     this.host.emit({
       type: "compaction_start",
       reason: "manual",
-      strategy: "task_flow",
+      strategy: strategyOf(operation),
     });
-    const throughId = this.host.throughEntryId();
-    const { messages, stats } = projectTaskFlow(this.host.rawMessages());
-    if (messages.length === 0 || !throughId) {
-      this.host.emitFailure(
-        messages.length === 0
-          ? "The transcript has no task flow to rebuild from"
-          : "Context rebuild has no durable transcript boundary",
+  }
+
+  private finishFailure(
+    strategy: ContextCompactionStrategy,
+    message: string,
+    tokensBefore?: number,
+  ): false {
+    this.host.emitFailure(strategy, message, tokensBefore);
+    return false;
+  }
+
+  /**
+   * The latest real compaction, resolved by the shared lifecycle selector: a
+   * rebuild projects from it and an undo returns to it. `undefined` means the
+   * session never compacted normally, so the source is the raw history.
+   */
+  private baselineRecord(): ContextCompactionRecord | undefined {
+    const lifecycle = contextLifecycle(this.host.checkpoints());
+    if (!lifecycle.baseline) return undefined;
+    return this.host
+      .checkpoints()
+      .find((record) => record.id === lifecycle.baseline?.id);
+  }
+
+  /** Provider view of the baseline checkpoint's own context, if any. */
+  private baselineMessages(baseline: ContextCompactionRecord | undefined): AgentMessage[] {
+    return baseline ? this.host.checkpointContextMessages(baseline) : [];
+  }
+
+  private async runRebuild(): Promise<boolean> {
+    const strategy = strategyOf("rebuild");
+    this.start("rebuild");
+    // The projection starts at the latest real compaction: a rebuild never
+    // resurrects raw messages that compaction already replaced.
+    const baseline = this.baselineRecord();
+    const source = this.host.rawMessagesAfter(baseline?.throughMessageId);
+    if (!source.found) {
+      return this.finishFailure(
+        strategy,
+        "Context rebuild has no durable transcript boundary for the latest compaction",
       );
-      return false;
     }
-    const replay = normalizeTaskFlowReasoningReplay(
+    const { messages, stats } = projectTaskFlow(source.messages);
+    if (messages.length === 0) {
+      return this.finishFailure(
+        strategy,
+        "The transcript has no task flow to rebuild from",
+      );
+    }
+    const projection = normalizeTaskFlowReasoningReplay(
       messages,
       this.host.reasoningIdentity(),
     );
+    const throughId = this.host.throughEntryId();
+    if (!throughId) {
+      return this.finishFailure(
+        strategy,
+        "Context rebuild has no durable transcript boundary",
+      );
+    }
+    // The baseline summary is a real provider message, never projection input:
+    // the pure projection keeps only user/assistant/tool traffic and would drop
+    // the compaction-summary role the model is already used to reading.
+    const retainedTail = [...this.baselineMessages(baseline), ...projection];
     const checkpoint = this.host.createCheckpoint({
       preparation: {
         messagesToSummarize: [],
         turnPrefixMessages: [],
-        retainedTail: replay,
+        retainedTail,
         isSplitTurn: false,
         tokensBefore: this.host.beforeTokens(),
         fileOps: { read: new Set(), written: new Set(), edited: new Set() },
@@ -162,16 +362,100 @@ export class TaskFlowRebuildQueue {
         retainedTailMode: "completed_turn",
       },
     });
-    const persisted = await this.host.persistCheckpoint(checkpoint);
+    const persisted = await this.host.persistCheckpoint(checkpoint, strategy);
     if (persisted === "persisted") return true;
     if (persisted === "oversized") {
       // `persistCheckpoint` reports a failed write itself; an oversized
       // checkpoint has to be reported here or the request would look accepted.
-      this.host.emitFailure(
+      this.finishFailure(
+        strategy,
         "Context rebuild could not reduce the transcript below the safe model budget",
         checkpoint.tokensBefore,
       );
     }
     return false;
   }
+
+  private async runUndo(): Promise<boolean> {
+    const strategy = strategyOf("undo");
+    this.start("undo");
+    const lifecycle = contextLifecycle(this.host.checkpoints());
+    const undo = lifecycle.undo;
+    if (!undo) {
+      return this.finishFailure(strategy, "There is no context rebuild to undo");
+    }
+    // Undo returns to the latest real compaction's own view — never to an
+    // earlier rebuild — plus every raw message after that compaction, including
+    // the ones sent after the rebuild. Without a compaction the baseline is the
+    // whole raw transcript.
+    const baseline = this.baselineRecord();
+    const source = this.host.rawMessagesAfter(baseline?.throughMessageId);
+    if (!source.found) {
+      return this.finishFailure(
+        strategy,
+        "Context undo has no durable transcript boundary for the latest compaction",
+      );
+    }
+    const rawTail = this.host.normalizeToolCalls(
+      replayableRawMessages(source.messages),
+    );
+    const retainedTail = [...this.baselineMessages(baseline), ...rawTail];
+    if (retainedTail.length === 0) {
+      return this.finishFailure(
+        strategy,
+        "The transcript has no context to restore",
+      );
+    }
+    const throughId = this.host.throughEntryId();
+    if (!throughId) {
+      return this.finishFailure(
+        strategy,
+        "Context undo has no durable transcript boundary",
+      );
+    }
+    const checkpoint = this.host.createCheckpoint({
+      preparation: {
+        messagesToSummarize: [],
+        turnPrefixMessages: [],
+        retainedTail,
+        isSplitTurn: false,
+        tokensBefore: this.host.beforeTokens(),
+        fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+        settings: {
+          enabled: this.host.isCompactionEnabled(),
+          reserveTokens: 0,
+          keepRecentTokens: 0,
+        },
+        firstKeptEntryId: throughId,
+      },
+      throughMessageId: throughId,
+      summary: CONTEXT_RESTORE_SUMMARY_MARKER,
+      details: {
+        strategy: "context_restore",
+        undoOf: undo.target.id,
+        retainedTailShape: CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
+        retainedTailMode: "completed_turn",
+      },
+    });
+    // Preview what the restored view would cost before anything is appended or
+    // installed: an undo that immediately trips automatic compaction would
+    // replace one problem with another, so it is refused and the current view
+    // stays exactly as it is.
+    const budget = this.host.candidateBudget(checkpoint);
+    if (budget.tokens >= automaticCompactionThresholdFor(budget)) {
+      return this.finishFailure(
+        strategy,
+        "Context undo was refused: the restored context would immediately require automatic compaction",
+        checkpoint.tokensBefore,
+      );
+    }
+    const persisted = await this.host.persistCheckpoint(checkpoint, strategy);
+    return persisted === "persisted";
+  }
+}
+
+function strategyOf(
+  operation: ContextCheckpointOperation,
+): ContextCompactionStrategy {
+  return operation === "undo" ? "context_restore" : "task_flow";
 }

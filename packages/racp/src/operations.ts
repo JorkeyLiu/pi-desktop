@@ -369,6 +369,12 @@ export function createOperations(): Map<RacpOperation, OperationHandler> {
     if (!rebuild) throw new RacpError("CAPABILITY_UNAVAILABLE", "task-context rebuild is not offered by this Host");
     return rebuild.call(context.operations.sessions, input.sessionId);
   });
+  handlers.set("session/undoContextRebuild", async (context, params) => {
+    const input = check(SessionIdParams, params);
+    const undo = context.operations.sessions.undoContextRebuild;
+    if (!undo) throw new RacpError("CAPABILITY_UNAVAILABLE", "task-context rebuild undo is not offered by this Host");
+    return undo.call(context.operations.sessions, input.sessionId);
+  });
 
   handlers.set("workspace/list", async (context, params) => {
     const input = check(WorkspacePathParams, params);

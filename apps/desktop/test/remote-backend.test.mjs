@@ -137,6 +137,7 @@ test("handles() covers exactly the channels the remote profile serves", () => {
     IPC.invoke.agentAbort,
     IPC.invoke.agentCompact,
     IPC.invoke.agentRebuildContext,
+    IPC.invoke.agentUndoContextRebuild,
     IPC.invoke.agentGetStatus,
     IPC.invoke.agentSteer,
     IPC.invoke.sessionGet,
@@ -197,6 +198,46 @@ test("agentRebuildContext propagates a Host refusal instead of faking admission"
   });
   await assert.rejects(
     unavailable.invoke(IPC.invoke.agentRebuildContext, [{ sessionId: REMOTE_SESSION_ID }]),
+    (error) => error.errorCode === "CAPABILITY_UNAVAILABLE",
+  );
+});
+
+test("agentUndoContextRebuild forwards the Host's session/undoContextRebuild and reports admission", async () => {
+  const { backend, client } = makeBackend({
+    "session/undoContextRebuild": () => ({ accepted: true }),
+  });
+  const result = await backend.invoke(IPC.invoke.agentUndoContextRebuild, [
+    { sessionId: REMOTE_SESSION_ID },
+  ]);
+  // Admission, never installation: the Host owns the baseline the inverse
+  // restores, and its compaction event is the only proof the undo applied.
+  assert.deepEqual(result, { accepted: true });
+  assert.deepEqual(client.calls.map((call) => call.method), ["session/undoContextRebuild"]);
+  assert.deepEqual(client.calls[0].params, { sessionId: HOST_SESSION_ID });
+  await assert.rejects(
+    backend.invoke(IPC.invoke.agentUndoContextRebuild, [{ sessionId: "local-session" }]),
+    (error) => error.errorCode === "INTERNAL",
+  );
+});
+
+test("agentUndoContextRebuild propagates a Host refusal instead of faking an undo", async () => {
+  const { backend } = makeBackend({
+    // There is no installed rebuild left to undo; the desktop must not upgrade
+    // this into an "accepted" answer, nor replay an earlier rebuild.
+    "session/undoContextRebuild": () => ({ accepted: false }),
+  });
+  assert.deepEqual(
+    await backend.invoke(IPC.invoke.agentUndoContextRebuild, [{ sessionId: REMOTE_SESSION_ID }]),
+    { accepted: false },
+  );
+  // A Host that cannot offer the capability fails the call outright.
+  const { backend: unavailable } = makeBackend({
+    "session/undoContextRebuild": () => {
+      throw Object.assign(new Error("not offered"), { errorCode: "CAPABILITY_UNAVAILABLE" });
+    },
+  });
+  await assert.rejects(
+    unavailable.invoke(IPC.invoke.agentUndoContextRebuild, [{ sessionId: REMOTE_SESSION_ID }]),
     (error) => error.errorCode === "CAPABILITY_UNAVAILABLE",
   );
 });

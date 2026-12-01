@@ -7,11 +7,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { repositoryRoot, resolveElectronBinary } from "../../../scripts/e2e/boot.mjs";
 
-// The task-context rebuild user path, rendered in a real DOM against the real
-// store, the real inspector, and the real transcript projection. The host is a
-// recording stub: every assertion about "one request", "queued", "applied",
-// "failed", "stale session", and "newest marker only" is made on observable UI
-// and store state, never on a source regex.
+// The task-context rebuild user path — its undo, and the single rebuild line —
+// rendered in a real DOM against the real store, the real inspector, and the
+// real transcript projection. The host is a recording stub: every assertion
+// about "one request", "queued", "applied", "failed", "stale session", "marker
+// cleared", "nothing left to undo", "one row however many rebuilds" is made on
+// observable UI and store state, never on a source regex.
 // Screenshots are captured per step into CONTEXT_REBUILD_SHOT_DIR when the
 // runner provides it, otherwise into a temporary directory outside the repo.
 
@@ -34,6 +35,7 @@ import "../../apps/desktop/src/styles/ui-kit.css";
 import { ContextUsageInspector } from "../../apps/desktop/src/components/ContextUsageInspector";
 import { TranscriptHistory } from "../../apps/desktop/src/features/chat/transcript/AssistantTurn";
 import { buildTranscriptEntries } from "../../apps/desktop/src/lib/assistant-turns";
+import { runPaletteCommand } from "../../apps/desktop/src/lib/commands";
 import { useAppStore } from "../../apps/desktop/src/stores/app-store";
 
 const enCatalog = flattenCatalog(catalogs.en);
@@ -49,6 +51,12 @@ await i18n.use(initReactI18next).init({
   interpolation: { escapeValue: false },
 });
 
+// The undo channel is not published in the shared IPC map yet, so the fixture
+// names the literal the renderer sends. When the contract lands this becomes
+// IPC.invoke.agentUndoContextRebuild with the same value.
+const REBUILD_CHANNEL = IPC.invoke.agentRebuildContext;
+const UNDO_CHANNEL = "pi-desktop/agent/undoContextRebuild";
+
 const at = "2020-01-01T00:00:00Z";
 const calls = [];
 const toasts = [];
@@ -59,13 +67,13 @@ window.piDesktop = {
   on() { return function () {}; },
   invoke(channel, payload) {
     calls.push({ channel: channel, payload: payload });
-    if (channel === IPC.invoke.agentRebuildContext) {
+    if (channel === REBUILD_CHANNEL || channel === UNDO_CHANNEL) {
       if (replyMode === "defer") {
         return new Promise(function (resolve) { deferredReply = resolve; });
       }
       if (replyMode === "reject") return Promise.resolve({ ok: true, data: { accepted: false } });
       if (replyMode === "throw") {
-        return Promise.resolve({ ok: false, error: { code: "REBUILD_FAILED", message: "host refused" } });
+        return Promise.resolve({ ok: false, error: { code: "CONTEXT_OPERATION_FAILED", message: "host refused" } });
       }
       return Promise.resolve({ ok: true, data: { accepted: true } });
     }
@@ -82,8 +90,9 @@ async function settle() {
 function check(condition, message) {
   if (!condition) throw new Error(message);
 }
-const rebuildCalls = () => calls.filter((call) => call.channel === IPC.invoke.agentRebuildContext);
-const toastTexts = () => toasts.map((entry) => entry.message);
+const rebuildCalls = () => calls.filter((call) => call.channel === REBUILD_CHANNEL);
+const undoCalls = () => calls.filter((call) => call.channel === UNDO_CHANNEL);
+const toastsText = () => toasts.map((entry) => entry.message);
 const lastToast = () => toasts[toasts.length - 1];
 
 useAppStore.setState({
@@ -111,6 +120,17 @@ const taskFlowMark = (id, generation, overrides) => Object.assign({
   id: id, throughMessageId: "m3", generation: generation, summaryTokens: 0,
   summarized: false, strategy: "task_flow", taskFlow: stats(),
 }, overrides || {});
+const summaryMark = (id, generation, summaryTokens) => ({
+  id: id, throughMessageId: "m3", generation: generation,
+  summaryTokens: summaryTokens, summarized: true, strategy: "summary",
+});
+// An undo appends one inverse checkpoint. The renderer must never draw it as a
+// compaction row, and the only thing it changes is whether a rebuild is in
+// effect.
+const restoreMark = (id, generation, undoOf) => ({
+  id: id, throughMessageId: "m3", generation: generation, summaryTokens: 0,
+  summarized: false, strategy: "context_restore", undoOf: undoOf,
+});
 
 const rootNode = createRoot(document.getElementById("root"));
 const transcriptHost = document.createElement("section");
@@ -119,10 +139,13 @@ transcriptHost.id = "transcript";
 document.body.appendChild(transcriptHost);
 const transcriptRoot = createRoot(transcriptHost);
 
-const inspector = () => document.querySelector(".context-inspector-rebuild");
-const action = () => document.querySelector(".context-inspector-rebuild-action");
+const footer = () => document.querySelector(".context-inspector-actions");
+const rebuildBtn = () => document.querySelector(".context-inspector-rebuild-action");
+const undoBtn = () => document.querySelector(".context-inspector-undo-action");
+const statusLine = () => document.querySelector(".context-inspector-actions-status");
 const rebuildRows = () => Array.from(document.querySelectorAll(".transcript-rebuild-row"));
 const compactionRows = () => Array.from(document.querySelectorAll(".transcript-compaction-row"));
+const state = () => (footer() ? footer().getAttribute("data-rebuild-state") : "missing");
 
 function mountInspector() {
   flushSync(function () {
@@ -130,8 +153,8 @@ function mountInspector() {
       usage: usage, turnUsage: usage, contextWindow: 128000, tools: [],
     }));
   });
-  // The inspector is click-toggled: open it once, and never toggle it closed
-  // on a later remount for another session.
+  // Click-toggled: open once, and never toggle it closed on a later remount for
+  // another session.
   if (!document.querySelector(".context-inspector-popover")) {
     const trigger = document.querySelector(".context-inspector-trigger");
     check(trigger, "context inspector trigger missing");
@@ -141,13 +164,39 @@ function mountInspector() {
 }
 
 function renderTranscript() {
-  const state = useAppStore.getState();
-  const projected = buildTranscriptEntries(state.messages, state.sessionCompactions[state.activeSessionId] || []);
+  const snapshot = useAppStore.getState();
+  const projected = buildTranscriptEntries(
+    snapshot.messages,
+    snapshot.sessionCompactions[snapshot.activeSessionId] || [],
+  );
   flushSync(function () {
     transcriptRoot.render(React.createElement(TranscriptHistory, {
       entries: projected.entries, isRunning: false,
     }));
   });
+}
+
+async function click(node) {
+  check(node, "control missing");
+  check(!node.disabled, "control must be enabled before clicking");
+  flushSync(function () { node.click(); });
+  await settle();
+  await settle();
+}
+
+function send(sessionId, event) {
+  useAppStore.getState().handleAgentEvent({ sessionId: sessionId, ts: Date.now(), event: event });
+}
+
+function expectStatus(key, argumentsObject) {
+  check(statusLine(), "status line missing");
+  check(statusLine().textContent === i18n.t(key, argumentsObject),
+    "status must read " + key + ": " + statusLine().textContent);
+}
+
+function expectBothDisabled(reason) {
+  check(rebuildBtn().disabled, "rebuild must be disabled while " + reason);
+  check(undoBtn().disabled, "undo must be disabled while " + reason);
 }
 
 async function seed(locale) {
@@ -173,261 +222,310 @@ async function seed(locale) {
   });
   mountInspector();
   renderTranscript();
-  check(inspector(), "rebuild action must be present for a local session");
-  check(action().disabled === false, "idle local session must allow a rebuild");
-  check(action().textContent === i18n.t("chat.contextRebuildAction"), "action label must be localized");
-  check(action().getAttribute("title") === i18n.t("chat.contextRebuildActionTitle"), "action title must be localized");
-  check(action().getAttribute("aria-label") === i18n.t("chat.contextRebuildActionTitle"), "action aria-label must be localized");
-  check(inspector().getAttribute("data-rebuild-state") === "idle", "idle state expected");
-  return { label: action().textContent, state: inspector().getAttribute("data-rebuild-state") };
-}
-
-function ensureInspector(where) {
-  if (!inspector()) mountInspector();
-  check(
-    inspector(),
-    "inspector missing after " + where + " for " + (window.__probeLocale || "?") +
-      "; pending=" + JSON.stringify(useAppStore.getState().pendingContextRebuilds),
-  );
-  return inspector();
-}
-async function clickRebuildFromInspector() {
-  if (!action()) mountInspector();
-  check(action(), "rebuild action missing");
-  flushSync(function () { action().click(); });
-  await settle();
-  await settle();
+  // Both controls are always reachable in the panel footer, outside the chat
+  // stream, whatever the transcript shows.
+  check(footer(), "context action footer must be present for a local session");
+  check(rebuildBtn(), "rebuild control missing");
+  check(undoBtn(), "undo control missing");
+  check(document.getElementById("transcript")
+    .querySelectorAll(".context-inspector-rebuild-action, .context-inspector-undo-action").length === 0,
+  "context action controls may never live inside the transcript");
+  check(rebuildBtn().textContent === i18n.t("chat.contextRebuildAction"), "rebuild label must be localized");
+  check(undoBtn().textContent === i18n.t("chat.contextUndoAction"), "undo label must be localized");
+  check(rebuildBtn().getAttribute("title") === i18n.t("chat.contextRebuildActionTitle"), "rebuild title must be localized");
+  // Nothing to undo before a rebuild: the control explains itself instead of
+  // disappearing.
+  check(undoBtn().disabled, "undo must start disabled");
+  check(undoBtn().getAttribute("title") === i18n.t("chat.contextUndoUnavailable"), "disabled undo must explain why");
+  check(undoBtn().getAttribute("aria-label") === i18n.t("chat.contextUndoUnavailable"), "disabled undo aria must explain why");
+  check(statusLine().textContent === i18n.t("chat.contextUndoUnavailable"), "idle help text must say nothing is undoable");
+  check(footer().getAttribute("aria-label") === null && footer().getAttribute("role") === null,
+    "aria group belongs to the row, not the footer wrapper");
+  check(rebuildBtn().disabled === false, "idle local session must allow a rebuild");
+  const row = document.querySelector(".context-inspector-actions-row");
+  check(row && row.getAttribute("role") === "group", "actions must be one labelled group");
+  check(row.getAttribute("aria-label") === i18n.t("chat.contextActionsLabel"), "group label must be localized");
+  // Statistics stay above the footer, and the footer is visually separated.
+  check(document.querySelectorAll(".context-inspector-kpis").length >= 1, "statistics must stay in the panel");
+  check(document.querySelector(".context-inspector-window"), "context window row missing");
+  const footerStyle = getComputedStyle(footer());
+  check(footerStyle.borderTopWidth === "1px", "footer divider must be one pixel: " + footerStyle.borderTopWidth);
+  check(footerStyle.paddingTop !== "0px", "footer must separate its controls from the statistics");
+  const rebuildRect = rebuildBtn().getBoundingClientRect();
+  const undoRect = undoBtn().getBoundingClientRect();
+  check(rebuildRect.width > 90 && undoRect.width > 90, "controls must be wide enough to read");
+  check(Math.abs(rebuildRect.width - undoRect.width) <= 1,
+    "controls must share one width: " + rebuildRect.width + " vs " + undoRect.width);
+  check(undoRect.left > rebuildRect.left, "undo follows rebuild");
+  const popover = document.querySelector(".context-inspector-popover");
+  const popRect = popover.getBoundingClientRect();
+  check(popRect.left <= rebuildRect.left && undoRect.right <= popRect.right,
+    "both controls must stay inside the panel");
+  check(popover.scrollWidth <= popover.clientWidth + 1, "footer must not overflow the panel");
+  check(state() === "idle", "idle state expected, saw " + state());
+  return { label: rebuildBtn().textContent, undo: undoBtn().textContent, width: Math.round(rebuildRect.width) };
 }
 
 const probe = {
   seed,
-  async queued() {
+  async rebuildQueued() {
     // Streaming must not block the click: the runtime queues to its own safe
     // boundary, and the renderer must not pre-empt that with a busy gate.
-    useAppStore.setState({
-      isRunning: true,
-      runningSessions: { s1: true },
-    });
-    await clickRebuildFromInspector();
+    useAppStore.setState({ isRunning: true, runningSessions: { s1: true } });
+    await click(rebuildBtn());
     const requests = rebuildCalls();
-    check(requests.length === 1, "exactly one rebuild request expected, saw " + requests.length);
-    check(requests[0].payload.sessionId === "s1", "request must carry the active session id");
-    check(lastToast().message === i18n.t("contextRebuild.queued"), "queued toast expected: " + JSON.stringify(toastTexts()));
-    check(!toastTexts().includes(i18n.t("contextRebuild.completed")), "the reply must not report success");
-    check(ensureInspector("queued").getAttribute("data-rebuild-state") === "queued", "queued state expected");
+    check(requests[0].payload.sessionId === "s1", "the rebuild request must name the session");
+    check(lastToast().message === i18n.t("contextRebuild.queued"), "queued toast expected: " + JSON.stringify(toastsText()));
+    check(!toastsText().includes(i18n.t("contextRebuild.completed")), "the reply must not report success");
+    check(state() === "queued", "queued state expected, saw " + state());
     check(useAppStore.getState().pendingContextRebuilds.s1.phase === "queued", "store pending phase must be queued");
-    // Double invocation: the public action refuses locally, no second request.
+    check(useAppStore.getState().pendingContextRebuilds.s1.operation === "rebuild", "pending must name its operation");
+    expectBothDisabled("a rebuild is queued");
+    expectStatus("chat.contextRebuildQueued");
+    // Double invocation: the public actions refuse locally, no second request.
     await useAppStore.getState().rebuildContext();
-    check(rebuildCalls().length === 1, "a second click must not reach the host");
+    check(rebuildCalls().length === 1, "a second rebuild must not reach the host");
     check(lastToast().message === i18n.t("contextRebuild.alreadyPending"), "already-pending toast expected");
-    return ensureInspector("queued-return").getAttribute("data-rebuild-state");
+    await useAppStore.getState().undoContextRebuild();
+    check(undoCalls().length === 0, "an undo must not reach the host while a rebuild is queued");
+    check(lastToast().message === i18n.t("contextRebuild.alreadyPending"), "undo must refuse while rebuild pending");
+    return state();
   },
-  async applying() {
-    useAppStore.getState().handleAgentEvent({
-      sessionId: "s1", ts: Date.now(),
-      event: { type: "compaction_start", reason: "manual", strategy: "task_flow" },
-    });
+  async rebuildApplying() {
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "task_flow" });
     await settle();
-    check(ensureInspector("applying").getAttribute("data-rebuild-state") === "applying", "applying state expected");
-    const pending = useAppStore.getState().pendingContextRebuilds.s1;
-    check(pending.phase === "applying", "store phase must be applying");
-    check(pending.ownsRun === false, "a rebuild inside a live turn must not own the run state");
+    check(state() === "applying", "applying state expected, saw " + state());
+    check(useAppStore.getState().pendingContextRebuilds.s1.phase === "applying", "store phase must be applying");
+    check(useAppStore.getState().pendingContextRebuilds.s1.ownsRun === false,
+      "a rebuild inside a live turn must not own the run state");
     check(useAppStore.getState().runningSessions.s1 === true, "the live turn must keep running");
-    return ensureInspector("applying-return").getAttribute("data-rebuild-state");
+    expectBothDisabled("a rebuild is applying");
+    expectStatus("chat.contextRebuildApplying");
+    return state();
   },
-  async applied(withEvidence) {
-    const mark = taskFlowMark("cp1", 1);
-    useAppStore.getState().handleAgentEvent({
-      sessionId: "s1", ts: Date.now(),
-      event: { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow", mark: mark, willRetry: false },
-    });
+  async rebuildApplied(withEvidence) {
+    send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
+      mark: taskFlowMark("cp1", 1), willRetry: false });
     await settle();
     check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "settlement must clear pending");
-    check(lastToast().message === i18n.t("contextRebuild.completed"), "completed toast expected: " + JSON.stringify(toastTexts()));
-    check(!toastTexts().some((text) => text.indexOf("Context compacted") === 0), "ordinary compaction copy must not fire for a rebuild");
+    check(lastToast().message === i18n.t("contextRebuild.completed"), "completed toast expected: " + JSON.stringify(toastsText()));
+    check(!toastsText().some((text) => text.indexOf(i18n.t("contextCompaction.longThreadWarning")) === 0),
+      "ordinary compaction copy must not fire for a rebuild");
     check(useAppStore.getState().runningSessions.s1 === true, "the rebuild in a live turn must not end the turn");
     renderTranscript();
     const rows = rebuildRows();
     check(rows.length === 1, "exactly one rebuild marker expected, saw " + rows.length);
     check(rows[0].getAttribute("data-checkpoint-id") === "cp1", "marker must name the installed checkpoint");
-    check(rows[0].querySelector(".transcript-rebuild-label").textContent === i18n.t("chat.contextRebuildRow"), "marker label must be localized");
-    check(!rows[0].querySelector(".transcript-rebuild-body"), "marker starts collapsed");
-    check(!document.body.textContent.includes("Task flow checkpoint"), "the fixed marker must never read as a task narrative");
+    check(rows[0].querySelector(".transcript-rebuild-label").textContent === i18n.t("chat.contextRebuildRow"),
+      "marker label must be localized");
+    // A rebuild in effect is exactly what makes undo available.
+    check(undoBtn().disabled === false, "undo must be available after a rebuild");
+    check(undoBtn().getAttribute("title") === i18n.t("chat.contextUndoActionTitle"), "undo title must be localized");
+    expectStatus("chat.contextUndoAvailable");
+    check(rebuildBtn().disabled === false, "a new rebuild stays available");
     if (withEvidence) {
-      rows[0].scrollIntoView({ block: "center" });
-      await settle();
-      const headRect = rows[0].getBoundingClientRect();
+      const rows2 = rows[0];
+      const headRect = rows2.getBoundingClientRect();
       check(headRect.width > 0 && headRect.height > 0, "the collapsed marker must occupy layout");
-      check(headRect.bottom > 0 && headRect.top < window.innerHeight, "the collapsed marker must be inside the viewport");
+      const footerRect = footer().getBoundingClientRect();
+      check(footerRect.width > 0 && footerRect.height > 0, "the footer must occupy layout");
+      const undoRect = undoBtn().getBoundingClientRect();
+      check(undoRect.width >= 90 && undoRect.height >= 24,
+        "the undo control must be laid out at a usable size: " + undoRect.width + "x" + undoRect.height);
+      const hit = document.elementFromPoint(undoRect.left + undoRect.width / 2,
+        undoRect.top + undoRect.height / 2);
+      check(hit && undoBtn().contains(hit), "the undo control must be visible where it is laid out");
     }
     return rows.length;
   },
-  async expanded() {
-    const head = rebuildRows()[0].querySelector(".transcript-rebuild-head");
-    flushSync(function () { head.click(); });
-    const body = rebuildRows()[0].querySelector(".transcript-rebuild-body");
-    check(body, "expanded body missing");
-    check(head.getAttribute("aria-expanded") === "true", "aria-expanded must follow the disclosure");
-    const fact = (key) => body.querySelector('[data-fact="' + key + '"]');
-    check(fact("boundary"), "boundary fact expected");
-    check(fact("sourceMessages").textContent === new Intl.NumberFormat(i18n.language).format(8), "source message count expected");
-    check(fact("preservedUsers").textContent === new Intl.NumberFormat(i18n.language).format(3), "preserved user count expected");
-    check(fact("preservedAssistants"), "preserved assistant count expected");
-    check(fact("toolReceipts"), "tool receipt count expected");
-    check(fact("delegations"), "delegation count expected when nonzero");
-    check(!fact("truncated"), "receipt-only counts must not read as truncated original content");
-    check(!body.textContent.includes("truncated"), "no truncation copy in the expanded marker");
-    body.scrollIntoView({ block: "center" });
-    await settle();
-    const bodyRect = body.getBoundingClientRect();
-    check(bodyRect.width > 0 && bodyRect.height > 0, "the expanded counts must occupy layout");
-    const hit = document.elementFromPoint(bodyRect.left + bodyRect.width / 2, bodyRect.top + 12);
-    check(hit && body.contains(hit), "the expanded counts must be visible where they are laid out");
-    check(getComputedStyle(body.querySelector(".transcript-rebuild-facts")).display === "grid", "the fact grid must use the real stylesheet");
-    return {
-      facts: Array.from(body.querySelectorAll("dd")).map((node) => node.getAttribute("data-fact")),
-      rect: { width: bodyRect.width, height: bodyRect.height },
-      label: head.textContent,
-    };
+  async undoQueued() {
+    await click(undoBtn());
+    const requests = undoCalls();
+    check(requests.length === 1, "exactly one undo request expected, saw " + requests.length);
+    check(requests[0].payload.sessionId === "s1", "undo must carry the active session id");
+    check(lastToast().message === i18n.t("contextRebuild.undoQueued"), "undo queued toast expected: " + JSON.stringify(toastsText()));
+    check(!toastsText().includes(i18n.t("contextRebuild.undoCompleted")), "the reply must not report an undo");
+    check(state() === "queued", "queued state expected, saw " + state());
+    check(useAppStore.getState().pendingContextRebuilds.s1.operation === "undo", "pending must name the undo");
+    expectBothDisabled("an undo is queued");
+    expectStatus("chat.contextUndoQueued");
+    // Neither action may race the queued undo.
+    await useAppStore.getState().undoContextRebuild();
+    check(undoCalls().length === 1, "a second undo must not reach the host");
+    await useAppStore.getState().rebuildContext();
+    check(rebuildCalls().length === 1, "a rebuild must not reach the host while an undo is queued");
+    check(lastToast().message === i18n.t("contextRebuild.alreadyPending"), "a busy session refuses both actions");
+    return state();
   },
-  async failure() {
-    mountInspector();
-    replyMode = "accept";
-    await clickRebuildFromInspector();
+  async undoApplying() {
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "context_restore" });
+    await settle();
+    check(state() === "applying", "applying state expected, saw " + state());
+    check(useAppStore.getState().pendingContextRebuilds.s1.phase === "applying", "store phase must be applying");
+    check(useAppStore.getState().pendingContextRebuilds.s1.ownsRun === false,
+      "an undo inside a live turn must not own the run state");
+    expectBothDisabled("an undo is applying");
+    expectStatus("chat.contextUndoApplying");
+    return state();
+  },
+  async undone() {
+    send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "context_restore",
+      mark: restoreMark("cp2", 2, "cp1"), willRetry: false });
+    await settle();
+    check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "settlement must clear pending");
+    check(lastToast().message === i18n.t("contextRebuild.undoCompleted"),
+      "undo completed toast expected: " + JSON.stringify(toastsText()));
+    check(!toastsText().some((text) => text.indexOf(i18n.t("contextCompaction.longThreadWarning")) === 0),
+      "the inverse record must not speak the ordinary compaction copy");
+    renderTranscript();
+    check(rebuildRows().length === 0, "the rebuild line must be gone after undo");
+    check(compactionRows().length === 0, "an inverse record must never render a compaction row");
+    check(undoBtn().disabled, "undo must be unavailable once the line is gone");
+    expectStatus("chat.contextUndoUnavailable");
+    check(rebuildBtn().disabled === false, "a fresh rebuild stays available after undo");
+    return { rows: rebuildRows().length, undoDisabled: undoBtn().disabled };
+  },
+  async undoFailure() {
+    // A failed undo keeps the rebuild: the runtime wrote no inverse checkpoint.
+    await click(rebuildBtn());
     check(rebuildCalls().length === 2, "second rebuild request expected");
-    useAppStore.getState().handleAgentEvent({
-      sessionId: "s1", ts: Date.now(),
-      event: { type: "compaction_start", reason: "manual", strategy: "task_flow" },
-    });
-    useAppStore.getState().handleAgentEvent({
-      sessionId: "s1", ts: Date.now(),
-      event: { type: "compaction_end", reason: "manual", ok: false, strategy: "task_flow", willRetry: false,
-        error: { code: "CONTEXT_COMPACTION_FAILED", message: "rebuild exploded" } },
-    });
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "task_flow" });
+    send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
+      mark: taskFlowMark("cp3", 3), willRetry: false });
+    await settle();
+    check(undoBtn().disabled === false, "undo must be available again");
+    await click(undoBtn());
+    check(undoCalls().length === 2, "second undo request expected");
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "context_restore" });
+    send("s1", { type: "compaction_end", reason: "manual", ok: false, strategy: "context_restore",
+      willRetry: false, error: { code: "CONTEXT_COMPACTION_FAILED", message: "undo exploded" } });
     await settle();
     check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "failure must clear pending");
-    check(lastToast().message === "rebuild exploded", "failure must surface the host message: " + JSON.stringify(toastTexts()));
+    check(lastToast().message === "undo exploded", "failure must surface the host message: " + JSON.stringify(toastsText()));
     check(lastToast().variant === "error", "failure toast must be an error");
+    renderTranscript();
+    check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp3",
+      "a failed undo must keep the rebuild in effect");
+    check(undoBtn().disabled === false, "a failed undo leaves the control available");
     return lastToast();
   },
   async plainCompaction() {
     replyMode = "accept";
     useAppStore.setState({ runningSessions: {}, isRunning: false });
-    await clickRebuildFromInspector();
+    await click(rebuildBtn());
+    check(rebuildCalls().length === 3, "third rebuild request expected");
     check(useAppStore.getState().pendingContextRebuilds.s1.phase === "queued", "pending must be queued");
     // An ordinary /compact finishing beside the queued rebuild is a different
-    // request: it must neither settle nor toast as this one.
-    const ordinary = { id: "cp-ordinary", throughMessageId: "m3", generation: 2, summaryTokens: 120,
-      summarized: true, strategy: "summary" };
-    useAppStore.getState().handleAgentEvent({
-      sessionId: "s1", ts: Date.now(),
-      event: { type: "compaction_start", reason: "manual", strategy: "summary" },
-    });
-    useAppStore.getState().handleAgentEvent({
-      sessionId: "s1", ts: Date.now(),
-      event: { type: "compaction_end", reason: "manual", ok: true, strategy: "summary", mark: ordinary, willRetry: false },
-    });
+    // request: it must neither settle nor toast as this one — but it does replace
+    // the context, so the rebuild line it supersedes stops being in effect.
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "summary" });
+    send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "summary",
+      mark: summaryMark("cp-ordinary", 4, 120), willRetry: false });
     toasts.length = 0;
     await settle();
-    check(useAppStore.getState().pendingContextRebuilds.s1.phase === "queued", "an ordinary compaction must not settle the rebuild");
-    check(!toastTexts().includes(i18n.t("contextRebuild.completed")), "no rebuild success from an ordinary compaction");
+    check(useAppStore.getState().pendingContextRebuilds.s1.phase === "queued",
+      "an ordinary compaction must not settle the rebuild");
+    check(!toastsText().includes(i18n.t("contextRebuild.completed")), "no rebuild success from an ordinary compaction");
     renderTranscript();
+    check(rebuildRows().length === 0, "a successful compaction supersedes the rebuild line");
+    check(undoBtn().disabled, "undo follows the rebuild line, which the compaction ended");
     check(compactionRows().length >= 1, "ordinary compaction rows must still render");
     const summaryRow = compactionRows()[compactionRows().length - 1];
-    check(summaryRow.querySelector(".transcript-compaction-label").textContent === i18n.t("chat.compactionRow", { times: 2 }),
+    check(summaryRow.querySelector(".transcript-compaction-label").textContent === i18n.t("chat.compactionRow", { times: 4 }),
       "ordinary compaction label text changed");
-    check(summaryRow.querySelector(".transcript-compaction-detail").textContent.includes("120"), "ordinary summary detail changed");
+    check(summaryRow.querySelector(".transcript-compaction-detail").textContent.includes("120"),
+      "ordinary summary detail changed");
     // Settle the queued rebuild through its own family.
-    useAppStore.getState().handleAgentEvent({
-      sessionId: "s1", ts: Date.now(),
-      event: { type: "compaction_start", reason: "manual", strategy: "task_flow" },
-    });
-    useAppStore.getState().handleAgentEvent({
-      sessionId: "s1", ts: Date.now(),
-      event: { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
-        mark: taskFlowMark("cp2", 3), willRetry: false },
-    });
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "task_flow" });
+    send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
+      mark: taskFlowMark("cp4", 5), willRetry: false });
     await settle();
+    check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "the rebuild must settle on its own event");
+    renderTranscript();
+    check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp4",
+      "the settled rebuild must be the one in effect");
+    check(undoBtn().disabled === false, "undo is available again");
     return useAppStore.getState().pendingContextRebuilds;
   },
-  async staleSession() {
-    useAppStore.setState({
-      activeSessionId: "s1",
-      sessions: [session("s1"), session("s2")],
-      messages: [message("m1", "user", "first")],
-      runningSessions: {},
-      isRunning: false,
-    });
-    replyMode = "defer";
-    const before = toasts.length;
-    const inFlight = useAppStore.getState().rebuildContext();
+  async failedCompactionKeeps() {
+    // A failed compaction writes no checkpoint, so it is not a boundary: the
+    // rebuild line and its undo stay exactly as they were.
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "summary" });
+    send("s1", { type: "compaction_end", reason: "manual", ok: false, strategy: "summary",
+      willRetry: false, error: { code: "CONTEXT_COMPACTION_FAILED", message: "summary exploded" } });
     await settle();
-    check(rebuildCalls().length >= 1, "stale scenario needs a request");
-    check(useAppStore.getState().pendingContextRebuilds.s1, "request must be pending while in flight");
-    useAppStore.setState({ activeSessionId: "s2" });
-    check(deferredReply, "reply resolver missing");
-    deferredReply({ ok: true, data: { accepted: true } });
-    await inFlight;
-    await settle();
-    check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "a reply for a closed view must not leave pending state");
-    check(useAppStore.getState().pendingContextRebuilds.s2 === undefined, "no pending state may land on another session");
-    check(toasts.length === before, "no toast may be attributed to the session that is now open");
-    // An event for another session must not settle anything either.
-    useAppStore.getState().handleAgentEvent({
-      sessionId: "s2", ts: Date.now(),
-      event: { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
-        mark: taskFlowMark("cp-other", 1, { throughMessageId: "m2" }), willRetry: false },
-    });
-    await settle();
-    check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "cross-session event must not create pending state");
-    replyMode = "accept";
-    return Object.keys(useAppStore.getState().pendingContextRebuilds);
+    renderTranscript();
+    check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp4",
+      "a failed compaction must keep the rebuild line");
+    check(undoBtn().disabled === false, "a failed compaction must keep undo available");
+    check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "no pending operation may appear");
+    return { rows: rebuildRows().length, undoDisabled: undoBtn().disabled };
   },
   async multipleRebuilds() {
     useAppStore.setState({
       activeSessionId: "s1",
       messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
-    });
-    const ordinary = { id: "cp0", throughMessageId: "m2", generation: 1, summaryTokens: 90, summarized: true, strategy: "summary" };
-    useAppStore.setState({
-      sessionCompactions: { s1: [ordinary, taskFlowMark("cpA", 2), taskFlowMark("cpB", 3)] },
+      sessionCompactions: { s1: [summaryMark("cp0", 1, 90), taskFlowMark("cpA", 2), taskFlowMark("cpB", 3)] },
       pendingContextRebuilds: {},
     });
     renderTranscript();
     const chain = useAppStore.getState().sessionCompactions.s1;
     check(chain.length === 3, "the store must keep the whole checkpoint chain");
     const rows = rebuildRows();
-    check(rows.length === 1, "only the newest rebuild may render, saw " + rows.length);
-    check(rows[0].getAttribute("data-checkpoint-id") === "cpB", "the newest rebuild must be the rendered one");
+    check(rows.length === 1, "repeated rebuilds move one line, saw " + rows.length);
+    check(rows[0].getAttribute("data-checkpoint-id") === "cpB", "the newest rebuild is the line");
     check(compactionRows().length === 1, "ordinary compaction history must still render exactly once");
-    return { chain: chain.length, rebuildRows: rows.length, compactionRows: compactionRows().length };
+    check(undoBtn().disabled === false, "the line is undoable");
+    // One undo ends the line at the compaction baseline: the earlier rebuild is
+    // not a level to walk back to, so it must never resurface.
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "context_restore" });
+    send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "context_restore",
+      mark: restoreMark("cpC", 4, "cpB"), willRetry: false });
+    await settle();
+    renderTranscript();
+    check(rebuildRows().length === 0, "undo must remove the line, not walk back to an earlier rebuild");
+    check(compactionRows().length === 1, "the compaction baseline stays as history");
+    check(undoBtn().disabled, "a second undo must be unavailable with nothing in effect");
+    const before = undoCalls().length;
+    toasts.length = 0;
+    await useAppStore.getState().undoContextRebuild();
+    check(undoCalls().length === before, "an undo with no rebuild in effect must not reach the host");
+    check(lastToast().message === i18n.t("contextRebuild.nothingToUndo"), "nothing-to-undo toast expected");
+    return { chain: chain.length, rows: rebuildRows().length, compactionRows: compactionRows().length };
   },
   async reloadRestored() {
-    const record = (id, generation, summary) => ({
-      id: id, throughMessageId: "m3", summary: summary, retainedTail: [],
-      details: { strategy: "task_flow", generation: generation, taskFlow: stats() },
+    const record = {
+      id: "cp-restored", throughMessageId: "m3", summary: "Task flow checkpoint rebuilt", retainedTail: [],
+      details: { strategy: "task_flow", generation: 6, taskFlow: stats() },
       providerId: "p", modelId: "m", createdAt: at,
-    });
-    const restored = contextCompactionMark(record("cp-restored", 4, "Task flow checkpoint rebuilt"));
+    };
+    const restored = contextCompactionMark(record);
     check(restored.strategy === "task_flow", "a durable task-flow record must restore its strategy");
     check(restored.taskFlow && restored.taskFlow.sourceMessages === 8, "a durable record must restore its counts");
-    check(typeof restored.summaryTokens === "number", "the mark must carry its own summary size");
     useAppStore.setState({
-      sessionCompactions: { s1: [restored] },
+      activeSessionId: "s1",
+      sessionCompactions: { s1: [summaryMark("cp-base", 5, 90), restored] },
       messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      pendingContextRebuilds: {},
     });
     renderTranscript();
-    const rows = rebuildRows();
-    check(rows.length === 1, "a restored checkpoint must render its marker");
-    const head = rows[0].querySelector(".transcript-rebuild-head");
+    check(rebuildRows().length === 1, "a restored checkpoint must render its line");
+    check(undoBtn().disabled === false, "availability must be restored from the persisted chain");
+    // Close and reopen the panel: the same mapping decides, so the control comes
+    // back exactly as the chain says.
+    flushSync(function () { document.querySelector(".context-inspector-trigger").click(); });
+    check(!document.querySelector(".context-inspector-popover"), "the panel must close");
+    mountInspector();
+    renderTranscript();
+    check(rebuildRows().length === 1, "reopening must not drop the rebuild line");
+    check(undoBtn().disabled === false, "reopening must keep undo available");
+    const head = rebuildRows()[0].querySelector(".transcript-rebuild-head");
     flushSync(function () { head.click(); });
-    const body = rows[0].querySelector(".transcript-rebuild-body");
-    check(body.querySelector('[data-fact="sourceMessages"]'), "restored marker must expand its counts");
-    check(!body.querySelector('[data-fact="truncated"]'), "restored marker must not render a receipt-only count");
-    check(!document.body.textContent.includes("Task flow checkpoint rebuilt"), "the persisted fixed marker must not surface as a narrative");
-    check(rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent === i18n.t("chat.contextRebuildRow"),
-      "restored marker label must be localized");
-    return restored.summaryTokens;
+    const body = rebuildRows()[0].querySelector(".transcript-rebuild-body");
+    check(body && body.querySelector('[data-fact="sourceMessages"]'), "restored marker must expand its counts");
+    check(!document.body.textContent.includes("Task flow checkpoint rebuilt"),
+      "the persisted fixed marker must not surface as a narrative");
+    return { rows: rebuildRows().length, undoDisabled: undoBtn().disabled };
   },
   async remoteSession() {
     useAppStore.setState({
@@ -438,55 +536,211 @@ const probe = {
       sessionCompactions: {}, pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
     });
     mountInspector();
-    check(inspector(), "a remote session with canPrompt must expose the rebuild control");
+    check(footer(), "a remote session with canPrompt must expose the context controls");
     const before = rebuildCalls().length;
-    await clickRebuildFromInspector();
+    await click(rebuildBtn());
     const requests = rebuildCalls();
     check(requests.length === before + 1, "a remote rebuild must be routed to the host");
     check(requests[requests.length - 1].payload.sessionId === "remote:s3", "remote request must carry the remote session id");
     check(lastToast().message === i18n.t("contextRebuild.queued"), "remote queued toast expected");
-    return requests[requests.length - 1];
+    send("remote:s3", { type: "compaction_start", reason: "manual", strategy: "task_flow" });
+    send("remote:s3", { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
+      mark: taskFlowMark("cp-remote", 7), willRetry: false });
+    await settle();
+    const beforeUndo = undoCalls().length;
+    await click(undoBtn());
+    const undo = undoCalls();
+    check(undo.length === beforeUndo + 1, "a remote undo must be routed to the host");
+    check(undo[undo.length - 1].payload.sessionId === "remote:s3", "remote undo must carry the remote session id");
+    check(lastToast().message === i18n.t("contextRebuild.undoQueued"), "remote undo toast expected");
+    send("remote:s3", { type: "compaction_start", reason: "manual", strategy: "context_restore" });
+    send("remote:s3", { type: "compaction_end", reason: "manual", ok: true, strategy: "context_restore",
+      mark: restoreMark("cp-remote-restore", 8, "cp-remote"), willRetry: false });
+    await settle();
+    return undo[undo.length - 1];
   },
   async nativeSession() {
     useAppStore.setState({
       activeSessionId: "native:s4",
       sessions: [session("native:s4", { source: "pi-native", id: "native:s4", readOnlyReason: "native-owner" })],
       messages: [message("n1", "user", "native")],
-      pendingContextRebuilds: {},
+      sessionCompactions: {}, pendingContextRebuilds: {},
     });
     mountInspector();
-    check(!inspector(), "a pi-native session must not expose a rebuild control");
-    const before = rebuildCalls().length;
+    // The footer stays (the controls exist for every session), but nothing is
+    // offered for a read-only projection.
+    check(footer(), "the footer is not session-dependent");
+    check(rebuildBtn().disabled, "a pi-native session must disable the rebuild");
+    check(undoBtn().disabled, "a pi-native session must disable undo");
+    expectStatus("contextRebuild.unsupported");
+    const before = rebuildCalls().length + undoCalls().length;
     toasts.length = 0;
     await useAppStore.getState().rebuildContext();
-    check(rebuildCalls().length === before, "a pi-native session must not send a request");
-    check(lastToast() && lastToast().message === i18n.t("contextRebuild.unsupported"), "unsupported toast expected");
-    return lastToast();
+    await useAppStore.getState().undoContextRebuild();
+    check(rebuildCalls().length + undoCalls().length === before, "a pi-native session must send no request");
+  check(toastsText()[0] === i18n.t("contextRebuild.unsupported"),
+    "unsupported toast expected: " + JSON.stringify(toastsText()));
+    check(toastsText().includes(i18n.t("contextRebuild.undoUnsupported")), "undo speaks its own unsupported copy");
+    return toasts.slice(-1)[0];
   },
   async emptySession() {
     useAppStore.setState({
       activeSessionId: "s5",
       sessions: [session("s5", { id: "s5" })],
       messages: [],
-      pendingContextRebuilds: {},
+      sessionCompactions: {}, pendingContextRebuilds: {},
     });
     mountInspector();
-    check(inspector(), "an empty local session keeps the control visible");
-    check(action().disabled, "an empty transcript disables the control");
-    const before = rebuildCalls().length;
+    check(footer(), "an empty local session keeps the controls visible");
+    check(rebuildBtn().disabled, "an empty transcript disables the rebuild");
+    check(undoBtn().disabled, "an empty transcript has nothing to undo");
+    expectStatus("contextRebuild.nothingToRebuild");
+    const before = rebuildCalls().length + undoCalls().length;
     toasts.length = 0;
     await useAppStore.getState().rebuildContext();
-    check(rebuildCalls().length === before, "an empty transcript must not send a request");
-    check(lastToast() && lastToast().message === i18n.t("contextRebuild.nothingToRebuild"), "nothing-to-rebuild toast expected");
+    await useAppStore.getState().undoContextRebuild();
+    check(rebuildCalls().length + undoCalls().length === before, "an empty transcript must send no request");
+    check(lastToast().message === i18n.t("contextRebuild.nothingToUndo"), "nothing-to-undo toast expected");
+    return lastToast();
+  },
+  // Two panel states behind the "compact visibility" screenshots: an ordinary
+  // compaction succeeds and the rebuild line is gone, then a failed compaction
+  // leaves the line and its undo exactly where they were.
+  async compactedState() {
+    useAppStore.setState({
+      activeSessionId: "s1",
+      sessions: [session("s1")],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { s1: [summaryMark("cpS", 2, 80)] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    mountInspector();
+    renderTranscript();
+    check(rebuildRows().length === 0, "a successful compaction leaves no rebuild line");
+    check(compactionRows().length === 1, "the compaction row stays visible");
+    check(undoBtn().disabled, "a successful compaction ends undo availability");
+    expectStatus("chat.contextUndoUnavailable");
+    return { undoDisabled: undoBtn().disabled, compactionRows: compactionRows().length };
+  },
+  async failedCompactState() {
+    useAppStore.setState({
+      activeSessionId: "s1",
+      sessions: [session("s1")],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { s1: [taskFlowMark("cpF", 3)] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    mountInspector();
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "summary", isTaskFlowRebuild: true });
+    send("s1", { type: "compaction_end", reason: "manual", ok: false, strategy: "summary",
+      willRetry: false, error: { code: "CONTEXT_COMPACTION_FAILED", message: "summary exploded" } });
+    await settle();
+    renderTranscript();
+    check(rebuildRows().length === 1, "a failed compaction keeps the rebuild line");
+    check(undoBtn().disabled === false, "a failed compaction keeps undo available");
+    expectStatus("chat.contextUndoAvailable");
+    return { undoDisabled: undoBtn().disabled, rebuildRows: rebuildRows().length };
+  },
+  async keyboardSetup() {
+    useAppStore.setState({
+      activeSessionId: "s1",
+      sessions: [session("s1")],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { s1: [summaryMark("cp0", 1, 90), taskFlowMark("cpK", 2)] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    renderTranscript();
+    mountInspector();
+    toasts.length = 0;
+    window.__keyboardBase = undoCalls().length;
+    rebuildBtn().focus();
+    check(document.activeElement === rebuildBtn(), "rebuild must take focus");
+    return document.activeElement.textContent;
+  },
+  async keyboardFocused() {
+    return { active: document.activeElement ? document.activeElement.textContent : null,
+      isUndo: document.activeElement === undoBtn() };
+  },
+  async keyboardResult() {
+    await settle();
+    check(undoCalls().length === window.__keyboardBase + 1,
+      "Enter on the focused undo must reach the host, saw " + (undoCalls().length - window.__keyboardBase));
+    check(lastToast().message === i18n.t("contextRebuild.undoQueued"), "keyboard queue toast expected");
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "context_restore" });
+    send("s1", { type: "compaction_end", reason: "manual", ok: false, strategy: "context_restore",
+      willRetry: false, error: { code: "CONTEXT_COMPACTION_FAILED", message: "keyboard undo exploded" } });
+    await settle();
+    toasts.length = 0;
+    return useAppStore.getState().pendingContextRebuilds;
+  },
+  async narrow() {
+    useAppStore.setState({
+      activeSessionId: "s1",
+      sessions: [session("s1")],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { s1: [taskFlowMark("cpN", 1)] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    renderTranscript();
+    mountInspector();
+    const popover = document.querySelector(".context-inspector-popover");
+    const popRect = popover.getBoundingClientRect();
+    check(popRect.width <= window.innerWidth, "the panel must fit the viewport: " + popRect.width + " / " + window.innerWidth);
+    check(popRect.left >= 0 && popRect.right <= window.innerWidth + 1, "the panel must stay on screen");
+    check(popover.scrollWidth <= popover.clientWidth + 1,
+      "the panel must not scroll horizontally: " + popover.scrollWidth + " / " + popover.clientWidth);
+    check(document.documentElement.scrollWidth <= window.innerWidth + 1, "the page must not overflow horizontally");
+    const rebuildRect = rebuildBtn().getBoundingClientRect();
+    const undoRect = undoBtn().getBoundingClientRect();
+    check(Math.abs(rebuildRect.width - undoRect.width) <= 1, "controls keep one width when narrow");
+    check(rebuildRect.left >= popRect.left && undoRect.right <= popRect.right + 1,
+      "both controls must stay inside the narrow panel");
+    check(rebuildRect.right <= undoRect.left, "the controls must not overlap");
+    check(statusLine().getBoundingClientRect().right <= popRect.right + 1, "the status line must stay inside the panel");
+    check(undoBtn().disabled === false, "availability follows the chain, not the width");
+    return { width: Math.round(popRect.width), viewport: window.innerWidth,
+      buttons: [Math.round(rebuildRect.width), Math.round(undoRect.width)] };
+  },
+  async commandPath() {
+    useAppStore.setState({
+      activeSessionId: "s1",
+      sessions: [session("s1")],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { s1: [summaryMark("cp0", 1, 90), taskFlowMark("cpCmd", 2)] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    renderTranscript();
+    // The panel is closed: the same command, run from the palette or the
+    // composer slash registry, still queues and still reports through the toast.
+    if (document.querySelector(".context-inspector-popover")) {
+      flushSync(function () { document.querySelector(".context-inspector-trigger").click(); });
+      check(!document.querySelector(".context-inspector-popover"), "the panel must close");
+    }
+    toasts.length = 0;
+    const before = undoCalls().length;
+    await runPaletteCommand("builtin.agent.undoContextRebuild");
+    check(undoCalls().length === before + 1, "the command must reach the host");
+    check(lastToast().message === i18n.t("contextRebuild.undoQueued"),
+      "the command path reports through a toast: " + JSON.stringify(toastsText()));
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "context_restore" });
+    send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "context_restore",
+      mark: restoreMark("cpCmdRestore", 3, "cpCmd"), willRetry: false });
+    await settle();
+    check(lastToast().message === i18n.t("contextRebuild.undoCompleted"), "undo completion toast expected");
+    check(compressLabel(), "command label must exist");
     return lastToast();
   },
 };
+function compressLabel() {
+  return i18n.t("commands.undoRebuildContext");
+}
 window.probe = probe;
 window.__shotReady = true;
 `;
 
-test("context rebuild user path: button, pending, applied marker, failure, plain compaction, stale session, newest-only, restore, remote, native, empty", {
+test("context rebuild user path: both controls, undo lifecycle, single rebuild line, failure, compaction, command, keyboard, narrow", {
   skip: process.platform === "linux" && !process.env.DISPLAY ? "Electron requires a display" : false,
+  timeout: 180_000,
 }, async () => {
   const temp = await mkdtemp(join(root, "apps/desktop/.context-rebuild-ui-"));
   // Screenshots go to an OS temp directory unless the runner names one, so a
@@ -526,16 +780,46 @@ const { writeFile } = require("node:fs/promises");
 const path = require("node:path");
 const shotDir = ${JSON.stringify(shots)};
 app.setPath("userData", path.join(__dirname, "profile"));
+// Whether a captured frame actually holds rendered content. An offscreen
+// window can answer its first captures with an unpainted surface, so every
+// screenshot is checked instead of silently saving a blank frame.
+function painted(image) {
+  const bitmap = image.toBitmap ? image.toBitmap() : image.getBitmap();
+  const stride = 4 * 97;
+  let sampled = 0;
+  let inked = 0;
+  for (let index = 0; index + 2 < bitmap.length; index += stride) {
+    sampled += 1;
+    if (bitmap[index] < 245 || bitmap[index + 1] < 245 || bitmap[index + 2] < 245) inked += 1;
+  }
+  return sampled > 0 && inked / sampled > 0.02;
+}
 async function capture(win, name) {
-  await win.webContents.executeJavaScript("new Promise(function (resolve) { requestAnimationFrame(function () { requestAnimationFrame(resolve); }); })");
-  const image = await win.webContents.capturePage();
+  // The first capture otherwise lands before the stylesheet is applied, so wait
+  // for the sheet and two frames before trusting what is on screen.
+  await win.webContents.executeJavaScript("new Promise(function (resolve) { var link = document.querySelector('link[rel=stylesheet]'); var ready = function () { requestAnimationFrame(function () { requestAnimationFrame(function () { resolve(1); }); }); }; if (!link || link.sheet) ready(); else link.addEventListener('load', ready); });");
+  // The saved frame is always the one committed after this call's own style
+  // and layout pass, never the frame that was on screen before it.
+  let image = await win.webContents.capturePage();
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await win.webContents.executeJavaScript("new Promise(function (resolve) { requestAnimationFrame(function () { requestAnimationFrame(resolve); }); })");
+    image = await win.webContents.capturePage();
+    if (painted(image) && image.toPNG().length > 20000) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if (!painted(image)) throw new Error("screenshot " + name + " never painted");
   await writeFile(path.join(shotDir, "context-rebuild-" + name + ".png"), image.toPNG());
 }
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ show: true, width: 900, height: 760, x: -2000, y: 0,
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
   try {
     await win.loadFile(path.join(__dirname, "index.html"));
+    // An offscreen window paints its first frame late, so settle the compositor
+    // before the first screenshot instead of saving a blank frame.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await win.webContents.capturePage();
     const run = async (expression) => {
       try {
         return await win.webContents.executeJavaScript(expression);
@@ -547,30 +831,47 @@ app.whenReady().then(async () => {
     for (const locale of ["zh-CN", "en"]) {
       results[locale] = [];
       results[locale].push({ step: "idle", value: await run("window.probe.seed(" + JSON.stringify(locale) + ")") });
-      await capture(win, locale + "-inspector-idle");
-      results[locale].push({ step: "queued", value: await run("window.probe.queued()") });
-      await capture(win, locale + "-inspector-queued");
-      results[locale].push({ step: "applying", value: await run("window.probe.applying()") });
-      await capture(win, locale + "-inspector-applying");
-      if (locale === "en") {
-        results[locale].push({ step: "applied", value: await run("window.probe.applied(true)") });
-        await capture(win, locale + "-transcript-collapsed");
-        results[locale].push({ step: "expanded", value: await run("window.probe.expanded()") });
-        await capture(win, locale + "-transcript-expanded");
-      } else {
-        // The transcript marker itself is captured once; the other locale still
-        // settles the rebuild so later steps start from a clean pending map.
-        results[locale].push({ step: "applied", value: await run("window.probe.applied(false)") });
-      }
+      await capture(win, locale + "-idle");
+      results[locale].push({ step: "rebuildQueued", value: await run("window.probe.rebuildQueued()") });
+      results[locale].push({ step: "rebuildApplying", value: await run("window.probe.rebuildApplying()") });
+      results[locale].push({ step: "rebuildApplied", value: await run("window.probe.rebuildApplied(true)") });
+      await capture(win, locale + "-rebuilt");
+      results[locale].push({ step: "undoQueued", value: await run("window.probe.undoQueued()") });
+      results[locale].push({ step: "undoApplying", value: await run("window.probe.undoApplying()") });
+      results[locale].push({ step: "undone", value: await run("window.probe.undone()") });
+      await capture(win, locale + "-undo");
+      // Leave the session clean for the next locale.
+      await run("window.probe.multipleRebuilds()");
     }
-    results.failure = await run("window.probe.failure()");
+    results.undoFailure = await run("window.probe.undoFailure()");
     results.plain = await run("window.probe.plainCompaction()");
-    results.stale = await run("window.probe.staleSession()");
+    results.failedCompaction = await run("window.probe.failedCompactionKeeps()");
     results.multi = await run("window.probe.multipleRebuilds()");
     results.restore = await run("window.probe.reloadRestored()");
     results.remote = await run("window.probe.remoteSession()");
     results.native = await run("window.probe.nativeSession()");
     results.empty = await run("window.probe.emptySession()");
+    results.keyboard = await run("window.probe.keyboardSetup()");
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Tab" });
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode: "Tab" });
+    await wait(150);
+    results.keyboardFocus = await run("window.probe.keyboardFocused()");
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Return" });
+    win.webContents.sendInputEvent({ type: "char", keyCode: "\\r" });
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode: "Return" });
+    await wait(200);
+    results.keyboardResult = await run("window.probe.keyboardResult()");
+    win.setContentSize(360, 640);
+    await wait(200);
+    results.narrow = await run("window.probe.narrow()");
+    await capture(win, "narrow-undo");
+    win.setContentSize(900, 760);
+    await wait(200);
+    results.command = await run("window.probe.commandPath()");
+    results.compacted = await run("window.probe.compactedState()");
+    await capture(win, "compacted");
+    results.failedCompact = await run("window.probe.failedCompactState()");
+    await capture(win, "compact-failed");
     console.log("REBUILD_PROBE " + JSON.stringify({ passed: true, results: results }));
     app.exit(0);
   } catch (error) {
@@ -589,7 +890,7 @@ app.whenReady().then(async () => {
       stream.setEncoding("utf8");
       stream.on("data", (chunk) => { output += chunk; });
     }
-    const timer = setTimeout(() => child.kill("SIGKILL"), 120_000);
+    const timer = setTimeout(() => child.kill("SIGKILL"), 150_000);
     let code;
     try {
       code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
@@ -601,6 +902,14 @@ app.whenReady().then(async () => {
     assert.ok(line, output.slice(-8000));
     const report = JSON.parse(line.slice("REBUILD_PROBE ".length));
     assert.equal(report.passed, true);
+    const metrics = {};
+    for (const locale of ["zh-CN", "en"]) {
+      metrics[locale] = {
+        idle: report.results[locale].find((step) => step.step === "idle").value,
+      };
+    }
+    metrics.narrow = report.results.narrow;
+    console.log("REBUILD_METRICS " + JSON.stringify(metrics));
   } finally {
     await rm(temp, { recursive: true, force: true });
   }

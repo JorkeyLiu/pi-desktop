@@ -34,7 +34,7 @@ test("native dispatch and events carry durable user acknowledgement", () => {
 });
 
 test("native compact and session-addressed queue endpoints reject before host or queue access", () => {
-  for (const operation of ["agentCompact", "agentRebuildContext", "agentQueuePush", "agentQueueList"]) {
+  for (const operation of ["agentCompact", "agentRebuildContext", "agentUndoContextRebuild", "agentQueuePush", "agentQueueList"]) {
     const start = agent.indexOf(`handle(IPC.invoke.${operation},`);
     const body = agent.slice(start, agent.indexOf("\n  handle(", start + 1));
     assert.match(body, /rejectNativeAgentOperation\(req\.sessionId\)/, operation);
@@ -66,7 +66,7 @@ test("unsupported native agent IPC never reaches host or queue", async () => {
     registrar: { handle: (channel, handler) => handlers.set(channel, handler) },
     getHost: () => backend, getSidecar: () => backend, getAgentHostBridge: () => backend,
   });
-  for (const operation of ["agentCompact", "agentRebuildContext", "agentQueuePush", "agentQueueList"]) {
+  for (const operation of ["agentCompact", "agentRebuildContext", "agentUndoContextRebuild", "agentQueuePush", "agentQueueList"]) {
     await assert.rejects(handlers.get(IPC.invoke[operation])({ sessionId: "native-pi:fixture", content: "unused", itemId: "unused" }), { errorCode: "NATIVE_PI_UNSUPPORTED" });
   }
 });

@@ -4,7 +4,7 @@ export const trEntries: ChangelogEntry[] = [
   {
     "version": "0.21.0",
     "highlights": [
-      "Bir konuşmanın model bağlamını gerçek görev akışından istek üzerine yeniden oluşturun: kullanıcı ve asistan metinleri özgün sırasıyla korunur, araç etkinliği kısa geçmiş kayıtlarına indirgenir, en son kaydedilen kontrol listesi ve yüklenen beceriler tutulur, hiçbir model özeti üretilmez; otomatik ve elle sıkıştırma değişmez.",
+      "Bir konuşmanın model bağlamını gerçek görev akışından istek üzerine yeniden oluşturun: kullanıcı ve asistan metinleri özgün sırasıyla korunur, araç etkinliği kısa geçmiş kayıtlarına indirgenir, en son kaydedilen kontrol listesi ve yüklenen beceriler tutulur, hiçbir model özeti üretilmez; otomatik ve elle sıkıştırma değişmez; her oturumda tek bir yeniden oluşturma bulunur, böylece tek bir Geri Al yeni bir yeniden oluşturma kurulana kadar önceki tabana döner ve bağlam denetçisindeki yeniden oluşturma ile geri alma eylemleri aynı durumu izler.",
     ],
   },
   {

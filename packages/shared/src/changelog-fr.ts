@@ -4,7 +4,7 @@ export const frEntries: ChangelogEntry[] = [
   {
     "version": "0.21.0",
     "highlights": [
-      "Reconstruire à la demande le contexte de modèle d'une conversation à partir de son déroulement réel des tâches : les textes originaux de l'utilisateur et de l'assistant sont conservés dans leur ordre, l'activité des outils est réduite à de brefs enregistrements historiques, la dernière liste de tâches validée et les compétences chargées sont conservées, et aucun résumé généré par le modèle n'est produit ; la compaction automatique et manuelle reste inchangée.",
+      "Reconstruire à la demande le contexte de modèle d'une conversation à partir de son déroulement réel des tâches : les textes originaux de l'utilisateur et de l'assistant sont conservés dans leur ordre, l'activité des outils est réduite à de brefs enregistrements historiques, la dernière liste de tâches validée et les compétences chargées sont conservées, et aucun résumé généré par le modèle n'est produit ; la compaction automatique et manuelle reste inchangée ; une session ne conserve qu'une seule reconstruction, qu'une seule annulation ramène à l'état antérieur jusqu'à l'installation d'une nouvelle, et les actions de reconstruction et d'annulation de l'inspecteur de contexte suivent ce même état.",
     ],
   },
   {

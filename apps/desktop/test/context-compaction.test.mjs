@@ -413,11 +413,14 @@ test("the transcript shows one row per compaction, the inspector the newest", ()
   assert.match(transcript, /mark\.fallback/);
   assert.match(transcript, /chat\.compactionRowSummaryFailed/);
   assert.match(styles, /\.transcript-compaction-row \{/);
-  // The inspector keeps its own line, now fed by the newest row.
+  // The inspector keeps its own line, fed by the newest real compaction: a
+  // rebuild and its inverse are operations over that baseline, so neither
+  // replaces the figure the inspector reports.
   assert.match(
     inspector,
-    /state\.sessionCompactions\[state\.activeSessionId\]\?\.at\(-1\)/,
+    /state\.sessionCompactions\[state\.activeSessionId\]/,
   );
+  assert.match(inspector, /latestWindowCompactionMark\(sessionMarks\)/);
   assert.match(inspector, /chat\.usageCompaction/);
   assert.match(enLocale, /usageCompaction:/);
   assert.match(enLocale, /compactionRow:/);
@@ -445,7 +448,7 @@ test("task-context rebuild is queued on every transport and never mistaken for a
   assert.match(rebuild, /taskFlowCheckpointId\(detail\.session\)/);
   assert.match(rebuild, /taskFlowCheckpointId\(settled\.session\)/);
   assert.match(rebuild, /landed === null \|\| landed === startedWith/);
-  assert.match(taskFlowCheckpoint, /strategy === "task_flow"/);
+  assert.match(taskFlowCheckpoint, /TASK_FLOW_STRATEGY = "task_flow"/);
   // The same queued semantics exist on the Host runtime path.
   assert.match(runtimeService, /async rebuildContext\(sessionId: string\)/);
   assert.match(runtimeService, /sidecar\.call<\{ accepted\?: boolean \}>\("agent\.rebuildContext"/);
@@ -467,4 +470,47 @@ test("task-context rebuild is queued on every transport and never mistaken for a
   assert.match(remoteBackend, /"session\/rebuildContext"/);
   assert.match(remoteBackend, /accepted\?\.accepted === true/);
   assert.match(racpSchema, /"session\/rebuildContext": \{ role: "controller", profile: "remote-host", mutation: true \}/);
+});
+
+test("task-context rebuild undo is the same queued contract on every transport", () => {
+  // One channel name, one method name, one RACP operation: the inverse must
+  // not drift into a second spelling per transport.
+  assert.match(protocol, /agentUndoContextRebuild:\s*"pi-desktop\/agent\/undoContextRebuild"/);
+  assert.match(main, /handle\(IPC\.invoke\.agentUndoContextRebuild/);
+  assert.match(main, /sidecar\.call\("agent\.undoContextRebuild"/);
+  // The inverse is queued, never preempted: no idle guard, and the same
+  // native-session, project-root, permission, and launch fences.
+  const undo = main.slice(
+    main.indexOf("handle(IPC.invoke.agentUndoContextRebuild,"),
+    main.indexOf("\n  handle(", main.indexOf("handle(IPC.invoke.agentUndoContextRebuild,") + 1),
+  );
+  assert.ok(undo.length > 0, "the undo handler is registered");
+  assert.doesNotMatch(undo, /activeTurns\.has\(req\.sessionId\)/);
+  assert.match(undo, /rejectNativeAgentOperation\(req\.sessionId\)/);
+  assert.match(undo, /resolveAgentRuntimeLaunch/);
+  assert.match(undo, /setProjectInstructionRoot/);
+  // Only an uncertain transport deadline reconciles, and only against the
+  // inverse checkpoint: no earlier rebuild is replayed and no stack crosses
+  // the transport, so a refused undo is repeated as `accepted: false`.
+  assert.match(undo, /if \(!isRpcTimeoutError\(error\)\) throw error;/);
+  assert.match(undo, /contextRestoreCheckpointId\(detail\.session\)/);
+  assert.match(undo, /contextRestoreCheckpointId\(settled\.session\)/);
+  assert.match(undo, /landed === null \|\| landed === startedWith/);
+  assert.match(undo, /accepted: result\?\.accepted !== false/);
+  assert.match(taskFlowCheckpoint, /CONTEXT_RESTORE_STRATEGY = "context_restore"/);
+  // The same queued semantics exist on the Host runtime path.
+  assert.match(runtimeService, /async undoContextRebuild\(sessionId: string\)/);
+  assert.match(runtimeService, /sidecar\.call<\{ accepted\?: boolean \}>\("agent\.undoContextRebuild"/);
+  assert.doesNotMatch(
+    runtimeService.slice(
+      runtimeService.indexOf("async undoContextRebuild("),
+      runtimeService.indexOf("async getStatus("),
+    ),
+    /activeTurns\.has\(sessionId\)/,
+  );
+  // Remote parity: the desktop forwards the same method, and the Host profile
+  // requires a controller role while never pretending a refusal applied.
+  assert.match(remoteBackend, /IPC\.invoke\.agentUndoContextRebuild/);
+  assert.match(remoteBackend, /"session\/undoContextRebuild"/);
+  assert.match(racpSchema, /"session\/undoContextRebuild": \{ role: "controller", profile: "remote-host", mutation: true \}/);
 });

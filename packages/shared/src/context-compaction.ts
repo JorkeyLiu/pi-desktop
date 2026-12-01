@@ -50,7 +50,9 @@ export function contextCompactionStrategy(
   details: unknown,
 ): ContextCompactionStrategy {
   const value = (details as { strategy?: unknown } | null | undefined)?.strategy;
-  return value === "fresh_window" || value === "task_flow"
+  return value === "fresh_window" ||
+    value === "task_flow" ||
+    value === "context_restore"
     ? value
     : "summary";
 }
@@ -113,6 +115,7 @@ export function contextCompactionMark(
   const fallback = checkpointFallback(record.details);
   const strategy = contextCompactionStrategy(record.details);
   const taskFlow = strategy === "task_flow" ? taskFlowStats(record.details) : undefined;
+  const undoOf = strategy === "context_restore" ? checkpointUndoOf(record.details) : undefined;
   return {
     id: record.id,
     throughMessageId: record.throughMessageId,
@@ -121,6 +124,17 @@ export function contextCompactionMark(
     summarized: checkpointSummarized(record.details),
     strategy,
     ...(taskFlow ? { taskFlow } : {}),
+    ...(undoOf ? { undoOf } : {}),
     ...(fallback ? { fallback } : {}),
   };
+}
+
+/**
+ * `context_restore` only: the rebuild record this inverse checkpoint reverted.
+ * Audit metadata; the restore target itself is always the latest real
+ * compaction, so nothing depends on this id.
+ */
+export function checkpointUndoOf(details: unknown): string | undefined {
+  const value = (details as { undoOf?: unknown } | null | undefined)?.undoOf;
+  return typeof value === "string" && value ? value : undefined;
 }

@@ -1,8 +1,11 @@
-import type {
-  ContextCompactionMark,
-  ContextCompactionStrategy,
-  SessionSummary,
-  TaskFlowStats,
+import {
+  activeTaskFlowRebuild,
+  canUndoContextRebuild as sharedCanUndoContextRebuild,
+  contextLifecycle,
+  type ContextCompactionMark,
+  type ContextCompactionStrategy,
+  type SessionSummary,
+  type TaskFlowStats,
 } from "@pi-desktop/shared";
 import { sessionAllows } from "./remote-session-safety";
 
@@ -16,6 +19,26 @@ import { sessionAllows } from "./remote-session-safety";
  * fallback rows, and never presents the fixed marker as an authored summary.
  */
 export const TASK_FLOW_STRATEGY = "task_flow";
+
+/**
+ * The checkpoint strategy the runtime stamps when a rebuild is undone.
+ *
+ * The undo appends an inverse record instead of rewriting history, so the
+ * durable chain keeps both the rebuild and its reversal. It is bookkeeping,
+ * never a user-visible compaction row: projection drops it (see
+ * `projectableCompactionMarks`), and only the resulting active rebuild marker
+ * changes.
+ */
+export const CONTEXT_RESTORE_STRATEGY = "context_restore";
+
+/**
+ * The strategy families this renderer can observe, from the shared contract.
+ *
+ * Kept as one local name so every renderer reader asks the same question of a
+ * checkpoint mark or a live compaction event without widening the shared type
+ * at each call site.
+ */
+export type ContextCheckpointStrategy = ContextCompactionStrategy;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -32,11 +55,12 @@ function record(value: unknown): Record<string, unknown> | undefined {
  */
 export function checkpointStrategy(
   value: unknown,
-): ContextCompactionStrategy | undefined {
+): ContextCheckpointStrategy | undefined {
   const strategy = record(value)?.strategy;
   return strategy === "summary" ||
     strategy === "fresh_window" ||
-    strategy === "task_flow"
+    strategy === TASK_FLOW_STRATEGY ||
+    strategy === CONTEXT_RESTORE_STRATEGY
     ? strategy
     : undefined;
 }
@@ -44,6 +68,11 @@ export function checkpointStrategy(
 /** Whether a checkpoint mark or compaction event is a task-flow rebuild. */
 export function isTaskFlowCompaction(value: unknown): boolean {
   return checkpointStrategy(value) === TASK_FLOW_STRATEGY;
+}
+
+/** Whether a checkpoint mark or compaction event reverts a task-flow rebuild. */
+export function isContextRestore(value: unknown): boolean {
+  return checkpointStrategy(value) === CONTEXT_RESTORE_STRATEGY;
 }
 
 /**
@@ -71,25 +100,79 @@ export function sameContextRebuildStats(
 }
 
 /**
+ * The mark carrying a node of the shared lifecycle, or `undefined`.
+ *
+ * The shared lifecycle works on checkpoint identities; the renderer needs the
+ * mark it received (counts, fallback, boundary) to draw anything, so it looks
+ * the selected id back up in the chain it passed in.
+ */
+function markForNode<Mark extends ContextCompactionMark>(
+  marks: readonly Mark[] | undefined,
+  node: { id: string } | undefined,
+): Mark | undefined {
+  return node ? marks?.find((mark) => mark.id === node.id) : undefined;
+}
+
+/**
+ * The rebuilt checkpoint currently in force, or `undefined` when a window
+ * compaction or an undo removed it.
+ *
+ * The rules live in the shared `contextLifecycle`: one linear scan where a real
+ * compaction resets and ends the line, a `task_flow` checkpoint moves the same
+ * line rather than pushing a new one, and a `context_restore` inverse record
+ * ends it. The inspector offers undo only while this mark exists, and the
+ * transcript draws it as the rebuild row — one row, the same row, however many
+ * rebuilds moved it.
+ */
+export function activeContextRebuildMark<Mark extends ContextCompactionMark>(
+  marks: readonly Mark[] | undefined,
+): Mark | undefined {
+  return markForNode(marks, activeTaskFlowRebuild(marks));
+}
+
+/** Whether one undo would find a rebuild in force for this session. */
+export function canUndoContextRebuild(
+  marks: readonly ContextCompactionMark[] | undefined,
+): boolean {
+  return sharedCanUndoContextRebuild(marks);
+}
+
+/**
+ * The newest real compaction checkpoint, or `undefined` when the session has
+ * never compacted normally.
+ *
+ * This is the baseline the shared lifecycle selects, the checkpoint a rebuild
+ * projects from and an undo returns to, and the one whose occupancy the
+ * inspector reports. A rebuild and its inverse are operations over that
+ * baseline, not compactions of it, so neither replaces this mark.
+ */
+export function latestWindowCompactionMark<Mark extends ContextCompactionMark>(
+  marks: readonly Mark[] | undefined,
+): Mark | undefined {
+  return markForNode(marks, contextLifecycle(marks).baseline);
+}
+
+/**
  * The marks the transcript projection draws.
  *
  * The store keeps every installed checkpoint, oldest first, so the context
  * inspector — and any later reader — still sees the whole chain. The transcript
- * shows ordinary compaction history exactly as before, but only the newest
- * rebuilt checkpoint: successive rebuilds describe the same earlier region, and
- * stacking one marker per rebuild adds nothing the newest one does not state.
+ * shows ordinary compaction history exactly as before, but only the single
+ * rebuild currently in force: repeated rebuilds move the same line, one marker
+ * is all that line ever draws, and a rebuild that a later compaction or undo
+ * ended must stop reading as the context in force. Inverse `context_restore`
+ * records are never rows of their own — they only end the active marker — so
+ * they are dropped even when no rebuild remains.
  */
-export function projectableCompactionMarks(
-  marks: readonly ContextCompactionMark[],
-): readonly ContextCompactionMark[] {
-  let newestTaskFlow = -1;
-  for (let index = 0; index < marks.length; index += 1) {
-    if (isTaskFlowCompaction(marks[index])) newestTaskFlow = index;
-  }
-  if (newestTaskFlow < 0) return marks;
-  return marks.filter(
-    (mark, index) => index === newestTaskFlow || !isTaskFlowCompaction(mark),
-  );
+export function projectableCompactionMarks<Mark extends ContextCompactionMark>(
+  marks: readonly Mark[],
+): readonly Mark[] {
+  const active = activeContextRebuildMark(marks);
+  return marks.filter((mark) => {
+    if (isContextRestore(mark)) return false;
+    if (isTaskFlowCompaction(mark)) return mark === active;
+    return true;
+  });
 }
 
 /**
@@ -115,18 +198,23 @@ export function contextRebuildAvailability(
   return hasMessages ? "available" : "empty";
 }
 
-/** A rebuild the runtime accepted but has not reported an outcome for yet. */
+/** The user-invoked context operation a pending record belongs to. */
+export type ContextOperation = "rebuild" | "undo";
+
+/** A context operation the runtime accepted but has not reported an outcome for. */
 export type ContextRebuildPending = {
   /**
    * Renderer request identity. A reply that arrives after this entry was
    * replaced or settled belongs to an older request and is ignored.
    */
   requestId: number;
-  /** Accepted and waiting for a safe boundary, or the rebuild is applying. */
+  /** Which operation this record waits on: a rebuild or its undo. */
+  operation: ContextOperation;
+  /** Accepted and waiting for a safe boundary, or the operation is applying. */
   phase: "queued" | "applying";
   /**
    * The compaction itself put the session into the running state, so its
-   * outcome releases it again. False when the rebuild lands inside a running
+   * outcome releases it again. False when the operation lands inside a running
    * turn, whose own lifecycle owns that state.
    */
   ownsRun?: boolean;
@@ -134,47 +222,56 @@ export type ContextRebuildPending = {
 
 export type ContextRebuildPendingMap = Record<string, ContextRebuildPending>;
 
-/** The pending request for one session, if any. */
-export function pendingContextRebuild(
+/** The pending operation for one session, if any. */
+export function pendingContextOperation(
   pending: ContextRebuildPendingMap | undefined,
   sessionId: string | undefined,
 ): ContextRebuildPending | undefined {
   return sessionId ? pending?.[sessionId] : undefined;
 }
 
+/**
+ * The strategy family whose `compaction_end` settles one pending operation.
+ *
+ * Only the matching family settles it: an ordinary summary compaction finishing
+ * beside a queued rebuild or undo is a different request and leaves the record
+ * waiting, and a rebuild must never be settled by the undo's inverse record.
+ */
+const OPERATION_STRATEGY: Record<ContextOperation, ContextCheckpointStrategy> = {
+  rebuild: TASK_FLOW_STRATEGY,
+  undo: CONTEXT_RESTORE_STRATEGY,
+};
+
 export type ContextRebuildOutcome = "completed" | "failed";
 
 /**
- * The outcome one agent event reports for the pending rebuild of its session,
+ * The outcome one agent event reports for the pending operation of its session,
  * or `undefined` when the event is not that request's settlement.
- *
- * Only the task-flow family settles a rebuild. The runtime stamps its strategy
- * on every start, end, and failure event, so an ordinary compaction finishing
- * beside a queued rebuild never clears it — a plain `manual` compaction is a
- * different request, and treating its completion as this one's would report a
- * success the rebuild has not reached.
  */
-export function contextRebuildOutcome(
+export function contextOperationOutcome(
   event: unknown,
+  operation: ContextOperation,
 ): ContextRebuildOutcome | undefined {
   const fields = record(event);
   if (!fields || fields.type !== "compaction_end") return undefined;
-  if (!isTaskFlowCompaction(event)) return undefined;
+  if (checkpointStrategy(event) !== OPERATION_STRATEGY[operation]) {
+    return undefined;
+  }
   return fields.ok === true ? "completed" : "failed";
 }
 
 /**
- * Whether one agent event starts the pending rebuild's compaction.
+ * Whether one agent event starts the pending operation's compaction.
  *
- * The start event is only emitted when the rebuild actually runs at its safe
+ * The start event is only emitted when the operation actually runs at its safe
  * boundary, so this is the queued -> applying transition; the reply to the
- * request itself never means the rebuild began.
+ * request itself never means the operation began.
  */
-export function startsContextRebuild(
+export function startsContextOperation(
   event: unknown,
   pending: ContextRebuildPending | undefined,
 ): boolean {
   const fields = record(event);
   if (!pending || fields?.type !== "compaction_start") return false;
-  return isTaskFlowCompaction(event);
+  return checkpointStrategy(event) === OPERATION_STRATEGY[pending.operation];
 }

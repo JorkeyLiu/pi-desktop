@@ -11,9 +11,14 @@
  * construction.
  */
 
-/** The one runtime capability admission needs. */
+/** The runtime capabilities admission needs. */
 export type RebuildTarget = {
   rebuildContext: () => Promise<boolean>;
+};
+
+/** The inverse operation's capability; a runtime with a rebuild has an undo. */
+export type UndoTarget = {
+  undoContextRebuild: () => Promise<boolean>;
 };
 
 /**
@@ -30,4 +35,18 @@ export async function admitTaskFlowRebuild<T extends RebuildTarget>(
 ): Promise<{ runtime: T; accepted: boolean }> {
   const runtime = runtimes.get(sessionId) ?? (await create());
   return { runtime, accepted: await runtime.rebuildContext() };
+}
+
+/**
+ * Admit a context undo with the same rules: queue on the live runtime, and only
+ * launch when the session never started. The reply reports acceptance, not that
+ * the inverse checkpoint was installed.
+ */
+export async function admitContextUndo<T extends UndoTarget>(
+  runtimes: ReadonlyMap<string, T>,
+  sessionId: string,
+  create: () => Promise<T>,
+): Promise<{ runtime: T; accepted: boolean }> {
+  const runtime = runtimes.get(sessionId) ?? (await create());
+  return { runtime, accepted: await runtime.undoContextRebuild() };
 }
