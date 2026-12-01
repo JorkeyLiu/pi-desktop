@@ -77,7 +77,7 @@ function harness({ module, remoteBoot } = {}) {
       if (method === "agents.active") return { subagents: [] };
       if (method === "agents.disabledBuiltins") return { disabled: [] };
       if (method === "secrets.getForRuntime") return { value: "" };
-      if (method === "settings.get") return { defaultAgentId: "agent" };
+      if (method === "settings.get") return { defaultAgentId: "default" };
       if (method === "primaryAgents.catalog") {
         catalogCalls.push(input);
         if (catalogBehavior === "unavailable") throw new Error("catalog down");
@@ -85,8 +85,8 @@ function harness({ module, remoteBoot } = {}) {
           return {
             agents: [
               {
-                id: "agent",
-                name: "Agent",
+                id: "default",
+                name: "Default",
                 description: "Builtin",
                 prompt: BUILTIN_PRIMARY_AGENT_PROMPT,
                 scope: "builtin",
@@ -108,7 +108,7 @@ function harness({ module, remoteBoot } = {}) {
             // A user definition shadowing the builtin id: the catalog is the
             // authority even for `agent`, so launch must not short-circuit it.
             {
-              id: "agent",
+              id: "default",
               name: "Release captain",
               description: "Ships releases.",
               prompt: "You are the release captain.",
@@ -190,8 +190,8 @@ test("session launch resolves the selected primary Agent and always states an ex
     //    id is not a short-circuit and the catalog is always read.
     {
       const h = harness({ module });
-      const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "agent" });
-      assert.equal(launch.sidecarParams.agentId, "agent");
+      const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "default" });
+      assert.equal(launch.sidecarParams.agentId, "default");
       assert.equal(launch.sidecarParams.primaryAgentPrompt, "You are the release captain.");
       assert.deepEqual(h.catalogCalls, [{ projectPath: personal }], "the builtin id reads the catalog");
     }
@@ -205,12 +205,22 @@ test("session launch resolves the selected primary Agent and always states an ex
       assert.equal(launch.sidecarParams.primaryAgentPrompt, "You are a meticulous reviewer.");
     }
 
-    // 3. A stored legacy alias resolves to the definition that owns it.
+    // 3. An id that used to be an alias is just an unknown id now: the explicit
+    //    id stays in the selection and the builtin prompt is used, with no
+    //    silent rewrite to another definition.
     {
       const h = harness({ module });
       const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "code-reviewer" });
-      assert.equal(launch.sidecarParams.agentId, "custom-reviewer");
-      assert.equal(launch.sidecarParams.primaryAgentPrompt, "You are a meticulous reviewer.");
+      assert.equal(launch.sidecarParams.agentId, "default");
+      assert.equal(launch.sidecarParams.primaryAgentPrompt, BUILTIN_PRIMARY_AGENT_PROMPT);
+      assert.ok(
+        h.logs.some(
+          (entry) =>
+            entry[2] === "primary agent not found; using builtin agent" &&
+            entry[3]?.data?.agentId === "code-reviewer",
+        ),
+        "an unknown id falls back to builtin while the stored id is reported",
+      );
     }
 
     // 4. A deleted/unknown id states the original builtin product prompt
@@ -218,7 +228,7 @@ test("session launch resolves the selected primary Agent and always states an ex
     {
       const h = harness({ module });
       const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "deleted-agent" });
-      assert.equal(launch.sidecarParams.agentId, "agent");
+      assert.equal(launch.sidecarParams.agentId, "default");
       assert.equal(launch.sidecarParams.primaryAgentPrompt, BUILTIN_PRIMARY_AGENT_PROMPT);
       assert.ok(
         h.logs.some(
@@ -240,7 +250,7 @@ test("session launch resolves the selected primary Agent and always states an ex
       const h = harness({ module });
       h.setCatalogBehavior("unavailable");
       const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "custom-reviewer" });
-      assert.equal(launch.sidecarParams.agentId, "agent");
+      assert.equal(launch.sidecarParams.agentId, "default");
       assert.equal(launch.sidecarParams.primaryAgentPrompt, BUILTIN_PRIMARY_AGENT_PROMPT);
       assert.ok(
         h.logs.some((entry) => entry[2] === "primary agent catalog unavailable; using builtin agent"),
@@ -266,7 +276,7 @@ test("session launch resolves the selected primary Agent and always states an ex
     // 7. Without a project APPEND the global one still applies.
     {
       const h = harness({ module });
-      const launch = await h.launch({ projectPath: "/nonexistent-project" }, { defaultAgentId: "agent" });
+      const launch = await h.launch({ projectPath: "/nonexistent-project" }, { defaultAgentId: "default" });
       assert.equal(launch.sidecarParams.appendSystemPrompt, "MARKER-APPEND-GLOBAL");
       assert.ok(!JSON.stringify(launch.sidecarParams).includes("MARKER-RETIRED-SYSTEM"));
     }
@@ -309,14 +319,14 @@ test("the shared catalog resolution is the single authority for fallbacks", () =
   // The Desktop launcher delegates to this exact function, so the fallback
   // contract is pinned once, next to the other launch assertions.
   assert.deepEqual(resolvePrimaryAgentFromCatalog(undefined, "custom"), {
-    agentId: "agent",
+    agentId: "default",
     primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
     fallbackReason: "unavailable",
   });
   assert.deepEqual(
     resolvePrimaryAgentFromCatalog({ agents: [], diagnostics: [] }, "custom"),
     {
-      agentId: "agent",
+      agentId: "default",
       primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
       fallbackReason: "missing",
     },

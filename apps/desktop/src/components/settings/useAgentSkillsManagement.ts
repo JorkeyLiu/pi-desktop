@@ -223,7 +223,7 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
       await api.resetUserSkillEnabled(skill.id, { level: "global", projectPath });
       await load();
       if (!guard.current.isCurrent(captured)) return;
-      showToast(t("settings.skillInheritanceRestored", { name: skill.name || skill.id }), {
+      showToast(t("settings.capabilityInheritanceRestored", { name: skill.name || skill.id }), {
         variant: "success",
       });
     } catch (error) {

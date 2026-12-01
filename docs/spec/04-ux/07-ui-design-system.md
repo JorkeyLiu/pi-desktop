@@ -1020,7 +1020,7 @@ and image-only or whitespace-plus-image pastes keep their reference tokens.
 
 The composer renders only controls connected to the active pi session:
 
-- The primary-Agent chip selects the session's primary Agent (builtin `agent` default or a user-defined persona) under one open harness. *(Historical — D670 / ADR 0343: Agent / Plan / Goal updated the durable session mode; Plan and Goal were contract states of the same Agent.)*
+- The primary-Agent chip selects the session's primary Agent (builtin `default` or a user-defined persona) under one open harness. *(Historical — D670 / ADR 0343: Agent / Plan / Goal updated the durable session mode; Plan and Goal were contract states of the same Agent.)*
 - The model trigger shows only the active model ID. Its menu selects a
   configured provider/default-model pair for the active session and links to
   Agent.
@@ -1259,6 +1259,10 @@ padding that under the global `border-box` would leave a 12px content box for a
 | Background | `--ds-tile`; focus lifts to `--ds-raised` |
 | Radius | radius-sm |
 | Text correction (D145) | `spellCheck={false}`, `autoCorrect="off"`, `autoCapitalize="off"` on every text input/textarea |
+
+### 11.2a CapabilitySheetField (settings)
+
+The Agent and Skill editor sheets share `CapabilitySheetField`: one `label[for]` with a `HelpIcon` hint, an optional trailing node for a byte counter, and one field-local `role="alert"` message linked by `aria-describedby`. This keeps the visible field vocabulary aligned — Name / ID / Description / Body for Agents, Name / Description / Body for Skills — without merging the two editors into a generic options object. Description is a two-row `Textarea` on both sheets; `.ext-sheet .field-textarea` gives it the same 68px compact minimum. Body keeps its own control (Agent `primary-agent-prompt` with 10 rows, Skill `skill-body` with 14 rows plus `ext-skill-body`).
 
 ### 11.3 Card
 

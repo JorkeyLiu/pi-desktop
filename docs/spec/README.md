@@ -85,7 +85,7 @@ docs/spec/
 4. pi agent engine in Node sidecar
 5. Host RPC = stdio JSON-RPC NDJSON
 6. SQLite owned by Rust only
-7. One open common harness, no modes: every primary Agent runs the same tools, MCP, permission mechanism, model selection, and normal termination/cancellation. A primary Agent is only a user-owned Markdown persona prompt (builtin `agent` retains the original PI-Desktop prompt; `~/.agents/agents/*.md` global, `<project>/.agents/agents/*.md` project; project shadows global, user shadows builtin). Plan and Goal are removed (D670 / ADR 0343)
+7. One open common harness, no modes: every primary Agent runs the same tools, MCP, permission mechanism, model selection, and normal termination/cancellation. A primary Agent is only a user-owned Markdown persona prompt (builtin `default` retains the original PI-Desktop prompt; `~/.agents/agents/*.md` global, `<project>/.agents/agents/*.md` project; project shadows global, user shadows builtin). Plan and Goal are removed (D670 / ADR 0343)
 8. *(superseded by D670 / ADR 0343 — historical)* SubmitPlan wrote exact Markdown bytes to a host-owned `.pi/plan/*.md` artifact with structured title/question in `plan_approvals`, approve/reject-only approval, and a 30-minute `PLAN_APPROVAL_TIMEOUT`
 9. Protocol v11 and storage schema v25 (v24 → v25 resolves legacy plan/goal/chat sessions to the ordinary agent with history preserved; legacy approval tables may remain inert). v11 withdraws the A2A method domain added in v10.
 10. Local permission approvals have no automatic deadline; Bash timeout 60s by

@@ -396,7 +396,7 @@ mod tests {
         )
         .unwrap();
         // A session created with the legacy `plan` id is an ordinary
-        // agent: it normalizes to the builtin agent on creation.
+        // agent: it normalizes to the builtin default instance on creation.
         let legacy = sessions::create_session(
             &st.db,
             None,
@@ -410,7 +410,7 @@ mod tests {
             sessions::session_mode(&st.db, &legacy.id)
                 .unwrap()
                 .as_deref(),
-            Some("agent")
+            Some(sessions::BUILTIN_PRIMARY_AGENT_ID)
         );
         let state = Arc::new(Mutex::new(st));
         let created = call(

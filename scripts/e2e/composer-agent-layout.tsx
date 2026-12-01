@@ -2,11 +2,14 @@ import { useCallback, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { createInstance } from "i18next";
+import { I18nextProvider } from "react-i18next";
 import type {
   PrimaryAgentDefinition,
+  SessionSummary,
   SessionThinkingLevel,
 } from "@pi-desktop/shared";
 import { ComposerAgentPicker } from "../../apps/desktop/src/features/chat/composer/ComposerAgentPicker";
+import { SessionHoverCard } from "../../apps/desktop/src/features/sessions/SessionHoverCard";
 import {
   emitPrimaryAgentChanged,
   pendingCatalogRequests,
@@ -17,6 +20,10 @@ import {
   setProjectCatalog,
 } from "./fixtures/composer-agent-layout-api";
 import {
+  agentMemory,
+  preferredAgentFor,
+  reloadAgentMemory,
+  resetAgentMemory,
   resetSettingsTabRequests,
   settingsTabRequests,
 } from "./fixtures/composer-agent-layout-store";
@@ -132,7 +139,7 @@ function agent(
 }
 
 const wideAgents: PrimaryAgentDefinition[] = [
-  agent("builtin", "agent", "Default Agent", "General purpose assistant for everyday tasks."),
+  agent("builtin", "default", "Default Agent", "General purpose assistant for everyday tasks."),
   agent(
     "global",
     "reviewer",
@@ -162,7 +169,7 @@ const wideAgents: PrimaryAgentDefinition[] = [
 ];
 
 const chineseAgents: PrimaryAgentDefinition[] = [
-  agent("builtin", "agent", "默认助手", "处理日常任务的通用助手，不会改动模型、权限或工具配置。"),
+  agent("builtin", "default", "默认助手", "处理日常任务的通用助手，不会改动模型、权限或工具配置。"),
   agent(
     "global",
     "code-reviewer",
@@ -562,7 +569,7 @@ const wideCase: CaseConfig = {
   left: 70,
   language: "en",
   agents: wideAgents,
-  initialAgentId: "agent",
+  initialAgentId: "default",
   longNameId: "platform-nightly",
   longDescriptionId: "platform-nightly",
   projectPath: "/fixture/project",
@@ -574,7 +581,7 @@ const narrowCase: CaseConfig = {
   left: 12,
   language: "en",
   agents: wideAgents,
-  initialAgentId: "agent",
+  initialAgentId: "default",
   longNameId: "platform-nightly",
   longDescriptionId: "platform-nightly",
   projectPath: "/fixture/project",
@@ -586,7 +593,7 @@ const chineseCase: CaseConfig = {
   left: 70,
   language: "zh-CN",
   agents: chineseAgents,
-  initialAgentId: "agent",
+  initialAgentId: "default",
   longNameId: "code-reviewer",
   longDescriptionId: "code-reviewer",
   projectPath: "/fixture/project",
@@ -668,7 +675,7 @@ const labelAgents: PrimaryAgentDefinition[] = [
     "代码审查专家",
     "自定义中文描述，说明该智能体只提供提示词人格，不改变模型、权限或工具配置。",
   ),
-  agent("builtin", "agent", "默认助手", "处理日常任务的通用助手。"),
+  agent("builtin", "default", "默认助手", "处理日常任务的通用助手。"),
 ];
 
 const labelCase: CaseConfig = {
@@ -752,12 +759,12 @@ async function runLabelBeforeOpen(): Promise<LayoutResult> {
   const configured = configurations[configurations.length - 1];
   check(
     "selection-still-configures",
-    configurations.length === 1 && configured?.agentId === "agent",
+    configurations.length === 1 && configured?.agentId === "default",
     JSON.stringify(configurations),
   );
   check(
     "label-after-selection",
-    chipText() === "默认助手",
+    chipText() === "默认",
     `label=${chipText()}`,
   );
 
@@ -782,20 +789,20 @@ async function showLabelCase(): Promise<{ label: string | null; menuOpen: boolea
 }
 
 const projectAAgents: PrimaryAgentDefinition[] = [
-  agent("builtin", "agent", "项目甲", "项目甲的助手描述。"),
+  agent("global", "helper", "项目甲", "项目甲的助手描述。"),
 ];
 const projectBAgents: PrimaryAgentDefinition[] = [
-  agent("builtin", "agent", "项目乙", "项目乙的助手描述。"),
+  agent("global", "helper", "项目乙", "项目乙的助手描述。"),
 ];
 const staleCase: CaseConfig = {
   key: "stale",
   width: 900,
   left: 70,
   language: "en",
-  agents: [agent("builtin", "agent", "Global Agent", "Global helper.")],
-  initialAgentId: "agent",
-  longNameId: "agent",
-  longDescriptionId: "agent",
+  agents: [agent("global", "helper", "Global Agent", "Global helper.")],
+  initialAgentId: "helper",
+  longNameId: "helper",
+  longDescriptionId: "helper",
   projectPath: "/fixture/project-a",
 };
 
@@ -859,7 +866,7 @@ async function runCatalogEventRefresh(): Promise<LayoutResult> {
   reset();
   resetProjectCatalogs();
   setManualResolution(false);
-  setAgentCatalog([agent("builtin", "agent", "Old Name", "Old description.")]);
+  setAgentCatalog([agent("global", "helper", "Old Name", "Old description.")]);
   const eventCase: CaseConfig = {
     ...staleCase,
     key: "event",
@@ -870,7 +877,7 @@ async function runCatalogEventRefresh(): Promise<LayoutResult> {
   const { failures, checks, measurements, check } = recorder(eventCase.key);
   check("event-before-label", chipText() === "Old Name", `label=${chipText()}`);
 
-  setAgentCatalog([agent("builtin", "agent", "New Name", "New description.")]);
+  setAgentCatalog([agent("global", "helper", "New Name", "New description.")]);
   emitPrimaryAgentChanged();
   await settle();
   check(
@@ -881,6 +888,325 @@ async function runCatalogEventRefresh(): Promise<LayoutResult> {
   );
   return { case: eventCase.key, failures, checks, measurements };
 }
+
+/*
+ * Explicit choices: a global Agent applies everywhere and replaces the
+ * project's older pick; a project Agent is confined to its own workspace.
+ */
+const memoryGlobalAgents: PrimaryAgentDefinition[] = [
+  agent("builtin", "default", "Agent", "Built-in general agent."),
+  agent("global", "nexus", "Nexus", "Global coordinator."),
+];
+const memoryProjectAAgents: PrimaryAgentDefinition[] = [
+  ...memoryGlobalAgents,
+  agent("project", "local-a", "Local A", "Project A reviewer."),
+];
+const memoryProjectBAgents: PrimaryAgentDefinition[] = [
+  ...memoryGlobalAgents,
+  agent("project", "local-b", "Local B", "Project B reviewer."),
+];
+const memoryCase: CaseConfig = {
+  key: "memory",
+  width: 900,
+  left: 70,
+  language: "en",
+  agents: memoryGlobalAgents,
+  initialAgentId: "default",
+  longNameId: "nexus",
+  longDescriptionId: "nexus",
+  projectPath: "/memory/project-a",
+};
+
+function prepareMemoryCatalogs(): void {
+  resetAgentMemory();
+  resetProjectCatalogs();
+  setManualResolution(false);
+  setAgentCatalog(memoryGlobalAgents);
+  setProjectCatalog("/memory/project-a", memoryProjectAAgents);
+  setProjectCatalog("/memory/project-b", memoryProjectBAgents);
+}
+
+async function openAndSelectAgent(label: string): Promise<void> {
+  if (!document.querySelector(".composer-agent-menu")) {
+    must<HTMLElement>(".composer-agent-chip").click();
+    await settle();
+  }
+  const menu = must<HTMLElement>(".composer-agent-menu");
+  await waitForMenuToSettle(menu);
+  const row = [...menu.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(
+    (item) => item.textContent?.includes(label),
+  );
+  if (!row) throw new Error(`missing menu row ${label}`);
+  row.click();
+  await settle();
+}
+
+/** A fresh composer mount resolves exactly what the app resolves. */
+async function mountMemoryCase(
+  key: string,
+  projectPath: string,
+  agentId: string,
+): Promise<void> {
+  renderFixture({ ...memoryCase, key, initialAgentId: agentId }, projectPath);
+  await settle();
+}
+
+/* A global pick must survive draft resets, reloads, and other projects. */
+async function runGlobalChoiceMemory(): Promise<LayoutResult> {
+  await readyI18n();
+  await i18n.changeLanguage("en");
+  document.documentElement.lang = "en";
+  reset();
+  prepareMemoryCatalogs();
+  const { failures, checks, measurements, check } = recorder("memory-global");
+
+  await mountMemoryCase("memory-global-a", "/memory/project-a", preferredAgentFor("/memory/project-a"));
+  check("fresh-composer-starts-on-default", chipText() === "Default", `label=${chipText()}`);
+
+  await openAndSelectAgent("Nexus");
+  check("selected-global-chip", chipText() === "Nexus", `label=${chipText()}`);
+  check(
+    "global-choice-remembered",
+    agentMemory().lastPrimaryAgentId === "nexus",
+    JSON.stringify(agentMemory()),
+  );
+  check(
+    "global-choice-clears-project-pick",
+    agentMemory().projectMeta["/memory/project-a"]?.primaryAgentId === undefined,
+    JSON.stringify(agentMemory().projectMeta),
+  );
+
+  const reloaded = reloadAgentMemory();
+  check(
+    "global-choice-survives-reload",
+    reloaded.lastPrimaryAgentId === "nexus" &&
+      preferredAgentFor("/memory/project-a") === "nexus" &&
+      preferredAgentFor("/memory/project-b") === "nexus",
+    JSON.stringify(reloaded),
+  );
+
+  await mountMemoryCase(
+    "memory-global-fresh-a",
+    "/memory/project-a",
+    preferredAgentFor("/memory/project-a"),
+  );
+  check("fresh-composer-follows-global-choice", chipText() === "Nexus", `label=${chipText()}`);
+
+  await mountMemoryCase(
+    "memory-global-fresh-b",
+    "/memory/project-b",
+    preferredAgentFor("/memory/project-b"),
+  );
+  check("global-choice-applies-in-other-project", chipText() === "Nexus", `label=${chipText()}`);
+
+  // Reopening a session keeps its stored Agent; rendering never rewrites the
+  // remembered pick for future drafts.
+  await mountMemoryCase("memory-global-reopen", "/memory/project-a", "default");
+  check("existing-session-agent-wins", chipText() === "Default", `label=${chipText()}`);
+  check(
+    "rendering-does-not-rewrite-memory",
+    agentMemory().lastPrimaryAgentId === "nexus",
+    JSON.stringify(agentMemory()),
+  );
+
+  return { case: "memory-global", failures, checks, measurements };
+}
+
+/* A project pick stays put until a newer choice in that same project wins. */
+async function runProjectChoiceMemory(): Promise<LayoutResult> {
+  await readyI18n();
+  await i18n.changeLanguage("en");
+  document.documentElement.lang = "en";
+  reset();
+  prepareMemoryCatalogs();
+  const { failures, checks, measurements, check } = recorder("memory-project");
+
+  await mountMemoryCase("memory-project-a", "/memory/project-a", "default");
+  await openAndSelectAgent("Nexus");
+  await openAndSelectAgent("Local A");
+  check("project-choice-chip", chipText() === "Local A", `label=${chipText()}`);
+  check(
+    "project-choice-confined-to-owning-project",
+    agentMemory().projectMeta["/memory/project-a"]?.primaryAgentId === "local-a" &&
+      agentMemory().projectMeta["/memory/project-b"]?.primaryAgentId === undefined,
+    JSON.stringify(agentMemory().projectMeta),
+  );
+
+  await mountMemoryCase(
+    "memory-project-fresh-a",
+    "/memory/project-a",
+    preferredAgentFor("/memory/project-a"),
+  );
+  check("fresh-project-composer-keeps-project-agent", chipText() === "Local A", `label=${chipText()}`);
+
+  await mountMemoryCase(
+    "memory-project-fresh-b",
+    "/memory/project-b",
+    preferredAgentFor("/memory/project-b"),
+  );
+  check("other-project-keeps-global-choice", chipText() === "Nexus", `label=${chipText()}`);
+
+  // The latest explicit choice in the current project wins over its stale pick.
+  await mountMemoryCase(
+    "memory-project-latest",
+    "/memory/project-a",
+    preferredAgentFor("/memory/project-a"),
+  );
+  await openAndSelectAgent("Nexus");
+  check("latest-global-choice-wins-in-project", chipText() === "Nexus", `label=${chipText()}`);
+  check(
+    "latest-choice-clears-stale-project-pick",
+    agentMemory().projectMeta["/memory/project-a"]?.primaryAgentId === undefined,
+    JSON.stringify(agentMemory().projectMeta),
+  );
+  reloadAgentMemory();
+  check(
+    "latest-choice-survives-reload",
+    preferredAgentFor("/memory/project-a") === "nexus",
+    JSON.stringify(agentMemory()),
+  );
+  await mountMemoryCase(
+    "memory-project-latest-fresh",
+    "/memory/project-a",
+    preferredAgentFor("/memory/project-a"),
+  );
+  check("fresh-composer-after-latest-choice", chipText() === "Nexus", `label=${chipText()}`);
+
+  return { case: "memory-project", failures, checks, measurements };
+}
+/* ---------- session hover card: one rule, one session scope ---------- */
+
+const HOVER_PROJECT_A = "/fixture/hover-a";
+const HOVER_PROJECT_B = "/fixture/hover-b";
+
+function hoverSession(
+  id: string,
+  projectPath: string | undefined,
+  agentId: string,
+): SessionSummary {
+  return {
+    id,
+    title: id,
+    messageCount: 0,
+    projectPath,
+    agentId,
+    mode: "agent",
+    thinkingLevel,
+    permissionMode: "inherit",
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+}
+
+/**
+ * The hover card's Agent tag is the session's stored identity resolved
+ * against that session's own catalog: the builtin name is localized, a user
+ * definition keeps its own name, and an unanswered id stays explicit.
+ */
+async function runHoverIdentityCase(): Promise<LayoutResult> {
+  await readyI18n();
+  const failures: string[] = [];
+  const checks: Record<string, boolean> = {};
+  const measurements: Measurement[] = [];
+  const check = (name: string, ok: boolean, detail: unknown) => {
+    checks[name] = ok;
+    measurements.push({ check: name, ok, detail: JSON.stringify(detail) });
+    if (!ok) failures.push(`${name}: ${JSON.stringify(detail)}`);
+  };
+
+  const anchor = document.createElement("div");
+  anchor.style.cssText = "position:fixed;left:240px;top:160px;width:120px;height:32px";
+  document.body.append(anchor);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const hoverRoot = createRoot(host);
+  const render = (session: SessionSummary) => {
+    flushSync(() =>
+      hoverRoot.render(
+        <I18nextProvider i18n={i18n}>
+          <SessionHoverCard
+            card={{ session, target: anchor, temporary: false, space: "Fixture" }}
+            runningSessions={{}}
+            pendingPermissions={{}}
+            refreshProject={async () => null}
+            onOpenSession={async () => {}}
+            keepVisible={noop}
+            scheduleHide={noop}
+            registerDismissGuard={() => noop}
+          />
+        </I18nextProvider>,
+      ),
+    );
+  };
+  const tag = () =>
+    document.querySelector(".sidebar-session-hover-card-tag-accent")?.textContent ?? null;
+
+  reset();
+  setManualResolution(false);
+  resetProjectCatalogs();
+  setAgentCatalog([agent("builtin", "default", "Default", "Builtin persona")]);
+
+  await i18n.changeLanguage("en");
+  render(hoverSession("hover-builtin-en", HOVER_PROJECT_A, "default"));
+  await settle();
+  check("builtin-name-en", tag() === "Default", tag());
+
+  await i18n.changeLanguage("zh-CN");
+  render(hoverSession("hover-builtin-zh", HOVER_PROJECT_A, "default"));
+  await settle();
+  check("builtin-name-zh", tag() === "默认", tag());
+
+  // A user file that owns the builtin id keeps the name the user gave it.
+  setProjectCatalog(HOVER_PROJECT_A, [
+    agent("global", "default", "Nexus", "User-owned persona"),
+  ]);
+  await i18n.changeLanguage("en");
+  render(hoverSession("hover-user-shadow", HOVER_PROJECT_A, "default"));
+  await settle();
+  check("user-name-wins-over-builtin-id", tag() === "Nexus", tag());
+
+  // The card asks for the session's project; a project-only definition
+  // resolves there and never for a session in another project.
+  setProjectCatalog(HOVER_PROJECT_B, [
+    agent("project", "b-review", "B Reviewer", "Project persona"),
+  ]);
+  render(hoverSession("hover-project-b", HOVER_PROJECT_B, "b-review"));
+  await settle();
+  check("project-scope-resolves-own-name", tag() === "B Reviewer", tag());
+
+  render(hoverSession("hover-other-project", HOVER_PROJECT_A, "b-review"));
+  await settle();
+  check("other-project-does-not-answer", tag() === "b-review", tag());
+
+  // A late reply for the previous card must not rename the current session.
+  setManualResolution(true);
+  render(hoverSession("hover-stale-a", HOVER_PROJECT_A, "default"));
+  const firstHeld = pendingCatalogRequests();
+  render(hoverSession("hover-stale-b", HOVER_PROJECT_B, "b-review"));
+  const secondHeld = pendingCatalogRequests();
+  check(
+    "stale-race-held",
+    firstHeld === 1 && secondHeld === 2,
+    JSON.stringify({ firstHeld, secondHeld }),
+  );
+  resolveCatalogRequest(1);
+  await settle();
+  check("stale-race-current-reply", tag() === "B Reviewer", tag());
+  resolveCatalogRequest(0);
+  await settle();
+  check("stale-race-late-reply-ignored", tag() === "B Reviewer", tag());
+
+  setManualResolution(false);
+  resetProjectCatalogs();
+  setAgentCatalog([]);
+  flushSync(() => hoverRoot.unmount());
+  anchor.remove();
+  host.remove();
+  await i18n.changeLanguage("en");
+
+  return { case: "hover-identity", failures, checks, measurements };
+}
+
 declare global {
   var composerAgentLayoutProbe: {
     runLabelBeforeOpen: () => Promise<LayoutResult>;
@@ -889,6 +1215,9 @@ declare global {
     runWide: () => Promise<LayoutResult>;
     runNarrow: () => Promise<LayoutResult>;
     runChinese: () => Promise<LayoutResult>;
+    runGlobalChoiceMemory: () => Promise<LayoutResult>;
+    runProjectChoiceMemory: () => Promise<LayoutResult>;
+    runHoverIdentity: () => Promise<LayoutResult>;
     showLabelCase: () => Promise<{ label: string | null; menuOpen: boolean }>;
     reset: () => void;
     point: (selector: string, index?: number) => { x: number; y: number };
@@ -923,6 +1252,18 @@ globalThis.composerAgentLayoutProbe = {
     reset();
     return runCatalogEventRefresh();
   },
+  runGlobalChoiceMemory: () => {
+    reset();
+    return runGlobalChoiceMemory();
+  },
+  runProjectChoiceMemory: () => {
+    reset();
+    return runProjectChoiceMemory();
+  },
+  runHoverIdentity: () => {
+    reset();
+    return runHoverIdentityCase();
+  },
   showLabelCase: async () => {
     reset();
     return showLabelCase();
@@ -948,7 +1289,7 @@ function readyI18n(): Promise<unknown> {
           common: { loading: "Loading agents…" },
           primaryAgent: {
             select: "Primary Agent",
-            builtinName: "Default Agent",
+            builtinName: "Default",
             manage: "Manage Agents",
             scopeGlobal: "Global",
             scopeProject: "Project",
@@ -961,7 +1302,7 @@ function readyI18n(): Promise<unknown> {
           common: { loading: "正在加载智能体…" },
           primaryAgent: {
             select: "主智能体",
-            builtinName: "默认助手",
+            builtinName: "默认",
             manage: "管理智能体",
             scopeGlobal: "全局",
             scopeProject: "项目",

@@ -17,8 +17,8 @@ export type PrimaryAgentLaunchResolution = {
   primaryAgentPrompt: string;
 };
 
-/** Why a request could not be answered by a definition. */
-export type PrimaryAgentFallbackReason = "missing" | "unavailable";
+/** Why a request could not be answered by an active definition. */
+export type PrimaryAgentFallbackReason = "missing" | "disabled" | "unavailable";
 
 /** Effective catalog, or `undefined` when the host could not answer at all. */
 export type PrimaryAgentCatalogLoad = (
@@ -117,7 +117,11 @@ async function resolveAgainstCatalog(
   // neither yields a definition, so the builtin product prompt applies.
   if (!catalog && !readFailed) logger.unavailable(undefined);
   const outcome = resolvePrimaryAgentFromCatalog(catalog, requestedId ?? "");
-  if (outcome.fallbackReason === "missing") logger.missing();
+  // A definition the user switched off is unavailable to launch just like a
+  // missing one; the builtin persona still resolves, never a blank prompt.
+  if (outcome.fallbackReason === "missing" || outcome.fallbackReason === "disabled") {
+    logger.missing();
+  }
   return {
     resolved: {
       agentId: outcome.agentId,

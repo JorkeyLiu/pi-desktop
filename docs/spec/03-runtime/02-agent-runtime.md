@@ -790,7 +790,7 @@ is retained in git, not rewritten.)*
   carries `agent_id` (persisted with session metadata); the host resolves it
   through the primary-Agent catalog — project (`<project>/.agents/agents/`)
   shadows global (`~/.agents/agents/`), user files shadow the builtin
-  `agent` by id — and falls back to the builtin prompt when the id is
+  `default` by id — and falls back to the builtin prompt when the id is
   unknown or its file is unusable. A missing or invalid catalog entry never
   fails session launch; it yields a diagnostic and the builtin persona.
 - Thinking level is session-scoped and persisted with session metadata.
@@ -809,46 +809,53 @@ is retained in git, not rewritten.)*
   and scheduled `mode` / `operatingMode` keys resolve to the ordinary agent
   through the schema v24 → v25 migration with rows and transcript history
   preserved; legacy approval tables may remain inert.
-- Identity and display text are separate facts. A definition's `id` is derived
-  from the Markdown file name it lives in, and an edit never renames it;
-  frontmatter `name` / `description` are display text only, so a Chinese,
-  translated, shortened, or empty display name keeps the same file and id, and
-  a file name with no usable ASCII slug gets a stable `agent-<hash>` id.
-  Changing the display name never changes identity, and an update that names a
-  different id is refused instead of applied as a rename. `plan` / `goal` /
-  `chat` are reserved as ids only: a definition displayed as `Plan` is stored
-  under a generated handle, a file stem that would have slugged to a reserved
-  word is adopted the same way with a diagnostic, and an explicitly requested
-  reserved id is rejected with an error.
-  Launch resolves the stored `agent_id` by canonical id first and then by the
-  definition's legacy aliases — ids an earlier build derived from the display
-  name — so a stored reference keeps its persona. A canonical id outranks any
-  alias in every scope, and an address two definitions claim resolves to
-  nothing and falls back to the builtin prompt. The builtin id is not a launch
-  short-circuit: a user definition that shadows `agent` supplies the prompt.
-- A renamed display name would otherwise lose its legacy reference, so the
-  registry keeps one capped app-local compatibility file,
-  `<data-dir>/agent-capabilities/primary-agent-aliases.json` (256 entries,
-  four remembered references per definition plus an ownership marker). It
-  records which definition owns an address when this build creates one and the
-  unambiguous aliases that resolved to it at write time, each bound to a digest
-  of the exact document; a delete drops its entries, and an external rewrite
-  changes the digest so the stale alias is ignored instead of pointing at
-  different bytes. It is host-internal metadata with no user-visible header
-  field: a missing or unreadable file loses aliases, never a persona.
-- The two owned header fields are written as plain scalars when the text
-  round-trips and as a bounded double-quoted scalar (`\` and `"` escaped)
-  otherwise; a balanced quoted value is decoded exactly and any other value
-  keeps the shared parser's reading, so quotes at a display name's edges
-  survive a save. This is the registry's own shallow header format, not a
-  general YAML serializer.
+- Identity is the document's frontmatter `id`, and nothing else. A user
+  definition is adopted only when its Markdown document states a valid,
+  explicit `id` and carries a non-empty persona prompt body. The file name is
+  an arbitrary OS-valid `.md` name: it never supplies, changes, or qualifies
+  identity, no id is derived from the file name or the display name, and no
+  hash handle, alias, secondary id, or app-local ownership record exists. A
+  document whose id is missing, invalid, reserved, or repeated inside its own
+  scope is skipped silently — an external document is not application
+  configuration, so the scan reports no error, surfaces no adoption prompt,
+  and writes nothing back to any document.
+- `name` and `description` are optional display text, never identity. An
+  absent `name` stays absent on disk and renders as the definition's id
+  wherever a label is shown. Loading a document never generates a name, and a
+  save never fills a field the user did not enter.
+- `plan` / `goal` / `chat` stay reserved as ids because every stored-reference
+  boundary folds them onto the builtin primary Agent: an explicitly requested
+  reserved id is refused, and a document stating one is skipped. As display
+  text those words are ordinary.
+- Selection resolves the stored `agent_id` by exact id only, highest scope
+  first: project over global over builtin, so a user document overrides the
+  builtin under the same id. Documents that repeat one id inside the same
+  scope are ambiguous, so that whole group is excluded and the id resolves to
+  the next scope or the builtin prompt. The builtin id is not a launch
+  short-circuit: a user `default.md` supplies the prompt.
+- Launch never fails on the catalog: an unknown id, a skipped document, or an
+  unavailable catalog yields the builtin persona and a launch diagnostic,
+  never a blank prompt. There is no compatibility bridge to an earlier
+  identity design, so no filename-derived handle or remembered alias is
+  consulted.
 - Scope is addressed explicitly. Reads, writes, and deletes name their scope
-  and, for project scope, its project path; the file inside the scope
-  directory is derived from scope and id, so a caller-supplied file path is
-  never written. An update carries the stored record's scope and cannot
-  retarget a same-id definition at the other scope, and an edit rewrites
-  `name`, `description`, and the body while preserving the user's other
-  frontmatter lines.
+  and, for project scope, its project path; an update carries the stored
+  record's own scope and cannot retarget a same-id definition at the other
+  scope, and a caller-supplied file path is never written. A create writes the
+  selected scope directory at `<id>.md`; when that path is already occupied by
+  an unrelated file the physical name may take a safe suffix so nothing is
+  overwritten, while the document's `id` keeps the exact requested value
+  (ids are never auto-suffixed).
+- An edit writes the document's original path and rewrites only the fields it
+  owns — `name` when the document has one, `description`, and the body —
+  preserving unknown frontmatter keys, comments, ordering, quoting, and the
+  untouched fields' own lines. A `name` or `description` stored as a block
+  scalar is replaced together with its continuation lines, so none are
+  orphaned. An edit never renames a file the user did not ask to rename.
+- The two owned header values are written as plain scalars when the text
+  round-trips and as a bounded double-quoted scalar (`\` and `"` escaped)
+  otherwise, so quotes at a value's edges survive a save. This is the
+  registry's own shallow header format, not a general YAML serializer.
 - Historical contract submissions (`SubmitPlan`/`SubmitGoal` rows) remain
   readable as transcript history with their stored status; there is no live
   approval surface anymore and no new submission tool.
@@ -2175,7 +2182,7 @@ guidance, workspace guidance, and project instruction chain (§7.3). A
 user-authored persona steers behavior only: it cannot grant tools, models,
 permissions, or thinking configuration beyond what the session and the open
 harness already allow. When the selected `agent_id` is unknown or its file is
-unusable, the host uses the builtin `agent` prompt and records a diagnostic;
+unusable, the host uses the builtin `default` prompt and records a diagnostic;
 session launch never fails for a catalog problem.
 
 ### 7.2b Subagent prompt composition (D201, ADR 0062)

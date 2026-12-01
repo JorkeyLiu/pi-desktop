@@ -316,8 +316,8 @@ export const SETTINGS_NAV: SettingsNavEntry[] = [
       "settings.capabilityFilterProject",
       "extensions.skills.add",
       "extensions.skills.edit",
-      "extensions.skills.remove",
-      "extensions.skills.reveal",
+      "settings.delete",
+      "settings.capabilityReveal",
     ],
   },
   {

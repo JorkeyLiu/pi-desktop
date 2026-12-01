@@ -15,6 +15,7 @@ import type {
   SessionSummary,
   UiMessage,
 } from "@pi-desktop/shared";
+import { DEFAULT_PRIMARY_AGENT_ID } from "@pi-desktop/shared";
 import { parseRemoteSessionId } from "./backend-router.js";
 
 /** Build the flat summary a session list / header row renders. */
@@ -42,7 +43,7 @@ export function racpSessionToSummary(
     // RACP no longer requires a mode; an absent mode reads as the ordinary
     // agent. Permission-mode literals are a subset of the renderer's, so they
     // pass through unchanged; `inherit` is desktop-only and never sent.
-    agentId: session.agentId ?? "agent",
+    agentId: session.agentId ?? DEFAULT_PRIMARY_AGENT_ID,
     mode: session.mode ?? "agent",
     thinkingLevel: "off",
     permissionMode: session.permissionMode,

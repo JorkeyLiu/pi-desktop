@@ -12,14 +12,13 @@ import type {
   PrimaryAgentId,
 } from "@pi-desktop/shared";
 import {
-  BUILTIN_PRIMARY_AGENT_ID,
   imageGenerationBindings,
   isImageGenerationModel,
-  normalizeAgentId,
   normalizeLargePasteThreshold,
 } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
 import { latestTurnContextInspector } from "../lib/latest-turn-context";
+import { composerPrimaryAgentId } from "../lib/primary-agent-preferences";
 import { headAsk, queuedAskCount } from "../lib/pending-asks";
 import type { QueuedPrompt } from "../lib/queued-prompts";
 import { composerModelDisplayName, sameComposerModelId } from "../lib/composer-models";
@@ -259,8 +258,13 @@ export function Composer({
 
   const activeSession = sessions.find((session) => session.id === activeSessionId);
   const draftConfiguration = useAppStore((s) => s.draftConfiguration);
-  const agentId: PrimaryAgentId = normalizeAgentId(
-    activeSession?.agentId ?? draftConfiguration?.agentId ?? settings?.defaultAgentId ?? BUILTIN_PRIMARY_AGENT_ID,
+  const lastPrimaryAgentId = useAppStore((s) => s.lastPrimaryAgentId);
+  const projectMeta = useAppStore((s) => s.projectMeta);
+  const agentId: PrimaryAgentId = composerPrimaryAgentId(
+    activeSession?.agentId,
+    draftConfiguration?.agentId,
+    { settings, lastPrimaryAgentId, projectMeta },
+    workspacePath,
   );
   // Permission mode (D115/D132): inherited sessions still resolve through the
   // global setting, but the composer presents only the effective mode.

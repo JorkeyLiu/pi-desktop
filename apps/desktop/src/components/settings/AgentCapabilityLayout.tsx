@@ -8,7 +8,7 @@ import { useTranslation } from "react-i18next";
 import type { ProjectRecord } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
 import { useAppStore } from "../../stores/app-store";
-import { Button, SegmentedControl, SettingsToggle, TooltipButton, cx } from "../ui";
+import { Button, HelpIcon, SegmentedControl, SettingsToggle, TooltipButton, cx } from "../ui";
 import { AnchoredMenu } from "./AnchoredMenu";
 import { SettingsMenuSelect } from "./SettingsMenuSelect";
 import {
@@ -173,6 +173,53 @@ export function CapabilityToggle({
       disabled={disabled}
       onChange={onChange}
     />
+  );
+}
+
+/**
+ * One labelled editing field shared by the Agent and Skill sheets. It keeps a
+ * stable `label[for]` so assistive technology and Electron regression probes
+ * can name the control, and puts validation outside the label so the message
+ * is announced without changing the control's accessible name. An optional
+ * trailing node carries a field-local counter without duplicating the label.
+ */
+export function CapabilitySheetField({
+  id,
+  label,
+  hint,
+  error,
+  trailing,
+  className,
+  children,
+}: {
+  id: string;
+  label: string;
+  hint?: string;
+  error?: string;
+  trailing?: ReactNode;
+  className?: string;
+  children: ReactNode;
+}) {
+  const labelNode = (
+    <label className="block text-sm text-text-secondary" htmlFor={id}>
+      {label}
+      {hint ? <HelpIcon label={hint} /> : null}
+    </label>
+  );
+  return (
+    <div className={cx("block space-y-1.5", className)}>
+      {trailing ? (
+        <div className="ext-field-label ext-field-label-row">{labelNode}{trailing}</div>
+      ) : (
+        labelNode
+      )}
+      {children}
+      {error ? (
+        <p id={`${id}-error`} className="ext-sheet-error" role="alert">
+          {error}
+        </p>
+      ) : null}
+    </div>
   );
 }
 

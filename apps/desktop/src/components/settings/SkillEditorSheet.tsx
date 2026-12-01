@@ -7,7 +7,8 @@ import {
   type AgentCapabilityLevel,
   type UserSkillRecord,
 } from "@pi-desktop/shared";
-import { Button, Field, HelpIcon, Input, SettingsToggle, Textarea, TooltipButton, portalOverlay } from "../ui";
+import { Button, HelpIcon, Input, SettingsToggle, Textarea, TooltipButton, portalOverlay } from "../ui";
+import { CapabilitySheetField } from "./AgentCapabilityLayout";
 import { IconFolderOpen, IconX } from "../icons";
 import { useEscapeOwner, useSecondaryWindowActive } from "../../lib/secondary-window-context";
 
@@ -82,16 +83,27 @@ export function skillSlug(value: string): string {
   return slug.slice(0, 64).replace(/-+$/, "");
 }
 
+/** I18n key for each invalid field, so errors attach to the control at fault. */
+export function skillDraftErrorKeys(draft: SkillDraft): {
+  name?: string;
+  description?: string;
+  body?: string;
+} {
+  const keys: { name?: string; description?: string; body?: string } = {};
+  if (!draft.name.trim()) keys.name = "extensions.skills.errorName";
+  else if (!skillSlug(draft.name) && !draft.id) keys.name = "extensions.skills.errorSlug";
+  if (!draft.description.trim()) keys.description = "extensions.skills.errorDescription";
+  if (!draft.body.trim()) keys.body = "extensions.skills.errorBody";
+  else if (new TextEncoder().encode(draft.body).length > MAX_SKILL_BYTES) {
+    keys.body = "extensions.skills.errorTooBig";
+  }
+  return keys;
+}
+
 /** Returns an i18n key for the first problem, or null when the draft can save. */
 export function skillDraftError(draft: SkillDraft): string | null {
-  if (!draft.name.trim()) return "extensions.skills.errorName";
-  if (!skillSlug(draft.name) && !draft.id) return "extensions.skills.errorSlug";
-  if (!draft.description.trim()) return "extensions.skills.errorDescription";
-  if (!draft.body.trim()) return "extensions.skills.errorBody";
-  if (new TextEncoder().encode(draft.body).length > MAX_SKILL_BYTES) {
-    return "extensions.skills.errorTooBig";
-  }
-  return null;
+  const keys = skillDraftErrorKeys(draft);
+  return keys.name ?? keys.description ?? keys.body ?? null;
 }
 
 /**
@@ -172,7 +184,9 @@ export function SkillEditorSheet({
   const secondaryWindowActive = useSecondaryWindowActive();
   useEscapeOwner(secondaryWindowActive);
   const [nameTouched, setNameTouched] = useState(!!editing);
+  const [attempted, setAttempted] = useState(false);
   const errorKey = skillDraftError(draft);
+  const errors = attempted ? skillDraftErrorKeys(draft) : {};
   // The starter document means a new skill draft is never empty; what makes it
   // pristine is that the parts only the user can write are still blank.
   const pristine = !editing && !draft.name.trim() && !draft.description.trim();
@@ -197,6 +211,14 @@ export function SkillEditorSheet({
     const next: SkillDraft = { ...draft, name: value };
     if (!nameTouched && !editing && !draft.body.trim()) next.body = skillTemplate(value);
     setDraft(next);
+  };
+
+  // An explicit attempt turns required-field problems into field-local errors;
+  // the pristine create sheet keeps its Save button inert until the user names it.
+  const save = () => {
+    setAttempted(true);
+    if (errorKey) return;
+    onSave();
   };
 
   return portalOverlay(
@@ -227,43 +249,53 @@ export function SkillEditorSheet({
         </div>
 
         <div className="ext-sheet-body">
-          <Field
-            label={t("extensions.skills.name")}
+          <CapabilitySheetField
+            id="skill-name"
+            label={t("settings.capabilityName")}
             hint={
               slug
                 ? t("extensions.skills.slugHint", { id: slug })
                 : t("extensions.skills.nameHint")
             }
+            error={errors.name ? t(errors.name) : undefined}
           >
             <Input
+              id="skill-name"
               value={draft.name}
               autoFocus={!editing}
               placeholder={t("extensions.skills.namePlaceholder")}
+              aria-invalid={errors.name ? true : undefined}
+              aria-describedby={errors.name ? "skill-name-error" : undefined}
               onChange={(event) => {
                 setNameTouched(true);
                 setName(event.target.value);
               }}
             />
-          </Field>
+          </CapabilitySheetField>
 
-          <Field
-            label={t("extensions.skills.description")}
+          <CapabilitySheetField
+            id="skill-description"
+            label={t("settings.capabilityDescription")}
             hint={t("extensions.skills.descriptionHint")}
+            error={errors.description ? t(errors.description) : undefined}
           >
             <Textarea
+              id="skill-description"
               value={draft.description}
               rows={2}
               placeholder={t("extensions.skills.descriptionPlaceholder")}
+              aria-invalid={errors.description ? true : undefined}
+              aria-describedby={errors.description ? "skill-description-error" : undefined}
               onChange={(event) => set("description", event.target.value)}
             />
-          </Field>
+          </CapabilitySheetField>
 
-          <div className="ext-field-group">
-            <div className="ext-field-label ext-field-label-row">
-              <span>
-                {t("extensions.skills.body")}
-                <HelpIcon label={t("extensions.skills.bodyHint")} />
-              </span>
+          <CapabilitySheetField
+            id="skill-body"
+            label={t("settings.capabilityBody")}
+            hint={t("extensions.skills.bodyHint")}
+            error={errors.body ? t(errors.body) : undefined}
+            trailing={
               <span
                 className={
                   bytes > MAX_SKILL_BYTES
@@ -278,17 +310,20 @@ export function SkillEditorSheet({
                   max: Math.round(MAX_SKILL_BYTES / 1024),
                 })}
               </span>
-            </div>
+            }
+          >
             <Textarea
+              id="skill-body"
               className="ext-skill-body"
               value={draft.body}
               rows={14}
               spellCheck={false}
               placeholder={skillTemplate("")}
-              aria-label={t("extensions.skills.body")}
+              aria-invalid={errors.body ? true : undefined}
+              aria-describedby={errors.body ? "skill-body-error" : undefined}
               onChange={(event) => set("body", event.target.value)}
             />
-          </div>
+          </CapabilitySheetField>
 
           <div className="ext-field-group">
             <div className="ext-field-label">
@@ -302,14 +337,13 @@ export function SkillEditorSheet({
               projectName={projectName}
             />
           </div>
-</div>
+        </div>
 
-        {errorKey && !pristine ? <p className="ext-sheet-error">{t(errorKey)}</p> : null}
         <div className="ext-sheet-actions">
           {editing && onReveal ? (
             <Button variant="ghost" onClick={onReveal}>
               <IconFolderOpen size={13} />
-              {t("extensions.skills.reveal")}
+              {t("settings.capabilityReveal")}
             </Button>
           ) : (
             <span className="ext-sheet-note">{t("extensions.skills.sheetNote")}</span>
@@ -320,8 +354,8 @@ export function SkillEditorSheet({
             </Button>
             <Button
               variant="primary"
-              onClick={onSave}
-              disabled={saving || !!errorKey}
+              onClick={save}
+              disabled={saving || (pristine && !!errorKey)}
               title={errorKey ? t(errorKey) : undefined}
             >
               {saving ? t("common.saving") : t("common.save")}

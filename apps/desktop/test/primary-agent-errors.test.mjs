@@ -125,7 +125,7 @@ test("the known host reasons map to the specific catalog sentence", () => {
       "Enter a name for this agent.",
     ],
     [
-      "id \"agent\" is a legacy session mode and always means the builtin agent; choose another id",
+      "id \"plan\" is a legacy session mode and always means the builtin default instance; choose another id",
       "Enter a name for this agent.",
     ],
   ];

@@ -131,6 +131,8 @@ export type AppState = {
   version?: AppVersionInfo;
   healthOk: boolean;
   settings?: AppSettings;
+  /** Last builtin/global Agent explicitly selected in the composer. */
+  lastPrimaryAgentId?: string;
   sessions: SessionSummary[];
   /** Renderer-owned conversation presentation metadata. */
   sessionMeta: Record<string, SessionMeta>;
@@ -263,6 +265,12 @@ export type AppState = {
   }) => Promise<void>;
   forkSession: (id: string) => Promise<void>;
   forkAssistantMessage: (messageId: string, sourceSessionId?: string) => Promise<void>;
+  rememberPrimaryAgent: (
+    agent: Pick<import("@pi-desktop/shared").PrimaryAgentDefinition, "id" | "scope">,
+    projectPath?: string,
+  ) => void;
+  /** Forget remembered picks after an explicit Settings default change. */
+  resetPrimaryAgentDefaults: () => void;
   configureActiveSession: (config: {
     agentId: string;
     providerId?: string;

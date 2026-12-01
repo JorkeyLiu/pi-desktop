@@ -37,6 +37,8 @@ export type SessionMeta = {
 };
 export const MAX_PROJECT_NAME_CHARS = 80;
 export type ProjectMeta = {
+  /** Last explicitly chosen primary Agent for new tasks in this project. */
+  primaryAgentId?: string;
   /** Renderer-only display name; the project path remains authoritative. */
   name?: string;
   pinned?: boolean;
@@ -45,6 +47,7 @@ export type ProjectMeta = {
   order?: number;
 };
 export type SidebarPreferences = {
+  lastPrimaryAgentId?: string;
   sessionMeta: Record<string, SessionMeta>;
   projectMeta: Record<string, ProjectMeta>;
   projectSort: ProjectSort;
@@ -132,6 +135,11 @@ function cleanSessionMeta(value: unknown): Record<string, SessionMeta> {
   }
   return output;
 }
+function primaryAgentId(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,127}$/.test(value)
+    ? value : undefined;
+}
+
 function cleanProjectMeta(value: unknown): Record<string, ProjectMeta> {
   if (!object(value)) return {};
   const output: Record<string, ProjectMeta> = {};
@@ -139,6 +147,8 @@ function cleanProjectMeta(value: unknown): Record<string, ProjectMeta> {
     const path = normalizeProjectPath(rawPath);
     if (!path || !object(raw)) continue;
     const item: ProjectMeta = {};
+    const agent = primaryAgentId(raw.primaryAgentId);
+    if (agent) item.primaryAgentId = agent;
     const name = normalizeProjectName(raw.name);
     const pinned = bool(raw.pinned);
     const archived = bool(raw.archived);
@@ -188,6 +198,7 @@ export function loadSidebarPreferences(): SidebarPreferences {
   const result: SidebarPreferences = {
     sessionMeta: cleanSessionMeta(root.sessionMeta),
     projectMeta: cleanProjectMeta(root.projectMeta),
+    ...(primaryAgentId(root.lastPrimaryAgentId) ? { lastPrimaryAgentId: primaryAgentId(root.lastPrimaryAgentId) } : {}),
     projectSort: projectSort(root.projectSort),
     sessionView: {
       sort: sessionSort(view.sort),
@@ -227,6 +238,7 @@ export function saveSidebarPreferences(value: SidebarPreferences): void {
   write(SIDEBAR_PREFERENCES_KEY, {
     sessionMeta: cleanSessionMeta(value.sessionMeta),
     projectMeta: cleanProjectMeta(value.projectMeta),
+    ...(primaryAgentId(value.lastPrimaryAgentId) ? { lastPrimaryAgentId: primaryAgentId(value.lastPrimaryAgentId) } : {}),
     projectSort: projectSort(value.projectSort),
     sessionView: {
       sort: sessionSort(value.sessionView.sort),

@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { PrimaryAgentCatalog, PrimaryAgentDefinition } from "@pi-desktop/shared";
+import {
+  isPrimaryAgentEnabled,
+  type PrimaryAgentCatalog,
+  type PrimaryAgentDefinition,
+} from "@pi-desktop/shared";
 import { api } from "../../lib/api";
+import { primaryAgentDisplayName } from "../../lib/primary-agent-display";
 import { useAppStore } from "../../stores/app-store";
 import { useHostCollection } from "../../hooks/use-host-collection";
 import {
@@ -13,6 +18,7 @@ import {
   CapabilityPanel,
   CapabilityRow,
   CapabilityRowMenu,
+  CapabilityToggle,
   CapabilityToolbar,
   matchesCapabilitySearch,
   projectDisplayName,
@@ -20,14 +26,29 @@ import {
   useArmedDelete,
   type CapabilityMenuItem,
 } from "./AgentCapabilityLayout";
+import { SettingsMenuSelect } from "./SettingsMenuSelect";
+import { PrimaryAgentEditorSheet } from "./PrimaryAgentEditorSheet";
 import {
-  PrimaryAgentEditorSheet,
   draftFromPrimaryAgent,
   emptyPrimaryAgentDraft,
+  isPrimaryAgentIdTaken,
+  primaryAgentWriteInput,
   type PrimaryAgentDraft,
-} from "./PrimaryAgentEditorSheet";
-import { primaryAgentErrorMessage } from "./primary-agent-errors";
-import { IconBot, IconFolderOpen, IconPencil, IconPlus, IconTrash } from "../icons";
+} from "./primary-agent-draft";
+import {
+  isPrimaryAgentOverridden,
+  primaryAgentEnabledQuery,
+  primaryAgentProvenanceAfterToggle,
+} from "./primary-agent-management-model";
+import { messageOf, primaryAgentErrorMessage } from "./primary-agent-errors";
+import {
+  IconArrowUpDown,
+  IconBot,
+  IconFolderOpen,
+  IconPencil,
+  IconPlus,
+  IconTrash,
+} from "../icons";
 import { TooltipButton } from "../ui";
 
 const EMPTY_CATALOG: PrimaryAgentCatalog = { agents: [], diagnostics: [] };
@@ -48,15 +69,14 @@ type EditorState = {
   token: number;
 };
 
-function agentLabel(agent: PrimaryAgentDefinition): string {
-  return agent.name?.trim() || agent.id;
-}
-
 function scopeBadgeKey(scope: PrimaryAgentDefinition["scope"]): string {
   if (scope === "global") return "primaryAgent.scopeGlobal";
   if (scope === "project") return "primaryAgent.scopeProject";
   return "primaryAgent.scopeBuiltin";
 }
+
+const rowKey = (level: "global" | "project", id: string) => `${level}:${id}`;
+
 
 /**
  * Settings > Agent > Primary agents: the user-owned Markdown persona prompts
@@ -68,6 +88,7 @@ function scopeBadgeKey(scope: PrimaryAgentDefinition["scope"]): string {
  */
 export function AgentPrimaryAgentsPage() {
   const { t } = useTranslation();
+  const agentLabel = (agent: PrimaryAgentDefinition) => primaryAgentDisplayName(agent, t);
   const showToast = useAppStore((state) => state.showToast);
   const { selectedProjectPath, setSelectedProjectPath, options } = useAgentProjects();
   const [search, setSearch] = useState("");
@@ -75,6 +96,11 @@ export function AgentPrimaryAgentsPage() {
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [saving, setSaving] = useState(false);
+  const [inlineError, setInlineError] = useState<string | null>(null);
+  const [moveDestinationFor, setMoveDestinationFor] = useState<PrimaryAgentDefinition | null>(
+    null,
+  );
+  const [moveProjectChoice, setMoveProjectChoice] = useState("");
   const { armed, setArmed } = useArmedDelete();
   /** Monotonic guard: only the latest open-editor read may populate the sheet. */
   const readToken = useRef(0);
@@ -101,6 +127,7 @@ export function AgentPrimaryAgentsPage() {
   const {
     data: { agents, diagnostics },
     loading,
+    setData,
     refreshing,
     reload: load,
   } = useHostCollection(fetchCatalog, EMPTY_CATALOG, reportError);
@@ -132,6 +159,7 @@ export function AgentPrimaryAgentsPage() {
 
   const openCreate = () => {
     const projectPath = projectAvailable ? selectedProjectPath : null;
+    setInlineError(null);
     setEditor({
       draft: emptyPrimaryAgentDraft(projectPath ? "project" : "global"),
       editing: null,
@@ -143,6 +171,7 @@ export function AgentPrimaryAgentsPage() {
   const openEdit = async (agent: PrimaryAgentDefinition) => {
     const projectPath = agent.scope === "project" ? selectedProjectPath : null;
     const token = ++readToken.current;
+    setInlineError(null);
     setBusyId(agent.id);
     try {
       const result = await api.readPrimaryAgent(agent.id, {
@@ -172,11 +201,8 @@ export function AgentPrimaryAgentsPage() {
   const save = async () => {
     if (!editor) return;
     const { draft, editing, projectPath } = editor;
-    const payload = {
-      name: draft.name.trim(),
-      description: draft.description.trim(),
-      prompt: draft.prompt,
-    };
+    const fields = primaryAgentWriteInput(draft);
+    setInlineError(null);
     // The stored record keeps its scope; only create chooses one.
     const scope: "global" | "project" = editing
       ? editing.scope === "project"
@@ -187,11 +213,18 @@ export function AgentPrimaryAgentsPage() {
       showToast(t("primaryAgent.errorProjectRequired"), { variant: "error" });
       return;
     }
+    if (isPrimaryAgentIdTaken(fields.id, agents, scope, editing?.id ?? null)) {
+      // A same-scope duplicate is a field error, not a sheet-closing failure:
+      // the user can change the id and save again without losing their draft.
+      setInlineError(t("primaryAgent.errorDuplicate", { name: fields.id }));
+      return;
+    }
     setSaving(true);
     try {
+      const payload = { ...fields, scope, projectPath };
       const result = editing
-        ? await api.updatePrimaryAgent(editing.id, { ...payload, scope, projectPath })
-        : await api.createPrimaryAgent({ ...payload, scope, projectPath });
+        ? await api.updatePrimaryAgent(editing.id, payload)
+        : await api.createPrimaryAgent(payload);
       // A null record means the host wrote nothing (the definition moved or
       // disappeared): that is a failure, never a success toast.
       if (!result.agent) {
@@ -199,16 +232,26 @@ export function AgentPrimaryAgentsPage() {
         await load();
         return;
       }
+      const label = fields.name?.trim() || fields.id;
       showToast(
         editing
-          ? t("primaryAgent.saved", { name: payload.name })
-          : t("primaryAgent.created", { name: payload.name }),
+          ? t("primaryAgent.saved", { name: label })
+          : t("primaryAgent.created", { name: label }),
         { variant: "success" },
       );
       await load();
       setEditor(null);
     } catch (error) {
-      reportError(error);
+      const message = primaryAgentErrorMessage(error, t);
+      const text = messageOf(error);
+      if (
+        text &&
+        /already exists|not usable|id is required|legacy session mode/i.test(text)
+      ) {
+        setInlineError(message);
+      } else {
+        reportError(error);
+      }
     } finally {
       setSaving(false);
     }
@@ -228,7 +271,7 @@ export function AgentPrimaryAgentsPage() {
 
   const remove = async (agent: PrimaryAgentDefinition) => {
     const projectPath = agent.scope === "project" ? selectedProjectPath : null;
-    setBusyId(agent.id);
+    setBusyId(rowKey(agent.scope === "project" ? "project" : "global", agent.id));
     try {
       const result = await api.removePrimaryAgent(agent.id, {
         scope: agent.scope === "project" ? "project" : "global",
@@ -252,23 +295,202 @@ export function AgentPrimaryAgentsPage() {
     }
   };
 
+  /** Patch one row after a mutation; the later catalog reload is the truth. */
+  const patchRow = (
+    level: "global" | "project",
+    id: string,
+    patch: Partial<PrimaryAgentDefinition>,
+  ) => {
+    setData((current) => ({
+      ...current,
+      agents: current.agents.map((agent) =>
+        agent.scope === level && agent.id === id ? { ...agent, ...patch } : agent,
+      ),
+    }));
+  };
+
+  /**
+   * Availability is capability state, not frontmatter. A global row toggles
+   * the global default without a project, and only this project's override
+   * when a project context is selected; a project row toggles its own record.
+   * The row flips immediately and reverts if the host refuses, so one failed
+   * request never blanks or freezes the rest of the list.
+   */
+  const toggle = async (
+    agent: PrimaryAgentDefinition,
+    level: "global" | "project",
+  ) => {
+    const key = rowKey(level, agent.id);
+    if (busyId === key) return;
+    const projectPath =
+      level === "project"
+        ? (agent.projectPath ?? selectedProjectPath)
+        : selectedProjectPath;
+    const enabled = !isPrimaryAgentEnabled(agent);
+    const original = {
+      enabled: agent.enabled,
+      enabledSource: agent.enabledSource,
+      globalEnabled: agent.globalEnabled,
+    };
+    setBusyId(key);
+    patchRow(level, agent.id, primaryAgentProvenanceAfterToggle(agent, enabled));
+    try {
+      await api.setPrimaryAgentEnabled(
+        agent.id,
+        enabled,
+        primaryAgentEnabledQuery(level, projectPath),
+      );
+      await load();
+      showToast(
+        t(enabled ? "settings.capabilityEnabled" : "settings.capabilityDisabled", {
+          name: agentLabel(agent),
+        }),
+        { variant: "success" },
+      );
+    } catch (error) {
+      patchRow(level, agent.id, original);
+      reportError(error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  /** Drop only this project's override of a global definition. */
+  const resetInheritance = async (agent: PrimaryAgentDefinition) => {
+    const projectPath = selectedProjectPath;
+    if (!projectPath || !isPrimaryAgentOverridden(agent)) return;
+    const key = rowKey("global", agent.id);
+    if (busyId === key) return;
+    const original = {
+      enabled: agent.enabled,
+      enabledSource: agent.enabledSource,
+      globalEnabled: agent.globalEnabled,
+    };
+    setBusyId(key);
+    patchRow("global", agent.id, {
+      enabled: agent.globalEnabled ?? true,
+      enabledSource: "inherited",
+    });
+    try {
+      await api.resetPrimaryAgentEnabled(
+        agent.id,
+        primaryAgentEnabledQuery("global", projectPath),
+      );
+      await load();
+      showToast(
+        t("settings.capabilityInheritanceRestored", { name: agentLabel(agent) }),
+        { variant: "success" },
+      );
+    } catch (error) {
+      patchRow("global", agent.id, original);
+      reportError(error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const moveToProject = async (
+    agent: PrimaryAgentDefinition,
+    projectPath: string,
+  ) => {
+    const key = rowKey("global", agent.id);
+    if (!projectPath || busyId === key) return;
+    setBusyId(key);
+    try {
+      await api.transferPrimaryAgent({
+        id: agent.id,
+        from: { level: "global" },
+        to: { level: "project", projectPath },
+      });
+      setMoveDestinationFor(null);
+      setMoveProjectChoice("");
+      await load();
+      const target =
+        options.find((project) => project.path === projectPath)?.name ??
+        projectDisplayName(projectPath);
+      showToast(
+        t("settings.capabilityMoved", { name: agentLabel(agent), target }),
+        { variant: "success" },
+      );
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const moveToGlobal = async (agent: PrimaryAgentDefinition) => {
+    const projectPath = agent.projectPath ?? selectedProjectPath;
+    if (!projectPath) {
+      showToast(t("settings.selectProjectFirst"), { variant: "error" });
+      return;
+    }
+    const key = rowKey("project", agent.id);
+    if (busyId === key) return;
+    setBusyId(key);
+    try {
+      await api.transferPrimaryAgent({
+        id: agent.id,
+        from: { level: "project", projectPath },
+        to: { level: "global" },
+      });
+      await load();
+      showToast(
+        t("settings.capabilityMoved", {
+          name: agentLabel(agent),
+          target: t("primaryAgent.scopeGlobal"),
+        }),
+        { variant: "success" },
+      );
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const renderRow = (agent: PrimaryAgentDefinition) => {
     const name = agentLabel(agent);
-    const busy = busyId === agent.id;
-    const isArmed = armed === agent.id;
+    const level = agent.scope === "project" ? "project" : "global";
+    const key = rowKey(level, agent.id);
+    const busy = busyId === key;
+    const isArmed = armed === key;
+    const overridden =
+      level === "global" && selectedProjectPath !== null && isPrimaryAgentOverridden(agent);
     const items: CapabilityMenuItem[] = [
       {
         key: "reveal",
-        label: t("primaryAgent.reveal"),
+        label: t("settings.capabilityReveal"),
         icon: <IconFolderOpen size={14} />,
         onSelect: () => {
           setMenuFor(null);
           void reveal(agent);
         },
       },
+      level === "global"
+        ? {
+            key: "move",
+            label: t("settings.capabilityMoveToProjectMenu"),
+            icon: <IconArrowUpDown size={14} />,
+            disabled: options.length === 0,
+            onSelect: () => {
+              setMenuFor(null);
+              setMoveProjectChoice("");
+              setMoveDestinationFor(agent);
+            },
+          }
+        : {
+            key: "move",
+            label: t("settings.capabilityMoveToGlobal"),
+            icon: <IconArrowUpDown size={14} />,
+            onSelect: () => {
+              setMenuFor(null);
+              void moveToGlobal(agent);
+            },
+          },
       {
         key: "remove",
-        label: isArmed ? t("settings.capabilityRemoveConfirm") : t("primaryAgent.remove"),
+        label: isArmed ? t("settings.capabilityRemoveConfirm") : t("settings.delete"),
         icon: <IconTrash size={14} />,
         danger: true,
         onSelect: () => {
@@ -276,19 +498,31 @@ export function AgentPrimaryAgentsPage() {
             setMenuFor(null);
             void remove(agent);
           } else {
-            setArmed(agent.id);
+            setArmed(key);
           }
         },
       },
     ];
     return (
       <CapabilityRow
-        key={`${agent.scope}:${agent.id}`}
+        key={key}
         glyph={<IconBot size={16} />}
         name={name}
-        menuOpen={menuFor === agent.id}
+        off={!isPrimaryAgentEnabled(agent)}
+        menuOpen={menuFor === key}
         badges={
-          <span className="agent-capability-badge">{t(scopeBadgeKey(agent.scope))}</span>
+          <>
+            <span className="agent-capability-badge">{t(scopeBadgeKey(agent.scope))}</span>
+            {overridden ? (
+              <span className="agent-capability-badge">
+                {t("settings.capabilityOverriddenForProject")}
+              </span>
+            ) : level === "global" && selectedProjectPath ? (
+              <span className="agent-capability-badge">
+                {t("settings.capabilityInheritedFromGlobal")}
+              </span>
+            ) : null}
+          </>
         }
         description={agent.description || t("settings.noCapabilityDescription")}
         meta={
@@ -310,15 +544,30 @@ export function AgentPrimaryAgentsPage() {
             >
               <IconPencil size={15} />
             </TooltipButton>
+            {overridden ? (
+              <CapabilityButton
+                busy={busy}
+                title={t("settings.capabilityRestoreInheritance")}
+                onClick={() => void resetInheritance(agent)}
+              >
+                {t("settings.capabilityRestoreInheritance")}
+              </CapabilityButton>
+            ) : null}
             <CapabilityRowMenu
               label={t("primaryAgent.rowActions", { name })}
               items={items}
               disabled={busy}
-              open={menuFor === agent.id}
+              open={menuFor === key}
               onOpenChange={(open) => {
-                setMenuFor(open ? agent.id : null);
+                setMenuFor(open ? key : null);
                 if (!open) setArmed(null);
               }}
+            />
+            <CapabilityToggle
+              checked={isPrimaryAgentEnabled(agent)}
+              busy={busy}
+              label={t("settings.toggleCapability", { name })}
+              onChange={() => void toggle(agent, level)}
             />
           </>
         }
@@ -362,12 +611,58 @@ export function AgentPrimaryAgentsPage() {
               label={t("primaryAgent.projectPicker")}
               // The open sheet captured its project: switching it here could
               // only confuse which project the sheet would write to.
-              disabled={editor !== null}
+              disabled={editor !== null || moveDestinationFor !== null}
               onChange={setSelectedProjectPath}
             />
           }
           actions={addButton}
         />
+        {moveDestinationFor ? (
+          <section
+            className="settings-card-block"
+            role="dialog"
+            aria-modal={false}
+            aria-labelledby="primary-agent-move-title"
+          >
+            <div className="settings-card-heading-line">
+              <h3 id="primary-agent-move-title" className="settings-card-heading">
+                {t("settings.capabilityMoveTitle", {
+                  name: agentLabel(moveDestinationFor),
+                })}
+              </h3>
+            </div>
+            <div className="agent-capability-move-picker">
+              <SettingsMenuSelect
+                label={t("settings.capabilityMoveDestinationLabel")}
+                value={moveProjectChoice}
+                onChange={setMoveProjectChoice}
+                options={options.map((project) => ({
+                  id: project.path,
+                  label: project.name,
+                }))}
+              />
+              <CapabilityButton
+                variant="primary"
+                disabled={
+                  !moveProjectChoice ||
+                  busyId === rowKey("global", moveDestinationFor.id)
+                }
+                busy={busyId === rowKey("global", moveDestinationFor.id)}
+                onClick={() => void moveToProject(moveDestinationFor, moveProjectChoice)}
+              >
+                {t("settings.capabilityMoveConfirm")}
+              </CapabilityButton>
+              <CapabilityButton
+                onClick={() => {
+                  setMoveDestinationFor(null);
+                  setMoveProjectChoice("");
+                }}
+              >
+                {t("common.cancel")}
+              </CapabilityButton>
+            </div>
+          </section>
+        ) : null}
         <CapabilityPanel loading={loading} refreshing={refreshing} loadingLabel={t("settings.loadingCapabilities")}>
           {diagnostics.length > 0 ? (
             <p
@@ -435,13 +730,17 @@ export function AgentPrimaryAgentsPage() {
           editing={editor.editing}
           saving={saving}
           projectAvailable={projectAvailable}
+          inlineError={inlineError}
+          onClearInlineError={() => setInlineError(null)}
           onClose={() => {
             if (!saving) {
               readToken.current += 1;
+              setInlineError(null);
               setEditor(null);
             }
           }}
           onSave={() => void save()}
+          onReveal={editor.editing ? () => void reveal(editor.editing as PrimaryAgentDefinition) : undefined}
         />
       ) : null}
     </AgentCapabilityPage>

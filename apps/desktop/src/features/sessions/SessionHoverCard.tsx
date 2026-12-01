@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { portalToBody } from "../../lib/portal-visibility";
 import { useTranslation } from "react-i18next";
-import type { ProjectWorkspace, SessionCollaborationSummary, SessionReference } from "@pi-desktop/shared";
-import { BUILTIN_PRIMARY_AGENT_ID, normalizeAgentId } from "@pi-desktop/shared";
+import type { PrimaryAgentDefinition, ProjectWorkspace, SessionCollaborationSummary, SessionReference } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
+import { primaryAgentCatalogScope, primaryAgentDisplayLabel } from "../../lib/primary-agent-display";
 import { IconArrowUpRight, IconBranch, IconClock, IconFolder } from "../../components/icons";
 import { observeSessionCollaboration } from "./session-collaboration-reader";
 import {
@@ -47,6 +47,7 @@ export function SessionHoverCard({
     space: card.space,
     branch: card.branch,
   });
+  const [sessionAgents, setSessionAgents] = useState<PrimaryAgentDefinition[]>();
   const { session, target } = card;
 
   useEffect(() => {
@@ -66,6 +67,24 @@ export function SessionHoverCard({
       onUnavailable: () => setReadState("unavailable"),
     });
   }, [card.space, card.branch, session.id, target]);
+  useEffect(() => {
+    // This session's stored id needs this session's own catalog: a project
+    // definition for another workspace must not answer it, and a reply that
+    // lands after the card moved to a different session must not rename it.
+    let current = true;
+    setSessionAgents(undefined);
+    void api
+      .primaryAgentCatalog(primaryAgentCatalogScope(session.projectPath))
+      .then((catalog) => {
+        if (current) setSessionAgents(catalog.agents);
+      })
+      .catch(() => {
+        // A failed read keeps the stored id visible instead of inventing a name.
+      });
+    return () => {
+      current = false;
+    };
+  }, [session.id, session.projectPath]);
 
   useEffect(() => {
     if (card.temporary) return;
@@ -97,10 +116,7 @@ export function SessionHoverCard({
     return () => observer.disconnect();
   }, [target]);
 
-  const agentId = normalizeAgentId(session.agentId);
-  const agentLabel = agentId === BUILTIN_PRIMARY_AGENT_ID
-    ? t("primaryAgent.builtinName")
-    : agentId;
+  const agentLabel = primaryAgentDisplayLabel(session.agentId, sessionAgents, t);
   const result = summary ? currentCollaborationResult(summary) : undefined;
   const modelLabel = summary?.modelName || summary?.providerName;
   const timestamp = (value: string | undefined) => formatSessionTimestamp(value, i18n.language);

@@ -676,7 +676,7 @@ CREATE INDEX idx_session_import_origins_plugin
   returns live planning to editable state. The renderer may retain the latest
   proposal/execution snapshot per session only for its current lifetime from
   live Host events; `plans.pending` rehydrates only pending rows.
-- New sessions default to `agent` *(historical default; current: primary Agent via `agent_id`, builtin `agent`)*. Imported legacy `chat` values were normalized
+- New sessions default to the builtin primary Agent `default` (`agent_id`; the pre-v25 column was `mode`). Imported legacy `chat` values were normalized
   to `plan` *(pre-v25 record)*; forked sessions copy the durable mode but never copy pending,
   queued, or running approval rows.
 - A message-scoped fork copies only the canonical prefix through the selected
@@ -1330,7 +1330,7 @@ legacy `off` behavior; no database migration is required.
 Scheduled task `config_json.mode` was a durable operating-mode value *(historical — v25 migrates scheduled `mode`/`operatingMode` to `agentId`)*. There is
 intentionally no physical `scheduled_tasks.mode` column. The v7→v8
 and v9/v10→v11 migration paths map legacy `chat` values to `plan`; new scheduled
-tasks default to `agent`, and create/update/import normalize the same values.
+tasks default to the builtin `default`, and create/update/import normalize the same values.
 The top-level wire `ScheduledTask.mode` is only a normalized projection of this
 JSON value.
 A scheduled or unattended run whose mode was a contract mode (Plan or Goal) was *(historical — Plan/Goal removed; no contract-mode runs exist)*

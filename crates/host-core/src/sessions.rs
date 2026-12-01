@@ -15,9 +15,9 @@ mod model_system;
 mod usage;
 pub use usage::record_usage;
 
-/// The builtin primary Agent every legacy session resolves to. Plan and Goal
-/// were removed as product concepts; their stored values normalize here.
-pub const BUILTIN_PRIMARY_AGENT_ID: &str = "agent";
+/// The builtin instance of the Agent type, owned by the primary Agent catalog.
+/// Re-exported here so session code carries no second copy of the identity.
+pub use crate::user_primary_agents::BUILTIN_PRIMARY_AGENT_ID;
 
 /// Maximum number of Unicode scalar values accepted for a user-defined title.
 pub const MAX_SESSION_TITLE_CHARS: usize = 80;
@@ -129,8 +129,8 @@ pub struct SessionSummary {
     pub project_path: Option<String>,
     pub model_id: Option<String>,
     pub provider_id: Option<String>,
-    /// Primary Agent identity for this session. The builtin default is
-    /// `agent`; legacy plan/goal/chat rows read as `agent` after the v25
+    /// Primary Agent identity for this session. The builtin default instance is
+    /// `default`; legacy plan/goal/chat rows read as `default` after the v25
     /// migration. Every session is an ordinary Agent conversation.
     pub agent_id: String,
     /// Deprecated echo of `agent_id`. Plan/Goal/Mode were removed as product
@@ -5359,8 +5359,8 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        // The legacy `chat` id normalizes to the builtin agent.
-        assert_eq!(configured.agent_id, "agent");
+        // The legacy `chat` id normalizes to the builtin default instance.
+        assert_eq!(configured.agent_id, BUILTIN_PRIMARY_AGENT_ID);
         assert_eq!(configured.provider_id.as_deref(), Some("provider-1"));
         assert_eq!(configured.model_id.as_deref(), Some("model-1"));
         assert_eq!(configured.thinking_level, "high");
@@ -5370,7 +5370,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(preserved.thinking_level, "high");
-        assert_eq!(preserved.agent_id, "agent");
+        assert_eq!(preserved.agent_id, BUILTIN_PRIMARY_AGENT_ID);
         // Agent ids are an open set: an unknown id is stored normalized
         // rather than rejected.
         let custom = configure_session(&db, &session.id, "Coach", None, None)
@@ -7502,7 +7502,7 @@ mod tests {
         assert_eq!(fork.summary.project_path, source.project_path);
         assert_eq!(fork.summary.provider_id.as_deref(), Some("provider-1"));
         assert_eq!(fork.summary.model_id.as_deref(), Some("model-1"));
-        assert_eq!(fork.summary.agent_id, "agent");
+        assert_eq!(fork.summary.agent_id, BUILTIN_PRIMARY_AGENT_ID);
         assert_eq!(fork.summary.thinking_level, "high");
         assert_eq!(fork.summary.permission_mode, "auto");
         assert_eq!(fork.messages.len(), 2);
@@ -7544,6 +7544,7 @@ mod tests {
         configure_session_with_thinking(
             &db,
             &fork.summary.id,
+            // `agent` is an ordinary user id, so it is stored as given.
             "agent",
             Some("provider-2"),
             Some("model-2"),
@@ -7554,10 +7555,11 @@ mod tests {
         let source_final = get_session(&db, &source.id).unwrap().unwrap();
         let fork_final = get_session(&db, &fork.summary.id).unwrap().unwrap();
         assert_eq!(source_final.messages.len(), 2);
-        // The legacy `chat` id normalized to the builtin agent at creation.
-        assert_eq!(source_final.summary.agent_id, "agent");
+        // The legacy `chat` id normalized to the builtin default at creation.
+        assert_eq!(source_final.summary.agent_id, BUILTIN_PRIMARY_AGENT_ID);
         assert_eq!(source_final.summary.model_id.as_deref(), Some("model-1"));
         assert_eq!(fork_final.messages.len(), 3);
+        // The configured user id `agent` stays an ordinary identity.
         assert_eq!(fork_final.summary.mode, "agent");
         assert_eq!(fork_final.summary.model_id.as_deref(), Some("model-2"));
         assert_eq!(fork_final.summary.thinking_level, "off");

@@ -266,7 +266,7 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
     const items: CapabilityMenuItem[] = [
       {
         key: "reveal",
-        label: t("extensions.skills.reveal"),
+        label: t("settings.capabilityReveal"),
         icon: <IconFolderOpen size={14} />,
         onSelect: () => {
           setMenuFor(null);
@@ -286,7 +286,7 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
        },
       {
         key: "remove",
-        label: isArmed ? t("settings.capabilityRemoveConfirm") : t("extensions.skills.remove"),
+        label: isArmed ? t("settings.capabilityRemoveConfirm") : t("settings.delete"),
         icon: <IconTrash size={14} />,
         danger: true,
         onSelect: () => {
@@ -371,8 +371,8 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
             </span>
             <span className="agent-capability-badge">
               {overridden
-                ? t("settings.skillOverriddenForProject")
-                : t("settings.skillInheritedFromGlobal")}
+                ? t("settings.capabilityOverriddenForProject")
+                : t("settings.capabilityInheritedFromGlobal")}
             </span>
           </>
         }
@@ -387,10 +387,10 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
             {overridden ? (
               <CapabilityButton
                 busy={busy}
-                title={t("settings.skillRestoreInheritance")}
+                title={t("settings.capabilityRestoreInheritance")}
                 onClick={() => void resetInheritance(skill)}
               >
-                {t("settings.skillRestoreInheritance")}
+                {t("settings.capabilityRestoreInheritance")}
               </CapabilityButton>
             ) : null}
             <CapabilityButton onClick={goGlobal}>
@@ -416,7 +416,7 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
     const items: CapabilityMenuItem[] = [
       {
         key: "reveal",
-        label: t("extensions.skills.reveal"),
+        label: t("settings.capabilityReveal"),
         icon: <IconFolderOpen size={14} />,
         onSelect: () => {
           setMenuFor(null);
@@ -434,7 +434,7 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
       },
       {
         key: "remove",
-        label: isArmed ? t("settings.capabilityRemoveConfirm") : t("extensions.skills.remove"),
+        label: isArmed ? t("settings.capabilityRemoveConfirm") : t("settings.delete"),
         icon: <IconTrash size={14} />,
         danger: true,
         onSelect: () => {
@@ -581,14 +581,14 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
         >
            <div className="settings-card-heading-line">
              <h3 id="agent-skills-move-title" className="settings-card-heading">
-               {t("settings.skillMoveTitle", {
+               {t("settings.capabilityMoveTitle", {
                  name: moveDestinationFor.name || moveDestinationFor.id,
                })}
              </h3>
            </div>
           <div className="agent-capability-move-picker">
             <SettingsMenuSelect
-              label={t("settings.skillMoveDestinationLabel")}
+              label={t("settings.capabilityMoveDestinationLabel")}
               value={moveProjectChoice}
               onChange={setMoveProjectChoice}
               options={options.map((project) => ({
@@ -602,7 +602,7 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
               busy={busyId === rowKey("global", moveDestinationFor.id)}
               onClick={() => void confirmMoveToProject(moveProjectChoice)}
             >
-               {t("settings.skillMoveConfirm")}
+               {t("settings.capabilityMoveConfirm")}
             </CapabilityButton>
             <CapabilityButton onClick={() => setMoveDestinationFor(null)}>
               {t("common.cancel")}

@@ -653,7 +653,7 @@ mod tests {
         assert!(harness.events().is_empty());
 
         // Sessions created with the legacy plan/goal ids are ordinary
-        // agents: the ids normalize to the builtin agent and the checklist
+        // agents: the ids normalize to the builtin default instance and the checklist
         // commits like any other agent session.
         for mode in ["plan", "goal"] {
             let legacy = harness.session(mode).await;

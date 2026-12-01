@@ -8,25 +8,27 @@ import {
   MAX_PRIMARY_AGENT_BYTES,
   PRIMARY_AGENT_ID_PATTERN,
   isValidPrimaryAgentId,
+  availablePrimaryAgents,
+  isPrimaryAgentEnabled,
   resolvePrimaryAgentFromCatalog,
   type PrimaryAgentCatalog,
   type PrimaryAgentDefinition,
 } from "./primary-agents.js";
 
 describe("primary agent id grammar", () => {
-  it("accepts the ids the host derives from file names", () => {
+  it("accepts the ids a document may declare", () => {
     for (const id of [
       BUILTIN_PRIMARY_AGENT_ID,
       "code-reviewer",
       "scout-2",
-      `agent-${"0".repeat(16)}`,
+      "agent",
       "a".repeat(64),
     ]) {
       expect(isValidPrimaryAgentId(id)).toBe(true);
     }
   });
 
-  it("rejects forms the host never emits", () => {
+  it("rejects forms the host never accepts", () => {
     for (const id of [
       "",
       "Code-Reviewer",
@@ -50,7 +52,7 @@ describe("primary agent id grammar", () => {
 describe("resolvePrimaryAgentFromCatalog", () => {
   const builtinRow: PrimaryAgentDefinition = {
     id: BUILTIN_PRIMARY_AGENT_ID,
-    name: "Agent",
+    name: "Default",
     description: "Default primary agent.",
     prompt: BUILTIN_PRIMARY_AGENT_PROMPT,
     scope: "builtin",
@@ -62,7 +64,6 @@ describe("resolvePrimaryAgentFromCatalog", () => {
     description: "Finds primary sources.",
     prompt: "You are a careful researcher.",
     scope: "global",
-    aliases: ["research"],
   };
 
   it("resolves a canonical id to the definition's own id and prompt", () => {
@@ -72,8 +73,39 @@ describe("resolvePrimaryAgentFromCatalog", () => {
     });
   });
 
-  it("resolves a catalog-listed alias to the canonical definition", () => {
-    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, researcher]), "research")).toEqual({
+  it("never resolves through a display name or a file name", () => {
+    // Identity is the declared id only: "Research" is this definition's name,
+    // not a second way to address it.
+    for (const reference of ["Research", "researcher.md", "research"]) {
+      expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, researcher]), reference)).toEqual({
+        agentId: BUILTIN_PRIMARY_AGENT_ID,
+        primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+        fallbackReason: "missing",
+      });
+    }
+  });
+
+  it("falls back to the builtin persona when the requested definition is switched off", () => {
+    const disabled: PrimaryAgentDefinition = { ...researcher, enabled: false };
+    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, disabled]), "researcher")).toEqual({
+      agentId: BUILTIN_PRIMARY_AGENT_ID,
+      primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+      fallbackReason: "disabled",
+    });
+  });
+
+  it("treats a definition without an enabled field as enabled", () => {
+    expect(isPrimaryAgentEnabled(researcher)).toBe(true);
+    expect(isPrimaryAgentEnabled({ enabled: false })).toBe(false);
+    expect(availablePrimaryAgents(catalog([builtinRow, researcher]))).toEqual([builtinRow, researcher]);
+    expect(
+      availablePrimaryAgents(catalog([builtinRow, { ...researcher, enabled: false }])),
+    ).toEqual([builtinRow]);
+  });
+
+  it("resolves a definition that carries no name", () => {
+    const unnamed: PrimaryAgentDefinition = { ...researcher, name: undefined };
+    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, unnamed]), "researcher")).toEqual({
       agentId: "researcher",
       primaryAgentPrompt: "You are a careful researcher.",
     });

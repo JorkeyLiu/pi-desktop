@@ -62,8 +62,8 @@ function harness({ root = "/active/project", removeOk = true } = {}) {
           return {
             agents: [
               {
-                id: "agent",
-                name: "Agent",
+                id: "default",
+                name: "Default",
                 description: "Builtin",
                 prompt: "builtin prompt",
                 scope: "builtin",
@@ -158,6 +158,7 @@ test("create forwards the chosen scope and captured project, then emits the agen
 test("update forwards the stored scope and project path unchanged", async () => {
   const { calls, events, invoke } = harness();
   await invoke(IPC.invoke.primaryAgentUpdate, {
+    targetId: "reviewer",
     id: "reviewer",
     name: "Reviewer",
     description: "Reviews",
@@ -167,8 +168,9 @@ test("update forwards the stored scope and project path unchanged", async () => 
   });
   const call = calls.find((entry) => entry.method === "primaryAgents.update");
   assert.deepEqual(call.input, {
-    id: "reviewer",
+    targetId: "reviewer",
     agent: {
+      id: "reviewer",
       name: "Reviewer",
       description: "Reviews",
       prompt: "edited",
@@ -182,6 +184,7 @@ test("update forwards the stored scope and project path unchanged", async () => 
 test("a global update states global explicitly instead of inheriting the open project", async () => {
   const { calls, invoke } = harness({ root: "/active/project" });
   await invoke(IPC.invoke.primaryAgentUpdate, {
+    targetId: "reviewer",
     id: "reviewer",
     name: "Reviewer",
     prompt: "edited",
@@ -190,6 +193,7 @@ test("a global update states global explicitly instead of inheriting the open pr
   });
   const call = calls.find((entry) => entry.method === "primaryAgents.update");
   assert.deepEqual(call.input.agent, {
+    id: "reviewer",
     name: "Reviewer",
     prompt: "edited",
     scope: "global",
@@ -224,8 +228,13 @@ test("remove reports the host failure through ok and still announces the catalog
 
 test("primary-agent mutations never emit the broad pluginChanged event", async () => {
   const { events, invoke } = harness();
-  await invoke(IPC.invoke.primaryAgentCreate, { name: "A", prompt: "p", scope: "global" });
-  await invoke(IPC.invoke.primaryAgentUpdate, { id: "a", prompt: "p2", scope: "global" });
+  await invoke(IPC.invoke.primaryAgentCreate, { id: "a", name: "A", prompt: "p", scope: "global" });
+  await invoke(IPC.invoke.primaryAgentUpdate, {
+    targetId: "a",
+    id: "a",
+    prompt: "p2",
+    scope: "global",
+  });
   await invoke(IPC.invoke.primaryAgentRemove, {
     id: "a",
     scope: "global",

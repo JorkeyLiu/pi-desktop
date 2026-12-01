@@ -24,7 +24,7 @@ builtin command contracts.
 |---|---|---|---|---|---|
 | `builtin.session.new` | New Task | new, chat, task | Session | low | reuse the latest empty session in the current group or create a durable empty session, then focus the composer |
 | `builtin.agent.compact` | Compact Conversation Context | compact, context, tokens | Session | low | create a model-context checkpoint for the idle active session |
-| `builtin.mode.agent` | Switch to Agent | mode, agent | Session | low | reset the idle session's primary Agent to the builtin `agent` (provider, model, and thinking level unchanged); with no active session, set the next-session default (`defaultAgentId`) |
+| `builtin.mode.agent` | Switch to Agent | mode, agent | Session | low | reset the idle session's primary Agent to the builtin `default` (provider, model, and thinking level unchanged); with no active session, set the next-session default (`defaultAgentId`) |
 | `builtin.agent.rebuildContext` | Rebuild Context from Transcript | rebuild, context, task flow, reproject | Session | low | reproject an idle session's model context from its baseline (the latest actual compaction plus later raw rows, or the full transcript when none) as a deterministic task-flow checkpoint (**D671**, ADR 0344) |
 | `builtin.agent.undoContextRebuild` | Undo Context Rebuild (`commands.undoContextRebuild`) | undo, rebuild, context, restore | Session | low | invert the one active task-flow rebuild by appending a deterministic `context_restore` checkpoint that restores the latest actual compaction prefix plus later raw rows (or the full transcript when none), never an older rebuild projection; available only while one rebuild is active (**D672**, ADR 0344) |
 
@@ -58,7 +58,7 @@ builtin command contracts.
   failed or cancelled compaction leaves it untouched.
 - `Switch to Agent` uses the same active-session configuration path as the
   Composer primary-Agent picker. It resets an idle session's `agentId` to the
-  builtin `agent` immediately, leaving provider, model, and thinking level
+  builtin `default` immediately, leaving provider, model, and thinking level
   unchanged. With no active session, it updates the persisted `defaultAgentId`
   for the next session; a running session is not changed. The former
   `builtin.mode.plan` / `builtin.mode.goal` entries are removed
@@ -84,7 +84,7 @@ type CommandExecutionResult =
 1. The builtin registry contains exactly five unique, prefixed IDs.
 2. Palette search matches each title and keyword set.
 3. The Switch-to-Agent command resets an idle session's `agentId` to the
-   builtin `agent` immediately (or the next-session default with no active
+   builtin `default` immediately (or the next-session default with no active
    session); there are no Plan/Goal commands.
 4. Compact works while idle and returns `AGENT_BUSY` during an active
    turn/checkpoint.
@@ -122,7 +122,7 @@ plugin commands. Selecting an alias inserts `/alias `; sending `/new`,
 `/compact`, `/rebuild`, or `/undo-rebuild` alone executes locally without
 creating an empty prompt. The
 `/agent-mode` alias also supports a prompt body: `/agent-mode <prompt>` resets
-the idle session's primary Agent to the builtin `agent` (or the next-session
+the idle session's primary Agent to the builtin `default` (or the next-session
 default) and sends `<prompt>` through the normal prompt path. An alias sent
 with no body remains a local switch without creating an empty transcript turn.
 The prompt body remains the visible user turn; a failed dispatch does not clear

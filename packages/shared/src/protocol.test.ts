@@ -6,6 +6,7 @@ import {
   PROTOCOL_VERSION,
   SCHEMA_VERSION,
   modeForProposalKind,
+  normalizeAgentId,
   normalizeGlobalPermissionMode,
   normalizeMode,
   normalizeProposalKind,
@@ -103,15 +104,19 @@ describe("Primary Agent protocol contracts", () => {
     }
   });
 
-  it("maps every legacy mode value onto the ordinary Agent identity", () => {
-    expect(normalizeMode("chat")).toBe("agent");
-    expect(normalizeMode("plan")).toBe("agent");
-    expect(normalizeMode("goal")).toBe("agent");
+  it("normalizes removed modes onto the builtin default instance and keeps agent as a user id", () => {
+    // `agent` names the Agent type, not the builtin instance: it must survive
+    // normalization so a user definition that owns that id stays reachable.
+    expect(normalizeMode("chat")).toBe("default");
+    expect(normalizeMode("plan")).toBe("default");
+    expect(normalizeMode("goal")).toBe("default");
     expect(normalizeMode("agent")).toBe("agent");
-    expect(normalizeMode(undefined)).toBe("agent");
+    expect(normalizeMode(undefined)).toBe("default");
     expect(normalizeMode("code-reviewer")).toBe("code-reviewer");
+    expect(normalizeAgentId("agent")).toBe("agent");
+    expect(normalizeAgentId("default")).toBe("default");
+    expect(normalizeAgentId(" plan ")).toBe("default");
   });
-
   it("keeps the legacy contract-kind helpers reading as compat shims (D198)", () => {
     expect(PROPOSAL_KINDS).toEqual(["plan", "goal"]);
     expect(proposalKindForMode("plan")).toBe("plan");

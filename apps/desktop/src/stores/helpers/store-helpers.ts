@@ -182,12 +182,14 @@ export function preferencesFromState(state: Pick<
   AppState,
   | "sessionMeta"
   | "projectMeta"
+  | "lastPrimaryAgentId"
   | "projectSort"
   | "sessionView"
   | "openProjectPaths"
 >) {
   return {
     sessionMeta: state.sessionMeta,
+    lastPrimaryAgentId: state.lastPrimaryAgentId,
     projectMeta: state.projectMeta,
     projectSort: state.projectSort,
     sessionView: state.sessionView,

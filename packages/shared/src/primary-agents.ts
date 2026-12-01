@@ -3,22 +3,30 @@
  *
  * A primary Agent is a user-owned Markdown persona prompt. Definition fields
  * are only id, name, description, prompt, and scope — no tools, model,
- * permission, or thinking configuration. The builtin default id is `agent`;
- * project definitions shadow global ones, and user files shadow the builtin
- * by id.
+ * permission, or thinking configuration. The builtin default instance id is
+ * `default`; project definitions shadow global ones, and user files shadow
+ * the builtin by id.
  *
  * The host owns the catalog: it scans `~/.agents/agents/*.md` and
- * `<project>/.agents/agents/*.md`, derives each definition's id from the
- * Markdown file name it lives in, and resolves `primaryAgents.*` over the
- * host RPC. A frontmatter `name` is arbitrary display text and never
- * authoritative for identity. This module keeps the contract that crosses the
- * process boundary — public types plus the single id grammar both halves
- * validate — and deliberately carries no second parser or merge
- * implementation that could drift from the host.
+ * `<project>/.agents/agents/*.md` and resolves `primaryAgents.*` over the
+ * host RPC. Identity is the document's own frontmatter `id` and nothing else:
+ * a file name is an arbitrary OS-valid `.md` name, and no display name, file
+ * name, slug, hash, alias, or remembered mapping participates in resolution.
+ * A document without a usable `id` is not adopted, silently. A frontmatter
+ * `name` is optional display text; when absent, a surface shows the id.
+ * This module keeps the contract that crosses the process boundary — public
+ * types plus the single id grammar both halves validate — and deliberately
+ * carries no second parser or merge implementation that could drift from the
+ * host.
  */
-import { normalizeAgentId } from "./types/common.js";
+import type {
+  AgentCapabilityMove,
+  AgentCapabilityQuery,
+} from "./types/capabilities.js";
+import { DEFAULT_PRIMARY_AGENT_ID, normalizeAgentId } from "./types/common.js";
 
-export const BUILTIN_PRIMARY_AGENT_ID = "agent" as const;
+/** Builtin default instance of the Agent type; one identity across surfaces. */
+export const BUILTIN_PRIMARY_AGENT_ID = DEFAULT_PRIMARY_AGENT_ID;
 
 /**
  * Builtin default persona text: the single product persona a launch falls back
@@ -44,24 +52,38 @@ export type PrimaryAgentSource = {
   path?: string;
 };
 
+/** How a global definition's `enabled` resolved for one project. */
+export type PrimaryAgentEnabledSource = "inherited" | "override";
+
 /** A prompt-only primary Agent definition. */
 export type PrimaryAgentDefinition = {
   id: string;
-  name: string;
+  /** Optional display name; absent means a surface shows the id instead. */
+  name?: string;
   description: string;
   /** Complete persona prompt: the Markdown body of the user file. */
   prompt: string;
   scope: PrimaryAgentScope;
   source?: PrimaryAgentSource;
+  /** Owning project root, present for `scope: "project"` definitions. */
+  projectPath?: string;
   /**
-   * Additional ids this definition answers to: ids an earlier build derived
-   * from the frontmatter display name, plus references the host remembered
-   * while a display name was edited in Settings. The host lists only ids that
-   * stay unambiguous inside their own scope, so every alias resolves back to
-   * this definition. A consumer resolving a stored session `agentId` must
-   * check `aliases` as well as `id`.
+   * Whether this definition is offered as an active persona. The toggle lives
+   * outside the document, in the same capability state a skill uses; absent
+   * means enabled (definitions default on), so only an explicit `false`
+   * disables one.
    */
-  aliases?: string[];
+  enabled?: boolean;
+  /**
+   * How `enabled` resolved when a global definition is listed with a project
+   * context: `override` when that project stores its own value, `inherited`
+   * when the row follows the global default. Determined by stored-override
+   * presence, never by comparing booleans. Absent on project-level rows and on
+   * global rows listed without a project context.
+   */
+  enabledSource?: PrimaryAgentEnabledSource;
+  /** The global default behind `enabled`; present alongside `enabledSource`. */
+  globalEnabled?: boolean;
   /** Validation notes that did not fail the session launch. */
   diagnostics?: string[];
 };
@@ -82,16 +104,16 @@ export type PrimaryAgentCatalog = {
 /**
  * Canonical primary Agent id grammar, mirrored by the host scanner in
  * `crates/host-core/src/user_primary_agents/identity.rs`: lowercase ASCII
- * letters, digits, and hyphens, starting with a letter or digit. File stems
- * without ASCII word characters (Chinese names, punctuation-only names) get a
- * stable `agent-<hash>` handle from the host instead of a transliteration
- * here.
+ * letters, digits, and hyphens, starting with a letter or digit. A user id is
+ * declared, never derived: nothing is generated or rewritten from a display
+ * name or a file name.
  *
- * The host also never emits — and rejects on create — the legacy session-mode
- * words `plan`, `goal`, and `chat`, because every stored-reference boundary
- * folds them onto the builtin `agent`. Display names may still be `Plan`; only
- * the identity is reserved. `agent` itself is not reserved: a user file with
- * that id overrides the builtin persona.
+ * The host also rejects the legacy session-mode words `plan`, `goal`, and
+ * `chat` as ids, because every stored-reference boundary folds them onto the
+ * builtin `default` (`normalizeAgentId`), so a document claiming one of those
+ * ids could never be addressed. Display names may still be `Plan`; only the
+ * identity is reserved. `default` itself is not reserved: a user file with
+ * that id overrides the builtin persona. `agent` is an ordinary user id.
  */
 export const PRIMARY_AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -106,12 +128,18 @@ export function isValidPrimaryAgentId(id: string): boolean {
 /** RPC payloads for the host-owned `primaryAgents.*` catalog. */
 export type PrimaryAgentUpsertInput = {
   /**
-   * Optional on create (the host derives a stable, collision-resistant id from
-   * the file name); required for update/remove/read as the reference to
-   * resolve. An update may repeat the definition's own id or one of its
-   * aliases but never renames it.
+   * Identity of the document. A create requires a valid explicit id and never
+   * derives one from the name or the file name. An update carries the
+   * *desired* id: absent or blank keeps the current one, while the request
+   * addresses the document through the separate `targetId`. The file itself is
+   * never renamed by an id change.
    */
   id?: string;
+  /**
+   * Optional display text. Absent on update keeps whatever the document has
+   * (including no `name` line); absent on create writes no name at all.
+   * `""` on update removes the field. The host never generates one.
+   */
   name?: string;
   description?: string;
   /** Markdown persona prompt (file body). */
@@ -125,6 +153,17 @@ export type PrimaryAgentUpsertInput = {
    */
   projectPath?: string | null;
 };
+
+/** Create payload: identity is explicit, never derived. */
+export type PrimaryAgentCreateInput = PrimaryAgentUpsertInput & { id: string };
+
+/**
+ * Update payload: the request addresses the document by its *current* id
+ * (`targetId`) and carries the fields to write, including the desired new id
+ * (`id`). Keeping the two separate is what lets an explicit save rename the
+ * identity without ever being ambiguous about which document it edits.
+ */
+export type PrimaryAgentUpdatePayload = PrimaryAgentUpsertInput & { targetId: string };
 
 /**
  * Scope of a primary Agent list/catalog/read request.
@@ -148,8 +187,19 @@ export type PrimaryAgentTarget = PrimaryAgentScopeQuery & {
   scope?: "global" | "project";
 };
 
+/**
+ * Query for one toggle: `level` selects the file directory, `projectPath`
+ * carries the project context of a global row (or the owner of a project row).
+ * Deliberately the same shape the skill toggle uses, so a settings page can
+ * share one query helper between the two capability kinds.
+ */
+export type PrimaryAgentEnabledQuery = AgentCapabilityQuery;
+
+/** A move between two capability directories; same shape as a skill move. */
+export type PrimaryAgentMove = AgentCapabilityMove;
+
 /** Why a resolution fell back to the builtin persona. */
-export type PrimaryAgentFallbackReason = "missing" | "unavailable";
+export type PrimaryAgentFallbackReason = "missing" | "disabled" | "unavailable";
 
 /** The persona a session launches with, resolved from the host catalog. */
 export type PrimaryAgentResolution = {
@@ -161,6 +211,24 @@ export type PrimaryAgentResolution = {
   fallbackReason?: PrimaryAgentFallbackReason;
 };
 
+export function isPrimaryAgentEnabled(
+  agent: Pick<PrimaryAgentDefinition, "enabled">,
+): boolean {
+  return agent.enabled !== false;
+}
+
+/**
+ * The definitions a picker or launcher may offer right now: the catalog minus
+ * the ones the user switched off. One filter for every consumer, so a
+ * management page (which lists everything, dimming disabled rows) and an
+ * active surface cannot drift.
+ */
+export function availablePrimaryAgents(
+  catalog: PrimaryAgentCatalog | undefined,
+): PrimaryAgentDefinition[] {
+  return (catalog?.agents ?? []).filter(isPrimaryAgentEnabled);
+}
+
 /**
  * Resolve the primary Agent a session launches with against the host catalog.
  *
@@ -171,15 +239,19 @@ export type PrimaryAgentResolution = {
  * registry — `catalog` comes from the host's `primaryAgents.catalog`.
  *
  * Contract:
- * - legacy ids (`plan`/`goal`/`chat`) normalize to the builtin `agent` before
+ * - legacy ids (`plan`/`goal`/`chat`) normalize to the builtin `default` before
  *   matching, so a stored legacy reference never outranks a real definition;
- * - a canonical id wins, then a catalog-listed alias, so every listed
- *   reference resolves to exactly one definition;
+ * - only the definition's own `id` is matched: there is no alias, display
+ *   name, file name, or hash second pass that could resolve a stored reference
+ *   to a different persona;
  * - on a healthy catalog the builtin row is matched like any other row, so a
- *   user file that shadows `agent` supplies the persona;
+ *   user file that shadows `default` supplies the persona;
+ * - a definition the user switched off is not an active persona: it resolves
+ *   like a missing id (`disabled`), falling back to the builtin id and its
+ *   explicit persona text, exactly as a missing or deleted definition does;
  * - an absent catalog (`unavailable`) and an id no row answers (`missing`)
  *   both fall back to the builtin id and the explicit builtin persona text,
- *   and neither ever returns a blank prompt.
+ *   and none ever returns a blank prompt.
  */
 export function resolvePrimaryAgentFromCatalog(
   catalog: PrimaryAgentCatalog | undefined,
@@ -192,10 +264,11 @@ export function resolvePrimaryAgentFromCatalog(
     fallbackReason: reason,
   });
   if (!catalog) return fallback("unavailable");
-  const matched =
-    catalog.agents.find((agent) => agent.id === requested) ??
-    catalog.agents.find((agent) => (agent.aliases ?? []).includes(requested));
+  const matched = catalog.agents.find((agent) => agent.id === requested);
   if (!matched) return fallback("missing");
+  // Only an explicit `false` disables: a catalog row without the field is an
+  // enabled definition, which is what every non-catalog-owning surface sees.
+  if (matched.enabled === false) return fallback("disabled");
   return {
     agentId: matched.id,
     primaryAgentPrompt: matched.prompt.trim() || BUILTIN_PRIMARY_AGENT_PROMPT,

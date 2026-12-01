@@ -8,6 +8,14 @@ import type { PrimaryAgentDefinition } from "@pi-desktop/shared";
  */
 type CatalogQuery = { projectPath?: string };
 type Catalog = { agents: PrimaryAgentDefinition[]; diagnostics: never[] };
+type Collaboration = {
+  sessionId: string;
+  title: string;
+  status: "idle";
+  observedAt: string;
+  recentExchanges: never[];
+  createdSessions: never[];
+};
 
 let catalog: PrimaryAgentDefinition[] = [];
 let projectCatalogs: Record<string, PrimaryAgentDefinition[]> = {};
@@ -34,6 +42,16 @@ export const api = {
       listeners.delete(listener);
     };
   },
+  // The card's optional collaboration read is outside this fixture's subject;
+  // a quiet idle answer keeps it from reporting "unavailable".
+  getSessionCollaboration: async (sessionId: string): Promise<Collaboration> => ({
+    sessionId,
+    title: sessionId,
+    status: "idle",
+    observedAt: "2026-01-01T00:00:00Z",
+    recentExchanges: [],
+    createdSessions: [],
+  }),
 };
 
 export function setAgentCatalog(agents: PrimaryAgentDefinition[]): void {

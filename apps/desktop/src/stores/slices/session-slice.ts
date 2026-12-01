@@ -27,6 +27,13 @@ import {
   type SessionMeta,
 } from "../../lib/sidebar-preferences";
 import { saveLastSelectedSession } from "../../lib/workspace-preferences";
+import { normalizeProjectPath, saveSidebarPreferences } from "../../lib/sidebar-preferences";
+import { preferencesFromState } from "../helpers/store-helpers";
+import {
+  preferredPrimaryAgentId,
+  rememberPrimaryAgentPreference,
+  resetRememberedPrimaryAgentDefaults,
+} from "../../lib/primary-agent-preferences";
 import { api } from "../../lib/api";
 import { isRemoteSession, safeSessionSummary, sessionAllows } from "../../lib/remote-session-safety";
 import { createRefreshCoordinator } from "../../lib/refresh-coordinator";
@@ -148,6 +155,8 @@ export function createSessionSlice({
    | "newSession"
    | "forkSession"
    | "forkAssistantMessage"
+   | "rememberPrimaryAgent"
+   | "resetPrimaryAgentDefaults"
    | "configureActiveSession"
    | "abortSession"
  > {
@@ -615,6 +624,7 @@ export function createSessionSlice({
         );
         if (
           latest &&
+          latest.agentId === preferredPrimaryAgentId(get(), requestedProjectPath) &&
           sessionIsReusableEmpty(latest, {
             isolated,
             running: get().runningSessions[latest.id] === true,
@@ -724,6 +734,16 @@ export function createSessionSlice({
           errorCode: (error as { code?: string })?.code ?? null,
         });
       }
+    },
+
+    rememberPrimaryAgent: (agent, projectPath) => {
+      set((state) => rememberPrimaryAgentPreference(state, agent, projectPath));
+      saveSidebarPreferences(preferencesFromState(get()));
+    },
+
+    resetPrimaryAgentDefaults: () => {
+      set((state) => resetRememberedPrimaryAgentDefaults(state));
+      saveSidebarPreferences(preferencesFromState(get()));
     },
 
     configureActiveSession: async (config) => {

@@ -164,7 +164,9 @@ fn handle_with_workspace_policy(
                 .unwrap_or_else(|| json!({}));
             let options = sessions::SessionCreateOptions {
                 title: Some(task.title.clone()),
-                agent_id: Some("agent".into()),
+                // The task carries the persona its runs use; the global
+                // default never overrides it.
+                agent_id: Some(task.agent_id.clone()),
                 thinking_level: task.thinking_level.clone(),
                 provider_id: task.provider_id.clone().or_else(|| {
                     settings

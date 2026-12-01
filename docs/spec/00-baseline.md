@@ -140,7 +140,7 @@
 11. Host services transport: **Rust sidecar + stdio JSON-RPC (NDJSON)**
 12. Storage ownership: **Rust host-core owns SQLite exclusively**
 13. MVP domain: **local coding agent**
-14. Default primary Agent: **builtin `agent`** (original PI-Desktop prompt)
+14. Default primary Agent: **builtin `default`** (original PI-Desktop prompt; displayed as Default)
 15. Product operating model: **one open common harness, no modes**. Every primary Agent runs the same tools, MCP, permission mechanism, model selection, and normal termination/cancellation. A primary Agent is only a user-owned Markdown persona prompt (`~/.agents/agents/*.md` global, `<project>/.agents/agents/*.md` project; project shadows global, user shadows builtin). Plan and Goal are removed as modes, tools, approval workflows, settings, and product entry points (D670 / ADR 0343, superseding D188 / D189 / D198 and frozen items 44–46 below without rewriting their history)
 16. Agent tools: **Read / Glob / Grep / Write / Edit / Bash**
 17. Local permission approvals: **no automatic deadline; explicit decision or cancellation required**

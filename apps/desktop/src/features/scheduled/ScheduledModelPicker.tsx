@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { imageGenerationBindings } from "@pi-desktop/shared";
+import { DEFAULT_PRIMARY_AGENT_ID, imageGenerationBindings } from "@pi-desktop/shared";
 import { useAppStore } from "../../stores/app-store";
 import {
   composerModelDisplayName,
@@ -31,7 +31,7 @@ export function ScheduledModelPicker({ value, disabled, onChange }: {
     provider ? providerModels[provider.id] : undefined);
   const thinkingLevel = thinkingLevelForProvider(thinkingProvider, value.thinkingLevel ?? "off");
   const controller = useComposerModelMenu({
-    agentId: "agent", activeSessionId: null, provider, modelId: value.modelId,
+    agentId: DEFAULT_PRIMARY_AGENT_ID, activeSessionId: null, provider, modelId: value.modelId,
     thinkingProvider, thinkingLevel, controlsBlocked: disabled,
     configureActiveSession: async configuration => {
       onChange({providerId: configuration.providerId ?? value.providerId,
