@@ -384,21 +384,9 @@ export function createTranscriptSlice({
       if (!canEdit()) return;
       const sessionId = get().activeSessionId;
       if (!sessionId || get().isRunning) return;
-      const liveMessages = get().messages;
-      const fullMessages = await runtime.loadFullSessionMessages(sessionId);
-      if (!fullMessages || get().activeSessionId !== sessionId) return;
-      const merged = mergeLiveSessionMessages(fullMessages, liveMessages);
-      set((current) =>
-        current.activeSessionId === sessionId
-          ? {
-              messages: merged,
-              sessionHistory: {
-                ...current.sessionHistory,
-                [sessionId]: { messageStart: 0, hasMoreBefore: false },
-              },
-            }
-          : {},
-      );
+      // The visible window is enough for the optimistic range preview. The
+      // authoritative selection happens in host-core, which already owns the
+      // full transcript; no uncapped read or transcript upload is needed.
       const state = get();
       const index = state.messages.findIndex((message) => message.id === messageId);
       if (index < 0) return;
@@ -413,22 +401,41 @@ export function createTranscriptSlice({
         }
       }
       const previous = state.messages;
+      const previousWindow = state.sessionHistory[sessionId];
       const next = [...previous.slice(0, index), ...previous.slice(end)];
-      const fullWindow = { messageStart: 0, hasMoreBefore: false };
-      runtime.cacheSessionTranscript(sessionId, next, fullWindow);
+      runtime.cacheSessionTranscript(sessionId, next, previousWindow);
       set((current) => ({
-        messages: next,
-        sessionHistory: { ...current.sessionHistory, [sessionId]: fullWindow },
+        messages: current.activeSessionId === sessionId ? next : current.messages,
         error: null,
         errorCode: null,
       }));
+      // Once the store or another event publishes newer rows for this session,
+      // the optimistic cache entry is stale. Never let the reply or its failure
+      // roll back that newer state.
+      const optimisticIsCurrent = (current: AppState) => {
+        const retained = current.retainedTranscripts?.[sessionId];
+        return retained === undefined
+          ? current.activeSessionId === sessionId && current.messages === next
+          : retained === next;
+      };
       try {
-        await api.replaceSessionMessages(sessionId, next);
+        const result = await api.deleteSessionMessages(sessionId, messageId);
+        if (!optimisticIsCurrent(get())) return;
+        const deleted = new Set(result.deletedIds);
+        runtime.cacheSessionTranscript(
+          sessionId,
+          previous.filter((message) => !deleted.has(message.id)),
+          previousWindow,
+        );
       } catch (error) {
-        runtime.cacheSessionTranscript(sessionId, previous, fullWindow);
+        if (optimisticIsCurrent(get())) {
+          runtime.cacheSessionTranscript(sessionId, previous, previousWindow);
+        }
         set((current) => ({
           messages:
-            current.activeSessionId === sessionId ? previous : current.messages,
+            current.activeSessionId === sessionId && optimisticIsCurrent(current)
+              ? previous
+              : current.messages,
           error: error instanceof Error ? error.message : String(error),
           errorCode: (error as { code?: string })?.code ?? null,
         }));

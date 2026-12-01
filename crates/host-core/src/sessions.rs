@@ -3222,6 +3222,76 @@ fn rewrite_transcript_body(db: &Database, session_id: &str, messages: &[UiMessag
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeleteMessagesResult {
+    pub ok: bool,
+    pub session_id: String,
+    pub deleted_ids: Vec<String>,
+    pub kept_count: i64,
+    pub last_seq: i64,
+}
+
+/// Delete one message or one whole user turn from the canonical transcript.
+///
+/// A user target removes that row and every following row until (but not
+/// including) the next user row; any other role removes only itself. The
+/// renderer sends only the target id: reading, selection and rewrite all stay
+/// inside host-core, and the response carries only the removed ids.
+pub fn delete_messages(
+    db: &Database,
+    session_id: &str,
+    message_id: &str,
+) -> Result<DeleteMessagesResult> {
+    let message_id = message_id.trim();
+    if message_id.is_empty() {
+        return Err(anyhow!("INVALID_PARAMS: messageId required"));
+    }
+    let Some(detail) = get_session(db, session_id)? else {
+        return Err(anyhow!("NOT_FOUND: session not found"));
+    };
+    let messages = detail.messages;
+    let index = messages
+        .iter()
+        .position(|message| message.id == message_id)
+        .ok_or_else(|| anyhow!("NOT_FOUND: messageId is not in this session"))?;
+    let target = &messages[index];
+    let end = if target.role == "user" {
+        let mut end = index + 1;
+        while end < messages.len() && messages[end].role != "user" {
+            end += 1;
+        }
+        end
+    } else {
+        index + 1
+    };
+    let deleted_ids: Vec<String> = messages[index..end]
+        .iter()
+        .map(|message| message.id.clone())
+        .collect();
+    if messages[index..end]
+        .iter()
+        .any(|message| message.session_message.is_some())
+    {
+        return Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        ));
+    }
+    let kept: Vec<UiMessage> = messages[..index]
+        .iter()
+        .chain(messages[end..].iter())
+        .cloned()
+        .collect();
+    rewrite_transcript(db, session_id, &kept, &[])?;
+    Ok(DeleteMessagesResult {
+        ok: true,
+        session_id: session_id.to_string(),
+        kept_count: kept.len() as i64,
+        last_seq: kept.len() as i64,
+        deleted_ids,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TruncateRevisionMeta {
     pub root_user_id: String,
     pub revision_count: i64,
@@ -4961,6 +5031,183 @@ mod tests {
             .unwrap()
             .compaction
             .is_none());
+    }
+
+    fn delete_test_message(id: &str, role: &str, ts: &str) -> UiMessage {
+        let mut message = user_msg(id, id, ts);
+        message.role = role.into();
+        message
+    }
+
+    #[test]
+    fn delete_messages_removes_a_user_turn_up_to_the_next_user() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let rows = [
+            delete_test_message("u1", "user", "2026-01-01T00:00:00Z"),
+            delete_test_message("a1", "assistant", "2026-01-01T00:00:01Z"),
+            delete_test_message("u2", "user", "2026-01-01T00:00:02Z"),
+            delete_test_message("t2", "tool", "2026-01-01T00:00:03Z"),
+            delete_test_message("s2", "system", "2026-01-01T00:00:04Z"),
+            delete_test_message("a2", "assistant", "2026-01-01T00:00:05Z"),
+            delete_test_message("u3", "user", "2026-01-01T00:00:06Z"),
+            delete_test_message("a3", "assistant", "2026-01-01T00:00:07Z"),
+        ];
+        for message in &rows {
+            append_message(&db, &session.id, message, None).unwrap();
+        }
+        let result = delete_messages(&db, &session.id, "u2").unwrap();
+        assert_eq!(result.deleted_ids, vec!["u2", "t2", "s2", "a2"]);
+        assert_eq!(result.kept_count, 4);
+        let detail = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(
+            detail
+                .messages
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1", "a1", "u3", "a3"]
+        );
+    }
+
+    #[test]
+    fn delete_messages_removes_only_a_non_user_row() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let rows = [
+            delete_test_message("u1", "user", "2026-01-01T00:00:00Z"),
+            delete_test_message("t1", "tool", "2026-01-01T00:00:01Z"),
+            delete_test_message("a1", "assistant", "2026-01-01T00:00:02Z"),
+        ];
+        for message in &rows {
+            append_message(&db, &session.id, message, None).unwrap();
+        }
+        let result = delete_messages(&db, &session.id, "t1").unwrap();
+        assert_eq!(result.deleted_ids, vec!["t1"]);
+        let detail = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(
+            detail
+                .messages
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1", "a1"]
+        );
+    }
+
+    #[test]
+    fn delete_messages_rejects_an_unknown_id_without_changing_the_transcript() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        append_message(
+            &db,
+            &session.id,
+            &user_msg("u1", "hello", "2026-01-01T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        let error = delete_messages(&db, &session.id, "gone").unwrap_err();
+        assert!(error.to_string().contains("NOT_FOUND"));
+        assert_eq!(
+            get_session(&db, &session.id)
+                .unwrap()
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn delete_messages_rejects_a_protected_session_message() {
+        let db = test_db();
+        let source = create_session(&db, None, None, None, None, None).unwrap();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let sent = crate::session_collaboration::handle(
+            &db,
+            "session.collaboration.send",
+            &json!({
+                "sourceSessionId": source.id,
+                "sessionId": session.id,
+                "pluginId": "pi.session-orchestrator",
+                "content": "Review the change",
+                "idempotencyKey": "delete-guard-1",
+            }),
+        )
+        .unwrap();
+        let delivery_id = sent["message"]["id"].as_str().unwrap().to_string();
+        let delivery_content = sent["message"]["content"].as_str().unwrap().to_string();
+        let turn =
+            crate::session_collaboration::begin_turn(&db, &session.id, &delivery_id, None, None)
+                .unwrap();
+        let mut delegated = user_msg("agent-1", &delivery_content, "2026-01-01T00:00:00Z");
+        delegated.session_message = Some(
+            crate::session_collaboration::prepare_append(&db, &session.id, &delegated, Some(&turn))
+                .unwrap()
+                .session_message
+                .unwrap(),
+        );
+        append_message(&db, &session.id, &delegated, Some(&turn)).unwrap();
+        let error = delete_messages(&db, &session.id, "agent-1").unwrap_err();
+        assert!(error.to_string().contains("PERMISSION_DENIED"));
+        let detail = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(detail.messages.len(), 1);
+        assert!(detail.messages[0].session_message.is_some());
+    }
+
+    #[test]
+    fn delete_messages_preserves_turn_id_checkpoints_and_seq() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let turn = begin_turn(&db, &session.id, None, None).unwrap();
+        let rows = [
+            delete_test_message("u1", "user", "2026-01-01T00:00:00Z"),
+            delete_test_message("a1", "assistant", "2026-01-01T00:00:01Z"),
+            delete_test_message("u2", "user", "2026-01-01T00:00:02Z"),
+        ];
+        for message in &rows {
+            append_message(&db, &session.id, message, Some(&turn)).unwrap();
+        }
+        append_compaction(&db, &session.id, &checkpoint("a1", "a1")).unwrap();
+        append_compaction(&db, &session.id, &checkpoint("u2", "u2")).unwrap();
+
+        let result = delete_messages(&db, &session.id, "u2").unwrap();
+        assert_eq!(result.last_seq, 2);
+        let detail = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(detail.messages.len(), 2);
+        assert_eq!(detail.compactions.len(), 1);
+        assert_eq!(detail.compactions[0].through_message_id.as_str(), "a1");
+        let last_seq: i64 = db
+            .conn()
+            .query_row(
+                "SELECT last_seq FROM sessions WHERE id = ?1",
+                params![session.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(last_seq, 2);
+        let seqs: Vec<i64> = {
+            let mut stmt = db
+                .conn()
+                .prepare("SELECT seq FROM messages WHERE session_id = ?1 ORDER BY seq")
+                .unwrap();
+            stmt.query_map(params![session.id], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect()
+        };
+        assert_eq!(seqs, vec![0, 1]);
+        let turns: Vec<Option<String>> = {
+            let mut stmt = db
+                .conn()
+                .prepare("SELECT turn_id FROM messages WHERE session_id = ?1 ORDER BY seq")
+                .unwrap();
+            stmt.query_map(params![session.id], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect()
+        };
+        assert_eq!(turns, vec![Some(turn.clone()), Some(turn)]);
     }
 
     #[test]

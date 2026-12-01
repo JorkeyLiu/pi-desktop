@@ -298,7 +298,7 @@ type ToolBudgetHealth = {
 ids 和非负 `tokensBefore`；它不会插入 message/search 行
   或更改可见的转录本投影
 - `session.replaceMessages` — 原子记录重写（临时文件重命名 +
-  一项索引事务，D119），用于删除消息和未得到答复的渲染器智能停止撤销；
+  一项索引事务，D119），用于未得到答复的渲染器智能停止撤销；
   仅当边界和可选的第一个保留 id 在重写前缀中仍然有效时才保留最新检查点，
   并且跨重写携带每条幸存消息所属的 `turn_id`。只有在呼叫持续时间内拥有
   整份记录的调用者才安全。重新生成和重试改走 `session.truncateFrom`，
@@ -309,6 +309,16 @@ ids 和非负 `tokensBefore`；它不会插入 message/search 行
   归档被丢弃的重新生成尾巴、重写保留前缀，并删除进行中检查点。返回
   `{ ok, keptCount, discardedCount, abortedTurnId, revision }`。请求和结果
   都不携带转录本快照。协议 v11 增量方法（ADR 0216）
+- `session.deleteMessages` — 主机拥有的有界删除：从规范转录本中删除一条消息，
+  参数只有 `{ sessionId, messageId }`。目标是用户行时，删除该行以及其后直到
+  （不含）下一条用户行的所有行；其他角色只删除自身。它在状态锁内自行读取转录本，
+  选中范围里只要有行携带协作 `session_message` 绑定，就整段以 `PERMISSION_DENIED`
+  拒绝；通过 `session.replaceMessages` 相同的原子路径（临时文件重命名 + 一项索引
+  事务，D119）重写保留下来的行，并为这次删除丢弃的重新生成家族存档。返回
+  `{ ok, sessionId, deletedIds, keptCount, lastSeq }`。请求与结果都不携带转录本
+  快照，因此大转录本不会触及 NDJSON 行上限或 130 秒客户端期限。未知会话或未知
+  消息 id 为 `NOT_FOUND`，空白 id 为 `INVALID_PARAMS` 类错误。协议 v11 增量方法
+  （D673）
 
 - `session.saveRevision` — 将重新生成分支归档到
   `(sessionId, rootUserId)`。带 `revisionIndex` 时，就地刷新该已有变体的
