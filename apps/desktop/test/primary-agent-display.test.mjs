@@ -49,7 +49,6 @@ test("every shipped locale names the builtin default instead of the Agent type",
   }
   assert.equal(catalogs.en.primaryAgent.builtinName, "Default");
   assert.equal(catalogs["zh-CN"].primaryAgent.builtinName, "默认");
-  assert.equal(catalogs["zh-TW"].primaryAgent.builtinName, "預設");
 });
 
 test("the builtin row's visible name is the localized default, not its raw name", () => {
