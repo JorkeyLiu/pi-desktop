@@ -22,9 +22,9 @@ import { fileURLToPath } from "node:url";
 
   The focused tab keeps its own identity — id, resource, and strip position —
   because the surface mounted for it is that tab's surface. That is what keeps
-  the panel's local state (an unsent draft, staged images, scroll position)
-  across an open of a different identity of the same chain, so the assertions
-  here are about the tab the user already has, never about a rebuilt one.
+  the panel's local state (scroll position) across an open of a different
+  identity of the same chain, so the assertions here are about the tab the
+  user already has, never about a rebuilt one.
 
   The flow is the real renderer one: the app store's own `handleAgentEvent`
   consumes the envelopes the host emits for a stopped run and for the parent's
@@ -281,7 +281,7 @@ test("a parent resume of a stopped subagent shows the resumed run in the tab tha
     // The tab that was already open — no click, no remount — is what the user
     // is looking at while the parent resumes. It renders the resumed run from
     // the live session rows the app-scoped event subscription kept updating,
-    // and the parent turn is still live, so it offers that run's own Stop.
+    // and its composer stays read-only however live the run is.
     useAppStore.setState({
       runningSessions: { s1: true },
       agentStatuses: { s1: { currentTurnId: "turn-parent-2" } },
@@ -290,7 +290,7 @@ test("a parent resume of a stopped subagent shows the resumed run in the tab tha
     const alreadyOpen = render("d1");
     assert.match(alreadyOpen, /Continue the review yourself\./);
     assert.match(alreadyOpen, /data-message-id="child-a2"/);
-    assert.match(alreadyOpen, /stop-btn/);
+    assert.doesNotMatch(alreadyOpen, /stop-btn/);
 
     // The user clicks the new resume card, whose identity is the new delegation.
     // It is the same child, so the request lands in the tab already on screen.
@@ -312,8 +312,8 @@ test("a parent resume of a stopped subagent shows the resumed run in the tab tha
       "Investigate the cache layer.",
       "a later prompt of the same chain does not rename the tab's work",
     );
-    // Pane-local state (the composer draft, staged images, scroll) lives in the
-    // surface mounted for this resource; a stable resource is what keeps it.
+    // Pane-local state (scroll) lives in the surface mounted for this resource;
+    // a stable resource is what keeps it.
     assert.equal(subagentTabs(useAppStore).length, 1);
 
     // The focused tab renders the whole chain, including the run the parent
@@ -327,7 +327,7 @@ test("a parent resume of a stopped subagent shows the resumed run in the tab tha
     assert.match(html, /data-message-id="child-a1"/);
     assert.match(html, /data-message-id="child-a2"/);
     assert.match(html, /Continuing the cache work\./);
-    assert.match(html, /stop-btn/, "the resumed run is live, so the panel offers its own Stop");
+    assert.doesNotMatch(html, /stop-btn/, "a live resumed run still offers no user-side Stop");
 
     // Opening the original card again is the same subagent: still one tab, same
     // identity, same conversation, no duplicate of either prompt.

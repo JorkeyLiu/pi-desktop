@@ -243,16 +243,17 @@ test("a Task row names the delegate it used and opens its transcript", () => {
   assert.match(transcriptSource, /TOOL_RUNNING_KEYS.*delegate: "chat\.toolDelegating"/s);
   assert.match(transcriptSource, /className="tool-row-agent"/);
   assert.match(transcriptSource, /case "delegate":\n\s+return <IconBot/);
-  // The card names the role that ran the child, and only a running delegation
-  // offers the stop handle for it.
+  // The card names the role that ran the child and paints its live mark, but
+  // it carries no user-side stop handle: a child is stopped by the parent
+  // model's `TaskStop`, never from this card.
   assert.match(taskCardSource, /const agentName = delegateAgentName\(message, delegate\)/);
-  // One running flag drives both the inline mark and the stop handle: a call
-  // that is still spawning has neither.
+  // One running flag drives the inline live mark: a call that is still
+  // spawning is neither running nor stoppable.
   assert.match(
     taskCardSource,
     /const running = outcome === "running" && !creating;/,
   );
-  assert.match(taskCardSource, /running=\{running\}/);
+  assert.match(taskCardSource, /data-active=\{running \? "true" : "false"\}/);
 });
 test("a Task card is titled by its task and named by its role", () => {
   // The effective model and reasoning level are still recorded by the runtime
@@ -393,10 +394,10 @@ test("every Task call renders as one accessible card", () => {
     taskCardSource,
     /className=\{`tool-row subagent-task\$\{panelOpen \? " is-panel-open" : ""\}/,
   );
-  // One button per card, and the stop handle is its sibling: no nested button,
-  // and no expanded state on a card that opens a tab rather than a body.
+  // One button per card: a card opens a tab rather than expanding a body, and
+  // the card carries no user-side stop control of its own.
   assert.match(taskCardSource, /<button\s+type="button"\s+className="subagent-task-card"/);
-  assert.match(taskCardSource, /\{delegationId \? \(\s*<SubagentStopButton/);
+  assert.doesNotMatch(taskCardSource, /SubagentStopButton/);
   assert.doesNotMatch(taskCardSource, /aria-expanded/);
   assert.doesNotMatch(taskCardSource, /tool-row-caret/);
   assert.doesNotMatch(taskCardSource, /tool-row-body/);

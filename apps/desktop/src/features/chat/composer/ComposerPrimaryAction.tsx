@@ -32,8 +32,8 @@ export type ComposerSendAction = {
 
 /**
  * The Send half of the action slot, in the composer's round icon-button style.
- * The Stop half stays surface-owned: the subagent panel reuses the shared,
- * deduplicated `SubagentStopButton`.
+ * The Stop half stays surface-owned: it belongs to the main turn, never to a
+ * delegation panel.
  */
 export function ComposerSendButton({
   tooltip,

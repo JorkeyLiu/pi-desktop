@@ -1025,49 +1025,30 @@ core set rather than the on-demand catalog of §7.1:
 - `TaskStop(delegationIds?)` — cancels obsolete work (defaults to all running);
   waits for each abort to settle, then persists `status: "stopped"` with
   `completedAt` on `details.stopped[]`. Stopped delegations read as `stopped`.
-- `TaskSteer(delegationId, message)` — queues one follow-up message into a still-running delegation the parent model started itself (ADR 0337). Agent mode only, parent-model only, current-runtime only, live-only: unknown, settled, stopping, loop-less, delegate-issued, or user-controlled targets fail with a coded tool error and no side effect, and `Task(resume)` stays the settled-chain path. The message reaches the child at its next turn boundary without interrupting its current tool batch; the receipt says `queued` with `delivery: "next_turn"` and `source: "model"`, confirming queueing only, never consumption. The queued row keeps the existing `user` role and steering storage — no migration, no new table — and the provenance rides the receipt, never the persisted row.
-- Direct user intervention — the user can communicate with a child and nothing
-  else. A running child is steered (`agent.steerSubagent`) and a settled chain
-  is continued (`agent.continueSubagent`, no parent `Task(resume)` needed)
-  through the same `Task(resume)` spawn. There is no delivery ownership: no
-  child is ever parent-owned or user-owned, and who sent the text never
-  changes the task nature, the parent-child relation, `TaskList` / `TaskWait`
-  access, result visibility, or accounting. A child is an ordinary child of
-  its session for the whole of its life.
-  A live parent that still expects a chain keeps its normal turn-local
-  report delivery, so parent-originated coordination (`Task(resume)`, wake
-  reports, `TaskWait` convergence) is unchanged. A child that is steered or
-  continued after the parent's turn ended keeps running on its own: it wakes,
-  restarts, or re-prompts no parent, and the next main execution reads its
-  latest status, report and usage through the ordinary subagent interfaces
-  (status, `TaskList`, `TaskWait` by id, delegation history) without a provider
-  request being fired for it. The continued run's host-bound tool calls need no
-  execution identity of their own: `tools.execute` carries the retained
-  `turnId` for transcript attribution only, and the call is admitted, dispatched
-  and cancelled on its own `(sessionId, toolCallId)` identity, so a plugin or
-  MCP tool runs while the retained parent turn is ended without opening, reusing,
-  or impersonating a turn. Cancelling a call stops that call, not the run.
-  The child run opens no parent turn and reserves no durable turn row: it
-  neither blocks nor is blocked by a main prompt, so a user message to main is
-  accepted concurrently with a running child and neither turn cancels or
-  corrupts the other; `AGENT_BUSY` stays reserved for a genuinely running
-  main turn. The one exception is a launch whose stored configuration changed
-  while a child still runs: replacing the runtime would dispose the child, so
-  that launch is refused with `AGENT_BUSY` instead of aborting it quietly. A stale `expectedTurnId` is informational and never selects an
-  owner; only a second concurrent run of the SAME chain is refused as busy. A
-  caller `messageId` dedups retries, and post-restart hydration rebuilds
-  history from the transcript with no parent provider call. The child's own
-  usage stays on its authoritative delegation/task history; a closed parent
-  turn is never charged retroactively.
-  Input provenance is data, not an ownership grant: a continuation the user
-  sent carries `source: "user"` with a `resume` target on its marker row so
-  history reconstruction can attribute it. Legacy persisted `details.delivery`
-  / `details.executionTurnId` fields from older builds remain readable and map
-  to the same ordinary-child semantics; no user data is rewritten or reset.
-  The continuation text is the user's own input: only empty text without images
-  is refused, so any length reaches the resumed run whole; the chain, turn, and
-  run identifiers stay encoded and bounded, and the resumed request itself stays
-  bounded by the model-context seed truncation (ADR 0299 §7).
+- `TaskSteer(delegationId, message)` — queues one follow-up message into a still-running delegation the parent model started itself (ADR 0337). Agent mode only, parent-model only, current-runtime only, live-only: unknown, settled, stopping, loop-less, or delegate-issued targets fail with a coded tool error and no side effect, and `Task(resume)` stays the settled-chain path. The message reaches the child at its next turn boundary without interrupting its current tool batch; the receipt says `queued` with `delivery: "next_turn"` and `source: "model"`, confirming queueing only, never consumption. The queued row keeps the existing `user` role and steering storage — no migration, no new table — and the provenance rides the receipt, never the persisted row.
+- No user-direct child control (ADR 0337) — the desktop surface exposes no IPC
+  that steers, continues, or stops one child, and the subagent transcript tab is
+  read-only. A running delegation is steered with `TaskSteer`, a settled chain
+  is continued with `Task(resume)`, and `TaskStop` cancels it: all three are the
+  parent model's own tool calls, so who controls a child never changes the
+  task nature, the parent-child relation, `TaskList` / `TaskWait` access,
+  result visibility, or accounting. A child is an ordinary child of its
+  session for the whole of its life, and a live parent that still expects a
+  chain keeps its normal turn-local report delivery, so parent-originated
+  coordination (`Task(resume)`, wake reports, `TaskWait` convergence) is
+  unchanged.
+  `Task(resume)` refuses a still-running delegation with
+  `DELEGATION_NOT_RUNNING` and points the model at `TaskSteer`; the
+  session-wide concurrency cap refuses further launches until the parent
+  converges with `TaskWait` or stops them with `TaskStop`. Post-restart
+  hydration rebuilds delegation history from the transcript with no parent
+  provider call, and the child's own usage stays on its authoritative
+  delegation/task history.
+  Legacy provenance written by the retired user-channel continuations
+  (`toolArgs.source: "user"` marker rows, `details.delivery` /
+  `details.executionTurnId`) stays readable and maps to the same
+  ordinary-child semantics; those rows never enter the parent's model
+  context, and no user data is rewritten or reset.
 
 **Restart recovery (`TaskList` / `TaskWait` read surface).** The live registry is
 process state — run handles, completion promises, and the accounting the parent
@@ -1294,17 +1275,17 @@ order, so the newest snapshot is the one that lands, and a snapshot identical to
 the row it would produce appends nothing. No new event type, storage schema, or
 transcript rewrite is required.
 
-**Explicit desktop cancellation.** A running delegate can be stopped from its
-card or detail panel. The session-level `agentStopSubagents` IPC can also stop
-this session's running delegates without naming an id — an explicit
-`delegationIds` list stops only those, and an empty list is refused rather than
-read as "all". There is no session-wide stop-all control in the subagent dock's
-group header; the UI stop surfaces are the card and detail buttons plus the
-parent's own Stop. These paths call the same cancellation routine as `TaskStop`
-without a model round trip. Cancellation is cooperative: the UI shows a pending
-state until termination is confirmed, preserving partial output and existing
-parent Stop semantics. A completed delegate is not relabeled by a late stop
-request.
+**Explicit child cancellation.** Child cancellation belongs to the parent
+model: `TaskStop` stops the running delegations the parent started. Without
+`delegationIds` it stops every running delegate of this session, and an
+explicit list stops only those. The desktop exposes no per-child stop control
+and no `agentStopSubagents` IPC; the subagent card, transcript tab, and dock
+render read-only state. The runtime keeps that routine (`stopSubagents`) as
+the shared kernel behind the tool. Cancellation is cooperative: the tool
+reports a delegate as `stopped` only after termination is confirmed, an
+unresponsive worker stays `running` in `stopPending`, and partial output is
+preserved. The parent's own Stop still aborts the children its turn started,
+and a completed delegate is not relabeled by a late stop request.
 
 **Live settlement.** When a delegate settles, the runtime refreshes its original
 `Task` transcript row with the terminal delegation summary (`status`,
@@ -1490,61 +1471,39 @@ snapshots. The immediate `Task` result and the lifecycle details add
 multi-turn conversation under its latest `Task` card, with no separate
 "resumed" marker.
 
-**Live child steering.** User text steers one running delegate through the
-retained loop handle on its delegation record — never through a second agent
-loop. The text enters only that child's conversation with the child's existing
-tools and permission scope; nested `Task` and `asktool` stay denied because
-steering changes the child's input, never its tool set. The runtime persists an
-attributed user echo (`parentToolCallId` / `agentName`, `steering: true`) into
-the child transcript: the parent's model-context rebuild skips tagged rows, so
-the text never enters the parent context, while chain replay selects those rows
-for a later `Task(resume)`, which sees exactly what the steered run saw. The
-request may carry the live parent turn as an informational guard (a stale
-value never refuses a legitimate steer: the target is the live child, not the
-turn that happened to be current when the user typed); it is refused only when
-the delegate is not running any more, and a delegate that settled first
-continues via `agent.continueSubagent` instead. A settled delegate
-continues directly, seeded from whatever child rows remain or its original task
-brief — no parent prompt and no parent turn reservation. Only an explicit
-parent-model `Task(resume)` reattaches a chain as a new run of the same chain. A
-steered direction in a live run is also part of what a self-handoff rollover
-must preserve: it is replayed verbatim, in order, exactly once, ahead of the
-new handoff summary.
-Steering and continuation text is the user's own input: both entry layers — the
-Electron main handler and the sidecar parser the runtime revalidates with —
-refuse only empty text without an image, so a direction of any length reaches
-the running child or the resumed run whole; the delegation, turn, and chain
-identifiers stay encoded and bounded at 128 characters.
-The renderer exposes one Send composer: while running it steers via
-`agent.steerSubagent`; while settled and
-continuable it continues via `agent.continueSubagent`; there is no second
-parent-resume strategy and the model line is plain display. The Subagents
-settings destination carries the persistent wake defaults.
+**Model child steering.** `TaskSteer` queues one follow-up into one running
+delegate through the retained loop handle on its delegation record — never
+through a second agent loop. The text enters only that child's conversation
+with the child's existing tools and permission scope; nested `Task` and
+`asktool` stay denied because steering changes the child's input, never its
+tool set. The runtime persists an attributed echo (`parentToolCallId` /
+`agentName`, `steering: true`) into the child transcript: the parent's
+model-context rebuild skips tagged rows, so the text never enters the parent
+context, while chain replay selects those rows for a later `Task(resume)`,
+which sees exactly what the steered run saw. A steer is refused only when
+the delegate is not running any more (`DELEGATION_NOT_RUNNING` points the
+model at `Task(resume)`), and a settled delegate continues exactly that way,
+inside the parent's own turn, seeded from whatever child rows remain or from
+its original task brief. A steered direction in a live run is also part of
+what a self-handoff rollover must preserve: it is replayed verbatim, in
+order, exactly once, ahead of the new handoff summary.
 
-**Child image inputs.** A user input to a delegate carries text, one or more
-images, or both; either request's `content` may be empty when an image is
-attached. Electron main resolves every path against the same session roots as
-the parent prompt (session scratch, data `attachments/`, project), confirms the
-bytes are a readable image by their own signature rather than the declared
-name or MIME label, refuses non-images, caps one input at 8 images, 10 MB per
-image, and 30 MB total, and persists each image as a content-addressed
-`attachments/<sha256>` blob. Only those refs enter the transcript and the
-`Task` tool arguments; base64 crosses the sidecar for one turn and is never
-written to a row.
+The subagent transcript tab and dock are read-only views of that conversation
+and history; they no longer offer a composer that steers or continues a child.
+The Subagents settings destination still carries the persistent wake defaults.
 
-The runtime hands the bytes to the child endpoint as image blocks beside the
-text (`initialImages` on the continued run's opening turn, the second
-`steer()` argument while running). The host has already validated them, so no
-capability metadata gates the request: the gateway's `input: ["text"]` catalog
-entry is not trusted, and every runtime chat transport offers image input
-(D664 / ADR 0334) — a provider that cannot read it reports that itself instead
-of the host silently dropping the user's picture. A resumed chain replays its own image inputs:
-the delegate's rows are hydrated from the host blob store through the same
-session roots before seeding, an image-only chain seeds from its first image
-row without a synthesized text brief, and a chain with neither text nor a
-readable image remains the only no-history case. Steering or continuing across
-a steer that no longer targets a live child, or a continuation of a chain that
-is already running, stays refused before any image is claimed.
+**Child image inputs.** No user input reaches a child any more, so no new
+image can: `Task`'s brief is text and `TaskSteer` queues `message` text only.
+Image blocks still reach a child when `Task(resume)` replays rows that legacy
+user continuations persisted. The delegate's rows are hydrated from the host
+blob store through the same session roots before seeding, an image-only chain
+seeds from its first image row without a synthesized text brief, and a chain
+with neither text nor a readable image remains the only no-history case. The
+host validated those bytes when they were first accepted, so no capability
+metadata gates the replay: the gateway's `input: ["text"]` catalog entry is
+not trusted, and every runtime chat transport offers image input (D664 / ADR
+0334), so a provider that cannot read an image reports that itself instead of
+the runtime silently dropping it.
 
 **Model pins.** `model: <provider>/<model>` in the frontmatter is resolved once
 per launch in Electron main, where credentials and the Pi catalog snapshot live, against

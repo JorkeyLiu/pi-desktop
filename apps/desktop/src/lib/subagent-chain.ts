@@ -1,8 +1,5 @@
 import type { UiMessage } from "@pi-desktop/shared";
-import { delegationIdForMessage } from "./subagent-panel";
 import { subagentTranscriptIndex } from "./subagent-index";
-import { isDelegationStartTool } from "./tool-display";
-import { toolResultPayload } from "./tool-presentation";
 
 /**
  * Shared resume-chain resolution for the subagent transcript tab and its
@@ -111,39 +108,4 @@ export function subagentChainSameDelegateIn(
     if (chain.has(callId)) return true;
   }
   return false;
-}
-
-/**
- * Whether the delegation chain names a backend instance: at least one `Task`
- * call of the chain carries a backend-owned `delegationId`.
- *
- * A denied call that never started has no delegation identity, so it is not a
- * child and must not offer a continuation; a tab whose `Task` calls are
- * missing has no chain at all. Either way there is no instance to continue,
- * even though the tab itself is settled.
- */
-export function subagentChainInstantiated(
-  messages: readonly UiMessage[],
-  delegationId: string,
-): boolean {
-  const target = delegationId.trim();
-  if (!target) return false;
-  const chain = subagentTranscriptIndex(messages).chainCallIds(target);
-  if (chain.size === 0) return false;
-  return messages.some((message) => {
-    if (
-      message.role !== "tool" ||
-      !isDelegationStartTool(message.toolName) ||
-      !message.toolCallId ||
-      !chain.has(message.toolCallId)
-    ) {
-      return false;
-    }
-    const payload = toolResultPayload(message);
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      return false;
-    }
-    const id = (payload as { delegationId?: unknown }).delegationId;
-    return typeof id === "string" && id.length > 0;
-  });
 }

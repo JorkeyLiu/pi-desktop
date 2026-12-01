@@ -60,7 +60,6 @@ class FakeSidecar implements RuntimeSidecarLink {
   exit: ((info: { intentional: boolean; code: number | null; signal: NodeJS.Signals | null }) => void) | null = null;
   roots = new Map<string, string | undefined>();
   rejectPrompt = false;
-  rejectContinue: Error | null = null;
   running = false;
   /** Error `agent.compact` answers with; `null` accepts the compaction. */
   compactError: Error | null = null;
@@ -78,15 +77,6 @@ class FakeSidecar implements RuntimeSidecarLink {
         return { supportsVision: false } as T;
       case "agent.steer":
         return { accepted: true, turnId: params.expectedTurnId } as T;
-      case "agent.steerSubagent":
-        return { accepted: true, delegationId: params.delegationId, turnId: params.expectedTurnId } as T;
-      case "agent.continueSubagent":
-        if (this.rejectContinue) throw this.rejectContinue;
-        return {
-          accepted: true,
-          delegationId: "del-2",
-          ...(params.expectedTurnId ? { turnId: params.expectedTurnId } : {}),
-        } as T;
       case "agent.compact":
         this.beforeCompact?.();
         if (this.compactError) throw this.compactError;
@@ -370,151 +360,6 @@ describe("RuntimeService prompt lifecycle", () => {
     expect(await service.steer({ sessionId: "s1", turnId: "turn-1", content: "also", principal: owner })).toEqual({ accepted: true });
     expect(sidecar.calls.at(-1)?.params).toMatchObject({ expectedTurnId: "turn-1", content: "also" });
     expect(await service.steer({ sessionId: "s1", turnId: "turn-9", content: "no", principal: owner })).toEqual({ accepted: false });
-  });
-
-  it("steers a live delegate whatever turn the caller remembers and refuses empty targets", async () => {
-    const { sidecar, service } = build();
-    await service.prompt({ sessionId: "s1", content: "hello", effectivePermissionMode: "ask", principal: owner });
-    await expect(
-      service.steerSubagent({ sessionId: "s1", delegationId: "del-1", turnId: "turn-1", content: "Focus on auth." }),
-    ).resolves.toEqual({ accepted: true });
-    expect(sidecar.calls.at(-1)).toMatchObject({
-      method: "agent.steerSubagent",
-      params: { sessionId: "s1", delegationId: "del-1", expectedTurnId: "turn-1", content: "Focus on auth." },
-    });
-    // A stale remembered turn and a missing turn are informational: the child's
-    // own liveness decides, so the intervention still reaches it.
-    await expect(
-      service.steerSubagent({ sessionId: "s1", delegationId: "del-1", turnId: "turn-9", content: "late" }),
-    ).resolves.toEqual({ accepted: true });
-    expect(sidecar.calls.at(-1)?.params).toMatchObject({ expectedTurnId: "turn-9", content: "late" });
-    await expect(
-      service.steerSubagent({ sessionId: "s1", delegationId: "del-1", content: "later" }),
-    ).resolves.toEqual({ accepted: true });
-    expect((sidecar.calls.at(-1)?.params as Record<string, unknown>).expectedTurnId).toBeUndefined();
-    const before = sidecar.calls.length;
-    await expect(
-      service.steerSubagent({ sessionId: "s1", delegationId: " ", turnId: "turn-1", content: "lost" }),
-    ).resolves.toEqual({ accepted: false, errorCode: "INVALID_ARGUMENT" });
-    // Empty text is invalid here unless an image rides along, and this host
-    // cannot read image files.
-    await expect(
-      service.steerSubagent({ sessionId: "s1", delegationId: "del-1", turnId: "turn-1", content: "  " }),
-    ).resolves.toEqual({ accepted: false, errorCode: "INVALID_ARGUMENT" });
-    await expect(
-      service.steerSubagent({
-        sessionId: "s1",
-        delegationId: "del-1",
-        turnId: "turn-1",
-        content: "",
-        attachments: [
-          { path: "/tmp/shot.png", name: "shot.png", kind: "image" },
-        ],
-      }),
-    ).resolves.toEqual({ accepted: false, errorCode: "UNSUPPORTED" });
-    expect(sidecar.calls.length).toBe(before);
-  });
-
-  it("forwards a continuation under the live turn and treats the remembered turn as informational", async () => {
-    const { sidecar, service } = build();
-    await service.prompt({ sessionId: "s1", content: "hello", effectivePermissionMode: "ask", principal: owner });
-    await expect(
-      service.continueSubagent({ sessionId: "s1", delegationId: "del-1", content: "Go deeper.", expectedTurnId: "turn-1" }),
-    ).resolves.toEqual({ accepted: true, delegationId: "del-2", turnId: "turn-1" });
-    expect(sidecar.calls.at(-1)).toMatchObject({
-      method: "agent.continueSubagent",
-      params: { sessionId: "s1", delegationId: "del-1", expectedTurnId: "turn-1", content: "Go deeper." },
-    });
-    const before = sidecar.calls.length;
-    // The remembered turn is informational: a stale id or none at all reaches
-    // the child, and the runtime decides attachment from its own liveness.
-    await expect(
-      service.continueSubagent({ sessionId: "s1", delegationId: "del-1", content: "Go deeper.", expectedTurnId: "turn-9" }),
-    ).resolves.toEqual({ accepted: true, delegationId: "del-2", turnId: "turn-9" });
-    await expect(
-      service.continueSubagent({ sessionId: "s1", delegationId: "del-1", content: "Go deeper." }),
-    ).resolves.toEqual({ accepted: true, delegationId: "del-2" });
-    expect(sidecar.calls.length).toBeGreaterThan(before);
-    // A host without file access refuses a child image input loudly instead of
-    // continuing with text the user never sent.
-    const beforeImages = sidecar.calls.length;
-    await expect(
-      service.continueSubagent({
-        sessionId: "s1",
-        delegationId: "del-1",
-        content: "",
-        attachments: [
-          { path: "/tmp/shot.png", name: "shot.png", kind: "image" },
-        ],
-      }),
-    ).rejects.toMatchObject({ errorCode: "UNSUPPORTED" });
-    expect(sidecar.calls.length).toBe(beforeImages);
-  });
-
-  it("continues an idle delegate without opening a durable turn", async () => {
-    const { host, sidecar, service } = build();
-    const result = await service.continueSubagent({ sessionId: "s1", delegationId: "del-1", content: "On your own." });
-    expect(result).toEqual({ accepted: true, delegationId: "del-2" });
-    // Independent by lifecycle, not by ownership: no durable turn is begun,
-    // no parent prompt runs, and no main user row is persisted.
-    expect(host.calls.filter((call) => call.method === "session.beginTurn")).toHaveLength(0);
-    expect(sidecar.calls.some((call) => call.method === "agent.prompt")).toBe(false);
-    expect(host.messages.get("s1") ?? []).toHaveLength(0);
-    // The next main prompt is accepted while the child keeps working: the
-    // continuation reserved nothing on the session.
-    const nextTurn = await service.prompt({
-      sessionId: "s1",
-      content: "new main turn",
-      effectivePermissionMode: "ask",
-      principal: owner,
-    });
-    expect(nextTurn.turnId).toBeDefined();
-    // Steering this run is dispatched whatever turn the surface remembers.
-    await expect(
-      service.steerSubagent({ sessionId: "s1", delegationId: "del-2", turnId: "turn-1", content: "Stay on the cache." }),
-    ).resolves.toEqual({ accepted: true });
-    expect(sidecar.calls.at(-1)).toMatchObject({
-      method: "agent.steerSubagent",
-      params: { sessionId: "s1", delegationId: "del-2", expectedTurnId: "turn-1", content: "Stay on the cache." },
-    });
-  });
-
-  it("idle continuation after restart carries launch hydration without a parent prompt", async () => {
-    // Post-restart: a fresh service owns no live turn and the sidecar owns no
-    // live runtime. The continuation must still hydrate from the persisted
-    // transcript/chain with the normal launch preparation — never by running
-    // a parent prompt first.
-    const { host, sidecar, service } = build();
-    const result = await service.continueSubagent({ sessionId: "s1", delegationId: "del-1", content: "After restart." });
-    expect(result).toEqual({ accepted: true, delegationId: "del-2" });
-    const last = sidecar.calls.at(-1);
-    expect(last?.method).toBe("agent.continueSubagent");
-    expect(last?.params).toMatchObject({
-      sessionId: "s1",
-      delegationId: "del-1",
-      content: "After restart.",
-      mode: "agent",
-    });
-    expect((last?.params as Record<string, unknown>).expectedTurnId).toBeUndefined();
-    expect((last?.params as Record<string, unknown>).provider).toMatchObject({ id: "p1", modelId: "m1" });
-    expect((last?.params as Record<string, unknown>).commandShell).toMatchObject({ available: true });
-    // No durable turn began, no parent prompt ran, no main user row persisted.
-    expect(host.calls.filter((call) => call.method === "session.beginTurn")).toHaveLength(0);
-    expect(sidecar.calls.some((call) => call.method === "agent.prompt")).toBe(false);
-    expect(host.messages.get("s1") ?? []).toHaveLength(0);
-  });
-
-  it("surfaces a rejected continuation without closing a turn that never began", async () => {
-    const { host, sidecar, service } = build();
-    sidecar.rejectContinue = Object.assign(new Error("Unknown delegation"), { errorCode: "DELEGATION_NOT_FOUND" });
-    await expect(
-      service.continueSubagent({ sessionId: "s1", delegationId: "missing", content: "Go." }),
-    ).rejects.toMatchObject({ errorCode: "DELEGATION_NOT_FOUND" });
-    expect(host.calls.some((call) => call.method === "session.endTurn")).toBe(false);
-    // The session did not leak busy: a fresh prompt starts normally.
-    await expect(
-      service.prompt({ sessionId: "s1", content: "hello", effectivePermissionMode: "ask", principal: owner }),
-    ).resolves.toMatchObject({ turnId: expect.any(String) });
   });
 
   it("refuses native Pi sessions and attachments the headless runtime cannot serve", async () => {

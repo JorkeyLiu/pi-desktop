@@ -1646,70 +1646,42 @@ not a working claim, is what the reader sees.
   a parent-issued `Task(resume …)` call's id, and the call id a card carries
   before its handle lands are one child, so one child is never two tabs and the
   strip never re-points the tab at the identity just opened. The tab therefore
-  keeps the surface it already mounted, and with it the child's unsent draft,
-  staged images, and scroll position; only a title captured after the tab
-  opened is filled in, and a later prompt of the same chain never renames the
-  work its chain already named. Closing it returns to the previously active
-  tab, if any; `Cmd/Ctrl + J` hides the whole panel. Opening another child's
-  card activates its own tab without changing panel width or the conversation
-  scroll position.
+  keeps the surface it already mounted, and with it its scroll position and
+  history window; only a title captured after the tab opened is filled in, and
+  a later prompt of the same chain never renames the work its chain already
+  named. Closing it returns to the previously active tab, if any;
+  `Cmd/Ctrl + J` hides the whole panel. Opening another child's card activates
+  its own tab without changing panel width or the conversation scroll position.
 - A tab represents its whole resume chain, never a single run of it. The tab
-  resolves the chain's newest run for its transcript, header outcome, Stop, and
-  Send, so a continuation presented in a new card — or resumed by the parent
-  itself — never strands the tab the user already had and needs no second tab.
-  No tab is treated as stale and there is no "continued elsewhere" state; a
-  concurrent send is the backend's serial admission to refuse, not a local
-  guess.
-- A user continuation's prompt is stated once: the turn's own user row carries
-  it, and the seeded child row that repeats the same text is that message, so
-  it never renders a second time. Later steering echoes in the same run are
-  separate user rows.
-- A run the user steered or continued after the parent stopped it is live, not
-  aborted. It is an ordinary child: it occupies no parent turn, so the main
-  session's turn state never reconstructs it as `aborted` and the child's own
-  `Task` snapshot is what the header follows. Settling — completed, stopped, or
-  failed — replaces that snapshot and returns the composer to continue mode with
-  its input enabled, without waiting for a new card. The composer's single
-  action slot stays icon-only Stop for as long as the run is live and its steer
-  path cannot act (a read-only session), so a running delegate is always
-  cancellable instead of showing a disabled Send.
-- Steering a live run needs no turn identity: it targets the live child itself,
-  and the parent's current turn travels only as an informational guard when the
-  parent is live. A reopened tab — or a rebuilt renderer, or a parent turn that
-  ended while the child kept working — therefore keeps its input enabled, its
-  Stop, and its ability to steer the run the chain is actually executing. A tab
-  opened while its `Task` call is still being created follows that same call
-  once the run's identity lands, instead of going blank and requiring a second
-  card.
-- The composer's own text is the draft, and its fate follows the send alone: an
-  accepted steer or continuation clears it because the text is now a row in the
-  transcript, a rejected one keeps it for retry with the failure stated in
-  place, and text typed while a send is in flight is the next message and is
-  never treated as the text that was sent. Switching tab or session, or
-  returning to a tab later, starts from an empty composer. The composer states
-  what it does through its placeholder and its send label; it adds no helper
-  line explaining runs or turns.
-- The tab's composer is the main composer's editor, not a second one: it mounts
-  the same input and shell components, so the editor grows with the draft,
-  keeps the main IME guard — an Enter that confirms an IME candidate never
-  sends, Enter sends only where the keybinding allows, and Shift+Enter inserts
-  a newline — and holds the toolbar with its agent and model selectors plus the
-  single send/stop action inside the shell. Its enlarged surfaces take the work
-  panel's own theme tokens, so a dark panel keeps its elevated tile treatment
-  instead of a hard-coded color, and focusing an ordinary control follows the
-  panel's focus semantics.
-- Images attach the way they do in the main composer: the photo picker and file
-  import entry points, a paste, and one staged reference per file with preview
-  and remove. What gates a pick is the session's attach capability, never the
-  child model's declared vision support, and a picked image is delivered to the
-  endpoint the run uses instead of being dropped locally. A non-image pick and
-  a session that cannot attach each state their own localized reason. An
-  accepted steer or continuation clears exactly the text and attachments it
-  carried; a rejected one keeps both for retry, and anything typed or picked
-  while a send is in flight is the next request and is never swept into the one
-  in flight. Switching tab or session carries neither into another run. The
-  tab's own rows render their attachment images, and copying a message that
-  carries none still yields plain text.
+  resolves the chain's newest run for its transcript and header outcome, and
+  the header follows the child's own `Task` snapshot, so a continuation opened
+  elsewhere — a new card, another tab, or the parent model's own `Task(resume)`
+  — never strands the tab the user already had and needs no second tab. No tab
+  is treated as stale and there is no "continued elsewhere" state.
+- The tab is read-only. Child control belongs to the parent model alone:
+  `Task` starts a child, `TaskSteer` queues a follow-up into a running one,
+  `Task(resume)` continues a settled chain, and `TaskStop` cancels one. No
+  desktop surface steers, continues, or stops a single child, and a tab opened
+  while its `Task` call is still being created follows that same call once the
+  run's identity lands instead of going blank.
+- The tab's footer is a disabled composer: a two-row editor rendered disabled,
+  carrying the localized "subagents are driven by the main agent" reason as its
+  accessible label, placeholder, and title, and below it the chain's model
+  binding — a static bot icon, the model id, `·`, and the reasoning level —
+  stated as plain display with a localized `Model` / `Reasoning level`
+  accessible label. There is no Send, Stop, steer, continue, attach, or error
+  slot, no draft, no staged image, and no sending state; whatever the chain's
+  outcome, the footer reads the same.
+- A prompt is stated once: a `Task` call renders its `task` argument as one
+  user row, and the seeded child row that repeats the same text for a
+  continuation is that message, so it never renders a second time. `TaskSteer`
+  echoes in the same run are separate user rows.
+- The tab still renders the whole conversation: rows a `TaskSteer` echo or a
+  retired direct continuation wrote render as user turns, their attachment
+  images render inline from the transcript refs, and copying a message that
+  carries none still yields plain text. The footer's disabled surfaces take the
+  work panel's own theme tokens, so a dark panel keeps its elevated tile
+  treatment, and focus follows the panel's focus semantics.
 - A session switch or leaving the chat route hides the selection. A stale or
   deleted delegation shows a localized unavailable state and never displays
   another session's rows.
@@ -3196,15 +3168,14 @@ the card and its live activity never create horizontal overflow.
 The card is not a disclosure. It has no caret, no extended body and no
 `aria-expanded`: what it opens is the child's own transcript, and the brief, the
 report and the child's rows live there. The card is one button — the whole tile
-opens that transcript — with the child's Stop control as a sibling of that
-button rather than nested inside it, so stopping the child and reading it are
-two independent actions that neither swallow nor trigger each other.
+opens that transcript — and it carries no stop control: a running child is
+cancelled by the parent model's `TaskStop`, never by a card action.
 
 An accepted steering message creates a new visual reply without ending the
 parent runtime turn. Earlier delegation cards in that running turn keep their
-live status and Stop controls across steering replies and compaction dividers.
-A new ordinary user turn, parent settlement, or history reading ends that live
-projection; terminal Task snapshots still take precedence.
+live status across steering replies and compaction dividers. A new ordinary
+user turn, parent settlement, or history reading ends that live projection;
+terminal Task snapshots still take precedence.
 
 The lifecycle rows (`TaskWait`/`TaskList`/`TaskStop`) stay compact tool rows —
 they are not child cards and must not inflate the delegation count — but they
@@ -3269,7 +3240,7 @@ never summarizes from its own arguments:
 ```text
 [sparkle] Processing · 40s  2 tools                                 [›]
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ [bot] check the store diff     Completed · 32s               [stop] │
+  │ [bot] check the store diff     Completed · 32s                      │
   │ code-reviewer                                                       │
   │ Turns 1 · Tool calls 2 · Context 16.2K · Spent 30.3K                 │
   └─────────────────────────────────────────────────────────────────────┘
@@ -3310,23 +3281,14 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   bubble), and the delegate's thinking, tool, and answer rows under that call
   render with the same message-list language, so a follow-up prompt reads as
   the next user turn.
-- The tab carries one action slot for both states, following the same
-  switching style as the main composer: running with an empty draft shows
-  icon-only Stop; a draft shows the icon Send button; settled shows Send
-  (disabled while the draft is empty). While running the composer steers
-  via `pi-desktop/agent/steerSubagent` without needing a turn identity (the
-  live parent turn rides along only as an informational guard, and the
-  attributed child echo stays in the child context),
-  while settled and continuable it continues directly via
-  `pi-desktop/agent/continueSubagent`, whose next run is seeded from whatever
-  child rows remain or, when none do, from the chain's original task brief
-  alone. Every settled instance stays continuable, so a delegate whose last run
-  settled `stopped` / `aborted` keeps the live composer exactly like a
-  `completed` one; the read-only hint appears only when there is no instance to
-  continue (a `Task` call denied before it spawned, a tab whose `Task` chain can
-  no longer be resolved) or the session itself cannot prompt. There is no second
-  parent-resume strategy and no independent durable child session; the model
-  line is plain display.
+- The tab's footer is a disabled composer, not an action slot: it renders the
+  localized "subagents are driven by the main agent" reason on a disabled
+  two-row editor, with the chain's model binding — bot icon, model id, `·`,
+  reasoning level — stated as plain display beside it. It offers no Send,
+  Stop, continue, or attach action in any state, because a child's conversation
+  is driven by the parent model's own `Task`, `TaskSteer`, `Task(resume)`, and
+  `TaskStop` calls, and no desktop surface steers, continues, or stops one
+  child.
 - Tab labels carry the task title the card states — the chain's original
   description — captured when the tab opened, with a strip-order `#n` suffix
   when the same title occurs more than once. A delegate with no description is
@@ -3561,15 +3523,10 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
 - Outcome prefers the structured `Task` result (`completed`, `truncated`,
   `aborted`, `stopped`, `failed`) and falls back to transport state (`running`,
   `error`, `denied`, `success`).
-- Local Desktop running cards with a delegation handle expose their own icon-only
-  Stop control with a localized accessible name. It is a sibling of the card, so
-  stopping one child is independent of reading it and never opens a model turn or
-  stops the coordinator. Neither the dock nor any group header offers a
-  session-wide stop (§11.3a): a child is stopped from its own card or its own
-  dock row.
-  Pending cancellation disables duplicate submission and reads Stopping; a
-  terminal or still-creating card has no Stop action. Existing output remains
-  readable, including partial output from stopped delegates.
+- Cancellation is model-owned: a running child is stopped by the parent model's
+  `TaskStop`, never by a Desktop control. No card, dock row, tab footer, or
+  group header offers a per-child or session-wide stop (§11.3a); existing
+  output remains readable, including partial output from stopped delegates.
 - A card that appears while the turn is active is visible because its group is
   open; reloaded history keeps the same automatic defaults as any other group. The
   card is not a disclosure, so it has no expansion to restore, and later lifecycle
@@ -3915,8 +3872,8 @@ reasoning-level control.
   is per session and in renderer memory only — it survives live updates and a
   switch back to that session, and it is never persisted to the host.
 - The disclosure owns the dock's whole header and the header carries no
-  session-wide stop: stopping belongs to the row of the child it stops, where
-  the user can see which child it is.
+  session-wide stop: child cancellation is the parent model's `TaskStop`, and
+  the dock offers no stop control at all.
 - The header is its own surface. The expanded rows begin below a deliberate gap,
   so the header's hover fill never touches the first row's tile and their hover
   states always read as two blocks; the list keeps the same inset at its sides
@@ -3928,7 +3885,8 @@ reasoning-level control.
   running it, the child's own localized label-and-value metrics line — turns,
   tool calls, context occupancy, then cumulative spend, the same figures in the
   same order with the same centred `·` separators the transcript card uses
-  (§9.9) — its status with its live duration, and its own per-id Stop control.
+  (§9.9) — its status with its live duration. The row offers no stop control:
+  cancellation is the parent model's `TaskStop`.
   The row holds the same four slots the card holds — turns, tool calls, context
   occupancy, cumulative spend — so a row never changes height or shape as its
   child reports, and the card above for the same child reads the same line. A
@@ -3938,18 +3896,15 @@ reasoning-level control.
   source supplied the occupancy is internal provenance rather than row copy: the
   row states the plain figure with no `(est.)` marker, and the card above for the
   same child states the same one.
-- The row body is itself the open action: the whole row is one native button, so a
-  click anywhere on it — or Enter or Space — opens that child's chain tab in the
-  work panel (§9.9). The per-child Stop control is a sibling of that button rather
-  than nested inside it, so stopping one child and reading it stay independent
-  actions. Hovering that open action — or reaching it with the keyboard — paints
-  the row's own surface across its whole box, the stop control's gap included,
-  while the button inside stays transparent and the stop control keeps its own
-  hover and focus indication, so a row never reads as a button nested inside a
-  button; pointing at or focusing Stop never lights the row. Before the Task
-  handle lands there is no delegation id, so neither action targets the row yet,
-  and opening needs the same local-tools capability the transcript's own card
-  requires.
+- The row body is itself the open action: the whole row is one native button, so
+  a click anywhere on it — or Enter or Space — opens that child's chain tab in
+  the work panel (§9.9). It carries no stop control of its own, so reading that
+  child is the row's only action. Hovering that open action — or reaching it
+  with the keyboard — paints the row's own surface across its whole box while
+  the button inside stays transparent, so a row never reads as a button nested
+  inside a button. Before the Task handle lands there is no delegation id, so
+  the row is not yet actionable, and opening needs the same local-tools
+  capability the transcript's own card requires.
 - A child whose description cannot be resolved falls back to its role and then to
   the localized unnamed label. The dock reads the conversation the transcript
   holds, so it never promises a title that is not in the loaded window.

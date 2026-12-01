@@ -9,21 +9,19 @@ import { repositoryRoot, resolveElectronBinary } from "../../../scripts/e2e/boot
 import { loadStyles } from "./helpers/styles.mjs";
 
 /**
- * A rejected `Task(resume …)` never reaches the dock or the tab's stop path.
+ * A rejected `Task(resume …)` never reaches the dock or the tab.
  *
  * The user path under test: two live delegates (`d1` and a parallel `d2`)
  * are running when the parent model issues `Task(resume d1)` and the runtime
  * rejects it — no new run, no new child rows, `TaskList` still reporting both
  * delegations running. The dock must still list two running children including
- * `d1`, the open `d1` tab must keep its `Running` header with the original
- * prompt rendered once (the rejected brief is never a delivered user row),
- * and stopping the `d1` row must invoke `agentStopSubagents` with `d1` — not
- * the failed request's call id.
+ * `d1`, and the open `d1` tab must keep its `Running` header with the original
+ * prompt rendered once (the rejected brief is never a delivered user row)
+ * above the tab's read-only composer.
  *
  * The harness mounts the real `SubagentDock` and the real
  * `SubagentTranscriptTab` with the real app store in an isolated Electron
- * window. Only `window.piDesktop` (the process boundary) is a stub, so the
- * stop click exercises the production invoke path up to the IPC edge.
+ * window. Only `window.piDesktop` (the process boundary) is a stub.
  */
 const root = repositoryRoot();
 const { build } = createRequire(join(root, "packages/agent-runtime/package.json"))("esbuild");
@@ -59,10 +57,7 @@ window.piDesktop = { platform: "darwin", channels: IPC,
   async invoke(channel, input) {
     calls.push({ channel, input });
     let data = null;
-    if (channel === IPC.invoke.agentStopSubagents) {
-      data = { content: [{ type: "text", text: "stopping" }],
-        details: { stopped: [], stopPending: (input?.delegationIds ?? []).map((id) => ({ delegationId: id, status: "running" })) } };
-    } else if (channel === IPC.invoke.sessionList) {
+    if (channel === IPC.invoke.sessionList) {
       data = { sessions: [{ id: "s1", title: "fixture", projectPath: "/tmp/fixture", createdAt: "2026-05-01T09:00:00.000Z", updatedAt: "2026-05-01T10:00:00.000Z", source: "local" }] };
     } else if (channel === IPC.invoke.sessionGet) {
       data = { session: { id: "s1", title: "fixture", projectPath: "/tmp/fixture", source: "local", messages: sessionMessages } };
@@ -176,8 +171,7 @@ const headerStatus = () => document.querySelector('[data-testid="subagent-panel-
 const dockRows = () => [...document.querySelectorAll(".subagent-dock-list [role=\"listitem\"]")];
 const dockTitles = () => dockRows().map((row) => row.querySelector(".subagent-dock-row-title")?.textContent?.trim() ?? "");
 const userTexts = () => [...(tab()?.querySelectorAll(".message-row.user .message-user-text") ?? [])].map((node) => node.textContent.trim());
-const tabStopButton = () => tab()?.querySelector(".subagent-transcript-composer-controls .stop-btn");
-const stopCalls = () => calls.filter((call) => call.channel === IPC.invoke.agentStopSubagents);
+const footerField = () => tab()?.querySelector('[data-testid="subagent-panel-footer"] textarea');
 
 window.subagentRejectedDockProbe = async (resume) => {
   seed(resume);
@@ -200,24 +194,20 @@ window.subagentRejectedDockProbe = async (resume) => {
   const later = tab()?.textContent ?? "";
   check(later.includes(LATER_ROW), "later child row missing from the tab");
 
-  // Stopping the d1 dock row targets d1, never the failed request's call id.
-  check(tabStopButton(), "tab stop action missing while d1 runs");
+  // Neither the dock row nor the tab offers a user-side stop: the tab is
+  // read-only and the row control no longer exists.
+  check(footerField()?.disabled === true, "tab composer is not the disabled read-only field");
+  check(!tab()?.querySelector(".stop-btn"), "tab still offers a user-side stop");
   const d1Row = dockRows().find((row) =>
     row.querySelector(".subagent-dock-row-title")?.textContent?.includes("Research X"));
   check(d1Row, "d1 dock row missing");
-  const stopButton = d1Row.querySelector(".stop-btn");
-  check(stopButton && !stopButton.disabled, "d1 dock row has no usable stop");
-  flushSync(() => stopButton.click());
-  await until(() => stopCalls().length > 0, "stop click issued no request");
-  const stopInput = stopCalls().at(-1).input;
-  check(JSON.stringify(stopInput?.delegationIds) === JSON.stringify(["d1"]),
-    "stop did not target d1: " + JSON.stringify(stopInput));
+  check(!d1Row.querySelector(".stop-btn"), "dock row still offers a user-side stop");
 
-  return { passed: true, resume, dockTitles: titles, header: headerStatus(), stopInput };
+  return { passed: true, resume, dockTitles: titles, header: headerStatus() };
 };
 `;
 
-test("a rejected Task(resume) keeps both live children in the dock and stop on d1", {
+test("a rejected Task(resume) keeps both live children in the dock with a read-only tab", {
   skip: process.platform === "linux" && !process.env.DISPLAY ? "Electron requires a display" : false,
 }, async () => {
   const temp = await mkdtemp(join(process.env.PI_SCRATCH_DIR ?? tmpdir(), "subagent-rejected-dock-"));
@@ -276,10 +266,10 @@ app.whenReady().then(async () => {
     }
     assert.equal(code, 0, output.slice(-6000));
     // Both resume spellings (delegation id and bare call id) keep the dock at
-    // two entries and route stop to d1. Title membership is asserted inside
-    // the probe; here the passing probe plus the stop target carry the regression.
+    // two entries and the tab read-only. Title membership is asserted inside
+    // the probe; here the passing probe carries the regression.
     assert.match(output, /REJECTED_DOCK_PROBE \{"passed":true,"resume":"d1"/);
-    assert.match(output, /"stopInput":\{"sessionId":"s1","delegationIds":\["d1"\]\}/);
+    assert.match(output, /REJECTED_DOCK_PROBE \{"passed":true,"resume":"tc-orig-1"/);
   } finally {
     await rm(temp, { recursive: true, force: true });
   }

@@ -1,15 +1,13 @@
 import { expandMcpInvocation } from "../composer-mcp";
-import { IPC, ErrorCodes, compactionRecordId, findSkillMentions, isRpcTimeoutError, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AskToolResolution, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
+import { IPC, ErrorCodes, compactionRecordId, findSkillMentions, isRpcTimeoutError, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AskToolResolution, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { expandSlashInvocation, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import {
   assembleTurnPrompt,
   durableUserMessageId,
   preparePromptAttachments,
-  prepareSubagentPromptAttachments,
   promptContentForModel,
   type PreparedPromptAttachment,
-  type PreparedSubagentAttachment,
 } from "../prompt-attachments";
 import { resolveSessionReferences } from "../session-references";
 import { resolveSessionMessageInput, taskFlowCheckpointId } from "@pi-desktop/host-runtime";
@@ -170,29 +168,6 @@ export function registerAgentIpc({
       return fn(...args);
     });
   };
-  /**
-   * The session's project root: one of the roots a child input may name.
-   *
-   * A remote workspace has no local root, so its paths stay confined to the
-   * session scratch and the content-addressed attachments directory.
-   */
-  const childAttachmentProjectPath = async (sessionId: string): Promise<string | undefined> => {
-    if (!host) return undefined;
-    const detail = await host.call<{
-      session?: { projectPath?: string; remoteWorkspace?: unknown };
-    }>("session.get", { id: sessionId, messageLimit: 1 });
-    const session = detail?.session;
-    if (!session || session.remoteWorkspace) return undefined;
-    const projectPath = typeof session.projectPath === "string" ? session.projectPath.trim() : "";
-    return projectPath || undefined;
-  };
-  /** Image blocks for one child dispatch, built from the prepared bytes. */
-  const childInputImages = (prepared: PreparedSubagentAttachment[]) =>
-    prepared.map((attachment) => ({
-      type: "image" as const,
-      data: attachment.data,
-      mimeType: attachment.message.mimeType ?? "image/png",
-    }));
   handle(IPC.invoke.agentSteer, async (req: AgentSteerRequest) => {
     if (!host || !sidecar) throw new Error("backend unavailable");
     if (
@@ -320,161 +295,6 @@ export function registerAgentIpc({
     });
   });
 
-  handle(IPC.invoke.agentSteerSubagent, async (req: AgentSteerSubagentRequest) => {
-    if (!sidecar) throw new Error("sidecar unavailable");
-    rejectNativeAgentOperation(req.sessionId);
-    // An image-only steer is valid: the user attached a picture and wrote
-    // nothing, and the child still has to receive it.
-    const requested = Array.isArray(req?.attachments) ? req.attachments : [];
-    if (
-      !req?.sessionId || typeof req.delegationId !== "string" || !req.delegationId.trim() ||
-      typeof req.content !== "string" ||
-      (!req.content.trim() && requested.length === 0)
-    ) {
-      throw Object.assign(new Error("delegationId and content required"), {
-        errorCode: ErrorCodes.INVALID_ARGUMENT,
-      });
-    }
-    // Only the delegation identifier is structurally bounded. Steer text is
-    // freeform child input: the child's own context window is the real limit,
-    // not an arbitrary transport byte count.
-    if (req.delegationId.length > 128) {
-      throw Object.assign(new Error("steerSubagent payload out of bounds"), {
-        errorCode: ErrorCodes.INVALID_ARGUMENT,
-      });
-    }
-    const expectedTurnId =
-      typeof req.expectedTurnId === "string" && req.expectedTurnId.trim()
-        ? req.expectedTurnId.trim()
-        : undefined;
-    // The child's own liveness is the gate, revalidated by the sidecar after
-    // dispatch. `expectedTurnId` is informational: an ended parent turn must
-    // not block communicating with a child that is still working.
-    // Resolve the child's own images against the session roots. This host does
-    // not ask what the child model's capability metadata claims: every image is
-    // inlined for the child endpoint, and a refusal is a provider error rather
-    // than a silent text-only steer.
-    const prepared = await prepareSubagentPromptAttachments(
-      dataDir,
-      req.sessionId,
-      await childAttachmentProjectPath(req.sessionId),
-      requested,
-      req.content,
-    );
-    // The file IO above awaited: the sidecar still revalidates the live child
-    // before steering, so a run that settled meanwhile is refused there.
-    // The echo row keeps refs only; the base64 travels in `images` for this
-    // dispatch and never reaches the transcript or a log line.
-    return sidecar.call<AgentSteerSubagentResponse>("agent.steerSubagent", {
-      sessionId: req.sessionId,
-      delegationId: req.delegationId.trim(),
-      ...(expectedTurnId ? { expectedTurnId } : {}),
-      content: req.content,
-      ...(prepared.length
-        ? {
-            images: childInputImages(prepared),
-            attachments: prepared.map((attachment) => attachment.message),
-          }
-        : {}),
-      ...(typeof req.messageId === "string" && req.messageId.trim() ? { messageId: req.messageId.trim() } : {}),
-    });
-  });
-
-  handle(IPC.invoke.agentContinueSubagent, async (req: AgentContinueSubagentRequest) => {
-    if (!sidecar) throw new Error("sidecar unavailable");
-    rejectNativeAgentOperation(req.sessionId);
-    const delegationId = typeof req.delegationId === "string" ? req.delegationId.trim() : "";
-    const content = typeof req.content === "string" ? req.content : "";
-    const expectedTurnId = typeof req.expectedTurnId === "string" && req.expectedTurnId.trim()
-      ? req.expectedTurnId.trim()
-      : undefined;
-    const requested = Array.isArray(req?.attachments) ? req.attachments : [];
-    const messageId = typeof req.messageId === "string" && req.messageId.trim()
-      ? req.messageId.trim()
-      : undefined;
-    // An image-only continuation is valid; requiring text would drop the user's
-    // picture instead of continuing the chain from it.
-    if (!req?.sessionId || !delegationId || (!content.trim() && requested.length === 0)) {
-      throw Object.assign(new Error("delegationId and content required"), {
-        errorCode: ErrorCodes.INVALID_ARGUMENT,
-      });
-    }
-    if (delegationId.length > 128 || (expectedTurnId && expectedTurnId.length > 128)) {
-      throw Object.assign(new Error("continueSubagent payload out of bounds"), {
-        errorCode: ErrorCodes.INVALID_ARGUMENT,
-      });
-    }
-    // Resolve the continuation's own images against the session roots before
-    // any turn accounting: an input this host cannot deliver is refused here
-    // rather than turned into a text-only continuation. The child endpoint is
-    // the authority on what it accepts, never the model's capability label.
-    const prepared = await prepareSubagentPromptAttachments(
-      dataDir,
-      req.sessionId,
-      await childAttachmentProjectPath(req.sessionId),
-      requested,
-      content,
-    );
-    // Refs for the echoed child row, bytes for this dispatch only.
-    const childImages = prepared.length
-      ? {
-          images: childInputImages(prepared),
-          attachments: prepared.map((attachment) => attachment.message),
-        }
-      : {};
-    // Serial admission with prompts, but no durable turn is opened: between
-    // parent turns the child is an ordinary independent run, so the user's
-    // followup never makes the next main prompt busy.
-    const releaseSessionOperation = await acquireSessionOperation(req.sessionId);
-    try {
-      const active = activeTurns.get(req.sessionId);
-      if (active) {
-        // A live parent turn: the sidecar decides from the child's own spawn
-        // whether the run reports back to it. `expectedTurnId` is
-        // informational — a stale one never rejects the user's intervention.
-        return await sidecar.call<AgentContinueSubagentResponse>("agent.continueSubagent", {
-          sessionId: req.sessionId,
-          delegationId,
-          ...(expectedTurnId ? { expectedTurnId } : {}),
-          content,
-          ...childImages,
-          ...(messageId ? { messageId } : {}),
-        });
-      }
-      if (!host) throw new Error("host unavailable");
-      // Idle path: carry the normal launch preparation so a restarted sidecar
-      // can hydrate an idle runtime from the persisted transcript/chain. No
-      // parent prompt and no parent turn run here; the payload only binds the
-      // same model, permissions and workspace the next prompt would use.
-      const settings = await host.call<any>("settings.get");
-      const detail = await host.call<{ session?: any }>("session.get", {
-        id: req.sessionId,
-        messageLimit: 1,
-      });
-      if (!detail.session) {
-        throw Object.assign(new Error("Session not found"), {
-          errorCode: ErrorCodes.NOT_FOUND,
-        });
-      }
-      const launch = await resolveAgentRuntimeLaunch(
-        req.sessionId,
-        detail.session,
-        settings,
-      );
-      sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
-      return await sidecar.call<AgentContinueSubagentResponse>("agent.continueSubagent", {
-        ...launch.sidecarParams,
-        sessionId: req.sessionId,
-        delegationId,
-        ...(expectedTurnId ? { expectedTurnId } : {}),
-        content,
-        ...childImages,
-        ...(messageId ? { messageId } : {}),
-      });
-    } finally {
-      releaseSessionOperation();
-    }
-  });
 
   handle(IPC.invoke.agentPrompt, async (req: AgentPromptRequest) => {
     if (!sidecar) throw new Error("sidecar unavailable");
@@ -1017,18 +837,6 @@ export function registerAgentIpc({
     } finally {
       releaseSessionOperation?.();
     }
-  });
-
-  handle(IPC.invoke.agentStopSubagents, async (req: AgentStopSubagentsRequest) => {
-    if (!req || typeof req.sessionId !== "string" || !req.sessionId.trim() ||
-      (req.delegationIds !== undefined && (!Array.isArray(req.delegationIds) ||
-        req.delegationIds.length === 0 || req.delegationIds.length > 100 ||
-        req.delegationIds.some(id => typeof id !== "string" || !id.trim())))) {
-      throw new Error("Invalid subagent stop request");
-    }
-    rejectNativeAgentOperation(req.sessionId);
-    if (!sidecar) throw new Error("sidecar unavailable");
-    return sidecar.call("agent.stopSubagents", req);
   });
 
   handle(IPC.invoke.agentStop, async (req: AgentStopRequest) => {

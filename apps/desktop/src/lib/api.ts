@@ -13,22 +13,16 @@ import type {
   AgentCompactResponse,
   AgentRebuildContextRequest,
   AgentRebuildContextResponse,
-  AgentContinueSubagentRequest,
-  AgentContinueSubagentResponse,
-  AgentPromptRequest,
-  AgentSteerRequest,
-  AgentSteerSubagentRequest,
-  AgentSteerSubagentResponse,
   UiMessage,
   MessageRevisionSummary,
+  AgentPromptRequest,
   AgentPromptResponse,
+  AgentSteerRequest,
   SpeechStatus,
   SpeechSynthesizeRequest,
   SpeechSynthesizeResult,
   SpeechTranscribeRequest,
   AgentStopResponse,
-  AgentStopSubagentsRequest,
-  AgentStopSubagentsResponse,
   AgentQueueChangedEvent,
   AgentQueuePushRequest,
   QueuedTurnSummary,
@@ -367,12 +361,6 @@ export type CreateSessionInput = Partial<SessionSummary> & {
   /** Run the session in its own git worktree (ADR 0329). */
   isolated?: boolean;
 };
-
-/**
- * Renderer view of the backend continue contract. The shared package owns
- * the protocol (`AgentContinueSubagentRequest/Response`); this import only
- * re-uses it so the renderer never duplicates the file it does not own.
- */
 
 function normalizeSession(session: SessionSummary): SessionSummary {
   const raw = session as SessionSummary & { mode?: unknown };
@@ -1037,26 +1025,6 @@ export const api = {
     invoke<{ messages: UiMessage[] }>(IPC.invoke.sessionActivateRevision, input),
   steer: (req: AgentSteerRequest) =>
     invoke<AgentPromptResponse>(IPC.invoke.agentSteer, req),
-  steerSubagent: (req: AgentSteerSubagentRequest) =>
-    invoke<AgentSteerSubagentResponse>(IPC.invoke.agentSteerSubagent, req),
-  /**
-   * Continue a settled delegate directly.
-   *
-   * Every settled instance is continuable, whatever its last outcome: the next
-   * run is seeded from the child rows that remain, or from the chain's original
-   * task brief alone when none do, so the original task plus the caller's new
-   * text is always enough to start. `stopped` / `aborted` sources continue like
-   * `completed` ones; only a chain that can no longer be resolved is refused.
-   *
-   * Backend contract (host-owned): `{ sessionId, delegationId, content,
-   * messageId?, expectedTurnId? }` -> `{ accepted: true, delegationId: new,
-   * turnId? }`. The continued run is an ordinary child of the session: the
-   * caller's text reaches the child either way, and report routing never
-   * depends on who sent it. `expectedTurnId` is informational. The channel
-   * resolves from the shared IPC table, which owns the literal.
-   */
-  continueSubagent: (req: AgentContinueSubagentRequest) =>
-    invoke<AgentContinueSubagentResponse>(IPC.invoke.agentContinueSubagent, req),
   prompt: (req: AgentPromptRequest) =>
     invoke<AgentPromptResponse>(IPC.invoke.agentPrompt, req),
   speechStatus: () => invoke<SpeechStatus>(IPC.invoke.speechGetStatus),
@@ -1075,8 +1043,6 @@ export const api = {
     invoke<AgentRebuildContextResponse>(IPC.invoke.agentRebuildContext, req),
   abort: (sessionId: string) =>
     invoke(IPC.invoke.agentAbort, { sessionId }),
-  stopSubagents: (req: AgentStopSubagentsRequest) =>
-    invoke<AgentStopSubagentsResponse>(IPC.invoke.agentStopSubagents, req),
   stop: (sessionId: string, turnId?: string) =>
     invoke<AgentStopResponse>(IPC.invoke.agentStop, { sessionId, ...(turnId ? { turnId } : {}) }),
   queuePrompt: (req: AgentQueuePushRequest) =>

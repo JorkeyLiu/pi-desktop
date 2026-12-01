@@ -963,9 +963,12 @@ The minimum selection is:
 - Plan UI behavior: `pnpm test:e2e:plan` and `pnpm test:e2e:plan-ui`.
 - Host supervision, crash recovery, or restart behavior: `pnpm test:e2e` and
   `pnpm test:e2e:supervision`.
-- Subagent lifecycle: `pnpm test:e2e:subagent-lifecycle` (program-wait, steer,
-  and continuation phases over real host-core/sidecar/Main), plus `pnpm test:e2e`
-  and `pnpm test:e2e:subagents`.
+- Subagent lifecycle: `pnpm test:e2e`, `pnpm test:e2e:subagents`, and
+  `node scripts/e2e-subagent-parent-error.mjs` for the parent-abort cascade
+  over real host-core/sidecar/Main; the program-wait, steer and continuation
+  phases are covered at the runtime level by
+  `packages/agent-runtime/src/runtime.test.ts` and
+  `packages/agent-runtime/src/subagent-steer.test.ts`.
 - Subagent execution settings (parent wake-up and self-handoff cards, k-token
   fields, trigger labels and units): `node --test
   apps/desktop/test/subagent-wake-kind-user-path.test.mjs
@@ -8777,160 +8780,133 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   Existing host permission tests keep Write/Edit denied regardless of grants or
   permission mode. No paid provider or user Desktop profile is used.
 
-#### E2E-1175: A stopped subagent's tab keeps following the continued chain
+#### E2E-1175: A resumed chain keeps one read-only tab for the child
 
-- **Preconditions**: Local Agent session whose `Task` delegation ran and was
-  stopped from the main chat, leaving the delegation tab open on the stopped
-  run. No provider, paid API, or user desktop instance is used: the fixture
-  mounts the production `SubagentTranscriptTab` and the real app store in an
-  isolated Electron window and drives the host event contract
+- **Preconditions**: Local Agent session whose `Task` delegation ran, with its
+  delegation tab open. No provider, paid API, or user desktop instance is used:
+  the fixture mounts the production `SubagentTranscriptTab` and the real app
+  store in an isolated Electron window and drives the host event contract
   (`IPC.event.agentMessage`) at the preload boundary.
 - **Steps**:
-  1. Type one follow-up in the stopped delegation's tab and send it.
-  2. Deliver the continuation emissions the runtime produces for a detached
-     run: the `Task` marker pair, the child follow-up row, then four delegate
-     tool calls — each as its own `tool_start`/`tool_end`, the persisted tool
-     row replay, and a whole-`Task`-row progress snapshot.
-  3. Between the tool calls, keep a draft in the composer and assert the panel
-     element, the draft, the header state and the run identity never change.
-  4. Close and reopen the tab while the run is live (a real unmount/remount of
-     the production component) with no parent turn id in store state: the
-     header still reads the live run, the input stays enabled, Stop stays
-     available, and a steer typed after the reopen reaches the same delegation
-     with no owner turn to name (the tab targets the live child).
-  5. Open a tab on a `Task` call that is still being created (no result yet),
-     then deliver its result: the same tab keeps its prompt, adopts the run's
-     identity without being rebuilt, and stays stoppable and continuable.
-  6. Click Stop, then deliver the settled `Task` snapshot and the child's own
-     terminal event; then send a second follow-up from the same tab.
-  7. With a draft typed and an image staged in the panel's composer, let the
-     parent model resume the stopped delegation itself (a `Task(resume …)` call
-     whose own handle is a new delegation id), then click that new card and
-     then the original card: the strip keeps one tab for the child, focused,
-     the mounted panel element is unchanged, the draft and the staged image
-     survive, and that tab renders the resumed run.
-  8. While the original delegation is still running, deliver a rejected parent
-    `Task(resume …)` for it (`error`, no delegation handle, no child rows, and
-    the `TaskList` still reporting the original delegation running): the open
-    tab stays on the original run with its prompt rendered once, the rejected
-    brief never renders as a delivered user prompt, and the header keeps reading
-    `Running`.
-- **Expected**: The follow-up renders exactly once (the run's own user row, not
-  the `Task` marker's task argument plus the child echo). The tab keeps
-  following the chain-latest run through the same tab element — no rebuild, no
-  state flip between running and settled, no identity change, no lost draft.
-  The live continued run reads `Running` and states no ownership label, keeps
-  its input usable, and offers Stop when the draft is empty; Stop names the
-  current run's delegation id. A rejected resume changes none of this: the tab
-  keeps the original delegation's prompt and rows, renders no turn for the
-  failed request, and stays `Running`. The main session was never busy with the child:
-  it carries no running flag or turn identity of the child, and a main prompt
-  is admitted meanwhile. After the settle the composer returns to continue
-  mode and the same tab continues the chain again with no new card. A run that
-  completes on its own is reported `Completed` by the same path.
-- **Automation**: `apps/desktop/test/subagent-stop-resume-user-path.test.mjs`
-  (`node --test`) with the production tab, store, i18n catalogs and stylesheet;
-  `apps/desktop/test/subagent-panel-chain-identity.test.mjs` drives the same
-  production tab and store through a parent-issued resume and the original
-  card's reopen, asserting one focused tab for the child and the resumed run
-  rendered in it;
-  `apps/desktop/test/subagent-rejected-resume.test.mjs` (`node --test`) covers
-  the rejected-resume chain rule at the index/transcript level for both resume
-  shapes, and `apps/desktop/test/subagent-rejected-resume-tab.test.mjs`
+  1. Deliver a parent-issued `Task(resume …)` call whose own handle is a new
+     delegation id, plus the child rows it produced.
+  2. Click that new card and then the original card: the strip keeps one tab
+     for the child, focused, and the mounted panel element is unchanged.
+  3. Open a tab on a `Task` call that is still being created (no result yet),
+     then deliver its result: the same tab keeps its prompt and adopts the
+     run's identity without being rebuilt.
+  4. While the original delegation is still running, deliver a rejected parent
+     `Task(resume …)` for it (`error`, no delegation handle, no child rows, and
+     the `TaskList` still reporting the original delegation running).
+  5. Read the tab's footer for a live run, a settled run, and the rejected
+     resume, and assert the tab calls no subagent IPC.
+- **Expected**: The tab keeps following the chain-latest run through the same
+  element — no rebuild, no identity change — and a rejected resume changes
+  none of it: the tab keeps the original delegation's prompt and rows, renders
+  no turn for the failed request, and stays `Running`. In every state the
+  footer is one disabled two-row editor labelled with the localized read-only
+  reason, with the chain's model binding as plain display below it; there is no
+  Send, Stop, attach, draft, or error control, and it holds no child-control
+  channel at all: the retired `agent/steerSubagent`, `agent/continueSubagent`
+  and `agent/stopSubagents` requests are absent from the protocol and the
+  renderer API, so a click has nothing to send.
+- **Automation**: `apps/desktop/test/subagent-panel-chain-identity.test.mjs`
+  drives the production tab and store through a parent-issued resume and the
+  original card's reopen, asserting one focused tab for the child and the
+  resumed run rendered in it; `apps/desktop/test/subagent-rejected-resume.test.mjs`
+  covers the rejected-resume chain rule at index/transcript level for both
+  resume shapes; `apps/desktop/test/subagent-rejected-resume-tab.test.mjs`
   renders the production `SubagentTranscriptTab` over that fixture, asserting
-  the open tab stays on the running delegation; `apps/desktop/test/subagent-rejected-resume-dock.test.mjs`
-  (isolated Electron, `PI_ELECTRON_BINARY` may reference an existing binary) mounts the
-  production dock and tab over a two-live-run fixture with a rejected resume, asserting
-  two dock entries and a `d1`-targeted stop click;
-  `pnpm test:e2e:subagent-lifecycle` asserts the same identity end to end (phase
-  3 reads the persisted user-origin marker's `source: "user"` plus `resume`,
-  phase 5 covers stop, then direct continuation as an ordinary child run).
+  the open tab stays on the running delegation;
+  `apps/desktop/test/subagent-rejected-resume-dock.test.mjs` (isolated
+  Electron, `PI_ELECTRON_BINARY` may reference an existing binary) mounts the
+  production dock and tab over a two-live-run fixture with a rejected resume,
+  asserting two dock entries and a `d1`-targeted open.
+  `apps/desktop/test/subagent-tab-interactions.test.mjs`,
+  `apps/desktop/test/subagent-panel.test.mjs`, and
+  `apps/desktop/test/subagent-direct-control-surface.test.mjs` pin the
+  read-only footer (disabled editor, localized reason, static model binding,
+  no send/stop symbols, no subagent IPC call).
 - **Specs linked**: `04-ux/08-component-spec.md` (delegation tab),
   `04-ux/09-interaction-patterns.md` (work panel tabs),
-  `03-runtime/02-agent-runtime.md` §5f (direct continuation).
+  `03-runtime/02-agent-runtime.md` (model child steering and `Task(resume)`).
 - **Acceptance**: Quality
 - **Milestone**: M6
 - **Status**: Automated
 
-#### E2E-1176: A continued delegation never appends cards to the main chat
+#### E2E-1176: A parent resume never appends cards to the main chat
+> Replaced: the user-typed continuation path was the original subject and has
+> been removed; the parent model's own `Task(resume)` is the only continuation
+> shape left to assert.
 
 - **Preconditions**: Local Agent session whose `Task` delegation ran and was
-  stopped from the main chat, then continued twice from that delegation's own
-  tab. No provider, paid API, or user desktop instance is used: the fixture
-  mounts the production main-chat transcript component and the real app store
-  in an isolated Electron window and drives the host event contract
-  (`IPC.event.agentMessage`) at the preload boundary.
+  stopped from the main chat, then resumed once by the parent model with a
+  `Task(resume …)` call whose own handle is a new delegation id. No provider,
+  paid API, or user desktop instance is used: the fixture mounts the production
+  main-chat transcript component and the real app store in an isolated Electron
+  window and drives the host event contract (`IPC.event.agentMessage`) at the
+  preload boundary.
 - **Steps**:
   1. Mount the main-chat transcript over the persisted conversation: one
      dispatch card, stopped, with the reply that reported the stop.
-  2. Deliver the continuation emissions the runtime produces for a direct
-     continuation typed in the delegation's tab — the `Task` marker pair
-     (`source: "user"` with a `resume` target) and the child user row — then a
-     second continuation after its terminal snapshot.
-  3. After each continuation, assert the card count, the card's own outcome and
-     runtime, the assistant-turn count, the activity-group count and the tool
-     count of the process line.
+  2. Deliver the emissions the runtime produces for a parent `Task(resume …)` —
+     the marker pair and the child user row — then the run's terminal snapshot.
+  3. Assert the card count, the card's own outcome and runtime, the
+     assistant-turn count, the activity-group count and the tool count of the
+     process line.
   4. Read the session messages and the chain back from the store.
   5. Click the dispatch card.
 - **Expected**: The conversation holds exactly the one card the work was
-  dispatched from, still stating the state its own run ended in; a continuation
-  adds no card, no activity group, no assistant turn, no empty group and no
-  inflated tool count. Both marker rows remain in the session messages, the
-  chain still reports its newest run, and the dispatch card opens that newest
-  run's tab.
-- **Automation**: `apps/desktop/test/subagent-main-chat-user-path.test.mjs`
-  (isolated Electron) and
-  `apps/desktop/test/subagent-main-chat-continuation.test.mjs` (projection: one
-  card, no extra turn, an explicit parent `Task(resume)` keeps its card, raw
-  messages and chain unchanged).
+  dispatched from, still stating the state its own run ended in; the resume adds
+  no card, no activity group, no assistant turn, no empty group and no inflated
+  tool count. Both marker rows remain in the session messages, the chain still
+  reports its newest run, and the dispatch card opens that newest run's tab.
+- **Automation**: No dedicated projection test remains — the user-typed
+  continuation tests were retired with the path. The same projection is
+  exercised indirectly by `apps/desktop/test/subagent-panel-chain-identity.test.mjs`
+  (one tab, newest run) and by the runtime `Task(resume)` suites in
+  `packages/agent-runtime/src/subagent-resume*.test.ts`.
 - **Specs linked**: `04-ux/08-component-spec.md` §9.9 (delegation cards),
   `04-ux/09-interaction-patterns.md` (work panel tabs).
 - **Acceptance**: Quality
 - **Milestone**: M6
-- **Status**: Automated
+- **Status**: Draft — projection unasserted in isolation after the
+  user-continuation tests were retired (remaining risk: a regression that adds
+  a card per parent resume would not fail a test).
 
-#### E2E-1177: A delegation's composer attaches images and follows the main IME rules
+#### E2E-1177: The delegation tab renders historical child images and no composer
 
-- **Preconditions**: Local Agent session with a continuable delegation tab open, plus
-  a live run for the steer case. No provider, paid API, or user desktop instance is
-  used: the fixture mounts the production `SubagentTranscriptTab`, its shared
-  composer input and shell, the real app store and the stylesheet in an isolated
-  Electron window.
+- **Preconditions**: Local Agent session whose delegation chain carries a
+  persisted child row with an image attachment ref (a row a legacy user
+  continuation wrote before the direct path was removed), and whose tab is
+  open. No provider, paid API, or user desktop instance is used: the fixture
+  mounts the production `SubagentTranscriptTab`, the real app store and the
+  stylesheet in an isolated Electron window.
 - **Steps**:
-  1. Stage an image through the picker and through a paste, preview each staged
-     reference, remove one, and assert the editor keeps its text and its focus.
-  2. Grant the session the attach capability while the child model declares no
-     vision support, then send an image-only steer.
-  3. Continue a settled delegation with an image-only request.
-  4. Type text and pick another image while a send is in flight.
-  5. Compose with an IME active: Enter that confirms a candidate, Enter with a
-     plain draft, and Shift+Enter.
-- **Expected**: The pick is gated by the session's attach capability alone — an
-  image is never refused locally because of the model's declared vision support,
-  and an accepted request carries it. The accepted steer or continuation clears
-  exactly the text and attachments it carried; a rejected send keeps both for
-  retry. Text and images entered during an in-flight send are the next request
-  and are never swept into the one in flight, and a tab or session switch carries
-  neither. An Enter that confirms an IME candidate never sends, Enter sends only
-  where the keybinding allows, and Shift+Enter inserts a newline. The tab's own
-  rows render their attachment images, and copying a message without images
-  still yields plain text.
-- **Automation**: `apps/desktop/test/subagent-image-attachments-user-path.test.mjs`
-  (five probes: staged pick/paste with preview and remove, image-only steer,
-  image continuation, transcript images, composer surface with autosize, shell
-  toolbar and IME). The same IME rules are asserted for the shared editor in
-  `apps/desktop/test/subagent-stop-resume-user-path.test.mjs`, and
-  `scripts/e2e-composer-ime-stack.mjs` exercises the main composer's IME stack in
-  a live window. The same images are proven off the wire by
-  `pnpm test:e2e:subagent-lifecycle` phase 7: the production
-  `agentSteerSubagent` and `agentContinueSubagent` handlers run against the real
-  sidecar and a local provider fixture whose child model declares text-only
-  input, and both an image-only steer and an image-only continuation reach the
-  child provider request while the transcript row keeps a content-addressed ref
-  (never the bytes) and a continuation naming an ended turn is refused before
-  any provider work.
-- **Specs linked**: `04-ux/08-component-spec.md` (delegation tab composer),
-  `04-ux/09-interaction-patterns.md` (work panel tabs).
+  1. Mount the tab over the persisted rows and assert the user row renders its
+     image from the content-addressed ref.
+  2. Assert the footer: one disabled editor carrying the localized read-only
+     reason, the static model line, and no send, stop, attach, or staged-image
+     control.
+  3. Copy a text-only message and assert plain text.
+  4. Assert the tab mounts no composer input, shell, or pending/permission
+     surface.
+- **Expected**: Historical child image rows keep rendering from their refs and
+  keep their attribution; no new attachment can be staged from the desktop and
+  none is delivered by a desktop send, because the surface has no input path
+  left: image input now reaches a child only when `Task(resume)` replays
+  persisted rows.
+- **Automation**: `apps/desktop/test/subagent-transcript-turns.test.mjs`
+  (historical continuation seeds and image-only rows in the transcript
+  projection), `apps/desktop/test/subagent-panel.test.mjs` and
+  `apps/desktop/test/subagent-tab-interactions.test.mjs` (read-only footer and
+  no subagent IPC call), `apps/desktop/test/subagent-direct-control-surface.test.mjs`
+  (the desktop surface cannot steer, continue, or stop a child), and
+  `packages/agent-runtime/src/subagent-image-input.test.ts` (a resumed chain
+  still replays its persisted image rows to the child endpoint).
+- **Specs linked**: `04-ux/08-component-spec.md` (delegation tab),
+  `04-ux/09-interaction-patterns.md` (work panel tabs),
+  `03-runtime/02-agent-runtime.md` (child image inputs).
 - **Acceptance**: Quality
 - **Milestone**: M6
 - **Status**: Automated
@@ -8940,23 +8916,25 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Preconditions**: No provider, paid API, or user desktop instance is used. The
   fixture mounts the production `SubagentTranscriptTab` inside the work panel's
   own `.work-panel-body`/`.work-panel-tabpane` shape, with the real app store,
-  i18n, shared composer and the built application stylesheet in an isolated
-  Electron window; the transcript overflows its pane.
+  i18n, the tab's read-only footer and the built application stylesheet in an
+  isolated Electron window; the transcript overflows its pane.
 - **Steps**:
   1. Scroll the pane up with a real wheel gesture and measure the control's
      rect against the transcript viewport, the composer's top edge and the
      pane's horizontal centre.
-  2. Grow the composer with a multi-line draft, then stage an image through the
-     production paste path, measuring after each step.
+  2. Confirm the footer is the fixed read-only composer (two disabled rows, the
+     localized reason, the chain's static model binding) and measure again: a
+     keystroke and a paste attempt change neither its height nor the control.
   3. Change the panel width (340px ↔ 620px) and measure again.
   4. Click the control; then append a new row after it.
 - **Expected**: The control appears only after the upward gesture, floats
   horizontally centred a fixed ~8px above the transcript viewport's bottom edge
-  — the composer's own top edge — and never overlaps the composer at any
-  composer height (empty draft, multi-line draft, staged image) or panel width,
-  with no composer height measured or guessed. The pane keeps exactly one
-  follow scroll owner and the control never scrolls with the content. Clicking
-  it reaches the newest row and hides it, and a following new row stays in view.
+  — the footer's own top edge — and never overlaps the footer at either panel
+  width, with no composer height measured or guessed. Because the footer cannot
+  grow, no draft or staged image can move the control, and the pane keeps
+  exactly one follow scroll owner, with the control never scrolling with the
+  content. Clicking it reaches the newest row and hides it, and a following new
+  row stays in view.
 - **Automation**: `node scripts/e2e-subagent-transcript-jump.mjs` (isolated
   Electron renderer; the same assertions run against a pre-fix tree via
   `PI_SUBAGENT_JUMP_ROOT` and report the overlap as failures). Static contract:
@@ -9584,20 +9562,17 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      delegate rows, `user: follow-up prompt`, delegate rows — the same
      message-list language as the main transcript (user bubbles, tool rows,
      thinking rows, markdown answers).
-    5. Verify the foot carries one Send composer: a live delegate steers
-       text-only (`steerSubagent` with the owning turn) and a settled
-       continuable delegate continues directly (`continueSubagent`, seeded from
-       the rows that remain or the original brief) — including a delegate whose
-       last run settled `stopped` or `aborted`; only a tab with no continuable
-       child instance (a `Task` call denied before spawn, or an unresolvable
-       chain) keeps the disabled read-only hint, in every supported locale.
-       The running composer follows the same single-slot switching as the main
-       composer — running with an empty draft shows icon-only Stop, a draft
-       shows the Send button — except that a live delegate whose steer path
-       cannot act keeps icon-only Stop instead of a disabled Send.
-  6. Both tabs show the same chain-latest run and stay operable: neither is
-     marked stale, and a follow-up sent from the first tab continues the chain
-     without opening another card.
+  5. Read the foot of each tab. Verify it is one disabled two-row editor
+     labelled with the localized read-only reason, with the chain's model
+     binding as plain display (bot icon, model id, reasoning level) and no
+     Send, Stop, attach, or error control. Type into the editor and verify
+     nothing changes: no draft, no height change, no IPC request.
+  6. Verify both tabs show the same chain-latest run and stay operable:
+     neither is marked stale, the chain keeps exactly one continuation card in
+     the main chat, and reopening or closing a tab never adds a card of its
+     own. Steering a running child and continuing a settled one belong to the
+     parent model's own `TaskSteer` and `Task(resume)` calls, not to this
+     surface.
   7. Wait for the failed delegate to settle, open its tab, and verify the
      ended tab persists until manually closed.
   8. Switch to another session and back. Verify the tabs are restored per
@@ -9606,9 +9581,11 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   closable tabs whose labels are the chain's original task description with a
   strip-order `#n` suffix when it repeats; the tab body is the
   delegation's user/assistant message stream with follow-up prompts as user
-  turns; one Send composer serves both states (live steer, settled direct
-  `continueSubagent`; never an independent child session and no second
-  parent-resume strategy); ended delegates' tabs persist until closed; tabs are session-scoped.
+  turns; the foot is one disabled read-only composer with the chain's model
+  binding as plain display, and the tab holds no channel for child control
+  (steer, continue, stop) because that control is model-owned and never an
+  independent child session; ended delegates' tabs persist until closed; tabs
+  are session-scoped.
 - **Specs linked**: `04-ux/08-component-spec.md` (delegation tab),
   `04-ux/09-interaction-patterns.md` (work panel tabs)
 - **Acceptance**: Quality
@@ -9721,13 +9698,14 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   chain-original titles), plus
   `subagent-topology.test.mjs` and `subagent-task-title.test.mjs` (delegate
   detection, structured outcomes). `node scripts/e2e-tool-cards.mjs` renders
-  and drives the card and its sibling Stop control in a real renderer, and
-  `node scripts/e2e-subagent-dock.mjs` covers the composer dock's metrics and
-  its session-wide action against the built renderer stylesheet alone (no source
-  partial is appended to the page, so the crate's import order is the one the
-  user runs); both passed before the current detail-copy corrections,
-  whose revalidation is pending. Full multi-provider fan-out and the rendered
-  cross-turn journeys remain manual.
+  and drives the delegation card in a real renderer, asserting its progress
+  metrics, its single-card-per-call shape, and that it carries no stop handle
+  and no disclosure; the composer dock's rendered metrics are pinned by
+  `apps/desktop/test/subagent-dock-rendering.test.mjs` against the built
+  renderer stylesheet alone (no source partial is appended to the page, so the
+  crate's import order is the one the user runs), including its lack of a
+  per-id or session-wide stop control. Full multi-provider fan-out and the
+  rendered cross-turn journeys remain manual.
 
 #### E2E-SUBAGENT-legacy-turn-limit-frontmatter-is-ignored
 
@@ -9998,14 +9976,13 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: Unit-covered (`tool-presentation.test.mjs`,
   `tool-display.test.mjs`, `ansi-text.test.mjs`, `transcript-style.test.mjs`,
   `subagent-task-title.test.mjs`, `subagent-ui-metrics.test.mjs` for the chain
-  `subagent-task-title.test.mjs`, `subagent-ui-metrics.test.mjs` for the chain
-  totals a resumed card shares with its tab header and for the four
+  totals a resumed card shares with its tab header, for the four
   always-present figure slots (a reported zero versus an unreported dash) on
-  both the card and the dock row; `subagent-child-controls.test.mjs` and
-  `subagent-continue-user-path.test.mjs` for the chain's context gauge across a
-  resumed marker, repeated progress and a reply snapshot; and
-  `subagent-stop-resume-user-path.test.mjs` for the same evolution on the
-  production tab in an Electron window);
+  both the card and the dock row, and for the chain's context gauge across a
+  resumed marker, repeated progress and a reply snapshot —
+  `subagent-transcript-turns.test.mjs` covers the same rows through the tab's
+  own transcript builder, and `subagent-tab-interactions.test.mjs` renders
+  that transcript in the production tab);
 
 #### E2E-146: A turn that produces no visible text re-runs once
 
@@ -13966,12 +13943,12 @@ This test plan spec is accepted when:
       confirm the card and the `TaskStop` row both read `stopped`
       (not `running`). End the turn and reload the session; confirm the card is not
       labelled working and does not keep ticking elapsed.
-  10a. Continue the delegate stopped in step 10 — once by an explicit parent
-      `Task.resume` during a later turn, and once by a direct user continue with
-      no parent prompt. Confirm each starts a new run on the same chain: the
-      parent resume's report is delivered back to the parent, while the direct
-      user continue runs detached (zero parent provider requests) and cannot
-      resurrect the stopped run's waiting or delivery.
+  10a. Continue the delegate stopped in step 10 through a parent
+      `Task(resume …)` call in a later turn. Confirm it starts a new run on the
+      same chain, that the resumed run's report is delivered back to the
+      parent, and that the stopped run's waiting and delivery are never
+      resurrected. Confirm there is no user-direct continuation anywhere in the
+      app: the child's transcript tab reads that chain and offers no input.
   11. Inject synchronous `SubagentRun` initialization failure; confirm the
       `Task` result is an error and `TaskList` has no permanently running row.
   12. In a runtime fixture, make settled-row publication throw and confirm the
@@ -14004,9 +13981,10 @@ This test plan spec is accepted when:
   global definition's declared scope is dropped; the per-session running cap
   of 10 is enforced; a delegate outlives the parent tool loop under the open durable
   turn and ends only via `TaskStop`, user Stop, disposal, or terminal parent error;
-  a stopped/aborted delegate's chain is still continuable (a parent `Task(resume)`
-  delivers its report, a direct user continue runs detached without waking the
-  parent); reloaded transcripts keep their delegation cards and outcomes.
+  a stopped/aborted delegate's chain is still continuable by the parent model
+  (`Task(resume)` delivers its report) and by nothing else: no user input
+  reaches a child, so no run starts detached from the parent's own call;
+  reloaded transcripts keep their delegation cards and outcomes.
   A delivered report is the delegate's own text: a report longer than the
   former 12k ceiling keeps its beginning, middle, and end when it reaches the
   parent through `TaskWait` or the idle auto-resume, with no path-only notice,
@@ -14029,10 +14007,12 @@ This test plan spec is accepted when:
 - **Status**: Partially automated. Unit coverage includes synchronous
   initialization failure, completion-publication failure, and Stop during parent
   auto-resume in `packages/agent-runtime/src/runtime.test.ts`. The backend
-  stopped-child continuation (step 10a) is automated by
-  `pnpm test:e2e:subagent-lifecycle` over the real host-core / sidecar / Main
-  path: it stops a running child, continues it explicitly, and confirms the new
-  run's provider request and its ordinary-child report routing. Long-report retention and the
+  stopped-child continuation (step 10a) is automated over the real runtime wiring:
+  `packages/agent-runtime/src/runtime.test.ts` resumes an explicitly stopped
+  chain, resumes one hydrated from a `stopped`/`aborted` restart row, and
+  refuses a chain whose brief was lost, with the resumed run's ordinary-child
+  report routing asserted alongside. The retired
+  `pnpm test:e2e:subagent-lifecycle` host path has no direct replacement. Long-report retention and the
   batch delivery rule (step 13) are automated in
   `packages/agent-runtime/src/subagent.test.ts` and
   `packages/agent-runtime/src/runtime.test.ts`: `Task` -> settlement ->
@@ -14057,9 +14037,11 @@ This test plan spec is accepted when:
   after an approval wait is stopped, one settlement after a dispatch is
   stopped, `tools.aborted` names one call, a duplicate stop is not a second
   cancellation, a newer call is unaffected, and a late
-  `plugins.resolveExecution` is `NOT_FOUND`). A manually continued child needs no
-  execution identity: `packages/agent-runtime/src/subagent-continue-execution.test.ts`
-  drives its plugin tool through `tools.execute` with no turn dispatch gate. The renderer
+  `plugins.resolveExecution` is `NOT_FOUND`). Delegated children need no
+  execution identity of their own: a child's plugin tools carry the parent
+  turn's id for correlation only, while dispatch and the cancellation that
+  stops it belong to the tool call's own identity, and a resumed chain is a
+  new `Task` call with its own identity. The renderer
   journey (steps 2/3/7) stays pending over a capable environment.
 
 #### E2E-162 / E2E-173: Delegate workflow scrolling
@@ -14262,16 +14244,19 @@ This test plan spec is accepted when:
   `stopped[]`, lifecycle row ordering, entries without an error, and the
   terminal Task snapshot that carries a failure before parent polling. The
   opened transcript's metrics, actions and session scoping are rendered by
-  `node scripts/e2e-subagent-dock.mjs`, which passed before the current
-  detail-copy corrections; their revalidation is pending. Average throughput is
-  covered by `subagent-chain-index.test.mjs` (distinct run segments sum, a
+  `apps/desktop/test/subagent-dock-rendering.test.mjs` (the rendered dock, the
+  tab chrome it shares, and the built stylesheet) and
+  `apps/desktop/test/subagent-tab-interactions.test.mjs` (the production tab
+  over a live and a settled delegation). Average throughput is covered by
+  `subagent-chain-index.test.mjs` (distinct run segments sum, a
   same-delegation re-report replaces instead of doubling, chains without totals
-  stay absent, and the one rate function's absent/zero guards) and by the
-  rendered tab header in `subagent-continue-user-path.test.mjs` (canonical
-  totals render, a resume chain's summed average on both the chain and the
-  chain-latest tabs, hostile child rows that must not move it, per-chain
-  isolation, the `—` states, and the running first frame that states
-  `Context —` beside `Spent —` with no helper icon).
+  stay absent, and the one rate function's absent/zero guards) and by
+  `subagent-ui-metrics.test.mjs`, which states on every card of a chain the
+  same totals its tab header states: canonical totals, a resume chain's summed
+  average on the chain and chain-latest cards, per-chain isolation, the `—`
+  states, and the running first frame that states `Context —` beside `Spent —`
+  with no helper icon. The rendered tab header itself has no dedicated test;
+  the desktop journey stays pending.
 
 #### E2E-SUBAGENT-settlement-updates-before-parent-poll
 
@@ -14398,10 +14383,9 @@ This test plan spec is accepted when:
     `interrupted` after relaunch) each start a new run on their chain, seeded
     from retained history — the outcome never makes a chain permanently
     uncontinuable. Because each is an explicit parent `Task(resume)`, every new
-    run reports back to the parent that asked for it. (A *direct* user continue
-    of a `stopped`/`aborted` source is the same ordinary child run started from
-    the tab instead — it opens no parent turn and wakes no ended parent: see the
-    subagent-lifecycle E2E and E2E-155 step 3c.)
+    run reports back to the parent that asked for it. There is no direct user
+    continuation: a chain is continued only by the parent model's own call, so
+    no run opens without a parent turn asking for it (see E2E-155 step 3c).
    - Step 6 resumes the failed chain like a completed one: the reads it already
      made seed the new run, and its failed assistant row is not replayed.
    - Step 7 is refused as a tool error: a resumed run keeps the chain's model, and
@@ -14447,15 +14431,17 @@ This test plan spec is accepted when:
 - **Acceptance**: C (conversation), Quality
 - **Milestone**: M6+
 - **Not covered (二期)**: in-chain compaction, task queuing, and cross-session
-  resumption. (Reviving a `stopped`/`aborted` delegation is now in scope and
-  covered by ADR 0279 §15 and the subagent-lifecycle E2E.)
+  resumption. Reviving a `stopped`/`aborted` delegation by the parent model's
+  `Task(resume)` is in scope and covered by ADR 0279 §15 and the runtime resume
+  tests.
 - **Status**: Draft — chain resolution, resume validation, the reusable list, and
   transcript chain grouping are unit/regression covered
   (`packages/agent-runtime/src/delegation-chain.test.ts`,
   `delegation-history.test.ts`, `runtime.test.ts`,
   `apps/desktop/test/assistant-turns.test.mjs`); the backend
   `stopped` / `aborted` continuation path is automated by
-  `pnpm test:e2e:subagent-lifecycle` (see E2E-142 status); the desktop journey
+  `packages/agent-runtime/src/runtime.test.ts` (explicitly stopped chains and
+  restart-hydrated ones); the desktop journey
   needs a capable environment. Required suites: `test:e2e`,
   `test:e2e:subagents`, `test:e2e:transcript`.
 
@@ -14463,9 +14449,10 @@ This test plan spec is accepted when:
 
 - **Preconditions**: A session on a deterministic local transport that settles
   one delegation `completed`, fails one, and leaves one open when the app closes;
-  a fourth chain started from the user channel (`source: "user"`); and, for the
-  cap step, a session with more than 100 delegations. The transcript holds every
-  `Task` row after relaunch, and no new provider request is scripted.
+  a fourth chain persisted with `toolArgs.source: "user"` (the retired user
+  channel's historical row shape); and, for the cap step, a session with more
+  than 100 delegations. The transcript holds every `Task` row after relaunch,
+  and no new provider request is scripted.
 - **Steps**:
   1. Close the app while one delegate is still working, relaunch, and open the
      same session.
@@ -14709,14 +14696,12 @@ This test plan spec is accepted when:
    tool activity; then at `context-tokens`, resume on an upward occupancy crossing with
    rearm only after occupancy drops back below the threshold; then at `off`, confirm
    progress stays silent while attached completion still resumes. 3b) Steer the running
-   delegate once and confirm the attached report still delivers once to the same parent
-   turn; continue the settled chain as user takeover and confirm no parent prompt,
-   context, wake, or old-turn charge; resume explicitly via parent `Task(resume)` to
-   reattach. 3c) Stop a running delegate (`TaskStop`), then continue its chain
-   explicitly — once by parent `Task(resume)` and once by direct user continue —
-   and confirm each starts a new run: the parent resume's report delivers once,
-   while the direct user continue runs detached with zero parent provider requests
-   and cannot resurrect the stopped run's waiting or delivery. 4) Call `TaskList` while a delegate runs and confirm the snapshot
+   delegate once with a model `TaskSteer` call and confirm the attached report still
+   delivers once to the same parent turn; resume a settled chain via the parent's own
+   `Task(resume)` and confirm the report reattaches to that parent turn. 3c) Stop a
+   running delegate (`TaskStop`), then continue its chain with a parent
+   `Task(resume)` and confirm it starts a new run whose report delivers once, with
+   no user input reaching the child at any point. 4) Call `TaskList` while a delegate runs and confirm the snapshot
   returns at once with fresh elapsed / last-tool fields and no wait lifecycle, plus a cheap settled re-read. 5) `TaskStop` (cancel
   obsolete work) and user Stop still abort the running execution; restart hydrates
    the retained chain — including a `stopped` / `aborted` chain — as continuable with
@@ -14732,9 +14717,9 @@ This test plan spec is accepted when:
   idle.
 - **Expected**: Idle and duration watchdogs never fire. Parent idle does not
   abort delegates. Attached completion reports are delivered into the same durable
-   turn; `user`-owned runs never wake, deliver, or bill the parent. A program
-   heartbeat reports “Still running after Ns”, includes a
-   heartbeat, and states that this is not a failure; a program wake, `any`
+   turn; a legacy `source: "user"` row is chain history only — it never wakes,
+  delivers, or bills the parent. A program heartbeat reports “Still running
+  after Ns”, includes a heartbeat, and states that this is not a failure; a program wake, `any`
    threshold, or progress checkpoint never detaches unfinished delegates. In step 3a the
    program selection alone bounds the wait (no `timeoutSeconds`, no per-call wake
    override; legacy timing args are ignored), the `time` selection returns `status:
@@ -14744,13 +14729,12 @@ This test plan spec is accepted when:
    "context-tokens"` on an upward crossing with rearm only after occupancy
    drops back below the threshold; attached completion still resumes the parent in every
    selection, and `off` only silences progress resumption. Omitted bounded reports stay
-   pending and deliver once via the idle resume. A continuation after the
-   parent turn ended is accepted rather than refused: it opens no session turn,
-   so a main prompt is admitted concurrently and no `AGENT_BUSY` is raised for
-   the child. In step 3c a `stopped` / `aborted` delegate's chain is still
-   continuable — Stop retires only that run's waiting and delivery, never the
-   chain — the parent resume delivers its report once, and the direct user
-   continue runs on its own without waking the parent.
+  pending and deliver once via the idle resume. A `Task(resume)` for a settled
+  chain is an ordinary `Task` call inside the parent's turn: it opens no separate
+  child session and inherits the parent's own wake and delivery rules. In step
+  3c a `stopped` / `aborted` delegate's chain is still continuable — Stop retires
+  only that run's waiting and delivery, never the chain — and the parent resume
+  delivers its report once.
    Delegation entries and result headers separate estimated context
    occupancy from cumulative billed spend. No turn count ends a
    delegate, and no status reports one. Explorer's catalog includes
@@ -14768,25 +14752,23 @@ This test plan spec is accepted when:
 - **Acceptance**: C (conversation), E (tools & permissions), H (diagnostics), Quality
 - **Milestone**: M6+
 - **Status**: Partially automated — the backend program-wait lifecycle is
-  automated, the renderer journey is not. `pnpm test:e2e:subagent-lifecycle`
-  drives the phases below over the real Rust host-core NDJSON RPC, the real
-  agent sidecar process, and the real Electron Main IPC handlers with a local
-  SSE provider (no renderer): phase 1 holds a child stream under a session
-  `time: 900` selection while a stale per-call
-  `TaskWait { timeoutSeconds: 1, subagentWakeup: { time: 1 } }` must not wake the
-  parent, proven by a 2.5s quiet window on the provider request count, with the
-  report still delivered exactly once; phase 2 attaches a user steer that only
-  the child adopts before its single report; phase 3 continues a settled chain
-  as an ordinary child with zero parent provider requests and no session turn
-  opened; phase 4 reattaches via an explicit parent `Task(resume)`; phase 5
-  stops a running child and continues the stopped chain during the same parent
-  turn, and phase 6 stops the parent's execution, continues the resulting
-  `aborted` source from its tab with no old-parent request or wake, then
-  reattaches via a parent `Task(resume)` whose report depends only on the new
-  run. The exact 900s cadence
-  and the stop / parent-error / restart paths are covered separately by
-  unit/fake-clock tests and `test:e2e:subagent-stop` / `test:e2e:subagent-parent-error`;
-  they are not part of this bounded-window suite. The output cap's parse and clamp
+  automated, the renderer journey is not. The retired
+  `pnpm test:e2e:subagent-lifecycle` suite drove these phases over the real
+  Rust host-core NDJSON RPC, the real agent sidecar process, and the real
+  Electron Main IPC handlers with a local SSE provider (no renderer); its
+  program-wait phase has no direct replacement, and its steer and continuation
+  phases were removed with the user-direct child channels. Phase 1 (a held
+  child stream under a session `time: 900` selection, where a stale per-call
+  `TaskWait { timeoutSeconds: 1, subagentWakeup: { time: 1 } }` must not wake
+  the parent, with the report still delivered exactly once) is covered at the
+  runtime level by `packages/agent-runtime/src/runtime.test.ts`; the model
+  `TaskSteer` and parent `Task(resume)` reattachment paths of phases 2–6 are
+  covered by `packages/agent-runtime/src/subagent-steer.test.ts`,
+  `subagent-self-handoff-loop.test.ts`, and the resume block of
+  `runtime.test.ts`. The exact 900s cadence and the stop / parent-error /
+  restart paths are covered separately by unit and fake-clock tests,
+  `node scripts/e2e-tool-cards.mjs`, and `test:e2e:subagent-parent-error`; they
+  are not part of this bounded-window suite. The output cap's parse and clamp
   stay covered in `packages/shared` `subagent-definition.test.ts`, its document
   round-trip in host-core `user_subagents` tests, and the request-level assertion
   in step 8 stays manual. Do not report the pending renderer journey as passing:
@@ -20346,28 +20328,33 @@ host-created files. The full app's file-preview viewer is covered separately.
   default-model-picker.test.mjs, and scripts/e2e-composer-model-selection.mjs.
 
 
-#### E2E-CHAT-subagent-direct-stop
+#### E2E-CHAT-subagent-model-stop
 
 - Environment: isolated Desktop profile, real Main/sidecar/Host and a local
   streaming provider fixture; no real API account or user data.
-- Start two delegates, open A's transcript tab and stop A with the icon-only
-  Stop control on A's card. Verify B and the parent remain active, A's partial
-  output remains readable, and no model request was needed. Then stop this
-  session's remaining running child through the session-level
-  `agentStopSubagents` IPC: B stops and the parent remains active. The subagent
-  dock has no group-header stop-all control, so the session-wide stop is an
-  IPC capability, not a dock button.
-- Terminal cards remove their Stop controls and persisted Task snapshots record
-  `stopped`. An empty explicit ID list is rejected rather than stopping all.
-- **Status:** Passed — `node scripts/e2e-subagent-stop.mjs` passes against an
-  isolated profile with real Main/sidecar/Host and a local fixture provider:
-  card and detail stop, session stop-all, parent isolation, partial-output
-  persistence, and an invalid empty selection. The stale harness assertions
-  (8px card inset versus the actual 10px CSS value, and a nonexistent dock
-  stop-all click) were corrected to the shipped geometry and the session IPC;
-  no production code changed. Runtime tests additionally cover cross-session
-  isolation and uncooperative cancellation remaining pending;
-  `e2e-subagent-parent-error.mjs` covers explicit cancellation/resume semantics.
+- Start two delegates from a parent turn, then have the parent model call
+  `TaskStop` for A. Verify B and the parent remain active, and that A's partial
+  output stays readable in its card and in its transcript tab. Then stop the
+  session's remaining running child with a second `TaskStop`: B stops and the
+  parent remains active. Neither the delegation card nor the subagent dock offers
+  a stop control, and the renderer carries no child-control request channel, so
+  the model's own tool call is the only stop path.
+- Terminal cards state the `stopped` outcome and persisted Task snapshots record
+  `stopped`; the stopped child's transcript tab stays read-only. An empty
+  explicit id list is rejected rather than stopping every child.
+- **Status:** Model-owned path covered — `node scripts/e2e-tool-cards.mjs`
+  asserts in a real renderer that no delegation card carries a stop handle,
+  `apps/desktop/test/subagent-dock-rendering.test.mjs` asserts the dock has no
+  per-id or session-wide stop control,
+  `apps/desktop/test/subagent-direct-control-surface.test.mjs` asserts the retired
+  `agent/stopSubagents` request channel is absent while the runtime keeps
+  `stopSubagents` as the kernel `TaskStop` calls, and
+  `packages/agent-runtime/src/runtime.test.ts` drives `TaskStop` over the real
+  runtime wiring (cross-session isolation, `TaskWait` unblocking, and a child
+  that ignores abort remaining pending). The former
+  `node scripts/e2e-subagent-stop.mjs` harness is retired with this scenario's
+  premise. `scripts/e2e-subagent-parent-error.mjs` covers the parent-abort
+  cascade.
 
 #### E2E-CHAT-tasksteer-model-steer-loop
 
@@ -20617,8 +20604,10 @@ host-created files. The full app's file-preview viewer is covered separately.
 
 - **Preconditions**: A delegated run with a `tool-calls` self-handoff trigger,
   driven through the production `SubagentRun.run()` entry and the real pi agent
-  loop, and a settled chain continued through the runtime's direct continuation
-  entry. Only the provider transport is scripted, so every request the delegate
+  driven through the production `SubagentRun.run()` entry and the real pi agent
+  loop, and a settled chain continued by the parent model's `Task(resume …)`
+  call through the same `Task` entry. Only the provider transport is scripted,
+  so every request the delegate
   or the resumed run would send is observable; no provider, paid API, or user
   desktop instance is used.
 - **Steps**:
@@ -20627,21 +20616,23 @@ host-created files. The full app's file-preview viewer is covered separately.
      count, with distinct markers at the beginning, middle, and end and non-BMP
      characters among them.
   2. Read the request that follows the rollover.
-  3. Continue the settled chain with text far past the retired 20000-character
-     payload check, and read the opening request of the resumed run.
+  3. Continue the settled chain with a parent `Task(resume …)` carrying text far
+     past the retired 20000-character payload check, and read the opening
+     request of the resumed run.
   4. Repeat with a handoff call whose arguments fail the schema and with one
      whose message hit the output token limit, then let a further tool call
      arrive.
-  5. Steer the running delegate through the production `agent.steerSubagent`
-     route with text far past the retired 20000-character payload check, and
-     read the request that follows.
+  5. Steer the running delegate through the production `TaskSteer` tool with
+     text far past the retired 20000-character payload check, and read the
+     request that follows.
 - **Expected**: The long handoff is accepted by one call and installs one
   generation carrying every character — all three markers and the non-BMP text
   — with no validation error reaching the delegate and no charged failure or
-  unanswered retry. The long continuation passes both entry layers and both
-  synthetic rows keep it, while the resumed run's first request carries it
-  whole. The long steer passes the main-process handler and the sidecar parser
-  and reaches the running child's next request whole, ahead of the handoff
+  unanswered retry. The long continuation passes the tool schema and the
+  runtime's resume entry, both synthetic rows keep it, and the resumed run's
+  first request carries it whole. The long steer passes `TaskSteer`'s own
+  validation and reaches the running child's next request whole, ahead of the
+  handoff summary.
   summary. The schema-invalid and truncated calls install nothing: the segment,
   the transcript rows, and the durable checkpoint are unchanged, and the next
   request states their refusal or truncation deterministically; each refusal
@@ -20650,7 +20641,7 @@ host-created files. The full app's file-preview viewer is covered separately.
   but valid submission costs no failure. Empty text stays refused, and the
   chain, turn, delegation, and image-count bounds are unchanged.
 - **Specs linked**: `03-runtime/02-agent-runtime.md` (delegate self-handoff,
-  direct user continuation), ADR 0299, ADR 0333.
+  model child steering and `Task(resume)`), ADR 0299, ADR 0333.
 - **Acceptance criterion**: C — Conversation & stream; Quality
 - **Milestone**: M6+
 - **Status**: Unit-covered. No UI surface: the runtime paths are covered by
@@ -20659,13 +20650,12 @@ host-created files. The full app's file-preview viewer is covered separately.
   through the real loop, and an oversized steer reaching the child's request
   whole across the rollover),
   `packages/agent-runtime/src/subagent-handoff.test.ts`,
-  `packages/agent-runtime/src/subagent-continue.test.ts`,
-  `packages/agent-runtime/src/continue-delivery.test.ts` (the continuation
-  entry passing an oversized text to the resumed run), and
-  `apps/desktop/test/subagent-steer-long-text.test.mjs` (the steer text
-  crossing the main-process boundary unchanged). No Electron journey is
-  required because the change removes validation bounds inside the child's own
-  input path and adds no rendered or persisted state.
+  `packages/agent-runtime/src/subagent-steer.test.ts` (the `TaskSteer` request
+  schema and its queueing receipt), and
+  `packages/agent-runtime/src/subagent-handoff-checkpoint.test.ts` (repeated
+  resume directives with their images kept as distinct rows). No Electron
+  journey is required because the change removes validation bounds inside the
+  child's own input path and adds no rendered or persisted state.
 
 ### E2E-SUBAGENT-handoff-checkpoint-durable
 
@@ -20719,8 +20709,9 @@ host-created files. The full app's file-preview viewer is covered separately.
   the real runtime's `TaskWait` tool; `delegation-history.test.ts` covers the
   provenance and identity rules. Host-core's
   `delegation_handoff_checkpoint_survives_a_stale_snapshot` covers the ordered
-  snapshot cases. Relevant suites run on the change: `test:e2e:subagents`,
-  `test:e2e:subagent-lifecycle`, and `test:e2e:send-now-subagents` (see the
+  snapshot cases. Relevant suites run on the change at that source:
+  `test:e2e:subagents`, `test:e2e:subagent-lifecycle` (retired later with the
+  user-direct child-control removal), and `test:e2e:send-now-subagents` (see the
   entry below). No Electron journey is required: the behavior is internal to
   the child's model context and a persisted `Task` row, with no new rendered
   surface.
@@ -20739,6 +20730,10 @@ host-created files. The full app's file-preview viewer is covered separately.
   SSE provider fixture, freshly built `target/debug/pi-desktop-host-core` and
   `packages/agent-runtime/dist-bundle` from this tree. No `verify:ui:*`, user
   desktop instance, or paid provider was used.
+
+- **Note on the current tree**: `scripts/e2e-subagent-lifecycle.mjs` has since
+  been retired with the user-direct child-control removal. This record describes
+  the run at `46b4cc248`; it is not a claim about the current suite set.
 
 ### E2E-MESSAGE-DURABILITY-CONTRACT: fractional throughput and typed outbox refusals
 

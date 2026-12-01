@@ -18,7 +18,7 @@ import {
   PROVIDER_RATE_LIMIT_MAX_RETRIES,
   PROVIDER_TRANSIENT_MAX_RETRIES,
 } from "./provider-retry.js";
-import { scopeDelegateTools } from "./subagent-continue.js";
+import { scopeDelegateTools } from "./subagent-scope.js";
 
 /** Terminal statuses a run can report (ADR 0253 removed `truncated`). */
 const RUN_STATUSES: SubagentRunStatus[] = [

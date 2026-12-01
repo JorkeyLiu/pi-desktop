@@ -215,7 +215,7 @@ const scroller = () => document.querySelector<HTMLElement>(".subagent-transcript
 const tab = () => document.querySelector<HTMLElement>(".subagent-transcript-tab");
 const composer = () => document.querySelector<HTMLElement>(".subagent-transcript-composer");
 const editor = () =>
-  document.querySelector<HTMLElement>(".subagent-transcript-composer .composer-input");
+  document.querySelector<HTMLTextAreaElement>(".subagent-transcript-composer textarea");
 /**
  * The transcript viewport: the scrollport's positioned parent in the shipped
  * markup. Before the fix no such element exists, so the probe falls back to the
@@ -224,8 +224,6 @@ const editor = () =>
 const viewport = () =>
   document.querySelector<HTMLElement>(".subagent-transcript-viewport") ?? scroller();
 const jump = () => document.querySelector<HTMLElement>(".subagent-transcript-tab .jump-latest-btn");
-const strip = () => document.querySelector<HTMLElement>(".composer-attachment-strip");
-const imageTile = () => document.querySelector<HTMLElement>(".composer-attachment-tile");
 
 function setWidth(width: number) {
   // The panel's own width rules read an inline custom property, so the probe
@@ -299,30 +297,6 @@ async function wheelUp(delta: number) {
   await frames(3);
 }
 
-/** Grows the composer the way a multi-line draft does. */
-async function typeDraft(lines: number) {
-  const element = editor();
-  if (!element) throw new Error("no composer editor");
-  element.focus();
-  element.textContent = Array.from({ length: lines }, (_, index) => `draft line ${index}`).join("\n");
-  element.dispatchEvent(new Event("input", { bubbles: true }));
-  await frames(4);
-}
-
-/** Stages one image through the production paste path. */
-async function pasteImage() {
-  const element = editor();
-  if (!element) throw new Error("no composer editor");
-  const data = new DataTransfer();
-  data.items.add(new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "pasted.png", {
-    type: "image/png",
-  }));
-  element.dispatchEvent(
-    new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data }),
-  );
-  await until(() => strip() !== null, "the staged image strip", 4_000);
-  await frames(4);
-}
 
 async function clickJump() {
   const button = jump();
@@ -350,8 +324,9 @@ globalThis.subagentTranscriptJumpProbe = async (width: number) => {
         `${width}px: the fixture transcript overflows its scrollport`,
       ],
       [
-        editor() !== null && editor()!.getAttribute("contenteditable") === "true",
-        `${width}px: the settled delegate keeps an editable composer`,
+        editor() !== null && editor()!.disabled === true &&
+          editor()!.getAttribute("aria-label") !== null,
+        `${width}px: the settled delegate keeps a disabled read-only composer`,
       ],
       [jump() === null, `${width}px: the control is absent while follow is pinned to the bottom`],
       [
@@ -390,92 +365,52 @@ globalThis.subagentTranscriptJumpProbe = async (width: number) => {
     () => (jump()?.getAnimations().every((animation) => animation.playState === "finished") ?? false),
     "the jump control's entry animation",
   );
-  const shortComposer = measure();
-  facts.shortComposer = shortComposer;
+  const anchored = measure();
+  facts.anchored = anchored;
   failures.push(
     ...failuresOf([
       [
-        shortComposer.gapAboveComposer >= 4,
-        `${width}px: the control sits above the composer (gap ${shortComposer.gapAboveComposer}px)`,
+        anchored.gapAboveComposer >= 4,
+        `${width}px: the control sits above the composer (gap ${anchored.gapAboveComposer}px)`,
       ],
       [
-        near(shortComposer.gapAboveViewport, 8),
-        `${width}px: the control is anchored to the transcript viewport (gap ${shortComposer.gapAboveViewport}px)`,
+        near(anchored.gapAboveViewport, 8),
+        `${width}px: the control is anchored to the transcript viewport (gap ${anchored.gapAboveViewport}px)`,
       ],
       [
-        near(shortComposer.centerDelta, 0) && near(shortComposer.buttonCenterX, shortComposer.tabCenterX),
-        `${width}px: the control is horizontally centred (delta ${shortComposer.centerDelta}px)`,
+        near(anchored.centerDelta, 0) && near(anchored.buttonCenterX, anchored.tabCenterX),
+        `${width}px: the control is horizontally centred (delta ${anchored.centerDelta}px)`,
       ],
       [
-        shortComposer.buttonTop >= shortComposer.viewportTop &&
-          shortComposer.buttonBottom <= shortComposer.viewportBottom + 0.5,
+        anchored.buttonTop >= anchored.viewportTop &&
+          anchored.buttonBottom <= anchored.viewportBottom + 0.5,
         `${width}px: the control stays inside the transcript viewport`,
       ],
     ]),
   );
 
-  // 2. The composer grows with a multi-line draft: the control must not move.
-  await typeDraft(7);
-  const tallComposer = measure();
-  facts.tallComposer = tallComposer;
+  // 2. The footer is a fixed read-only composer: it never grows, and reading up
+  // keeps the reader off the bottom.
+  const footer = measure();
+  facts.footer = footer;
   failures.push(
     ...failuresOf([
       [
-        tallComposer.composerHeight > shortComposer.composerHeight + 20,
-        `${width}px: the multi-line draft grows the composer (${shortComposer.composerHeight} -> ${tallComposer.composerHeight})`,
-      ],
-      [jump() !== null, `${width}px: the control stays visible while the draft grows`],
-      [
-        tallComposer.gapAboveComposer >= 4,
-        `${width}px: the grown composer keeps the control above it (gap ${tallComposer.gapAboveComposer}px)`,
+        near(footer.gapAboveComposer, anchored.gapAboveComposer),
+        `${width}px: the fixed footer keeps the gap (${anchored.gapAboveComposer} / ${footer.gapAboveComposer})`,
       ],
       [
-        near(tallComposer.gapAboveViewport, 8),
-        `${width}px: the control still anchors to the viewport (gap ${tallComposer.gapAboveViewport}px)`,
+        near(footer.gapAboveViewport, 8) && near(footer.centerDelta, 0),
+        `${width}px: the anchor and centre hold with the read-only footer (gap ${footer.gapAboveViewport}px, delta ${footer.centerDelta}px)`,
       ],
       [
-        near(tallComposer.centerDelta, 0),
-        `${width}px: centring holds with the grown composer (delta ${tallComposer.centerDelta}px)`,
-      ],
-      [
-        near(tallComposer.gapAboveComposer, shortComposer.gapAboveComposer),
-        `${width}px: the gap is the same as with the short composer (${shortComposer.gapAboveComposer} / ${tallComposer.gapAboveComposer})`,
-      ],
-      [
-        tallComposer.distanceFromBottom > 2,
-        `${width}px: growing the composer does not drag the reader back to the bottom`,
+        footer.distanceFromBottom > 2,
+        `${width}px: the read-only footer never drags the reader back to the bottom`,
       ],
     ]),
   );
 
-  // 3. A staged image grows the composer again, from another cause.
-  await pasteImage();
-  const withImage = measure();
-  facts.withImage = withImage;
-  facts.imageTile = imageTile() !== null;
-  failures.push(
-    ...failuresOf([
-      [imageTile() !== null, `${width}px: the pasted image renders its production tile`],
-      [
-        withImage.composerHeight > tallComposer.composerHeight + 20,
-        `${width}px: the image strip grows the composer (${tallComposer.composerHeight} -> ${withImage.composerHeight})`,
-      ],
-      [
-        near(withImage.gapAboveComposer, shortComposer.gapAboveComposer),
-        `${width}px: the gap is unchanged by the image strip (${shortComposer.gapAboveComposer} / ${withImage.gapAboveComposer})`,
-      ],
-      [
-        withImage.gapAboveComposer >= 4,
-        `${width}px: the image strip keeps the control above the composer (gap ${withImage.gapAboveComposer}px)`,
-      ],
-      [
-        near(withImage.gapAboveViewport, 8) && near(withImage.centerDelta, 0),
-        `${width}px: the control keeps its viewport anchor and centre (gap ${withImage.gapAboveViewport}px, delta ${withImage.centerDelta}px)`,
-      ],
-    ]),
-  );
-
-  // 4. A different panel width keeps the same contract.
+  // 3. A different panel width keeps the same contract.
   const otherWidth = width === 340 ? 620 : 340;
   setWidth(otherWidth);
   await frames(4);
@@ -500,7 +435,7 @@ globalThis.subagentTranscriptJumpProbe = async (width: number) => {
   setWidth(width);
   await frames(4);
 
-  // 5. Clicking the control reaches the newest row and hides itself.
+  // 4. Clicking the control reaches the newest row and hides itself.
   await clickJump();
   await until(
     () => jump() === null && scroller() !== null &&
@@ -519,7 +454,7 @@ globalThis.subagentTranscriptJumpProbe = async (width: number) => {
     ]),
   );
 
-  // 6. Following is back in force: a new row keeps the view at the bottom.
+  // 5. Following is back in force: a new row keeps the view at the bottom.
   appendTailRow();
   await frames(6);
   const following = measure();

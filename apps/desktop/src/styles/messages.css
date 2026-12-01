@@ -2315,15 +2315,6 @@
   outline-offset: -2px;
 }
 
-/* The card's stop handle sits over its trailing corner rather than taking a line
-   of its own below the card. The title row and the figures already reserve its
-   width, so the control never covers the child's name or its own report. */
-.subagent-task > .subagent-stop-button {
-  position: absolute;
-  right: 10px;
-  bottom: 10px;
-}
-
  .subagent-task-avatar {
    position: relative;
    display: inline-flex;
@@ -2623,19 +2614,6 @@
 .subagent-sep {
   color: var(--ds-text-muted);
 }
-/* Non-compact slot (the delegate's transcript tab): icon-only TooltipButton
-   that composes with the shared `.stop-btn` look; this rule (messages.css,
-   after composer.css) pins the 26px box and drops the old text-pill gap. */
-.subagent-stop-button {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-}
-
 
 /* A tool row claims the conversation column whatever its parent displays as:
    the disclosure header is the row's only width-bearing box. */

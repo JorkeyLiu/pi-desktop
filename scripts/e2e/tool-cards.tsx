@@ -1657,39 +1657,14 @@ globalThis.toolCardsProbe = async () => {
       },
     );
 
-    // Only the running delegation offers a stop handle, and it is the card's
-    // sibling: stopping one child can never reach the card's own click.
+    // The card carries no stop handle: a delegated child is cancelled by the
+    // parent model's own `TaskStop`, never by a Desktop control, so the tile
+    // stays the card's only action.
     const stops = [...cardsHost.querySelectorAll<HTMLElement>(".subagent-stop-button")];
     check(
-      "only the running card carries a stop handle, as a sibling of its button",
-      stops.length === 1 &&
-        stops[0].parentElement === cardOf("task-resume") &&
-        !buttonOf("task-resume").contains(stops[0]) &&
-        stops[0].getAttribute("aria-label")!.includes("inspector"),
-      {
-        stops: stops.length,
-        label: stops[0]?.getAttribute("aria-label"),
-        nested: stops[0] ? buttonOf("task-resume").contains(stops[0]) : null,
-      },
-    );
-
-    // The handle rides the card's trailing corner instead of taking a line of
-    // its own under the card: the title and the figures already reserve its
-    // width, so it never covers the child's name or its report.
-    const resumeCardBox = buttonOf("task-resume").getBoundingClientRect();
-    const resumeStopBox = stops[0]?.getBoundingClientRect();
-    check(
-      "the card's stop handle sits over its trailing corner",
-      Boolean(resumeStopBox) &&
-        resumeStopBox!.top >= resumeCardBox.top - 1 &&
-        resumeStopBox!.bottom <= resumeCardBox.bottom + 1 &&
-        resumeCardBox.right - resumeStopBox!.right <= 14,
-      {
-        cardRight: Math.round(resumeCardBox.right),
-        cardBottom: Math.round(resumeCardBox.bottom),
-        stopRight: Math.round(resumeStopBox?.right ?? 0),
-        stopBottom: Math.round(resumeStopBox?.bottom ?? 0),
-      },
+      "no delegation card carries a stop handle",
+      stops.length === 0,
+      { stops: stops.length },
     );
 
     // Clicking the card opens the real tab, labelled with the same title.

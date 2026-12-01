@@ -30,11 +30,6 @@ import {
 import { matchesExpectedTurnId } from "./turn-target.js";
 import { applySubagentWakeupConfigure } from "./sidecar-subagent-wakeup.js";
 import { applySubagentSelfHandoffConfigure } from "./sidecar-subagent-self-handoff.js";
-import {
-  continueHydrationSource,
-  parseContinueSidecarParams,
-  parseSteerSubagentParams,
-} from "./subagent-continue.js";
 import { applyNodeNetworkProxy } from "./node-proxy.js";
 import { applyAdditiveDefaultCaCertificates } from "./system-ca.js";
 import { NATIVE_PI_SESSION_PREFIX } from "./native-pi-session-id.js";
@@ -584,62 +579,6 @@ async function handle(method: string, params: any): Promise<unknown> {
         await runtime.abort();
       }
       return { ok: true };
-    }
-    case "agent.stopSubagents": {
-      const runtime = runtimes.get(String(params.sessionId));
-      if (!runtime) throw new Error("No active runtime for this session");
-      const ids = params.delegationIds;
-      if (ids !== undefined && (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || ids.some(id => typeof id !== "string" || !id.trim()))) {
-        throw new Error("Invalid delegation IDs");
-      }
-      const result = await runtime.stopSubagents(ids as string[] | undefined);
-      return { pending: result.details.stopPending?.flatMap(record => typeof record.delegationId === "string" ? [record.delegationId] : []) ?? [] };
-    }
-    case "agent.steerSubagent": {
-      const runtime = runtimes.get(String(params.sessionId ?? ""));
-      if (!runtime) {
-        throw Object.assign(new Error("No active runtime for this session"), { errorCode: "TURN_NOT_FOUND" });
-      }
-      const parsed = parseSteerSubagentParams(params);
-      // The runtime revalidates the live child after this dispatch, so a stale
-      // target fails there rather than steering the wrong child.
-      return runtime.steerSubagent({
-        delegationId: parsed.delegationId,
-        expectedParentTurnId: parsed.expectedTurnId,
-        text: parsed.content,
-        ...(parsed.images?.length ? { images: parsed.images } : {}),
-        ...(parsed.attachments?.length ? { attachments: parsed.attachments } : {}),
-        ...(parsed.messageId ? { messageId: parsed.messageId } : {}),
-      });
-    }
-    case "agent.continueSubagent": {
-      const parsed = parseContinueSidecarParams(params);
-      let runtime = runtimes.get(parsed.sessionId);
-      if (!runtime) {
-        // Post-restart: no live sidecar runtime. Hydrate an idle one from the
-        // persisted transcript/chain with the host's normal launch preparation
-        // (same model binding, permissions, workspace) — no parent model
-        // prompt runs before the child starts. Without a launch payload the
-        // previous `TURN_NOT_FOUND` stands; admission and busy rules still
-        // apply inside `runtimeFor` and `continueSubagent`.
-        const hydration = continueHydrationSource(params);
-        if (!hydration) {
-          throw Object.assign(new Error("No active runtime for this session"), { errorCode: "TURN_NOT_FOUND" });
-        }
-        runtime = await runtimeFor(hydration as RuntimeParams);
-      }
-      // The runtime validates the chain, starts the next run independently of
-      // any parent turn (no parent turn is opened or reserved), and refuses a
-      // second concurrent run of the same chain. A stale or busy target fails
-      // there with a coded error.
-      return runtime.continueSubagent({
-        delegationId: parsed.delegationId,
-        ...(parsed.expectedTurnId ? { expectedParentTurnId: parsed.expectedTurnId } : {}),
-        text: parsed.content,
-        ...(parsed.images?.length ? { images: parsed.images } : {}),
-        ...(parsed.attachments?.length ? { attachments: parsed.attachments } : {}),
-        ...(parsed.messageId ? { messageId: parsed.messageId } : {}),
-      });
     }
     case "agent.stop": {
       const sessionId = String(params.sessionId);

@@ -64,12 +64,10 @@ try {
     .replace(/\s+/g, "");
   for (const rule of [
     // A `Task` call renders as the child's own card: title, the role and the
-    // child's figures below it, and a sibling stop handle rather than a
-    // disclosure.
+    // child's figures below it, with no stop handle and no disclosure.
     ".subagent-task-card{",
     ".subagent-task-title{",
     ".subagent-task-role{",
-    ".subagent-stop-button{",
     ".subagent-task-metrics{",
     ".subagent-sep{",
     ".subagent-task{",
