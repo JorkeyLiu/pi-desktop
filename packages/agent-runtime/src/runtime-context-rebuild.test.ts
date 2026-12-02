@@ -16,6 +16,7 @@ import type { PluginToolDef, RuntimeProviderConfig } from "./runtime.js";
 import { admitTaskFlowRebuild } from "./sidecar-rebuild-admission.js";
 import { buildSessionContext } from "./session-context.js";
 import {
+  TASK_FLOW_IMAGE_OMISSION_MARKER,
   TASK_FLOW_RETAINED_TAIL_SHAPE,
   TASK_FLOW_REASONING_STANDIN,
   TASK_FLOW_SUMMARY_MARKER,
@@ -207,7 +208,13 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       "rebuilt deterministically as task flow",
     );
     expect(TASK_FLOW_BOUNDARY_NOTICE).toContain(
-      "original user and assistant messages are retained",
+      "original user and assistant text is retained",
+    );
+    expect(TASK_FLOW_BOUNDARY_NOTICE).toContain(
+      "images from that earlier history are omitted",
+    );
+    expect(TASK_FLOW_BOUNDARY_NOTICE).toContain(
+      "paths and links the original message carried are preserved",
     );
     expect(TASK_FLOW_BOUNDARY_NOTICE).toContain(
       "omit raw inputs, results, and thinking",
@@ -425,12 +432,12 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       if (event.type === "compaction_end") order.push("compaction_end");
     });
     const runtime = createRuntime({ host, onEvent });
-    // The three readings are: the operation's initial estimate, the candidate
-    // installed by persistCheckpoint, and the current view it replaced.
+    // Two readings: the boundary this rebuild replaces (the compaction baseline
+    // plus the replayable raw rows after it) and the candidate it installs.
+    // A rebuild never prices the projection already in force.
     vi.spyOn(runtime as any, "contextBudget")
       .mockReturnValueOnce(budget(90_000))
-      .mockReturnValueOnce(budget(30_000))
-      .mockReturnValueOnce(budget(90_000));
+      .mockReturnValueOnce(budget(30_000));
 
     expect(await runtime.rebuildContext()).toBe(true);
 
@@ -458,15 +465,17 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     await runtime.dispose();
   });
 
-  it("compares a consecutive rebuild with the current context, not the first baseline", async () => {
+  it("measures a rebuild against the current boundary, not the previous projection", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
-    const runtime = createRuntime({ host });
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    // The boundary stays 100_000 for both rebuilds: the second one installs a
+    // projection of the same conversation, so its total saving is unchanged
+    // rather than the delta of the first projection.
     vi.spyOn(runtime as any, "contextBudget")
-      .mockReturnValueOnce(budget(90_000))
+      .mockReturnValueOnce(budget(100_000))
       .mockReturnValueOnce(budget(40_000))
-      .mockReturnValueOnce(budget(90_000))
-      .mockReturnValueOnce(budget(40_000))
-      .mockReturnValueOnce(budget(20_000))
+      .mockReturnValueOnce(budget(100_000))
       .mockReturnValueOnce(budget(40_000));
 
     expect(await runtime.rebuildContext()).toBe(true);
@@ -474,21 +483,451 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
 
     const usages = host.call.mock.calls
       .filter(([method]) => method === "session.appendCompaction")
-      .map(([, payload]) => payload.compaction.details.contextUsage);
+      .map(([, payload]) => (payload as {
+        compaction: ContextCompactionRecord;
+      }).compaction.details as { contextUsage: unknown });
+    const expectedUsage = {
+      version: 1,
+      beforeTokens: 100_000,
+      afterTokens: 40_000,
+      measurement: "estimate",
+    };
+    const expectedDetails = {
+      contextUsage: expectedUsage,
+      strategy: "task_flow",
+      retainedTailShape: TASK_FLOW_RETAINED_TAIL_SHAPE,
+      retainedTailMode: "completed_turn",
+    };
     expect(usages).toEqual([
-      {
-        version: 1,
-        beforeTokens: 90_000,
-        afterTokens: 40_000,
-        measurement: "estimate",
-      },
-      {
-        version: 1,
-        beforeTokens: 40_000,
-        afterTokens: 20_000,
-        measurement: "estimate",
-      },
+      expect.objectContaining(expectedDetails),
+      expect.objectContaining(expectedDetails),
     ]);
+    const ends = eventsOf(onEvent).filter(
+      (event) => event.type === "compaction_end" && event.ok,
+    );
+    expect(
+      ends.map((event) => event.mark.contextUsage),
+    ).toEqual([
+      { version: 1, beforeTokens: 100_000, afterTokens: 40_000, measurement: "estimate" },
+      { version: 1, beforeTokens: 100_000, afterTokens: 40_000, measurement: "estimate" },
+    ]);
+    await runtime.dispose();
+  });
+
+  it("prices the same boundary and candidate frame on both sides", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+    const measured = vi
+      .spyOn(runtime as any, "contextBudget")
+      .mockReturnValue(budget(50_000));
+
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const frames = measured.mock.calls.map(
+      ([messages]) => messages as AgentMessage[],
+    );
+    // Exactly two readings: the boundary (baseline plus raw rows) and the
+    // candidate projection. Nothing else is priced.
+    expect(frames).toHaveLength(2);
+    const [boundary, candidate] = frames as [AgentMessage[], AgentMessage[]];
+    // Both sides are read through the same request frame: the installed system
+    // journal and the runtime's own system prompt and tool declarations.
+    for (const frame of [boundary, candidate]) {
+      expect(frame.some((message) => message.role === "system")).toBe(true);
+    }
+    expect(noticeIndexes(boundary)).toEqual([]);
+    expect(noticeIndexes(candidate)).toHaveLength(1);
+    expect(JSON.stringify(boundary)).toContain("continue the task");
+    expect(JSON.stringify(candidate)).toContain("continue the task");
+    await runtime.dispose();
+  });
+
+  it("keeps the same total saving across a repeated rebuild and grows it with new history", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const longThinking = Array.from(
+      { length: 200 },
+      (_, index) => `reasoning step ${index}`,
+    ).join(" ");
+    // Real estimator, no mock: the projection drops this thinking, so the saving
+    // is real context, not a mock number.
+    const thinkingHistory: UiMessage[] = [
+      {
+        id: "old-user",
+        role: "user",
+        content: "older task context",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+      },
+      {
+        id: "old-assistant",
+        role: "assistant",
+        content: "short answer",
+        thinking: longThinking,
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+      {
+        id: "recent-user",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-07-28T00:00:02Z",
+        status: "complete",
+      },
+    ];
+    const runtime = createRuntime({ host, history: thinkingHistory });
+    const usageOf = (record: ContextCompactionRecord) =>
+      (record.details as {
+        contextUsage: { beforeTokens: number; afterTokens: number };
+      }).contextUsage;
+    const savingOf = (usage: { beforeTokens: number; afterTokens: number }) =>
+      usage.beforeTokens - usage.afterTokens;
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const [first, second] = appendedCheckpoints(host).map(usageOf);
+    // Nothing changed between the two rebuilds, so the figure is the overall
+    // saving at this boundary — not the delta of the projection already in
+    // force, which would make the second rebuild save nothing.
+    expect(second).toEqual(first);
+    expect(savingOf(first!)).toBeGreaterThan(0);
+
+    (runtime as any).appendLiveEntry("later-user", {
+      role: "user",
+      content: [{ type: "text", text: "new work after the rebuild" }],
+      timestamp: 9_000,
+    } as AgentMessage);
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const third = usageOf(appendedCheckpoints(host)[2]!);
+    // The boundary grows by the whole new message, so the saving stays the same
+    // absolute context win rather than collapsing to a comparison against the
+    // rebuild already installed.
+    expect(third.beforeTokens).toBeGreaterThan(first!.beforeTokens);
+    expect(savingOf(third)).toBe(savingOf(first!));
+    await runtime.dispose();
+  });
+
+  it("drops historical image bytes, keeps the full tail, and restores images on undo", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const imageHistory: UiMessage[] = [
+      {
+        id: "image-user",
+        role: "user",
+        content: "look @/scratch/photo.png please",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+        attachments: [
+          {
+            kind: "image",
+            name: "photo.png",
+            ref: "attachments/photo",
+            mimeType: "image/png",
+            inlinePath: "@/scratch/photo.png",
+            data: "OLDIMAGEDATA",
+          },
+        ],
+      },
+      {
+        id: "recent-user",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+    ];
+    const runtime = createRuntime({ host, history: imageHistory });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const messages = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    expect(JSON.stringify(messages)).not.toContain("OLDIMAGEDATA");
+    // The text runs and the recorded `@path` are the ones the original
+    // message carried: the image block is replaced in place by its reference.
+    const projected = messages.find((message) =>
+      JSON.stringify(message).includes("please"),
+    );
+    expect((projected as { content?: unknown[] }).content).toEqual([
+      { type: "text", text: "look " },
+      { type: "text", text: "@/scratch/photo.png" },
+      { type: "text", text: " please" },
+    ]);
+    const referenceOccurrences = (list: AgentMessage[]) =>
+      JSON.stringify(list).split("@/scratch/photo.png").length - 1;
+
+    expect(referenceOccurrences(messages)).toBe(1);
+
+    // Rebuilding again changes nothing: the same transcript yields the same
+    // prefix, one reference per recorded image, never a second copy.
+    expect(await runtime.rebuildContext()).toBe(true);
+    const rebuiltTwice = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    expect(referenceOccurrences(rebuiltTwice)).toBe(1);
+    expect(
+      (rebuiltTwice.find((message) =>
+        JSON.stringify(message).includes("please"),
+      ) as { content?: unknown[] }).content,
+    ).toEqual([
+      { type: "text", text: "look " },
+      { type: "text", text: "@/scratch/photo.png" },
+      { type: "text", text: " please" },
+    ]);
+
+    // Everything after the boundary is the normal, full conversation.
+    (runtime as any).appendLiveEntry("later-user", {
+      role: "user",
+      content: [
+        { type: "text", text: "see the new screenshot" },
+        { type: "image", data: "NEWIMAGEDATA", mimeType: "image/png" },
+      ],
+      timestamp: 9_000,
+    } as AgentMessage);
+    const live = (runtime as any).liveSessionContext().messages as AgentMessage[];
+    const tail = live.slice(noticeIndexes(live)[0]! + 1);
+    expect(tail).toHaveLength(1);
+    expect((tail[0] as { content?: unknown[] }).content).toEqual([
+      { type: "text", text: "see the new screenshot" },
+      { type: "image", data: "NEWIMAGEDATA", mimeType: "image/png" },
+    ]);
+
+    // Undo is not a rebuild: it replays the raw transcript, images included.
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    // Two rebuilds appended their checkpoints before this undo, so the
+    // restore is the last append, not the second one.
+    expect(appendedCheckpoints(host)).toHaveLength(3);
+    const restore = appendedCheckpoints(host).at(-1)!;
+    expect(JSON.stringify(restore.retainedTail)).toContain("OLDIMAGEDATA");
+    expect(JSON.stringify(restore.retainedTail)).toContain("NEWIMAGEDATA");
+    await runtime.dispose();
+  });
+
+  it("restores a live prompt's inline image reference in the prefix, not just outside the model view", async () => {
+    // A prompt typed in this session never reaches the runtime as a persisted
+    // row, so its attachment metadata is captured where the message is built.
+    const host = {
+      call: vi.fn().mockResolvedValue(undefined),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const runtime = createRuntime({ host });
+    const requests: AgentMessage[][] = [];
+    const assistant = (content: unknown[], stopReason: string) =>
+      ({
+        role: "assistant",
+        api: "openai-completions",
+        provider: "local",
+        model: "local-model",
+        usage: {
+          input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason,
+        timestamp: 2,
+        content,
+      }) as unknown as AssistantMessage;
+    const fakeModels = {
+      streamSimple: (_model: unknown, context: { messages: AgentMessage[] }) => {
+        requests.push([...context.messages]);
+        const message = assistant([{ type: "text", text: "ok" }], "stop");
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial: message });
+          stream.push({ type: "done", reason: message.stopReason as never, message });
+          stream.end(message);
+        });
+        return stream;
+      },
+    };
+    Object.defineProperty(runtime as any, "models", {
+      configurable: true,
+      get: () => fakeModels,
+      set: () => undefined,
+    });
+
+    try {
+      await runtime.prompt(
+        {
+          text: "swap @/scratch/live.png for red",
+          attachments: [
+            {
+              path: "attachments/live",
+              name: "live.png",
+              kind: "image",
+              mimeType: "image/png",
+              inlinePath: "@/scratch/live.png",
+              data: "LIVEIMAGEBYTES",
+            },
+          ],
+        },
+        "live-user",
+        "turn-live",
+      );
+      // The live request placed the image block where the user wrote the chip.
+      expect((requests[0]!.at(-1) as { content?: unknown[] }).content).toEqual([
+        { type: "text", text: "swap " },
+        { type: "image", data: "LIVEIMAGEBYTES", mimeType: "image/png" },
+        { type: "text", text: " for red" },
+      ]);
+
+      expect(await runtime.rebuildContext()).toBe(true);
+      const messages = (runtime as any).liveSessionContext()
+        .messages as AgentMessage[];
+      expect(JSON.stringify(messages)).not.toContain("LIVEIMAGEBYTES");
+      expect(
+        (
+          messages.find((message) =>
+            JSON.stringify(message).includes("for red"),
+          ) as { content?: unknown[] }
+        ).content,
+      ).toEqual([
+        { type: "text", text: "swap " },
+        { type: "text", text: "@/scratch/live.png" },
+        { type: "text", text: " for red" },
+      ]);
+      expect(
+        JSON.stringify(messages).split("@/scratch/live.png").length - 1,
+      ).toBe(1);
+
+      // Undo replays the raw row, so the picture is back for the model.
+      expect(await runtime.undoContextRebuild()).toBe(true);
+      expect(
+        JSON.stringify(appendedCheckpoints(host).at(-1)!.retainedTail),
+      ).toContain("LIVEIMAGEBYTES");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("keeps a bare image block behind the omission marker when no reference was recorded", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+    (runtime as any).appendLiveEntry("bare-image", {
+      role: "user",
+      content: [{ type: "image", data: "BAREIMAGE", mimeType: "image/png" }],
+      timestamp: 5_000,
+    } as AgentMessage);
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const messages = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    expect(JSON.stringify(messages)).not.toContain("BAREIMAGE");
+    const projected = messages.find((message) =>
+      JSON.stringify(message).includes(TASK_FLOW_IMAGE_OMISSION_MARKER),
+    );
+    // No path is invented for an image whose row recorded none.
+    expect((projected as { content?: unknown[] }).content).toEqual([
+      { type: "text", text: TASK_FLOW_IMAGE_OMISSION_MARKER },
+    ]);
+    await runtime.dispose();
+  });
+
+  it("does not repeat a path the message's own text already retains", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const dedupeHistory: UiMessage[] = [
+      {
+        id: "dedupe-user",
+        role: "user",
+        content: "@/scratch/twice.png and again @/scratch/twice.png",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+        attachments: [
+          {
+            kind: "image",
+            name: "twice.png",
+            ref: "attachments/twice",
+            mimeType: "image/png",
+            inlinePath: "@/scratch/twice.png",
+            data: "TWICEIMAGE",
+          },
+        ],
+      },
+      {
+        id: "recent-user",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+    ];
+    const runtime = createRuntime({ host, history: dedupeHistory });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const messages = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    expect(JSON.stringify(messages)).not.toContain("TWICEIMAGE");
+    expect(
+      JSON.stringify(messages).split("@/scratch/twice.png").length - 1,
+    ).toBe(1);
+    await runtime.dispose();
+  });
+
+  it("pairs an inline placement and a trailing image with their own references", async () => {
+    // The block order comes from the prompt build: inline placements first, in
+    // attachment order, then trailing images. The recorded references must
+    // follow that order, or two images would trade paths on rebuild.
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const mixedHistory: UiMessage[] = [
+      {
+        id: "mixed-user",
+        role: "user",
+        content: "before @/scratch/inline.png after",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+        attachments: [
+          {
+            kind: "image",
+            name: "shot.png",
+            ref: "attachments/shot",
+            mimeType: "image/png",
+            data: "TRAILINGIMAGE",
+          },
+          {
+            kind: "image",
+            name: "inline.png",
+            ref: "attachments/inline",
+            mimeType: "image/png",
+            inlinePath: "@/scratch/inline.png",
+            data: "INLINEIMAGE",
+          },
+        ],
+      },
+      {
+        id: "recent-user",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+    ];
+    const runtime = createRuntime({ host, history: mixedHistory });
+
+    const prefixContent = (list: AgentMessage[]) =>
+      (
+        list.find(
+          (message) =>
+            (message as { role?: string }).role === "user" &&
+            JSON.stringify(message).includes("before "),
+        ) as { content?: unknown[] }
+      ).content;
+    const expected = [
+      { type: "text", text: "before " },
+      { type: "text", text: "@/scratch/inline.png" },
+      { type: "text", text: " after" },
+      { type: "text", text: "@attachments/shot" },
+    ];
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const messages = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    expect(JSON.stringify(messages)).not.toContain("TRAILINGIMAGE");
+    expect(JSON.stringify(messages)).not.toContain("INLINEIMAGE");
+    expect(prefixContent(messages)).toEqual(expected);
+
+    // A second rebuild keeps the pairing instead of drifting.
+    expect(await runtime.rebuildContext()).toBe(true);
+    const rebuiltTwice = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    expect(prefixContent(rebuiltTwice)).toEqual(expected);
     await runtime.dispose();
   });
 

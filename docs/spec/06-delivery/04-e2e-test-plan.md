@@ -21124,23 +21124,30 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   receives no model request from any rebuild. Every installed checkpoint in the
   chain, including the earlier ordinary compaction and the undo, also carries
   `details.contextUsage` as `{version: 1, beforeTokens, afterTokens,
-  measurement: "estimate"}`: both numbers come from the runtime's context-budget
-  estimator over the before and after request input, including the system prompt
-  and tool definitions, never from provider-billed usage or message counts. An
-  oversized, refused, or failed append installs no checkpoint and emits no
-  metric. A plugin registered for
-  `session_before_compact` and `session_compact` is not called by a rebuild. The
-  next request after each rebuild carries the latest actual compaction prefix
+  measurement: "estimate"}`. For a rebuild, `beforeTokens` is the boundary it
+  replaces — the latest actual compaction's view plus every replayable raw row
+  through that boundary, projected nowhere — and `afterTokens` is the
+  candidate projection; both come from the runtime's context-budget estimator
+  over the same system journal, system prompt, and tool declarations, so the
+  rounded percentage is the overall saving at that boundary rather than a delta
+  against the projection already installed. A rebuild with no new rows records
+  the same figure again, and an undo keeps its restore measurement. Neither
+  number is provider-billed usage or a message count. An oversized, refused, or
+  failed append installs no checkpoint and emits no metric. A plugin registered
+  for `session_before_compact` and `session_compact` is not called by a rebuild.
+  The next request after each rebuild carries the latest actual compaction prefix
   (the `summary` / `fresh_window` / fallback checkpoint) plus every raw row
   recorded after its boundary; with no actual compaction it carries the full raw
   transcript. Raw rows from before that compaction boundary never reappear.
   Immediately after that projected history, and before the first row recorded
   after the rebuild boundary, each such request carries exactly one fixed
-  model-visible boundary notice: it states that the earlier range was rebuilt
-  into historical records, that earlier tool calls and results appear as
-  receipts for completed calls rather than as calls awaiting action, that
-  earlier reasoning was not retained, and that the messages after the notice
-  are the unmodified raw transcript. The notice is a fixed literal: the
+  into historical records, that the original user and assistant text is
+  retained, that images from that earlier history are omitted while the paths
+  and links the original message carried are preserved, that earlier tool calls
+  and results appear as receipts for completed calls rather than as calls
+  awaiting action, that earlier reasoning was not retained, and that the
+  messages after the notice are the unmodified raw transcript. The notice is a
+  fixed literal: the
   fixture receives no extra model request for it, it is not a generated
   summary, and it carries no conversation content. A second or third rebuild
   still leaves exactly one notice at the newest boundary instead of stacking
@@ -21151,7 +21158,17 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   answer appear as their complete call/result pairs; the system journal's
   declaration and tool activation survive; no provider-invalid tool call or
   unmatched tool result exists; and the receipt count never shortens an original
-  user or assistant message. A rebuild requested mid-stream returns admission
+  user or assistant message. No original image bytes survive in the projected
+  range, in user or assistant messages or in the retained `Skill` / `asktool`
+  result content either: each message keeps its recorded text blocks, role, and
+  order, and the `@path` placement its image block replaced is put back where
+  that block sat, once per image and never a path the message did not record; an
+  image-only message keeps its place and role as that reference, or behind one
+  fixed omission marker when no reference was recorded, and nothing is captioned
+  or summarized. Rows recorded
+  after the boundary are the full raw transcript, images included, and undo
+  replays the raw rows with their images subject to the existing attachment
+  limits. A rebuild requested mid-stream returns admission
   with no `compaction_start` yet, so nothing installs before the turn settles;
   `compaction_start` with `reason: "manual"` and `strategy: "task_flow"` then
   arrives at the safe boundary, no answer is swapped out unterminated, and
@@ -21213,10 +21230,22 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   `04-ux/08-component-spec.md` §8.4a and the context inspector, ADR 0344.
 - **Acceptance criterion:** C — Conversation & stream; E — Tools & permissions;
   F — Persistence; Security; Quality
-- **Status:** NOT RUN for the static rebuild-marker and checkpoint-estimate
-  revision; its acceptance is the behavior in the Expected section above, and
-  execution is pending the UI and validation agents. The records below are
-  historical evidence from earlier trees: the rebuild-only journey and the
+- **Status:** PASS for the boundary-saving and image-free-prefix revision
+  (D675) — see the run record below. NOT RUN for the earlier static
+  rebuild-marker and checkpoint-estimate revision. Acceptance is the behavior in
+  the Expected section above. The D675
+  revision changes the runtime measurement source and the projection's image
+  rule, not the rendered label logic, so its executable proof is the two
+  task-flow runners recorded below plus the
+  focused runtime suite (`runtime-context-rebuild.test.ts`,
+  `runtime-context-undo.test.ts`, `task-flow-projection.test.ts`), which covers
+  the repeated-rebuild figure, the whole-boundary `before`, the shared
+  system/tool frame, the image-free prefix with text, image-only, and retained
+  tool-result cases, the recorded `@path` restored in place of a dropped image
+  block for a persisted row and for a live prompt, the untouched tail, and undo
+  restoring the replayable
+  images. No `verify:ui:*` run was authorized for this revision. The records below are historical evidence from
+  earlier trees: the rebuild-only journey and the
   undo / compaction-bounded-baseline extension each passed their own runs and
   are retained unchanged. Oversize projection, whole-projection budget refusal,
   and abort-while-queued were exercised by runtime tests only; the remote
@@ -21356,3 +21385,31 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   budget refusal and abort-while-queued stay runtime-test coverage.
 - **Historical record:** the PASS records above predate this extension and
   describe the rebuild-only journey; they are retained unchanged.
+
+### E2E-REBUILD-task-flow-user-path — boundary-saving and image-free-prefix rerun record
+
+- **Status:** PASS for both runners on the boundary-saving and image-free-prefix
+  revision: `node scripts/e2e-taskflow-rebuild.mjs` (manual command, a queued
+  mid-stream request, two rebuilds, one boundary notice, restart) and `node
+  scripts/e2e-taskflow-undo.mjs` (one effective rebuild R1 then R2 then undo,
+  a second refusal, a queued undo, restart, and compaction invalidation), each
+  run with `PI_TASKFLOW_BASE_REF=2f6b5c129`.
+- **Tested source:** the dirty worktree on branch
+  `jorkey/fix/task-flow-single-boundary`, base and HEAD
+  `2f6b5c129723e2797a1452b227787284d2465350`, 14 worktree status entries, tracked
+  diff `sha256 68c623d3b2fb78b0777e4b41d1d2d6f1163774f60af899a3c675c4e93f1adfe8`.
+  That hash was taken before this record edit, so it describes the code, not
+  this record.
+- **Environment:** node 24.12 darwin-arm64, the worktree's own Electron and a
+  host-core built in this worktree, isolated data, profile, and project
+  directories under an OS temporary root, and a loopback SSE model fixture; no
+  real provider, paid account, network egress, or running user app, and no
+  `verify:ui:*` run.
+- **Image coverage:** neither runner carries an image payload fixture. The
+  prefix image rule is covered by the focused runtime suite (69 tests, including
+  the persisted-metadata and live-prompt `@path` restoration cases); the
+  real-DOM UI fixture passed in an earlier run and was not re-run, because this
+  revision changes the runtime measurement source and the projection rule, not
+  the rendered label logic.
+- **Historical record:** the PASS records above predate this revision and are
+  retained unchanged.

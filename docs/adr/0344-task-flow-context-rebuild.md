@@ -1,12 +1,14 @@
 # ADR 0344: A manual task-flow rebuild reprojects the transcript instead of summarizing it
 
 - Status: Accepted (amended 2026-11-30 by D672: undo rebuild and a
-  compaction-bounded baseline)
+  compaction-bounded baseline; amended 2026-12-01 by D675: one effective
+  boundary metric and an image-free prefix)
 - Date: 2026-11-30
 - Related: ADR 0030 · ADR 0049 · ADR 0061 · ADR 0064 · ADR 0282 · ADR 0302 ·
   ADR 0106 (the builtin catalog it extends) · ADR 0121 · ADR 0184 · ADR 0223 ·
   [D671](../spec/08-meta/decisions-log.md) ·
   [D672](../spec/08-meta/decisions-log.md) ·
+  [D675](../spec/08-meta/decisions-log.md) ·
   [02-agent-runtime §5.1a/§5.1b](../spec/03-runtime/02-agent-runtime.md) ·
   [01-ipc-protocol §5.4a/§5.4b](../spec/03-runtime/01-ipc-protocol.md) ·
   [19-remote-agent-control-protocol §6.2](../spec/03-runtime/19-remote-agent-control-protocol.md) ·
@@ -64,6 +66,41 @@ the UI explains it. The host keeps every appended record: checkpoint history is
 storage, not a user-visible undo stack. Exact `context_restore` detail keys are
 runtime-owned; they identify the single rebuild being inverted and carry no
 older task-flow restore target.
+
+### Amendment: one effective boundary metric and an image-free prefix (D675, 2026-12-01)
+
+This amendment extends Decision 3's retention rule and replaces Decision 8's
+meaning of the recorded before/after pair.
+
+Exactly one rebuild is in force at a time, so the displayed figure is the overall
+saving at the current boundary — never a second-order delta. "Before" is the
+latest actual compaction's own view plus every replayable raw row through the
+current boundary, with no task-flow projection applied: the context a restore
+would install. "After" is the candidate projection. Both readings come from the
+same estimator over the same frame — the installed system journal, the runtime
+system prompt, and the declared tools — so the pair is comparable. A rebuild
+with no new transcript content therefore records the identical figure again, and
+a rebuild after new raw content prices the whole boundary, that content
+included, so the absolute saving survives while the context grows. The
+`context_restore` (undo) checkpoint keeps its existing restore measurement: its
+"before" is the view it replaces and its "after" is the restored view.
+
+The projected prefix keeps no original image bytes — in user and assistant
+messages and in the retained `Skill` / `asktool` result content alike. Every
+text block, role, and order is kept exactly as recorded, so a path or link the
+message itself carried stays; nothing is invented, captioned, or summarized.
+Where the message recorded the placement its image block replaced — the `@path`
+text the prompt carried — that recorded reference is put back at the position
+the block occupied, once per image and never duplicated, and never derived from
+the image bytes or from a path the message did not record; the fixed marker is
+for a block with no recorded reference.
+An image-only message keeps its place and role as that recorded reference, or
+behind that marker when no reference was recorded, instead of disappearing or
+becoming an empty message a provider rejects. Messages recorded after the
+boundary are the full raw
+transcript, images included; the visible transcript is untouched, and undo
+replays the raw rows with their images subject to the existing attachment
+limits.
 
 Decision 10 and the existing `new_context`, automatic threshold, budget, and
 storage contracts are otherwise unchanged.
@@ -129,6 +166,15 @@ capability belongs to the user, not to a new trigger.
    compaction that replaces the rebuild view drops it with the replayed tail.
    The notice is the last message of that replayed tail, so the existing record
    carries it and no new detail key is introduced.
+   *(D675 adds the image rule: the projected prefix keeps no original image
+   bytes, in user and assistant messages and in the retained `Skill` /
+   `asktool` result content alike. Text, roles, order, and any path or link the
+   message itself carried stay verbatim; nothing is invented, captioned, or
+   summarized. A recorded placement — the `@path` its image block replaced — is
+   put back where that block sat, once per image; the one fixed omission marker
+   covers a block with no recorded reference, so an image-only message keeps its
+   place and role. The notice states this rule, and undo replays the raw rows
+   with their images.)*
 4. **No summary request is made, and the summary hooks do not fire.** A rebuild
    issues no provider request, creates no task database or graph, and derives
    nothing that the transcript does not already contain. It applies through its
@@ -184,6 +230,13 @@ capability belongs to the user, not to a new trigger.
    number; earlier ordinary compaction rows keep their existing presentation.
    *(D672 supersedes "a further rebuild adds a row": the one row moves to the
    newer checkpoint, undo removes it, and no older rebuild row resurfaces.)*
+   *(D675 replaces the before/after meaning: the rebuild's "before" is the
+   latest actual compaction's view plus every replayable raw row through the
+   current boundary, with no projection applied, so the label's percentage is
+   the overall saving at that boundary — never a comparison against the
+   projection already installed. Both readings share the same estimator, system
+   prompt, and tool frame, and a rebuild with no new content records the same
+   figure again. Undo keeps its restore measurement.)*
 9. **Every transport names the same operation.** The renderer reaches it through
    `pi-desktop/agent/rebuildContext`, the sidecar exposes `agent.rebuildContext`,
    the host reconciles an uncertain transport deadline against a landed
@@ -255,3 +308,18 @@ a keep-open steering continuation. The static-label and checkpoint-estimate
 revision is specified in the same scenario; its run result is pending the UI
 and validation execution, and the existing PASS records describe the earlier
 expanded-count presentation.
+
+The D675 revision changes the runtime measurement source and the projection's
+image rule, not the rendered label logic. Its evidence of record is the focused
+runtime suite (`runtime-context-rebuild.test.ts`, `runtime-context-undo.test.ts`,
+`task-flow-projection.test.ts`): repeated rebuilds recording an identical
+figure, a boundary priced with the whole raw tail, the shared system/tool frame,
+the image-free prefix with its text and image-only cases, the retained
+`Skill` / `asktool` result content, the untouched tail, and undo restoring the
+replayable images. The E2E scenario run for this revision is `PASS`: both
+`scripts/e2e-taskflow-rebuild.mjs` and `scripts/e2e-taskflow-undo.mjs` passed on
+the dirty worktree at base `2f6b5c1297` with `PI_TASKFLOW_BASE_REF=2f6b5c129`
+(tracked diff `sha256 68c623d3`, node 24.12 darwin-arm64, the worktree's own
+Electron and host-core, isolated profile, data, and project directories, a
+loopback SSE fixture, and no `verify:ui:*` run). Neither runner carries an image
+payload fixture, so the prefix image rule rests on the runtime suite above.

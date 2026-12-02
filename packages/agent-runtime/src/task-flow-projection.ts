@@ -22,6 +22,12 @@
  * - One committed todo list survives — the latest successful `TodoWrite`
  *   result, with the list the host committed, verbatim. A failed write never
  *   replaces a committed one.
+ * - No original image bytes survive in the projected prefix. Text, roles, and
+ *   order stay exactly as recorded, and an image block is replaced in place by
+ *   the `@path` reference the message recorded for it, so the link survives
+ *   without its bytes. A message that held only images and carries no recorded
+ *   reference keeps its place behind one fixed omission marker instead of
+ *   inventing a path or dropping its turn.
  * - Thinking and hosted-search payloads are dropped. They are not
  *   communication, and replaying them is the pre-boundary detail this rebuild
  *   exists to remove.
@@ -78,6 +84,18 @@ export const TODO_TOOL_NAME = "TodoWrite";
 
 /** Longest single historical note this module keeps before truncating it. */
 const MAX_HISTORICAL_NOTE_CHARS = 240;
+
+/**
+ * Fixed text that stands in for an image block the rebuild had no recorded
+ * reference for. A user message or tool result with an empty content list is
+ * not a request a provider accepts, so the message keeps its position and role
+ * behind this one honest line. It names no path and describes no picture: an
+ * image the message placed inline is normally replaced by the `@path` the
+ * attachment recorded, and an image with no recorded reference has none to
+ * name.
+ */
+export const TASK_FLOW_IMAGE_OMISSION_MARKER =
+  "[historical image omitted: the rebuilt context keeps no original image bytes]";
 
 /** Assistant stop reasons pi drops from the rebuilt model context (D446). */
 const DROPPED_STOP_REASONS = new Set(["error", "aborted", "deferred"]);
@@ -298,23 +316,93 @@ function hostedSearchReceipt(
   return boundedText(fields.join(" "));
 }
 
-/** User content kept verbatim: real text and real images, nothing synthetic. */
+/** True for a provider image block, whatever its payload shape. */
+function isImageBlock(value: unknown): boolean {
+  return isRecord(value) && value.type === "image";
+}
+
+/**
+ * User content kept verbatim except for original image bytes: real text stays
+ * exactly as the user sent it, so the message keeps its role, order, and
+ * conversation.
+ *
+ * Images are dropped from every message in the projected prefix, not only from
+ * the newest one: the projection exists to remove pre-boundary payload detail,
+ * and an image block is that detail. Each dropped block is replaced in place by
+ * the `@path` reference its attachment recorded, when the caller supplies one,
+ * so the link the user placed between words is still in the model's view
+ * without a byte of the picture. A reference the message's own text already
+ * carries is not repeated. A message that held nothing but images keeps its
+ * place behind {@link TASK_FLOW_IMAGE_OMISSION_MARKER} when no reference was
+ * recorded for any of its blocks, instead of disappearing from the
+ * conversation or inventing a path.
+ */
 function projectedUserContent(
   content: unknown,
+  references: readonly string[] | undefined,
 ): string | unknown[] | undefined {
   if (typeof content === "string") return content.trim() ? content : undefined;
   if (!Array.isArray(content)) return undefined;
-  const kept = content.filter((block) => {
-    if (!isRecord(block)) return false;
-    if (block.type === "image") {
-      return (
-        typeof block.data === "string" && typeof block.mimeType === "string"
-      );
+  const retained = content.filter(
+    (block): block is { type: "text"; text: string } =>
+      keptTextBlock(block) !== undefined,
+  );
+  const retainedText = retained.map((block) => block.text).join("\n");
+  const kept: Array<{ type: "text"; text: string }> = [];
+  let imageIndex = 0;
+  let omittedImages = 0;
+  for (const block of content) {
+    const text = keptTextBlock(block);
+    if (text) {
+      kept.push(text);
+      continue;
     }
-    return keptTextBlock(block) !== undefined;
-  });
-  return kept.length > 0 ? kept : undefined;
+    if (!isImageBlock(block)) continue;
+    omittedImages += 1;
+    const reference = references?.[imageIndex];
+    imageIndex += 1;
+    if (reference && !retainedText.includes(reference)) {
+      kept.push({ type: "text", text: reference });
+    }
+  }
+  if (kept.length > 0) return kept;
+  return omittedImages > 0
+    ? [{ type: "text", text: TASK_FLOW_IMAGE_OMISSION_MARKER }]
+    : undefined;
 }
+
+/**
+ * A retained `Skill` / `asktool` result exactly as it was recorded, minus its
+ * image bytes: the pair stays a pair, the text stays verbatim, and an
+ * image-only result keeps one deterministic marker line so the provider still
+ * receives a non-empty result for the call it answers.
+ */
+function projectedToolResult(message: AgentMessage): AgentMessage {
+  const content: unknown = (message as { content?: unknown }).content;
+  if (!Array.isArray(content)) return message;
+  const kept = content.filter((block) => !isImageBlock(block));
+  if (kept.length === content.length) return message;
+  return {
+    ...message,
+    content:
+      kept.length > 0
+        ? kept
+        : [{ type: "text", text: TASK_FLOW_IMAGE_OMISSION_MARKER }],
+  } as AgentMessage;
+}
+
+/**
+ * What the caller knows about the transcript beyond the provider messages.
+ *
+ * `imageReferences` is aligned with `source`: entry `i` lists the `@path`
+ * reference text recorded for each image block of `source[i]`, in the order the
+ * blocks appear. The projection reads no file and derives no path itself: it
+ * only puts back the reference the transcript recorded where it removes the
+ * image block.
+ */
+export type TaskFlowProjectionOptions = {
+  imageReferences?: ReadonlyArray<readonly string[] | undefined>;
+};
 
 /**
  * Build the deterministic task-flow prefix from raw transcript messages.
@@ -323,7 +411,10 @@ function projectedUserContent(
  * function never looks at a checkpoint or a previously projected tail, so
  * repeated rebuilds always derive the same prefix from the same transcript.
  */
-export function projectTaskFlow(source: readonly AgentMessage[]): {
+export function projectTaskFlow(
+  source: readonly AgentMessage[],
+  options: TaskFlowProjectionOptions = {},
+): {
   messages: AgentMessage[];
   stats: TaskFlowStats;
 } {
@@ -371,7 +462,8 @@ export function projectTaskFlow(source: readonly AgentMessage[]): {
   /** Call ids whose result this projection kept as a real pair. */
   const preservedResultIds = new Set<string>();
 
-  for (const message of source) {
+  for (let index = 0; index < source.length; index += 1) {
+    const message = source[index]!;
     if (message.role === "system") {
       // System declarations are carried by the checkpoint's
       // `details.systemMessageJson` journal, not by the projected tail.
@@ -381,6 +473,7 @@ export function projectTaskFlow(source: readonly AgentMessage[]): {
     if (message.role === "user") {
       const content = projectedUserContent(
         (message as { content?: unknown }).content,
+        options.imageReferences?.[index],
       );
       if (!content) {
         stats.droppedMessages += 1;
@@ -394,7 +487,7 @@ export function projectTaskFlow(source: readonly AgentMessage[]): {
     if (message.role === "toolResult") {
       const id = (message as { toolCallId?: unknown }).toolCallId;
       if (typeof id === "string" && preservedResultIds.has(id)) {
-        messages.push(message);
+        messages.push(projectedToolResult(message));
       } else {
         // An ordinary result is already part of the receipt on its call; a
         // result whose call is gone would be an orphan the provider rejects.

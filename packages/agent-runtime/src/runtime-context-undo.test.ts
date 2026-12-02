@@ -264,10 +264,9 @@ describe("DesktopAgentRuntime context undo", () => {
     const onEvent = vi.fn();
     const runtime = createRuntime({ host, onEvent });
     vi.spyOn(runtime as any, "contextBudget")
-      // Rebuild: operation estimate, candidate, then the current view it replaced.
+      // Rebuild: the boundary it replaces, then the candidate it installs.
       .mockReturnValueOnce(budget(90_000))
       .mockReturnValueOnce(budget(40_000))
-      .mockReturnValueOnce(budget(90_000))
       // Undo: current view, candidate check, candidate installed, current view.
       .mockReturnValueOnce(budget(40_000))
       .mockReturnValueOnce(budget(85_000))
@@ -435,22 +434,58 @@ describe("DesktopAgentRuntime context undo", () => {
   it("rebuilds from the compaction baseline without resurrecting pre-compaction raw", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const baseline = summaryCheckpoint("s1", "pre-b", "earlier work summarized");
+    // A post-compaction assistant turn whose thinking the projection drops: the
+    // boundary is priced with it, the candidate without it, so the recorded
+    // figure is a real saving over the compaction baseline.
+    const thinking = Array.from(
+      { length: 200 },
+      (_, index) => `reasoning step ${index}`,
+    ).join(" ");
     const runtime = createRuntime({
       host,
-      history: compactedHistory,
+      history: [
+        ...compactedHistory,
+        {
+          id: "post-b",
+          role: "assistant",
+          content: "post compaction answer",
+          thinking,
+          createdAt: "2026-07-28T00:00:03Z",
+          status: "complete",
+        },
+      ],
       compaction: baseline,
       compactions: [baseline],
     });
+    const priced = vi.spyOn(runtime as any, "tailTokens");
 
     expect(await runtime.rebuildContext()).toBe(true);
 
+    // What the rebuild prices as "before" is the compaction baseline plus the
+    // replayable raw rows after it — never the pre-compaction raw rows that
+    // compaction already replaced.
+    expect(priced).toHaveBeenCalledTimes(1);
+    const pricedJson = JSON.stringify(priced.mock.calls[0]![0]);
+    expect(pricedJson).toContain("earlier work summarized");
+    expect(pricedJson).toContain("raw after compaction");
+    expect(pricedJson).not.toContain("pre compaction alpha");
+    expect(pricedJson).not.toContain("pre compaction beta");
+
     const rebuild = appendedCheckpoints(host)[0]!;
+    const usage = (
+      rebuild.details as {
+        contextUsage: { beforeTokens: number; afterTokens: number };
+      }
+    ).contextUsage;
+    expect(usage.beforeTokens).toBeGreaterThan(usage.afterTokens);
+
     const tail = rebuild.retainedTail as unknown[];
     expect((tail[0] as { role: string }).role).toBe("compactionSummary");
     expect((tail[0] as { summary: string }).summary).toBe("earlier work summarized");
     expect(tailJson(tail)).toContain("raw after compaction");
     expect(tailJson(tail)).not.toContain("pre compaction alpha");
     expect(tailJson(tail)).not.toContain("pre compaction beta");
+    expect(tailJson(tail)).not.toContain(thinking);
     await runtime.dispose();
   });
 

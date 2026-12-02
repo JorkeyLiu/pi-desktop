@@ -101,6 +101,7 @@ import {
   contextCompactionMark,
   cumulativeDelta,
   askToolOptionLabel,
+  attachmentReferenceText,
   formatAskToolOutput,
   formatSessionMessage,
   hostedSearchFromMessage,
@@ -327,12 +328,16 @@ import {
 import {
   CHECKPOINT_TRUNCATION_MARKER,
   COMPACTION_RETAINED_TAIL_SHAPE,
+  CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
   replayRetainedTail,
   replayedTailAcceptsMarkerMessages,
   replayedTailShape,
   selectRecentTail,
 } from "./compaction-tail.js";
-import { ContextCheckpointLifecycle } from "./task-flow-rebuild.js";
+import {
+  CONTEXT_RESTORE_SUMMARY_MARKER,
+  ContextCheckpointLifecycle,
+} from "./task-flow-rebuild.js";
 import {
   mergeProviderHeaders,
   providerHeadersEqual,
@@ -432,6 +437,31 @@ function promptImages(input: RuntimePrompt): RuntimePromptAttachment[] {
       typeof attachment.data === "string" &&
       attachment.data.length > 0,
   );
+}
+
+/**
+ * The `@path` text of every image block this prompt produces, in the order
+ * `promptContent` emits them.
+ *
+ * One entry per image attachment that carries bytes — exactly the attachments
+ * that become provider image blocks — named the way the message named it: the
+ * placement the row recorded, or the text its own path serializes to. The order
+ * comes from the same split the prompt build uses, so an inline placement and a
+ * trailing image can never trade references. A rebuild reads this to put the
+ * reference back where it removes the block; it never derives a path from the
+ * image data.
+ */
+function imageBlockReferences(input: RuntimePrompt): string[] {
+  const images = promptImages(input);
+  if (!images.length) return [];
+  const { parts, trailing } = splitInlineContent(promptText(input), images);
+  const emitted = [
+    ...parts.flatMap((part) =>
+      part.kind === "attachment" ? [part.attachment] : [],
+    ),
+    ...trailing,
+  ];
+  return emitted.map((attachment) => attachmentReferenceText(attachment));
 }
 
 /**
@@ -2037,6 +2067,19 @@ export class DesktopAgentRuntime {
   private terminatingToolCalls = new Set<string>();
   private delegateMutationTerminations = new Map<string, { code: string; message: string }>();
   private fullEntries: MessageEntry[];
+  /**
+   * `@path` reference text per image block, by raw-transcript entry id.
+   *
+   * A user message's provider content holds image blocks in place of the
+   * `@path` text the message carried, so the reference is recorded where the
+   * content is built from the attachments: once at history restore and once
+   * when a live prompt is appended. A rebuild reads it to put the reference
+   * back where it removes the block, and never derives a path from the bytes.
+   */
+  private readonly imageReferencesByEntryId = new Map<
+    string,
+    readonly string[]
+  >();
   private readonly systemJournal = new SystemTranscriptJournal();
   private composedSections: Record<string, string> = {};
   private activeCompaction?: ContextCompactionRecord;
@@ -2049,10 +2092,20 @@ export class DesktopAgentRuntime {
   private compactionEnabled: boolean;
   private readonly compactionStrategy: CompactionStrategy;
   private pendingUserMessageId?: string;
+  /**
+   * Image-block reference text of the user message the current prompt is about
+   * to append. Set where the prompt is built from its attachments and consumed
+   * by that message's own append, so a later rebuild restores the `@path` the
+   * image blocks replaced.
+   */
+  private pendingUserImageReferences?: readonly string[];
   private acceptingSteering = false;
   private steeringContinuation = false;
   private steeringWaitAbort?: AbortController;
-  private pendingSteering = new Map<AgentMessage, { id: string; toolNames: string[] }>();
+  private pendingSteering = new Map<
+    AgentMessage,
+    { id: string; toolNames: string[]; imageReferences?: readonly string[] }
+  >();
   /**
    * Model binding a steer carried into the running turn. Applied once at the
    * next provider-request boundary (`prepareRequest`): the in-flight request
@@ -2094,6 +2147,7 @@ export class DesktopAgentRuntime {
     checkpoints: () => this.compactionChain,
     rawMessagesAfter: (entryId) => {
       const messages: AgentMessage[] = [];
+      const imageReferences: Array<readonly string[] | undefined> = [];
       const start =
         entryId === undefined
           ? 0
@@ -2102,9 +2156,13 @@ export class DesktopAgentRuntime {
         return { found: false, messages };
       }
       for (const entry of this.fullEntries.slice(start)) {
-        if (entry.type === "message") messages.push(entry.message);
+        if (entry.type !== "message") continue;
+        messages.push(entry.message);
+        // Aligned with `messages`: what the projection may put back in place of
+        // each image block it removes.
+        imageReferences.push(this.imageReferencesByEntryId.get(entry.id));
       }
-      return { found: true, messages };
+      return { found: true, messages, imageReferences };
     },
     checkpointContextMessages: (record) =>
       sessionEntryToContextMessages(
@@ -2114,6 +2172,7 @@ export class DesktopAgentRuntime {
     throughEntryId: () => this.fullEntries.at(-1)?.id,
     beforeTokens: () =>
       this.contextBudget(this.liveSessionContext().messages).tokens,
+    tailTokens: (tail) => this.tailTokens(tail),
     candidateBudget: (checkpoint) =>
       this.contextBudget(
         this.liveSessionContext(this.checkpointWithSystemJournal(checkpoint))
@@ -3239,16 +3298,20 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             attachment.data,
           ),
         );
-        const content = promptContent({
+        const prompt: RuntimePrompt = {
           text: m.sessionMessage ? formatSessionMessage(m.content, m.sessionMessage) : m.content,
           attachments,
-        });
+        };
+        const content = promptContent(prompt);
         if (
           !(m.content || "").trim() &&
           !attachments.some((attachment) => attachment.data)
         ) {
           continue;
         }
+        // Keep the `@path` each image block replaced, so a rebuild can put the
+        // reference back where it drops the bytes.
+        this.recordImageReferences(m.id, imageBlockReferences(prompt));
         append(m.id, { role: "user", content, timestamp });
       } else if (m.role === "assistant") {
         toolCarrier = undefined;
@@ -3412,6 +3475,19 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       timestamp: timestampMs(message.timestamp),
       message,
     });
+  }
+
+  /**
+   * Keep the `@path` text of a user message's image blocks for the rebuild.
+   * An entry with no image block records nothing, so a plain text turn leaves
+   * no state behind.
+   */
+  private recordImageReferences(
+    id: string,
+    references: readonly string[] | undefined,
+  ): void {
+    if (!id || !references?.length) return;
+    this.imageReferencesByEntryId.set(id, references);
   }
 
   private buildToolDefinitions(): AgentTool[] {
@@ -7592,6 +7668,49 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     };
   }
 
+  /**
+   * Estimated tokens of exactly this tail once installed, priced in the frame a
+   * checkpoint is measured in: the same system journal, the same replay shape,
+   * the same provider estimator and declared tools.
+   *
+   * A rebuild needs this because the context in force is its own previous
+   * projection. Rendering the candidate tail through the install path keeps the
+   * before/after pair comparable instead of charging two different frames.
+   */
+  private tailTokens(tail: AgentMessage[]): number {
+    return this.contextBudget(
+      this.liveSessionContext(
+        this.checkpointWithSystemJournal(this.contextTailProbe(tail)),
+      ).messages,
+    ).tokens;
+  }
+
+  /**
+   * A measurement-only checkpoint: a restored tail and nothing of its own.
+   *
+   * It is never persisted, installed, or emitted — it exists only so the tail
+   * below is read through `sessionContext` exactly as an installed checkpoint
+   * would be. Its summary marker is the restore family's, so no summary row is
+   * ever rendered for it.
+   */
+  private contextTailProbe(tail: AgentMessage[]): ContextCompactionRecord {
+    return {
+      id: "context-tail-probe",
+      summary: CONTEXT_RESTORE_SUMMARY_MARKER,
+      throughMessageId: this.fullEntries.at(-1)?.id ?? "",
+      tokensBefore: 0,
+      retainedTail: tail,
+      details: {
+        strategy: "context_restore",
+        retainedTailShape: CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
+        retainedTailMode: "completed_turn",
+      },
+      providerId: this.provider.id,
+      modelId: this.provider.modelId,
+      createdAt: nowIso(),
+    };
+  }
+
   private async persistCheckpoint(
     checkpoint: ContextCompactionRecord,
     reason: ContextCompactionReason,
@@ -7613,7 +7732,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     // Both readings come from this runtime's current estimator: the context in
     // force now, and the candidate about to replace it. Provider usage and
     // message counts are never substitutes for either number.
-    const beforeBudget = this.contextBudget(this.liveSessionContext().messages);
+    //
+    // A rebuild's boundary is not the view in force: that view is the previous
+    // projection, and pricing it would report only the last rebuild's delta.
+    // The operation measured the baseline plus the raw messages after it when
+    // it built this record, so its own `tokensBefore` is the savings baseline.
+    const beforeBudget =
+      strategy === "task_flow"
+        ? { tokens: checkpoint.tokensBefore }
+        : this.contextBudget(this.liveSessionContext().messages);
     checkpoint = this.withContextUsageEstimate(checkpoint, {
       version: 1,
       beforeTokens: beforeBudget.tokens,
@@ -8402,6 +8529,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             this.pendingUserMessageId = undefined;
           }
           this.appendLiveEntry(id, event.message);
+          // The `@path` an image block replaced travels with the row, so a
+          // rebuild can restore the link without the bytes. A prompt's
+          // references are consumed once, by its own message.
+          this.recordImageReferences(
+            id,
+            steering ? steering.imageReferences : this.pendingUserImageReferences,
+          );
+          if (!steering) this.pendingUserImageReferences = undefined;
           break;
         }
         if (event.message.role === "toolResult") {
@@ -9008,6 +9143,13 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     const userMessageId = this.pendingUserMessageId || randomUUID();
     this.pendingUserMessageId = undefined;
     this.appendLiveEntry(userMessageId, incomingUserMessage);
+    // The pre-flight message keeps its own image references: it is real
+    // context even though no provider request carried it.
+    this.recordImageReferences(
+      userMessageId,
+      this.pendingUserImageReferences,
+    );
+    this.pendingUserImageReferences = undefined;
     this.setAgentMessages(this.liveSessionContext().messages);
   }
   private failCurrentPreflight(
@@ -9065,6 +9207,12 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     this.refreshResumablePrompt();
     this.pathInstructionClaims.clear();
     this.pendingUserMessageId = userMessageId;
+    // The prompt's attachments become image blocks in the message the agent
+    // appends; keep the `@path` each of them replaced for a later rebuild.
+    this.pendingUserImageReferences =
+      typeof modelInput === "string"
+        ? undefined
+        : imageBlockReferences(modelInput);
     this.resetRunRecoveryState();
     this.autonomousExecution = false;
     // Main resolves this provenance from the Host ledger. Never infer it from
@@ -9269,7 +9417,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     }
     const queued: AgentMessage = { role: "user", content: promptContent(input), timestamp: Date.now() };
     const toolNames = this.selectedMcpTools(input);
-    this.pendingSteering.set(queued, { id: message.id, toolNames });
+    // A steer is real user input like any prompt: keep the `@path` its image
+    // blocks replaced, so a rebuild restores the reference, not only the bytes
+    // it drops.
+    this.pendingSteering.set(queued, {
+      id: message.id,
+      toolNames,
+      imageReferences: imageBlockReferences(input),
+    });
     this.agent.steer(queued);
     this.steeringWaitAbort?.abort();
     // Main persists this echo through the same outbox as assistant messages.
@@ -9287,6 +9442,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     for (const [message, pending] of this.pendingSteering) {
       if (!this.agent.state.messages.includes(message)) this.setAgentMessages([...this.agent.state.messages, message]);
       this.appendLiveEntry(pending.id, message);
+      this.recordImageReferences(pending.id, pending.imageReferences);
     }
     this.pendingSteering.clear();
 

@@ -61,6 +61,7 @@
 | D669 | 用户点击的文件走出限制范围直接打开（用户链接能力） | **修订 D320 / D334 / D668：聊天里点击的绝对本地路径，直接在宿主文件选项卡的用户链接模式打开该确切文件，即使位于一切限制根之外——无确认、无内容或敏感路径审查，点击即授权。新增主窗口独占的两个通道 `pi-desktop/fs/readUserLink` 与 `pi-desktop/fs/saveCopyUserLink`，替代绝对本地点击的访问限制上报；不在任何既有通道上加手势标记。普通 `fsRead`、`fsResolveRef`、`fsReadImageDataUrl`、`fsOpen`、`fsReveal`、`fsSaveCopy` 的限制不变；远端会话直接拒绝，不回退本机；只打开已存在的普通文件（`realpath` 后 open-fd `fstat`）；512 KiB 文本 / 5 MiB 图片上限照常约束读取。缺失、相对与简写永远不会成为用户链接，失败按缺失 / 非普通文件 / 远端 / 读取失败在九种语言报准确文案。见 ADR 0342、`03-runtime/01-ipc-protocol.md` §13a、`04-ux/08-component-spec.md` §8.3、`05-security/01-security.md` §4，以及 E2E-USERLINK-outside-root-file-view。** | 代理补全的引用必须继续受限，因为写出路径的是代理而不是用户；用户自己的点击是渲染器能诚实表达的唯一授权。 |
 | D673 | 消息删除由主机拥有并按消息 id 界定范围 | **修订 D199 / D390 与 `06-host-rpc-protocol.md` 的消息删除条款：删除一条消息不再由渲染器携带转录本快照并写回，也就不会与宿主重放。Electron 主进程先排空该会话的持久化 outbox，再调用 `session.deleteMessages`（参数只有 `{ sessionId, messageId }`）；host-core 在 RPC 锁内自行读取规范转录本，删除用户目标直到下一条用户行之前（其他角色只删自身），选中范围内只要有行携带受保护的协作 `session_message` 就整段以 `PERMISSION_DENIED` 拒绝，并经与 `session.replaceMessages` 相同的原子路径重写保留行——临时文件重命名加一项索引事务，为被丢弃的重新生成家族存档，按每条幸存消息所属的 `turn_id` 重建索引行，并重置 `last_seq`。结果只携带 `{ ok, sessionId, deletedIds, keptCount, lastSeq }`。渲染器从缓存窗口中乐观移除这些行，保留该窗口元数据而不冒充完整转录，且只在自身乐观行仍为当前内容时回滚，因此迟到的失败不会覆盖同一会话更新的行。`pi-desktop/session/deleteMessages` 加入本地独占守卫集合；`remote:` id 仍为 `CAPABILITY_UNAVAILABLE`。不改协议版本、schema 或 RACP。见 `03-runtime/01-ipc-protocol.md` §7、`03-runtime/04-data-storage.md` §5，以及 E2E-CHAT-delete-turn-preserves-other-live-outputs。** | 渲染器侧的读取-修改-写入会删除快照与重写之间追加的助手或工具行，而大转录本在同一条删除路径上会触及 NDJSON 行上限与 130 秒客户端期限。 |
 | D674 | 双语外壳语言（英语 + 简体中文） | **取代 ADR 0182 / 0183 / 0185 / 0306（D314 / D346 / D349 / D605）的已发布语言条款：`en` 与 `zh-CN` 是仅有的已发布外壳语言，因此只保留这两份外壳目录、产品更新日志目录以及打包的 Electron/Chromium 语言环境包。英语仍是源、默认与回退。跟随系统把每个中文操作系统标签（`zh`、`zh-CN`、`zh-Hans`、`zh-SG`、`zh-TW`、`zh-Hant`、`zh-HK`、`zh-MO`）解析为 `zh-CN`，其他标签解析为 `en`。已保存的 `AppSettings.language` 在读取时归一化：`zh-TW` 读取 `zh-CN`，`tr` / `de` / `es` / `fr` / `ko` / `pt-BR` 读取 `en` 且与操作系统区域设置无关，因此无需数据库迁移、协议、IPC 或 schema 变更，旧 id 原样留在存储中。选择器只列出跟随系统、English 与简体中文，并按有效语言呈现已移除的存量 id。i18next + react-i18next、目录/插值一致性校验以及 `en` + `zh-CN` 插件身份契约保持不变；已安装插件的 locale 块不被剪除。见 ADR 0345、`04-ux/02-i18n-english-first.md`、`04-ux/06-settings-ia.md`、`06-delivery/06-release-runbook.md`、`07-plugins/02-plugin-manifest-schema.md`，以及 E2E-091。** | 九套手工维护的外壳目录、更新日志表与语言环境包，为没有人持续维护的语言付出了翻译审查与发布成本；两种维护中的语言覆盖了已发布用户群，而读取时归一化保证任何既有选择仍然安全。 |
+| D675 | 任务流重建记录单一边界节省且不保留原始图片字节 | **修改 ADR 0344（D671 / D672）的决策 3 与决策 8：重建记录的 `details.contextUsage` 是当前边界的整体节省——`beforeTokens` 是最近一次实际压缩自身的视图加上穿过该边界的全部可重放原始行（不套用任何任务流投影，即撤销会安装的上下文），`afterTokens` 是候选投影，两者由同一估算器在同一系统日志、系统提示与已声明工具下读取。没有新行的重建会再次记录同一数值，有新原始行之后的重建则按整个边界计价；`context_restore`（撤销）检查点保留其恢复度量。投影前缀不保留任何原始图片字节——无论用户、助手消息还是保留的 `Skill` / `asktool` 结果内容：文本块、角色、顺序以及消息自身携带的路径或链接按原样保留，不虚构路径、不添加图注、不做摘要；图片块所替代的 `@path` 位置文本会被放回该图片块原本所在的位置，只有图片的消息以该引用保留其位置，未记录引用时才凭一条固定省略标记保留，因此不会产生提供商不接受的空消息。边界之后记录的行是完整原始转录（含图片）；可见转录不变，撤销重放原始图片并受既有附件上限约束。没有 IPC、宿主、存储、schema 或命令变更。见 ADR 0344、`03-runtime/02-agent-runtime.md` §5.1a，以及 E2E-REBUILD-task-flow-user-path。** | 相对已安装投影度量重建只会报告上一次重建的增量，因此无操作重建等于没有节省；保留历史图片字节既让前缀更重，也违背投影去除边界前载荷细节的目的。 |
 
 ## B. 辅助实现默认值
 
@@ -5590,3 +5591,28 @@ afterTokens, measurement: "estimate"}`，两个数值取自运行时自身的上
   `04-ux/06-settings-ia.md`（常规 → 外观 → 语言与自动检测）、
   `06-delivery/06-release-runbook.md` §3/§4.1/§5.1、
   `07-plugins/02-plugin-manifest-schema.md` §3.1，以及 E2E-091。
+
+## 2026-12-01 — 单一边界节省与无图片的任务流前缀（D675）
+
+- 任务流重建的 `details.contextUsage` 报告它所替换边界的整体节省。`beforeTokens`
+  是最近一次实际压缩自身的视图加上穿过当前边界的全部可重放原始行，不套用任何
+  任务流投影——即撤销会安装的上下文；`afterTokens` 是候选投影。两者由同一上下文
+  预算估算器在同一系统日志、系统提示与已声明工具下读取，因此两个数值可比，标签
+  上四舍五入的比例就是该边界真实节省的上下文。
+- 没有新转录内容的重建会再次记录同一数值，而不是相对已安装投影的增量；有新原始
+  行之后的重建则按整个边界计价，包括这些新内容。
+- `context_restore`（撤销）检查点保留其恢复度量：`before` 是它替换的视图，`after`
+  是恢复后的视图。
+- 投影前缀不保留任何原始图片字节——无论用户与助手消息，还是保留的
+  `Skill` / `asktool` 结果内容。每个文本块、角色与顺序均按原样保留，因此消息自身
+  携带的路径或链接仍在；不虚构、不添加图注、不做摘要。图片块所替代的 `@path`
+  位置文本会被放回该图片块原本所在的位置，每张图一次，绝不是消息未记录过的路径；
+  只有图片的消息以该引用保留其位置与角色，未记录引用时才凭一条固定的省略标记保留，
+  因为空的用户消息或工具结果都不是提供商接受的请求。
+- 边界之后记录的行是完整原始转录（含图片）。可见转录不变，撤销重放原始行及其图片
+  （受既有附件上限约束）。固定的边界通知说明这条图片规则，且没有 IPC、宿主、
+  存储、schema、命令或压缩变更。
+- 证据：ADR 0344（决策 3 / 决策 8 修订）、`03-runtime/02-agent-runtime.md` §5.1a，
+  以及 E2E-REBUILD-task-flow-user-path（本次修订在基线 `2f6b5c1297` 上的运行记录为 PASS：
+  `scripts/e2e-taskflow-rebuild.mjs` 与 `scripts/e2e-taskflow-undo.mjs` 均通过；两个脚本都不含
+  图片载荷，因此前缀图片规则改由聚焦的运行时测试套件作为证据）。

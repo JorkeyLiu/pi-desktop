@@ -65,13 +65,14 @@ export const CONTEXT_RESTORE_SUMMARY_MARKER =
  * records; without a frame, a model cannot tell those records apart from live
  * work it still has to do. This notice is authored by the runtime, never by a
  * model and never by the user: it changes no permissions and asks for no
- * provider request. It states only what the projection actually did, and it
- * repeats the same fixed text on every rebuild — the projection is built from
- * the raw transcript, which never carries the notice, so repeated rebuilds
- * cannot accumulate copies.
+ * provider request. It states only what the projection actually did — including
+ * that earlier image bytes were not retained while the paths and links the
+ * original message carried were — and repeats the same fixed text on every
+ * rebuild: the projection is built from the raw transcript, which never carries
+ * the notice, so repeated rebuilds cannot accumulate copies.
  */
 export const TASK_FLOW_BOUNDARY_NOTICE =
-  "[runtime context notice] Earlier history in this session was rebuilt deterministically as task flow from the raw transcript; no model summary was generated. Your original user and assistant messages are retained. Historical tool and delegation records are past execution receipts: they omit raw inputs, results, and thinking, and none of them is an outstanding call to answer. This notice is runtime context, not an instruction from the user. Every message after it is the normal, full conversation.";
+  "[runtime context notice] Earlier history in this session was rebuilt deterministically as task flow from the raw transcript; no model summary was generated. Your original user and assistant text is retained, and images from that earlier history are omitted while the paths and links the original message carried are preserved. Historical tool and delegation records are past execution receipts: they omit raw inputs, results, and thinking, and none of them is an outstanding call to answer. This notice is runtime context, not an instruction from the user. Every message after it is the normal, full conversation.";
 
 /**
  * Everything the lifecycle needs from the runtime that owns it. Deliberately
@@ -100,11 +101,29 @@ export type ContextCheckpointHost = {
   rawMessagesAfter: (entryId: string | undefined) => {
     found: boolean;
     messages: AgentMessage[];
+    /**
+     * `@path` reference text per image block, aligned with `messages`:
+     * `imageReferences[i]` describes `messages[i]` and is `undefined` when that
+     * message carried no reference. The rebuild restores it where the
+     * projection removes the image block, so a recorded link survives without
+     * its bytes; no path is ever derived from image data.
+     */
+    imageReferences?: ReadonlyArray<readonly string[] | undefined>;
   };
   /** Provider view of one checkpoint's own context: summary, tail, journal. */
   checkpointContextMessages: (record: ContextCompactionRecord) => AgentMessage[];
   /** Durable last-entry id the checkpoint is filed against. */
   throughEntryId: () => string | undefined;
+  /**
+   * Estimated tokens a context made of exactly this tail would occupy, measured
+   * in the same system/tool frame an installed checkpoint is measured in.
+   *
+   * A rebuild prices the boundary it replaces with this: the latest real
+   * compaction plus the replayable raw messages after it, before any task-flow
+   * projection. Measuring the projected view already in force would report only
+   * the delta of the last rebuild instead of the savings at this boundary.
+   */
+  tailTokens: (tail: AgentMessage[]) => number;
   /** Estimated context size before this operation installed anything. */
   beforeTokens: () => number;
   /** Budget the candidate checkpoint would install. */
@@ -337,6 +356,22 @@ export class ContextCheckpointLifecycle {
     return baseline ? this.host.checkpointContextMessages(baseline) : [];
   }
 
+  /**
+   * The context the latest real compaction leaves in force through the current
+   * boundary: its own provider view plus every replayable raw message recorded
+   * after its `throughMessageId`, before any task-flow projection.
+   *
+   * Undo installs exactly this, and a rebuild prices its boundary against it —
+   * the same starting point either way, never the projection already in force.
+   */
+  private restoredTail(
+    baseline: ContextCompactionRecord | undefined,
+    raw: readonly AgentMessage[],
+  ): AgentMessage[] {
+    const rawTail = this.host.normalizeToolCalls(replayableRawMessages(raw));
+    return [...this.baselineMessages(baseline), ...rawTail];
+  }
+
   private async runRebuild(): Promise<boolean> {
     const strategy = strategyOf("rebuild");
     this.start("rebuild");
@@ -350,7 +385,12 @@ export class ContextCheckpointLifecycle {
         "Context rebuild has no durable transcript boundary for the latest compaction",
       );
     }
-    const { messages, stats } = projectTaskFlow(source.messages);
+    // The projection restores the `@path` each attachment recorded in place of
+    // the image block it drops, so the link stays in the model's view without
+    // its bytes.
+    const { messages, stats } = projectTaskFlow(source.messages, {
+      imageReferences: source.imageReferences,
+    });
     if (messages.length === 0) {
       return this.finishFailure(
         strategy,
@@ -385,7 +425,12 @@ export class ContextCheckpointLifecycle {
         turnPrefixMessages: [],
         retainedTail,
         isSplitTurn: false,
-        tokensBefore: this.host.beforeTokens(),
+        // The boundary this rebuild replaces is the baseline plus the raw rows
+        // after it, so that is what "before" means here — including the system
+        // prompt and tool declarations the same estimator charges on both sides.
+        tokensBefore: this.host.tailTokens(
+          this.restoredTail(baseline, source.messages),
+        ),
         fileOps: { read: new Set(), written: new Set(), edited: new Set() },
         settings: {
           enabled: this.host.isCompactionEnabled(),
@@ -437,10 +482,7 @@ export class ContextCheckpointLifecycle {
         "Context undo has no durable transcript boundary for the latest compaction",
       );
     }
-    const rawTail = this.host.normalizeToolCalls(
-      replayableRawMessages(source.messages),
-    );
-    const retainedTail = [...this.baselineMessages(baseline), ...rawTail];
+    const retainedTail = this.restoredTail(baseline, source.messages);
     if (retainedTail.length === 0) {
       return this.finishFailure(
         strategy,

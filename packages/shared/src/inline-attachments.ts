@@ -75,6 +75,23 @@ export function inlinePlacementMarker(inlinePath: string | undefined): string | 
 export type InlineAttachmentPlacement = InlinePathSpan & { marker: string };
 
 /**
+ * The `@path` text a prompt uses to name one attachment: the recorded placement
+ * when the message had one, otherwise the text the attachment's own path
+ * serializes to.
+ *
+ * One rule, two readers. History hydration and the agent runtime both name an
+ * attachment the way its message did, so an image block removed from a rebuilt
+ * context is replaced by exactly the reference the prompt carried at that
+ * position — never a path derived from the image bytes.
+ */
+export function attachmentReferenceText(entry: {
+  path: string;
+  inlinePath?: string;
+}): string {
+  return inlinePlacementMarker(entry.inlinePath) ?? formatPromptPathText(entry.path);
+}
+
+/**
  * Locate one placement per entry, in order: the `@path` text the entry recorded
  * when the prompt still names it, otherwise the text the entry's own path
  * serializes to.
@@ -89,8 +106,7 @@ export function locateInlineAttachmentPlacements(
 ): Array<InlineAttachmentPlacement | null> {
   let cursor = 0;
   return entries.map((entry) => {
-    const marker =
-      inlinePlacementMarker(entry.inlinePath) ?? formatPromptPathText(entry.path);
+    const marker = attachmentReferenceText(entry);
     const start = marker ? content.indexOf(marker, cursor) : -1;
     if (!marker || start === -1) return null;
     cursor = start + marker.length;

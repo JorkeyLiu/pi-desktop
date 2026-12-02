@@ -657,6 +657,20 @@ rows is explicit:
 - the chronological system journal keeps its declarations and tool
   activation/removal state, so the next request carries the effective tool set
   without invented historical instructions (§7.0.0).
+- no original image bytes are kept in the projected prefix, in a user or
+  assistant message or in the retained `Skill` / `asktool` result content.
+  Every text block, role, and order stays exactly as recorded, so a path or link
+  the message itself carried stays and nothing is invented, captioned, or
+  summarized. Where the message recorded the placement its image block replaced
+  — the `@path` text the prompt carried — that recorded reference is put back
+  where the block sat, once per image and never duplicated, never derived from
+  the image bytes and never a path the message did not record; a message whose
+  only content was an image keeps its place and role as that reference, or
+  behind one fixed omission marker when no reference was recorded, because an
+  empty user message or tool result is not a request a provider accepts. Rows
+  recorded after the boundary are the full raw transcript, images included, and
+  undo replays the raw rows with their images subject to the existing
+  attachment limits.
 
 **Context boundary notice.** The model reads exactly one fixed notice at the
 boundary the rebuild created. It sits at the end of the projected history and
@@ -665,10 +679,11 @@ request carries it once at that seam instead of once per rebuild or beside
 each later raw row. The text is a fixed literal, never model output, and it
 states the reading rules for the rebuilt range: earlier messages were rebuilt
 deterministically into historical records; the original user and assistant
-messages are retained as themselves; earlier tool calls and their
-results appear as receipts and earlier reasoning was not retained; those
-receipts describe completed calls and are not calls awaiting action; and
-messages after the notice are the unmodified raw transcript. It is not a
+text is retained, and images from that earlier history are omitted while the
+paths and links the original message carried are preserved; earlier tool calls
+and their results appear as receipts and earlier reasoning was not retained;
+those receipts describe completed calls and are not calls awaiting action;
+and messages after the notice are the unmodified raw transcript. It is not a
 summary, carries no conversation content, and costs no provider request —
 it only tells the model how to read the rebuilt range. A second or third
 rebuild moves that one notice to the newest boundary instead of adding
@@ -725,9 +740,20 @@ shortened. Every appended checkpoint, including an ordinary `summary`,
 "estimate"}`. Both numbers come from the runtime's own context-budget estimator
 over the current request input and the candidate request input, including the
 system prompt and tool definitions; they are never provider-billed usage or
-message counts. The metric is additive: records written before it existed carry
-none, a missing or malformed value is treated as absent rather than as zero, and
-the host stores it as opaque detail without a schema version. The host stays
+message counts.
+
+For a task-flow rebuild, `beforeTokens` is the boundary the rebuild replaces —
+the baseline view plus every replayable raw row through that boundary, with no
+projection applied — and `afterTokens` is the candidate projection. Both are
+read by the same estimator over the same system prompt, journal, and tool frame,
+so the rounded percentage the label shows is the overall saving at that
+boundary, never a delta against the projection already installed; a rebuild
+with no new rows records the same figure again. A `context_restore` (undo)
+checkpoint keeps its restore measurement: `beforeTokens` is the view it
+replaces and `afterTokens` the restored one. The metric is additive: records
+written before it existed carry none, a missing or malformed value is treated
+as absent rather than as zero, and the host stores it as opaque detail without
+a schema version. The host stays
 opaque to those details, as it is for the compaction family; a record without
 the marker keeps reading as the `summary` family. The `compaction_end` mark is
 built only after the append succeeds, so a refused, oversized, or failed

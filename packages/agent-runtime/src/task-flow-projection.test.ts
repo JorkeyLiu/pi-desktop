@@ -5,6 +5,7 @@ import {
   normalizeTaskFlowReasoningReplay,
   PRESERVED_PAIR_TOOL_NAMES,
   projectTaskFlow,
+  TASK_FLOW_IMAGE_OMISSION_MARKER,
   TASK_FLOW_REASONING_STANDIN,
 } from "./task-flow-projection.js";
 
@@ -293,6 +294,189 @@ describe("projectTaskFlow", () => {
     expect((messages[1]! as { stopReason?: string }).stopReason).toBe("toolUse");
     expect(messages[2]!.role).toBe("toolResult");
     expect(text(messages[2]!)).toBe("skill document");
+  });
+
+  it("keeps the user's exact text and drops every original image block", () => {
+    const source = [
+      user("first request"),
+      assistant([{ type: "text", text: "first answer" }]),
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "look " },
+          { type: "image", data: "QUJD", mimeType: "image/png" },
+          { type: "text", text: " please" },
+        ],
+        timestamp: 2,
+      } as unknown as AgentMessage,
+    ];
+
+    const { messages, stats } = projectTaskFlow(source);
+
+    // The text runs stay verbatim and in their own order; only the picture goes.
+    expect(kinds(messages[2]!)).toEqual(["text", "text"]);
+    expect((messages[2] as { content: unknown }).content).toEqual([
+      { type: "text", text: "look " },
+      { type: "text", text: " please" },
+    ]);
+    expect(stats.preservedUsers).toBe(2);
+    expect(JSON.stringify(messages)).not.toContain("QUJD");
+    expect(JSON.stringify(messages)).not.toContain(TASK_FLOW_IMAGE_OMISSION_MARKER);
+  });
+
+  it("keeps an image-only user message in place behind one omission marker", () => {
+    const source = [
+      {
+        role: "user",
+        content: [{ type: "image", data: "QUJD", mimeType: "image/png" }],
+        timestamp: 1,
+      } as unknown as AgentMessage,
+      assistant([{ type: "text", text: "described it" }]),
+    ];
+
+    const { messages, stats } = projectTaskFlow(source);
+
+    // The turn keeps its role, order, and position; the bytes do not survive.
+    expect(messages.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+    ]);
+    expect((messages[0] as { content: unknown }).content).toEqual([
+      { type: "text", text: TASK_FLOW_IMAGE_OMISSION_MARKER },
+    ]);
+    expect(stats.preservedUsers).toBe(1);
+    expect(JSON.stringify(messages)).not.toContain("QUJD");
+  });
+
+  it("puts the recorded reference back where it dropped an image block", () => {
+    const source = [
+      user("first request"),
+      assistant([{ type: "text", text: "first answer" }]),
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "look " },
+          { type: "image", data: "QUJD", mimeType: "image/png" },
+          { type: "text", text: " please" },
+        ],
+        timestamp: 2,
+      } as unknown as AgentMessage,
+    ];
+
+    const { messages } = projectTaskFlow(source, {
+      imageReferences: [undefined, undefined, ["@/scratch/a.png"]],
+    });
+
+    // The reference takes the block's position, so the message reads exactly as
+    // the user wrote it, without a byte of the picture.
+    expect((messages[2] as { content: unknown }).content).toEqual([
+      { type: "text", text: "look " },
+      { type: "text", text: "@/scratch/a.png" },
+      { type: "text", text: " please" },
+    ]);
+    expect(JSON.stringify(messages)).not.toContain("QUJD");
+  });
+
+  it("keeps an image-only message as its recorded reference instead of a marker", () => {
+    const source = [
+      {
+        role: "user",
+        content: [{ type: "image", data: "QUJD", mimeType: "image/png" }],
+        timestamp: 1,
+      } as unknown as AgentMessage,
+      assistant([{ type: "text", text: "described it" }]),
+    ];
+
+    const { messages } = projectTaskFlow(source, {
+      imageReferences: [["@/scratch/only.png"], undefined],
+    });
+
+    expect((messages[0] as { content: unknown }).content).toEqual([
+      { type: "text", text: "@/scratch/only.png" },
+    ]);
+    expect(JSON.stringify(messages)).not.toContain("QUJD");
+    expect(JSON.stringify(messages)).not.toContain(
+      TASK_FLOW_IMAGE_OMISSION_MARKER,
+    );
+  });
+
+  it("does not repeat a reference the message's own text already carries", () => {
+    const source = [
+      {
+        role: "user",
+        content: [
+          { type: "image", data: "QUJD", mimeType: "image/png" },
+          { type: "text", text: " and again @/scratch/a.png" },
+        ],
+        timestamp: 1,
+      } as unknown as AgentMessage,
+    ];
+
+    const { messages } = projectTaskFlow(source, {
+      imageReferences: [["@/scratch/a.png"]],
+    });
+
+    expect((messages[0] as { content: unknown }).content).toEqual([
+      { type: "text", text: " and again @/scratch/a.png" },
+    ]);
+    expect(
+      JSON.stringify(messages).split("@/scratch/a.png").length - 1,
+    ).toBe(1);
+  });
+
+  it("keeps a retained Skill result's text and drops its image bytes", () => {
+    const source = [
+      user("use the skill"),
+      assistant([call("call-skill", "Skill", { name: "demo" })], "toolUse"),
+      {
+        role: "toolResult",
+        toolCallId: "call-skill",
+        toolName: "Skill",
+        content: [
+          { type: "text", text: "skill document" },
+          { type: "image", data: "REVG", mimeType: "image/png" },
+        ],
+        isError: false,
+        timestamp: 3,
+      } as unknown as AgentMessage,
+    ];
+
+    const { messages } = projectTaskFlow(source);
+
+    // The kept pair stays a pair; only the picture leaves the result.
+    expect(messages.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "toolResult",
+    ]);
+    expect((messages[2] as { content: unknown }).content).toEqual([
+      { type: "text", text: "skill document" },
+    ]);
+    expect(JSON.stringify(messages)).not.toContain("REVG");
+  });
+
+  it("keeps one omission marker for a retained result that held only an image", () => {
+    const source = [
+      user("use the skill"),
+      assistant([call("call-skill", "Skill", { name: "demo" })], "toolUse"),
+      {
+        role: "toolResult",
+        toolCallId: "call-skill",
+        toolName: "Skill",
+        content: [{ type: "image", data: "REVG", mimeType: "image/png" }],
+        isError: false,
+        timestamp: 3,
+      } as unknown as AgentMessage,
+    ];
+
+    const { messages } = projectTaskFlow(source);
+
+    // The call it answers still has a non-empty result, so the provider accepts
+    // the pair; the marker names no path and describes no picture.
+    expect((messages[2] as { content: unknown }).content).toEqual([
+      { type: "text", text: TASK_FLOW_IMAGE_OMISSION_MARKER },
+    ]);
+    expect(JSON.stringify(messages)).not.toContain("REVG");
   });
 
   it("keeps a successful asktool answer and never invents one for a skipped question", () => {
