@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  BUILTIN_PRIMARY_AGENT_ID,
   BUILTIN_PRIMARY_AGENT_PROMPT,
   DEFAULT_SUBAGENT_WAKEUP_TIME_SECONDS,
   type PrimaryAgentDefinition,
@@ -21,7 +22,7 @@ type HostOptions = {
 };
 
 const builtinAgent: PrimaryAgentDefinition = {
-  id: "agent",
+  id: BUILTIN_PRIMARY_AGENT_ID,
   name: "Agent",
   description: "Default primary agent.",
   prompt: BUILTIN_PRIMARY_AGENT_PROMPT,
@@ -276,7 +277,7 @@ describe("headless primary Agent identity", () => {
 
   it("honors a user definition that shadows the builtin id", async () => {
     const shadow: PrimaryAgentDefinition = {
-      id: "agent",
+      id: BUILTIN_PRIMARY_AGENT_ID,
       name: "House style",
       description: "",
       prompt: "You are the team's own agent.",
@@ -285,7 +286,7 @@ describe("headless primary Agent identity", () => {
     const { host } = hostWith([provider], { p1: "sk-test" }, { agents: [shadow, researcher] });
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
     const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a" }, {});
-    expect(launch.sidecarParams.agentId).toBe("agent");
+    expect(launch.sidecarParams.agentId).toBe(BUILTIN_PRIMARY_AGENT_ID);
     expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are the team's own agent.");
   });
 
@@ -293,7 +294,7 @@ describe("headless primary Agent identity", () => {
     const { host } = hostWith([provider], { p1: "sk-test" }, { agents: [builtinAgent, researcher] });
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
     const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "gone" }, {});
-    expect(launch.sidecarParams.agentId).toBe("agent");
+    expect(launch.sidecarParams.agentId).toBe(BUILTIN_PRIMARY_AGENT_ID);
     expect(launch.sidecarParams.primaryAgentPrompt).toBe(BUILTIN_PRIMARY_AGENT_PROMPT);
   });
 
@@ -301,7 +302,7 @@ describe("headless primary Agent identity", () => {
     const { host } = hostWith([provider], { p1: "sk-test" }, { catalogError: "INTERNAL" });
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
     const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "researcher" }, {});
-    expect(launch.sidecarParams.agentId).toBe("agent");
+    expect(launch.sidecarParams.agentId).toBe(BUILTIN_PRIMARY_AGENT_ID);
     expect(launch.sidecarParams.primaryAgentPrompt).toBe(BUILTIN_PRIMARY_AGENT_PROMPT);
   });
 

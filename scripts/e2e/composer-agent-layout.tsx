@@ -1174,9 +1174,32 @@ async function runHoverIdentityCase(): Promise<LayoutResult> {
   await settle();
   check("project-scope-resolves-own-name", tag() === "B Reviewer", tag());
 
+  // An id answered only in another project resolves nowhere here: the session
+  // runs the builtin default, so the tag names it instead of the raw id.
   render(hoverSession("hover-other-project", HOVER_PROJECT_A, "b-review"));
   await settle();
-  check("other-project-does-not-answer", tag() === "b-review", tag());
+  check("other-project-falls-back-to-builtin", tag() === "Default", tag());
+
+  // Same rule for a custom-looking but unanswered id and for a switched-off row.
+  render(hoverSession("hover-missing", HOVER_PROJECT_A, "removed-agent"));
+  await settle();
+  check("missing-id-shows-builtin", tag() === "Default", tag());
+  setProjectCatalog(HOVER_PROJECT_A, [
+    agent("builtin", "default", "Default", "Builtin persona"),
+    { ...agent("global", "off-duty", "Off duty", "Disabled persona"), enabled: false },
+  ]);
+  render(hoverSession("hover-disabled", HOVER_PROJECT_A, "off-duty"));
+  await settle();
+  check("disabled-id-shows-builtin", tag() === "Default", tag());
+  // A user definition whose own id is `agent` keeps the name it was given.
+  setProjectCatalog(HOVER_PROJECT_A, [
+    agent("builtin", "default", "Default", "Builtin persona"),
+    agent("global", "agent", "House Agent", "Team persona"),
+  ]);
+  render(hoverSession("hover-custom-agent", HOVER_PROJECT_A, "agent"));
+  await settle();
+  check("custom-agent-id-keeps-own-name", tag() === "House Agent", tag());
+  setProjectCatalog(HOVER_PROJECT_A, [agent("builtin", "default", "Default", "Builtin persona")]);
 
   // A late reply for the previous card must not rename the current session.
   setManualResolution(true);
@@ -1207,6 +1230,251 @@ async function runHoverIdentityCase(): Promise<LayoutResult> {
   return { case: "hover-identity", failures, checks, measurements };
 }
 
+/* ---------- composer: the chip and the checked row are one identity ------- */
+
+const identityAgents: PrimaryAgentDefinition[] = [
+  agent("builtin", "default", "Default", "Builtin persona"),
+  { ...agent("global", "off-duty", "Off duty", "Disabled persona"), enabled: false },
+  agent("global", "agent", "House Agent", "Team persona"),
+];
+
+function menuRows(menu: HTMLElement): HTMLElement[] {
+  return [...menu.querySelectorAll<HTMLElement>('[role="menuitemradio"]')];
+}
+
+function checkedRows(menu: HTMLElement): HTMLElement[] {
+  return menuRows(menu).filter((row) => row.getAttribute("aria-checked") === "true");
+}
+
+/**
+ * The stored id decides what runs, and the chip and the menu's checked row both
+ * name that identity: an id no definition answers shows the localized builtin
+ * default, while a user definition whose own id is `agent` keeps its own name.
+ */
+async function runUnansweredIdentity(): Promise<LayoutResult> {
+  await readyI18n();
+  await i18n.changeLanguage("zh-CN");
+  document.documentElement.lang = "zh-CN";
+  reset();
+  resetProjectCatalogs();
+  setManualResolution(false);
+  setAgentCatalog(identityAgents);
+  const { failures, checks, measurements, check } = recorder("identity");
+  const base: CaseConfig = {
+    ...wideCase,
+    key: "identity",
+    language: "zh-CN",
+    agents: identityAgents,
+    initialAgentId: "removed-agent",
+    longNameId: "agent",
+    longDescriptionId: "agent",
+    projectPath: "/fixture/identity",
+  };
+
+  // A removed definition: the session runs the builtin default and says so.
+  renderFixture(base, base.projectPath);
+  await settle();
+  check("missing-chip-localized-default", chipText() === "默认", `label=${chipText()}`);
+  check("missing-chip-no-raw-id", chipText() !== base.initialAgentId, `label=${chipText()}`);
+
+  must<HTMLElement>(".composer-agent-chip").click();
+  await settle();
+  const missingMenu = must<HTMLElement>(".composer-agent-menu");
+  await waitForMenuToSettle(missingMenu);
+  const missingChecked = checkedRows(missingMenu);
+  check(
+    "missing-checks-the-effective-default",
+    missingChecked.length === 1 && (missingChecked[0].textContent ?? "").includes("默认"),
+    `checked=${missingChecked.length} text=${missingChecked[0]?.textContent ?? ""}`,
+  );
+  const disabledRowShown = [
+    ...missingMenu.querySelectorAll<HTMLElement>('[role="menuitemradio"]'),
+  ].some((row) => (row.textContent ?? "").includes("Off duty"));
+  check("disabled-row-not-offered", !disabledRowShown, "Off duty row present");
+  missingChecked[0]?.click();
+  await settle();
+  const configured = configurations[configurations.length - 1] ?? {};
+  check(
+    "missing-selection-persists-the-default-id",
+    configurations.length === 1 && configured.agentId === "default",
+    JSON.stringify(configurations),
+  );
+  check("missing-selection-chip-stays-default", chipText() === "默认", `label=${chipText()}`);
+
+  // A switched-off definition resolves exactly like a removed one.
+  renderFixture({ ...base, key: "identity-disabled", initialAgentId: "off-duty" }, base.projectPath);
+  await settle();
+  check("disabled-chip-localized-default", chipText() === "默认", `label=${chipText()}`);
+  must<HTMLElement>(".composer-agent-chip").click();
+  await settle();
+  const disabledMenu = must<HTMLElement>(".composer-agent-menu");
+  await waitForMenuToSettle(disabledMenu);
+  const disabledChecked = checkedRows(disabledMenu);
+  check(
+    "disabled-checks-the-effective-default",
+    disabledChecked.length === 1 && (disabledChecked[0].textContent ?? "").includes("默认"),
+    `checked=${disabledChecked.length} text=${disabledChecked[0]?.textContent ?? ""}`,
+  );
+  must<HTMLElement>(".composer-agent-chip").click();
+  await settle();
+
+  // A user definition that owns the ordinary id `agent` keeps its own name.
+  renderFixture({ ...base, key: "identity-custom", initialAgentId: "agent" }, base.projectPath);
+  await settle();
+  check("custom-agent-chip-keeps-own-name", chipText() === "House Agent", `label=${chipText()}`);
+  must<HTMLElement>(".composer-agent-chip").click();
+  await settle();
+  const customMenu = must<HTMLElement>(".composer-agent-menu");
+  await waitForMenuToSettle(customMenu);
+  const customChecked = checkedRows(customMenu);
+  check(
+    "custom-agent-row-checked-by-own-name",
+    customChecked.length === 1 && (customChecked[0].textContent ?? "").includes("House Agent"),
+    `checked=${customChecked.length} text=${customChecked[0]?.textContent ?? ""}`,
+  );
+  must<HTMLElement>(".composer-agent-chip").click();
+  await settle();
+
+  setAgentCatalog([]);
+  await i18n.changeLanguage("en");
+  return { case: "identity-composer", failures, checks, measurements };
+}
+
+/**
+ * A user file that shadows the builtin id and is switched off replaces the
+ * catalog's builtin row, so no available definition owns `default` even though
+ * every stored id now runs the builtin persona. The chip still names that
+ * identity and the menu offers exactly one selectable row for it; an enabled
+ * shadow keeps its own row and its own name.
+ */
+async function runShadowedBuiltinIdentity(): Promise<LayoutResult> {
+  await readyI18n();
+  await i18n.changeLanguage("zh-CN");
+  document.documentElement.lang = "zh-CN";
+  reset();
+  resetProjectCatalogs();
+  setManualResolution(false);
+  const { failures, checks, measurements, check } = recorder("identity");
+  const projectPath = "/fixture/shadowed-default";
+
+  // A switched-off shadow of `default` plus one ordinary global definition.
+  const offShadow: PrimaryAgentDefinition[] = [
+    { ...agent("global", "default", "Retired default", "Switched off shadow"), enabled: false },
+    agent("global", "planner", "Planner", "Planning persona"),
+  ];
+  const base: CaseConfig = {
+    ...wideCase,
+    key: "identity-shadow-off",
+    language: "zh-CN",
+    agents: offShadow,
+    initialAgentId: "default",
+    longNameId: "planner",
+    longDescriptionId: "planner",
+    projectPath,
+  };
+  setAgentCatalog(offShadow);
+  renderFixture(base, projectPath);
+  await settle();
+  check("shadow-chip-localized-default", chipText() === "默认", `label=${chipText()}`);
+  must<HTMLElement>(".composer-agent-chip").click();
+  await settle();
+  const shadowMenu = must<HTMLElement>(".composer-agent-menu");
+  await waitForMenuToSettle(shadowMenu);
+  const shadowRows = menuRows(shadowMenu);
+  const shadowChecked = checkedRows(shadowMenu);
+  check(
+    "shadow-checks-the-builtin-fallback",
+    shadowChecked.length === 1 &&
+      (shadowChecked[0].textContent ?? "").includes("默认") &&
+      (shadowChecked[0].textContent ?? "").includes("内置"),
+    `checked=${shadowChecked.length} text=${shadowChecked[0]?.textContent ?? ""}`,
+  );
+  check(
+    "shadow-offers-the-fallback-once",
+    shadowRows.filter((row) => (row.textContent ?? "").includes("默认")).length === 1,
+    `rows=${shadowRows.length}`,
+  );
+  check(
+    "shadow-does-not-offer-the-switched-off-definition",
+    shadowRows.every((row) => !(row.textContent ?? "").includes("Retired default")),
+    "switched-off row present",
+  );
+  // Selecting the row the launch already runs keeps the stored id untouched.
+  const before = configurations.length;
+  shadowChecked[0]?.click();
+  await settle();
+  check(
+    "shadow-selection-keeps-the-stored-id",
+    shadowChecked.length === 1 && configurations.length === before && chipText() === "默认",
+    `checked=${shadowChecked.length} configured=${configurations.length - before} label=${chipText()}`,
+  );
+
+  // A stored id the catalog never had runs the same fallback, and picking that
+  // row persists the identity the run resolves.
+  renderFixture({ ...base, key: "identity-shadow-missing", initialAgentId: "gone" }, projectPath);
+  await settle();
+  check("shadow-missing-chip-localized-default", chipText() === "默认", `label=${chipText()}`);
+  must<HTMLElement>(".composer-agent-chip").click();
+  await settle();
+  const missingMenu = must<HTMLElement>(".composer-agent-menu");
+  await waitForMenuToSettle(missingMenu);
+  const missingChecked = checkedRows(missingMenu);
+  check(
+    "shadow-missing-checks-the-builtin-fallback",
+    missingChecked.length === 1 && (missingChecked[0].textContent ?? "").includes("默认"),
+    `checked=${missingChecked.length} text=${missingChecked[0]?.textContent ?? ""}`,
+  );
+  missingChecked[0]?.click();
+  await settle();
+  const persisted = configurations[configurations.length - 1] ?? {};
+  check(
+    "shadow-missing-selection-persists-the-builtin-id",
+    configurations.length === before + 1 && persisted.agentId === "default",
+    JSON.stringify(configurations),
+  );
+  check(
+    "shadow-missing-selection-chip-stays-default",
+    chipText() === "默认",
+    `label=${chipText()}`,
+  );
+
+  // An enabled shadow of the builtin id is an ordinary definition that owns the
+  // row: its own name shows, and no builtin fallback row is added beside it.
+  const onShadow: PrimaryAgentDefinition[] = [
+    agent("global", "default", "Nexus", "Team default persona"),
+    agent("global", "planner", "Planner", "Planning persona"),
+  ];
+  setAgentCatalog(onShadow);
+  renderFixture(
+    { ...base, key: "identity-shadow-on", agents: onShadow, initialAgentId: "default" },
+    projectPath,
+  );
+  await settle();
+  check("shadow-enabled-chip-keeps-own-name", chipText() === "Nexus", `label=${chipText()}`);
+  must<HTMLElement>(".composer-agent-chip").click();
+  await settle();
+  const onMenu = must<HTMLElement>(".composer-agent-menu");
+  await waitForMenuToSettle(onMenu);
+  const onRows = menuRows(onMenu);
+  const onChecked = checkedRows(onMenu);
+  check(
+    "shadow-enabled-checks-its-own-row",
+    onChecked.length === 1 && (onChecked[0].textContent ?? "").includes("Nexus"),
+    `checked=${onChecked.length} text=${onChecked[0]?.textContent ?? ""}`,
+  );
+  check(
+    "shadow-enabled-adds-no-builtin-row",
+    onRows.every((row) => !(row.textContent ?? "").includes("默认")),
+    `rows=${onRows.map((row) => row.textContent ?? "").join("|")}`,
+  );
+  must<HTMLElement>(".composer-agent-chip").click();
+  await settle();
+
+  setAgentCatalog([]);
+  await i18n.changeLanguage("en");
+  return { case: "identity-shadowed-default", failures, checks, measurements };
+}
+
 declare global {
   var composerAgentLayoutProbe: {
     runLabelBeforeOpen: () => Promise<LayoutResult>;
@@ -1217,6 +1485,8 @@ declare global {
     runChinese: () => Promise<LayoutResult>;
     runGlobalChoiceMemory: () => Promise<LayoutResult>;
     runProjectChoiceMemory: () => Promise<LayoutResult>;
+    runUnansweredIdentity: () => Promise<LayoutResult>;
+    runShadowedBuiltinIdentity: () => Promise<LayoutResult>;
     runHoverIdentity: () => Promise<LayoutResult>;
     showLabelCase: () => Promise<{ label: string | null; menuOpen: boolean }>;
     reset: () => void;
@@ -1243,6 +1513,14 @@ globalThis.composerAgentLayoutProbe = {
   runLabelBeforeOpen: () => {
     reset();
     return runLabelBeforeOpen();
+  },
+  runUnansweredIdentity: () => {
+    reset();
+    return runUnansweredIdentity();
+  },
+  runShadowedBuiltinIdentity: () => {
+    reset();
+    return runShadowedBuiltinIdentity();
   },
   runStaleProjectRace: () => {
     reset();

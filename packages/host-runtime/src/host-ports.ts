@@ -51,9 +51,12 @@ export function requireHostRpc(getHost: () => HostRpc | null): HostRpc {
 
 export function toSessionSummary(record: HostSessionRecord): SessionSummary {
   // The Agent identity is the stored id, never the legacy mode echo: a custom
-  // definition must survive create/configure/launch unchanged. The echo stays
-  // in the legacy vocabulary so older RACP clients keep parsing it.
-  const agentId = normalizeAgentId(record.agentId ?? record.mode);
+  // definition must survive create/configure/launch unchanged, including the
+  // ordinary user id `agent`. A record without an explicit id only carries the
+  // generic echo an older host emitted; that is not an identity, so the builtin
+  // default the run resolved is what such a record means. The echo stays in the
+  // legacy vocabulary so older RACP clients keep parsing it.
+  const agentId = normalizeAgentId(record.agentId);
   const mode = record.mode === "plan" || record.mode === "goal" ? record.mode : "agent";
   const permissionMode: RacpPermissionMode =
     record.permissionMode === "accept-edits" || record.permissionMode === "auto" ? record.permissionMode : "ask";

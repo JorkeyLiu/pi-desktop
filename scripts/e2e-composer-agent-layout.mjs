@@ -166,6 +166,8 @@ await writeFile(
     "    result.cases.push(await run('globalThis.composerAgentLayoutProbe.runGlobalChoiceMemory()'));",
     "    result.cases.push(await run('globalThis.composerAgentLayoutProbe.runProjectChoiceMemory()'));",
     "    result.cases.push(await run('globalThis.composerAgentLayoutProbe.runHoverIdentity()'));",
+    "    result.cases.push(await run('globalThis.composerAgentLayoutProbe.runUnansweredIdentity()'));",
+    "    result.cases.push(await run('globalThis.composerAgentLayoutProbe.runShadowedBuiltinIdentity()'));",
     "",
     "    await resize(420, 620);",
     "    result.cases.push(await run('globalThis.composerAgentLayoutProbe.runNarrow()'));",

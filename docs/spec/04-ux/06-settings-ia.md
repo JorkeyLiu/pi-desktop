@@ -453,11 +453,13 @@ reported as a configuration error.
   view (§ Agent capability destinations).
 - The Chat Defaults card's default-primary-Agent row reads the explicit
   global catalog — builtin plus global definitions only, even while a project
-  is open — and keeps a stored id that no longer resolves visible as an
-  orphan option. The composer's primary-Agent picker reads the catalog for
-  the session's project, and both it and the session hover card show a stored
-  id that the catalog does not answer as that id — the launch path falls back
-  to the builtin persona, which never rewrites the stored preference.
+  is open — and shows the identity the launch resolves: until the read answers
+  the stored id stands, and afterwards an id no available definition answers
+  (removed, deleted, or switched off) reads as the builtin default instead of a
+  raw orphan id. The composer's primary-Agent picker reads the catalog for the
+  session's project, and both it and the session hover card apply that same
+  resolution — a fallback shows the builtin persona the launch runs, which
+  never rewrites the stored preference.
 
 ### Live Voice (inside General)
 

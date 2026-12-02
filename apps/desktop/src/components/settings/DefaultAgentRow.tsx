@@ -8,7 +8,11 @@ import {
   type PrimaryAgentDefinition,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
-import { primaryAgentDisplayName } from "../../lib/primary-agent-display";
+import {
+  primaryAgentDisplayLabel,
+  primaryAgentDisplayName,
+  primaryAgentEffectiveId,
+} from "../../lib/primary-agent-display";
 import { useAppStore } from "../../stores/app-store";
 import { SettingsRow } from "../../features/settings/primitives";
 import { SettingsMenuSelect } from "./SettingsMenuSelect";
@@ -18,10 +22,10 @@ import { primaryAgentErrorMessage } from "./primary-agent-errors";
  * Default primary Agent for new sessions (Settings > Chat). The catalog here
  * is explicitly the global one (`projectPath: null`): the default applies to
  * every project, so the row lists builtin plus global definitions only and
- * never inherits the open project's local ones. A stored id that no longer
- * resolves (e.g. a removed project agent) is kept as an orphan option so the
- * row still shows the effective value. Writes sync the deprecated
- * `defaultMode` echo for older hosts.
+ * never inherits the open project's local ones. The row shows the identity the
+ * launch actually resolves: a stored id no active definition answers (removed,
+ * or switched off) reads as the builtin default instead of a raw orphan id.
+ * Writes sync the deprecated `defaultMode` echo for older hosts.
  */
 export function DefaultAgentRow({
   settings,
@@ -64,10 +68,15 @@ export function DefaultAgentRow({
     };
   }, [showToast, t]);
 
-  const current = normalizeAgentId(settings.defaultAgentId ?? settings.defaultMode);
+  // The deprecated generic echo is never an identity: settings without
+  // `defaultAgentId` mean the builtin default, not the legacy mode word.
+  const stored = normalizeAgentId(settings.defaultAgentId);
+  // A catalog read that answered decides what the row shows, so the value
+  // agrees with the launch; while the read is pending the stored id stands.
+  const current = agents === null ? stored : primaryAgentEffectiveId(stored, agents);
   // A switched-off definition stays in the management list but is not an
   // active choice. The same shared filter governs this picker and the composer
-  // picker; an already-stored id still becomes an orphan option below.
+  // picker; the identity the launch falls back to still resolves below.
   const activeAgents = availablePrimaryAgents({ agents: agents ?? [], diagnostics: [] });
   const options =
     activeAgents.map((agent) => ({
@@ -77,7 +86,7 @@ export function DefaultAgentRow({
   const effective =
     options.some((option) => option.id === current) || agents === null
       ? options
-      : [...options, { id: current, label: current }];
+      : [...options, { id: current, label: primaryAgentDisplayLabel(current, agents, t) }];
 
   return (
     <SettingsRow title={t("settings.defaultAgent")} description={t("settings.defaultAgentDesc")}>

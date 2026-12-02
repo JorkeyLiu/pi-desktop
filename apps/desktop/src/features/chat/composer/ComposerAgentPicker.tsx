@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { TFunction } from "i18next";
-import { availablePrimaryAgents } from "@pi-desktop/shared";
 import type {
   PrimaryAgentDefinition,
   PrimaryAgentScope,
@@ -11,6 +10,8 @@ import {
   primaryAgentCatalogScope,
   primaryAgentDisplayLabel,
   primaryAgentDisplayName,
+  primaryAgentEffectiveId,
+  primaryAgentSelectableAgents,
 } from "../../../lib/primary-agent-display";
 import { useAppStore } from "../../../stores/app-store";
 import { AnchoredMenu } from "../../../components/settings/AnchoredMenu";
@@ -135,13 +136,24 @@ export function ComposerAgentPicker({
   }, [onPrimaryAgentChanged, refresh]);
 
   const chipLabel = primaryAgentDisplayLabel(agentId, agents ?? undefined, t);
+  // The menu's checked row is the identity the session actually runs, so it
+  // agrees with the chip: a stored id no active definition answers (removed,
+  // deleted, or switched off) is checked on the builtin default the launch
+  // resolves.
+  const effectiveAgentId = primaryAgentEffectiveId(agentId, agents ?? undefined);
   // Management lists disabled definitions so they stay visible and editable;
-  // only the shared active filter decides what a user may select here. The
-  // chip still resolves the stored id against the full catalog, so disabling
-  // a selected persona never rewrites or relabels that saved choice.
-  const activeAgents = availablePrimaryAgents({ agents: agents ?? [], diagnostics: [] });
+  // only the shared active filter decides what a user may select here, and the
+  // builtin fallback row keeps the effective default selectable when a
+  // switched-off user file has replaced the catalog's builtin row. The chip
+  // resolves the stored id against the full catalog, so disabling a selected
+  // persona relabels the chip but never rewrites that saved choice.
+  const selectableAgents = primaryAgentSelectableAgents(agentId, agents ?? undefined);
 
   const select = async (next: PrimaryAgentDefinition) => {
+    // The stored id is still the source of truth for a write: clicking the row
+    // that already supplies the persona closes the menu without touching the
+    // session, while a stale or removed stored id is replaced by this explicit
+    // choice of the identity the run already resolved.
     if (next.id === agentId) {
       rememberPrimaryAgent(next, projectPath);
       setOpen(false);
@@ -200,14 +212,14 @@ export function ComposerAgentPicker({
         </div>
       ) : (
         <div className="composer-agent-list">
-          {activeAgents.map((agent) => (
+          {selectableAgents.map((agent) => (
             <button
               key={`${agent.scope}:${agent.id}`}
               type="button"
               role="menuitemradio"
-              aria-checked={agent.id === agentId}
+              aria-checked={agent.id === effectiveAgentId}
               disabled={controlsBlocked}
-              className={`composer-plus-item composer-agent-item ${agent.id === agentId ? "active" : ""}`}
+              className={`composer-plus-item composer-agent-item ${agent.id === effectiveAgentId ? "active" : ""}`}
               title={agent.description || undefined}
               onClick={() => void select(agent)}
             >
@@ -219,7 +231,7 @@ export function ComposerAgentPicker({
               </span>
               <span className="composer-agent-scope">{t(scopeBadgeKey(agent.scope))}</span>
               <span className="composer-agent-check" aria-hidden="true">
-                {agent.id === agentId ? <IconCheck size={13} /> : null}
+                {agent.id === effectiveAgentId ? <IconCheck size={13} /> : null}
               </span>
             </button>
           ))}
