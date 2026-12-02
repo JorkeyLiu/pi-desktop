@@ -2228,7 +2228,6 @@ sklm: {
     subagent: "子智能体",
     subagentTask: "任务",
     subagentTaskEmpty: "暂无任务描述。",
-    subagentReadOnly: "子智能体由主智能体驱动，无法在此输入。",
     subagentNoInstance: "从未启动——无可继续内容。",
     subagentEmpty: "子智能体详情已不可用。",
     subagentHistoryEmpty: "该子智能体还没有消息。",

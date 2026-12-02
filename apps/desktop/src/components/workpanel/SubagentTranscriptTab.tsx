@@ -33,7 +33,7 @@ import { useFollowScroll } from "../../hooks/use-follow-scroll";
 import { useTranscriptSearchFocus } from "../../hooks/use-transcript-search-focus";
 import { useSubagentHistory } from "../../hooks/use-subagent-history";
 import { IconArrowDown, IconBot } from "../icons";
-import { Textarea, TooltipButton } from "../ui";
+import { TooltipButton } from "../ui";
 import { DisclosureAnchorContext } from "../../lib/disclosure-anchor-context";
 import { TranscriptDisclosureProvider } from "../../features/chat/transcript/disclosure";
 import {
@@ -68,8 +68,8 @@ import { delegateModelId, delegateThinkingLevel } from "../../features/chat/tran
  * This view is read-only. A child's conversation is driven by the parent
  * model alone — `Task` starts it, `TaskSteer` queues a follow-up into a
  * running one, `Task(resume)` continues a settled one, `TaskStop` cancels one
- * — so the composer here renders the chain's binding as a disabled surface
- * and offers no send, steer, continue, or stop control.
+ * — so the footer is a compact read-only model/reasoning strip and offers no
+ * send, steer, continue, or stop control.
  *
  * The tab is its whole chain, not one run of it: status and transcript resolve
  * the chain's newest run, so a continuation opened elsewhere (a new card,
@@ -654,10 +654,6 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   const modelLabel = [delegateSettings.modelId, delegateSettings.thinkingLevel]
     .filter(Boolean)
     .join(" · ");
-  // A delegate is driven by the main agent and its Task tools. This footer is
-  // the same read-only composer the panel always had: it names that fact
-  // instead of offering a user-side send, continue, or stop control.
-  const readonlyReason = t("panel.subagentReadOnly");
 
   return (
     <DisclosureAnchorContext.Provider value={disclosureAnchorNotifier}>
@@ -712,7 +708,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
         </div>
         {/* The scroll area and its jump control share one containing block:
           the control anchors to this transcript viewport, so it sits just
-          above the composer at any composer height instead of guessing it. */}
+          above the footer at any footer height instead of guessing it. */}
         <div className="subagent-transcript-viewport">
           <div
             data-scroll-owner="follow"
@@ -824,15 +820,8 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
             </div>
           </section>
         ) : null}
-        <footer className="subagent-transcript-composer" data-testid="subagent-panel-footer">
-          <Textarea
-            disabled
-            rows={2}
-            aria-label={readonlyReason}
-            placeholder={readonlyReason}
-            title={readonlyReason}
-          />
-          <div className="subagent-transcript-composer-controls">
+        <footer className="subagent-transcript-footer" data-testid="subagent-panel-footer">
+          <div className="subagent-transcript-footer-binding">
             <span
               className="subagent-transcript-model-static"
               aria-label={`${t("chat.model")}: ${delegateSettings.modelId || "—"}. ${t("chat.reasoningLevel")}: ${delegateSettings.thinkingLevel || "—"}`}

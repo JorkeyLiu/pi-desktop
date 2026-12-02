@@ -787,6 +787,13 @@ const assistantText = (id: string) => {
 const emptyState = () => document.querySelector<HTMLElement>('[data-testid="subagent-history-empty"]');
 const errorState = () => document.querySelector<HTMLElement>('[data-testid="subagent-history-error"]');
 const jumpControl = () => document.querySelector<HTMLElement>(".subagent-transcript-jump");
+const round = (value: number) => Math.round(value * 100) / 100;
+const footerNode = () => document.querySelector<HTMLElement>('[data-testid="subagent-panel-footer"]');
+const footerBinding = () =>
+  footerNode()?.querySelector<HTMLElement>(".subagent-transcript-footer-binding");
+const footerModel = () =>
+  footerNode()?.querySelector<HTMLElement>(".subagent-transcript-model-static");
+const footerText = () => footerNode()?.textContent ?? "";
 /**
  * Whether every row of the loaded window is mounted yet.
  *
@@ -898,6 +905,9 @@ globalThis.scopedHistoryProbe = async () => {
   );
   await frames(2);
   await awaitHydration("the delegate's first scoped page");
+  const footerBox = footerNode()?.getBoundingClientRect() ?? null;
+  const scrollBox = scroller()?.getBoundingClientRect() ?? null;
+  const footerContent = footerText().trim();
   failures.push(
     ...failuresOf([
       [scopedReads().length === 1, "opening the panel spends exactly one scoped read"],
@@ -922,8 +932,45 @@ globalThis.scopedHistoryProbe = async () => {
         "a tail window cut inside the run draws no Task prompt",
       ],
       [emptyState() === null && errorState() === null, "a loaded panel shows neither empty nor error"],
+      [tab()?.querySelectorAll("textarea").length === 0, "the detail panel renders no textarea"],
+      [
+        footerNode() !== null && footerBinding() !== null && footerModel() !== null,
+        "the compact footer keeps its model/reasoning binding",
+      ],
+      [
+        footerContent.includes("test-model") && footerContent.includes("high"),
+        `the footer shows model and reasoning (${footerContent})`,
+      ],
+      [
+        !/subagents are driven by the main agent|子智能体由主智能体驱动/i.test(footerContent),
+        "the removed read-only explanation is absent",
+      ],
+      [
+        footerBox !== null && footerBox.height <= 48,
+        `the footer stays compact (${footerBox?.height ?? 0}px)`,
+      ],
+      [
+        scrollBox !== null && footerBox !== null && Math.abs(scrollBox.bottom - footerBox.top) <= 2,
+        `the scrollport reaches the footer (gap ${footerBox && scrollBox ? round(footerBox.top - scrollBox.bottom) : "n/a"}px)`,
+      ],
+      [
+        scrollBox !== null && footerBox !== null && scrollBox.top < footerBox.top - 200,
+        `the transcript keeps the freed vertical area (${scrollBox && footerBox ? round(scrollBox.height) : 0}px scrollport)`,
+      ],
     ]),
   );
+  facts.footerLayout = {
+    textareaCount: tab()?.querySelectorAll("textarea").length ?? -1,
+    footer: footerBox
+      ? { top: round(footerBox.top), height: round(footerBox.height), text: footerContent }
+      : null,
+    binding: footerBinding() !== null,
+    model: footerModel() !== null,
+    scrollport: scrollBox
+      ? { top: round(scrollBox.top), bottom: round(scrollBox.bottom), height: round(scrollBox.height) }
+      : null,
+    gapToFooter: footerBox && scrollBox ? round(footerBox.top - scrollBox.bottom) : null,
+  };
   const firstPageRows = assistantIds();
   facts.firstRead = {
     scope: scopedReads()[0]?.scope,

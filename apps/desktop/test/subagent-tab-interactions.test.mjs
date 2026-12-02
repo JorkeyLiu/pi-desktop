@@ -14,8 +14,7 @@ const root = fileURLToPath(new URL("..", import.meta.url));
  * The subagent transcript tab is a read-only view (no user-side send, steer,
  * continue, or stop). A child's conversation is driven by the parent model's
  * own `Task` / `TaskSteer` / `Task(resume)` / `TaskStop` calls, so the tab
- * renders the chain's binding in a disabled composer and offers no control
- * that reaches the child.
+ * ends in a compact model/reasoning footer and renders no input field.
  */
 
 function message(id, role, content, extra = {}) {
@@ -116,28 +115,29 @@ function seed(store, { messages, running }) {
   });
 }
 
-/** The one composer surface the tab renders: disabled, and never a send/stop. */
-function assertReadOnlyComposer(html, readOnlyLabel) {
+/** The one footer surface the tab renders: a compact binding, never a field. */
+function assertCompactFooter(html) {
   assert.match(html, /data-testid="subagent-panel-footer"/);
-  assert.match(html, new RegExp(`aria-label="${readOnlyLabel}"`));
-  assert.match(html, new RegExp(`placeholder="${readOnlyLabel}"`));
-  const textarea = html.slice(html.indexOf("<textarea"));
-  assert.match(textarea.slice(0, textarea.indexOf(">")), /disabled/);
+  assert.match(html, /class="subagent-transcript-footer"/);
+  assert.match(html, /class="subagent-transcript-footer-binding"/);
+  assert.match(html, /class="subagent-transcript-model-static"/);
+  assert.doesNotMatch(html, /<textarea\b/i);
+  assert.doesNotMatch(html, /子智能体由主智能体驱动|input is unavailable/i);
+  assert.match(html, /test-model/);
+  assert.match(html, /Reasoning/i);
+  assert.match(html, /high/);
   // No child control: no send button, no stop control, no image strip, no
   // keyboard activation path.
   assert.doesNotMatch(html, /class="send-btn"/);
   assert.doesNotMatch(html, /stop-btn/);
   assert.doesNotMatch(html, /SubagentStopButton/);
   assert.doesNotMatch(html, /subagent-transcript-attachments$/m);
-  // The binding is display-only.
-  assert.match(html, /subagent-transcript-model-static/);
   assert.doesNotMatch(html, /aria-haspopup/);
   assert.doesNotMatch(html, /composer-model-thinking-chevron/);
-  assert.match(html, /test-model/);
 }
 
-test("a running delegation tab renders a read-only composer with no child control", async () => {
-  const { vite, render, useAppStore, t } = await setup();
+test("a running delegation tab renders a compact footer with no child control", async () => {
+  const { vite, render, useAppStore } = await setup();
   try {
     seed(useAppStore, {
       messages: [
@@ -152,12 +152,12 @@ test("a running delegation tab renders a read-only composer with no child contro
     assert.match(html, /Running/);
     assert.match(html, /data-message-id="a1"/);
     assert.match(html, /working on it/);
-    assertReadOnlyComposer(html, t("panel.subagentReadOnly"));
+    assertCompactFooter(html);
   } finally { await vite.close(); }
 });
 
-test("a settled delegation keeps the read-only composer: no continue control", async () => {
-  const { vite, render, useAppStore, t } = await setup();
+test("a settled delegation keeps the compact footer: no continue control", async () => {
+  const { vite, render, useAppStore } = await setup();
   try {
     seed(useAppStore, {
       messages: [
@@ -168,7 +168,7 @@ test("a settled delegation keeps the read-only composer: no continue control", a
     });
     const html = render("d1");
     assert.match(html, /Completed/);
-    assertReadOnlyComposer(html, t("panel.subagentReadOnly"));
+    assertCompactFooter(html);
     // The parent model continues a settled chain with `Task(resume)`; the tab
     // never offers that as a user action.
     assert.doesNotMatch(html, /send-btn/);
@@ -176,7 +176,7 @@ test("a settled delegation keeps the read-only composer: no continue control", a
 });
 
 test("a historical user-origin marker still renders as chain history and stays read-only", async () => {
-  const { vite, render, useAppStore, t } = await setup();
+  const { vite, render, useAppStore } = await setup();
   try {
     seed(useAppStore, {
       messages: [
@@ -190,6 +190,6 @@ test("a historical user-origin marker still renders as chain history and stays r
     const html = render("d1");
     // The chain's later run is reachable from the same tab.
     assert.match(html, /second run/);
-    assertReadOnlyComposer(html, t("panel.subagentReadOnly"));
+    assertCompactFooter(html);
   } finally { await vite.close(); }
 });

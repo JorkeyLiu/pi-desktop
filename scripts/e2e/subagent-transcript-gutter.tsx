@@ -188,8 +188,8 @@ const frames = (count = 2) =>
 
 const scroller = () => document.querySelector<HTMLElement>(".subagent-transcript-scroll");
 const list = () => document.querySelector<HTMLElement>(".subagent-transcript-list");
-const composer = () =>
-  document.querySelector<HTMLElement>(".subagent-transcript-composer");
+const footer = () =>
+  document.querySelector<HTMLElement>(".subagent-transcript-footer");
 const tab = () => document.querySelector<HTMLElement>(".subagent-transcript-tab");
 /** The first child row: the reference card every measurement compares. */
 const reference = () =>
@@ -200,7 +200,7 @@ function measure() {
   const box = (node: Element | null) => node?.getBoundingClientRect();
   const contentBox = box(list());
   const referenceBox = box(reference());
-  const composerBox = box(composer());
+  const footerBox = box(footer());
   const tabBox = box(tab());
   return {
     scrollerClientWidth: scroller()?.clientWidth ?? 0,
@@ -214,8 +214,8 @@ function measure() {
     referenceWidth: referenceBox?.width ?? 0,
     referenceLeft: referenceBox?.left ?? 0,
     referenceRight: referenceBox?.right ?? 0,
-    composerWidth: composerBox?.width ?? 0,
-    composerBottom: composerBox?.bottom ?? 0,
+    footerWidth: footerBox?.width ?? 0,
+    footerBottom: footerBox?.bottom ?? 0,
     tabWidth: tabBox?.width ?? 0,
     tabBottom: tabBox?.bottom ?? 0,
   };
@@ -350,11 +350,11 @@ globalThis.subagentTranscriptGutterProbe = async (width: number) => {
         `${width}px: the transcript never scrolls sideways (${open.scrollerScrollWidth}/${open.scrollerClientWidth})`,
       ],
       [
-        near(open.composerWidth, closed.composerWidth) &&
-          near(open.composerWidth, closed.tabWidth) &&
-          near(open.composerBottom, open.tabBottom) &&
-          near(closed.composerBottom, closed.tabBottom),
-        `${width}px: the composer keeps its width and its seat at the pane's bottom (${closed.composerWidth}/${open.composerWidth})`,
+        near(open.footerWidth, closed.footerWidth) &&
+          near(open.footerWidth, closed.tabWidth) &&
+          near(open.footerBottom, open.tabBottom) &&
+          near(closed.footerBottom, closed.tabBottom),
+        `${width}px: the footer keeps its width and its seat at the pane's bottom (${closed.footerWidth}/${open.footerWidth})`,
       ],
     ]),
   );
