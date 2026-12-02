@@ -390,6 +390,18 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     assert.ok(detail?.session, "session/get returned a session");
     return detail.session;
   }
+
+  /** The exact windowed main-scope read a session switch performs in the renderer. */
+  async function windowedMainSessionDetail(sessionId) {
+    const detail = await invoke("window.piDesktop.channels.invoke.sessionGet", {
+      id: sessionId,
+      messageLimit: 100,
+      contentLimit: 64 * 1024,
+      historyScope: { kind: "main" },
+    });
+    assert.ok(detail?.session, "windowed session/get returned a session");
+    return detail.session;
+  }
   /** The runtime's own status for one session, through the real channel. */
   async function agentStatus(sessionId) {
     return invoke("window.piDesktop.channels.invoke.agentGetStatus", sessionId);
@@ -502,6 +514,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     evaluate,
     invoke,
     sessionDetail,
+    windowedMainSessionDetail,
     selectSession,
     installCompactionRecorder,
     compactionEvents,

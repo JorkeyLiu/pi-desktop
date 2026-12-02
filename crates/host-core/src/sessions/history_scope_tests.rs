@@ -1276,3 +1276,230 @@ fn a_delegation_scope_without_a_known_chain_reports_no_session() {
         );
     }
 }
+
+fn checkpoint(
+    id: &str,
+    through: &str,
+    strategy: Option<&str>,
+) -> crate::transcripts::CompactionRecord {
+    crate::transcripts::CompactionRecord {
+        id: id.into(),
+        summary: format!("summary {id}"),
+        first_kept_message_id: None,
+        through_message_id: through.into(),
+        tokens_before: 42_000,
+        usage: Some(json!({ "input": 100, "output": 20 })),
+        retained_tail: None,
+        details: strategy.map(|strategy| json!({ "strategy": strategy })),
+        provider_id: None,
+        model_id: None,
+        created_at: timestamp(8),
+    }
+}
+
+/// Opening a session is a windowed main-scope read. A rebuild files its
+/// checkpoint once the turn's last record is written, so the newest checkpoint
+/// has no message after it. It still has to reach that read: its summary,
+/// usage and undo state are what the session shows, and nothing else in the
+/// returned detail carries them.
+#[test]
+fn main_scope_tail_window_returns_the_checkpoint_filed_after_the_last_message() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let records: Vec<MessageRecord> = [
+        user_message(ROOT_USER, "root", &timestamp(0)),
+        user_message(FOLLOW_USER, "follow", &timestamp(1)),
+    ]
+    .iter()
+    .map(|message| ui_to_record(message).0)
+    .collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    transcripts::append_compaction(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &checkpoint("compact-tail", FOLLOW_USER, None),
+    )
+    .unwrap();
+
+    let detail = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            content_limit: Some(64 * 1024),
+            ..options()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ids(&detail), [ROOT_USER, FOLLOW_USER]);
+    assert_eq!(
+        detail
+            .compactions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["compact-tail"],
+        "the windowed read must carry the checkpoint filed after the last message"
+    );
+    assert_eq!(
+        detail.compaction.map(|record| record.id),
+        Some("compact-tail".to_string()),
+        "the active checkpoint is the one the session is reading now"
+    );
+}
+
+/// A rebuild and its undo are two checkpoints appended after the same last
+/// message. The tail read keeps the whole chain in append order, so the active
+/// checkpoint is the restore and the rebuild no longer reads as in force.
+#[test]
+fn main_scope_tail_window_keeps_the_newest_checkpoint_chain_in_append_order() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let records: Vec<MessageRecord> = [
+        user_message(ROOT_USER, "root", &timestamp(0)),
+        user_message(FOLLOW_USER, "follow", &timestamp(1)),
+    ]
+    .iter()
+    .map(|message| ui_to_record(message).0)
+    .collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    for (id, strategy) in [("rebuild", "task_flow"), ("restore", "context_restore")] {
+        transcripts::append_compaction(
+            db.data_dir(),
+            &session.id,
+            &session.created_at,
+            &checkpoint(id, FOLLOW_USER, Some(strategy)),
+        )
+        .unwrap();
+    }
+
+    let detail = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..options()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        detail
+            .compactions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["rebuild", "restore"],
+        "the chain keeps its append order"
+    );
+    let active = detail.compaction.expect("the newest checkpoint is active");
+    assert_eq!(active.id, "restore");
+    assert_eq!(
+        active
+            .details
+            .as_ref()
+            .and_then(|details| details.get("strategy"))
+            .and_then(Value::as_str),
+        Some("context_restore"),
+        "the undo must read as in force, so no rebuild resurrects its undo button"
+    );
+    assert!(
+        active.usage.is_some(),
+        "the restored usage travels with the active checkpoint"
+    );
+}
+
+/// An older page keeps the partition it had: a checkpoint after its last
+/// selected row belongs to the next page, where it is the divider in force. The
+/// tail page carries that divider plus the checkpoint filed after the tail.
+#[test]
+fn an_older_main_page_does_not_carry_the_checkpoint_filed_after_the_tail() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let page: Vec<UiMessage> = [
+        user_message(ROOT_USER, "root", &timestamp(0)),
+        user_message(FOLLOW_USER, "follow", &timestamp(1)),
+    ]
+    .into_iter()
+    .chain([user_message(FINAL_USER, "final", &timestamp(2))])
+    .collect();
+    let records: Vec<MessageRecord> = page.iter().map(|message| ui_to_record(message).0).collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    transcripts::append_compaction(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &checkpoint("compact-tail", FINAL_USER, None),
+    )
+    .unwrap();
+
+    // The last two top-level rows page carries the divider filed after the tail.
+    let tail = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(2),
+            ..options()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        tail.compactions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["compact-tail"]
+    );
+
+    // Stepping before that page leaves the later checkpoint to it.
+    let older = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_before: tail.message_start,
+            message_limit: Some(2),
+            ..options()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(older.has_more_after, Some(true));
+    assert!(
+        older.compactions.is_empty(),
+        "an older page must not pick up the checkpoint filed after the tail: {:?}",
+        older
+            .compactions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(older.compaction.is_none());
+}

@@ -1825,36 +1825,32 @@ struct ScopedReadParts {
 
 /// The compaction divider in force at the page plus every divider inside it.
 /// Mirrors the physical window rule so a scoped page carries the same context.
+///
+/// The page's last selected row bounds the inside range. A page whose last row
+/// is the last row of its scope is the tail: nothing follows it, so its range
+/// stays open to the end of the transcript and it carries the checkpoint filed
+/// after the newest visible message. An older page keeps the partition it had
+/// before -- a checkpoint after its last row belongs to the next page, where it
+/// becomes the divider in force.
 fn compaction_window_offsets(
     layout: &transcripts::TranscriptLayout,
-    start: usize,
-    end: usize,
+    selection: &[usize],
+    page: &transcripts::scope::ScopedPage,
 ) -> Vec<u64> {
-    let Some(start_offset) = layout.message_offsets.get(start).copied() else {
+    let Some(&window_start) = selection.get(page.from) else {
         return Vec::new();
     };
-    let end_offset = layout
-        .message_offsets
-        .get(end.saturating_sub(1))
-        .copied()
-        .unwrap_or(start_offset);
-    let mut picked = Vec::new();
-    if let Some(active) = layout
-        .compaction_offsets
-        .iter()
-        .copied()
-        .rfind(|offset| *offset < start_offset)
-    {
-        picked.push(active);
-    }
-    picked.extend(
-        layout
-            .compaction_offsets
-            .iter()
-            .copied()
-            .filter(|offset| *offset >= start_offset && *offset <= end_offset),
-    );
-    picked
+    let Some(window_start) = layout.message_offsets.get(window_start).copied() else {
+        return Vec::new();
+    };
+    let window_last_row = (page.to < selection.len()).then(|| {
+        page.to
+            .checked_sub(1)
+            .and_then(|last| selection.get(last))
+            .and_then(|last| layout.message_offsets.get(*last).copied())
+            .unwrap_or(window_start)
+    });
+    transcripts::window_compaction_offsets(layout, window_start, window_last_row)
 }
 
 fn scoped_read_parts(
@@ -1919,7 +1915,7 @@ fn scoped_read_parts(
         None => (None, None, None, None, selection.selected.clone()),
     };
     let compaction_offsets = match &page {
-        Some(page) => compaction_window_offsets(layout, page.start, page.end),
+        Some(page) => compaction_window_offsets(layout, &selection.selected, page),
         None => layout.compaction_offsets.clone(),
     };
     let mut read = transcripts::read_transcript_indices_with_layout(

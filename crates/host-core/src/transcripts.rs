@@ -810,14 +810,53 @@ pub fn read_transcript(data_dir: &Path, session_id: &str) -> Result<Vec<MessageR
     Ok(read_transcript_window(data_dir, session_id, 0, None)?.messages)
 }
 
+/// The checkpoints a windowed read carries.
+///
+/// A window carries the divider in force at its first row plus every divider
+/// inside it. `window_last_row` is the offset of the last row the window shows;
+/// `None` means the window is the tail of its own scope, so nothing follows it
+/// and the range stays open to the end of the transcript.
+///
+/// Bounding the inside range by the window's last row is right for an older
+/// page: a checkpoint filed after that row belongs to a later page, where it
+/// becomes the divider in force. It was wrong for the tail page, which has no
+/// later row to bound against -- a rebuild files its checkpoint once the turn's
+/// last record is written -- so the newest checkpoint was dropped there. That
+/// one is the active model context and the source of the renderer's summary,
+/// usage and undo state, so the tail must carry it even when no message follows.
+pub(crate) fn window_compaction_offsets(
+    layout: &TranscriptLayout,
+    window_start: u64,
+    window_last_row: Option<u64>,
+) -> Vec<u64> {
+    let mut picked = Vec::new();
+    if let Some(active) = layout
+        .compaction_offsets
+        .iter()
+        .copied()
+        .rfind(|offset| *offset < window_start)
+    {
+        picked.push(active);
+    }
+    picked.extend(
+        layout
+            .compaction_offsets
+            .iter()
+            .copied()
+            .filter(|offset| *offset >= window_start)
+            .filter(|offset| window_last_row.is_none_or(|last| *offset <= last)),
+    );
+    picked
+}
+
 /// Read a message window using a precomputed layout, seeking directly to the
 /// first selected line.
 ///
 /// `message_start` and `message_limit` are physical message-line positions,
 /// the same coordinate space as [`TranscriptLayout::message_count`]. Unlike a
 /// sequential scan, the cost here is proportional to the window, not to the
-/// history in front of it. Compaction lines are always returned in full: the
-/// chain is small and the newest element is required for model context.
+/// history in front of it. A windowed read carries the checkpoints described by
+/// [`window_compaction_offsets`]; an unwindowed read carries the whole chain.
 pub fn read_transcript_window_with_layout(
     data_dir: &Path,
     session_id: &str,
@@ -842,31 +881,22 @@ pub fn read_transcript_window_with_layout(
     // returned 2014 KB, of which 2012 KB was that chain -- parsed and
     // re-serialized per window read, 85-103 ms of the read path, for one message.
     let active_compactions: Vec<u64> = if message_limit.is_some() {
-        let mut picked = Vec::new();
-        if let Some(&window_start) = layout.message_offsets.get(start) {
-            if let Some(active) = layout
-                .compaction_offsets
-                .iter()
-                .copied()
-                .filter(|offset| *offset < window_start)
-                .next_back()
-            {
-                picked.push(active);
+        match layout.message_offsets.get(start).copied() {
+            Some(window_start) => {
+                // A window that reaches the last message is the tail: the
+                // checkpoint filed after it has no later row to bound against.
+                let window_last_row = (end < total).then(|| {
+                    layout
+                        .message_offsets
+                        .get(end.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(window_start)
+                });
+                window_compaction_offsets(layout, window_start, window_last_row)
             }
-            let window_end = layout
-                .message_offsets
-                .get(end.saturating_sub(1))
-                .copied()
-                .unwrap_or(window_start);
-            picked.extend(
-                layout
-                    .compaction_offsets
-                    .iter()
-                    .copied()
-                    .filter(|offset| *offset >= window_start && *offset <= window_end),
-            );
+            // A window that starts past the last message has no divider of its own.
+            None => Vec::new(),
         }
-        picked
     } else {
         layout.compaction_offsets.clone()
     };

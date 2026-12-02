@@ -12377,6 +12377,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | Quality (loop context ownership) | E2E-RUNTIME-loop-context-ownership |
 | G — Plugin host lifecycle (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
 | C / E / F / Security / Quality — Task-flow context rebuild and undo rebuild | E2E-REBUILD-task-flow-user-path |
+| C / F / Quality — windowed checkpoint visibility after rebuild | E2E-REBUILD-switch-session-after-rebuild |
 | Quality (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
 
 The `US-UI-*` visual scenarios (§UI shell visual scenarios) trace to the
@@ -21413,3 +21414,59 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   the rendered label logic.
 - **Historical record:** the PASS records above predate this revision and are
   retained unchanged.
+
+### E2E-REBUILD-switch-session-after-rebuild
+
+- **Preconditions:** Built Desktop main/renderer bundles, a host-core built from
+  the working tree, an Electron binary, isolated temporary HOME/data/profile and
+  project directories, and one loopback OpenAI-compatible SSE fixture. No real
+  provider, paid account, network egress, running user app, or `verify:ui:*`.
+  Two seeded sessions each hold one user, one assistant, and one final user row.
+- **Steps:**
+  1. Rebuild the first idle session through the rendered desktop's real preload
+     IPC, wait for the installed `task_flow` checkpoint, and read the rendered
+     rebuild row, checkpoint estimate, and undo action.
+  2. Click the second session's sidebar row, then the first one again without
+     sending a message; read the exact session-switch `session/get` page
+     (`messageLimit: 100`, `contentLimit: 65536`, `historyScope: { kind: "main" }`)
+     through the real preload bridge and reopen the context inspector.
+  3. Click the rendered undo action, wait for the `context_restore` checkpoint,
+     switch away and back once more without sending a message, and repeat the
+     windowed read and rendered-state inspection.
+- **Expected:** The tail page carries the checkpoint appended after the newest
+  message and keeps the whole chain in append order with the newest record
+  active; main scope stays free of subagent rows and no model request is issued
+  by either switch. The rendered rebuild marker, checkpoint estimate, and
+  enabled undo action are still present after the first switch; after undo the
+  second switch shows no rebuild marker, no enabled undo action, and the restore
+  checkpoint's estimate, so an old rebuild or undo button is not resurrected.
+  The persisted model view is unchanged by the window semantics.
+- **Specs linked:** `03-runtime/01-ipc-protocol.md` §`session/get`,
+  `03-runtime/06-host-rpc-protocol.md` §scoped session read,
+  `03-runtime/04-data-storage.md` §2, `04-ux/08-component-spec.md` context
+  inspector, ADR 0344.
+- **Acceptance criterion:** C — Conversation & stream; F — Persistence; Quality.
+- **Status:** PASS for the compaction tail-window fix; see the run record below.
+- **Tested source:** dirty worktree on branch `jorkey/fix/compaction-tail-window`
+  at HEAD and base `14bae90acb51bfebbf87fbf8b559e3a48e627f3b`; the runner's
+  `worktreeDiffSha256` was
+  `ad2851691371f5c5285ea760f6e8614f3aa6ac3274e70de4957ecdcc00e2902e` at run
+  time, before this documentation record was added.
+- **Command:** `PI_DESKTOP_HOST_BIN=<worktree-built host> PI_ELECTRON_BINARY=<existing Electron> PI_TASKFLOW_BASE_REF=14bae90ac node scripts/e2e-switch-session-after-rebuild.mjs`.
+- **Environment:** node v24.12.0, darwin-arm64; the host binary was rebuilt from
+  the worktree with the shared cargo target cache (`sha256
+  22b6d397b4beb93fc16259d5c6349a27f676cb4972fbfd7b6aed4b5012bdae26`), while
+  the Desktop main/renderer bundles were borrowed read-only from the clean main
+  checkout at the same base (`main sha256
+  1e07745100bd47ae53b67c422c3e0bc1b7f107550f3d060b88f16f155e7746ca`,
+  renderer index `sha256
+  eb9942cbea9e46070590a54c0a46a274d9c7230e58ef7e2fe47ca86c1dfc89d6`); isolated
+  data/profile/project roots, loopback SSE fixture, no user state or provider.
+- **Result:** PASS. The windowed main-scope read returned the tail checkpoint
+  with the three original messages and zero model requests during the switch;
+  the rendered marker carried the new checkpoint id, estimate `7358`, and an
+  enabled undo action after switching. Clicking that rendered undo installed
+  `context_restore` (undoing the original `task_flow` mark); the second switch
+  returned both checkpoints in append order with the restore active, estimate
+  `7215`, no marker, and undo disabled. Renderer exceptions and fixture failures
+  were empty.
