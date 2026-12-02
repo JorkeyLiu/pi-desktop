@@ -125,6 +125,14 @@ the first assistant response. A missing fast model, failed request, or unusable
 result leaves the fallback in place. The optional `fastModelProviderId` and
 `fastModelId` settings are independent of the active session model, and there is
 no implicit fallback to that model. Only the first prompt triggers this flow.
+The one-shot system prompt asks for a recognizable sidebar topic label in the
+user's language: typically 6–14 Chinese characters, 3–6 English words, or
+comparable brevity in other languages. It keeps the core subject, intent, and
+distinctive technical names without deleting essential specificity, excludes
+polite preambles, background, repeated information, and procedural detail, and
+permits only the bare title. Chinese and English input/title examples guide the
+format. These are prompt instructions only; the existing 72-codepoint safety
+ceiling and 48-codepoint fallback are unchanged.
 
 Host-core accepts the fallback only while the stored title is a recognized
 placeholder with `default` source. Generated titles are written by

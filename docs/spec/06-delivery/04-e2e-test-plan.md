@@ -4404,11 +4404,17 @@ validation still needed.
   first prompt immediately persists the normalized 48-character prompt fallback
   as a still-replaceable title. With a configured fast model, a concise title
   replaces it asynchronously without waiting for the assistant response; with
-  no fast model or a failed/unusable completion, the fallback remains. A manual
-  rename made during generation wins the host compare-and-set, and later prompts
-  do not trigger renaming. Remote and Pi-native sessions do not use local
-  credentials for title generation and retain existing behavior. An installed
-  Session Titles plugin retains its existing permission/API compatibility.
+  no fast model or a failed/unusable completion, the fallback remains.
+  Its one-shot system prompt asks for a recognizable sidebar topic label in the
+  user's language, typically 6–14 Chinese characters or 3–6 English words,
+  preserves the core subject, intent, and distinctive technical names, omits
+  polite preambles, background, repeated information, and procedural detail,
+  and permits only the bare title; Chinese and English examples illustrate the
+  contract. A manual rename made during generation wins the host compare-and-set,
+  and later prompts do not trigger renaming. Remote and Pi-native sessions do
+  not use local credentials for title generation and retain existing behavior.
+  An installed Session Titles plugin retains its existing permission/API
+  compatibility.
 - **Specs linked**: `03-runtime/01-ipc-protocol.md`,
   `03-runtime/04-data-storage.md`, `03-runtime/06-host-rpc-protocol.md`,
   `03-runtime/02-agent-runtime.md`, `03-runtime/13-model-catalog-and-selection.md`,
@@ -4423,6 +4429,9 @@ validation still needed.
   Electron, Host, agent sidecar, and a local SSE model under a temporary
   profile); rename, restart, fallback-clearing, and manual-rename-during-
   generation steps remain manual.
+  The prompt contract is unit-covered at the real IPC/service boundary by
+  `apps/desktop/test/automatic-session-title-ipc.test.mjs`; the local fixture
+  cannot prove real model semantic quality.
 
 #### E2E-021b: Developer mode copies a conversation id and opens session scratch
 

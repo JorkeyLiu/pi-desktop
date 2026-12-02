@@ -43,6 +43,7 @@ const registerImports = {
   "../agent-extensions-ipc": { registerAgentExtensionIpc: noopRegister },
   "../npm-preferences": { readNpmPath: noop, writeNpmPath: noop },
   "./agent-ipc": { registerAgentIpc: noopRegister },
+  "../runtime/primary-agent-launch": { resolveNativePiAgentPrompt: noop },
   "./app-ipc": { registerAppIpc: noopRegister },
   "./diagnostics-ipc": { registerDiagnosticsIpc: noopRegister },
   "./market-ipc": { registerMarketIpc: noopRegister },
@@ -74,7 +75,7 @@ const registerImports = {
 };
 const { registerIpcHandlers } = loadTs("../electron/main/ipc/register.ts", registerImports);
 
-function harness({ settings, source = "desktop" }) {
+function harness({ settings, source = "desktop", completionText = "Fix login flow" }) {
   const handlers = new Map();
   const ipcMain = { handle: (channel, listener) => handlers.set(channel, listener) };
   const hostCalls = [];
@@ -104,7 +105,7 @@ function harness({ settings, source = "desktop" }) {
       taskbarUnreadBadge: { observeInvoke: noop },
       completeFastModelTitle: async (request) => {
         completions.push(request);
-        return { text: "Fix login flow" };
+        return { text: completionText };
       },
     },
     { get: (target, property) => (property in target ? target[property] : noop) },
@@ -121,6 +122,59 @@ function harness({ settings, source = "desktop" }) {
 }
 
 const request = { sessionId: "s1", prompt: "Fix the login flow", fallbackTitle: "Fix the login flow" };
+
+const titlePromptRequirements = [
+  "recognizable sidebar topic label",
+  "same language as the user",
+  "6–14 Chinese characters",
+  "3–6 English words",
+  "comparable brevity in other languages",
+  "core subject",
+  "intent",
+  "distinctive technical names",
+  "essential specificity",
+  "polite preambles",
+  "background",
+  "repeated information",
+  "procedural detail",
+  "Return only a short title",
+  "no explanations, quotation marks, or prefixes",
+];
+const titlePromptExamples = [
+  ["请优化自动话题命名的提示词，现在太宽泛，还重复背景信息", "自动话题命名优化"],
+  ["登录失败，帮我看看原因", "修复登录失败"],
+  ["The automatic title prompt is too broad and repeats background", "Optimize auto topic naming"],
+  ["Fix the login failure I keep seeing", "Fix login failure"],
+];
+function assertTitlePromptContract(systemPrompt) {
+  for (const requirement of titlePromptRequirements) {
+    assert.ok(systemPrompt.includes(requirement), `title prompt must state: ${requirement}`);
+  }
+  for (const [input, title] of titlePromptExamples) {
+    assert.ok(systemPrompt.includes(input), `title prompt must include input example: ${input}`);
+    assert.ok(systemPrompt.includes(title), `title prompt must include title example: ${title}`);
+  }
+}
+
+test("first title request uses the production prompt contract and writes a cleaned CAS title", async () => {
+  const generatedTitle = "Login flow fix";
+  const title = harness({
+    settings: { fastModelProviderId: "provider", fastModelId: "model" },
+    completionText: `Title: \`${generatedTitle}\``,
+  });
+  assert.deepEqual(await title.invoke(request), { ok: true, data: { updated: true } });
+  assert.equal(title.completions.length, 1, "the first-send title request reaches the completion boundary once");
+  assertTitlePromptContract(title.completions[0].context.systemPrompt);
+  assert.equal(title.completions[0].context.messages[0].role, "user");
+  assert.equal(title.completions[0].context.messages[0].content, request.prompt);
+  assert.equal(title.completions[0].thinkingLevel, "off");
+  assert.deepEqual(title.titleWrites(), [
+    {
+      method: "session.setAutomaticTitle",
+      params: { id: "s1", expectedTitle: request.fallbackTitle, title: generatedTitle },
+    },
+  ]);
+});
 
 test("configured fast model receives the completion and the CAS title write", async () => {
   const title = harness({ settings: { fastModelProviderId: "provider", fastModelId: "model" } });
