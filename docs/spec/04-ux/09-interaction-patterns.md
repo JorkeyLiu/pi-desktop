@@ -1185,13 +1185,21 @@ project replaces the older project pick, so the latest explicit choice in the
 current project wins. The builtin primary Agent has the canonical id `default`
 and the actual name `Default`; every surface localizes its visible label as
 Default / 默认 / 預設, while a user definition keeps the name the user gave it,
-including a user `default.md` that overrides the builtin under the same id. A stored id resolves
-through the session's own catalog scope — one rule shared by the composer
-picker, Settings, and the session hover card — and an id the catalog does not
-answer stays explicit as stored; rendering never repairs, replaces, or
-persists it. Changing the Settings default is explicit: it clears the remembered global
-and per-project picks so future sessions follow the configured default, while
-existing sessions keep their own stored Agent.
+including a user `default.md` that overrides the builtin under the same id. A
+stored id resolves through the session's own catalog scope — one rule shared by
+the composer picker, Settings, and the session hover card. While that read is
+pending, the surface shows the stored id. Once the catalog answers, a definition
+that owns the stored id displays its own name — `agent` is an ordinary id, so a
+custom definition under it keeps its own name — while an id no active definition
+answers (removed, deleted, or switched off) displays the builtin default the
+launch resolves, and the picker checks the row naming that same identity.
+Rendering never repairs, replaces, or persists the stored id. A switched-off
+user file that shadows `default` replaces the catalog's builtin row, so the
+picker still offers the builtin fallback row once and checks it, keeping the
+identity the session runs selectable. Changing the Settings default is
+explicit: it clears the remembered global and per-project picks so future
+sessions follow the configured default, while existing sessions keep their own
+stored Agent.
 
 During project or session initialization, the home composer can render before
 an `activeSessionId` is projected. The idle primary-Agent, Thinking, and

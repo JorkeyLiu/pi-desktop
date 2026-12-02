@@ -370,7 +370,10 @@ export type CreateSessionInput = Partial<SessionSummary> & {
 
 function normalizeSession(session: SessionSummary): SessionSummary {
   const raw = session as SessionSummary & { mode?: unknown };
-  const agentId = normalizeAgentId(raw.agentId ?? raw.mode);
+  // Only the explicit field names a definition. A record that predates it
+  // carries the deprecated generic mode echo, whose `agent` value is the Agent
+  // type word and not a definition id, so the builtin default is the identity.
+  const agentId = normalizeAgentId(raw.agentId);
   return {
     ...safeSessionSummary(session),
     source: isRemoteSession(session) ? "remote" : session.source ?? "desktop",
@@ -389,7 +392,8 @@ function normalizeSessionDetailScope(
 function normalizeSessionDetail(detail: SessionDetail | null): SessionDetail | null {
   if (!detail) return null;
   const raw = detail as SessionDetail & { mode?: unknown };
-  const agentId = normalizeAgentId(raw.agentId ?? raw.mode);
+  // The summary's identity rule: the explicit id, never the legacy echo.
+  const agentId = normalizeAgentId(raw.agentId);
   return {
     ...safeSessionSummary(detail),
     messages: projectPlanHistory(detail.messages, detail.planHistory ?? [], detail.id),
@@ -415,7 +419,10 @@ export function normalizeSessionHistoryReadOptions(
 
 export function normalizeSettings(settings: AppSettings): AppSettings {
   const raw = settings as AppSettings & { defaultMode?: unknown };
-  const defaultAgentId = normalizeAgentId(raw.defaultAgentId ?? raw.defaultMode);
+  // The default identity follows the same rule as a session: only the explicit
+  // field names a definition; a settings record that predates it means the
+  // builtin default, whatever generic mode word the echo still carries.
+  const defaultAgentId = normalizeAgentId(raw.defaultAgentId);
   return {
     ...settings,
     defaultAgentId,

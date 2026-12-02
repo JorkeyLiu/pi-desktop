@@ -17,7 +17,13 @@ test("the Agent selector lists builtin, global, and project Agents with scope ba
     /key=\{`\$\{agent\.scope\}:\$\{agent\.id\}`\}/,
   );
   assert.match(composerSource, /role="menuitemradio"/);
-  assert.match(composerSource, /aria-checked=\{agent\.id === agentId\}/);
+  assert.match(composerSource, /aria-checked=\{agent\.id === effectiveAgentId\}/);
+  // The checked row is the identity the session actually runs, so the menu can
+  // never disagree with the chip when the stored id has no definition.
+  assert.match(
+    composerSource,
+    /const effectiveAgentId = primaryAgentEffectiveId\(agentId, agents \?\? undefined\);/,
+  );
   assert.match(composerSource, /className="composer-agent-scope"/);
   assert.match(composerSource, /scopeBadgeKey\(agent\.scope\)/);
   assert.match(composerSource, /primaryAgent\.scopeGlobal/);

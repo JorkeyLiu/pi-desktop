@@ -119,8 +119,8 @@ identity; the `.md` file name is arbitrary, and an optional `name` is display
 text, so a document without one shows its id. Model choice and execution
 permission stay in the composer runtime controls.
 
-Legacy persisted `plan` / `goal` / `chat` values resolve to the ordinary
-agent (`agent_id = 'agent'`) with rows and transcript history preserved
+Legacy persisted `plan` / `goal` / `chat` values resolve to the builtin primary
+Agent `default` with rows and transcript history preserved
 (schema v24 → v25); legacy approval tables may remain inert. The conversation
 surface may continue to use the internal `page = "chat"` route value; that
 value is not a primary Agent.

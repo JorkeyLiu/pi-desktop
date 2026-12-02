@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { BUILTIN_PRIMARY_AGENT_ID } from "@pi-desktop/shared";
 
 import { createHostQueueStore, createHostSessionPort, fromHostQueueEntry, toSessionSummary } from "./host-ports.js";
 
@@ -37,11 +38,26 @@ describe("host ports", () => {
       permissionMode: "ask",
       planningState: "inactive",
     });
-    // Legacy plan/goal echoes normalize onto the builtin Agent identity.
-    expect(toSessionSummary({ id: "x", mode: "plan" })).toMatchObject({ agentId: "agent", mode: "plan" });
-    // A host build that predates `agentId` still has its legacy echo read.
+    // A record without an explicit id only carries the legacy echo, whose
+    // generic `agent` value is the Agent type word: the identity is the builtin
+    // default the run resolved, not a definition named after the type.
+    expect(toSessionSummary({ id: "x", mode: "agent" })).toMatchObject({
+      agentId: BUILTIN_PRIMARY_AGENT_ID,
+      mode: "agent",
+    });
+    // Legacy plan/goal echoes normalize onto the same builtin identity.
+    expect(toSessionSummary({ id: "x", mode: "plan" })).toMatchObject({
+      agentId: BUILTIN_PRIMARY_AGENT_ID,
+      mode: "plan",
+    });
+    // An explicit `agent` id is an ordinary user definition and stays as stored.
+    expect(toSessionSummary({ id: "x", agentId: "agent", mode: "agent" })).toMatchObject({
+      agentId: "agent",
+      mode: "agent",
+    });
+    // An old host's non-identity echo never becomes an identity either.
     expect(toSessionSummary({ id: "x", mode: "weird", permissionMode: "yolo", planningState: "?" })).toMatchObject({
-      agentId: "weird",
+      agentId: BUILTIN_PRIMARY_AGENT_ID,
       mode: "agent",
       permissionMode: "ask",
       planningState: "inactive",
