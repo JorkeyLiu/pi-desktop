@@ -17,7 +17,7 @@ import { loadStyles } from "./helpers/styles.mjs";
  * delegations running. The dock must still list two running children including
  * `d1`, and the open `d1` tab must keep its `Running` header with the original
  * prompt rendered once (the rejected brief is never a delivered user row)
- * above the tab's read-only composer.
+ * above the tab's compact model footer.
  *
  * The harness mounts the real `SubagentDock` and the real
  * `SubagentTranscriptTab` with the real app store in an isolated Electron
@@ -171,7 +171,7 @@ const headerStatus = () => document.querySelector('[data-testid="subagent-panel-
 const dockRows = () => [...document.querySelectorAll(".subagent-dock-list [role=\"listitem\"]")];
 const dockTitles = () => dockRows().map((row) => row.querySelector(".subagent-dock-row-title")?.textContent?.trim() ?? "");
 const userTexts = () => [...(tab()?.querySelectorAll(".message-row.user .message-user-text") ?? [])].map((node) => node.textContent.trim());
-const footerField = () => tab()?.querySelector('[data-testid="subagent-panel-footer"] textarea');
+const footerField = () => tab()?.querySelector('[data-testid="subagent-panel-footer"]');
 
 window.subagentRejectedDockProbe = async (resume) => {
   seed(resume);
@@ -194,9 +194,13 @@ window.subagentRejectedDockProbe = async (resume) => {
   const later = tab()?.textContent ?? "";
   check(later.includes(LATER_ROW), "later child row missing from the tab");
 
-  // Neither the dock row nor the tab offers a user-side stop: the tab is
-  // read-only and the row control no longer exists.
-  check(footerField()?.disabled === true, "tab composer is not the disabled read-only field");
+  // Neither the dock row nor the tab offers a user-side stop or input field:
+  // the tab ends in a compact model footer and the row control no longer exists.
+  check(!footerField()?.querySelector("textarea"), "tab still offers a textarea");
+  check(
+    footerField()?.querySelector(".subagent-transcript-footer-binding .subagent-transcript-model-static"),
+    "tab footer does not keep the model binding",
+  );
   check(!tab()?.querySelector(".stop-btn"), "tab still offers a user-side stop");
   const d1Row = dockRows().find((row) =>
     row.querySelector(".subagent-dock-row-title")?.textContent?.includes("Research X"));

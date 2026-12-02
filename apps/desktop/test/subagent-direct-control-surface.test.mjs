@@ -117,10 +117,13 @@ test("the runtime kernels behind the parent model's Task tools survive", () => {
   assert.match(subagentResume, /TaskSteer/);
 });
 
-test("the transcript tab is read-only again", () => {
-  // A disabled field is the only input; the model binding is display-only.
-  assert.match(subagentTranscriptTab, /<Textarea\s*\n\s*disabled\s*\n\s*rows=\{2\}/);
-  assert.match(subagentTranscriptTab, /const readonlyReason = t\("panel\.subagentReadOnly"\);/);
+test("the transcript tab has no direct input surface", () => {
+  // The model/reasoning binding is a compact footer only: no disabled field,
+  // no textarea, and no control that reaches the child.
+  assert.doesNotMatch(subagentTranscriptTab, /<Textarea|<textarea/);
+  assert.doesNotMatch(subagentTranscriptTab, /readonlyReason|panel\.subagentReadOnly/);
+  assert.match(subagentTranscriptTab, /<footer className="subagent-transcript-footer" data-testid="subagent-panel-footer">/);
+  assert.match(subagentTranscriptTab, /subagent-transcript-model-static/);
   assert.doesNotMatch(subagentTranscriptTab, /api\.(steerSubagent|continueSubagent|stopSubagents)\(/);
   assert.doesNotMatch(subagentTranscriptTab, /SubagentStopButton/);
 });

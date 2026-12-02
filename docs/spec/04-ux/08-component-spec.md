@@ -1664,14 +1664,12 @@ not a working claim, is what the reader sees.
   desktop surface steers, continues, or stops a single child, and a tab opened
   while its `Task` call is still being created follows that same call once the
   run's identity lands instead of going blank.
-- The tab's footer is a disabled composer: a two-row editor rendered disabled,
-  carrying the localized "subagents are driven by the main agent" reason as its
-  accessible label, placeholder, and title, and below it the chain's model
-  binding — a static bot icon, the model id, `·`, and the reasoning level —
-  stated as plain display with a localized `Model` / `Reasoning level`
-  accessible label. There is no Send, Stop, steer, continue, attach, or error
-  slot, no draft, no staged image, and no sending state; whatever the chain's
-  outcome, the footer reads the same.
+- The tab's footer is a compact read-only model/reasoning strip, not an input:
+  a static bot icon, the model id, `·`, and the reasoning level are plain
+  display with a localized `Model` / `Reasoning level` accessible label. There
+  is no textarea, editor, disabled explanation, draft, Send, Stop, steer,
+  continue, attach, or error slot; whatever the chain's outcome, the footer
+  reads the same and the transcript uses all remaining vertical space.
 - A prompt is stated once: a `Task` call renders its `task` argument as one
   user row, and the seeded child row that repeats the same text for a
   continuation is that message, so it never renders a second time. `TaskSteer`
@@ -1679,9 +1677,8 @@ not a working claim, is what the reader sees.
 - The tab still renders the whole conversation: rows a `TaskSteer` echo or a
   retired direct continuation wrote render as user turns, their attachment
   images render inline from the transcript refs, and copying a message that
-  carries none still yields plain text. The footer's disabled surfaces take the
-  work panel's own theme tokens, so a dark panel keeps its elevated tile
-  treatment, and focus follows the panel's focus semantics.
+  carries none still yields plain text. The footer takes the work panel's own
+  theme tokens, so a dark panel keeps its compact strip treatment.
 - A session switch or leaving the chat route hides the selection. A stale or
   deleted delegation shows a localized unavailable state and never displays
   another session's rows.
@@ -3294,7 +3291,7 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
 │                    └──────────────────────┘ │
 │ ● Edit composer.tsx                         │
 ├──────────────────────────────────────────────┤
-│ [ Subagents are driven by the main agent… ] │
+│ 🤖 test-model · high                          │
 └──────────────────────────────────────────────┘
 ```
 
@@ -3303,14 +3300,13 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   bubble), and the delegate's thinking, tool, and answer rows under that call
   render with the same message-list language, so a follow-up prompt reads as
   the next user turn.
-- The tab's footer is a disabled composer, not an action slot: it renders the
-  localized "subagents are driven by the main agent" reason on a disabled
-  two-row editor, with the chain's model binding — bot icon, model id, `·`,
-  reasoning level — stated as plain display beside it. It offers no Send,
-  Stop, continue, or attach action in any state, because a child's conversation
-  is driven by the parent model's own `Task`, `TaskSteer`, `Task(resume)`, and
-  `TaskStop` calls, and no desktop surface steers, continues, or stops one
-  child.
+- The tab's footer is a compact model/reasoning strip, not an action slot or
+  input: the bot icon, model id, `·`, and reasoning level are plain display.
+  It offers no textarea, disabled explanation, Send, Stop, continue, or attach
+  action in any state, because a child's conversation is driven by the parent
+  model's own `Task`, `TaskSteer`, `Task(resume)`, and `TaskStop` calls, and no
+  desktop surface steers, continues, or stops one child. The transcript fills
+  the vertical area the removed editor released.
 - Tab labels carry the task title the card states — the chain's original
   description — captured when the tab opened, with a strip-order `#n` suffix
   when the same title occurs more than once. A delegate with no description is
@@ -3452,10 +3448,10 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   stated and serves a forward request by reading the newest page. No physical
   cursor is derived from row counts for those backends, and the tab states no
   range it cannot page.
-- The tab's scroll area is the pane's only scrollbar — the composer sits below
-  it and never scrolls — and it reserves that trailing gutter whether or not the
-  rows overflow, so opening a long command detail never narrows the transcript
-  or shifts its rows sideways.
+- The tab's scroll area is the pane's only scrollbar — the compact footer sits
+  below it and never scrolls — and it reserves that trailing gutter whether or
+  not the rows overflow, so opening a long command detail never narrows the
+  transcript or shifts its rows sideways.
 - A delegation whose Task calls are missing renders a localized unavailable
   state. Delegation rows remain excluded from the parent turn stream and
   minimap.

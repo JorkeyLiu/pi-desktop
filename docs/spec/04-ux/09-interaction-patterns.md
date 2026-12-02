@@ -1702,20 +1702,19 @@ Project drag/drop follows these patterns:
   continuation's prompt appears once — its `Task` marker row — never again as a
   repeated child echo. The tab is read-only: child control belongs to the
   parent model's own `Task`, `TaskSteer`, `Task(resume)`, and `TaskStop` calls,
-  so the footer is a disabled two-row editor carrying the localized "subagents
-  are driven by the main agent" reason, with the chain's model binding (bot
-  icon, model id `·` reasoning level) as display-only text below it. There is
-  no Send, Stop, attach, or draft control in any state — running, settled,
-  `stopped`, or `aborted`. Every tab of a chain follows its newest run: a
-  continuation opened elsewhere (a new card, another tab, or the parent model's
-  `Task(resume)`) never strands the tab the user already had, and the main chat
-  keeps the one card the work was dispatched from in the state that run ended
-  in, gaining no card, activity group, or turn for the follow-up. The disabled
-  editor takes the work panel's own theme tokens instead of hard-coded colors,
-  and its control row places the static model and reasoning label as plain
-  display, ellipsizing inside its own slot at the minimum panel width, where
-  long commands, paths, and tool summaries wrap inside the committed width
-  instead of expanding the panel past the client area.
+  so the footer is a compact model/reasoning strip (bot icon, model id `·`
+  reasoning level) rendered as plain display, and the transcript occupies the
+  rest of the pane. There is no textarea, disabled explanation, Send, Stop,
+  attach, or draft control in any state — running, settled, `stopped`, or
+  `aborted`. Every tab of a chain follows its newest run: a continuation opened
+  elsewhere (a new card, another tab, or the parent model's own `Task(resume)`)
+  never strands the tab the user already had, and the main chat keeps the one
+  card the work was dispatched from in the state that run ended in, gaining no
+  card, activity group, or turn for the follow-up. The footer takes the work
+  panel's own theme tokens instead of hard-coded colors, and its binding slot
+  ellipsizes inside its own width at the minimum panel width, where long
+  commands, paths, and tool summaries wrap inside the committed width instead
+  of expanding the panel past the client area.
   A tab is never opened automatically when a delegate starts; only a node
   click opens one. Tabs persist after the delegate settles until the user
   closes them, and they are scoped to their session like every other tab.

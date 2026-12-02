@@ -92,7 +92,7 @@ test("the work panel renders the delegation tab like every other resource", () =
   assert.doesNotMatch(appSource, /subagentPanelOpen/);
 });
 
-test("the delegation tab renders a message list with a child composer", () => {
+test("the delegation tab renders a message list with a compact model footer", () => {
   assert.match(tabSource, /data-testid="subagent-transcript-tab"/);
   // Chain-latest owns the view (F5): after d1 -> d2 every tab of the chain
   // follows it, so transcript, status, send, stop and continue all resolve
@@ -114,17 +114,14 @@ test("the delegation tab renders a message list with a child composer", () => {
   assert.match(rowsSource, /className="message-row assistant"/);
   assert.match(rowsSource, /data-message-id=\{unit\.messageId\}/);
   assert.match(rowsSource, /data-message-id=\{message\.id\}/);
-  // The footer is the panel's read-only composer again: a disabled field that
-  // names the driver, and nothing that could steer, continue, or stop the
-  // child from the user side. The parent model owns those moves through its
-  // own Task tools, so this surface states the fact instead of duplicating it.
-  assert.match(
-    tabSource,
-    /<Textarea\s*\n\s*disabled\s*\n\s*rows=\{2\}\s*\n\s*aria-label=\{readonlyReason\}\s*\n\s*placeholder=\{readonlyReason\}\s*\n\s*title=\{readonlyReason\}\s*\n\s*\/>/,
-  );
-  assert.match(tabSource, /const readonlyReason = t\("panel\.subagentReadOnly"\);/);
-  assert.match(tabSource, /className="subagent-transcript-composer-controls"/);
+  // The footer is a compact read-only model/reasoning strip, with no field or
+  // control that could steer, continue, or stop the child from the user side.
+  // The parent model owns those moves through its own Task tools.
+  assert.match(tabSource, /<footer className="subagent-transcript-footer" data-testid="subagent-panel-footer">/);
+  assert.match(tabSource, /<div className="subagent-transcript-footer-binding">/);
   assert.match(tabSource, /subagent-transcript-model-static/);
+  assert.doesNotMatch(tabSource, /<Textarea/);
+  assert.doesNotMatch(tabSource, /subagentReadOnly|readonlyReason/);
   assert.doesNotMatch(tabSource, /subagent-transcript-model-picker/);
   assert.match(tabSource, /delegateModelId\(result\)/);
   assert.match(tabSource, /delegateThinkingLevel\(result\)/);
@@ -142,8 +139,10 @@ test("the delegation tab renders a message list with a child composer", () => {
   assert.doesNotMatch(tabSource, /panel\.subagentStale/);
   assert.doesNotMatch(tabSource, /panel\.subagentNoInstance/);
   assert.doesNotMatch(tabSource, /sendPrompt\(/);
-  // The binding stays visible, inert, beside the disabled field.
-  assert.match(workPanelCss, /\.subagent-transcript-composer-controls \{/);
+  // The compact footer keeps the binding visible without a composer box.
+  assert.doesNotMatch(workPanelCss, /\.subagent-transcript-composer/);
+  assert.match(workPanelCss, /\.subagent-transcript-footer \{/);
+  assert.match(workPanelCss, /\.subagent-transcript-footer-binding \{/);
   assert.match(workPanelCss, /\.subagent-transcript-model-static \{/);
 });
 
@@ -180,12 +179,12 @@ test("the tab owns one scroll surface and pins to the latest output", () => {
   assert.match(tabSource, /useTranscriptSearchFocus\(\{/);
 });
 
-test("the jump control anchors to the transcript viewport, not the composer", () => {
+test("the jump control anchors to the transcript viewport, not the footer", () => {
   // The control shares one containing block with the scrollport and nothing
   // else: its `bottom` is a fixed gap above that viewport, which is the
-  // composer's own top edge, so no composer height has to be guessed. The
-  // panel body it used to be positioned against also contains the composer,
-  // which is why a guessed offset could land the control inside the box.
+  // footer's own top edge, so no footer height has to be guessed. The panel
+  // body it used to be positioned against also contains the footer, which is
+  // why a guessed offset could land the control inside the box.
   assert.match(workPanelCss, /\.subagent-transcript-viewport \{[^}]*position: relative/);
   assert.match(workPanelCss, /\.subagent-transcript-viewport \{[^}]*flex: 1/);
   assert.match(workPanelCss, /\.subagent-transcript-jump \{\s*bottom: 8px;/);
@@ -199,16 +198,16 @@ test("the jump control anchors to the transcript viewport, not the composer", ()
   );
   assert.match(
     tabSource,
-    /<\/TooltipButton>\s*\) : null\}\s*<\/div>\s*<footer className="subagent-transcript-composer"/,
+    /<\/div>\s*\{liveActivityUnits\.length > 0 \? \([\s\S]*?\) : null\}\s*<footer className="subagent-transcript-footer"/,
   );
 });
 
-test("composer copy names the driver and lives in the field, per locale", () => {
+test("the compact footer needs no read-only copy, per locale", () => {
   for (const [locale, source] of [
     ["en", englishCatalogSource],
     ["zh-CN", chineseCatalogSource],
   ]) {
-    assert.match(source, /subagentReadOnly: "/);
+    assert.doesNotMatch(source, /subagentReadOnly/);
     assert.match(source, /tabs: \{[^}]*subagent: "/s);
     assert.doesNotMatch(source, /subagentClose/);
   }

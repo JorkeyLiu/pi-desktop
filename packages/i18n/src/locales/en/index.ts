@@ -2254,10 +2254,9 @@ sklm: {
     subagent: "Subagent",
     subagentTask: "Task",
     subagentTaskEmpty: "No task description.",
-    subagentReadOnly: "Subagents are driven by the main agent — input is unavailable.",
     // A delegation with no backend instance (a denied never-started call, or a
-    // tab whose Task chain is missing). Every instantiated settled child can
-    // continue, so this is the only reason a settled composer stays read-only.
+    // tab whose Task chain is missing). A settled child is still resumed by the
+    // parent model's `Task(resume)`; the tab only displays the chain's binding.
     subagentNoInstance: "Never started — nothing to continue.",
     subagentEmpty: "Subagent details are no longer available.",
     subagentHistoryEmpty: "This subagent has no messages yet.",

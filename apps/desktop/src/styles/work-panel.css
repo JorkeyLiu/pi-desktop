@@ -433,8 +433,8 @@ body:has(> .context-menu) .work-panel-header {
 /*
  * A delegation renders as a conversation: the tab reuses the main transcript's
  * message-list classes for its rows, so the only tab-specific layout is the
- * column (scroll area above a read-only composer) and the composer itself.
- * The scroll area owns the only scrollbar; the composer never scrolls.
+ * column (scroll area above a compact footer) and the footer itself.
+ * The scroll area owns the only scrollbar; the footer never scrolls.
  */
 .subagent-transcript-tab {
   display: flex;
@@ -509,9 +509,9 @@ body:has(> .context-menu) .work-panel-header {
 }
 
 /* The transcript's own containing block: the scrollport plus the floating
-   jump control, and nothing else. The composer stays outside it, so the
+   jump control, and nothing else. The compact footer stays outside it, so the
    control anchors to the transcript viewport's bottom edge — a fixed gap above
-   whatever height the composer has — instead of approximating that height in
+   whatever height the footer has — instead of approximating that height in
    the panel's own coordinate space. The scrollport still owns the only
    scrollbar, and the wrapper only re-parents it. */
 .subagent-transcript-viewport {
@@ -561,9 +561,9 @@ body:has(> .context-menu) .work-panel-header {
 
 /* The delegate's current activity, projected from the live tail rather than
    drawn from the history window: a pinned strip between the scroll area and
-   the composer, so it stays on screen while the reader pages the window above
-   it. The section only mounts while the projection holds rows the window does
-   not draw, and parallel tools scroll inside it instead of growing the tab. */
+   the compact footer, so it stays on screen while the reader pages the window
+   above it. The section only mounts while the projection holds rows the window
+   does not draw, and parallel tools scroll inside it instead of growing the tab. */
 .subagent-transcript-live-activity {
   flex: none;
   border-top: 1px dashed var(--ds-border-subtle);
@@ -596,28 +596,27 @@ body:has(> .context-menu) .work-panel-header {
 
 /* The shared jump control centres itself on its containing block; here that is
    the transcript viewport, so it lands horizontally centred just above the
-   composer whatever its height. */
+   compact footer. */
 .subagent-transcript-jump {
   bottom: 8px;
   z-index: 6;
 }
 
-.subagent-transcript-composer {
+.subagent-transcript-footer {
   flex: none;
   border-top: 1px solid var(--ds-border-subtle);
-  padding: 10px 14px;
+  padding: 6px 14px;
 }
 
-.subagent-transcript-composer-controls {
+.subagent-transcript-footer-binding {
   display: flex;
+  min-width: 0;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 /* Static model/thinking label: display-only, never a fake menu. It is the
-   read-only composer's only content, so it shrinks and ellipsizes inside the
-   footer instead of pushing anything out of the box. */
+   footer's only content, so it shrinks and ellipsizes inside the binding
+   instead of pushing anything out of the box. */
 .subagent-transcript-model-static {
   display: inline-flex;
   min-width: 0;
@@ -654,11 +653,8 @@ body:has(> .context-menu) .work-panel-header {
   .subagent-transcript-scroll {
     padding: 0 10px 24px;
   }
-  .subagent-transcript-composer {
-    padding: 8px 10px;
-  }
-  .subagent-transcript-composer-controls {
-    flex-wrap: wrap;
+  .subagent-transcript-footer {
+    padding: 6px 10px;
   }
 }
 

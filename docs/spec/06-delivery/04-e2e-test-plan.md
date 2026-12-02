@@ -9122,12 +9122,12 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   element — no rebuild, no identity change — and a rejected resume changes
   none of it: the tab keeps the original delegation's prompt and rows, renders
   no turn for the failed request, and stays `Running`. In every state the
-  footer is one disabled two-row editor labelled with the localized read-only
-  reason, with the chain's model binding as plain display below it; there is no
-  Send, Stop, attach, draft, or error control, and it holds no child-control
-  channel at all: the retired `agent/steerSubagent`, `agent/continueSubagent`
-  and `agent/stopSubagents` requests are absent from the protocol and the
-  renderer API, so a click has nothing to send.
+  footer is one compact read-only model/reasoning strip (bot icon, model id,
+  reasoning level), with no textarea, disabled explanation, Send, Stop, attach,
+  draft, or error control. It holds no child-control channel at all: the retired
+  `agent/steerSubagent`, `agent/continueSubagent` and `agent/stopSubagents`
+  requests are absent from the protocol and the renderer API, so a click has
+  nothing to send.
 - **Automation**: `apps/desktop/test/subagent-panel-chain-identity.test.mjs`
   drives the production tab and store through a parent-issued resume and the
   original card's reopen, asserting one focused tab for the child and the
@@ -9143,8 +9143,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `apps/desktop/test/subagent-tab-interactions.test.mjs`,
   `apps/desktop/test/subagent-panel.test.mjs`, and
   `apps/desktop/test/subagent-direct-control-surface.test.mjs` pin the
-  read-only footer (disabled editor, localized reason, static model binding,
-  no send/stop symbols, no subagent IPC call).
+  compact read-only footer (static model/reasoning binding, no textarea or
+  read-only explanation, no send/stop symbols, no subagent IPC call).
 - **Specs linked**: `04-ux/08-component-spec.md` (delegation tab),
   `04-ux/09-interaction-patterns.md` (work panel tabs),
   `03-runtime/02-agent-runtime.md` (model child steering and `Task(resume)`).
@@ -9203,9 +9203,9 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Steps**:
   1. Mount the tab over the persisted rows and assert the user row renders its
      image from the content-addressed ref.
-  2. Assert the footer: one disabled editor carrying the localized read-only
-     reason, the static model line, and no send, stop, attach, or staged-image
-     control.
+  2. Assert the footer: a compact model/reasoning strip with the static model
+     line, no textarea or read-only explanation, and no send, stop, attach, or
+     staged-image control.
   3. Copy a text-only message and assert plain text.
   4. Assert the tab mounts no composer input, shell, or pending/permission
      surface.
@@ -9229,30 +9229,31 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Milestone**: M6
 - **Status**: Automated
 
-#### E2E-1178: The delegation tab's jump control floats above its composer, not on it
+#### E2E-1178: The delegation tab's jump control floats above its footer, not on it
 
 - **Preconditions**: No provider, paid API, or user desktop instance is used. The
   fixture mounts the production `SubagentTranscriptTab` inside the work panel's
   own `.work-panel-body`/`.work-panel-tabpane` shape, with the real app store,
-  i18n, the tab's read-only footer and the built application stylesheet in an
+  i18n, the tab's compact read-only footer and the built application stylesheet in an
   isolated Electron window; the transcript overflows its pane.
 - **Steps**:
   1. Scroll the pane up with a real wheel gesture and measure the control's
-     rect against the transcript viewport, the composer's top edge and the
+     rect against the transcript viewport, the footer's top edge and the
      pane's horizontal centre.
-  2. Confirm the footer is the fixed read-only composer (two disabled rows, the
-     localized reason, the chain's static model binding) and measure again: a
-     keystroke and a paste attempt change neither its height nor the control.
+  2. Confirm the footer is the fixed compact model/reasoning strip (static
+     model binding, no textarea) and measure again: the transcript keeps the
+     freed vertical area and a keystroke and paste attempt find no field to
+     change.
   3. Change the panel width (340px ↔ 620px) and measure again.
   4. Click the control; then append a new row after it.
 - **Expected**: The control appears only after the upward gesture, floats
   horizontally centred a fixed ~8px above the transcript viewport's bottom edge
-  — the footer's own top edge — and never overlaps the footer at either panel
-  width, with no composer height measured or guessed. Because the footer cannot
-  grow, no draft or staged image can move the control, and the pane keeps
-  exactly one follow scroll owner, with the control never scrolling with the
-  content. Clicking it reaches the newest row and hides it, and a following new
-  row stays in view.
+  — the compact footer's own top edge — and never overlaps the footer at either
+  panel width, with no footer height measured or guessed. The footer has no
+  field to grow, so no draft or staged image can move the control, and the pane
+  keeps exactly one follow scroll owner, with the control never scrolling with
+  the content. Clicking it reaches the newest row and hides it, and a following
+  new row stays in view.
 - **Automation**: `node scripts/e2e-subagent-transcript-jump.mjs` (isolated
   Electron renderer; the same assertions run against a pre-fix tree via
   `PI_SUBAGENT_JUMP_ROOT` and report the overlap as failures). Static contract:
@@ -9862,7 +9863,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `apps/desktop/test/rpc-lifecycle-contract.test.mjs` (client precheck),
   `packages/shared/src/rpc-limits.test.ts`. Desktop journey remains Draft.
 
-#### E2E-248: Subagent details open as closable work-panel tabs with a read-only composer
+#### E2E-248: Subagent details open as closable work-panel tabs with a compact model footer
 
 - **Preconditions**: A project-bound Agent session whose assistant emits at
   least two `Task` calls — one named `explorer` and one resumed `explorer`
@@ -9880,11 +9881,11 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      delegate rows, `user: follow-up prompt`, delegate rows — the same
      message-list language as the main transcript (user bubbles, tool rows,
      thinking rows, markdown answers).
-  5. Read the foot of each tab. Verify it is one disabled two-row editor
-     labelled with the localized read-only reason, with the chain's model
-     binding as plain display (bot icon, model id, reasoning level) and no
-     Send, Stop, attach, or error control. Type into the editor and verify
-     nothing changes: no draft, no height change, no IPC request.
+  5. Read the foot of each tab. Verify it is one compact model/reasoning strip
+     (bot icon, model id, reasoning level) as plain display, with no textarea,
+     disabled explanation, Send, Stop, attach, or error control. Confirm the
+     transcript fills the remaining pane height; keyboard and paste attempts
+     find no field and send no IPC request.
   6. Verify both tabs show the same chain-latest run and stay operable:
      neither is marked stale, the chain keeps exactly one continuation card in
      the main chat, and reopening or closing a tab never adds a card of its
@@ -9899,11 +9900,11 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   closable tabs whose labels are the chain's original task description with a
   strip-order `#n` suffix when it repeats; the tab body is the
   delegation's user/assistant message stream with follow-up prompts as user
-  turns; the foot is one disabled read-only composer with the chain's model
-  binding as plain display, and the tab holds no channel for child control
-  (steer, continue, stop) because that control is model-owned and never an
-  independent child session; ended delegates' tabs persist until closed; tabs
-  are session-scoped.
+  turns; the foot is one compact read-only model/reasoning strip with the chain's
+  model binding as plain display and no textarea, and the tab holds no channel
+  for child control (steer, continue, stop) because that control is model-owned
+  and never an independent child session; ended delegates' tabs persist until
+  closed; tabs are session-scoped.
 - **Specs linked**: `04-ux/08-component-spec.md` (delegation tab),
   `04-ux/09-interaction-patterns.md` (work panel tabs)
 - **Acceptance**: Quality

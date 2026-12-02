@@ -213,9 +213,9 @@ const frames = (count = 2) =>
 
 const scroller = () => document.querySelector<HTMLElement>(".subagent-transcript-scroll");
 const tab = () => document.querySelector<HTMLElement>(".subagent-transcript-tab");
-const composer = () => document.querySelector<HTMLElement>(".subagent-transcript-composer");
-const editor = () =>
-  document.querySelector<HTMLTextAreaElement>(".subagent-transcript-composer textarea");
+const footerNode = () => document.querySelector<HTMLElement>(".subagent-transcript-footer");
+const textarea = () =>
+  document.querySelector<HTMLTextAreaElement>(".subagent-transcript-tab textarea");
 /**
  * The transcript viewport: the scrollport's positioned parent in the shipped
  * markup. Before the fix no such element exists, so the probe falls back to the
@@ -242,7 +242,7 @@ function measure() {
   const viewportBox = rect(viewport());
   const scrollBox = rect(scroller());
   const tabBox = rect(tab());
-  const composerBox = rect(composer());
+  const footerBox = rect(footerNode());
   const buttonBox = rect(jump());
   const element = scroller();
   return {
@@ -255,13 +255,13 @@ function measure() {
     scrollTop: round(scrollBox?.top ?? 0),
     scrollBottom: round(scrollBox?.bottom ?? 0),
     tabCenterX: round(((tabBox?.left ?? 0) + (tabBox?.right ?? 0)) / 2),
-    composerTop: round(composerBox?.top ?? 0),
-    composerHeight: round(composerBox?.height ?? 0),
+    footerTop: round(footerBox?.top ?? 0),
+    footerHeight: round(footerBox?.height ?? 0),
     buttonTop: round(buttonBox?.top ?? 0),
     buttonBottom: round(buttonBox?.bottom ?? 0),
     buttonCenterX: round(((buttonBox?.left ?? 0) + (buttonBox?.right ?? 0)) / 2),
-    /** Distance from the control's bottom edge up to the composer's top edge. */
-    gapAboveComposer: round((composerBox?.top ?? 0) - (buttonBox?.bottom ?? 0)),
+    /** Distance from the control's bottom edge up to the footer's top edge. */
+    gapAboveFooter: round((footerBox?.top ?? 0) - (buttonBox?.bottom ?? 0)),
     /** Distance from the transcript viewport's bottom edge to the control. */
     gapAboveViewport: round((viewportBox?.bottom ?? 0) - (buttonBox?.bottom ?? 0)),
     centerDelta: round(
@@ -324,9 +324,9 @@ globalThis.subagentTranscriptJumpProbe = async (width: number) => {
         `${width}px: the fixture transcript overflows its scrollport`,
       ],
       [
-        editor() !== null && editor()!.disabled === true &&
-          editor()!.getAttribute("aria-label") !== null,
-        `${width}px: the settled delegate keeps a disabled read-only composer`,
+        textarea() === null &&
+          footerNode()?.querySelector(".subagent-transcript-footer-binding .subagent-transcript-model-static") != null,
+        `${width}px: the settled delegate keeps a compact model footer and no textarea`,
       ],
       [jump() === null, `${width}px: the control is absent while follow is pinned to the bottom`],
       [
@@ -370,8 +370,8 @@ globalThis.subagentTranscriptJumpProbe = async (width: number) => {
   failures.push(
     ...failuresOf([
       [
-        anchored.gapAboveComposer >= 4,
-        `${width}px: the control sits above the composer (gap ${anchored.gapAboveComposer}px)`,
+        anchored.gapAboveFooter >= 4,
+        `${width}px: the control sits above the footer (gap ${anchored.gapAboveFooter}px)`,
       ],
       [
         near(anchored.gapAboveViewport, 8),
@@ -389,15 +389,15 @@ globalThis.subagentTranscriptJumpProbe = async (width: number) => {
     ]),
   );
 
-  // 2. The footer is a fixed read-only composer: it never grows, and reading up
+  // 2. The footer is a fixed compact strip: it never grows, and reading up
   // keeps the reader off the bottom.
   const footer = measure();
   facts.footer = footer;
   failures.push(
     ...failuresOf([
       [
-        near(footer.gapAboveComposer, anchored.gapAboveComposer),
-        `${width}px: the fixed footer keeps the gap (${anchored.gapAboveComposer} / ${footer.gapAboveComposer})`,
+        near(footer.gapAboveFooter, anchored.gapAboveFooter),
+        `${width}px: the fixed footer keeps the gap (${anchored.gapAboveFooter} / ${footer.gapAboveFooter})`,
       ],
       [
         near(footer.gapAboveViewport, 8) && near(footer.centerDelta, 0),
@@ -427,8 +427,8 @@ globalThis.subagentTranscriptJumpProbe = async (width: number) => {
         `${width}px: centring survives the width change (delta ${resized.centerDelta}px)`,
       ],
       [
-        resized.gapAboveComposer >= 4 && near(resized.gapAboveViewport, 8),
-        `${width}px: the anchor survives the width change (gap ${resized.gapAboveComposer}px / ${resized.gapAboveViewport}px)`,
+        resized.gapAboveFooter >= 4 && near(resized.gapAboveViewport, 8),
+        `${width}px: the anchor survives the width change (gap ${resized.gapAboveFooter}px / ${resized.gapAboveViewport}px)`,
       ],
     ]),
   );
