@@ -410,6 +410,10 @@ export const IPC = {
     browserSetVisible: "pi-desktop/browser/setVisible",
     browserOpenExternal: "pi-desktop/browser/openExternal",
     browserGetState: "pi-desktop/browser/getState",
+    browserListPages: "pi-desktop/browser/listPages",
+    browserViewPage: "pi-desktop/browser/viewPage",
+    browserSetPageMuted: "pi-desktop/browser/setPageMuted",
+    browserClosePage: "pi-desktop/browser/closePage",
     fsList: "pi-desktop/fs/list",
     fsRead: "pi-desktop/fs/read",
     fsReadImageDataUrl: "pi-desktop/fs/readImageDataUrl",
@@ -456,6 +460,7 @@ export const IPC = {
      */
     insecureEndpointNotice: "pi-desktop/network/event/insecureEndpointNotice",
     browserState: "pi-desktop/browser/event/state",
+    browserPages: "pi-desktop/browser/event/pages",
     browserPreview: "pi-desktop/browser/event/preview",
     windowMaximized: "pi-desktop/window/event/maximized",
     windowFullScreen: "pi-desktop/window/event/fullscreen",

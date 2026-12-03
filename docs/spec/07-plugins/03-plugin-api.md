@@ -836,6 +836,15 @@ Each resource tab retains its own page. A navigation for a background session
 executes directly on that session's last selected tab (lazily created when the
 session has no page yet). It does not navigate or return another session's
 visible page.
+Automatic pages — created by `navigate`, snapshot, or CDP for a calling session
+that has no page yet, and by background agent previews — start muted before
+their first navigation. Explicit browser tabs the user opened keep the existing
+unmuted default, and the user's own mute choice survives reveal and hide. The
+main window's live Browser-pages manager lists every page with its owning
+conversation and offers View, Mute, and Close by host page identity; it is
+renderer-only and adds or changes no `pi.browser` SDK method. A page stays alive
+after the tool call or task that created it finishes, until the user closes it
+or the owning session, plugin, or window disposes it.
 `setBounds` is content-relative to the calling plugin view and is clamped so
 the guest cannot cover chat/composer. `cdp` is deny-by-default; cookie,
 storage, target, and network-interception methods fail with

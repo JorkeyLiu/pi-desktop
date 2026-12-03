@@ -57,6 +57,8 @@ export function createInitialState(): AppStateData {
     workPanelContexts: initialWorkPanelSnapshot.contexts,
     workPanelWidth: initialWorkPanelSnapshot.width,
     workPanelFileRequest: null,
+    browserPages: [],
+    browserManagerOpen: false,
     projectSort: initialSidebarPreferences.projectSort,
     messages: [],
     retainedSessionIds: [],

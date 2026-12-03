@@ -742,6 +742,65 @@
   );
 }
 
+/* Live browser pages stay reachable on every route: this entry sits one seat
+   left of the work-panel toggle and opens its own manager, so a page a tool
+   created without any work-panel tab is still discoverable. */
+.app-browser-pages-toggle {
+  position: fixed;
+  top: 9px;
+  right: calc(
+    var(--ds-work-panel-toggle-inset) + var(--ds-work-panel-toggle-size) + 6px
+  );
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--ds-work-panel-toggle-size);
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ds-text-secondary);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background var(--motion-duration-fast) var(--motion-ease-out),
+    color var(--motion-duration-fast) var(--motion-ease-out);
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.app-browser-pages-toggle:hover:not(:disabled),
+.app-browser-pages-toggle[aria-pressed="true"] {
+  background: var(--ds-bg-hover);
+  color: var(--ds-text-primary);
+}
+
+.app-browser-pages-toggle-icon {
+  display: inline-flex;
+}
+
+.app-browser-pages-toggle-count {
+  color: var(--ds-text-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--leading-compact);
+}
+
+.app-browser-pages-toggle-audio {
+  color: var(--ds-text-muted);
+  font-size: var(--text-xs);
+  letter-spacing: var(--tracking-wide);
+  line-height: var(--leading-compact);
+}
+
+:root[data-platform="win32"] .app-browser-pages-toggle,
+:root[data-platform="linux"] .app-browser-pages-toggle {
+  right: calc(
+    var(--ds-window-controls-width) + var(--ds-work-panel-toggle-inset) +
+      var(--ds-work-panel-toggle-size) + 6px
+  );
+}
+
 /* The macOS traffic lights own the window's top-left corner. Everything below
  * reads `--ds-window-lead-inset`: the cluster's right edge (native geometry,
  * injected at boot from @pi-desktop/shared — see window-chrome.ts) plus the

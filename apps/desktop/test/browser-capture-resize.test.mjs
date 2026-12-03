@@ -37,6 +37,7 @@ const electron = `data:text/javascript,${encodeURIComponent(`
         getURL() { return this.url; },
         getTitle: () => "fixture", isLoading: () => false,
         isDestroyed() { return this.destroyed; },
+        setAudioMuted() {},
         close() {
           if (this.destroyed) throw new Error("guest already destroyed");
           this.destroyed = true;

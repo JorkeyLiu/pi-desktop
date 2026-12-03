@@ -37,6 +37,7 @@ import type {
   AppVersionInfo,
   BrowserAction,
   BrowserState,
+  BrowserPagesSnapshot,
   CommandItem,
   ComposerCommand,
   ComposerPasteFile,
@@ -1484,9 +1485,13 @@ export const api = {
   pluginViewOpen: (
     pluginId: string,
     viewId: string,
-    extra?: { sessionId?: string; location?: string; tabId?: string },
+    extra?: { sessionId?: string; location?: string; tabId?: string; pageId?: string },
   ) => invoke(IPC.invoke.pluginViewOpen, { pluginId, viewId, ...extra }),
-  pluginViewClose: (pluginId: string, viewId: string, extra?: { sessionId: string; tabId?: string }) =>
+  pluginViewClose: (
+    pluginId: string,
+    viewId: string,
+    extra?: { sessionId: string; tabId?: string; pageId?: string },
+  ) =>
     invoke(IPC.invoke.pluginViewClose, { pluginId, viewId, ...extra }),
   pluginViewSetBounds: (bounds: {
     x: number;
@@ -1612,6 +1617,14 @@ export const api = {
     invoke(IPC.invoke.browserOpenExternal, url ? { url } : {}),
   browserGetState: () =>
     invoke<BrowserState | null>(IPC.invoke.browserGetState),
+  browserListPages: () => invoke<BrowserPagesSnapshot>(IPC.invoke.browserListPages),
+  /** Bind the existing host page by its opaque identity; never creates one. */
+  browserViewPage: (pageId: string) =>
+    invoke(IPC.invoke.browserViewPage, { pageId }),
+  browserSetPageMuted: (pageId: string, muted: boolean) =>
+    invoke(IPC.invoke.browserSetPageMuted, { pageId, muted }),
+  browserClosePage: (pageId: string) =>
+    invoke(IPC.invoke.browserClosePage, { pageId }),
   fsList: (path?: string, sessionId?: string) =>
     invoke<{ entries: FsEntry[] }>(IPC.invoke.fsList, { path: path ?? "", ...(sessionId ? { sessionId } : {}) }),
   fsRead: (path: string, mimeType?: string, sessionId?: string) =>
@@ -1742,6 +1755,13 @@ export const api = {
     if (!window.piDesktop?.on) return () => undefined;
     return window.piDesktop.on(IPC.event.browserState, (payload) =>
       listener(payload as BrowserState),
+    );
+  },
+  /** Authoritative live-page inventory pushes; replace the renderer mirror. */
+  onBrowserPages: (listener: (snapshot: BrowserPagesSnapshot) => void) => {
+    if (!window.piDesktop?.on) return () => undefined;
+    return window.piDesktop.on(IPC.event.browserPages, (payload) =>
+      listener(payload as BrowserPagesSnapshot),
     );
   },
   onBrowserPreview: (

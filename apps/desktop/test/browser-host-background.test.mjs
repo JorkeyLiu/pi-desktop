@@ -24,6 +24,7 @@ function harness({ immediateRoots = true } = {}) {
       setWindow: () => {},
       setBounds(bounds) { this.boundsSet.push({ ...bounds }); },
       setVisible(value) { this.visible = value; },
+      setAudioMuted: () => {},
       getState: () => state,
       getWebContents: () => (pane.disposed ? null : wc),
       invalidateNavigation: () => {},

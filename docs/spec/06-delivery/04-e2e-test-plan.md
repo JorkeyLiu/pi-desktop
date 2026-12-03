@@ -6263,6 +6263,35 @@ window; opening a normal panel afterward must still work.
 - **Milestone**: M5
 - **Status**: Partial automation: `scripts/e2e-browser-local-file-access.mjs` covers native local-file navigation and `scripts/e2e-work-panel-tabs.mjs` covers releasing the docked page for the work-panel tab menu and restoring it on close; the address-bar workflow remains manual.
 
+#### E2E-BROWSER-live-pages: Discover, view, mute, and close a background page
+
+- **Preconditions**: Isolated Electron profile and local loopback HTML fixtures
+  only (no provider account, paid API, or external site).
+- **Steps**: 1) With the work panel closed and no Browser view visible, call the
+  browser tool against a local fixture that plays `<audio autoplay loop>`.
+  2) Confirm the fixed Browser-pages entry appears beside the side-panel toggle
+  with the live count and playing cue while the panel stays closed and focus
+  stays on the conversation. 3) Open the manager, read the owning conversation,
+  and click View. 4) Mute and unmute, hide and reveal the panel, and confirm the
+  choice and the exact page survive. 5) Click Close and confirm the guest is
+  released and the audio stops. 6) View a page owned by a background
+  conversation from another conversation, then close the owning session while
+  the manager is open.
+- **Expected**: Every live page — including one created with no resource tab —
+  is listed, and is reconciled from the host's initial snapshot after a
+  renderer reload. Tool execution never opens or
+  activates the panel and never moves focus. Automatic pages are muted before
+  their first navigation; explicit browser tabs stay unmuted. View binds the
+  exact existing page (no new guest, no navigation), switching the conversation
+  through the normal selection path first. Mute and Close target the page
+  identity regardless of the visible conversation. Close releases the guest,
+  drops the row, and removes any tab bound to it; closing the owning session or
+  window clears the row.
+- **Specs linked**: `03-runtime/01-ipc-protocol.md` browser, `04-ux/09-interaction-patterns.md` §1.8, `07-plugins/03-plugin-api.md` browser
+- **Acceptance**: Quality
+- **Milestone**: M5
+- **Status**: Automated in `scripts/e2e-browser-background-execution.mjs` (host inventory, mute, exact view, release) and `scripts/e2e-browser-live-pages-manager.mjs` (renderer entry and manager actions against a loopback fixture).
+
 #### E2E-CHAT-html-artifacts: Open generated pages from ordinary and project conversations
 
 - **Preconditions**: Isolated Electron profile, real Host storage and loopback

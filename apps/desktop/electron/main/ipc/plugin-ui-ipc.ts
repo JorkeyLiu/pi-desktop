@@ -182,6 +182,7 @@ export function registerPluginUiIpc({
       sessionId?: string;
       location?: string;
       tabId?: string;
+      pageId?: string;
     }) => {
       const pluginId = String(payload?.pluginId ?? "");
       const viewId = String(payload?.viewId ?? "");
@@ -202,7 +203,13 @@ export function registerPluginUiIpc({
       if (!view) throw new Error("plugin has no such view");
       const htmlPath = join(loaded.path, view.entry);
       if (!existsSync(htmlPath)) throw new Error("view entry missing");
-      if (isBrowserView && sessionId) {
+      // An explicit host page id binds the exact existing page, including one
+      // that was created without a resource tab. Otherwise the opener's own
+      // session presentation is selected as before.
+      const pageId = String(payload?.pageId ?? "").trim();
+      if (isBrowserView && pageId) {
+        browserHost.viewPage(pageId);
+      } else if (isBrowserView && sessionId) {
         browserHost.setChromeSession(sessionId, typeof payload.tabId === "string" ? payload.tabId : undefined, location);
       }
       pluginViews.open({
@@ -224,11 +231,15 @@ export function registerPluginUiIpc({
 
   handle(
     IPC.invoke.pluginViewClose,
-    async (payload: { pluginId?: string; viewId?: string; sessionId?: string; tabId?: string }) => {
-      if (payload.pluginId === BROWSER_PLUGIN_ID && payload.viewId === BROWSER_VIEW_ID && typeof payload.sessionId === "string") {
-        if (typeof payload.tabId === "string") browserHost.closeTab(payload.sessionId, payload.tabId);
-        else browserHost.closeSession(payload.sessionId);
-        return { ok: true };
+    async (payload: { pluginId?: string; viewId?: string; sessionId?: string; tabId?: string; pageId?: string }) => {
+      if (payload.pluginId === BROWSER_PLUGIN_ID && payload.viewId === BROWSER_VIEW_ID) {
+        const pageId = String(payload.pageId ?? "").trim();
+        if (pageId) return { ok: browserHost.closePage(pageId) };
+        if (typeof payload.sessionId === "string") {
+          if (typeof payload.tabId === "string") browserHost.closeTab(payload.sessionId, payload.tabId);
+          else browserHost.closeSession(payload.sessionId);
+          return { ok: true };
+        }
       }
       pluginViews.close(String(payload?.pluginId ?? ""), String(payload?.viewId ?? ""));
       return { ok: true };

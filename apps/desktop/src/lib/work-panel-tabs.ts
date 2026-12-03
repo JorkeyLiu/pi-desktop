@@ -19,6 +19,12 @@ export type WorkPanelTab = {
   userLink?: boolean;
   /** Guest URL or workspace path for the Browser plugin view (D333). */
   location?: string;
+  /**
+   * Exact host live-page identity this browser tab presents. Set only by the
+   * user's View action, so the surface binds an existing page instead of
+   * selecting a session presentation that may already have navigated.
+   */
+  pageId?: string;
   /** Stored attachment mimeType for extension-less `attachments/<sha256>` images. */
   mimeType?: string;
   /** Optional 1-based line/column for host file tabs (chat `path:line` refs). */
@@ -242,11 +248,27 @@ export const BROWSER_PLUGIN_TAB = {
   viewId: "browser",
 } as const;
 
-export function browserPluginTab(location?: string): WorkPanelTab {
+export function browserPluginTab(
+  location?: string,
+  pageId?: string,
+  label?: string,
+): WorkPanelTab {
   const base = pluginWorkPanelTab(BROWSER_PLUGIN_TAB.pluginId, BROWSER_PLUGIN_TAB.viewId);
-  if (!location) return base;
-  const target = location.trim();
-  return { ...base, id: `${base.id}:${Date.now().toString(36)}-${++newWorkPanelTabSequence}`, location: target, label: browserTabLabel(target) };
+  const target = location?.trim() ?? "";
+  if (!target && !pageId) return base;
+  // A page-bound tab keeps one id per host page, so a second View focuses the
+  // same surface instead of stacking another tab for the same live page.
+  const id = pageId
+    ? `${base.id}:page-${pageId}`
+    : `${base.id}:${Date.now().toString(36)}-${++newWorkPanelTabSequence}`;
+  const caption = label?.trim();
+  return {
+    ...base,
+    id,
+    ...(target ? { location: target } : {}),
+    ...(pageId ? { pageId } : {}),
+    ...(target ? { label: caption || browserTabLabel(target) } : caption ? { label: caption } : {}),
+  };
 }
 
 export function browserPluginTabForReveal(

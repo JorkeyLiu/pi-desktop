@@ -438,9 +438,15 @@ export function createWorkPanelSlice({
   },
   closeWorkPanelTab: (tabId) => {
     const current = get();
-    if (current.activeSessionId && current.workPanelTabs.some((tab) => tab.id === tabId && tab.resource === "pi.browser/browser")) {
-      void api.pluginViewClose("pi.browser", "browser", { sessionId: current.activeSessionId, tabId })
-        .catch((error) => get().showToast(String(error), { variant: "error" }));
+    const closing = current.activeSessionId
+      ? current.workPanelTabs.find((tab) => tab.id === tabId && tab.resource === "pi.browser/browser")
+      : undefined;
+    if (current.activeSessionId && closing) {
+      void api.pluginViewClose("pi.browser", "browser", {
+        sessionId: current.activeSessionId,
+        tabId,
+        ...(closing.pageId ? { pageId: closing.pageId } : {}),
+      }).catch((error) => get().showToast(String(error), { variant: "error" }));
     }
     set((state) => {
       const sessionId = state.activeSessionId;
@@ -486,7 +492,11 @@ export function createWorkPanelSlice({
     for (const tab of closingTabs) {
       if (tab.resource !== "pi.browser/browser") continue;
       void api
-        .pluginViewClose("pi.browser", "browser", { sessionId, tabId: tab.id })
+        .pluginViewClose("pi.browser", "browser", {
+          sessionId,
+          tabId: tab.id,
+          ...(tab.pageId ? { pageId: tab.pageId } : {}),
+        })
         .catch((error) => get().showToast(String(error), { variant: "error" }));
     }
     set((state) => {

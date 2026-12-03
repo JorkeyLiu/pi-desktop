@@ -2185,12 +2185,28 @@ Renderer IPC kept for the Plan-safe preview facade and URL fallback:
 
 - `browser/openExternal({url?})` — allowlisted http(s)/mailto, or the current
   guest URL when omitted
-- Renderer plugin-view open/close requests may carry `sessionId` and `tabId`.
-  Open binds the resource tab after checking the plugin contribution and scope;
-  close releases only that tab's retained page (or the session's pages when no
-  tab id is supplied). The shared plugin chrome is not closed with a sibling page.
+- Renderer plugin-view open/close requests may carry `sessionId`, `tabId`, and
+  `pageId`. Open with a `pageId` binds that exact live page — it creates no page
+  and navigates nothing; without one, open binds the resource tab after checking
+  the plugin contribution and scope. Close with a `pageId` releases only that
+  page; otherwise it releases that tab's retained page (or the session's pages
+  when no tab id is supplied). The shared plugin chrome is not closed with a
+  sibling page.
+- Live-page management, renderer-only; the plugin SDK surface is unchanged:
+  `browser/listPages()` → `{pages: BrowserPageInfo[]}` authoritative snapshot,
+  `browser/viewPage({pageId})` binds the existing page,
+  `browser/setPageMuted({pageId, muted})` stores and applies the choice,
+  `browser/closePage({pageId})` releases it. Every handler addresses the opaque
+  host page identity and accepts no session id, so a renderer action cannot
+  select another conversation's presentation. Reads (`listPages`, `getState`,
+  snapshot/evaluate) never create a page. `pageId` is the host's stable page key;
+  `createdBy` separates automatic pages (muted before their first navigation)
+  from explicit browser tabs, which keep the existing audio default.
 - event: `browser/event/state {url, title, isLoading, canGoBack, canGoForward, loadError?, sessionId?, tabId?}`
   (also pushed to plugin views as `browser:state`)
+- event: `browser/event/pages {pages}` — the whole live set, pushed whenever a
+  page is created, navigated, muted, starts/stops audio, or is released. The
+  renderer replaces its mirror with it; it never derives a list of its own.
 - agent preview event: `browser/event/preview {sessionId, path?, url?}`.
   Electron Main validates a workspace `path` inside that session's project,
   asks the renderer to create a Browser resource tab before navigation, with
