@@ -103,6 +103,45 @@ function isSessionTodoSnapshot(value: unknown): value is SessionTodoSnapshot {
   });
 }
 
+/**
+ * Apply one coalesced stream frame to the transcript it targets.
+ *
+ * `messages` is the array this frame is building; returning it unchanged means
+ * the frame added nothing to paint. The per-event projection is the same one
+ * the unbatched path used, so a frame of several targets is one publication
+ * instead of one per target.
+ */
+function applyStreamMessageEvent(
+  messages: UiMessage[],
+  envelope: AgentEventEnvelope,
+): UiMessage[] {
+  const event = envelope.event;
+  if (event.type === "message_update") {
+    const normalized = dedupeSessionMessages(messages);
+    const index = getSessionMessageSnapshot(normalized).positions.get(event.message.id);
+    const nextMessage = applyMessageUpdate(
+      index === undefined ? undefined : normalized[index],
+      event,
+    );
+    return upsertLiveSessionMessage(normalized, nextMessage);
+  }
+  if (event.type === "tool_update") {
+    if (event.partialResult === undefined) return messages;
+    const indices = getSessionToolMessagePositions(messages, event.toolCallId)
+      .filter((index) => messages[index].toolStatus === "running");
+    if (indices.length === 0) return messages;
+    const content = typeof event.partialResult === "string"
+      ? event.partialResult
+      : formatToolValue(event.partialResult);
+    const next = messages.slice();
+    for (const index of indices) {
+      next[index] = { ...next[index], content, toolResult: event.partialResult };
+    }
+    return registerSessionMessageReplacements(messages, next, indices);
+  }
+  return messages;
+}
+
 export function createEventsSlice({
   get,
   set,
@@ -117,16 +156,27 @@ export function createEventsSlice({
   AppState,
   "handleAgentEvent" | "applyTodosChanged"
 > {
-  let flushingStreamUpdates = false;
+  // One frame publishes one transcript. Envelopes are already coalesced per
+  // streaming target; the active session's targets are applied in first-enqueue
+  // order to one array and committed together, and a background session's
+  // targets only reach its own cached transcript. Terminal events flush this
+  // frame first, so a settled row never waits behind the paint boundary.
   const streamUpdates = createFrameBatcher<AgentEventEnvelope>((envelopes) => {
-    flushingStreamUpdates = true;
-    try {
-      for (const envelope of envelopes) {
-        get().handleAgentEvent(envelope);
+    const activeSessionId = get().activeSessionId;
+    for (const envelope of envelopes) {
+      runtime.liveSessionTranscripts.add(envelope.sessionId);
+      if (envelope.sessionId !== activeSessionId) {
+        runtime.cacheBackgroundTranscriptEvent(envelope);
       }
-    } finally {
-      flushingStreamUpdates = false;
     }
+    set((state) => {
+      let messages = state.messages;
+      for (const envelope of envelopes) {
+        if (envelope.sessionId !== activeSessionId) continue;
+        messages = applyStreamMessageEvent(messages, envelope);
+      }
+      return messages === state.messages ? state : { messages };
+    });
   });
 
   // Only full host proposals certify approval. The live approval bar's
@@ -180,24 +230,24 @@ export function createEventsSlice({
       if (event.type === "agent_end" || event.type === "error") {
         runtime.submittedComposerDrafts.delete(envelope.sessionId);
       }
-      if (!flushingStreamUpdates) {
-        if (event.type === "message_update") {
-          streamUpdates.enqueue(
-            `message:${envelope.sessionId}:${event.message.id}`,
-            envelope,
-            mergeAgentEventEnvelopes,
-          );
-          return;
-        }
-        if (event.type === "tool_update") {
-          streamUpdates.enqueue(
-            `tool:${envelope.sessionId}:${event.toolCallId}`,
-            envelope,
-          );
-          return;
-        }
-        streamUpdates.flushNow();
+      if (event.type === "message_update") {
+        streamUpdates.enqueue(
+          `message:${envelope.sessionId}:${event.message.id}`,
+          envelope,
+          mergeAgentEventEnvelopes,
+        );
+        return;
       }
+      if (event.type === "tool_update") {
+        streamUpdates.enqueue(
+          `tool:${envelope.sessionId}:${event.toolCallId}`,
+          envelope,
+        );
+        return;
+      }
+      // A terminal or state-bearing event never waits behind the paint
+      // boundary: the frame it interrupts is published first.
+      streamUpdates.flushNow();
       if (event.type === "user_message_persisted") {
         const sessionId = envelope.sessionId;
         const reconcile = (messages: UiMessage[]) =>
@@ -268,12 +318,12 @@ export function createEventsSlice({
           }));
         }
       }
+      // Stream deltas mark ownership when their frame flushes; every other
+      // transcript-shaping event marks it as it arrives.
       if (
         event.type === "message_start" ||
-        event.type === "message_update" ||
         event.type === "message_end" ||
         event.type === "tool_start" ||
-        event.type === "tool_update" ||
         event.type === "tool_end"
       ) {
         runtime.liveSessionTranscripts.add(envelope.sessionId);
@@ -627,18 +677,6 @@ export function createEventsSlice({
           });
           break;
         }
-        case "message_update":
-          set((state) => {
-            const normalized = dedupeSessionMessages(state.messages);
-            const index = getSessionMessageSnapshot(normalized).positions.get(event.message.id);
-            const nextMessage = applyMessageUpdate(
-              index === undefined ? undefined : normalized[index],
-              event,
-            );
-            const messages = upsertLiveSessionMessage(normalized, nextMessage);
-            return messages === state.messages ? state : { messages };
-          });
-          break;
         case "message_end": {
           const settled = projectMessageEnd;
           set((state) => {
@@ -685,22 +723,6 @@ export function createEventsSlice({
               ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
             }),
           }));
-          break;
-        case "tool_update":
-          if (event.partialResult === undefined) break;
-          set((state) => {
-            const indices = getSessionToolMessagePositions(state.messages, event.toolCallId)
-              .filter((index) => state.messages[index].toolStatus === "running");
-            if (indices.length === 0) return state;
-            const content = typeof event.partialResult === "string"
-              ? event.partialResult
-              : formatToolValue(event.partialResult);
-            const messages = state.messages.slice();
-            for (const index of indices) {
-              messages[index] = { ...messages[index], content, toolResult: event.partialResult };
-            }
-            return { messages: registerSessionMessageReplacements(state.messages, messages, indices) };
-          });
           break;
         case "tool_end":
           set((state) => {

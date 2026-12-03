@@ -239,6 +239,7 @@ export function Sidebar({
   const restoreSession = useAppStore((s) => s.restoreSession);
   const renameSession = useAppStore((s) => s.renameSession);
   const deleteSessionAction = useAppStore((s) => s.deleteSession);
+  const refreshSessions = useAppStore((s) => s.refreshSessions);
   const setSessionSort = useAppStore((s) => s.setSessionSort);
   const moveSessionProject = useAppStore((s) => s.moveSessionProject);
   const setSessionArchiveVisibility = useAppStore((s) => s.setSessionArchiveVisibility);
@@ -1322,12 +1323,20 @@ export function Sidebar({
     const toDelete = sessions.filter(
       (s) => ids.includes(s.id) && s.source !== "pi-native",
     );
+    // Each row is removed on its own so one refusal does not cancel the rest;
+    // the published list reloads once after the loop instead of after every
+    // row, so the sidebar reconciles the whole batch in a single publication.
     for (const session of toDelete) {
       try {
-        await deleteSessionAction(session.id);
+        await deleteSessionAction(session.id, { refresh: false });
       } catch (error) {
         reportError(error);
       }
+    }
+    try {
+      await refreshSessions();
+    } catch (error) {
+      reportError(error);
     }
     // If we deleted the active session, create or select a fallback
     if (ids.includes(activeSessionId ?? "")) {

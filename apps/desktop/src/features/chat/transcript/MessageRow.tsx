@@ -13,6 +13,7 @@ import { isViewableImageAttachment, splitInlineContent } from "@pi-desktop/share
 import { useOpenChatFileRef } from "../../../hooks/use-preview-target";
 import { openRoutedAttachment } from "./attachment-open-routing";
 import { sessionAllows } from "../../../lib/remote-session-safety";
+import { sessionSummaryById } from "../../../lib/session-index";
 import { useSlotSessionId } from "../../../plugins/renderer-slots/use-slots";
 import { useAppStore } from "../../../stores/app-store";
 import { Markdown } from "../../../components/Markdown";
@@ -84,13 +85,21 @@ export const MessageRow = memo(function MessageRow({
   const activateMessageRevision = useAppStore((s) => s.activateMessageRevision);
   const deleteMessage = useAppStore((s) => s.deleteMessage);
   const paneSessionId = useSlotSessionId();
-  const session = useAppStore((s) => s.sessions.find((item) => item.id === paneSessionId));
-  const canEditMessages = sessionAllows(session ?? (paneSessionId.startsWith("remote:") ? { id: paneSessionId } : undefined), "canEditMessages");
+  // A transcript row reads three capabilities, not the session row. The
+  // selector returns a boolean, so a list publication that did not change this
+  // session's capabilities cannot re-render the row.
+  const remotePane = paneSessionId.startsWith("remote:") ? { id: paneSessionId } : undefined;
+  const canEditMessages = useAppStore((s) =>
+    sessionAllows(sessionSummaryById(s.sessions, paneSessionId) ?? remotePane, "canEditMessages"));
+  const canAttach = useAppStore((s) =>
+    sessionAllows(sessionSummaryById(s.sessions, paneSessionId) ?? remotePane, "canAttach"));
+  const canUseLocalTools = useAppStore((s) =>
+    sessionAllows(sessionSummaryById(s.sessions, paneSessionId), "canUseLocalTools"));
   const isUser = message.role === "user";
   const isSessionMessage = Boolean(message.sessionMessage);
   const editableUserMessage = isUser && !isSessionMessage && canEditMessages;
   const localWorkspaceRoot = useAppStore((s) => s.workspace?.path);
-  const workspaceRoot = sessionAllows(session, "canUseLocalTools") ? localWorkspaceRoot : undefined;
+  const workspaceRoot = canUseLocalTools ? localWorkspaceRoot : undefined;
   const openFileRef = useOpenChatFileRef();
   const imageViewer = useMessageImageViewer();
   // userAction belongs to user cards; other rows keep a plugin-free bar.
@@ -276,10 +285,7 @@ export const MessageRow = memo(function MessageRow({
               <UserMessageEditor
                 message={editFull}
                 sessionId={paneSessionId}
-                attachmentsAllowed={sessionAllows(
-                  session ?? (paneSessionId.startsWith("remote:") ? { id: paneSessionId } : undefined),
-                  "canAttach",
-                )}
+                attachmentsAllowed={canAttach}
                 busy={retryingEdit}
                 onCancel={cancelEdit}
                 onSubmit={(content, attachments) => void retryEdit(content, attachments)}

@@ -660,8 +660,10 @@ export function createProjectSlice({
       persistCurrentSidebar(get);
     },
 
-    deleteSession: async (id) => {
+    deleteSession: async (id, options) => {
       if (!id) return;
+      // A caller that removes several rows in one action reloads the list once
+      // afterwards; the per-row delete keeps its own refresh.
       await api.deleteSession(id);
       void api.pluginViewClose("pi.browser", "browser", { sessionId: id })
         .catch((error) => get().showToast(String(error), { variant: "error" }));
@@ -670,7 +672,7 @@ export function createProjectSlice({
       if (loadLastSelectedSession() === id) clearLastSelectedSession();
       clearLocalSessionState({ get, set, runtime, withoutRecordKey }, id);
       persistCurrentSidebar(get);
-      await get().refreshSessions();
+      if (options?.refresh !== false) await get().refreshSessions();
     },
 
     setSessionSort: (sort) => {

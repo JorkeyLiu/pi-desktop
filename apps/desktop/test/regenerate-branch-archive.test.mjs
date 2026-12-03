@@ -26,13 +26,18 @@ test("turn completion archives the regenerate branch in one host call", () => {
   assert.match(block, /"session\.saveActiveRevision"/);
 });
 
-test("the outbox is drained before a branch is archived", () => {
+test("this session's outbox is drained before a branch is archived", () => {
   const block = agentEndBlock();
 
-  assert.match(block, /persistenceOutbox\.size\(\) > 0/);
-  assert.match(block, /await persistenceOutbox\.flush\(\(\) => runtimeState\.host\)/);
+  // The archive needs the turn's own final message on disk, so the barrier is
+  // the session's fence — never the whole application queue, whose backlog for
+  // an unrelated conversation used to decide whether this branch was saved.
+  assert.match(block, /persistenceOutbox\.waitForSession\(\s*envelope\.sessionId,/);
+  assert.match(block, /fence\.remaining > 0 \|\| fence\.failed > 0/);
+  assert.doesNotMatch(block, /persistenceOutbox\.size\(\)/);
+  assert.doesNotMatch(block, /persistenceOutbox\.flush\(/);
   // An archive that misses the final message is wrong forever once the pager
-  // restores it, so a still-pending outbox skips the archive instead.
+  // restores it, so a still-pending session skips the archive instead.
   assert.match(block, /skipped regenerate branch archive/);
 });
 

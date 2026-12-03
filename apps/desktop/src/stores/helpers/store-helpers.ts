@@ -124,15 +124,76 @@ export function openPlanArtifact(
   );
 }
 
+/**
+ * Plain-data equality for one session row and its decorated predecessor.
+ *
+ * Session payloads are JSON values (nested capabilities, worktree summaries,
+ * arrays). Comparing them structurally is what lets an unchanged refresh keep
+ * the previous row object, so the sidebar and every consumer of the list can
+ * skip work a new object would force.
+ */
+function sameSessionValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right)) return false;
+    if (left.length !== right.length) return false;
+    return left.every((entry, index) => sameSessionValue(entry, right[index]));
+  }
+  if (
+    left === null ||
+    right === null ||
+    typeof left !== "object" ||
+    typeof right !== "object"
+  ) {
+    return false;
+  }
+  const leftValues = left as Record<string, unknown>;
+  const rightValues = right as Record<string, unknown>;
+  const keys = Object.keys(leftValues);
+  if (keys.length !== Object.keys(rightValues).length) return false;
+  return keys.every(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(rightValues, key) &&
+      sameSessionValue(leftValues[key], rightValues[key]),
+  );
+}
+
+/**
+ * Copy sidebar preferences onto session rows as a reconciliation.
+ *
+ * `previous` is the list this publication replaces. A row whose semantic
+ * values did not change keeps its published object, and a list whose rows all
+ * kept their place returns the very same array: an unchanged host payload
+ * still publishes (the refresh remains visible to the store), but consumers
+ * that select rows or the list see stable references.
+ */
 export function decorateSessions(
   sessions: SessionSummary[],
   meta: Record<string, SessionMeta>,
+  previous?: SessionSummary[],
 ): SessionSummary[] {
-  return sessions.map((session) => ({
-    ...session,
-    pinned: sessionIsPinned(session.id, meta),
-    archived: sessionIsArchived(session.id, meta),
-  }));
+  const priorById = new Map<string, SessionSummary>();
+  for (const session of previous ?? []) {
+    if (!priorById.has(session.id)) priorById.set(session.id, session);
+  }
+  let unchanged = previous !== undefined && previous.length === sessions.length;
+  const next = sessions.map((session, index) => {
+    const decorated = {
+      ...session,
+      pinned: sessionIsPinned(session.id, meta),
+      archived: sessionIsArchived(session.id, meta),
+    };
+    const prior = priorById.get(session.id);
+    if (!prior || !sameSessionValue(decorated, prior)) {
+      unchanged = false;
+      return decorated;
+    }
+    // Reusing a row is only safe when it keeps its published position: a
+    // reordered list must publish the new order, not the old array.
+    if (previous?.[index] !== prior) unchanged = false;
+    return prior;
+  });
+  return unchanged && previous ? previous : next;
 }
 
 /**

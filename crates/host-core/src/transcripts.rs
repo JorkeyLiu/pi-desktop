@@ -1004,6 +1004,36 @@ pub fn read_transcript_indices_with_layout(
     }
     Ok(out)
 }
+/// Counts whole-file transcript parses performed by this thread.
+///
+/// Test-only instrumentation: the bounded-update fixtures report how many
+/// complete reads one host call costs, so an optimization that removes a
+/// redundant parse is observable as a count and not only as wall-clock time.
+///
+/// The count is thread-local because the test harness runs every test on its
+/// own thread: a process-wide counter would charge one test's parses to
+/// another test running beside it. Every host path measured here parses
+/// synchronously on the calling thread.
+#[cfg(test)]
+pub(crate) mod read_stats {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FULL_PARSES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn count_full_parse() {
+        FULL_PARSES.set(FULL_PARSES.get() + 1);
+    }
+
+    pub(crate) fn full_parses() -> usize {
+        FULL_PARSES.get()
+    }
+
+    pub(crate) fn reset() {
+        FULL_PARSES.set(0);
+    }
+}
 
 /// Read a message window without materializing the whole JSONL file. Message
 /// positions are zero-based and count message lines in file order. A `None`
@@ -1021,6 +1051,10 @@ pub fn read_transcript_window(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TranscriptRead::default()),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
+    #[cfg(test)]
+    if message_limit.is_none() {
+        read_stats::count_full_parse();
+    }
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     let end = message_limit.map(|limit| message_start.saturating_add(limit));

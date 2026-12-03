@@ -63,9 +63,17 @@ pub fn prepare_append(
 
 /// Rewrites may retain or remove a branch, but cannot turn agent input into
 /// human input by stripping its origin or reuse its identity with new content.
-pub fn validate_replacement(db: &Database, session_id: &str, messages: &[UiMessage]) -> Result<()> {
-    let originals: HashMap<_, _> = transcripts::read_transcript(db.data_dir(), session_id)?
-        .into_iter()
+///
+/// `originals` is the caller's preimage of the transcript being replaced — the
+/// same parse the rewrite is already decided against. Passing it in keeps the
+/// check on the durable preimage (never on the caller's proposed rows) without
+/// a second whole-file read of its own.
+pub fn validate_replacement(
+    messages: &[UiMessage],
+    originals: &[transcripts::MessageRecord],
+) -> Result<()> {
+    let originals: HashMap<_, _> = originals
+        .iter()
         .filter(|record| {
             record
                 .meta
@@ -73,7 +81,7 @@ pub fn validate_replacement(db: &Database, session_id: &str, messages: &[UiMessa
                 .is_some_and(|meta| meta.get("sessionMessage").is_some())
         })
         .map(|record| {
-            let message = crate::sessions::record_to_ui(record);
+            let message = crate::sessions::record_to_ui(record.clone());
             (message.id.clone(), message)
         })
         .collect();

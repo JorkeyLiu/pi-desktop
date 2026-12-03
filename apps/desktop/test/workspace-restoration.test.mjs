@@ -96,7 +96,7 @@ test("selectSession owns the remembered selection and delete only clears it", as
     "a recorded selection saves the remembered session",
   );
 
-  const deletion = between(projectSlice, "deleteSession: async (id) => {", "setSessionSort:");
+  const deletion = between(projectSlice, "deleteSession: async (id, options) => {", "setSessionSort:");
   assert.match(deletion, /if \(!id\) return;/, "deleting an empty id stays a no-op");
   assert.match(
     deletion,

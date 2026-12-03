@@ -16,6 +16,7 @@ export type CatalogSliceDependencies = StoreAccess & {
   decorateSessions: (
     sessions: SessionSummary[],
     meta: AppState["sessionMeta"],
+    previous?: SessionSummary[],
   ) => SessionSummary[];
   withoutRecordKey: <T>(record: Record<string, T>, key: string) => Record<string, T>;
 };
@@ -65,7 +66,7 @@ export function createCatalogSlice({
       set((state) => ({
         providers: providers.providers,
         providerModels: {},
-        sessions: decorateSessions(sessions.sessions, state.sessionMeta),
+        sessions: decorateSessions(sessions.sessions, state.sessionMeta, state.sessions),
         settings,
         onboarding,
       }));

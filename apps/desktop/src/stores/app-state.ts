@@ -387,7 +387,11 @@ export type AppState = {
   moveSessionProject: (id: string, projectPath: string) => Promise<boolean>;
   /** Persist a manual session order for one sidebar container. */
   reorderSessions: (orderedIds: string[]) => void;
-  deleteSession: (id: string) => Promise<void>;
+  /**
+   * Delete one session and reload the published list. A batch caller deletes
+   * several rows with `refresh: false` and reloads once at the end.
+   */
+  deleteSession: (id: string, options?: { refresh?: boolean }) => Promise<void>;
   setSessionSort: (sort: SessionSort) => void;
   setSessionArchiveVisibility: (show: boolean) => void;
   setSessionView: (view: Partial<SessionView> | boolean) => void;

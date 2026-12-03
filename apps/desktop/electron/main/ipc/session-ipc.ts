@@ -483,10 +483,22 @@ export function registerSessionIpc({
       if (!sessionId) throw new Error("sessionId required");
       if (!messageId) throw new Error("messageId required");
       rejectNativeMutation(sessionId, "message deletion");
-      // Land pending appends before the host reads its canonical transcript.
+      // Land this session's pending appends before the host reads its canonical
+      // transcript. The fence is session-scoped: an unrelated conversation's
+      // backlog — or a pause waiting on one — neither delays this delete nor
+      // changes what the cut sees, and this conversation's own rows still land
+      // in queue order. A fence that cannot finish is logged, not raised: the
+      // deletion removes those rows either way, and a persistence problem must
+      // not turn a user delete into a failed call.
       // Drop the queue only after deletion succeeds: a failed delete keeps its
       // retryable rows instead of losing them to a pre-emptive drop.
-      await persistenceOutbox.flush(() => host);
+      const fence = await persistenceOutbox.waitForSession(sessionId, () => host);
+      if (fence.remaining > 0 || fence.failed > 0) {
+        logger.app("persistence", "warn", "message deletion outbox fence incomplete", {
+          sessionId,
+          data: { pending: fence.remaining, failed: fence.failed, paused: fence.paused },
+        });
+      }
       const result = await host.call<SessionDeleteMessagesResult>(
         "session.deleteMessages",
         { sessionId, messageId },

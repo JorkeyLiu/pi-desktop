@@ -257,14 +257,21 @@ export class PersistenceOutbox {
 
   /**
    * A transcript replacement must not be followed by an append that was
-   * already in flight when its queued entries were dropped. Drain the current
-   * flush first, then remove any entries that could not be written.
+   * already in flight when its queued entries were dropped. Wait for this
+   * session's snapshot to be written first, then remove any of its entries that
+   * could not be written.
+   *
+   * The fence is session-scoped like every other transcript-read barrier: what
+   * the replacement rewrites is this session's transcript, so an unrelated
+   * conversation's backlog neither delays the rewrite nor belongs to the drop
+   * that follows it. Rows this session queued ahead of the snapshot still drain
+   * first, because the queue writes in order.
    */
   async prepareSessionReplacement(
     sessionId: string,
     getHost: () => HostProcess | null,
   ): Promise<void> {
-    await this.flush(getHost);
+    await this.waitForSession(sessionId, getHost);
     await this.dropSession(sessionId);
   }
 

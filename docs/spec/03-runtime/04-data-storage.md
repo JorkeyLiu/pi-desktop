@@ -1510,6 +1510,17 @@ turn, so a row queued by then is its tail and is written ahead of the user row.
 A paused drain or a remaining append refuses the prompt with
 `PERSISTENCE_BACKLOG` (retryable): the preflight refusal leaves no turn behind,
 and the admission refusal closes the turn it opened and writes no user row.
+
+A transcript mutation is fenced by the same session scope. A message deletion,
+a transcript replacement (`session/replaceMessages`) and the turn-end
+regenerate archive wait for the appends that session already had queued before
+the host reads or rewrites its transcript; the fence reports a paused or
+quarantined append instead of hiding it, and the deletion or replacement still
+proceeds because it removes those rows either way. The edit/retry
+`session/truncateFrom` boundary keeps the whole-queue drain: its cut runs after
+an abort whose discarded-branch rows are enqueued by the abort's own terminal
+events, so a session snapshot can be satisfied before such a row exists and the
+drop that follows the cut would discard it.
 A quarantined append refuses it once with `PERSISTENCE_QUARANTINED` and the
 retry proceeds without the lost row. The fence is session-scoped: an
 unrelated conversation's backlog neither blocks nor extends the prompt. This

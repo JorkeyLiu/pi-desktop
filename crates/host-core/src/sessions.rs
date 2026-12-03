@@ -1725,10 +1725,12 @@ pub fn get_session_with_options(
             Some(Some(window)) => window,
             Some(None) => return Ok(None),
             None => {
-                let read = transcripts::read_transcript_with_compactions(db.data_dir(), id)?;
-                let mut records = dedupe_records(read.messages);
-                transcripts::snapshots::overlay(db.data_dir(), id, &mut records)?;
-                (records, read.compactions, None, None, None, None)
+                // The uncapped read is the same preimage the rewrite paths take;
+                // both project it identically, so neither can drift from the
+                // other's definition of a live record.
+                let preimage = TranscriptPreimage::read(db, id)?;
+                let records = preimage.live_records(db, id)?;
+                (records, preimage.compactions, None, None, None, None)
             }
         };
     // Content comes from the transcript file; SQLite only indexes it. A
@@ -2286,7 +2288,9 @@ pub fn configure_session_with_thinking(
     if changed == 0 {
         return Ok(None);
     }
-    Ok(get_session(db, id)?.map(|detail| detail.summary))
+    // The caller only consumes the summary the renderer shows; answering with
+    // the session detail here would parse the whole transcript to throw it away.
+    session_summary(db, id)
 }
 
 pub fn delete_session(db: &Database, id: &str) -> Result<bool> {
@@ -2469,7 +2473,9 @@ pub fn move_session_project(
     id: &str,
     project_path: &str,
 ) -> Result<MoveSessionProjectResult> {
-    if get_session(db, id)?.is_none() {
+    // Existence and the answer's payload are both one indexed row; a full
+    // session read here would parse the transcript twice for a metadata move.
+    if session_summary(db, id)?.is_none() {
         return Ok(MoveSessionProjectResult::NotFound);
     }
     if session_has_running_turn(db, id)? {
@@ -2479,10 +2485,10 @@ pub fn move_session_project(
     db.conn()
         .prepare_cached("UPDATE sessions SET project_id = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![project_id, now_ms(), id])?;
-    let Some(moved) = get_session(db, id)? else {
+    let Some(moved) = session_summary(db, id)? else {
         return Ok(MoveSessionProjectResult::NotFound);
     };
-    Ok(MoveSessionProjectResult::Moved(Box::new(moved.summary)))
+    Ok(MoveSessionProjectResult::Moved(Box::new(moved)))
 }
 
 /// Per-message records plus their extracted index text, in input order.
@@ -3129,13 +3135,57 @@ fn dropped_revision_roots(
     Ok(dropped)
 }
 
+/// One parsed transcript, read once under the RPC lock, for the rewrite paths.
+///
+/// A delete or a regenerate cut decides against the file as it stands and then
+/// replaces it. Both halves of that decision — the raw records the provenance
+/// check must compare against, and the checkpoint chain the rewrite has to
+/// filter — come from the same parse, so no step re-reads the whole file to
+/// recover what an earlier step already had. The preimage is taken before the
+/// first mutation and never refreshed: every writer that follows accepts the
+/// caller's row set as the new authority.
+struct TranscriptPreimage {
+    /// Raw file order, duplicates and all, exactly as the provenance check
+    /// has always read it.
+    records: Vec<MessageRecord>,
+    compactions: Vec<CompactionRecord>,
+}
+
+impl TranscriptPreimage {
+    fn read(db: &Database, session_id: &str) -> Result<Self> {
+        let read = transcripts::read_transcript_with_compactions(db.data_dir(), session_id)?;
+        Ok(Self {
+            records: read.messages,
+            compactions: read.compactions,
+        })
+    }
+
+    /// The records as a live read presents them: duplicate ids collapsed onto
+    /// their newest row, accepted Task snapshots overlaid.
+    fn live_records(&self, db: &Database, session_id: &str) -> Result<Vec<MessageRecord>> {
+        let mut records = dedupe_records(self.records.clone());
+        transcripts::snapshots::overlay(db.data_dir(), session_id, &mut records)?;
+        Ok(records)
+    }
+
+    /// The live UI projection of this preimage, for callers that address rows
+    /// by id or archive a branch from them.
+    fn messages(&self, db: &Database, session_id: &str) -> Result<Vec<UiMessage>> {
+        Ok(self
+            .live_records(db, session_id)?
+            .into_iter()
+            .map(record_to_ui)
+            .collect())
+    }
+}
+
 /// Rewrite a session's whole transcript from `messages`, leaving every
 /// regenerate family the rewrite would drop stored in full.
 pub fn replace_messages(db: &Database, session_id: &str, messages: &[UiMessage]) -> Result<()> {
     rewrite_transcript(db, session_id, messages, &[])
 }
 
-/// Rewrite the transcript and reseat the index rows.
+/// The rewrite path for callers that hold no transcript read of their own.
 ///
 /// `already_stored` names families the caller stored on its own way here, so
 /// [`archive_dropped_live_branches`] does not write them a second time.
@@ -3145,32 +3195,45 @@ fn rewrite_transcript(
     messages: &[UiMessage],
     already_stored: &[String],
 ) -> Result<()> {
-    // The guard writes from the OLD transcript, so it has to read it before the
-    // rewrite below replaces it — and only when a family is actually dropped.
+    let preimage = TranscriptPreimage::read(db, session_id)?;
+    rewrite_transcript_from(db, session_id, &preimage, messages, already_stored)
+}
+
+/// Rewrite the transcript against the preimage the caller already read,
+/// leaving every regenerate family the rewrite would drop stored in full.
+fn rewrite_transcript_from(
+    db: &Database,
+    session_id: &str,
+    preimage: &TranscriptPreimage,
+    messages: &[UiMessage],
+    already_stored: &[String],
+) -> Result<()> {
+    // The guard writes from the OLD transcript, which is the preimage read
+    // before this rewrite replaces it — and it only runs when a family is
+    // actually dropped, so a rewrite that drops nothing pays no extra projection.
     if !dropped_revision_roots(db, session_id, messages, already_stored)?.is_empty() {
-        if let Some(detail) = get_session(db, session_id)? {
-            archive_dropped_live_branches(
-                db,
-                session_id,
-                &detail.messages,
-                messages,
-                already_stored,
-            )?;
-        }
+        let before = preimage.messages(db, session_id)?;
+        archive_dropped_live_branches(db, session_id, &before, messages, already_stored)?;
     }
-    rewrite_transcript_body(db, session_id, messages)
+    rewrite_transcript_body(db, session_id, preimage, messages)
 }
 
 /// The rewrite itself, with no regard for the revisions the caller drops.
-fn rewrite_transcript_body(db: &Database, session_id: &str, messages: &[UiMessage]) -> Result<()> {
+fn rewrite_transcript_body(
+    db: &Database,
+    session_id: &str,
+    preimage: &TranscriptPreimage,
+    messages: &[UiMessage],
+) -> Result<()> {
     let session_created = session_created_at(db, session_id)?;
-    crate::session_collaboration::validate_replacement(db, session_id, messages)?;
+    crate::session_collaboration::validate_replacement(messages, &preimage.records)?;
     let (records, texts) = records_and_texts(messages);
-    let compactions: Vec<CompactionRecord> =
-        transcripts::read_compactions(db.data_dir(), session_id)?
-            .into_iter()
-            .filter(|record| compaction_valid_for_records(record, &records))
-            .collect();
+    let compactions: Vec<CompactionRecord> = preimage
+        .compactions
+        .iter()
+        .filter(|record| compaction_valid_for_records(record, &records))
+        .cloned()
+        .collect();
     transcripts::write_transcript_with_compactions(
         db.data_dir(),
         session_id,
@@ -3241,10 +3304,13 @@ pub fn delete_messages(
     if message_id.is_empty() {
         return Err(anyhow!("INVALID_PARAMS: messageId required"));
     }
-    let Some(detail) = get_session(db, session_id)? else {
+    // One parsed preimage serves the selection, the provenance check and the
+    // rewrite; the session itself is confirmed by its indexed summary row.
+    if session_summary(db, session_id)?.is_none() {
         return Err(anyhow!("NOT_FOUND: session not found"));
-    };
-    let messages = detail.messages;
+    }
+    let preimage = TranscriptPreimage::read(db, session_id)?;
+    let messages = preimage.messages(db, session_id)?;
     let index = messages
         .iter()
         .position(|message| message.id == message_id)
@@ -3276,7 +3342,7 @@ pub fn delete_messages(
         .chain(messages[end..].iter())
         .cloned()
         .collect();
-    rewrite_transcript(db, session_id, &kept, &[])?;
+    rewrite_transcript_from(db, session_id, &preimage, &kept, &[])?;
     Ok(DeleteMessagesResult {
         ok: true,
         session_id: session_id.to_string(),
@@ -3318,10 +3384,13 @@ pub fn truncate_from(
     from_message_id: Option<&str>,
     truncate_before: Option<i64>,
 ) -> Result<TruncateFromResult> {
-    let Some(detail) = get_session(db, session_id)? else {
+    // One parsed preimage: the cut is selected from its live projection and the
+    // same parse answers the provenance check and the checkpoint filter below.
+    if session_summary(db, session_id)?.is_none() {
         return Err(anyhow!("NOT_FOUND: session not found"));
-    };
-    let messages = detail.messages;
+    }
+    let preimage = TranscriptPreimage::read(db, session_id)?;
+    let messages = preimage.messages(db, session_id)?;
     let cut = match from_message_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(message_id) => messages
             .iter()
@@ -3361,7 +3430,7 @@ pub fn truncate_from(
         .iter()
         .map(|meta| meta.root_user_id.clone())
         .collect();
-    rewrite_transcript(db, session_id, kept, &already_stored)?;
+    rewrite_transcript_from(db, session_id, &preimage, kept, &already_stored)?;
     let _ = transcripts::remove_inflight(db.data_dir(), session_id);
     Ok(TruncateFromResult {
         ok: true,
@@ -3429,6 +3498,7 @@ fn archive_discarded_regenerate_branch(
     } else {
         existing.iter().find(|revision| revision.is_active)
     };
+    let minted = target.is_none();
     if let Some(target) = target {
         refresh_message_revision(
             db,
@@ -3440,7 +3510,8 @@ fn archive_discarded_regenerate_branch(
     } else {
         save_message_revision(db, session_id, &stable_root, discarded, false)?;
     }
-    let count = list_message_revisions(db, session_id, &stable_root)?.len() as i64;
+    // A refresh keeps the family size; a minted variant added exactly one row.
+    let count = existing.len() as i64 + i64::from(minted);
     Ok(Some(TruncateRevisionMeta {
         root_user_id: stable_root,
         revision_count: count + 1,
@@ -3457,10 +3528,13 @@ pub fn update_tool_review_state(
     snapshot_id: &str,
     state: &str,
 ) -> Result<bool> {
-    let Some(detail) = get_session(db, session_id)? else {
+    // One preimage for the row edit and the rewrite that publishes it: the
+    // review state lives in the record the parse already produced.
+    if session_summary(db, session_id)?.is_none() {
         return Ok(false);
-    };
-    let mut messages = detail.messages;
+    }
+    let preimage = TranscriptPreimage::read(db, session_id)?;
+    let mut messages = preimage.messages(db, session_id)?;
     let mut changed = false;
     for message in &mut messages {
         if message.id != message_id || message.role != "tool" {
@@ -3486,7 +3560,7 @@ pub fn update_tool_review_state(
         break;
     }
     if changed {
-        replace_messages(db, session_id, &messages)?;
+        rewrite_transcript_from(db, session_id, &preimage, &messages, &[])?;
     }
     Ok(changed)
 }
@@ -3894,7 +3968,9 @@ pub fn save_active_branch_revision(
         next
     };
     let archived = !already_archived;
-    let total = list_message_revisions(db, session_id, &root_user_id)?.len() as i64;
+    // The archive above either refreshed one stored row or inserted exactly one,
+    // so the family size is the rows just listed plus that insert.
+    let total = existing.len() as i64 + i64::from(archived);
     if active < 1 {
         active = total;
     }
@@ -3939,10 +4015,11 @@ pub fn activate_message_revision(
     }
     // The switch below throws the live branch away. Archive it first, from the
     // durable transcript rather than the renderer's copy, so every message that
-    // landed since the last archive survives the round trip.
-    let live = get_session(db, session_id)?
-        .map(|detail| detail.messages)
-        .unwrap_or_default();
+    // landed since the last archive survives the round trip. One preimage also
+    // supplies the checkpoint chain the rewrite filters, instead of a second
+    // full parse for the same file.
+    let preimage = TranscriptPreimage::read(db, session_id)?;
+    let live = preimage.messages(db, session_id)?;
     let live_start = archive_live_branch(db, session_id, root_user_id, &live)?;
     let prefix: &[UiMessage] = match live_start {
         Some(start) => &live[..start],
@@ -4012,11 +4089,12 @@ pub fn activate_message_revision(
     let (records, texts) = records_and_texts(&combined);
     // A checkpoint whose anchors survive the switch stays valid; the rest is
     // dropped with the branch it summarised, exactly as on truncation.
-    let compactions: Vec<CompactionRecord> =
-        transcripts::read_compactions(db.data_dir(), session_id)?
-            .into_iter()
-            .filter(|record| compaction_valid_for_records(record, &records))
-            .collect();
+    let compactions: Vec<CompactionRecord> = preimage
+        .compactions
+        .iter()
+        .filter(|record| compaction_valid_for_records(record, &records))
+        .cloned()
+        .collect();
     // The switch drops everything the restored variant does not contain. Any
     // other family whose root is in that prefix was referenced rather than
     // copied while it was live, so it has to be stored in full before the
@@ -4694,6 +4772,9 @@ pub fn get_token_usage_history(
 }
 #[cfg(test)]
 mod history_scope_tests;
+
+#[cfg(test)]
+mod update_performance_tests;
 
 #[cfg(test)]
 mod tests {

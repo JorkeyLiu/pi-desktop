@@ -353,7 +353,11 @@ export const useAppStore = create<AppState>((set, get) => {
       const hydratedProjects = currentWorkspace
         ? upsertWorkspace(openProjects, currentWorkspace)
         : openProjects;
-      const hydratedSessions = decorateSessions(sessions.sessions, get().sessionMeta);
+      const hydratedSessions = decorateSessions(
+        sessions.sessions,
+        get().sessionMeta,
+        get().sessions,
+      );
       if (generation !== bootstrapGeneration) return;
       set({
         ready: true,

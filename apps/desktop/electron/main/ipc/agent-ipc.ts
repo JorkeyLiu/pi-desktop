@@ -427,6 +427,14 @@ export function registerAgentIpc({
       }
 
       try {
+        // The whole-queue drain is deliberate here, not a leftover of the
+        // session-scoped fences the read paths use. The cut runs after an abort
+        // whose terminal rows arrive asynchronously through the event
+        // persistence path: a session snapshot taken now can be satisfied while
+        // a discarded-branch row from that abort is still on its way into the
+        // queue, and the drop below would then discard the row this drain
+        // exists to write first (the archived discarded branch would lose it).
+        // A longer drain is the safer barrier until that ordering is provable.
         await persistenceOutbox.flush(() => host);
         const truncated = await host.call<{
           revision?: {

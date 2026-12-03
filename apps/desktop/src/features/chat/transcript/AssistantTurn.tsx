@@ -29,6 +29,7 @@ import {
   shouldGroupTurnProcess,
 } from "../../../lib/turn-process";
 import { sessionAllows } from "../../../lib/remote-session-safety";
+import { sessionSummaryById } from "../../../lib/session-index";
 import { useSlotSessionId } from "../../../plugins/renderer-slots/use-slots";
 import { useAppStore } from "../../../stores/app-store";
 import { IconBranch, IconReview } from "../../../components/icons";
@@ -272,8 +273,14 @@ export const AssistantTurn = memo(function AssistantTurn({
   const retryAssistantMessage = useAppStore((s) => s.retryAssistantMessage);
   const forkAssistantMessage = useAppStore((s) => s.forkAssistantMessage);
   const paneSessionId = useSlotSessionId();
-  const session = useAppStore((s) => s.sessions.find((item) => item.id === paneSessionId));
-  const canEditMessages = sessionAllows(session ?? (paneSessionId.startsWith("remote:") ? { id: paneSessionId } : undefined), "canEditMessages");
+  // One boolean, not the session row: the turn re-renders only when the
+  // capability that gates its menu actually changes.
+  const canEditMessages = useAppStore((s) =>
+    sessionAllows(
+      sessionSummaryById(s.sessions, paneSessionId)
+        ?? (paneSessionId.startsWith("remote:") ? { id: paneSessionId } : undefined),
+      "canEditMessages",
+    ));
   const summary = getAssistantTurnSummary(entry);
   const { actionMessage, metaMessage, latestUsageMessage } = summary;
   const modelId = metaMessage?.modelId ?? latestUsageMessage?.modelId;

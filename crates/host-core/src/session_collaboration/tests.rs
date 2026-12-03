@@ -449,3 +449,54 @@ fn a_claim_that_loses_the_race_returns_conflict_and_rolls_back() {
     assert_eq!(turn_count(&db, &child), 0);
     assert_eq!(get(&db, &message.id).unwrap().unwrap().status, "queued");
 }
+
+/// The replacement check compares the caller's rows against the preimage the
+/// rewrite is decided on — the durable transcript, never the caller's own copy.
+#[test]
+fn replacement_provenance_is_checked_against_the_transcript_preimage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("pi.sqlite")).unwrap();
+    let parent = session(&db, "Parent");
+    let child = session(&db, "Child");
+    let message = send(&db, &parent, &child, "one");
+    let turn = begin_turn(&db, &child, &message.id, None, None).unwrap();
+    sessions::append_message(&db, &child, &ui("user", &message.content), Some(&turn)).unwrap();
+    let originals = crate::transcripts::read_transcript(db.data_dir(), &child).unwrap();
+    let delivered = sessions::get_session(&db, &child)
+        .unwrap()
+        .unwrap()
+        .messages;
+    let index = delivered
+        .iter()
+        .position(|row| row.session_message.is_some())
+        .expect("the delivery row carries its origin");
+
+    // Stripping the origin off a durable delivery would turn agent input into
+    // human input. Supplying different rows does not make it legal.
+    let mut stripped = delivered.clone();
+    stripped[index].session_message = None;
+    assert!(validate_replacement(&stripped, &originals).is_err());
+
+    // Reusing the identity with new content is refused as well.
+    let mut rewritten = delivered.clone();
+    rewritten[index].content.push_str(" (edited)");
+    assert!(validate_replacement(&rewritten, &originals).is_err());
+
+    // And an origin the transcript never carried cannot be forged.
+    let mut forged = delivered.clone();
+    forged.push({
+        let mut row = ui("assistant", "an answer");
+        row.session_message = Some(json!({"messageId": message.id, "kind": "task"}));
+        row
+    });
+    assert!(validate_replacement(&forged, &originals).is_err());
+
+    // Dropping the branch stays allowed: a delete or a regenerate cut removes
+    // the delivery row from the kept rows, which is not a provenance rewrite.
+    let kept: Vec<_> = delivered
+        .iter()
+        .filter(|row| row.session_message.is_none())
+        .cloned()
+        .collect();
+    assert!(validate_replacement(&kept, &originals).is_ok());
+}

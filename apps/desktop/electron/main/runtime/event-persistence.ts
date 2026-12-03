@@ -167,17 +167,26 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
         if (!runtimeState.host) return;
         // The turn's final assistant message may still be in the outbox. Archive
         // a branch that is missing it and the answer is missing from the restored
-        // branch forever, so drain first and skip the archive if the host cannot
-        // take the writes right now. The yield lets a message_end enqueued in
-        // this same event-loop turn reach the queue before it is measured.
+        // branch forever, so wait for this session's queued appends first and
+        // skip the archive if they cannot be written right now. The yield lets a
+        // message_end enqueued in this same event-loop turn reach the queue
+        // before the fence snapshots it. The fence is session-scoped: the
+        // archive needs this session's final row on disk, and an unrelated
+        // conversation's backlog — or a pause waiting on one — is not what
+        // decides whether this branch can be saved.
         await new Promise<void>((resolve) => setImmediate(resolve));
-        for (let attempt = 0; attempt < 3 && persistenceOutbox.size() > 0; attempt += 1) {
-          await persistenceOutbox.flush(() => runtimeState.host);
-        }
-        if (persistenceOutbox.size() > 0) {
+        const fence = await persistenceOutbox.waitForSession(
+          envelope.sessionId,
+          () => runtimeState.host,
+        );
+        if (fence.remaining > 0 || fence.failed > 0) {
           logger.app("persistence", "warn", "skipped regenerate branch archive", {
             sessionId: envelope.sessionId,
-            data: { pending: persistenceOutbox.size() },
+            data: {
+              pending: fence.remaining,
+              failed: fence.failed,
+              paused: fence.paused,
+            },
           });
           return;
         }

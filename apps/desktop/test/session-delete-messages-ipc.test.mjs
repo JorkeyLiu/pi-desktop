@@ -44,10 +44,11 @@ const { registerSessionIpc } = load("../electron/main/ipc/session-ipc.ts", {
   "../services/session-search": { searchSessionsAcrossSources: async () => ({}) },
 });
 
-function harness(hostCall) {
+function harness(hostCall, fence = { remaining: 0, paused: false, failed: 0 }) {
   const handlers = new Map();
   const events = [];
   const sidecarCalls = [];
+  const logs = [];
   const host = {
     call: async (method, input) => {
       events.push(`host:${method}`);
@@ -71,13 +72,18 @@ function harness(hostCall) {
     activeTurns: new Map(),
     sessionProjects: new Map(),
     persistenceOutbox: {
-      flush: async (getHost) => {
-        events.push("flush");
+      // The deletion barrier is session-scoped: it waits for the queued appends
+      // of the session being deleted, not for the whole application queue.
+      waitForSession: async (sessionId, getHost) => {
+        events.push(`fence:${sessionId}`);
         assert.equal(getHost(), host);
+        return { ...fence };
       },
       dropSession: async (id) => events.push(`drop:${id}`),
     },
-    logger: { app: () => undefined },
+    logger: {
+      app: (area, level, event, data) => logs.push({ area, level, event, data }),
+    },
     plugins: { broadcastEvent: () => undefined },
     sessionCapabilityContext: async () => ({ providers: [], defaults: {} }),
     enrichSession: (value) => value,
@@ -86,6 +92,7 @@ function harness(hostCall) {
   });
   return {
     events,
+    logs,
     sidecarCalls,
     handle: handlers.get(IPC.invoke.sessionDeleteMessages),
   };
@@ -104,17 +111,18 @@ test("the deletion channel is registered and whitelisted", () => {
   assert.equal(typeof harness(async () => deleted).handle, "function");
 });
 
-test("a successful deletion flushes, calls the host, drops, and disposes in that order", async () => {
+test("a successful deletion fences the session, calls the host, drops, and disposes", async () => {
   const h = harness(async () => ({ ...deleted }));
   await h.handle({ sessionId: "session-1", messageId: "u2" });
   assert.deepEqual(h.events, [
-    "flush",
+    "fence:session-1",
     "host:session.deleteMessages",
     "drop:session-1",
     "clearProject:session-1",
     "clearVendor:session-1",
     "sidecar:agent.disposeSession",
   ]);
+  assert.deepEqual(h.logs, [], "a complete fence reports nothing");
   assert.deepEqual(h.sidecarCalls, [
     { method: "agent.disposeSession", input: { sessionId: "session-1" } },
   ]);
@@ -143,8 +151,36 @@ test("a failed host call keeps the outbox and the live agent", async () => {
     () => h.handle({ sessionId: "session-1", messageId: "u1" }),
     { message: "session messages cannot be deleted" },
   );
-  assert.deepEqual(h.events, ["flush", "host:session.deleteMessages"]);
+  assert.deepEqual(h.events, ["fence:session-1", "host:session.deleteMessages"]);
   assert.equal(h.sidecarCalls.length, 0);
+});
+
+test("a fence that cannot finish still deletes and reports what is pending", async () => {
+  // A paused host leaves this session's rows queued. The delete still happens:
+  // it removes the rows either way, and refusing the user action because a
+  // write is stuck would be a new failure mode rather than a safety barrier.
+  const h = harness(async () => ({ ...deleted }), {
+    remaining: 2,
+    paused: true,
+    failed: 0,
+  });
+  await h.handle({ sessionId: "session-1", messageId: "u2" });
+  assert.deepEqual(h.events, [
+    "fence:session-1",
+    "host:session.deleteMessages",
+    "drop:session-1",
+    "clearProject:session-1",
+    "clearVendor:session-1",
+    "sidecar:agent.disposeSession",
+  ]);
+  assert.deepEqual(h.logs, [
+    {
+      area: "persistence",
+      level: "warn",
+      event: "message deletion outbox fence incomplete",
+      data: { sessionId: "session-1", data: { pending: 2, failed: 0, paused: true } },
+    },
+  ]);
 });
 
 test("a native session is rejected before the outbox or host is touched", async () => {
