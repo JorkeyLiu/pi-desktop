@@ -25,6 +25,7 @@ export function PluginViewTab({
   sessionId,
   location,
   tabId,
+  pageId,
 }: {
   pluginId: string;
   viewId: string;
@@ -34,6 +35,8 @@ export function PluginViewTab({
   sessionId?: string;
   location?: string;
   tabId?: string;
+  /** Exact host live-page identity for a manager View of an existing page. */
+  pageId?: string;
 }) {
   const { t } = useTranslation();
   const surfaceRef = useRef<HTMLDivElement | null>(null);
@@ -71,7 +74,9 @@ export function PluginViewTab({
   useEffect(() => {
     let current = true;
     const open = () => {
-      void api.pluginViewOpen(pluginId, viewId, { sessionId, location: locationRef.current, tabId }).then(
+      void api.pluginViewOpen(pluginId, viewId, {
+        sessionId, location: locationRef.current, tabId, ...(pageId ? { pageId } : {}),
+      }).then(
         () => {
           if (current) setFailed(false);
         },
@@ -89,7 +94,7 @@ export function PluginViewTab({
       current = false;
       off();
     };
-  }, [pluginId, viewId, sessionId, viewLocation, tabId]);
+  }, [pluginId, viewId, sessionId, viewLocation, tabId, pageId]);
 
   useEffect(() => {
     const surface = surfaceRef.current;

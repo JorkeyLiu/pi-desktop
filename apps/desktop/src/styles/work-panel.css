@@ -140,14 +140,15 @@
   align-items: center;
   gap: var(--ds-work-panel-control-gap);
   background: var(--ds-bg-dock-raised);
-  /* Keep the fixed work-panel toggle in its own hit-target lane. The reserve is
-     spent from the toggle's size/inset tokens plus the header's own control
-     gap, so the last panel control ends exactly one button gap before the
-     toggle instead of behind a divider. */
+  /* Keep both fixed chrome seats clear of the header's own controls: the
+     work-panel toggle, then the live browser-pages entry to its left. The
+     reserve is spent from those toggles' size/inset tokens plus the header's
+     own control gap, so the last panel control ends one button gap before the
+     browser-pages entry instead of behind a divider. */
   padding: 0
     calc(
       var(--ds-work-panel-toggle-size) + var(--ds-work-panel-toggle-inset) +
-        var(--ds-work-panel-control-gap)
+        var(--ds-work-panel-control-gap) + var(--ds-browser-pages-seat)
     )
     0 12px;
   -webkit-app-region: drag;

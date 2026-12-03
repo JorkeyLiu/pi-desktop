@@ -47,6 +47,9 @@ const electron = `data:text/javascript,${encodeURIComponent(`
         isDestroyed: () => false,
         isFocused() { return this.focused; },
         focus() { this.focusCalls += 1; this.focused = true; },
+        audioMuted: false,
+        muteCalls: [],
+        setAudioMuted(value) { this.audioMuted = value; this.muteCalls.push(value); },
         reloadIgnoringCacheCalls: 0,
         reloadIgnoringCache() { this.reloadIgnoringCacheCalls += 1; },
         close: () => {},
@@ -74,6 +77,9 @@ function fakeContents(focused) {
     isDestroyed: () => false,
     isFocused() { return this.focused; },
     focus() { this.focusCalls += 1; this.focused = true; },
+    audioMuted: false,
+    muteCalls: [],
+    setAudioMuted(value) { this.audioMuted = value; this.muteCalls.push(value); },
   });
 }
 
@@ -362,4 +368,34 @@ test("no restore happens when the guest never takes focus", async (t) => {
   const { state } = await commit(pane, "https://fixture.invalid/preview");
   assert.equal(state.url, "https://fixture.invalid/preview");
   assert.equal(shellContents.focusCalls, 0, "an already-focused shell is left alone");
+});
+
+test("an automatically muted guest is muted before navigation and keeps the choice through reveal", async (t) => {
+  const audioEvents = [];
+  const pane = new BrowserPane(() => {}, undefined, (audible) => audioEvents.push(audible));
+  pane.setWindow(fakeWindow(fakeContents(true)));
+  t.after(() => pane.dispose());
+  pane.setAudioMuted(true);
+  const { wc } = await commit(pane, "https://fixture.invalid/audio");
+  assert.equal(wc.muteCalls[0], true, "mute is applied before the first navigation");
+  assert.equal(wc.audioMuted, true);
+  pane.setVisible(false);
+  pane.setVisible(true);
+  assert.equal(wc.audioMuted, true, "reveal does not undo the mute choice");
+  wc.emit("audio-state-changed", { audible: true });
+  assert.deepEqual(audioEvents, [true], "audio activity is reported by the host callback");
+  pane.setAudioMuted(false);
+  assert.equal(wc.muteCalls.at(-1), false, "the user can unmute the guest");
+  assert.equal(wc.audioMuted, false);
+});
+
+test("an explicit page is untouched by mute and a destroyed guest is never muted", async (t) => {
+  const pane = new BrowserPane(() => {});
+  pane.setWindow(fakeWindow(fakeContents(true)));
+  t.after(() => pane.dispose());
+  const { wc } = await commit(pane, "https://fixture.invalid/explicit");
+  assert.equal(wc.muteCalls.length, 0, "an explicit page receives no host mute call");
+  wc.isDestroyed = () => true;
+  pane.setAudioMuted(true);
+  assert.equal(wc.muteCalls.length, 0, "a destroyed guest is left alone");
 });

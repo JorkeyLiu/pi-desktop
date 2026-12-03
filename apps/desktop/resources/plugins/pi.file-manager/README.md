@@ -135,3 +135,35 @@ node ../pi-file-manager-smoke-test.cjs
 ## 许可
 
 MIT。
+
+## Local revision (PI-Desktop)
+
+The copy shipped with PI-Desktop is a **locally maintained revision on top of
+upstream 0.5.2**: version `0.5.3-pi.1`, base release `0.5.2` (upstream commit
+`d36ebe9f`). Its bytes are **not** identical to any upstream release; the
+differences, the checksums, and the reproducible build are recorded in
+`UPSTREAM.md` next to this file, and the change list is the `0.5.3-pi.1` section
+of `CHANGELOG.md`. The view's React source, including its lockfile, lives in
+`views-src/`; `views/assets/index.js` is built from it.
+
+This local revision changes four things. When the host asks the view to show a
+file that then cannot be opened, the empty state offers a **Show file list**
+button in the pane itself, so the way back is not only the small toolbar toggle
+that had just collapsed the list. Host open requests resolve against the
+**project the app is showing now**, so right after a project switch they no
+longer open a same-named file of the previous project and are no longer cleared
+away by the next poll. That poll also no longer answers a pending confirmation
+on the user's behalf: a delivery of the group already on screen is a no-op, an
+explicit host-open intent survives the poll that arrives while its guard is
+open, and only a genuinely newer project replaces it. The text-file toolbar gains
+**Copy full text**, which copies the buffer the editor currently holds
+(unsaved edits included, an empty file as an empty string) and goes only through
+the host's `clipboard.writeText` — hence the manifest's `clipboard.write`,
+write-only, with nothing read back. The existing left-list convention — the host
+collapses it on an open request, a user expand is kept until the next request —
+is unchanged.
+
+The version is deliberately kept below the next stable release: if the
+marketplace publishes a newer upstream version, the host still offers it as an
+update under the strictly-newer rule. A local revision being superseded by a
+newer upstream release is expected, not a defect.

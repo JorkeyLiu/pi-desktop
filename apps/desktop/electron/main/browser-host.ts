@@ -1,5 +1,5 @@
 import type { BrowserWindow, WebContents } from "electron";
-import type { BrowserState } from "@pi-desktop/shared";
+import type { BrowserPageInfo, BrowserPagesSnapshot, BrowserState } from "@pi-desktop/shared";
 import type { BrowserPane } from "./browser-view";
 import { BrowserCdp } from "./browser-cdp";
 import { writeFileSync, mkdirSync } from "node:fs";
@@ -67,12 +67,18 @@ function asRect(value: unknown): BrowserRect | null {
 }
 
 export type BrowserHostDeps = {
-  createPane: (onState: (state: BrowserState) => void, onOpenUrl: (url: string) => void) => BrowserPane;
+  createPane: (
+    onState: (state: BrowserState) => void,
+    onOpenUrl: (url: string) => void,
+    onAudio?: (audible: boolean) => void,
+  ) => BrowserPane;
   onOpenUrl?: (url: string, sessionId?: string) => void;
   isPluginLoaded: (pluginId: string) => boolean;
   getFileRoots: (sessionId?: string) => Promise<readonly string[]>;
   getScratchDir?: (sessionId?: string) => string | null;
   onState: (state: BrowserState) => void;
+  /** Authoritative live-page inventory, replaced wholesale on every change. */
+  onPages?: (snapshot: BrowserPagesSnapshot) => void;
   onRevealView?: (sessionId: string, tabId?: string) => void;
 };
 
@@ -91,6 +97,7 @@ type BrowserRevealWaiter = {
 };
 
 type BrowserPage = {
+  /** Stable host identity; the map key and the renderer's opaque page id. */
   key: string;
   sessionId: string;
   tabId: string | null;
@@ -100,6 +107,9 @@ type BrowserPage = {
   started: boolean;
   navigationVersion: number;
   navigating: boolean;
+  muted: boolean;
+  audioPlaying: boolean;
+  createdBy: "tool" | "manual";
 };
 
 /**
@@ -160,6 +170,14 @@ export class BrowserHost {
   private hole: BrowserRect | null = null;
   private holePluginId: string | null = null;
   private lastViewport: BrowserRect | null = null;
+  /** Last published inventory, compared before emitting to avoid storms. */
+  private lastPagesJson = "";
+  /**
+   * Revision of the newest published inventory. A reader that asks later can
+   * be answered with a page set the renderer already superseded, so the
+   * snapshot carries its generation and the renderer ignores anything older.
+   */
+  private pagesRevision = 0;
 
   constructor(deps: BrowserHostDeps) { this.deps = deps; }
 
@@ -293,7 +311,7 @@ export class BrowserHost {
         return existing;
       }
       if (!create) throw this.noPageError(id);
-      const page = this.pageFor(id, tab);
+      const page = this.pageFor(id, tab, "tool");
       this.ensureDetachedViewport(page);
       return page;
     }
@@ -336,27 +354,41 @@ export class BrowserHost {
     return JSON.stringify([sessionId, tabId]);
   }
 
-  private pageFor(sessionId: string, tabId: string | null): BrowserPage {
+  private pageFor(
+    sessionId: string,
+    tabId: string | null,
+    createdBy: BrowserPage["createdBy"],
+  ): BrowserPage {
     const key = this.key(sessionId, tabId);
     const existing = this.pages.get(key);
     if (existing) return existing;
     const page: BrowserPage = {
       key, sessionId, tabId, cdp: new BrowserCdp(), state: null,
       started: false, navigationVersion: 0, navigating: false,
+      muted: createdBy === "tool", audioPlaying: false, createdBy,
       pane: this.deps.createPane(
         (state) => {
           if (this.pages.get(key) !== page) return;
           page.state = state;
           if (state.url && !page.navigating && !this.pendingTabs.has(key)) this.locations.set(key, state.url);
           if (this.active === page) this.publishCurrent();
+          this.emitPages();
         },
         (url) => {
           if (this.pages.get(key) === page) this.deps.onOpenUrl?.(url, sessionId || undefined);
+        },
+        (audible) => {
+          if (this.pages.get(key) !== page || page.audioPlaying === audible) return;
+          page.audioPlaying = audible;
+          this.emitPages();
         },
       ),
     };
     page.pane.setWindow(this.window);
     this.pages.set(key, page);
+    // Automatic pages mute before any navigateAndWait can create the guest.
+    if (page.muted) page.pane.setAudioMuted(true);
+    this.emitPages();
     return page;
   }
 
@@ -372,7 +404,7 @@ export class BrowserHost {
     const id = sessionId?.trim() || "";
     const tab = tabId ?? (this.active?.sessionId === id
       ? this.active.tabId : this.selectedTabs.get(id) ?? null);
-    const page = this.pageFor(id, tab);
+    const page = this.pageFor(id, tab, "manual");
     if (this.active === page) return false;
     this.active?.pane.setVisible(false);
     this.active = page;
@@ -432,6 +464,7 @@ export class BrowserHost {
     const version = ++page.navigationVersion;
     page.navigating = true;
     this.locations.set(page.key, target);
+    this.emitPages();
     const current = () => this.pages.get(page.key) === page && page.navigationVersion === version;
     let roots: readonly string[];
     try {
@@ -443,6 +476,7 @@ export class BrowserHost {
       page.state = { url: target, title: "", isLoading: false, canGoBack: false,
         canGoForward: false, loadError: error instanceof Error ? error.message : String(error) };
       if (this.active === page) { this.publishCurrent(); this.applyGuest(); }
+      this.emitPages();
       return null;
     }
     if (!current()) return null;
@@ -456,6 +490,7 @@ export class BrowserHost {
       page.state = { url: target, title: "", isLoading: false, canGoBack: false,
         canGoForward: false, loadError: error instanceof Error ? error.message : String(error) };
       if (this.active === page) { this.publishCurrent(); this.applyGuest(); }
+      this.emitPages();
       return null;
     }
     if (!current()) return null;
@@ -468,6 +503,7 @@ export class BrowserHost {
         canGoBack: false, canGoForward: false, loadError: "INVALID_URL" };
     }
     if (this.active === page) { this.publishCurrent(); this.applyGuest(); }
+    this.emitPages();
     return state ? { ...state, ...this.contextFor(page) } : null;
   }
 
@@ -485,6 +521,79 @@ export class BrowserHost {
     const tab = tabId ?? this.selectedTabs.get(id) ?? null;
     const page = this.pages.get(this.key(id, tab));
     return page ? this.stateOf(page) : null;
+  }
+  /**
+   * The live-page inventory. It covers every retained guest, including a tool
+   * page created without a resource tab id, and is the only source the renderer
+   * mirrors. Ordering is presentation-stable: conversation, then tab identity.
+   * `revision` is the generation of that content, so a snapshot read before a
+   * later change cannot be mistaken for the current set.
+   */
+  listPages(): BrowserPagesSnapshot {
+    return { pages: this.collectPages(), revision: this.pagesRevision };
+  }
+
+  private collectPages(): BrowserPageInfo[] {
+    const pages: BrowserPageInfo[] = [];
+    for (const page of this.pages.values()) {
+      const state = page.state;
+      pages.push({
+        pageId: page.key,
+        sessionId: page.sessionId,
+        tabId: page.tabId,
+        url: state?.url ?? this.locations.get(page.key) ?? "",
+        title: state?.title ?? "",
+        isLoading: Boolean(state?.isLoading || page.navigating),
+        ...(state?.loadError ? { loadError: state.loadError } : {}),
+        muted: page.muted,
+        audioPlaying: page.audioPlaying,
+        createdBy: page.createdBy,
+      });
+    }
+    return pages;
+  }
+
+  private emitPages(): void {
+    const pages = this.collectPages();
+    const json = JSON.stringify(pages);
+    if (json === this.lastPagesJson) return;
+    this.lastPagesJson = json;
+    this.pagesRevision += 1;
+    this.deps.onPages?.({ pages, revision: this.pagesRevision });
+  }
+
+  /** Attach the exact retained page; never create, navigate, or borrow another. */
+  viewPage(pageId: string): BrowserState | null {
+    const page = this.pages.get(pageId);
+    if (!page) throw this.unavailableError("That browser page is no longer available.");
+    if (this.active !== page) {
+      this.active?.pane.setVisible(false);
+      this.active = page;
+      this.selectedTabs.set(page.sessionId, page.tabId);
+      this.publishCurrent();
+      this.applyGuest();
+      this.emitPages();
+    }
+    return this.stateOf(page);
+  }
+
+  /** Toggle one exact page's audio; the page keeps the choice across reveal. */
+  setPageMuted(pageId: string, muted: boolean): boolean {
+    const page = this.pages.get(pageId);
+    if (!page) throw this.unavailableError("That browser page is no longer available.");
+    if (page.muted === muted) return false;
+    page.muted = muted;
+    page.pane.setAudioMuted(muted);
+    this.emitPages();
+    return true;
+  }
+
+  /** Close one exact page; returns false when the host no longer owns it. */
+  closePage(pageId: string): boolean {
+    const page = this.pages.get(pageId);
+    if (!page) return false;
+    this.closeTab(page.sessionId, page.tabId);
+    return true;
   }
 
   openExternal(sessionId?: string, tabId?: string | null): void {
@@ -570,6 +679,7 @@ export class BrowserHost {
     this.locations.delete(key);
     this.pendingTabs.delete(key);
     if (this.selectedTabs.get(sessionId) === tabId) this.selectedTabs.delete(sessionId);
+    this.emitPages();
   }
 
   closeSession(sessionId: string): void {
@@ -602,6 +712,7 @@ export class BrowserHost {
     this.active = null;
     this.hole = null;
     this.holePluginId = null;
+    this.emitPages();
   }
 
   private guestBounds(): BrowserRect | null {

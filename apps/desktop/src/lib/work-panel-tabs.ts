@@ -19,6 +19,12 @@ export type WorkPanelTab = {
   userLink?: boolean;
   /** Guest URL or workspace path for the Browser plugin view (D333). */
   location?: string;
+  /**
+   * Exact host live-page identity this browser tab presents. Set only by the
+   * user's View action, so the surface binds an existing page instead of
+   * selecting a session presentation that may already have navigated.
+   */
+  pageId?: string;
   /** Stored attachment mimeType for extension-less `attachments/<sha256>` images. */
   mimeType?: string;
   /** Optional 1-based line/column for host file tabs (chat `path:line` refs). */
@@ -242,11 +248,27 @@ export const BROWSER_PLUGIN_TAB = {
   viewId: "browser",
 } as const;
 
-export function browserPluginTab(location?: string): WorkPanelTab {
+export function browserPluginTab(
+  location?: string,
+  pageId?: string,
+  label?: string,
+): WorkPanelTab {
   const base = pluginWorkPanelTab(BROWSER_PLUGIN_TAB.pluginId, BROWSER_PLUGIN_TAB.viewId);
-  if (!location) return base;
-  const target = location.trim();
-  return { ...base, id: `${base.id}:${Date.now().toString(36)}-${++newWorkPanelTabSequence}`, location: target, label: browserTabLabel(target) };
+  const target = location?.trim() ?? "";
+  if (!target && !pageId) return base;
+  // A page-bound tab keeps one id per host page, so a second View focuses the
+  // same surface instead of stacking another tab for the same live page.
+  const id = pageId
+    ? `${base.id}:page-${pageId}`
+    : `${base.id}:${Date.now().toString(36)}-${++newWorkPanelTabSequence}`;
+  const caption = label?.trim();
+  return {
+    ...base,
+    id,
+    ...(target ? { location: target } : {}),
+    ...(pageId ? { pageId } : {}),
+    ...(target ? { label: caption || browserTabLabel(target) } : caption ? { label: caption } : {}),
+  };
 }
 
 export function browserPluginTabForReveal(
@@ -266,6 +288,49 @@ export function browserPluginTabForReveal(
 
 export function browserTabLabel(location: string): string {
   try { return new URL(location).host || location; } catch { return location.split(/[\\/]/).at(-1) || location; }
+}
+
+/**
+ * Align page-bound tabs with the pages the host still owns.
+ *
+ * Two endings look the same from a snapshot but are different decisions.
+ *
+ * A page the user closed explicitly is in `releasedPageIds`: its tab goes
+ * away, because the user asked for the page, not for a blank viewer, and a
+ * retained tab would only resurrect the identity on the next conversation
+ * switch. A page that vanished on its own — its plugin crashed, reloaded, or
+ * unloaded — is simply no longer live: the tab stays where it is and drops
+ * only the `pageId`, so the ordinary session/tab restore path shows the
+ * location again instead of binding an identity that can only fail.
+ *
+ * The returned array is the input array when nothing changed, so the caller
+ * can publish it only when it differs.
+ */
+export function reconcilePageBoundTabs(
+  tabs: WorkPanelTab[],
+  livePageIds: ReadonlySet<string>,
+  releasedPageIds: ReadonlySet<string>,
+): { tabs: WorkPanelTab[]; changed: boolean } {
+  let changed = false;
+  const next: WorkPanelTab[] = [];
+  for (const tab of tabs) {
+    if (!tab.pageId) {
+      next.push(tab);
+      continue;
+    }
+    if (releasedPageIds.has(tab.pageId)) {
+      changed = true;
+      continue;
+    }
+    if (livePageIds.has(tab.pageId)) {
+      next.push(tab);
+      continue;
+    }
+    changed = true;
+    const { pageId: _dropped, ...restored } = tab;
+    next.push(restored);
+  }
+  return changed ? { tabs: next, changed } : { tabs, changed };
 }
 
 /**

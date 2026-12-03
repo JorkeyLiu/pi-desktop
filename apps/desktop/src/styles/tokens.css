@@ -215,6 +215,12 @@
      viewport-fixed collapse toggle. One value keeps the three buttons reading
      as one group instead of a rail behind its own divider. */
   --ds-work-panel-control-gap: 4px;
+  /* One more chrome seat, left of the work-panel toggle, for the live
+     browser-pages entry. Derived from the control it reserves, so the closed
+     top bar row, the open panel header, and the fixed button cannot drift. */
+  --ds-browser-pages-seat: calc(
+    var(--ds-work-panel-toggle-size) + var(--ds-work-panel-control-gap)
+  );
   /* Preview-mode shell actions are two chrome controls (the same 28px square as
      the toggle beside them) with a 4px gap and an additional 8px buffer before
      the panel's first tab. Derived from the control it reserves room for, so the

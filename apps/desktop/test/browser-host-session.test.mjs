@@ -18,6 +18,7 @@ function harness() {
       visible: false, disposed: false,
       setWindow: () => {}, setBounds: () => {},
       setVisible(value) { this.visible = value; },
+      setAudioMuted: () => {},
       getState: () => state, getWebContents: () => null,
       invalidateNavigation: () => {},
       navigateAndWait(target, fileRoot) {

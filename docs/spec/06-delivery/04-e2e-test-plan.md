@@ -6319,6 +6319,49 @@ window; opening a normal panel afterward must still work.
 - **Milestone**: M5
 - **Status**: Partial automation: `scripts/e2e-browser-local-file-access.mjs` covers native local-file navigation and `scripts/e2e-work-panel-tabs.mjs` covers releasing the docked page for the work-panel tab menu and restoring it on close; the address-bar workflow remains manual.
 
+#### E2E-BROWSER-live-pages: Discover, view, mute, and close a background page
+
+- **Preconditions**: Isolated Electron profile and local loopback HTML fixtures
+  only (no provider account, paid API, or external site).
+- **Steps**: 1) With the work panel closed and no Browser view visible, call the
+  browser tool against a local fixture that plays `<audio autoplay loop>`.
+  2) Confirm the fixed Browser-pages entry appears beside the side-panel toggle
+  with the live count and playing cue while the panel stays closed and focus
+  stays on the conversation. 3) Open the manager, read the owning conversation,
+  and click View. 4) Mute and unmute, hide and reveal the panel, and confirm the
+  choice and the exact page survive. 5) Click Close and confirm the guest is
+  released and the audio stops. 6) View a page owned by a background
+  conversation from another conversation, then close the owning session while
+  the manager is open. 7) Start a View whose conversation switch is superseded
+  by selecting another conversation; confirm no foreign host page appears and
+  no dead binding is left. 8) Close a page whose bound tab belongs to a
+  non-visible conversation, reopen that conversation, and then simulate a plugin
+  loss for a bound page; confirm the closed page's tab is gone and the lost
+  page's tab survives through the ordinary restore path. 9) Measure the shell
+  header at two widths with the panel closed and open, at 0 pages and with one
+  audible page: the entry keeps one seat and every neighbouring control hit-tests
+  itself.
+- **Expected**: Every live page — including one created with no resource tab —
+  is listed, and is reconciled from the host's initial snapshot after a
+  renderer reload. The snapshot carries a monotonic revision, so a stale read
+  never revives a released page. Tool execution never opens or
+  activates the panel and never moves focus. Automatic pages are muted before
+  their first navigation; explicit browser tabs stay unmuted. View binds the
+  exact existing page (no new guest, no navigation), switching the conversation
+  through the normal selection path first, and an aborted switch leaves no
+  foreign page visible or bound. Mute and Close target the page identity
+  regardless of the visible conversation. Close releases the guest, drops the
+  row, and removes the tabs bound to it in every conversation's retained
+  context, so a later switch cannot resurrect a ghost view; a page lost with its
+  plugin keeps its tab and drops only the page binding. Closing the owning
+  session or window clears the row. The chrome entry occupies one reserved seat
+  and never covers Search, New Task, maximize, the side-panel toggle, or the
+  panel's `+` trigger at any width, panel state, page count, or playing cue.
+- **Specs linked**: `03-runtime/01-ipc-protocol.md` browser, `04-ux/09-interaction-patterns.md` §1.8, `07-plugins/03-plugin-api.md` browser
+- **Acceptance**: Quality
+- **Milestone**: M5
+- **Status**: Automated in `scripts/e2e-browser-background-execution.mjs` (host inventory, mute, exact view, release), `scripts/e2e-browser-live-pages-manager.mjs` (renderer entry and manager actions against a loopback fixture), `scripts/e2e-browser-page-bind-view.mjs` (real IPC binding to the exact page, close, and gone-page rejection) and `scripts/e2e-browser-pages-header-layout.mjs` (shell header seat and hit testing at measured widths).
+
 #### E2E-CHAT-html-artifacts: Open generated pages from ordinary and project conversations
 
 - **Preconditions**: Isolated Electron profile, real Host storage and loopback
@@ -11791,6 +11834,76 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: The bundle's manifest, entry page, and upstream checksum are
   unit-covered (`apps/desktop/test/bundled-plugins.test.mjs`); the plugin-side
   journey is Draft (run only in a capable environment when this surface changes)
+
+#### E2E-PLUGIN-file-view-recovers-and-copies
+
+- **Preconditions**: The bundled File Manager view is open on project A, which
+  holds a `README.md` and an empty text file. Project B holds a different file
+  with the same relative name, and a chat message references that name so it
+  resolves per project. The work panel is wide enough for the two-pane layout.
+- **Steps**:
+  1. In the app, switch the workspace to project B, then immediately click the
+     chat reference that resolves in B.
+  2. If the pane ends up without an open file (the poll replaced the request),
+     confirm the empty state offers **Show file list** and activate it from the
+     keyboard alone (Tab, then Enter or Space).
+  3. Repeat step 1 once more; confirm the requested file of the *current*
+     project opens, that the tree is not cleared a moment later, that its ancestor
+     folders are expanded, and that the left file list stays collapsed while the
+     file is open.
+  4. Edit that opened file without saving and wait longer than one poll interval
+     (about four seconds). Confirm no second confirmation appears, the buffer
+     still holds the edit, and Save writes it.
+  5. Redo step 1 with unsaved edits in project A and keep the confirmation open
+     for one poll interval before answering **Discard**. Confirm the requested
+     file of project B opens — not merely the reloaded tree — and that answering
+     **Cancel** instead leaves the view on project A's file with its buffer
+     intact.
+  6. Open the text file, type a few characters without saving, and activate
+     **Copy full text** from the toolbar. Paste into the Composer and confirm the
+     unsaved text arrives.
+  7. Open the empty text file and copy it. Confirm `Copied` appears and the
+     Composer paste yields nothing (an empty write succeeded).
+  8. Open a third text file, activate copy, and immediately click a different
+     file in the tree. Confirm no `Copied` or `Could not copy` feedback appears
+     on the newly opened file, and that the title bar names only the file it
+     belongs to.
+  9. Edit the open text file, then hold the confirmation open for one poll
+     interval before answering **Cancel**. Confirm the project does not switch,
+     the file stays open, and the unsaved edit is still in the buffer.
+  10. Force the write to fail — disable the plugin from Extensions while a copy
+     request is pending, then re-enable it. Confirm the failure text appears only
+     for the file the request was made on, and that no clipboard read, history
+     call, or background write occurred.
+- **Expected**: A host open request is resolved against the workspace the app
+  currently shows, so the open file belongs to the project that was just
+  activated and survives the next poll. The project poll and the dirty-buffer
+  guard never answer for the user: a poll that delivers the group already on
+  screen is a no-op, an explicit open request survives the poll that arrives
+  while its confirmation is open, and only a genuinely newer project replaces
+  the pending intent. The dirty-buffer guard and the folder-switch confirm still
+  ask before discarding edits, and Cancel leaves the current project and buffer
+  untouched. A pane with the collapsed file list and no open file is never a
+  silent dead end: the small toolbar toggle still exists, and **Show file list**
+  appears inside the pane exactly in that state and restores the tree, the
+  search box, and the folder switcher; it is absent while a file is open.
+  **Copy full text** copies the editor's current buffer — unsaved edits included,
+  an empty file as an empty string that still reports success — through the
+  host's `clipboard.writeText` with the manifest's `clipboard.write`; success and
+  failure are localized inline feedback, and neither can be attached to a file
+  other than the one the request was made for.
+- **Specs linked**: `07-plugins/02-plugin-manifest-schema.md` §4/§5,
+  `07-plugins/13-plugin-permissions-matrix.md` §2,
+  `04-ux/08-component-spec.md` §5.2.2, ADR 0241, ADR 0262
+- **Acceptance**: G (plugins), Security, Quality
+- **Milestone**: M6+
+- **Status**: Plugin-side behavior is unit-covered: `views-src/verify-pane.mjs`
+  (`pnpm verify:pane`) for the recovery entry, the copy source, the
+  late-result guard, and the poll/confirm ordering, and
+  `apps/desktop/test/plugin-clipboard-write.test.mjs`
+  for the bridge call, the empty string, and the permission refusal. The
+  packaged journey is Draft: it needs a real Electron profile with the plugin
+  and a real clipboard, and it is not executed in an environment without one.
 
 #### E2E-PLUGIN-file-view-switches-folder-per-project
 

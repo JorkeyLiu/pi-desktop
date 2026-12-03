@@ -22,6 +22,7 @@ import {
   nextWorkPanelFileRequestSeq,
   openBrowserPreviewTabState,
   openWorkPanelTabState,
+  reconcilePageBoundTabs,
   reorderWorkPanelTabsState,
   replaceWorkPanelTabState,
   sanitizeWorkPanelTabsState,
@@ -192,6 +193,9 @@ export type WorkPanelSliceDependencies = StoreAccess & {
   isSessionSelectionPending: (sessionId: string) => boolean;
 };
 
+/** The empty side of either invalidation: nothing live, nothing released. */
+const EMPTY_PAGE_IDS: ReadonlySet<string> = new Set();
+
 export function createWorkPanelSlice({
   get,
   set,
@@ -216,12 +220,81 @@ export function createWorkPanelSlice({
   | "openFileInWorkPanel"
   | "openUrlInWorkPanel"
   | "updateBrowserWorkPanelTab"
+  | "releasePageBoundTabs"
+  | "reconcilePageBindings"
 > {
   const nextFileRequest = (tab?: WorkPanelTab): WorkPanelContext["fileRequest"] => {
     if (!tab || tab.kind !== "file" || !tab.resource) return null;
     return createWorkPanelFileRequest(tab, nextWorkPanelFileRequestSeq());
   };
 
+  /**
+   * Algebra shared by the two invalidation entries below: every retained
+   * conversation, plus the projection on screen, is measured against the pages
+   * the host still owns.
+   *
+   * A released page is a user decision and takes its tab with it, using the
+   * ordinary close fallback so the strip never keeps a dead active id. A page
+   * that merely disappeared keeps its tab and loses only the runtime identity.
+   * File-request sequencing follows the active tab exactly as a close does.
+   *
+   * Returns `{}` when no context changed, so a snapshot cannot republish an
+   * equal state and re-render the panel.
+   */
+  const pageBindings = (
+    state: AppState,
+    livePageIds: ReadonlySet<string>,
+    releasedPageIds: ReadonlySet<string>,
+  ) => {
+    const reconcileContext = (
+      context: WorkPanelContext,
+    ): WorkPanelContext => {
+      const releasedHere = releasedPageIds.size
+        ? context.tabs
+            .filter((tab) => tab.pageId && releasedPageIds.has(tab.pageId))
+            .map((tab) => tab.id)
+        : [];
+      const base =
+        releasedHere.length > 0
+          ? closeWorkPanelTabsState(
+              { tabs: context.tabs, activeTabId: context.activeTabId },
+              releasedHere,
+            )
+          : { tabs: context.tabs, activeTabId: context.activeTabId };
+      const reconciled = reconcilePageBoundTabs(
+        base.tabs,
+        livePageIds,
+        releasedPageIds,
+      );
+      if (!reconciled.changed && base.tabs === context.tabs) return context;
+      const activeTab = reconciled.tabs.find(
+        (tab) => tab.id === base.activeTabId,
+      );
+      const fileRequest = nextFileRequest(activeTab) ?? context.fileRequest;
+      return {
+        tabs: reconciled.tabs,
+        activeTabId: base.activeTabId,
+        fileRequest,
+      };
+    };
+
+    const visible = currentWorkPanelContext(state);
+    const visibleNext = reconcileContext(visible);
+    const contexts: Record<string, WorkPanelContext> = {};
+    let changed = visibleNext !== visible;
+    for (const [sessionId, context] of Object.entries(state.workPanelContexts)) {
+      const next = reconcileContext(context);
+      if (next !== context) changed = true;
+      contexts[sessionId] = next;
+    }
+    if (!changed) return {};
+    return {
+      workPanelTabs: visibleNext.tabs,
+      activeWorkPanelTabId: visibleNext.activeTabId,
+      workPanelFileRequest: visibleNext.fileRequest,
+      workPanelContexts: contexts,
+    };
+  };
 
   return {
   openSubagentTab: (delegationId, title) => {
@@ -438,9 +511,15 @@ export function createWorkPanelSlice({
   },
   closeWorkPanelTab: (tabId) => {
     const current = get();
-    if (current.activeSessionId && current.workPanelTabs.some((tab) => tab.id === tabId && tab.resource === "pi.browser/browser")) {
-      void api.pluginViewClose("pi.browser", "browser", { sessionId: current.activeSessionId, tabId })
-        .catch((error) => get().showToast(String(error), { variant: "error" }));
+    const closing = current.activeSessionId
+      ? current.workPanelTabs.find((tab) => tab.id === tabId && tab.resource === "pi.browser/browser")
+      : undefined;
+    if (current.activeSessionId && closing) {
+      void api.pluginViewClose("pi.browser", "browser", {
+        sessionId: current.activeSessionId,
+        tabId,
+        ...(closing.pageId ? { pageId: closing.pageId } : {}),
+      }).catch((error) => get().showToast(String(error), { variant: "error" }));
     }
     set((state) => {
       const sessionId = state.activeSessionId;
@@ -486,7 +565,11 @@ export function createWorkPanelSlice({
     for (const tab of closingTabs) {
       if (tab.resource !== "pi.browser/browser") continue;
       void api
-        .pluginViewClose("pi.browser", "browser", { sessionId, tabId: tab.id })
+        .pluginViewClose("pi.browser", "browser", {
+          sessionId,
+          tabId: tab.id,
+          ...(tab.pageId ? { pageId: tab.pageId } : {}),
+        })
         .catch((error) => get().showToast(String(error), { variant: "error" }));
     }
     set((state) => {
@@ -568,6 +651,16 @@ export function createWorkPanelSlice({
       return;
     }
     get().openWorkPanelTab(browserPluginTab(url));
+  },
+  releasePageBoundTabs: (pageIds) => {
+    if (!pageIds.length) return;
+    set((state) =>
+      pageBindings(state, EMPTY_PAGE_IDS, new Set(pageIds)),
+    );
+  },
+  reconcilePageBindings: (livePageIds) => {
+    const live = new Set(livePageIds);
+    set((state) => pageBindings(state, live, EMPTY_PAGE_IDS));
   },
   };
 }

@@ -1195,6 +1195,7 @@ function LocalWorkPanel({
                     sessionId={activeSessionId ?? undefined}
                     location={activeTab.location}
                     tabId={activeTab.id}
+                    pageId={activeTab.pageId}
                     // Native WebContentsViews composite above renderer content.
                     blocked={nativeSurfaceBlocked}
                   />

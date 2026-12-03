@@ -5,6 +5,7 @@ import {
   ErrorCodes,
   type ActivationScope,
   type AppSettings,
+  type BrowserPagesSnapshot,
   type BrowserState,
   type McpServerStatus,
   type ModelBinding,
@@ -531,6 +532,13 @@ export function createPluginServices({
     pluginViews.broadcast("browser:state", state);
   };
   /**
+   * The host owns the live-page inventory. The renderer mirrors the latest
+   * snapshot; it never derives a list of its own from another source.
+   */
+  const emitBrowserPages = (snapshot: BrowserPagesSnapshot) => {
+    sendToRenderer(IPC.event.browserPages, snapshot);
+  };
+  /**
    * Tell the plugin surfaces that a host turn reached a terminal state. The
    * three surfaces are independent: a failure to reach one of them must not
    * suppress the other two, and inside each one an unreachable recipient is
@@ -574,7 +582,7 @@ export function createPluginServices({
   });
   pluginPanels.addSenderResolver((senderId) => pluginViews.pluginIdForSender(senderId));
   const browserHost = new BrowserHost({
-    createPane: (onState, onOpenUrl) => new BrowserPane(onState, onOpenUrl),
+    createPane: (onState, onOpenUrl, onAudio) => new BrowserPane(onState, onOpenUrl, onAudio),
     onOpenUrl: (url, sessionId) => {
       void (async () => {
         const settings = await getHost()?.call<AppSettings>("settings.get");
@@ -610,6 +618,7 @@ export function createPluginServices({
       return join(dataDir, "scratch", sessionId);
     },
     onState: emitBrowserState,
+    onPages: emitBrowserPages,
     onRevealView: (sessionId, tabId) =>
       sendToRenderer(IPC.event.browserPreview, { sessionId, tabId, revealOnly: true }),
   });

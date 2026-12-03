@@ -590,6 +590,27 @@ may be retained while exactly one workspace supplies the visible shell context.
 - File resources use normalized paths as identity. Browser and plugin views
   are singletons; repeated triggers preserve resource order and activate the
   existing resource.
+- Live browser pages are host state, not tab state. Every page a tool or a
+  background task opened is discoverable in the live Browser-pages manager — the
+  fixed chrome entry beside the side-panel toggle, carrying the live count and a
+  playing cue — even when no work-panel tab exists for it. Opening the manager
+  never opens the panel and never moves the guest's focus. Each row names its
+  owning conversation and offers View, Mute, and Close. Automatic
+  agent/background pages start muted before their first navigation; explicit
+  browser tabs keep the existing audio default, and the user's own mute choice
+  survives reveal and hide. View binds the exact existing host page (including
+  one created without a resource tab), switching the conversation first through
+  the ordinary selection path; it never creates a blank page and never
+  navigates the agent's page. Close releases that page, stops its audio, and
+  removes the tab bound to it in every conversation's retained context, so a
+  later switch cannot resurrect a ghost view. When a page disappears with its
+  plugin (crash, reload, unload), the bound tab is kept and only its page
+  binding is dropped, so the location survives as an ordinary tab instead of a
+  dead view. A page outlives turn completion and cancellation and stays listed
+  until the user closes it or the owning session/plugin/window disposes it. The
+  chrome entry owns one fixed seat: the topbar and the panel header reserve its
+  width, so it never covers Search, New Task, maximize, or the panel's `+`
+  trigger at any window width, panel state, page count, or playing cue.
 - Once open, the panel header is a `tablist` that scrolls horizontally while a
   tight `+` trigger stays fixed beside it. Each tab owns its active state and
   close button; the active tab is scrolled into view. Clicking `+` creates a
