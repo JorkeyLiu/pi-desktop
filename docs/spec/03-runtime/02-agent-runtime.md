@@ -767,6 +767,25 @@ the marker keeps reading as the `summary` family. The `compaction_end` mark is
 built only after the append succeeds, so a refused, oversized, or failed
 checkpoint emits no estimate.
 
+**Pricing a rewritten view.** A `task_flow` or `context_restore` view is priced
+from its own content, never from a provider usage that history recorded
+(D676). Usage inside a replayed tail measured a context this view does not
+contain: the raw rows a rebuild replaces, or, for a `context_restore`, rows
+that were sent behind the projection the undo removes. Replaying that usage
+would anchor the estimate on a projection that no longer exists — a rebuild
+would report the tokens it just dropped, an undo would price the restored
+payload at the shrunken view's cost, and the next automatic boundary would
+compact from the same stale anchor. Every replayed assistant row in those two
+families therefore reaches the model and the estimator without `usage`, so
+`beforeTokens`, `afterTokens`, the installed live context, and the next
+request's budget all read the view's actual content; the fixed system journal,
+tool declarations, and the boundary notice are charged on both sides. The
+persisted checkpoint keeps the recorded usage byte-identical, and the anchor
+is not disabled: an assistant reported after the boundary is an ordinary
+transcript row, keeps its usage, and prices the following request from the
+provider's own number exactly as before. The existing budget, threshold, and
+overflow policies are unchanged.
+
 The projection applies through this dedicated path, and the summary family's
 trusted-extension hooks — `session_before_compact` and `session_compact` — are
 not emitted for a rebuild. No provider request is issued for one.
@@ -825,7 +844,8 @@ rebuild it inverts, and the replayable tail snapshot. The detail keys are
 runtime-owned; the metadata names no older task-flow checkpoint to restore, and
 the host stays opaque to it. Like every installed checkpoint, the inverse also
 carries the common optional `details.contextUsage` estimate from the current
-projection to the restored one. The inverse is not an actual compaction, is
+projection to the restored one, priced from the restored rows' own content
+(§5.1a, D676). The inverse is not an actual compaction, is
 excluded from the ordinary compaction count, and draws no rebuild row. The whole
 projection is re-estimated before persistence and install; if it would
 immediately recompact or exceed the safe budget, the undo is refused. An

@@ -6,6 +6,7 @@ import {
   contextCompactionMark,
   type CommandShellOption,
   type ContextCompactionRecord,
+  type MessageUsage,
   type PrimaryAgentId,
   type SessionThinkingLevel,
   type TaskFlowStats,
@@ -17,6 +18,7 @@ import { admitContextUndo } from "./sidecar-rebuild-admission.js";
 import { buildSessionContext } from "./session-context.js";
 import { TASK_FLOW_SUMMARY_MARKER } from "./task-flow-projection.js";
 import { TASK_FLOW_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
+import { estimateContextTokens } from "./pi-runtime-estimates.js";
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -165,6 +167,90 @@ function userMessage(id: string, text: string): AgentMessage {
     timestamp: 4,
     id,
   } as unknown as AgentMessage;
+}
+
+/**
+ * A raw turn whose reported usage describes a context the projection drops:
+ * the provider counted the large tool payload below, so that number does not
+ * describe any rewritten view of this history.
+ */
+const LARGE_TOOL_OUTPUT = Array.from(
+  { length: 1_600 },
+  (_, index) => `log line ${index}: ${"detail ".repeat(6)}`,
+).join("\n");
+
+function reportedUsage(totalTokens: number): MessageUsage {
+  return {
+    inputTokens: totalTokens,
+    outputTokens: 0,
+    totalTokens,
+    usageOrigin: "pi",
+    costStatus: "unknown",
+  };
+}
+
+function staleAnchorHistory(totalTokens: number): UiMessage[] {
+  const createdAt = (second: number) => `2026-07-28T00:00:0${second}Z`;
+  return [
+    {
+      id: "old-user",
+      role: "user",
+      content: "older task context",
+      createdAt: createdAt(0),
+      status: "complete",
+    },
+    {
+      id: "log-result",
+      role: "tool",
+      content: "scanned the app log",
+      toolResult: { content: [{ type: "text", text: LARGE_TOOL_OUTPUT }] },
+      toolCallId: "call-log",
+      toolName: "Read",
+      toolArgs: { path: "app.log" },
+      createdAt: createdAt(1),
+      status: "complete",
+    },
+    {
+      id: "answered",
+      role: "assistant",
+      content: "short answer about the log",
+      usage: reportedUsage(totalTokens),
+      createdAt: createdAt(2),
+      status: "complete",
+    },
+    {
+      id: "recent-user",
+      role: "user",
+      content: "continue the task",
+      createdAt: createdAt(3),
+      status: "complete",
+    },
+  ];
+}
+
+function contextUsageOf(record: ContextCompactionRecord): {
+  beforeTokens: number;
+  afterTokens: number;
+} {
+  return (record.details as {
+    contextUsage: { beforeTokens: number; afterTokens: number };
+  }).contextUsage;
+}
+
+/**
+ * A long-lived session frame: the system message predates every recorded turn,
+ * exactly as a restored journal row does. A frame composed today would sit
+ * after this fixture's 2026 history and invalidate its usage on its own, which
+ * is the case a rebuilt view must not depend on.
+ */
+const SESSION_START = 1_700_000_000_000;
+
+function resumeLongSession(runtime: DesktopAgentRuntime): void {
+  for (const message of (runtime as any).agent.state.messages as AgentMessage[]) {
+    if (message.role === "system") {
+      (message as { timestamp: number }).timestamp = SESSION_START;
+    }
+  }
 }
 
 function createRuntime(
@@ -702,6 +788,62 @@ describe("DesktopAgentRuntime context undo", () => {
     await runtime.dispose();
   });
 
+  it("prices the undo inverse from restored content and drops every stale anchor", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({
+      host,
+      history: staleAnchorHistory(150_000),
+    });
+    resumeLongSession(runtime);
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    // Rebuild pricing has its own test; undo's side is the inverse below, where
+    // the rebuilt view is in force and the raw payload comes back.
+
+    // A real assistant reported after the boundary is a real anchor for the
+    // view in force: undo's "before" is the current request, not its own guess.
+    (runtime as any).appendLiveEntry("after-provider", {
+      role: "assistant",
+      api: "openai-completions",
+      provider: "local",
+      model: "local-model",
+      content: [{ type: "text", text: "fresh provider answer" }],
+      usage: {
+        input: 5_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 5_000,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop",
+      // Later than the boundary notice, which is stamped when the rebuild runs.
+      timestamp: Date.now() + 60_000,
+    } as unknown as AgentMessage);
+
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    const restore = contextUsageOf(appendedCheckpoints(host)[1]!);
+    expect(restore.beforeTokens).toBe(5_000);
+    // The inverse restores the raw payload, and its cost is content-priced:
+    // neither the historical 150k report nor the fresh request's number.
+    expect(restore.afterTokens).toBeGreaterThan(20_000);
+    expect(restore.afterTokens).toBeLessThan(40_000);
+
+    const live = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    expect(noticeIndexes(live)).toEqual([]);
+    expect(JSON.stringify(live)).toContain("log line 0");
+    expect(JSON.stringify(live)).toContain("fresh provider answer");
+    // Every replayed assistant is content-priced, including the response that
+    // was generated against the rebuilt view.
+    expect(estimateContextTokens(live).lastUsageIndex).toBeNull();
+    // Persisted raw copies keep their recorded usage untouched.
+    const persistedUsages = (appendedCheckpoints(host)[1]!.retainedTail as AgentMessage[])
+      .map((message) => (message as { usage?: { totalTokens?: number } }).usage?.totalTokens)
+      .filter((total): total is number => typeof total === "number" && total > 0);
+    expect(persistedUsages).toEqual(expect.arrayContaining([150_000, 5_000]));
+    await runtime.dispose();
+  });
   it("removes the rebuild boundary notice with the undo", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });

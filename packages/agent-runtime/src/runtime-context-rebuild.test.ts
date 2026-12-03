@@ -7,6 +7,8 @@ import {
 import {
   type CommandShellOption,
   type ContextCompactionRecord,
+  contextCompactionMark,
+  type MessageUsage,
   type PrimaryAgentId,
   type SessionThinkingLevel,
   type UiMessage,
@@ -15,6 +17,7 @@ import { DesktopAgentRuntime } from "./runtime.js";
 import type { PluginToolDef, RuntimeProviderConfig } from "./runtime.js";
 import { admitTaskFlowRebuild } from "./sidecar-rebuild-admission.js";
 import { buildSessionContext } from "./session-context.js";
+import { estimateContextTokens } from "./pi-runtime-estimates.js";
 import {
   TASK_FLOW_IMAGE_OMISSION_MARKER,
   TASK_FLOW_RETAINED_TAIL_SHAPE,
@@ -131,6 +134,90 @@ function plainCheckpoint(): ContextCompactionRecord {
     modelId: "local-model",
     createdAt: "2026-07-28T00:00:02Z",
   };
+}
+
+/**
+ * A raw turn whose reported usage describes a context the projection drops:
+ * the provider counted the large tool payload below, so that number does not
+ * describe any rewritten view of this history.
+ */
+const LARGE_TOOL_OUTPUT = Array.from(
+  { length: 1_600 },
+  (_, index) => `log line ${index}: ${"detail ".repeat(6)}`,
+).join("\n");
+
+function reportedUsage(totalTokens: number): MessageUsage {
+  return {
+    inputTokens: totalTokens,
+    outputTokens: 0,
+    totalTokens,
+    usageOrigin: "pi",
+    costStatus: "unknown",
+  };
+}
+
+function staleAnchorHistory(totalTokens: number): UiMessage[] {
+  const createdAt = (second: number) => `2026-07-28T00:00:0${second}Z`;
+  return [
+    {
+      id: "old-user",
+      role: "user",
+      content: "older task context",
+      createdAt: createdAt(0),
+      status: "complete",
+    },
+    {
+      id: "log-result",
+      role: "tool",
+      content: "scanned the app log",
+      toolResult: { content: [{ type: "text", text: LARGE_TOOL_OUTPUT }] },
+      toolCallId: "call-log",
+      toolName: "Read",
+      toolArgs: { path: "app.log" },
+      createdAt: createdAt(1),
+      status: "complete",
+    },
+    {
+      id: "answered",
+      role: "assistant",
+      content: "short answer about the log",
+      usage: reportedUsage(totalTokens),
+      createdAt: createdAt(2),
+      status: "complete",
+    },
+    {
+      id: "recent-user",
+      role: "user",
+      content: "continue the task",
+      createdAt: createdAt(3),
+      status: "complete",
+    },
+  ];
+}
+
+function contextUsageOf(record: ContextCompactionRecord): {
+  beforeTokens: number;
+  afterTokens: number;
+} {
+  return (record.details as {
+    contextUsage: { beforeTokens: number; afterTokens: number };
+  }).contextUsage;
+}
+
+/**
+ * A long-lived session frame: the system message predates every recorded turn,
+ * exactly as a restored journal row does. A frame composed today would sit
+ * after this fixture's 2026 history and invalidate its usage on its own, which
+ * is the case a rebuilt view must not depend on.
+ */
+const SESSION_START = 1_700_000_000_000;
+
+function resumeLongSession(runtime: DesktopAgentRuntime): void {
+  for (const message of (runtime as any).agent.state.messages as AgentMessage[]) {
+    if (message.role === "system") {
+      (message as { timestamp: number }).timestamp = SESSION_START;
+    }
+  }
 }
 
 function eventsOf(onEvent: ReturnType<typeof vi.fn>) {
@@ -608,6 +695,180 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     await runtime.dispose();
   });
 
+  it("prices a rebuilt view from its own content, not the usage of history it drops", async () => {
+    for (const reported of [150_000, 100]) {
+      const host = { call: vi.fn().mockResolvedValue(undefined) };
+      const runtime = createRuntime({
+        host,
+        history: staleAnchorHistory(reported),
+      });
+      resumeLongSession(runtime);
+
+      expect(await runtime.rebuildContext()).toBe(true);
+
+      const checkpoint = appendedCheckpoints(host)[0]!;
+      const usage = contextUsageOf(checkpoint);
+      // The panel reads this mark, so the displayed pair is the measured one.
+      expect(contextCompactionMark(checkpoint).contextUsage).toEqual(usage);
+
+      const live = (runtime as any).liveSessionContext()
+        .messages as AgentMessage[];
+      expect(noticeIndexes(live)).toHaveLength(1);
+      // The next request is priced from this same content: the budget the
+      // automatic boundary reads is the candidate number, never the old anchor.
+      const liveBudget = (runtime as any).contextBudget(live) as {
+        tokens: number;
+      };
+      expect(liveBudget.tokens).toBe(usage.afterTokens);
+      // The projection drops a ~90k-character tool payload; that payload is
+      // the real saving, and it is what both readings must describe.
+      expect(usage.beforeTokens).toBeGreaterThan(20_000);
+      expect(usage.afterTokens).toBeLessThan(6_000);
+      expect(usage.beforeTokens - usage.afterTokens).toBeGreaterThan(18_000);
+      expect(usage.beforeTokens).toBeGreaterThan(usage.afterTokens);
+      if (reported === 150_000) {
+        // An inflated historical report may not carry the boundary up...
+        expect(usage.beforeTokens).toBeLessThan(reported);
+        expect(usage.afterTokens).toBeLessThan(reported);
+      } else {
+        // ...and a deflated one may not hide what the boundary really costs.
+        expect(usage.beforeTokens).toBeGreaterThan(reported * 100);
+        expect(usage.afterTokens).toBeGreaterThan(reported * 10);
+      }
+
+      // The rewritten copy has no anchor at all; the persisted projection keeps
+      // the historical usage untouched.
+      expect(estimateContextTokens(live).lastUsageIndex).toBeNull();
+      const persisted = (checkpoint.retainedTail as AgentMessage[]).find(
+        (message) =>
+          message.role === "assistant" &&
+          (message as { usage?: { totalTokens?: number } }).usage
+            ?.totalTokens === reported,
+      );
+      expect(persisted).toBeDefined();
+      await runtime.dispose();
+    }
+  });
+
+  it("keeps one total saving per rebuild and re-anchors on usage reported after the boundary", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({
+      host,
+      history: staleAnchorHistory(150_000),
+    });
+    resumeLongSession(runtime);
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const first = contextUsageOf(appendedCheckpoints(host)[0]!);
+    expect(await runtime.rebuildContext()).toBe(true);
+    // Rebuilding the same conversation is the same total win, never the delta
+    // of the projection already installed.
+    expect(contextUsageOf(appendedCheckpoints(host)[1]!)).toEqual(first);
+
+    // A real assistant reported after the boundary is a real anchor again: the
+    // rewrite's own history is still content-priced, and this request's provider
+    // number is what the next budget is built from.
+    (runtime as any).appendLiveEntry("after-provider", {
+      role: "assistant",
+      api: "openai-completions",
+      provider: "local",
+      model: "local-model",
+      content: [{ type: "text", text: "fresh provider answer" }],
+      usage: {
+        input: 30_000,
+        output: 200,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 30_200,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop",
+      // Later than the boundary notice, which is stamped when the rebuild runs.
+      timestamp: Date.now() + 60_000,
+    } as unknown as AgentMessage);
+
+    const live = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    const freshIndex = live.findIndex((message) =>
+      JSON.stringify(message).includes("fresh provider answer"),
+    );
+    expect(live[freshIndex]!.role).toBe("assistant");
+    expect(
+      (live[freshIndex] as { usage?: { totalTokens?: number } }).usage
+        ?.totalTokens,
+    ).toBe(30_200);
+    const estimate = estimateContextTokens(live);
+    expect(estimate.lastUsageIndex).toBe(freshIndex);
+    expect(estimate.usageTokens).toBe(30_200);
+    // The stale historical report is still not an anchor.
+    const historical = live.find((message) =>
+      JSON.stringify(message).includes("short answer about the log"),
+    );
+    expect((historical as { usage?: unknown } | undefined)?.usage).toBeUndefined();
+    const budget = (runtime as any).contextBudget(live) as { tokens: number };
+    expect(budget.tokens).toBeGreaterThan(30_000);
+    expect(budget.tokens).toBeLessThan(33_000);
+    await runtime.dispose();
+  });
+
+  it("replays a durable rebuild without its historical usage anchor", async () => {
+    const retainedTail: AgentMessage[] = [
+      {
+        role: "user",
+        content: [{ type: "text", text: "older task context" }],
+        timestamp: 1,
+      },
+      {
+        role: "assistant",
+        api: "openai-completions",
+        provider: "local",
+        model: "local-model",
+        content: [{ type: "text", text: "short answer about the log" }],
+        usage: {
+          input: 150_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 150_000,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        timestamp: 2,
+      } as unknown as AgentMessage,
+      {
+        role: "user",
+        content: [{ type: "text", text: TASK_FLOW_BOUNDARY_NOTICE }],
+        timestamp: 3,
+      } as AgentMessage,
+    ];
+    const compaction: ContextCompactionRecord = {
+      id: "checkpoint-1",
+      summary: TASK_FLOW_SUMMARY_MARKER,
+      throughMessageId: "recent-user",
+      tokensBefore: 120,
+      retainedTail,
+      details: {
+        strategy: "task_flow",
+        retainedTailShape: TASK_FLOW_RETAINED_TAIL_SHAPE,
+        retainedTailMode: "completed_turn",
+      },
+      providerId: "local",
+      modelId: "local-model",
+      createdAt: "2026-07-28T00:00:02Z",
+    };
+    const runtime = createRuntime({ compaction, compactions: [compaction] });
+
+    const messages = buildSessionContext(
+      (runtime as any).entriesWithCompaction(),
+    ).messages;
+    // The rebuilt history is replayed as content only; the usage it recorded
+    // described the raw context, not this projection.
+    const assistant = messages.find((message) => message.role === "assistant");
+    expect((assistant as { usage?: unknown } | undefined)?.usage).toBeUndefined();
+    expect(estimateContextTokens(messages).lastUsageIndex).toBeNull();
+    expect(noticeIndexes(messages)).toHaveLength(1);
+    await runtime.dispose();
+  });
   it("drops historical image bytes, keeps the full tail, and restores images on undo", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const imageHistory: UiMessage[] = [

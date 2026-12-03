@@ -21329,7 +21329,14 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   against the projection already installed. A rebuild with no new rows records
   the same figure again, and an undo keeps its restore measurement. Neither
   number is provider-billed usage or a message count. An oversized, refused, or
-  failed append installs no checkpoint and emits no metric. A plugin registered
+  failed append installs no checkpoint and emits no metric. A task-flow
+  projection or a `context_restore` view is priced from its own content: no
+  provider usage replayed inside those tails anchors either number, the
+  installed context, or the next request's budget, while an ordinary assistant
+  reported after the boundary keeps its usage and re-anchors the leading
+  figures exactly as above. The fixture seeds no provider usage inside the
+  replayed range, so that rule rests on the focused runtime suite
+  (`runtime-context-rebuild.test.ts`, `runtime-context-undo.test.ts`). A plugin registered
   for `session_before_compact` and `session_compact` is not called by a rebuild.
   The next request after each rebuild carries the latest actual compaction prefix
   (the `summary` / `fresh_window` / fallback checkpoint) plus every raw row

@@ -105,6 +105,31 @@ limits.
 Decision 10 and the existing `new_context`, automatic threshold, budget, and
 storage contracts are otherwise unchanged.
 
+### Amendment: rewritten views are priced from their content (D676, 2026-12-01)
+
+This amendment narrows D675's measurement source to what the installed view
+actually contains.
+
+A `task_flow` or `context_restore` checkpoint is replayed as content. Every
+assistant row inside its `retainedTail` reaches the model context, the
+`contextUsage` measurement, and the next request's budget without the provider
+`usage` it recorded, because that number described a context this view does not
+contain: the raw rows a rebuild drops, or rows that were sent behind the
+projection an undo removes. Anchoring on it reported the tokens the rebuild had
+just removed (an estimated jump instead of a saving), priced a restored payload
+at the shrunken view's cost, and let the next automatic boundary compact from
+the same stale anchor.
+
+The rule applies when the projection is replayed, not when it is stored: the
+persisted `retainedTail` keeps its recorded usage byte-identical, the visible
+transcript is never touched, and ordinary rows after the boundary are unaffected.
+Provider usage is therefore not disabled — an assistant reported after the
+boundary keeps its usage and re-anchors the following request from the provider's
+own number, exactly as a normal continuation does. System prompt, system
+journal, declared tools, and the boundary notice are charged identically on both
+sides of the comparison, and Decision 4's budget, threshold, and overflow policy
+is unchanged.
+
 ## Context
 
 The shipped context path has one projection: a checkpoint that carries a

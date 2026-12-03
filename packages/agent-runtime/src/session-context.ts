@@ -41,6 +41,30 @@ function isContextMessage(message: AgentMessage): boolean {
   );
 }
 
+/**
+ * A rebuilt or restored view is priced from its own content.
+ *
+ * Provider usage recorded inside a task-flow projection measured the raw
+ * context that projection replaced, and the raw rows an undo replays were sent
+ * behind that projection's frame. Neither number describes the view being
+ * installed, so replaying them would anchor the estimate on a context that no
+ * longer exists (a rebuild reports the tokens it just removed, an undo prices
+ * the restored payload at the shrunken view's cost) and the next automatic
+ * boundary would compact from the same stale anchor. Rows recorded after the
+ * boundary are ordinary entries, keep their usage, and re-anchor the estimate
+ * as before; the persisted projection keeps its recorded usage untouched.
+ */
+export function withoutProviderUsage(messages: AgentMessage[]): AgentMessage[] {
+  return messages.map((message) => {
+    if (message.role !== "assistant" || message.usage === undefined) {
+      return message;
+    }
+    const replayed = { ...message } as AgentMessage & { usage?: unknown };
+    delete replayed.usage;
+    return replayed;
+  });
+}
+
 export function buildContextEntries(pathEntries: readonly Entry[]): Entry[] {
   for (let index = pathEntries.length - 1; index >= 0; index--) {
     const entry = pathEntries[index];
@@ -78,10 +102,12 @@ export function sessionEntryToContextMessages(
           ...(hasSystemJournal && typeof systemMessageJson === "string"
             ? [readSystemMessage(systemMessageJson)]
             : []),
-          ...entry.retainedTail.filter(
-            (message) =>
-              isContextMessage(message) &&
-              !(message.role === "system" && hasSystemJournal),
+          ...withoutProviderUsage(
+            entry.retainedTail.filter(
+              (message) =>
+                isContextMessage(message) &&
+                !(message.role === "system" && hasSystemJournal),
+            ),
           ),
         ];
       }
