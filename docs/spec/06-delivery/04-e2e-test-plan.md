@@ -9794,12 +9794,25 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   message. 3) Immediately after `agent_end`, inspect the transcript file, the
   `messages` rows, and the archived revision payload. 4) Reload the session.
   5) Page the root bubble back to revision 1 and forward again.
+  6) Repeat the regenerate with a bounded transcript view whose visible rows
+  end in a recent user turn and the finished assistant answer, the original
+  root outside that window, and observe the transcript immediately after the
+  archive update; then page the root into view and inspect its version metadata.
+  7) Repeat with the root already visible and with the session in a retained,
+  non-active pane.
 - **Expected**: The final assistant message is present in the transcript file,
   in the index, and as the last message of the archived branch. Every message of
   the turn keeps its owning `turn_id`. The root carries `revisionCount = 2` and
   `activeRevision = 2`, reload shows the complete turn, and paging restores each
   branch whole. No `session.replaceMessages` call is made on the
   turn-completion path.
+  With a bounded window, the finished assistant remains the last row and the
+  absent root is not appended by the late archive; the loaded root version
+  information still updates in place when that row is visible. A visible root
+  keeps its body, timestamp, status, and order while its revision fields change;
+  a retained background view receives the same update without changing the
+  active session or the running state. The archive emits a typed metadata event
+  instead of a synthetic `message_end`.
 - **Specs linked**: `03-runtime/04-data-storage.md` §4.9/§7,
   `03-runtime/06-host-rpc-protocol.md` §4, ADR 0041, ADR 0060
 - **Acceptance**: C (conversation), F (persistence), H (diagnostics), Quality
@@ -9809,7 +9822,10 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   with a message appended after the read and asserts the transcript, the
   archived payload, and the index `(seq, turn_id)` rows;
   `replace_messages_preserves_owning_turn_ids` covers the remaining rewrite
-  callers. UI paging remains manual.
+  callers.
+  The bounded-window event-to-renderer path is covered by
+  `apps/desktop/test/message-revision-update.test.mjs`; UI paging remains
+  manual.
 
 #### E2E-246: Retrying a large session truncates without a whole-transcript RPC
 

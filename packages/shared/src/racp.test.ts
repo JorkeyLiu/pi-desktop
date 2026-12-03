@@ -202,6 +202,10 @@ describe("event envelopes", () => {
     expect(racpKindForAgentEvent("user_message_persisted")).toEqual({
       kind: "item.completed", durable: true, itemType: "message",
     });
+    expect(LOCAL_AGENT_EVENT_TYPES).toContain("message_revision_updated");
+    expect(racpKindForAgentEvent("message_revision_updated")).toEqual({
+      kind: "item.completed", durable: true, itemType: "message",
+    });
   });
 
   it("round-trips the SSE cursor form", () => {

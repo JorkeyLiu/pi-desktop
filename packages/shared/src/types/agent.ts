@@ -329,6 +329,19 @@ export type AgentEvent =
     }
   | { type: "message_end"; message: UiMessage; precedingAssistant?: UiMessage; replacesMessageId?: string }
   | { type: "user_message_persisted"; optimisticMessageId: string; message: UiMessage }
+  /**
+   * Metadata-only update after a regenerate branch archive. The host stamps the
+   * root message with its revision family and current revision; the renderer
+   * patches an already visible row in place. It never carries a body, never
+   * appends a row, and never changes message_end semantics.
+   */
+  | {
+      type: "message_revision_updated";
+      messageId: string;
+      revisionRootId: string;
+      revisionCount: number;
+      activeRevision: number;
+    }
   | { type: "tool_start"; toolCallId: string; toolName: string; args: unknown }
   /**
    * A transient, non-persisted report of one call's preparation: the model has

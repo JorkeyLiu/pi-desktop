@@ -309,6 +309,16 @@ export class AgentHost {
         this.emit(state, mapping.kind, { itemType: "message", itemId: event.message.id, event }, meta2);
         return;
       }
+      case "message_revision_updated": {
+        // A late archive stamp updates an existing message row; it must not
+        // open a new item or change the turn's running state.
+        this.emit(state, mapping.kind, {
+          itemType: "message",
+          itemId: event.messageId,
+          event,
+        }, meta2);
+        return;
+      }
       case "message_end":
       case "tool_end":
       case "compaction_end": {

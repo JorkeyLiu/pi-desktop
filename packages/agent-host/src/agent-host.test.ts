@@ -191,6 +191,27 @@ describe("AgentHost ingest", () => {
     expect(host.getTurn("rt_1").status).toBe("running");
   });
 
+  it("forwards a late archive revision stamp without opening or closing an item", async () => {
+    const { host, received } = build();
+    host.ingest(envelope("s1", "rt_1", { type: "agent_start" }));
+    host.ingest(envelope("s1", "rt_1", {
+      type: "message_start", message: message("root", "prompt", "streaming"),
+    }));
+    const stamp: AgentEvent = {
+      type: "message_revision_updated",
+      messageId: "root",
+      revisionRootId: "family",
+      revisionCount: 2,
+      activeRevision: 2,
+    };
+    host.ingest(envelope("s1", "rt_1", stamp));
+    expect(received.filter((event) => event.kind === "item.completed")).toMatchObject([
+      { sessionId: "s1", turnId: "rt_1", payload: { itemType: "message", itemId: "root", event: stamp } },
+    ]);
+    expect((await host.snapshot("s1")).activeItems.map((item) => item.id)).toEqual(["root"]);
+    expect(host.getTurn("rt_1").status).toBe("running");
+  });
+
   it("maps a full turn to durable and ephemeral RACP events", () => {
     const { host, received } = build();
     host.ingest(envelope("s1", "rt_1", { type: "agent_start" }));

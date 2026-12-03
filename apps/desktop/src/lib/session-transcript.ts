@@ -112,6 +112,47 @@ export function projectMessageEnd(
     : upsertLiveSessionMessage(next, event.message);
 }
 
+/**
+ * Apply a late regenerate-archive metadata update to a row already on screen.
+ *
+ * The archived root is a historical body and may use an id from before a
+ * rewrite, so this projection only patches the host's revision stamp. It
+ * appends nothing, replaces no content, and leaves order, status, and stream
+ * state alone. Only a unique user row in the same revision family can stand in
+ * for a rewritten id; an ambiguous or absent match is a no-op.
+ */
+export function projectMessageRevisionUpdated(
+  messages: UiMessage[],
+  event: Extract<AgentEvent, { type: "message_revision_updated" }>,
+): UiMessage[] {
+  let index = messages.findIndex(
+    (message) => message.id === event.messageId && message.role === "user",
+  );
+  if (index < 0) {
+    const family = messages.flatMap((message, position) =>
+      message.role === "user" && message.revisionRootId === event.revisionRootId
+        ? [position]
+        : [],
+    );
+    if (family.length !== 1) return messages;
+    [index] = family;
+  }
+  const existing = messages[index];
+  if (
+    existing.revisionRootId === event.revisionRootId &&
+    existing.revisionCount === event.revisionCount &&
+    existing.activeRevision === event.activeRevision
+  ) return messages;
+  const next = messages.slice();
+  next[index] = {
+    ...existing,
+    revisionRootId: event.revisionRootId,
+    revisionCount: event.revisionCount,
+    activeRevision: event.activeRevision,
+  };
+  return registerSessionMessageReplacement(messages, next, index);
+}
+
  // A tool row's transcript position is fixed at its first announcement.
  //
  // A call is announced once (tool_prepare, or its first tool_start /

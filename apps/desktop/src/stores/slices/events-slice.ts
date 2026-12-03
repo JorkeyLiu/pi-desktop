@@ -6,6 +6,7 @@ import {
   clearLivePreparedTools,
   dedupeSessionMessages,
   projectMessageEnd,
+  projectMessageRevisionUpdated,
   reconcilePersistedUserMessage,
   upsertLiveSessionMessage,
 } from "../../lib/session-transcript";
@@ -213,6 +214,33 @@ export function createEventsSlice({
             ? { ...state.retainedTranscripts, [sessionId]: reconcile(state.retainedTranscripts[sessionId]) }
             : state.retainedTranscripts,
         }));
+        return;
+      }
+      if (event.type === "message_revision_updated") {
+        // Metadata-only archive stamp: patch every view that already holds the
+        // row. An absent row stays absent; this event is not a live message, a
+        // turn boundary, or a reason to claim transcript ownership.
+        const sessionId = envelope.sessionId;
+        const patch = (messages: UiMessage[]) =>
+          projectMessageRevisionUpdated(messages, event);
+        const cached = runtime.sessionTranscriptCache.get(sessionId);
+        if (cached) {
+          const nextCached = patch(cached);
+          if (nextCached !== cached) runtime.cacheSessionTranscript(sessionId, nextCached);
+        }
+        set((state) => {
+          const active = state.activeSessionId === sessionId;
+          const retained = state.retainedTranscripts[sessionId];
+          const nextActive = active ? patch(state.messages) : state.messages;
+          const nextRetained = retained ? patch(retained) : retained;
+          if (nextActive === state.messages && nextRetained === retained) return state;
+          return {
+            ...(nextActive === state.messages ? {} : { messages: nextActive }),
+            ...(nextRetained === retained ? {} : {
+              retainedTranscripts: { ...state.retainedTranscripts, [sessionId]: nextRetained },
+            }),
+          };
+        });
         return;
       }
       if (event.type === "message_end" && event.replacesMessageId) {

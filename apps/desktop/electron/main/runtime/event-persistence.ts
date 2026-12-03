@@ -189,10 +189,26 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
         }>("session.saveActiveRevision", { sessionId: envelope.sessionId });
         const root = saved.saved?.root;
         if (!root) return;
+        // The archived root is a full historical message, and the visible
+        // transcript may be a bounded page with a rewritten id. Publishing it
+        // as message_end would append that old body after the finished answer.
+        // Only the host's stamped revision fields are new information here.
+        if (
+          typeof root.id !== "string" ||
+          typeof root.revisionRootId !== "string" ||
+          !Number.isInteger(root.revisionCount) ||
+          !Number.isInteger(root.activeRevision)
+        ) return;
         emitAgentEvent({
           sessionId: envelope.sessionId,
           ts: Date.now(),
-          event: { type: "message_end", message: root },
+          event: {
+            type: "message_revision_updated",
+            messageId: root.id,
+            revisionRootId: root.revisionRootId,
+            revisionCount: root.revisionCount,
+            activeRevision: root.activeRevision,
+          },
         } satisfies AgentEventEnvelope);
       } catch (error) {
         logger.app("persistence", "warn", "save active regenerate branch failed", {

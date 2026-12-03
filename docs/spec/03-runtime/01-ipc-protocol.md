@@ -803,6 +803,8 @@ type AgentEvent =
      deltaText?: string; deltaThinking?: string;
      stream?: "delta"; resetText?: boolean; resetThinking?: boolean }
  | { type: "message_end"; message: UiMessage; replacesMessageId?: string }
+ | { type: "message_revision_updated"; messageId: string; revisionRootId: string;
+     revisionCount: number; activeRevision: number }
  | { type: "tool_start"; toolCallId: string; toolName: string; args: unknown }
  | { type: "tool_prepare"; toolCallId: string; toolName: string;
      taskTitle?: string; ready?: boolean }
@@ -853,6 +855,16 @@ frames on the same ~16ms interval and flushes immediately before tool,
 terminal, abort, error, and retry events.
 `message_start` and `message_end` still carry a full `UiMessage`. Snapshot
 replacements omit `stream`. These fields are additive in protocol v11 (D412).
+
+`message_revision_updated` is the metadata-only archive event published after a
+regenerate branch is saved. It carries the stamped message id, stable revision
+family key, revision count, and active revision, but no message body. The
+renderer patches only that revision stamp on an already visible user row —
+including a rewritten id matched by its unique revision family — and preserves
+the row's content, timestamp, status, and position. If the row is absent from a
+bounded page, nothing is appended; the event also does not create live-tail
+provenance, settle a turn, or change ordinary `message_end` semantics. Active,
+retained, and cached views receive the same update.
 
 `UiMessage.thinkingStatus` is a transient, renderer-only projection of the
 assistant message's thinking generation phase: `streaming` while the model is
