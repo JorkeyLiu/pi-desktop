@@ -226,15 +226,18 @@ test("Mute and Close target explicit identity regardless of the visible session"
 
 const render = (element) => renderToStaticMarkup(createElement(I18nextProvider, { i18n }, element));
 
-test("the always-available toolbar button carries the live count and playing cue", () => {
+test("the always-available toolbar button keeps the live count in its tooltip and the playing cue", () => {
   seedStore();
   seedState({ browserPages: [toolPage, manualPage] });
   const markup = render(createElement(BrowserPagesToolbarButton));
   assert.match(markup, /data-testid="browser-pages-toggle"/, "the shell entry is globally discoverable");
-  assert.match(markup, />2</, "the live page count is visible");
+  assert.match(markup, /aria-label="Browser pages · 2 live pages · playing"/, "the live count stays in the tooltip and accessible name");
+  assert.doesNotMatch(markup, /app-browser-pages-toggle-count/, "no numeric badge is painted on the icon");
   assert.match(markup, /playing/);
   seedState({ browserPages: [] });
-  assert.doesNotMatch(render(createElement(BrowserPagesToolbarButton)), />1</);
+  const emptyMarkup = render(createElement(BrowserPagesToolbarButton));
+  assert.doesNotMatch(emptyMarkup, /app-browser-pages-toggle-count/);
+  assert.doesNotMatch(emptyMarkup, /1 live page/);
 });
 
 test("the manager lists owning conversations and offers View, Mute, Close", () => {

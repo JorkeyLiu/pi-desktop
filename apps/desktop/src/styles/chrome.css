@@ -764,8 +764,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  /* Exactly one seat whatever the live count or audio state, so the badge and
-     playing dot can never widen the button over its neighbours. */
+  /* Exactly one seat whatever the live count or audio state, so the playing
+     dot can never widen the button over its neighbours. */
   width: var(--ds-work-panel-toggle-size);
   height: var(--ds-work-panel-toggle-size);
   padding: 0;
@@ -789,22 +789,6 @@
 
 .app-browser-pages-toggle-icon {
   display: inline-flex;
-}
-
-.app-browser-pages-toggle-count {
-  position: absolute;
-  top: 3px;
-  right: 3px;
-  min-width: 9px;
-  padding: 0 2px;
-  border-radius: var(--radius-full);
-  background: var(--ds-tile);
-  color: var(--ds-text-primary);
-  font-size: var(--text-3xs);
-  font-weight: var(--font-weight-semibold);
-  line-height: var(--leading-none);
-  text-align: center;
-  pointer-events: none;
 }
 
 /* The audible cue lives in the button's accessible name; the dot is the

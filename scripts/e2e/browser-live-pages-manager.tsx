@@ -180,7 +180,7 @@ Object.assign(globalThis, {
     composer.focus();
     check(document.activeElement === composer, "composer starts focused");
     useAppStore.getState().setBrowserPages(snapshot);
-    await settle(() => dialogOf() === null && !!document.querySelector(".app-browser-pages-toggle-count"), "count");
+    await settle(() => dialogOf() === null && document.querySelector('[data-testid="browser-pages-toggle"]')?.getAttribute("aria-label")?.includes("2 live pages") === true, "count in accessible name");
     const stateAfterPush = useAppStore.getState();
     check(stateAfterPush.workPanelOpen === false, "a live page never opens the work panel");
     check(stateAfterPush.workPanelTabs.length === 0, "a live page never creates a work-panel tab");
@@ -190,7 +190,7 @@ Object.assign(globalThis, {
     // 2. The shell entry is reachable without the panel and shows count and playing cue.
     const toggle = document.querySelector<HTMLElement>('[data-testid="browser-pages-toggle"]');
     check(!!toggle, "the management entry is in the shell");
-    check(toggle.textContent?.includes("2") === true, "the live count is visible");
+    check(toggle.getAttribute("aria-label")?.includes("2 live pages") === true, "the live count stays in the accessible name");
     check(toggle.querySelector(".app-browser-pages-toggle-audio") !== null, "a playing page is cued");
     toggle.click();
     await settle(() => dialogOf() !== null, "manager opens");

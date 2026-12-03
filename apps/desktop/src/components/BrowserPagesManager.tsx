@@ -22,8 +22,8 @@ export function BrowserPagesToolbarButton() {
   const managerOpen = useAppStore((state) => state.browserManagerOpen);
   const openManager = useAppStore((state) => state.openBrowserManager);
   const audioActive = pages.some((page) => page.audioPlaying);
-  // The seat is one 28px square whatever is playing, so the count and the
-  // audio cue are drawn inside it and stay in the accessible name instead of
+  // The seat is one 28px square whatever is playing, so the playing dot is
+  // drawn inside it and the live count stays in the accessible name instead of
   // widening the button into its neighbours.
   const label = [
     t("nav.browserPages"),
@@ -46,11 +46,6 @@ export function BrowserPagesToolbarButton() {
       <span className="app-browser-pages-toggle-icon" aria-hidden>
         <IconBrowser size={15} />
       </span>
-      {pages.length > 0 ? (
-        <span className="app-browser-pages-toggle-count" aria-hidden>
-          {pages.length}
-        </span>
-      ) : null}
       {audioActive ? (
         <span className="app-browser-pages-toggle-audio" aria-hidden />
       ) : null}
