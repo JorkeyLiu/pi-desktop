@@ -1582,6 +1582,28 @@ Project drag/drop follows these patterns:
   outside the project has no relative path to copy and says so. The OS default
   application is no longer what this click does, though that action stays
   reachable from the file view's own context menu.
+- Pasting canonical reference text is the inverse of that display parse: a
+  plain-text paste is scanned with the transcript's own bounded `@` grammar, and
+  a token that is exactly the canonical `@path` / `@"path with spaces"` spelling
+  the send path writes becomes an inline chip in the text's own order. Only a
+  path the host confirms through `pi-desktop/fs/resolveRef` becomes a chip, so an
+  arbitrary mention, an email-like `user@example.com`, an unresolvable or
+  missing path, a positioned `@path:line`, and a bare path stay exactly the
+  characters that were pasted. A repeated path becomes a chip in each place it
+  appears, and the text around the chips keeps its whitespace, newlines, order,
+  and punctuation exactly as pasted: the paste never invents a separator beside
+  a chip, so a path followed directly by a comma or a CJK character keeps that
+  character where it was. The chip stays a text reference — nothing is read,
+  re-resolved into another file, or staged as an attachment — and the outgoing
+  and persisted text keeps the existing canonical serialization, which separates
+  a reference from a following non-whitespace character the same way a sent
+  message already does. One paste asks the host about at most 32 distinct paths;
+  references beyond that bound stay text. Structured composer clipboard data
+  keeps priority. A paste still waiting for its host answer owns the draft it
+  started in: further input is blocked for that wait instead of racing it, a
+  session switch leaves the newly shown draft untouched, and the reference
+  appears in the original draft when the user returns to it, beside the chips
+  that draft already held and with their metadata unchanged.
 - In the host `file:` tab, a conversation MP4 that cannot be previewed because
   it is binary or exceeds the text preview limit offers **Open with default
   application**. This applies to named `.mp4` files and extensionless

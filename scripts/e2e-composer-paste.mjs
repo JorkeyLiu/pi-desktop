@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,16 @@ const { build } = require("esbuild");
 const { electronBinary } = resolveElectronBinary(root);
 const temp = await mkdtemp(join(tmpdir(), "pi-composer-paste-"));
 try {
+  // The matter the pasted references are confirmed against: a real file for the
+  // paths the probe promotes, and nothing for the ones it must leave as text.
+  const workspace = join(temp, "workspace");
+  await mkdir(join(workspace, "src"), { recursive: true });
+  await mkdir(join(workspace, "docs"), { recursive: true });
+  await mkdir(join(workspace, "assets"), { recursive: true });
+  await writeFile(join(workspace, "src", "paste-target.ts"), "export const pasted = true;\n");
+  await writeFile(join(workspace, "src", "repeat.ts"), "export const repeat = true;\n");
+  await writeFile(join(workspace, "docs", "spaced name.md"), "# spaced name\n");
+  await writeFile(join(workspace, "assets", "photo.png"), Buffer.alloc(16));
   await build({
     entryPoints: [join(root, "scripts/e2e/composer-paste.tsx")],
     outfile: join(temp, "renderer.js"),
@@ -119,7 +129,29 @@ ipcMain.handle("pi-desktop/fs/read", async (_event, input) => ({
     ? { kind: "tooLarge", size: 512 * 1024 + 1 }
     : await readOpenableFile(input.path, null, [path.join(__dirname, "scratch"), path.join(__dirname, "attachments")], input.mimeType),
 }));
+// A pasted canonical @path is confirmed against a declared fixture: text only
+// becomes a chip for a file the host can see. Every other reference still fails
+// loudly, so a weakened trust boundary would surface as a probe error.
+const workspaceFixtures = {
+  "src/paste-target.ts": true,
+  "src/repeat.ts": true,
+  "docs/spaced name.md": true,
+  "assets/photo.png": true,
+  "docs/missing.ts": false,
+  "src/evil.ts": false,
+};
 ipcMain.handle("pi-desktop/fs/resolveRef", async (_event, input) => {
+  if (Object.hasOwn(workspaceFixtures, input.ref)) {
+    const file = path.join(__dirname, "workspace", input.ref);
+    const stat = await fs.stat(file).catch(() => null);
+    const exists = Boolean(stat?.isFile());
+    assert(exists === workspaceFixtures[input.ref],
+      "the declared fixture " + input.ref + " must exist=" + workspaceFixtures[input.ref]);
+    return { ok: true, data: { match: exists ? {
+      root: "workspace", relativePath: input.ref,
+      absolutePath: file, matchedBy: "exact-relative",
+    } : null } };
+  }
   const scratchRoot = path.join(__dirname, "scratch") + path.sep;
   if (input.ref.startsWith(scratchRoot)) {
     return { ok: true, data: { match: {
@@ -128,7 +160,7 @@ ipcMain.handle("pi-desktop/fs/resolveRef", async (_event, input) => {
     } } };
   }
   const hash = input.ref.startsWith("attachments/") ? input.ref.slice("attachments/".length) : "";
-  assert(/^[ab]{64}$/.test(hash), "unexpected MP4 attachment reference");
+  assert(/^[ab]{64}$/.test(hash), "unexpected chat file reference: " + JSON.stringify(input.ref));
   return { ok: true, data: { match: {
     root: "attachments", relativePath: hash,
     absolutePath: path.join(__dirname, "attachments", hash), matchedBy: "exact-relative",
