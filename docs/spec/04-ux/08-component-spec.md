@@ -1174,11 +1174,33 @@ entirely inside the plugin's isolated page:
   rather than being decoded, and every viewer names its own bound — 2 MiB for
   text, 8 MiB for images, 24 MiB for media, none for databases, whose bytes stay
   out of the page.
+- A toolbar action on a text file copies the whole buffer the editor currently
+  holds — unsaved edits included, an empty file as an empty string — to the
+  clipboard through the host's `clipboard.writeText` call, which asserts the
+  manifest's declared `clipboard.write` permission and audits the write. Nothing
+  is read back from the clipboard and no other clipboard call is made. The result
+  is localized inline feedback; a file switch, or a result that arrives after one,
+  cannot attach `Copied` or `Could not copy` to the wrong file.
 - Saving is atomic and refuses to overwrite a file that changed on disk since it
   was opened until the user confirms. Loading, read failures, unsupported
   binaries, oversized files, empty folders, and folders that fail to load each
   have a distinct localized state, and a failed directory can be retried in
   place.
+- When the host asks the view to show a file, the left file list is collapsed and
+  persisted (ADR 0262). If that file cannot be opened — for example because the
+  project changed between the request and the next poll — the empty state offers
+  **Show file list** in the pane itself, beside the hint, so the way back is not
+  only the small toolbar toggle that had just collapsed the list. The button
+  appears only while the list is collapsed and no file is open. The request
+  itself is planned against the live `workspace.get()` result, so a relative path
+  is not resolved against a stale project group and the following poll does not
+  discard the file it just opened.
+- The two-second `workspace.get` poll and the unsaved-changes confirmation never
+  answer for the user: a poll that delivers the project group already on screen
+  is a no-op, and an open request keeps its pending confirmation when that poll
+  arrives, so the confirmation is asked once and still opens the file it named.
+  A genuinely newer project group still replaces the pending switch, and Cancel
+  leaves the current project and its buffer untouched.
 - The view chooses which folder of the open project it browses from a control in
   its own top-left area: the project's primary folder by default, its other
   folders after that in group order (ADR 0249), remembered per project and
@@ -1192,10 +1214,14 @@ entirely inside the plugin's isolated page:
 - The page follows `app.getAppearance` and `appearance:changed` for base theme
   and English/Simplified Chinese copy, and `workspace:changed` for the open
   project and its folder list. `workspace.get`, `app.getAppearance`,
-  `fs.openDefault`, and `fs.reveal` are the only host channels it calls; its own
-  reads and writes go through its host process, which keeps the jail of the one
-  folder the view is browsing — never the whole group — refuses credential
-  paths, and records writes to its own audit log (ADR 0241, ADR 0263).
+  `fs.openDefault`, `fs.reveal`, and `clipboard.writeText` are the only host
+  channels it calls; its own reads and writes go through its host process, which
+  keeps the jail of the one folder the view is browsing — never the whole group —
+  refuses credential paths, and records writes to its own audit log (ADR 0241,
+  ADR 0263). `clipboard.writeText` is the write-only clipboard call under the
+  manifest's `clipboard.write` permission: it is granted when the host loads the
+  bundled manifest, is permission-asserted and audited by the host, and the view
+  never reads the clipboard (no `clipboard.read`).
 
 - During a Browser session switch, Main hides the previous page immediately.
   A retained destination page is shown without reloading; a new destination

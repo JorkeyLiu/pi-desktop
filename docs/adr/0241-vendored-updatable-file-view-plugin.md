@@ -1,6 +1,7 @@
 # ADR 0241: Ship the file view as a vendored, updatable plugin
 
-- Status: Accepted (supersedes ADR 0105; issue #304)
+- Status: Accepted (supersedes ADR 0105; issue #304). Amended: the bundled copy
+  is now a locally maintained revision built from vendored source (decision 7)
 - Date: 2026-09-13
 - Deciders: PI-Desktop core
 - Related: [ADR 0104](0104-plugin-contributed-work-panel-views.md) ·
@@ -25,17 +26,41 @@ Shipping it raises two questions this ADR answers: how the editor's writes are
 mediated, and how a copy inside the application stays consistent with the copy
 in the marketplace.
 
+Two shipped defects changed that answer. When the host asked the view to show a
+file it also collapsed the left file list, and if the file then failed to open —
+typically right after a project switch — the pane showed nothing but a search
+hint; the only way back was the same small toolbar toggle that had just
+collapsed the list, which is easy to miss on an otherwise empty surface. The
+same stale-project window opened a same-named file of the previous project,
+which the next poll then cleared away. Fixing either by editing the shipped
+bundle would have left an opaque artifact with no source, so the copy is now
+maintained from vendored source and rebuilt. It also gains one capability the
+default install lacked, copying the open file's full text, which needs only the
+pre-existing `clipboard.write` permission.
+
 ## Decision
 
 1. The bundled file view is `pi.file-manager`, vendored into
-   `apps/desktop/resources/plugins/`. The vendored files are the upstream
-   release's own artifacts, byte for byte, except for a `license` field added to
-   the manifest; `UPSTREAM.md` records the repository, tag, commit, and
-   checksums. `pi.files` is removed, and a build that stops shipping a bundled
+   `apps/desktop/resources/plugins/`. Its base is upstream release 0.5.2
+   (commit `d36ebe9f`); since the `0.5.3-pi.1` local revision the shipped bundle
+   is built from the React source vendored in `views-src/` — source, lockfile,
+   build configuration, and the upstream offline verify harnesses — instead of
+   being copied from an upstream artifact. The copy is therefore a deliberately
+   maintained local variant and is **not** byte-identical to any upstream
+   release. `UPSTREAM.md` records the base tag and commit, per-file provenance,
+   checksums, a digest over the vendored source, and the command that reproduces
+   the bundle. `pi.files` is removed, and a build that stops shipping a bundled
    plugin leaves no orphan registry row (ADR 0104).
-2. It declares only `ui.view` and `fs.read` (`root: workspace`, `scope: ["**"]`)
-   — the same permissions the view it replaces declared. The page is sandboxed
-   and reaches the host only through the public bridge.
+2. It declares `ui.view`, `fs.read` (`root: workspace`, `scope: ["**"]`), and
+   `clipboard.write`, which the copy action needs. All three are public SDK
+   permissions and are granted to a bundled manifest when the host loads it; this
+   host has no first-use confirmation step for `clipboard.write`, and none was
+   added for this. The write uses the pre-existing `clipboard.writeText` panel
+   channel: `plugin-runtime.ts` dispatches it to `api.clipboard.writeText`, which
+   asserts `clipboard.write` and audits the write. There is no new host clipboard
+   API, no `clipboard.read` permission, and nothing is read back from the
+   clipboard. The page remains sandboxed and reaches the host only through the
+   public bridge.
 3. Editing writes are the plugin's own: its host process keeps the path jail,
    atomic writes, `mtime`/size conflict detection, and the write audit. The host
    permission gateway does not mediate them. A manifest cannot express a
@@ -60,14 +85,39 @@ in the marketplace.
 6. The panel title is the manifest's localized title, as for any plugin. The
    renderer does not carry a label for it, and no view id is hardcoded.
 
+7. **Local source maintenance.** The vendored copy is maintained by editing the
+   checked-in `views-src/` source and rebuilding `views/assets/index.js`, not by
+   carrying a patch against an upstream artifact. Its version is a local
+   revision (`0.5.3-pi.1`): above the base release and below the next stable
+   release, so the strictly-newer rule in item 5 still offers a future upstream
+   0.5.3 as an update, and that update legitimately supersedes the local
+   revision. The catalog entry and its upstream URL are unchanged.
+
 ## Consequences
 
-- The work panel's file surface is a vendor copy, so the application's own
-  release cycle no longer decides when the view improves; upstream releases do,
-  and users can take them without waiting for an app update.
-- Maintaining the copy is a deliberate act: `UPSTREAM.md` and
-  `apps/desktop/test/bundled-plugins.test.mjs` pin the vendored release, so a
-  silent edit or a half-done re-sync fails the build.
+- The work panel's file surface starts as a vendor copy, so the application's
+  own release cycle does not decide when the view improves; upstream releases
+  do, and users can take them without waiting for an app update.
+- It is also maintained locally where a shipped defect cannot wait: a pane left
+  empty by a host open request must offer its own way back rather than depend on
+  the user finding the toolbar toggle that collapsed the list, and the fixes for
+  that are made in the vendored source and rebuilt. The "vendor copy" and
+  "locally maintained" positions coexist — the base is upstream, the revision is
+  ours, and an upstream release supersedes it.
+- Maintaining the copy is a deliberate act: `UPSTREAM.md` records the base
+  release, the local revision, per-file provenance and checksums, a digest over
+  the vendored `views-src/`, and the rebuild command. Reproducing the bundle from
+  that source and comparing it with the recorded checksums is what proves the
+  artifact; the source digest is a provenance record over the checked-in source,
+  not a build check. `apps/desktop/test/bundled-plugins.test.mjs` recomputes that
+  digest and pins the version ordering, so a silent source edit or a half-done
+  re-sync fails the test.
+- The clipboard capability adds no host surface: `clipboard.write` is a
+  pre-existing public permission, writes flow through the existing
+  `clipboard.writeText` panel channel with its permission assertion and audit,
+  and the view never reads the clipboard. `clipboard.write` is granted to the
+  bundled manifest at launch — the host has no first-use confirmation step —
+  and the permission matrix says so.
 - "Cannot be uninstalled" is now separate from "came from `resources/plugins`".
   `PluginSummary.bundled` carries that distinction; it is recomputed on every
   launch and defaults to false in registries written before it existed.
@@ -106,3 +156,13 @@ strictly-newer rule keeps both directions honest.
 
 Rejected: the entry is where a newer upstream release is published. Hiding it
 would remove the update path this ADR establishes.
+
+### Keep the upstream artifact and carry a local patch against it
+
+Rejected: the shipped bundle would stay an opaque artifact, the patch would have
+to be re-expressed on every upstream release, and a silent edit to the built
+file would be invisible to review. Vendoring the source keeps the change
+reviewable, lets the upstream verify harnesses run against the local revision,
+and makes the rebuild reproducible; a patch registry would add a second source of
+truth for the same bytes. Editing the built bundle directly was rejected for the
+same reason.

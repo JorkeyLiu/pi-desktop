@@ -11779,6 +11779,76 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   unit-covered (`apps/desktop/test/bundled-plugins.test.mjs`); the plugin-side
   journey is Draft (run only in a capable environment when this surface changes)
 
+#### E2E-PLUGIN-file-view-recovers-and-copies
+
+- **Preconditions**: The bundled File Manager view is open on project A, which
+  holds a `README.md` and an empty text file. Project B holds a different file
+  with the same relative name, and a chat message references that name so it
+  resolves per project. The work panel is wide enough for the two-pane layout.
+- **Steps**:
+  1. In the app, switch the workspace to project B, then immediately click the
+     chat reference that resolves in B.
+  2. If the pane ends up without an open file (the poll replaced the request),
+     confirm the empty state offers **Show file list** and activate it from the
+     keyboard alone (Tab, then Enter or Space).
+  3. Repeat step 1 once more; confirm the requested file of the *current*
+     project opens, that the tree is not cleared a moment later, that its ancestor
+     folders are expanded, and that the left file list stays collapsed while the
+     file is open.
+  4. Edit that opened file without saving and wait longer than one poll interval
+     (about four seconds). Confirm no second confirmation appears, the buffer
+     still holds the edit, and Save writes it.
+  5. Redo step 1 with unsaved edits in project A and keep the confirmation open
+     for one poll interval before answering **Discard**. Confirm the requested
+     file of project B opens — not merely the reloaded tree — and that answering
+     **Cancel** instead leaves the view on project A's file with its buffer
+     intact.
+  6. Open the text file, type a few characters without saving, and activate
+     **Copy full text** from the toolbar. Paste into the Composer and confirm the
+     unsaved text arrives.
+  7. Open the empty text file and copy it. Confirm `Copied` appears and the
+     Composer paste yields nothing (an empty write succeeded).
+  8. Open a third text file, activate copy, and immediately click a different
+     file in the tree. Confirm no `Copied` or `Could not copy` feedback appears
+     on the newly opened file, and that the title bar names only the file it
+     belongs to.
+  9. Edit the open text file, then hold the confirmation open for one poll
+     interval before answering **Cancel**. Confirm the project does not switch,
+     the file stays open, and the unsaved edit is still in the buffer.
+  10. Force the write to fail — disable the plugin from Extensions while a copy
+     request is pending, then re-enable it. Confirm the failure text appears only
+     for the file the request was made on, and that no clipboard read, history
+     call, or background write occurred.
+- **Expected**: A host open request is resolved against the workspace the app
+  currently shows, so the open file belongs to the project that was just
+  activated and survives the next poll. The project poll and the dirty-buffer
+  guard never answer for the user: a poll that delivers the group already on
+  screen is a no-op, an explicit open request survives the poll that arrives
+  while its confirmation is open, and only a genuinely newer project replaces
+  the pending intent. The dirty-buffer guard and the folder-switch confirm still
+  ask before discarding edits, and Cancel leaves the current project and buffer
+  untouched. A pane with the collapsed file list and no open file is never a
+  silent dead end: the small toolbar toggle still exists, and **Show file list**
+  appears inside the pane exactly in that state and restores the tree, the
+  search box, and the folder switcher; it is absent while a file is open.
+  **Copy full text** copies the editor's current buffer — unsaved edits included,
+  an empty file as an empty string that still reports success — through the
+  host's `clipboard.writeText` with the manifest's `clipboard.write`; success and
+  failure are localized inline feedback, and neither can be attached to a file
+  other than the one the request was made for.
+- **Specs linked**: `07-plugins/02-plugin-manifest-schema.md` §4/§5,
+  `07-plugins/13-plugin-permissions-matrix.md` §2,
+  `04-ux/08-component-spec.md` §5.2.2, ADR 0241, ADR 0262
+- **Acceptance**: G (plugins), Security, Quality
+- **Milestone**: M6+
+- **Status**: Plugin-side behavior is unit-covered: `views-src/verify-pane.mjs`
+  (`pnpm verify:pane`) for the recovery entry, the copy source, the
+  late-result guard, and the poll/confirm ordering, and
+  `apps/desktop/test/plugin-clipboard-write.test.mjs`
+  for the bridge call, the empty string, and the permission refusal. The
+  packaged journey is Draft: it needs a real Electron profile with the plugin
+  and a real clipboard, and it is not executed in an environment without one.
+
 #### E2E-PLUGIN-file-view-switches-folder-per-project
 
 - **Preconditions**: A project group whose two folders each hold a text file the
