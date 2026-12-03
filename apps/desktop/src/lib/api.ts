@@ -1618,9 +1618,6 @@ export const api = {
   browserGetState: () =>
     invoke<BrowserState | null>(IPC.invoke.browserGetState),
   browserListPages: () => invoke<BrowserPagesSnapshot>(IPC.invoke.browserListPages),
-  /** Bind the existing host page by its opaque identity; never creates one. */
-  browserViewPage: (pageId: string) =>
-    invoke(IPC.invoke.browserViewPage, { pageId }),
   browserSetPageMuted: (pageId: string, muted: boolean) =>
     invoke(IPC.invoke.browserSetPageMuted, { pageId, muted }),
   browserClosePage: (pageId: string) =>

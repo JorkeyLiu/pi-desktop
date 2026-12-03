@@ -602,9 +602,15 @@ may be retained while exactly one workspace supplies the visible shell context.
   one created without a resource tab), switching the conversation first through
   the ordinary selection path; it never creates a blank page and never
   navigates the agent's page. Close releases that page, stops its audio, and
-  removes the tab bound to it. A page outlives turn completion and cancellation
-  and stays listed until the user closes it or the owning
-  session/plugin/window disposes it.
+  removes the tab bound to it in every conversation's retained context, so a
+  later switch cannot resurrect a ghost view. When a page disappears with its
+  plugin (crash, reload, unload), the bound tab is kept and only its page
+  binding is dropped, so the location survives as an ordinary tab instead of a
+  dead view. A page outlives turn completion and cancellation and stays listed
+  until the user closes it or the owning session/plugin/window disposes it. The
+  chrome entry owns one fixed seat: the topbar and the panel header reserve its
+  width, so it never covers Search, New Task, maximize, or the panel's `+`
+  trigger at any window width, panel state, page count, or playing cue.
 - Once open, the panel header is a `tablist` that scrolls horizontally while a
   tight `+` trigger stays fixed beside it. Each tab owns its active state and
   close button; the active tab is scrolled into view. Clicking `+` creates a

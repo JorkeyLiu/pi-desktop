@@ -73,6 +73,7 @@ test("a lazy null-tab tool page is listed with a stable identity and muted befor
   const h = harness();
   const pending = h.host.navigate({ url: "http://fixture.invalid/background" }, "parent");
   const listed = h.host.listPages().pages;
+  const firstRevision = h.host.listPages().revision;
   assert.equal(listed.length, 1, "a background page without a resource tab must be listed");
   const page = listed[0];
   assert.equal(page.sessionId, "parent");
@@ -87,9 +88,16 @@ test("a lazy null-tab tool page is listed with a stable identity and muted befor
   assert.deepEqual(h.host.listPages().pages, listed, "the same page identity is stable across reads");
   assert.ok(h.pageEvents.length > 0, "inventory changes publish an initial snapshot");
   assert.equal(h.pageEvents.at(-1).pages.length, 1);
+  assert.equal(typeof firstRevision, "number");
+  assert.equal(h.host.listPages().revision, firstRevision,
+    "an unchanged read keeps the same generation");
+  assert.equal(h.pageEvents.at(-1).revision, firstRevision,
+    "a published snapshot carries the host generation");
   await finishLoad(h);
   await pending;
   const loaded = h.host.listPages().pages[0];
+  assert.ok(h.host.listPages().revision > firstRevision,
+    "a real change advances the generation so a stale read cannot displace it");
   assert.equal(loaded.pageId, page.pageId);
   assert.equal(loaded.url, "http://fixture.invalid/background");
   assert.equal(h.pageEvents.at(-1).pages[0].url, "http://fixture.invalid/background");

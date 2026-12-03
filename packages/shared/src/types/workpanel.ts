@@ -310,7 +310,14 @@ export type BrowserPageInfo = {
   createdBy: "tool" | "manual";
 };
 
-/** Authoritative host snapshot; the renderer replaces its mirror with it. */
+/**
+ * Authoritative host snapshot; the renderer replaces its mirror with it.
+ *
+ * `revision` is the host's monotonic generation of this content. A snapshot
+ * answered before a later change carries a lower revision, so the renderer
+ * ignores it instead of moving backwards or reviving a released page.
+ */
 export type BrowserPagesSnapshot = {
   pages: BrowserPageInfo[];
+  revision: number;
 };

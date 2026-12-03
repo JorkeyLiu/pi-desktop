@@ -13,7 +13,15 @@ export function normalizeBrowserPages(value: unknown): BrowserPagesSnapshot {
   const pages = Array.isArray((value as { pages?: unknown } | null)?.pages)
     ? ((value as { pages: unknown[] }).pages)
     : [];
-  return { pages: pages.flatMap(normalizePage) };
+  // A snapshot without a usable generation cannot be ordered against the one
+  // the mirror already applied, so it never displaces a known generation. The
+  // host always sends one; this only keeps a malformed read harmless.
+  const revision = (value as { revision?: unknown } | null)?.revision;
+  return {
+    pages: pages.flatMap(normalizePage),
+    revision:
+      typeof revision === "number" && Number.isFinite(revision) ? revision : -1,
+  };
 }
 
 function normalizePage(entry: unknown): BrowserPageInfo[] {

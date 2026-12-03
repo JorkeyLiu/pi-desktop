@@ -113,6 +113,7 @@ function seedStore(activeSessionId: string) {
     restorePendingPlan: async () => {},
     restorePendingInteractive: async () => {},
     browserPages: [],
+    browserPagesRevision: -1,
     browserManagerOpen: false,
   } as never);
 }
@@ -122,33 +123,31 @@ Object.assign(globalThis, {
     const i18n = createInstance();
     await i18n.init({ lng: "en", resources: { en: { translation: en } } });
 
-    // Fixtures stop at the IPC boundary: every store action and component is real.
-    let snapshot = { pages: [toolPage, manualPage] };
+    // Fixtures stop at the IPC boundary: every store action and component is
+    // real. The exact-page binding is the production plugin-view handler's job
+    // and is proven in the Electron runner; here a tab carrying the page id is
+    // what the renderer must hand over.
+    let revision = 1;
+    let snapshot = { pages: [toolPage, manualPage], revision };
     const calls: unknown[][] = [];
     const originals = {
       browserListPages: api.browserListPages,
-      browserViewPage: api.browserViewPage,
       browserSetPageMuted: api.browserSetPageMuted,
       browserClosePage: api.browserClosePage,
     };
     api.browserListPages = async () => snapshot;
-    let disposedViewCalls = 0;
-    api.browserViewPage = async (pageId: string) => {
-      calls.push(["view", pageId]);
-      if (pageId === disposedPage.pageId) {
-        disposedViewCalls += 1;
-        throw Object.assign(new Error("That browser page is no longer available."), { code: "UNAVAILABLE" });
-      }
-    };
     api.browserSetPageMuted = async (pageId: string, muted: boolean) => {
       calls.push(["mute", pageId, muted]);
+      revision += 1;
       snapshot = {
         pages: snapshot.pages.map((page) => (page.pageId === pageId ? { ...page, muted } : page)),
+        revision,
       };
     };
     api.browserClosePage = async (pageId: string) => {
       calls.push(["close", pageId]);
-      snapshot = { pages: snapshot.pages.filter((page) => page.pageId !== pageId) };
+      revision += 1;
+      snapshot = { pages: snapshot.pages.filter((page) => page.pageId !== pageId), revision };
     };
     api.browserNavigate = async () => {
       throw new Error("management must never navigate or recreate a page");
@@ -216,32 +215,38 @@ Object.assign(globalThis, {
     await settle(() => useAppStore.getState().workPanelOpen, "view opens the browser surface");
     const afterView = useAppStore.getState();
     check(afterView.activeSessionId === "parent", "View switches to the owning conversation");
-    check(JSON.stringify(calls.slice(-2)) === JSON.stringify([["view", toolPage.pageId], ["select", "parent"]]),
-      "the exact host page is bound before the user-visible switch");
+    check(JSON.stringify(calls.slice(-1)) === JSON.stringify([["select", "parent"]]),
+      "the owner conversation is switched before anything is shown");
     const tab = afterView.workPanelTabs.find((entry) => entry.resource === "pi.browser/browser");
     check(!!tab, "View opens the browser surface");
     check(tab.pageId === toolPage.pageId, "the surface carries the exact host page identity");
     check(dialogOf() === null, "the manager closes after View");
     check(useAppStore.getState().browserManagerOpen === false, "manager state is cleared");
 
-    // 5. A disposed page fails safely: no panel, no stranger's page.
+    // 5. A page that vanished while the manager stood never binds a tab.
     useAppStore.setState({ workPanelOpen: false, workPanelTabs: [], activeWorkPanelTabId: null });
-    // The host now reports a page it can no longer attach (guest already disposed).
-    snapshot = { pages: [disposedPage] };
+    revision += 1;
+    snapshot = { pages: [disposedPage], revision };
     useAppStore.getState().openBrowserManager();
     await settle(() => dialogOf() !== null && rowsOf().length === 1, "manager reopens");
+    // The host released the page after the row was drawn.
+    revision += 1;
+    snapshot = { pages: [], revision };
     actionOf(disposedPage.pageId, "view").click();
-    await settle(() => disposedViewCalls === 1, "the disposed page is rejected");
-    // Let the rejection's toast commit before asserting the surface stayed put.
+    await settle(() => !useAppStore.getState().browserPages.length, "the vanished page is re-read away");
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    check(useAppStore.getState().workPanelOpen === false, "a disposed page never opens the panel");
-    check(useAppStore.getState().workPanelTabs.length === 0, "a disposed page never binds a tab");
+    check(useAppStore.getState().workPanelOpen === false, "a vanished page never opens the panel");
+    check(useAppStore.getState().workPanelTabs.length === 0, "a vanished page never binds a tab");
     check(dialogOf() !== null, "the manager stays open so the user can retry or close");
 
-    // 6. Close releases the page and the list empties.
-    actionOf(disposedPage.pageId, "close").click();
+    // 6. Close releases the live page by identity and the list empties.
+    revision += 1;
+    snapshot = { pages: [toolPage], revision };
+    useAppStore.getState().setBrowserPages(snapshot);
+    await settle(() => rowsOf().length === 1, "a live page row is present again");
+    actionOf(toolPage.pageId, "close").click();
     await settle(() => !rowsOf().length, "close empties the inventory");
-    check(JSON.stringify(calls.at(-1)) === JSON.stringify(["close", disposedPage.pageId]),
+    check(JSON.stringify(calls.at(-1)) === JSON.stringify(["close", toolPage.pageId]),
       "close targets the exact page identity");
     check(!!document.querySelector(".browser-pages-manager-empty"), "an empty inventory explains itself");
 
@@ -253,6 +258,6 @@ Object.assign(globalThis, {
     root.unmount();
     container.remove();
     Object.assign(api, originals);
-    return `PASS: hidden tool page mirrored and cued without panel/focus change; manager lists owning conversation; Mute/View/Close target the exact page; View switched conversation (${calls.length} IPC calls); disposed page and Escape handled`;
+    return `PASS: hidden tool page mirrored and cued without panel/focus change; manager lists owning conversation; Mute/View/Close target the exact page; View switched conversation before tabbing (${calls.length} IPC calls); vanished page never binds; Escape handled`;
   },
 });

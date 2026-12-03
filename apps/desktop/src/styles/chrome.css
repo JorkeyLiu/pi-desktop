@@ -561,9 +561,17 @@
 .conversation-topbar .ct-right {
   flex: 0 0 auto;
   justify-content: flex-end;
-  padding-right: 36px;
+  /* Reserve both fixed chrome seats: the work-panel toggle and the live
+     browser-pages entry to its left, plus an 8px buffer so the last control
+     never ends under either button. */
+  padding-right: calc(
+    var(--ds-work-panel-toggle-inset) + var(--ds-work-panel-toggle-size) +
+      var(--ds-browser-pages-seat) + 8px
+  );
 }
 
+/* While the panel is open its header occupies the right edge, and that header
+   now reserves both fixed seats itself; the row keeps no reserve of its own. */
 .conversation-topbar.ct-work-panel-open .ct-right {
   padding-right: 0;
 }
@@ -749,14 +757,18 @@
   position: fixed;
   top: 9px;
   right: calc(
-    var(--ds-work-panel-toggle-inset) + var(--ds-work-panel-toggle-size) + 6px
+    var(--ds-work-panel-toggle-inset) + var(--ds-work-panel-toggle-size) +
+      var(--ds-work-panel-control-gap)
   );
   z-index: 30;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  /* Exactly one seat whatever the live count or audio state, so the badge and
+     playing dot can never widen the button over its neighbours. */
+  width: var(--ds-work-panel-toggle-size);
   height: var(--ds-work-panel-toggle-size);
-  padding: 0 8px;
+  padding: 0;
   border: none;
   border-radius: var(--radius-md);
   background: transparent;
@@ -780,24 +792,39 @@
 }
 
 .app-browser-pages-toggle-count {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  min-width: 9px;
+  padding: 0 2px;
+  border-radius: var(--radius-full);
+  background: var(--ds-tile);
   color: var(--ds-text-primary);
-  font-size: var(--text-xs);
+  font-size: var(--text-3xs);
   font-weight: var(--font-weight-semibold);
-  line-height: var(--leading-compact);
+  line-height: var(--leading-none);
+  text-align: center;
+  pointer-events: none;
 }
 
+/* The audible cue lives in the button's accessible name; the dot is the
+   visual counterpart and adds nothing to the seat. */
 .app-browser-pages-toggle-audio {
-  color: var(--ds-text-muted);
-  font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  line-height: var(--leading-compact);
+  position: absolute;
+  bottom: 3px;
+  right: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: var(--radius-round);
+  background: var(--ds-accent, var(--ds-text-primary));
+  pointer-events: none;
 }
 
 :root[data-platform="win32"] .app-browser-pages-toggle,
 :root[data-platform="linux"] .app-browser-pages-toggle {
   right: calc(
     var(--ds-window-controls-width) + var(--ds-work-panel-toggle-inset) +
-      var(--ds-work-panel-toggle-size) + 6px
+      var(--ds-work-panel-toggle-size) + var(--ds-work-panel-control-gap)
   );
 }
 

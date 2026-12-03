@@ -514,8 +514,17 @@ export type AppState = {
   ) => void;
   openUrlInWorkPanel: (url: string) => void;
   updateBrowserWorkPanelTab: (state: BrowserState) => void;
+  /** Drop every panel tab bound to a page the user closed explicitly. */
+  releasePageBoundTabs: (pageIds: readonly string[]) => void;
+  /** Align page-bound tabs with the host's live page identities. */
+  reconcilePageBindings: (livePageIds: readonly string[]) => void;
   /** Host-owned live browser pages, mirrored from `browserPages` snapshots. */
   browserPages: BrowserPageInfo[];
+  /**
+   * Generation of the applied snapshot. A read answered before a later change
+   * carries a lower number and is ignored instead of moving the mirror back.
+   */
+  browserPagesRevision: number;
   /** Whether the live-page manager surface is on screen. */
   browserManagerOpen: boolean;
   /** Pull the authoritative inventory. Read-only: never opens a panel. */

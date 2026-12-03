@@ -172,6 +172,12 @@ export class BrowserHost {
   private lastViewport: BrowserRect | null = null;
   /** Last published inventory, compared before emitting to avoid storms. */
   private lastPagesJson = "";
+  /**
+   * Revision of the newest published inventory. A reader that asks later can
+   * be answered with a page set the renderer already superseded, so the
+   * snapshot carries its generation and the renderer ignores anything older.
+   */
+  private pagesRevision = 0;
 
   constructor(deps: BrowserHostDeps) { this.deps = deps; }
 
@@ -520,8 +526,14 @@ export class BrowserHost {
    * The live-page inventory. It covers every retained guest, including a tool
    * page created without a resource tab id, and is the only source the renderer
    * mirrors. Ordering is presentation-stable: conversation, then tab identity.
+   * `revision` is the generation of that content, so a snapshot read before a
+   * later change cannot be mistaken for the current set.
    */
   listPages(): BrowserPagesSnapshot {
+    return { pages: this.collectPages(), revision: this.pagesRevision };
+  }
+
+  private collectPages(): BrowserPageInfo[] {
     const pages: BrowserPageInfo[] = [];
     for (const page of this.pages.values()) {
       const state = page.state;
@@ -538,15 +550,16 @@ export class BrowserHost {
         createdBy: page.createdBy,
       });
     }
-    return { pages };
+    return pages;
   }
 
   private emitPages(): void {
-    const snapshot = this.listPages();
-    const json = JSON.stringify(snapshot);
+    const pages = this.collectPages();
+    const json = JSON.stringify(pages);
     if (json === this.lastPagesJson) return;
     this.lastPagesJson = json;
-    this.deps.onPages?.(snapshot);
+    this.pagesRevision += 1;
+    this.deps.onPages?.({ pages, revision: this.pagesRevision });
   }
 
   /** Attach the exact retained page; never create, navigate, or borrow another. */

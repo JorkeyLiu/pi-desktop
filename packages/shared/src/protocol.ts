@@ -411,7 +411,6 @@ export const IPC = {
     browserOpenExternal: "pi-desktop/browser/openExternal",
     browserGetState: "pi-desktop/browser/getState",
     browserListPages: "pi-desktop/browser/listPages",
-    browserViewPage: "pi-desktop/browser/viewPage",
     browserSetPageMuted: "pi-desktop/browser/setPageMuted",
     browserClosePage: "pi-desktop/browser/closePage",
     fsList: "pi-desktop/fs/list",

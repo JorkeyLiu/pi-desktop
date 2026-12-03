@@ -806,11 +806,6 @@ export function registerWorkspaceIpc({
     return pageId;
   };
 
-  handle(IPC.invoke.browserViewPage, async (input: { pageId?: unknown } = {}) => {
-    browserHost.viewPage(requirePageId(input));
-    return { ok: true };
-  });
-
   handle(
     IPC.invoke.browserSetPageMuted,
     async (input: { pageId?: unknown; muted?: unknown } = {}) => {

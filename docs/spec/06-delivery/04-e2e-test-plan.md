@@ -6276,21 +6276,35 @@ window; opening a normal panel afterward must still work.
   choice and the exact page survive. 5) Click Close and confirm the guest is
   released and the audio stops. 6) View a page owned by a background
   conversation from another conversation, then close the owning session while
-  the manager is open.
+  the manager is open. 7) Start a View whose conversation switch is superseded
+  by selecting another conversation; confirm no foreign host page appears and
+  no dead binding is left. 8) Close a page whose bound tab belongs to a
+  non-visible conversation, reopen that conversation, and then simulate a plugin
+  loss for a bound page; confirm the closed page's tab is gone and the lost
+  page's tab survives through the ordinary restore path. 9) Measure the shell
+  header at two widths with the panel closed and open, at 0 pages and with one
+  audible page: the entry keeps one seat and every neighbouring control hit-tests
+  itself.
 - **Expected**: Every live page — including one created with no resource tab —
   is listed, and is reconciled from the host's initial snapshot after a
-  renderer reload. Tool execution never opens or
+  renderer reload. The snapshot carries a monotonic revision, so a stale read
+  never revives a released page. Tool execution never opens or
   activates the panel and never moves focus. Automatic pages are muted before
   their first navigation; explicit browser tabs stay unmuted. View binds the
   exact existing page (no new guest, no navigation), switching the conversation
-  through the normal selection path first. Mute and Close target the page
-  identity regardless of the visible conversation. Close releases the guest,
-  drops the row, and removes any tab bound to it; closing the owning session or
-  window clears the row.
+  through the normal selection path first, and an aborted switch leaves no
+  foreign page visible or bound. Mute and Close target the page identity
+  regardless of the visible conversation. Close releases the guest, drops the
+  row, and removes the tabs bound to it in every conversation's retained
+  context, so a later switch cannot resurrect a ghost view; a page lost with its
+  plugin keeps its tab and drops only the page binding. Closing the owning
+  session or window clears the row. The chrome entry occupies one reserved seat
+  and never covers Search, New Task, maximize, the side-panel toggle, or the
+  panel's `+` trigger at any width, panel state, page count, or playing cue.
 - **Specs linked**: `03-runtime/01-ipc-protocol.md` browser, `04-ux/09-interaction-patterns.md` §1.8, `07-plugins/03-plugin-api.md` browser
 - **Acceptance**: Quality
 - **Milestone**: M5
-- **Status**: Automated in `scripts/e2e-browser-background-execution.mjs` (host inventory, mute, exact view, release) and `scripts/e2e-browser-live-pages-manager.mjs` (renderer entry and manager actions against a loopback fixture).
+- **Status**: Automated in `scripts/e2e-browser-background-execution.mjs` (host inventory, mute, exact view, release), `scripts/e2e-browser-live-pages-manager.mjs` (renderer entry and manager actions against a loopback fixture), `scripts/e2e-browser-page-bind-view.mjs` (real IPC binding to the exact page, close, and gone-page rejection) and `scripts/e2e-browser-pages-header-layout.mjs` (shell header seat and hit testing at measured widths).
 
 #### E2E-CHAT-html-artifacts: Open generated pages from ordinary and project conversations
 

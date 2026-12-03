@@ -99,17 +99,20 @@ function seedStore(activeSessionId = "other") {
     restorePendingPlan: async () => {},
     restorePendingInteractive: async () => {},
     browserPages: [],
+    browserPagesRevision: -1,
     browserManagerOpen: false,
   });
 }
 
+let revision = 0;
+
 function stubApi(calls) {
   const originals = {};
-  for (const name of ["browserListPages", "browserViewPage", "browserSetPageMuted", "browserClosePage"]) {
+  for (const name of ["browserListPages", "browserSetPageMuted", "browserClosePage"]) {
     originals[name] = api[name];
   }
-  api.browserListPages = async () => ({ pages: [toolPage, manualPage] });
-  api.browserViewPage = async (pageId) => { calls.push(["view", pageId]); };
+  revision += 1;
+  api.browserListPages = async () => ({ pages: [toolPage, manualPage], revision });
   api.browserSetPageMuted = async (pageId, muted) => { calls.push(["mute", pageId, muted]); };
   api.browserClosePage = async (pageId) => { calls.push(["close", pageId]); };
   return () => { for (const [name, value] of Object.entries(originals)) api[name] = value; };
@@ -133,11 +136,14 @@ test("an unknown background page is mirrored without opening or activating a pan
 
 test("host snapshots replace the mirror and drop malformed entries", () => {
   seedStore();
+  revision += 1;
   useAppStore.getState().setBrowserPages({
     pages: [toolPage, { pageId: 7, sessionId: "parent" }, { ...manualPage, url: 42 }],
+    revision,
   });
   assert.deepEqual(useAppStore.getState().browserPages.map((page) => page.pageId), [toolPage.pageId]);
-  useAppStore.getState().setBrowserPages({ pages: [manualPage] });
+  revision += 1;
+  useAppStore.getState().setBrowserPages({ pages: [manualPage], revision });
   assert.deepEqual(useAppStore.getState().browserPages.map((page) => page.pageId), [manualPage.pageId]);
   assert.deepEqual(
     normalizeBrowserPages({ pages: [{ ...toolPage, muted: "yes" }] }).pages[0].muted,
@@ -163,9 +169,8 @@ test("View binds the exact page, switches conversation first, and never navigate
     calls.length = 0;
     await useAppStore.getState().viewBrowserPage(toolPage.pageId);
     assert.deepEqual(calls, [
-      ["view", toolPage.pageId],
       ["select", "parent"],
-    ], "exact host binding precedes the user-visible conversation switch");
+    ], "the owning conversation is switched before any page is shown");
     const state = useAppStore.getState();
     assert.equal(state.activeSessionId, "parent");
     assert.equal(state.workPanelOpen, true);
@@ -190,7 +195,7 @@ test("View aborts on a stale session switch instead of showing a stranger's page
     await useAppStore.getState().refreshBrowserPages();
     calls.length = 0;
     await useAppStore.getState().viewBrowserPage(toolPage.pageId);
-    assert.deepEqual(calls, [["view", toolPage.pageId], ["select", "parent"]]);
+    assert.deepEqual(calls, [["select", "parent"]], "no page is bound for a superseded switch");
     assert.equal(useAppStore.getState().workPanelOpen, false, "no panel for a stale switch");
     assert.deepEqual(useAppStore.getState().workPanelTabs, []);
   } finally {
@@ -206,7 +211,8 @@ test("Mute and Close target explicit identity regardless of the visible session"
   let snapshots = 0;
   api.browserListPages = async () => {
     snapshots += 1;
-    return { pages: snapshots === 1 ? [toolPage, manualPage] : [manualPage] };
+    revision += 1;
+    return { pages: snapshots === 1 ? [toolPage, manualPage] : [manualPage], revision };
   };
   try {
     await useAppStore.getState().refreshBrowserPages();

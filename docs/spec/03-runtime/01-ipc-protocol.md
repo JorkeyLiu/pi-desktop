@@ -2193,20 +2193,30 @@ Renderer IPC kept for the Plan-safe preview facade and URL fallback:
   when no tab id is supplied). The shared plugin chrome is not closed with a
   sibling page.
 - Live-page management, renderer-only; the plugin SDK surface is unchanged:
-  `browser/listPages()` → `{pages: BrowserPageInfo[]}` authoritative snapshot,
-  `browser/viewPage({pageId})` binds the existing page,
-  `browser/setPageMuted({pageId, muted})` stores and applies the choice,
-  `browser/closePage({pageId})` releases it. Every handler addresses the opaque
-  host page identity and accepts no session id, so a renderer action cannot
-  select another conversation's presentation. Reads (`listPages`, `getState`,
-  snapshot/evaluate) never create a page. `pageId` is the host's stable page key;
-  `createdBy` separates automatic pages (muted before their first navigation)
-  from explicit browser tabs, which keep the existing audio default.
+  `browser/listPages()` → `{pages: BrowserPageInfo[], revision}` authoritative
+  snapshot, `browser/setPageMuted({pageId, muted})` stores and applies the
+  choice, `browser/closePage({pageId})` releases it. There is no separate
+  "view page" invoke: a user View opens the plugin view with `pageId`, and
+  that is the one binding path. Every handler addresses the opaque host page
+  identity and accepts no session id, so a renderer action cannot select
+  another conversation's presentation. Reads (`listPages`, `getState`,
+  snapshot/evaluate) never create a page. `pageId` is the host's stable page
+  key; `createdBy` separates automatic pages (muted before their first
+  navigation) from explicit browser tabs, which keep the existing audio default.
+  `revision` is the host's monotonic generation of the set; a renderer applies
+  a snapshot only when it is at least as new as the one it already shows, so an
+  older read can never revive a released page.
+- Page-bound panel tabs follow the snapshot: an explicit Close removes the tab
+  from every conversation's retained panel context, while a page that vanished
+  with its plugin (crash, reload, unload) keeps its tab and drops only the
+  runtime `pageId`, recovering through the ordinary tab restore path. A page is
+  never recreated by either path.
 - event: `browser/event/state {url, title, isLoading, canGoBack, canGoForward, loadError?, sessionId?, tabId?}`
   (also pushed to plugin views as `browser:state`)
-- event: `browser/event/pages {pages}` — the whole live set, pushed whenever a
-  page is created, navigated, muted, starts/stops audio, or is released. The
-  renderer replaces its mirror with it; it never derives a list of its own.
+- event: `browser/event/pages {pages, revision}` — the whole live set, pushed
+  whenever a page is created, navigated, muted, starts/stops audio, or is
+  released. The renderer replaces its mirror with it; it never derives a list
+  of its own.
 - agent preview event: `browser/event/preview {sessionId, path?, url?}`.
   Electron Main validates a workspace `path` inside that session's project,
   asks the renderer to create a Browser resource tab before navigation, with
