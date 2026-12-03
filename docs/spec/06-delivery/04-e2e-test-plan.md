@@ -3069,7 +3069,8 @@ validation still needed.
   scratch-absolute path as readable text, because its host session cannot
   resolve that scratch file. The malformed and oversized payloads fall back to
   their plain text and add no attachment. Plain-text, native file, and external
-  clipboard pastes keep their existing behavior.
+  clipboard pastes keep their existing behavior, with one exception: a
+  plain-text paste carrying canonical references is handled by E2E-011c-3.
 - **Specs linked**: `04-ux/08-component-spec.md` (composer draft model and
   §11.8 clipboard/reference rules)
 - **Acceptance**: C (composer input and attachment identity)
@@ -3079,6 +3080,61 @@ validation still needed.
   `useComposerDraft`, and `useComposerAttachments` with rendered
   `ClipboardEvent`/`DataTransfer` probes. The OS clipboard is the only mocked
   boundary.
+
+#### E2E-011c-3: A pasted canonical reference restores its inline chip
+
+- **Preconditions**: Sessions A and B exist. The host can resolve a fixed set
+  of real workspace paths (`src/paste-target.ts`, `src/repeat.ts`,
+  `docs/spaced name.md`, `assets/photo.png`) and reports `docs/missing.ts` and
+  `src/evil.ts` as missing. No OS clipboard content is used.
+- **Steps**: Paste each of these as plain text, one paste per case: 1)–5) into
+  an empty draft: 1) `check @src/paste-target.ts and @docs/missing.ts done`; 2)
+  `Paste @"docs/spaced name.md" here`; 3) `@src/repeat.ts then again
+  @src/repeat.ts`; 4) `look at @assets/photo.png and @src/paste-target.ts`; 5)
+  `see @src/paste-target.ts:42 and write user@example.com`. 6) Hold the host
+  resolution of `keep @src/repeat.ts`, switch to session B while it is pending,
+  release it, and return to A. 7) Paste `see @"docs/spaced name.md", then stop`
+  and `看@"docs/spaced name.md"，然后继续`, where the quoted path runs straight
+  into a comma and into CJK text. 8) In a draft whose prose already holds an
+  inline file chip and an inline image chip, select a word in the middle of the
+  text and paste `@src/paste-target.ts and @src/repeat.ts` at that selection;
+  repeat it with the host resolution held, switching to session B and back to A
+  before releasing.
+- **Expected**: 1) exactly one chip for the resolved path, `@docs/missing.ts`
+  still readable text, and the draft serializes back to the exact pasted text.
+  2) one chip with the path that contains a space, serializing back to the
+  quoted spelling. 3) two chips with the one path, in text order, serializing
+  back to the exact text. 4) two chips in text order, each a text reference
+  (`kind: "file"`, no `mimeType`), with no attachment staging. 5) no chip and
+  no reference: a `:line` position and an email-like mention stay the exact
+  characters that were pasted. 6) session B's draft stays empty while the
+  paste is pending; A's draft keeps the chips it already held, gains the
+  resolved reference and its canonical text when the user returns, and no
+  scratch write happens for any of the pastes. 7) each draft keeps the
+  characters exactly as pasted — the comma or
+  CJK text stays directly after the chip, with no separator invented — and the
+  outgoing text follows the existing canonical serialization, which separates a
+  reference from a following non-whitespace character (`see @"docs/spaced
+  name.md" , then stop`); the exact-text claims above therefore cover the
+  whitespace-separated cases only. 8) the selected word is replaced by the two
+  chips in order, the surrounding prose and both existing chips keep their
+  position and metadata (the image chip stays an image with its `mimeType`),
+  no token is left without its reference, and the caret follows the pasted
+  text; while the resolution is pending B stays empty and A keeps everything it
+  held, so returning to A shows the old and new chips together with that text
+  and serialization.
+- **Specs linked**: `04-ux/09-interaction-patterns.md` (composer reference
+  paste rule)
+- **Acceptance**: C (composer input and attachment identity)
+- **Milestone**: M2
+- **Status**: Automated inside `scripts/e2e/composer-paste.tsx` by
+  `pnpm test:e2e:composer-paste` (`pastedReferenceChips`,
+  `pastedReferenceSessionSwitch`, `pastedReferencePunctuation`,
+  `pastedReferenceMidSelection`), against the real `ComposerInput`,
+  `useComposerDraft`, and `useComposerAttachments` with rendered
+  `ClipboardEvent`/`DataTransfer` probes. The host reference resolver and OS
+  clipboard are the only mocked boundaries; the resolver answers only for the
+  declared workspace fixtures and fails the probe for any other path.
 
 #### E2E-SESSION-reference-conversation-link: A pasted conversation link carries that conversation into the turn
 

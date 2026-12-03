@@ -5,7 +5,6 @@ import {
   type DragEvent as ReactDragEvent,
 } from "react";
 import type { TFunction } from "i18next";
-import { parseSessionLinks, sessionLinkSpans } from "@pi-desktop/shared";
 import { materializeDraftSession, useAppStore } from "../../../../stores/app-store";
 import { api } from "../../../../lib/api";
 import {
@@ -19,6 +18,7 @@ import {
   hasComposerFileDrag,
   type ComposerDropItem,
 } from "../../../../lib/composer-drop";
+import { verifyChatFiles } from "../../../../lib/verified-chat-files";
 import type { ComposerDraftSnapshot } from "../../../../lib/composer-smart-stop";
 import {
   clipboardFiles,
@@ -45,7 +45,38 @@ import {
   planComposerPaste,
   type ComposerPastePlan,
 } from "../clipboard";
+import {
+  filePathsToVerify,
+  planTextReferencePaste,
+  textReferenceMentions,
+  type TextReferenceMention,
+} from "../reference-paste";
 import type { ComposerDraftController } from "./useComposerDraft";
+
+/**
+ * A paste's verification never outlives the paste: the text is already in hand,
+ * so an abandoned lookup is simply unconfirmed and the token stays text.
+ */
+const NEVER_ABORTED = new AbortController().signal;
+const NOTHING_VERIFIED: ReadonlySet<string> = new Set();
+
+/** The draft state one paste captured before it awaited anything. */
+type PasteTarget = {
+  readonly sourceValue: string;
+  readonly selectionStart: number;
+  readonly selectionEnd: number;
+  /**
+   * The owner draft's reference metadata, copied when the paste started. A
+   * session switch while the host answers replaces the live references with
+   * another draft's, so reading them again after the await would drop the chips
+   * this draft still holds and leave their tokens orphaned in its text.
+   */
+  readonly previousReferences: ComposerDraftSnapshot["fileReferences"];
+  /** The session that owns the draft; "" is the home draft. */
+  readonly ownerSessionId: string;
+  /** The draft cache this paste writes. */
+  readonly writeKey: string;
+};
 
 type UseComposerAttachmentsOptions = {
   inputBlocked: boolean;
@@ -174,60 +205,49 @@ export function useComposerAttachments({
   };
 
   /**
-   * A pasted `pi-desktop://session/<id>` link becomes the same inline chip as
-   * any other attachment; the prompt still carries the link text.
+   * Everything a paste needs from the draft, read while the event is still
+   * current: `event.currentTarget`, the live selection, and the references
+   * this draft owns are all gone after an await, so all of it is captured
+   * first and copied rather than read again later.
    */
-  const pasteSessionLinks = (text: string) => {
+  const capturePasteTarget = (): PasteTarget => {
     const editor = draft.ref.current;
     const sourceValue = editor ? readEditorValue(editor) : draft.valueRef.current;
     const { start: selectionStart, end: selectionEnd } = editor
       ? editorSelectionRange(editor)
       : { start: sourceValue.length, end: sourceValue.length };
     const ownerSessionId = activeSessionId ?? "";
-    const previousReferences = snapshotReferences(ownerSessionId);
-    const sessionReferences: ComposerFileReference[] = [];
-    let pasted = text;
-    for (const span of [...sessionLinkSpans(text)].reverse()) {
-      const token = nextChipToken();
-      pasted = pasted.slice(0, span.start) + token + pasted.slice(span.end);
-      sessionReferences.unshift(
-        createFileReference(span.id, sessionChipName(span.id), ownerSessionId, {
-          kind: "session",
-          token,
-        }),
-      );
-    }
-    if (!sessionReferences.length) return;
-    const nextText = sourceValue.slice(0, selectionStart) + pasted + sourceValue.slice(selectionEnd);
-    const nextReferences = [
-      ...previousReferences.map((reference) =>
-        createFileReference(reference.path, reference.name, ownerSessionId, reference),
-      ),
-      ...sessionReferences,
-    ];
-    writeComposerDraft(ownerSessionId || draftKey, {
-      text: nextText,
-      fileReferences: [
-        ...previousReferences,
-        ...sessionReferences.map((reference) => draftFileReference(reference)),
-      ],
-    });
-    draft.applyEditorDraft(nextText, nextReferences, selectionStart + pasted.length);
+    return {
+      sourceValue,
+      selectionStart,
+      selectionEnd,
+      previousReferences: snapshotReferences(ownerSessionId).map((reference) => ({
+        ...reference,
+        ...(reference.plugin ? { plugin: { ...reference.plugin } } : {}),
+      })),
+      ownerSessionId,
+      writeKey: ownerSessionId || draftKey,
+    };
   };
 
   /**
-   * Paste a selection this application copied: readable text and portable
-   * references keep their order, and each reference receives a fresh chip
-   * token so a repeated paste never collides with the draft it landed in.
+   * Paste a plan as chips and text at the point a paste captured: readable text
+   * and portable references keep their order, and each reference receives a
+   * fresh chip token so a repeated paste never collides with the draft it
+   * landed in.
    */
-  const pasteComposerPayload = (plan: ComposerPastePlan) => {
-    const editor = draft.ref.current;
-    const sourceValue = editor ? readEditorValue(editor) : draft.valueRef.current;
-    const { start: selectionStart, end: selectionEnd } = editor
-      ? editorSelectionRange(editor)
-      : { start: sourceValue.length, end: sourceValue.length };
-    const ownerSessionId = activeSessionId ?? "";
-    const previousReferences = snapshotReferences(ownerSessionId);
+  const pasteComposerPayload = (
+    plan: ComposerPastePlan,
+    target: PasteTarget = capturePasteTarget(),
+  ) => {
+    const {
+      sourceValue,
+      selectionStart,
+      selectionEnd,
+      previousReferences,
+      ownerSessionId,
+      writeKey,
+    } = target;
     const tokens = allocateChipTokens(
       plan.referenceCount,
       sourceValue,
@@ -251,18 +271,93 @@ export function useComposerAttachments({
       ),
       ...placed.references,
     ];
-    writeComposerDraft(ownerSessionId || draftKey, {
+    writeComposerDraft(writeKey, {
       text: nextText,
       fileReferences: [
         ...retainedReferences,
         ...placed.references.map((reference) => draftFileReference(reference)),
       ],
     });
-    draft.applyEditorDraft(
-      nextText,
-      nextReferences,
-      selectionStart + placed.inserted.length,
+    // The paste captured its own draft. A user who switched sessions while the
+    // host was answering keeps the new draft exactly as it is; the captured
+    // draft already holds this paste and shows it again on return.
+    if ((useAppStore.getState().activeSessionId ?? "") === ownerSessionId) {
+      draft.applyEditorDraft(
+        nextText,
+        nextReferences,
+        selectionStart + placed.inserted.length,
+      );
+    }
+  };
+
+  /**
+   * The host authority a pasted `@path` is confirmed with: the same file
+   * resolver the transcript uses for its own references. An error, a refusal,
+   * or a path outside the allowed roots leaves the token unconfirmed.
+   */
+  const verifyTextReferencePaths = (paths: readonly string[], sessionId: string) =>
+    verifyChatFiles(
+      paths,
+      async (path) => (await api.fsResolveRef(path, sessionId || undefined)).match != null,
+      NEVER_ABORTED,
+      // Avoid logging the pasted text, one path, or an arbitrary IPC error body.
+      () => console.warn("Composer pasted file reference verification failed"),
     );
+
+  /**
+   * Place one pasted text as the references it carries plus the text around
+   * them. A chip is created only for a confirmed path or a session link; every
+   * other character stays exactly as pasted.
+   */
+  const placeTextReferences = (
+    text: string,
+    mentions: readonly TextReferenceMention[],
+    target: PasteTarget,
+    verifiedPaths: ReadonlySet<string>,
+  ) => {
+    const plan = planTextReferencePaste(text, mentions, {
+      verifiedPaths,
+      sessionName: sessionChipName,
+    });
+    // The plan is placed by the same rule a copied selection uses, including
+    // a plan that turned out to hold no reference at all: its sole part is
+    // then the exact text that was pasted.
+    pasteComposerPayload(plan, target);
+  };
+
+  /**
+   * Paste the references plain text carries. A session-only paste needs no
+   * host answer and places synchronously; a pasted file path is confirmed
+   * first, so the draft it lands in is only painted while that paste still
+   * owns it — a draft whose session changed meanwhile keeps its own content
+   * and receives this one when the user returns.
+   */
+  const pasteTextReferences = (
+    text: string,
+    mentions: readonly TextReferenceMention[],
+  ) => {
+    const target = capturePasteTarget();
+    const pendingPaths = filePathsToVerify(mentions);
+    if (pendingPaths.length === 0) {
+      placeTextReferences(text, mentions, target, NOTHING_VERIFIED);
+      return;
+    }
+    setPasting(true);
+    void (async () => {
+      try {
+        const verifiedPaths = await verifyTextReferencePaths(
+          pendingPaths,
+          target.ownerSessionId,
+        );
+        placeTextReferences(text, mentions, target, verifiedPaths);
+      } catch (error) {
+        // A placement the editor refuses is not a silent no-op: the paste is
+        // reported once, and the draft keeps whatever it already held.
+        showErrorToast(error);
+      } finally {
+        setPasting(false);
+      }
+    })();
   };
 
   const pasteClipboardFiles = async (event: ClipboardEvent<HTMLDivElement>) => {
@@ -364,11 +459,15 @@ export function useComposerAttachments({
       return;
     }
 
-    const sessionIds = parseSessionLinks(text);
-    if (sessionIds.length) {
+    // Canonical `@path` and session-link text stands for the references the
+    // send path itself would write there, so a paste of that text restores
+    // them as chips. Placement is bounded and ordered; an unconfirmed path
+    // keeps its exact characters.
+    const references = textReferenceMentions(text);
+    if (references.length) {
       event.preventDefault();
       void api.recordClipboardPaste(text).catch(() => undefined);
-      pasteSessionLinks(text);
+      pasteTextReferences(text, references);
       return;
     }
 

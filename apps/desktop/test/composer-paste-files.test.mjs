@@ -378,15 +378,24 @@ test("large pasted text is preserved byte-for-byte in session scratch", async ()
 });
 
 test("a pasted session link becomes an inline chip with the link as its text", () => {
-  // The paste path turns each link into a token-backed chip, and the draft
-  // keeps the conversation link as the text the model receives.
-  assert.match(composer, /const sessionIds = parseSessionLinks\(text\);/);
-  assert.match(composer, /pasteSessionLinks\(text\);/);
-  assert.match(composer, /for \(const span of \[\.\.\.sessionLinkSpans\(text\)\]\.reverse\(\)\)/);
+  // The paste path reads canonical reference text in one ordered pass: a
+  // session link, and any host-confirmed `@path`, becomes a token-backed chip
+  // through the same placement a copied selection uses.
+  assert.match(composer, /const references = textReferenceMentions\(text\);/);
+  assert.match(composer, /pasteTextReferences\(text, references\);/);
+  assert.match(composer, /sessionName: sessionChipName,/);
   assert.match(
     composer,
-    /createFileReference\(span\.id, sessionChipName\(span\.id\), ownerSessionId, \{\s*kind: "session",\s*token,/,
+    /ref: mention\.kind === "session"\s*\n?\s*\? \{ kind: "session", path: mention\.path, name: sessionName\(mention\.path\) \}/,
   );
+  assert.match(composer, /planTextReferencePaste\(text, mentions, \{/);
+  // One reference becomes a chip: the plan's session part is placed as a
+  // session reference by the shared clipboard placement.
+  assert.match(composer, /placeComposerPaste\(plan, tokens, ownerSessionId\)/);
+  // The superseded single-purpose link path is gone, not kept beside the new one.
+  assert.doesNotMatch(composer, /pasteSessionLinks\(/);
+  assert.doesNotMatch(composer, /parseSessionLinks\(text\)/);
+  // The draft keeps the conversation link as the text the model receives.
   assert.match(composer, /return `\$\{t\("chat\.sessionReference"\)\} · \$\{title \|\| id\.slice\(0, 8\)\}`;/);
   // The chip opens its conversation: the painted token takes its action from
   // the reference, and activating it selects that conversation.
@@ -401,5 +410,21 @@ test("a pasted session link becomes an inline chip with the link as its text", (
   assert.match(
     composer,
     /if \(reference\.kind === "session"\) return formatSessionLink\(reference\.path\);/,
+  );
+  // Reference metadata is captured when the paste starts. A session switch
+  // during the host answer replaces live references with another draft's, so
+  // reading them again afterwards would drop this draft's own chips and leave
+  // their tokens orphaned in its text.
+  assert.match(composer, /previousReferences: snapshotReferences\(ownerSessionId\)/);
+  assert.doesNotMatch(
+    composer,
+    /const previousReferences = snapshotReferences\(ownerSessionId\);/,
+  );
+  assert.doesNotMatch(composer, /readonly editor: HTMLDivElement \| null;/);
+  // A placement that throws after the host answer is reported and still
+  // releases the paste: not swallowed, and never left pending.
+  assert.match(
+    composer,
+    /catch \(error\) \{[\s\S]*showErrorToast\(error\);\n      \} finally \{\n        setPasting\(false\);\n      \}\n    \}\)\(\);/,
   );
 });

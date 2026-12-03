@@ -60,6 +60,8 @@ let submitted = 0;
 let rejectSubmission: () => Promise<void>;
 let historySendPrompt: AppState["sendPrompt"] = async () => false;
 let latestSubmission: Promise<void> = Promise.resolve();
+/** The mount's live attachment controller; a paste that awaits shows in `pasting`. */
+let attachmentsController: { pasting: boolean } | undefined;
 function Fixture({ sessionId, t, workspacePath }: { sessionId: string; t: TFunction; workspacePath: string }) {
   const draft = useComposerDraft({
     variant: "docked",
@@ -101,6 +103,7 @@ function Fixture({ sessionId, t, workspacePath }: { sessionId: string; t: TFunct
     t,
     draft,
   });
+  attachmentsController = attachments;
   const composerClipboard = useComposerClipboard({
     draft: { ref: draft.ref, fileReferencesRef: draft.fileReferencesRef },
     activeSessionId: sessionId || null,
@@ -213,6 +216,14 @@ globalThis.composerPasteProbe = async () => {
     selection.addRange(range);
     return editor;
   };
+
+  /** A pasted file reference waits for the host, so let that paste finish. */
+  const settlePastes = async (deadlineMs = 5000) => {
+    const deadline = performance.now() + deadlineMs;
+    while (attachmentsController?.pasting && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  };
   const dispatchPaste = async (
     editor: HTMLDivElement,
     text: string,
@@ -230,6 +241,7 @@ globalThis.composerPasteProbe = async () => {
       cancelable: true,
     });
     flushSync(() => editor.dispatchEvent(event));
+    await settlePastes();
     await pastePending;
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert(event.defaultPrevented, "paste was not handled");
@@ -1039,6 +1051,7 @@ globalThis.composerPasteProbe = async () => {
         clipboardData: data, bubbles: true, cancelable: true,
       });
       flushSync(() => target.dispatchEvent(event));
+      await settlePastes();
       await pastePending;
       await new Promise(requestAnimationFrame);
       assert(errors.length === 0, `React failed: ${errors.map(String).join("; ")}`);
@@ -1464,6 +1477,357 @@ globalThis.composerPasteProbe = async () => {
     flushSync(() => root.render(null));
     resetComposerDraftCache();
 
+    // The canonical `@path` text a sent message carries is also what a paste of
+    // that message restores: the host confirms the file, the composer shows the
+    // compact chip, and the draft serializes back to the same text. Nothing is
+    // read or staged as an attachment, so the chip stays a text reference.
+    const plainPaste = async (source: string) => {
+      const target = await reset("", 0, 0);
+      await dispatchPaste(target, source, []);
+      return target;
+    };
+    const pastedSource = "check @src/paste-target.ts and @docs/missing.ts done";
+    const pastedEditor = await plainPaste(pastedSource);
+    const pastedPaths = pathsInOrder(chipTokens(pastedEditor));
+    assert(
+      pastedPaths.length === 1 && pastedPaths[0] === "src/paste-target.ts",
+      `a pasted reference did not become the one confirmed chip: ${JSON.stringify(pastedPaths)}`,
+    );
+    assert(
+      controller.fileReferences.length === 1 &&
+        controller.fileReferences[0].kind === "file" &&
+        controller.fileReferences[0].mimeType === undefined,
+      `a pasted text reference was staged as an attachment: ${JSON.stringify(controller.fileReferences.map((reference) => ({ path: reference.path, kind: reference.kind, mimeType: reference.mimeType })))}`,
+    );
+    assert(
+      serializeInlineComposerFileReferences(readEditorValue(pastedEditor), controller.fileReferences) === pastedSource,
+      `a pasted reference changed the draft text: ${JSON.stringify(readEditorValue(pastedEditor))}`,
+    );
+    const pastedChip = pastedEditor.querySelector<HTMLElement>(".composer-reference")!;
+    assert(
+      pastedChip.textContent === "@paste-target.ts",
+      `the pasted reference does not read as its own path: ${pastedChip.textContent}`,
+    );
+    const pastedRange = editorSelectionRange(pastedEditor);
+    assert(
+      pastedRange.start === pastedRange.end &&
+        pastedRange.end === readEditorValue(pastedEditor).length,
+      `a pasted reference left the caret outside its own end: ${JSON.stringify(pastedRange)}`,
+    );
+
+    // A quoted path with spaces is the same canonical reference.
+    const spacedSource = 'Paste @"docs/spaced name.md" here';
+    const spacedEditor = await plainPaste(spacedSource);
+    const spacedPaths = pathsInOrder(chipTokens(spacedEditor));
+    assert(
+      spacedPaths.length === 1 && spacedPaths[0] === "docs/spaced name.md",
+      `a quoted path with spaces did not become its reference: ${JSON.stringify(spacedPaths)}`,
+    );
+    assert(
+      serializeInlineComposerFileReferences(readEditorValue(spacedEditor), controller.fileReferences) === spacedSource,
+      `the quoted reference did not serialize back: ${JSON.stringify(readEditorValue(spacedEditor))}`,
+    );
+
+    // A repeated path keeps the place it appears in, twice.
+    const repeatedSource = "@src/repeat.ts then again @src/repeat.ts";
+    const repeatedEditor = await plainPaste(repeatedSource);
+    const repeatedPaths = pathsInOrder(chipTokens(repeatedEditor));
+    assert(
+      repeatedPaths.length === 2 && repeatedPaths.every((path) => path === "src/repeat.ts"),
+      `a repeated path did not become one reference in each place: ${JSON.stringify(repeatedPaths)}`,
+    );
+    assert(
+      serializeInlineComposerFileReferences(readEditorValue(repeatedEditor), controller.fileReferences) === repeatedSource,
+      `a repeated reference changed the draft text: ${JSON.stringify(readEditorValue(repeatedEditor))}`,
+    );
+
+    // An image path is a text reference too: no image chip, no attachment.
+    const mixedSource = "look at @assets/photo.png and @src/paste-target.ts";
+    const mixedEditor = await plainPaste(mixedSource);
+    const mixedPaths = pathsInOrder(chipTokens(mixedEditor));
+    assert(
+      mixedPaths.join("|") === "assets/photo.png|src/paste-target.ts",
+      `pasted references lost their own order: ${JSON.stringify(mixedPaths)}`,
+    );
+    assert(
+      controller.fileReferences.every((reference) => reference.kind === "file" && reference.mimeType === undefined),
+      `an image path pasted as text became an image attachment: ${JSON.stringify(controller.fileReferences.map((reference) => ({ path: reference.path, kind: reference.kind, mimeType: reference.mimeType })))}`,
+    );
+    assert(
+      serializeInlineComposerFileReferences(readEditorValue(mixedEditor), controller.fileReferences) === mixedSource,
+      `pasted references changed the draft text: ${JSON.stringify(readEditorValue(mixedEditor))}`,
+    );
+
+    // A position, an email, and an unknown path are not canonical references:
+    // they stay exactly the characters that were pasted, and nothing is asked.
+    const literalSource = "see @src/paste-target.ts:42 and write user@example.com";
+    const literalEditor = await plainPaste(literalSource);
+    assert(
+      chipTokens(literalEditor).length === 0 && controller.fileReferences.length === 0,
+      `a positioned or email-like mention became a reference: ${JSON.stringify(readEditorValue(literalEditor))}`,
+    );
+    assert(
+      readEditorValue(literalEditor) === literalSource,
+      `a non-canonical mention changed on paste: ${JSON.stringify(readEditorValue(literalEditor))}`,
+    );
+
+    // A paste waiting for the host belongs to the draft it started in: the
+    // session the user moved to keeps its own draft, and the reference shows up
+    // in the original draft when the user returns to it.
+    const originalResolveRef = api.fsResolveRef;
+    let releaseResolve!: () => void;
+    const resolveGate = new Promise<void>((resolve) => { releaseResolve = resolve; });
+    let resolveStarted = false;
+    api.fsResolveRef = async (ref, sessionId) => {
+      resolveStarted = true;
+      await resolveGate;
+      return originalResolveRef(ref, sessionId);
+    };
+    try {
+      const switchEditor = await reset("", 0, 0);
+      const pendingSwitch = dispatchPaste(switchEditor, "keep @src/repeat.ts", []);
+      const askDeadline = performance.now() + 5000;
+      while (!resolveStarted && performance.now() < askDeadline) {
+        await new Promise(requestAnimationFrame);
+      }
+      assert(resolveStarted, "a pasted reference never asked the host to confirm its file");
+      render("paste-b");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert(
+        controller.value === "" && controller.fileReferences.length === 0,
+        `a pending reference paste leaked into another session: ${JSON.stringify({ text: controller.value, references: controller.fileReferences.length })}`,
+      );
+      releaseResolve();
+      await pendingSwitch;
+      const keptDeadline = performance.now() + 3000;
+      while (
+        (readComposerDraft("paste-a")?.fileReferences.length ?? 0) !== 1 &&
+        performance.now() < keptDeadline
+      ) {
+        await new Promise(requestAnimationFrame);
+      }
+      const keptDraft = readComposerDraft("paste-a");
+      assert(
+        keptDraft?.fileReferences.length === 1 &&
+          keptDraft.fileReferences[0].path === "src/repeat.ts",
+        `the pending reference was not kept in the draft that started the paste: ${JSON.stringify(keptDraft)}`,
+      );
+      render("paste-a");
+      await new Promise(requestAnimationFrame);
+      const restoredEditor = controller.ref.current!;
+      const restoredPaths = pathsInOrder(chipTokens(restoredEditor));
+      assert(
+        restoredPaths.length === 1 && restoredPaths[0] === "src/repeat.ts",
+        `the kept reference did not come back as its chip: ${JSON.stringify(restoredPaths)}`,
+      );
+      assert(
+        serializeInlineComposerFileReferences(readEditorValue(restoredEditor), controller.fileReferences) === "keep @src/repeat.ts",
+        `the kept reference lost its canonical text: ${JSON.stringify(readEditorValue(restoredEditor))}`,
+      );
+    } finally {
+      releaseResolve();
+      api.fsResolveRef = originalResolveRef;
+    }
+    flushSync(() => root.render(null));
+    resetComposerDraftCache();
+
+    // The draft keeps its own characters beside a chip: a quoted path followed
+    // directly by punctuation must not gain a space the user never pasted.
+    /** The visible editor text, without the host's invisible caret mark. */
+    const renderedText = (target: HTMLElement) =>
+      (target.textContent ?? "").replaceAll("\u200B", "");
+    const commaSource = 'see @"docs/spaced name.md", then stop';
+    const commaEditor = await plainPaste(commaSource);
+    const commaToken = chipTokens(commaEditor)[0];
+    assert(
+      readEditorValue(commaEditor) === `see ${commaToken}, then stop`,
+      `a pasted reference changed the punctuation around it: ${JSON.stringify(readEditorValue(commaEditor))}`,
+    );
+    assert(
+      renderedText(commaEditor).includes("@spaced name.md,"),
+      `the rendered chip and its punctuation are not adjacent: ${JSON.stringify(commaEditor.textContent)}`,
+    );
+    assert(
+      serializeInlineComposerFileReferences(readEditorValue(commaEditor), controller.fileReferences) ===
+        'see @"docs/spaced name.md" , then stop',
+      `the outgoing text did not keep the canonical reference separation: ${JSON.stringify(serializeInlineComposerFileReferences(readEditorValue(commaEditor), controller.fileReferences))}`,
+    );
+    const cjkSource = '看@"docs/spaced name.md"，然后继续';
+    const cjkEditor = await plainPaste(cjkSource);
+    const cjkToken = chipTokens(cjkEditor)[0];
+    assert(
+      readEditorValue(cjkEditor) === `看${cjkToken}，然后继续`,
+      `a pasted reference changed the CJK text around it: ${JSON.stringify(readEditorValue(cjkEditor))}`,
+    );
+    assert(
+      renderedText(cjkEditor).includes("@spaced name.md，"),
+      `the rendered chip and its CJK text are not adjacent: ${JSON.stringify(cjkEditor.textContent)}`,
+    );
+
+    // A paste that waits for the host keeps the references the draft already
+    // holds. Reading them again after the await would answer with another
+    // session's draft and leave this one's chip tokens orphaned in its text.
+    const orphanSentinels = (target: HTMLElement) => {
+      const tokens = controller.fileReferences.map((reference) => reference.token ?? "");
+      const text = readEditorValue(target);
+      return {
+        withoutReference: Array.from(text).filter(
+          (char) => isSentinel(char) && !tokens.includes(char),
+        ),
+        withoutText: tokens.filter((token) => token && !text.includes(token)),
+      };
+    };
+    const keptImage = createFileReference("/scratch/paste-a/kept.png", "kept.png", "paste-a", {
+      kind: "image",
+      mimeType: "image/png",
+      token: "\ue020",
+    });
+    const keptFile = createFileReference("src/paste-target.ts", "paste-target.ts", "paste-a", {
+      kind: "file",
+      token: "\ue021",
+    });
+    const keptSource = `prose ${keptImage.token} replaces ${keptFile.token} tail`;
+    await reset("", 0, 0);
+    flushSync(() => controller.applyEditorDraft(keptSource, [keptImage, keptFile], 0));
+    await new Promise(requestAnimationFrame);
+    const keptEditor = controller.ref.current!;
+    select(keptEditor, keptSource.indexOf("replaces"), keptSource.indexOf("replaces") + "replaces".length);
+    assert(
+      window.getSelection()?.toString() === "replaces",
+      `the paste did not start from a non-empty selection: ${JSON.stringify(window.getSelection()?.toString())}`,
+    );
+    const switchResolveRef = api.fsResolveRef;
+    let releaseSwitched!: () => void;
+    const switchedGate = new Promise<void>((resolve) => { releaseSwitched = resolve; });
+    let switchedStarted = false;
+    api.fsResolveRef = async (ref, sessionId) => {
+      switchedStarted = true;
+      await switchedGate;
+      return switchResolveRef(ref, sessionId);
+    };
+    try {
+      const pastedAtSelection = "see @src/repeat.ts now";
+      const pendingSwitched = dispatchPaste(keptEditor, pastedAtSelection, []);
+      const switchedDeadline = performance.now() + 5000;
+      while (!switchedStarted && performance.now() < switchedDeadline) {
+        await new Promise(requestAnimationFrame);
+      }
+      assert(switchedStarted, "a pasted reference over a chip never asked the host");
+      render("paste-b");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert(
+        controller.value === "" && controller.fileReferences.length === 0,
+        `a pending paste reached the other session: ${JSON.stringify({ text: controller.value, references: controller.fileReferences.length })}`,
+      );
+      releaseSwitched();
+      await pendingSwitched;
+      const keptDeadline = performance.now() + 3000;
+      while (
+        (readComposerDraft("paste-a")?.fileReferences.length ?? 0) !== 3 &&
+        performance.now() < keptDeadline
+      ) {
+        await new Promise(requestAnimationFrame);
+      }
+      const keptDraft = readComposerDraft("paste-a");
+      assert(
+        keptDraft?.fileReferences.length === 3 &&
+          keptDraft.fileReferences[0].kind === "image" &&
+          keptDraft.fileReferences[0].mimeType === "image/png" &&
+          keptDraft.fileReferences[0].token === keptImage.token &&
+          keptDraft.fileReferences[1].token === keptFile.token,
+        `the pending paste dropped the draft's own references: ${JSON.stringify(keptDraft)}`,
+      );
+      render("paste-a");
+      await new Promise(requestAnimationFrame);
+      const returnedEditor = controller.ref.current!;
+      const returnedPaths = pathsInOrder(chipTokens(returnedEditor));
+      assert(
+        returnedPaths.length === 3 &&
+          returnedPaths[0] === "/scratch/paste-a/kept.png" &&
+          returnedPaths[1] === "src/repeat.ts" &&
+          returnedPaths[2] === "src/paste-target.ts",
+        `the returned draft lost a chip or its order: ${JSON.stringify(returnedPaths)}`,
+      );
+      assert(
+        controller.fileReferences[0].kind === "image" &&
+          controller.fileReferences[0].mimeType === "image/png",
+        "the kept image chip lost its identity",
+      );
+      assert(
+        controller.fileReferences[2].kind === "file" &&
+          controller.fileReferences[2].mimeType === undefined,
+        "the pasted reference was not a plain text reference",
+      );
+      const insertedText = `see ${chipTokens(returnedEditor)[1]} now`;
+      assert(
+        readEditorValue(returnedEditor) ===
+          `prose ${keptImage.token} ${insertedText} ${keptFile.token} tail`,
+        `the returned draft text is not the replaced selection: ${JSON.stringify(readEditorValue(returnedEditor))}`,
+      );
+      const orphans = orphanSentinels(returnedEditor);
+      assert(
+        orphans.withoutReference.length === 0 && orphans.withoutText.length === 0,
+        `the returned draft has orphaned chip tokens: ${JSON.stringify(orphans)}`,
+      );
+      // Returning to the draft re-hydrates it through the existing draft switch,
+      // so its caret is the one that switch sets: the end of the restored draft.
+      // The paste point itself is asserted live in the mid-selection case below.
+      assert(
+        controller.cursor === readEditorValue(returnedEditor).length,
+        `the restored draft did not follow the draft-restore caret: ${JSON.stringify({ cursor: controller.cursor, length: readEditorValue(returnedEditor).length })}`,
+      );
+      assert(
+        serializeInlineComposerFileReferences(readEditorValue(returnedEditor), controller.fileReferences) ===
+          "prose @/scratch/paste-a/kept.png see @src/repeat.ts now @src/paste-target.ts tail",
+        `the returned draft did not serialize to its canonical references: ${JSON.stringify(serializeInlineComposerFileReferences(readEditorValue(returnedEditor), controller.fileReferences))}`,
+      );
+    } finally {
+      releaseSwitched();
+      api.fsResolveRef = switchResolveRef;
+    }
+
+    // The same replacement without a session switch: the kept chips, the new
+    // chips, and the ordinary text keep their own order and their own places.
+    const noSwitchEditor = await reset("", 0, 0);
+    flushSync(() => controller.applyEditorDraft(keptSource, [keptImage, keptFile], 0));
+    await new Promise(requestAnimationFrame);
+    select(noSwitchEditor, keptSource.indexOf("replaces"), keptSource.indexOf("replaces") + "replaces".length);
+    await dispatchPaste(noSwitchEditor, "@src/paste-target.ts and @src/repeat.ts", []);
+    const noSwitchPaths = pathsInOrder(chipTokens(noSwitchEditor));
+    assert(
+      noSwitchPaths.length === 4 &&
+        noSwitchPaths[0] === "/scratch/paste-a/kept.png" &&
+        noSwitchPaths[1] === "src/paste-target.ts" &&
+        noSwitchPaths[2] === "src/repeat.ts" &&
+        noSwitchPaths[3] === "src/paste-target.ts",
+      `a mid-selection paste lost the retained chips or their order: ${JSON.stringify(noSwitchPaths)}`,
+    );
+    const noSwitchText = readEditorValue(noSwitchEditor);
+    const noSwitchTokens = chipTokens(noSwitchEditor);
+    assert(
+      noSwitchText ===
+        `prose ${keptImage.token} ${noSwitchTokens[1]} and ${noSwitchTokens[2]} ${keptFile.token} tail`,
+      `a mid-selection paste did not preserve the surrounding text order: ${JSON.stringify(noSwitchText)}`,
+    );
+    const noSwitchOrphans = orphanSentinels(noSwitchEditor);
+    assert(
+      noSwitchOrphans.withoutReference.length === 0 && noSwitchOrphans.withoutText.length === 0,
+      `a mid-selection paste left orphaned chip tokens: ${JSON.stringify(noSwitchOrphans)}`,
+    );
+    const noSwitchCaret = keptSource.indexOf("replaces") +
+      `${noSwitchTokens[1]} and ${noSwitchTokens[2]}`.length;
+    const noSwitchRange = editorSelectionRange(noSwitchEditor);
+    assert(
+      noSwitchRange.start === noSwitchRange.end && noSwitchRange.end === noSwitchCaret,
+      `a mid-selection paste left the caret outside the inserted text: ${JSON.stringify({ noSwitchRange, noSwitchCaret })}`,
+    );
+    assert(
+      serializeInlineComposerFileReferences(noSwitchText, controller.fileReferences) ===
+        "prose @/scratch/paste-a/kept.png @src/paste-target.ts and @src/repeat.ts @src/paste-target.ts tail",
+      `a mid-selection paste did not serialize in text order: ${JSON.stringify(serializeInlineComposerFileReferences(noSwitchText, controller.fileReferences))}`,
+    );
+    flushSync(() => root.render(null));
+    resetComposerDraftCache();
     await verifyComposerSubmission(imageReference.path, i18n);
     return {
       ok: true,
@@ -1488,6 +1852,10 @@ globalThis.composerPasteProbe = async () => {
       pendingPasteAcrossSessionSwitch: true,
       attachmentSelectionClipboard: true,
       replacementPasteConsumesCoveredChip: true,
+      pastedReferenceChips: true,
+      pastedReferenceSessionSwitch: true,
+      pastedReferencePunctuation: true,
+      pastedReferenceMidSelection: true,
       clipboardWriteFailureCancelsNativeEdit: true,
     };
   } finally {
