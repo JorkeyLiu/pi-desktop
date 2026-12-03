@@ -3,6 +3,7 @@ import type { RemoteProjectTarget } from "../lib/remote-project-session";
 import type {
   AgentEventEnvelope,
   BrowserState,
+  BrowserPageInfo,
   AgentQueueChangedEvent,
   AgentStatus,
   AppNotification,
@@ -513,6 +514,31 @@ export type AppState = {
   ) => void;
   openUrlInWorkPanel: (url: string) => void;
   updateBrowserWorkPanelTab: (state: BrowserState) => void;
+  /** Drop every panel tab bound to a page the user closed explicitly. */
+  releasePageBoundTabs: (pageIds: readonly string[]) => void;
+  /** Align page-bound tabs with the host's live page identities. */
+  reconcilePageBindings: (livePageIds: readonly string[]) => void;
+  /** Host-owned live browser pages, mirrored from `browserPages` snapshots. */
+  browserPages: BrowserPageInfo[];
+  /**
+   * Generation of the applied snapshot. A read answered before a later change
+   * carries a lower number and is ignored instead of moving the mirror back.
+   */
+  browserPagesRevision: number;
+  /** Whether the live-page manager surface is on screen. */
+  browserManagerOpen: boolean;
+  /** Pull the authoritative inventory. Read-only: never opens a panel. */
+  refreshBrowserPages: () => Promise<void>;
+  /** Replace the mirror with one host snapshot. */
+  setBrowserPages: (snapshot: unknown) => void;
+  openBrowserManager: () => void;
+  closeBrowserManager: () => void;
+  /** Bind the exact existing page; switches conversation before showing it. */
+  viewBrowserPage: (pageId: string) => Promise<void>;
+  /** Flip the page's mute choice by explicit identity, then re-read the host. */
+  toggleBrowserPageAudio: (pageId: string) => Promise<void>;
+  /** Release the exact page and re-read the host inventory. */
+  closeBrowserPage: (pageId: string) => Promise<void>;
 };
 
 export type AppStateData = {

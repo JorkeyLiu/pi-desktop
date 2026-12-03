@@ -192,12 +192,29 @@ export class BrowserPane {
   private loadError: { url: string; message: string } | null = null;
   private cancelPending: (() => void) | null = null;
   private focusWatch: PreviewFocusWatch | null = null;
+  /**
+   * Desired mute for this page. It survives a guest recreation so a hidden
+   * page's automatic mute is applied before the replacement document loads.
+   */
+  private audioMuted = false;
 
   private readonly onOpenUrl?: (url: string) => void;
+  private readonly onAudio?: (audible: boolean) => void;
 
-  constructor(onState: (state: BrowserState) => void, onOpenUrl?: (url: string) => void) {
+  constructor(
+    onState: (state: BrowserState) => void,
+    onOpenUrl?: (url: string) => void,
+    onAudio?: (audible: boolean) => void,
+  ) {
     this.onState = onState;
     this.onOpenUrl = onOpenUrl;
+    this.onAudio = onAudio;
+  }
+
+  /** Mute the current guest and remember the choice for later guests. */
+  setAudioMuted(muted: boolean): void {
+    this.audioMuted = muted;
+    this.getWebContents()?.setAudioMuted(muted);
   }
 
   setWindow(window: BrowserWindow | null): void {
@@ -767,6 +784,11 @@ export class BrowserPane {
     surface.setBounds(this.bounds);
     this.surface = surface;
     const wc = view.webContents;
+    // Apply the remembered mute before any document can load, so an automatic
+    // background page never produces a first burst of audio. An unmuted guest
+    // keeps the browser's own default; no false call is issued.
+    if (this.audioMuted) wc.setAudioMuted(true);
+    wc.on("audio-state-changed", (event) => this.onAudio?.(event.audible));
     wc.setWindowOpenHandler(({ url }) => {
       const allowed = parseAllowedExternalUrl(url);
       if (allowed) {

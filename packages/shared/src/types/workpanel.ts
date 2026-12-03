@@ -290,3 +290,34 @@ export type BrowserState = {
   canGoBack: boolean;
   canGoForward: boolean;
 };
+
+/**
+ * One live guest owned by the main-process BrowserHost. `pageId` is the host's
+ * opaque identity and stays stable for a page without a resource tab id; the
+ * renderer never derives it. `sessionId` names the owning conversation only —
+ * no delegate attribution is inferred from tool calls.
+ */
+export type BrowserPageInfo = {
+  pageId: string;
+  sessionId: string;
+  tabId: string | null;
+  url: string;
+  title: string;
+  isLoading: boolean;
+  loadError?: string;
+  muted: boolean;
+  audioPlaying: boolean;
+  createdBy: "tool" | "manual";
+};
+
+/**
+ * Authoritative host snapshot; the renderer replaces its mirror with it.
+ *
+ * `revision` is the host's monotonic generation of this content. A snapshot
+ * answered before a later change carries a lower revision, so the renderer
+ * ignores it instead of moving backwards or reviving a released page.
+ */
+export type BrowserPagesSnapshot = {
+  pages: BrowserPageInfo[];
+  revision: number;
+};

@@ -604,6 +604,10 @@ export function useAppShellRuntime() {
     // Agent-driven HTML preview: surface the browser tab when the agent
     // opens a workspace file in the embedded browser (BrowserPreview tool).
     const offBrowserState = api.onBrowserState((event) => useAppStore.getState().updateBrowserWorkPanelTab(event));
+    // The host owns the live-page inventory; mirror its snapshots and take one
+    // initial reading so a reload re-discovers pages that are already running.
+    const offBrowserPages = api.onBrowserPages((snapshot) => useAppStore.getState().setBrowserPages(snapshot));
+    void useAppStore.getState().refreshBrowserPages();
     const offBrowserPreview = api.onBrowserPreview((event) => {
       const state = useAppStore.getState();
       if (event.revealOnly) {
@@ -822,6 +826,7 @@ export function useAppShellRuntime() {
       offToast();
       offNotificationSound();
       offInsecureEndpoint();
+      offBrowserPages();
       offBrowserPreview();
       offBrowserState();
       offHostStatus();

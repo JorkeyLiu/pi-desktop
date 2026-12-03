@@ -49,6 +49,7 @@ import {
   workPanelSnapshotChanged,
 } from "../lib/work-panel-persistence";
 import { createSessionSlice } from "./slices/session-slice";
+import { createBrowserPagesSlice } from "./slices/browser-pages-slice";
 import { createQueueSlice } from "./slices/queue-slice";
 import { createTranscriptSlice } from "./slices/transcript-slice";
 import { createProjectSlice } from "./slices/project-slice";
@@ -458,6 +459,7 @@ export const useAppStore = create<AppState>((set, get) => {
     isSessionSelectionPending: (sessionId) =>
       sessionRuntime.isSessionSelectionPending(sessionId),
   }),
+  ...createBrowserPagesSlice({ get, set }),
 
 
   clearComposerPrefill: () => set({ composerPrefill: null }),

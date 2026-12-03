@@ -1,4 +1,5 @@
 import { type CSSProperties, lazy, type ReactNode, Suspense, useCallback, useEffect } from "react";
+import { BrowserPagesManager, BrowserPagesToolbarButton } from "../../components/BrowserPagesManager";
 import { ConversationTopbar } from "../../components/ConversationTopbar";
 import { ExtensionPromptHost } from "../../components/ExtensionPromptDialog";
 import { PluginRendererHost } from "../../plugins/renderer-host/PluginRendererHost";
@@ -308,12 +309,14 @@ export function AppShell() {
                 <IconPanelOpen size={15} />
               </span>
             </TooltipButton>
+            <BrowserPagesToolbarButton />
           </div>
         </PortalVisibilityProvider>
         <SecondaryWindows page={page} onClose={closeSecondaryWindow} />
         <SearchDialog open={searchOpen} onClose={() => setSearchOpen(false)} />
         <ToastHost />
         <LiveVoiceStatusHost />
+        <BrowserPagesManager />
         <PluginRendererHost />
         <ExtensionPromptHost />
       </>

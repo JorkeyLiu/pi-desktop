@@ -791,6 +791,34 @@ export function registerWorkspaceIpc({
     return browserHost.getState();
   });
 
+  /**
+   * Live-page management. The renderer addresses an existing page by its
+   * opaque host identity only: no handler here accepts a session id, so no
+   * caller can select another conversation's presentation.
+   */
+  handle(IPC.invoke.browserListPages, async () => {
+    return browserHost.listPages();
+  });
+
+  const requirePageId = (input: { pageId?: unknown } = {}): string => {
+    const pageId = typeof input.pageId === "string" ? input.pageId.trim() : "";
+    if (!pageId) throw new Error("pageId is required");
+    return pageId;
+  };
+
+  handle(
+    IPC.invoke.browserSetPageMuted,
+    async (input: { pageId?: unknown; muted?: unknown } = {}) => {
+      if (typeof input.muted !== "boolean") throw new Error("muted is required");
+      browserHost.setPageMuted(requirePageId(input), input.muted);
+      return { ok: true };
+    },
+  );
+
+  handle(IPC.invoke.browserClosePage, async (input: { pageId?: unknown } = {}) => {
+    return { ok: browserHost.closePage(requirePageId(input)) };
+  });
+
   const requireWorkspaceRoot = async (sessionId?: string) => {
     const owner = getHost();
     if (!owner) throw new Error("host unavailable");
