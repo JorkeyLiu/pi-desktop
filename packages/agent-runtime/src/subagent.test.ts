@@ -1485,226 +1485,150 @@ describe("generation throughput", () => {
     partial: assistantMessage({ content: [block] }),
   });
 
-  const endMessage = (usage: Record<string, unknown> | undefined, stopReason = "stop") =>
-    assistantMessage({
-      content: [{ type: "text", text: "done" }],
-      stopReason,
-      ...(usage === undefined ? { usage: undefined } : { usage }),
-    });
+  const endMessage = (
+    usage: Record<string, unknown> | undefined,
+    durationMs: number | undefined,
+    stopReason = "stop",
+  ) =>
+    ({
+      ...assistantMessage({
+        content: [{ type: "text", text: "done" }],
+        stopReason,
+        ...(usage === undefined ? { usage: undefined } : { usage }),
+      }),
+      ...(durationMs === undefined ? {} : { durationMs }),
+    }) as never;
 
   const usage = (output: number) => ({
     input: 10,
     output,
+    // Reasoning is a subset of output; throughput counts the full output.
+    reasoning: Math.floor(output / 2),
     cacheRead: 0,
     cacheWrite: 0,
     totalTokens: 10 + output,
   });
 
-  it("commits exact provider output over first-content-to-end duration", () => {
-    vi.useFakeTimers();
-    try {
-      const { run } = createRun();
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      vi.advanceTimersByTime(900);
-      run.handleEvent({
-        type: "message_update",
-        message: updateMessage("hello"),
-        assistantMessageEvent: textFrame("hello"),
-      });
-      vi.advanceTimersByTime(100);
-      run.handleEvent({ type: "message_end", message: endMessage(usage(40)) });
-      expect(run.result("completed", "done")).toMatchObject({
-        throughput: { tokens: 40, durationMs: 100, samples: 1 },
-      });
-      expect(run.progress()).toMatchObject({
-        throughput: { tokens: 40, durationMs: 100, samples: 1 },
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("times the complete request with full output when nothing streamed", () => {
+    const { run } = createRun();
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(134), 1350.8) });
+    expect(run.result("completed", "done")).toMatchObject({
+      throughput: { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request" },
+    });
+    expect(run.progress()).toMatchObject({
+      throughput: { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request" },
+    });
   });
 
-  it("ignores empty deltas and pre-content waiting when timing a turn", () => {
-    vi.useFakeTimers();
-    try {
-      const { run } = createRun();
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      vi.advanceTimersByTime(500);
-      run.handleEvent({
+  it("reports the same totals for many deltas and one buffered delta", () => {
+    const buffered = createRun();
+    buffered.run.handleEvent({ type: "message_start", message: startMessage() });
+    buffered.run.handleEvent({
+      type: "message_update",
+      message: updateMessage("all at once"),
+      assistantMessageEvent: textFrame("all at once"),
+    });
+    buffered.run.handleEvent({
+      type: "message_end",
+      message: endMessage(usage(134), 1350.8),
+    });
+
+    const streamed = createRun();
+    streamed.run.handleEvent({ type: "message_start", message: startMessage() });
+    for (const chunk of ["a", "b", "c", "d"]) {
+      streamed.run.handleEvent({
         type: "message_update",
-        message: updateMessage(""),
-        assistantMessageEvent: textFrame(""),
+        message: updateMessage(chunk),
+        assistantMessageEvent: textFrame(chunk),
       });
-      vi.advanceTimersByTime(700);
-      run.handleEvent({
-        type: "message_update",
-        message: updateMessage("hi"),
-        assistantMessageEvent: textFrame("hi"),
-      });
-      vi.advanceTimersByTime(50);
-      run.handleEvent({ type: "message_end", message: endMessage(usage(9)) });
-      expect(run.result("completed", "done")).toMatchObject({
-        throughput: { tokens: 9, durationMs: 50, samples: 1 },
-      });
-    } finally {
-      vi.useRealTimers();
     }
+    streamed.run.handleEvent({
+      type: "message_end",
+      message: endMessage(usage(134), 1350.8),
+    });
+
+    expect(streamed.run.result("completed", "done").throughput).toEqual(
+      buffered.run.result("completed", "done").throughput,
+    );
   });
 
-  it("resets the clock on a new attempt so a failed attempt never leaks in", () => {
-    vi.useFakeTimers();
-    try {
-      const { run } = createRun();
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      vi.advanceTimersByTime(800);
-      run.handleEvent({
-        type: "message_update",
-        message: updateMessage("stale"),
-        assistantMessageEvent: textFrame("stale"),
-      });
-      vi.advanceTimersByTime(50);
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      vi.advanceTimersByTime(30);
-      run.handleEvent({
-        type: "message_update",
-        message: updateMessage("fresh"),
-        assistantMessageEvent: textFrame("fresh"),
-      });
-      vi.advanceTimersByTime(20);
-      run.handleEvent({ type: "message_end", message: endMessage(usage(7)) });
-      expect(run.result("completed", "done")).toMatchObject({
-        throughput: { tokens: 7, durationMs: 20, samples: 1 },
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("accumulates settled complete requests only, with fractional spans", () => {
+    const { run } = createRun();
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(20), 400) });
+    // An aborted request with provider output still commits nothing.
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(999), 900, "aborted") });
+    // A settled request without usage is not a sample either.
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({ type: "message_end", message: endMessage(undefined, 200) });
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(30), 600.5) });
+    expect(run.result("completed", "done")).toMatchObject({
+      throughput: { tokens: 50, durationMs: 1000.5, samples: 2, basis: "request" },
+    });
   });
 
-  it("accumulates settled complete turns and only those", () => {
-    vi.useFakeTimers();
-    try {
-      const { run } = createRun();
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      run.handleEvent({
-        type: "message_update",
-        message: updateMessage("one"),
-        assistantMessageEvent: textFrame("one"),
-      });
-      vi.advanceTimersByTime(100);
-      run.handleEvent({ type: "message_end", message: endMessage(usage(10)) });
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      run.handleEvent({
-        type: "message_update",
-        message: updateMessage("two"),
-        assistantMessageEvent: textFrame("two"),
-      });
-      vi.advanceTimersByTime(300);
-      run.handleEvent({ type: "message_end", message: endMessage(usage(30)) });
-      // An aborted turn with provider output still commits nothing.
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      run.handleEvent({
-        type: "message_update",
-        message: updateMessage("cut"),
-        assistantMessageEvent: textFrame("cut"),
-      });
-      vi.advanceTimersByTime(999);
-      run.handleEvent({
-        type: "message_end",
-        message: endMessage(usage(999), "aborted"),
-      });
-      expect(run.result("completed", "done")).toMatchObject({
-        throughput: { tokens: 40, durationMs: 400, samples: 2 },
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("keeps a real provider zero over a positive request", () => {
+    const { run } = createRun();
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(0), 40) });
+    expect(run.result("completed", "done")).toMatchObject({
+      throughput: { tokens: 0, durationMs: 40, samples: 1, basis: "request" },
+    });
   });
 
-  it("allows a real provider zero when the duration is positive", () => {
-    vi.useFakeTimers();
-    try {
-      const { run } = createRun();
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      run.handleEvent({
-        type: "message_update",
-        message: updateMessage("tool reply with no billed output"),
-        assistantMessageEvent: textFrame("tool reply with no billed output"),
-      });
-      vi.advanceTimersByTime(40);
-      run.handleEvent({ type: "message_end", message: endMessage(usage(0)) });
-      expect(run.result("completed", "done")).toMatchObject({
-        throughput: { tokens: 0, durationMs: 40, samples: 1 },
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("times a tool-call-only response over its full request span", () => {
+    const { run } = createRun();
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({
+      type: "message_update",
+      message: startMessage(),
+      assistantMessageEvent: toolFrame({
+        type: "toolCall",
+        id: "call-1",
+        name: "Read",
+        arguments: { path: "notes.md" },
+      }),
+    });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 500) });
+    expect(run.result("completed", "done")).toMatchObject({
+      throughput: { tokens: 12, durationMs: 500, samples: 1, basis: "request" },
+    });
   });
 
-  it("excludes turns with missing usage or no generated content", () => {
-    vi.useFakeTimers();
-    try {
-      const { run } = createRun();
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      run.handleEvent({
-        type: "message_update",
-        message: updateMessage("no usage attached"),
-        assistantMessageEvent: textFrame("no usage attached"),
-      });
-      vi.advanceTimersByTime(60);
-      run.handleEvent({ type: "message_end", message: endMessage(undefined) });
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      vi.advanceTimersByTime(70);
-      run.handleEvent({
-        type: "message_end",
-        message: endMessage(usage(11)),
-      });
-      const completed = run.result("completed", "done");
-      expect(completed.throughput).toBeUndefined();
-      expect(run.progress().throughput).toBeUndefined();
-    } finally {
-      vi.useRealTimers();
-    }
+  it("drops a settled request without a reliable request span", () => {
+    const { run } = createRun();
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(11), undefined) });
+    expect(run.result("completed", "done").throughput).toBeUndefined();
+    expect(run.progress().throughput).toBeUndefined();
   });
 
-  it("counts a tool-call snapshot with arguments but not a bare signature", () => {
-    vi.useFakeTimers();
-    try {
-      const { run } = createRun();
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      vi.advanceTimersByTime(200);
-      run.handleEvent({
-        type: "message_update",
-        message: startMessage(),
-        assistantMessageEvent: toolFrame({
-          type: "toolCall",
-          id: "call-1",
-          name: "Read",
-          arguments: {},
+  it("samples only the settled attempt after a provider retry", () => {
+    const { run } = createRun();
+    run.retryState.status = 429;
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({
+      type: "message_end",
+      message: {
+        ...assistantMessage({
+          content: [{ type: "text", text: "stale attempt" }],
+          stopReason: "error",
+          usage: usage(40),
         }),
-      });
-      vi.advanceTimersByTime(300);
-      run.handleEvent({ type: "message_end", message: endMessage(usage(12)) });
-      expect(run.result("completed", "done").throughput).toBeUndefined();
-
-      run.handleEvent({ type: "message_start", message: startMessage() });
-      vi.advanceTimersByTime(200);
-      run.handleEvent({
-        type: "message_update",
-        message: startMessage(),
-        assistantMessageEvent: toolFrame({
-          type: "toolCall",
-          id: "call-2",
-          name: "Read",
-          arguments: { path: "notes.md" },
-        }),
-      });
-      vi.advanceTimersByTime(150);
-      run.handleEvent({ type: "message_end", message: endMessage(usage(12)) });
-      expect(run.result("completed", "done")).toMatchObject({
-        throughput: { tokens: 12, durationMs: 150, samples: 1 },
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+        errorMessage: '429: {"error":{"type":"rate_limit_error"}}',
+        durationMs: 900,
+      },
+    });
+    // The failed attempt is retried on the same row: nothing settles and its
+    // span never pairs with the recovered output.
+    expect(run.progress().throughput).toBeUndefined();
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(7), 120) });
+    expect(run.result("completed", "done")).toMatchObject({
+      throughput: { tokens: 7, durationMs: 120, samples: 1, basis: "request" },
+    });
   });
 });

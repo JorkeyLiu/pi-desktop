@@ -11496,8 +11496,14 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   - Stopped throughput is present before and after reload. It uses exact output
     usage when the provider supplied it; otherwise the UI labels the persisted
     four-code-point estimate as approximate.
-  - Completed-response throughput uses pi-ai 1.1.0's monotonic request duration;
-    stopped partial responses retain the sidecar duration fallback.
+  - Completed-response throughput uses pi-ai 1.1.0's monotonic request span
+    from dispatch to response end with the provider's full settled output
+    (reasoning included); the wait for first content is inside that span, while
+    inter-request gaps and tool execution are excluded. Persisted request
+    samples carry
+    `basis: "request"`; totals stored without it (the retired first-content
+    window) are retained but shown as absent, never mixed or recalculated.
+    Stopped partial responses retain the sidecar duration fallback.
 - **Specs linked**: `03-runtime/01-ipc-protocol.md`,
   `03-runtime/02-agent-runtime.md` §5b/§9,
   `04-ux/07-ui-design-system.md` §8.2–8.3,
@@ -14763,9 +14769,11 @@ This test plan spec is accepted when:
   child's model and reasoning level sit on the
   footer's static model chip. The throughput figure is the selected chain's one
   session average from its canonical per-run totals — exact provider output
-  tokens over summed first-generated-content-to-end spans — stated with no
-  estimate prefix, no tooltip, and no sample-count helper. Failed, aborted, and
-  in-flight runs never contribute, usage-less turns never contribute, and child
+  tokens over summed complete-request dispatch-to-response-end spans — stated
+  with no estimate prefix, no tooltip, and no sample-count helper. Totals
+  stored on the retired first-content basis are treated as absent, never
+  mixed. Failed, aborted, and in-flight runs never contribute, usage-less
+  turns never contribute, and child
   transcript rows never contribute; a re-reported run segment replaces its
   totals rather than doubling them, and only distinct run segments sum. A real
   provider zero over a positive span reads `0`; the figure reads `—` when no

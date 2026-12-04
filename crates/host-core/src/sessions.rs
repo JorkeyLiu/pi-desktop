@@ -199,10 +199,11 @@ pub struct MessageAttachment {
 }
 
 /// Settled-only generation throughput sample for one completed assistant
-/// turn: exact provider output tokens over the first-nonempty-generated
-/// to settled-end monotonic span, with the committed sample count (always 1
-/// on a parent row). Absent on legacy rows, failed/aborted turns, and turns
-/// with no usable figure — never an invented zero.
+/// turn: exact provider output tokens (reasoning included) over the same
+/// request's monotonic dispatch-to-response-end span, with the committed
+/// sample count (always 1 on a parent row). Absent on legacy rows,
+/// failed/aborted turns, and turns with no usable figure — never an invented
+/// zero.
 ///
 /// The span is real milliseconds from a monotonic clock, so it is fractional:
 /// every producer (runtime sampler, renderer fold, TPS math) keeps the exact
@@ -210,6 +211,10 @@ pub struct MessageAttachment {
 /// contract still deserialize (`1000` becomes `1000.0`). Validation lives on
 /// the type, so every write path that parses a message inherits the same
 /// finite, non-negative rule and a bad payload never silently loses its stats.
+///
+/// `basis` discriminates full-request timing from legacy first-content
+/// samples: new samples carry `Some("request")`, old payloads carry none and
+/// are retained unchanged but never mixed into a rate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThroughputTotals {
@@ -219,6 +224,12 @@ pub struct ThroughputTotals {
     pub duration_ms: f64,
     #[serde(deserialize_with = "deserialize_throughput_count")]
     pub samples: i64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_throughput_basis"
+    )]
+    pub basis: Option<String>,
 }
 
 /// Tokens and samples are counts: a whole, non-negative number.
@@ -248,6 +259,22 @@ where
         ));
     }
     Ok(value)
+}
+
+/// The timing basis is a closed discriminator: absent means a legacy
+/// first-content sample (retained, never folded), and `request` is the only
+/// value the full-request contract produces.
+fn deserialize_throughput_basis<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    match value.as_deref() {
+        None | Some("request") => Ok(value),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "unknown throughput timing basis: {other}"
+        ))),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6898,6 +6925,7 @@ mod tests {
             tokens: 423,
             duration_ms: 10_000.0,
             samples: 1,
+            basis: Some("request".into()),
         });
         append_message(&db, &session.id, &timed, None).unwrap();
 
@@ -6915,7 +6943,7 @@ mod tests {
         assert_eq!(timed_meta["responseOutputTokens"], json!(20));
         assert_eq!(
             timed_meta["throughput"],
-            json!({ "tokens": 423, "durationMs": 10_000.0, "samples": 1 })
+            json!({ "tokens": 423, "durationMs": 10_000.0, "samples": 1, "basis": "request" })
         );
         let legacy_meta = records[1].meta.as_ref().expect("legacy metadata");
         assert!(legacy_meta.get("modelStreamDurationMs").is_none());
@@ -6930,13 +6958,14 @@ mod tests {
                 tokens: 423,
                 duration_ms: 10_000.0,
                 samples: 1,
+                basis: Some("request".into()),
             })
         );
         assert_eq!(detail.messages[1].model_stream_duration_ms, None);
         assert_eq!(detail.messages[1].throughput, None);
     }
 
-    /// The runtime sampler measures a `performance.now()` span, so the wire
+    /// The runtime sampler measures pi's monotonic request span, so the wire
     /// carries a real fraction. Append and rewrite must store that exact
     /// figure — not a rounded one — and the read must return it unchanged.
     #[test]
@@ -6950,7 +6979,7 @@ mod tests {
             "content": "answer",
             "createdAt": "2025-05-01T00:00:01Z",
             "status": "complete",
-            "throughput": { "tokens": 42, "durationMs": 1234.567, "samples": 1 }
+            "throughput": { "tokens": 42, "durationMs": 1234.567, "samples": 1, "basis": "request" }
         }))
         .unwrap();
         append_message(&db, &session.id, &message, None).unwrap();
@@ -6964,6 +6993,7 @@ mod tests {
             "the fraction is preserved"
         );
         assert_eq!(totals.samples, 1);
+        assert_eq!(totals.basis.as_deref(), Some("request"));
         // The stored metadata keeps the same figure the renderer re-sums.
         let records = transcripts::read_transcript(db.data_dir(), &session.id).unwrap();
         let meta = records[0].meta.as_ref().expect("metadata");
@@ -6982,7 +7012,8 @@ mod tests {
         );
     }
 
-    /// Rows written before the fractional contract stored whole milliseconds.
+    /// Rows written before the fractional and discriminator contracts stored
+    /// whole milliseconds and no basis: they still load unchanged.
     #[test]
     fn legacy_integer_throughput_payload_still_loads() {
         let totals: ThroughputTotals =
@@ -6991,6 +7022,7 @@ mod tests {
         assert_eq!(totals.duration_ms, 10_000.0);
         assert_eq!(totals.tokens, 423);
         assert_eq!(totals.samples, 1);
+        assert_eq!(totals.basis, None);
     }
 
     /// A payload that cannot index a rate is refused at the message boundary
@@ -7012,6 +7044,7 @@ mod tests {
             json!({ "tokens": 1, "durationMs": 10.5, "samples": 0.5 }),
             json!({ "tokens": 1, "durationMs": "slow", "samples": 1 }),
             json!({ "tokens": 1, "durationMs": null, "samples": 1 }),
+            json!({ "tokens": 1, "durationMs": 10.0, "samples": 1, "basis": "first-content" }),
         ] {
             let mut wire = base.clone();
             wire["throughput"] = throughput.clone();

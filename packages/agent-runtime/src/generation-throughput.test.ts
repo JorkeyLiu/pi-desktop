@@ -1,153 +1,95 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { GenerationThroughputSampler } from "./generation-throughput.js";
 
-const usage = (output: number) => ({ output });
-
-const textFrame = (delta: string) => ({
-  type: "text_delta",
-  contentIndex: 0,
-  delta,
-  partial: { content: [] },
-});
-
-const thinkingFrame = (delta: string) => ({
-  type: "thinking_delta",
-  contentIndex: 0,
-  delta,
-  partial: { content: [] },
-});
-
 describe("GenerationThroughputSampler", () => {
-  it("commits exact provider output over first-content-to-end duration", () => {
-    vi.useFakeTimers();
-    try {
-      const sampler = new GenerationThroughputSampler();
-      sampler.noteEvent(undefined);
-      vi.advanceTimersByTime(900);
-      sampler.noteEvent(textFrame("hello") as any);
-      vi.advanceTimersByTime(100);
-      expect(sampler.commitSample(usage(40).output)).toBe(true);
-      expect(sampler.totals()).toEqual({ tokens: 40, durationMs: 100, samples: 1 });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("counts full settled output, hidden reasoning included, over the complete request span", () => {
+    const sampler = new GenerationThroughputSampler();
+    // 134 provider output tokens include 66 reasoning tokens that never
+    // streamed as deltas; 1350.8 ms is the whole request, dispatch to end.
+    expect(sampler.commitRowSample(134, 1350.8)).toEqual({
+      tokens: 134,
+      durationMs: 1350.8,
+      samples: 1,
+      basis: "request",
+    });
+    expect(sampler.totals()).toEqual({
+      tokens: 134,
+      durationMs: 1350.8,
+      samples: 1,
+      basis: "request",
+    });
   });
 
-  it("two samplers fed identical events report identical totals", () => {
-    vi.useFakeTimers();
-    try {
-      const parent = new GenerationThroughputSampler();
-      const child = new GenerationThroughputSampler();
-      for (const sampler of [parent, child]) {
-        sampler.resetAttempt();
-        vi.advanceTimersByTime(500);
-        sampler.noteEvent(textFrame("hello") as any);
-        vi.advanceTimersByTime(250);
-        expect(sampler.commitSample(usage(30).output)).toBe(true);
-      }
-      expect(parent.totals()).toEqual(child.totals());
-      expect(parent.totals()).toEqual({ tokens: 30, durationMs: 250, samples: 1 });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("reports the same totals for one buffered response and many streamed deltas", () => {
+    const buffered = new GenerationThroughputSampler();
+    const streamed = new GenerationThroughputSampler();
+    // The sampler never sees deltas: only the settled request figures count,
+    // so a response that arrived in one frame cannot outrun a streamed one.
+    expect(buffered.commitRowSample(134, 1350.8)).toEqual(
+      streamed.commitRowSample(134, 1350.8),
+    );
+    expect(buffered.totals()).toEqual(streamed.totals());
   });
 
-  it("ignores empty deltas and pre-content waiting", () => {
-    vi.useFakeTimers();
-    try {
-      const sampler = new GenerationThroughputSampler();
-      sampler.resetAttempt();
-      vi.advanceTimersByTime(700);
-      sampler.noteEvent(textFrame("") as any);
-      vi.advanceTimersByTime(300);
-      sampler.noteEvent(textFrame("hi") as any);
-      vi.advanceTimersByTime(50);
-      expect(sampler.commitSample(usage(9).output)).toBe(true);
-      expect(sampler.totals()).toEqual({ tokens: 9, durationMs: 50, samples: 1 });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("sums request spans only, excluding tool execution between requests", () => {
+    const sampler = new GenerationThroughputSampler();
+    expect(sampler.commitSample(20, 400)).toBe(true);
+    // Tool I/O between requests has no request span and is never sampled.
+    expect(sampler.commitSample(30, 600.5)).toBe(true);
+    expect(sampler.totals()).toEqual({
+      tokens: 50,
+      durationMs: 1000.5,
+      samples: 2,
+      basis: "request",
+    });
   });
 
-  it("stamps thinking-only and tool-arg-only starts", () => {
-    vi.useFakeTimers();
-    try {
-      const thinking = new GenerationThroughputSampler();
-      thinking.resetAttempt();
-      thinking.noteEvent(thinkingFrame("plan") as any);
-      vi.advanceTimersByTime(40);
-      expect(thinking.commitSample(usage(5).output)).toBe(true);
-      expect(thinking.totals()).toEqual({ tokens: 5, durationMs: 40, samples: 1 });
-
-      const tools = new GenerationThroughputSampler();
-      tools.resetAttempt();
-      tools.noteEvent({
-        type: "toolcall_start",
-        contentIndex: 0,
-        partial: { content: [{ type: "toolCall", arguments: { query: "x" } }] },
-      } as any);
-      vi.advanceTimersByTime(60);
-      expect(tools.commitSample(usage(0).output)).toBe(true);
-      expect(tools.totals()).toEqual({ tokens: 0, durationMs: 60, samples: 1 });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("commits a tool-call-only response over its full request span", () => {
+    const sampler = new GenerationThroughputSampler();
+    // A whole tool call in one frame, with arguments, is still one request:
+    // its span runs dispatch to response end, not to the first frame.
+    expect(sampler.commitSample(12, 500)).toBe(true);
+    expect(sampler.totals()).toEqual({
+      tokens: 12,
+      durationMs: 500,
+      samples: 1,
+      basis: "request",
+    });
   });
 
-  it("resetAttempt drops the previous attempt so a retry never leaks in", () => {
-    vi.useFakeTimers();
-    try {
-      const sampler = new GenerationThroughputSampler();
-      sampler.resetAttempt();
-      vi.advanceTimersByTime(800);
-      sampler.noteEvent(textFrame("stale") as any);
-      vi.advanceTimersByTime(50);
-      sampler.resetAttempt();
-      vi.advanceTimersByTime(30);
-      sampler.noteEvent(textFrame("fresh") as any);
-      vi.advanceTimersByTime(20);
-      expect(sampler.commitSample(usage(7).output)).toBe(true);
-      expect(sampler.totals()).toEqual({ tokens: 7, durationMs: 20, samples: 1 });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("keeps a real provider zero over a positive request", () => {
+    const sampler = new GenerationThroughputSampler();
+    expect(sampler.commitSample(0, 40)).toBe(true);
+    expect(sampler.totals()).toEqual({
+      tokens: 0,
+      durationMs: 40,
+      samples: 1,
+      basis: "request",
+    });
   });
 
-  it("commits once and drops unusable samples", () => {
-    vi.useFakeTimers();
-    try {
-      const sampler = new GenerationThroughputSampler();
-      sampler.resetAttempt();
-      sampler.noteEvent(textFrame("x") as any);
-      // No usable output: consume the stamp without committing.
-      expect(sampler.commitSample(undefined)).toBe(false);
-      expect(sampler.commitSample(-1)).toBe(false);
-      expect(sampler.totals()).toBeUndefined();
-      // A turn that never generated content commits nothing.
-      sampler.resetAttempt();
-      vi.advanceTimersByTime(10);
-      expect(sampler.commitSample(usage(5).output)).toBe(false);
-      expect(sampler.totals()).toBeUndefined();
-    } finally {
-      vi.useRealTimers();
-    }
+  it("drops a request with no reliable span or no usable output", () => {
+    const sampler = new GenerationThroughputSampler();
+    expect(sampler.commitSample(undefined, 1000)).toBe(false);
+    expect(sampler.commitSample(-1, 1000)).toBe(false);
+    expect(sampler.commitSample(Number.NaN, 1000)).toBe(false);
+    expect(sampler.commitSample(10, undefined)).toBe(false);
+    expect(sampler.commitSample(10, 0)).toBe(false);
+    expect(sampler.commitSample(10, -5)).toBe(false);
+    expect(sampler.commitSample(10, Number.NaN)).toBe(false);
+    expect(sampler.commitSample(10, Number.POSITIVE_INFINITY)).toBe(false);
+    expect(sampler.totals()).toBeUndefined();
   });
 
-  it("accumulates settled turns additively", () => {
-    vi.useFakeTimers();
-    try {
-      const sampler = new GenerationThroughputSampler();
-      sampler.resetAttempt();
-      sampler.noteEvent(textFrame("one") as any);
-      vi.advanceTimersByTime(100);
-      expect(sampler.commitSample(usage(10).output)).toBe(true);
-      sampler.resetAttempt();
-      sampler.noteEvent(textFrame("two") as any);
-      vi.advanceTimersByTime(200);
-      expect(sampler.commitSample(usage(20).output)).toBe(true);
-      expect(sampler.totals()).toEqual({ tokens: 30, durationMs: 300, samples: 2 });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("accumulates settled requests additively with fractional spans", () => {
+    const sampler = new GenerationThroughputSampler();
+    expect(sampler.commitSample(10, 100.25)).toBe(true);
+    expect(sampler.commitSample(20, 200.5)).toBe(true);
+    expect(sampler.totals()).toEqual({
+      tokens: 30,
+      durationMs: 300.75,
+      samples: 2,
+      basis: "request",
+    });
   });
 });

@@ -57,16 +57,21 @@ export type UsageOperation = Omit<MessageUsage, "operations" | "aggregation"> & 
  * Canonical per-run generation throughput totals for one delegate run segment.
  *
  * Settled-only, exact-provider-output figures: `tokens` sums the provider's
- * own output counts from completed turns (a real provider zero included),
- * `durationMs` sums first-nonempty-generated-content-to-end monotonic spans,
- * and `samples` counts the committed turns. Failed, aborted, in-flight, and
- * usage-less turns never contribute. Absent means the run reported no usable
- * figure, never an invented zero.
+ * own output counts from completed requests (reasoning included, a real
+ * provider zero included), `durationMs` sums each complete request's
+ * monotonic dispatch-to-response-end spans, and `samples` counts the committed
+ * requests. Failed, aborted, in-flight, and usage-less requests never
+ * contribute. `basis: "request"` discriminates this full-request timing from
+ * legacy first-content samples, which are retained but never mixed into a
+ * rate. Absent means the run reported no usable figure, never an invented
+ * zero.
  */
 export type GenerationThroughputTotals = {
   tokens: number;
   durationMs: number;
   samples: number;
+  /** Present only on samples timed over the complete provider request. */
+  basis?: "request";
 };
 
 export { addThroughputTotals, addUsage, withUsageIdentity } from "../message-usage.js";
