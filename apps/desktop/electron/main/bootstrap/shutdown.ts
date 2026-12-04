@@ -83,11 +83,12 @@ export function registerShutdownHandlers({
   disposeSystemProxyRelay,
 }: ShutdownDependencies): void {
   app.on("window-all-closed", () => {
-    // The D216 tray is resident on every platform, so its presence says nothing
-    // about whether the app should survive a closed window — the user's close
-    // behavior does. Under "tray" a window destroyed for any reason must not
-    // take the app down (the tray click recreates it); otherwise closing the
-    // last window on Windows/Linux exits the app as before.
+    // The D216 tray is resident on Windows/Linux, so its presence says nothing
+    // about whether the app should survive a closed window there — the user's
+    // close behavior does. Under "tray", a window destroyed for any reason must
+    // not take the app down (the tray click recreates it); otherwise closing the
+    // last window on Windows/Linux exits the app as before. macOS returns below
+    // and keeps its Dock lifecycle.
     if (process.platform === "darwin") return;
     if (state.closeBehavior === "tray" && state.tray) return;
     app.quit();

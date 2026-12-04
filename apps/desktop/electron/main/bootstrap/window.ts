@@ -258,14 +258,6 @@ export async function createWindow({
     !window.isDestroyed() &&
     !window.webContents.isDestroyed();
 
-  // Keep the macOS traffic-light minimize tray-resident. Windows/Linux
-  // minimize actions use Electron's native transition so the OS keeps the
-  // ordinary taskbar entry available for restore. Close-to-tray remains an
-  // explicit close behavior handled below.
-  window.on("minimize", () => {
-    if (windowState.quitting || !windowState.tray || process.platform !== "darwin") return;
-    window.hide();
-  });
   let workPanelReconcileTimer: NodeJS.Timeout | null = null;
   const scheduleWorkPanelReservation = () => {
     if (workPanelReconcileTimer) clearTimeout(workPanelReconcileTimer);

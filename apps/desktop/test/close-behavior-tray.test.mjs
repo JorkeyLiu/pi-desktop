@@ -43,14 +43,10 @@ test("choosing quit never destroys the resident tray", () => {
   assert.doesNotMatch(body, /tray\.destroy\(\)/);
 });
 
-test("Windows/Linux minimize stays in the taskbar while macOS may hide to tray", () => {
-  const minimize = windowSource.slice(windowSource.indexOf('window.on("minimize"'));
-  const body = minimize.slice(0, minimize.indexOf("});") + 3);
-  assert.match(
-    body,
-    /if \(windowState\.quitting \|\| !windowState\.tray \|\| process\.platform !== "darwin"\) return;/,
-  );
-  assert.match(body, /window\.hide\(\)/);
+test("minimize stays native on every platform with no tray interception", () => {
+  // macOS keeps the normal Dock minimize; Windows/Linux keep the taskbar
+  // transition. Nothing hides the window on minimize any more.
+  assert.doesNotMatch(windowSource, /window\.on\("minimize"/);
 
   const windowControl = mainSource.slice(
     mainSource.indexOf(
@@ -61,6 +57,10 @@ test("Windows/Linux minimize stays in the taskbar while macOS may hide to tray",
   assert.match(
     windowControl.slice(0, windowControl.indexOf('case "toggleMaximize":')),
     /mainWindow\.minimize\(\)/,
+  );
+  assert.match(
+    mainSource,
+    /function restoreMainWindow\(\)[\s\S]*if \(window\.isMinimized\(\)\) window\.restore\(\);/,
   );
 });
 
@@ -161,13 +161,17 @@ test("explicit quit confirms only while sessions are still running", () => {
   );
 });
 
-test("macOS tray keeps the native status item instead of mouse-enter tracking", async () => {
+test("macOS never creates a tray status item", async () => {
   const lifecycle = await readMainModule("bootstrap/app-lifecycle.ts");
   const create = lifecycle.slice(lifecycle.indexOf("function createTray()"));
   const body = create.slice(0, create.indexOf("function resetMenuRendererReady"));
-  assert.match(
-    body,
-    /if \(process\.platform !== "darwin"\) \{[\s\S]*on\("mouse-enter"[\s\S]*on\("right-click"/,
+  assert.ok(
+    body.indexOf('if (process.platform === "darwin") return;') > -1 &&
+      body.indexOf('if (process.platform === "darwin") return;') <
+        body.indexOf("new Tray("),
+    "the macOS boundary must precede the only Tray construction",
   );
   assert.equal((body.match(/on\("mouse-enter"/g) || []).length, 1);
+  assert.doesNotMatch(body, /setTemplateImage/);
+  assert.doesNotMatch(body, /tray-icon-mac\.png/);
 });

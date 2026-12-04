@@ -490,7 +490,7 @@ function sendToRenderer(channel: string, payload: unknown) {
     window.webContents.send(channel, payload);
   } catch {
     // The renderer's main frame can be disposed — the window closed while the
-    // app keeps running (macOS dock, resident tray) or a teardown race where
+    // app keeps running (macOS Dock, Windows/Linux tray) or a teardown race where
     // webContents.isDestroyed() has not flipped yet — before the send reaches
     // it. Notifying a gone frame is routine teardown, never an error:
     // supervision must keep running with no window attached.
@@ -538,6 +538,7 @@ const {
   restoreMainWindow,
   toggleMainWindow,
   createTray,
+  startTaskbarUnreadBadge,
   markMenuRendererReady,
   ensureWindow,
   dispatchApplicationMenuCommand,
@@ -633,9 +634,9 @@ const {
 const toolCancellations = createToolCancellationRegistry();
 
 /**
- * Applies a close-behavior choice. The tray icon is owned by D216 and stays
- * resident on every platform, so switching to "quit" must not destroy it —
- * minimize-to-tray still needs it to bring the window back.
+ * Applies a close-behavior choice on Windows/Linux. The tray icon is owned by
+ * D216 and stays resident, so switching to "quit" must not destroy it —
+ * close-to-tray still needs it to bring the window back. macOS has no tray.
  */
 let runtimeLifecycle: ReturnType<typeof createRuntimeLifecycle> | null = null;
 const superviseRestart = (kind: "host" | "sidecar"): Promise<void> => {
@@ -965,6 +966,7 @@ registerApplicationStartup({
   sendToRenderer,
   applyDevelopmentBranding,
   createTray,
+  startTaskbarUnreadBadge,
   dispatchApplicationMenuCommand,
   dispatchNativeMenuAction,
   prewarmPluginLauncher,

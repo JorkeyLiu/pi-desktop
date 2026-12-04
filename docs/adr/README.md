@@ -388,3 +388,4 @@ Each ADR includes:
 | local-agent-remote-workspace-tools | [Local Agent and model requests for remote workspaces](local-agent-remote-workspace-tools.md) | Accepted for implementation |
 | 0344 | [A manual task-flow rebuild reprojects the transcript instead of summarizing it](0344-task-flow-context-rebuild.md) | Accepted (amended by D672: undo rebuild and a compaction-bounded baseline; extends the ADR 0106 catalog and leaves ADR 0030 / 0049 / 0064 / 0302 behavior unchanged) |
 | 0345 | [English and Simplified Chinese shell locales](0345-bilingual-shell-locales.md) | Accepted (D674; supersedes the shipped-locale clauses of 0182 / 0183 / 0185 / 0306) |
+| 0346 | [Native macOS Dock lifecycle without a menu-bar tray](0346-remove-macos-menu-bar-tray.md) | Accepted (D677; supersedes the macOS tray clauses of 0078 / D216 and keeps D230 / ADR 0090 Dock lifecycle) |

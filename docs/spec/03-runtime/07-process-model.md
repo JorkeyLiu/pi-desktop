@@ -263,19 +263,19 @@ Minimizing the main window is a resident-shell action, not an application
 shutdown. On Windows/Linux, explicit application minimize actions use the
 native taskbar transition and keep the process alive; clicking the Windows
 focused taskbar button uses the same transition and keeps the taskbar entry,
-while clicking it again restores/focuses the same window. macOS native
-minimize remains tray-resident. The tray owns restore/focus for tray-hidden
-windows and an explicit Quit action. Quit from the tray, the existing close
-path, or an update install still enters the normal shutdown sequence above;
-destroying the tray happens during `before-quit` so shutdown cannot be
-intercepted by a stale shell affordance.
+while clicking it again restores/focuses the same window. macOS uses its
+native Dock minimize. The Windows/Linux tray owns restore/focus for
+tray-hidden windows and an explicit Quit action. Quit from the tray, the
+existing close path, or an update install still enters the normal shutdown
+sequence above; destroying the tray happens during `before-quit` so shutdown
+cannot be intercepted by a stale shell affordance.
 
 On macOS the app runs under the regular (foreground) activation policy for its
 whole lifetime, so it is always listed in the Dock and Cmd+Tab: Main never
 transforms the process type, and the always-on-top plugin launcher joins every
 Space with `skipTransformProcessType` rather than by becoming an accessory app.
 Because macOS only emits Electron's `activate` for a Dock reopen, Main also
-restores a tray-hidden window from `did-become-active` when no window is
+restores a hidden window from `did-become-active` when no window is
 visible, which covers Cmd+Tab and App Exposé without pulling the main window in
 front of the launcher or a plugin panel (ADR 0086).
 

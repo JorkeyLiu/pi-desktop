@@ -197,14 +197,15 @@ Outer frame that positions Topbar, Sidebar, MainChat, and WorkPanel. Owns resize
   continuous chrome separator rather than introducing a stronger box seam.
 - Minimize uses the platform's normal window model: Windows/Linux renderer and
   native-menu actions call native minimize and keep the taskbar entry, while
-  the macOS traffic light/Window menu role remains tray-resident. Clicking a
-  focused Windows taskbar button also uses native minimize; a second click
-  restores/focuses the same window, while clicking a covered window brings it
-  to the front. Tray activation restores and focuses tray-hidden windows; Quit
-  remains explicit and, except for automated probes, confirms with a native
-  warning before shutdown (D363). On macOS the tray uses a transparent monochrome template
-  of the PI mark rather than the rounded application tile, so it remains
-  readable in the menu bar.
+  macOS uses its native Dock minimize. Clicking a focused Windows taskbar
+  button also uses native minimize; a second click restores/focuses the same
+  window, while clicking a covered window brings it to the front. Tray
+  activation restores and focuses tray-hidden windows; Quit remains explicit
+  and, except for automated probes, confirms with a native warning before
+  shutdown (D363). The Windows/Linux tray uses the product PNG tray resource;
+  macOS has no menu-bar tray, and the monochrome template of the PI mark is
+  retained only as a packaging/icon-generation asset, not an active menu-bar
+  surface.
 - Windows/Linux do not render File/Edit/View/Window/Help in the titlebar and
   do not reserve left-side space for an application menubar. F10 and
   Shift+F10 remain available to focused content.

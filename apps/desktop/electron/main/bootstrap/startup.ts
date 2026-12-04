@@ -87,6 +87,7 @@ export type StartupDependencies = {
   sendToRenderer: (channel: string, payload: unknown) => void;
   applyDevelopmentBranding: () => void;
   createTray: () => void;
+  startTaskbarUnreadBadge: () => void;
   dispatchApplicationMenuCommand: (command: AppMenuCommand) => void;
   dispatchNativeMenuAction: (action: NativeMenuAction) => void;
   prewarmPluginLauncher: () => void;
@@ -151,6 +152,7 @@ export function registerApplicationStartup(deps: StartupDependencies): void {
       sendToRenderer,
       applyDevelopmentBranding,
       createTray,
+      startTaskbarUnreadBadge,
       dispatchApplicationMenuCommand,
       dispatchNativeMenuAction,
       prewarmPluginLauncher,
@@ -200,6 +202,9 @@ export function registerApplicationStartup(deps: StartupDependencies): void {
     const storedBehavior = readCloseBehavior(dataDir);
     if (storedBehavior) state.closeBehavior = storedBehavior;
     createTray();
+    // macOS has no tray, but the Dock badge still needs the initial refresh and
+    // replay that tray creation owns on Windows/Linux.
+    if (process.platform === "darwin") startTaskbarUnreadBadge();
     app.setAboutPanelOptions({
       applicationName: APP_NAME,
       applicationVersion: APP_VERSION,

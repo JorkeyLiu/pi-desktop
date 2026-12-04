@@ -144,7 +144,7 @@ recency only breaks ties between equally relevant matches.
   uses native minimize and keeps the taskbar entry; clicking it again
   restores/focuses the same window, while clicking the entry for a merely
   covered window keeps the normal bring-to-front behavior (D252 / ADR 0117).
-  macOS native minimize remains tray-resident. Windows/Linux close behavior is user-configurable
+  macOS native minimize stays in the Dock. Windows/Linux close behavior is user-configurable
   (ADR 0090): an unset preference asks once via a native prompt (Cancel / Close
   to tray / Quit); `tray` hides the window under that same tray icon, whose
   click restores the window; `quit` exits the app. Close behavior never creates
@@ -163,36 +163,38 @@ recency only breaks ties between equally relevant matches.
 
 ### 1.5.1 Tray-resident and taskbar minimize
 
-- Explicit application minimize means **native taskbar minimize** on Windows
-  and Linux: the renderer's window-control button and native-menu minimize
-  action use the normal OS transition. macOS traffic-light minimize and the
-  macOS Window → Minimize role remain **hide to tray**.
+- Explicit application minimize is the normal OS transition on every
+  platform: Windows/Linux keep the taskbar entry, and macOS minimizes into the
+  Dock. No minimize path hides the window.
 - On Windows, clicking the taskbar button of the focused visible main window
   means **native minimize**. The window stays represented by its taskbar entry;
   the next click restores and focuses it. A taskbar click while the window is
   merely covered brings it to the front and does not hide it to the tray.
-- Tray hiding, including a Windows/Linux close with `tray`, removes the main
-  window from the taskbar/dock window list while the Electron process and
-  background work remain alive. It does not persist a minimized geometry or
-  dispose the host/sidecar.
+- Tray hiding on Windows/Linux, including a close with `tray`, removes the main
+  window from the taskbar while the Electron process and background work remain
+  alive. It does not persist a minimized geometry or dispose the
+  host/sidecar. macOS has no tray: closing the window leaves the app in the
+  Dock and background work continues.
 - Double-clicking the PI-Desktop tray icon (or single-clicking on Windows/Linux),
-  choosing Open, or activating the app from the macOS dock restores and focuses the
-  existing window. If the window was closed, the same action creates a fresh
+  choosing Open, or activating the app from the macOS Dock restores and focuses
+  the existing window. If the window was closed, the same action creates a fresh
   window.
-- The tray menu is localized with the active shipped shell locale and
-  exposes Open, bounded session groups, and an explicit Quit action. Quit uses
-  the existing ordered shutdown path. What closing the window does is the
-  user's own choice on Windows/Linux (ADR 0090) and a Dock-lifecycle close on
-  macOS; the tray icon itself is created once at startup either way.
+- On Windows/Linux the tray menu is localized with the active shipped shell
+  locale and exposes Open, bounded session groups, and an explicit Quit action.
+  Quit uses the existing ordered shutdown path. What closing the window does is
+  the user's own choice there (ADR 0090); the tray icon is created once at
+  startup. macOS keeps the native Dock lifecycle (D230) and has no menu-bar
+  tray icon or tray menu.
 
 ### 1.5.2 Tray session navigation (issue #293)
 
-- The native menu shows Running, Unread, and Pinned in that order, at most
-  nine sessions in total. Every non-empty group keeps up to three rows; the
-  share smaller groups leave unused goes to the groups that still overflow,
-  in priority order, so one busy group can fill all nine while the others are
-  empty. Membership is assigned before applying limits; higher-priority
-  overflow never spills into a lower group.
+- On Windows/Linux the native tray menu shows Running, Unread, and Pinned in
+  that order, at most nine sessions in total. Every non-empty group keeps up to
+  three rows; the share smaller groups leave unused goes to the groups that
+  still overflow, in priority order, so one busy group can fill all nine while
+  the others are empty. Membership is assigned before applying limits;
+  higher-priority overflow never spills into a lower group. macOS has no tray
+  menu; its sessions are reached from the Dock window.
 - Empty groups are hidden. Archived sessions/projects and deleted sessions
   are excluded. Running/Pinned follow sidebar sorting; Unread follows the
   latest unread result per session, newest first, including failed results.
@@ -202,16 +204,15 @@ recency only breaks ties between equally relevant matches.
   restore the window and expand session navigation. A session row
   restores/focuses its exact conversation, activating its project through the
   existing selection flow.
-- macOS single-click opens the menu without restoring/focusing a conversation
-  or marking it read. Entering a conversation uses normal acknowledgement.
+- Windows/Linux single-click restores the window; the menu itself does not
+  mark anything read. Entering a conversation uses normal acknowledgement.
   Open and double-click restore the window; Quit keeps its confirmation and
   ordered shutdown. Group/action labels follow the active shipped locale.
 - Start/finish, read, pin, rename, archive, delete, and backend restart update
   the menu. The menu remains available when the main window is hidden or
   closed, without creating another window until an explicit activation.
-- macOS does not listen for tray mouse-enter: that event replaces the native
-  status item and hides the extra. Windows/Linux still retry a failed Host
-  read on hover/right-click; macOS retries from the next session or inbox event.
+- Windows/Linux retry a failed Host read on tray hover/right-click; macOS has
+  no tray and retries from the next session or inbox event.
 
 
 ### 1.6 Sidebar project and conversation organization

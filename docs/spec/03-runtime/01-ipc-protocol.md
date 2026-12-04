@@ -2373,7 +2373,7 @@ On Windows/Linux, `minimize` performs the native OS minimize transition so
 the window remains represented in the taskbar and can be restored there. A
 Windows/Linux close still follows the persisted close-behavior choice below;
 it is the close path, not minimize, that can hide the window to the tray.
-macOS keeps its native Dock/tray minimize behavior.
+macOS keeps its native Dock minimize behavior (no menu-bar tray).
 
 Windows/Linux close behavior (D230, ADR 0090) is read and written through
 two additive Main-owned channels. `closeBehavior/get` returns the persisted

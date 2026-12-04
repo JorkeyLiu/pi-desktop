@@ -13700,29 +13700,30 @@ This test plan spec is accepted when:
   remains. Click the same taskbar button again and confirm the window restores
   and focuses. Cover the window with another app, click the PI-Desktop taskbar
   entry, and confirm it comes to the front without entering the tray. 2) On
--  macOS, click the traffic-light minimize control and confirm it hides the
-  window to the tray. On Windows/Linux, use the renderer minimize control and
-  confirm the native taskbar entry remains available; click it again and
-  confirm the same window restores and focuses. 3) Select Close to tray and
-  close the Windows/Linux window; confirm it leaves the taskbar and is
-  restored by the tray icon. Select Quit and repeat; confirm the process exits.
-  4) Open the tray menu and choose Show, then repeat with Quit. 5) Repeat in
-  zh-CN and invoke macOS app activation while the window is tray-hidden.
+  macOS, click the traffic-light minimize control and confirm the window
+  minimizes into the Dock with no menu-bar icon. On Windows/Linux, use the
+  renderer minimize control and confirm the native taskbar entry remains
+  available; click it again and confirm the same window restores and focuses.
+  3) Select Close to tray and close the Windows/Linux window; confirm it leaves
+  the taskbar and is restored by the tray icon. Select Quit and repeat; confirm
+  the process exits. 4) Open the tray menu and choose Show, then repeat with
+  Quit. 5) Repeat in zh-CN; on macOS close the window, then activate the app
+  from the Dock.
 - **Expected**: Windows native taskbar toggling and the Windows/Linux renderer
   minimize controls keep the taskbar entry and round-trip through native
   minimize/restore; a taskbar click on a covered window brings it to the front.
   Close to tray is the only Windows/Linux close path that hides the window,
-  while Quit exits. On macOS the menu bar icon is a readable transparent
-  monochrome PI mark without the rounded application tile, and native minimize
-  remains tray-resident. Show/click/double-click/app activation restores the
+  while Quit exits. On macOS there is no menu-bar icon: minimize stays in the
+  Dock, closing the window keeps the app running, and Dock activation recreates
+  or shows the window. On Windows/Linux Show/click/double-click restores the
   existing window; the localized menu contains Show PI-Desktop and Quit
   PI-Desktop. Quit runs the normal shutdown sequence and leaves no orphan host,
   sidecar, or tray process.
 - **Specs linked**: `03-runtime/01-ipc-protocol.md`,
   `03-runtime/07-process-model.md`,
   `04-ux/08-component-spec.md`, `04-ux/09-interaction-patterns.md`,
-  `08-meta/decisions-log.md` (D216, D230, D252, D256), ADR 0078, ADR 0090,
-  ADR 0117, ADR 0123
+  `08-meta/decisions-log.md` (D216, D230, D252, D256, D677), ADR 0078,
+  ADR 0090, ADR 0117, ADR 0123, ADR 0346
 - **Acceptance**: A (app lifecycle), Quality
 - **Milestone**: M6+
 - **Status**: Unit/source-contract covered; native cross-platform tray journey
@@ -19364,16 +19365,18 @@ plugin-form fixtures in an isolated temporary directory at runtime.
   multiline titles, long CJK/emoji titles, and literal ampersands. Also cover
   a single populated group of seven and one of more than nine, with the other
   two groups empty, to exercise reclaimed share. Use an
-  isolated profile. Repeat native activation on macOS and Windows/Linux.
+  isolated profile. Run the tray journey on Windows/Linux; macOS has no tray
+  menu, so verify Dock activation separately.
 - **Steps**: Hide the main window and open the tray menu. Inspect group order,
   counts, duplicates, titles, and unchanged unread records. Choose the third
   row from another project, then View more from Settings with a collapsed
   sidebar and a retained search query. Finish/abort tasks while hidden;
   read a result, pin/unpin, rename, archive/restore, and delete a session.
   Close the macOS window while a task runs and let it finish, then activate
-  its tray row while the new renderer bootstraps a pending plan. Delay a Host
-  read while a newer preference update, delete, or Host restart arrives.
-  Retry a transient read failure by hovering/right-clicking the tray on Windows/Linux; macOS retries from the next session or inbox event instead of mouse-enter.
+  the app from the Dock and open that session while the new renderer
+  bootstraps a pending plan. Delay a Host read while a newer preference
+  update, delete, or Host restart arrives. Retry a transient read failure by
+  hovering/right-clicking the tray on Windows/Linux.
   Repeat after clearing all group memberships and changing shipped locales.
   Choose Quit then Cancel, then Quit and confirm.
 - **Expected**: Running → Unread → Pinned; at most nine rows in total. Each
@@ -19385,15 +19388,15 @@ plugin-form fixtures in an isolated temporary directory at runtime.
   appear as Unread/Pinned. Empty groups and stale shortcuts disappear. Unread
   uses the latest terminal result per session, newest first. Titles remain
   one line within the 32-column cap, half as many characters for CJK/emoji,
-  including literal ampersands. Opening the macOS
-  menu leaves the window hidden and records unread. A row opens exactly that
+  including literal ampersands. Opening the tray menu leaves the window hidden
+  and records unread. A row opens exactly that
   session/project, acknowledges it normally, and wins over startup navigation.
   View more returns from Settings, closes search, and expands session navigation. Hidden/closed windows receive fresh groups;
   stale reads, archived/deleted targets, and a failed backend cannot restore
   stale shortcuts. Open, localization, quit cancellation, and shutdown work.
 - **Specs linked**: `03-runtime/01-ipc-protocol.md` §13b,
   `03-runtime/07-process-model.md`, `04-ux/08-component-spec.md`,
-  `04-ux/09-interaction-patterns.md`, ADR tray-session-shortcuts.
+  `04-ux/09-interaction-patterns.md`, ADR tray-session-shortcuts, ADR 0346.
 - **Acceptance**: A (app/window lifecycle), C (conversation navigation),
   F (unread persistence), Quality (bounded localized menu).
 - **Milestone**: Post-M6 desktop shell maintenance.

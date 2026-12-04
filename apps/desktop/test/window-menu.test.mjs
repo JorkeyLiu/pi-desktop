@@ -310,14 +310,11 @@ test("menu and window IPC reject actions outside their shared allowlists", () =>
 test("Windows/Linux explicit minimize paths use the native taskbar", () => {
   assert.match(mainSource, /import \{[\s\S]*Tray[\s\S]*\} from "electron"/);
   assert.match(mainSource, /function createTray\(\)/);
-  assert.match(mainSource, /join\(resourceRoot, "tray-icon-mac\.png"\)/);
-  assert.match(mainSource, /icon\.setTemplateImage\(true\)/);
+  assert.doesNotMatch(mainSource, /tray-icon-mac\.png/);
+  assert.doesNotMatch(mainSource, /icon\.setTemplateImage\(true\)/);
   assert.match(mainSource, /tray\.on\("click", restoreMainWindow\)/);
   assert.match(mainSource, /tray\.on\("double-click", restoreMainWindow\)/);
-  assert.match(
-    mainSource,
-    /window\.on\("minimize", \(\) => \{[\s\S]*process\.platform !== "darwin"\) return;[\s\S]*window\.hide\(\)/,
-  );
+  assert.doesNotMatch(mainSource, /window\.on\("minimize"/);
   assert.match(mainSource, /tray\?\.destroy\(\)/);
   assert.match(mainSource, /case "minimize":\s*target\.minimize\(\)/);
   const nativeActionBlock = mainSource.slice(
@@ -347,14 +344,8 @@ test("Windows/Linux explicit minimize paths use the native taskbar", () => {
 });
 
 test("Windows taskbar minimize keeps the taskbar entry", () => {
-  const minimizeHandler = mainSource.slice(
-    mainSource.indexOf('window.on("minimize"'),
-    mainSource.indexOf('window.on("minimize"') + 420,
-  );
-  assert.match(
-    minimizeHandler,
-    /if \(windowState\.quitting \|\| !windowState\.tray \|\| process\.platform !== "darwin"\) return;/,
-  );
+  // No minimize interception: the native transition owns the taskbar entry.
+  assert.doesNotMatch(mainSource, /window\.on\("minimize"/);
   assert.match(
     mainSource,
     /function restoreMainWindow\(\)[\s\S]*if \(window\.isMinimized\(\)\) window\.restore\(\);[\s\S]*window\.focus\(\);/,

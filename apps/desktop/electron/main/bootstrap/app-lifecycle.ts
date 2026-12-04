@@ -145,14 +145,11 @@ export function createApplicationLifecycle({
     const resourceRoot = app.isPackaged
       ? process.resourcesPath
       : join(app.getAppPath(), "build");
-    const candidates =
-      process.platform === "darwin"
-        ? [
-          join(resourceRoot, "tray-icon-mac.png"),
-          join(resourceRoot, app.isPackaged ? "tray-icon.png" : "icon.png"),
-          ]
-        : [join(resourceRoot, app.isPackaged ? "tray-icon.png" : "icon.png")];
-    return candidates.find((candidate) => existsSync(candidate)) ?? null;
+    const iconPath = join(
+      resourceRoot,
+      app.isPackaged ? "tray-icon.png" : "icon.png",
+    );
+    return existsSync(iconPath) ? iconPath : null;
   }
 
   function hasVisibleWindow(): boolean {
@@ -248,11 +245,22 @@ export function createApplicationLifecycle({
     );
   }
 
+  /** Start the shell unread badge; macOS needs it without a tray. */
+  function startTaskbarUnreadBadge() {
+    void taskbarUnreadBadge.refresh();
+    // The window may be live by now; force-paint a count learned earlier.
+    taskbarUnreadBadge.replay();
+  }
+
   function createTray() {
+    // macOS presents PI-Desktop through the native Dock lifecycle. There is no
+    // menu-bar status item, and this boundary is the single place that would
+    // create one, so no later call can bring it back.
+    if (process.platform === "darwin") return;
     if (state.tray) return;
     const iconPath = trayIconPath();
     if (!iconPath) {
-    logger.app("lifecycle", "warn", "tray icon missing", {
+      logger.app("lifecycle", "warn", "tray icon missing", {
         data: { packaged: app.isPackaged, resourcesPath: process.resourcesPath },
       });
       return;
@@ -260,33 +268,22 @@ export function createApplicationLifecycle({
 
     const source = nativeImage.createFromPath(iconPath);
     if (source.isEmpty()) {
-    logger.app("lifecycle", "warn", "tray icon could not be loaded", {
+      logger.app("lifecycle", "warn", "tray icon could not be loaded", {
         data: { iconPath },
       });
       return;
     }
-    const icon = source.resize({
-      width: process.platform === "darwin" ? 18 : 16,
-      height: process.platform === "darwin" ? 18 : 16,
-    });
-    if (process.platform === "darwin") icon.setTemplateImage(true);
+    const icon = source.resize({ width: 16, height: 16 });
 
     state.tray = new Tray(icon);
     state.tray.setToolTip(APP_NAME);
-    // macOS single-click opens its attached menu without focusing/reading a conversation.
-    // mouse-enter/move/leave replace the native NSStatusItem with a custom view,
-    // which hides the menu-bar extra. Keep hover retry on Windows/Linux only.
-    if (process.platform !== "darwin") {
-      state.tray.on("click", restoreMainWindow);
-      state.tray.on("mouse-enter", () => { void traySessions.refresh(); });
-      state.tray.on("right-click", () => { void traySessions.refresh(); });
-    }
+    state.tray.on("click", restoreMainWindow);
+    state.tray.on("mouse-enter", () => { void traySessions.refresh(); });
+    state.tray.on("right-click", () => { void traySessions.refresh(); });
     state.tray.on("double-click", restoreMainWindow);
     updateTrayMenu();
     void traySessions.refresh();
-    void taskbarUnreadBadge.refresh();
-    // Window is live here; force-paint any count learned before the BrowserWindow existed.
-    taskbarUnreadBadge.replay();
+    startTaskbarUnreadBadge();
   }
 
 
@@ -681,6 +678,7 @@ export function createApplicationLifecycle({
     toggleMainWindow,
     updateTrayMenu,
     createTray,
+    startTaskbarUnreadBadge,
     resetMenuRendererReady,
     markMenuRendererReady,
     waitForMenuRenderer,
