@@ -215,7 +215,10 @@ pub struct MessageAttachment {
 /// `basis` discriminates the client-observed timing from older samples: new
 /// samples carry `Some("client-estimate")`, while stored `stream`, `request`,
 /// and unmarked payloads are retained unchanged but never mixed into a
-/// client-estimate rate.
+/// client-estimate rate. `version` discriminates the corrected content-arrival
+/// counting from the earlier client-estimate revision: pre-correction rows
+/// keep no version and stay readable, but consumers never fold them into a
+/// corrected rate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThroughputTotals {
@@ -231,6 +234,9 @@ pub struct ThroughputTotals {
         deserialize_with = "deserialize_throughput_basis"
     )]
     pub basis: Option<String>,
+    /// Measurement revision of a client-estimate sample; absent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
 }
 
 /// Tokens and samples are counts: a whole, non-negative number.
@@ -6926,6 +6932,7 @@ mod tests {
             duration_ms: 10_000.0,
             samples: 1,
             basis: Some("client-estimate".into()),
+            version: Some(2),
         });
         append_message(&db, &session.id, &timed, None).unwrap();
 
@@ -6943,7 +6950,7 @@ mod tests {
         assert_eq!(timed_meta["responseOutputTokens"], json!(20));
         assert_eq!(
             timed_meta["throughput"],
-            json!({ "tokens": 423, "durationMs": 10_000.0, "samples": 1, "basis": "client-estimate" })
+            json!({ "tokens": 423, "durationMs": 10_000.0, "samples": 1, "basis": "client-estimate", "version": 2 })
         );
         let legacy_meta = records[1].meta.as_ref().expect("legacy metadata");
         assert!(legacy_meta.get("modelStreamDurationMs").is_none());
@@ -6959,6 +6966,7 @@ mod tests {
                 duration_ms: 10_000.0,
                 samples: 1,
                 basis: Some("client-estimate".into()),
+                version: Some(2),
             })
         );
         assert_eq!(detail.messages[1].model_stream_duration_ms, None);
@@ -6979,7 +6987,7 @@ mod tests {
             "content": "answer",
             "createdAt": "2025-05-01T00:00:01Z",
             "status": "complete",
-            "throughput": { "tokens": 42, "durationMs": 1234.567, "samples": 1, "basis": "client-estimate" }
+            "throughput": { "tokens": 42, "durationMs": 1234.567, "samples": 1, "basis": "client-estimate", "version": 2 }
         }))
         .unwrap();
         append_message(&db, &session.id, &message, None).unwrap();
@@ -6994,6 +7002,7 @@ mod tests {
         );
         assert_eq!(totals.samples, 1);
         assert_eq!(totals.basis.as_deref(), Some("client-estimate"));
+        assert_eq!(totals.version, Some(2));
         // The stored metadata keeps the same figure the renderer re-sums.
         let records = transcripts::read_transcript(db.data_dir(), &session.id).unwrap();
         let meta = records[0].meta.as_ref().expect("metadata");
@@ -7025,6 +7034,8 @@ mod tests {
         assert_eq!(totals.tokens, 423);
         assert_eq!(totals.samples, 1);
         assert_eq!(totals.basis, None);
+        // Pre-correction rows keep no revision and stay readable.
+        assert_eq!(totals.version, None);
         let request: ThroughputTotals = serde_json::from_value(
             json!({ "tokens": 423, "durationMs": 10_000, "samples": 1, "basis": "request" }),
         )

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { GENERATION_THROUGHPUT_VERSION } from "@pi-desktop/shared";
 import { GenerationThroughputSampler } from "./generation-throughput.js";
 
 function clock(times: number[]): () => number {
@@ -34,6 +35,14 @@ function toolEnd(argumentsValue: unknown, contentIndex = 0) {
     toolCall: { type: "toolCall", arguments: argumentsValue },
   };
 }
+function toolDeltaAt(delta: string, argumentsValue: unknown, contentIndex = 0) {
+  return {
+    type: "toolcall_delta",
+    contentIndex,
+    delta,
+    partial: { content: [{ type: "toolCall", arguments: argumentsValue }] },
+  };
+}
 
 describe("GenerationThroughputSampler", () => {
   it("estimates only the content after the first arrival", () => {
@@ -48,6 +57,7 @@ describe("GenerationThroughputSampler", () => {
       durationMs: 1000,
       samples: 1,
       basis: "client-estimate",
+      version: GENERATION_THROUGHPUT_VERSION,
     });
     expect(expected).toBe(28);
   });
@@ -116,15 +126,56 @@ describe("GenerationThroughputSampler", () => {
     const unchanged = new GenerationThroughputSampler(clock([0, 100]));
     unchanged.noteEvent(toolStart(args));
     unchanged.noteEvent(toolEnd(args));
-    // The end frame repeats the same content: one arrival, no window.
+    // Framing snapshots are never content arrivals: no window at all.
     expect(unchanged.commitRowSample()).toBeUndefined();
 
     const extended = new GenerationThroughputSampler(clock([0, 100]));
     extended.noteEvent(toolStart('{"path":'));
     extended.noteEvent(toolEnd(args));
-    expect(extended.commitRowSample()?.tokens).toBe(
-      estimateTextTokens(args) - estimateTextTokens('{"path":'),
-    );
+    expect(extended.commitRowSample()).toBeUndefined();
+  });
+
+  it("never pairs a start snapshot with its end snapshot into a window", () => {
+    // The start frame carries no arguments yet, the end frame the full result:
+    // one real content delivery, not two arrivals one millisecond apart.
+    const sampler = new GenerationThroughputSampler(clock([0, 1]));
+    sampler.noteEvent(toolStart({}));
+    sampler.noteEvent(toolEnd('{"path":"a"}'));
+    expect(sampler.commitRowSample()).toBeUndefined();
+  });
+
+  it("rejects a complete tool call replayed as start, full delta, and end", () => {
+    // Google emits one functionCall as start(full arguments),
+    // delta(JSON.stringify of the same arguments), then end: the delta repeats
+    // content the start snapshot already delivered, so it is not an arrival.
+    const args = { path: "a" };
+    const json = JSON.stringify(args);
+    const sampler = new GenerationThroughputSampler(clock([0, 1, 1]));
+    sampler.noteEvent(toolStart(args));
+    sampler.noteEvent(toolDeltaAt(json, args));
+    sampler.noteEvent(toolEnd(args));
+    expect(sampler.commitRowSample()).toBeUndefined();
+  });
+
+  it("keeps measuring genuine incremental tool deltas after the baseline", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100, 250]));
+    sampler.noteEvent(toolStart('{"path":'));
+    // The first real delta is the baseline, not the start snapshot.
+    sampler.noteEvent(toolDeltaAt('"a"', '{"path":"a"'));
+    sampler.noteEvent(toolDeltaAt('}', '{"path":"a"}'));
+    const sample = sampler.commitRowSample();
+    expect(sample?.durationMs).toBe(100);
+    expect(sample?.tokens).toBe(estimateTextTokens('"a}"') - estimateTextTokens('"a"'));
+  });
+
+  it("does not let a state-only frame extend a real window", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100, 500]));
+    sampler.noteEvent(toolStart('{"path":'));
+    sampler.noteEvent(text("a".repeat(40)));
+    sampler.noteEvent(text("b".repeat(40)));
+    // The end snapshot carries arguments but never moves the clock.
+    sampler.noteEvent(toolEnd('{"path":"a"}'));
+    expect(sampler.commitRowSample()?.durationMs).toBe(100);
   });
 
   it("has no sample from one arrival, whatever the final message says", () => {
@@ -155,6 +206,7 @@ describe("GenerationThroughputSampler", () => {
       durationMs: 40,
       samples: 1,
       basis: "client-estimate",
+      version: GENERATION_THROUGHPUT_VERSION,
     });
   });
 
@@ -191,7 +243,103 @@ describe("GenerationThroughputSampler", () => {
       durationMs: 100.25,
       samples: 1,
       basis: "client-estimate",
+      version: GENERATION_THROUGHPUT_VERSION,
     });
     expect(second.totals()?.durationMs).toBe(200.5);
+  });
+
+  it("counts a raw tool delta the parsed snapshot shrank away", () => {
+    // A streaming JSON number is not valid until it closes: the adapter's
+    // parsed snapshot can shrink to {} while the raw stream still grows.
+    const sampler = new GenerationThroughputSampler(clock([0, 100]));
+    sampler.noteEvent(toolStart({}));
+    sampler.noteEvent(toolDeltaAt('{"n":-3}', { n: -3 }));
+    sampler.noteEvent(toolDeltaAt(".", {}));
+    const sample = sampler.commitRowSample();
+    expect(sample?.durationMs).toBe(100);
+    expect(sample?.tokens).toBe(
+      estimateTextTokens('{"n":-3}.') - estimateTextTokens('{"n":-3}'),
+    );
+  });
+
+  it("counts a raw surrogate pair the parsed snapshot normalizes shorter", () => {
+    // The parsed snapshot serializes the lone high surrogate as an escape
+    // longer than the final emoji, so growth of that snapshot is not the
+    // stream: the raw delta is.
+    const sampler = new GenerationThroughputSampler(clock([0, 100]));
+    sampler.noteEvent(toolStart({}));
+    sampler.noteEvent(toolDeltaAt('{"s":"\\uD83D', { s: "\uD83D" }));
+    sampler.noteEvent(toolDeltaAt('\\uDE00"}', { s: "😀" }));
+    const sample = sampler.commitRowSample();
+    expect(sample?.durationMs).toBe(100);
+    expect(sample?.tokens).toBe(
+      estimateTextTokens('{"s":"\\uD83D\\uDE00"}') - estimateTextTokens('{"s":"\\uD83D'),
+    );
+  });
+
+  it("never lets a start snapshot enter the estimate between text deltas", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100]));
+    sampler.noteEvent(text("aaaa"));
+    sampler.noteEvent(toolStart({ big: "x".repeat(100) }));
+    sampler.noteEvent(text("bbbb"));
+    expect(sampler.commitRowSample()?.tokens).toBe(
+      estimateTextTokens("aaaabbbb") - estimateTextTokens("aaaa"),
+    );
+  });
+
+  it("suppresses a replayed full function call without touching a mixed text window", () => {
+    const args = { path: "a" };
+    const json = JSON.stringify(args);
+    const sampler = new GenerationThroughputSampler(clock([0, 100]));
+    sampler.noteEvent(text("hello"));
+    sampler.noteEvent(toolStart(args));
+    sampler.noteEvent(toolDeltaAt(json, args));
+    sampler.noteEvent(text(" world"));
+    const sample = sampler.commitRowSample();
+    expect(sample?.durationMs).toBe(100);
+    expect(sample?.tokens).toBe(estimateTextTokens("hello world") - estimateTextTokens("hello"));
+  });
+
+  it("counts repeated identical raw tool deltas normally", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100]));
+    sampler.noteEvent(toolStart({}));
+    sampler.noteEvent(toolDelta("ab"));
+    sampler.noteEvent(toolDelta("ab"));
+    expect(sampler.commitRowSample()?.tokens).toBe(
+      estimateTextTokens("abab") - estimateTextTokens("ab"),
+    );
+  });
+
+  it("counts a legitimate raw {} delta after an empty start", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100]));
+    sampler.noteEvent(toolStart({}));
+    sampler.noteEvent(toolDelta("{}"));
+    sampler.noteEvent(toolDelta("x"));
+    expect(sampler.commitRowSample()?.tokens).toBe(
+      estimateTextTokens("{}x") - estimateTextTokens("{}"),
+    );
+  });
+
+  it("counts the raw delta when the shared partial snapshot is already ahead", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100]));
+    sampler.noteEvent(toolStart({}));
+    sampler.noteEvent(toolDeltaAt("a", "abc"));
+    sampler.noteEvent(toolDeltaAt("b", "abc"));
+    expect(sampler.commitRowSample()?.tokens).toBe(
+      estimateTextTokens("ab") - estimateTextTokens("a"),
+    );
+  });
+
+  it("suppresses a full-argument replay once, then counts later identical deltas", () => {
+    const args = { path: "a" };
+    const json = JSON.stringify(args);
+    const sampler = new GenerationThroughputSampler(clock([0, 100]));
+    sampler.noteEvent(toolStart(args));
+    sampler.noteEvent(toolDeltaAt(json, args));
+    sampler.noteEvent(toolDeltaAt(json, args));
+    sampler.noteEvent(toolDeltaAt(json, args));
+    expect(sampler.commitRowSample()?.tokens).toBe(
+      estimateTextTokens(json + json) - estimateTextTokens(json),
+    );
   });
 });

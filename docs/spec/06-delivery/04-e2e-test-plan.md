@@ -11522,13 +11522,20 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     estimate at the first content arrival (monotonic). The wait for first
     content, hidden reasoning that never streamed, tool execution,
     inter-request gaps, and the terminal usage tail are excluded; streamed
-    thinking and tool arguments count exactly like text, an unchanged tool end
-    frame is not a second arrival, and a single content arrival yields no
-    sample. Final usage is never read, so a missing or nonsensical usage cannot
-    change the figure. Persisted samples carry `basis: "client-estimate"`;
-    totals stored with `basis: "request"`, `basis: "stream"`, or without a basis
-    (retired windows) are retained and still deserialize but are shown as
-    absent, never mixed or recalculated. The estimate uses no tokenizer and no
+    thinking and tool arguments count exactly like text. Tool start and end
+    frames are notification snapshots, never content arrivals: they never enter
+    the content, baseline, numerator, or clock. The raw tool delta is measured;
+    a start frame's nonempty arguments are kept only to suppress the one exact
+    Google replay delta that repeats them (an empty `{}` start is ordinary
+    initialization, so a real raw `{}` delta counts, and repeated identical raw
+    deltas count normally); a single content arrival
+    yields no sample. Final usage is never read, so a missing or nonsensical
+    usage cannot change the figure. Persisted samples carry
+    `basis: "client-estimate"` and `version: 2`; totals stored with
+    `basis: "request"`, `basis: "stream"`, without a basis (retired windows),
+    or a `client-estimate` total without `version: 2` (pre-correction
+    snapshots) are retained and still deserialize but are shown as absent,
+    never mixed or recalculated. The estimate uses no tokenizer and no
     per-provider rules, so it reflects received content and delivery after the
     first content rather than true model decode speed. Stopped partial
     responses retain the sidecar duration fallback.

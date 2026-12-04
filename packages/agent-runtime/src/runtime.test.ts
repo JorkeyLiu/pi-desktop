@@ -5127,7 +5127,13 @@ describe("DesktopAgentRuntime assistant thinking events", () => {
       events.find(
         (event) => event.type === "message_end" && event.message?.status === "complete",
       )?.message.throughput,
-    ).toEqual({ tokens: 1, durationMs: 120, samples: 1, basis: "stream" });
+    ).toEqual({
+      tokens: estimateTextTokens("provider B, because …") - estimateTextTokens("provider B, "),
+      durationMs: 120,
+      samples: 1,
+      basis: "client-estimate",
+      version: 2,
+    });
 
     nowSpy.mockRestore();
     await runtime.dispose();
@@ -13888,6 +13894,7 @@ describe("parent generation throughput", () => {
         durationMs: 450,
         samples: 1,
         basis: "client-estimate",
+        version: 2,
       });
       await runtime.dispose();
     } finally {
@@ -13913,6 +13920,7 @@ describe("parent generation throughput", () => {
         durationMs: 1000,
         samples: 1,
         basis: "client-estimate",
+        version: 2,
       });
       await runtime.dispose();
     } finally {
@@ -14012,6 +14020,7 @@ describe("parent generation throughput", () => {
         durationMs: 300,
         samples: 1,
         basis: "client-estimate",
+        version: 2,
       });
       expect(absurd).toEqual(zero);
       expect(reported).toEqual(zero);
@@ -14020,7 +14029,7 @@ describe("parent generation throughput", () => {
     }
   });
 
-  it("counts tool arguments once across start, delta, and end frames", async () => {
+  it("counts genuine tool deltas once and never the framing snapshots", async () => {
     vi.useFakeTimers();
     try {
       const onEvent = vi.fn();
@@ -14038,13 +14047,25 @@ describe("parent generation throughput", () => {
         },
       });
       vi.advanceTimersByTime(250);
+      // The first real delta is the baseline, not the start snapshot.
+      await handleAgentEvent({
+        type: "message_update",
+        message: assistant([{ type: "toolCall", arguments: '{"path":"a"' }]),
+        assistantMessageEvent: {
+          type: "toolcall_delta",
+          contentIndex: 0,
+          delta: '"a"',
+          partial: assistant([{ type: "toolCall", arguments: '{"path":"a"' }]),
+        },
+      });
+      vi.advanceTimersByTime(120);
       await handleAgentEvent({
         type: "message_update",
         message: assistant([{ type: "toolCall", arguments: args }]),
         assistantMessageEvent: {
           type: "toolcall_delta",
           contentIndex: 0,
-          delta: '"a"}',
+          delta: "}",
           partial: assistant([{ type: "toolCall", arguments: args }]),
         },
       });
@@ -14059,13 +14080,152 @@ describe("parent generation throughput", () => {
           partial: assistant([{ type: "toolCall", arguments: args }]),
         },
       });
-      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: args }], 12, 250));
+      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: args }], 12, 370));
       expect(endEvents(onEvent).at(-1)!.message.throughput).toEqual({
-        tokens: estimateTextTokens(args) - estimateTextTokens('{"path":'),
-        durationMs: 250,
+        tokens: estimateTextTokens('"a}"') - estimateTextTokens('"a"'),
+        durationMs: 120,
         samples: 1,
         basis: "client-estimate",
+        version: 2,
       });
+      await runtime.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("commits no sample for a complete tool call replayed as start, full delta, and end", async () => {
+    vi.useFakeTimers();
+    try {
+      const onEvent = vi.fn();
+      const runtime = createRuntime({ onEvent });
+      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
+      // Google emits one functionCall as start(full arguments),
+      // delta(JSON.stringify of the same arguments), then end.
+      const args = { path: "a" };
+      const json = JSON.stringify(args);
+      await handleAgentEvent({ type: "message_start", message: assistant([]) });
+      await handleAgentEvent({
+        type: "message_update",
+        message: assistant([{ type: "toolCall", arguments: args }]),
+        assistantMessageEvent: {
+          type: "toolcall_start",
+          contentIndex: 0,
+          partial: assistant([{ type: "toolCall", arguments: args }]),
+        },
+      });
+      vi.advanceTimersByTime(1);
+      await handleAgentEvent({
+        type: "message_update",
+        message: assistant([{ type: "toolCall", arguments: args }]),
+        assistantMessageEvent: {
+          type: "toolcall_delta",
+          contentIndex: 0,
+          delta: json,
+          partial: assistant([{ type: "toolCall", arguments: args }]),
+        },
+      });
+      await handleAgentEvent({
+        type: "message_update",
+        message: assistant([{ type: "toolCall", arguments: args }]),
+        assistantMessageEvent: {
+          type: "toolcall_end",
+          contentIndex: 0,
+          toolCall: { type: "toolCall", arguments: args },
+          partial: assistant([{ type: "toolCall", arguments: args }]),
+        },
+      });
+      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: args }], 12, 1));
+      expect(endEvents(onEvent).at(-1)!.message.throughput).toBeUndefined();
+      await runtime.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("measures a raw tool delta the parsed snapshot shrank away", async () => {
+    vi.useFakeTimers();
+    try {
+      const onEvent = vi.fn();
+      const runtime = createRuntime({ onEvent });
+      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
+      await handleAgentEvent({ type: "message_start", message: assistant([]) });
+      await handleAgentEvent({
+        type: "message_update",
+        message: assistant([{ type: "toolCall", arguments: {} }]),
+        assistantMessageEvent: {
+          type: "toolcall_start",
+          contentIndex: 0,
+          partial: assistant([{ type: "toolCall", arguments: {} }]),
+        },
+      });
+      await handleAgentEvent({
+        type: "message_update",
+        message: assistant([{ type: "toolCall", arguments: { n: -3 } }]),
+        assistantMessageEvent: {
+          type: "toolcall_delta",
+          contentIndex: 0,
+          delta: '{"n":-3}',
+          partial: assistant([{ type: "toolCall", arguments: { n: -3 } }]),
+        },
+      });
+      vi.advanceTimersByTime(100);
+      // The streaming number is not valid yet: the adapter's parsed snapshot
+      // is {} while the raw stream still grows by ".".
+      await handleAgentEvent({
+        type: "message_update",
+        message: assistant([{ type: "toolCall", arguments: {} }]),
+        assistantMessageEvent: {
+          type: "toolcall_delta",
+          contentIndex: 0,
+          delta: ".",
+          partial: assistant([{ type: "toolCall", arguments: {} }]),
+        },
+      });
+      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: '{"n":-3}.' }], 5, 100));
+      expect(endEvents(onEvent).at(-1)!.message.throughput).toEqual({
+        tokens: estimateTextTokens('{"n":-3}.') - estimateTextTokens('{"n":-3}'),
+        durationMs: 100,
+        samples: 1,
+        basis: "client-estimate",
+        version: 2,
+      });
+      await runtime.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("commits no sample when only the start and end snapshots carry the tool result", async () => {
+    vi.useFakeTimers();
+    try {
+      const onEvent = vi.fn();
+      const runtime = createRuntime({ onEvent });
+      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
+      const args = '{"path":"a"}';
+      await handleAgentEvent({ type: "message_start", message: assistant([]) });
+      await handleAgentEvent({
+        type: "message_update",
+        message: assistant([{ type: "toolCall", arguments: {} }]),
+        assistantMessageEvent: {
+          type: "toolcall_start",
+          contentIndex: 0,
+          partial: assistant([{ type: "toolCall", arguments: {} }]),
+        },
+      });
+      vi.advanceTimersByTime(1);
+      await handleAgentEvent({
+        type: "message_update",
+        message: assistant([{ type: "toolCall", arguments: args }]),
+        assistantMessageEvent: {
+          type: "toolcall_end",
+          contentIndex: 0,
+          toolCall: { type: "toolCall", arguments: args },
+          partial: assistant([{ type: "toolCall", arguments: args }]),
+        },
+      });
+      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: args }], 12, 1));
+      expect(endEvents(onEvent).at(-1)!.message.throughput).toBeUndefined();
       await runtime.dispose();
     } finally {
       vi.useRealTimers();
@@ -14101,6 +14261,7 @@ describe("parent generation throughput", () => {
         durationMs: 700,
         samples: 1,
         basis: "client-estimate",
+        version: 2,
       });
       expect(endings[1].message.throughput).toBeUndefined();
       expect(endings[2].message.throughput).toBeUndefined();
@@ -14147,6 +14308,7 @@ describe("parent generation throughput", () => {
         durationMs: 120,
         samples: 1,
         basis: "client-estimate",
+        version: 2,
       });
       await runtime.dispose();
     } finally {

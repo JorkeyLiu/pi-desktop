@@ -1,3 +1,4 @@
+import { GENERATION_THROUGHPUT_VERSION } from "./types/messages.js";
 import type { MessageUsage, MessageUsageCost, GenerationThroughputTotals, UsageOperation, UsageProvenance } from "./types/messages.js";
 
 const tokenKeys = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "totalTokens"] as const;
@@ -101,9 +102,10 @@ export function addUsage(total: MessageUsage | undefined, next: MessageUsage | u
  * Malformed totals — negative, non-finite, or zero-sample — are dropped
  * rather than inventing a figure: partial totals are not a measurement.
  *
- * Only `basis: "client-estimate"` samples join the fold. Legacy `stream`,
- * `request`, and unmarked totals are retained wherever they were stored, but
- * they are never mixed into a client-estimate rate: without a reliable
+ * Only corrected `basis: "client-estimate"` samples join the fold. Legacy
+ * `stream`, `request`, and unmarked totals, and pre-correction samples without
+ * the current measurement revision, are retained wherever they were stored,
+ * but they are never mixed into a corrected rate: without a trustworthy
  * client-observed span the figure is simply absent.
  */
 export function addThroughputTotals(
@@ -119,18 +121,20 @@ export function addThroughputTotals(
     durationMs: left.durationMs + right.durationMs,
     samples: left.samples + right.samples,
     basis: "client-estimate",
+    version: GENERATION_THROUGHPUT_VERSION,
   };
 }
 function validThroughputTotals(
   value: GenerationThroughputTotals | undefined,
 ): GenerationThroughputTotals | undefined {
   if (!value) return undefined;
-  const { tokens, durationMs, samples, basis } = value;
+  const { tokens, durationMs, samples, basis, version } = value;
   if (basis !== "client-estimate") return undefined;
+  if (version !== GENERATION_THROUGHPUT_VERSION) return undefined;
   if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return undefined;
   // A committed sample always spans a positive first-to-last content window;
   // a zero span carries no rate and is not a summable figure.
   if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || !(durationMs > 0)) return undefined;
   if (typeof samples !== "number" || !Number.isFinite(samples) || samples <= 0) return undefined;
-  return { tokens, durationMs, samples, basis: "client-estimate" };
+  return { tokens, durationMs, samples, basis: "client-estimate", version: GENERATION_THROUGHPUT_VERSION };
 }

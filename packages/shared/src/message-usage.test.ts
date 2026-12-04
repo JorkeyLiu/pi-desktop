@@ -114,13 +114,20 @@ it("malformed prices and overflowing cost totals remain unknown", () => {
 });
 
 describe("addThroughputTotals", () => {
+  const v2 = { version: 2 as const };
   it("sums canonical client-estimate totals additively, keeping fractional spans", () => {
     expect(
       addThroughputTotals(
-        { tokens: 423, durationMs: 10000.25, samples: 1, basis: "client-estimate" },
-        { tokens: 577, durationMs: 10000.5, samples: 2, basis: "client-estimate" },
+        { tokens: 423, durationMs: 10000.25, samples: 1, basis: "client-estimate", ...v2 },
+        { tokens: 577, durationMs: 10000.5, samples: 2, basis: "client-estimate", ...v2 },
       ),
-    ).toEqual({ tokens: 1000, durationMs: 20000.75, samples: 3, basis: "client-estimate" });
+    ).toEqual({
+      tokens: 1000,
+      durationMs: 20000.75,
+      samples: 3,
+      basis: "client-estimate",
+      ...v2,
+    });
   });
 
   it("treats a missing side as the identity and keeps real zeros", () => {
@@ -130,16 +137,18 @@ describe("addThroughputTotals", () => {
         durationMs: 1000,
         samples: 1,
         basis: "client-estimate",
+        ...v2,
       }),
     ).toEqual({
       tokens: 0,
       durationMs: 1000,
       samples: 1,
       basis: "client-estimate",
+      ...v2,
     });
     expect(
       addThroughputTotals(
-        { tokens: 0, durationMs: 1000, samples: 1, basis: "client-estimate" },
+        { tokens: 0, durationMs: 1000, samples: 1, basis: "client-estimate", ...v2 },
         undefined,
       ),
     ).toEqual({
@@ -147,35 +156,54 @@ describe("addThroughputTotals", () => {
       durationMs: 1000,
       samples: 1,
       basis: "client-estimate",
+      ...v2,
     });
     expect(addThroughputTotals(undefined, undefined)).toBeUndefined();
   });
 
-  it("never mixes legacy request, stream, or unmarked totals into an estimate", () => {
+  it("never mixes legacy request, stream, unmarked, or pre-correction totals", () => {
     const unmarked = { tokens: 9999, durationMs: 1, samples: 1 };
     const request = { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request" as const };
     const stream = { tokens: 68, durationMs: 450.8, samples: 1, basis: "stream" as const };
-    const estimate = { tokens: 50, durationMs: 400, samples: 1, basis: "client-estimate" as const };
+    // A client-estimate sample written before the corrected counting cannot
+    // be told apart from the invalid ones, so it never joins a rate either.
+    const uncorrected = { tokens: 836, durationMs: 10, samples: 10, basis: "client-estimate" as const };
+    const estimate = {
+      tokens: 50,
+      durationMs: 400,
+      samples: 1,
+      basis: "client-estimate" as const,
+      ...v2,
+    };
     // Older totals are retained where they were stored, but a rate cannot
-    // mix timing bases: only the client-estimate side survives.
+    // mix timing bases: only the corrected client-estimate side survives.
     expect(addThroughputTotals(unmarked as never, estimate)).toEqual(estimate);
     expect(addThroughputTotals(estimate, unmarked as never)).toEqual(estimate);
     expect(addThroughputTotals(request, estimate)).toEqual(estimate);
     expect(addThroughputTotals(estimate, request)).toEqual(estimate);
     expect(addThroughputTotals(stream, estimate)).toEqual(estimate);
     expect(addThroughputTotals(estimate, stream)).toEqual(estimate);
+    expect(addThroughputTotals(uncorrected, estimate)).toEqual(estimate);
+    expect(addThroughputTotals(estimate, uncorrected)).toEqual(estimate);
     expect(addThroughputTotals(request, request)).toBeUndefined();
     expect(addThroughputTotals(stream, stream)).toBeUndefined();
     expect(addThroughputTotals(unmarked as never, unmarked as never)).toBeUndefined();
+    expect(addThroughputTotals(uncorrected, uncorrected)).toBeUndefined();
   });
 
   it("drops malformed totals rather than inventing a figure", () => {
-    const good = { tokens: 10, durationMs: 1000, samples: 1, basis: "client-estimate" as const };
+    const good = {
+      tokens: 10,
+      durationMs: 1000,
+      samples: 1,
+      basis: "client-estimate" as const,
+      ...v2,
+    };
     for (const bad of [
-      { tokens: -1, durationMs: 1000, samples: 1, basis: "client-estimate" },
-      { tokens: 10, durationMs: 0, samples: 1, basis: "client-estimate" },
-      { tokens: 10, durationMs: 1000, samples: 0, basis: "client-estimate" },
-      { tokens: Number.NaN, durationMs: 1000, samples: 1, basis: "client-estimate" },
+      { tokens: -1, durationMs: 1000, samples: 1, basis: "client-estimate", ...v2 },
+      { tokens: 10, durationMs: 0, samples: 1, basis: "client-estimate", ...v2 },
+      { tokens: 10, durationMs: 1000, samples: 0, basis: "client-estimate", ...v2 },
+      { tokens: Number.NaN, durationMs: 1000, samples: 1, basis: "client-estimate", ...v2 },
       { tokens: 10, durationMs: 1000, samples: 1 },
     ]) {
       expect(addThroughputTotals(good, bad as never)).toEqual(good);
@@ -183,8 +211,8 @@ describe("addThroughputTotals", () => {
     }
     expect(
       addThroughputTotals(
-        { tokens: -1, durationMs: 0, samples: 0, basis: "client-estimate" },
-        { tokens: -2, durationMs: -5, samples: 0, basis: "client-estimate" },
+        { tokens: -1, durationMs: 0, samples: 0, basis: "client-estimate", ...v2 },
+        { tokens: -2, durationMs: -5, samples: 0, basis: "client-estimate", ...v2 },
       ),
     ).toBeUndefined();
   });

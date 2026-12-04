@@ -2409,13 +2409,21 @@ does not dispose, abort, or re-root a runtime belonging to another session.
   streamed content: the span runs from the first raw content-bearing event to
   the last (monotonic clock), and the numerator is a local estimate of the
   content the client received inside that same window. Content-bearing means a
-  nonempty `text_delta`, `thinking_delta`, or `toolcall_delta`, or a
-  `toolcall_start`/`toolcall_end` carrying tool arguments not already observed
-  (one observation per content index, so a start and its unchanged end are not
-  counted twice). Empty metadata or framing events never move the clock; the
-  wait before first content, tool execution, inter-request gaps, user wait, and
-  the terminal usage tail are excluded. The first arrival is the baseline: its
-  content is outside the increment. The estimate is the repository's existing
+  nonempty raw `text_delta`, `thinking_delta`, or `toolcall_delta`.
+  `toolcall_start` and `toolcall_end` are notification snapshots, not
+  deliveries: they never enter the measured content, the baseline, the
+  numerator, or the clock. A start frame's nonempty arguments are kept only as
+  replay evidence, and one exact delta repeating them is suppressed once: the
+  Google adapter emits a complete function call as start(full arguments)
+  followed by a delta carrying exactly the same serialized arguments. An empty
+  start (`{}`) is ordinary initialization, not replay evidence, so a real raw
+  `{}` delta still counts, and a repeated identical raw delta afterwards is
+  ordinary content. Empty metadata or framing events never move the
+  clock; the wait before first content, tool execution, inter-request gaps,
+  user wait, and the terminal usage tail are excluded.
+  The first arrival is the baseline: its content is outside the increment.
+  The estimate is the
+  repository's existing
   pi-ai text estimator (3.5 characters per token, rounded up) applied once over
   the accumulated content at the end minus the same estimate over the content
   already present at the first arrival, per content block and summed; deltas
@@ -2433,20 +2441,23 @@ does not dispose, abort, or re-root a runtime belonging to another session.
   per-response rates
 - generation-throughput spans are real monotonic milliseconds, so they are
   fractional. The exact figure crosses the runtime → Host boundary unchanged:
-  `meta.throughput` stores `tokens`, fractional `durationMs`, `samples`, and
-  `basis: "client-estimate"`, legacy integer payloads still load, and the
-  consumer derives TPS from the same fraction. A payload that cannot index a
-  rate (negative, non-finite, or fractional counts) is rejected at that
-  boundary, never normalized into empty stats; the value lives in the existing
-  message metadata, so no schema migration is involved
+  `meta.throughput` stores `tokens`, fractional `durationMs`, `samples`,
+  `basis: "client-estimate"`, and `version: 2` (the corrected measurement
+  revision), legacy integer payloads still load, and the consumer derives TPS
+  from the same fraction. A payload that cannot index a rate (negative,
+  non-finite, or fractional counts) is rejected at that boundary, never
+  normalized into empty stats; the value lives in the existing message
+  metadata, so no schema migration is involved
 - a stored total with `basis: "request"`, `basis: "stream"`, or without
   `basis` came from a retired window (the complete request span, the
-  provider-output streamed window, or the original first-content window). All
-  are kept in place for backward compatibility and still deserialize, but
-  every aggregator and renderer accepts only `basis: "client-estimate"`:
-  legacy rows are never mixed with estimate samples and never recalculated,
-  because their span cannot be reconstructed from the stored fields. A
-  response with no positive streamed span commits no sample
+  provider-output streamed window, or the original first-content window). A
+  `client-estimate` total without `version: 2` predates the tool-call
+  correction and mixed block snapshots into its span. All are kept in place
+  for backward compatibility and still deserialize, but every aggregator and
+  renderer accepts only current-revision `basis: "client-estimate"`: legacy
+  rows are never mixed with corrected samples and never recalculated, because
+  their span cannot be reconstructed from the stored fields. A response with
+  no positive streamed span commits no sample
 - preserve request-to-first-response wait and streamed thinking/answer duration
   on assistant messages when available; stopped streams retain the elapsed
   streamed duration captured before cancellation

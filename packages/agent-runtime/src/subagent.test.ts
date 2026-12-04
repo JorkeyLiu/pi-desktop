@@ -1555,6 +1555,7 @@ describe("generation throughput", () => {
       durationMs: 400,
       samples: 1,
       basis: "client-estimate",
+      version: 2,
     };
     expect(run.result("completed", "done")).toMatchObject({ throughput: expected });
     expect(run.progress()).toMatchObject({ throughput: expected });
@@ -1645,6 +1646,7 @@ describe("generation throughput", () => {
         durationMs: 1200.5,
         samples: 3,
         basis: "client-estimate",
+        version: 2,
       },
     });
   });
@@ -1657,7 +1659,7 @@ describe("generation throughput", () => {
     textUpdate(run, "b");
     run.handleEvent({ type: "message_end", message: endMessage(usage(0), 40) });
     expect(run.result("completed", "done")).toMatchObject({
-      throughput: { tokens: 0, durationMs: 40, samples: 1, basis: "client-estimate" },
+      throughput: { tokens: 0, durationMs: 40, samples: 1, basis: "client-estimate", version: 2 },
     });
   });
 
@@ -1680,7 +1682,44 @@ describe("generation throughput", () => {
     expect(run.progress().throughput).toBeUndefined();
   });
 
-  it("counts whole tool arguments plus later content as a valid span", () => {
+  it("commits no sample for a complete tool call replayed as start, full delta, and end", () => {
+    const { run } = createRun();
+    const args = { path: "notes.md" };
+    const json = JSON.stringify(args);
+    const block = { type: "toolCall", id: "call-1", name: "Read", arguments: args };
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({
+      type: "message_update",
+      message: startMessage(),
+      assistantMessageEvent: toolFrame(block),
+    });
+    tick(1);
+    run.handleEvent({
+      type: "message_update",
+      message: startMessage(),
+      assistantMessageEvent: {
+        type: "toolcall_delta",
+        contentIndex: 0,
+        delta: json,
+        partial: assistantMessage({ content: [block] }),
+      },
+    });
+    run.handleEvent({
+      type: "message_update",
+      message: startMessage(),
+      assistantMessageEvent: {
+        type: "toolcall_end",
+        contentIndex: 0,
+        toolCall: block,
+        partial: assistantMessage({ content: [block] }),
+      },
+    });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 1) });
+    expect(run.result("completed", "done").throughput).toBeUndefined();
+    expect(run.progress().throughput).toBeUndefined();
+  });
+
+  it("counts whole tool arguments once and measures later real content", () => {
     const { run } = createRun();
     const args = '{"path":"notes.md"}';
     run.handleEvent({ type: "message_start", message: startMessage() });
@@ -1694,15 +1733,20 @@ describe("generation throughput", () => {
         arguments: { path: "notes.md" },
       }),
     });
+    // The start snapshot is not a content delivery: only the first real delta
+    // after it is, so it becomes the baseline.
     tick(500);
     textUpdate(run, "after");
-    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 500) });
+    tick(250);
+    textUpdate(run, " the call");
+    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 750) });
     expect(run.result("completed", "done")).toMatchObject({
       throughput: {
-        tokens: estimateTextTokens(`${args}after`) - estimateTextTokens(args),
-        durationMs: 500,
+        tokens: estimateTextTokens("after the call") - estimateTextTokens("after"),
+        durationMs: 250,
         samples: 1,
         basis: "client-estimate",
+        version: 2,
       },
     });
   });
@@ -1748,6 +1792,7 @@ describe("generation throughput", () => {
         durationMs: 120,
         samples: 1,
         basis: "client-estimate",
+        version: 2,
       },
     });
   });

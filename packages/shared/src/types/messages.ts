@@ -63,6 +63,18 @@ export type UsageOperation = Omit<MessageUsage, "operations" | "aggregation"> & 
 export type GenerationThroughputBasis = "request" | "stream" | "client-estimate";
 
 /**
+ * Measurement revision of a client-estimate sample. `2` counts only content
+ * deltas: a tool call's `start`/`end` snapshots and a replayed complete
+ * function call can no longer pair into a fictitious window.
+ *
+ * Revision 1 (unversioned) samples predate that correction and cannot be told
+ * apart from the invalid ones, so they stay stored and readable but are never
+ * folded into a rate. Absent means a pre-correction row.
+ */
+export const GENERATION_THROUGHPUT_VERSION = 2;
+export type GenerationThroughputVersion = typeof GENERATION_THROUGHPUT_VERSION;
+
+/**
  * Canonical per-run generation throughput totals for one delegate run segment.
  *
  * Settled-only client-observed estimates: `tokens` sums local estimates of
@@ -72,8 +84,9 @@ export type GenerationThroughputBasis = "request" | "stream" | "client-estimate"
  * Failed, aborted, in-flight, and one-arrival requests never contribute.
  * `basis: "client-estimate"` discriminates this timing from legacy `stream`,
  * `request`, and unmarked samples, which are retained but never mixed into a
- * rate. Absent means the run reported no usable figure, never an invented
- * zero.
+ * rate. `version` discriminates the corrected counting from the earlier
+ * client-estimate revision. Absent means the run reported no usable figure,
+ * never an invented zero.
  */
 export type GenerationThroughputTotals = {
   tokens: number;
@@ -81,6 +94,8 @@ export type GenerationThroughputTotals = {
   samples: number;
   /** Present only on client-estimate samples; legacy rows keep their own. */
   basis?: GenerationThroughputBasis;
+  /** Present only on corrected samples; pre-correction rows keep none. */
+  version?: GenerationThroughputVersion;
 };
 
 export { addThroughputTotals, addUsage, withUsageIdentity } from "../message-usage.js";

@@ -1,4 +1,4 @@
-import { addThroughputTotals } from "@pi-desktop/shared";
+import { addThroughputTotals, GENERATION_THROUGHPUT_VERSION } from "@pi-desktop/shared";
 import type { GenerationThroughputTotals, UiMessage } from "@pi-desktop/shared";
 
 /**
@@ -31,21 +31,23 @@ function asNonNegativeFinite(value: unknown): number | undefined {
  * Canonical per-run throughput totals from one report. Every component is
  * validated: a real zero estimate survives, while a missing, non-finite, or
  * negative component disqualifies the whole figure — a partial total is not
- * a measurement. Only `basis: "client-estimate"` samples are accepted:
- * legacy stream, request, and unmarked totals are retained in storage but
- * stay absent here, because they cannot be mixed into a client-observed rate.
+ * a measurement. Only `basis: "client-estimate"` samples of the current
+ * measurement revision are accepted: legacy stream, request, unmarked, and
+ * pre-correction totals are retained in storage but stay absent here, because
+ * they cannot be mixed into a corrected client-observed rate.
  */
 export function parseThroughputTotals(value: unknown): GenerationThroughputTotals | undefined {
   const record = asRecord(value);
   if (!record) return undefined;
   if (record.basis !== "client-estimate") return undefined;
+  if (record.version !== GENERATION_THROUGHPUT_VERSION) return undefined;
   const tokens = asNonNegativeInt(record.tokens);
   const durationMs = asNonNegativeFinite(record.durationMs);
   const samples = asNonNegativeInt(record.samples);
   if (tokens === undefined || durationMs === undefined || samples === undefined) {
     return undefined;
   }
-  return { tokens, durationMs, samples, basis: "client-estimate" };
+  return { tokens, durationMs, samples, basis: "client-estimate", version: GENERATION_THROUGHPUT_VERSION };
 }
 
 /**

@@ -2359,7 +2359,8 @@ Single message render — either user (plaintext) or assistant (markdown streami
   token count is estimated. Child-stream rows belong to child sessions and
   never join the parent's figure; failed, aborted, and in-flight turns never
   contribute. Totals stored on the retired complete-request, provider-output,
-  or first-content bases are treated as absent, never mixed. With no usable
+  or first-content bases, and client-estimate totals from before the
+  tool-call correction, are treated as absent, never mixed. With no usable
   sample the value is `—`. The
   context-window total uses the same effective model window as the agent
   sidecar: a published models.dev `limit.context` replaces a legacy 128k

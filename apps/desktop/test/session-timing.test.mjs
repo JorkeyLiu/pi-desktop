@@ -249,16 +249,23 @@ test("earlier timing pages include request, response, and tool metadata", async 
 });
 
 test("session timing folds own settled throughput and skips nested/failed/legacy rows", () => {
+  const preCorrection = {
+    role: "assistant",
+    throughput: { tokens: 1234, durationMs: 5000, samples: 1, basis: "client-estimate" },
+  };
   const totals = sumSessionTiming([
-    { role: "assistant", throughput: { tokens: 1000, durationMs: 20000.25, samples: 2, basis: "client-estimate" } },
-    { role: "assistant", throughput: { tokens: 500, durationMs: 10000, samples: 1, basis: "client-estimate" }, parentToolCallId: "task-1" },
-    { role: "assistant", throughput: { tokens: 700, durationMs: 5000, samples: 1, basis: "client-estimate" }, status: "error" },
-    { role: "assistant", throughput: { tokens: 300, durationMs: 0, samples: 1, basis: "client-estimate" } },
+    { role: "assistant", throughput: { tokens: 1000, durationMs: 20000.25, samples: 2, basis: "client-estimate", version: 2 } },
+    { role: "assistant", throughput: { tokens: 500, durationMs: 10000, samples: 1, basis: "client-estimate", version: 2 }, parentToolCallId: "task-1" },
+    { role: "assistant", throughput: { tokens: 700, durationMs: 5000, samples: 1, basis: "client-estimate", version: 2 }, status: "error" },
+    { role: "assistant", throughput: { tokens: 300, durationMs: 0, samples: 1, basis: "client-estimate", version: 2 } },
     // Older request-based, stream-based, and unmarked totals are retained in
     // storage but never mixed into a client-estimate rate.
     { role: "assistant", throughput: { tokens: 8888, durationMs: 1000, samples: 1, basis: "request" } },
     { role: "assistant", throughput: { tokens: 7777, durationMs: 1000, samples: 1, basis: "stream" } },
     { role: "assistant", throughput: { tokens: 9999, durationMs: 1, samples: 1 } },
+    // A client-estimate total from before the measurement revision is
+    // likewise kept on its row but cannot join a corrected rate.
+    preCorrection,
     { role: "user" },
   ]);
   // Nested child rows and failed rows never join the parent's figure, and
@@ -269,6 +276,14 @@ test("session timing folds own settled throughput and skips nested/failed/legacy
     tokens: 1000,
     durationMs: 20000.25,
     samples: 2,
+    basis: "client-estimate",
+    version: 2,
+  });
+  // The pre-correction row keeps its stored figure; only the fold ignores it.
+  assert.deepEqual(preCorrection.throughput, {
+    tokens: 1234,
+    durationMs: 5000,
+    samples: 1,
     basis: "client-estimate",
   });
   assert.equal(
