@@ -5,6 +5,7 @@ import {
   type DragEvent as ReactDragEvent,
 } from "react";
 import type { TFunction } from "i18next";
+import type { FsChatRefMatch } from "@pi-desktop/shared";
 import { materializeDraftSession, useAppStore } from "../../../../stores/app-store";
 import { api } from "../../../../lib/api";
 import {
@@ -18,7 +19,8 @@ import {
   hasComposerFileDrag,
   type ComposerDropItem,
 } from "../../../../lib/composer-drop";
-import { verifyChatFiles } from "../../../../lib/verified-chat-files";
+import { resolveChatFiles } from "../../../../lib/verified-chat-files";
+import { stagedPasteDisplayName } from "../../../../lib/pasted-reference-label";
 import type { ComposerDraftSnapshot } from "../../../../lib/composer-smart-stop";
 import {
   clipboardFiles,
@@ -58,7 +60,6 @@ import type { ComposerDraftController } from "./useComposerDraft";
  * so an abandoned lookup is simply unconfirmed and the token stays text.
  */
 const NEVER_ABORTED = new AbortController().signal;
-const NOTHING_VERIFIED: ReadonlySet<string> = new Set();
 
 /** The draft state one paste captured before it awaited anything. */
 type PasteTarget = {
@@ -293,12 +294,14 @@ export function useComposerAttachments({
   /**
    * The host authority a pasted `@path` is confirmed with: the same file
    * resolver the transcript uses for its own references. An error, a refusal,
-   * or a path outside the allowed roots leaves the token unconfirmed.
+   * or a path outside the allowed roots leaves the token unconfirmed. The
+   * match itself is kept, because it is the only provenance a chip label may
+   * use to recover an app-staged paste's clipboard name.
    */
   const verifyTextReferencePaths = (paths: readonly string[], sessionId: string) =>
-    verifyChatFiles(
+    resolveChatFiles(
       paths,
-      async (path) => (await api.fsResolveRef(path, sessionId || undefined)).match != null,
+      async (path) => (await api.fsResolveRef(path, sessionId || undefined)).match,
       NEVER_ABORTED,
       // Avoid logging the pasted text, one path, or an arbitrary IPC error body.
       () => console.warn("Composer pasted file reference verification failed"),
@@ -313,10 +316,16 @@ export function useComposerAttachments({
     text: string,
     mentions: readonly TextReferenceMention[],
     target: PasteTarget,
-    verifiedPaths: ReadonlySet<string>,
+    verified: ReadonlyMap<string, FsChatRefMatch>,
   ) => {
+    const displayNames = new Map<string, string>();
+    for (const [path, match] of verified) {
+      const name = stagedPasteDisplayName(match);
+      if (name) displayNames.set(path, name);
+    }
     const plan = planTextReferencePaste(text, mentions, {
-      verifiedPaths,
+      verifiedPaths: new Set(verified.keys()),
+      displayNames,
       sessionName: sessionChipName,
     });
     // The plan is placed by the same rule a copied selection uses, including
@@ -339,17 +348,17 @@ export function useComposerAttachments({
     const target = capturePasteTarget();
     const pendingPaths = filePathsToVerify(mentions);
     if (pendingPaths.length === 0) {
-      placeTextReferences(text, mentions, target, NOTHING_VERIFIED);
+      placeTextReferences(text, mentions, target, new Map<string, FsChatRefMatch>());
       return;
     }
     setPasting(true);
     void (async () => {
       try {
-        const verifiedPaths = await verifyTextReferencePaths(
+        const verified = await verifyTextReferencePaths(
           pendingPaths,
           target.ownerSessionId,
         );
-        placeTextReferences(text, mentions, target, verifiedPaths);
+        placeTextReferences(text, mentions, target, verified);
       } catch (error) {
         // A placement the editor refuses is not a silent no-op: the paste is
         // reported once, and the draft keeps whatever it already held.

@@ -11209,6 +11209,11 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     Removing the chip removes that mapping.
   - Session switching, project switching, unanswered Stop restoration, and
     session deletion respect the existing session ownership and cleanup rules.
+  - Pasting a sent message's canonical `@<scratch path>` back into the composer
+    shows the original clipboard leaf for an app-staged paste (the staging
+    prefix removed) while the reference path and sent text stay canonical; a
+    project or user file whose name merely looks like a staged paste keeps
+    its full leaf.
 - **Specs linked**: `04-ux/06-settings-ia.md`,
   `04-ux/07-ui-design-system.md` §8.1, `04-ux/08-component-spec.md` §11.7–11.8,
   `04-ux/09-interaction-patterns.md` §8a,
@@ -11221,6 +11226,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: Unit-covered (`composer-trigger.test.ts`,
   `apps/desktop/test/composer-paste-files.test.mjs`,
   `apps/desktop/test/auto-pasted-text-context.test.mjs`,
+  `apps/desktop/test/pasted-reference-label.test.mjs`,
   `packages/shared/src/auto-pasted-text.test.ts`,
   `packages/agent-runtime/src/attachment-history.test.ts`); full UI journey
   Draft (run only in a capable environment when this surface changes)

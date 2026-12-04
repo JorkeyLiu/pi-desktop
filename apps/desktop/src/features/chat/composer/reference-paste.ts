@@ -131,6 +131,12 @@ export function filePathsToVerify(
 export type TextReferenceResolution = {
   /** File paths the host confirmed name an existing file. */
   readonly verifiedPaths: ReadonlySet<string>;
+  /**
+   * Trusted display names for confirmed paths, when the host resolution
+   * established one (an app-staged paste keeps its clipboard leaf name).
+   * The reference path itself is never replaced.
+   */
+  readonly displayNames?: ReadonlyMap<string, string>;
   /** The chip label for one referenced conversation. */
   readonly sessionName: (sessionId: string) => string;
 };
@@ -154,7 +160,7 @@ export type TextReferenceResolution = {
 export function planTextReferencePaste(
   text: string,
   mentions: readonly TextReferenceMention[],
-  { verifiedPaths, sessionName }: TextReferenceResolution,
+  { verifiedPaths, displayNames, sessionName }: TextReferenceResolution,
 ): ComposerPastePlan {
   const parts: ComposerPastePart[] = [];
   let buffer = "";
@@ -177,7 +183,7 @@ export function planTextReferencePaste(
     parts.push({
       ref: mention.kind === "session"
         ? { kind: "session", path: mention.path, name: sessionName(mention.path) }
-        : { kind: "file", path: mention.path, name: fileReferenceLabel(mention.path) },
+        : { kind: "file", path: mention.path, name: displayNames?.get(mention.path) ?? fileReferenceLabel(mention.path) },
     });
     referenceCount += 1;
   }

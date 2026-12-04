@@ -27,6 +27,7 @@ try {
   await writeFile(join(workspace, "src", "repeat.ts"), "export const repeat = true;\n");
   await writeFile(join(workspace, "docs", "spaced name.md"), "# spaced name\n");
   await writeFile(join(workspace, "assets", "photo.png"), Buffer.alloc(16));
+  await writeFile(join(workspace, "assets", "pasted-0f0e0d0c-0b0a-4908-8706-050403020100-photo.png"), Buffer.alloc(16));
   await build({
     entryPoints: [join(root, "scripts/e2e/composer-paste.tsx")],
     outfile: join(temp, "renderer.js"),
@@ -137,6 +138,7 @@ const workspaceFixtures = {
   "src/repeat.ts": true,
   "docs/spaced name.md": true,
   "assets/photo.png": true,
+  "assets/pasted-0f0e0d0c-0b0a-4908-8706-050403020100-photo.png": true,
   "docs/missing.ts": false,
   "src/evil.ts": false,
 };
@@ -153,6 +155,14 @@ ipcMain.handle("pi-desktop/fs/resolveRef", async (_event, input) => {
     } : null } };
   }
   const scratchRoot = path.join(__dirname, "scratch") + path.sep;
+  const sessionScratchRoot = path.join(__dirname, "scratch", "paste-a") + path.sep;
+  if (input.ref.startsWith(sessionScratchRoot)) {
+    return { ok: true, data: { match: {
+      root: "scratch", sessionScratch: true,
+      relativePath: path.relative(sessionScratchRoot, input.ref),
+      absolutePath: input.ref, matchedBy: "exact-absolute",
+    } } };
+  }
   if (input.ref.startsWith(scratchRoot)) {
     return { ok: true, data: { match: {
       root: "scratch", relativePath: path.relative(scratchRoot, input.ref),

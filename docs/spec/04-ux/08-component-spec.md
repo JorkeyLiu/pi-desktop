@@ -2156,7 +2156,11 @@ Single message render — either user (plaintext) or assistant (markdown streami
   only trailing/leading composer trim is applied, never internal newline
   collapse. Serialized `@path` file references render as compact leaf-name
   chips matching the composer node (icon + ellipsized name; canonical path in
-  the tooltip and accessible name). An image the draft named inline (`inlinePath`
+  the tooltip and accessible name). An app-staged paste the host resolves
+  inside this session's scratch `pasted/` directory shows its original
+  clipboard leaf (the staging UUID prefix removed) while the canonical path
+  stays in the tooltip, accessible name, and sent text; a user file that
+  merely has a paste-shaped name keeps its own leaf. An image the draft named inline (`inlinePath`
   on the attachment) renders as the same compact image chip at that position in
   the body, so a sent message keeps the order the Composer showed. An image
   attachment without a recorded position continues the message text instead of
