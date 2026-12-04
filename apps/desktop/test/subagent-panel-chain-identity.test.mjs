@@ -586,7 +586,7 @@ test("the child speed metric reads Speed in tok/s from the client estimate", asy
       delegationId: "d1",
       status: "completed",
       extra: {
-        throughput: { tokens: 1000, durationMs: 20000.25, samples: 3, basis: "client-estimate", version: 2 },
+        throughput: { tokens: 1000, durationMs: 20000.25, samples: 3, basis: "client-estimate", version: 3 },
       },
     });
     seed(useAppStore, [dispatched], { tabs: [openChainTab()] });

@@ -1647,9 +1647,11 @@ not a working claim, is what the reader sees.
 - The metrics group ends with average speed, labelled `Speed` and stated in
   the exact unit `tok/s`: one session average for the selected chain, computed
   from its canonical per-run client estimates (locally estimated received
-  content over summed first-to-last content spans) and stated with no estimate
+  content over the union of each content block's own first-to-last span) and
+  stated with no estimate
   prefix and no tooltip. Stored totals from the retired complete-request,
-  provider-output, or first-content bases are treated as absent, never mixed
+  provider-output, or first-content bases, and client-estimate totals from an
+  older measurement revision, are treated as absent, never mixed
   into this figure.
   Failed, aborted, and in-flight runs never contribute, and child transcript
   rows never contribute no matter what usage or stream figures they carry. A
@@ -2352,15 +2354,15 @@ Single message render — either user (plaintext) or assistant (markdown streami
   section rules (D297). Generation speed is one session average in tokens
   per second across the whole session's settled own assistant responses —
   the same canonical totals as subagent speed (locally estimated received
-  content over summed first-to-last content spans), never
+  content over the union of each content block's own first-to-last span), never
   the latest turn alone, and not updated while a response
   is streaming. Its label stays ordinary (`Generation speed`); hovering the
   label explains that it is the client's stream reception speed and that the
   token count is estimated. Child-stream rows belong to child sessions and
   never join the parent's figure; failed, aborted, and in-flight turns never
   contribute. Totals stored on the retired complete-request, provider-output,
-  or first-content bases, and client-estimate totals from before the
-  tool-call correction, are treated as absent, never mixed. With no usable
+  or first-content bases, and client-estimate totals from an older measurement
+  revision, are treated as absent, never mixed. With no usable
   sample the value is `—`. The
   context-window total uses the same effective model window as the agent
   sidecar: a published models.dev `limit.context` replaces a legacy 128k

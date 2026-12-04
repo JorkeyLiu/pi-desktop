@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { addThroughputTotals, addUsage, withUsageIdentity, type MessageUsage } from "./types.js";
+import {
+  addThroughputTotals,
+  addUsage,
+  GENERATION_THROUGHPUT_VERSION,
+  withUsageIdentity,
+  type MessageUsage,
+} from "./types.js";
 
 const parent: MessageUsage = {
   inputTokens: 200,
@@ -114,19 +120,19 @@ it("malformed prices and overflowing cost totals remain unknown", () => {
 });
 
 describe("addThroughputTotals", () => {
-  const v2 = { version: 2 as const };
+  const current = { version: GENERATION_THROUGHPUT_VERSION } as const;
   it("sums canonical client-estimate totals additively, keeping fractional spans", () => {
     expect(
       addThroughputTotals(
-        { tokens: 423, durationMs: 10000.25, samples: 1, basis: "client-estimate", ...v2 },
-        { tokens: 577, durationMs: 10000.5, samples: 2, basis: "client-estimate", ...v2 },
+        { tokens: 423, durationMs: 10000.25, samples: 1, basis: "client-estimate", ...current },
+        { tokens: 577, durationMs: 10000.5, samples: 2, basis: "client-estimate", ...current },
       ),
     ).toEqual({
       tokens: 1000,
       durationMs: 20000.75,
       samples: 3,
       basis: "client-estimate",
-      ...v2,
+      ...current,
     });
   });
 
@@ -137,18 +143,18 @@ describe("addThroughputTotals", () => {
         durationMs: 1000,
         samples: 1,
         basis: "client-estimate",
-        ...v2,
+        ...current,
       }),
     ).toEqual({
       tokens: 0,
       durationMs: 1000,
       samples: 1,
       basis: "client-estimate",
-      ...v2,
+      ...current,
     });
     expect(
       addThroughputTotals(
-        { tokens: 0, durationMs: 1000, samples: 1, basis: "client-estimate", ...v2 },
+        { tokens: 0, durationMs: 1000, samples: 1, basis: "client-estimate", ...current },
         undefined,
       ),
     ).toEqual({
@@ -156,7 +162,7 @@ describe("addThroughputTotals", () => {
       durationMs: 1000,
       samples: 1,
       basis: "client-estimate",
-      ...v2,
+      ...current,
     });
     expect(addThroughputTotals(undefined, undefined)).toBeUndefined();
   });
@@ -173,7 +179,7 @@ describe("addThroughputTotals", () => {
       durationMs: 400,
       samples: 1,
       basis: "client-estimate" as const,
-      ...v2,
+      ...current,
     };
     // Older totals are retained where they were stored, but a rate cannot
     // mix timing bases: only the corrected client-estimate side survives.
@@ -185,6 +191,14 @@ describe("addThroughputTotals", () => {
     expect(addThroughputTotals(estimate, stream)).toEqual(estimate);
     expect(addThroughputTotals(uncorrected, estimate)).toEqual(estimate);
     expect(addThroughputTotals(estimate, uncorrected)).toEqual(estimate);
+    // The earlier cross-block window revision stays readable but never folds:
+    // its stored span cannot be re-measured per content block.
+    // A stored row can carry the earlier revision: it is read as data, never
+    // as a current measurement.
+    const crossBlock = { tokens: 44, durationMs: 1, samples: 1, basis: "client-estimate", version: 2 };
+    expect(addThroughputTotals(crossBlock as never, estimate)).toEqual(estimate);
+    expect(addThroughputTotals(estimate, crossBlock as never)).toEqual(estimate);
+    expect(addThroughputTotals(crossBlock as never, crossBlock as never)).toBeUndefined();
     expect(addThroughputTotals(request, request)).toBeUndefined();
     expect(addThroughputTotals(stream, stream)).toBeUndefined();
     expect(addThroughputTotals(unmarked as never, unmarked as never)).toBeUndefined();
@@ -197,13 +211,13 @@ describe("addThroughputTotals", () => {
       durationMs: 1000,
       samples: 1,
       basis: "client-estimate" as const,
-      ...v2,
+      ...current,
     };
     for (const bad of [
-      { tokens: -1, durationMs: 1000, samples: 1, basis: "client-estimate", ...v2 },
-      { tokens: 10, durationMs: 0, samples: 1, basis: "client-estimate", ...v2 },
-      { tokens: 10, durationMs: 1000, samples: 0, basis: "client-estimate", ...v2 },
-      { tokens: Number.NaN, durationMs: 1000, samples: 1, basis: "client-estimate", ...v2 },
+      { tokens: -1, durationMs: 1000, samples: 1, basis: "client-estimate", ...current },
+      { tokens: 10, durationMs: 0, samples: 1, basis: "client-estimate", ...current },
+      { tokens: 10, durationMs: 1000, samples: 0, basis: "client-estimate", ...current },
+      { tokens: Number.NaN, durationMs: 1000, samples: 1, basis: "client-estimate", ...current },
       { tokens: 10, durationMs: 1000, samples: 1 },
     ]) {
       expect(addThroughputTotals(good, bad as never)).toEqual(good);
@@ -211,8 +225,8 @@ describe("addThroughputTotals", () => {
     }
     expect(
       addThroughputTotals(
-        { tokens: -1, durationMs: 0, samples: 0, basis: "client-estimate", ...v2 },
-        { tokens: -2, durationMs: -5, samples: 0, basis: "client-estimate", ...v2 },
+        { tokens: -1, durationMs: 0, samples: 0, basis: "client-estimate", ...current },
+        { tokens: -2, durationMs: -5, samples: 0, basis: "client-estimate", ...current },
       ),
     ).toBeUndefined();
   });

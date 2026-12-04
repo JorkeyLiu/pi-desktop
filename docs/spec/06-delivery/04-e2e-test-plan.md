@@ -11516,10 +11516,11 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     aborted turns never commit a sample. When provider output usage is
     unavailable, the persisted display estimate of visible output stays
     labelled approximate as before.
-  - Completed-response speed is the client's local estimate over the
-    first-to-last content span: the existing pi-ai text estimate of the
-    accumulated streamed text, thinking, and tool arguments, minus the same
-    estimate at the first content arrival (monotonic). The wait for first
+  - Completed-response speed is the client's local estimate over each content
+    block's own first-to-last content span: the existing pi-ai text estimate of
+    the accumulated streamed text, thinking, or tool arguments of that block,
+    minus the same estimate at that block's first content arrival (monotonic).
+    No block inherits another block's baseline. The wait for first
     content, hidden reasoning that never streamed, tool execution,
     inter-request gaps, and the terminal usage tail are excluded; streamed
     thinking and tool arguments count exactly like text. Tool start and end
@@ -11528,17 +11529,22 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     a start frame's nonempty arguments are kept only to suppress the one exact
     Google replay delta that repeats them (an empty `{}` start is ordinary
     initialization, so a real raw `{}` delta counts, and repeated identical raw
-    deltas count normally); a single content arrival
-    yields no sample. Final usage is never read, so a missing or nonsensical
+    deltas count normally). A block with a single arrival, a non-positive span,
+    or no estimated token increase contributes neither tokens nor time, so a
+    response of single-arrival blocks yields no sample; a response with at
+    least one valid block commits one sample whose duration is the union of the
+    valid block intervals (overlaps counted once, gaps between disjoint windows
+    excluded). Final usage is never read, so a missing or nonsensical
     usage cannot change the figure. Persisted samples carry
-    `basis: "client-estimate"` and `version: 2`; totals stored with
+    `basis: "client-estimate"` and `version: 3`; totals stored with
     `basis: "request"`, `basis: "stream"`, without a basis (retired windows),
-    or a `client-estimate` total without `version: 2` (pre-correction
-    snapshots) are retained and still deserialize but are shown as absent,
-    never mixed or recalculated. The estimate uses no tokenizer and no
-    per-provider rules, so it reflects received content and delivery after the
-    first content rather than true model decode speed. Stopped partial
-    responses retain the sidecar duration fallback.
+    or a `client-estimate` total from an older revision (revision 2 spanned a
+    whole response, so its window can join blocks that never overlapped, and
+    revision 1 mixed block snapshots in) are retained and still deserialize but
+    are shown as absent, never mixed or recalculated. The estimate uses no
+    tokenizer and no per-provider rules, so it reflects received content and
+    delivery after the first content rather than true model decode speed.
+    Stopped partial responses retain the sidecar duration fallback.
 - **Specs linked**: `03-runtime/01-ipc-protocol.md`,
   `03-runtime/02-agent-runtime.md` §5b/§9,
   `04-ux/07-ui-design-system.md` §8.2–8.3,

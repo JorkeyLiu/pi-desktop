@@ -196,18 +196,13 @@ describe("GenerationThroughputSampler", () => {
     expect(sampler.commitRowSample()).toBeUndefined();
   });
 
-  it("keeps a zero estimate as a legitimate baseline difference", () => {
-    // Two one-character arrivals: the estimate is 1 at both ends.
+  it("drops a block whose estimate never grows", () => {
+    // Two one-character arrivals: the estimate is 1 at both ends, so the
+    // block adds no estimated tokens and contributes neither tokens nor time.
     const sampler = new GenerationThroughputSampler(clock([0, 40]));
     sampler.noteEvent(text("a"));
     sampler.noteEvent(text("b"));
-    expect(sampler.commitRowSample()).toEqual({
-      tokens: 0,
-      durationMs: 40,
-      samples: 1,
-      basis: "client-estimate",
-      version: GENERATION_THROUGHPUT_VERSION,
-    });
+    expect(sampler.commitRowSample()).toBeUndefined();
   });
 
   it("drops a same-clock burst because it has no span", () => {
@@ -254,11 +249,11 @@ describe("GenerationThroughputSampler", () => {
     const sampler = new GenerationThroughputSampler(clock([0, 100]));
     sampler.noteEvent(toolStart({}));
     sampler.noteEvent(toolDeltaAt('{"n":-3}', { n: -3 }));
-    sampler.noteEvent(toolDeltaAt(".", {}));
+    sampler.noteEvent(toolDeltaAt(".555", {}));
     const sample = sampler.commitRowSample();
     expect(sample?.durationMs).toBe(100);
     expect(sample?.tokens).toBe(
-      estimateTextTokens('{"n":-3}.') - estimateTextTokens('{"n":-3}'),
+      estimateTextTokens('{"n":-3}.555') - estimateTextTokens('{"n":-3}'),
     );
   });
 
@@ -314,9 +309,9 @@ describe("GenerationThroughputSampler", () => {
     const sampler = new GenerationThroughputSampler(clock([0, 100]));
     sampler.noteEvent(toolStart({}));
     sampler.noteEvent(toolDelta("{}"));
-    sampler.noteEvent(toolDelta("x"));
+    sampler.noteEvent(toolDelta("xxxxxxxx"));
     expect(sampler.commitRowSample()?.tokens).toBe(
-      estimateTextTokens("{}x") - estimateTextTokens("{}"),
+      estimateTextTokens("{}xxxxxxxx") - estimateTextTokens("{}"),
     );
   });
 
@@ -324,9 +319,9 @@ describe("GenerationThroughputSampler", () => {
     const sampler = new GenerationThroughputSampler(clock([0, 100]));
     sampler.noteEvent(toolStart({}));
     sampler.noteEvent(toolDeltaAt("a", "abc"));
-    sampler.noteEvent(toolDeltaAt("b", "abc"));
+    sampler.noteEvent(toolDeltaAt("bbbb", "abc"));
     expect(sampler.commitRowSample()?.tokens).toBe(
-      estimateTextTokens("ab") - estimateTextTokens("a"),
+      estimateTextTokens("abbbb") - estimateTextTokens("a"),
     );
   });
 
@@ -341,5 +336,165 @@ describe("GenerationThroughputSampler", () => {
     expect(sampler.commitRowSample()?.tokens).toBe(
       estimateTextTokens(json + json) - estimateTextTokens(json),
     );
+  });
+});
+describe("per-content-block windows", () => {
+  const a = "a".repeat(40);
+  const b = "b".repeat(40);
+  const c = "c".repeat(40);
+  const d = "d".repeat(40);
+
+  it("never pairs two singleton tool blocks into a phantom window", () => {
+    // The production shape: block0 delivers one raw tool delta, block1 the
+    // next one a millisecond later. Each block alone has no span, so the
+    // response has no sample at all.
+    const sampler = new GenerationThroughputSampler(clock([1000, 1001]));
+    sampler.noteEvent(toolStart({}, 0));
+    sampler.noteEvent(toolDelta('{"query":"a"}', 0));
+    sampler.noteEvent(toolEnd({}, 0));
+    sampler.noteEvent(toolStart({}, 1));
+    sampler.noteEvent(toolDelta('{"query":"b"}', 1));
+    sampler.noteEvent(toolEnd({}, 1));
+    expect(sampler.commitRowSample()).toBeUndefined();
+    expect(sampler.totals()).toBeUndefined();
+  });
+
+  it("gives no sample for three parallel singleton tool blocks", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 1, 2]));
+    for (const index of [0, 1, 2]) {
+      sampler.noteEvent(toolStart({}, index));
+      sampler.noteEvent(toolDelta(`{"n":${index}}`, index));
+      sampler.noteEvent(toolEnd({}, index));
+    }
+    expect(sampler.commitRowSample()).toBeUndefined();
+  });
+
+  it("gives no sample when text and a tool block each arrive once", () => {
+    // A text block and a following tool block, one arrival each: two
+    // different blocks cannot lend each other a span.
+    const sampler = new GenerationThroughputSampler(clock([0, 500]));
+    sampler.noteEvent(text("hello", 0));
+    sampler.noteEvent(toolDelta('{"path":"a"}', 1));
+    expect(sampler.commitRowSample()).toBeUndefined();
+  });
+
+  it("never lets a singleton block inflate a real stream's quantity or duration", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100, 500]));
+    sampler.noteEvent(text(a, 0));
+    sampler.noteEvent(text(b, 0));
+    sampler.noteEvent(text(c, 1));
+    const sample = sampler.commitRowSample();
+    expect(sample?.durationMs).toBe(100);
+    expect(sample?.tokens).toBe(
+      estimateTextTokens(a + b) - estimateTextTokens(a),
+    );
+    expect(sample?.samples).toBe(1);
+  });
+
+  it("baselines each block independently and unions overlapping windows", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100, 50, 150]));
+    sampler.noteEvent(text(a, 0));
+    sampler.noteEvent(text(b, 0));
+    sampler.noteEvent(text(c, 1));
+    sampler.noteEvent(text(d, 1));
+    const sample = sampler.commitRowSample();
+    // No block contributes its own first-arrival content, and no block
+    // inherits another block's baseline.
+    expect(sample?.tokens).toBe(
+      estimateTextTokens(a + b) -
+        estimateTextTokens(a) +
+        (estimateTextTokens(c + d) - estimateTextTokens(c)),
+    );
+    // [0,100] ∪ [50,150] is 150, not the 200 of a per-block sum.
+    expect(sample?.durationMs).toBe(150);
+    expect(sample?.samples).toBe(1);
+  });
+
+  it("counts disjoint valid windows without the gap between them", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100, 300, 400]));
+    sampler.noteEvent(text(a, 0));
+    sampler.noteEvent(text(b, 0));
+    sampler.noteEvent(text(c, 1));
+    sampler.noteEvent(text(d, 1));
+    expect(sampler.commitRowSample()?.durationMs).toBe(200);
+  });
+
+  it("unions nested and touching windows", () => {
+    const nested = new GenerationThroughputSampler(clock([0, 200, 50, 100]));
+    nested.noteEvent(text(a, 0));
+    nested.noteEvent(text(b, 0));
+    nested.noteEvent(text(c, 1));
+    nested.noteEvent(text(d, 1));
+    expect(nested.commitRowSample()?.durationMs).toBe(200);
+
+    const touching = new GenerationThroughputSampler(clock([0, 100, 100, 200]));
+    touching.noteEvent(text(a, 0));
+    touching.noteEvent(text(b, 0));
+    touching.noteEvent(text(c, 1));
+    touching.noteEvent(text(d, 1));
+    expect(touching.commitRowSample()?.durationMs).toBe(200);
+  });
+
+  it("excludes a block with no estimated token increase from the union", () => {
+    // block1 spans 50..500 but its estimate never grows ("a" then "b" are
+    // both one token): it contributes neither tokens nor time.
+    const sampler = new GenerationThroughputSampler(clock([0, 100, 50, 500]));
+    sampler.noteEvent(text(a, 0));
+    sampler.noteEvent(text(b, 0));
+    sampler.noteEvent(text("a", 1));
+    sampler.noteEvent(text("b", 1));
+    const sample = sampler.commitRowSample();
+    expect(sample?.durationMs).toBe(100);
+    expect(sample?.tokens).toBe(
+      estimateTextTokens(a + b) - estimateTextTokens(a),
+    );
+  });
+
+  it("excludes a zero-span block from the union", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100, 50, 50]));
+    sampler.noteEvent(text(a, 0));
+    sampler.noteEvent(text(b, 0));
+    sampler.noteEvent(text(c, 1));
+    sampler.noteEvent(text(d, 1));
+    expect(sampler.commitRowSample()?.durationMs).toBe(100);
+  });
+
+  it("commits exactly one sample for a response with several valid blocks", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100, 50, 150]));
+    sampler.noteEvent(text(a, 0));
+    sampler.noteEvent(text(b, 0));
+    sampler.noteEvent(text(c, 1));
+    sampler.noteEvent(text(d, 1));
+    expect(sampler.commitRowSample()?.samples).toBe(1);
+    expect(sampler.totals()?.samples).toBe(1);
+  });
+
+  it("applies the same per-block rule to text, thinking, and tool deltas", () => {
+    const build = (kind: "text" | "thinking" | "tool") => {
+      const sampler = new GenerationThroughputSampler(clock([0, 100, 50, 150]));
+      const emit = (delta: string, index: number) =>
+        kind === "text"
+          ? text(delta, index)
+          : kind === "thinking"
+            ? thinking(delta, index)
+            : toolDelta(delta, index);
+      sampler.noteEvent(emit(a, 0));
+      sampler.noteEvent(emit(b, 0));
+      sampler.noteEvent(emit(c, 1));
+      sampler.noteEvent(emit(d, 1));
+      return sampler.commitRowSample();
+    };
+    expect(build("thinking")).toEqual(build("text"));
+    expect(build("tool")).toEqual(build("text"));
+  });
+
+  it("resets every block window on a new attempt", () => {
+    const sampler = new GenerationThroughputSampler(clock([0, 100, 150, 250]));
+    sampler.noteEvent(text(a, 0));
+    sampler.noteEvent(text(b, 0));
+    sampler.resetAttempt();
+    sampler.noteEvent(text(c, 0));
+    sampler.noteEvent(text(d, 0));
+    expect(sampler.commitRowSample()?.durationMs).toBe(100);
   });
 });

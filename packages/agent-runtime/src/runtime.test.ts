@@ -5132,7 +5132,7 @@ describe("DesktopAgentRuntime assistant thinking events", () => {
       durationMs: 120,
       samples: 1,
       basis: "client-estimate",
-      version: 2,
+      version: 3,
     });
 
     nowSpy.mockRestore();
@@ -13894,7 +13894,7 @@ describe("parent generation throughput", () => {
         durationMs: 450,
         samples: 1,
         basis: "client-estimate",
-        version: 2,
+        version: 3,
       });
       await runtime.dispose();
     } finally {
@@ -13920,7 +13920,7 @@ describe("parent generation throughput", () => {
         durationMs: 1000,
         samples: 1,
         basis: "client-estimate",
-        version: 2,
+        version: 3,
       });
       await runtime.dispose();
     } finally {
@@ -14020,7 +14020,7 @@ describe("parent generation throughput", () => {
         durationMs: 300,
         samples: 1,
         basis: "client-estimate",
-        version: 2,
+        version: 3,
       });
       expect(absurd).toEqual(zero);
       expect(reported).toEqual(zero);
@@ -14086,7 +14086,7 @@ describe("parent generation throughput", () => {
         durationMs: 120,
         samples: 1,
         basis: "client-estimate",
-        version: 2,
+        version: 3,
       });
       await runtime.dispose();
     } finally {
@@ -14171,24 +14171,24 @@ describe("parent generation throughput", () => {
       });
       vi.advanceTimersByTime(100);
       // The streaming number is not valid yet: the adapter's parsed snapshot
-      // is {} while the raw stream still grows by ".".
+      // is {} while the raw stream still grows.
       await handleAgentEvent({
         type: "message_update",
         message: assistant([{ type: "toolCall", arguments: {} }]),
         assistantMessageEvent: {
           type: "toolcall_delta",
           contentIndex: 0,
-          delta: ".",
+          delta: ".555",
           partial: assistant([{ type: "toolCall", arguments: {} }]),
         },
       });
-      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: '{"n":-3}.' }], 5, 100));
+      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: '{"n":-3}.555' }], 5, 100));
       expect(endEvents(onEvent).at(-1)!.message.throughput).toEqual({
-        tokens: estimateTextTokens('{"n":-3}.') - estimateTextTokens('{"n":-3}'),
+        tokens: estimateTextTokens('{"n":-3}.555') - estimateTextTokens('{"n":-3}'),
         durationMs: 100,
         samples: 1,
         basis: "client-estimate",
-        version: 2,
+        version: 3,
       });
       await runtime.dispose();
     } finally {
@@ -14261,7 +14261,7 @@ describe("parent generation throughput", () => {
         durationMs: 700,
         samples: 1,
         basis: "client-estimate",
-        version: 2,
+        version: 3,
       });
       expect(endings[1].message.throughput).toBeUndefined();
       expect(endings[2].message.throughput).toBeUndefined();
@@ -14308,7 +14308,98 @@ describe("parent generation throughput", () => {
         durationMs: 120,
         samples: 1,
         basis: "client-estimate",
-        version: 2,
+        version: 3,
+      });
+      await runtime.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never pairs parallel singleton tool blocks into a phantom window", async () => {
+    vi.useFakeTimers();
+    try {
+      const onEvent = vi.fn();
+      const runtime = createRuntime({ onEvent });
+      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
+      const toolUpdate = (event: Record<string, unknown>) =>
+        ({
+          type: "message_update",
+          message: assistant([{ type: "toolCall", arguments: {} }]),
+          assistantMessageEvent: event,
+        }) as never;
+      await handleAgentEvent({ type: "message_start", message: assistant([]) });
+      // Two tool blocks, one raw delta each, one millisecond apart: each block
+      // alone has no span, so the response has no sample.
+      for (const index of [0, 1]) {
+        await handleAgentEvent(
+          toolUpdate({ type: "toolcall_start", contentIndex: index, partial: assistant([]) }),
+        );
+        await handleAgentEvent(
+          toolUpdate({
+            type: "toolcall_delta",
+            contentIndex: index,
+            delta: `{"query":"${"x".repeat(140)}"}`,
+            partial: assistant([]),
+          }),
+        );
+        await handleAgentEvent(
+          toolUpdate({ type: "toolcall_end", contentIndex: index, toolCall: { type: "toolCall" }, partial: assistant([]) }),
+        );
+        vi.advanceTimersByTime(1);
+      }
+      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: {} }], 12, 2));
+      expect(endEvents(onEvent).at(-1)!.message.throughput).toBeUndefined();
+      await runtime.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("measures parallel tool blocks on their own windows and unions them", async () => {
+    vi.useFakeTimers();
+    try {
+      const onEvent = vi.fn();
+      const runtime = createRuntime({ onEvent });
+      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
+      const toolUpdate = (event: Record<string, unknown>) =>
+        ({
+          type: "message_update",
+          message: assistant([{ type: "toolCall", arguments: {} }]),
+          assistantMessageEvent: event,
+        }) as never;
+      await handleAgentEvent({ type: "message_start", message: assistant([]) });
+      for (const index of [0, 1]) {
+        await handleAgentEvent(
+          toolUpdate({ type: "toolcall_start", contentIndex: index, partial: assistant([]) }),
+        );
+      }
+      // block0 [0,100], block1 [50,150]: each excludes its own first delta.
+      await handleAgentEvent(
+        toolUpdate({ type: "toolcall_delta", contentIndex: 0, delta: "a".repeat(40), partial: assistant([]) }),
+      );
+      vi.advanceTimersByTime(50);
+      await handleAgentEvent(
+        toolUpdate({ type: "toolcall_delta", contentIndex: 1, delta: "c".repeat(40), partial: assistant([]) }),
+      );
+      vi.advanceTimersByTime(50);
+      await handleAgentEvent(
+        toolUpdate({ type: "toolcall_delta", contentIndex: 0, delta: "b".repeat(40), partial: assistant([]) }),
+      );
+      vi.advanceTimersByTime(50);
+      await handleAgentEvent(
+        toolUpdate({ type: "toolcall_delta", contentIndex: 1, delta: "d".repeat(40), partial: assistant([]) }),
+      );
+      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: {} }], 12, 150));
+      expect(endEvents(onEvent).at(-1)!.message.throughput).toEqual({
+        tokens:
+          estimateTextTokens("a".repeat(80)) -
+          estimateTextTokens("a".repeat(40)) +
+          (estimateTextTokens("c".repeat(80)) - estimateTextTokens("c".repeat(40))),
+        durationMs: 150,
+        samples: 1,
+        basis: "client-estimate",
+        version: 3,
       });
       await runtime.dispose();
     } finally {

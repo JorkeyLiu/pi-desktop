@@ -1555,7 +1555,7 @@ describe("generation throughput", () => {
       durationMs: 400,
       samples: 1,
       basis: "client-estimate",
-      version: 2,
+      version: 3,
     };
     expect(run.result("completed", "done")).toMatchObject({ throughput: expected });
     expect(run.progress()).toMatchObject({ throughput: expected });
@@ -1646,21 +1646,22 @@ describe("generation throughput", () => {
         durationMs: 1200.5,
         samples: 3,
         basis: "client-estimate",
-        version: 2,
+        version: 3,
       },
     });
   });
 
-  it("keeps a real zero estimate over a real span", () => {
+  it("drops a block whose estimate never grows", () => {
+    // Two one-character arrivals: the estimate is 1 at both ends, so the
+    // block contributes neither tokens nor time and the response has none.
     const { run } = createRun();
     run.handleEvent({ type: "message_start", message: startMessage() });
     textUpdate(run, "a");
     tick(40);
     textUpdate(run, "b");
     run.handleEvent({ type: "message_end", message: endMessage(usage(0), 40) });
-    expect(run.result("completed", "done")).toMatchObject({
-      throughput: { tokens: 0, durationMs: 40, samples: 1, basis: "client-estimate", version: 2 },
-    });
+    expect(run.result("completed", "done").throughput).toBeUndefined();
+    expect(run.progress().throughput).toBeUndefined();
   });
 
   it("needs a positive span: one whole tool frame alone is not a sample", () => {
@@ -1746,7 +1747,7 @@ describe("generation throughput", () => {
         durationMs: 250,
         samples: 1,
         basis: "client-estimate",
-        version: 2,
+        version: 3,
       },
     });
   });
@@ -1792,8 +1793,64 @@ describe("generation throughput", () => {
         durationMs: 120,
         samples: 1,
         basis: "client-estimate",
-        version: 2,
+        version: 3,
       },
     });
+  });
+
+  it("measures parallel tool blocks on their own windows", () => {
+    const { run } = createRun();
+    const frame = (event: Record<string, unknown>) =>
+      run.handleEvent({
+        type: "message_update",
+        message: startMessage(),
+        assistantMessageEvent: { partial: assistantMessage({ content: [] }), ...event },
+      });
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    frame({ type: "toolcall_start", contentIndex: 0, partial: assistantMessage({ content: [] }) });
+    frame({ type: "toolcall_start", contentIndex: 1, partial: assistantMessage({ content: [] }) });
+    // block0 opens at 0; block1 opens at 50 and its first delta is its own
+    // baseline, never block0's.
+    frame({ type: "toolcall_delta", contentIndex: 0, delta: "a".repeat(40) });
+    tick(50);
+    frame({ type: "toolcall_delta", contentIndex: 1, delta: "c".repeat(40) });
+    tick(50);
+    frame({ type: "toolcall_delta", contentIndex: 0, delta: "b".repeat(40) });
+    tick(50);
+    frame({ type: "toolcall_delta", contentIndex: 1, delta: "d".repeat(40) });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 150) });
+    expect(run.result("completed", "done")).toMatchObject({
+      throughput: {
+        tokens:
+          estimateTextTokens("a".repeat(80)) -
+          estimateTextTokens("a".repeat(40)) +
+          (estimateTextTokens("c".repeat(80)) - estimateTextTokens("c".repeat(40))),
+        // [0,100] ∪ [50,150] counts the overlap once.
+        durationMs: 150,
+        samples: 1,
+        basis: "client-estimate",
+        version: 3,
+      },
+    });
+  });
+
+  it("gives no sample when parallel tool blocks each arrive once", () => {
+    const { run } = createRun();
+    const frame = (event: Record<string, unknown>) =>
+      run.handleEvent({
+        type: "message_update",
+        message: startMessage(),
+        assistantMessageEvent: { partial: assistantMessage({ content: [] }), ...event },
+      });
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    for (const index of [0, 1]) {
+      frame({ type: "toolcall_start", contentIndex: index, partial: assistantMessage({ content: [] }) });
+      frame({ type: "toolcall_delta", contentIndex: index, delta: `{"n":${index}}` });
+      frame({ type: "toolcall_end", contentIndex: index, partial: assistantMessage({ content: [] }) });
+      tick(1);
+    }
+    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 2) });
+    expect(run.result("completed", "done").throughput).toBeUndefined();
+    expect(run.progress().throughput).toBeUndefined();
   });
 });
