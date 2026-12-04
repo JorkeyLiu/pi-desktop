@@ -317,9 +317,8 @@ app.whenReady().then(async () => {
   const win = new BrowserWindow({ show: false, width: 760, height: 900,
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
   try {
-    // The window stays visible (inactive) for every iteration: a hidden
-    // renderer stops animation frames, and the probe waits on them.
-    win.showInactive();
+    // Hidden on purpose: backgroundThrottling is off, so animation frames
+    // keep running in the hidden renderer the probe waits on.
     win.setPosition(0, 0);
     for (const size of sizes) {
       win.setContentSize(size.width, size.height);

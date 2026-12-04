@@ -260,6 +260,19 @@ Every change follows this sequence. Steps may be iterated if the implementation 
   installation or rebuild, and that reason must be recorded. Temporary
   profiles, data, sockets, ports, logs, and artifacts remain isolated from the
   host's mutable runtime state.
+- Automated Electron runs stay hidden by default: launchers build the child
+  environment with `e2eEnv()` from `scripts/e2e/visibility.mjs`, which sets
+  `PI_E2E=1` and strips any inherited `PI_E2E_SHOW`. A suite may open a native
+  window only when its assertions need the OS window (focus, fullscreen,
+  minimize, native hit-testing, composited capture) and it passes
+  `{ visible: { reason } }` naming that assertion. Never rely on a developer's
+  shell exporting `PI_E2E_SHOW`; a run that shows a window without such a
+  reason is a defect. Manual visual debugging is the separate opt-in
+  `PI_E2E=1 PI_E2E_SHOW=1 <command>` when the app or a fixture is launched
+  directly (for example `pnpm dev` or a fixture script). It cannot make an E2E
+  launcher script visible: those build the child environment with `e2eEnv()`,
+  which strips the inherited `PI_E2E_SHOW`, so a launcher stays hidden unless
+  it passes `{ visible: { reason } }` itself.
 - If the environment cannot run a required suite, record the suite, reason,
   alternative validation, and remaining risk as `NOT RUN`. Delivery remains
   incomplete until the suite passes.

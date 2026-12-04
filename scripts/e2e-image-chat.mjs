@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { Host, resolveHostBinary } from "./e2e/host.mjs";
 import { resolveElectronBinary } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 import { waitFor } from "./e2e/wait.mjs";
 import { imageChatModel } from "./e2e/image-chat-model.mjs";
 
@@ -56,12 +57,12 @@ const port = Number(process.env.PI_IMAGE_CHAT_CDP_PORT || 9386);
 // full-size image-chat scenario must keep those dimensions in sync or the
 // lower Composer area is laid out below the visible E2E window.
 const desktopViewport = { width: 1200, height: 800 };
-const env = {
+const env = e2eEnv({
   ...process.env,
   PI_DESKTOP_DATA_DIR: dataDir,
   PI_DESKTOP_START_MAXIMIZED: "0",
   ELECTRON_RENDERER_URL: "",
-};
+});
 delete env.ELECTRON_RUN_AS_NODE;
 const child = spawn(
   electronBinary,

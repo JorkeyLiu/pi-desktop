@@ -6,6 +6,7 @@ import ts from "typescript";
 
 const LIFECYCLE_MODULE = "../electron/main/bootstrap/app-lifecycle.ts";
 const STARTUP_MODULE = "../electron/main/bootstrap/startup.ts";
+const POLICY_MODULE = "../electron/main/bootstrap/e2e-window-visibility.ts";
 const STARTUP_MACOS_BADGE_CALL =
   'if (process.platform === "darwin") startTaskbarUnreadBadge();';
 const PROBE_ENV = [
@@ -217,6 +218,9 @@ function createHarness() {
     );
     return module.exports;
   }
+
+  // The lifecycle reveals windows through the real shared policy module.
+  modules["./e2e-window-visibility"] = load(POLICY_MODULE);
 
   function createLifecycle() {
     const state = {

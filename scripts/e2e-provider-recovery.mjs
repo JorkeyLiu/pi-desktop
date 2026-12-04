@@ -5,6 +5,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveElectronBinary } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 import { resolveHostBinary } from "./e2e/host.mjs";
 import { verifyProviderRecovery } from "./e2e/provider-recovery-assertions.mjs";
 
@@ -132,13 +133,13 @@ await new Promise((r) => debugServer.listen(0, "127.0.0.1", r));
 const debugPort = debugServer.address().port;
 await new Promise((r) => debugServer.close(r));
 const { appDir, electronBinary } = resolveElectronBinary(root);
-const env = {
+const env = e2eEnv({
   ...process.env,
   PI_DESKTOP_DATA_DIR: join(artifacts, "data"),
   PI_DESKTOP_HOST_BIN: resolveHostBinary(),
   ELECTRON_RENDERER_URL: "",
   PI_DESKTOP_START_MAXIMIZED: "0",
-};
+});
 delete env.ELECTRON_RUN_AS_NODE;
 for (const key of [
   "HTTP_PROXY",

@@ -42,6 +42,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { e2eEnv } from "./e2e/visibility.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const appDir = join(root, "apps/desktop");
@@ -493,7 +494,7 @@ async function openWindow(port) {
 function launch(port, profileDir, dataDir) {
   return spawn(electronBin, [`--remote-debugging-port=${port}`, `--user-data-dir=${profileDir}`, "."], {
     cwd: appDir,
-    env: { ...process.env, PI_DESKTOP_DATA_DIR: dataDir, PI_DESKTOP_HOST_BIN: hostBinary, PI_DESKTOP_START_MAXIMIZED: "0", ELECTRON_RENDERER_URL: "" },
+    env: e2eEnv({ ...process.env, PI_DESKTOP_DATA_DIR: dataDir, PI_DESKTOP_HOST_BIN: hostBinary, PI_DESKTOP_START_MAXIMIZED: "0", ELECTRON_RENDERER_URL: "" }),
     stdio: "ignore",
   });
 }

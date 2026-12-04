@@ -25,6 +25,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { resolveElectronBinary } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 import { Host, resolveHostBinary } from "./e2e/host.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -190,13 +191,13 @@ await new Promise((resolve) => debugServer.listen(0, "127.0.0.1", resolve));
 const debugPort = debugServer.address().port;
 await new Promise((resolve) => debugServer.close(resolve));
 
-const electronEnv = {
+const electronEnv = e2eEnv({
   ...process.env,
   PI_DESKTOP_DATA_DIR: dataDir,
   PI_DESKTOP_HOST_BIN: resolveHostBinary(root),
   ELECTRON_RENDERER_URL: "",
   PI_DESKTOP_START_MAXIMIZED: "0",
-};
+});
 delete electronEnv.ELECTRON_RUN_AS_NODE;
 
 let electronOutput = "";

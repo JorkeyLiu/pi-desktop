@@ -119,6 +119,9 @@ After implementation (or alongside it):
   working checkout; no `pnpm install`/`npm install` or second dependency/runtime
   environment was created solely for E2E. Any missing/incompatible-host
   exception is recorded with its reason.
+- [ ] Any new or changed Electron E2E launcher uses `e2eEnv()` and stays hidden;
+  a suite that needs a native window names the assertion in
+  `{ visible: { reason } }` ([Window Visibility](04-e2e-test-plan.md#window-visibility)).
 - [ ] Results state the tested source, base, and environment, and the affected
   suites were rerun when the executable content changed. Any required suite not
   run is recorded with its reason, alternative validation, and remaining risk;

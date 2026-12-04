@@ -16,6 +16,7 @@ import {
   repositoryRoot,
   resolveElectronBinary,
 } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 
 const root = repositoryRoot();
 const { appDir, electronBinary: electronBin } = resolveElectronBinary(root);
@@ -47,7 +48,7 @@ for (const preloadPath of [
 }
 
 const dataDir = createTempDataDir("pi-desktop-boot-");
-const env = { ...process.env };
+const env = e2eEnv(process.env);
 delete env.ELECTRON_RUN_AS_NODE;
 const child = spawn(electronBin, ["."], {
   cwd: appDir,
@@ -122,6 +123,18 @@ child.on("close", (code) => {
     projectRemove.removed === false &&
     projectRemove.sessionsRemoved === 0;
   const ctrlRBlocked = probe?.ctrlRBlocked === true;
+  // Native window state, not the hidden flag: a run that shows or focuses the
+  // window during startup/activation fails here even if the env looks hidden.
+  const visibility = probe?.windowVisibility;
+  const visibilityOk =
+    visibility !== undefined &&
+    visibility.showEvents === 0 &&
+    visibility.focusEvents === 0 &&
+    ["startup", "afterActivate", "afterSecondInstance"].every(
+      (key) =>
+        visibility.snapshots?.[key]?.visible === false &&
+        visibility.snapshots?.[key]?.focused === false,
+    );
   if (
     code === 0 &&
     probe?.ok &&
@@ -131,7 +144,8 @@ child.on("close", (code) => {
     menuContractOk &&
     sessionListOk &&
     projectRemoveOk &&
-    ctrlRBlocked
+    ctrlRBlocked &&
+    visibilityOk
   ) {
     const menuDetail =
       process.platform === "darwin"
@@ -150,6 +164,9 @@ child.on("close", (code) => {
         `{removed:${probe.projectRemove.removed}, sessionsRemoved:${probe.projectRemove.sessionsRemoved}}`,
     );
     console.log("PASS E2E-072-main-window-ctrl-r-blocked");
+    console.log(
+      "PASS E2E-hidden-window-stays-hidden — " + JSON.stringify(visibility),
+    );
     cleanup(0);
   } else {
     console.error("FAIL boot-probe —", JSON.stringify(probe));

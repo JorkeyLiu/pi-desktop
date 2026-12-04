@@ -1,6 +1,7 @@
 import { app, BrowserWindow } from "electron";
 import { defaultDataDir, hasSingleInstanceLock, singleInstanceRequired } from "./installation";
 import { prepareStorage } from "./storage/bootstrap";
+import { revealMainWindow } from "./bootstrap/e2e-window-visibility";
 
 // Do not top-level-await Electron readiness: module evaluation gates the ready event.
 // The full composition root is imported only after offline maintenance has finished.
@@ -9,8 +10,7 @@ if (hasSingleInstanceLock) {
   app.on("second-instance", () => {
     if (booted) return;
     const window = BrowserWindow.getAllWindows()[0];
-    window?.show();
-    window?.focus();
+    if (window) revealMainWindow(window, process.env);
   });
   void prepareStorage(defaultDataDir, !singleInstanceRequired)
     .then(() => {

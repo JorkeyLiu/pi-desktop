@@ -12,6 +12,7 @@ import {
   repositoryRoot,
   resolveElectronBinary,
 } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 
 const root = repositoryRoot();
 const { appDir, electronBinary: electronBin } = resolveElectronBinary(root);
@@ -29,7 +30,7 @@ const dataDir = createTempDataDir("pi-desktop-sup-");
 const child = spawn(electronBin, ["."], {
   cwd: appDir,
   env: {
-    ...process.env,
+    ...e2eEnv(process.env),
     PI_DESKTOP_DATA_DIR: dataDir,
     PI_DESKTOP_SUPERVISION_PROBE: "1",
     ELECTRON_RENDERER_URL: "",

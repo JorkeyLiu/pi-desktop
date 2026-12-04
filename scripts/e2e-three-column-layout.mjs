@@ -28,6 +28,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Host } from "./e2e/host.mjs";
 import { checkSidebarProjectMenuPlacement, checkSidebarRowStates } from "./e2e/sidebar-row-states.mjs";
 import { checkSidebarSettings } from "./e2e/sidebar-settings.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, "..");
@@ -340,13 +341,13 @@ async function main() {
     [`--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profileDir}`, "."],
     {
       cwd: appDir,
-      env: {
+      env: e2eEnv({
         ...process.env,
         PI_DESKTOP_DATA_DIR: dataDir,
         PI_DESKTOP_HOST_BIN: hostBinary,
         PI_DESKTOP_START_MAXIMIZED: "0",
         ELECTRON_RENDERER_URL: "",
-      },
+      }),
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     },

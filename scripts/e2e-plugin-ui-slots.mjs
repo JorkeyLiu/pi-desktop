@@ -21,6 +21,7 @@ import { drive } from "../apps/desktop/test/e2e/plugin-ui-slots/drive.mjs";
 import { seed } from "../apps/desktop/test/e2e/plugin-ui-slots/seed.mjs";
 import { startStubModel } from "../apps/desktop/test/e2e/plugin-ui-slots/stub-model.mjs";
 import { assertDesktopBuild, repositoryRoot, resolveElectronBinary } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 import { resolveHostBinary } from "./e2e/host.mjs";
 
 const root = repositoryRoot();
@@ -52,7 +53,7 @@ async function freePort() {
 
 function isolatedEnv(extra) {
   mkdirSync(homeDir, { recursive: true });
-  const env = { ...process.env, ...extra };
+  const env = e2eEnv({ ...process.env, ...extra });
   delete env.ELECTRON_RUN_AS_NODE;
   return {
     ...env,

@@ -9,7 +9,8 @@ const watchdog = setTimeout(() => {
   app.exit(1);
 }, 45_000);
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ width: 1100, height: 800, show: true, webPreferences: { sandbox: true, contextIsolation: true } });
+  // Hidden on purpose: the table interactions are driven through webContents.
+  const win = new BrowserWindow({ width: 1100, height: 800, show: false, webPreferences: { sandbox: true, contextIsolation: true } });
   // Keep the app shell's navigation restrictions at the download boundary.
   win.webContents.on("will-navigate", (event) => event.preventDefault());
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));

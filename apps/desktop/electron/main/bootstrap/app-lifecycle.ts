@@ -22,6 +22,7 @@ import { isWindowFullScreen, setWindowFullScreen } from "../window-fullscreen";
 import { createTraySessions } from "../tray-sessions";
 import { createTaskbarUnreadBadge } from "../taskbar-unread-badge";
 import { createWindow, type WindowLifecycleState } from "./window";
+import { revealMainWindow } from "./e2e-window-visibility";
 import { windowToggleAction } from "./window-visibility";
 import type { BrowserHost } from "../browser-host";
 import type { Logger } from "../logger";
@@ -163,9 +164,7 @@ export function createApplicationLifecycle({
       .then(() => {
         const window = state.mainWindow;
         if (!window || window.isDestroyed()) return;
-        if (window.isMinimized()) window.restore();
-        window.show();
-        window.focus();
+        revealMainWindow(window, process.env);
       })
       .catch((error) => {
       logger.app("diagnostics", "error", "tray restore failed", {
@@ -180,9 +179,7 @@ export function createApplicationLifecycle({
     const window = state.mainWindow;
     if (!window || window.isDestroyed() || !(await waitForMenuRenderer(window))) return;
     if (generation !== trayActivationGeneration) return;
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
+    revealMainWindow(window, process.env);
     if (sessionId) await traySessions.refresh();
     if (
       generation !== trayActivationGeneration ||
@@ -371,9 +368,7 @@ export function createApplicationLifecycle({
     const window = state.mainWindow;
     if (!window || window.isDestroyed()) return;
     if (!(await waitForMenuRenderer(window))) return;
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
+    revealMainWindow(window, process.env);
     sendToRenderer(IPC.event.menuCommand, { command });
   }
 

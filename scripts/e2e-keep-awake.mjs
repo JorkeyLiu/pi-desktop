@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveElectronBinary } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 import { Host, resolveHostBinary } from "./e2e/host.mjs";
 import { waitFor } from "./e2e/wait.mjs";
 
@@ -54,12 +55,12 @@ async function launch() {
   const port = configuredPort ?? (await freePort());
   const userDataDir = `${profile}-${++launchCount}`;
   mkdirSync(userDataDir);
-  const env = {
+  const env = e2eEnv({
     ...process.env,
     PI_DESKTOP_DATA_DIR: dataDir,
     PI_DESKTOP_START_MAXIMIZED: "0",
     ELECTRON_RENDERER_URL: "",
-  };
+  });
   delete env.ELECTRON_RUN_AS_NODE;
   const child = spawn(
     electronBinary,

@@ -56,7 +56,8 @@ async function nativePhase(window) {
     setup.order,
   );
 
-  window.show();
+  // Hidden on purpose: the drag is dispatched through CDP, which does not
+  // need a visible native window.
   window.webContents.debugger.attach("1.3");
   const send = (params) => window.webContents.debugger.sendCommand("Input.dispatchMouseEvent", params);
   const dragTo = async (from, to, steps) => {

@@ -433,7 +433,9 @@ app.whenReady().then(async () => {
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
   win.webContents.on("console-message", (event) => console.error(event.message));
   try {
-    win.showInactive();
+    // Hidden on purpose: the probe reads DOM state and backgroundThrottling
+    // is off. (It fails with "Illegal invocation" in this environment with
+    // or without a visible window, so visibility is not what it needs.)
     await win.loadFile(path.join(__dirname, "index.html"));
     const result = await win.webContents.executeJavaScript("window.skillsProbe()");
     console.log("SKILLS_MANAGEMENT_PROBE " + JSON.stringify(result));

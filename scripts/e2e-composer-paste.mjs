@@ -217,7 +217,8 @@ app.whenReady().then(async () => {
   window.webContents.on("console-message", (event) => console.error(event.message));
   try {
     await window.loadFile(path.join(__dirname, "index.html"));
-    window.showInactive();
+    // Hidden on purpose: file input and key delivery go through CDP and
+    // webContents, neither of which needs a visible native window.
     window.webContents.focus();
     window.webContents.debugger.attach("1.3");
     const { root } = await window.webContents.debugger.sendCommand("DOM.getDocument");

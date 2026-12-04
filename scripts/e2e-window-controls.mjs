@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { assertDesktopBuild, repositoryRoot, resolveElectronBinary } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 import { Host, resolveHostBinary } from "./e2e/host.mjs";
 
 const root = repositoryRoot();
@@ -240,9 +241,11 @@ try {
   } finally {
     await host.stop();
   }
-  const env = { ...process.env, PI_DESKTOP_DATA_DIR: join(temp, "data"),
+  const env = e2eEnv({ ...process.env, PI_DESKTOP_DATA_DIR: join(temp, "data"),
     PI_DESKTOP_HOST_BIN: binary, PI_DESKTOP_START_MAXIMIZED: "0",
-    PI_DESKTOP_MCP_CONTROL: "0", ELECTRON_RENDERER_URL: "" };
+    PI_DESKTOP_MCP_CONTROL: "0", ELECTRON_RENDERER_URL: "" }, {
+    visible: { reason: "native window focus, fullscreen, maximize and minimize assertions" },
+  });
   delete env.ELECTRON_RUN_AS_NODE;
   child = spawn(electronBinary, [`--remote-debugging-port=${port}`, `--user-data-dir=${join(temp, "profile")}`, "."],
     { cwd: appDir, env, stdio: ["ignore", "pipe", "pipe"] });

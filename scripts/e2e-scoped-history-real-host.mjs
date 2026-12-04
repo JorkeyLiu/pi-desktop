@@ -55,6 +55,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { resolveElectronBinary } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 import { Host } from "./e2e/host.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -924,7 +925,7 @@ async function assertHydrationBatches(label) {
 async function launchDesktop() {
   const port = await freePort();
   desktopOutput = "";
-  const env = {
+  const env = e2eEnv({
     ...process.env,
     HOME: homeDir,
     USERPROFILE: homeDir,
@@ -936,7 +937,7 @@ async function launchDesktop() {
     HTTPS_PROXY: "",
     ALL_PROXY: "",
     NO_PROXY: "127.0.0.1,localhost",
-  };
+  });
   delete env.ELECTRON_RUN_AS_NODE;
   desktopChild = spawn(
     electronBinary,

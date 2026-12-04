@@ -6,6 +6,7 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveElectronBinary } from "./boot.mjs";
+import { e2eEnv } from "./visibility.mjs";
 import { waitFor } from "./wait.mjs";
 
 async function availablePort() {
@@ -22,7 +23,7 @@ async function availablePort() {
 export async function launchLiveVoiceDesktop({ root, dataDir, profile, home, certificate, evidence, syntheticMicrophone = true }) {
   const { appDir, electronBinary } = resolveElectronBinary(root);
   const port = await availablePort();
-  const env = { ...process.env };
+  const env = e2eEnv({ ...process.env });
   for (const name of Object.keys(env)) {
     if (/TOKEN|API_KEY|SECRET|PASSWORD/.test(name) ||
       /^(?:NODE_OPTIONS|NODE_EXTRA_CA_CERTS|NODE_TLS_REJECT_UNAUTHORIZED|ELECTRON_RUN_AS_NODE|HTTPS?_PROXY|ALL_PROXY|PI_DESKTOP_PROXY_JSON|PI_DESKTOP_CAPTURE|DEBUG_HOST)$/i.test(name)) {

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { Host, resolveHostBinary } from "./e2e/host.mjs";
 import { resolveElectronBinary } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 import { waitFor } from "./e2e/wait.mjs";
 import { scheduledModelFixture } from "./e2e/scheduled-model.mjs";
 
@@ -67,12 +68,12 @@ await host.stop();
 
 const { appDir, electronBinary } = resolveElectronBinary();
 const port = Number(process.env.PI_SCHEDULED_CDP_PORT || 9378);
-const env = {
+const env = e2eEnv({
   ...process.env,
   PI_DESKTOP_DATA_DIR: dataDir,
   PI_DESKTOP_START_MAXIMIZED: "0",
   ELECTRON_RENDERER_URL: "",
-};
+});
 delete env.ELECTRON_RUN_AS_NODE;
 const child = spawn(
   electronBinary,

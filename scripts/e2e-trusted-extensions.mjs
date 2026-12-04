@@ -23,6 +23,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assertDesktopBuild, repositoryRoot, resolveElectronBinary } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 
 const root = repositoryRoot();
 const harness = join(root, "apps", "desktop", "test", "e2e", "trusted-extensions");
@@ -221,7 +222,7 @@ async function waitForHttp(url, label, waitMs = 30_000) {
 
 function isolatedEnv(extra = {}) {
   mkdirSync(homeDir, { recursive: true });
-  const env = { ...process.env, ...extra };
+  const env = e2eEnv({ ...process.env, ...extra });
   delete env.ELECTRON_RUN_AS_NODE;
   return {
     ...env,

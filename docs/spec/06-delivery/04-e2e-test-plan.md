@@ -886,12 +886,54 @@ levels does not waive the relevant E2E gate.
 | Fixtures | Sample project directory (`examples/fixtures/sample-project/`) |
 | Sample plugin | `examples/plugins/hello` loaded from local path |
 | Provider | At least one provider with a valid key (test account) |
-| Display | Headless-capable Electron or real display |
+| Display | Headless-capable Electron or real display; automated runs are hidden by default (see [Window Visibility](#window-visibility)) |
+
+### Window Visibility
+
+Automated Electron runs are hidden by default. Every launcher that starts the
+app builds its child environment with `e2eEnv()` (`scripts/e2e/visibility.mjs`),
+which marks the run automated (`PI_E2E=1`) and drops any inherited
+`PI_E2E_SHOW`. The production main process then skips every path that would
+show or focus the window (ready-to-show, `activate`, `second-instance`,
+`did-become-active`, tray/menu restore) through
+`apps/desktop/electron/main/bootstrap/e2e-window-visibility.ts`.
+
+Launchers open a native window only when the assertions need the OS window
+itself, and pass `{ visible: { reason } }` naming it. Fixture scripts that need
+one are listed here and enforced as exceptions by the launcher test:
+
+| Suite | Why it must be visible |
+|---|---|
+| `scripts/e2e-window-controls.mjs` | native focus, fullscreen, maximize, minimize, close-to-tray |
+| `scripts/e2e-work-panel-drag.mjs` (Windows) | native hit-testing of work-panel edges |
+| `scripts/e2e/fixtures/window-surface/main.mjs` (Windows) | composited native corner/surface pixels |
+| `scripts/e2e/browser-preview-focus.ts` | native focus transfer between shell and guest |
+| `scripts/e2e/browser-capture-resize.ts` | capture while native bounds change |
+| `apps/desktop/test/fixtures/overlay-selection-runner.cjs` | waits for `document.hasFocus()` and native Copy |
+| `apps/desktop/test/fixtures/live-voice-interaction-runner.cjs` | focus and media playback |
+
+Rendering, synthetic input dispatch, `capturePage`, and animation-frame probes
+work in a hidden window with `backgroundThrottling: false`; convert such
+fixtures to hidden instead of showing them.
+
+`apps/desktop/test/e2e-launcher-visibility.test.mjs` enforces both directions:
+each app launcher must use `e2eEnv()`, and any script or fixture that creates a
+window and shows it must be one of the named exceptions above.
+`test:e2e:boot` records `BrowserWindow.isVisible()`/`isFocused()` and show/focus
+event counts at startup, after `activate`, and after `second-instance`, so a
+hidden flag that does not match the real window state fails the probe.
+
+Manual visual debugging is the separate opt-in
+`PI_E2E=1 PI_E2E_SHOW=1 <command>` for launching the app or a fixture
+directly (for example `pnpm dev` or `node apps/desktop/test/fixtures/...`).
+It cannot make a launcher script visible: launchers build the child
+environment with `e2eEnv()`, which strips the inherited `PI_E2E_SHOW`, so
+never export it globally. A fixture that shows a window because of the shell
+is a defect.
 
 ---
 
 ## 6. Scenario Template
-
 Each scenario is documented in this format:
 
 ```markdown

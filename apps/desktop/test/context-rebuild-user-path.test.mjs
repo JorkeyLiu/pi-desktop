@@ -1122,7 +1122,9 @@ async function captureClip(win, name, region) {
 }
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: true, width: 900, height: 760, x: -2000, y: 0,
+  // Hidden on purpose: capturePage and the probes work without a native
+  // window; an off-screen visible window is still a visible window.
+  const win = new BrowserWindow({ show: false, width: 900, height: 760,
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
   // Every rendered error is evidence: a screen that logs an error is not a
   // passing screen. The one exception is the sandbox bootstrap rejecting a URL

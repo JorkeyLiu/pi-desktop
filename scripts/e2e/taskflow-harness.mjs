@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { assertDesktopBuild, repositoryRoot, resolveElectronBinary } from "./boot.mjs";
+import { e2eEnv } from "./visibility.mjs";
 import { Host, resolveHostBinary } from "./host.mjs";
 import { waitFor } from "./wait.mjs";
 
@@ -315,7 +316,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
   const exceptions = [];
 
   async function launch() {
-    const env = {
+    const env = e2eEnv({
       ...process.env,
       HOME: paths.homeDir,
       USERPROFILE: paths.homeDir,
@@ -328,7 +329,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
       HTTPS_PROXY: "",
       ALL_PROXY: "",
       NO_PROXY: "127.0.0.1,localhost",
-    };
+    });
     delete env.ELECTRON_RUN_AS_NODE;
     output = "";
     child = spawn(

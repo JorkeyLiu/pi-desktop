@@ -40,9 +40,8 @@ app.whenReady().then(async () => {
   window.webContents.on("console-message", (event) => console.error(event.message));
   try {
     await window.loadFile(path.join(__dirname, "index.html"));
-    window.show();
-    window.focus();
-    window.webContents.focus();
+    // Hidden on purpose: focus is emulated below (CDP), so no native window
+    // needs to be shown or focused for the cascade/focus-visible probe.
     // Chromium only matches :focus-visible while it believes the page owns focus.
     // This window cannot be relied on to keep macOS foreground focus across the
     // probe loop, so emulate it (three-column-layout uses the same command).

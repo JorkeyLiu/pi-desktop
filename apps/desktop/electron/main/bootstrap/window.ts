@@ -41,6 +41,7 @@ import {
 } from "../window-native-corners";
 import { applyMainWindowBackground, mainWindowBackgroundOptions } from "../window-background";
 import { recoverRendererAfterGone } from "../renderer-recovery";
+import { revealMainWindow } from "./e2e-window-visibility";
 
 function windowsIconPath(): string | undefined {
   if (process.platform !== "win32") return undefined;
@@ -1075,8 +1076,7 @@ export async function createWindow({
     // Capture runs need the deterministic Codex footprint; normal launches
     // must respect restored user bounds and only fix real shelf states.
     ensureStableBounds(process.env.PI_DESKTOP_CAPTURE === "1");
-    window.show();
-    window.focus();
+    revealMainWindow(window, process.env);
     // Burst re-assert only while Stage Manager initially settles / shelves us.
     for (const ms of [100, 250, 500, 1000, 2000, 3500, 5000, 8000, 12000]) {
       setTimeout(() => ensureStableBounds(false), ms);
@@ -1240,10 +1240,9 @@ export async function createWindow({
               await new Promise((r) => setTimeout(r, 500));
             }
             try {
-              if (windowState.mainWindow!.isMinimized()) windowState.mainWindow!.restore();
-              windowState.mainWindow!.show();
-              windowState.mainWindow!.focus();
-              windowState.mainWindow!.moveTop();
+              if (revealMainWindow(windowState.mainWindow!, process.env)) {
+                windowState.mainWindow!.moveTop();
+              }
             } catch {
               // ignore
             }

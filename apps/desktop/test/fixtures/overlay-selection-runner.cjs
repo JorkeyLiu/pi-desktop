@@ -4,6 +4,8 @@ let passed = 0;
 const failures = [];
 const watchdog = setTimeout(() => { console.error("Overlay selection test exceeded 60 seconds"); app.exit(1); }, 60_000);
 app.whenReady().then(async () => {
+  // Visible on purpose: the fixture waits for document.hasFocus() and
+  // exercises native Copy, which a hidden document cannot satisfy.
   const win = new BrowserWindow({ width: 1100, height: 800, show: true,
     webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } });
   const evaluate = (source) => win.webContents.executeJavaScript(source, true);

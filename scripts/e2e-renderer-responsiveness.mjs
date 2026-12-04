@@ -113,7 +113,10 @@ async function nativeAction(label, action, predicate) {
 }
 app.whenReady().then(async () => {
   windowRef = new BrowserWindow({
-    show: true,
+    // Hidden on purpose: this probe drives input through webContents and
+    // measures rAF/paint latency with backgroundThrottling disabled, so a
+    // visible native window would only add focus stealing.
+    show: false,
     width: 1200,
     height: 900,
     resizable: false,
@@ -122,8 +125,6 @@ app.whenReady().then(async () => {
   windowRef.on("closed", () => { windowRef = undefined; });
   windowRef.webContents.on("console-message", (event) => console.error(event.message));
   await windowRef.loadFile(path.join(__dirname, "index.html"));
-  windowRef.show();
-  windowRef.focus();
   await until("document.getElementById('native-action') !== null", "fixture mount");
   await until("document.querySelector('#large-tool-result .large-text-preview[data-page-count]') !== null", "large tool output page");
   await until("document.querySelector('#streaming-tool-result .large-text-preview[data-page-count]') !== null", "streaming tool output page");

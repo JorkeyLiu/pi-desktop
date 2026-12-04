@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Host, resolveHostBinary } from "./e2e/host.mjs";
 import { resolveElectronBinary } from "./e2e/boot.mjs";
+import { e2eEnv } from "./e2e/visibility.mjs";
 import { waitFor } from "./e2e/wait.mjs";
 
 const generatedTitle = "Login flow fix";
@@ -79,7 +80,7 @@ await host.stop();
 
 const { appDir, electronBinary } = resolveElectronBinary();
 const port = Number(process.env.PI_AUTO_TITLE_CDP_PORT || 9399);
-const env = { ...process.env, PI_DESKTOP_DATA_DIR: dataDir, PI_DESKTOP_START_MAXIMIZED: "0", ELECTRON_RENDERER_URL: "" };
+const env = e2eEnv({ ...process.env, PI_DESKTOP_DATA_DIR: dataDir, PI_DESKTOP_START_MAXIMIZED: "0", ELECTRON_RENDERER_URL: "" });
 delete env.ELECTRON_RUN_AS_NODE;
 const child = spawn(electronBinary, [`--remote-debugging-port=${port}`, `--user-data-dir=${join(root, "profile")}`, "."], {
   cwd: appDir,

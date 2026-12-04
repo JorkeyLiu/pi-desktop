@@ -84,7 +84,9 @@ async function probe(artifactDir: string) {
   const address = server.address();
   assert(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
-  const window = new BrowserWindow({ width: 1100, height: 750, show: true, alwaysOnTop: true });
+  // Hidden on purpose: background execution is observed through the host and
+  // webContents, not through a native window.
+  const window = new BrowserWindow({ width: 1100, height: 750, show: false });
   const panes: BrowserPane[] = [];
   const revealed: Array<{ sessionId: string; tabId?: string }> = [];
   const host = new BrowserHost({

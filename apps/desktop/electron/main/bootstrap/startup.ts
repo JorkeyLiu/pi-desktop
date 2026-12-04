@@ -467,6 +467,37 @@ export function registerApplicationStartup(deps: StartupDependencies): void {
               window,
               catalog: modelsDevCatalog,
             });
+            // Window visibility evidence: an automated run must stay hidden
+            // through startup and the activation paths that normally bring the
+            // window forward. A hidden flag alone is not proof; the window's
+            // own native state and show/focus events are.
+            const visibility = {
+              showEvents: 0,
+              focusEvents: 0,
+              snapshots: {} as Record<string, { visible: boolean; focused: boolean }>,
+            };
+            const onShow = () => {
+              visibility.showEvents += 1;
+            };
+            const onFocus = () => {
+              visibility.focusEvents += 1;
+            };
+            window.on("show", onShow);
+            window.on("focus", onFocus);
+            const visibilitySnapshot = () => ({
+              visible: window.isVisible(),
+              focused: window.isFocused(),
+            });
+            visibility.snapshots.startup = visibilitySnapshot();
+            app.emit("activate");
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            visibility.snapshots.afterActivate = visibilitySnapshot();
+            app.emit("second-instance");
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            visibility.snapshots.afterSecondInstance = visibilitySnapshot();
+            window.removeListener("show", onShow);
+            window.removeListener("focus", onFocus);
+            probe.windowVisibility = visibility;
             console.log("BOOT_PROBE", JSON.stringify(probe));
           } catch (error) {
             console.log(
