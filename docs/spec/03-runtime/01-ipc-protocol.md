@@ -2626,6 +2626,12 @@ stays a reference, and pastes saved before the directory existed stay
 reference-only. The persisted `UiMessage` keeps the compact `@path`, so the
 transcript and history are unchanged, and every send path (new turn, steer,
 queued delivery, retry) applies the same rule.
+The stored name is display metadata, not the reference: a canonical `@path`
+pasted back from a sent message may show the original clipboard leaf once the
+host resolver confirms the file is in this session's own `pasted/` directory
+and the leaf carries the exact staging prefix. The reference path, persisted
+message, and model-facing `@absolute-path` keep the full stored path, and a
+file that only looks like a paste is never relabeled.
 Invalid sessions and malformed/oversized payloads fail with an IPC error, and
 the operation cannot write to the workspace.
 

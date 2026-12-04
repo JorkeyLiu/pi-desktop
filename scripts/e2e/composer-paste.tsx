@@ -1,4 +1,4 @@
-import { formatSessionLink, serializeInlineComposerFileReferences, type MessageAttachment } from "@pi-desktop/shared";
+import { formatFileInsert, formatSessionLink, serializeInlineComposerFileReferences, type MessageAttachment } from "@pi-desktop/shared";
 import { useComposerInputHistory } from "../../apps/desktop/src/features/chat/composer/hooks/useComposerInputHistory";
 import type { AppState } from "../../apps/desktop/src/stores/app-state";
 import { createQueueSlice } from "../../apps/desktop/src/stores/slices/queue-slice";
@@ -1558,6 +1558,38 @@ globalThis.composerPasteProbe = async () => {
       `pasted references changed the draft text: ${JSON.stringify(readEditorValue(mixedEditor))}`,
     );
 
+    // The canonical @path a sent message copies is the only thing a paste
+    // carries back. When the host resolves it to an app-staged paste, the chip
+    // shows the clipboard leaf, not the storage prefix, and still serializes
+    // to the same path.
+    const stagedSource = `look at ${formatFileInsert(imageReference.path, "file").trim()}`;
+    const stagedEditor = await plainPaste(stagedSource);
+    const stagedChip = stagedEditor.querySelector<HTMLElement>(".composer-reference")!;
+    assert(
+      stagedChip.textContent === "@image.png",
+      `an app-staged paste chip showed its storage name: ${stagedChip.textContent}`,
+    );
+    assert(
+      controller.fileReferences.length === 1 &&
+        controller.fileReferences[0].path === imageReference.path &&
+        controller.fileReferences[0].kind === "file",
+      `an app-staged paste lost its canonical path or became an attachment: ${
+        JSON.stringify(controller.fileReferences.map((reference) => ({ path: reference.path, kind: reference.kind })))
+      }`,
+    );
+    assert(
+      serializeInlineComposerFileReferences(readEditorValue(stagedEditor), controller.fileReferences) === stagedSource,
+      `an app-staged paste did not serialize back to its path: ${JSON.stringify(readEditorValue(stagedEditor))}`,
+    );
+    // A project file whose own name has the staging shape is not a paste: no
+    // scratch provenance means its label stays the file's own leaf.
+    const lookalike = "assets/pasted-0f0e0d0c-0b0a-4908-8706-050403020100-photo.png";
+    const lookalikeEditor = await plainPaste(`look at @${lookalike}`);
+    assert(
+      lookalikeEditor.querySelector<HTMLElement>(".composer-reference")?.textContent ===
+        "@pasted-0f0e0d0c-0b0a-4908-8706-050403020100-photo.png",
+      "a project file named like a paste was relabeled",
+    );
     // A position, an email, and an unknown path are not canonical references:
     // they stay exactly the characters that were pasted, and nothing is asked.
     const literalSource = "see @src/paste-target.ts:42 and write user@example.com";
@@ -1855,6 +1887,7 @@ globalThis.composerPasteProbe = async () => {
       pastedReferenceChips: true,
       pastedReferenceSessionSwitch: true,
       pastedReferencePunctuation: true,
+      pastedStagedLabel: true,
       pastedReferenceMidSelection: true,
       clipboardWriteFailureCancelsNativeEdit: true,
     };

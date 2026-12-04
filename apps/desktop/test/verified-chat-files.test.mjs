@@ -4,6 +4,7 @@ import { splitChatText } from "../src/lib/chat-links.ts";
 import {
   chatFileCandidates,
   createChatFileVerificationQueue,
+  resolveChatFiles,
   verifiedChatSegments,
   verifyChatFiles,
 } from "../src/lib/verified-chat-files.ts";
@@ -79,6 +80,34 @@ test("candidate lookup is unique and capped at 32", () => {
   assert.equal(chatFileCandidates(splitChatText("a.ts and a.ts again", ROOT)).length, 1);
 });
 
+test("resolved matches keep the host metadata per path", async () => {
+  const matches = await resolveChatFiles(
+    ["pasted.png", "miss.png", "boom.png"],
+    async (path) => {
+      if (path === "boom.png") throw new Error("lookup failed");
+      return path === "pasted.png" ? { root: "scratch", relativePath: "pasted/pasted.png" } : null;
+    },
+    new AbortController().signal,
+    () => {},
+  );
+  assert.deepEqual([...matches.entries()], [
+    ["pasted.png", { root: "scratch", relativePath: "pasted/pasted.png" }],
+  ]);
+});
+
+test("a verified segment takes its trusted display name, never an unverified one", () => {
+  const segments = splitChatText("see /scratch/a/pasted/pasted-uuid-Image.png and /scratch/a/pasted/pasted-uuid-Other.png", ROOT);
+  const verified = new Set(["/scratch/a/pasted/pasted-uuid-Image.png"]);
+  const labels = new Map([["/scratch/a/pasted/pasted-uuid-Image.png", "Image.png"]]);
+  const result = verifiedChatSegments(segments, verified, (path) => labels.get(path));
+  const targets = result.filter((segment) => segment.kind === "target");
+  assert.equal(targets.length, 1);
+  assert.equal(targets[0].label, "Image.png");
+  assert.equal(targets[0].target.path, "/scratch/a/pasted/pasted-uuid-Image.png");
+  // The unverified lookalike stays readable text, not a chip with a stripped name.
+  assert.ok(result.some((segment) => segment.kind === "text" && segment.text.includes("pasted-uuid-Other.png")));
+});
+
 test("verifyChatFiles keeps hits, skips misses, and survives a thrown lookup", async () => {
   const errors = [];
   const verified = await verifyChatFiles(
@@ -135,7 +164,7 @@ test("the shared queue caps concurrency and aborts work still waiting", async ()
     return true;
   }, waiting.signal);
   waiting.abort();
-  assert.equal(await queued, false);
+  assert.equal(await queued, null);
   assert.equal(started, false);
 
   gate.resolve();

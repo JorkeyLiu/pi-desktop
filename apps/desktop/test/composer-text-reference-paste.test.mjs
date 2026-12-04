@@ -261,3 +261,31 @@ test("an unquoted trailing comma belongs to the token, so it never splits a path
   assert.equal(confirmed.plan.referenceCount, 1);
   assert.equal(confirmed.references[0].path, "src/a.ts,");
 });
+
+test("a verified app-staged paste keeps its path and shows the clipboard leaf", () => {
+  const canonical = `/scratch/draft-a/pasted/pasted-0f0e0d0c-0b0a-4908-8706-050403020100-Image_2024.png`;
+  const text = `look at @${canonical}`;
+  const mentions = textReferenceMentions(text);
+  const plan = planTextReferencePaste(text, mentions, {
+    verifiedPaths: new Set([canonical]),
+    displayNames: new Map([[canonical, "Image_2024.png"]]),
+    sessionName,
+  });
+  const placed = placeComposerPaste(plan, allocateChipTokens(plan.referenceCount, "", []), SESSION);
+  assert.equal(placed.references.length, 1);
+  // Only the visible label changes: the reference still carries the canonical
+  // path, re-serializes to the pasted text, and stages no attachment.
+  assert.equal(placed.references[0].path, canonical);
+  assert.equal(placed.references[0].name, "Image_2024.png");
+  assert.equal(serialize(placed), text);
+  assert.deepEqual(promptAttachmentsFromDraft(placed.references), []);
+});
+
+test("without host-proven display names a paste-looking leaf is not rewritten", () => {
+  const canonical = `/scratch/draft-a/pasted/pasted-0f0e0d0c-0b0a-4908-8706-050403020100-Image_2024.png`;
+  const text = `look at @${canonical}`;
+  const placed = place(text);
+  assert.equal(placed.references[0].path, canonical);
+  assert.equal(placed.references[0].name, "pasted-0f0e0d0c-0b0a-4908-8706-050403020100-Image_2024.png");
+  assert.equal(serialize(placed), text);
+});
