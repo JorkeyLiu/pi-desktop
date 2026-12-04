@@ -76,7 +76,7 @@ try {
   // 1. The real runtime fraction survives append and read unchanged.
   await host.call("session.appendMessage", {
     sessionId: session.id,
-    message: assistant("fraction-1", { tokens: TOKENS, durationMs: FRACTION_MS, samples: 1 }),
+    message: assistant("fraction-1", { tokens: TOKENS, durationMs: FRACTION_MS, samples: 1, basis: "request" }),
   });
   const appended = await detail();
   assert.equal(appended.messages.length, 1, "one row persisted");
@@ -84,6 +84,7 @@ try {
   assert.ok(totals, "the row keeps its throughput");
   assert.equal(totals.durationMs, FRACTION_MS, "the exact fractional span is preserved");
   assert.equal(totals.tokens, TOKENS);
+  assert.equal(totals.basis, "request", "the complete-request basis survives the boundary");
   assert.equal(totals.samples, 1);
   const rate = throughputPerSecond(totals);
   assert.equal(

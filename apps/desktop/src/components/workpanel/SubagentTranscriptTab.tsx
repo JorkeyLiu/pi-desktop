@@ -243,9 +243,10 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     [messages, activeDelegationId],
   );
   // One session average from the chain's canonical per-run totals: exact
-  // provider output over summed first-content-to-end spans. Failed, aborted,
-  // in-flight, and usage-less turns never contributed; `—` when the chain
-  // reported no usable figure.
+  // provider output over summed complete-request dispatch-to-response-end
+  // spans; totals on the retired first-content basis are absent. Failed,
+  // aborted, in-flight, and usage-less turns never contributed; `—` when the
+  // chain reported no usable figure.
   const throughputRate = throughputPerSecond(chainMetrics?.throughput);
 
   // The forward boundary and follow's own re-pin both ask whether the range

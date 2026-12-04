@@ -1646,9 +1646,11 @@ not a working claim, is what the reader sees.
   dock instead of becoming one-line ellipses.
 - The metrics group ends with average output throughput (`TPS`): one session
   average for the selected chain, computed from its canonical per-run totals
-  (exact provider output tokens over summed first-generated-content-to-end
-  spans) and stated with no estimate prefix, no tooltip, and no sample-count
-  helper. Failed, aborted, and in-flight runs never contribute, usage-less
+  (exact provider output tokens over summed complete-request
+  dispatch-to-response-end spans) and stated with no estimate prefix, no
+  tooltip, and no sample-count helper. Stored totals from the retired
+  first-content basis are treated as absent, never mixed into this figure.
+  Failed, aborted, and in-flight runs never contribute, usage-less
   turns never contribute, and child transcript rows never contribute no matter
   what usage or stream figures they carry. A re-reported run segment replaces
   its totals rather than adding a duplicate; only distinct run segments sum. A
@@ -2350,11 +2352,12 @@ Single message render — either user (plaintext) or assistant (markdown streami
   section rules (D297). Generation speed is one session average in tokens
   per second across the whole session's settled own assistant responses —
   the same canonical totals as subagent throughput (exact provider output
-  tokens over summed first-generated-content-to-end spans), never the latest
-  turn alone, never an estimate, and not updated while a response is
-  streaming. Child-stream rows belong to child sessions and never join the
+  tokens over summed complete-request dispatch-to-response-end spans), never
+  the latest turn alone, never an estimate, and not updated while a response
+  is streaming. Child-stream rows belong to child sessions and never join the
   parent's figure; failed, aborted, and in-flight turns never contribute.
-  With no usable sample the value is `—`, with no tooltip. The
+  Totals stored on the retired first-content basis are treated as absent,
+  never mixed. With no usable sample the value is `—`, with no tooltip. The
   context-window total uses the same effective model window as the agent
   sidecar: a published models.dev `limit.context` replaces a legacy 128k
   generic binding seed, while a non-default per-model Advanced value remains

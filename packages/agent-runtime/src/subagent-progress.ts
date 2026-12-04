@@ -144,7 +144,8 @@ export function delegationSummary(record: DelegationView): Record<string, unknow
       ? { contextTokens: record.contextTokens }
       : {}),
     // Canonical per-run generation throughput: settled-only, exact provider
-    // output over first-content-to-end spans. Absent when the run reported
+    // output over complete-request dispatch-to-response-end spans. Totals on
+    // the retired first-content basis are absent. Absent when the run reported
     // no usable figure.
     ...(throughput ? { throughput } : {}),
     ...(record.lastToolName ? { lastToolName: record.lastToolName } : {}),

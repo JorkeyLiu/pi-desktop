@@ -2404,16 +2404,28 @@ does not dispose, abort, or re-root a runtime belonging to another session.
   estimate visible thinking plus answer output at four Unicode code points per
   token and persist it as `responseOutputTokens` display metadata only.
   Aborted, failed, and in-flight turns never contribute generation-throughput
-  samples: average TPS folds exact provider output over settled complete
-  responses only, so a stopped turn shows `—`, never an estimate
+  samples: average TPS folds exact provider output (reasoning included) over
+  settled complete responses only, so a stopped turn shows `—`, never an
+  estimate. One sample is one complete request: the span runs from request
+  dispatch to response end (pi-ai's monotonic `durationMs`), so it includes the
+  wait for first content and excludes inter-request gaps, tool execution, and
+  user wait. Parent turns and subagents use the same numerator and span, and
+  an aggregate is `sum(tokens) / sum(durationMs)`, never an average of
+  per-response rates
 - generation-throughput spans are real monotonic milliseconds, so they are
   fractional. The exact figure crosses the runtime → Host boundary unchanged:
-  `meta.throughput` stores `tokens`, fractional `durationMs`, and `samples`,
-  legacy integer payloads still load, and the consumer derives TPS from the
-  same fraction. A payload that cannot index a rate (negative, non-finite, or
-  fractional counts) is rejected at that boundary, never normalized into empty
-  stats; the value lives in the existing message metadata, so no schema
-  migration is involved
+  `meta.throughput` stores `tokens`, fractional `durationMs`, `samples`, and
+  `basis: "request"`, legacy integer payloads still load, and the consumer
+  derives TPS from the same fraction. A payload that cannot index a rate
+  (negative, non-finite, or fractional counts) is rejected at that boundary,
+  never normalized into empty stats; the value lives in the existing message
+  metadata, so no schema migration is involved
+- a stored total without `basis: "request"` came from the retired
+  first-content window. It is kept in place for backward compatibility but
+  every aggregator and renderer treats it as absent: it is never mixed with
+  request samples and never recalculated, because its span cannot be
+  reconstructed from the stored fields. A response with no request span
+  (missing or non-positive `durationMs`) commits no sample
 - preserve request-to-first-response wait and streamed thinking/answer duration
   on assistant messages when available; stopped streams retain the elapsed
   streamed duration captured before cancellation

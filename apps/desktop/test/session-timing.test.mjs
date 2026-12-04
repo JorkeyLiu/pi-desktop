@@ -248,19 +248,27 @@ test("earlier timing pages include request, response, and tool metadata", async 
   assert.deepEqual(reads.map((read) => read.messageBefore), [2_000, 1_000]);
 });
 
-test("session timing folds own settled throughput and skips nested/failed rows", () => {
+test("session timing folds own settled throughput and skips nested/failed/legacy rows", () => {
   const totals = sumSessionTiming([
-    { role: "assistant", throughput: { tokens: 1000, durationMs: 20000, samples: 2 } },
-    { role: "assistant", throughput: { tokens: 500, durationMs: 10000, samples: 1 }, parentToolCallId: "task-1" },
-    { role: "assistant", throughput: { tokens: 700, durationMs: 5000, samples: 1 }, status: "error" },
-    { role: "assistant", throughput: { tokens: 300, durationMs: 0, samples: 1 } },
+    { role: "assistant", throughput: { tokens: 1000, durationMs: 20000, samples: 2, basis: "request" } },
+    { role: "assistant", throughput: { tokens: 500, durationMs: 10000, samples: 1, basis: "request" }, parentToolCallId: "task-1" },
+    { role: "assistant", throughput: { tokens: 700, durationMs: 5000, samples: 1, basis: "request" }, status: "error" },
+    { role: "assistant", throughput: { tokens: 300, durationMs: 0, samples: 1, basis: "request" } },
+    // Legacy first-content totals are retained in storage but never mixed
+    // into a full-request rate.
+    { role: "assistant", throughput: { tokens: 9999, durationMs: 1, samples: 1 } },
     { role: "user" },
   ]);
   // Nested child rows and failed rows never join the parent's figure, and
   // a zero-span report is rejected by the shared validation; the fold is the
   // one shared implementation, so this matches sumOwnSessionThroughput over
   // the same rows.
-  assert.deepEqual(totals.throughput, { tokens: 1000, durationMs: 20000, samples: 2 });
+  assert.deepEqual(totals.throughput, {
+    tokens: 1000,
+    durationMs: 20000,
+    samples: 2,
+    basis: "request",
+  });
   assert.equal(
     sumSessionTiming([{ role: "assistant" }, { role: "user" }]).throughput,
     undefined,

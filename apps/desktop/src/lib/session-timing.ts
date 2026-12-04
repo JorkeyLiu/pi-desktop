@@ -41,9 +41,10 @@ export type SessionTimingTotals = {
   unplacedToolDurationMs: number;
   /**
    * The session's own generation throughput: every settled complete own
-   * assistant turn's exact provider output over its first-content-to-end
-   * span, folded additively. Child-stream rows belong to child sessions and
-   * never join; error, aborted, in-flight, and usage-less turns never join.
+   * assistant turn's exact provider output over its complete-request
+   * dispatch-to-response-end span, folded additively. Totals on the retired
+   * first-content basis never join. Child-stream rows belong to child sessions
+   * and never join; error, aborted, in-flight, and usage-less turns never join.
    * Absent when no row carries a usable figure — never an invented zero.
    */
   throughput?: GenerationThroughputTotals;

@@ -31,23 +31,26 @@ function asNonNegativeFinite(value: unknown): number | undefined {
  * Canonical per-run throughput totals from one report. Every component is
  * validated: a real provider zero survives, while a missing, non-finite, or
  * negative component disqualifies the whole figure — a partial total is not
- * a measurement. Legacy payloads carry no `throughput` and stay absent.
+ * a measurement. Only `basis: "request"` samples are accepted: legacy
+ * first-content totals are retained in storage but stay absent here, because
+ * they cannot be mixed into a full-request rate.
  */
 export function parseThroughputTotals(value: unknown): GenerationThroughputTotals | undefined {
   const record = asRecord(value);
   if (!record) return undefined;
+  if (record.basis !== "request") return undefined;
   const tokens = asNonNegativeInt(record.tokens);
   const durationMs = asNonNegativeFinite(record.durationMs);
   const samples = asNonNegativeInt(record.samples);
   if (tokens === undefined || durationMs === undefined || samples === undefined) {
     return undefined;
   }
-  return { tokens, durationMs, samples };
+  return { tokens, durationMs, samples, basis: "request" };
 }
 
 /**
  * The one average TPS of canonical totals: exact provider output over the
- * summed first-content-to-end spans. `null` when there is no usable figure —
+ * summed complete-request spans. `null` when there is no usable figure —
  * no samples, or no positive span — so callers render `—`, never a heuristic
  * estimate and never an invented zero. A real provider zero over a positive
  * span is a genuine `0`, not an absence.

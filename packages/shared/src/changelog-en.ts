@@ -12,6 +12,7 @@ export const enEntries: ChangelogEntry[] = [
       "Rebuilding or undoing a conversation's context now measures the view it installs from that view's own content instead of a token count reported before the boundary: a rebuild shows the reduction it really makes, a repeated rebuild shows the same total, and the next automatic compaction uses the same number instead of the old one.",
       "Shortcut matching now follows the physical modifier: on Windows and Linux a saved or migrated Ctrl binding is the same key as Mod, while macOS keeps Control and Command distinct; extra modifiers still count and saved strings are never rewritten.",
       "On macOS, Cmd+W now closes the focused window from the standard File > Close Window menu item and the app keeps running; the window-visibility toggle stays a separate shortcut, and Windows/Linux keep their own window close entry.",
+      "Generation speed now measures one complete request, from dispatch to the end of the response, against the provider's full settled output including reasoning; it no longer starts at the first visible token, so buffered answers and hidden reasoning no longer inflate or deflate the figure. Older first-token samples stay stored but are not shown or mixed with the new ones.",
     ],
   },
   {
