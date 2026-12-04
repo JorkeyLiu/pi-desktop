@@ -1935,9 +1935,9 @@ export class DesktopAgentRuntime {
   /**
    * One monotonic generation-throughput sampler for the whole parent
    * session. The same collector the child runs use, so both sessions measure
-   * the identical figure: settled-only, exact provider output (reasoning
-   * included) over one complete request's dispatch-to-end span, consumed
-   * single-shot by a settled complete `message_end`.
+   * the identical figure: settled-only, approximate streamed output over one
+   * complete request's first-to-last content span, consumed single-shot by a
+   * settled complete `message_end`.
    */
   private readonly generationThroughput = new GenerationThroughputSampler();
   private agentActivity?: AgentActivity;
@@ -8366,6 +8366,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         if (event.message.role === "assistant") {
           this.clearAgentActivity();
           this.streamStartedAt = Date.now();
+          this.generationThroughput.resetAttempt();
           const content = assistantContent((event.message as any).content);
           const retryingAssistant =
             this.providerRetryInProgress ||
@@ -8444,6 +8445,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           this.applyHostedSearch(event.message);
           const content = assistantContent((event.message as any).content);
           const typed = event.assistantMessageEvent;
+          this.generationThroughput.noteEvent(typed);
           const previousText = this.currentAssistant.content;
           const previousThinking = this.currentAssistant.thinking ?? "";
           const nextText = content.hasText ? content.text : previousText;
@@ -8828,15 +8830,13 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
                 })
               : undefined;
           // Settle-only generation throughput: a completed request commits one
-          // sample from the provider's full output (reasoning included) over the
-          // same message's monotonic request span. Failed, aborted, and retried
-          // attempts never contribute: the early-break re-run paths above return
-          // before this terminal block, and a missing span is not a measurement.
-          // Shares the child's collector, so both sessions measure one figure.
+          // sample estimated from the content this client actually received.
+          // Final usage never feeds it. Failed, aborted, and retried attempts
+          // never contribute: the early-break re-run paths above return before
+          // this terminal block, and one arrival has no span to measure.
+          // Shares the child's sampler, so both sessions measure one figure.
           const throughput =
-            !failed && !aborted
-              ? this.generationThroughput.commitRowSample(usage?.outputTokens, piDurationMs)
-              : undefined;
+            !failed && !aborted ? this.generationThroughput.commitRowSample() : undefined;
           // The stream settles here with or without a thinking_end frame:
           // still-open thinking completes at this terminal boundary.
           const terminalThinking = this.thinkingPhase.finish();

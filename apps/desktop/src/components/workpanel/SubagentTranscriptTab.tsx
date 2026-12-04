@@ -242,11 +242,11 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     () => aggregateChainMetricsFromMessages(messages, activeDelegationId),
     [messages, activeDelegationId],
   );
-  // One session average from the chain's canonical per-run totals: exact
-  // provider output over summed complete-request dispatch-to-response-end
-  // spans; totals on the retired first-content basis are absent. Failed,
-  // aborted, in-flight, and usage-less turns never contributed; `—` when the
-  // chain reported no usable figure.
+  // One session average from the chain's canonical per-run client estimates:
+  // the locally estimated content the client received over summed
+  // first-to-last content spans. Legacy request- and stream-basis totals are
+  // absent; failed, aborted, and in-flight turns never contributed; `—` when
+  // the chain reported no usable figure.
   const throughputRate = throughputPerSecond(chainMetrics?.throughput);
 
   // The forward boundary and follow's own re-pin both ask whether the range
@@ -701,7 +701,11 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
                   {t("chat.subagentThroughputLabel")}
                 </span>
                 <span className="subagent-transcript-metric-value">
-                  {throughputRate === null ? "—" : formatThroughputRate(throughputRate, language)}
+                  {throughputRate === null
+                    ? "—"
+                    : t("chat.subagentThroughputValue", {
+                        count: formatThroughputRate(throughputRate, language),
+                      })}
                 </span>
               </span>
             </div>

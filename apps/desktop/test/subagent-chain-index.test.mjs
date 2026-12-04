@@ -319,14 +319,14 @@ test("a lifecycle roster row reports for a segment that reported nothing itself"
   assert.equal(api.metrics.aggregateChainMetricsFromMessages(later, "d1").turns, 12);
 });
 
-test("throughput sums distinct run segments from canonical totals, never child rows", () => {
+test("throughput sums distinct run segments from canonical client-estimate totals, never child rows", () => {
   const { aggregateChainMetricsFromMessages } = api.metrics;
   const { throughputPerSecond, formatThroughputRate } = api.generation;
   const messages = [
     user("u1"),
     taskCall("t1", "call-1", {
       delegationId: "d1",
-      metrics: { throughput: { tokens: 423, durationMs: 10000, samples: 1, basis: "request" } },
+      metrics: { throughput: { tokens: 423, durationMs: 10000.25, samples: 1, basis: "client-estimate" } },
     }),
     // Hostile legacy rows: usage and stream time that the removed page-based
     // calculation would have sampled. The canonical fold ignores them.
@@ -337,17 +337,29 @@ test("throughput sums distinct run segments from canonical totals, never child r
     taskCall("t2", "call-2", {
       delegationId: "d2",
       resume: "d1",
-      metrics: { throughput: { tokens: 577, durationMs: 10000, samples: 2, basis: "request" } },
+      metrics: { throughput: { tokens: 577, durationMs: 10000, samples: 2, basis: "client-estimate" } },
+    }),
+    // Older request- and stream-based totals stay readable but never join a
+    // client-estimate rate.
+    taskCall("t3", "call-3", {
+      delegationId: "d3",
+      resume: "d2",
+      metrics: { throughput: { tokens: 8888, durationMs: 1000, samples: 1, basis: "request" } },
+    }),
+    taskCall("t4", "call-4", {
+      delegationId: "d4",
+      resume: "d3",
+      metrics: { throughput: { tokens: 7777, durationMs: 1000, samples: 1, basis: "stream" } },
     }),
   ];
   const folded = aggregateChainMetricsFromMessages(messages, "d1");
   assert.deepEqual(folded.throughput, {
     tokens: 1000,
-    durationMs: 20000,
+    durationMs: 20000.25,
     samples: 3,
-    basis: "request",
+    basis: "client-estimate",
   });
-  assert.equal(throughputPerSecond(folded.throughput), 50);
+  assert.equal(throughputPerSecond(folded.throughput), 1000 / 20.00025);
   assert.equal(formatThroughputRate(50, "en"), "50");
   // A roster re-report of d1 is the same run segment, not a new one: the
   // snapshot's totals stand and the chain total does not double.
@@ -361,9 +373,9 @@ test("throughput sums distinct run segments from canonical totals, never child r
     aggregateChainMetricsFromMessages(rereported, "d1").throughput,
     {
       tokens: 1000,
-      durationMs: 20000,
+      durationMs: 20000.25,
       samples: 3,
-      basis: "request",
+      basis: "client-estimate",
     },
   );
   // A chain whose snapshots carry no totals has no figure at all to read
@@ -382,7 +394,7 @@ test("throughput sums distinct run segments from canonical totals, never child r
   assert.equal(throughputPerSecond({ tokens: 423, durationMs: 10000, samples: 1 }), 42.3);
 });
 
-test("a session sums every own completed response, never the latest turn alone", () => {
+test("a session sums every own client-estimated response, never the latest turn alone", () => {
   const { sumOwnSessionThroughput, throughputPerSecond } = api.generation;
   const own = (id, throughput, extra = {}) => ({
     id, role: "assistant", content: "done", createdAt: AT, status: "complete", throughput, ...extra,
@@ -390,38 +402,42 @@ test("a session sums every own completed response, never the latest turn alone",
   // Two settled turns add; the figure is the whole session, not the newest row.
   const both = [
     user("u1"),
-    own("a1", { tokens: 423, durationMs: 10000, samples: 1, basis: "request" }),
-    own("a2", { tokens: 577, durationMs: 10000, samples: 2, basis: "request" }),
+    own("a1", { tokens: 423, durationMs: 10000.25, samples: 1, basis: "client-estimate" }),
+    own("a2", { tokens: 577, durationMs: 10000, samples: 2, basis: "client-estimate" }),
   ];
   const folded = sumOwnSessionThroughput(both);
   assert.deepEqual(folded, {
     tokens: 1000,
-    durationMs: 20000,
+    durationMs: 20000.25,
     samples: 3,
-    basis: "request",
+    basis: "client-estimate",
   });
-  assert.equal(throughputPerSecond(folded), 50);
+  assert.equal(throughputPerSecond(folded), 1000 / 20.00025);
   // Child streams belong to child sessions: own rows exclude parent, nested,
   // tool, error, and aborted rows, while a real provider zero stays a sample.
+  // Older request-based, stream-based, and unmarked rows stay readable but never fold in.
   const mixed = [
     ...both,
-    own("c1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "request" }, { parentToolCallId: "call-1" }),
-    own("c2", { tokens: 9999, durationMs: 1000, samples: 1, basis: "request" }, { nestedParentToolCallId: "call-9" }),
-    own("e1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "request" }, { status: "error" }),
-    own("x1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "request" }, { status: "aborted" }),
+    own("c1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "client-estimate" }, { parentToolCallId: "call-1" }),
+    own("c2", { tokens: 9999, durationMs: 1000, samples: 1, basis: "client-estimate" }, { nestedParentToolCallId: "call-9" }),
+    own("e1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "client-estimate" }, { status: "error" }),
+    own("x1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "client-estimate" }, { status: "aborted" }),
     { id: "t1", role: "tool", content: "", createdAt: AT, toolName: "Task", toolCallId: "call-1", toolStatus: "success", toolResult: { details: {} } },
-    own("z1", { tokens: 0, durationMs: 1000, samples: 1, basis: "request" }),
+    own("z1", { tokens: 0, durationMs: 1000, samples: 1, basis: "client-estimate" }),
+    own("r1", { tokens: 8888, durationMs: 1000, samples: 1, basis: "request" }),
+    own("s1", { tokens: 7777, durationMs: 1000, samples: 1, basis: "stream" }),
+    own("l1", { tokens: 7777, durationMs: 1, samples: 1 }),
   ];
   assert.deepEqual(sumOwnSessionThroughput(mixed), {
     tokens: 1000,
-    durationMs: 21000,
+    durationMs: 21000.25,
     samples: 4,
-    basis: "request",
+    basis: "client-estimate",
   });
   // Legacy rows without samples, malformed totals, and an empty session stay absent.
   assert.equal(sumOwnSessionThroughput([user("u1"), own("a9", undefined)]), undefined);
   assert.equal(
-    sumOwnSessionThroughput([own("a9", { tokens: 5, durationMs: 0, samples: 1, basis: "request" })]),
+    sumOwnSessionThroughput([own("a9", { tokens: 5, durationMs: 0, samples: 1, basis: "client-estimate" })]),
     undefined,
   );
   assert.equal(sumOwnSessionThroughput([]), undefined);

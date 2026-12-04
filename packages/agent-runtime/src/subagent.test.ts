@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import {
   type SubagentRunStatus,
 } from "./subagent.js";
 import type { RuntimeProviderConfig } from "./provider-binding.js";
+import { estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { classifyAgentError } from "./agent-errors.js";
 import {
   PROVIDER_RATE_LIMIT_MAX_RETRIES,
@@ -1460,6 +1461,18 @@ describe("SubagentRun delegate tool context", () => {
 });
 
 describe("generation throughput", () => {
+  let now = 0;
+  const tick = (ms: number) => {
+    now += ms;
+  };
+  beforeEach(() => {
+    now = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   const startMessage = (text = "") => ({
     role: "assistant",
     content: text ? [{ type: "text", text }] : [],
@@ -1474,6 +1487,13 @@ describe("generation throughput", () => {
 
   const textFrame = (delta: string) => ({
     type: "text_delta",
+    contentIndex: 0,
+    delta,
+    partial: assistantMessage({ content: [] }),
+  });
+
+  const thinkingFrame = (delta: string) => ({
+    type: "thinking_delta",
     contentIndex: 0,
     delta,
     partial: assistantMessage({ content: [] }),
@@ -1499,87 +1519,149 @@ describe("generation throughput", () => {
       ...(durationMs === undefined ? {} : { durationMs }),
     }) as never;
 
-  const usage = (output: number) => ({
+  const usage = (output: number, reasoning = 0) => ({
     input: 10,
     output,
-    // Reasoning is a subset of output; throughput counts the full output.
-    reasoning: Math.floor(output / 2),
+    // Reasoning is a subset of output. It is never read: the estimate is
+    // built from the content the client actually received.
+    reasoning,
     cacheRead: 0,
     cacheWrite: 0,
     totalTokens: 10 + output,
   });
 
-  it("times the complete request with full output when nothing streamed", () => {
+  const textUpdate = (run: ReturnType<typeof createRun>["run"], delta: string) =>
+    run.handleEvent({
+      type: "message_update",
+      message: updateMessage(delta),
+      assistantMessageEvent: textFrame(delta),
+    });
+
+  it("times first-to-last content and excludes TTFT and the done tail", () => {
     const { run } = createRun();
     run.handleEvent({ type: "message_start", message: startMessage() });
-    run.handleEvent({ type: "message_end", message: endMessage(usage(134), 1350.8) });
-    expect(run.result("completed", "done")).toMatchObject({
-      throughput: { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request" },
+    tick(900);
+    textUpdate(run, "hello");
+    tick(400);
+    textUpdate(run, " world");
+    // The done tail never extends the span.
+    tick(5000);
+    run.handleEvent({
+      type: "message_end",
+      message: endMessage(usage(134, 66), 9999),
     });
-    expect(run.progress()).toMatchObject({
-      throughput: { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request" },
-    });
+    const expected = {
+      tokens: estimateTextTokens("hello world") - estimateTextTokens("hello"),
+      durationMs: 400,
+      samples: 1,
+      basis: "client-estimate",
+    };
+    expect(run.result("completed", "done")).toMatchObject({ throughput: expected });
+    expect(run.progress()).toMatchObject({ throughput: expected });
   });
 
-  it("reports the same totals for many deltas and one buffered delta", () => {
-    const buffered = createRun();
-    buffered.run.handleEvent({ type: "message_start", message: startMessage() });
-    buffered.run.handleEvent({
+  it("treats streamed thinking exactly like streamed text", () => {
+    const thinking = createRun();
+    thinking.run.handleEvent({ type: "message_start", message: startMessage() });
+    thinking.run.handleEvent({
       type: "message_update",
-      message: updateMessage("all at once"),
-      assistantMessageEvent: textFrame("all at once"),
+      message: updateMessage("", "why"),
+      assistantMessageEvent: thinkingFrame("why"),
     });
-    buffered.run.handleEvent({
-      type: "message_end",
-      message: endMessage(usage(134), 1350.8),
-    });
+    tick(200);
+    textUpdate(thinking.run, "answer");
+    thinking.run.handleEvent({ type: "message_end", message: endMessage(usage(134, 66), 500) });
 
-    const streamed = createRun();
-    streamed.run.handleEvent({ type: "message_start", message: startMessage() });
-    for (const chunk of ["a", "b", "c", "d"]) {
-      streamed.run.handleEvent({
-        type: "message_update",
-        message: updateMessage(chunk),
-        assistantMessageEvent: textFrame(chunk),
-      });
-    }
-    streamed.run.handleEvent({
-      type: "message_end",
-      message: endMessage(usage(134), 1350.8),
-    });
+    now = 0;
+    const text = createRun();
+    text.run.handleEvent({ type: "message_start", message: startMessage() });
+    textUpdate(text.run, "why");
+    tick(200);
+    textUpdate(text.run, "answer");
+    text.run.handleEvent({ type: "message_end", message: endMessage(usage(134, 66), 500) });
 
-    expect(streamed.run.result("completed", "done").throughput).toEqual(
-      buffered.run.result("completed", "done").throughput,
+    expect(thinking.run.result("completed", "done").throughput).toEqual(
+      text.run.result("completed", "done").throughput,
+    );
+  });
+
+  it("gives the same estimate for the same content and span regardless of delta batching", () => {
+    const two = createRun();
+    two.run.handleEvent({ type: "message_start", message: startMessage() });
+    textUpdate(two.run, "a".repeat(100));
+    tick(300);
+    textUpdate(two.run, "b".repeat(50));
+    tick(100);
+    textUpdate(two.run, "c".repeat(50));
+    two.run.handleEvent({ type: "message_end", message: endMessage(usage(20), 900) });
+
+    now = 0;
+    const four = createRun();
+    four.run.handleEvent({ type: "message_start", message: startMessage() });
+    textUpdate(four.run, "a".repeat(100));
+    tick(400);
+    textUpdate(four.run, "b".repeat(50) + "c".repeat(50));
+    four.run.handleEvent({ type: "message_end", message: endMessage(usage(20), 900) });
+
+    const twoThroughput = two.run.result("completed", "done").throughput;
+    expect(twoThroughput).toEqual(four.run.result("completed", "done").throughput);
+    expect(twoThroughput?.durationMs).toBe(400);
+    expect(twoThroughput?.tokens).toBe(
+      estimateTextTokens("a".repeat(200)) - estimateTextTokens("a".repeat(100)),
     );
   });
 
   it("accumulates settled complete requests only, with fractional spans", () => {
     const { run } = createRun();
     run.handleEvent({ type: "message_start", message: startMessage() });
+    textUpdate(run, "first");
+    tick(400);
+    textUpdate(run, " done");
     run.handleEvent({ type: "message_end", message: endMessage(usage(20), 400) });
     // An aborted request with provider output still commits nothing.
     run.handleEvent({ type: "message_start", message: startMessage() });
+    textUpdate(run, "cut");
+    tick(900);
+    textUpdate(run, " off");
     run.handleEvent({ type: "message_end", message: endMessage(usage(999), 900, "aborted") });
-    // A settled request without usage is not a sample either.
+    // Final usage is irrelevant: a settled request without it is still a sample.
     run.handleEvent({ type: "message_start", message: startMessage() });
+    textUpdate(run, "no usage");
+    tick(200);
+    textUpdate(run, " at all");
     run.handleEvent({ type: "message_end", message: endMessage(undefined, 200) });
     run.handleEvent({ type: "message_start", message: startMessage() });
+    textUpdate(run, "last");
+    tick(600.5);
+    textUpdate(run, " one");
     run.handleEvent({ type: "message_end", message: endMessage(usage(30), 600.5) });
     expect(run.result("completed", "done")).toMatchObject({
-      throughput: { tokens: 50, durationMs: 1000.5, samples: 2, basis: "request" },
+      throughput: {
+        tokens:
+          estimateTextTokens("first done") -
+          estimateTextTokens("first") +
+          (estimateTextTokens("no usage at all") - estimateTextTokens("no usage")) +
+          (estimateTextTokens("last one") - estimateTextTokens("last")),
+        durationMs: 1200.5,
+        samples: 3,
+        basis: "client-estimate",
+      },
     });
   });
 
-  it("keeps a real provider zero over a positive request", () => {
+  it("keeps a real zero estimate over a real span", () => {
     const { run } = createRun();
     run.handleEvent({ type: "message_start", message: startMessage() });
+    textUpdate(run, "a");
+    tick(40);
+    textUpdate(run, "b");
     run.handleEvent({ type: "message_end", message: endMessage(usage(0), 40) });
     expect(run.result("completed", "done")).toMatchObject({
-      throughput: { tokens: 0, durationMs: 40, samples: 1, basis: "request" },
+      throughput: { tokens: 0, durationMs: 40, samples: 1, basis: "client-estimate" },
     });
   });
 
-  it("times a tool-call-only response over its full request span", () => {
+  it("needs a positive span: one whole tool frame alone is not a sample", () => {
     const { run } = createRun();
     run.handleEvent({ type: "message_start", message: startMessage() });
     run.handleEvent({
@@ -1592,13 +1674,40 @@ describe("generation throughput", () => {
         arguments: { path: "notes.md" },
       }),
     });
+    tick(500);
+    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 500) });
+    expect(run.result("completed", "done").throughput).toBeUndefined();
+    expect(run.progress().throughput).toBeUndefined();
+  });
+
+  it("counts whole tool arguments plus later content as a valid span", () => {
+    const { run } = createRun();
+    const args = '{"path":"notes.md"}';
+    run.handleEvent({ type: "message_start", message: startMessage() });
+    run.handleEvent({
+      type: "message_update",
+      message: startMessage(),
+      assistantMessageEvent: toolFrame({
+        type: "toolCall",
+        id: "call-1",
+        name: "Read",
+        arguments: { path: "notes.md" },
+      }),
+    });
+    tick(500);
+    textUpdate(run, "after");
     run.handleEvent({ type: "message_end", message: endMessage(usage(12), 500) });
     expect(run.result("completed", "done")).toMatchObject({
-      throughput: { tokens: 12, durationMs: 500, samples: 1, basis: "request" },
+      throughput: {
+        tokens: estimateTextTokens(`${args}after`) - estimateTextTokens(args),
+        durationMs: 500,
+        samples: 1,
+        basis: "client-estimate",
+      },
     });
   });
 
-  it("drops a settled request without a reliable request span", () => {
+  it("drops a settled request without streamed content", () => {
     const { run } = createRun();
     run.handleEvent({ type: "message_start", message: startMessage() });
     run.handleEvent({ type: "message_end", message: endMessage(usage(11), undefined) });
@@ -1610,6 +1719,9 @@ describe("generation throughput", () => {
     const { run } = createRun();
     run.retryState.status = 429;
     run.handleEvent({ type: "message_start", message: startMessage() });
+    textUpdate(run, "stale");
+    tick(900);
+    textUpdate(run, " attempt");
     run.handleEvent({
       type: "message_end",
       message: {
@@ -1623,12 +1735,20 @@ describe("generation throughput", () => {
       },
     });
     // The failed attempt is retried on the same row: nothing settles and its
-    // span never pairs with the recovered output.
+    // arrivals never pair with the recovered output.
     expect(run.progress().throughput).toBeUndefined();
     run.handleEvent({ type: "message_start", message: startMessage() });
+    textUpdate(run, "fresh");
+    tick(120);
+    textUpdate(run, " answer");
     run.handleEvent({ type: "message_end", message: endMessage(usage(7), 120) });
     expect(run.result("completed", "done")).toMatchObject({
-      throughput: { tokens: 7, durationMs: 120, samples: 1, basis: "request" },
+      throughput: {
+        tokens: estimateTextTokens("fresh answer") - estimateTextTokens("fresh"),
+        durationMs: 120,
+        samples: 1,
+        basis: "client-estimate",
+      },
     });
   });
 });

@@ -97,14 +97,14 @@ export function addUsage(total: MessageUsage | undefined, next: MessageUsage | u
 /**
  * Additive fold of canonical per-run generation throughput totals over one
  * session or one chain. A missing side is the identity (absent stays absent
- * unless a side carries a validated figure); a real provider zero survives.
+ * unless a side carries a validated figure); a real zero estimate survives.
  * Malformed totals — negative, non-finite, or zero-sample — are dropped
  * rather than inventing a figure: partial totals are not a measurement.
  *
- * Only `basis: "request"` samples join the fold. Legacy totals timed from
- * first content are retained wherever they were stored, but they are never
- * mixed into a full-request rate: without a reliable request span the figure
- * is simply absent.
+ * Only `basis: "client-estimate"` samples join the fold. Legacy `stream`,
+ * `request`, and unmarked totals are retained wherever they were stored, but
+ * they are never mixed into a client-estimate rate: without a reliable
+ * client-observed span the figure is simply absent.
  */
 export function addThroughputTotals(
   total: GenerationThroughputTotals | undefined,
@@ -118,7 +118,7 @@ export function addThroughputTotals(
     tokens: left.tokens + right.tokens,
     durationMs: left.durationMs + right.durationMs,
     samples: left.samples + right.samples,
-    basis: "request",
+    basis: "client-estimate",
   };
 }
 function validThroughputTotals(
@@ -126,12 +126,11 @@ function validThroughputTotals(
 ): GenerationThroughputTotals | undefined {
   if (!value) return undefined;
   const { tokens, durationMs, samples, basis } = value;
-  if (basis !== "request") return undefined;
+  if (basis !== "client-estimate") return undefined;
   if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return undefined;
-  // A committed request always spans a positive dispatch-to-end duration;
+  // A committed sample always spans a positive first-to-last content window;
   // a zero span carries no rate and is not a summable figure.
   if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || !(durationMs > 0)) return undefined;
   if (typeof samples !== "number" || !Number.isFinite(samples) || samples <= 0) return undefined;
-  if (!Number.isInteger(samples) || !Number.isInteger(tokens)) return undefined;
-  return { tokens, durationMs, samples, basis: "request" };
+  return { tokens, durationMs, samples, basis: "client-estimate" };
 }

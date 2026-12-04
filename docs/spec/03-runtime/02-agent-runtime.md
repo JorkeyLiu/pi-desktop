@@ -2404,28 +2404,49 @@ does not dispose, abort, or re-root a runtime belonging to another session.
   estimate visible thinking plus answer output at four Unicode code points per
   token and persist it as `responseOutputTokens` display metadata only.
   Aborted, failed, and in-flight turns never contribute generation-throughput
-  samples: average TPS folds exact provider output (reasoning included) over
-  settled complete responses only, so a stopped turn shows `—`, never an
-  estimate. One sample is one complete request: the span runs from request
-  dispatch to response end (pi-ai's monotonic `durationMs`), so it includes the
-  wait for first content and excludes inter-request gaps, tool execution, and
-  user wait. Parent turns and subagents use the same numerator and span, and
-  an aggregate is `sum(tokens) / sum(durationMs)`, never an average of
+  samples: the displayed speed folds only settled complete responses, so a
+  stopped turn shows `—`, never an estimate. One sample is one attempt's
+  streamed content: the span runs from the first raw content-bearing event to
+  the last (monotonic clock), and the numerator is a local estimate of the
+  content the client received inside that same window. Content-bearing means a
+  nonempty `text_delta`, `thinking_delta`, or `toolcall_delta`, or a
+  `toolcall_start`/`toolcall_end` carrying tool arguments not already observed
+  (one observation per content index, so a start and its unchanged end are not
+  counted twice). Empty metadata or framing events never move the clock; the
+  wait before first content, tool execution, inter-request gaps, user wait, and
+  the terminal usage tail are excluded. The first arrival is the baseline: its
+  content is outside the increment. The estimate is the repository's existing
+  pi-ai text estimator (3.5 characters per token, rounded up) applied once over
+  the accumulated content at the end minus the same estimate over the content
+  already present at the first arrival, per content block and summed; deltas
+  are never tokenized individually and added. Provider usage, output counts,
+  and reasoning fields are never read, so a missing or nonsensical final usage
+  cannot change the figure, and streamed thinking is treated exactly like
+  streamed text. Because it is a character-based estimate, the figure reflects
+  what the client received and the delivery path after first content, not the
+  model's true decode speed, and it has no tokenizer or per-provider rules. A
+  response with fewer than two content arrivals or a non-positive span commits
+  no sample. An attempt resets on `message_start` and commits once at terminal
+  `message_end`; retries and silent reruns never leak tokens or time across
+  attempts. Parent turns and subagents use the same estimate and span, and an
+  aggregate is `sum(tokens) / sum(durationMs)`, never an average of
   per-response rates
 - generation-throughput spans are real monotonic milliseconds, so they are
   fractional. The exact figure crosses the runtime → Host boundary unchanged:
   `meta.throughput` stores `tokens`, fractional `durationMs`, `samples`, and
-  `basis: "request"`, legacy integer payloads still load, and the consumer
-  derives TPS from the same fraction. A payload that cannot index a rate
-  (negative, non-finite, or fractional counts) is rejected at that boundary,
-  never normalized into empty stats; the value lives in the existing message
-  metadata, so no schema migration is involved
-- a stored total without `basis: "request"` came from the retired
-  first-content window. It is kept in place for backward compatibility but
-  every aggregator and renderer treats it as absent: it is never mixed with
-  request samples and never recalculated, because its span cannot be
-  reconstructed from the stored fields. A response with no request span
-  (missing or non-positive `durationMs`) commits no sample
+  `basis: "client-estimate"`, legacy integer payloads still load, and the
+  consumer derives TPS from the same fraction. A payload that cannot index a
+  rate (negative, non-finite, or fractional counts) is rejected at that
+  boundary, never normalized into empty stats; the value lives in the existing
+  message metadata, so no schema migration is involved
+- a stored total with `basis: "request"`, `basis: "stream"`, or without
+  `basis` came from a retired window (the complete request span, the
+  provider-output streamed window, or the original first-content window). All
+  are kept in place for backward compatibility and still deserialize, but
+  every aggregator and renderer accepts only `basis: "client-estimate"`:
+  legacy rows are never mixed with estimate samples and never recalculated,
+  because their span cannot be reconstructed from the stored fields. A
+  response with no positive streamed span commits no sample
 - preserve request-to-first-response wait and streamed thinking/answer duration
   on assistant messages when available; stopped streams retain the elapsed
   streamed duration captured before cancellation

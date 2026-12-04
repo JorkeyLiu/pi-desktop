@@ -250,12 +250,14 @@ test("earlier timing pages include request, response, and tool metadata", async 
 
 test("session timing folds own settled throughput and skips nested/failed/legacy rows", () => {
   const totals = sumSessionTiming([
-    { role: "assistant", throughput: { tokens: 1000, durationMs: 20000, samples: 2, basis: "request" } },
-    { role: "assistant", throughput: { tokens: 500, durationMs: 10000, samples: 1, basis: "request" }, parentToolCallId: "task-1" },
-    { role: "assistant", throughput: { tokens: 700, durationMs: 5000, samples: 1, basis: "request" }, status: "error" },
-    { role: "assistant", throughput: { tokens: 300, durationMs: 0, samples: 1, basis: "request" } },
-    // Legacy first-content totals are retained in storage but never mixed
-    // into a full-request rate.
+    { role: "assistant", throughput: { tokens: 1000, durationMs: 20000.25, samples: 2, basis: "client-estimate" } },
+    { role: "assistant", throughput: { tokens: 500, durationMs: 10000, samples: 1, basis: "client-estimate" }, parentToolCallId: "task-1" },
+    { role: "assistant", throughput: { tokens: 700, durationMs: 5000, samples: 1, basis: "client-estimate" }, status: "error" },
+    { role: "assistant", throughput: { tokens: 300, durationMs: 0, samples: 1, basis: "client-estimate" } },
+    // Older request-based, stream-based, and unmarked totals are retained in
+    // storage but never mixed into a client-estimate rate.
+    { role: "assistant", throughput: { tokens: 8888, durationMs: 1000, samples: 1, basis: "request" } },
+    { role: "assistant", throughput: { tokens: 7777, durationMs: 1000, samples: 1, basis: "stream" } },
     { role: "assistant", throughput: { tokens: 9999, durationMs: 1, samples: 1 } },
     { role: "user" },
   ]);
@@ -265,9 +267,9 @@ test("session timing folds own settled throughput and skips nested/failed/legacy
   // the same rows.
   assert.deepEqual(totals.throughput, {
     tokens: 1000,
-    durationMs: 20000,
+    durationMs: 20000.25,
     samples: 2,
-    basis: "request",
+    basis: "client-estimate",
   });
   assert.equal(
     sumSessionTiming([{ role: "assistant" }, { role: "user" }]).throughput,

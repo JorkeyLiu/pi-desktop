@@ -426,7 +426,7 @@ export function ContextUsageInspector({
           </strong>
         </div>
         <div>
-          <span>{t("chat.usageThroughputLabel")}</span>
+          <span title={t("chat.usageThroughputHelp")}>{t("chat.usageThroughputLabel")}</span>
           <strong>
             {throughput === null
               ? t("chat.usageThroughputUnavailable")

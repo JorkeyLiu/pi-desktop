@@ -1630,7 +1630,7 @@ not a working claim, is what the reader sees.
   delegate's thinking, tool rows, and answer fragments, which reuse the same
   components and styling as the main conversation. The tab header carries the
   outcome and one localized metrics group (occupancy, spend,
-  turns/calls, and average output throughput); no ownership label exists, and
+  turns/calls, and average speed); no ownership label exists, and
   the header states the child's own state, never the main turn's; the child's model and reasoning
   level are stated once, in the tab
   composer's static model chip. Every figure in that group is stated only as the
@@ -1644,19 +1644,19 @@ not a working claim, is what the reader sees.
   the group is explained by a helper icon.
   Long paths, commands, and tool summaries in the live process wrap inside the
   dock instead of becoming one-line ellipses.
-- The metrics group ends with average output throughput (`TPS`): one session
-  average for the selected chain, computed from its canonical per-run totals
-  (exact provider output tokens over summed complete-request
-  dispatch-to-response-end spans) and stated with no estimate prefix, no
-  tooltip, and no sample-count helper. Stored totals from the retired
-  first-content basis are treated as absent, never mixed into this figure.
-  Failed, aborted, and in-flight runs never contribute, usage-less
-  turns never contribute, and child transcript rows never contribute no matter
-  what usage or stream figures they carry. A re-reported run segment replaces
-  its totals rather than adding a duplicate; only distinct run segments sum. A
-  real provider zero over a positive span is a genuine `0`; a chain whose
-  snapshots carry no totals reads `—`, never an invented zero or a heuristic
-  estimate.
+- The metrics group ends with average speed, labelled `Speed` and stated in
+  the exact unit `tok/s`: one session average for the selected chain, computed
+  from its canonical per-run client estimates (locally estimated received
+  content over summed first-to-last content spans) and stated with no estimate
+  prefix and no tooltip. Stored totals from the retired complete-request,
+  provider-output, or first-content bases are treated as absent, never mixed
+  into this figure.
+  Failed, aborted, and in-flight runs never contribute, and child transcript
+  rows never contribute no matter what usage or stream figures they carry. A
+  re-reported run segment replaces its totals rather than adding a duplicate;
+  only distinct run segments sum. A real zero estimate over a positive span is
+  a genuine `0`; a chain whose snapshots carry no totals reads `—`, never an
+  invented zero or a heuristic estimate.
 - A delegate that settles without completing explains why, because the process
   alone does not: a `Failed`, `Timed out`, or `Aborted` capsule with no reason
   is all a reader gets, and a delegate that dies before emitting a message row
@@ -2351,13 +2351,16 @@ Single message render — either user (plaintext) or assistant (markdown streami
   spacing; the popover keeps its floating-layer edge and draws no inner
   section rules (D297). Generation speed is one session average in tokens
   per second across the whole session's settled own assistant responses —
-  the same canonical totals as subagent throughput (exact provider output
-  tokens over summed complete-request dispatch-to-response-end spans), never
-  the latest turn alone, never an estimate, and not updated while a response
-  is streaming. Child-stream rows belong to child sessions and never join the
-  parent's figure; failed, aborted, and in-flight turns never contribute.
-  Totals stored on the retired first-content basis are treated as absent,
-  never mixed. With no usable sample the value is `—`, with no tooltip. The
+  the same canonical totals as subagent speed (locally estimated received
+  content over summed first-to-last content spans), never
+  the latest turn alone, and not updated while a response
+  is streaming. Its label stays ordinary (`Generation speed`); hovering the
+  label explains that it is the client's stream reception speed and that the
+  token count is estimated. Child-stream rows belong to child sessions and
+  never join the parent's figure; failed, aborted, and in-flight turns never
+  contribute. Totals stored on the retired complete-request, provider-output,
+  or first-content bases are treated as absent, never mixed. With no usable
+  sample the value is `—`. The
   context-window total uses the same effective model window as the agent
   sidecar: a published models.dev `limit.context` replaces a legacy 128k
   generic binding seed, while a non-default per-model Advanced value remains

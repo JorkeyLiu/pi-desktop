@@ -54,15 +54,24 @@ export type UsageOperation = Omit<MessageUsage, "operations" | "aggregation"> & 
   operationId: string;
 };
 /**
+ * Timing basis of a generation-throughput total. `client-estimate` measures
+ * the content this client actually received (first-to-last content arrival)
+ * against a local token estimate, and is the only basis a rate may use.
+ * `stream`, `request`, and an absent basis are legacy timings retained so
+ * stored rows stay readable; they are never mixed into a client-estimate rate.
+ */
+export type GenerationThroughputBasis = "request" | "stream" | "client-estimate";
+
+/**
  * Canonical per-run generation throughput totals for one delegate run segment.
  *
- * Settled-only, exact-provider-output figures: `tokens` sums the provider's
- * own output counts from completed requests (reasoning included, a real
- * provider zero included), `durationMs` sums each complete request's
- * monotonic dispatch-to-response-end spans, and `samples` counts the committed
- * requests. Failed, aborted, in-flight, and usage-less requests never
- * contribute. `basis: "request"` discriminates this full-request timing from
- * legacy first-content samples, which are retained but never mixed into a
+ * Settled-only client-observed estimates: `tokens` sums local estimates of
+ * the generated content received inside each window, `durationMs` sums each
+ * request's monotonic first-to-last content-arrival spans, and `samples`
+ * counts the committed requests. Provider usage never feeds these figures.
+ * Failed, aborted, in-flight, and one-arrival requests never contribute.
+ * `basis: "client-estimate"` discriminates this timing from legacy `stream`,
+ * `request`, and unmarked samples, which are retained but never mixed into a
  * rate. Absent means the run reported no usable figure, never an invented
  * zero.
  */
@@ -70,8 +79,8 @@ export type GenerationThroughputTotals = {
   tokens: number;
   durationMs: number;
   samples: number;
-  /** Present only on samples timed over the complete provider request. */
-  basis?: "request";
+  /** Present only on client-estimate samples; legacy rows keep their own. */
+  basis?: GenerationThroughputBasis;
 };
 
 export { addThroughputTotals, addUsage, withUsageIdentity } from "../message-usage.js";

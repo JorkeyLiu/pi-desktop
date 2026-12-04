@@ -76,7 +76,7 @@ try {
   // 1. The real runtime fraction survives append and read unchanged.
   await host.call("session.appendMessage", {
     sessionId: session.id,
-    message: assistant("fraction-1", { tokens: TOKENS, durationMs: FRACTION_MS, samples: 1, basis: "request" }),
+    message: assistant("fraction-1", { tokens: TOKENS, durationMs: FRACTION_MS, samples: 1, basis: "client-estimate" }),
   });
   const appended = await detail();
   assert.equal(appended.messages.length, 1, "one row persisted");
@@ -84,7 +84,7 @@ try {
   assert.ok(totals, "the row keeps its throughput");
   assert.equal(totals.durationMs, FRACTION_MS, "the exact fractional span is preserved");
   assert.equal(totals.tokens, TOKENS);
-  assert.equal(totals.basis, "request", "the complete-request basis survives the boundary");
+  assert.equal(totals.basis, "client-estimate", "the client-estimate basis survives the boundary");
   assert.equal(totals.samples, 1);
   const rate = throughputPerSecond(totals);
   assert.equal(
@@ -100,7 +100,7 @@ try {
   // 2. A transcript rewrite keeps the same figure.
   await host.call("session.replaceMessages", {
     sessionId: session.id,
-    messages: [assistant("fraction-1", { tokens: TOKENS, durationMs: FRACTION_MS, samples: 1 })],
+    messages: [assistant("fraction-1", { tokens: TOKENS, durationMs: FRACTION_MS, samples: 1, basis: "client-estimate" })],
   });
   const rewritten = await detail();
   assert.equal(
@@ -108,6 +108,19 @@ try {
     FRACTION_MS,
     "replaceMessages keeps the fraction",
   );
+  // 2b. Older request- and stream-based rows stay readable: legacy data is
+  // accepted, not rejected or rewritten.
+  await host.call("session.appendMessage", {
+    sessionId: session.id,
+    message: assistant("legacy-request", { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request" }),
+  });
+  await host.call("session.appendMessage", {
+    sessionId: session.id,
+    message: assistant("legacy-stream", { tokens: 68, durationMs: 450.8, samples: 1, basis: "stream" }),
+  });
+  const withLegacy = await detail();
+  assert.equal(withLegacy.messages[1].throughput.basis, "request", "stored request rows still load");
+  assert.equal(withLegacy.messages[2].throughput.basis, "stream", "stored stream rows still load");
 
   // 3. Deterministic payload refusals are typed, and write nothing.
   const badPayloads = [
@@ -132,7 +145,7 @@ try {
   const afterRefusals = await detail();
   assert.equal(
     afterRefusals.messages.length,
-    1,
+    3,
     "a refused payload never becomes a stored row",
   );
 
@@ -144,10 +157,10 @@ try {
   const ordered = await detail();
   assert.deepEqual(
     ordered.messages.map((message) => message.id),
-    ["fraction-1", "fraction-2"],
+    ["fraction-1", "legacy-request", "legacy-stream", "fraction-2"],
     "the refused payloads left no gap in the transcript order",
   );
-  assert.equal(ordered.messages[1].throughput.durationMs, 250.25);
+  assert.equal(ordered.messages[3].throughput.durationMs, 250.25);
 
   console.log(
     JSON.stringify({

@@ -11512,17 +11512,26 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   - Changing Thinking during a stream keeps the selected model's enabled levels
     visible. The submenu never collapses to Off-only, including for unpinned
     sessions that inherit the app default model.
-  - Stopped throughput is present before and after reload. It uses exact output
-    usage when the provider supplied it; otherwise the UI labels the persisted
-    four-code-point estimate as approximate.
-  - Completed-response throughput uses pi-ai 1.1.0's monotonic request span
-    from dispatch to response end with the provider's full settled output
-    (reasoning included); the wait for first content is inside that span, while
-    inter-request gaps and tool execution are excluded. Persisted request
-    samples carry
-    `basis: "request"`; totals stored without it (the retired first-content
-    window) are retained but shown as absent, never mixed or recalculated.
-    Stopped partial responses retain the sidecar duration fallback.
+  - A stopped answer shows no speed figure (`—`) before and after reload:
+    aborted turns never commit a sample. When provider output usage is
+    unavailable, the persisted display estimate of visible output stays
+    labelled approximate as before.
+  - Completed-response speed is the client's local estimate over the
+    first-to-last content span: the existing pi-ai text estimate of the
+    accumulated streamed text, thinking, and tool arguments, minus the same
+    estimate at the first content arrival (monotonic). The wait for first
+    content, hidden reasoning that never streamed, tool execution,
+    inter-request gaps, and the terminal usage tail are excluded; streamed
+    thinking and tool arguments count exactly like text, an unchanged tool end
+    frame is not a second arrival, and a single content arrival yields no
+    sample. Final usage is never read, so a missing or nonsensical usage cannot
+    change the figure. Persisted samples carry `basis: "client-estimate"`;
+    totals stored with `basis: "request"`, `basis: "stream"`, or without a basis
+    (retired windows) are retained and still deserialize but are shown as
+    absent, never mixed or recalculated. The estimate uses no tokenizer and no
+    per-provider rules, so it reflects received content and delivery after the
+    first content rather than true model decode speed. Stopped partial
+    responses retain the sidecar duration fallback.
 - **Specs linked**: `03-runtime/01-ipc-protocol.md`,
   `03-runtime/02-agent-runtime.md` §5b/§9,
   `04-ux/07-ui-design-system.md` §8.2–8.3,
@@ -14782,16 +14791,17 @@ This test plan spec is accepted when:
   as one plain figure — no `(est.)` marker when the figure came from the child's
   own usage — keeping the labelled dash when unknown with no helper beside it,
   billed spend or its own labelled dash when the child reported none, turns/calls
-  when reported, and average output throughput); a just-started running delegate
+  when reported, and average stream speed); a just-started running delegate
   that has reported only zero counters therefore reads `Context —`, `Spent —`,
-  `0 turns · 0 calls` and `—` average TPS; the
+  `0 turns · 0 calls` and `—` Speed; the
   child's model and reasoning level sit on the
   footer's static model chip. The throughput figure is the selected chain's one
-  session average from its canonical per-run totals — exact provider output
-  tokens over summed complete-request dispatch-to-response-end spans — stated
-  with no estimate prefix, no tooltip, and no sample-count helper. Totals
-  stored on the retired first-content basis are treated as absent, never
-  mixed. Failed, aborted, and in-flight runs never contribute, usage-less
+  session average from its canonical per-run totals — client-estimated
+  streamed content over summed first-to-last content-arrival spans, shown in
+  `tok/s` and stated with no estimate prefix, no tooltip, and no sample-count
+  helper. Totals stored on the retired complete-request, provider-stream, or
+  unmarked bases are treated as absent, never mixed.
+  contribute, usage-less
   turns never contribute, and child
   transcript rows never contribute; a re-reported run segment replaces its
   totals rather than doubling them, and only distinct run segments sum. A real

@@ -346,7 +346,7 @@ export class SubagentRun {
   private emittedRowChars = 0;
   private lastReportText = "";
   private streamStartedAt?: number;
-  /** One monotonic generation-throughput sampler for the whole run: settled-only, exact provider output (reasoning included) over each complete request's dispatch-to-end span. Parent and child share this collector, so both sessions measure the identical figure. */
+  /** One monotonic generation-throughput sampler for the whole run: settled-only, approximate streamed output over each complete request's first-to-last content span. Parent and child share this collector, so both sessions measure the identical figure. */
   private readonly throughputSampler = new GenerationThroughputSampler();
   private lastReportTruncated = false;
   private turns = 0;
@@ -1514,6 +1514,7 @@ export class SubagentRun {
           ? this.currentAssistant
           : undefined;
         this.streamStartedAt = Date.now();
+        this.throughputSampler.resetAttempt();
         this.toolArgsPreparation.reset();
         // A retry keeps the same row but starts a new provider attempt: the
         // previous attempt's thinking generation ends here.
@@ -1545,6 +1546,7 @@ export class SubagentRun {
       case "message_update": {
         if (!this.currentAssistant || event.message.role !== "assistant") break;
         const typed = event.assistantMessageEvent;
+        this.throughputSampler.noteEvent(typed);
         this.trackStreamedToolCalls(typed);
         const content = assistantContent((event.message as AssistantMessage).content);
         const previousText = this.currentAssistant.content;
@@ -1686,11 +1688,12 @@ export class SubagentRun {
           this.emit({ type: "message_update", message: this.currentAssistant });
           break;
         }
-        // Settle-only throughput: a completed request commits one sample from
-        // the provider's full output over the same message's monotonic request
-        // span. Failed, aborted, and retried attempts never contribute.
+        // Settle-only throughput: a completed request commits one sample
+        // estimated from the content this client actually received. Final
+        // usage never feeds it. Failed, aborted, and retried attempts never
+        // contribute.
         if (!failed && !aborted) {
-          this.throughputSampler.commitSample(messageUsage?.outputTokens, message.durationMs);
+          this.throughputSampler.commitSample();
         }
         // The run settles here with or without a thinking_end frame:
         // still-open thinking completes at this terminal boundary.

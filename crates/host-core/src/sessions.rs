@@ -199,11 +199,11 @@ pub struct MessageAttachment {
 }
 
 /// Settled-only generation throughput sample for one completed assistant
-/// turn: exact provider output tokens (reasoning included) over the same
-/// request's monotonic dispatch-to-response-end span, with the committed
-/// sample count (always 1 on a parent row). Absent on legacy rows,
-/// failed/aborted turns, and turns with no usable figure — never an invented
-/// zero.
+/// turn: a local estimate of the generated content the client received over
+/// the monotonic first-to-last content-arrival span, with the committed
+/// sample count (always 1 on a parent row). Provider usage never feeds it.
+/// Absent on legacy rows, failed/aborted turns, and turns with no usable
+/// figure — never an invented zero.
 ///
 /// The span is real milliseconds from a monotonic clock, so it is fractional:
 /// every producer (runtime sampler, renderer fold, TPS math) keeps the exact
@@ -212,9 +212,10 @@ pub struct MessageAttachment {
 /// the type, so every write path that parses a message inherits the same
 /// finite, non-negative rule and a bad payload never silently loses its stats.
 ///
-/// `basis` discriminates full-request timing from legacy first-content
-/// samples: new samples carry `Some("request")`, old payloads carry none and
-/// are retained unchanged but never mixed into a rate.
+/// `basis` discriminates the client-observed timing from older samples: new
+/// samples carry `Some("client-estimate")`, while stored `stream`, `request`,
+/// and unmarked payloads are retained unchanged but never mixed into a
+/// client-estimate rate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThroughputTotals {
@@ -260,17 +261,16 @@ where
     }
     Ok(value)
 }
-
-/// The timing basis is a closed discriminator: absent means a legacy
-/// first-content sample (retained, never folded), and `request` is the only
-/// value the full-request contract produces.
+/// The timing basis is a closed discriminator: absent, `request`, and
+/// `stream` are legacy samples (retained, never folded), and
+/// `client-estimate` is what the client-observed contract produces.
 fn deserialize_throughput_basis<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<String>::deserialize(deserializer)?;
     match value.as_deref() {
-        None | Some("request") => Ok(value),
+        None | Some("request") | Some("stream") | Some("client-estimate") => Ok(value),
         Some(other) => Err(serde::de::Error::custom(format!(
             "unknown throughput timing basis: {other}"
         ))),
@@ -6925,7 +6925,7 @@ mod tests {
             tokens: 423,
             duration_ms: 10_000.0,
             samples: 1,
-            basis: Some("request".into()),
+            basis: Some("client-estimate".into()),
         });
         append_message(&db, &session.id, &timed, None).unwrap();
 
@@ -6943,7 +6943,7 @@ mod tests {
         assert_eq!(timed_meta["responseOutputTokens"], json!(20));
         assert_eq!(
             timed_meta["throughput"],
-            json!({ "tokens": 423, "durationMs": 10_000.0, "samples": 1, "basis": "request" })
+            json!({ "tokens": 423, "durationMs": 10_000.0, "samples": 1, "basis": "client-estimate" })
         );
         let legacy_meta = records[1].meta.as_ref().expect("legacy metadata");
         assert!(legacy_meta.get("modelStreamDurationMs").is_none());
@@ -6958,14 +6958,14 @@ mod tests {
                 tokens: 423,
                 duration_ms: 10_000.0,
                 samples: 1,
-                basis: Some("request".into()),
+                basis: Some("client-estimate".into()),
             })
         );
         assert_eq!(detail.messages[1].model_stream_duration_ms, None);
         assert_eq!(detail.messages[1].throughput, None);
     }
 
-    /// The runtime sampler measures pi's monotonic request span, so the wire
+    /// The runtime sampler measures a monotonic content span, so the wire
     /// carries a real fraction. Append and rewrite must store that exact
     /// figure — not a rounded one — and the read must return it unchanged.
     #[test]
@@ -6979,7 +6979,7 @@ mod tests {
             "content": "answer",
             "createdAt": "2025-05-01T00:00:01Z",
             "status": "complete",
-            "throughput": { "tokens": 42, "durationMs": 1234.567, "samples": 1, "basis": "request" }
+            "throughput": { "tokens": 42, "durationMs": 1234.567, "samples": 1, "basis": "client-estimate" }
         }))
         .unwrap();
         append_message(&db, &session.id, &message, None).unwrap();
@@ -6993,7 +6993,7 @@ mod tests {
             "the fraction is preserved"
         );
         assert_eq!(totals.samples, 1);
-        assert_eq!(totals.basis.as_deref(), Some("request"));
+        assert_eq!(totals.basis.as_deref(), Some("client-estimate"));
         // The stored metadata keeps the same figure the renderer re-sums.
         let records = transcripts::read_transcript(db.data_dir(), &session.id).unwrap();
         let meta = records[0].meta.as_ref().expect("metadata");
@@ -7013,9 +7013,11 @@ mod tests {
     }
 
     /// Rows written before the fractional and discriminator contracts stored
-    /// whole milliseconds and no basis: they still load unchanged.
+    /// whole milliseconds and no basis: they still load unchanged, and the
+    /// earlier stream and request discriminators remain readable too, while
+    /// the current client-estimate one is accepted.
     #[test]
-    fn legacy_integer_throughput_payload_still_loads() {
+    fn legacy_integer_and_request_throughput_payloads_still_load() {
         let totals: ThroughputTotals =
             serde_json::from_value(json!({ "tokens": 423, "durationMs": 10_000, "samples": 1 }))
                 .unwrap();
@@ -7023,6 +7025,22 @@ mod tests {
         assert_eq!(totals.tokens, 423);
         assert_eq!(totals.samples, 1);
         assert_eq!(totals.basis, None);
+        let request: ThroughputTotals = serde_json::from_value(
+            json!({ "tokens": 423, "durationMs": 10_000, "samples": 1, "basis": "request" }),
+        )
+        .unwrap();
+        assert_eq!(request.basis.as_deref(), Some("request"));
+        let stream: ThroughputTotals = serde_json::from_value(
+            json!({ "tokens": 423, "durationMs": 10_000.25, "samples": 1, "basis": "stream" }),
+        )
+        .unwrap();
+        assert_eq!(stream.basis.as_deref(), Some("stream"));
+        assert_eq!(stream.duration_ms, 10_000.25);
+        let client: ThroughputTotals = serde_json::from_value(
+            json!({ "tokens": 423, "durationMs": 10_000.25, "samples": 1, "basis": "client-estimate" }),
+        )
+        .unwrap();
+        assert_eq!(client.basis.as_deref(), Some("client-estimate"));
     }
 
     /// A payload that cannot index a rate is refused at the message boundary
