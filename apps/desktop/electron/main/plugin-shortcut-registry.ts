@@ -22,6 +22,7 @@ import {
   isReservedKeybinding,
   keybindingToElectronAccelerator,
   normalizeKeybinding,
+  physicalKeybinding,
   type ShortcutPlatform,
 } from "@pi-desktop/shared";
 
@@ -137,7 +138,11 @@ export class PluginShortcutRegistry {
       );
     }
 
-    const owner = this.owners.get(accelerator);
+    // Ownership is decided on the physical chord: a plugin spelling the
+    // primary modifier as Ctrl and another as Mod mean the same key on
+    // Windows/Linux.
+    const physical = physicalKeybinding(accelerator, this.deps.platform);
+    const owner = physical ? this.owners.get(physical) : undefined;
     if (owner !== undefined && owner !== key) {
       // Same accelerator, another owner: the incumbent keeps it. A plugin that
       // wants it back can only ask again after the other side releases it.
@@ -201,7 +206,7 @@ export class PluginShortcutRegistry {
       );
     }
     this.entries.set(key, entry);
-    this.owners.set(accelerator, key);
+    if (physical) this.owners.set(physical, key);
     return entry;
   }
 
@@ -234,8 +239,9 @@ export class PluginShortcutRegistry {
   private release(entry: PluginShortcutEntry): void {
     const key = entryKey(entry.pluginId, entry.id);
     this.entries.delete(key);
-    if (this.owners.get(entry.accelerator) === key) {
-      this.owners.delete(entry.accelerator);
+    const physical = physicalKeybinding(entry.accelerator, this.deps.platform);
+    if (physical && this.owners.get(physical) === key) {
+      this.owners.delete(physical);
     }
     try {
       this.deps.unregister(entry.electronAccelerator);
@@ -264,7 +270,11 @@ export class PluginShortcutRegistry {
     const live = this.deps.hostBindings?.();
     const candidates =
       live && live.length > 0 ? live : defaultHostBindings(this.deps.platform);
-    return candidates.some((binding) => normalizeKeybinding(binding) === accelerator);
+    const physical = physicalKeybinding(accelerator, this.deps.platform);
+    if (!physical) return false;
+    return candidates.some(
+      (binding) => physicalKeybinding(binding, this.deps.platform) === physical,
+    );
   }
 
   private refuse(

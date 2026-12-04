@@ -295,7 +295,7 @@ export function keybindingMatchesEvent(
   event: KeyboardEventLike,
   platform: ShortcutPlatform,
 ): boolean {
-  const normalized = normalizeKeybinding(binding);
+  const normalized = physicalKeybinding(binding, platform);
   const eventBinding = keybindingFromEvent(event, platform);
   if (!normalized || !eventBinding) return false;
   if (normalized === eventBinding) return true;
@@ -304,12 +304,50 @@ export function keybindingMatchesEvent(
   return shiftedEqualVariant(normalized) === eventBinding;
 }
 
+/**
+ * The physical chord a stored spelling means on this platform. Windows/Linux
+ * have one primary modifier (Ctrl), so an imported `Ctrl+...` value and the
+ * canonical `Mod+...` form are the same key; macOS keeps Control and Command
+ * distinct. Extra modifiers stay significant, and the persisted value is never
+ * rewritten.
+ *
+ * This is the single physical comparison basis: matching, reservation, and
+ * conflict detection all go through it, so they can never disagree about
+ * whether two spellings are the same key.
+ */
+export function physicalKeybinding(
+  binding: string | null | undefined,
+  platform: ShortcutPlatform,
+): string | null {
+  const normalized = normalizeKeybinding(binding);
+  if (!normalized || platform === "darwin") return normalized;
+  const parts = normalized.split("+");
+  const key = parts.at(-1) ?? "";
+  const modifiers = new Set(
+    parts.slice(0, -1).map((part) => (part === "Ctrl" ? "Mod" : part)),
+  );
+  return [...MODIFIER_ORDER.filter((part) => modifiers.has(part)), key].join("+");
+}
+
+/**
+ * True when both bindings name the same physical chord.
+ *
+ * With a `platform` the comparison uses `physicalKeybinding`, so `Ctrl+K` and
+ * `Mod+K` collide on Windows/Linux where they are one key, while macOS keeps
+ * them apart. Omitting it keeps the original platform-neutral contract:
+ * compare the stored spellings as they are.
+ */
 export function keybindingsConflict(
   left: string | null | undefined,
   right: string | null | undefined,
+  platform?: ShortcutPlatform,
 ): boolean {
-  const normalizedLeft = normalizeKeybinding(left);
-  const normalizedRight = normalizeKeybinding(right);
+  const normalizedLeft = platform
+    ? physicalKeybinding(left, platform)
+    : normalizeKeybinding(left);
+  const normalizedRight = platform
+    ? physicalKeybinding(right, platform)
+    : normalizeKeybinding(right);
   if (!normalizedLeft || !normalizedRight) return false;
   if (normalizedLeft === normalizedRight) return true;
   return (
@@ -330,7 +368,9 @@ export function isReservedKeybinding(
   binding: string,
   platform: ShortcutPlatform,
 ): boolean {
-  const normalized = normalizeKeybinding(binding);
+  // Compare physical chords: a plugin or imported profile may spell the
+  // primary modifier as Ctrl, which is Mod on Windows/Linux.
+  const normalized = physicalKeybinding(binding, platform);
   if (!normalized) return false;
   const common = new Set([
     "Mod+A",

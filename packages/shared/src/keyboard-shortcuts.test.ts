@@ -161,6 +161,73 @@ describe("keyboard shortcut mapping", () => {
       ),
     ).toBe(true);
   });
+  it("matches a stored Ctrl modifier as the platform primary modifier", () => {
+    const ctrlN = { key: "n", code: "KeyN", ctrlKey: true };
+    // macOS keeps Control distinct from Command; neither spelling may alias.
+    const cmdN = { key: "n", code: "KeyN", metaKey: true };
+    expect(keybindingMatchesEvent("Mod+N", cmdN, "darwin")).toBe(true);
+    expect(keybindingMatchesEvent("Ctrl+N", ctrlN, "darwin")).toBe(true);
+    expect(keybindingMatchesEvent("Ctrl+N", cmdN, "darwin")).toBe(false);
+    expect(keybindingMatchesEvent("Mod+N", ctrlN, "darwin")).toBe(false);
+
+    // Windows/Linux spend Ctrl as the primary modifier: an imported or
+    // migrated "Ctrl+..." value is the same physical chord as "Mod+...".
+    for (const platform of ["win32", "linux"] as const) {
+      expect(keybindingMatchesEvent("Ctrl+N", ctrlN, platform)).toBe(true);
+      expect(keybindingMatchesEvent("Mod+N", ctrlN, platform)).toBe(true);
+      expect(keybindingToElectronAccelerator("Ctrl+N", platform)).toBe(
+        keybindingToElectronAccelerator("Mod+N", platform),
+      );
+      expect(
+        keybindingMatchesEvent("Ctrl+Shift+N", { ...ctrlN, shiftKey: true }, platform),
+      ).toBe(true);
+      expect(
+        keybindingMatchesEvent("Ctrl+Alt+N", { ...ctrlN, altKey: true }, platform),
+      ).toBe(true);
+      // Extra modifiers stay significant in both directions.
+      expect(
+        keybindingMatchesEvent("Ctrl+N", { ...ctrlN, altKey: true }, platform),
+      ).toBe(false);
+      expect(keybindingMatchesEvent("Ctrl+Alt+N", ctrlN, platform)).toBe(false);
+    }
+    // Unbound stays unbound, and matching never rewrites the persisted map.
+    expect(keybindingMatchesEvent(null, ctrlN, "win32")).toBe(false);
+    expect(migrateKeybindingOverrides({ openSearch: "Ctrl+K" })).toEqual({
+      openSearch: "Ctrl+K",
+    });
+  });
+
+
+  it("reserves the physical primary-modifier chord on Windows/Linux", () => {
+    // A plugin or an imported profile may spell the primary modifier as Ctrl;
+    // on Windows/Linux that is the same physical key as Mod.
+    expect(isReservedKeybinding("Ctrl+A", "win32")).toBe(true);
+    expect(isReservedKeybinding("Ctrl+A", "linux")).toBe(true);
+    // Extra modifiers stay significant.
+    expect(isReservedKeybinding("Ctrl+Shift+A", "win32")).toBe(false);
+    // macOS keeps Control and Command distinct: Ctrl+A is not Cmd+A.
+    expect(isReservedKeybinding("Ctrl+A", "darwin")).toBe(false);
+  });
+
+  it("compares conflicts on the same physical chord as matching", () => {
+    // Windows/Linux spend Ctrl as the primary modifier, so `Ctrl+K` and
+    // `Mod+K` are the same key there and must conflict.
+    for (const platform of ["win32", "linux"] as const) {
+      expect(keybindingsConflict("Ctrl+K", "Mod+K", platform)).toBe(true);
+      expect(keybindingsConflict("Mod+K", "Ctrl+K", platform)).toBe(true);
+      // Extra modifiers and different keys stay distinct.
+      expect(keybindingsConflict("Ctrl+Shift+K", "Ctrl+K", platform)).toBe(false);
+      expect(keybindingsConflict("Ctrl+K", "Ctrl+J", platform)).toBe(false);
+    }
+    // macOS keeps Control and Command apart.
+    expect(keybindingsConflict("Ctrl+K", "Mod+K", "darwin")).toBe(false);
+    // Without a platform the original spelling-level contract is unchanged.
+    expect(keybindingsConflict("Ctrl+K", "Mod+K")).toBe(false);
+    expect(keybindingsConflict("Mod+K", "Mod+K")).toBe(true);
+    expect(keybindingsConflict(null, "Mod+K", "win32")).toBe(false);
+    // Shifted Equal still conflicts through the physical comparison.
+    expect(keybindingsConflict("Mod+Equal", "Mod+Shift+Equal", "win32")).toBe(true);
+  });
 
   it("never treats a modifier-only event as a shortcut", () => {
     for (const event of [

@@ -7218,8 +7218,10 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   2) On Windows/Linux, confirm no File/Edit/View/Window/Help menubar appears
   inside the window and the left-side navigation occupies the reclaimed
   titlebar space. Verify F10 and Shift+F10 are not consumed by shell chrome;
-  exercise New Task, Open Project, Settings, close-window, zoom, fullscreen,
-  global search (Cmd/Ctrl+K and Cmd/Ctrl+Shift+P), sidebar, and standard editing shortcuts. Invoke
+  exercise New Task, Open Project, Settings, zoom, fullscreen,
+  global search (Cmd/Ctrl+K and Cmd/Ctrl+Shift+P), sidebar, and standard editing shortcuts. Close
+  through the OS entry (Alt+F4) and the native window controls; no
+  configurable close command exists. Invoke
   Check for Updates from Settings -> Info with the same status result.
   3) Close the macOS window, immediately invoke two native menu
   commands, and acknowledge renderer readiness after the replacement loads.
@@ -7292,7 +7294,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `close-behavior.json`); the main window is visible; Settings → General is
   reachable. macOS is excluded: it keeps the native Dock lifecycle.
 - **Steps**: 1) With the preference unset, click the close button (or press
-  the close-window shortcut) and answer the prompt: Cancel keeps the window
+  the OS close entry, Alt+F4) and answer the prompt: Cancel keeps the window
   open and the preference unset; Close to tray hides the window, shows the
   tray icon, and the app keeps running (a turn in flight stays live); Quit
   exits the app. 2) Re-run each choice and verify it is remembered across a
@@ -8078,13 +8080,16 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Steps**: 1) Open Settings → Shortcuts and inspect Keyboard shortcuts. 2) Change
   Search to an unused modifier chord. 3) Invoke the new chord and then the old
   chord. 4) Attempt to assign that chord to the command shortcut (now opened via
-  global search). 5) Attempt a bare letter and a reserved editing chord. 6)
+  global search). 5) Attempt a bare letter, a reserved editing chord, and
+  Cmd/Ctrl+A. 6)
   Disable Search and confirm its row shows Unbound. 7) Confirm neither the
   default nor custom Search chord invokes Search, then restart and check that it
   remains disabled. 8) Restore Search individually and confirm its default
   returns; choose Restore defaults and confirm all rows return to defaults. 9) On
   macOS inspect the corresponding native application-menu accelerator after
-  each save/reset. 10) On Windows disable the plugin launcher and confirm its
+  each save/reset, and confirm File → Close Window exists with its native Cmd+W
+  accelerator (close-role E2E; physical Cmd+W injection is NOT RUN). 10) On Windows disable the
+  plugin launcher and confirm its
   old global binding, focused fallback, and Alt+Space host fallback are all
   inactive. 11) Press and release Ctrl/Command alone, confirm an IME candidate,
   and hold the back/forward chord long enough to generate repeats.
@@ -8104,6 +8109,10 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `Ctrl + R`; confirm the renderer remains loaded and the draft remains intact.
   On macOS, confirm `Cmd + R` and the explicit View → Reload menu action are
   unchanged.
+  16) Seed a profile (or a plugin setting) with a saved `Ctrl+...` primary
+  binding on Windows/Linux and invoke it; confirm the renderer dispatches it
+  exactly like the canonical `Mod+...` form and that the stored string is
+  unchanged. On macOS, confirm `Ctrl+...` and `Cmd+...` stay distinct.
 - **Expected**: Actions are grouped as Navigation, Agent, and Window with
   platform-native key labels; recording has visible focus and `Escape` cancels;
   the custom Search chord takes effect immediately, replaces the old chord,
@@ -8119,20 +8128,30 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   preserving the unsent draft; macOS `Cmd + R` and View → Reload remain available.
   and a held history chord traverses only once per physical press. The
   window-visibility key is one toggle on `Alt + Shift + W` — a visible, focused
-  window hides to the tray, anything else shows and focuses — and it never
-  enters the close path, so it raises no close-behaviour prompt and never quits;
-  it is globally registered and deliberately avoids `Cmd/Ctrl + W`, which macOS
-  spends on its own close-window command; the retired `Cmd/Ctrl + Shift + W`
+  window hides to the tray, anything else shows and focuses — it never enters
+  the close path, so it raises no close-behaviour prompt and never quits; it is
+  globally registered and deliberately avoids `Cmd/Ctrl + W`; on macOS
+  that chord belongs to the native Close Window menu role, which closes the
+  focused window through the normal close lifecycle without quitting the app,
+  and Windows/Linux keep their operating-system close entry (`Alt + F4`); the
+  retired `Cmd/Ctrl + Shift + W`
   chord registers nothing, and a stored `closeWindow`/`summonWindow` override
-  folds into the toggle (D438, D439).
+  folds into the toggle (D438, D439). A Windows/Linux `Ctrl+...` spelling
+  matches the same physical chord as `Mod+...`
+  while macOS keeps Control and Command distinct. Shipped defaults never use
+  `Cmd/Ctrl+S`; existing custom or plugin bindings keep their behavior.
 - **Specs linked**: `04-ux/06-settings-ia.md`, `04-ux/07-ui-design-system.md`,
   `03-runtime/01-ipc-protocol.md`
 - **Acceptance**: F (settings persistence), Quality (keyboard accessibility)
 - **Milestone**: M5
 - **Status**: Shortcut unit-covered (`keyboard-shortcuts.test.ts`,
   `settings-keyboard-shortcuts.test.mjs`, `window-menu.test.mjs`,
-  `window-toggle-shortcut.test.mjs`); `test:e2e:boot` verifies the main-window
-  Ctrl+R input is consumed. The full rendered settings journey remains Draft.
+  `window-toggle-shortcut.test.mjs`, `application-menu.test.mjs`,
+  `shortcut-dispatch.test.mjs`, `shortcut-wiring.test.mjs`);
+  `test:e2e:close-role` proves the macOS native close role in isolated Electron
+  (physical Cmd+W injection is NOT RUN: it needs OS accessibility permission),
+  and `test:e2e:boot` verifies the main-window Ctrl+R input is consumed. The
+  full rendered settings journey remains Draft.
 
 #### E2E-073a: Developer mode gates the developer-tools console
 

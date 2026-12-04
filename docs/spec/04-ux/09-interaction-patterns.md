@@ -56,8 +56,15 @@
 - The main application shell consumes unmodified `Ctrl + R` before Chromium
   handles its browser reload shortcut; the macOS `Cmd + R` menu accelerator
   and explicit **Reload** menu action remain unchanged.
-- Never override `Cmd/Ctrl + C`, `Cmd/Ctrl + V`, `Cmd/Ctrl + A`, `Cmd/Ctrl + S`
+- Never override `Cmd/Ctrl + C`, `Cmd/Ctrl + V`, `Cmd/Ctrl + A`. Shipped
+  defaults never use `Cmd/Ctrl + S`; existing custom or plugin `S` bindings
+  keep their behavior.
 - Shortcuts are consistent across macOS (Cmd) and Windows/Linux (Ctrl)
+- A binding is matched by physical modifier: on Windows/Linux `Ctrl` and
+  `Mod` name the same key, so a migrated or externally saved `Ctrl+...`
+  string behaves exactly like `Mod+...` in the renderer and in native
+  accelerators; on macOS `Ctrl` and `Cmd` (`Mod`) stay distinct. Extra
+  modifiers remain significant, and the saved string is never rewritten.
 - A missing shortcut override uses the shared platform default; a valid
   string uses the custom binding; an explicit `null` means `Unbound` and never
   dispatches. Unbound actions do not conflict with other bindings.
@@ -89,6 +96,12 @@
   retired `Cmd/Ctrl + Shift + W` summon chord is not registered either, and
   stored `closeWindow`/`summonWindow` overrides are folded into the toggle when
   the map is read (D438, D439).
+  On macOS the File menu also carries the native Close Window role, so
+  `Cmd + W` keeps its system meaning and closes the focused window through
+  the normal close lifecycle; it is not a configurable shortcut and is not
+  the toggle. Windows/Linux keep the operating system's close entry
+  (`Alt + F4`) and the frameless close control, and the retired configurable
+  close command is not revived.
 
 ### 1.5 Plugin launcher shortcuts
 
@@ -107,7 +120,8 @@ recency only breaks ties between equally relevant matches.
 
 - macOS application-menu accelerators dispatch the same allowlisted shell
   commands as renderer controls. Native Edit/View/Window roles retain
-  platform text-editing, zoom, fullscreen, hide, and quit behavior.
+  platform text-editing, zoom, fullscreen, hide, and quit behavior, and the
+  File menu's native Close Window role owns `Cmd + W` for the focused window.
 - Windows/Linux render no application menu in the window. Their frameless
   titlebar keeps sidebar actions at the left edge and native window controls at
   the conversation pane's right edge while the work panel is closed. While the
@@ -123,10 +137,12 @@ recency only breaks ties between equally relevant matches.
   the plugin detail sheet stay below that band by construction, so their header
   actions and close controls never stack under those targets. F10 and Shift+F10
   are not consumed by shell chrome.
-- Windows/Linux keep New Task, Open Project, Settings, close-window,
+- Windows/Linux keep New Task, Open Project, Settings,
   zoom, fullscreen, search, command-palette, sidebar, and work-panel shortcuts
   through renderer key handling. Standard editing shortcuts remain native
-  web-content behavior.
+  web-content behavior. The operating system's close entry (`Alt + F4`) and
+  the frameless window controls stay the close path; no configurable close
+  command is registered.
 - Developer tools are opt-in. With developer mode enabled, Main handles F12 on
   every platform and Ctrl+Shift+I on Windows/Linux; macOS exposes its native
   developer-tools role in View; the conversation overflow menu adds Copy

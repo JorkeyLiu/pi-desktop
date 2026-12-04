@@ -148,8 +148,16 @@ test("the launcher registers the toggle accelerator and nothing else", () => {
 });
 
 test("the shell key, the menu item, and the accelerator run one action", () => {
-  assert.match(appSource, /case "toggleWindow":/);
-  assert.match(appSource, /api\.nativeMenuAction\("toggleMainWindow"\)/);
+  assert.match(
+    appSource,
+    /toggleWindow: \{ kind: "native", action: "toggleMainWindow" \}/,
+  );
+  // The shell's native effect is the same IPC the menu item runs; the
+  // dispatcher hands it the intent's action.
+  assert.match(
+    appSource,
+    /nativeMenuAction: \(action\) => \{\s*void api\.nativeMenuAction\(action\);/,
+  );
   assert.match(protocolSource, /"restoreMainWindow",\s*\n\s*"toggleMainWindow",/);
   assert.match(lifecycleSource, /action === "restoreMainWindow" \|\| action === "toggleMainWindow"/);
   assert.match(menuSource, /labels\.menu\.toggleWindow/);

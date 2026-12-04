@@ -7,7 +7,6 @@ import {
   isReservedKeybinding,
   keybindingDisplayParts,
   keybindingFromEvent,
-  keybindingsConflict,
   resolveKeybinding,
   type AppSettings,
   type KeyboardShortcutDefinition,
@@ -15,6 +14,7 @@ import {
   type KeyboardShortcutId,
   type ShortcutPlatform,
 } from "@pi-desktop/shared";
+import { findKeybindingConflict } from "../../lib/keybinding-conflict";
 import { IconPower, IconSnapshot } from "../icons";
 import { TooltipButton } from "../ui";
 
@@ -96,13 +96,11 @@ export function KeyboardShortcutsSection({ settings, platform, saveSettings }: P
     } else {
       next[shortcut.id] = binding;
     }
-    const conflict = KEYBOARD_SHORTCUTS.find(
-      (candidate) =>
-        candidate.id !== shortcut.id &&
-        keybindingsConflict(
-          resolveKeybinding(candidate, settings.keybindings, platform),
-          resolveKeybinding(shortcut, next, platform),
-        ),
+    const conflict = findKeybindingConflict(
+      shortcut,
+      next,
+      settings.keybindings,
+      platform,
     );
     if (conflict) {
       setError({

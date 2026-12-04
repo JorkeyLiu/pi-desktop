@@ -112,12 +112,17 @@ export function PluginSettingsSheet({ plugin, platform, onClose, onSaved }: Prop
       if (!leftValue) continue;
       if (isReservedKeybinding(leftValue, platform)) return left.key;
       const appConflict = KEYBOARD_SHORTCUTS.some((shortcut) =>
-        keybindingsConflict(resolveKeybinding(shortcut, appKeybindings, platform), leftValue),
+        keybindingsConflict(
+          resolveKeybinding(shortcut, appKeybindings, platform),
+          leftValue,
+          platform,
+        ),
       );
       if (appConflict) return left.key;
       for (const right of shortcuts) {
         if (left.key === right.key) continue;
-        if (keybindingsConflict(leftValue, String(draft[right.key] ?? ""))) return left.key;
+        if (keybindingsConflict(leftValue, String(draft[right.key] ?? ""), platform))
+          return left.key;
       }
     }
     return null;

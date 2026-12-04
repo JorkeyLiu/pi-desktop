@@ -130,6 +130,16 @@ export function buildApplicationMenuTemplate({
           accelerator: accelerator("toggleWindow"),
           click: () => dispatchNative("toggleMainWindow"),
         },
+        // macOS reserves `Mod+W` for closing the focused window. The native
+        // role keeps that system chord on the normal window close lifecycle;
+        // it is not a configurable shortcut, so it must not revive a close
+        // command id or be folded into the window toggle above.
+        ...(isMac
+          ? ([
+              { type: "separator" },
+              { role: "close" },
+            ] satisfies MenuItemConstructorOptions[])
+          : []),
       ],
     },
     {

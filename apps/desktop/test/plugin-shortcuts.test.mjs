@@ -222,6 +222,58 @@ test("a system-reserved binding is refused", () => {
   }
 });
 
+test("physical chords decide plugin conflicts on Windows/Linux", () => {
+  // App vs plugin: the host reports `Mod+K`; `Ctrl+K` is the same physical key.
+  const host = fakePlatform({ platform: "win32", hostBindings: () => ["Mod+K"] });
+  refusal(
+    () =>
+      host.registry.register({
+        pluginId: PLUGIN_ID,
+        id: "voice.search",
+        accelerator: "Ctrl+K",
+        command: VOICE_COMMAND,
+      }),
+    "SHORTCUT_CONFLICT",
+  );
+  assert.deepEqual(host.calls.registered, []);
+
+  // Plugin vs plugin: the incumbent holds `Mod+K`, so `Ctrl+K` is refused.
+  const win = fakePlatform({ platform: "win32" });
+  win.registry.register({
+    pluginId: PLUGIN_ID,
+    id: "voice.search",
+    accelerator: "Mod+K",
+    command: VOICE_COMMAND,
+  });
+  refusal(
+    () =>
+      win.registry.register({
+        pluginId: "com.example.other",
+        id: "voice.search",
+        accelerator: "Ctrl+K",
+        command: VOICE_COMMAND,
+      }),
+    "SHORTCUT_CONFLICT",
+  );
+
+  // macOS keeps Control and Command distinct: both chords are allowed.
+  const mac = fakePlatform({ platform: "darwin" });
+  mac.registry.register({
+    pluginId: PLUGIN_ID,
+    id: "voice.search",
+    accelerator: "Mod+K",
+    command: VOICE_COMMAND,
+  });
+  const second = mac.registry.register({
+    pluginId: "com.example.other",
+    id: "voice.search",
+    accelerator: "Ctrl+K",
+    command: VOICE_COMMAND,
+  });
+  assert.equal(second.accelerator, "Ctrl+K");
+  assert.equal(mac.calls.registered.length, 2);
+});
+
 test("without a live source the app's shipped defaults are refused", () => {
   for (const platform of ["linux", "darwin"]) {
     const { registry, calls } = fakePlatform({ platform });

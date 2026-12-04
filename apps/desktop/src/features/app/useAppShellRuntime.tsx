@@ -3,9 +3,7 @@ import {
   isActiveInProject,
   isThemeColorScheme,
   KEYBOARD_SHORTCUTS,
-  type KeyboardShortcutId,
   keybindingDisplayParts,
-  keybindingMatchesEvent,
   resolveFontScale,
   resolveKeybinding,
   type ShortcutPlatform,
@@ -31,18 +29,11 @@ import {
 } from "../../lib/work-panel-resize";
 import { browserPluginTabForReveal } from "../../lib/work-panel-tabs";
 import { useAppStore } from "../../stores/app-store";
+import { dispatchShortcut } from "./shortcut-dispatch";
 import { useSidebarTransition } from "./useSidebarTransition";
 import { useStartupWatchdog } from "./useStartupWatchdog";
 import { useTraySessions } from "./useTraySessions";
 import { runLiveVoiceShortcut } from "../voice/live/live-voice-shortcuts";
-
-const MODIFIER_ONLY_KEYS = new Set([
-  "Alt",
-  "AltGraph",
-  "Control",
-  "Meta",
-  "Shift",
-]);
 
 const PLUGIN_THEME_STYLE_ID = "pi-plugin-theme";
 
@@ -378,6 +369,10 @@ export function useAppShellRuntime() {
               showToast(t("updates.upToDate"), { variant: "success" });
             }
             break;
+          }
+          default: {
+            const unhandled: never = command;
+            void unhandled;
           }
         }
       } catch (menuError) {
@@ -720,103 +715,56 @@ export function useAppShellRuntime() {
       },
     );
     const onKey = (e: KeyboardEvent) => {
-      const modifierOnly = MODIFIER_ONLY_KEYS.has(e.key);
-      if (modifierOnly || e.isComposing || e.keyCode === 229) return;
-      const shortcut = KEYBOARD_SHORTCUTS.find((candidate) =>
-        keybindingMatchesEvent(
-          resolveKeybinding(
-            candidate,
-            settings?.keybindings,
-            platform as ShortcutPlatform,
-          ),
-          e,
-          platform as ShortcutPlatform,
-        ),
-      );
-      if (!shortcut) {
-        const pluginShortcut = plugins
+      dispatchShortcut({
+        event: e,
+        keybindings: settings?.keybindings,
+        platform: platform as ShortcutPlatform,
+        pluginShortcuts: plugins
           .filter((plugin) => isActiveInProject(plugin, projectPath))
           .flatMap((plugin) =>
             (plugin.settings ?? []).map((setting) => ({ plugin, setting })),
           )
-          .find(
-            ({ setting }) =>
-              setting.type === "shortcut" &&
-              typeof setting.command === "string" &&
-              keybindingMatchesEvent(
-                String(setting.value ?? setting.default ?? ""),
-                e,
-                platform as ShortcutPlatform,
-              ),
-          );
-        if (!pluginShortcut) return;
-        e.preventDefault();
-        void api.executeCommand(pluginShortcut.setting.command!);
-        return;
-      }
-      if (
-        e.repeat &&
-        (shortcut.id === "navigateBack" ||
-          shortcut.id === "navigateForward" ||
-          shortcut.id === "voiceToggle" ||
-          shortcut.id === "voiceCancel")
-      ) {
-        return;
-      }
-      if (shortcut.id === "voiceToggle" || shortcut.id === "voiceCancel") {
-        if (runLiveVoiceShortcut(shortcut.id)) e.preventDefault();
-        return;
-      }
-      e.preventDefault();
-
-      const runShortcut = (id: KeyboardShortcutId) => {
-        switch (id) {
-          case "navigateBack":
-            useAppStore.getState().navBack();
-            break;
-          case "navigateForward":
-            useAppStore.getState().navForward();
-            break;
-          case "newTask":
-          case "openProject":
-          case "openSettings":
-            void runMenuCommand(id);
-            break;
-          case "openSearch":
-            setSearchOpen(true);
-            break;
-          case "openCommandPalette":
-            setSearchOpen(true);
-            break;
-          case "openPluginLauncher":
+          .flatMap(({ setting }) =>
+            setting.type === "shortcut" && typeof setting.command === "string"
+              ? [
+                  {
+                    command: setting.command,
+                    binding: String(setting.value ?? setting.default ?? ""),
+                  },
+                ]
+              : [],
+          ),
+        effects: {
+          navigate: (direction) => {
+            if (direction === "back") useAppStore.getState().navBack();
+            else useAppStore.getState().navForward();
+          },
+          runMenuCommand: (command) => {
+            void runMenuCommand(command);
+          },
+          openSearch: () => setSearchOpen(true),
+          togglePluginLauncher: () => {
             void api.togglePluginLauncher();
-            break;
-          case "toggleSidebar":
-            toggleSidebar();
-            break;
-          case "openWorkPanel":
-            // The work panel stays available behind a secondary window: the
-            // window covers the conversation, not the session's dock.
-            useAppStore.getState().toggleWorkPanel();
-            break;
-          case "abort":
+          },
+          toggleSidebar,
+          // The work panel stays available behind a secondary window: the
+          // window covers the conversation, not the session's dock.
+          toggleWorkPanel: () => useAppStore.getState().toggleWorkPanel(),
+          abort: () => {
             void abort();
-            break;
-          case "toggleWindow":
-            // The same native action the menu item runs (D438): hide the window
-            // the user is looking at, or bring it back. The window's own close
-            // button stays the only path into the close behaviour.
-            void api.nativeMenuAction("toggleMainWindow");
-            break;
-          case "resetZoom":
-          case "zoomIn":
-          case "zoomOut":
-          case "toggleFullScreen":
-            void api.nativeMenuAction(id);
-            break;
-        }
-      };
-      runShortcut(shortcut.id);
+          },
+          // The window toggle is the same native action the menu item runs
+          // (D438): hide the window the user is looking at, or bring it back.
+          // The window's own close button stays the only close path.
+          nativeMenuAction: (action) => {
+            void api.nativeMenuAction(action);
+          },
+          runVoice: (id) => runLiveVoiceShortcut(id),
+          executePluginCommand: (command) => {
+            void api.executeCommand(command);
+          },
+        },
+      });
     };
     window.addEventListener("keydown", onKey);
     return () => {

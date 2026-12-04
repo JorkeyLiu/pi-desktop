@@ -184,13 +184,19 @@ test("Windows and Linux use menu-free frameless chrome with window controls", ()
   assert.match(appSource, /platform as ShortcutPlatform/);
   assert.match(appSource, /resolveKeybinding/);
   for (const id of ["newTask", "openProject", "openSettings"]) {
-    assert.match(appSource, new RegExp(`case "${id}"`));
+    assert.match(
+      appSource,
+      new RegExp(`${id}: \\{ kind: "menuCommand", command: "${id}" \\}`),
+    );
   }
-  assert.match(appSource, /runMenuCommand\(id\)/);
+  assert.match(appSource, /runMenuCommand\(intent\.command\)/);
   for (const id of ["resetZoom", "toggleFullScreen"]) {
-    assert.match(appSource, new RegExp(`case "${id}"`));
+    assert.match(
+      appSource,
+      new RegExp(`${id}: \\{ kind: "native", action: "${id}" \\}`),
+    );
   }
-  assert.match(appSource, /nativeMenuAction\(id\)/);
+  assert.match(appSource, /nativeMenuAction\(intent\.action\)/);
   assert.match(controlsSource, /windowControl\("getState"\)/);
   assert.match(controlsSource, /ariaLabel=\{t\("window\.minimize"/);
   assert.match(controlsSource, /ariaLabel=\{t\("window\.close"/);

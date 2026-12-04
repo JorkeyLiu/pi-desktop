@@ -451,6 +451,10 @@ export function createApplicationLifecycle({
       case "close":
         target.close();
         break;
+      default: {
+        const unhandled: never = action;
+        void unhandled;
+      }
     }
 
     return {
