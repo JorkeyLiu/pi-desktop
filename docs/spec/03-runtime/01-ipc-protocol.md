@@ -1257,7 +1257,12 @@ Minimal interface:
 - `session/open(sessionId)` — validate and select an existing durable session
   through the reviewed desktop-control path; it does not create or mutate the
   session
-- `session/fork({ sessionId, title?, throughMessageId? }) -> { session: SessionDetail }`
+- `session/fork({ sessionId, title?, throughMessageId?, messageLimit?, contentLimit? }) -> { session: SessionDetail }`
+  — main forwards the two optional bounds to `session.fork` and rejects a bound
+  that is not a positive integer with `INVALID_ARGUMENT`. The desktop requests
+  the newest page so a long branch does not cross the boundary twice; the child
+  is still stored in full and older pages come from `session/get` windows.
+  Callers that send no bound keep the legacy whole-transcript answer.
 - `session/get({ id, messageBefore?, messageAround?, messageLimit?, contentLimit?, historyScope? }) -> SessionDetail` — without
   read-window options returns the complete UI projection; with them returns a
   bounded newest/older page plus `messageStart` and `hasMoreBefore`. The

@@ -604,9 +604,16 @@ test("deleting a session also removes its retained work panel context", () => {
     cleanupBlock,
     /delete workPanelContexts\[id\]|withoutRecordKey\([^)]*workPanelContexts,\s*id\)/,
   );
+  // The row entry joins one shared mutation helper that owns the cleanup, so
+  // the durable-delete path is asserted on that helper rather than on the
+  // entry that only registers the pending run.
+  const deleteEntry =
+    storeSource.match(/deleteSession: (?:async )?\([^)]*\) => \{[\s\S]*?\n    \},/)?.[0] ?? "";
+  assert.ok(deleteEntry, "deleteSession action exists");
+  assert.match(deleteEntry, /runSessionDelete\(/);
   const deleteBlock =
-    storeSource.match(/deleteSession: async[\s\S]*?\n\s+setSessionSort:/)?.[0] ?? "";
-  assert.ok(deleteBlock, "deleteSession action exists");
+    storeSource.match(/async function runSessionDelete\([\s\S]*?\n  \}/)?.[0] ?? "";
+  assert.ok(deleteBlock, "delete mutation helper exists");
   assert.match(deleteBlock, /clearLocalSessionState\(/);
 });
 

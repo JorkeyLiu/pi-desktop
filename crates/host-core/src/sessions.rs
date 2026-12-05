@@ -1114,6 +1114,10 @@ fn collect_tool_call_ids(records: &[MessageRecord]) -> std::collections::HashMap
     ids
 }
 
+/// Remap a live record set onto new message and tool-call ids.
+///
+/// The caller hands over the snapshot it already read, deduplicated and
+/// overlaid; repeating that work here would parse the same rows a second time.
 fn clone_records_for_fork(
     records: Vec<MessageRecord>,
 ) -> (
@@ -1121,7 +1125,6 @@ fn clone_records_for_fork(
     std::collections::HashMap<String, String>,
     std::collections::HashMap<String, String>,
 ) {
-    let records = dedupe_records(records);
     let tool_call_ids = collect_tool_call_ids(&records);
     let message_ids = records
         .iter()
@@ -2086,6 +2089,21 @@ pub enum ForkSessionResult {
     Busy,
 }
 
+/// Optional bound on the messages a fork hands back with the child it just
+/// committed.
+///
+/// The bound is presentation-only: the child transcript is always published in
+/// full, exactly as before. An absent `message_limit` keeps the legacy
+/// whole-transcript response, so existing callers of `session.fork` keep their
+/// wire shape.
+#[derive(Debug, Clone, Default)]
+pub struct ForkResponseWindow {
+    /// Size of the returned tail page, in child transcript message lines.
+    pub message_limit: Option<usize>,
+    /// Maximum characters per UI text/value field in the returned page.
+    pub content_limit: Option<usize>,
+}
+
 /// Whether the session currently owns a running turn.
 ///
 /// A running turn owns its project's instructions, tools, and working
@@ -2106,13 +2124,44 @@ pub fn session_has_running_turn(db: &Database, id: &str) -> Result<bool> {
 /// stopping after one message. Message-scoped forks use this to keep later
 /// turns out of the child while preserving the same cache/runtime isolation as
 /// a full session fork.
+///
+/// The legacy call shape used by the fork tests: the child is committed and
+/// the whole transcript comes back with it. Production always states the
+/// answer window it wants, so this wrapper exists only for tests.
+#[cfg(test)]
 pub fn fork_session_through(
     db: &Database,
     source_id: &str,
     title: Option<&str>,
     through_message_id: Option<&str>,
 ) -> Result<ForkSessionResult> {
-    let Some(source) = get_session(db, source_id)? else {
+    fork_session_through_with_window(
+        db,
+        source_id,
+        title,
+        through_message_id,
+        ForkResponseWindow::default(),
+    )
+}
+
+/// The same fork with an optional bound on the returned messages.
+///
+/// The child is published identically either way: same prefix, same
+/// checkpoint remapping, same copied pasted inputs, same index rows. Only the
+/// answer is bounded, so a long source opens its branch on the newest page
+/// instead of shipping the whole history through IPC, and older pages stay
+/// reachable through the ordinary `session.get` window.
+pub fn fork_session_through_with_window(
+    db: &Database,
+    source_id: &str,
+    title: Option<&str>,
+    through_message_id: Option<&str>,
+    window: ForkResponseWindow,
+) -> Result<ForkSessionResult> {
+    // The fork copies the source's configuration from its index row. Reading
+    // the whole detail here parsed the transcript a second time only to throw
+    // the records away.
+    let Some(source) = session_summary(db, source_id)? else {
         return Ok(ForkSessionResult::NotFound);
     };
     let running = session_has_running_turn(db, source_id)?;
@@ -2122,9 +2171,13 @@ pub fn fork_session_through(
     if running && anchor.is_none() {
         return Ok(ForkSessionResult::Busy);
     }
-    let mut source_records =
-        dedupe_records(transcripts::read_transcript(db.data_dir(), source_id)?);
+    // One whole-file read serves both halves of the snapshot: the records the
+    // fork copies and the checkpoint chain it remaps. A second read of the
+    // same file answered the same question twice.
+    let preimage = transcripts::read_transcript_with_compactions(db.data_dir(), source_id)?;
+    let mut source_records = dedupe_records(preimage.messages);
     transcripts::snapshots::overlay(db.data_dir(), source_id, &mut source_records)?;
+    let source_compactions = preimage.compactions;
     if let Some(message_id) = anchor {
         let Some(position) = source_records
             .iter()
@@ -2173,7 +2226,6 @@ pub fn fork_session_through(
         }
         source_records.truncate(position + 1);
     }
-    let source_compactions = transcripts::read_compactions(db.data_dir(), source_id)?;
     let (mut records, message_ids, tool_call_ids) = clone_records_for_fork(source_records);
     // Each checkpoint is remapped on its own: a message-scoped fork can cut the
     // anchor of a later checkpoint while the earlier ones stay intact.
@@ -2195,7 +2247,7 @@ pub fn fork_session_through(
     let requested_title = title.map(str::trim).filter(|value| !value.is_empty());
     let title = requested_title
         .map(|value| value.chars().take(100).collect::<String>())
-        .unwrap_or_else(|| format!("{} (branch)", source.summary.title));
+        .unwrap_or_else(|| format!("{} (branch)", source.title));
     if let Err(error) = transcripts::write_transcript_with_compactions(
         db.data_dir(),
         &id,
@@ -2238,13 +2290,13 @@ pub fn fork_session_through(
         id,
         title,
         message_count: records.len() as i64,
-        project_path: source.summary.project_path,
-        model_id: source.summary.model_id,
-        provider_id: source.summary.provider_id,
-        agent_id: source.summary.agent_id.clone(),
-        mode: source.summary.agent_id.clone(),
-        thinking_level: source.summary.thinking_level,
-        permission_mode: source.summary.permission_mode,
+        project_path: source.project_path,
+        model_id: source.model_id,
+        provider_id: source.provider_id,
+        agent_id: source.agent_id.clone(),
+        mode: source.agent_id.clone(),
+        thinking_level: source.thinking_level,
+        permission_mode: source.permission_mode,
         updated_at: created_at.clone(),
         created_at,
         // A fork is the user's own conversation, not the automation's transcript.
@@ -2252,14 +2304,33 @@ pub fn fork_session_through(
         // A new or forked session starts without a worktree (ADR 0329).
         worktree: None,
     };
-    let messages = records.into_iter().map(record_to_ui).collect();
+    // The response is a projection of the rows the child just stored. A caller
+    // that asked for a bound gets the newest page of that same set, with the
+    // cursors an ordinary `session.get` window reports, so the renderer pages
+    // toward the older rows through the transcript it already has.
+    let total = records.len();
+    let page_start = window
+        .message_limit
+        .filter(|limit| *limit > 0 && *limit < total)
+        .map(|limit| total - limit);
+    let bounded = window.message_limit.is_some_and(|limit| limit > 0);
+    let messages = records
+        .iter()
+        .skip(page_start.unwrap_or(0))
+        .cloned()
+        .map(|record| match window.content_limit {
+            Some(limit) => record_to_ui_for_display(record, limit),
+            None => record_to_ui(record),
+        })
+        .collect();
+    let page_start = page_start.map(|start| start as i64);
     Ok(ForkSessionResult::Created(Box::new(SessionDetail {
         summary,
         navigation_parent: None,
-        message_start: None,
-        message_end: None,
-        has_more_after: None,
-        has_more_before: None,
+        message_start: bounded.then_some(page_start.unwrap_or(0)),
+        message_end: bounded.then_some(total as i64),
+        has_more_after: bounded.then_some(false),
+        has_more_before: bounded.then_some(page_start.is_some_and(|start| start > 0)),
         messages,
         compaction: compactions.last().cloned(),
         compactions,
@@ -4808,6 +4879,9 @@ mod history_scope_tests;
 
 #[cfg(test)]
 mod update_performance_tests;
+
+#[cfg(test)]
+mod fork_tests;
 
 #[cfg(test)]
 mod tests {

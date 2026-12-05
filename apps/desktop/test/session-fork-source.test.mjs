@@ -54,6 +54,7 @@ function harness(t, { activeId, panes }) {
     navigationIntentIsCurrent: (value) => value === intent,
     cacheSessionTranscript: (id, messages) => cache.set(id, messages),
     loadFullSessionMessages: () => assert.fail("reply fork must not hydrate over a live transcript"),
+    invalidateSessionList: () => {},
   };
   const access = {
     get: () => state,

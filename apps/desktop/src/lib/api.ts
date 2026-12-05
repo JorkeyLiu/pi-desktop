@@ -1,6 +1,7 @@
 import { projectPlanHistory } from "./plan-history";
 import { guardRemoteInvocation } from "./remote-ipc-safety";
 import { isRemoteSession, safeSessionSummary } from "./remote-session-safety";
+import { FORK_INITIAL_WINDOW } from "./session-fork";
 import type {
   ConfigSyncTestInput,
   ConfigSyncTestResult,
@@ -679,12 +680,24 @@ export const api = {
     invoke<{ command: string | null }>(IPC.invoke.worktreeSetupCommandGet, { projectPath }),
   setWorktreeSetupCommand: (projectPath: string, command: string | null) =>
     invoke<{ ok: boolean }>(IPC.invoke.worktreeSetupCommandSet, { projectPath, command }),
+  /**
+   * Open a branch of `sessionId`. The child is durable in full on the host; the
+   * answer is bounded to the newest page and content cap of
+   * `FORK_INITIAL_WINDOW`, so a long history does not cross IPC twice. The
+   * returned `bounds` are the request this call made, so the renderer records
+   * what the answer can and cannot be canonical for; older history stays
+   * pageable through `getSession`.
+   */
   forkSession: (sessionId: string, title?: string, throughMessageId?: string) =>
     invoke<{ session: SessionDetail }>(IPC.invoke.sessionFork, {
       sessionId,
       title,
       throughMessageId,
-    }).then((result) => ({ ...result, session: normalizeSessionDetail(result.session)! })),
+      ...FORK_INITIAL_WINDOW,
+    }).then((result) => ({
+      session: normalizeSessionDetail(result.session)!,
+      bounds: FORK_INITIAL_WINDOW,
+    })),
   searchSessions: (query: string, offset = 0) =>
     invoke<SessionSearchPage>(IPC.invoke.sessionSearch, { query, offset }),
   getSearchContext: (request: SessionSearchContextRequest) =>

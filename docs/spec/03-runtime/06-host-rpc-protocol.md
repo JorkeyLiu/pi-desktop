@@ -317,6 +317,16 @@ to later refresh and inference; the vendor picker does not collect them.
   Whole-session, non-assistant, streaming/error, or live-turn anchors return
   `CONFLICT`, normalized by Electron to `AGENT_BUSY`. The source turn continues
   without sharing runtime state with the child.
+  Accepts an optional response bound: `messageLimit` is the positive number of
+  newest child messages to return, `contentLimit` the positive per-field
+  character budget of that page (clamped like the `session.get` cap). Both are
+  presentation-only — the child transcript, checkpoint chain, pasted inputs, and
+  turn/message ids are published in full either way. An absent bound keeps the
+  legacy whole-transcript answer, so existing callers see the same payload. A
+  bounded answer carries `messageStart`, `messageEnd`, `hasMoreBefore`, and
+  `hasMoreAfter` with `session.get` page semantics; older child pages are read
+  back through `session.get`. A non-positive bound returns `INVALID_PARAMS`
+  before anything is committed.
 - `session.get` — accepts an optional renderer read window:
   `messageBefore` is the exclusive zero-based end offset, `messageLimit` is
   the positive page size, and `contentLimit` is the positive character budget

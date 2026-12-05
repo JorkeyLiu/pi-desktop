@@ -28,6 +28,7 @@ function harness(t) {
     navigationIntentIsCurrent: (value) => value === intent,
     cacheSessionTranscript: (id, messages) => cache.set(id, messages),
     loadFullSessionMessages: () => assert.fail("fork must not hydrate over a live transcript"),
+    invalidateSessionList: () => {},
   };
   const access = {
     get: () => state,

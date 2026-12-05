@@ -52,6 +52,21 @@ const IMPORT_SOURCES = new Set<ExternalSource>([
   "pi",
 ]);
 
+/**
+ * A positive integer response bound for `session.fork`. `undefined` keeps the
+ * legacy whole-transcript answer; anything else that is not a positive integer
+ * is rejected before the fork is committed.
+ */
+function forkResponseBound(value: unknown, name: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw Object.assign(new Error(`${name} must be a positive integer`), {
+      errorCode: ErrorCodes.INVALID_ARGUMENT,
+    });
+  }
+  return value;
+}
+
 function importSelectionKey(value: unknown): string | null {
   if (!value || typeof value !== "object") return null;
   const source = Reflect.get(value, "source");
@@ -183,7 +198,15 @@ export function registerSessionIpc({
   handle(
     IPC.invoke.sessionFork,
     async (
-      input: { sessionId?: string; title?: string; throughMessageId?: string } = {},
+      input: {
+        sessionId?: string;
+        title?: string;
+        throughMessageId?: string;
+        /** Newest-page bound for the answer; the host stores the child in full. */
+        messageLimit?: number;
+        /** Per-field character bound for the returned page. */
+        contentLimit?: number;
+      } = {},
     ) => {
       const sessionId = String(input.sessionId ?? "").trim();
       if (sessionId.startsWith("native-pi:")) {
@@ -223,6 +246,11 @@ export function registerSessionIpc({
           errorCode: ErrorCodes.AGENT_BUSY,
         });
       }
+      // The renderer asks for the newest page only, so a long branch does not
+      // cross the IPC boundary twice. Both bounds are optional: without them the
+      // host answers with the legacy whole transcript.
+      const messageLimit = forkResponseBound(input.messageLimit, "messageLimit");
+      const contentLimit = forkResponseBound(input.contentLimit, "contentLimit");
       // Resolve enrichment before the mutation so a provider-list failure
       // cannot report a failed IPC after the child has already been committed.
       const { providers, defaults } = await sessionCapabilityContext();
@@ -233,6 +261,8 @@ export function registerSessionIpc({
           title: String(input.title ?? "").trim() || undefined,
           throughMessageId:
             String(input.throughMessageId ?? "").trim() || undefined,
+          ...(messageLimit === undefined ? {} : { messageLimit }),
+          ...(contentLimit === undefined ? {} : { contentLimit }),
         });
       } catch (error: any) {
         if (error?.data?.errorCode === ErrorCodes.CONFLICT) {

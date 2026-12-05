@@ -207,7 +207,7 @@ test("editing a queued prompt needs an empty composer and restores its draft", (
 
 test("new task persists or reuses an empty session and keeps the run flag scoped", () => {
   const newSession = sessionSlice.match(
-    /newSession: async [\s\S]*?\n    forkSession: async/,
+    /newSession: async [\s\S]*?\n    forkSession:/,
   )?.[0] ?? "";
   assert.ok(newSession.length > 0, "newSession implementation not found");
   assert.match(newSession, /latestSessionInScope/);

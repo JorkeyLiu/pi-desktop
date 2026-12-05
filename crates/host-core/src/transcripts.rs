@@ -1114,6 +1114,12 @@ pub fn read_transcript_with_compactions(
 }
 
 /// Return every valid compaction checkpoint in append order.
+///
+/// Production readers of the checkpoint chain now ask for the messages and the
+/// chain together, so only the checkpoint-only projection and its durability
+/// tests (ADR 0064) remain. The symbol stays because the chain contract is
+/// documented against it.
+#[allow(dead_code)]
 pub fn read_compactions(data_dir: &Path, session_id: &str) -> Result<Vec<CompactionRecord>> {
     Ok(read_transcript_with_compactions(data_dir, session_id)?.compactions)
 }

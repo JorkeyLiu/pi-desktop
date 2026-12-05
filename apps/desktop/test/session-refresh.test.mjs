@@ -152,6 +152,12 @@ function sessionHarness(t, initialSessions) {
         ...entry,
         pinned: meta[entry.id]?.pinned === true,
       })),
+    // No durable mutation runs in these refresh-only flows, so the list
+    // revision this harness reports stays constant and never invalidates.
+    runtime: {
+      sessionListRevision: () => 0,
+      invalidateSessionList: () => {},
+    },
   });
   return {
     host,

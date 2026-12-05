@@ -10,6 +10,7 @@ import {
   EMPTY_SESSION_WINDOW,
   sessionIsReusableEmpty,
 } from "../../lib/session-create";
+import type { ForkRequestBounds } from "../../lib/session-fork";
 import {
   pinnedSessionModelBinding,
   sessionNeedsModelPin,
@@ -78,7 +79,7 @@ export type SessionSliceDependencies = StoreAccess & {
   ) => void;
   commitForkedSession: (
     session: SessionDetail,
-    options: { activate: boolean; clearError?: boolean },
+    options: { activate: boolean; clearError?: boolean; bounds?: ForkRequestBounds },
   ) => void;
   persistSessionAndSelect: (options: {
     intent: number;
@@ -163,8 +164,21 @@ export function createSessionSlice({
  > {
   const pendingInteractiveRestoreGenerations = new Map<string, number>();
 
+  /**
+   * One session-list reconciliation for the whole store.
+   *
+   * A snapshot is publishable only while no local mutation changed inventory:
+   * the revision is captured before the read and compared after it. A delete or
+   * a fork bumps the revision at its own commit boundary, so a list read that
+   * was already in flight can never resurrect the deleted row (or drop the new
+   * child) while local state is the authoritative projection. The mutation that
+   * bumped it is the one that requests the following read, which the coordinator
+   * runs as its trailing batch.
+   */
   const refreshSessionList = createRefreshCoordinator(async () => {
+    const revision = runtime.sessionListRevision();
     const result = await api.listSessions();
+    if (revision !== runtime.sessionListRevision()) return result;
     set((state) => {
       const next = result.sessions.map(safeSessionSummary);
       const active = state.sessions.find((session) => session.id === state.activeSessionId);
@@ -175,6 +189,112 @@ export function createSessionSlice({
     });
     return result;
   });
+
+  /**
+   * Forks already running, keyed by source session and anchor. A second click on
+   * the same branch control -- the row menu and the reply menu stay clickable
+   * until the answer arrives -- joins the work in flight instead of publishing a
+   * second child. The entry clears on settlement, so a failed fork can be
+   * retried.
+   */
+  const forkedSessionRuns = new Map<string, Promise<void>>();
+
+  function forkOnce(key: string, run: () => Promise<void>): Promise<void> {
+    const running = forkedSessionRuns.get(key);
+    if (running) return running;
+    const work = run().finally(() => {
+      if (forkedSessionRuns.get(key) === work) forkedSessionRuns.delete(key);
+    });
+    forkedSessionRuns.set(key, work);
+    return work;
+  }
+
+  async function runSessionFork(id: string): Promise<void> {
+    const intent = runtime.beginNavigationIntent();
+    const state = get();
+    if (state.runningSessions[id]) return;
+    const source = state.sessions.find((session) => session.id === id);
+    if (!source) throw new Error(i18n.t("errors.sessionNotFound"));
+    if (!sessionAllows(source, "canEditMessages")) return;
+
+    if (source.projectPath) {
+      if (
+        !sessionMatchesProject(
+          { projectPath: state.activeProjectPath },
+          source.projectPath,
+        )
+      ) {
+        const workspace = await get().activateProject(source.projectPath, {
+          navigationIntent: intent,
+        });
+        if (!runtime.navigationIntentIsCurrent(intent)) return;
+        if (!workspace) throw new Error(i18n.t("errors.workspaceActivationFailed"));
+      }
+    } else if (state.workspace) {
+      await get().clearProject({ navigationIntent: intent });
+      if (!runtime.navigationIntentIsCurrent(intent)) return;
+    }
+
+    const sourceTitle = source.title.trim() || i18n.t("chat.untitledTask");
+    const result = await api.forkSession(
+      id,
+      i18n.t("nav.branchTitle", { title: sourceTitle }),
+    );
+    commitForkedSession(result.session, {
+      activate: runtime.navigationIntentIsCurrent(intent),
+      bounds: result.bounds,
+    });
+  }
+
+  async function runMessageFork(
+    messageId: string,
+    sourceSessionId: string | undefined,
+  ): Promise<void> {
+    const intent = runtime.beginNavigationIntent();
+    // Fork needs only the anchor id: the host reads the canonical prefix.
+    // Hydrating the source here would overwrite its concurrently streaming tail.
+    const state = get();
+    const sessionId = sourceSessionId || state.activeSessionId;
+    if (!sessionId || state.selectingSessionId) return;
+    // The click acts on what the transcript actually renders. A retained pane
+    // keeps painting after another session takes over (and its menu outlives
+    // that activation), and a reading view can hold a historical reply the live
+    // rows no longer carry: resolve the anchor through the session's own
+    // rendered transcript, never by silently looking up an unrelated active
+    // transcript.
+    const live = sessionId === state.activeSessionId
+      ? state.messages
+      : (state.retainedTranscripts[sessionId] ?? []);
+    const transcript = transcriptViewMessages(live, state.transcriptViews[sessionId]);
+    const message = transcript.find((candidate) => candidate.id === messageId);
+    const source = state.sessions.find((session) => session.id === sessionId);
+    if (!message || message.role !== "assistant" || !source) {
+      if (sourceSessionId !== undefined) {
+        get().showToast(i18n.t("chat.sessionTranscriptEmpty"), { variant: "error" });
+      }
+      return;
+    }
+    if (!sessionAllows(source, "canEditMessages")) return;
+
+    try {
+      const sourceTitle = source.title.trim() || i18n.t("chat.untitledTask");
+      const result = await api.forkSession(
+        sessionId,
+        i18n.t("nav.branchTitle", { title: sourceTitle }),
+        messageId,
+      );
+      commitForkedSession(result.session, {
+        activate: runtime.navigationIntentIsCurrent(intent),
+        clearError: true,
+        bounds: result.bounds,
+      });
+    } catch (error) {
+      set({
+        error: error instanceof Error ? error.message : String(error),
+        errorCode: (error as { code?: string })?.code ?? null,
+      });
+    }
+  }
 
   return {
     refreshSessions: async (options) => {
@@ -655,87 +775,15 @@ export function createSessionSlice({
       }
     },
 
-    forkSession: async (id) => {
-      const intent = runtime.beginNavigationIntent();
-      const state = get();
-      if (!id || state.runningSessions[id]) return;
-      const source = state.sessions.find((session) => session.id === id);
-      if (!source) throw new Error(i18n.t("errors.sessionNotFound"));
-      if (!sessionAllows(source, "canEditMessages")) return;
+    forkSession: (id) =>
+      id
+        ? forkOnce(`${id}:`, () => runSessionFork(id))
+        : Promise.resolve(),
 
-      if (source.projectPath) {
-        if (
-          !sessionMatchesProject(
-            { projectPath: state.activeProjectPath },
-            source.projectPath,
-          )
-        ) {
-          const workspace = await get().activateProject(source.projectPath, {
-            navigationIntent: intent,
-          });
-          if (!runtime.navigationIntentIsCurrent(intent)) return;
-          if (!workspace) throw new Error(i18n.t("errors.workspaceActivationFailed"));
-        }
-      } else if (state.workspace) {
-        await get().clearProject({ navigationIntent: intent });
-        if (!runtime.navigationIntentIsCurrent(intent)) return;
-      }
-
-      const sourceTitle = source.title.trim() || i18n.t("chat.untitledTask");
-      const result = await api.forkSession(
-        id,
-        i18n.t("nav.branchTitle", { title: sourceTitle }),
-      );
-      commitForkedSession(result.session, {
-        activate: runtime.navigationIntentIsCurrent(intent),
-      });
-    },
-
-    forkAssistantMessage: async (messageId, sourceSessionId) => {
-      const intent = runtime.beginNavigationIntent();
-      // Fork needs only the anchor id: the host reads the canonical prefix.
-      // Hydrating the source here would overwrite its concurrently streaming tail.
-      const state = get();
-      const sessionId = sourceSessionId || state.activeSessionId;
-      if (!sessionId || state.selectingSessionId) return;
-      // The click acts on what the transcript actually renders. A retained
-      // pane keeps painting after another session takes over (and its menu
-      // outlives that activation), and a reading view can hold a historical
-      // reply the live rows no longer carry: resolve the anchor through the
-      // session's own rendered transcript, never by silently looking up an
-      // unrelated active transcript.
-      const live = sessionId === state.activeSessionId
-        ? state.messages
-        : (state.retainedTranscripts[sessionId] ?? []);
-      const transcript = transcriptViewMessages(live, state.transcriptViews[sessionId]);
-      const message = transcript.find((candidate) => candidate.id === messageId);
-      const source = state.sessions.find((session) => session.id === sessionId);
-      if (!message || message.role !== "assistant" || !source) {
-        if (sourceSessionId !== undefined) {
-          get().showToast(i18n.t("chat.sessionTranscriptEmpty"), { variant: "error" });
-        }
-        return;
-      }
-      if (!sessionAllows(source, "canEditMessages")) return;
-
-      try {
-        const sourceTitle = source.title.trim() || i18n.t("chat.untitledTask");
-        const result = await api.forkSession(
-          sessionId,
-          i18n.t("nav.branchTitle", { title: sourceTitle }),
-          messageId,
-        );
-        commitForkedSession(result.session, {
-          activate: runtime.navigationIntentIsCurrent(intent),
-          clearError: true,
-        });
-      } catch (error) {
-        set({
-          error: error instanceof Error ? error.message : String(error),
-          errorCode: (error as { code?: string })?.code ?? null,
-        });
-      }
-    },
+    forkAssistantMessage: (messageId, sourceSessionId) =>
+      forkOnce(`${sourceSessionId ?? ""}:${messageId}`, () =>
+        runMessageFork(messageId, sourceSessionId),
+      ),
 
     rememberPrimaryAgent: (agent, projectPath) => {
       set((state) => rememberPrimaryAgentPreference(state, agent, projectPath));

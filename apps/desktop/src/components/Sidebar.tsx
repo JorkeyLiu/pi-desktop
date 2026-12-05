@@ -290,6 +290,19 @@ export function Sidebar({
   const [draggingProjectKey, setDraggingProjectKey] = useState<string | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{ key: string; insertAfter: boolean } | null>(null);
   const [windowFocused, setWindowFocused] = useState(true);
+  // Rows whose durable delete is still running. Kept in a ref as well so the
+  // menu handler and the fallback both read the live set inside one click.
+  const [deletingSessionIds, setDeletingSessionIds] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
+  const deletingSessionIdsRef = useRef(new Set<string>());
+
+  /** Move one row into or out of its pending delete rendering. */
+  const markSessionDeleting = (id: string, deleting: boolean) => {
+    if (deleting) deletingSessionIdsRef.current.add(id);
+    else deletingSessionIdsRef.current.delete(id);
+    setDeletingSessionIds(new Set(deletingSessionIdsRef.current));
+  };
 
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const menuFirstItemRef = useRef<HTMLButtonElement | null>(null);
@@ -1269,7 +1282,17 @@ export function Sidebar({
     }
   };
 
+  /**
+   * Delete one row.
+   *
+   * The store owns the durable delete and joins a duplicate request onto the one
+   * already running, so this only tracks the row's pending rendering and keeps
+   * the fallback navigation from starting twice. The fallback runs as soon as
+   * the deletion resolves: the sidebar list reconciles on its own afterwards and
+   * never holds this navigation hostage.
+   */
   const deleteSession = async (session: SessionSummary) => {
+    if (deletingSessionIdsRef.current.has(session.id)) return;
     closeMenus();
     const wasActive = activeSessionId === session.id;
     const sameScope = session.projectPath
@@ -1290,6 +1313,7 @@ export function Sidebar({
               !sessionArchived(item, sessionMeta[item.id]),
           )
       : undefined;
+    markSessionDeleting(session.id, true);
     try {
       await deleteSessionAction(session.id);
       if (wasActive) {
@@ -1298,6 +1322,8 @@ export function Sidebar({
       }
     } catch (error) {
       reportError(error);
+    } finally {
+      markSessionDeleting(session.id, false);
     }
   };
 
@@ -1737,8 +1763,9 @@ export function Sidebar({
     });
     return (
       <div
-        className={`thread-item ${active ? "active" : ""} ${archived ? "archived" : ""} ${draggingSessionId === session.id ? "is-dragging" : ""} ${selectedIds.has(session.id) ? "selected" : ""} ${sessionDropTarget?.id === session.id ? (sessionDropTarget.insertAfter ? "is-drop-after" : "is-drop-before") : ""}`}
+        className={`thread-item ${active ? "active" : ""} ${archived ? "archived" : ""} ${draggingSessionId === session.id ? "is-dragging" : ""} ${selectedIds.has(session.id) ? "selected" : ""} ${deletingSessionIds.has(session.id) ? "is-deleting" : ""} ${sessionDropTarget?.id === session.id ? (sessionDropTarget.insertAfter ? "is-drop-after" : "is-drop-before") : ""}`}
         data-sidebar-session-row={session.id}
+        aria-busy={deletingSessionIds.has(session.id) || undefined}
         draggable={!isRemoteSession(session)}
         onDragStart={(event) => {
           if (isRemoteSession(session)) {

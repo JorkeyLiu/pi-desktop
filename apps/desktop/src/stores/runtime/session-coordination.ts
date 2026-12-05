@@ -15,7 +15,8 @@ import { resolveModelThinkingLevel } from "../../lib/model-thinking-preferences"
 import {
   commitForkedSessionState,
   forkedSessionMessages,
-  FORKED_SESSION_WINDOW,
+  forkedSessionWindow,
+  type ForkRequestBounds,
 } from "../../lib/session-fork";
 import { EMPTY_SESSION_WINDOW } from "../../lib/session-create";
 import { inheritedSessionModelBinding } from "../../lib/session-model";
@@ -54,7 +55,7 @@ export type SessionCoordination = {
   ) => void;
   commitForkedSession: (
     session: SessionDetail,
-    options: { activate: boolean; clearError?: boolean },
+    options: { activate: boolean; clearError?: boolean; bounds?: ForkRequestBounds },
   ) => void;
   persistSessionAndSelect: (
     options?: PersistSessionOptions,
@@ -163,11 +164,22 @@ export function createSessionCoordination({
 
   function commitForkedSession(
     session: SessionDetail,
-    options: { activate: boolean; clearError?: boolean },
+    options: {
+      activate: boolean;
+      clearError?: boolean;
+      /** The bounds the fork request asked for, so the commit knows the answer's limits. */
+      bounds?: ForkRequestBounds;
+    },
   ): void {
     const { messages: _forkedMessages, ...summary } = session;
     const messages = forkedSessionMessages(session);
-    const historyWindow = { ...FORKED_SESSION_WINDOW };
+    // The child is stored in full; the answer is a page of it, capped by the
+    // bounds the request asked for. The committed window records exactly that,
+    // so a later edit or retry sees it is not canonical input.
+    const historyWindow = forkedSessionWindow(session, options.bounds);
+    // The child is durable on the host and enters local state here, so a list
+    // read that was already in flight when the fork ran must not replace it.
+    runtime.invalidateSessionList();
     runtime.cacheSessionTranscript(summary.id, messages, historyWindow);
     set((current) => {
       const commit = commitForkedSessionState(current, summary, {
