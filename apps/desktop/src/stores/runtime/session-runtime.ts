@@ -129,6 +129,13 @@ export type SessionRuntime = {
     agentName?: string;
   } | undefined;
   removeToolStart: (toolCallId: string) => void;
+  /**
+   * The revision a session-list read has to match to publish its snapshot.
+   * A local mutation that changes inventory bumps it, so a read requested
+   * before that mutation can never resurrect the state it replaced.
+   */
+  sessionListRevision: () => number;
+  invalidateSessionList: () => void;
   nextPlanSyncGeneration: (sessionId: string) => number;
   planSyncGeneration: (sessionId: string) => number;
 };
@@ -188,6 +195,9 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
   const pendingNewSessionRequests = new Map<string, Promise<void>>();
   const sessionTranscriptCache = new Map<string, UiMessage[]>();
   const liveSessionTranscripts = new Set<string>();
+  // Session inventory revisions: a list read publishes its snapshot only if no
+  // local mutation changed inventory while it was in flight.
+  let sessionListRevision = 0;
   const sessionHistoryCache = new Map<string, SessionHistoryWindow>();
   const submittedComposerDrafts = new Map<string, SubmittedComposerDraft>();
   const pendingSessionConfigurations = new Map<string, SessionConfiguration>();
@@ -552,6 +562,10 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
     recordToolStart,
     getToolStart: (toolCallId) => toolStartsByCallId.get(toolCallId),
     removeToolStart: (toolCallId) => toolStartsByCallId.delete(toolCallId),
+    sessionListRevision: () => sessionListRevision,
+    invalidateSessionList: () => {
+      sessionListRevision += 1;
+    },
     nextPlanSyncGeneration: (sessionId) => {
       const next = (planSyncGenerations.get(sessionId) ?? 0) + 1;
       planSyncGenerations.set(sessionId, next);

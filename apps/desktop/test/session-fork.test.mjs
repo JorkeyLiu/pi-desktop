@@ -5,7 +5,10 @@ import {
 } from "./helpers/source-contracts.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { register } from "node:module";
 import test from "node:test";
+
+register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 
@@ -27,11 +30,20 @@ test("session fork is wired through protocol, main, API, store, and sidebar", ()
   assert.match(main, /handle\(\s*IPC\.invoke\.sessionFork,/);
   assert.match(main, /activeTurns\.has\(sessionId\)/);
   assert.match(main, /"session\.fork"/);
+  // The renderer's newest-page bound reaches the host, and a bad bound is
+  // rejected before the child is committed.
+  assert.match(main, /forkResponseBound\(input\.messageLimit, "messageLimit"\)/);
+  assert.match(main, /forkResponseBound\(input\.contentLimit, "contentLimit"\)/);
+  assert.match(main, /\{ messageLimit \}/);
+  assert.match(main, /\{ contentLimit \}/);
   assert.match(
     api,
     /forkSession:\s*\(sessionId: string, title\?: string, throughMessageId\?: string\)/,
   );
-  assert.match(store, /forkSession:\s*async \(id\)/);
+  // The desktop asks for the newest page; the answer's window fields decide the
+  // renderer window, so a bounded fork is not mistaken for the whole transcript.
+  assert.match(api, /...FORK_INITIAL_WINDOW/);
+  assert.match(store, /forkSession:\s*\(id\)\s*=>/);
   assert.match(store, /commitForkedSession\(result\.session/);
   assert.match(sidebar, /data-action="fork-session"/);
   assert.match(sidebar, /disabled=\{Boolean\(runningSessions\[session\.id\]\)\}/);
@@ -48,7 +60,7 @@ test("assistant response fork reuses isolated session snapshots", () => {
   const transcript = readTranscriptSourceSync();
 
   assert.match(main, /throughMessageId/);
-  assert.match(store, /forkAssistantMessage:\s*async \(messageId, sourceSessionId\)/);
+  assert.match(store, /forkAssistantMessage:\s*\(messageId, sourceSessionId\)\s*=>/);
   assert.match(store, /api\.forkSession\([\s\S]*?messageId/);
   assert.match(transcript, /forkAssistantMessage\(actionMessage\.id, paneSessionId \|\| undefined\)/);
   assert.match(transcript, /chat\.forkResponse/);
@@ -65,8 +77,11 @@ test("session fork labels are localized", () => {
 });
 
 test("a fork is recorded even when a newer navigation took over (D-fork-msg-loss)", async () => {
-  const { commitForkedSessionState, FORKED_SESSION_WINDOW, forkedSessionMessages } =
+  const { FORK_INITIAL_WINDOW, FORKED_SESSION_WINDOW, commitForkedSessionState, forkedSessionMessages, forkedSessionWindow } =
     await import("../src/lib/session-fork.ts");
+  const { TRANSCRIPT_CONTENT_LIMIT, TRANSCRIPT_PAGE_SIZE } = await import(
+    "../src/lib/transcript-reading.ts"
+  );
 
   const current = {
     sessions: [{ id: "source" }],
@@ -101,8 +116,25 @@ test("a fork is recorded even when a newer navigation took over (D-fork-msg-loss
   assert.equal(again.sessions.filter((session) => session.id === "child").length, 1);
   assert.equal(again.sessions[0].title, "renamed");
 
-  // A fork response carries the child's whole transcript: the window is closed.
+  // The fork request mirrors the ordinary transcript page, and a legacy answer
+  // with no bounds stays the closed whole-transcript window.
+  assert.deepEqual(FORK_INITIAL_WINDOW, {
+    messageLimit: TRANSCRIPT_PAGE_SIZE,
+    contentLimit: TRANSCRIPT_CONTENT_LIMIT,
+  });
   assert.deepEqual(FORKED_SESSION_WINDOW, { messageStart: 0, hasMoreBefore: false });
+  assert.deepEqual(forkedSessionWindow({}), { messageStart: 0, hasMoreBefore: false });
+  // A bounded response names the page it carried and stays pageable.
+  assert.deepEqual(
+    forkedSessionWindow({ messageStart: 3900, hasMoreBefore: true }, FORK_INITIAL_WINDOW),
+    { messageStart: 3900, hasMoreBefore: true, contentLimited: true },
+  );
+  // A short child needs no paging, but the content cap still made its fields
+  // display-only: that window is not canonical action input either.
+  assert.deepEqual(
+    forkedSessionWindow({}, FORK_INITIAL_WINDOW),
+    { messageStart: 0, hasMoreBefore: false, contentLimited: true },
+  );
   assert.deepEqual(forkedSessionMessages({ id: "child" }), []);
   assert.deepEqual(
     forkedSessionMessages({ id: "child", messages: [{ id: "m1" }] }).map((m) => m.id),
@@ -116,9 +148,13 @@ test("fork actions commit the child through one durable helper", () => {
 
   // Both entry points must route through the helper that records the child
   // unconditionally and only makes activation depend on the navigation intent.
+  // Both entry points join one in-flight guard and delegate to these two bodies,
+  // so the bodies are what must keep the child and the activation rule together.
+  assert.match(sessionSlice, /forkSession:\s*\(id\)\s*=>[\s\S]*?forkOnce\(/);
+  assert.match(sessionSlice, /forkAssistantMessage:\s*\(messageId, sourceSessionId\)\s*=>[\s\S]*?forkOnce\(/);
   const forkSessionBlock = sessionSlice.slice(
-    sessionSlice.indexOf("forkSession: async (id)"),
-    sessionSlice.indexOf("forkAssistantMessage: async"),
+    sessionSlice.indexOf("async function runSessionFork"),
+    sessionSlice.indexOf("async function runMessageFork"),
   );
   assert.match(
     forkSessionBlock,
@@ -126,8 +162,8 @@ test("fork actions commit the child through one durable helper", () => {
     "forkSession must record the child and gate only activation",
   );
   const forkAssistantBlock = sessionSlice.slice(
-    sessionSlice.indexOf("forkAssistantMessage: async"),
-    sessionSlice.indexOf("configureActiveSession", sessionSlice.indexOf("forkAssistantMessage: async")),
+    sessionSlice.indexOf("async function runMessageFork"),
+    sessionSlice.indexOf("return {", sessionSlice.indexOf("async function runMessageFork")),
   );
   assert.match(
     forkAssistantBlock,

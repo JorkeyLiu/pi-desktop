@@ -4477,6 +4477,26 @@ validation still needed.
 - **Status**: Unit-covered (`sidebar-floating-menu.test.mjs`,
   `sidebar-navigation.test.mjs`); rendered viewport scenario Draft
 
+#### E2E-021d: Deleting a session settles before its list reconciliation
+
+- **Preconditions**: A project with several sessions, the deleted one active, and
+  a session-list read slower than the delete itself.
+- **Steps**: 1) Delete the active session through the two-step row action.
+  2) Hold the session-list read open and observe the row and the view. 3) Let the
+  list read fail. 4) Delete one row twice, then delete a second row.
+- **Expected**: The deleted row disappears and a surviving session takes over the
+  view as soon as the durable delete finishes, without waiting for the list read.
+  A reconciliation failure surfaces its own error toast and never reports the
+  delete as failed or blocks the fallback. A duplicate click on one row sends one
+  delete request; once it settles the same row is deletable again. A refused
+  delete keeps the row and the active session.
+- **Specs linked**: `03-runtime/04-data-storage.md`,
+  `03-runtime/01-ipc-protocol.md`
+- **Acceptance**: F (delete session), Quality
+- **Milestone**: M2
+- **Status**: Unit-covered (`session-batch-delete.test.mjs`); runtime scenario
+  `scripts/e2e-session-actions-latency.mjs`
+
 #### E2E-021a: Rename session title persists without changing activity
 
 - **Preconditions**: A project-scoped session and a path-less session exist;
@@ -7581,6 +7601,27 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: Unit-covered (`transcripts::tests::layout_window_reads_only_the_requested_tail`,
   `sessions::tests::bounded_reads_use_physical_line_positions_not_the_dedup_counter`);
   UI scenario Draft
+
+#### E2E-SESSION-fork-bounded-initial-frame: A branch opens on its newest page while storing the whole transcript
+
+- **Preconditions**: A session whose transcript is longer than the renderer
+  transcript page size, including pasted-file references.
+- **Steps**: 1) Branch the long session from its row menu. 2) Observe the child's
+  first frame and the copied rows. 3) Read the stored child through a
+  one-message window. 4) Scroll to the top edge to page older child history.
+  5) Activate the branch action twice while the first fork is in flight.
+- **Expected**: The child becomes active on its newest page; the oldest message
+  is absent from that frame and reachable by paging. The stored child holds the
+  whole copied transcript with the same checkpoint, compactions, turn ids, and
+  pasted-file references as the source. Two clicks on one branch action produce
+  one child, and a failed fork leaves no pending guard behind.
+- **Specs linked**: `03-runtime/06-host-rpc-protocol.md`,
+  `03-runtime/01-ipc-protocol.md`, ADR 0137
+- **Acceptance**: C (chat stream), F (persistence), Quality
+- **Milestone**: M5
+- **Status**: Unit-covered (`sessions::fork_tests`, the `session.fork` RPC
+  contract test, `session-fork-window.test.mjs`); runtime scenario
+  `scripts/e2e-session-actions-latency.mjs`
 
 #### E2E-SESSION-list-refresh-keeps-desktop-responsive: Large session-list refreshes keep Electron responsive
 

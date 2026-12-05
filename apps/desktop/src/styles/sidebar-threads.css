@@ -160,6 +160,14 @@
   opacity: 0.5;
 }
 
+/* A row whose durable delete is still running: it stays clickable-through to
+   nothing (the store joins a second request) and reads as work in progress
+   instead of a row that vanished before the host answered. */
+.thread-item.is-deleting {
+  opacity: 0.5;
+  cursor: progress;
+}
+
 .sidebar-session-group-title {
   display: flex;
   min-width: 0;

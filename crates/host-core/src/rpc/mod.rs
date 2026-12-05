@@ -2807,19 +2807,52 @@ async fn handle_request(
                 .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
             let title = params.get("title").and_then(|v| v.as_str());
             let through_message_id = params.get("throughMessageId").and_then(|v| v.as_str());
+            // An optional response bound, validated exactly like the read
+            // window `session.get` accepts. Absent keeps the legacy
+            // whole-transcript answer for every existing caller.
+            let message_limit = params.get("messageLimit").and_then(|v| v.as_i64());
+            if message_limit.is_some_and(|value| value <= 0) {
+                return Err(rpc_err(
+                    1002,
+                    "session fork messageLimit must be positive",
+                    "INVALID_PARAMS",
+                ));
+            }
+            let content_limit = params.get("contentLimit").and_then(|v| v.as_i64());
+            if content_limit.is_some_and(|value| value <= 0) {
+                return Err(rpc_err(
+                    1002,
+                    "session fork contentLimit must be positive",
+                    "INVALID_PARAMS",
+                ));
+            }
+            // The same ceiling the read window uses, so a fork cannot ask for
+            // more per-field text than `session.get` would hand back.
+            let content_limit = content_limit.map(|limit| limit.min(256 * 1024) as usize);
+            // A request with no bound is the default window, so the legacy
+            // whole-transcript answer and every older caller keep their wire shape.
+            let window = sessions::ForkResponseWindow {
+                message_limit: message_limit.map(|limit| limit as usize),
+                content_limit,
+            };
             let st = state.lock().await;
-            let session =
-                match sessions::fork_session_through(&st.db, session_id, title, through_message_id)
-                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
-                {
-                    sessions::ForkSessionResult::Created(session) => session,
-                    sessions::ForkSessionResult::NotFound => {
-                        return Err(rpc_err(1007, "session not found", "NOT_FOUND"))
-                    }
-                    sessions::ForkSessionResult::Busy => {
-                        return Err(rpc_err(1008, "session is running", "CONFLICT"))
-                    }
-                };
+            let forked = sessions::fork_session_through_with_window(
+                &st.db,
+                session_id,
+                title,
+                through_message_id,
+                window,
+            )
+            .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            let session = match forked {
+                sessions::ForkSessionResult::Created(session) => session,
+                sessions::ForkSessionResult::NotFound => {
+                    return Err(rpc_err(1007, "session not found", "NOT_FOUND"))
+                }
+                sessions::ForkSessionResult::Busy => {
+                    return Err(rpc_err(1008, "session is running", "CONFLICT"))
+                }
+            };
             let session = remote_tools::decorate_session(
                 &st.db,
                 serde_json::to_value(session)
@@ -11158,6 +11191,104 @@ mod update_settings_tests {
             json!({"updateDismissedVersion": "x".repeat(129)}),
         ] {
             assert!(validate_settings_value(&value).is_err(), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_fork_answers_a_bounded_page_and_stores_the_whole_child() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let session = sessions::create_session(
+            &app_state.db,
+            Some("Fork source".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let message = |id: &str, role: &str| {
+            let mut row: sessions::UiMessage = serde_json::from_value(json!({
+                "id": id,
+                "role": role,
+                "content": "content",
+                "createdAt": "2025-05-01T00:00:00Z"
+            }))
+            .unwrap();
+            row.role = role.into();
+            row
+        };
+        for index in 0..120 {
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            let row = message(&format!("m{index}"), role);
+            sessions::append_message(&app_state.db, &session.id, &row, None).unwrap();
+        }
+        let state = Arc::new(Mutex::new(app_state));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // No bounds in the request: the legacy answer is still the whole child.
+        let full = handle_request(
+            state.clone(),
+            "session.fork",
+            json!({ "sessionId": session.id, "title": "Full" }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(full["session"]["messages"].as_array().unwrap().len(), 120);
+        assert!(
+            full["session"].get("messageStart").is_none(),
+            "an unbounded answer carries no page cursor"
+        );
+
+        // A bounded request answers the newest page; the child keeps everything.
+        let bounded = handle_request(
+            state.clone(),
+            "session.fork",
+            json!({
+                "sessionId": session.id,
+                "title": "Bounded",
+                "messageLimit": 40,
+                "contentLimit": 1024
+            }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        let child = &bounded["session"];
+        assert_eq!(child["messages"].as_array().unwrap().len(), 40);
+        assert_eq!(child["messageStart"], json!(80));
+        assert_eq!(child["hasMoreBefore"], json!(true));
+        assert_eq!(child["hasMoreAfter"], json!(false));
+        assert_eq!(
+            child["messageCount"],
+            json!(120),
+            "the child transcript is stored in full"
+        );
+
+        // Older pages stay reachable through the ordinary read window.
+        let older = handle_request(
+            state.clone(),
+            "session.get",
+            json!({ "id": child["id"], "messageLimit": 40, "messageBefore": 80 }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(older["session"]["messages"].as_array().unwrap().len(), 40);
+        assert_eq!(older["session"]["hasMoreBefore"], json!(true));
+
+        // A bad bound is rejected before anything is committed.
+        for params in [
+            json!({ "sessionId": session.id, "messageLimit": 0 }),
+            json!({ "sessionId": session.id, "contentLimit": 0 }),
+            json!({ "sessionId": session.id, "contentLimit": -1 }),
+        ] {
+            let error = handle_request(state.clone(), "session.fork", params.clone(), tx.clone())
+                .await
+                .expect_err("a non-positive bound must be rejected");
+            assert_eq!(error.code, 1002);
         }
     }
 }

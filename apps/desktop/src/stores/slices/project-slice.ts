@@ -282,6 +282,51 @@ export function createProjectSlice({
   | "getVisibleSessions"
   | "getSortedProjects"
 > {
+  /**
+   * Durable deletes already running, keyed by session id. A second click on the
+   * same row joins the work in flight instead of issuing a second destructive
+   * call; the entry clears when that work settles, so a failed delete can still
+   * be retried.
+   */
+  const sessionDeletes = new Map<string, Promise<void>>();
+
+  /**
+   * One row's durable delete, without the duplicate guard.
+   *
+   * The row leaves local state as soon as the host accepted the deletion, and
+   * the sidebar list is reconciled afterwards on its own. A failed list read
+   * reports itself: the deletion already succeeded, so a reconciliation failure
+   * must never look like a delete failure or hold up the caller's fallback
+   * navigation.
+   */
+  async function runSessionDelete(
+    id: string,
+    options?: { refresh?: boolean },
+  ): Promise<void> {
+    await api.deleteSession(id);
+    // The row leaves inventory here. A list read requested before this point
+    // still carries it, so its snapshot must not be published over the local
+    // removal; the reconciliation below is the read that may publish.
+    runtime.invalidateSessionList();
+    void api.pluginViewClose("pi.browser", "browser", { sessionId: id })
+      .catch((error) => get().showToast(String(error), { variant: "error" }));
+    // Deleting the remembered session must not leave launch restoring a row
+    // that no longer exists; deleting any other session keeps the preference.
+    if (loadLastSelectedSession() === id) clearLastSelectedSession();
+    clearLocalSessionState({ get, set, runtime, withoutRecordKey }, id);
+    persistCurrentSidebar(get);
+    // A caller that removes several rows in one action reloads the list once
+    // afterwards, so it asks each row to skip this reconciliation.
+    if (options?.refresh === false) return;
+    void get()
+      .refreshSessions()
+      .catch((error) =>
+        get().showToast(error instanceof Error ? error.message : String(error), {
+          variant: "error",
+        }),
+      );
+  }
+
   return {
     activateProject: async (path, opts) => {
       const intent = opts?.navigationIntent ?? runtime.beginNavigationIntent();
@@ -662,17 +707,15 @@ export function createProjectSlice({
 
     deleteSession: async (id, options) => {
       if (!id) return;
-      // A caller that removes several rows in one action reloads the list once
-      // afterwards; the per-row delete keeps its own refresh.
-      await api.deleteSession(id);
-      void api.pluginViewClose("pi.browser", "browser", { sessionId: id })
-        .catch((error) => get().showToast(String(error), { variant: "error" }));
-      // Deleting the remembered session must not leave launch restoring a row
-      // that no longer exists; deleting any other session keeps the preference.
-      if (loadLastSelectedSession() === id) clearLastSelectedSession();
-      clearLocalSessionState({ get, set, runtime, withoutRecordKey }, id);
-      persistCurrentSidebar(get);
-      if (options?.refresh !== false) await get().refreshSessions();
+      // Two clicks on one row, or a row caught by both a batch and its own
+      // action, share one durable delete.
+      const running = sessionDeletes.get(id);
+      if (running) return running;
+      const work = runSessionDelete(id, options).finally(() => {
+        if (sessionDeletes.get(id) === work) sessionDeletes.delete(id);
+      });
+      sessionDeletes.set(id, work);
+      return work;
     },
 
     setSessionSort: (sort) => {

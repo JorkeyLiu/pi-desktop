@@ -1,15 +1,62 @@
-import type { SessionSummary, UiMessage } from "@pi-desktop/shared";
+import type { SessionDetail, SessionSummary, UiMessage } from "@pi-desktop/shared";
+import type { SessionHistoryWindow } from "../stores/app-state";
+import { TRANSCRIPT_CONTENT_LIMIT, TRANSCRIPT_PAGE_SIZE } from "./transcript-reading";
 
 /**
- * A forked session's transcript window.
+ * The bounds the desktop asks for when it opens a branch.
  *
- * A fork response carries the child's complete transcript, so the window is
- * whole: there is nothing older to page toward.
+ * They mirror the ordinary transcript read exactly, so a branch lands on the
+ * frame a normal open would produce and older history stays reachable through
+ * `session.get`.
+ */
+export const FORK_INITIAL_WINDOW = {
+  messageLimit: TRANSCRIPT_PAGE_SIZE,
+  contentLimit: TRANSCRIPT_CONTENT_LIMIT,
+} as const;
+
+/**
+ * A fork answer's transcript window when the request carried no bounds.
+ *
+ * The legacy answer is the child's complete transcript, so the window is whole:
+ * there is nothing older to page toward. Native imports and older hosts cannot
+ * scope a fork response; every desktop request now asks for bounds.
  */
 export const FORKED_SESSION_WINDOW = {
   messageStart: 0,
   hasMoreBefore: false,
 } as const;
+
+/**
+ * The answer bounds a fork request asked for.
+ *
+ * A field left out is uncapped, which is the legacy whole-transcript answer.
+ */
+export type ForkRequestBounds = { contentLimit?: number };
+
+/**
+ * The transcript window a fork answer covers, for the bounds it was asked with.
+ *
+ * The host stores the child whole; the answer carries at most its newest page,
+ * and `messageStart` / `hasMoreBefore` name that page. `contentLimit` also caps
+ * each field's text, and a capped field can sit in a message that is inside the
+ * page — or in a short transcript that needs no paging at all. So the window
+ * records `contentLimited` whenever the request asked for a cap, whatever the
+ * page count: the same rule `session-runtime.loadSessionDetail` applies to its
+ * own reads, and what `prepareTranscriptAction` reads before an edit or retry
+ * target is treated as canonical. A request without bounds is the legacy
+ * whole-transcript answer and stays closed.
+ */
+export function forkedSessionWindow(
+  session: Pick<SessionDetail, "messageStart" | "hasMoreBefore">,
+  bounds: ForkRequestBounds = {},
+): SessionHistoryWindow {
+  const paged = session.hasMoreBefore === true;
+  return {
+    messageStart: paged ? session.messageStart ?? 0 : FORKED_SESSION_WINDOW.messageStart,
+    hasMoreBefore: paged,
+    ...(bounds.contentLimit === undefined ? {} : { contentLimited: true }),
+  };
+}
 
 export type ForkCommitInput<TSession extends { id: string }> = {
   /** Sessions currently listed in the sidebar. */
@@ -64,9 +111,9 @@ export function commitForkedSessionState<TSession extends { id: string }>(
 }
 
 /**
- * Messages a forked session starts with. A fork response always carries the
- * whole child transcript; a missing array means an empty conversation, never
- * "load it later".
+ * Messages a forked session starts with: the frame the answer carried, which
+ * may be one page of a longer stored child. A missing array means an empty
+ * conversation, never "load it later".
  */
 export function forkedSessionMessages(
   session: SessionSummary & { messages?: UiMessage[] },
