@@ -6,9 +6,8 @@ import {
 } from "./mutation-recovery.js";
 import { resolveMcpToolSelection } from "./mcp-tool-selection.js";
 import { TOOL_ACTIVATION_SECTION, toolDeclarationPolicy, toolActivationSection, restoredToolActivation, syncToolActivation, type ToolDeclarationPolicy } from "./fixed-tool-declarations.js";
-import { orderSystemRows, SystemTranscriptJournal } from "./system-transcript-journal.js";
+import { SystemTranscriptJournal } from "./system-transcript-journal.js";
 import { accountModelStream } from "./request-usage.js";
-import { restoreHostedSearchReplay } from "./hosted-search-replay.js";
 import { requestExtensionUi } from "./extensions/ui-request.js";
 import { readLocalRequestErrorDetails } from "./local-request-errors.js";
 import { imageGenerationDescription, imageGenerationParameters } from "./image-generation/tool.js";
@@ -162,7 +161,6 @@ import type {
   CompactionPreparation,
   CompactionSettings,
   Entry,
-  MessageEntry,
 } from "./pi-runtime-types.js";
 import {
   initialSystemTranscript,
@@ -198,7 +196,6 @@ import {
 import { PathMutex } from "./path-lock.js";
 import { DelegationChainRegistry } from "./delegation-chain.js";
 import {
-  isUserOriginTaskRow,
   rebuildChainsFromTranscript,
   type DelegationChain,
 } from "./delegation-history.js";
@@ -340,13 +337,9 @@ import {
   ContextCheckpointLifecycle,
 } from "./task-flow-rebuild.js";
 import {
-  insertVisibleAssistantRecords,
-  lastSurvivingEntryId,
-  restoredAssistantBlocks,
-  visibleAssistantHistoryMessage,
-  type VisibleAssistantRecord,
-  type VisibleAssistantRow,
-} from "./visible-assistant-history.js";
+  SessionTranscript,
+  type TranscriptAssistantFrame,
+} from "./session-transcript.js";
 import {
   mergeProviderHeaders,
   providerHeadersEqual,
@@ -2075,33 +2068,20 @@ export class DesktopAgentRuntime {
   };
   private terminatingToolCalls = new Set<string>();
   private delegateMutationTerminations = new Map<string, { code: string; message: string }>();
-  private fullEntries: MessageEntry[];
   /**
-   * Visible assistant rows the provider-replay entry path drops, by row id.
-   *
-   * A failed or aborted attempt ends the turn with text the reader can see, but
-   * nothing the next provider request may replay. Only a message-flow rebuild
-   * reads these; see `visible-assistant-history.ts`. Keyed by row id so a
-   * retried attempt that reuses its row cannot arrive twice, and dropped as
-   * soon as the same row becomes a real entry.
+   * The session transcript: the ordered records every context view reads, and
+   * the provider-safe entry view derived from them. This runtime supplies only
+   * how a persisted row becomes the message it stands for — prompt content, the
+   * system journal, tool results, the bound model frame — while ordering,
+   * failure rules, tool pairing, and window reads belong to the transcript;
+   * see `session-transcript.ts`.
    */
-  private readonly visibleAssistantRecords = new Map<
-    string,
-    VisibleAssistantRecord
-  >();
-  /**
-   * `@path` reference text per image block, by raw-transcript entry id.
-   *
-   * A user message's provider content holds image blocks in place of the
-   * `@path` text the message carried, so the reference is recorded where the
-   * content is built from the attachments: once at history restore and once
-   * when a live prompt is appended. A rebuild reads it to put the reference
-   * back where it removes the block, and never derives a path from the bytes.
-   */
-  private readonly imageReferencesByEntryId = new Map<
-    string,
-    readonly string[]
-  >();
+  private readonly transcript = new SessionTranscript({
+    systemRow: (row) => this.systemJournal.restore(row),
+    userRow: (row, timestamp) => this.restoredUserRow(row, timestamp),
+    toolRow: (row, timestamp) => toolResultFromUi(row, timestamp),
+    assistantFrame: () => this.restoredAssistantFrame(),
+  });
   private readonly systemJournal = new SystemTranscriptJournal();
   private composedSections: Record<string, string> = {};
   private activeCompaction?: ContextCompactionRecord;
@@ -2167,47 +2147,16 @@ export class DesktopAgentRuntime {
     emitFailure: (strategy, message, tokensBefore) =>
       this.emitCompactionFailure("manual", tokensBefore, message, strategy),
     checkpoints: () => this.compactionChain,
-    rawMessagesAfter: (entryId, mode) => {
-      const start =
-        entryId === undefined
-          ? 0
-          : this.fullEntries.findIndex((entry) => entry.id === entryId) + 1;
-      if (entryId !== undefined && start === 0) {
-        return { found: false, messages: [] };
-      }
-      const rows: VisibleAssistantRow[] = this.fullEntries
-        .slice(start)
-        .filter((entry) => entry.type === "message")
-        .map((entry) => ({
-          entryId: entry.id,
-          message: entry.message,
-          // What the projection may put back in place of each image block it
-          // removes.
-          imageReferences: this.imageReferencesByEntryId.get(entry.id),
-        }));
-      // Only a message-flow rebuild reads the visible rows provider replay
-      // dropped; every other acquisition — task flow, undo — keeps reading the
-      // entry path alone.
-      const kept =
-        mode === "message_flow"
-          ? insertVisibleAssistantRecords(
-              rows,
-              [...this.visibleAssistantRecords.values()],
-              start > 0 ? this.fullEntries[start - 1]?.id : undefined,
-            )
-          : rows;
-      return {
-        found: true,
-        messages: kept.map((row) => row.message),
-        imageReferences: kept.map((row) => row.imageReferences),
-      };
-    },
+    // The transcript's own read: provider-safe records after the boundary, and
+    // for a message-flow rebuild also the text of attempts replay refuses. One
+    // wire, no re-insert pass.
+    rawMessagesAfter: (entryId, mode) => this.transcript.windowAfter(entryId, mode),
     checkpointContextMessages: (record) =>
       sessionEntryToContextMessages(
         this.compactionEntryFor(record),
         this.reasoningReplayIdentity(),
       ),
-    throughEntryId: () => this.fullEntries.at(-1)?.id,
+    throughEntryId: () => this.transcript.throughEntryId(),
     beforeTokens: () =>
       this.contextBudget(this.liveSessionContext().messages).tokens,
     tailTokens: (tail) => this.tailTokens(tail),
@@ -2322,17 +2271,10 @@ export class DesktopAgentRuntime {
     this.models = models;
 
     this.transcriptHistory = [...(opts.history ?? [])];
-    // Failed rows provider replay skips are collected on the way in: a
-    // message-flow rebuild keeps the text they carried, and the same rows are
-    // recorded live when a turn settles.
-    const restoredVisibleAssistants: VisibleAssistantRecord[] = [];
-    this.fullEntries = this.historyToEntries(
-      this.transcriptHistory,
-      restoredVisibleAssistants,
-    );
-    for (const record of restoredVisibleAssistants) {
-      this.visibleAssistantRecords.set(record.id, record);
-    }
+    // Both sides of the session — the history read back here and the frames a
+    // live run appends — are recorded by this one transcript, so an attempt
+    // reads the same before and after a reload.
+    this.transcript.restore(this.transcriptHistory);
     this.activeCompaction = opts.compaction;
     // The chain is the shared lifecycle's only input: `compactions` carries
     // every durable checkpoint (remote/sidecar parity), and a single
@@ -2534,11 +2476,21 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       // the last view before the wire: the request is the only place it can be
       // guaranteed for both a rebuilt context and one that grew in this process.
       convertToLlm: async (messages) => {
-        await this.systemJournal.persist(messages, this.fullEntries, async (message) => {
-          await this.host.call("session.appendMessage", {
-            sessionId: this.sessionId, turnId: this.turnId, message,
-          });
-        });
+        // The journal persists the provider-neutral system row this request is
+        // about to carry and reports where its own anchors place it; the
+        // transcript records it there.
+        const persisted = await this.systemJournal.persist(
+          messages,
+          this.transcript.entries(),
+          async (message) => {
+            await this.host.call("session.appendMessage", {
+              sessionId: this.sessionId, turnId: this.turnId, message,
+            });
+          },
+        );
+        for (const row of persisted) {
+          this.transcript.appendSystem(row.id, row.message, row.beforeEntryId);
+        }
         return alignRetainedReasoningIdentity(
           convertToLlm(this.dropDuplicateToolCalls(messages)), this.reasoningReplayIdentity(),
         );
@@ -3289,148 +3241,71 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     };
   }
 
-  /* Rebuild pi-ai messages from the persisted transcript, including tool
-   * call/result pairs and hosted-search replay blocks. Tool rows persist
-   * toolCallId/toolName/toolArgs and the result (including deferred-tool
-   * activation markers). Hosted search persists the adapter's raw content
-   * parts on `hostedSearch.replay` so Anthropic/Responses can ground later
-   * turns after a restart. Losing either (the pre-D120 tool behavior)
-   * collapsed a reseeded session to bare chat text. Failed assistant turns
-   * stay transcript-only. */
-  private historyToEntries(
-    history: UiMessage[],
-    /**
-     * Collects the failed rows this conversion skips, anchored to the last
-     * entry a provider replay keeps. A message-flow rebuild reads them; nothing
-     * else does.
-     */
-    visibleAssistants: VisibleAssistantRecord[],
-  ): MessageEntry[] {
-    const { api, deepSeekCompletionsReplay } = this.restoredAssistantFrame();
-    const entries: MessageEntry[] = [];
-    const append = (id: string, message: AgentMessage): MessageEntry => {
-      const entry: MessageEntry = {
-        type: "message",
-        id,
-        seq: entries.length,
-        parentId: entries.at(-1)?.id ?? null,
-        timestamp: timestampMs(message.timestamp),
-        message,
-      };
-      entries.push(entry);
-      return entry;
-    };
-    // Tool rows attach their calls to the assistant message that made them
-    // (the nearest one above), keeping each call adjacent to its result as
-    // the provider APIs require.
-    let toolCarrier: AssistantMessage | undefined;
-    for (const m of orderSystemRows(history)) {
-      // Subagent rows belong to the transcript and to review, never to the
-      // parent's model context (ADR 0062): the parent only ever saw the `Task`
-      // report, and replaying a delegate's messages would both contradict that
-      // and reintroduce the context cost delegation exists to avoid.
-      if (m.parentToolCallId) continue;
-      // A user-origin continuation marker written by an earlier app version is
-      // ledger, not a parent call: the parent never issued this `Task`, so its
-      // model context must not see it. Chain replay still finds it through the
-      // chain's tool call ids.
-      if (isUserOriginTaskRow(m)) continue;
-      const timestamp = Date.parse(m.createdAt) || Date.now();
-      if (m.role === "system" && m.modelSystem) {
-        toolCarrier = undefined;
-        append(m.id, this.systemJournal.restore(m));
-      } else if (m.role === "user") {
-        toolCarrier = undefined;
-        const attachments = (m.attachments ?? []).map((attachment) =>
-          runtimeAttachmentFromMessage(
-            attachment,
-            attachment.data,
-          ),
-        );
-        const prompt: RuntimePrompt = {
-          text: m.sessionMessage ? formatSessionMessage(m.content, m.sessionMessage) : m.content,
-          attachments,
-        };
-        const content = promptContent(prompt);
-        if (
-          !(m.content || "").trim() &&
-          !attachments.some((attachment) => attachment.data)
-        ) {
-          continue;
-        }
-        // Keep the `@path` each image block replaced, so a rebuild can put the
-        // reference back where it drops the bytes.
-        this.recordImageReferences(m.id, imageBlockReferences(prompt));
-        append(m.id, { role: "user", content, timestamp });
-      } else if (m.role === "assistant") {
-        toolCarrier = undefined;
-        // Failed provider responses belong in the transcript for diagnosis,
-        // but must never become model context on the next turn. A message-flow
-        // rebuild keeps what the user could read on that row, so it is
-        // collected here as plain history at the position the row occupied.
-        if (m.status === "error" || m.isError || m.error) {
-          const visible = this.visibleAssistantHistoryMessageFor(m);
-          if (visible) {
-            visibleAssistants.push({
-              id: m.id,
-              afterEntryId: lastSurvivingEntryId(entries),
-              message: visible,
-            });
-          }
-          continue;
-        }
-        const content = restoredAssistantBlocks(m, { deepSeekCompletionsReplay });
-        // Kept even when empty: a call-only turn has no text of its own and
-        // becomes the carrier for the tool rows that follow. Assistants that
-        // end up with no content and no calls are dropped at the end.
-        const assistant: AssistantMessage = {
-          role: "assistant",
-          content,
-          api,
-          // Persisted providerId identifies a local account; Pi compares its
-          // vendor identity to decide whether native thinking can be replayed.
-          // Keep known account/model switches distinct; legacy rows have no
-          // source identity and retain the existing current-model fallback.
-          provider: !m.providerId || m.providerId === this.provider.id
-            ? this.model.provider : m.providerId,
-          model: m.modelId || this.model.id,
-          usage: usageToPi(m.usage),
-          stopReason: "stop",
-          timestamp,
-        };
-        append(m.id, assistant);
-        toolCarrier = assistant;
-      } else if (m.role === "tool") {
-        if (!m.toolCallId || !m.toolName) continue;
-        if (!toolCarrier) {
-          // Tool row whose assistant row was lost (truncated branch):
-          // synthesize a carrier so the call/result pair stays well-formed.
-          toolCarrier = {
-            role: "assistant",
-            content: [],
-            api,
-            provider: this.model.provider,
-            model: this.model.id,
-            usage: usageToPi(undefined),
-            stopReason: "toolUse",
-            timestamp,
-          };
-          append(`${m.id}:carrier`, toolCarrier);
-        }
-        toolCarrier.content.push({
-          type: "toolCall",
-          id: m.toolCallId,
-          name: m.toolName,
-          arguments: toJsonObject(m.toolArgs),
-        });
-        toolCarrier.stopReason = "toolUse";
-        append(m.id, toolResultFromUi(m, timestamp));
-      }
-    }
-    return entries.filter(
-      (entry) =>
-        entry.message.role !== "assistant" || entry.message.content.length > 0,
+  /**
+   * A user row as the message the model reads: the prompt text it recorded
+   * plus every attachment, and the `@path` text each image block replaced.
+   * `undefined` when the row held no context at all.
+   */
+  private restoredUserRow(
+    row: UiMessage,
+    timestamp: number,
+  ): { message: AgentMessage; imageReferences: readonly string[] } | undefined {
+    const attachments = (row.attachments ?? []).map((attachment) =>
+      runtimeAttachmentFromMessage(attachment, attachment.data),
     );
+    const prompt: RuntimePrompt = {
+      text: row.sessionMessage
+        ? formatSessionMessage(row.content, row.sessionMessage)
+        : row.content,
+      attachments,
+    };
+    if (
+      !(row.content || "").trim() &&
+      !attachments.some((attachment) => attachment.data)
+    ) {
+      return undefined;
+    }
+    return {
+      message: { role: "user", content: promptContent(prompt), timestamp },
+      // Keep the `@path` each image block replaced, so a rebuild can put the
+      // reference back where it drops the bytes.
+      imageReferences: imageBlockReferences(prompt),
+    };
+  }
+
+  /**
+   * The provider frame a persisted or settled assistant row is written in.
+   *
+   * Hosted search persists the adapter's raw content parts on
+   * `hostedSearch.replay` so Anthropic/Responses can ground later turns after
+   * a restart; losing them (the pre-D120 tool behavior) collapsed a reseeded
+   * session to bare chat text.
+   */
+  private restoredAssistantFrame(): TranscriptAssistantFrame {
+    const api = apiBindingForProviderModel(this.provider).api;
+    const deepSeekCompletionsReplay =
+      api === "openai-completions" &&
+      (
+        this.model.compat as
+          | { requiresReasoningContentOnAssistantMessages?: boolean }
+          | undefined
+      )?.requiresReasoningContentOnAssistantMessages === true;
+    return {
+      api,
+      // Persisted providerId identifies a local account; Pi compares its vendor
+      // identity to decide whether native thinking can be replayed. Keep known
+      // account/model switches distinct; legacy rows have no source identity
+      // and retain the existing current-model fallback. The same identity
+      // serves a row the session can still see and one only a rebuild reads.
+      providerFor: (row) =>
+        !row.providerId || row.providerId === this.provider.id
+          ? this.model.provider
+          : row.providerId,
+      modelFor: (row) => row.modelId || this.model.id,
+      provider: this.model.provider,
+      model: this.model.id,
+      deepSeekCompletionsReplay,
+    };
   }
 
   /**
@@ -3459,7 +3334,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   private entriesWithCompaction(
     checkpoint: ContextCompactionRecord | undefined = this.activeCompaction,
   ): Entry[] {
-    const entries: Entry[] = [...this.fullEntries];
+    const entries: Entry[] = [...this.transcript.entries()];
     if (!checkpoint) return entries;
     if (isRecord(checkpoint.details) && checkpoint.details.systemMessageJson) {
       this.systemJournal.rememberCheckpoint(checkpoint.details.systemMessageJson);
@@ -3474,8 +3349,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       this.compactionEntryFor(checkpoint, throughIndex + 1),
     );
     // Inserting mid-path breaks the seq/position correspondence the rest of
-    // this file maintains. Renumber into fresh objects: `this.fullEntries`
-    // holds the live entries and must not be mutated through the copy.
+    // this file maintains. Renumber into fresh objects: the transcript's own
+    // entry view must not be mutated through the copy.
     return entries.map((entry, seq) =>
       entry.seq === seq ? entry : { ...entry, seq },
     );
@@ -3510,91 +3385,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       usage: checkpoint.usage as Usage | undefined,
     };
   }
-
-  private appendLiveEntry(id: string, message: AgentMessage): void {
-    if (!id || this.fullEntries.some((entry) => entry.id === id)) return;
-    this.fullEntries.push({
-      type: "message",
-      id,
-      seq: this.fullEntries.length,
-      parentId: this.fullEntries.at(-1)?.id ?? null,
-      timestamp: timestampMs(message.timestamp),
-      message,
-    });
-    // The row is real history now, so the record taken while it still read as
-    // a failure is not history any more.
-    this.visibleAssistantRecords.delete(id);
-  }
-
-  /** The provider frame a restored assistant row is written in. */
-  private restoredAssistantFrame(): {
-    api: AssistantMessage["api"];
-    deepSeekCompletionsReplay: boolean;
-  } {
-    const api = apiBindingForProviderModel(this.provider).api;
-    const deepSeekCompletionsReplay =
-      api === "openai-completions" &&
-      (
-        this.model.compat as
-          | { requiresReasoningContentOnAssistantMessages?: boolean }
-          | undefined
-      )?.requiresReasoningContentOnAssistantMessages === true;
-    return { api, deepSeekCompletionsReplay };
-  }
-
-  /**
-   * One persisted assistant row as the plain historical message a rebuild may
-   * keep, or `undefined` when the row has nothing a reader could see. The row's
-   * failure never travels: only the text and thinking it carried.
-   */
-  private visibleAssistantHistoryMessageFor(row: UiMessage): AgentMessage | undefined {
-    const frame = this.restoredAssistantFrame();
-    return visibleAssistantHistoryMessage({
-      row,
-      timestamp: Date.parse(row.createdAt) || Date.now(),
-      api: frame.api,
-      // The same identity the entry path writes, so a reloaded row and a live
-      // row of the same text project to the same message.
-      provider:
-        !row.providerId || row.providerId === this.provider.id
-          ? this.model.provider
-          : row.providerId,
-      model: row.modelId || this.model.id,
-      usage: usageToPi(row.usage),
-      deepSeekCompletionsReplay: frame.deepSeekCompletionsReplay,
-    });
-  }
-
-  /**
-   * Remember the visible text of a settled assistant frame provider replay
-   * drops. The anchor is the last entry the transcript holds, so the row lands
-   * where it sat: after everything already recorded, before the next row.
-   */
-  private recordVisibleAssistant(row: UiMessage): void {
-    const message = this.visibleAssistantHistoryMessageFor(row);
-    if (!message) return;
-    // Keep-last by row id: a retried attempt reuses its row, exactly like the
-    // host's own transcript dedupe.
-    this.visibleAssistantRecords.set(row.id, {
-      id: row.id,
-      afterEntryId: this.fullEntries.at(-1)?.id,
-      message,
-    });
-  }
-
-  /**
-   * Keep the `@path` text of a user message's image blocks for the rebuild.
-   * An entry with no image block records nothing, so a plain text turn leaves
-   * no state behind.
-   */
-  private recordImageReferences(
-    id: string,
-    references: readonly string[] | undefined,
-  ): void {
-    if (!id || !references?.length) return;
-    this.imageReferencesByEntryId.set(id, references);
-  }
-
   private buildToolDefinitions(): AgentTool[] {
     // With a scratch dir provisioned, file tools accept absolute paths into
     // it as a second root (D114); keep the wording in sync with host-core.
@@ -7075,7 +6865,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       retentionMode === "active_turn" && latestUser ? [latestUser] : [];
     return {
       ...preparation,
-      firstKeptEntryId: this.fullEntries.at(-1)?.id,
+      firstKeptEntryId: this.transcript.throughEntryId(),
       messagesToSummarize,
       turnPrefixMessages: [],
       isSplitTurn: false,
@@ -7295,7 +7085,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
 
   /**
    * A request hook is the last chance to include input the transcript does not
-   * hold yet. User rows pi already appended always reached `fullEntries` first
+   * hold yet. User rows pi already appended always reached the transcript first
    * through its `message_end` event; anything left here was admitted without
    * that event and must still be part of the checkpoint this boundary installs.
    * Matching is by object identity, so a row already persisted is never
@@ -7304,11 +7094,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   private absorbUnpersistedUserInput(messages: readonly AgentMessage[]): void {
     for (const message of messages) {
       if (message.role !== "user") continue;
-      if (this.fullEntries.some((entry) => entry.type === "message" && entry.message === message)) {
-        continue;
-      }
+      if (this.transcript.hasMessage(message)) continue;
       const id = this.pendingSteering.get(message)?.id ?? randomUUID();
-      this.appendLiveEntry(id, message);
+      this.transcript.appendMessage(id, message);
     }
   }
 
@@ -7815,7 +7603,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return {
       id: "context-tail-probe",
       summary: CONTEXT_RESTORE_SUMMARY_MARKER,
-      throughMessageId: this.fullEntries.at(-1)?.id ?? "",
+      throughMessageId: this.transcript.throughEntryId() ?? "",
       tokensBefore: 0,
       retainedTail: tail,
       details: {
@@ -7974,7 +7762,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       this.emitCompactionFailure(reason, undefined, failureMessage);
       return false;
     }
-    const throughMessageId = this.fullEntries.at(-1)?.id;
+    const throughMessageId = this.transcript.throughEntryId();
     if (!throughMessageId) {
       this.emitCompactionFailure(
         reason,
@@ -8246,7 +8034,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       };
     }
 
-    const throughMessageId = this.fullEntries.at(-1)?.id;
+    const throughMessageId = this.transcript.throughEntryId();
     if (!throughMessageId) {
       return {
         ok: false,
@@ -8290,7 +8078,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     budget: ContextBudget,
     preparation: ShapedPreparation,
   ): CheckpointBuild {
-    const throughMessageId = this.fullEntries.at(-1)?.id;
+    const throughMessageId = this.transcript.throughEntryId();
     if (!throughMessageId) {
       return {
         ok: false,
@@ -8640,19 +8428,19 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           } else {
             this.pendingUserMessageId = undefined;
           }
-          this.appendLiveEntry(id, event.message);
           // The `@path` an image block replaced travels with the row, so a
           // rebuild can restore the link without the bytes. A prompt's
           // references are consumed once, by its own message.
-          this.recordImageReferences(
+          this.transcript.appendMessage(
             id,
+            event.message,
             steering ? steering.imageReferences : this.pendingUserImageReferences,
           );
           if (!steering) this.pendingUserImageReferences = undefined;
           break;
         }
         if (event.message.role === "toolResult") {
-          this.appendLiveEntry(event.message.toolCallId || randomUUID(), event.message);
+          this.transcript.appendMessage(event.message.toolCallId || randomUUID(), event.message);
           break;
         }
         if (this.currentAssistant && event.message.role === "assistant") {
@@ -9008,10 +8796,20 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               this.setAgentMessages(messages.slice(0, -1));
             }
           } else if (!failed && !aborted && !emptyResponse) {
-            this.appendLiveEntry(assistantId, event.message);
+            // A complete frame is this turn's history, and the row it settled
+            // as says so.
+            if (settledAssistant) {
+              this.transcript.appendAssistant(assistantId, event.message, settledAssistant);
+            } else {
+              this.transcript.appendMessage(assistantId, event.message);
+            }
           } else {
             this.turnHadError = true;
-            if (settledAssistant) this.recordVisibleAssistant(settledAssistant);
+            // Failed, interrupted or empty: the transcript keeps the text the
+            // row showed and nothing provider replay may carry.
+            if (settledAssistant) {
+              this.transcript.appendAssistant(assistantId, event.message, settledAssistant);
+            }
           }
           if (diagnosticError) {
             this.terminateParentTurn();
@@ -9257,11 +9055,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   private keepPreflightUserMessage(incomingUserMessage: AgentMessage): void {
     const userMessageId = this.pendingUserMessageId || randomUUID();
     this.pendingUserMessageId = undefined;
-    this.appendLiveEntry(userMessageId, incomingUserMessage);
     // The pre-flight message keeps its own image references: it is real
     // context even though no provider request carried it.
-    this.recordImageReferences(
+    this.transcript.appendMessage(
       userMessageId,
+      incomingUserMessage,
       this.pendingUserImageReferences,
     );
     this.pendingUserImageReferences = undefined;
@@ -9556,8 +9354,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     this.agent.clearSteeringQueue();
     for (const [message, pending] of this.pendingSteering) {
       if (!this.agent.state.messages.includes(message)) this.setAgentMessages([...this.agent.state.messages, message]);
-      this.appendLiveEntry(pending.id, message);
-      this.recordImageReferences(pending.id, pending.imageReferences);
+      this.transcript.appendMessage(pending.id, message, pending.imageReferences);
     }
     this.pendingSteering.clear();
 

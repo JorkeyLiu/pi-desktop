@@ -63,6 +63,14 @@ export function orderSystemRows(history: readonly UiMessage[]): UiMessage[] {
   return rows;
 }
 
+/** One model-system row the journal just persisted, and where it belongs. */
+export type PersistedSystemRow = {
+  id: string;
+  message: AgentMessage;
+  /** The entry this row precedes, when one followed it; otherwise the tail. */
+  beforeEntryId?: string;
+};
+
 /** Persist provider-neutral declarations before dispatch; never persist a folded request. */
 export class SystemTranscriptJournal {
   private readonly ids = new WeakMap<AgentMessage, string>();
@@ -86,9 +94,10 @@ export class SystemTranscriptJournal {
 
   async persist(
     messages: readonly AgentMessage[],
-    entries: MessageEntry[],
+    entries: readonly MessageEntry[],
     append: (row: UiMessage) => Promise<void>,
-  ): Promise<void> {
+  ): Promise<PersistedSystemRow[]> {
+    const inserted: PersistedSystemRow[] = [];
     for (let index = 0; index < messages.length; index++) {
       const message = messages[index];
       if (message.role !== "system" || this.isPersisted(message)) continue;
@@ -118,14 +127,13 @@ export class SystemTranscriptJournal {
       this.ids.set(message, id);
       this.serializedIds.add(serializedKey);
       this.pending.delete(message);
-      const entry: MessageEntry = {
-        type: "message", id, seq: entries.length, parentId: null,
-        timestamp: message.timestamp, message,
-      };
-      const position = nextEntry ? entries.indexOf(nextEntry) : entries.length;
-      entries.splice(position, 0, entry);
-      entries.forEach((item, seq) => { item.seq = seq; item.parentId = entries[seq - 1]?.id ?? null; });
+      inserted.push({
+        id,
+        message,
+        ...(nextEntry ? { beforeEntryId: nextEntry.id } : {}),
+      });
     }
+    return inserted;
   }
 
   rememberCheckpoint(message: unknown): void {

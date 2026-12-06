@@ -5,16 +5,17 @@
  * Every row a delegate emits lands in the session transcript with
  * `parentToolCallId` (the `Task` call that spawned it) and `agentName`. Those
  * rows are written for review and never replayed into the parent's context
- * (`runtime.ts` skips them on rebuild) — but they carry everything a resumed
- * delegate needs: tool call/result pairs, thinking blocks, and the original
- * `task` on the first `Task` tool row's arguments.
+ * (`session-transcript.ts` skips them when it restores the parent transcript)
+ * — but they carry everything a resumed delegate needs: tool call/result
+ * pairs, thinking blocks, and the original `task` on the first `Task` tool
+ * row's arguments.
  *
  * A chain is the sequence of `Task` calls that share one delegate session: the
  * first call plus every `resume`. Rows are keyed by the *call*, so
  * reconstructing the chain means selecting every row whose `parentToolCallId`
  * is one of the chain's calls.
  *
- * The conversion mirrors `historyToEntries` in `runtime.ts` (failed assistant
+ * The conversion mirrors `SessionTranscript.restore` (failed assistant
  * rows stay transcript-only, tool rows attach to the assistant above them, an
  * orphan tool row gets a synthesized carrier) but is parameterized by the
  * delegate's own provider: a pinned delegation model is not the session model,

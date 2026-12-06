@@ -39,10 +39,14 @@ describe("model system journal", () => {
     await expect(journal.persist([initial, user], entries, async (row) => {
       rows.push(row); throw new Error("disk full");
     })).rejects.toMatchObject({ code: "LOCAL_REQUEST_ERROR", cause: new Error("disk full") });
-    expect(entries).toHaveLength(1);
-    await journal.persist([initial, user], entries, async (row) => { rows.push(row); });
+    const inserted = await journal.persist([initial, user], entries, async (row) => {
+      rows.push(row);
+    });
     expect(rows[0].id).toBe(rows[1].id);
-    expect(entries.map((item) => item.message.role)).toEqual(["system", "user"]);
+    expect(inserted.map((item) => item.message.role)).toEqual(["system"]);
+    // The caller's entry view is never renumbered behind its back: the row it
+    // must record is reported, and the transcript holding it decides positions.
+    expect(entries).toEqual([entry(user)]);
   });
 
   it("does not persist a cloned system event twice, but keeps the same payload at a new timestamp", async () => {
@@ -51,16 +55,17 @@ describe("model system journal", () => {
     const rows: UiMessage[] = [];
     const append = async (row: UiMessage) => { rows.push(row); };
 
-    await journal.persist([initial], entries, append);
-    await journal.persist(structuredClone([initial]), entries, append);
-    await journal.persist([{ ...initial, timestamp: initial.timestamp + 1 }], entries, append);
+    expect(await journal.persist([initial], entries, append)).toHaveLength(1);
+    expect(await journal.persist(structuredClone([initial]), entries, append)).toHaveLength(0);
+    expect(
+      await journal.persist([{ ...initial, timestamp: initial.timestamp + 1 }], entries, append),
+    ).toHaveLength(1);
 
     expect(rows).toHaveLength(2);
     expect(rows.map((row) => readSystemMessage(row.modelSystem?.messageJson))).toEqual([
       initial,
       { ...initial, timestamp: initial.timestamp + 1 },
     ]);
-    expect(entries).toHaveLength(2);
   });
 
   it("collapses exact duplicate system rows during replay without dropping distinct events", () => {

@@ -649,23 +649,35 @@ describe("message flow keeps the visible history provider replay drops", () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     // The default history stays in place; the retried row is new.
     const runtime = createRuntime({ host });
-    (runtime as any).recordVisibleAssistant({
+    // The attempt settles as a failure first: one row, recorded as the text it
+    // showed. A retry reuses that row id, so the full answer replaces the
+    // failure in the position it already held instead of being added twice.
+    const failedRow = {
       id: "retried-row",
       role: "assistant",
       content: "half an answer",
       createdAt: "2026-07-28T00:00:00Z",
       status: "error",
       isError: true,
-    } as UiMessage);
-    (runtime as any).appendLiveEntry("retried-row", {
-      role: "assistant",
-      content: [{ type: "text", text: "the whole answer" }],
-      api: "openai-completions",
-      provider: provider.id,
-      model: provider.modelId,
-      stopReason: "stop",
-      timestamp: 2,
-    } as unknown as AgentMessage);
+    } as UiMessage;
+    (runtime as any).transcript.appendAssistant(
+      "retried-row",
+      { role: "assistant", content: [], timestamp: 1 } as unknown as AgentMessage,
+      failedRow,
+    );
+    (runtime as any).transcript.appendAssistant(
+      "retried-row",
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "the whole answer" }],
+        api: "openai-completions",
+        provider: provider.id,
+        model: provider.modelId,
+        stopReason: "stop",
+        timestamp: 2,
+      } as unknown as AgentMessage,
+      { ...failedRow, content: "the whole answer", status: "complete", isError: false },
+    );
 
     try {
       expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);

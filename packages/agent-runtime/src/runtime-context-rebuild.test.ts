@@ -14,6 +14,7 @@ import {
   type UiMessage,
 } from "@pi-desktop/shared";
 import { DesktopAgentRuntime } from "./runtime.js";
+import type { MessageEntry } from "./pi-runtime-types.js";
 import type { PluginToolDef, RuntimeProviderConfig } from "./runtime.js";
 import { admitTaskFlowRebuild } from "./sidecar-rebuild-admission.js";
 import { buildSessionContext } from "./session-context.js";
@@ -26,6 +27,11 @@ import {
 } from "./task-flow-projection.js";
 import { TASK_FLOW_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
 import { replayRetainedTail } from "./compaction-tail.js";
+
+/** The runtime's ordered provider-safe transcript view. */
+function transcriptEntries(runtime: DesktopAgentRuntime): MessageEntry[] {
+  return (runtime as any).transcript.entries();
+}
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -388,7 +394,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const runtime = createRuntime({ host });
 
     expect(await runtime.rebuildContext()).toBe(true);
-    (runtime as any).appendLiveEntry("after-rebuild", {
+    (runtime as any).transcript.appendMessage("after-rebuild", {
       role: "user",
       content: [{ type: "text", text: "new work after the rebuild" }],
       timestamp: 9_000,
@@ -679,7 +685,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(second).toEqual(first);
     expect(savingOf(first!)).toBeGreaterThan(0);
 
-    (runtime as any).appendLiveEntry("later-user", {
+    (runtime as any).transcript.appendMessage("later-user", {
       role: "user",
       content: [{ type: "text", text: "new work after the rebuild" }],
       timestamp: 9_000,
@@ -768,7 +774,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     // A real assistant reported after the boundary is a real anchor again: the
     // rewrite's own history is still content-priced, and this request's provider
     // number is what the next budget is built from.
-    (runtime as any).appendLiveEntry("after-provider", {
+    (runtime as any).transcript.appendMessage("after-provider", {
       role: "assistant",
       api: "openai-completions",
       provider: "local",
@@ -936,7 +942,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     ]);
 
     // Everything after the boundary is the normal, full conversation.
-    (runtime as any).appendLiveEntry("later-user", {
+    (runtime as any).transcript.appendMessage("later-user", {
       role: "user",
       content: [
         { type: "text", text: "see the new screenshot" },
@@ -1062,7 +1068,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
   it("keeps a bare image block behind the omission marker when no reference was recorded", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });
-    (runtime as any).appendLiveEntry("bare-image", {
+    (runtime as any).transcript.appendMessage("bare-image", {
       role: "user",
       content: [{ type: "image", data: "BAREIMAGE", mimeType: "image/png" }],
       timestamp: 5_000,
@@ -1080,6 +1086,107 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       { type: "text", text: TASK_FLOW_IMAGE_OMISSION_MARKER },
     ]);
     await runtime.dispose();
+  });
+
+  it("keeps the reference a repeated row only learned after it was admitted", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host, history: [] });
+    const prompt: AgentMessage = {
+      role: "user",
+      content: [
+        { type: "text", text: "swap " },
+        { type: "image", data: "LATEIMAGEBYTES", mimeType: "image/png" },
+        { type: "text", text: " for red" },
+      ],
+      timestamp: 5_000,
+    } as AgentMessage;
+    // The row is admitted first (the request hook's absorb path, which knows an
+    // id but no attachments), then the same row arrives again with the `@path`
+    // its image block replaced (the steering retain path). One row id, one
+    // message: the later append may only fill in what the record lacked.
+    (runtime as any).transcript.appendMessage("late-image", prompt);
+    (runtime as any).transcript.appendMessage("late-image", prompt, [
+      "@/scratch/late.png",
+    ]);
+
+    try {
+      expect(transcriptEntries(runtime)).toHaveLength(1);
+      // The recorded message is the one first admitted, not a replacement.
+      expect(transcriptEntries(runtime)[0]!.message).toBe(prompt);
+
+      expect(await runtime.rebuildContext()).toBe(true);
+      const messages = (runtime as any).liveSessionContext()
+        .messages as AgentMessage[];
+      expect(JSON.stringify(messages)).not.toContain("LATEIMAGEBYTES");
+      expect(
+        (
+          messages.find((message) =>
+            JSON.stringify(message).includes("for red"),
+          ) as { content?: unknown[] }
+        ).content,
+      ).toEqual([
+        { type: "text", text: "swap " },
+        { type: "text", text: "@/scratch/late.png" },
+        { type: "text", text: " for red" },
+      ]);
+      expect(
+        JSON.stringify(messages).split("@/scratch/late.png").length - 1,
+      ).toBe(1);
+
+      // The same row read back from its persisted form — the reference a
+      // reload derives from the attachment — projects to the same content.
+      const reloadedHost = { call: vi.fn().mockResolvedValue(undefined) };
+      const reloaded = createRuntime({
+        host: reloadedHost,
+        history: [
+          {
+            id: "late-image",
+            role: "user",
+            content: "swap  for red",
+            createdAt: "1970-01-01T00:00:05Z",
+            status: "complete",
+            attachments: [
+              {
+                kind: "image",
+                name: "late.png",
+                ref: "attachments/late",
+                mimeType: "image/png",
+                inlinePath: "@/scratch/late.png",
+                data: "LATEIMAGEBYTES",
+              },
+            ],
+          },
+        ],
+      });
+      try {
+        expect(await reloaded.rebuildContext()).toBe(true);
+        const reloadedMessages = (reloaded as any).liveSessionContext()
+          .messages as AgentMessage[];
+        expect(
+          (
+            reloadedMessages.find((message) =>
+              JSON.stringify(message).includes("for red"),
+            ) as { content?: unknown[] }
+          ).content,
+        ).toEqual([
+          { type: "text", text: "swap  for red" },
+          { type: "text", text: "@/scratch/late.png" },
+        ]);
+
+        // The message-flow rebuild reads the same window and therefore the same
+        // recorded reference, so neither mode can lose the path.
+        expect(await reloaded.requestTaskFlowRebuild("message_flow")).toBe(true);
+        const messageFlowTail = JSON.stringify(
+          appendedCheckpoints(reloadedHost)[0]!.retainedTail,
+        );
+        expect(messageFlowTail).not.toContain("LATEIMAGEBYTES");
+        expect(messageFlowTail.split("@/scratch/late.png").length - 1).toBe(1);
+      } finally {
+        await reloaded.dispose();
+      }
+    } finally {
+      await runtime.dispose();
+    }
   });
 
   it("does not repeat a path the message's own text already retains", async () => {
@@ -1620,7 +1727,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       // steering echo), so the checkpoint may anchor on it. Capture the exact
       // pre-request entry set: the request hook must not append a synthetic
       // user row to raw truth, and must not anchor past a row it just wrote.
-      const entriesBeforeRequest = (runtime as any).fullEntries.map(
+      const entriesBeforeRequest = transcriptEntries(runtime).map(
         (entry: { id: string }) => entry.id,
       );
       await agent.continue();

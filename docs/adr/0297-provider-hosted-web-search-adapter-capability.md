@@ -75,7 +75,7 @@ Two upstream facts forced the design:
    (`status/rounds[]` for activity rows; `replay[]` for the adapter's raw
    content parts, stripped of streaming scratch). Persistence is an additive
    `hostedSearch` transcript block (`ui_to_record` / `record_to_ui`) — no SQL
-   migration. `historyToEntries` restores `replay` after thinking and before
+   migration. The transcript restore keeps `replay` after thinking and before
    text so convertMessages can ground later turns after a restart. Transcripts
    written without `replay` still render; they just cannot ground. The
    wire-slimming functions (`streamingMessageIdentity`, `applyMessageUpdate`)

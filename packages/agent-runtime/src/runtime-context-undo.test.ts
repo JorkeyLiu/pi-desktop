@@ -313,7 +313,7 @@ describe("DesktopAgentRuntime context undo", () => {
     const runtime = createRuntime({ host });
 
     expect(await runtime.rebuildContext()).toBe(true);
-    (runtime as any).appendLiveEntry(
+    (runtime as any).transcript.appendMessage(
       "after-rebuild",
       userMessage("after-rebuild", "message sent after the rebuild"),
     );
@@ -426,7 +426,7 @@ describe("DesktopAgentRuntime context undo", () => {
     });
 
     expect(await runtime.rebuildContext()).toBe(true);
-    (runtime as any).appendLiveEntry(
+    (runtime as any).transcript.appendMessage(
       "since-rebuild",
       userMessage("since-rebuild", "raw since the rebuild"),
     );
@@ -802,7 +802,7 @@ describe("DesktopAgentRuntime context undo", () => {
 
     // A real assistant reported after the boundary is a real anchor for the
     // view in force: undo's "before" is the current request, not its own guess.
-    (runtime as any).appendLiveEntry("after-provider", {
+    (runtime as any).transcript.appendMessage("after-provider", {
       role: "assistant",
       api: "openai-completions",
       provider: "local",
