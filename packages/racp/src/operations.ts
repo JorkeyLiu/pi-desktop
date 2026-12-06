@@ -38,6 +38,15 @@ export type OperationHandler = (context: OperationContext, params: Record<string
 
 const SessionIdParams = Type.Object({ sessionId: Type.String({ minLength: 1 }) });
 const TurnIdParams = Type.Object({ turnId: Type.String({ minLength: 1 }) });
+/**
+ * A rebuild names the projection its checkpoint installs. An absent mode keeps
+ * the Host's durable `task_flow` default; a mode this Host cannot build is
+ * refused as invalid input instead of being silently downgraded.
+ */
+const RebuildContextParams = Type.Object({
+  sessionId: Type.String({ minLength: 1 }),
+  mode: Type.Optional(Type.Union([Type.Literal("task_flow"), Type.Literal("message_flow")])),
+});
 const AttachParams = Type.Object({
   sessionId: Type.String({ minLength: 1 }),
   role: Type.Optional(Type.Union([Type.Literal("viewer"), Type.Literal("controller"), Type.Literal("approver"), Type.Literal("owner")])),
@@ -364,10 +373,10 @@ export function createOperations(): Map<RacpOperation, OperationHandler> {
     return context.operations.sessions.compact(input.sessionId);
   });
   handlers.set("session/rebuildContext", async (context, params) => {
-    const input = check(SessionIdParams, params);
+    const input = check(RebuildContextParams, params);
     const rebuild = context.operations.sessions.rebuildContext;
     if (!rebuild) throw new RacpError("CAPABILITY_UNAVAILABLE", "task-context rebuild is not offered by this Host");
-    return rebuild.call(context.operations.sessions, input.sessionId);
+    return rebuild.call(context.operations.sessions, input.sessionId, input.mode);
   });
   handlers.set("session/undoContextRebuild", async (context, params) => {
     const input = check(SessionIdParams, params);

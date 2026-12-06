@@ -1,6 +1,8 @@
 import type { AppSettings, UiMessage } from "@pi-desktop/shared";
+import { selectTurnResponseIndexes } from "@pi-desktop/shared";
 import type { AssistantTurnEntry, AssistantTurnPart } from "./assistant-turns";
 import { activityItemHasIssue } from "./activity-summary";
+import { turnPartShape } from "./transcript-summary";
 
 type ThinkingDisplayMode = NonNullable<AppSettings["thinkingDisplayMode"]>;
 
@@ -69,19 +71,24 @@ export function shouldGroupTurnProcess(mode: ThinkingDisplayMode): boolean {
 }
 
 /**
- * Only a trailing assistant text can be the answer: text followed by tools is
- * progress. The stream carries no final-answer marker, so a live trailing text
- * remains visible until a later activity establishes that it was intermediate.
- * Errors remain outside the disclosure even when more activity follows them.
+ * The turn's reply group and its work group, by the shared split rule.
+ *
+ * Only a trailing text can be the answer: text followed by tools is progress,
+ * and the stream carries no final-answer marker, so a live trailing text stays
+ * visible until a later activity establishes that it was intermediate. Errors
+ * remain outside the disclosure even when more activity follows them. The
+ * rule itself lives in the shared package so the transcript summary, this
+ * projection, and the rebuild's message-flow projection cannot drift apart.
  */
 export function projectTurnProcess(entry: AssistantTurnEntry) {
-  const last = entry.parts.at(-1);
-  const answer =
-    last?.kind === "message" && last.message.content.trim() ? last : undefined;
+  const responseIndexes = new Set(
+    selectTurnResponseIndexes(entry.parts.map(turnPartShape)),
+  );
   const process: AssistantTurnPart[] = [];
   const responses: Extract<AssistantTurnPart, { kind: "message" }>[] = [];
-  for (const part of entry.parts) {
-    if (part.kind === "message" && (part === answer || part.message.error)) {
+  for (let index = 0; index < entry.parts.length; index += 1) {
+    const part = entry.parts[index]!;
+    if (part.kind === "message" && responseIndexes.has(index)) {
       responses.push(part);
     } else {
       process.push(part);

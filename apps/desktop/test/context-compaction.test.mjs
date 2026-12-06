@@ -443,15 +443,26 @@ test("task-context rebuild is queued on every transport and never mistaken for a
   assert.match(rebuild, /resolveAgentRuntimeLaunch/);
   assert.match(rebuild, /setProjectInstructionRoot/);
   // Only an uncertain transport deadline reconciles, and only against a
-  // task-flow checkpoint: admission is not installation.
+  // rebuild checkpoint of the requested projection: admission is not
+  // installation, and another mode's record proves nothing.
   assert.match(rebuild, /if \(!isRpcTimeoutError\(error\)\) throw error;/);
-  assert.match(rebuild, /taskFlowCheckpointId\(detail\.session\)/);
-  assert.match(rebuild, /taskFlowCheckpointId\(settled\.session\)/);
+  assert.match(rebuild, /const mode = req\.mode \?\? DEFAULT_CONTEXT_REBUILD_MODE/);
+  assert.match(rebuild, /taskFlowCheckpointId\(detail\.session, mode\)/);
+  assert.match(rebuild, /taskFlowCheckpointId\(settled\.session, mode\)/);
+  assert.match(rebuild, /rebuildMode: mode/);
   assert.match(rebuild, /landed === null \|\| landed === startedWith/);
   assert.match(taskFlowCheckpoint, /TASK_FLOW_STRATEGY = "task_flow"/);
-  // The same queued semantics exist on the Host runtime path.
-  assert.match(runtimeService, /async rebuildContext\(sessionId: string\)/);
+  // The checkpoint's projection is read through the shared normalizer, so an
+  // absent or unknown recorded mode cannot be promoted into another one.
+  assert.match(taskFlowCheckpoint, /mode: ContextRebuildMode = DEFAULT_CONTEXT_REBUILD_MODE/);
+  assert.match(taskFlowCheckpoint, /contextRebuildMode\(checkpoint\.details\) === mode/);
+  assert.match(runtimeService, /DEFAULT_CONTEXT_REBUILD_MODE/);
+  // The same queued semantics exist on the Host runtime path, which forwards
+  // the requested mode and reconciles against that mode's checkpoint.
+  assert.match(runtimeService, /async rebuildContext\(\s*sessionId: string,\s*mode: ContextRebuildMode = DEFAULT_CONTEXT_REBUILD_MODE,?\s*\)/);
   assert.match(runtimeService, /sidecar\.call<\{ accepted\?: boolean \}>\("agent\.rebuildContext"/);
+  assert.match(runtimeService, /taskFlowCheckpointId\(detail\.session, mode\)/);
+  assert.match(runtimeService, /taskFlowCheckpointId\(settled\.session, mode\)/);
   assert.doesNotMatch(
     runtimeService.slice(
       runtimeService.indexOf("async rebuildContext("),

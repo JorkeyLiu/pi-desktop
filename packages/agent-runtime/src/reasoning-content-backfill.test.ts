@@ -170,7 +170,7 @@ describe("reasoning_content backfill for non-catalogue DeepSeek models", () => {
   });
 
   it("restores thinking without a live signature when history rebuild stamps reasoning_content", () => {
-    // #296 — historyToEntries must set thinkingSignature so this path is used
+    // #296 — the transcript restore must set thinkingSignature so this path is used
     const reasoning = assistantParams([
       user("summary"),
       assistant([

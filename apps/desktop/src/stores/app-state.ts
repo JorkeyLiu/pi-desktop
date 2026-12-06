@@ -43,7 +43,10 @@ import type {
 } from "../lib/sidebar-preferences";
 import type { PermissionQueues } from "../lib/pending-permissions";
 import type { AskQueues } from "../lib/pending-asks";
-import type { ContextRebuildPendingMap } from "../lib/context-rebuild";
+import type {
+  ContextRebuildMode,
+  ContextRebuildPendingMap,
+} from "../lib/context-rebuild";
 import type {
   QueuedPromptDirection,
   QueuedPrompts,
@@ -306,8 +309,18 @@ export type AppState = {
   refreshQueuedPrompts: (sessionId: string) => Promise<void>;
   applyQueueChanged: (event: AgentQueueChangedEvent) => void;
   compactContext: () => Promise<void>;
-  /** Ask the runtime to rebuild this session's context from the task flow. */
-  rebuildContext: () => Promise<void>;
+  /**
+   * Ask the runtime to rebuild this session's context from its own task flow.
+   *
+   * The optional session is the one whose context is rebuilt (the active one
+   * when omitted), and the optional mode is the projection asked for —
+   * `task_flow` when the caller states none, which is what `/rebuild` and the
+   * palette entry send. Both modes install the same checkpoint family.
+   */
+  rebuildContext: (
+    sessionId?: string,
+    mode?: ContextRebuildMode,
+  ) => Promise<void>;
   /**
    * Undo the context rebuild in force, restoring the context it replaced.
    * Queued like the rebuild: the inverse lands at the runtime's next safe

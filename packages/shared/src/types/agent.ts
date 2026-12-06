@@ -1,7 +1,7 @@
 /** Shared public types grouped by the owning application domain. */
 import type { AppError } from "../errors.js";
 import type { PlanExecution, PlanningStateEvent } from "./plans.js";
-import type { ContextCompactionFallback, ContextCompactionMark, ContextCompactionReason, ContextCompactionStrategy } from "./sessions.js";
+import type { ContextCompactionFallback, ContextCompactionMark, ContextCompactionReason, ContextCompactionStrategy, ContextRebuildMode } from "./sessions.js";
 import type { AgentStatus } from "./sessions.js";
 import type { MessageUsage, ToolTokenUsage, UiMessage, VoiceOrigin } from "./messages.js";
 import type { PermissionDecision, Risk } from "./permissions.js";
@@ -170,9 +170,13 @@ export type AgentCompactResponse = {
  * that the request was accepted and queued: the rebuild runs at the next safe
  * turn boundary, or immediately when the session is idle, and reports through
  * `compaction_start` / `compaction_end` with `strategy: "task_flow"`.
+ *
+ * `mode` selects the projection. Omitted means `task_flow`, so every caller
+ * written before the mode existed keeps the behavior it requested.
  */
 export type AgentRebuildContextRequest = {
   sessionId: string;
+  mode?: ContextRebuildMode;
 };
 
 export type AgentRebuildContextResponse = {

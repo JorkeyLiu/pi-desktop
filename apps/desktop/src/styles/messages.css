@@ -1466,6 +1466,45 @@
   font-weight: var(--font-weight-medium);
 }
 
+/* The projection choice sits directly above the two actions and belongs to the
+   same control cluster: one compact segmented pair with a one-line hint that
+   says what the selected mode keeps. It adds no hairline of its own — the
+   footer's divider still separates the figures from these controls — and it is
+   one row tall, so the popover keeps all of its controls inside its height. */
+.context-inspector-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.settings-segment.context-inspector-mode-segment {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.settings-segment-item.context-inspector-mode-item {
+  padding: 2px 8px;
+  font-size: var(--text-xs);
+  line-height: var(--leading-tight);
+  white-space: nowrap;
+}
+
+/* The hint takes the rest of the row and truncates with an ellipsis instead of
+   pushing the pair or the panel wider. */
+.context-inspector-mode-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-top: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ds-text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-tight);
+}
+
 /* Both context actions sit in one footer under the statistics, behind a hairline
    that separates "figures" from "controls". The two buttons share one row and
    one width: rebuild is the gentle primary, undo the secondary, so neither

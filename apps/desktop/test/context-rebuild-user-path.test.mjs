@@ -27,9 +27,10 @@ import { flushSync } from "react-dom";
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 import { catalogs, flattenCatalog } from "@pi-desktop/i18n";
-import { contextCompactionMark, formatCompactTokenCount, IPC } from "@pi-desktop/shared";
+import { contextCompactionMark, contextRebuildMode, formatCompactTokenCount, IPC } from "@pi-desktop/shared";
 import "../../apps/desktop/src/styles/tokens.css";
 import "../../apps/desktop/src/styles/base.css";
+import "../../apps/desktop/src/styles/providers.css";
 import "../../apps/desktop/src/styles/messages.css";
 import "../../apps/desktop/src/styles/ui-kit.css";
 import { ContextUsageInspector } from "../../apps/desktop/src/components/ContextUsageInspector";
@@ -127,6 +128,10 @@ const taskFlowMark = (id, generation, overrides) => Object.assign({
   id: id, throughMessageId: "m3", generation: generation, summaryTokens: 0,
   summarized: false, strategy: "task_flow", taskFlow: stats(), contextUsage: rebuiltMetric,
 }, overrides || {});
+// The same checkpoint family, recorded with the projection it installed. A
+// message-flow rebuild is one rebuild: one line, one undo, one chain.
+const messageFlowMark = (id, generation, overrides) =>
+  Object.assign(taskFlowMark(id, generation, overrides), { rebuildMode: "message_flow" });
 const summaryMark = (id, generation, summaryTokens) => ({
   id: id, throughMessageId: "m3", generation: generation,
   summaryTokens: summaryTokens, summarized: true, strategy: "summary",
@@ -154,6 +159,52 @@ const undoBtn = () => document.querySelector(".context-inspector-undo-action");
 const statusLine = () => document.querySelector(".context-inspector-actions-status");
 const rebuildRows = () => Array.from(document.querySelectorAll(".transcript-rebuild-row"));
 const compactionRows = () => Array.from(document.querySelectorAll(".transcript-compaction-row"));
+// The projection choice above the two actions. One shared segmented control
+// names what a rebuild keeps: both options are the same request with a
+// different mode, so the row states whichever one the panel currently offers.
+const modeRow = () => document.querySelector(".context-inspector-mode");
+const modeSegment = () => document.querySelector(".context-inspector-mode-segment");
+const modeItems = () => Array.from(document.querySelectorAll(".context-inspector-mode-item"));
+const modeHint = () => document.querySelector(".context-inspector-mode-hint");
+const selectedMode = () => (modeRow() ? modeRow().getAttribute("data-rebuild-mode") : "missing");
+function modeItemLabel(mode) {
+  return i18n.t(mode === "message_flow" ? "chat.contextRebuildModeMessageFlow" : "chat.contextRebuildModeTaskFlow");
+}
+function modeItem(mode) {
+  const label = modeItemLabel(mode);
+  return modeItems().find((item) => item.textContent === label);
+}
+function modeHintText(mode) {
+  return i18n.t(mode === "message_flow" ? "chat.contextRebuildModeMessageFlowHint" : "chat.contextRebuildModeTaskFlowHint");
+}
+// Everything the choice must say: which mode is offered, that both options are
+// named and translated, that exactly one is checked, that the hint explains the
+// offered mode, and that the rebuild itself is titled by it.
+function expectMode(mode) {
+  check(modeRow(), "the rebuild mode choice must be present");
+  check(selectedMode() === mode, "the panel must offer " + mode + ", saw " + selectedMode());
+  check(modeSegment(), "the mode choice must be one shared segmented control");
+  check(modeSegment().getAttribute("role") === "radiogroup", "the mode choice must be a radio group");
+  check(modeSegment().getAttribute("aria-label") === i18n.t("chat.contextRebuildModeLabel"),
+    "the mode group must be labelled: " + modeSegment().getAttribute("aria-label"));
+  const items = modeItems();
+  check(items.length === 2, "two modes expected, saw " + items.length);
+  check(items[0].textContent === modeItemLabel("task_flow"), "the task-flow option must be translated: " + items[0].textContent);
+  check(items[1].textContent === modeItemLabel("message_flow"), "the message-flow option must be translated: " + items[1].textContent);
+  check(items.every((item) => item.getAttribute("role") === "radio"), "both options must be radios");
+  check(items.filter((item) => item.getAttribute("aria-checked") === "true").length === 1,
+    "exactly one mode must be checked");
+  check(modeItem(mode) && modeItem(mode).getAttribute("aria-checked") === "true",
+    "the offered mode must be the checked one: " + mode);
+  check(modeHint(), "the choice must explain itself");
+  check(modeHint().textContent === modeHintText(mode), "the hint must describe the offered mode: " + modeHint().textContent);
+  const expectedTitle = i18n.t(mode === "message_flow"
+    ? "chat.contextRebuildActionTitleMessageFlow"
+    : "chat.contextRebuildActionTitle");
+  check(rebuildBtn().getAttribute("title") === expectedTitle, "the rebuild title must follow the mode: " + rebuildBtn().getAttribute("title"));
+  check(rebuildBtn().getAttribute("aria-label") === expectedTitle, "the rebuild aria must follow the mode");
+  return modeHint().textContent;
+}
 const state = () => (footer() ? footer().getAttribute("data-rebuild-state") : "missing");
 // The inspector is mounted with a fixed 128k window, so the estimate figures
 // below are the numbers the shared estimator derives from that window.
@@ -323,6 +374,14 @@ async function seed(locale) {
   check(rebuildBtn().textContent === i18n.t("chat.contextRebuildAction"), "rebuild label must be localized");
   check(undoBtn().textContent === i18n.t("chat.contextUndoAction"), "undo label must be localized");
   check(rebuildBtn().getAttribute("title") === i18n.t("chat.contextRebuildActionTitle"), "rebuild title must be localized");
+  // The projection choice sits with the two actions and states the default:
+  // the panel has no setting, so an installed chain with no mode means the
+  // original task-flow rebuild.
+  check(modeRow(), "the rebuild mode choice must be present for a local session");
+  const taskFlowHintText = expectMode("task_flow");
+  check(taskFlowHintText === i18n.t("chat.contextRebuildModeTaskFlowHint"),
+    "the default hint must describe the task flow: " + taskFlowHintText);
+  check(modeItems().every((item) => item.disabled === false), "both modes must be selectable while idle");
   // Nothing to undo before a rebuild: the control explains itself instead of
   // disappearing.
   check(undoBtn().disabled, "undo must start disabled");
@@ -353,7 +412,24 @@ async function seed(locale) {
     "both controls must stay inside the panel");
   check(popover.scrollWidth <= popover.clientWidth + 1, "footer must not overflow the panel");
   check(state() === "idle", "idle state expected, saw " + state());
-  return { label: rebuildBtn().textContent, undo: undoBtn().textContent, width: Math.round(rebuildRect.width) };
+  // The choice lives inside the panel as one compact row: the pair sized to its
+  // own labels, the hint taking the rest of the row, and neither pushing the
+  // popover wider or taller.
+  const modeRect = modeRow().getBoundingClientRect();
+  const modeItemRects = modeItems().map((item) => item.getBoundingClientRect());
+  check(modeRect.left >= popRect.left - 1 && modeRect.right <= popRect.right + 1,
+    "the mode choice must stay inside the panel");
+  check(modeRow().scrollWidth <= modeRow().clientWidth + 1,
+    "the mode choice must not overflow its row: " + modeRow().scrollWidth + " / " + modeRow().clientWidth);
+  check(modeItemRects.length === 2, "two mode options expected, saw " + modeItemRects.length);
+  check(modeItemRects.every((rect) => rect.width > 0 && rect.height > 0), "both modes must be laid out");
+  check(modeItemRects[0].right <= modeItemRects[1].left, "the two modes must not overlap");
+  check(modeSegment().getBoundingClientRect().right <= popRect.right + 1, "the mode pair must stay inside the panel");
+  check(modeRect.height <= 30, "the mode choice must stay one compact row: " + Math.round(modeRect.height));
+  check(modeHint().getBoundingClientRect().height <= 24,
+    "the hint must stay one line: " + Math.round(modeHint().getBoundingClientRect().height));
+  check(modeHint().getBoundingClientRect().right <= popRect.right + 1, "the hint must stay inside the panel");
+  return { label: rebuildBtn().textContent, undo: undoBtn().textContent, width: Math.round(rebuildRect.width), mode: selectedMode(), modeHeight: Math.round(modeRect.height) };
 }
 
 const probe = {
@@ -432,9 +508,24 @@ const probe = {
       const undoRect = undoBtn().getBoundingClientRect();
       check(undoRect.width >= 90 && undoRect.height >= 24,
         "the undo control must be laid out at a usable size: " + undoRect.width + "x" + undoRect.height);
+      const popover = document.querySelector(".context-inspector-popover");
+      const popRect = popover.getBoundingClientRect();
+      const rebuildRect = rebuildBtn().getBoundingClientRect();
       const hit = document.elementFromPoint(undoRect.left + undoRect.width / 2,
         undoRect.top + undoRect.height / 2);
-      check(hit && undoBtn().contains(hit), "the undo control must be visible where it is laid out");
+      check(hit && undoBtn().contains(hit),
+        "the undo control must be visible where it is laid out: undo "
+        + JSON.stringify({ top: Math.round(undoRect.top), bottom: Math.round(undoRect.bottom) })
+        + " hit " + (hit ? hit.className || hit.tagName : "none")
+        + " panel " + JSON.stringify({ top: Math.round(popRect.top), bottom: Math.round(popRect.bottom), height: Math.round(popRect.height) })
+        + " content " + popover.scrollHeight + " box " + popover.clientHeight
+        + " scrollTop " + popover.scrollTop + " viewport " + window.innerHeight);
+      // Both actions must sit inside the visible box too, not merely inside its
+      // scrolled content: a panel may scroll its figures, never its controls.
+      check(rebuildRect.bottom <= popRect.bottom + 1 && undoRect.bottom <= popRect.bottom + 1,
+        "the actions must fit the visible panel: actions " + Math.round(rebuildRect.bottom)
+        + "/" + Math.round(undoRect.bottom) + " panel " + Math.round(popRect.bottom)
+        + " content " + popover.scrollHeight + " box " + popover.clientHeight);
     }
     return expectStaticMarker(28);
   },
@@ -697,6 +788,10 @@ const probe = {
     check(rebuildBtn().disabled, "a pi-native session must disable the rebuild");
     check(undoBtn().disabled, "a pi-native session must disable undo");
     expectStatus("contextRebuild.unsupported");
+    // The choice belongs to a rebuild that this projection cannot offer, so it
+    // is visible and locked rather than absent.
+    check(modeRow(), "the mode choice stays visible for a read-only projection");
+    check(modeItems().every((item) => item.disabled), "a pi-native session must lock both modes");
     const before = rebuildCalls().length + undoCalls().length;
     toasts.length = 0;
     await useAppStore.getState().rebuildContext();
@@ -719,6 +814,7 @@ const probe = {
     check(rebuildBtn().disabled, "an empty transcript disables the rebuild");
     check(undoBtn().disabled, "an empty transcript has nothing to undo");
     expectStatus("contextRebuild.nothingToRebuild");
+    check(modeItems().every((item) => item.disabled), "an empty transcript locks both modes");
     const before = rebuildCalls().length + undoCalls().length;
     toasts.length = 0;
     await useAppStore.getState().rebuildContext();
@@ -940,6 +1036,19 @@ const probe = {
     check(rebuildRect.right <= undoRect.left, "the controls must not overlap");
     check(statusLine().getBoundingClientRect().right <= popRect.right + 1, "the status line must stay inside the panel");
     check(undoBtn().disabled === false, "availability follows the chain, not the width");
+    // The choice is compact enough for the same narrow popover: one row, the
+    // pair inside the panel, and a hint that truncates instead of pushing the
+    // panel wider.
+    const modeRect = modeRow().getBoundingClientRect();
+    const modeItemRects = modeItems().map((item) => item.getBoundingClientRect());
+    check(modeRect.left >= popRect.left - 1 && modeRect.right <= popRect.right + 1,
+      "the mode choice must stay inside the narrow panel");
+    check(modeRow().scrollWidth <= modeRow().clientWidth + 1,
+      "the mode row must not scroll sideways when narrow: " + modeRow().scrollWidth + " / " + modeRow().clientWidth);
+    check(modeItemRects.every((rect) => rect.width > 0 && rect.height > 0), "both modes must be laid out when narrow");
+    check(modeItemRects[0].right <= modeItemRects[1].left, "the modes must not overlap when narrow");
+    check(modeRect.height <= 30, "the mode choice must stay one row when narrow: " + Math.round(modeRect.height));
+    check(modeHint().getBoundingClientRect().right <= popRect.right + 1, "the hint must stay inside the narrow panel");
     return { width: Math.round(popRect.width), viewport: window.innerWidth,
       buttons: [Math.round(rebuildRect.width), Math.round(undoRect.width)] };
   },
@@ -1011,15 +1120,293 @@ const probe = {
       viewport: [window.innerWidth, window.innerHeight],
     };
   },
+  // One panel, both projections, one chain. The choice travels with the queued
+  // request, the checkpoint that lands decides the row wording, and changing
+  // the mode never opens a second checkpoint chain or a second undo.
+  async modeFlow() {
+    const sessionId = "s-mode";
+    useAppStore.setState({
+      activeSessionId: sessionId,
+      sessions: [session(sessionId)],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: {},
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    toasts.length = 0;
+    renderTranscript();
+    mountInspector();
+    const requestBase = rebuildCalls().length;
+    const undoBase = undoCalls().length;
+    // A chain with no rebuild starts on the default projection.
+    expectMode("task_flow");
+    // Choosing is panel state only: nothing reaches the host.
+    await click(modeItem("message_flow"));
+    expectMode("message_flow");
+    check(rebuildCalls().length === requestBase, "choosing a mode must not reach the host");
+    check(rebuildBtn().disabled === false, "the chosen mode keeps the rebuild available");
+    // The queued request names the chosen projection.
+    await click(rebuildBtn());
+    const request = rebuildCalls()[rebuildCalls().length - 1].payload;
+    check(request.sessionId === sessionId, "the request must name the session");
+    check(request.mode === "message_flow", "the request must carry the chosen mode: " + JSON.stringify(request));
+    const queued = useAppStore.getState().pendingContextRebuilds[sessionId];
+    check(queued.phase === "queued", "the pending record must be queued");
+    check(queued.mode === "message_flow", "the queued record must keep the requested mode: " + JSON.stringify(queued));
+    expectBothDisabled("a message-flow rebuild is queued");
+    expectStatus("chat.contextRebuildQueued");
+    // The choice is locked while the request is in flight, and the panel states
+    // what is waiting rather than what the installed chain recorded.
+    check(modeItems().every((item) => item.disabled), "the mode choice must lock while a rebuild is queued");
+    expectMode("message_flow");
+    send(sessionId, { type: "compaction_start", reason: "manual", strategy: "task_flow" });
+    await settle();
+    check(useAppStore.getState().pendingContextRebuilds[sessionId].mode === "message_flow",
+      "the applying record must keep the requested mode");
+    check(modeItems().every((item) => item.disabled), "the mode choice must lock while a rebuild is applying");
+    expectMode("message_flow");
+    // The event's own checkpoint names the projection that landed.
+    send(sessionId, { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
+      mark: messageFlowMark("cp-m1", 1), willRetry: false });
+    await settle();
+    renderTranscript();
+    check(useAppStore.getState().sessionCompactions[sessionId].length === 1,
+      "one rebuild is one checkpoint, saw " + useAppStore.getState().sessionCompactions[sessionId].length);
+    check(rebuildRows().length === 1, "one rebuild line expected, saw " + rebuildRows().length);
+    check(rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp-m1", "the line must be the applied checkpoint");
+    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "message_flow", "the line must name the message flow");
+    const flowLabel = rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent;
+    check(flowLabel === i18n.t("chat.contextRebuildMessageFlowSavings", { percent: 28 }),
+      "the message-flow line must read its own copy: " + flowLabel);
+    check(undoBtn().disabled === false, "the message-flow rebuild is undoable");
+    expectMode("message_flow");
+    check(modeItems().every((item) => !item.disabled), "the mode choice reopens once the rebuild settled");
+    // Switching is the same rebuild: one line moves, no second checkpoint, no
+    // second undo.
+    await click(modeItem("task_flow"));
+    expectMode("task_flow");
+    await click(rebuildBtn());
+    const switched = rebuildCalls()[rebuildCalls().length - 1].payload;
+    check(switched.mode === "task_flow", "the switched request must carry the task flow: " + JSON.stringify(switched));
+    send(sessionId, { type: "compaction_start", reason: "manual", strategy: "task_flow" });
+    send(sessionId, { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
+      mark: taskFlowMark("cp-m2", 2), willRetry: false });
+    await settle();
+    renderTranscript();
+    // The durable chain records each rebuild, as it always has; what must not
+    // double is the user-visible rebuild: one line, one undo.
+    check(useAppStore.getState().sessionCompactions[sessionId].length === 2,
+      "each rebuild records one checkpoint, saw " + useAppStore.getState().sessionCompactions[sessionId].length);
+    check(rebuildRows().length === 1, "one line however many rebuilds, saw " + rebuildRows().length);
+    check(rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp-m2", "the line must be the newest rebuild");
+    const taskLabel = rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent;
+    check(taskLabel === i18n.t("chat.contextRebuildSavings", { percent: 28 }),
+      "task-flow copy must stay unchanged: " + taskLabel);
+    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "task_flow", "the line follows the checkpoint that landed");
+    expectMode("task_flow");
+    // One undo ends it, whichever mode installed it.
+    await click(undoBtn());
+    check(undoCalls().length === undoBase + 1, "one undo request expected, saw " + (undoCalls().length - undoBase));
+    check(useAppStore.getState().pendingContextRebuilds[sessionId].operation === "undo", "the pending record must name the undo");
+    check(useAppStore.getState().pendingContextRebuilds[sessionId].mode === undefined, "an undo carries no mode");
+    check(modeItems().every((item) => item.disabled), "the mode choice locks while the undo is queued");
+    send(sessionId, { type: "compaction_start", reason: "manual", strategy: "context_restore" });
+    send(sessionId, { type: "compaction_end", reason: "manual", ok: true, strategy: "context_restore",
+      mark: restoreMark("cp-m3", 3, "cp-m2"), willRetry: false });
+    await settle();
+    renderTranscript();
+    check(rebuildRows().length === 0, "undo must remove the line");
+    check(compactionRows().length === 0, "the inverse record must never render a compaction row");
+    check(useAppStore.getState().sessionCompactions[sessionId].length === 3,
+      "two rebuilds and one inverse, saw " + useAppStore.getState().sessionCompactions[sessionId].length);
+    expectMode("task_flow");
+    return { request: request, switched: switched, rows: rebuildRows().length,
+      chain: useAppStore.getState().sessionCompactions[sessionId].length, label: flowLabel };
+  },
+  // A reopened panel starts on the projection the newest installed checkpoint
+  // recorded, with no global setting involved, and a durable record that
+  // recorded none still reads as the original rebuild.
+  async persistedMode() {
+    const record = {
+      id: "cp-persist", throughMessageId: "m3", summary: "Message flow checkpoint rebuilt", retainedTail: [],
+      details: { strategy: "task_flow", generation: 4, taskFlow: stats(), rebuildMode: "message_flow", contextUsage: rebuiltMetric },
+      providerId: "p", modelId: "m", createdAt: at,
+    };
+    const restored = contextCompactionMark(record);
+    check(restored.rebuildMode === "message_flow", "a durable record must restore its projection: " + JSON.stringify(restored));
+    check(contextRebuildMode(restored) === "message_flow", "the mapped mark must read as the message flow");
+    const legacy = contextCompactionMark(Object.assign({}, record, {
+      id: "cp-legacy",
+      details: { strategy: "task_flow", generation: 5, taskFlow: stats(), contextUsage: rebuiltMetric },
+    }));
+    // A record written before the choice existed carries no field of its own;
+    // the contract still reads it as the default rebuild, never as a newer
+    // projection.
+    check(legacy.rebuildMode === "task_flow", "a legacy record must read as the default rebuild: " + JSON.stringify(legacy));
+    check(contextRebuildMode(legacy) === "task_flow", "an absent projection reads as the default rebuild");
+    const sessionId = "s-persist";
+    useAppStore.setState({
+      activeSessionId: sessionId,
+      sessions: [session(sessionId)],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { [sessionId]: [summaryMark("cp-base", 3, 90), restored] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    renderTranscript();
+    mountInspector();
+    check(rebuildRows().length === 1, "a persisted rebuild must render its line");
+    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "message_flow", "the line must name the persisted projection");
+    const label = rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent;
+    check(label === i18n.t("chat.contextRebuildMessageFlowSavings", { percent: 28 }),
+      "the reopened line must read the persisted projection: " + label);
+    expectMode("message_flow");
+    check(undoBtn().disabled === false, "a persisted rebuild stays undoable");
+    // Closing and reopening derives the mode from the chain again: no choice is
+    // remembered, so only the persisted projection can put the panel back on
+    // the message flow.
+    flushSync(function () { document.querySelector(".context-inspector-trigger").click(); });
+    check(!document.querySelector(".context-inspector-popover"), "the panel must close");
+    mountInspector();
+    renderTranscript();
+    expectMode("message_flow");
+    check(undoBtn().disabled === false, "reopening must keep the persisted rebuild");
+    return { mode: selectedMode(), label: label };
+  },
+  // The palette and the slash command take no choice: they send exactly the
+  // request this feature has always sent, whatever the panel shows.
+  async legacyMode() {
+    const sessionId = "s1";
+    useAppStore.setState({
+      activeSessionId: sessionId,
+      sessions: [session(sessionId)],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { s1: [summaryMark("cp0", 1, 90)] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    renderTranscript();
+    mountInspector();
+    // The panel is on the message flow, and the command still asks for the
+    // original rebuild: a command that names no mode sends no mode.
+    await click(modeItem("message_flow"));
+    check(selectedMode() === "message_flow", "the panel must offer the message flow before the command runs");
+    const before = rebuildCalls().length;
+    toasts.length = 0;
+    await runPaletteCommand("builtin.agent.rebuildContext");
+    check(rebuildCalls().length === before + 1, "the command must reach the host");
+    const request = rebuildCalls()[rebuildCalls().length - 1].payload;
+    check(request.sessionId === sessionId, "the command must name the active session");
+    check(request.mode === "task_flow", "a command without a choice must send the default rebuild: " + JSON.stringify(request));
+    const queued = useAppStore.getState().pendingContextRebuilds[sessionId];
+    check(queued.mode === "task_flow", "the queued record must keep the default rebuild: " + JSON.stringify(queued));
+    check(lastToast().message === i18n.t("contextRebuild.queued"), "queued toast expected");
+    send(sessionId, { type: "compaction_start", reason: "manual", strategy: "task_flow" });
+    send(sessionId, { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
+      mark: taskFlowMark("cp-legacy-palette", 2), willRetry: false });
+    await settle();
+    renderTranscript();
+    check(rebuildRows().length === 1, "the command's rebuild must install its line");
+    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "task_flow", "the command's line must be the default projection");
+    return { request: request, mode: selectedMode() };
+  },
+  // The screenshot scene: an installed message-flow checkpoint with the panel
+  // open, in the locale under test. The row and the panel rectangle travel back
+  // to the runner, which captures exactly those regions.
+  async modeScene(locale, sessionId) {
+    await i18n.changeLanguage(locale);
+    await settle();
+    const persisted = contextCompactionMark({
+      id: "cp-shot-flow", throughMessageId: "m3", summary: "Message flow checkpoint rebuilt", retainedTail: [],
+      details: { strategy: "task_flow", generation: 3, taskFlow: stats(), rebuildMode: "message_flow", contextUsage: rebuiltMetric },
+      providerId: "p", modelId: "m", createdAt: at,
+    });
+    useAppStore.setState({
+      activeSessionId: sessionId,
+      sessions: [session(sessionId)],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { [sessionId]: [summaryMark("cp-shot-base", 2, 90), persisted] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    commandRoot.style.display = "";
+    document.scrollingElement.scrollTop = 0;
+    renderTranscript();
+    mountInspector();
+    await settle();
+    // The visible copy, not the key: both locales name the modes in the reader's
+    // own language.
+    const expectedTaskFlow = locale === "zh-CN" ? "任务流" : "Task flow";
+    const expectedMessageFlow = locale === "zh-CN" ? "消息流" : "Message flow";
+    check(modeItems()[0].textContent === expectedTaskFlow, "the task-flow option must be localized: " + modeItems()[0].textContent);
+    check(modeItems()[1].textContent === expectedMessageFlow, "the message-flow option must be localized: " + modeItems()[1].textContent);
+    const hint = expectMode("message_flow");
+    check(rebuildRows().length === 1, "the scene holds one message-flow line");
+    const label = rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent;
+    check(label === i18n.t("chat.contextRebuildMessageFlowSavings", { percent: 28 }),
+      "the scene's line must read the message-flow copy: " + label);
+    const popover = document.querySelector(".context-inspector-popover");
+    // The open panel is fully painted before the region is measured.
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const style = getComputedStyle(popover);
+      if (style.visibility === "visible" && style.opacity === "1") break;
+      await frame();
+    }
+    check(getComputedStyle(popover).opacity === "1", "the panel must be fully open before capture");
+    return { locale: locale, hint: hint, label: label,
+      panel: clipRect(popover, 6),
+      viewport: [window.innerWidth, window.innerHeight] };
+  },
+  // The transcript line alone, in the locale under test: the panel's own root is
+  // hidden so the row sits at the top of the page and is measured whole.
+  async modeRowScene(locale, sessionId) {
+    await i18n.changeLanguage(locale);
+    await settle();
+    const persisted = contextCompactionMark({
+      id: "cp-shot-row", throughMessageId: "m3", summary: "Message flow checkpoint rebuilt", retainedTail: [],
+      details: { strategy: "task_flow", generation: 3, taskFlow: stats(), rebuildMode: "message_flow", contextUsage: rebuiltMetric },
+      providerId: "p", modelId: "m", createdAt: at,
+    });
+    useAppStore.setState({
+      activeSessionId: sessionId,
+      sessions: [session(sessionId)],
+      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
+      sessionCompactions: { [sessionId]: [summaryMark("cp-shot-base", 2, 90), persisted] },
+      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+    });
+    commandRoot.style.display = "none";
+    document.scrollingElement.scrollTop = 0;
+    renderTranscript();
+    await settle();
+    check(rebuildRows().length === 1, "the row scene holds one message-flow line");
+    const label = rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent;
+    check(label === i18n.t("chat.contextRebuildMessageFlowSavings", { percent: 28 }),
+      "the row scene must read the message-flow copy: " + label);
+    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "message_flow", "the row scene must name the message flow");
+    const rect = rebuildRows()[0].getBoundingClientRect();
+    check(rect.top >= 0 && rect.bottom <= window.innerHeight,
+      "the row scene must keep the line inside the viewport: " + JSON.stringify(rect));
+    return { locale: locale, label: label, rect: clipRect(rebuildRows()[0], 10) };
+  },
 };
 function compressLabel() {
   return i18n.t("commands.undoRebuildContext");
+}
+// The viewport rectangle a screenshot may clip to: padding around the node,
+// clamped to the window so a capture never asks for a region off the page.
+function clipRect(node, pad) {
+  check(node, "screenshot target missing");
+  const rect = node.getBoundingClientRect();
+  check(rect.width > 0 && rect.height > 0, "screenshot target must occupy layout");
+  const left = Math.max(0, Math.floor(rect.left) - pad);
+  const top = Math.max(0, Math.floor(rect.top) - pad);
+  const right = Math.min(window.innerWidth, Math.ceil(rect.right) + pad);
+  const bottom = Math.min(window.innerHeight, Math.ceil(rect.bottom) + pad);
+  check(right > left && bottom > top,
+    "screenshot target must be inside the viewport: " + JSON.stringify(rect));
+  return { x: left, y: top, width: right - left, height: bottom - top };
 }
 window.probe = probe;
 window.__shotReady = true;
 `;
 
-test("context rebuild user path: both controls, undo lifecycle, single rebuild line, failure, compaction, command, keyboard, narrow", {
+test("context rebuild user path: both controls, undo lifecycle, single rebuild line, projection choice, failure, compaction, command, keyboard, narrow", {
   skip: process.platform === "linux" && !process.env.DISPLAY ? "Electron requires a display" : false,
   timeout: 180_000,
 }, async () => {
@@ -1206,6 +1593,28 @@ app.whenReady().then(async () => {
     await capture(win, "compacted");
     results.failedCompact = await run("window.probe.failedCompactState()");
     await capture(win, "compact-failed");
+    // The projection choice: a chosen mode travels with the request, the
+    // checkpoint that lands decides the row wording, a command that names no
+    // mode sends the default, and a reopened panel starts on the persisted
+    // projection.
+    results.modeFlow = await run("window.probe.modeFlow()");
+    results.persistedMode = await run("window.probe.persistedMode()");
+    results.legacyMode = await run("window.probe.legacyMode()");
+    // The choice and the line it installed, clipped to each region in both
+    // languages so the captured copy is the localized one.
+    const modeShots = {};
+    for (const locale of ["zh-CN", "en"]) {
+      const scene = await run("window.probe.modeScene(" + JSON.stringify(locale) + ", " + JSON.stringify("s-shot-panel-" + locale) + ")");
+      results["mode:" + locale] = scene;
+      results["mode:" + locale + ":panel"] = await captureClip(win, locale + "-mode-panel", scene.panel);
+      const rowScene = await run("window.probe.modeRowScene(" + JSON.stringify(locale) + ", " + JSON.stringify("s-shot-row-" + locale) + ")");
+      results["mode:" + locale + ":row"] = await captureClip(win, locale + "-mode-row", rowScene.rect);
+      modeShots[locale] = {
+        panel: path.join(shotDir, "context-rebuild-" + locale + "-mode-panel.png"),
+        row: path.join(shotDir, "context-rebuild-" + locale + "-mode-row.png"),
+      };
+    }
+    console.log("REBUILD_MODE_SHOTS " + JSON.stringify(modeShots));
     if (consoleErrors.length) throw new Error("renderer console errors: " + JSON.stringify(consoleErrors));
     console.log("REBUILD_PROBE " + JSON.stringify({ passed: true, consoleErrors: consoleErrors.length, results: results }));
     app.exit(0);
@@ -1239,11 +1648,22 @@ app.whenReady().then(async () => {
     assert.equal(report.passed, true);
     const metrics = {};
     for (const locale of ["zh-CN", "en"]) {
+      const scene = report.results["mode:" + locale];
+      assert.ok(scene, "mode screenshot scene missing for " + locale);
       metrics[locale] = {
         idle: report.results[locale].find((step) => step.step === "idle").value,
+        mode: {
+          hint: scene.hint,
+          label: scene.label,
+          panel: join(shots, "context-rebuild-" + locale + "-mode-panel.png"),
+          row: join(shots, "context-rebuild-" + locale + "-mode-row.png"),
+        },
       };
     }
     metrics.narrow = report.results.narrow;
+    metrics.modeFlow = report.results.modeFlow;
+    metrics.persistedMode = report.results.persistedMode;
+    metrics.legacyMode = report.results.legacyMode;
     console.log("REBUILD_METRICS " + JSON.stringify(metrics));
   } finally {
     await rm(temp, { recursive: true, force: true });

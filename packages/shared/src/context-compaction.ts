@@ -3,6 +3,7 @@ import type {
   ContextCompactionMark,
   ContextCompactionRecord,
   ContextCompactionStrategy,
+  ContextRebuildMode,
   TaskFlowStats,
   ContextUsageEstimate,
 } from "./types.js";
@@ -56,6 +57,35 @@ export function contextCompactionStrategy(
     value === "context_restore"
     ? value
     : "summary";
+}
+
+/**
+ * The projection a rebuild request or checkpoint means when it names none.
+ *
+ * A request that omits the mode asked for the original rebuild, and a
+ * checkpoint persisted before the mode existed was written by it. Both read
+ * as `task_flow`, so old requests, old records, and an older host keep their
+ * exact behavior.
+ */
+export const DEFAULT_CONTEXT_REBUILD_MODE: ContextRebuildMode = "task_flow";
+
+/** Whether a value from untrusted input is a known rebuild projection. */
+export function isContextRebuildMode(
+  value: unknown,
+): value is ContextRebuildMode {
+  return value === "task_flow" || value === "message_flow";
+}
+
+/**
+ * Which projection a rebuild checkpoint installed, read from the opaque
+ * `details` the host persists verbatim. Every record that recorded nothing,
+ * or recorded a value this build does not know, reads as the default mode
+ * instead of guessing that a newer projection produced it.
+ */
+export function contextRebuildMode(details: unknown): ContextRebuildMode {
+  const value = (details as { rebuildMode?: unknown } | null | undefined)
+    ?.rebuildMode;
+  return isContextRebuildMode(value) ? value : DEFAULT_CONTEXT_REBUILD_MODE;
 }
 
 /** Whether the checkpoint's summary came from the model. */
@@ -139,6 +169,8 @@ export function contextCompactionMark(
   const fallback = checkpointFallback(record.details);
   const strategy = contextCompactionStrategy(record.details);
   const taskFlow = strategy === "task_flow" ? taskFlowStats(record.details) : undefined;
+  const rebuildMode =
+    strategy === "task_flow" ? contextRebuildMode(record.details) : undefined;
   const undoOf = strategy === "context_restore" ? checkpointUndoOf(record.details) : undefined;
   const contextUsage = contextUsageEstimate(record.details);
   return {
@@ -149,6 +181,7 @@ export function contextCompactionMark(
     summarized: checkpointSummarized(record.details),
     strategy,
     ...(taskFlow ? { taskFlow } : {}),
+    ...(rebuildMode ? { rebuildMode } : {}),
     ...(undoOf ? { undoOf } : {}),
     ...(contextUsage ? { contextUsage } : {}),
     ...(fallback ? { fallback } : {}),

@@ -76,8 +76,17 @@ export const DELEGATION_TOOL_NAMES = [
   "TaskStop",
 ] as const;
 
+/** The skill-loading tool; a successful pair is kept verbatim. */
+export const SKILL_TOOL_NAME = "Skill";
+
+/** The user-question tool; its real question and answer stay a pair. */
+export const ASKTOOL_TOOL_NAME = "asktool";
+
 /** Tool names that keep their real call/result pair verbatim when successful. */
-export const PRESERVED_PAIR_TOOL_NAMES = ["Skill", "asktool"] as const;
+export const PRESERVED_PAIR_TOOL_NAMES = [
+  SKILL_TOOL_NAME,
+  ASKTOOL_TOOL_NAME,
+] as const;
 
 /** The checklist tool; only its latest successful commit survives. */
 export const TODO_TOOL_NAME = "TodoWrite";
@@ -98,14 +107,14 @@ export const TASK_FLOW_IMAGE_OMISSION_MARKER =
   "[historical image omitted: the rebuilt context keeps no original image bytes]";
 
 /** Assistant stop reasons pi drops from the rebuilt model context (D446). */
-const DROPPED_STOP_REASONS = new Set(["error", "aborted", "deferred"]);
+export const DROPPED_STOP_REASONS = new Set(["error", "aborted", "deferred"]);
 
 const DELEGATION_SET: ReadonlySet<string> = new Set(DELEGATION_TOOL_NAMES);
 const PRESERVED_PAIR_SET: ReadonlySet<string> = new Set(
   PRESERVED_PAIR_TOOL_NAMES,
 );
 
-type ProjectedCall = {
+export type ProjectedCall = {
   id: string;
   name: string;
   arguments: unknown;
@@ -129,13 +138,13 @@ function boundedText(text: string): BoundedText {
 }
 
 /** Content blocks of one message, whatever shape its role uses. */
-function contentBlocks(message: AgentMessage): unknown[] {
+export function contentBlocks(message: AgentMessage): unknown[] {
   const content: unknown = (message as { content?: unknown }).content;
   return Array.isArray(content) ? content : [];
 }
 
 /** One assistant tool call, or `undefined` when the block is malformed. */
-function projectedCall(block: unknown): ProjectedCall | undefined {
+export function projectedCall(block: unknown): ProjectedCall | undefined {
   if (!isRecord(block) || block.type !== "toolCall") return undefined;
   const { id, name, arguments: args } = block;
   if (typeof id !== "string" || typeof name !== "string") return undefined;
@@ -143,7 +152,7 @@ function projectedCall(block: unknown): ProjectedCall | undefined {
 }
 
 /** A non-empty text block, or `undefined` when it carries nothing. */
-function keptTextBlock(
+export function keptTextBlock(
   value: unknown,
 ): { type: "text"; text: string } | undefined {
   if (!isRecord(value) || value.type !== "text") return undefined;
@@ -337,7 +346,7 @@ function isImageBlock(value: unknown): boolean {
  * recorded for any of its blocks, instead of disappearing from the
  * conversation or inventing a path.
  */
-function projectedUserContent(
+export function projectedUserContent(
   content: unknown,
   references: readonly string[] | undefined,
 ): string | unknown[] | undefined {
@@ -377,7 +386,7 @@ function projectedUserContent(
  * image-only result keeps one deterministic marker line so the provider still
  * receives a non-empty result for the call it answers.
  */
-function projectedToolResult(message: AgentMessage): AgentMessage {
+export function projectedToolResult(message: AgentMessage): AgentMessage {
   const content: unknown = (message as { content?: unknown }).content;
   if (!Array.isArray(content)) return message;
   const kept = content.filter((block) => !isImageBlock(block));
@@ -560,7 +569,7 @@ export function projectTaskFlow(
           });
           preservedResultIds.add(call.id);
           keptCalls += 1;
-          if (call.name === "Skill") stats.skillCalls += 1;
+          if (call.name === SKILL_TOOL_NAME) stats.skillCalls += 1;
           else stats.askToolCalls += 1;
           continue;
         }

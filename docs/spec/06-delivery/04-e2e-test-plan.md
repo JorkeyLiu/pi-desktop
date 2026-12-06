@@ -12708,6 +12708,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | Quality (loop context ownership) | E2E-RUNTIME-loop-context-ownership |
 | G — Plugin host lifecycle (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
 | C / E / F / Security / Quality — Task-flow context rebuild and undo rebuild | E2E-REBUILD-task-flow-user-path |
+| C / E / F / Quality — Message-flow context rebuild mode | E2E-REBUILD-message-flow-user-path |
 | C / F / Quality — windowed checkpoint visibility after rebuild | E2E-REBUILD-switch-session-after-rebuild |
 | Quality (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
 
@@ -21758,6 +21759,139 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   the rendered label logic.
 - **Historical record:** the PASS records above predate this revision and are
   retained unchanged.
+
+### E2E-REBUILD-message-flow-user-path
+
+- **Preconditions:** Built Desktop, Host, and sidecar from the working tree,
+  isolated temporary HOME/data/profile and a temporary project, and a local SSE
+  model fixture. No real provider, paid API, user desktop instance, or network
+  egress is used. The fixture session holds, in one transcript, several user
+  turns with their assistant answers, one turn that ended in a recorded error,
+  one aborted turn that kept partial text, a turn whose intermediate process
+  narration precedes its answer, an ordinary tool call with its result, one
+  completed subagent `Task` instruction with its report, a successful `Skill`
+  load, a successful `asktool` question, several `TodoWrite` writes, one earlier
+  ordinary compaction checkpoint, and two user messages that carried images
+  with a recorded `@path`.
+- **Steps:**
+  1. Seed the session, let the earlier compaction install its marker, then run
+     `/rebuild` from the composer while idle through the rendered control.
+  2. Switch the context inspector's shared mode control to `Message flow`,
+     request a rebuild from the action footer, and read the rendered row.
+  3. Rebuild again in `Message flow`, then switch the control back to
+     `Task flow` and rebuild; check which mode segment the one rebuild row
+     shows and that it moved rather than stacked.
+  4. Request Undo rebuild from the action footer, then try a second undo before
+     any new rebuild.
+  5. Let one actual compaction succeed after a `Message flow` rebuild and
+     inspect the row and undo availability.
+  6. Quit and relaunch with the same isolated profile and data, inspect the
+     restored rebuild row, its recorded mode, and the footer state, and note
+     that the renderer-local mode control starts at the default again because
+     nothing persists it; then continue the session.
+  7. From a controller bound to a Host that offers the rebuild hooks, send
+     `session/rebuildContext` with an explicit `mode`, with no `mode`, and with
+     an unknown mode.
+  8. Read the durable checkpoint records, every request the fixture received,
+     and the rendered transcript rows.
+- **Expected:** `/rebuild` and every caller that omits `mode` request
+  `task_flow`, so the first and fourth rebuilds behave exactly as the default
+  mode described above, and the composer exposes no mode argument. Each
+  rebuild appends one checkpoint whose `details.strategy` is `task_flow` and
+  whose `taskFlow` counts match the projection; a `Message flow` checkpoint
+  records `details.rebuildMode: "message_flow"` and its `compaction_end` mark
+  carries the same `rebuildMode`, while a `Task flow` checkpoint records
+  `"task_flow"` or leaves the optional field absent, which a legacy read treats
+  as `task_flow`. No `summary`, `fresh_window`, or `context_restore` checkpoint
+  carries `rebuildMode`, no summary request is issued for any rebuild, and the
+  fixture receives no model request from a rebuild. The request after a
+  `Message flow` rebuild carries the latest actual compaction prefix plus every
+  raw row recorded after its boundary, then exactly one fixed boundary notice
+  that names the message-flow projection, then the projection: every original
+  user text verbatim, one reply message per assistant turn carrying that turn's
+  answer text including the recorded error and partial text, and no reasoning,
+  process narration, historical generic tool or delegation receipt, `TodoWrite`
+  payload, or `Skill` payload. The successful `asktool` question and answer stay
+  as their complete pair, the system journal's declaration and tool activation
+  survive, no provider-invalid empty message, unmatched tool result, or
+  call-without-result appears, and image content is omitted with the `@path`
+  the message recorded put back where the image block sat, or behind one fixed
+  omission marker when no reference was recorded. Rows after the boundary are
+  the unmodified raw transcript. The rounded percentage compares that
+  complete-view boundary before figure with the candidate projection at the
+  same boundary, never with the projection already installed. Switching mode
+  reprojects the raw baseline, never the earlier projection, and replaces the
+  same one rebuild row in place rather than adding a second; the row's mode
+  segment names the projection, and in `zh-CN` the `Message flow` marker reads
+  `上下文已重建 · 消息流 · 精简约 {{percent}}%`, while the `Task flow` copy is
+  unchanged.
+  Undo clears whichever mode is in force, leaves no rebuild row, and a second
+  undo stays unavailable until a new rebuild; a successful actual compaction
+  invalidates the rebuild and the mode it recorded, while a failed or cancelled
+  one leaves both untouched. The remote `session/rebuildContext` accepts the
+  optional `mode`, records it on the installed checkpoint (its reply reports
+  admission only), defaults an absent mode to `task_flow`, and refuses an
+  unknown value as `INVALID_ARGUMENT` without installing anything; on a Host
+  whose operations object omits the hooks it stays `CAPABILITY_UNAVAILABLE`.
+  No second checkpoint strategy, undo
+  stack, persisted preference, slash argument, or schema version exists, and
+  `/compact`, automatic threshold compaction, and `new_context` behave exactly
+  as they did before this change.
+- **Specs linked:** `03-runtime/02-agent-runtime.md` §5.1a/§5.1b,
+  `03-runtime/01-ipc-protocol.md` §5.4a/§5.4b,
+  `03-runtime/19-remote-agent-control-protocol.md` §6.2,
+  `03-runtime/04-data-storage.md` §2, `04-ux/04-builtin-commands.md` §3/§6/§7,
+  `04-ux/08-component-spec.md` §8.4a and the context inspector, ADR 0344.
+- **Acceptance criterion:** C — Conversation & stream; E — Tools & permissions;
+  F — Persistence; Quality
+- **Status:** PASS for the executed scope — see the run record below. Error and
+  partial-answer rendering, the image `@path` rule, and the RACP mode argument
+  with its invalid-mode refusal rest on the focused runtime and host contract
+  suites, not on this runner; the Expected section above stays the acceptance
+  definition, and `verify:ui:*` was not authorized for this revision.
+
+### E2E-REBUILD-message-flow-user-path — run record
+
+- **Tested source:** branch `jorkey/feature/message-flow-rebuild`, base and HEAD
+  `fa9a183f542eb66b0bff0ec182622cabf4c4db1f` plus that task's uncommitted
+  working-tree changes. The run did not use `origin/main` as its baseline.
+- **Commands:** `pnpm build:js` — PASS, all bundles. `node
+  scripts/e2e-messageflow-rebuild.mjs` — PASS, every phase. `node
+  scripts/e2e-electron-boot.mjs` — PASS for native visibility. The existing
+  `scripts/e2e-taskflow-rebuild.mjs` and `scripts/e2e-taskflow-undo.mjs`
+  runners stayed PASS for the default `task_flow` mode.
+- **Environment:** Electron 43.6.0 from a scratch binary, the prebuilt main
+  host, node 24.12 on darwin-arm64, isolated data, profile, and project
+  directories, and a loopback fake provider. No paid API, real provider, or
+  user data was used.
+- **Result:** PASS for the executed scope:
+  - `/rebuild` with no mode installs the default `task_flow` projection;
+  - the inspector's `Message flow` rebuild installs the message-flow
+    projection, whose next actual provider request kept the `asktool`
+    call/result pair as its only tool pair and carried no historical tool
+    receipt;
+  - the only delegation identifier in that request was the runtime's live
+    resumable-task entry, which is runtime-owned state rather than a retained
+    historical receipt;
+  - closing and reopening, and quitting and relaunching, kept the installed
+    rebuild and its recorded mode;
+  - switching back to `Task flow` restored the task-flow view on the same
+    single row instead of adding one;
+  - undo removed the marker, and a second undo was refused;
+  - a real `/compact` removed the rebuild row, its undo availability, and its
+    recorded mode.
+- **Native visibility:** `node scripts/e2e-electron-boot.mjs` reported
+  `showEvents=0` and `focusEvents=0` across startup, activation, and a second
+  instance, with the native window reporting `visible=false` and
+  `focused=false`.
+- **Covered elsewhere:** error and partial-answer rendering, the image `@path`
+  rule, and the RACP mode argument with its invalid-mode refusal are proven by
+  the focused runtime and host contract suites, not by this runner.
+- **Accepted UI note:** the inspector's selected mode is renderer-local UI
+  state, not rebuild metadata. It is never written to a checkpoint and survives
+  a compaction for that reason; a relaunch starts it at the default because
+  nothing persists it, so this record reads the checkpoint's `rebuildMode` and
+  the row rather than the control's selection.
 
 ### E2E-REBUILD-switch-session-after-rebuild
 

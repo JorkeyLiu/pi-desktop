@@ -313,7 +313,11 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
   const cdp = createCdp(port);
   let child = null;
   let output = "";
+  /** The exact child environment this driver spawned, for the hidden policy. */
+  let childEnv = null;
   const exceptions = [];
+  /** Hidden-window evidence gathered at each launch, printed by the runner. */
+  const hiddenEvidence = {};
 
   async function launch() {
     const env = e2eEnv({
@@ -332,6 +336,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     });
     delete env.ELECTRON_RUN_AS_NODE;
     output = "";
+    childEnv = env;
     child = spawn(
       tree.electronBinary,
       [
@@ -350,6 +355,11 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
       120_000,
       `desktop shell ready (output: ${output.slice(-600)})`,
     );
+    // Every scenario in this harness drives a window the OS never showed and
+    // never focused. The launcher policy (`e2eEnv`) and the renderer's own
+    // visibility state are both read here, so a suite cannot silently depend on
+    // a user's visible desktop.
+    hiddenEvidence.startup = await assertHiddenWindow("desktop startup");
   }
 
   async function stop() {
@@ -369,6 +379,49 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
   async function evaluate(expression) {
     if (!cdp.current) throw new Error("desktop is not running");
     return cdp.current.evaluate(expression);
+  }
+
+  /**
+   * The renderer's own state, plus the launch policy that gates native reveal.
+   *
+   * Measured, not self-proving: this driver deliberately disables Chromium
+   * renderer backgrounding (`--disable-backgrounding-occluded-windows`,
+   * `--disable-renderer-backgrounding`) so timers and CDP keeps working in a
+   * window the OS never showed. The consequence is that the renderer reports
+   * `visibilityState: "visible"` even though no native window is on screen:
+   * only an actual native hide/minimize flips it (`scripts/e2e-window-controls.mjs`
+   * observes that transition). Native `isVisible()`/`isFocused()` proof lives in
+   * the production visibility fixture (`scripts/e2e-electron-boot.mjs`,
+   * `BOOT_PROBE.windowVisibility`: show/focus event counters plus native
+   * snapshots at startup, activate and second-instance).
+   */
+  async function windowVisibility() {
+    const observed = await evaluate(`(() => ({
+      visibilityState: document.visibilityState,
+      documentHidden: document.hidden === true,
+      hasFocus: document.hasFocus() === true,
+    }))()`);
+    return {
+      ...observed,
+      automation: childEnv?.PI_E2E ?? null,
+      shown: childEnv?.PI_E2E_SHOW === "1",
+    };
+  }
+
+  /**
+   * Assert the two hidden-window facts this driver can prove: the child
+   * environment left the production reveal path gated (`PI_E2E=1`, no
+   * `PI_E2E_SHOW` — exactly the input to `shouldRevealMainWindow`), and the
+   * renderer never held keyboard focus. `visibilityState`/`document.hidden` are
+   * recorded as measured evidence only; see `windowVisibility` for why they
+   * cannot assert native hiddenness in this driver.
+   */
+  async function assertHiddenWindow(label) {
+    const state = await windowVisibility();
+    assert.equal(state.automation, "1", `${label}: the launcher marked this run automated (PI_E2E=1)`);
+    assert.equal(state.shown, false, `${label}: no launcher opt-in showed the window (PI_E2E_SHOW is absent)`);
+    assert.equal(state.hasFocus, false, `${label}: the renderer never held keyboard focus`);
+    return state;
   }
 
   /** Invoke one renderer-facing IPC channel through the real preload envelope. */
@@ -453,8 +506,14 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
               ? {
                   id: event.mark.id,
                   strategy: event.mark.strategy || null,
+                  // The projection rides in the mark: a message_flow checkpoint
+                  // and a task_flow one share the same strategy family, so the
+                  // mode is the only field that tells them apart.
+                  rebuildMode: event.mark.rebuildMode || null,
                   throughMessageId: event.mark.throughMessageId || null,
                   taskFlow: event.mark.taskFlow || null,
+                  contextUsage: event.mark.contextUsage || null,
+                  generation: event.mark.generation ?? null,
                 }
               : null,
             error: event.error || null,
@@ -508,6 +567,122 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     await pressEnter();
   }
 
+  const inspectorTrigger = ".context-inspector-trigger";
+
+  /** Open the context usage inspector through its real trigger. */
+  async function openContextInspector() {
+    await waitFor(
+      () => evaluate(`Boolean(document.querySelector(${JSON.stringify(inspectorTrigger)}))`),
+      30_000,
+      "context usage inspector rendered",
+    );
+    await evaluate(`(() => {
+      const inspector = document.querySelector(".context-inspector");
+      if (inspector?.getAttribute("data-open") !== "true") {
+        document.querySelector(${JSON.stringify(inspectorTrigger)})?.click();
+      }
+    })()`);
+    await waitFor(
+      () =>
+        evaluate(
+          `document.querySelector(".context-inspector")?.getAttribute("data-open") === "true" && Boolean(document.querySelector(".context-inspector-mode"))`,
+        ),
+      15_000,
+      "context usage inspector open",
+    );
+  }
+
+  /** Close the inspector the same way a user does, so a reopen is observable. */
+  async function closeContextInspector() {
+    await evaluate(`(() => {
+      if (document.querySelector(".context-inspector")?.getAttribute("data-open") === "true") {
+        document.querySelector(${JSON.stringify(inspectorTrigger)})?.click();
+      }
+    })()`);
+    await waitFor(
+      () => evaluate(`document.querySelector(".context-inspector")?.getAttribute("data-open") !== "true"`),
+      15_000,
+      "context usage inspector closed",
+    );
+  }
+
+  /**
+   * The rebuild-mode control as the user sees it: the panel's selected mode,
+   * which option each radio reports, and whether the actions are available.
+   * Options are positional (task flow first, message flow second), so the read
+   * never depends on the rendered label's language.
+   */
+  async function contextModePanel() {
+    return evaluate(`(() => {
+      const wrapper = document.querySelector(".context-inspector-mode");
+      const items = Array.from(wrapper?.querySelectorAll(".settings-segment-item") ?? []);
+      const rebuild = document.querySelector(".context-inspector-rebuild-action");
+      const undo = document.querySelector(".context-inspector-undo-action");
+      return {
+        open: document.querySelector(".context-inspector")?.getAttribute("data-open") ?? null,
+        mode: wrapper?.getAttribute("data-rebuild-mode") ?? null,
+        // SegmentedControl renders aria-pressed for an unroled group and
+        // aria-checked only for an explicit radio/tab role, so accept either.
+        checked: items.map(
+          (node) =>
+            node.getAttribute("aria-checked") === "true" ||
+            node.getAttribute("aria-pressed") === "true",
+        ),
+        hint: wrapper?.querySelector(".context-inspector-mode-hint")?.textContent?.trim() ?? null,
+        rebuildDisabled: rebuild?.disabled === true,
+        rebuildTitle: rebuild?.getAttribute("title") ?? null,
+        undoDisabled: undo?.disabled === true,
+        status: document.querySelector(".context-inspector-actions-status")?.textContent?.trim() ?? null,
+      };
+    })()`);
+  }
+
+  /** Choose a projection in the open panel, then confirm the panel reports it. */
+  async function selectContextRebuildMode(mode) {
+    const index = mode === "message_flow" ? 1 : 0;
+    await evaluate(`(() => {
+      const items = document.querySelectorAll(".context-inspector-mode .settings-segment-item");
+      if (items.length !== 2) throw new Error("expected two rebuild projection options");
+      items[${index}]?.click();
+    })()`);
+    await waitFor(
+      () => evaluate(`document.querySelector(".context-inspector-mode")?.getAttribute("data-rebuild-mode") === ${JSON.stringify(mode)}`),
+      15_000,
+      `context panel selected ${mode}`,
+    );
+    return contextModePanel();
+  }
+
+  /** The user's rebuild action: the same channel `/rebuild` reaches, with the panel's mode. */
+  async function rebuildFromContextPanel() {
+    await evaluate(`(() => {
+      const action = document.querySelector(".context-inspector-rebuild-action");
+      if (!action) throw new Error("context rebuild action is not rendered");
+      action.click();
+    })()`);
+  }
+
+  /** The rendered rebuild marker rows, newest first as the transcript draws them. */
+  async function rebuildRows() {
+    return evaluate(`Array.from(document.querySelectorAll(".transcript-rebuild-row")).map((node) => ({
+      checkpointId: node.getAttribute("data-checkpoint-id"),
+      mode: node.getAttribute("data-rebuild-mode"),
+      savings: node.getAttribute("data-estimate-savings"),
+      label: node.querySelector(".transcript-rebuild-label")?.textContent?.trim() ?? null,
+    }))`);
+  }
+
+  /** The installed estimate the panel reports for the current context. */
+  async function contextEstimatePanel() {
+    return evaluate(`(() => {
+      const inspector = document.querySelector(".context-inspector");
+      return {
+        present: inspector?.getAttribute("data-estimate") === "true",
+        after: inspector?.getAttribute("data-estimate-after") ?? null,
+      };
+    })()`);
+  }
+
   return {
     exceptions,
     launch,
@@ -523,6 +698,17 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     sendPrompt,
     agentStatus,
     waitForIdle,
+    // Hidden-window evidence and the context-inspector user path.
+    hiddenEvidence,
+    windowVisibility,
+    assertHiddenWindow,
+    openContextInspector,
+    closeContextInspector,
+    contextModePanel,
+    selectContextRebuildMode,
+    rebuildFromContextPanel,
+    rebuildRows,
+    contextEstimatePanel,
   };
 }
 
@@ -544,25 +730,36 @@ export function toolCallIds(payload) {
 /**
  * Wait for a compaction end of the expected strategy that records a checkpoint.
  * The acknowledgement is admission; this event is the installation.
+ *
+ * A rebuild and its undo share one strategy family, so a caller may also name
+ * `mode`: the installed mark must record that projection. Without it, the same
+ * checkpoint family for another projection would satisfy the wait.
  */
-export async function awaitCheckpoint(driver, { sinceIndex, strategy, label, timeoutMs = 60_000, reason = "manual" }) {
+export async function awaitCheckpoint(
+  driver,
+  { sinceIndex, strategy, label, timeoutMs = 60_000, reason = "manual", mode },
+) {
+  const matches = (event) =>
+    event.type === "compaction_end" &&
+    event.strategy === strategy &&
+    event.ok === true &&
+    Boolean(event.mark?.id) &&
+    (mode === undefined || event.mark?.rebuildMode === mode);
   await waitFor(
-    async () => {
-      const events = await driver.compactionEvents();
-      return events
-        .slice(sinceIndex)
-        .some((event) => event.type === "compaction_end" && event.strategy === strategy && event.ok && event.mark?.id);
-    },
+    async () => (await driver.compactionEvents()).slice(sinceIndex).some(matches),
     timeoutMs,
     label,
   );
   const slice = (await driver.compactionEvents()).slice(sinceIndex);
   const start = slice.find((event) => event.type === "compaction_start" && event.strategy === strategy);
-  const end = slice.find((event) => event.type === "compaction_end" && event.strategy === strategy && event.ok && event.mark?.id);
+  const end = slice.find(matches);
   assert.ok(start, `${label}: compaction_start reported the ${strategy} strategy`);
   assert.equal(start.reason, reason, `${label}: the start is a ${reason} compaction`);
   assert.equal(end.reason, reason, `${label}: the end is a ${reason} compaction`);
   assert.ok(end.mark, `${label}: the applied event carries the installed mark`);
+  if (mode !== undefined) {
+    assert.equal(end.mark.rebuildMode, mode, `${label}: the installed checkpoint records the ${mode} projection`);
+  }
   return { start, end, mark: end.mark };
 }
 

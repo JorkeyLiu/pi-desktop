@@ -2,13 +2,15 @@
 
 - Status: Accepted (amended 2026-11-30 by D672: undo rebuild and a
   compaction-bounded baseline; amended 2026-12-01 by D675: one effective
-  boundary metric and an image-free prefix)
+  boundary metric and an image-free prefix; amended 2026-12-06 by D678: a
+  second message-flow projection mode)
 - Date: 2026-11-30
 - Related: ADR 0030 · ADR 0049 · ADR 0061 · ADR 0064 · ADR 0282 · ADR 0302 ·
   ADR 0106 (the builtin catalog it extends) · ADR 0121 · ADR 0184 · ADR 0223 ·
   [D671](../spec/08-meta/decisions-log.md) ·
   [D672](../spec/08-meta/decisions-log.md) ·
   [D675](../spec/08-meta/decisions-log.md) ·
+  [D678](../spec/08-meta/decisions-log.md) ·
   [02-agent-runtime §5.1a/§5.1b](../spec/03-runtime/02-agent-runtime.md) ·
   [01-ipc-protocol §5.4a/§5.4b](../spec/03-runtime/01-ipc-protocol.md) ·
   [19-remote-agent-control-protocol §6.2](../spec/03-runtime/19-remote-agent-control-protocol.md) ·
@@ -129,6 +131,101 @@ own number, exactly as a normal continuation does. System prompt, system
 journal, declared tools, and the boundary notice are charged identically on both
 sides of the comparison, and Decision 4's budget, threshold, and overflow policy
 is unchanged.
+
+### Amendment: a second message-flow projection mode (D678, 2026-12-06)
+
+This amendment adds one optional projection mode to Decision 1's operation and
+extends Decisions 2, 3, 5, 6, 8, and 9. The task-flow projection stays the default
+and keeps every clause above unchanged: nothing replaces it, no third
+checkpoint strategy is introduced, and there is still exactly one rebuild line
+and one undo.
+
+**One operation, one mode field.** `pi-desktop/agent/rebuildContext`, the
+sidecar's `agent.rebuildContext`, and RACP `session/rebuildContext` accept an
+optional `mode` of `"task_flow"` or `"message_flow"`. An absent field — every
+request written before this amendment — means `task_flow`, and an unknown
+value is refused as an invalid argument instead of being silently defaulted.
+`/rebuild` always requests `task_flow` and gains no slash argument; the mode is
+chosen in the context inspector, whose action footer carries one shared mode
+control beside the Rebuild action.
+
+**The checkpoint family is unchanged.** A rebuild in either mode still appends
+an ordinary checkpoint whose `details.strategy` is `task_flow`, with the
+`retainedTailShape: "task_flow_v1"` replay shape, the projection counts, and
+the one boundary estimate. The mode is recorded additively:
+`details.rebuildMode` names the projection that was installed,
+`compaction_end.mark.rebuildMode` mirrors it, the projection counts describe
+whichever projection ran under the existing `taskFlow` field names, and an
+absent value reads as `task_flow` on a record written before this amendment.
+The `context_restore`, `summary`, and `fresh_window` families carry none of
+it: an undo record keeps the `undoOf` id of the rebuild it inverts as its
+identity metadata and records no mode. The host stays opaque to the field and
+no storage schema version moves.
+
+**What `message_flow` keeps.** It reads the same baseline and raw rows (the
+latest actual compaction checkpoint plus the rows after its boundary, or the
+full raw transcript when none) and projects a conversation-only view: every
+original user message text is kept verbatim, in transcript order and with its
+own role, under Decision 3's image rule — no original image bytes, the recorded
+`@path` placement put back where its block sat, and the fixed omission marker
+only for a block with no recorded reference. Each assistant turn folds into one
+reply message carrying that turn's answer text, including the error text or
+partial text the turn recorded when it failed, was aborted, or ended
+mid-answer, so a failed or interrupted reply stays readable instead of
+disappearing. The fold obeys Decision 3's provider validity: no empty
+message, no assistant message that carries a call without its result, and no
+orphan tool result.
+
+**What `message_flow` leaves out.** Reasoning, process chatter — the
+intermediate status narration a turn emits while it works, which is not that
+turn's reply — historical ordinary tool calls and results, hosted-search
+rounds, delegation instructions and reports, the `TodoWrite` checklist payload,
+and `Skill` load payloads are dropped rather than folded into receipts. One
+exception is kept as user semantics rather than execution noise: a successful
+`asktool` question with the answer the user actually gave. The system journal's
+declarations and tool activation state, and whatever a running turn is currently
+using, stay the runtime's own frame on both modes; the projection neither
+rewrites nor summarizes them, so the next request keeps the effective tool set
+and the runtime keeps its own live resources.
+
+**The notice names the mode.** Decision 3's one fixed boundary notice states
+which projection built the earlier range. For `task_flow` it keeps its current
+text; for `message_flow` it says the earlier conversation was rebuilt from the
+message flow, that assistant answers are kept as one reply per turn, and that
+process chatter, tool receipts, checklist and Skill payloads were omitted. It
+is still one literal at the end of the replayed tail, still carries no
+conversation content, and adds no detail key.
+
+**One line, switched in place.** The mode belongs to the one active rebuild,
+not to a second line or a second undo stack. A rebuild in the other mode
+reprojects the raw baseline — the latest actual compaction plus later raw
+rows — never the projection currently in force, so switching modes is not a
+delta between two projections and repeated rebuilds of the same mode converge
+on the same view. A rebuild of either mode moves the one rebuild row and
+replaces the previous projection; an undo inverts whichever mode is in force
+by restoring the raw baseline, and a successful actual compaction invalidates
+the rebuild whatever mode installed it, clearing the line, its undo
+availability, and its recorded mode.
+
+**The figure keeps Decision 8's meaning.** "Before" is the complete view at
+the current boundary — the latest actual compaction's view plus every
+replayable raw row through it, with no projection applied — and "after" is the
+candidate projection, both read by the same estimator over the same system
+journal, system prompt, and declared tools. The rounded percentage is
+therefore the overall saving at that boundary for either mode, and a mode switch
+prices the same complete view again instead of comparing the two projections.
+
+**The marker names the mode.** The one rebuild row keeps its single centred
+static label. `task_flow` keeps its current copy unchanged; `message_flow` adds
+one mode segment — the shipped zh-CN copy is
+`上下文已重建 · 消息流 · 精简约 {{percent}}%` — and the English copy names the
+message-flow projection in the same segment order. The percentage rule, the
+plain label for a record without a usable metric, and the no-disclosure shape
+are unchanged.
+
+Failure, queueing, transport, and undo semantics are untouched: a refused,
+oversized, or unpersisted projection of either mode installs nothing, and a
+queued request is admitted and drained at the same safe boundary.
 
 ## Context
 

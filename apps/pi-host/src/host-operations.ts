@@ -189,12 +189,13 @@ export function createSessionCatalog(deps: HostOperationsDeps): RacpSessionCatal
         hostError(error);
       }
     },
-    async rebuildContext(sessionId) {
+    async rebuildContext(sessionId, mode) {
       // No busy check on purpose: the runtime queues the rebuild and installs
       // its checkpoint at a safe boundary, so an active turn is never
-      // preempted. The reply reports admission only.
+      // preempted. The reply reports admission only, and an absent mode keeps
+      // the runtime's `task_flow` default.
       try {
-        return await deps.runtime.rebuildContext(sessionId);
+        return await deps.runtime.rebuildContext(sessionId, mode);
       } catch (error) {
         hostError(error);
       }

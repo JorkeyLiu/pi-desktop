@@ -83,7 +83,7 @@ perceive. The blocking hard boundary is unchanged and remains the safety net.
 5. **Staleness is checked at install, and failure is silent.** A pre-computed
    checkpoint is consumed at the next turn boundary or user prompt only if the
    checkpoint it was based on is still active, its `throughMessageId` anchor is
-   still present in `fullEntries`, and it still fits the *current* model's
+   still present in the session transcript, and it still fits the *current* model's
    budget. Any miss discards it and falls through to the existing blocking
    path. A failed background build is discarded without persisting, without an
    event, and without the ADR 0049 fallback: the retained tail belongs to the

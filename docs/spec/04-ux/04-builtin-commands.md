@@ -25,8 +25,8 @@ builtin command contracts.
 | `builtin.session.new` | New Task | new, chat, task | Session | low | reuse the latest empty session in the current group or create a durable empty session, then focus the composer |
 | `builtin.agent.compact` | Compact Conversation Context | compact, context, tokens | Session | low | create a model-context checkpoint for the idle active session |
 | `builtin.mode.agent` | Switch to Agent | mode, agent | Session | low | reset the idle session's primary Agent to the builtin `default` (provider, model, and thinking level unchanged); with no active session, set the next-session default (`defaultAgentId`) |
-| `builtin.agent.rebuildContext` | Rebuild Context from Transcript | rebuild, context, task flow, reproject | Session | low | reproject an idle session's model context from its baseline (the latest actual compaction plus later raw rows, or the full transcript when none) as a deterministic task-flow checkpoint (**D671**, ADR 0344) |
-| `builtin.agent.undoContextRebuild` | Undo Context Rebuild (`commands.undoContextRebuild`) | undo, rebuild, context, restore | Session | low | invert the one active task-flow rebuild by appending a deterministic `context_restore` checkpoint that restores the latest actual compaction prefix plus later raw rows (or the full transcript when none), never an older rebuild projection; available only while one rebuild is active (**D672**, ADR 0344) |
+| `builtin.agent.rebuildContext` | Rebuild Context from Transcript | rebuild, context, task flow, message flow, reproject | Session | low | reproject an idle session's model context from its baseline (the latest actual compaction plus later raw rows, or the full transcript when none) as a deterministic checkpoint; the optional `mode` selects `task_flow` (the default) or `message_flow`, both stamp `details.strategy = "task_flow"`, and the projection is recorded in `details.rebuildMode` (**D671**, **D678**, ADR 0344) |
+| `builtin.agent.undoContextRebuild` | Undo Context Rebuild (`commands.undoContextRebuild`) | undo, rebuild, context, restore | Session | low | invert the one active context rebuild, whichever projection mode installed it, by appending a deterministic `context_restore` checkpoint that restores the latest actual compaction prefix plus later raw rows (or the full transcript when none), never an older rebuild projection; available only while one rebuild is active (**D672**, ADR 0344) |
 
 ## 4. Visibility and execution rules
 
@@ -44,9 +44,21 @@ builtin command contracts.
   not refused while a turn streams: it is accepted and runs at the next safe
   turn boundary. It issues no provider request, is separate from `/compact`, and
   appends one checkpoint stamped `details.strategy = "task_flow"` with its
-  `taskFlow` projection counts and the `task_flow_v1` replay tail. A later
-  rebuild moves the one active rebuild line; it never adds a second row
-  (**D671**, amended by **D672**, ADR 0344).
+  `taskFlow` projection counts and the `task_flow_v1` replay tail. The optional
+  request `mode` selects the projection: `task_flow`, the default, keeps the
+  task-flow retention rules, and `message_flow` projects the conversation-only
+  view — every original user text, one reply per assistant turn including an
+  error or partial answer, the `asktool` question/answer pair, and the system
+  journal frame, with reasoning, process chatter, tool and delegation receipts,
+  and checklist / Skill payloads omitted (runtime §5.1a, **D678**). Both modes
+  stamp `strategy: "task_flow"` and record the projection in
+  `details.rebuildMode` and the mark's `rebuildMode`; a legacy record without it
+  reads as `task_flow`. `/rebuild` always requests the default and gains no
+  slash argument — the inspector's shared mode control picks the mode — and a
+  rebuild in the other mode reprojects the raw baseline instead of the
+  projection in force. A later rebuild moves the one active rebuild line, and
+  undo clears whichever mode is in force; it never adds a second row
+  (**D671**, amended by **D672** and **D678**, ADR 0344).
 - `Undo Context Rebuild` shares the same idle and streaming boundary. It is
   available while the one active rebuild exists, including after restart, and
   appends one checkpoint stamped `details.strategy = "context_restore"`.
@@ -93,14 +105,28 @@ type CommandExecutionResult =
    in the registry or renderer switch.
 6. Rebuild is accepted during an active turn by queueing to the next safe
    boundary, appends one checkpoint stamped `details.strategy = "task_flow"`
-   whose `taskFlow` counts match the projection, reports through the compaction
-   event pair, never falls back to a summary, and moves the one rebuild line
-   rather than stacking rows.
+   whose `taskFlow` counts match the projection and whose
+   `details.rebuildMode` (and the checkpoint event's `mark.rebuildMode`) name
+   the projection that produced it (`task_flow` or `message_flow`; a missing
+   value read from legacy data means `task_flow`), reports through the
+   compaction event pair, never falls back to a summary, and moves the one
+   rebuild line rather than stacking rows.
 7. Undo is accepted during an active turn by queueing to the same boundary,
    appends one `details.strategy = "context_restore"` checkpoint that restores
    the latest actual compaction prefix plus later raw rows (or the full
    transcript when none), reports through the compaction event pair, clears the
    active rebuild, and leaves a second undo unavailable until a new rebuild.
+8. A `message_flow` rebuild keeps every original user text verbatim and folds
+   each assistant turn into one reply message that carries that turn's answer
+   text, including recorded error and partial text, while omitting reasoning
+   and process chatter, historical generic tool and delegation receipts,
+   `TodoWrite` payloads, and `Skill` payloads; the successful `asktool`
+   question/answer pair remains as a user-semantic exception, and image
+   content keeps only the recorded `@path` reference. `/rebuild` without a
+   `mode` argument requests `task_flow` and exposes no new slash argument.
+   Switching mode reprojects the raw baseline (the latest actual compaction
+   plus later raw rows), never the previous projection, and moves the same
+   rebuild row.
 
 ## 7. Composer slash aliases (D123, ADR 0024, ADR 0106)
 

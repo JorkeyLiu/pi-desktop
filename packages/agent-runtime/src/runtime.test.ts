@@ -38,6 +38,7 @@ import {
   type SteerModelBinding,
 } from "./runtime.js";
 import { estimateOutputCapInputTokens } from "./output-cap.js";
+import type { MessageEntry } from "./pi-runtime-types.js";
 import { genericModelConfig } from "./model-capabilities.js";
 import { providerRequestKey } from "./provider-binding.js";
 
@@ -155,6 +156,23 @@ import type {
   SubagentDefinition,
   UiMessage,
 } from "@pi-desktop/shared";
+
+/**
+ * Record entries in the runtime transcript.
+ *
+ * The transcript derives seq, parent and the entry timestamp from the recorded
+ * messages, so a test only has to say which row it is and what it says.
+ */
+function seedTranscript(runtime: DesktopAgentRuntime, entries: readonly unknown[]): void {
+  for (const entry of entries as ReadonlyArray<{ id: string; message: unknown }>) {
+    (runtime as any).transcript.appendMessage(entry.id, entry.message);
+  }
+}
+
+/** The runtime's ordered provider-safe transcript view. */
+function transcriptEntries(runtime: DesktopAgentRuntime): MessageEntry[] {
+  return (runtime as any).transcript.entries();
+}
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -3487,9 +3505,9 @@ describe("DesktopAgentRuntime session collaboration provenance", () => {
       }));
       // Accepted silence is not resent: neither the runtime entries nor pi's
       // transcript carry an empty assistant into the next request.
-      expect((runtime as any).fullEntries).toHaveLength(0);
+      expect(transcriptEntries(runtime)).toHaveLength(0);
       expect(agent.state.messages.filter((message: { role: string }) => message.role !== "system").some((message: { role: string }) => message.role === "assistant")).toBe(false);
-      expect(buildSessionContext((runtime as any).fullEntries).messages).toEqual([]);
+      expect(buildSessionContext(transcriptEntries(runtime)).messages).toEqual([]);
       onEvent.mockClear();
       await runtime.prompt("Please answer", "human-user", "human-turn");
       expect(agent.continue).toHaveBeenCalledOnce();
@@ -3717,7 +3735,7 @@ describe("DesktopAgentRuntime session collaboration provenance", () => {
     });
     const runtime = createRuntime({ history });
     try {
-      const messages = buildSessionContext((runtime as any).fullEntries).messages;
+      const messages = buildSessionContext(transcriptEntries(runtime)).messages;
       const imageBlocks = messages.flatMap((message) =>
         message.role === "user" && Array.isArray(message.content)
           ? message.content.filter((block) => block.type === "image")
@@ -5194,7 +5212,7 @@ describe("DesktopAgentRuntime assistant thinking events", () => {
       }),
     );
     // An assistant message with nothing in it is not worth resending.
-    expect((runtime as any).fullEntries).toHaveLength(0);
+    expect(transcriptEntries(runtime)).toHaveLength(0);
 
     await runtime.dispose();
   });
@@ -5525,7 +5543,7 @@ describe("DesktopAgentRuntime compaction restore", () => {
       "user",
     ]);
     expect(agentMessages[0].summary).toBe("Older work was summarized.");
-    expect((runtime as any).fullEntries).toHaveLength(2);
+    expect(transcriptEntries(runtime)).toHaveLength(2);
     await runtime.dispose();
   });
 
@@ -6008,7 +6026,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
       toolCallId: "large-tool-call",
       content: [{ type: "text" as const, text: "x".repeat(200_000) }],
     };
-    (runtime as any).fullEntries = [
+    seedTranscript(runtime, [
       {
         type: "message",
         id: "old-user",
@@ -6041,7 +6059,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
         timestamp: Date.parse("2026-07-28T00:00:03Z"),
         message: largeToolResult,
       },
-    ];
+    ]);
 
     const entries = (runtime as any).entriesWithCompaction();
     const budget = (runtime as any).contextBudget(
@@ -6112,7 +6130,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
         },
       }),
     );
-    (runtime as any).fullEntries = asks;
+    seedTranscript(runtime, asks);
 
     const entries = (runtime as any).entriesWithCompaction();
     const budget = (runtime as any).contextBudget(
@@ -6140,7 +6158,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
 
   it("still sees the user messages an earlier checkpoint retained", async () => {
     const runtime = createRuntime();
-    (runtime as any).fullEntries = [
+    seedTranscript(runtime, [
       {
         type: "message",
         id: "anchor-user",
@@ -6157,7 +6175,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
         timestamp: Date.parse("2026-07-31T00:00:01Z"),
         message: { role: "user", content: "later ask", timestamp: 2 },
       },
-    ];
+    ]);
     (runtime as any).activeCompaction = {
       id: "checkpoint-1",
       summary: "First summary.",
@@ -6232,7 +6250,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
       ],
       details: { duplicatedDiagnostic: "x".repeat(size) },
     }));
-    (runtime as any).fullEntries = [
+    seedTranscript(runtime, [
       {
         type: "message",
         id: "old-user",
@@ -6260,7 +6278,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
         timestamp: Date.parse(`2026-07-29T00:00:0${index + 2}Z`),
         message,
       })),
-    ];
+    ]);
 
     const entries = (runtime as any).entriesWithCompaction();
     const budget = (runtime as any).contextBudget(
@@ -6291,10 +6309,12 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
     expect(retainedTail.map((message: any) => message.role)).toEqual(["user"]);
     expect(retainedTail[0].content).toBe("inspect the repository");
     // The visible transcript keeps the complete results either way.
-    expect(
-      (runtime as any).fullEntries.at(-1).message.content[0].text,
-    ).toHaveLength(155_573);
-    expect((runtime as any).fullEntries.at(-1).message.details).toEqual({
+    const lastMessage = transcriptEntries(runtime).at(-1)!.message as unknown as {
+      content: Array<{ text: string }>;
+      details: unknown;
+    };
+    expect(lastMessage.content[0]!.text).toHaveLength(155_573);
+    expect(lastMessage.details).toEqual({
       duplicatedDiagnostic: "x".repeat(155_573),
     });
     await runtime.dispose();
@@ -6364,7 +6384,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
         }),
       }),
     );
-    expect((runtime as any).fullEntries).toHaveLength(2);
+    expect(transcriptEntries(runtime)).toHaveLength(2);
     expect((runtime as any).agent.state.messages.filter((message: any) => message.role !== "system")[0]).toEqual(
       expect.objectContaining({ role: "compactionSummary" }),
     );
@@ -6443,7 +6463,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
     // from the transcript on its own, so dropping the carried summary would
     // lose it permanently (#224).
     const runtime = createRuntime();
-    (runtime as any).fullEntries = [
+    seedTranscript(runtime, [
       {
         type: "message",
         id: "anchor-user",
@@ -6460,7 +6480,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
         timestamp: Date.parse("2026-08-01T00:00:01Z"),
         message: { role: "user", content: "later ask", timestamp: 2 },
       },
-    ];
+    ]);
     (runtime as any).activeCompaction = {
       id: "fallback-1",
       summary: [
@@ -6680,7 +6700,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
     await runtime.prompt("oversized request", "user-preflight");
 
     expect(agent.prompt).not.toHaveBeenCalled();
-    expect((runtime as any).fullEntries).toEqual([
+    expect(transcriptEntries(runtime)).toEqual([
       expect.objectContaining({
         id: "user-preflight",
         message: expect.objectContaining({
@@ -6752,7 +6772,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
     await abort;
 
     expect(agent.prompt).not.toHaveBeenCalled();
-    expect((runtime as any).fullEntries).toEqual([
+    expect(transcriptEntries(runtime)).toEqual([
       expect.objectContaining({
         id: "user-stopped",
         message: expect.objectContaining({ role: "user", content: "stopped request" }),
@@ -9440,7 +9460,7 @@ describe("DesktopAgentRuntime subagents", () => {
     ];
     const runtime = createRuntime({ subagents: [explorer], history });
 
-    const ids = ((runtime as any).fullEntries as Array<any>).map(
+    const ids = (transcriptEntries(runtime) as Array<any>).map(
       (entry) => entry.id,
     );
     expect(ids).toContain("user-1");
@@ -10388,8 +10408,9 @@ describe("DesktopAgentRuntime deferred tool restore (#225)", () => {
     (runtime as any).resetDeferredToolsForPrompt();
     expect(hasTool(runtime, "BrowserPreview")).toBe(false);
 
-    (runtime as any).fullEntries.push(
-      ...(createRuntime({
+    seedTranscript(
+      runtime,
+      (createRuntime({
         history: [
           assistantRow,
           {
@@ -10405,7 +10426,7 @@ describe("DesktopAgentRuntime deferred tool restore (#225)", () => {
             toolResult: { content: [{ type: "text", text: "opened" }] },
           },
         ],
-      }) as any).fullEntries,
+      }) as any).transcript.entries(),
     );
     (runtime as any).resetDeferredToolsForPrompt();
     expect(hasTool(runtime, "BrowserPreview")).toBe(true);
@@ -10753,7 +10774,7 @@ describe("DesktopAgentRuntime compaction summary retry and sizing (#543, ADR 028
     const results = Array.from({ length: resultCount }, (_, index) =>
       toolResultOf("r".repeat(5_000), index),
     );
-    (runtime as any).fullEntries = [
+    seedTranscript(runtime, [
       {
         type: "message",
         id: "old-user",
@@ -10778,7 +10799,7 @@ describe("DesktopAgentRuntime compaction summary retry and sizing (#543, ADR 028
         timestamp: Date.parse("2026-09-18T00:00:02Z") + index,
         message,
       })),
-    ];
+    ]);
     const generate = vi
       .spyOn(runtime as any, "generateCompaction")
       .mockResolvedValue({
@@ -11146,7 +11167,7 @@ describe("compaction fallback retention (#827)", () => {
   it("keeps the real recent window when an automatic summary fails", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });
-    (runtime as any).fullEntries = [
+    seedTranscript(runtime, [
       messageEntry("user-1", null, userNote("start the migration", 1), 0),
       messageEntry("assistant-1", "user-1", assistantNote("I mapped the schema.", 2), 1),
       messageEntry("assistant-2", "assistant-1", toolStep(["tool-1"], 3), 2),
@@ -11157,7 +11178,7 @@ describe("compaction fallback retention (#827)", () => {
         3,
       ),
       messageEntry("user-2", "tool-1", userNote("now rename the column", 5), 4),
-    ];
+    ]);
     failingSummary(runtime);
 
     await expect(
@@ -11208,7 +11229,7 @@ describe("compaction fallback retention (#827)", () => {
   it("restores the same window for a completed turn without inventing a request", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });
-    (runtime as any).fullEntries = [
+    seedTranscript(runtime, [
       messageEntry("user-1", null, userNote("start the migration", 1), 0),
       messageEntry("assistant-1", "user-1", assistantNote("I mapped the schema.", 2), 1),
       messageEntry("assistant-2", "assistant-1", toolStep(["tool-1"], 3), 2),
@@ -11224,7 +11245,7 @@ describe("compaction fallback retention (#827)", () => {
         assistantNote("The migration is complete: 3 files changed.", 5),
         4,
       ),
-    ];
+    ]);
     failingSummary(runtime);
 
     await expect((runtime as any).runCompaction("threshold", false)).resolves.toBe(
@@ -11258,7 +11279,7 @@ describe("compaction fallback retention (#827)", () => {
     };
     const runtime = createRuntime({ provider: constrained });
     const resultCount = 600;
-    (runtime as any).fullEntries = [
+    seedTranscript(runtime, [
       messageEntry(
         "old-user",
         null,
@@ -11283,7 +11304,7 @@ describe("compaction fallback retention (#827)", () => {
           index + 2,
         ),
       ),
-    ];
+    ]);
     const generate = vi
       .spyOn(runtime as any, "generateCompaction")
       .mockImplementation(async () => ({
@@ -11348,9 +11369,9 @@ describe("compaction fallback retention (#827)", () => {
   it("records why a fallback had to run", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });
-    (runtime as any).fullEntries = [
+    seedTranscript(runtime, [
       messageEntry("user-1", null, userNote("continue the migration", 1), 0),
-    ];
+    ]);
 
     await expect(
       (runtime as any).recoverCompactionFailure(

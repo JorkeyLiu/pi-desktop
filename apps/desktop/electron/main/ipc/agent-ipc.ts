@@ -1,5 +1,5 @@
 import { expandMcpInvocation } from "../composer-mcp";
-import { IPC, ErrorCodes, compactionRecordId, findSkillMentions, isRpcTimeoutError, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AskToolResolution, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
+import { DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isRpcTimeoutError, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { expandSlashInvocation, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import {
@@ -788,12 +788,17 @@ export function registerAgentIpc({
     return result;
   });
 
-  handle(IPC.invoke.agentRebuildContext, async (req: { sessionId: string }) => {
+  handle(IPC.invoke.agentRebuildContext, async (req: AgentRebuildContextRequest) => {
     rejectNativeAgentOperation(req.sessionId);
     if (!host || !sidecar) throw new Error("backend unavailable");
     // No busy guard on purpose: the runtime queues the rebuild and installs
     // the checkpoint at its own safe boundary, so an active turn is never
     // preempted. `accepted` therefore reports admission only.
+    //
+    // `mode` names the projection the checkpoint installs; it decides both
+    // what the runtime builds and which checkpoint reconciles a deadline, so
+    // a `message_flow` request is never settled by a `task_flow` record.
+    const mode = req.mode ?? DEFAULT_CONTEXT_REBUILD_MODE;
     const settings = await host.call<any>("settings.get");
     const detail = await host.call<{ session?: any }>("session.get", {
       id: req.sessionId,
@@ -811,20 +816,24 @@ export function registerAgentIpc({
       settings,
     );
     sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
-    const startedWith = taskFlowCheckpointId(detail.session);
+    const startedWith = taskFlowCheckpointId(detail.session, mode);
     let result: { accepted?: boolean };
     try {
-      result = await sidecar.call("agent.rebuildContext", launch.sidecarParams);
+      result = await sidecar.call("agent.rebuildContext", {
+        ...launch.sidecarParams,
+        rebuildMode: mode,
+      });
     } catch (error) {
       if (!isRpcTimeoutError(error)) throw error;
       // Only an uncertain transport deadline may reconcile, and only against
-      // a task-flow checkpoint: the request can be admitted long before its
-      // checkpoint exists, so a matching id — never the acknowledgement — is
-      // the evidence that the queued rebuild applied.
+      // a rebuild checkpoint of the requested mode: the request can be admitted
+      // long before its checkpoint exists, so a matching id — never the
+      // acknowledgement, and never another projection's record — is the
+      // evidence that the queued rebuild applied.
       const settled = await host.call<{ session?: unknown }>("session.get", {
         id: req.sessionId,
       });
-      const landed = taskFlowCheckpointId(settled.session);
+      const landed = taskFlowCheckpointId(settled.session, mode);
       if (landed === null || landed === startedWith) throw error;
       logger.app("session", "warn", "task-context rebuild outlived its transport deadline; the checkpoint landed", {
         sessionId: req.sessionId,

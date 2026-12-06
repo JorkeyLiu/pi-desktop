@@ -13,6 +13,7 @@ import { readLocalRequestErrorDetails } from "./local-request-errors.js";
 import {
   admitContextUndo,
   admitTaskFlowRebuild,
+  parseContextRebuildMode,
 } from "./sidecar-rebuild-admission.js";
 import {
   DesktopAgentRuntime,
@@ -51,6 +52,7 @@ import type {
   SubagentSelfHandoffSettings,
   ContextCompactionRecord,
   ContextCompactionSettings,
+  ContextRebuildMode,
   CommandShellOption,
   Mode,
   SessionThinkingLevel,
@@ -112,6 +114,11 @@ type RuntimeParams = {
   primaryAgentPrompt?: string;
   /** @deprecated Use `agentId`; legacy session modes normalize to the primary Agent. */
   mode?: Mode;
+  /**
+   * Projection a queued `agent.rebuildContext` installs. Separate from `mode`
+   * above, which is the Agent identity echo of the launch payload.
+   */
+  rebuildMode?: ContextRebuildMode;
   /** Durable host turn ID for the prompt currently being executed. */
   turnId?: string;
   thinkingLevel?: SessionThinkingLevel;
@@ -581,10 +588,13 @@ async function handle(method: string, params: any): Promise<unknown> {
       // launch path: its busy guard refuses an active turn, and its config
       // comparison can relaunch a runtime mid-turn. Reuse the running runtime
       // as-is; only a session that never launched creates one here.
+      // The projection rides in `rebuildMode`, never in `mode`: that field is
+      // the launch payload's deprecated Agent identity echo.
       const rebuild = await admitTaskFlowRebuild(
         runtimes,
         String(params.sessionId ?? ""),
         () => runtimeFor(params),
+        parseContextRebuildMode(params.rebuildMode),
       );
       return { accepted: rebuild.accepted };
     }

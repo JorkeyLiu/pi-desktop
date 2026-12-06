@@ -177,6 +177,16 @@ test("agentRebuildContext forwards the Host's session/rebuildContext and reports
     backend.invoke(IPC.invoke.agentRebuildContext, [{ sessionId: "local-session" }]),
     (error) => error.errorCode === "INTERNAL",
   );
+  // A requested projection travels to the Host; an absent one stays off the
+  // wire so the Host's own `task_flow` default applies.
+  const projected = await backend.invoke(IPC.invoke.agentRebuildContext, [
+    { sessionId: REMOTE_SESSION_ID, mode: "message_flow" },
+  ]);
+  assert.deepEqual(projected, { accepted: true });
+  assert.deepEqual(client.calls[1].params, {
+    sessionId: HOST_SESSION_ID,
+    mode: "message_flow",
+  });
 });
 
 test("agentRebuildContext propagates a Host refusal instead of faking admission", async () => {

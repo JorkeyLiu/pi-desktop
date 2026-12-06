@@ -15,13 +15,16 @@ import {
 } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
 import { formatToolDuration } from "../lib/tool-display";
-import { Button, TooltipButton } from "./ui";
+import { Button, SegmentedControl, TooltipButton } from "./ui";
 import {
+  activeContextRebuildMark,
   canUndoContextRebuild,
   contextRebuildAvailability,
+  contextRebuildMode,
   currentContextEstimate,
   latestWindowCompactionMark,
   pendingContextOperation,
+  type ContextRebuildMode,
 } from "../lib/context-rebuild";
 import {
   aggregateToolTokenUsage,
@@ -107,6 +110,27 @@ export function ContextUsageInspector({
   // second while the first is queued or applying would only race it.
   const undoAvailable = canUndoContextRebuild(sessionMarks);
   const actionsBusy = contextPending !== undefined;
+  // The projection this rebuild asks for. It is a per-panel choice, never a
+  // persisted setting: the newest installed rebuild's own mode is what a
+  // reopened panel starts on, a session switch re-derives it, and while a
+  // rebuild is queued or applying the pending record's mode wins so the panel
+  // states what is actually waiting.
+  const installedMode = contextRebuildMode(activeContextRebuildMark(sessionMarks));
+  const [modeChoice, setModeChoice] = useState<{
+    sessionId: string | undefined;
+    mode: ContextRebuildMode;
+  } | null>(null);
+  // The reader's own selection only speaks for the session whose panel made it.
+  const chosenMode =
+    modeChoice && modeChoice.sessionId === sessionId
+      ? modeChoice.mode
+      : installedMode;
+  const mode = contextPending?.mode ?? chosenMode;
+  const modeLocked = actionsBusy || rebuildAvailability !== "available";
+  const rebuildActionTitle =
+    mode === "message_flow"
+      ? t("chat.contextRebuildActionTitleMessageFlow")
+      : t("chat.contextRebuildActionTitle");
   const actionsStatus = contextPending
     ? t(
         contextPending.operation === "undo"
@@ -292,6 +316,7 @@ export function ContextUsageInspector({
   }, [
     compaction,
     actionsBusy,
+    mode,
     estimate?.markId,
     estimate?.afterTokens,
     leadingContext.usedTokens,
@@ -539,6 +564,33 @@ export function ContextUsageInspector({
           <strong title={compaction.summarized && !compaction.fallback && compaction.summary?.trim() ? compaction.summary : undefined}>~{formatCompactTokenCount(compaction.summaryTokens)}</strong>
         </div>
       ) : null}
+      <div className="context-inspector-mode" data-rebuild-mode={mode}>
+        <SegmentedControl<ContextRebuildMode>
+          className="context-inspector-mode-segment"
+          itemClassName="context-inspector-mode-item"
+          value={mode}
+          label={t("chat.contextRebuildModeLabel")}
+          disabled={modeLocked}
+          options={[
+            {
+              value: "task_flow",
+              label: t("chat.contextRebuildModeTaskFlow"),
+            },
+            {
+              value: "message_flow",
+              label: t("chat.contextRebuildModeMessageFlow"),
+            },
+          ]}
+          onChange={(next) => setModeChoice({ sessionId, mode: next })}
+        />
+        <span className="context-inspector-mode-hint">
+          {t(
+            mode === "message_flow"
+              ? "chat.contextRebuildModeMessageFlowHint"
+              : "chat.contextRebuildModeTaskFlowHint",
+          )}
+        </span>
+      </div>
       <div
         className="context-inspector-actions"
         data-rebuild-state={contextPending?.phase ?? "idle"}
@@ -554,9 +606,11 @@ export function ContextUsageInspector({
             size="sm"
             className="context-inspector-rebuild-action"
             disabled={actionsBusy || rebuildAvailability !== "available"}
-            title={t("chat.contextRebuildActionTitle")}
-            aria-label={t("chat.contextRebuildActionTitle")}
-            onClick={() => void useAppStore.getState().rebuildContext()}
+            title={rebuildActionTitle}
+            aria-label={rebuildActionTitle}
+            onClick={() =>
+              void useAppStore.getState().rebuildContext(undefined, mode)
+            }
           >
             {t("chat.contextRebuildAction")}
           </Button>
