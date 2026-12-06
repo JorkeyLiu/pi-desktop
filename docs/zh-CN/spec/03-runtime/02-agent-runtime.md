@@ -629,15 +629,7 @@ z.ai 等提供商不会先按溢出恢复、随后又被报告为通用的 `PROV
 
 实时计划状态的推导和预测为：
 
-```ts
-type OperatingMode = "agent" | "plan" | "goal";
-type ProposalKind = "plan" | "goal";
-type PlanningState =
-  | "inactive"
-  | "planning"
-  | "awaiting_approval";
-type PlanExecutionState = "queued" | "running" | "completed" | "interrupted";
-```
+*(D670 / ADR 0343：本节取代此前的 `Agent | Plan | Goal` 操作模式选择器、`OperatingMode` / `ProposalKind` / `PlanningState` / `PlanExecutionState` 投影、合约模式批准流程以及 §7.2/§7.2a 中的 Plan/Goal 提示词要求。该历史保留在 git 中，不再改写。)*
 
 Plan 和 Goal 是两种 **合约模式** (D198)。他们共用一个耐用的
 批准表、一张投影 `PlanningState`、一张批准表面和一张

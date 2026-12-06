@@ -43,17 +43,15 @@ test("a steering response keeps the earlier delegation card live until parent se
         createElement(TranscriptHistory, { entries: history, isRunning: true, liveDelegations }))));
     const live = render(collectLiveDelegationEntries(history, entries.at(-1), true));
     // The steering message does not settle the earlier delegation: its card
-    // still reads as the running child, and only it offers the stop handle.
+    // still reads as the running child.
     assert.match(live, /data-outcome="running"/);
     assert.match(live, /class="subagent-task-status"[^>]*>Running</);
-    assert.match(live, /Stop explorer/);
     assert.doesNotMatch(live, /Subagent finished with warnings/);
     const settled = render(collectLiveDelegationEntries(history, entries.at(-1), false));
     // Once the parent turn settles, the same card states the child's stopped
-    // outcome and the stop handle is gone.
+    // outcome.
     assert.match(settled, /data-outcome="aborted"/);
     assert.doesNotMatch(settled, /class="subagent-task-status"[^>]*>Running</);
-    assert.doesNotMatch(settled, /Stop explorer/);
     const beforeReply = entries.slice(0, -1);
     assert.equal(collectLiveDelegationEntries(beforeReply.slice(0, -1), beforeReply.at(-1), true).has("task"), true);
     const nextUser = { kind: "message", message: message("next", "user", "Next task.") };

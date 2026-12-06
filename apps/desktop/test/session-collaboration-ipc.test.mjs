@@ -97,6 +97,8 @@ function rendererApi(invoke) {
       "@pi-desktop/shared": shared,
       i18next: { default: i18n },
     }),
+    // The summary read never touches fork bounds; only the import must resolve.
+    "./session-fork": {},
     "./remote-session-safety": load("../src/lib/remote-session-safety.ts", {}),
   }, {
     window: { piDesktop: bridge },

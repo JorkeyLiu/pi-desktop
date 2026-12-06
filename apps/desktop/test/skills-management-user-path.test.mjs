@@ -343,7 +343,7 @@ window.skillsProbe = async () => {
   const dialog = document.querySelector('[role="dialog"]');
   setNativeValue(dialog.querySelector('input[placeholder="Release notes"]'), "Probe Skill");
   setNativeValue(dialog.querySelector("textarea"), "Use when probing the scope contract.");
-  setNativeValue(dialog.querySelector('textarea[aria-label="Document"]'), "# Probe");
+  setNativeValue(dialog.querySelector("textarea#skill-body"), "# Probe");
   flushSync(() => [...dialog.querySelectorAll("button")].find((b) => b.textContent.trim() === "Save").click());
   await waitFor(() => !document.querySelector('[role="dialog"]') && document.body.innerText.includes("Probe Skill"), "created skill never listed");
   const createCalls = calls("pi-desktop/skill/create");

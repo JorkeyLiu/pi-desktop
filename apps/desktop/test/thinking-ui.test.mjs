@@ -333,7 +333,7 @@ test("tool and search rows stay collapsed while the checklist and thinking hold 
   assert.doesNotMatch(transcriptSource, /<ToolRow[^>]*\sautoOpen/);
   assert.match(
     transcriptToolRowSource,
-    /const disclosure = useAutomaticDisclosure\(\s*action === "todo",\s*revealRequest,\s*disclosureKey\("tool", message\.id\),\s*\);/,
+    /const disclosure = useAutomaticDisclosure\(\s*action === "todo" && runOutcome\(message\) !== "failed",\s*revealRequest,\s*disclosureKey\("tool", message\.id\),\s*\);/
   );
   // The whole turn process is expanded by default in both modes: no activity,
   // failure or completion state is a second auto-close condition.

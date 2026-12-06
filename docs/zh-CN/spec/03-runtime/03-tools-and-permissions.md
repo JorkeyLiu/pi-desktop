@@ -10,11 +10,10 @@
 
 | 主题 | 决定 |
 |---|---|
-| 默认模式 | Agent |
-| Agent 工具 | 读取 / Glob / Grep / 写入 / 编辑 / Bash / TodoWrite + 已注册的插件工具 |
-| Plan 工具 | 读取 / Glob / Grep / BrowserPreview / Bash / SubmitPlan + 声明 plan-safe 动作的插件工具 |
-| Goal 工具 | 读取 / Glob / Grep / BrowserPreview / Bash / SubmitGoal + 声明 plan-safe 动作的插件工具 |
-| Plan 和 Goal 硬拒绝 | 写入 / 编辑 / 没有 `planSafeActions` 的插件工具 / 未知工具 / 另一类的提交工具 |
+| Harness | 每个主 Agent 共用一个开放执行框架：相同的工具、MCP、权限机制、模型选择和正常的终止/取消流程（D670 / ADR 0343）。没有 Agent/Plan/Goal 模式，也没有按模式区分的工具目录、提示词或批准界面。 |
+| 主 Agent 工具 | Read / Glob / Grep / Write / Edit / Bash / TodoWrite / new_context / asktool / BrowserPreview / GenerateImages + 已注册的插件工具 + 可选的 Jev 分类器 |
+| 已移除的工具 | `EnterPlanMode` / `SubmitPlan` / `EnterGoalMode` / `SubmitGoal` 已不存在；`new_context` 现在是压缩上下文而不是切换模式 |
+| 已移除的门禁 | 没有 Write/Edit 硬拒绝，没有插件 plan-safe 门禁，没有合约模式规则；权限模式（`ask` / `accept-edits` / `auto`）和外部路径门禁统一适用 |
 | 插件 `planSafeActions` | 非空的 `action` 字符串数组；运行时在 Plan/Goal 中隐藏没有该列表的插件工具，host 放行已列出的工具，plugin-runtime 拒绝列表外的任何动作（ADR 0211） |
 | 本地权限确认 | 无自动截止时间；必须明确决定或取消 |
 | 允许会话范围 | 工具名称 |
@@ -35,10 +34,7 @@
 | `Glob` | 低 | 按模式列出文件 |
 | `Grep` | 低 | 内容搜索；本机有 `rg` 时优先用，否则进程内搜索；为每个文件生成 `tag` |
 | `BrowserPreview` | 低 | 在随应用打包的浏览器插件中打开与工作区相关的预览（若 `pi.browser` 被禁用则失败） |
-| `EnterPlanMode` | 低 | 主机验证后，将相同的 Agent 从 Agent 移动到 Plan |
-| `SubmitPlan` | 低 | 在新的 `.pi/plan/*.md` 工件中保留精确的 Markdown 字节并请求批准 |
-| `EnterGoalMode` | 低 | 主机验证后，将相同的 Agent 从 Agent 移动到 Goal |
-| `SubmitGoal` | 低 | 在新的 `.pi/goal/*.md` 工件中保留精确的 Markdown 字节并请求批准 |
+| `GenerateImages` | 高 | 通过受信任的桌面路径生成或编辑栅格图像；host-core 在执行前授权（[21-image-generation](21-image-generation.md)） |
 | `Write` | 高 | Create/overwrite 文件；返回写入后的 `tag` |
 | `Edit` | 高 | 通过针对已校验 `tag` 的行锚定操作修改文件（[18](18-line-anchored-edit-contract.md)） |
 | `Bash` | 高 | 执行命令 |
@@ -543,12 +539,7 @@ MVP 可以通过写入 SQLite 或日志文件来启动。
 [09.日志记录和可观测性](/zh-CN/spec/03-runtime/09-logging-and-observability)。
 
 ## 10. 操作模式矩阵
-
-| 模式 | Read/Glob/Grep | BrowserPreview | Write/Edit | 重击 | 插件 |
-|---|---|---|---|---|---|
-| Agent | 允许 | 允许 | 许可政策 | 许可政策 | 注册风险政策 |
-| Plan | 允许 | 允许 | 否认 | Plan/`ask`：确认； `auto`：允许 | 仅 plan-safe 动作 |
-| Goal | 允许 | 允许 | 否认 | Plan/`ask`：确认； `auto`：允许 | 仅 plan-safe 动作 |
+*(D670 / ADR 0343：操作模式矩阵已移除。没有 Agent/Plan/Goal 模式，所有主 Agent 的工具可用性相同；只有权限模式（`ask` / `accept-edits` / `auto`）和外部路径门禁适用（见 §6）。)*
 
 ### 注释
 - 权限 UI 之前，Plan 和 Goal 硬拒绝 Write/Edit 以及没有 `planSafeActions` 的插件工具；直接主机

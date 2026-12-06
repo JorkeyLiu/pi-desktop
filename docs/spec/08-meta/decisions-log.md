@@ -8111,6 +8111,11 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 
 ## 2026-11-28 — Primary Agent is a user-owned Markdown persona prompt (D670)
 
+*(Identity correction, current contract: the builtin primary Agent instance id
+is `default`, not `agent`. Legacy `plan` / `goal` / `chat` references fold onto
+`default`, and `agent` is an ordinary user definition id that normalization
+never rewrites. The rest of this record stands.)*
+
 - D670 supersedes the Plan/Goal contract-mode decisions (D188, D189, D198
   and their amendments) without rewriting them. The ADE supplies one open
   common harness for every primary Agent: the same tools, MCP tools,

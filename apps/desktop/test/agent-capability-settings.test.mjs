@@ -541,9 +541,9 @@ test("the move action offers a level only when there is a destination", () => {
   assert.match(skills, /settings\.capabilityMoveToProjectMenu/);
   assert.match(management, /settings\.capabilityMovedRenamed/);
   assert.match(skills, /IconArrowUpDown/);
-  assert.match(skills, /settings\.skillMoveTitle/);
-  assert.match(skills, /settings\.skillMoveDestinationLabel/);
-  assert.match(skills, /settings\.skillMoveConfirm/);
+  assert.match(skills, /settings\.capabilityMoveTitle/);
+  assert.match(skills, /settings\.capabilityMoveDestinationLabel/);
+  assert.match(skills, /settings\.capabilityMoveConfirm/);
   assert.match(skills, /role="dialog"/);
   assert.match(skills, /confirmMoveToProject\(moveProjectChoice\)/);
   assert.match(skills, /moveToGlobal\(skill\)/);
@@ -575,10 +575,10 @@ test("project-mode global rows toggle an override and restore only that project'
   );
   assert.match(management, /if \(!projectPath \|\| !isSkillOverrideForProject\(skill\)\) return/);
   assert.match(skills, /\{overridden \? \(/);
-  assert.match(skills, /settings\.skillRestoreInheritance/);
-  assert.match(management, /settings\.skillInheritanceRestored/);
-  assert.match(skills, /settings\.skillInheritedFromGlobal/);
-  assert.match(skills, /settings\.skillOverriddenForProject/);
+  assert.match(skills, /settings\.capabilityRestoreInheritance/);
+  assert.match(management, /settings\.capabilityInheritanceRestored/);
+  assert.match(skills, /settings\.capabilityInheritedFromGlobal/);
+  assert.match(skills, /settings\.capabilityOverriddenForProject/);
   assert.match(skills, /settings\.skillGlobalReadOnlyHint/);
   assert.match(skills, /settings\.skillOpenInGlobal/);
   assert.match(skills, /settings\.skillsBuiltinsGlobalOnlyHint/);

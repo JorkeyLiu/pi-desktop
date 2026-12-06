@@ -1709,6 +1709,8 @@ pi-ai 结果信封携带 `details` 中的结构化有效负载并重复它
 | ToolSearch、EnterPlanMode/SubmitPlan、NewContext、BrowserPreview、GenerateImages | 它们激活或匹配的名称（`activated`／`matches`），每类名称只列一次并按会话语言呈现（仅当该行没有自己的 `activated` 列表时才使用旧版 `addedToolNames` 载体）、工具名本身声明的模式（`Plan`、`Goal`），或调用携带的提示词与写出的图片 |
 | 任何主机 `notice` | `Note` — 错误、警告或截断提示在其合格的块之后保持可见；成功行的正文不再打印日常提示性信息 |
 | 任何失败 | `Error` — 消息加代码，首先列出。当 `details` 未复述失败原因时，失败会以信封自身的句子说明自己；仅把 `details` 重新序列化的文本块绝不会被当作原因打印。其携带的记录与 `Raw` 披露一起列出——除非该记录只有句子已经陈述的拒绝结论（除 `accepted`／`success`／`ok` 的假值外别无他物）：此时那句话就是整个正文，不再绘制任何结论字段或有效负载。失败的 `SubagentHandoff` 始终只保留那句话，即使其记录还带有其他诊断：仅对这一个内置工具，绝不绘制任何字段、原因代码或有效负载。没有记录任何结果的失败会陈述该行携带的 `code` 与 `message`；两者都没有时，用一句本地化文案说明未报告原因——该行绝不会展开为空正文 |
+| 浏览器插件（仅 `plugin_pi_browser_Browser`） | 按操作整理的结果：`navigate` 标题/地址字段、`snapshot` 页面树、`screenshot` 截取的图像、`click`/`fill` 目标、`evaluate`/`cdp` 返回值（保留 `null`/`false`/`0`/`""`）、`console` 条目 —— 旁边是一个默认折叠的 `Raw` 披露，成功时展开未改动的有效负载（超出大小上限时跳过）。失败或被拒绝的调用只打印其 `Error` 说明：绝不打印输入、状态、结果、原始内容或图像，即使记录回显了参数 |
+| TaskSteer | 恰好一个 `Output` 块，包含发送的指导文本 —— 没有目标字段、没有回执、没有状态、没有原始内容。失败或被拒绝的调用只打印其 `Error` 说明 |
 | TaskWait/List/Stop 名单 | 运行时返回的每个名单分组各一张表：`delegations` 用 `Subagents`，随后按运行时自身的 `stopped` / `stopPending` / `settled` 分组给出 `Stopped`、`Stop requested — still running` 与 `Already finished`。每个分组都保留自己的标题，因此只被请求取消的 worker 绝不会读作已停止 |
 | Task 计数 | `Stats` — 被委派方在其简报与报告之后的轮次、工具调用与用量 |
 | 未映射的有效负载 | 标量条目作为 label/value 字段；长或多行字符串作为自己的标记块；嵌套对象为 JSON；以上内容旁边保留一个显式的 `Raw` 披露用于展示未被改动的原始有效负载 |
@@ -2808,11 +2810,10 @@ Live Voice 受现有开发者模式和开发构建门控约束，包含四种展
 | 类别：会话 |
 | ▸ 新任务 |
 | ▸ 删除当前会话 |
-| 类别：模式 |
-| ▸ 切换到 Plan |
-| ▸ 切换到 Goal |
-| ▸ 切换到 Agent |
-| 类别： 回合 |
+| 类别：主 Agent |
+| ▸ 选择主 Agent |
+| ▸ 重置为内置 Agent |
+| 类别：回合 |
 | ▸ 中止主动回合 |
 | ...                                          |
 +----------------------------------------------+

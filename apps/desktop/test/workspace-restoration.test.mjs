@@ -96,15 +96,32 @@ test("selectSession owns the remembered selection and delete only clears it", as
     "a recorded selection saves the remembered session",
   );
 
-  const deletion = between(projectSlice, "deleteSession: async (id, options) => {", "setSessionSort:");
-  assert.match(deletion, /if \(!id\) return;/, "deleting an empty id stays a no-op");
+  // The wrapper only coalesces concurrent deletes; the durable delete owns the
+  // remembered-selection cleanup so every caller shares it.
+  const deleteEntry = between(
+    projectSlice,
+    "deleteSession: async (id, options) => {",
+    "setSessionSort:",
+  );
+  assert.match(deleteEntry, /if \(!id\) return;/, "deleting an empty id stays a no-op");
+  assert.match(
+    deleteEntry,
+    /runSessionDelete\(id, options\)/,
+    "the row entry joins the shared durable delete",
+  );
+
+  const deletion = between(
+    projectSlice,
+    "async function runSessionDelete(",
+    "return {\n    activateProject:",
+  );
   assert.match(
     deletion,
     /if \(loadLastSelectedSession\(\) === id\) clearLastSelectedSession\(\);/,
     "deleting the remembered session clears the preference",
   );
   assert.doesNotMatch(
-    deletion,
+    deleteEntry + deletion,
     /saveLastSelectedSession/,
     "the delete path never writes the remembered selection",
   );

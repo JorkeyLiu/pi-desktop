@@ -65,14 +65,15 @@ composer runtime controls the user already operates per turn.
    `mode` / `operatingMode` settings keys, and no Plan/Goal product entry
    points (commands, palette entries, shortcuts, locale strings).
 6. **Migration is non-destructive.** Existing plan/goal/chat sessions and
-   scheduled records resolve to the ordinary agent (`agent_id = 'agent'`)
-   with rows and transcript history preserved; no user artifact file is
-   deleted. Legacy `plan_approvals` tables may remain inert in the schema
-   for non-destructive upgrade. Concretely this is the schema v24 → v25
-   migration: `sessions.mode` becomes `agent_id`, app-settings
+   scheduled records resolve to the builtin primary Agent instance
+   (`agent_id = 'default'`; `agent` is an ordinary user definition id and is
+   never rewritten) with rows and transcript history preserved; no user
+   artifact file is deleted. Legacy `plan_approvals` tables may remain inert
+   in the schema for non-destructive upgrade. Concretely this is the schema
+   v24 → v25 migration: `sessions.mode` becomes `agent_id`, app-settings
    `defaultMode` becomes `defaultAgentId`, and scheduled-task
-   `mode` / `operatingMode` keys become `agentId` (agent ids are otherwise
-   an open set owned by the catalog, so no value validation happens in the
+   `mode` / `operatingMode` keys become `agentId` (agent ids are otherwise an
+   open set owned by the catalog, so no value validation happens in the
    migration).
 7. **Settings IA: one top-level 智能体 / Agent entry.** Settings keeps a
    single `Agent` / 智能体 main-menu entry holding two peer views —
@@ -123,8 +124,9 @@ composer runtime controls the user already operates per turn.
 ## Migration
 
 1. Schema v24 → v25 renames `sessions.mode` to `agent_id` and normalizes
-   `plan` / `goal` / `chat` to `agent`; app-settings `defaultMode` maps to
-   `defaultAgentId`; scheduled `mode` / `operatingMode` map to `agentId`.
+   `plan` / `goal` / `chat` to the builtin `default` (a stored `agent` is an
+   ordinary id and passes through unchanged); app-settings `defaultMode` maps
+   to `defaultAgentId`; scheduled `mode` / `operatingMode` map to `agentId`.
 2. `packages/shared/src/primary-agents.ts` owns the catalog contract
    (parse, merge, precedence, diagnostics); `crates/host-core` owns the
    file scan (`user_primary_agents.rs`) and the DB migration

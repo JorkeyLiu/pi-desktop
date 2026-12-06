@@ -155,7 +155,7 @@ test("tool errors stay local to their rows instead of failing the activity group
   // status never feeds it.
   assert.match(
     toolRow,
-    /const disclosure = useAutomaticDisclosure\(\s*action === "todo",\s*revealRequest,\s*disclosureKey\("tool", message\.id\),\s*\);/,
+    /const disclosure = useAutomaticDisclosure\(\s*action === "todo" && runOutcome\(message\) !== "failed",\s*revealRequest,\s*disclosureKey\("tool", message\.id\),\s*\);/
   );
   assert.doesNotMatch(toolRow, /useAutomaticDisclosure\(\s*(failed|status)\b/);
   assert.match(transcript, /bodyEvents: \{ onPointerDownCapture: claim, onFocusCapture: claim \}/);

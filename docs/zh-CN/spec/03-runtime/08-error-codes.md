@@ -97,6 +97,8 @@ stdio 与 Tokio 的动态阻塞池隔离，因此后一种情况
 | `AGENT_NOT_FOUND` | 不 | 会话丢失 |
 | `TURN_NOT_FOUND` | 不 | 使 id 无效 |
 | `TURN_ABORTED` | 不 | 回合被 user/system 中止 |
+| `PERSISTENCE_BACKLOG` | 是 | 新回合在打开前被拒绝，因为该会话已排队的 transcript 追加尚未达到最终处置状态（host 正在重启、队首处于有界重试中）；否则直接写入用户行的追加会把更早回合的行写乱序。队列排空后重试即可成功 |
+| `PERSISTENCE_QUARANTINED` | 不确定 | 新回合被拒绝，因为该会话某个已排队的追加被 host 隔离，现在仅存在于 `session-message-outbox.dead-letter.json`。只上报一次，以免该行被误认为已写入；队列条目已不存在，因此重试会在没有它的情况下继续，而丢失的行需要离线恢复（`06-delivery/08-message-durability-recovery-runbook.md`） |
 | `AGENT_SIDECAR_CRASHED` | 不 | Node agent sidecar 进程在回合中途死亡；所属回合以中止收尾并使用此代码，而不是无关的 Plan 审批代码（issue #1077） |
 | `AGENT_SIDECAR_OOM` | 不 | sidecar 在 JavaScript 堆触及配置上限后死亡，依据其 stderr 尾部的 V8 致命错误横幅判定；在输入缩小之前，同一回合会以同样方式失败（issue #1077） |
 | `MODEL_NOT_CONFIGURED` | 不 | 未选择可用模型，或提供商因未知而拒绝所选模型 |

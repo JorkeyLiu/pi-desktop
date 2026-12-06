@@ -315,7 +315,7 @@ describe("RACP-WS remote-host profile", () => {
     // The deprecated input is still accepted: it fills the identity, legacy
     // modes collapse onto the builtin persona, and the deprecated echo stays
     // present in its own vocabulary for older clients.
-    expect(configured.session.agentId).toBe("agent");
+    expect(configured.session.agentId).toBe("default");
     expect(configured.session.mode).toBe("agent");
     const forked = await client.request<{ session: { id: string } }>("session/fork", { sessionId: created.session.id });
     expect(forked.session.id).toBe(`${created.session.id}-fork`);
@@ -364,7 +364,7 @@ describe("RACP-WS remote-host profile", () => {
       title: "Legacy",
       mode: "plan",
     });
-    expect(legacy.session.agentId).toBe("agent");
+    expect(legacy.session.agentId).toBe("default");
     expect(legacy.session.mode).toBe("agent");
   });
   it("queues a task-context rebuild and reports admission only", async () => {

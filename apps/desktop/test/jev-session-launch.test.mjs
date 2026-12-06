@@ -58,6 +58,8 @@ const { build } = createRequire(join(root, "packages/agent-runtime/package.json"
         if (method === "mcp.active") return { servers: [] };
         if (method === "agents.active") return { subagents: [] };
         if (method === "agents.disabledBuiltins") return { disabled: [] };
+        // The catalog contract default: no user definitions, no diagnostics.
+        if (method === "primaryAgents.catalog") return { agents: [], diagnostics: [] };
         if (method === "secrets.getForRuntime") {
           keyReads.push(input);
           if (failJevSecretRead) throw new Error("private fixture detail");
@@ -125,7 +127,10 @@ const { build } = createRequire(join(root, "packages/agent-runtime/package.json"
     const unavailable = await launch("agent", true);
     assert.equal("jevApiKey" in unavailable.sidecarParams, false);
     assert.equal(JSON.stringify(logs).includes("private fixture detail"), false);
-    assert.deepEqual(logs, [[
+    // Only the Jev warning is this test's contract; the empty catalog also
+    // reports its own builtin fallback for the requested agent ids.
+    const jevLogs = logs.filter((entry) => entry[2] === "Jev API key could not be loaded");
+    assert.deepEqual(jevLogs, [[
       "session",
       "warn",
       "Jev API key could not be loaded",

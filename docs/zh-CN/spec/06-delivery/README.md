@@ -14,3 +14,4 @@
 | [05-change-checklist.md](/zh-CN/spec/06-delivery/05-change-checklist) | 完成工作前的实用清单 |
 | [06-release-runbook.md](/zh-CN/spec/06-delivery/06-release-runbook) | 桌面发布通道、打包和强制已发货语言变更日志门 (D164/D345) |
 | [07-remote-control-rollout.md](/zh-CN/spec/06-delivery/07-remote-control-rollout) | 远程 Agent 控制交付与验收 |
+| [08-message-durability-recovery-runbook.md](/zh-CN/spec/06-delivery/08-message-durability-recovery-runbook) | 被拒绝的 transcript 追加的积压与死信恢复方案：没有重放工具，需满足静默/备份/台账/停止条件等前置条件 |

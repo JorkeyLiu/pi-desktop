@@ -9,11 +9,7 @@
 
 ## 2. 模式矩阵
 
-| 模式 | Read/Glob/Grep | BrowserPreview | Write/Edit | 重击 | 插件 |
-|---|---|---|---|---|---|
-| Agent | 允许 | 允许 | 许可政策 | 许可政策 | 注册风险政策 |
-| Plan | 允许 | 允许 | 否认 | Read/Glob/Grep/BrowserPreview：确认； `auto`：允许 | 否认 |
-| Goal | 允许 | 允许 | 否认 | Read/Glob/Grep/BrowserPreview：确认； `auto`：允许 | 否认 |
+没有 Agent/Plan/Goal 模式。每个主 Agent 都在常规权限策略下运行相同的工具目录：Read/Glob/Grep 和 BrowserPreview 是低风险的；Write/Edit、Bash 和插件遵循权限策略与已注册的风险策略（`03-runtime/03-tools-and-permissions.md` §10）。*(历史：移除前的矩阵在 Plan/Goal 合约模式下拒绝 Write/Edit/插件并对 Bash 设门禁。)*
 
 Read/Glob/Grep `allow` 单元格应用于会话工作空间内的路径
 并抓根。两个根之外的显式路径是一个例外：

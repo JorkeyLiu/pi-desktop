@@ -27,6 +27,7 @@ const PRODUCTION_LAUNCHERS = [
   "scripts/e2e-trusted-extensions.mjs",
   "scripts/e2e-window-controls.mjs",
   "scripts/e2e-scoped-history-real-host.mjs",
+  "scripts/e2e-session-actions-latency.mjs",
   "scripts/e2e/live-voice-desktop.mjs",
   "scripts/e2e/taskflow-harness.mjs",
 ];
@@ -45,6 +46,8 @@ const VISIBLE_LAUNCHER_EXCEPTIONS = {
  * dispatch synthetic input stay hidden; these need the OS window itself.
  */
 const VISIBLE_FIXTURE_EXCEPTIONS = {
+  "scripts/e2e-close-role.mjs":
+    "Menu.sendActionToFirstResponder(\"performClose:\") needs the macOS key window, which only a shown window becomes",
   "scripts/e2e-work-panel-drag.mjs":
     "Windows native hit-testing of work-panel edges needs a real window",
   "scripts/e2e/fixtures/window-surface/main.mjs":

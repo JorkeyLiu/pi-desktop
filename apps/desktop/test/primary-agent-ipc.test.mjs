@@ -58,10 +58,34 @@ test("renderer api wrappers call the matching channels", () => {
   assert.match(api, /revealPrimaryAgent:[\s\S]*?IPC\.invoke\.primaryAgentReveal/);
 });
 
-test("id-bearing channels reject an empty id before touching the host", () => {
-  const guards = ipc.match(/primary agent id required/g) ?? [];
-  // update, read, remove, reveal.
-  assert.equal(guards.length, 4);
+test("every id-bearing channel rejects an empty id before touching the host", () => {
+  const starts = [...ipc.matchAll(/handle\(\s*IPC\.invoke\.(\w+)/g)];
+  const blocks = new Map(
+    starts.map((match, index) => [
+      match[1],
+      ipc.slice(match.index, starts[index + 1]?.index ?? ipc.length),
+    ]),
+  );
+  const idBearing = [
+    "primaryAgentUpdate",
+    "primaryAgentRead",
+    "primaryAgentRemove",
+    "primaryAgentSetEnabled",
+    "primaryAgentResetEnabled",
+    "primaryAgentTransfer",
+    "primaryAgentReveal",
+  ];
+  for (const key of idBearing) {
+    const block = blocks.get(key);
+    assert.ok(block, `${key} should be handled`);
+    const guard = block.search(
+      /(?:targetId|id)\?\.trim\(\)\) throw new Error\("primary agent (?:targetId|id) required"\)/,
+    );
+    const hostCall = block.indexOf("host.call");
+    assert.ok(guard !== -1, `${key} should reject an empty id`);
+    assert.ok(hostCall !== -1, `${key} should forward to the host`);
+    assert.ok(guard < hostCall, `${key} must reject the empty id before touching the host`);
+  }
 });
 
 test("reveal never hands a renderer-supplied path to the shell", () => {

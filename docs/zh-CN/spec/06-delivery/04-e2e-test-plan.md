@@ -194,9 +194,28 @@ unit/integration 测试；代码 pull request 使用有选择且高价值的 E2E
 | 固定装置 | 示例项目目录 (`examples/fixtures/sample-project/`) |
 | 示例插件 | 从本地路径加载 `examples/plugins/hello` |
 | 提供商 | 至少一个拥有有效密钥的提供商（测试帐户） |
-| 显示 | 无头功能 Electron 或真实显示 |
+| 显示 | 无头功能 Electron 或真实显示；自动化运行默认隐藏（见 [窗口可见性](#窗口可见性)） |
 
 ---
+### 窗口可见性
+
+自动化 Electron 运行默认隐藏。每个启动应用的启动器都用 `e2eEnv()`（`scripts/e2e/visibility.mjs`）构建子进程环境，它把运行标记为自动化（`PI_E2E=1`）并丢弃继承的 `PI_E2E_SHOW`。随后生产主进程通过 `apps/desktop/electron/main/bootstrap/e2e-window-visibility.ts` 跳过所有会显示或聚焦窗口的路径（ready-to-show、`activate`、`second-instance`、`did-become-active`、托盘/菜单恢复）。
+
+只有当断言需要操作系统窗口本身时，启动器才打开原生窗口，并传入 `{ visible: { reason } }` 说明原因。需要窗口的固定装置脚本列在这里，并由启动器测试作为例外强制：
+
+| 套件 | 为什么必须可见 |
+|---|---|
+| `scripts/e2e-window-controls.mjs` | 原生聚焦、全屏、最大化、最小化、关闭到托盘 |
+| `scripts/e2e-work-panel-drag.mjs`（Windows） | 工作面板边缘的原生命中测试 |
+| `scripts/e2e/fixtures/window-surface/main.mjs`（Windows） | 合成后的原生边角/表面像素 |
+| `scripts/e2e/browser-preview-focus.ts` | 外壳与 guest 之间的原生焦点转移 |
+| `scripts/e2e/browser-capture-resize.ts` | 原生边界变化期间截图 |
+| `apps/desktop/test/fixtures/overlay-selection-runner.cjs` | 等待 `document.hasFocus()` 和原生复制 |
+| `apps/desktop/test/fixtures/live-voice-interaction-runner.cjs` | 焦点和媒体播放 |
+
+渲染、合成输入分发、`capturePage` 和动画帧探针在隐藏窗口中配合 `backgroundThrottling: false` 即可工作；应把这类固定装置改为隐藏，而不是显示它们。
+
+`apps/desktop/test/e2e-launcher-visibility.test.mjs` 双向强制：每个应用启动器必须使用 `e2eEnv()`，任何创建并显示窗口的脚本或固定装置都必须是上述具名例外之一。`test:e2e:boot` 会在启动时、`activate` 之后和 `second-instance` 之后记录 `BrowserWindow.isVisible()`/`isFocused()` 以及显示/聚焦事件计数，因此与真实窗口状态不符的隐藏标志会使探针失败。
 
 ## 6. 场景模板
 
@@ -1397,7 +1416,9 @@ E2E 从工作检出运行，并使用其中已经准备好的宿主开发环境�
 - **里程碑**：M3
 - **状态**：草案
 
-#### E2E-018：Plan 否认工作区突变和插件工具
+#### E2E-018：Plan 否认工作区突变和插件工具（已被取代 — D670 / ADR 0343）
+> 已被取代：Plan 模式及其工具拒绝已移除；每个主 Agent 都使用同一套开放 harness。正文作为历史保留。
+> 当前烟雾覆盖保留旧版正向契约：一个 `plan` 请求仍会创建归一化为主 Agent 的会话，而 Ask 下工作区的 `Write` 会通过 `permissions.resolve` 被拒绝且不写入文件。
 
 - **先决条件**：Plan 模式处于活动状态，选择“自动”并注册插件代理工具。
 - **步骤**： 1) 要求 Agent 调用 Write、Edit 和插件工具。 2）询问
@@ -6124,6 +6145,7 @@ eleven-tool-round desktop paths are verified by
 | D / E — 能力元数据仅作信息时的显式图片传输 | E2E-CHAT-image-transport-metadata |
 | C / E / Security / Quality — Live Voice 四阶段交互 | E2E-LIVE-VOICE-four-stage-ui |
 | C / F — Hourly task updates | E2E-SCHEDULED-manual-to-hourly |
+| C / F / 品质 — 已验证的压缩检查点写入与恢复 | E2E-COMPACTION-proven-checkpoint-write |
 | C / F / Quality — Saved project isolation | E2E-SCHEDULED-manual-workspace-binding |
 | C / F / Quality — 桌面定时任务 | E2E-SCHEDULED-desktop-automation-lifecycle |
 | F / Security / Quality — Portable configuration sync | E2E-CONFIG-SYNC-s3-portable-configuration |
@@ -6264,6 +6286,8 @@ eleven-tool-round desktop paths are verified by
 | F — 持久化（存储的模型绑定数组） | E2E-PROVIDER-stored-binding-array-reads-entry-by-entry |
 | 品质（存储的模型绑定数组） | E2E-PROVIDER-stored-binding-array-reads-entry-by-entry |
 | C / E / F / 安全 / 品质 —— 任务流上下文重建与撤销重建 | E2E-REBUILD-task-flow-user-path |
+| C / E / F / 品质 — 消息流上下文重建模式 | E2E-REBUILD-message-flow-user-path |
+| C / F / 品质 — 重建后切换会话时的窗口化检查点可见性 | E2E-REBUILD-switch-session-after-rebuild |
 
 `US-UI-*` 视觉场景（§UI shell 视觉场景）追踪到
 [决策日志 §D](/zh-CN/spec/08-meta/decisions-log) 中的法典平价决策
@@ -10184,6 +10208,25 @@ host-created files. The full app's file-preview viewer is covered separately.
 - **关联规格**：`04-ux/06-settings-ia.md`、`04-ux/09-interaction-patterns.md`、ADR 0294、D659、issue #1653。
 - **验收**：仅在 Host 项目激活成功后，渲染层才恢复该规范化路径的本地归档元数据。
 - **状态**：`apps/desktop/test/app-store-sidebar.test.mjs` 与 `apps/desktop/test/project-create-dialog.test.mjs` 有源码契约覆盖；完整 UI 场景仍为草稿，仅在明确请求且环境可用时运行。
+### E2E-MESSAGE-DURABILITY-CONTRACT：分数吞吐与带类型的 outbox 拒绝
+
+让一个已定稿的助手行的小数 `durationMs` 走真实的 runtime → Host 边界并返回，然后证明 Host 无法索引的载荷会以 `INVALID_PARAMS` 被拒绝，而不是被存储后再剥离。
+
+```bash
+PI_DESKTOP_HOST_BIN=target/debug/pi-desktop-host-core \
+  node scripts/e2e-message-durability-contract.mjs
+```
+
+该脚本针对临时数据目录启动已构建的 host-core 二进制（无 Desktop 窗口、提供商或网络），并按顺序断言：带 `durationMs: 1234.567` 的 `session.appendMessage` 读回时恰好是 `1234.567`，且其速率不会被截断的时间跨度产生；`session.replaceMessages` 保留该小数；负数、小数计数和非数值的吞吐载荷会以 `INVALID_PARAMS` 被拒绝且不写入任何行；这些拒绝之后的有效追加按转录顺序落在最后。
+
+#### E2E-MESSAGE-DURABILITY-CONTRACT — 运行记录
+
+- **测试源码**：`jorkey/fix/message-durability-contract` 工作树（`crates/host-core/src/sessions.rs`、`apps/desktop/electron/main/persistence-outbox.ts` 及其测试），基线 `4ac7246a750cdd614579578542a8367ecdb00707`。
+- **基线**：`4ac7246a750cdd614579578542a8367ecdb00707`。
+- **E2E 套件**：`node scripts/e2e-message-durability-contract.mjs`（PASS，使用该工作树构建的真实 `target/debug/pi-desktop-host-core`）；`node --test apps/desktop/test/persistence-outbox.test.mjs`（25/25 PASS）；`cargo test -p host-core --locked throughput`（3/3 PASS）。
+- **结果**：PASS。变更前的红基线：小数载荷在消息解析时以 `invalid type: floating point 1234.567, expected i64` 失败，且四个新的 outbox 用例在旧 outbox 上失败。
+- **环境**：macOS 主机、隔离的临时数据目录，未使用 `verify:ui:*`、用户桌面实例、付费提供商或网络。
+
 ## 任务流上下文重建（D671 / ADR 0344）
 
 手动重建以最新实际压缩为源重新投影，而不是生成摘要，且唯一的活动重建可以被撤销、

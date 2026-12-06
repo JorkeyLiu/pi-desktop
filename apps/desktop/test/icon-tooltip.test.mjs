@@ -11,17 +11,31 @@ const uiSource = source("components/ui.tsx");
 
 function assertLocalizedIconTooltip(relativePath, key) {
   const contents = source(relativePath);
-  const ariaLabel = `aria-label={t("${key}"`;
-  const sharedAriaLabel = `ariaLabel={t("${key}"`;
-  const title = `title={t("${key}"`;
-  const sharedTooltip = `tooltip={t("${key}"`;
-  const ariaIndex = Math.max(contents.indexOf(ariaLabel), contents.indexOf(sharedAriaLabel));
-  const hoverIndex = Math.max(contents.indexOf(title), contents.indexOf(sharedTooltip));
-  assert.ok(ariaIndex >= 0, `${relativePath} should expose ${key} as an accessible name`);
+  // A label may name the key literally or through a local variable chosen at
+  // render time (the context inspector picks its wording from the display
+  // mode), so resolve every `t(...)` expression back to the key it names.
+  const expressions = (pattern) =>
+    [...contents.matchAll(pattern)].map((match) => match[1].trim());
+  const namesKey = (expression) => {
+    if (expression === `"${key}"`) return true;
+    // `t(variable)` names this key when the variable is assigned from it.
+    return new RegExp(
+      `(?:const\\s+)?\\b${expression}\\b[^;]*?"${key}"|"${key}"[^;]*?\\b${expression}\\b`,
+    ).test(contents);
+  };
+  const accessible = [
+    ...expressions(/aria-label=\{t\(([^,})]+)/g),
+    ...expressions(/ariaLabel=\{t\(([^,})]+)/g),
+  ];
+  const hover = [
+    ...expressions(/title=\{t\(([^,})]+)/g),
+    ...expressions(/tooltip=\{t\(([^,})]+)/g),
+  ];
   assert.ok(
-    Math.abs(hoverIndex - ariaIndex) < 220,
-    `${relativePath} should expose ${key} on hover`,
+    accessible.some(namesKey),
+    `${relativePath} should expose ${key} as an accessible name`,
   );
+  assert.ok(hover.some(namesKey), `${relativePath} should expose ${key} on hover`);
 }
 
 test("icon-only actions expose localized hover tooltips", () => {

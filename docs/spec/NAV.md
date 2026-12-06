@@ -78,6 +78,7 @@
 - [05-change-checklist.md](06-delivery/05-change-checklist.md)
 - [06-release-runbook.md](06-delivery/06-release-runbook.md)
 - [07-remote-control-rollout.md](06-delivery/07-remote-control-rollout.md)
+- [08-message-durability-recovery-runbook.md](06-delivery/08-message-durability-recovery-runbook.md)
 
 ## 7. Plugins
 - [README.md](07-plugins/README.md)

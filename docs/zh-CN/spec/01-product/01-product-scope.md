@@ -89,11 +89,9 @@ MCP 服务器、常驻服务和消息总线集成。
 
 ## 6. 操作模式
 
-| 产品选择器 | 行为 |
-|---|---|
-| Agent | pi Agent 在选定的权限策略下使用完整的执行工具集运行。 |
-| Plan | 相同的 pi Agent 在计划状态下运行。它可以使用 Read/Glob/Grep/BrowserPreview 进行检查，在选定的权限策略下运行 Bash，使用 plan/context 控件，并调用 `SubmitPlan(title, markdown, question)`。在单独批准之前，主机核心在新的不可变 `<workspaceRoot>/.pi/plan/*.md` 工件中保留确切的 Markdown 字节； title/question 保留结构化审批字段，并且卡打开工件。 Write/Edit/plugin 工具被拒绝。 |
-| Goal | 同一个 pi Agent 通过 `SubmitGoal(title, markdown, question)` 协商结果合约，在单独批准之前保留不可变的 `<workspaceRoot>/.pi/goal/*.md` 工件。批准后，它返回到 Agent 模式，并朝着规定的验收标准努力，报告其验证的标准或停止它的边界。 |
+*(D670 / ADR 0343：本节取代此前的 Agent/Plan/Goal 选择器表、合约模式段落以及下方的 Chat → Plan 迁移说明；这些内容仅保留在历史中，不再改写。)*
+
+没有产品模式选择器。每个主 Agent 都在会话所选权限策略下运行同一个开放通用执行框架 —— 相同的工具、MCP、权限机制、模型选择以及正常的终止/取消流程。主 Agent 只是用户自有的 Markdown 人格提示词。
 
 Plan 和 Goal 是合约模式，而不是严格的只读安全配置文件：Bash
 在 `ask` 或 `accept-edits` 提示下运行，而 Bash 在 `auto` 下运行则无需

@@ -99,10 +99,10 @@ test("macOS hides sidebar branding and keeps header actions beside traffic light
 
 test("destination history is available through shortcuts without titlebar buttons", () => {
   assert.match(shortcutSource, /id: "navigateBack"[\s\S]*?"Mod\+BracketLeft"/);
-  assert.match(appSource, /case "navigateBack"/);
+  assert.match(appSource, /navigateBack: \{ kind: "navigate", direction: "back" \}/);
   assert.match(appSource, /useAppStore\.getState\(\)\.navBack\(\)/);
   assert.match(shortcutSource, /id: "navigateForward"[\s\S]*?"Mod\+BracketRight"/);
-  assert.match(appSource, /case "navigateForward"/);
+  assert.match(appSource, /navigateForward: \{ kind: "navigate", direction: "forward" \}/);
   assert.match(appSource, /useAppStore\.getState\(\)\.navForward\(\)/);
   assert.doesNotMatch(appSource, /title=\{t\("nav\.(?:back|forward)"\)\}/);
 });

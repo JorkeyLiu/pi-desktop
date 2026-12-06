@@ -47,7 +47,10 @@ test("settings writes validate values, notify the plugin, and never use global s
   assert.match(runtime, /plugin:settingsChanged/);
   assert.match(runtime, /isAllowedKeybinding/);
   assert.match(app, /isActiveInProject\(plugin, projectPath\)/);
-  assert.match(app, /api\.executeCommand\(pluginShortcut\.setting\.command/);
+  // A plugin shortcut setting contributes its command to the dispatch list,
+  // and the shell effect is the only path to the host command.
+  assert.match(app, /command: setting\.command/);
+  assert.match(app, /executePluginCommand: \(command\) => \{\s*void api\.executeCommand\(command\)/);
   // The runtime routes plugin accelerators into the host-owned registry; it
   // must never call Electron's API itself, and a plugin's window-scoped
   // shortcut setting still must not become a system-wide binding.

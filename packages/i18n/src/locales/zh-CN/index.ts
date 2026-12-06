@@ -894,6 +894,7 @@ export const zhCN = {
     errorDuplicate: "已存在名为 {{name}} 的智能体。",
     errorGeneric: "无法修改该智能体，请重试。",
     descriptionPlaceholder: "这个智能体的用途",
+    descriptionHint: "显示在智能体列表和选择器中。智能体实际读到的是下方的人设提示词。",
     prompt: "人设提示词",
     promptPlaceholder: "你是一个…",
     promptHint: "作为智能体系统提示词的 Markdown 人设。",

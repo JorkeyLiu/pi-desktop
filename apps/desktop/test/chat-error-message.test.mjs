@@ -13,15 +13,25 @@ const readRoot = (path) =>
 const readSessionTranscript = () => read("src/lib/session-transcript.ts");
 
 test("provider failures stay in the transcript as structured assistant messages", async () => {
-  const [runtime, store, main, sessionTranscript] = await Promise.all([
+  const [runtime, store, main, sessionTranscript, agentTranscript] = await Promise.all([
     readRoot("packages/agent-runtime/src/runtime.ts"),
     readStoreSource(),
     readMainSource(),
     readSessionTranscript(),
+    readRoot("packages/agent-runtime/src/session-transcript.ts"),
   ]);
 
   assert.match(runtime, /error:\s*classifiedError,\s*isError:\s*true/);
-  assert.match(runtime, /m\.status === "error" \|\| m\.isError \|\| m\.error/);
+  // The row-to-history rule moved into the agent transcript: a failed,
+  // interrupted, or error-marked assistant row is text the provider must not
+  // replay, and all three markers count.
+  const visibleOnly = agentTranscript.slice(
+    agentTranscript.indexOf("function isVisibleOnlyRow"),
+    agentTranscript.indexOf("function contentBlocks"),
+  );
+  assert.match(visibleOnly, /row\.status === "error"/);
+  assert.match(visibleOnly, /row\.isError === true/);
+  assert.match(visibleOnly, /row\.error !== undefined/);
   assert.match(sessionTranscript, /!event\.message\.error/);
   assert.match(store, /assistantErrorMessage\(event\.error\)/);
   assert.match(main, /failed && empty && !event\.message\.error/);

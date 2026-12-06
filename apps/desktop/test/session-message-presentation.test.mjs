@@ -4,10 +4,12 @@ import test from "node:test";
 import * as React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
-import { splitInlineContent } from "@pi-desktop/shared";
+import { isViewableImageAttachment, splitInlineContent } from "@pi-desktop/shared";
 import ts from "typescript";
 import { getExtraMessageAttachments } from "../src/features/chat/transcript/extra-attachments.ts";
 import { isRemoteSession, safeSessionSummary, sessionAllows } from "../src/lib/remote-session-safety.ts";
+import { openRoutedAttachment } from "../src/features/chat/transcript/attachment-open-routing.ts";
+import { sessionSummaryById } from "../src/lib/session-index.ts";
 
 const t = (key, values) => values?.name ? `${key}: ${values.name}` : key;
 const store = {
@@ -48,7 +50,19 @@ function loadComponent(name, extras = {}) {
     "../../../hooks/use-preview-target": { useOpenChatFileRef: () => () => {} },
     "../../../lib/chat-links": { splitChatText: () => [] },
     "../../../components/Markdown": { Markdown: ({ source: text }) => text },
+    "../../../components/ImageViewer": { ImageViewer: () => null },
     "../../../components/icons": new Proxy({}, { get: () => Icon }),
+    // The dialog is a boundary surface: these rows render no viewer state.
+    "./useMessageImageViewer": {
+      useMessageImageViewer: () => ({
+        dialog: null,
+        open: () => {},
+        select: () => {},
+        close: () => {},
+        retry: () => {},
+        restoreFocus: () => {},
+      }),
+    },
     "../../../components/ui": { TooltipButton },
     "./shared": shared,
     "./menu-items": { userMessageMenuItems: () => [] },
@@ -60,9 +74,13 @@ function loadComponent(name, extras = {}) {
     // These are render-only rows: the edit control is dormant until an edit
     // request, so a null placeholder keeps the mounted row honest here.
     "./UserMessageEditor": { UserMessageEditor: () => null },
+    "../../../lib/session-index": { sessionSummaryById },
     "../../../plugins/renderer-slots/slot-message": { slotMessage: () => undefined },
     // The row renders the user's own order through the shared placement helper.
-    "@pi-desktop/shared": { splitInlineContent },
+    "@pi-desktop/shared": { isViewableImageAttachment, splitInlineContent },
+    // The real router: attachment clicks are not what this harness asserts,
+    // but the row must import the same module the app ships.
+    "./attachment-open-routing": { openRoutedAttachment },
     ...extras,
   };
   const module = { exports: {} };

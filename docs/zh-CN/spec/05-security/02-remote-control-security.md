@@ -65,19 +65,18 @@ Releases 下载与桌面同版本、对应远端平台的 `pi-host` 包，校验
 
 | Operation | Viewer | Controller | Approver | Owner |
 |---|---:|---:|---:|---:|
-| List/get/subscribe/history | yes | yes | yes | yes |
+| List/get visible hosts, projects, and sessions | yes | yes | yes | yes |
+| Subscribe to session or host events | yes | yes | yes | yes |
+| Read session history | yes | yes | yes | yes |
 | Create/attach as viewer | yes | yes | yes | yes |
 | Start or queue a turn | no | yes | optional | yes |
-| Stop/interrupt/cancel a turn | no | yes | optional | yes |
+| Stop, interrupt, or cancel a session turn | no | yes | optional | yes |
 | Resolve tool approval (`allow-once`, `deny`) | no | no by default | yes | yes |
 | Resolve tool approval with `allow-session` | no | no | policy | yes |
-| Resolve Plan/Goal approval with permission mode | no | no by default | explicit policy | yes |
 | Answer an input request | no | yes | optional | yes |
-| Upload attachment | no | yes | optional | yes |
+| Upload an attachment | no | yes | optional | yes |
 | Revoke membership | no | no | no | yes |
-| Archive session | no | no | no | yes |
-| Provider secrets | no | no | no | no |
-| Raise the remote permission ceiling | no | no | no | no |
+| Archive a session | no | no | no | yes |
 | Open or use a session terminal | no | policy | policy | yes |
 | Advertise relayed tools | no | no | no | yes |
 

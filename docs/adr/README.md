@@ -381,8 +381,14 @@ Each ADR includes:
 | 0333 | [Durable installed handoff checkpoints for delegation chains](0333-durable-installed-delegation-handoff-checkpoint.md) | Accepted for implementation (extends ADR 0279 / ADR 0299) |
 | 0334 | [Explicit images always travel; capability metadata stays informational](0334-explicit-image-transport-metadata-informational.md) | Accepted (supersedes the transport and settings clauses of ADR 0101 / ADR 0218) |
 | 0335 | [Scoped session history reads](0335-scoped-session-history-reads.md) | Accepted for implementation (implemented and verified in the uncommitted feature branch; the scoped-read and restart-recovery E2E scenarios passed as host-unit plus real rendered evidence; supersedes the window-selection clauses of ADR 0120 and the E2E-207a selection contract) |
+| 0336 | [Transient block-level thinking phase](0336-transient-thinking-phase.md) | Accepted for implementation (uncommitted feature branch `jorkey/fix-transcript-order-thinking`) |
+| 0337 | [TaskSteer model steering tool](0337-tasksteer-model-tool.md) | Accepted for implementation (uncommitted feature branch `jorkey/feature/task-steer`) |
+| 0338 | [Background browser execution without revealing](0338-background-browser-execution.md) | Accepted |
 | 0339 | [Bounded line comparison for review diffs](0339-bounded-review-diff-comparison.md) | Accepted (records the engine, resource ownership, and record-evidence reuse limits) |
+| 0340 | [Parallel same-turn tool batches](0340-parallel-same-turn-tool-batches.md) | Accepted |
 | 0341 | [The subagent Task prompt is a chronological opening](0341-subagent-task-prompt-chronology.md) | Accepted for implementation (additive scoped-response run metadata; supersedes the ADR 0335 page-head rendering clause) |
+| 0342 | [User-link file viewing outside the workspace](0342-user-link-file-view-outside-workspace.md) | Accepted |
+| 0343 | [Primary Agent is a user-owned Markdown persona prompt](0343-primary-agent-persona-prompts.md) | Accepted |
 | plugin-fetch-redirect-policy | [Host-enforced plugin fetch redirect policy](plugin-fetch-redirect-policy.md) | Accepted (implementation candidate for #1475) |
 
 | local-agent-remote-workspace-tools | [Local Agent and model requests for remote workspaces](local-agent-remote-workspace-tools.md) | Accepted for implementation |

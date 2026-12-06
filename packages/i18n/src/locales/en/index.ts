@@ -902,6 +902,7 @@ export const en = {
     errorDuplicate: "An agent named {{name}} already exists.",
     errorGeneric: "Could not change this agent. Try again.",
     descriptionPlaceholder: "What this agent is for",
+    descriptionHint: "Shown in the agent list and picker. The persona prompt below is what the agent reads.",
     prompt: "Persona prompt",
     promptPlaceholder: "You are a …",
     promptHint: "Markdown persona prompt used as the agent system prompt.",

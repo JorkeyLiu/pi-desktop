@@ -53,7 +53,7 @@ test("work panel replaces the context panel overlay", async () => {
   );
   assert.doesNotMatch(appSource, /ContextPanel/);
   assert.doesNotMatch(appSource, /contextOpen/);
-  assert.match(appSource, /case "openWorkPanel"/);
+  assert.match(appSource, /openWorkPanel: \{ kind: "toggleWorkPanel" \}/);
   assert.match(appSource, /useAppStore\.getState\(\)\.toggleWorkPanel\(\)/);
   assert.match(storeSource, /openWorkPanel:\s*\(\) => \{/);
   // The panel is toggled inside the renderer store; the legacy main-process
@@ -563,10 +563,43 @@ test("file preview request ids stay unique across session contexts", () => {
     storeSource,
     /const nextFileRequest = \(tab\?: WorkPanelTab\)[\s\S]*?createWorkPanelFileRequest\(\s*tab,\s*nextWorkPanelFileRequestSeq\(\),?\s*\)/,
   );
+  // Every request takes exactly one draw from the shared counter, so no path
+  // can mint an id that collides with a restored or already-handled request.
+  const creations = storeSource.match(/createWorkPanelFileRequest\(/g) ?? [];
   assert.ok(
-    storeSource.match(/nextFileRequest\((?:tab|activeTab)\)/g)?.length === 5,
-    "open, replace, activation, close, and batch close paths must share the position-preserving request",
+    (storeSource.match(/nextFileRequest\((?:tab|activeTab)\)/g) ?? []).length >= 5,
+    "the live mutation paths share the position-preserving request",
   );
+  assert.equal(
+    (storeSource.match(/createWorkPanelFileRequest\([^)]*nextWorkPanelFileRequestSeq\(\)/g) ?? [])
+      .length,
+    creations.length,
+    "every file request takes a fresh sequence number",
+  );
+  assert.equal(
+    (storeSource.match(/nextWorkPanelFileRequestSeq\(\)/g) ?? []).length,
+    creations.length,
+    "each request draws the sequence exactly once",
+  );
+  // Every live mutation that can change the active tab re-derives the request,
+  // so the file view follows the position instead of a stale tab.
+  for (const action of [
+    "openWorkPanelTabForSession",
+    "replaceWorkPanelTab",
+    "activateWorkPanelTab",
+    "closeWorkPanelTab",
+    "closeWorkPanelTabs",
+  ]) {
+    // The implementation, not the AppState type declaration.
+    const start = storeSource.lastIndexOf(`${action}:`);
+    const end = storeSource.indexOf("\n  },", start);
+    assert.ok(start >= 0 && end > start, `${action} exists`);
+    assert.match(
+      storeSource.slice(start, end),
+      /nextFileRequest\(/,
+      `${action} must preserve the position of the active file request`,
+    );
+  }
   assert.doesNotMatch(storeSource, /seq:\s*\([^)]*fileRequest\?\.seq[^)]*\) \+ 1/);
 });
 

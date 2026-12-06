@@ -272,7 +272,7 @@ describe("pi-host operations over host-core", () => {
       { title: "Legacy", projectId: "7", mode: "goal" },
       { subject: "d", roles: ["owner"] },
     );
-    expect(created.agentId).toBe("agent");
+    expect(created.agentId).toBe("default");
     expect(created.mode).toBe("agent");
     // The legacy field never reaches host-core under its own name.
     expect(calls.find((call) => call.method === "session.create")?.params).not.toMatchObject({ mode: expect.anything() });

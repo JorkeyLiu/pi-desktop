@@ -106,7 +106,7 @@ test("a tool row and a tool result row open a file where the message body does",
   // row land in the bundled file view too (ADR 0262). The call this replaces is
   // the one that let those surfaces pick the destination themselves.
   assert.match(hook, /const openFileRef = useOpenChatFileRef\(\);/);
-  assert.match(hook, /target\.kind === "file"[\s\S]*?openFileRef\(target\.path, undefined, undefined, \{/);
+  assert.match(hook, /target\.kind === "file"[\s\S]*?openFileRef\(\s*target\.path,\s*undefined,\s*undefined,\s*\{/);
   assert.match(hook, /line: target\.line,[\s\S]*?column: target\.column/);
   assert.doesNotMatch(hook, /openFile\(target\.path\)/);
   // Both surfaces still call that opener, and neither reaches the host viewer's
