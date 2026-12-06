@@ -2918,7 +2918,7 @@ describe("DesktopAgentRuntime primary Agent identity and tool composition", () =
     });
     const agent = (runtime as any).agent;
     const initialAgent = agent;
-    expect(runtime.getAgentId()).toBe("agent");
+    expect(runtime.getAgentId()).toBe("default");
     const agentTools = agent.state.tools.map((tool: any) => tool.name);
     expect(agentTools).toEqual(
       expect.arrayContaining([
@@ -2956,14 +2956,20 @@ describe("DesktopAgentRuntime primary Agent identity and tool composition", () =
     await runtime.dispose();
   });
 
-  it("normalizes legacy plan/goal/chat identities onto the ordinary Agent", async () => {
-    for (const agentId of ["plan", "goal", "chat", "agent"]) {
+  it("normalizes legacy plan/goal/chat identities onto the default Agent", async () => {
+    for (const agentId of ["plan", "goal", "chat"]) {
       const runtime = createRuntime({ agentId });
       try {
-        expect(runtime.getAgentId()).toBe("agent");
+        expect(runtime.getAgentId()).toBe("default");
       } finally {
         await runtime.dispose();
       }
+    }
+    const explicit = createRuntime({ agentId: "agent" });
+    try {
+      expect(explicit.getAgentId()).toBe("agent");
+    } finally {
+      await explicit.dispose();
     }
     const custom = createRuntime({ agentId: "custom-reviewer" });
     try {

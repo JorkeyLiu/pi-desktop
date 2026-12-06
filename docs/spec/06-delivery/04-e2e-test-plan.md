@@ -4299,6 +4299,9 @@ validation still needed.
 
 #### E2E-018: Plan denies workspace mutation and plugin tools (SUPERSEDED — D670 / ADR 0343)
 > Superseded: Plan mode and its tool denials were removed; every primary Agent uses the one open harness. Body kept as history.
+> Current smoke coverage keeps the legacy positive contract: a `plan` request
+> still creates a session that normalizes to the primary Agent, and a workspace
+> `Write` under Ask is denied through `permissions.resolve` with no file written.
 
 - **Preconditions**: Plan mode active with Auto selected and a plugin agent tool registered.
 - **Steps**: 1) Ask the Agent to call Write, Edit, and the plugin tool. 2) Ask it
@@ -8955,9 +8958,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   anchor rule, and after a Host restart a bounded `session.get` returns the
   whole still-valid chain with the stale proven record neither drawn nor
   restored. Run in isolation on the final Host build the block passes 39
-  assertions. The full smoke run does not currently reach it: it stops earlier
-  at E2E-018 (`tools.execute` timeout), so it is not evidence for this
-  scenario. User paths around checkpoint install and undo are already covered
+  assertions, and the full smoke run now reaches and passes it (25/25).
+  User paths around checkpoint install and undo are already covered
   by `scripts/e2e-taskflow-rebuild.mjs` and `scripts/e2e-taskflow-undo.mjs` on
   the real Desktop build, but neither asserts the compaction-source contract.
   Still open: the transcript-window read in `pnpm test:e2e:transcript-cache`

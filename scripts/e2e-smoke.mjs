@@ -317,23 +317,51 @@ async function main() {
       escape.errorCode || escape.content?.code,
     );
 
-    // Durable Plan mode hard-denies write even when the request forges Agent.
+    // D670 / ADR 0343: Plan is no longer a mode. A legacy `plan` request is
+    // still accepted, normalizes to the builtin primary Agent, and runs on the
+    // ordinary permission harness: a workspace Write must be explicitly
+    // approved, and an explicit denial leaves the file absent.
     const planSession = await host.call("session.create", {
-      title: "E2E Plan session",
+      title: "E2E legacy plan session",
       mode: "plan",
       projectPath: sample,
     });
-    const planWrite = await host.call("tools.execute", {
+    await host.call("session.configure", {
+      id: planSession.session.id,
+      agentId: "default",
+      permissionMode: "ask",
+    });
+    const deniedWritePath = join(sample, "e2e-018-denied-write.txt");
+    const deniedToolCallId = randomUUID();
+    const deniedWritePending = host.call("tools.execute", {
       sessionId: planSession.session.id,
-      toolCallId: randomUUID(),
+      toolCallId: deniedToolCallId,
       toolName: "Write",
-      args: { path: "x.txt", content: "nope" },
+      args: { path: "e2e-018-denied-write.txt", content: "must not be written" },
       mode: "agent",
     });
+    const writePermission = await waitForNotification(
+      host.notifications,
+      (notification) =>
+        notification.method === "permissions.request" &&
+        notification.params?.toolCallId === deniedToolCallId,
+    );
+    if (writePermission) {
+      await host.call("permissions.resolve", {
+        requestId: writePermission.params.requestId,
+        decision: "deny",
+      });
+    }
+    const deniedWrite = await deniedWritePending;
     record(
-      "E2E-018-plan-write-denied",
-      planWrite.denied === true && planWrite.errorCode === "WRITE_DISABLED_IN_PLAN",
-      planWrite.errorCode,
+      "E2E-018-legacy-plan-write-ask-deny",
+      planSession.session.agentId === "default" &&
+        planSession.session.mode === "default" &&
+        writePermission !== null &&
+        deniedWrite.denied === true &&
+        deniedWrite.errorCode === "TOOL_DENIED" &&
+        !existsSync(deniedWritePath),
+      deniedWrite.errorCode || deniedWrite.content?.code,
     );
 
     // plugin load

@@ -1816,13 +1816,29 @@ pub fn get_session_with_options(
             .and_then(|message| message.parent_tool_call_id.as_deref())
     });
     let navigation_parent = match parent_call_id {
-        Some(call_id) => transcripts::layout::with_layout_recovery(db.data_dir(), id, |layout| {
-            transcripts::read_tool_call(db.data_dir(), id, layout, call_id)
-        })?
-        .map(|record| match options.content_limit {
-            Some(limit) => record_to_ui_for_display(record, limit),
-            None => record_to_ui(record),
-        }),
+        Some(call_id) => {
+            let record = transcripts::layout::with_layout_recovery(db.data_dir(), id, |layout| {
+                transcripts::read_tool_call(db.data_dir(), id, layout, call_id)
+            })?;
+            match record {
+                Some(mut record) => {
+                    // The owning Task row is a delegation record like any other:
+                    // a settled chain keeps its launch line and its accepted
+                    // snapshot beside it, so navigation reads the same effective
+                    // row instead of the stale launch status.
+                    transcripts::snapshots::overlay(
+                        db.data_dir(),
+                        id,
+                        std::slice::from_mut(&mut record),
+                    )?;
+                    Some(match options.content_limit {
+                        Some(limit) => record_to_ui_for_display(record, limit),
+                        None => record_to_ui(record),
+                    })
+                }
+                None => None,
+            }
+        }
         None => None,
     };
     Ok(Some(SessionDetail {

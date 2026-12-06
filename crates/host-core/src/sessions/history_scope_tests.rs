@@ -696,6 +696,70 @@ fn snapshots_overlay_scoped_reads_without_moving_the_transcript() {
 }
 
 #[test]
+fn navigation_parent_applies_the_settled_task_overlay() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let ts = timestamp(0);
+    append_message(
+        &db,
+        &session.id,
+        &user_message(ROOT_USER, "root", &ts),
+        None,
+    )
+    .unwrap();
+    append_message(
+        &db,
+        &session.id,
+        &task_message(TASK_1, "call-1", "delegation-1", "running", &ts, None, None),
+        None,
+    )
+    .unwrap();
+    append_message(
+        &db,
+        &session.id,
+        &child_message("nav-child", "child", &ts, "call-1"),
+        None,
+    )
+    .unwrap();
+    append_message(
+        &db,
+        &session.id,
+        &task_message(
+            TASK_1,
+            "call-1",
+            "delegation-1",
+            "completed",
+            &ts,
+            None,
+            None,
+        ),
+        None,
+    )
+    .unwrap();
+
+    // The plain bounded read is the navigation surface search uses: its
+    // `navigationParent` must be the same effective Task row as the page.
+    let detail = get_session_with_options(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_around: Some("nav-child".into()),
+            message_limit: Some(5),
+            ..options()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let parent = detail.navigation_parent.expect("owning Task");
+    assert_eq!(parent.id, TASK_1);
+    assert_eq!(
+        parent.tool_result.as_ref().unwrap()["details"]["status"],
+        "completed",
+        "the navigation parent must apply the accepted Task snapshot"
+    );
+}
+
+#[test]
 fn a_full_session_read_keeps_the_completed_report_whole() {
     let db = test_db();
     let session = create_session(&db, None, None, None, None, None).unwrap();

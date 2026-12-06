@@ -112,7 +112,8 @@ export async function transcriptLongHistoryProbe() {
   const sessions = [history(100), history(1000), history(10784)];
   const records = new Map(sessions.map((item) => [item.summary.id, item]));
   const copied: string[] = [];
-  const reads: { id: string; limit?: number }[] = [];
+  const reads: { id: string; limit?: number; scope: string; phase: string }[] = [];
+  let phase = "setup";
   const errors: unknown[] = [];
   const latencies: number[] = [];
   const longTasks: number[] = [];
@@ -143,6 +144,7 @@ export async function transcriptLongHistoryProbe() {
     assert(errors.length === 0, `render/navigation errors: ${errors.map(String)}`);
   };
   const select = async (item: FixtureSession) => {
+    phase = `select:${item.summary.id}`;
     flushSync(() => element<HTMLButtonElement>(`[data-session="${item.summary.id}"]`).click());
     await until(() => useAppStore.getState().activeSessionId === item.summary.id &&
       !useAppStore.getState().selectingSessionId, `select ${item.summary.id}`);
@@ -151,6 +153,7 @@ export async function transcriptLongHistoryProbe() {
       `${item.summary.id}: bounded revalidation discarded loaded canonical history`);
   };
   const stream = async (item: FixtureSession, text: string) => {
+    phase = `stream:${item.summary.id}:${text.trim().slice(0, 24)}`;
     const start = performance.now();
     delta(item, text);
     await until(() => host.querySelector(`[data-message-id="${item.tail}"]`)?.textContent?.includes(text) === true, text);
@@ -167,7 +170,7 @@ export async function transcriptLongHistoryProbe() {
     api.getSession = async (id, options) => {
       const item = records.get(id);
       assert(item, `unexpected session read ${id}`);
-      reads.push({ id, limit: options?.messageLimit });
+      reads.push({ id, limit: options?.messageLimit, scope: options?.historyScope?.kind ?? "unscoped", phase });
       const messages = options?.messageLimit ? item.messages.slice(-options.messageLimit) : item.messages;
       return { session: { ...item.summary, messages,
         messageStart: item.messages.length - messages.length, hasMoreBefore: messages.length < item.messages.length } };
@@ -375,7 +378,27 @@ export async function transcriptLongHistoryProbe() {
     largest.messages = useAppStore.getState().messages;
     await select(sessions[0]); await select(largest);
     assert(host.querySelector('[data-message-id="appended-long-history-tool-2"]'), "switch lost appended tool");
-    assert(reads.every((read) => read.limit === 100), "ordinary selection requested unbounded Host history");
+    // Every Host read is bounded by the page its caller owns: ordinary
+    // selection reads main scope at the transcript page size, and a delegate
+    // tab reads its own chain at the subagent page size. An unscoped read is
+    // the legacy physical transcript and is never part of this surface.
+    const mainReads = reads.filter((read) => read.scope === "main");
+    const delegationReads = reads.filter((read) => read.scope === "delegation");
+    const unexpectedReads = reads.filter((read) =>
+      (read.scope === "main" && read.limit !== 100) ||
+      (read.scope === "delegation" && read.limit !== 500) ||
+      (read.scope !== "main" && read.scope !== "delegation"));
+    assert(unexpectedReads.length === 0,
+      `Host history read outside its page contract: ${JSON.stringify(unexpectedReads)}`);
+    // Non-vacuous: every session really selected a main page, and the delegate
+    // tab really read its chain with its own page size.
+    for (const item of sessions) {
+      assert(mainReads.some((read) => read.id === item.summary.id && read.limit === 100),
+        `ordinary selection never read ${item.summary.id} with the main page size`);
+    }
+    assert(delegationReads.length > 0 && delegationReads.every((read) =>
+      read.id === "long-single-turn" && read.limit === 500),
+      `delegate history read the wrong chain or page size: ${JSON.stringify(delegationReads)}`);
     assert(errors.length === 0, `render errors: ${errors.map(String)}`);
     return { ok: true, workCounts, hostPageSize: 100, simultaneousRunningSessions: 3,
       diagnostics: { eventToSettledDomMs: latencies, longTasksMs: observer ? longTasks : null,
