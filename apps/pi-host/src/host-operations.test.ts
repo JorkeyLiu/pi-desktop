@@ -184,7 +184,7 @@ describe("pi-host operations over host-core", () => {
   it("forwards the queued rebuild and its inverse past an active turn, keeping the Host verdict", async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "pi-host-ops-")));
     dirs.push(root);
-    const rebuilds: string[] = [];
+    const rebuilds: Array<{ sessionId: string; mode?: string }> = [];
     const undos: string[] = [];
     const operations = createHostOperations({
       getHost: () => fakeHost([], root),
@@ -193,8 +193,8 @@ describe("pi-host operations over host-core", () => {
         // rebuild and installs its checkpoint at a safe boundary.
         isBusy: () => true,
         compact: async () => ({ accepted: true }),
-        rebuildContext: async (sessionId: string) => {
-          rebuilds.push(sessionId);
+        rebuildContext: async (sessionId, mode) => {
+          rebuilds.push({ sessionId, mode });
           return { accepted: false };
         },
         // No stack: the inverse restores the baseline, and a second request
@@ -206,7 +206,13 @@ describe("pi-host operations over host-core", () => {
       },
     });
     await expect(operations.sessions.rebuildContext("s1")).resolves.toEqual({ accepted: false });
-    expect(rebuilds).toEqual(["s1"]);
+    await expect(operations.sessions.rebuildContext("s1", "message_flow")).resolves.toEqual({ accepted: false });
+    // The requested projection reaches the runtime untouched; an absent mode
+    // stays absent so the runtime's own `task_flow` default applies.
+    expect(rebuilds).toEqual([
+      { sessionId: "s1", mode: undefined },
+      { sessionId: "s1", mode: "message_flow" },
+    ]);
     // The inverse is not a stack replay: it restores the baseline once, and a
     // repeated request answers "nothing to undo" instead of an earlier rebuild.
     await expect(operations.sessions.undoContextRebuild("s1")).resolves.toEqual({ accepted: false });

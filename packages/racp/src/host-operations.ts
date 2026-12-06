@@ -2,6 +2,7 @@ import type { Principal, SessionSummary } from "@pi-desktop/agent-host";
 import type {
   FsEntry,
   FsReadResult,
+  ContextRebuildMode,
   PrimaryAgentId,
   RacpProjectSummary,
   WorkspaceDiff,
@@ -58,12 +59,13 @@ export interface RacpSessionCatalog {
   delete(sessionId: string): Promise<void>;
   compact(sessionId: string): Promise<{ accepted: boolean }>;
   /**
-   * Queue a task-context rebuild for an idle or active session. The Host's
-   * runtime installs the checkpoint at a safe boundary, so `accepted` reports
-   * admission only. Optional: a Host that does not implement the queue omits
-   * it and the operation answers `CAPABILITY_UNAVAILABLE`.
+   * Queue a task-context rebuild for an idle or active session, installing the
+   * projection `mode` names — `task_flow` when the client asks for none. The
+   * Host's runtime installs the checkpoint at a safe boundary, so `accepted`
+   * reports admission only. Optional: a Host that does not implement the queue
+   * omits it and the operation answers `CAPABILITY_UNAVAILABLE`.
    */
-  rebuildContext?(sessionId: string): Promise<{ accepted: boolean }>;
+  rebuildContext?(sessionId: string, mode?: ContextRebuildMode): Promise<{ accepted: boolean }>;
   /**
    * Undo the newest installed task-context rebuild. The Host restores the
    * projection the rebuild replaced, one rebuild at a time; `accepted` reports

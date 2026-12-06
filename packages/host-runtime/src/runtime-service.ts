@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 
 import type { RuntimePort, TurnStartRequest, TurnSteerRequest } from "@pi-desktop/agent-host";
 import {
+  DEFAULT_CONTEXT_REBUILD_MODE,
   ErrorCodes,
   compactionRecordId,
   isRpcTimeoutError,
   type AgentEventEnvelope,
   type AgentStatus,
   type AskToolResolution,
+  type ContextRebuildMode,
   type Risk,
   type UiMessage,
 } from "@pi-desktop/shared";
@@ -487,8 +489,16 @@ export class RuntimeService implements RuntimePort {
    * the request and installs its checkpoint at a safe boundary, so an active
    * turn is never preempted. The answer reports admission only; the
    * compaction event is the signal that the checkpoint was installed.
+   *
+   * `mode` names the projection the checkpoint installs; it is forwarded as
+   * `rebuildMode` because `mode` in the launch payload is the legacy Agent
+   * identity. The mode also decides which checkpoint a deadline reconciles
+   * against, so a request cannot be settled by another projection's record.
    */
-  async rebuildContext(sessionId: string): Promise<{ accepted: boolean }> {
+  async rebuildContext(
+    sessionId: string,
+    mode: ContextRebuildMode = DEFAULT_CONTEXT_REBUILD_MODE,
+  ): Promise<{ accepted: boolean }> {
     const host = this.requireHost();
     const sidecar = this.requireSidecar();
     const settings = await host.call<Record<string, unknown>>("settings.get");
@@ -496,19 +506,23 @@ export class RuntimeService implements RuntimePort {
     if (!detail.session) throw typedError("Session not found", ErrorCodes.NOT_FOUND);
     const launch = await this.options.launch.resolve(sessionId, detail.session, settings ?? {});
     sidecar.setProjectInstructionRoot(sessionId, launch.projectPath);
-    const startedWith = taskFlowCheckpointId(detail.session);
+    const startedWith = taskFlowCheckpointId(detail.session, mode);
     try {
-      const result = await sidecar.call<{ accepted?: boolean }>("agent.rebuildContext", launch.sidecarParams);
+      const result = await sidecar.call<{ accepted?: boolean }>("agent.rebuildContext", {
+        ...launch.sidecarParams,
+        rebuildMode: mode,
+      });
       return { accepted: result?.accepted !== false };
     } catch (error) {
       if (!isRpcTimeoutError(error)) throw error;
       // Only an uncertain transport deadline reconciles, and only against a
-      // task-flow checkpoint: another checkpoint must not be read as evidence
-      // that a queued rebuild applied.
+      // rebuild checkpoint of the requested mode: another checkpoint — or the
+      // same strategy installed for another projection — must not be read as
+      // evidence that a queued rebuild applied.
       const settled = await host.call<{ session?: Record<string, unknown> | null }>("session.get", {
         id: sessionId,
       });
-      const landed = taskFlowCheckpointId(settled.session);
+      const landed = taskFlowCheckpointId(settled.session, mode);
       if (landed === null || landed === startedWith) throw error;
       this.options.log("warn", "task-context rebuild outlived its transport deadline; the checkpoint landed", {
         sessionId,

@@ -316,11 +316,15 @@ Rules:
   cache totals, or message counts. Older records carry none, a missing or
   malformed value reads as absent rather than zero, and the host stores it as
   opaque detail with no record-schema version or migration.
-  A task-flow rebuild (**D671**, ADR 0344) appends a checkpoint of the same
+  A context rebuild (**D671**, **D678**, ADR 0344) appends a checkpoint of the same
   shape whose `details` carry `strategy: "task_flow"`, the
   `retainedTailShape: "task_flow_v1"` marker beside the `retainedTail` that
   replays the projection, and the `taskFlow` projection counts (`version: 1`
-  plus numbers only, never conversation text; runtime §5.1a). The shape marker
+  plus numbers only, never conversation text; runtime §5.1a). An optional
+  `details.rebuildMode` of `"task_flow"` or `"message_flow"` names which
+  projection produced the tail; `task_flow` is the default and the reading for
+  a legacy record that carries none, and `summary` / `fresh_window` /
+  `context_restore` records never carry it. The shape marker
   makes a restore replay the whole projected tail verbatim instead of narrowing
   it to a recent user-message window, and a receipt count there covers only the
   projection's own generated labels — original user and assistant messages are
@@ -335,11 +339,13 @@ Rules:
   `task_flow` / `context_restore` records are never a source, so a rebuild after
   a compaction cannot resurrect raw rows from before that boundary.
   A `context_restore` checkpoint (**D672**, ADR 0344) is the inverse of the one
-  active task-flow rebuild: its `details` carry `strategy:
-  "context_restore"`, identity metadata for the single rebuild it inverts, and
-  the replayable tail that restores the latest actual compaction prefix plus
-  every raw row after it (or the raw transcript when no actual compaction
-  exists). It names no older task-flow checkpoint as a restore target. The
+  active context rebuild: its `details` carry `strategy: "context_restore"`,
+  the `undoOf` id of the single rebuild it inverts as its only identity
+  metadata, and the replayable tail that restores the latest actual compaction
+  prefix plus every raw row after it (or the raw transcript when no actual
+  compaction exists). It records no `rebuildMode`, so which projection the
+  inverted rebuild used is read from that rebuild's own `task_flow` record. It
+  names no older task-flow checkpoint as a restore target. The
   record is appended like any checkpoint; no transcript row, checkpoint, or
   earlier compaction is deleted or rewritten. Readers still return every
   durable checkpoint oldest-first, so all appended records remain chain

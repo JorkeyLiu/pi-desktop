@@ -1,3 +1,9 @@
+import {
+  DEFAULT_CONTEXT_REBUILD_MODE,
+  isContextRebuildMode,
+  type ContextRebuildMode,
+} from "@pi-desktop/shared";
+
 /**
  * Admission for `agent.rebuildContext`.
  *
@@ -11,9 +17,27 @@
  * construction.
  */
 
+/**
+ * Resolve the requested rebuild projection.
+ *
+ * `rebuildMode` arrives from Electron main or the Host runtime and is never
+ * carried in `mode`: that field is the deprecated Agent identity echo of the
+ * launch payload. An absent value keeps the durable default; an unknown value
+ * is refused instead of silently installing a projection the caller did not
+ * ask for.
+ */
+export function parseContextRebuildMode(value: unknown): ContextRebuildMode {
+  if (value === undefined || value === null) return DEFAULT_CONTEXT_REBUILD_MODE;
+  if (isContextRebuildMode(value)) return value;
+  throw Object.assign(new Error(`unknown context rebuild mode: ${String(value)}`), {
+    rpcCode: -32602,
+    errorCode: "INVALID_ARGUMENT",
+  });
+}
+
 /** The runtime capabilities admission needs. */
 export type RebuildTarget = {
-  rebuildContext: () => Promise<boolean>;
+  rebuildContext: (mode?: ContextRebuildMode) => Promise<boolean>;
 };
 
 /** The inverse operation's capability; a runtime with a rebuild has an undo. */
@@ -22,8 +46,9 @@ export type UndoTarget = {
 };
 
 /**
- * Admit a task-flow rebuild against the session's already-running runtime, or
- * launch one through `create` when the session has none.
+ * Admit a task-context rebuild of the requested mode against the session's
+ * already-running runtime, or launch one through `create` when the session has
+ * none.
  *
  * Returns the acceptance flag the RPC reports: `true` means the request is
  * queued or installed, never that a checkpoint was written.
@@ -32,9 +57,10 @@ export async function admitTaskFlowRebuild<T extends RebuildTarget>(
   runtimes: ReadonlyMap<string, T>,
   sessionId: string,
   create: () => Promise<T>,
+  mode: ContextRebuildMode = DEFAULT_CONTEXT_REBUILD_MODE,
 ): Promise<{ runtime: T; accepted: boolean }> {
   const runtime = runtimes.get(sessionId) ?? (await create());
-  return { runtime, accepted: await runtime.rebuildContext() };
+  return { runtime, accepted: await runtime.rebuildContext(mode) };
 }
 
 /**

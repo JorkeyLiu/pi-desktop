@@ -88,13 +88,13 @@ function build() {
   return { host, sidecar, service, logs };
 }
 
-const checkpoint = (id: string, strategy?: string) => ({
+const checkpoint = (id: string, strategy?: string, rebuildMode?: string) => ({
   id,
   summary: "s",
   throughMessageId: "m1",
   tokensBefore: 1,
   createdAt: "2026-09-18T00:00:00.000Z",
-  ...(strategy ? { details: { strategy } } : {}),
+  ...(strategy ? { details: { strategy, ...(rebuildMode ? { rebuildMode } : {}) } } : {}),
 });
 
 describe("task-flow checkpoint identity", () => {
@@ -110,6 +110,19 @@ describe("task-flow checkpoint identity", () => {
     expect(contextRestoreCheckpointId({ compaction: checkpoint("c-1") })).toBeNull();
     expect(contextRestoreCheckpointId({ compaction: checkpoint("c-2", "task_flow") })).toBeNull();
     expect(contextRestoreCheckpointId({ compaction: checkpoint("c-3", "context_restore") })).toBe("c-3");
+  });
+
+  it("separates the projections a rebuild checkpoint recorded", () => {
+    // A checkpoint with no recorded mode is a task-flow projection: every
+    // rebuild written before the mode existed reads as the durable default.
+    expect(taskFlowCheckpointId({ compaction: checkpoint("c-3", "task_flow") }, "task_flow")).toBe("c-3");
+    expect(taskFlowCheckpointId({ compaction: checkpoint("c-3", "task_flow") }, "message_flow")).toBeNull();
+    // The projection rides in `details.rebuildMode` inside the same strategy.
+    expect(taskFlowCheckpointId({ compaction: checkpoint("c-4", "task_flow", "message_flow") }, "message_flow")).toBe("c-4");
+    expect(taskFlowCheckpointId({ compaction: checkpoint("c-4", "task_flow", "message_flow") }, "task_flow")).toBeNull();
+    // A mode no writer declared is not promoted into one this build honors.
+    expect(taskFlowCheckpointId({ compaction: checkpoint("c-5", "task_flow", "unknown") }, "task_flow")).toBe("c-5");
+    expect(taskFlowCheckpointId({ compaction: checkpoint("c-5", "task_flow", "unknown") }, "message_flow")).toBeNull();
   });
 });
 
@@ -154,6 +167,42 @@ describe("RuntimeService task-context rebuild", () => {
     host.session = { ...host.session, compaction: checkpoint("c-old", "task_flow") };
     sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
     await expect(service.rebuildContext("s1")).rejects.toThrow("sidecar RPC timeout: agent.rebuildContext");
+  });
+
+  it("forwards the requested projection beside the Agent identity echo", async () => {
+    const { sidecar, service } = build();
+    await expect(service.rebuildContext("s1", "message_flow")).resolves.toEqual({ accepted: true });
+    // `mode` stays the deprecated Agent identity of the launch payload; the
+    // projection travels as `rebuildMode` so the two never overwrite each other.
+    expect(sidecar.calls[0].params).toMatchObject({ rebuildMode: "message_flow", mode: "agent" });
+    const dflt = build();
+    await expect(dflt.service.rebuildContext("s1")).resolves.toEqual({ accepted: true });
+    expect(dflt.sidecar.calls[0].params).toMatchObject({ rebuildMode: "task_flow" });
+  });
+
+  it("never settles a message_flow deadline on an unrelated task_flow checkpoint", async () => {
+    const { host, sidecar, service } = build();
+    // The task-flow checkpoint already on disk predates this request; a
+    // message_flow rebuild cannot have produced it.
+    host.session = { ...host.session, compaction: checkpoint("c-t1", "task_flow") };
+    sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
+    await expect(service.rebuildContext("s1", "message_flow")).rejects.toThrow(
+      "sidecar RPC timeout: agent.rebuildContext",
+    );
+  });
+
+  it("reconciles a message_flow deadline against a message_flow checkpoint", async () => {
+    const { host, sidecar, service, logs } = build();
+    host.session = { ...host.session, compaction: checkpoint("c-m1", "task_flow", "message_flow") };
+    sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
+    sidecar.beforeCall = () => {
+      host.session = { ...host.session, compaction: checkpoint("c-m2", "task_flow", "message_flow") };
+    };
+    await expect(service.rebuildContext("s1", "message_flow")).resolves.toEqual({ accepted: true });
+    expect(logs).toContainEqual({
+      level: "warn",
+      message: "task-context rebuild outlived its transport deadline; the checkpoint landed",
+    });
   });
 });
 

@@ -377,6 +377,35 @@ describe("RACP-WS remote-host profile", () => {
     expect(h.sessions.has(created.session.id)).toBe(true);
   });
 
+  it("forwards the requested rebuild projection and refuses a mode it cannot build", async () => {
+    const modes: Array<string | undefined> = [];
+    const operations = fakeOperations(new Map());
+    const h = await harness({
+      operations: {
+        sessions: {
+          ...operations.sessions,
+          async rebuildContext(_sessionId, mode) {
+            modes.push(mode);
+            return { accepted: true };
+          },
+        },
+      },
+    });
+    const { client } = await h.connect(OWNER_TOKEN);
+    // An absent mode stays absent on the wire: the Host owns the `task_flow`
+    // default, so a client that expresses no preference cannot pin one.
+    await expect(client.request("session/rebuildContext", { sessionId: "s1" })).resolves.toEqual({ accepted: true });
+    await expect(
+      client.request("session/rebuildContext", { sessionId: "s1", mode: "message_flow" }),
+    ).resolves.toEqual({ accepted: true });
+    expect(modes).toEqual([undefined, "message_flow"]);
+    // A mode this Host does not know is invalid input, never a silent downgrade.
+    await expect(
+      client.request("session/rebuildContext", { sessionId: "s1", mode: "historical" }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    expect(modes).toHaveLength(2);
+  });
+
   it("reports an unavailable rebuild capability instead of pretending it applied", async () => {
     const operations = fakeOperations(new Map());
     delete operations.sessions.rebuildContext;

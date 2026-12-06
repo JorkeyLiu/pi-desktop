@@ -9,6 +9,9 @@ import {
   contextUsageEstimate,
   estimateSummaryTokens,
   contextCompactionStrategy,
+  contextRebuildMode,
+  DEFAULT_CONTEXT_REBUILD_MODE,
+  isContextRebuildMode,
   taskFlowStats,
 } from "./context-compaction.js";
 
@@ -315,5 +318,89 @@ describe("compactionRecordId", () => {
     expect(compactionRecordId({ compaction: {} })).toBeNull();
     expect(compactionRecordId({ compaction: { id: 7 } })).toBeNull();
     expect(compactionRecordId({ compaction: [] })).toBeNull();
+  });
+});
+
+describe("contextRebuildMode", () => {
+  it("reads the projection mode a rebuild checkpoint recorded", () => {
+    expect(
+      contextRebuildMode({ strategy: "task_flow", rebuildMode: "task_flow" }),
+    ).toBe("task_flow");
+    expect(
+      contextRebuildMode({ strategy: "task_flow", rebuildMode: "message_flow" }),
+    ).toBe("message_flow");
+  });
+
+  it("reads every checkpoint written before the mode existed as task flow", () => {
+    expect(contextRebuildMode({ strategy: "task_flow" })).toBe(
+      DEFAULT_CONTEXT_REBUILD_MODE,
+    );
+    expect(contextRebuildMode({ strategy: "task_flow", rebuildMode: "future" })).toBe(
+      DEFAULT_CONTEXT_REBUILD_MODE,
+    );
+    expect(contextRebuildMode({ strategy: "task_flow", rebuildMode: 7 })).toBe(
+      DEFAULT_CONTEXT_REBUILD_MODE,
+    );
+    expect(contextRebuildMode(undefined)).toBe(DEFAULT_CONTEXT_REBUILD_MODE);
+    expect(contextRebuildMode(null)).toBe(DEFAULT_CONTEXT_REBUILD_MODE);
+    expect(contextRebuildMode("details")).toBe(DEFAULT_CONTEXT_REBUILD_MODE);
+  });
+
+  it("only admits the two known modes from untrusted input", () => {
+    expect(isContextRebuildMode("task_flow")).toBe(true);
+    expect(isContextRebuildMode("message_flow")).toBe(true);
+    expect(isContextRebuildMode("summary")).toBe(false);
+    expect(isContextRebuildMode(undefined)).toBe(false);
+    expect(isContextRebuildMode({ mode: "message_flow" })).toBe(false);
+  });
+});
+
+describe("contextCompactionMark rebuild mode", () => {
+  it("stamps an explicit message-flow rebuild on its mark", () => {
+    const mark = contextCompactionMark(
+      record({
+        details: {
+          strategy: "task_flow",
+          rebuildMode: "message_flow",
+          taskFlow: {
+            version: 1,
+            sourceMessages: 4,
+            projectedMessages: 2,
+            preservedUsers: 1,
+            preservedAssistants: 1,
+            droppedThinking: 0,
+            toolReceipts: 0,
+            hostedSearchReceipts: 0,
+            delegations: 0,
+            skillCalls: 0,
+            askToolCalls: 0,
+            todoWrites: 0,
+            droppedMessages: 1,
+            truncatedReceipts: 0,
+          },
+        },
+      }),
+    );
+    expect(mark.strategy).toBe("task_flow");
+    expect(mark.rebuildMode).toBe("message_flow");
+  });
+
+  it("defaults a task-flow record without a mode to task flow", () => {
+    expect(
+      contextCompactionMark(record({ details: { strategy: "task_flow" } }))
+        .rebuildMode,
+    ).toBe("task_flow");
+  });
+
+  it("carries no mode on families that are not rebuilds", () => {
+    expect(
+      contextCompactionMark(record({ details: { strategy: "summary" } })),
+    ).not.toHaveProperty("rebuildMode");
+    expect(
+      contextCompactionMark(record({ details: { strategy: "context_restore" } })),
+    ).not.toHaveProperty("rebuildMode");
+    expect(contextCompactionMark(record({ details: { generation: 2 } }))).not.toHaveProperty(
+      "rebuildMode",
+    );
   });
 });

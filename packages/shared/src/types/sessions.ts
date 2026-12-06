@@ -234,6 +234,22 @@ export type ContextCompactionStrategy =
   | "context_restore";
 
 /**
+ * Which projection a deterministic rebuild installed.
+ *
+ * `task_flow` keeps the conversation and folds the work into short historical
+ * receipts, so the model can continue the checklist and the tool work it was
+ * doing. `message_flow` keeps only what was said: every user message with its
+ * text and attachment paths, the assistant's direct replies, recorded
+ * failures, and the real `asktool` question/answer pairs — no receipts at all.
+ *
+ * Both are the same checkpoint family (`task_flow`) with the same retained
+ * tail shape; the mode only selects the projection. A checkpoint that never
+ * recorded one was written by the default projection, so absent or unknown
+ * values read as `task_flow`.
+ */
+export type ContextRebuildMode = "task_flow" | "message_flow";
+
+/**
  * Countable facts about a task-flow rebuild. Counts and a version only: the
  * record must never carry conversation text, and every surface renders the
  * same numbers for the same checkpoint.
@@ -302,6 +318,13 @@ export type ContextCompactionMark = ContextCompactionStatus & {
   strategy?: ContextCompactionStrategy;
   /** Deterministic rebuild counts, present only for a `task_flow` mark. */
   taskFlow?: TaskFlowStats;
+  /**
+   * Which projection the rebuild installed, present only on a `task_flow`
+   * mark. A record without one — including any record persisted before the
+   * mode existed — was written by the default projection and reads as
+   * `task_flow`; the mark never guesses a newer mode.
+   */
+  rebuildMode?: ContextRebuildMode;
   /**
    * Before/after model-input estimate of the checkpoint that was installed.
    * Absent on older records and on malformed details; never defaulted to zero.

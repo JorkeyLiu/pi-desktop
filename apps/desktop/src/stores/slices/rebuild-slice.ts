@@ -1,9 +1,12 @@
 import i18n from "i18next";
+import type { AgentRebuildContextRequest } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
 import {
   canUndoContextRebuild,
   contextRebuildAvailability,
+  requestedRebuildMode,
   type ContextOperation,
+  type ContextRebuildMode,
   pendingContextOperation,
 } from "../../lib/context-rebuild";
 import type { AppState } from "../app-state";
@@ -12,6 +15,16 @@ import type { StoreAccess } from "./types";
 export type RebuildSliceDependencies = StoreAccess & {
   withoutRecordKey: <T>(record: Record<string, T>, key: string) => Record<string, T>;
 };
+
+/**
+ * The rebuild request the renderer sends.
+ *
+ * `mode` is the projection choice the panel offers. It stays optional on the
+ * wire so a caller that never made the choice — `/rebuild`, a palette entry —
+ * sends the request this feature has always sent, and the runtime keeps its
+ * own `task_flow` default.
+ */
+type RebuildRequest = AgentRebuildContextRequest & { mode?: ContextRebuildMode };
 
 /**
  * Monotonic renderer request identity.
@@ -55,12 +68,16 @@ const OPERATION_COPY: Record<ContextOperation, OperationCopy> = {
  * A rebuild replaces this session's model context with a deterministic
  * projection of its task flow; its undo restores the context the rebuild
  * replaced — the latest real compaction, or the raw history when the session
- * never compacted. Neither reply reports success: `accepted` only says the
- * request was queued, and the pending record is cleared by the runtime's own
- * event for that operation's strategy. A running turn is not a reason to refuse
- * — the runtime applies the operation at its next safe boundary — so the control
- * stays usable while streaming, and a second request for the same session is
- * refused locally instead of reaching the host twice.
+ * never compacted. The projection mode is the caller's choice (`task_flow`
+ * when the caller makes none) and travels with the queued record, so the
+ * pending state and the panel agree on what is waiting; both modes install the
+ * same `task_flow` checkpoint family, so the mode never creates a second
+ * checkpoint chain or a second undo. Neither reply reports success: `accepted`
+ * only says the request was queued, and the pending record is cleared by the
+ * runtime's own event for that operation's strategy. A running turn is not a
+ * reason to refuse — the runtime applies the operation at its next safe
+ * boundary — so the control stays usable while streaming, and a second request
+ * for the same session is refused locally instead of reaching the host twice.
  */
 export function createRebuildSlice({
   get,
@@ -70,9 +87,12 @@ export function createRebuildSlice({
   AppState,
   "rebuildContext" | "undoContextRebuild"
 > {
-  const request = async (operation: ContextOperation) => {
+  const request = async (
+    operation: ContextOperation,
+    options: { sessionId?: string; mode?: ContextRebuildMode } = {},
+  ) => {
     const state = get();
-    const sessionId = state.activeSessionId;
+    const sessionId = options.sessionId ?? state.activeSessionId;
     const session = sessionId
       ? state.sessions.find((candidate) => candidate.id === sessionId)
       : undefined;
@@ -109,11 +129,15 @@ export function createRebuildSlice({
       return;
     }
 
+    const mode = requestedRebuildMode(options.mode);
     const requestId = ++nextRequestId;
     set((current) => ({
       pendingContextRebuilds: {
         ...current.pendingContextRebuilds,
-        [sessionId]: { requestId, operation, phase: "queued" },
+        [sessionId]:
+          operation === "rebuild"
+            ? { requestId, operation, phase: "queued", mode }
+            : { requestId, operation, phase: "queued" },
       },
     }));
 
@@ -130,9 +154,10 @@ export function createRebuildSlice({
       });
 
     try {
+      const rebuildRequest: RebuildRequest = { sessionId, mode };
       const reply =
         operation === "rebuild"
-          ? await api.rebuildContext({ sessionId })
+          ? await api.rebuildContext(rebuildRequest)
           : await api.undoContextRebuild({ sessionId });
       const pending = pendingContextOperation(
         get().pendingContextRebuilds,
@@ -163,7 +188,7 @@ export function createRebuildSlice({
   };
 
   return {
-    rebuildContext: () => request("rebuild"),
+    rebuildContext: (sessionId, mode) => request("rebuild", { sessionId, mode }),
     undoContextRebuild: () => request("undo"),
   };
 }

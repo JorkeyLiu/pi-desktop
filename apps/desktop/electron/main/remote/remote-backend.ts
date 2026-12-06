@@ -15,6 +15,7 @@ import type {
   AgentPromptRequest,
   AgentPromptResponse,
   AgentQueuePushRequest,
+  AgentRebuildContextRequest,
   AgentRebuildContextResponse,
   AgentStatus,
   AgentStopResponse,
@@ -236,9 +237,17 @@ export function createRemoteBackend(options: RemoteBackendOptions): RemoteBacken
         // is the only signal that the rebuild applied. A Host that reports a
         // refusal is not upgraded into an admission here: the renderer has to
         // see the same answer the Host gave.
+        //
+        // The requested projection is forwarded as-is and never defaulted here:
+        // the Host owns the `task_flow` default. The field is additive, so a
+        // Host that predates it drops the unknown member and installs its own
+        // default: there is no negotiated capability and no refusal, and a
+        // `message_flow` request against such a Host resolves to the default
+        // projection that Host can build.
+        const req = args[0] as AgentRebuildContextRequest;
         const accepted = await client.request<{ accepted?: boolean }>(
           "session/rebuildContext",
-          { sessionId: hostIdFor(args) },
+          { sessionId: hostIdFor(args), ...(req.mode ? { mode: req.mode } : {}) },
         );
         return { accepted: accepted?.accepted === true } satisfies AgentRebuildContextResponse;
       }

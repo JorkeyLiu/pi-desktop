@@ -3,8 +3,12 @@ import {
   canUndoContextRebuild as sharedCanUndoContextRebuild,
   checkpointGeneration,
   contextLifecycle,
+  contextRebuildMode,
+  DEFAULT_CONTEXT_REBUILD_MODE,
+  isContextRebuildMode,
   type ContextCompactionMark,
   type ContextCompactionStrategy,
+  type ContextRebuildMode,
   type SessionSummary,
   type TaskFlowStats,
   type UiMessage,
@@ -76,6 +80,36 @@ export function isTaskFlowCompaction(value: unknown): boolean {
 export function isContextRestore(value: unknown): boolean {
   return checkpointStrategy(value) === CONTEXT_RESTORE_STRATEGY;
 }
+
+/**
+ * What one rebuild asks the projection to keep.
+ *
+ * `task_flow` — the default, and every request written before this choice
+ * existed — rebuilds the boundary from the whole task flow: the execution
+ * process together with its responses. `message_flow` keeps the user messages
+ * and the direct replies and omits the execution process. The mode only
+ * chooses what the projection keeps; both install the same `task_flow`
+ * checkpoint family, so a rebuild still moves one transcript line and shares
+ * one undo chain however often the mode changes. The contract and the reading
+ * rule live in the shared package; the renderer renames the type here so a
+ * reader of this module does not have to reach across packages.
+ */
+export type { ContextRebuildMode };
+
+/**
+ * The mode one request asked for: an absent or unknown argument is the
+ * `task_flow` rebuild a command typed without a choice still performs.
+ */
+export function requestedRebuildMode(value: unknown): ContextRebuildMode {
+  return isContextRebuildMode(value) ? value : DEFAULT_CONTEXT_REBUILD_MODE;
+}
+
+/**
+ * Which projection a checkpoint installed, by the shared rule: a mark that
+ * recorded none — including every checkpoint persisted before the mode existed
+ * — is the default projection, never a guess at a newer one.
+ */
+export { contextRebuildMode };
 
 /**
  * The deterministic counts a rebuilt checkpoint recorded, or `undefined` when
@@ -371,6 +405,14 @@ export type ContextRebuildPending = {
    * turn, whose own lifecycle owns that state.
    */
   ownsRun?: boolean;
+  /**
+   * The projection the request asked for. A rebuild keeps the mode it was
+   * queued with, so the panel and the pending state agree about what is
+   * waiting even if the reader changes the selection afterwards; an undo
+   * carries none. Absent on records written before the choice existed, which
+   * are `task_flow`.
+   */
+  mode?: ContextRebuildMode;
 };
 
 export type ContextRebuildPendingMap = Record<string, ContextRebuildPending>;

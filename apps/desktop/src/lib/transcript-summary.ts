@@ -1,6 +1,14 @@
-import type { MessageUsage, UiMessage } from "@pi-desktop/shared";
-import type { AssistantActivityItem, AssistantTurnEntry, AssistantTurnPart } from "./assistant-turns";
-
+import {
+  selectTurnResponseIndexes,
+  type MessageUsage,
+  type TurnPartShape,
+  type UiMessage,
+} from "@pi-desktop/shared";
+import type {
+  AssistantActivityItem,
+  AssistantTurnEntry,
+  AssistantTurnPart,
+} from "./assistant-turns";
 const contentFacts = new WeakMap<UiMessage, { trimmedContent: string; hasContent: boolean }>();
 
 /** Renderer snapshots are immutable; a same-id replacement is a new cache key. */
@@ -12,6 +20,23 @@ export function messageContentFacts(message: UiMessage) {
     contentFacts.set(message, facts);
   }
   return facts;
+}
+/**
+ * What one part reports to the shared response-selection rule.
+ *
+ * The rule needs no message objects: a part says whether it is work or text,
+ * and a text part says whether it carries content and whether it records an
+ * error. The content facts come from the same cache the rest of the summary
+ * reads, so the split costs no extra join over the text.
+ */
+export function turnPartShape(part: AssistantTurnPart): TurnPartShape {
+  if (part.kind === "activity") return { kind: "activity" };
+  const facts = messageContentFacts(part.message);
+  return {
+    kind: "message",
+    hasContent: facts.hasContent,
+    hasError: Boolean(part.message.error),
+  };
 }
 
 export type AssistantTurnSummary = {
@@ -47,9 +72,11 @@ export function getAssistantTurnSummary(entry: AssistantTurnEntry): AssistantTur
     hasError: false, streaming: false,
     hasContent: false, process: [], responses: [],
   };
-  const last = entry.parts.at(-1);
-  const answer = last?.kind === "message" && messageContentFacts(last.message).hasContent ? last : undefined;
-  for (const part of entry.parts) {
+  const responseIndexes = new Set(
+    selectTurnResponseIndexes(entry.parts.map(turnPartShape)),
+  );
+  for (let index = 0; index < entry.parts.length; index += 1) {
+    const part = entry.parts[index]!;
     if (part.kind === "activity") {
       result.process.push(part);
       for (const item of part.items) {
@@ -63,7 +90,7 @@ export function getAssistantTurnSummary(entry: AssistantTurnEntry): AssistantTur
     }
     const message = part.message;
     result.messages.push(message);
-    if (part === answer || message.error) result.responses.push(part);
+    if (responseIndexes.has(index)) result.responses.push(part);
     else result.process.push(part);
     if (messageContentFacts(message).hasContent) {
       result.actionMessage = message;

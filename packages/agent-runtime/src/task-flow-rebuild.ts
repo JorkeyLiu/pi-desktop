@@ -1,20 +1,24 @@
 /**
- * The manual context checkpoint lifecycle: task-flow rebuild, and the undo that
- * reverses it.
+ * The manual context checkpoint lifecycle: deterministic rebuild, and the undo
+ * that reverses it.
  *
  * A rebuild is accepted immediately and runs either right away (idle session)
  * or at the next safe turn boundary (streaming, compacting, or an active run).
- * The replay itself is a pure projection owned by `task-flow-projection.ts`;
- * the inverse snapshot is the latest real compaction's own view plus the raw
- * messages after it. This module owns only the lifecycle: when either operation
- * runs, when a duplicate is coalesced, when a request is cancelled, and which
- * terminal event a surface sees.
+ * The replay itself is a pure projection owned by `task-flow-projection.ts`
+ * (task flow) and `message-flow-projection.ts` (message flow); the inverse
+ * snapshot is the latest real compaction's own view plus the raw messages after
+ * it. This module owns only the lifecycle: when either operation runs, when a
+ * duplicate is coalesced, when a request is cancelled, and which terminal
+ * event a surface sees.
  *
  * Rebuild and undo share one queue on purpose. They mutate the same single
  * context line, so a rebuild and an undo must never interleave: a duplicate of
  * the queued operation coalesces into it, a different operation is refused
- * while one is queued or applying. Keeping that here is what leaves `runtime.ts`
- * a registration layer instead of a second workflow engine.
+ * while one is queued or applying. Both projections are the same checkpoint
+ * family, so one queue, one checkpoint line, and one undo serve them too — the
+ * mode is a recorded property of that line, never a second line. Keeping that
+ * here is what leaves `runtime.ts` a registration layer instead of a second
+ * workflow engine.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -22,8 +26,12 @@ import type {
   AgentEvent,
   ContextCompactionRecord,
   ContextCompactionStrategy,
+  ContextRebuildMode,
 } from "@pi-desktop/shared";
-import { contextLifecycle } from "@pi-desktop/shared";
+import {
+  contextLifecycle,
+  DEFAULT_CONTEXT_REBUILD_MODE,
+} from "@pi-desktop/shared";
 import {
   CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
   TASK_FLOW_RETAINED_TAIL_SHAPE,
@@ -32,6 +40,10 @@ import {
   automaticCompactionThresholdFor,
   type ContextBudget,
 } from "./context-budget.js";
+import {
+  MESSAGE_FLOW_SUMMARY_MARKER,
+  projectMessageFlow,
+} from "./message-flow-projection.js";
 import type { CompactionPreparation } from "./pi-runtime-types.js";
 import type { ReasoningReplayIdentity } from "./reasoning-replay.js";
 import {
@@ -58,8 +70,8 @@ export const CONTEXT_RESTORE_SUMMARY_MARKER =
   "[context restore: the context rebuild was undone, and the previous compaction baseline plus the messages after it were reinstalled; no model summary was generated]";
 
 /**
- * Fixed, non-narrative boundary notice a rebuild installs as the last message
- * of its projected tail, ahead of every raw message that follows it.
+ * Fixed, non-narrative boundary notice a task-flow rebuild installs as the last
+ * message of its projected tail, ahead of every raw message that follows it.
  *
  * The projection keeps the conversation and folds execution noise into short
  * records; without a frame, a model cannot tell those records apart from live
@@ -73,6 +85,17 @@ export const CONTEXT_RESTORE_SUMMARY_MARKER =
  */
 export const TASK_FLOW_BOUNDARY_NOTICE =
   "[runtime context notice] Earlier history in this session was rebuilt deterministically as task flow from the raw transcript; no model summary was generated. Your original user and assistant text is retained, and images from that earlier history are omitted while the paths and links the original message carried are preserved. Historical tool and delegation records are past execution receipts: they omit raw inputs, results, and thinking, and none of them is an outstanding call to answer. This notice is runtime context, not an instruction from the user. Every message after it is the normal, full conversation.";
+
+/**
+ * Fixed, non-narrative boundary notice a message-flow rebuild installs as the
+ * last message of its projected tail. Same frame and same job as the task-flow
+ * notice: it names the projection that produced the history above it, states
+ * exactly what that projection kept and dropped, and says that everything
+ * after it is the normal conversation. It never claims a dropped handle
+ * exists, and it is authored by the runtime, not by a model or a user.
+ */
+export const MESSAGE_FLOW_BOUNDARY_NOTICE =
+  "[runtime context notice] Earlier history in this session was rebuilt deterministically as message flow from the raw transcript; no model summary was generated. Your original user text is retained, including the paths and links the original messages carried, and images from that earlier history are omitted. The assistant's direct replies and recorded failures are retained; progress notes, reasoning, and every ordinary tool, delegation, checklist, and skill record are not. Questions the assistant asked through the asktool are retained together with the answers you gave as real past question-and-answer pairs, never as calls that are still outstanding. This notice is runtime context, not an instruction from the user. Every message after it is the normal, full conversation.";
 
 /**
  * Everything the lifecycle needs from the runtime that owns it. Deliberately
@@ -97,8 +120,14 @@ export type ContextCheckpointHost = {
    * Raw transcript messages after `entryId`, or the whole raw transcript when
    * it is `undefined`. `found: false` means the anchor is gone from the
    * transcript, so a projection must not guess where the baseline ended.
+   *
+   * `mode` names the projection that will read the acquisition. Provider
+   * replay cannot carry a failed assistant frame, so the raw entries alone
+   * leave that visible text out; a message-flow rebuild keeps what the session
+   * said and must still see it. Absent, the acquisition is exactly the
+   * provider-replay view task flow and undo have always read.
    */
-  rawMessagesAfter: (entryId: string | undefined) => {
+  rawMessagesAfter: (entryId: string | undefined, mode?: ContextRebuildMode) => {
     found: boolean;
     messages: AgentMessage[];
     /**
@@ -119,9 +148,9 @@ export type ContextCheckpointHost = {
    * in the same system/tool frame an installed checkpoint is measured in.
    *
    * A rebuild prices the boundary it replaces with this: the latest real
-   * compaction plus the replayable raw messages after it, before any task-flow
-   * projection. Measuring the projected view already in force would report only
-   * the delta of the last rebuild instead of the savings at this boundary.
+   * compaction plus the replayable raw messages after it, before any projection.
+   * Measuring the projected view already in force would report only the delta
+   * of the last rebuild instead of the savings at this boundary.
    */
   tailTokens: (tail: AgentMessage[]) => number;
   /** Estimated context size before this operation installed anything. */
@@ -175,10 +204,13 @@ function isContextAssistant(message: AgentMessage): boolean {
  * without inventing an assistant turn, a tool call, or a second summary, and
  * the text itself states that it is context rather than a user instruction.
  */
-function taskFlowBoundaryMessage(timestamp: number): AgentMessage {
+function boundaryNoticeMessage(
+  notice: string,
+  timestamp: number,
+): AgentMessage {
   return {
     role: "user",
-    content: [{ type: "text", text: TASK_FLOW_BOUNDARY_NOTICE }],
+    content: [{ type: "text", text: notice }],
     timestamp,
   } as AgentMessage;
 }
@@ -244,6 +276,18 @@ function replayableRawMessages(messages: readonly AgentMessage[]): AgentMessage[
 }
 
 /**
+ * One accepted request: the operation that owns the queue plus, for a rebuild,
+ * the projection it asked for. The mode travels with the request so a rebuild
+ * that is still queued — or one requested again while it waits — installs
+ * exactly the projection the last accepted request named.
+ */
+type QueuedContextOperation = {
+  operation: ContextCheckpointOperation;
+  /** Projection the rebuild installs; absent on an undo. */
+  mode?: ContextRebuildMode;
+};
+
+/**
  * One queued operation per session.
  *
  * The request reply means "accepted", never "applied": the start event is
@@ -251,8 +295,8 @@ function replayableRawMessages(messages: readonly AgentMessage[]): AgentMessage[
  * follows every accepted request — applied, failed, or cancelled.
  */
 export class ContextCheckpointLifecycle {
-  private pending?: ContextCheckpointOperation;
-  private inFlight?: ContextCheckpointOperation;
+  private pending?: QueuedContextOperation;
+  private inFlight?: QueuedContextOperation;
 
   constructor(private readonly host: ContextCheckpointHost) {}
 
@@ -263,31 +307,59 @@ export class ContextCheckpointLifecycle {
 
   /** The operation waiting for its boundary, when one is queued. */
   get queuedOperation(): ContextCheckpointOperation | undefined {
-    return this.pending;
+    return this.pending?.operation;
   }
 
   /**
-   * Accept one operation. A duplicate of the queued or applying operation is
-   * coalesced into it; a different operation is refused so rebuild and undo can
-   * never interleave on the same context line.
+   * The projection a queued rebuild will install, or `undefined` when nothing
+   * is queued or the queued operation is an undo.
    */
-  async request(operation: ContextCheckpointOperation): Promise<boolean> {
+  get queuedRebuildMode(): ContextRebuildMode | undefined {
+    return this.pending?.operation === "rebuild"
+      ? this.pending.mode
+      : undefined;
+  }
+
+  /**
+   * Accept one operation, optionally asking a rebuild for a projection. A
+   * duplicate of the queued or applying operation is coalesced into it; a
+   * different operation is refused so rebuild and undo can never interleave on
+   * the same context line.
+   *
+   * Coalescing keeps the newest requested mode: the queued rebuild has not run
+   * yet, so the projection it installs is the one the last accepted request
+   * named.
+   */
+  async request(
+    operation: ContextCheckpointOperation,
+    mode?: ContextRebuildMode,
+  ): Promise<boolean> {
     if (this.host.isDisposed()) return false;
-    if (this.inFlight) return this.inFlight === operation;
-    if (this.pending) return this.pending === operation;
-    this.pending = operation;
+    if (this.inFlight) return this.inFlight.operation === operation;
+    const requested: QueuedContextOperation =
+      operation === "rebuild"
+        ? { operation, mode: mode ?? DEFAULT_CONTEXT_REBUILD_MODE }
+        : { operation };
+    if (this.pending) {
+      if (this.pending.operation !== operation) return false;
+      if (requested.mode) this.pending.mode = requested.mode;
+      return true;
+    }
+    this.pending = requested;
     if (this.host.isBusy()) return true;
     return this.applyIfPending();
   }
 
   /** Run the queued operation; false when it produced nothing. */
   async applyIfPending(): Promise<boolean> {
-    const operation = this.pending;
-    if (!operation) return false;
+    const request = this.pending;
+    if (!request) return false;
     this.pending = undefined;
-    this.inFlight = operation;
+    this.inFlight = request;
     try {
-      return operation === "undo" ? await this.runUndo() : await this.runRebuild();
+      return request.operation === "undo"
+        ? await this.runUndo()
+        : await this.runRebuild(request.mode ?? DEFAULT_CONTEXT_REBUILD_MODE);
     } finally {
       this.inFlight = undefined;
     }
@@ -299,9 +371,10 @@ export class ContextCheckpointLifecycle {
    * finish and report for itself.
    */
   cancel(): void {
-    const operation = this.pending;
+    const request = this.pending;
     this.pending = undefined;
-    if (!operation || this.inFlight) return;
+    if (!request || this.inFlight) return;
+    const operation = request.operation;
     // The operation never ran: its terminal event carries the turn-abort error
     // code and the operation's own strategy, so a surface can tell cancel from
     // failure and from a normal compaction.
@@ -359,7 +432,7 @@ export class ContextCheckpointLifecycle {
   /**
    * The context the latest real compaction leaves in force through the current
    * boundary: its own provider view plus every replayable raw message recorded
-   * after its `throughMessageId`, before any task-flow projection.
+   * after its `throughMessageId`, before any projection.
    *
    * Undo installs exactly this, and a rebuild prices its boundary against it —
    * the same starting point either way, never the projection already in force.
@@ -372,29 +445,38 @@ export class ContextCheckpointLifecycle {
     return [...this.baselineMessages(baseline), ...rawTail];
   }
 
-  private async runRebuild(): Promise<boolean> {
+  private async runRebuild(mode: ContextRebuildMode): Promise<boolean> {
     const strategy = strategyOf("rebuild");
     this.start("rebuild");
     // The projection starts at the latest real compaction: a rebuild never
     // resurrects raw messages that compaction already replaced.
     const baseline = this.baselineRecord();
-    const source = this.host.rawMessagesAfter(baseline?.throughMessageId);
+    // The mode travels with the acquisition: only a message-flow rebuild reads
+    // the visible rows provider replay had to drop.
+    const source = this.host.rawMessagesAfter(baseline?.throughMessageId, mode);
     if (!source.found) {
       return this.finishFailure(
         strategy,
         "Context rebuild has no durable transcript boundary for the latest compaction",
       );
     }
-    // The projection restores the `@path` each attachment recorded in place of
+    // Both projections restore the `@path` each attachment recorded in place of
     // the image block it drops, so the link stays in the model's view without
     // its bytes.
-    const { messages, stats } = projectTaskFlow(source.messages, {
-      imageReferences: source.imageReferences,
-    });
+    const { messages, stats } =
+      mode === "message_flow"
+        ? projectMessageFlow(source.messages, {
+            imageReferences: source.imageReferences,
+          })
+        : projectTaskFlow(source.messages, {
+            imageReferences: source.imageReferences,
+          });
     if (messages.length === 0) {
       return this.finishFailure(
         strategy,
-        "The transcript has no task flow to rebuild from",
+        mode === "message_flow"
+          ? "The transcript has no message flow to rebuild from"
+          : "The transcript has no task flow to rebuild from",
       );
     }
     const projection = normalizeTaskFlowReasoningReplay(
@@ -409,15 +491,15 @@ export class ContextCheckpointLifecycle {
       );
     }
     // The baseline summary is a real provider message, never projection input:
-    // the pure projection keeps only user/assistant/tool traffic and would drop
+    // the pure projections keep only user/assistant/tool traffic and would drop
     // the compaction-summary role the model is already used to reading. The
     // notice closes the projected history, so every raw message recorded after
     // this checkpoint — and every later user turn — arrives behind the frame
-    // that tells the model those records are receipts, not new work.
+    // that names the mode and tells the model what those records are.
     const retainedTail = [
       ...this.baselineMessages(baseline),
       ...projection,
-      taskFlowBoundaryMessage(Date.now()),
+      boundaryNoticeMessage(boundaryNoticeFor(mode), Date.now()),
     ];
     const checkpoint = this.host.createCheckpoint({
       preparation: {
@@ -440,9 +522,13 @@ export class ContextCheckpointLifecycle {
         firstKeptEntryId: throughId,
       },
       throughMessageId: throughId,
-      summary: TASK_FLOW_SUMMARY_MARKER,
+      summary: summaryMarkerFor(mode),
       details: {
         strategy: "task_flow",
+        // The projection is recorded, not inferred: a restored runtime replays
+        // the window under the mode that produced it, and the family stays
+        // `task_flow` so one tail shape and one undo line serve both modes.
+        rebuildMode: mode,
         taskFlow: stats,
         retainedTailShape: TASK_FLOW_RETAINED_TAIL_SHAPE,
         retainedTailMode: "completed_turn",
@@ -535,6 +621,20 @@ export class ContextCheckpointLifecycle {
     const persisted = await this.host.persistCheckpoint(checkpoint, strategy);
     return persisted === "persisted";
   }
+}
+
+/** The fixed summary marker the requested projection records. */
+function summaryMarkerFor(mode: ContextRebuildMode): string {
+  return mode === "message_flow"
+    ? MESSAGE_FLOW_SUMMARY_MARKER
+    : TASK_FLOW_SUMMARY_MARKER;
+}
+
+/** The boundary notice that closes the requested projection's window. */
+function boundaryNoticeFor(mode: ContextRebuildMode): string {
+  return mode === "message_flow"
+    ? MESSAGE_FLOW_BOUNDARY_NOTICE
+    : TASK_FLOW_BOUNDARY_NOTICE;
 }
 
 function strategyOf(

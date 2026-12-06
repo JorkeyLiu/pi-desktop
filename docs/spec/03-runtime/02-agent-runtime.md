@@ -632,17 +632,23 @@ A delegate (§5f) runs the same derivation against its own resolved model and
 compacts at its own turn boundaries, without a durable checkpoint chain of
 its own (ADR 0299).
 
-### 5.1a Task-flow context rebuild (D671, ADR 0344)
+### 5.1a Context rebuild and its projection modes (D671, D678, ADR 0344)
 
-A task-flow rebuild is a manual, deterministic second projection of the same
+A context rebuild is a manual, deterministic second projection of the same
 transcript: it installs a model-context checkpoint built from the session's
 current baseline plus the raw rows after it, without asking the model for a
-summary. The rebuild triggers are the builtin command
-`builtin.agent.rebuildContext` (`/rebuild`) and the Rebuild action in the
-composer context inspector; undo has its own entry points in §5.1b. Automatic
-compaction, provider overflow recovery, `new_context`, and `/compact` keep
-their existing behavior; neither operation adds a threshold, setting, schedule,
-or model tool.
+summary. It has two projection modes (**D678**, ADR 0344): `task_flow` is the
+default and keeps the retention rules below; `message_flow` projects a
+conversation-only view from the same baseline. The request carries an optional
+`mode` of `"task_flow"` or `"message_flow"`; an absent field means `task_flow`,
+and an unknown value is refused with `INVALID_ARGUMENT` instead of being
+silently defaulted. The rebuild triggers are the builtin command
+`builtin.agent.rebuildContext` (`/rebuild`, which always requests `task_flow`)
+and the Rebuild action in the composer context inspector, whose shared mode
+control selects the mode of its own request; undo has its own entry points in
+§5.1b. Automatic compaction, provider overflow recovery, `new_context`, and
+`/compact` keep their existing behavior; neither operation adds a threshold,
+setting, schedule, or model tool.
 
 The projection starts from the baseline: the most recent actual compaction
 checkpoint — `summary`, `fresh_window`, or retained-tail fallback — carried
@@ -650,8 +656,8 @@ forward as its summary/window, plus the raw transcript rows after its boundary;
 with no actual compaction the baseline is the full raw transcript. Earlier
 rebuild and `context_restore` checkpoints are never a source, so repeated
 rebuilds converge on the same baseline and a rebuild after a compaction never
-resurrects raw rows from before that boundary. Retention of the baseline's raw
-rows is explicit:
+resurrects raw rows from before that boundary. **`task_flow` retention.** The
+baseline's raw rows are retained explicitly:
 
 - every original user message and every parent assistant text message is kept
   as itself, in transcript order and with its own role;
@@ -680,19 +686,50 @@ rows is explicit:
   undo replays the raw rows with their images subject to the existing
   attachment limits.
 
+**`message_flow` retention.** The same baseline and raw rows project into a
+conversation-only view:
+
+- every original user message is kept as itself, in transcript order and with
+  its own role, and the image rule above applies unchanged: no original image
+  bytes, the recorded `@path` placement put back where its block sat, and the
+  fixed omission marker only for a block with no recorded reference;
+- each assistant turn folds into one reply message — that turn's answer text as
+  it was recorded, including the error text or partial text of a turn that
+  failed, was aborted, or ended mid-answer — so a failed or interrupted reply
+  stays readable instead of disappearing. The fold keeps provider-valid order:
+  no empty message, no assistant message carrying a call without its result,
+  and no orphan tool result;
+- reasoning, process chatter (the intermediate status narration a turn emits
+  while it works, which is not that turn's reply), historical ordinary tool
+  calls and results, hosted-search rounds, delegation instructions and reports,
+  the `TodoWrite` checklist payload, and `Skill` load payloads are omitted
+  rather than folded into receipts;
+- a successful `asktool` question with the answer the user actually gave is kept
+  as one complete pair, because the answer is the user's own semantics rather
+  than execution noise;
+- the system journal's declarations and tool activation state, and whatever a
+  running turn already holds, stay the runtime's own frame exactly as in
+  `task_flow`; the projection neither rewrites nor summarizes them, so the
+  next request keeps the effective tool set.
+
 **Context boundary notice.** The model reads exactly one fixed notice at the
 boundary the rebuild created. It sits at the end of the projected history and
 before the first message recorded after the rebuild boundary, so every later
 request carries it once at that seam instead of once per rebuild or beside
 each later raw row. The text is a fixed literal, never model output, and it
-states the reading rules for the rebuilt range: earlier messages were rebuilt
-deterministically into historical records; the original user and assistant
-text is retained, and images from that earlier history are omitted while the
-paths and links the original message carried are preserved; earlier tool calls
-and their results appear as receipts and earlier reasoning was not retained;
-those receipts describe completed calls and are not calls awaiting action;
-and messages after the notice are the unmodified raw transcript. It is not a
-summary, carries no conversation content, and costs no provider request —
+states the reading rules for the rebuilt range together with the mode that
+built it: for `task_flow`, earlier messages were rebuilt deterministically into
+historical records, the original user and assistant text is retained, images
+from that earlier history are omitted while the paths and links the original
+message carried are preserved, earlier tool calls and their results appear as
+receipts and earlier reasoning was not retained, those receipts describe
+completed calls and are not calls awaiting action, and messages after the
+notice are the unmodified raw transcript. For `message_flow` it says the
+earlier conversation was rebuilt from the message flow, that assistant answers
+are kept as one reply per turn, and that process chatter, tool receipts,
+checklist and Skill payloads were omitted, with the same raw-transcript rule
+after it. It is not a summary, carries no conversation content, and costs no
+provider request —
 it only tells the model how to read the rebuilt range. A second or third
 rebuild moves that one notice to the newest boundary instead of adding
 another, and undo installs a raw restored view, which carries no notice at
@@ -726,14 +763,22 @@ emitted when the operation actually runs at its safe boundary, never when the
 request is queued. `compaction_end` carries the same strategy: `ok: true` with
 the installed `mark`, or `ok: false` with an `error`. A queued operation cleared
 by abort or dispose settles as `ok: false` under the `TURN_ABORTED` code, so no
-pending request outlives its turn.
+pending request outlives its turn. Neither mode changes the strategy: the family
+stays `task_flow`, and the rebuild's `task_flow` mark carries the optional
+`rebuildMode` (`"task_flow"` or `"message_flow"`) naming the projection that
+ran. An undo mark carries none, and a legacy record without the field reads as
+`task_flow`.
 
 **Persistence.** A successful rebuild appends one ordinary checkpoint through
 host-core and installs its projection for the next provider request. Its opaque
 `details` carry `strategy: "task_flow"`, `retainedTailShape: "task_flow_v1"`
 beside the `retainedTail` that replays the projection — a restore replays the
 whole projected tail verbatim instead of narrowing it — and the `taskFlow`
-projection statistics: `version: 1` plus counts only. The counts cover the
+projection statistics: `version: 1` plus counts only, and an optional
+`rebuildMode` of `"task_flow"` or `"message_flow"` naming which projection
+produced the tail — present only on a rebuild record, so a `summary`,
+`fresh_window`, or `context_restore` record never carries it, and a rebuild
+record written before the mode existed reads as `task_flow`. The counts cover the
 messages read from the raw rows after the baseline boundary and the messages
 projected, the user and assistant messages preserved, and the thinking blocks,
 ordinary tool receipts, hosted-search receipts, delegation receipts, retained
@@ -750,13 +795,15 @@ over the current request input and the candidate request input, including the
 system prompt and tool definitions; they are never provider-billed usage or
 message counts.
 
-For a task-flow rebuild, `beforeTokens` is the boundary the rebuild replaces —
-the baseline view plus every replayable raw row through that boundary, with no
-projection applied — and `afterTokens` is the candidate projection. Both are
-read by the same estimator over the same system prompt, journal, and tool frame,
-so the rounded percentage the label shows is the overall saving at that
-boundary, never a delta against the projection already installed; a rebuild
-with no new rows records the same figure again. A `context_restore` (undo)
+For a rebuild in either mode, `beforeTokens` is the boundary the rebuild
+replaces — the baseline view plus every replayable raw row through that
+boundary, with no projection applied — and `afterTokens` is the candidate
+projection. Both are read by the same estimator over the same system prompt,
+journal, and tool frame, so the rounded percentage the label shows is the
+overall saving at that boundary, never a delta against the projection already
+installed: a rebuild with no new rows records the same figure again, and a
+rebuild in the other mode prices the complete boundary again rather than
+the projection it replaces. A `context_restore` (undo)
 checkpoint keeps its restore measurement: `beforeTokens` is the view it
 replaces and `afterTokens` the restored one. The metric is additive: records
 written before it existed carry none, a missing or malformed value is treated
@@ -803,25 +850,33 @@ row resurfaces. That row is one static label: it states the checkpoint's
 rounded estimated reduction when `contextUsage` recorded one, and the plain
 label when an older record has no usable metric. The inverse checkpoint draws
 no rebuild row and does not enter the ordinary compaction history; earlier
-compaction rows keep their existing presentation. All conversation content stays
+compaction rows keep their existing presentation. The mode belongs to that one
+line: a rebuild in the other mode reprojects the raw baseline instead of the
+projection already installed, moves the same row, and records its own mode in
+`details.rebuildMode`, so the marker names the mode in force
+(`04-ux/08-component-spec.md` §8.4a). All conversation content stays
 local to the app and the host: this path has no network or provider boundary.
 
 ### 5.1b Undo context rebuild (D672, ADR 0344)
 
-Undo is the manual inverse of the one active task-flow rebuild. Its only entry
-points are the builtin command `builtin.agent.undoContextRebuild`
+Undo is the manual inverse of the one active context rebuild, whichever
+projection mode installed it. Its only entry points are the builtin command
+`builtin.agent.undoContextRebuild`
 (`/undo-rebuild`) and the Undo rebuild control in the context inspector's
 action footer. There is no automatic trigger, setting, schedule, or model tool.
 
 **One line, not a stack.** A successful rebuild moves the single logical rebuild
 line to its checkpoint; another rebuild replaces that line instead of adding an
-undo level. Undo is available exactly while the active projection is that one
-rebuild, including after restart because the shared lifecycle state is read
-from the durable checkpoint chain. It disappears once undone, so a second undo
-is unavailable until a new rebuild installs another active line.
+undo level, and a rebuild in the other projection mode replaces the same line
+rather than adding a second one. Undo is available exactly while the active
+projection is that one rebuild, including after restart because the shared
+lifecycle state is read from the durable checkpoint chain. It disappears once
+undone, so a second undo is unavailable until a new rebuild installs another
+active line.
 
 A successful actual compaction — `summary`, `fresh_window`, or retained-tail
-fallback — clears the active line and undo availability because the compaction
+fallback — clears the active line, its recorded `rebuildMode`, and undo
+availability, because the compaction
 is now the effective view; it does not restore raw rows from before that
 boundary. A failed or cancelled compaction leaves the active rebuild and undo
 availability untouched. A rebuild after a compaction starts from that latest
@@ -839,8 +894,11 @@ undo rolls back no tool call, executed command, or workspace effect.
 
 **Persistence and guard.** The inverse is one appended checkpoint; no transcript
 row, checkpoint record, or earlier compaction is deleted or edited. Its opaque
-`details` carry `strategy: "context_restore"`, identity metadata for the single
-rebuild it inverts, and the replayable tail snapshot. The detail keys are
+`details` carry `strategy: "context_restore"`, the `undoOf` id of the single
+rebuild it inverts as its only identity metadata, and the replayable tail
+snapshot. The inverse records no `rebuildMode`; it inverts whichever
+projection is in force, and that projection is read from the rebuild record's
+own `details.rebuildMode`. The detail keys are
 runtime-owned; the metadata names no older task-flow checkpoint to restore, and
 the host stays opaque to it. Like every installed checkpoint, the inverse also
 carries the common optional `details.contextUsage` estimate from the current
