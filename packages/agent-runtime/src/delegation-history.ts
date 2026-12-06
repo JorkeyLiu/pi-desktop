@@ -15,11 +15,15 @@
  * reconstructing the chain means selecting every row whose `parentToolCallId`
  * is one of the chain's calls.
  *
- * The conversion mirrors `SessionTranscript.restore` (failed assistant
- * rows stay transcript-only, tool rows attach to the assistant above them, an
- * orphan tool row gets a synthesized carrier) but is parameterized by the
- * delegate's own provider: a pinned delegation model is not the session model,
- * and api/replay details depend on the binding.
+ * The conversion shares its leaf shapes with `SessionTranscript.restore`
+ * through `transcript-row-messages.ts`: how an assistant row becomes reasoning
+ * and text blocks, how an orphan tool row gets a carrier, how a persisted result
+ * becomes a pi-ai tool result. What stays here is this reader's own policy:
+ * admission (failed rows stay transcript-only, an aborted row is kept), the
+ * delegate's bound provider identity, emission order, image hydration from
+ * `delegateUserContent`, and the budget and checkpoint arithmetic. The session
+ * transcript additionally replays hosted-search parts, which a delegate never
+ * carries.
  */
 
 import { estimateTokens } from "./pi-runtime-estimates.js";
@@ -30,7 +34,6 @@ import type {
   Model,
   Api,
   ToolCall,
-  ToolResultMessage,
   UserMessage,
 } from "@earendil-works/pi-ai";
 import {
@@ -44,12 +47,20 @@ import {
   type MessageAttachment,
   type UiMessage,
 } from "@pi-desktop/shared";
-import { isRecord, timestampMs, toJsonObject, toJsonValue, usageToPi } from "./agent-messages.js";
+import { isRecord, timestampMs } from "./agent-messages.js";
 import type { ContextBudgetLimits } from "./context-budget.js";
 import {
   apiBindingForProviderModel,
   type RuntimeProviderConfig,
 } from "./provider-binding.js";
+import {
+  assistantRowMessage,
+  carryToolCall,
+  replaysDeepSeekReasoning,
+  syntheticToolCarrier,
+  toolResultFromUi,
+  type AssistantTransportIdentity,
+} from "./transcript-row-messages.js";
 
 /** One chain of `Task` calls that share a delegate session. */
 export type DelegationChain = {
@@ -96,7 +107,6 @@ export type ResumableChain = DelegationChain & {
 };
 
 const READ_TOOLS = new Set(["Read", "Glob", "Grep", "BrowserPreview"]);
-const MISSING_TOOL_RESULT_PLACEHOLDER = "[no tool result recorded]";
 
 export function isReadOnlyToolName(name: string): boolean {
   return READ_TOOLS.has(name);
@@ -521,13 +531,16 @@ export function chainRowsToMessages(
   model: Model<Api>,
 ): Message[] {
   const api = apiBindingForProviderModel(provider).api;
-  const deepSeekCompletionsReplay =
-    api === "openai-completions" &&
-    (
-      model.compat as
-        | { requiresReasoningContentOnAssistantMessages?: boolean }
-        | undefined
-    )?.requiresReasoningContentOnAssistantMessages === true;
+  // Assistant transport identity is `model.provider` / `model.id` — the values
+  // live requests use — not the account row id: a vendorKey-bound model has
+  // `model.provider !== provider.id`, and tagging history with the account id
+  // makes pi-ai treat the delegate's own reasoning as foreign on Task(resume).
+  const identity: AssistantTransportIdentity = {
+    api,
+    provider: model.provider,
+    model: model.id,
+  };
+  const deepSeekCompletionsReplay = replaysDeepSeekReasoning(api, model);
 
   const messages: Message[] = [];
   let toolCarrier: AssistantMessage | undefined;
@@ -545,53 +558,18 @@ export function chainRowsToMessages(
       // Failed provider responses stay transcript-only: replaying one would
       // hand the model a stopReason the provider never agreed to.
       if (row.status === "error" || row.isError || row.error) continue;
-      const content: AssistantMessage["content"] = [];
-      if (row.thinking?.trim()) {
-        content.push({
-          type: "thinking",
-          thinking: row.thinking,
-          ...(deepSeekCompletionsReplay
-            ? { thinkingSignature: "reasoning_content" as const }
-            : {}),
-        });
-      }
-      if (row.content?.trim()) {
-        content.push({ type: "text", text: row.content });
-      }
-      const assistant: AssistantMessage = {
-        role: "assistant",
-        content,
-        api,
-        provider: model.provider,
-        model: model.id,
-        usage: usageToPi(row.usage),
-        stopReason: "stop",
-        timestamp,
-      };
+      const assistant = assistantRowMessage(row, identity, timestamp, {
+        deepSeekCompletionsReplay,
+      });
       messages.push(assistant);
       toolCarrier = assistant;
     } else if (row.role === "tool") {
       if (!row.toolCallId || !row.toolName) continue;
       if (!toolCarrier) {
-        toolCarrier = {
-          role: "assistant",
-          content: [],
-          api,
-          provider: model.provider,
-          model: model.id,
-          usage: usageToPi(undefined),
-          stopReason: "toolUse",
-          timestamp,
-        };
+        toolCarrier = syntheticToolCarrier(identity, timestamp);
         messages.push(toolCarrier);
       }
-      toolCarrier.content.push({
-        type: "toolCall",
-        id: row.toolCallId,
-        name: row.toolName,
-        arguments: toJsonObject(row.toolArgs),
-      });
-      toolCarrier.stopReason = "toolUse";
+      carryToolCall(toolCarrier, row);
       messages.push(toolResultFromUi(row, timestamp));
     }
   }
@@ -803,88 +781,6 @@ function truncateSeededMessages(
     tokenCounts.splice(i, 1);
   }
   return kept;
-}
-
-function toolResultFromUi(m: UiMessage, timestamp: number): ToolResultMessage {
-  const raw = m.toolResult;
-  const blocks: ToolResultMessage["content"] = [];
-  const rawBlocks =
-    isRecord(raw) && Array.isArray(raw.content) ? raw.content : undefined;
-  if (rawBlocks) {
-    for (const block of rawBlocks) {
-      if (!isRecord(block)) continue;
-      if (block.type === "text" && typeof block.text === "string") {
-        blocks.push({ type: "text", text: block.text });
-      } else if (
-        block.type === "image" &&
-        typeof block.data === "string" &&
-        typeof block.mimeType === "string"
-      ) {
-        blocks.push({
-          type: "image",
-          data: block.data,
-          mimeType: block.mimeType,
-        });
-      }
-    }
-  } else if (typeof raw === "string" && raw.trim()) {
-    blocks.push({ type: "text", text: raw });
-  } else if (raw !== undefined && raw !== null) {
-    blocks.push({ type: "text", text: safeJson(raw) });
-  }
-  if (blocks.length === 0) {
-    blocks.push({
-      type: "text",
-      text:
-        m.toolStatus === "running"
-          ? "[tool call was interrupted before a result was recorded]"
-          : MISSING_TOOL_RESULT_PLACEHOLDER,
-    });
-  }
-  const rawRecord = isRecord(raw) ? raw : undefined;
-  const rawDetails = toJsonValue(rawRecord?.details);
-  const legacyAddedToolNames =
-    m.toolName === "ToolSearch" && Array.isArray(rawRecord?.addedToolNames)
-      ? rawRecord.addedToolNames.filter(
-          (name: unknown): name is string =>
-            typeof name === "string" && name.length > 0,
-        )
-      : [];
-  const canonicalAddedToolNames =
-    isRecord(rawDetails) && Array.isArray(rawDetails.addedToolNames)
-      ? rawDetails.addedToolNames.filter(
-          (name: unknown): name is string =>
-            typeof name === "string" && name.length > 0,
-        )
-      : [];
-  const details =
-    legacyAddedToolNames.length > 0 && canonicalAddedToolNames.length === 0
-      ? {
-          ...(isRecord(rawDetails) ? rawDetails : {}),
-          addedToolNames: [...new Set(legacyAddedToolNames)],
-        }
-      : rawDetails;
-  return {
-    role: "toolResult",
-    toolCallId: m.toolCallId ?? "",
-    toolName: m.toolName ?? "",
-    content: blocks,
-    ...(details !== undefined ? { details } : {}),
-    isError:
-      m.toolStatus === "running" ||
-      m.toolStatus === "error" ||
-      m.toolStatus === "denied" ||
-      m.isError === true,
-    timestamp,
-  };
-}
-
-function safeJson(value: unknown): string {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
 }
 
 export type RebuiltTaskCall = {

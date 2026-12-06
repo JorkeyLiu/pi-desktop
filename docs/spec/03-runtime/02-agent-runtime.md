@@ -1089,6 +1089,19 @@ is retained in git, not rewritten.)*
   restores as an errored result; a tool row whose assistant row was lost
   gets a synthesized call-only assistant carrier so call/result pairs stay
   well-formed for every provider API.
+- Row-to-message normalization for a restored context is one implementation
+  shared by the session transcript, the runtime replay frame, and
+  `seedDelegateMessages`. Only the leaf shapes are shared — assistant
+  reasoning/text blocks, the synthesized call carrier, and the tool result
+  restored from a persisted row — while each reader keeps its own admission,
+  transport identity, ordering, image hydration, and budget handling. A
+  delegate therefore restores the same tool-result shapes a session does:
+  MCP/host `content` blocks, a plugin's bare content-block array (#1360), a
+  host `Read` image's top-level `images` array (#1073), and a `ToolSearch`
+  activation recorded as `details.activated` or a top-level
+  `addedToolNames`, normalized back to `details.addedToolNames`. A row that
+  recorded a blank string result restores its JSON text, never the
+  missing-result placeholder.
 Every runtime hydrates persisted image refs only from the session-bound
 attachment, scratch, and project roots, without consulting capability metadata.
 Each image remains subject to the 10 MB safety bound, and restored history has a

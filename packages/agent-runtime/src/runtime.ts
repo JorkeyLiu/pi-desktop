@@ -46,7 +46,6 @@ import {
   type Model,
   type Models,
   type SimpleStreamOptions,
-  type ToolResultMessage,
   type Usage,
   type UserMessage,
 } from "@earendil-works/pi-ai";
@@ -341,6 +340,15 @@ import {
   type TranscriptAssistantFrame,
 } from "./session-transcript.js";
 import {
+  TOOL_SEARCH_NAME,
+  isMissingToolResultPlaceholder,
+  replaysDeepSeekReasoning,
+  safeJson,
+  toolNameList,
+  toolResultFromUi,
+  toolSearchActivatedNames,
+} from "./transcript-row-messages.js";
+import {
   mergeProviderHeaders,
   providerHeadersEqual,
   withProviderHeaders,
@@ -532,49 +540,8 @@ export function sessionReferenceBlock(attachment: RuntimePromptAttachment): stri
 // pi-ai's adapter retry is disabled here so setup and mid-stream 429s share
 // one runtime-owned budget instead of multiplying nested retry loops.
 const PROVIDER_REQUEST_MAX_RETRIES = 0;
-export const TOOL_SEARCH_NAME = "ToolSearch";
-/** Stands in for a persisted tool row that never recorded a result. */
-const MISSING_TOOL_RESULT_PLACEHOLDER = "[no tool result recorded]";
-
-function toolNameList(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return [
-    ...new Set(
-      value.filter(
-        (name: unknown): name is string =>
-          typeof name === "string" && name.length > 0,
-      ),
-    ),
-  ];
-}
-
-/** Read canonical and historical activation markers from a ToolSearch row. */
-function toolSearchActivatedNames(
-  details: unknown,
-  legacyAddedToolNames?: unknown,
-): string[] {
-  const record = isRecord(details) ? details : undefined;
-  const candidates = [
-    record?.addedToolNames,
-    record?.activated,
-    legacyAddedToolNames,
-  ];
-  for (const candidate of candidates) {
-    const names = toolNameList(candidate);
-    if (names.length > 0) return names;
-  }
-  return [];
-}
-
-function isMissingToolResultPlaceholder(
-  content: ToolResultMessage["content"],
-): boolean {
-  return (
-    content.length === 1 &&
-    content[0].type === "text" &&
-    content[0].text === MISSING_TOOL_RESULT_PLACEHOLDER
-  );
-}
+/** The on-demand catalog's search tool; its rows carry activation markers. */
+export { TOOL_SEARCH_NAME, toolResultFromUi };
 
 export const ASK_TOOL_NAME = "asktool";
 /**
@@ -1247,14 +1214,6 @@ function retainedTailForContext(
   return latestUser ? [latestUser] : [];
 }
 
-function safeJson(value: unknown): string {
-  try {
-    return JSON.stringify(value) ?? String(value);
-  } catch {
-    return String(value);
-  }
-}
-
 const MIN_COMMAND_TIMEOUT_SECONDS = 1;
 /** Host safety bound so every spawn still has a finite deadline (D329). */
 const MAX_COMMAND_TIMEOUT_SECONDS = 21_600;
@@ -1620,109 +1579,6 @@ function withoutInlineBinary(value: unknown): unknown {
     next[key] = withoutInlineBinary(entry);
   }
   return next;
-}
-
-/** Rebuild a pi-ai tool result from a persisted tool row. Rows that never
- * finished (app quit / abort mid-tool) restore as errored results so the
- * model knows the call produced nothing. Exported for tests. */
-export function toolResultFromUi(
-  m: UiMessage,
-  timestamp: number,
-): ToolResultMessage {
-  const raw: unknown = m.toolResult;
-  const blocks: ToolResultMessage["content"] = [];
-  const rawBlocks =
-    isRecord(raw) && Array.isArray(raw.content) ? raw.content : undefined;
-  if (rawBlocks) {
-    for (const b of rawBlocks) {
-      if (!isRecord(b)) continue;
-      if (b.type === "text" && typeof b.text === "string") {
-        blocks.push({ type: "text", text: b.text });
-      } else if (
-        b.type === "image" &&
-        typeof b.data === "string" &&
-        typeof b.mimeType === "string"
-      ) {
-        blocks.push({ type: "image", data: b.data, mimeType: b.mimeType });
-      }
-    }
-  } else if (Array.isArray(raw)) {
-    // Plugin tools may return a bare content-block array; restore its text
-    // and image blocks so a restart does not flatten them into JSON (#1360).
-    for (const b of raw) {
-      if (!isRecord(b)) continue;
-      if (b.type === "text" && typeof b.text === "string") {
-        blocks.push({ type: "text", text: b.text });
-      } else if (
-        b.type === "image" &&
-        typeof b.data === "string" &&
-        typeof b.mimeType === "string"
-      ) {
-        blocks.push({ type: "image", data: b.data, mimeType: b.mimeType });
-      }
-    }
-  } else if (typeof raw === "string" && raw.trim()) {
-    blocks.push({ type: "text", text: raw });
-  } else if (raw !== undefined && raw !== null) {
-    // A host Read of an image file returns a top-level `images` array rather
-    // than content blocks; restore those as real image content so the model
-    // sees the picture across a restart, not just the JSON text (#1073).
-    const rawObject = isRecord(raw) ? raw : undefined;
-    const images = rawObject?.images;
-    if (rawObject && Array.isArray(images)) {
-      const rest = { ...rawObject };
-      delete rest.images;
-      blocks.push({ type: "text", text: safeJson(rest) });
-      for (const image of images) {
-        if (
-          isRecord(image) &&
-          typeof image.data === "string" &&
-          typeof image.mimeType === "string"
-        ) {
-          blocks.push({ type: "image", data: image.data, mimeType: image.mimeType });
-        }
-      }
-    } else {
-      blocks.push({ type: "text", text: safeJson(raw) });
-    }
-  }
-  const interrupted = m.toolStatus === "running";
-  const rawRecord: Record<string, unknown> | undefined = isRecord(raw)
-    ? raw
-    : undefined;
-  const rawAddedToolNames = rawRecord?.addedToolNames;
-  const addedToolNames =
-    m.toolName === TOOL_SEARCH_NAME
-      ? toolSearchActivatedNames(rawRecord?.details, rawAddedToolNames)
-      : toolNameList(rawAddedToolNames);
-  if (blocks.length === 0) {
-    blocks.push({
-      type: "text",
-      text: interrupted
-        ? "[tool call was interrupted before a result was recorded]"
-        : MISSING_TOOL_RESULT_PLACEHOLDER,
-    });
-  }
-  return {
-    role: "toolResult",
-    toolCallId: m.toolCallId ?? "",
-    toolName: m.toolName ?? "",
-    content: blocks,
-    ...(toJsonValue(rawRecord?.details) !== undefined || addedToolNames.length > 0
-      ? {
-          details: {
-            ...toJsonObject(rawRecord?.details),
-            ...(addedToolNames.length > 0 ? { addedToolNames } : {}),
-          },
-        }
-      : {}),
-    isError:
-      interrupted ||
-      m.toolStatus === "error" ||
-      m.toolStatus === "denied" ||
-      m.isError === true,
-    timestamp,
-  };
 }
 
 function estimateToolTokenUsage(
@@ -3283,13 +3139,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    */
   private restoredAssistantFrame(): TranscriptAssistantFrame {
     const api = apiBindingForProviderModel(this.provider).api;
-    const deepSeekCompletionsReplay =
-      api === "openai-completions" &&
-      (
-        this.model.compat as
-          | { requiresReasoningContentOnAssistantMessages?: boolean }
-          | undefined
-      )?.requiresReasoningContentOnAssistantMessages === true;
+    const deepSeekCompletionsReplay = replaysDeepSeekReasoning(api, this.model);
     return {
       api,
       // Persisted providerId identifies a local account; Pi compares its vendor
@@ -7219,13 +7069,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
 
 
   private reasoningReplayIdentity(): ReasoningReplayIdentity {
-    const requiresCompletionsReasoningReplay =
-      this.model.api === "openai-completions" &&
-      (
-        this.model.compat as
-          | { requiresReasoningContentOnAssistantMessages?: boolean }
-          | undefined
-      )?.requiresReasoningContentOnAssistantMessages === true;
+    const requiresCompletionsReasoningReplay = replaysDeepSeekReasoning(
+      this.model.api,
+      this.model,
+    );
     return {
       api: this.model.api,
       provider: this.model.provider,

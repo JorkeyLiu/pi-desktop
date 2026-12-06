@@ -24,6 +24,8 @@ import {
 import { DelegationChainRegistry } from "./delegation-chain.js";
 import type { RuntimeProviderConfig } from "./provider-binding.js";
 import { buildProviderModel } from "./provider-binding.js";
+import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
+import { modelConfigFromPi } from "./model-capabilities.js";
 
 function provider(): RuntimeProviderConfig {
   return {
@@ -1099,5 +1101,211 @@ describe("chain delivery directives", () => {
       "task-continue",
       "task-resume",
     ]);
+  });
+});
+
+/** A published Flash fixture whose Completions replay needs a reasoning marker. */
+function deepSeekProvider(): RuntimeProviderConfig {
+  const flash = Object.values(DEEPSEEK_MODELS).find(
+    (model) => model.id === "deepseek-flash",
+  );
+  if (!flash) throw new Error("Missing published Flash model");
+  return {
+    id: "flash-fixture",
+    name: "Flash fixture",
+    modelId: flash.id,
+    baseUrl: flash.baseUrl,
+    apiKey: "fixture",
+    authKind: "api_key",
+    supportsReasoning: true,
+    supportedThinkingLevels: ["high"],
+    modelConfig: JSON.parse(
+      JSON.stringify(modelConfigFromPi(flash)),
+    ) as RuntimeProviderConfig["modelConfig"],
+  };
+}
+
+/** The chain's own replay, as the delegate's request sees it. */
+function delegateView(
+  rows: UiMessage[],
+  config: RuntimeProviderConfig = provider(),
+): Message[] {
+  return chainRowsToMessages(rows, config, buildProviderModel(config));
+}
+
+function reasoningRow(): UiMessage {
+  return {
+    id: "a1",
+    role: "assistant",
+    content: "the answer",
+    thinking: "weighing the question",
+    status: "complete",
+    createdAt: new Date(1_700_000_000_000).toISOString(),
+    parentToolCallId: "call-1",
+    agentName: "explorer",
+  };
+}
+
+describe("delegated rows reach the provider view", () => {
+  it("restores reasoning and text as the blocks the row recorded", () => {
+    const messages = delegateView([reasoningRow()]);
+    expect(messages).toHaveLength(1);
+    const answer = messages[0] as {
+      content: unknown[];
+      stopReason?: string;
+      provider?: string;
+      model?: string;
+    };
+    expect(answer.content).toEqual([
+      { type: "thinking", thinking: "weighing the question" },
+      { type: "text", text: "the answer" },
+    ]);
+    expect(answer.stopReason).toBe("stop");
+    // A delegate replays under its own bound model, not the account row id and
+    // not whatever source the row recorded: that binding is this reader's, not
+    // the shared leaf shape's.
+    const bound = buildProviderModel(provider());
+    expect(answer.provider).toBe(bound.provider);
+    expect(answer.model).toBe(bound.id);
+  });
+
+  it("signs restored reasoning only when the binding replays it", () => {
+    const answer = delegateView([reasoningRow()], deepSeekProvider())[0] as {
+      content: unknown[];
+    };
+    expect(answer.content).toEqual([
+      {
+        type: "thinking",
+        thinking: "weighing the question",
+        // A Completions DeepSeek replay reads reasoning from this marker (#296).
+        thinkingSignature: "reasoning_content",
+      },
+      { type: "text", text: "the answer" },
+    ]);
+  });
+
+  it("gives a tool row whose assistant row is lost a carrier", () => {
+    const rows: UiMessage[] = [
+      delegateTool(
+        "call-1",
+        "Read",
+        { path: "src/app.ts" },
+        { content: [{ type: "text", text: "body" }] },
+        "call-1",
+      ),
+    ];
+    const messages = delegateView(rows);
+    expect(messages.map((message) => message.role)).toEqual([
+      "assistant",
+      "toolResult",
+    ]);
+    const carrier = messages[0] as {
+      content: unknown[];
+      stopReason?: string;
+    };
+    expect(carrier.content).toEqual([
+      {
+        type: "toolCall",
+        id: "call-1",
+        name: "Read",
+        arguments: { path: "src/app.ts" },
+      },
+    ]);
+    expect(carrier.stopReason).toBe("toolUse");
+    expect(messages[1]).toMatchObject({
+      toolCallId: "call-1",
+      content: [{ type: "text", text: "body" }],
+      isError: false,
+    });
+    expectWellFormedPairs(messages);
+    // The same rows seeded behind the original task still pair in the request.
+    const seeded = seedDelegateMessages({
+      originalTask: "map the parser",
+      rows,
+      provider: provider(),
+      model: buildProviderModel(provider()),
+      budget: generousBudget(),
+    });
+    expect(seeded[0]).toMatchObject({ role: "user" });
+    expectWellFormedPairs(seeded);
+  });
+
+  it("restores each tool result in the shape the tool produced", () => {
+    const rows: UiMessage[] = [
+      delegateAssistant("a1", "reading", "call-1"),
+      delegateTool(
+        "call-1",
+        "plugin_shot",
+        {},
+        // A plugin may return a bare content-block array (#1360).
+        [
+          { type: "text", text: "plugin screenshot" },
+          { type: "image", data: "cG5nLWJ5dGVz", mimeType: "image/png" },
+        ],
+        "call-1",
+      ),
+      delegateTool(
+        "call-2",
+        "Read",
+        { path: "shot.png" },
+        // A host image read carries its picture on a top-level array (#1073).
+        {
+          path: "shot.png",
+          text: "Image file shot.png (17 bytes, image/png).",
+          images: [{ data: "cG5nLWJ5dGVz", mimeType: "image/png" }],
+        },
+        "call-1",
+      ),
+      delegateTool(
+        "call-3",
+        "ToolSearch",
+        { query: "BrowserPreview" },
+        {
+          content: [
+            { type: "text", text: "Activated on-demand tools: BrowserPreview." },
+          ],
+          details: { query: "BrowserPreview", activated: ["BrowserPreview"] },
+        },
+        "call-1",
+      ),
+    ];
+    const messages = delegateView(rows);
+    expect(messages.map((message) => message.role)).toEqual([
+      "assistant",
+      "toolResult",
+      "toolResult",
+      "toolResult",
+    ]);
+    const carrier = messages[0] as { content: Array<{ type: string }> };
+    expect(carrier.content.filter((block) => block.type === "toolCall")).toHaveLength(3);
+    const results = messages.slice(1) as Array<{
+      content: unknown[];
+      details?: Record<string, unknown>;
+    }>;
+    // The picture stays image content, not base64 in the text channel.
+    expect(results[0]?.content).toEqual([
+      { type: "text", text: "plugin screenshot" },
+      { type: "image", data: "cG5nLWJ5dGVz", mimeType: "image/png" },
+    ]);
+    expect(results[1]?.content).toEqual([
+      { type: "text", text: expect.stringContaining("shot.png") },
+      { type: "image", data: "cG5nLWJ5dGVz", mimeType: "image/png" },
+    ]);
+    // An activation recorded under the older marker is still replayable.
+    expect(results[2]).toMatchObject({
+      content: [{ type: "text", text: "Activated on-demand tools: BrowserPreview." }],
+      details: { addedToolNames: ["BrowserPreview"] },
+    });
+    expectWellFormedPairs(messages);
+  });
+
+  it("keeps an aborted assistant row, unlike the session's visible-only record", () => {
+    // Pre-existing admission difference, pinned here rather than unified: the
+    // session transcript records an aborted attempt as visible-only history
+    // (never replayable), while a rebuilt delegate context keeps it. Sharing
+    // the leaf shapes does not merge either reader's admission rule.
+    const aborted: UiMessage = { ...reasoningRow(), status: "aborted" };
+    const messages = delegateView([aborted]);
+    expect(messages.map((message) => message.role)).toEqual(["assistant"]);
   });
 });

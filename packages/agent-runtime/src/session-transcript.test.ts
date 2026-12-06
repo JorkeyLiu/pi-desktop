@@ -10,7 +10,17 @@ import {
   type SessionThinkingLevel,
   type UiMessage,
 } from "@pi-desktop/shared";
-import { DesktopAgentRuntime } from "./runtime.js";
+import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
+import { modelConfigFromPi } from "./model-capabilities.js";
+import {
+  DesktopAgentRuntime,
+  TOOL_SEARCH_NAME as runtimeToolSearchName,
+  toolResultFromUi as runtimeToolResultFromUi,
+} from "./runtime.js";
+import {
+  TOOL_SEARCH_NAME,
+  toolResultFromUi,
+} from "./transcript-row-messages.js";
 import type { RuntimeProviderConfig } from "./runtime.js";
 import {
   MESSAGE_FLOW_BOUNDARY_NOTICE,
@@ -47,14 +57,38 @@ const commandShell: CommandShellOption = {
   isDefault: true,
 };
 
+/**
+ * A DeepSeek Completions binding: the one frame whose assistant replay carries
+ * a `thinkingSignature`, so a restored reasoning block survives the adapter.
+ */
+function deepSeekProvider(): RuntimeProviderConfig {
+  const flash = Object.values(DEEPSEEK_MODELS).find(
+    (model) => model.id === "deepseek-flash",
+  );
+  if (!flash) throw new Error("Missing published Flash model");
+  return {
+    id: "flash-fixture",
+    name: "Flash fixture",
+    modelId: flash.id,
+    baseUrl: flash.baseUrl,
+    apiKey: "fixture",
+    authKind: "api_key",
+    supportsReasoning: true,
+    supportedThinkingLevels: ["high"],
+    // Main sends this projection across the sidecar boundary.
+    modelConfig: JSON.parse(JSON.stringify(modelConfigFromPi(flash))),
+  };
+}
+
 function createRuntime(
   history: UiMessage[],
   host: { call: ReturnType<typeof vi.fn> } = { call: vi.fn().mockResolvedValue(undefined) },
+  providerConfig: RuntimeProviderConfig = provider,
 ): DesktopAgentRuntime {
   return new DesktopAgentRuntime({
     host: host as never,
     sessionId: "session-1",
-    provider,
+    provider: providerConfig,
     commandShell,
     thinkingLevel: "medium" as SessionThinkingLevel,
     history,
@@ -63,6 +97,16 @@ function createRuntime(
     scratchDir: undefined,
     onEvent: vi.fn(),
   });
+}
+
+/** The provider-safe view of the session's one transcript, as replay reads it. */
+function providerMessages(runtime: DesktopAgentRuntime): AgentMessage[] {
+  const transcript = (
+    runtime as unknown as {
+      transcript: { entries(): Array<{ message: AgentMessage }> };
+    }
+  ).transcript;
+  return transcript.entries().map((entry) => entry.message);
 }
 
 /** Point the runtime at one fake provider reply for the next request. */
@@ -265,5 +309,273 @@ describe("live and restored history are one transcript", () => {
     } finally {
       await runtime.dispose();
     }
+  });
+});
+
+describe("restored rows reach the provider view", () => {
+  it("restores reasoning and text as the blocks the row recorded", async () => {
+    const history: UiMessage[] = [
+      {
+        id: "u1",
+        role: "user",
+        content: "explain",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+      },
+      {
+        id: "a1",
+        role: "assistant",
+        content: "the answer",
+        thinking: "weighing the question",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+    ];
+    const runtime = createRuntime(history);
+    try {
+      const messages = providerMessages(runtime);
+      expect(messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+      const answer = messages[1] as { content: unknown[]; stopReason?: string };
+      // A restored row reads what it read live: reasoning first, then the text.
+      expect(answer.content).toEqual([
+        { type: "thinking", thinking: "weighing the question" },
+        { type: "text", text: "the answer" },
+      ]);
+      expect(answer.stopReason).toBe("stop");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("signs restored reasoning only when the binding replays it", async () => {
+    const history: UiMessage[] = [
+      {
+        id: "a1",
+        role: "assistant",
+        content: "the answer",
+        thinking: "weighing the question",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+    ];
+    const runtime = createRuntime(history, undefined, deepSeekProvider());
+    try {
+      const answer = providerMessages(runtime)[0] as { content: unknown[] };
+      expect(answer.content).toEqual([
+        {
+          type: "thinking",
+          thinking: "weighing the question",
+          // A Completions DeepSeek replay reads reasoning from this marker (#296).
+          thinkingSignature: "reasoning_content",
+        },
+        { type: "text", text: "the answer" },
+      ]);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("gives a tool row whose assistant row is lost a carrier", async () => {
+    const history: UiMessage[] = [
+      {
+        id: "u1",
+        role: "user",
+        content: "read the file",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+      },
+      {
+        id: "t1",
+        role: "tool",
+        content: "",
+        toolCallId: "call-1",
+        toolName: "Read",
+        toolArgs: { path: "src/app.ts" },
+        toolResult: { content: [{ type: "text", text: "body" }] },
+        toolStatus: "success",
+        createdAt: "2026-07-28T00:00:01Z",
+      },
+    ];
+    const runtime = createRuntime(history);
+    try {
+      const messages = providerMessages(runtime);
+      // Providers reject an unpaired toolUse, so the lost assistant row is
+      // replaced by a carrier holding the call.
+      expect(messages.map((message) => message.role)).toEqual([
+        "user",
+        "assistant",
+        "toolResult",
+      ]);
+      expect((messages[1] as { content: unknown[] }).content).toEqual([
+        {
+          type: "toolCall",
+          id: "call-1",
+          name: "Read",
+          arguments: { path: "src/app.ts" },
+        },
+      ]);
+      expect((messages[1] as { stopReason?: string }).stopReason).toBe("toolUse");
+      expect(messages[2]).toMatchObject({
+        toolCallId: "call-1",
+        content: [{ type: "text", text: "body" }],
+        isError: false,
+      });
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("restores each tool result in the shape the tool produced", async () => {
+    const history: UiMessage[] = [
+      {
+        id: "a1",
+        role: "assistant",
+        content: "reading",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+      {
+        id: "t1",
+        role: "tool",
+        content: "",
+        toolCallId: "call-1",
+        toolName: "Read",
+        toolResult: {
+          path: "shot.png",
+          text: "Image file shot.png (17 bytes, image/png).",
+          images: [{ data: "cG5nLWJ5dGVz", mimeType: "image/png" }],
+        },
+        toolStatus: "success",
+        createdAt: "2026-07-28T00:00:02Z",
+      },
+      {
+        id: "t2",
+        role: "tool",
+        content: "",
+        toolCallId: "call-2",
+        toolName: "plugin_shot",
+        // A plugin may return a bare content-block array (#1360).
+        toolResult: [
+          { type: "text", text: "plugin screenshot" },
+          { type: "image", data: "cG5nLWJ5dGVz", mimeType: "image/png" },
+        ],
+        toolStatus: "success",
+        createdAt: "2026-07-28T00:00:03Z",
+      },
+      {
+        id: "t3",
+        role: "tool",
+        content: "",
+        toolCallId: "call-3",
+        toolName: "ToolSearch",
+        toolResult: {
+          content: [{ type: "text", text: "Activated on-demand tools: BrowserPreview." }],
+          details: { query: "BrowserPreview", activated: ["BrowserPreview"] },
+        },
+        toolStatus: "success",
+        createdAt: "2026-07-28T00:00:04Z",
+      },
+    ];
+    const runtime = createRuntime(history);
+    try {
+      const results = providerMessages(runtime).filter(
+        (message) => message.role === "toolResult",
+      );
+      expect(results).toHaveLength(3);
+      // The picture stays image content, not base64 in the text channel (#1073).
+      expect(results[0].content).toEqual([
+        { type: "text", text: expect.stringContaining("shot.png") },
+        { type: "image", data: "cG5nLWJ5dGVz", mimeType: "image/png" },
+      ]);
+      expect(results[1].content).toEqual([
+        { type: "text", text: "plugin screenshot" },
+        { type: "image", data: "cG5nLWJ5dGVz", mimeType: "image/png" },
+      ]);
+      // An activation recorded under the older marker is still replayable.
+      expect(results[2]).toMatchObject({
+        toolName: "ToolSearch",
+        details: { addedToolNames: ["BrowserPreview"] },
+      });
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("keeps the provider identity a row recorded", async () => {
+    const history: UiMessage[] = [
+      {
+        id: "a1",
+        role: "assistant",
+        content: "the answer",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+        providerId: "other-account",
+        modelId: "other-model",
+      },
+    ];
+    const runtime = createRuntime(history);
+    try {
+      // Pi compares its vendor identity to decide whether native thinking can
+      // be replayed, so a row written by another account keeps that source
+      // instead of inheriting this session's current model identity.
+      expect(providerMessages(runtime)[0]).toMatchObject({
+        role: "assistant",
+        provider: "other-account",
+        model: "other-model",
+      });
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("replays hosted-search parts between reasoning and text", async () => {
+    const history: UiMessage[] = [
+      {
+        id: "a1",
+        role: "assistant",
+        content: "the answer",
+        thinking: "weighing the question",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+        hostedSearch: {
+          status: "completed",
+          rounds: [],
+          replay: [
+            {
+              type: "hostedSearch",
+              phase: "web_search_call",
+              blockId: "ws_fixture",
+              wire: {
+                type: "web_search_call",
+                id: "ws_fixture",
+                status: "completed",
+                action: { type: "search", query: "fixture" },
+              },
+            },
+          ],
+        },
+      },
+    ];
+    const runtime = createRuntime(history);
+    try {
+      // Grounding survives a restart only by replaying the search parts where
+      // the provider saw them: after reasoning, before the answer text.
+      const blocks = (providerMessages(runtime)[0] as { content: Array<{ type: string }> })
+        .content;
+      expect(blocks.map((block) => block.type)).toEqual([
+        "thinking",
+        "hostedSearch",
+        "text",
+      ]);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("re-exports the shared tool-result restore as the same function", () => {
+    // The package API keeps `toolResultFromUi` on the runtime module; it must
+    // be the shared implementation, not a second copy that can drift.
+    expect(runtimeToolResultFromUi).toBe(toolResultFromUi);
+    expect(runtimeToolSearchName).toBe(TOOL_SEARCH_NAME);
   });
 });

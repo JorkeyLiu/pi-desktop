@@ -38,16 +38,17 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ContextRebuildMode, UiMessage } from "@pi-desktop/shared";
-import {
-  isRecord,
-  timestampMs,
-  toJsonObject,
-  usageToPi,
-} from "./agent-messages.js";
+import { isRecord, timestampMs } from "./agent-messages.js";
 import { isUserOriginTaskRow } from "./delegation-history.js";
 import { restoreHostedSearchReplay } from "./hosted-search-replay.js";
 import type { MessageEntry } from "./pi-runtime-types.js";
 import { orderSystemRows } from "./system-transcript-journal.js";
+import {
+  assistantRowMessage,
+  carryToolCall,
+  syntheticToolCarrier,
+  type AssistantTransportIdentity,
+} from "./transcript-row-messages.js";
 
 /** One ordered transcript record: a row, its message, and its provenance. */
 export type TranscriptRecord = {
@@ -132,33 +133,37 @@ function contentBlocks(message: AgentMessage): unknown[] {
 }
 
 /**
- * Assistant content one persisted row restores, in provider block order.
- *
- * Shared by the provider-facing restore and the visible-only one so the same
- * row always produces the same blocks: a reloaded assistant reads exactly what
- * it read live, whether or not provider replay may carry it.
+ * The identity a persisted row replays under: the source it recorded when it
+ * has one, otherwise this session's bound model.
  */
-function restoredAssistantBlocks(
-  row: Pick<UiMessage, "content" | "thinking" | "hostedSearch">,
-  options: { deepSeekCompletionsReplay: boolean },
-): AssistantMessage["content"] {
-  const content: AssistantMessage["content"] = [];
-  if (row.thinking?.trim()) {
-    // Completions DeepSeek replay needs thinkingSignature so convertMessages
-    // maps the block to reasoning_content instead of dropping it (#296).
-    content.push({
-      type: "thinking",
-      thinking: row.thinking,
-      ...(options.deepSeekCompletionsReplay
-        ? { thinkingSignature: "reasoning_content" as const }
-        : {}),
-    });
-  }
-  content.push(...restoreHostedSearchReplay(row.hostedSearch));
-  if (row.content?.trim()) {
-    content.push({ type: "text", text: row.content });
-  }
-  return content;
+function rowIdentity(
+  row: Pick<UiMessage, "providerId" | "modelId">,
+  frame: TranscriptAssistantFrame,
+): AssistantTransportIdentity {
+  return {
+    api: frame.api,
+    provider: frame.providerFor(row),
+    model: frame.modelFor(row),
+  };
+}
+
+/**
+ * One persisted assistant row as the assistant message it stands for.
+ *
+ * The message is the same one every other reader of this row produces; what
+ * this transcript adds is the hosted-search content parts a session replays
+ * between reasoning and text, because grounding survives a restart only that
+ * way (D120).
+ */
+function restoredAssistantMessage(
+  row: UiMessage,
+  timestamp: number,
+  frame: TranscriptAssistantFrame,
+): AssistantMessage {
+  return assistantRowMessage(row, rowIdentity(row, frame), timestamp, {
+    deepSeekCompletionsReplay: frame.deepSeekCompletionsReplay,
+    replay: restoreHostedSearchReplay(row.hostedSearch),
+  });
 }
 
 /**
@@ -173,35 +178,8 @@ function visibleAssistantMessage(
   timestamp: number,
   frame: TranscriptAssistantFrame,
 ): AgentMessage | undefined {
-  const content = restoredAssistantBlocks(row, frame);
-  if (content.length === 0) return undefined;
-  return {
-    role: "assistant",
-    content,
-    api: frame.api,
-    provider: frame.providerFor(row),
-    model: frame.modelFor(row),
-    usage: usageToPi(row.usage),
-    stopReason: "stop",
-    timestamp,
-  } as AgentMessage;
-}
-
-/** A call/result pair the transcript had to give a carrier to keep well-formed. */
-function syntheticCarrier(
-  frame: TranscriptAssistantFrame,
-  timestamp: number,
-): AgentMessage {
-  return {
-    role: "assistant",
-    content: [],
-    api: frame.api,
-    provider: frame.provider,
-    model: frame.model,
-    usage: usageToPi(undefined),
-    stopReason: "toolUse",
-    timestamp,
-  } as AgentMessage;
+  const message = restoredAssistantMessage(row, timestamp, frame);
+  return message.content.length > 0 ? message : undefined;
 }
 
 /** Tool-call blocks one assistant message carries. */
@@ -245,7 +223,7 @@ export class SessionTranscript {
   restore(history: readonly UiMessage[]): void {
     const frame = this.readers.assistantFrame();
     /** The assistant a following tool row attaches its call to, if any. */
-    let carrier: AgentMessage | undefined;
+    let carrier: AssistantMessage | undefined;
     for (const row of orderSystemRows(history)) {
       // Subagent rows belong to the transcript and to review, never to the
       // parent's model context (ADR 0062): the parent only ever saw the `Task`
@@ -286,20 +264,7 @@ export class SessionTranscript {
         // Kept even when empty: a call-only turn has no text of its own and
         // becomes the carrier for the tool rows that follow. Assistants that
         // end up with no content and no calls are dropped below.
-        const assistant: AssistantMessage = {
-          role: "assistant",
-          content: restoredAssistantBlocks(row, frame),
-          api: frame.api,
-          // Persisted providerId identifies a local account; Pi compares its
-          // vendor identity to decide whether native thinking can be replayed.
-          // Keep known account/model switches distinct; legacy rows have no
-          // source identity and retain the existing current-model fallback.
-          provider: frame.providerFor(row),
-          model: frame.modelFor(row),
-          usage: usageToPi(row.usage),
-          stopReason: "stop",
-          timestamp,
-        };
+        const assistant = restoredAssistantMessage(row, timestamp, frame);
         this.put({ id: row.id, message: assistant, replayable: true });
         carrier = assistant;
       } else if (row.role === "tool") {
@@ -307,20 +272,17 @@ export class SessionTranscript {
         if (!carrier) {
           // Tool row whose assistant row was lost (truncated branch): synthesize
           // a carrier so the call/result pair stays well-formed.
-          carrier = syntheticCarrier(frame, timestamp);
+          carrier = syntheticToolCarrier(
+            { api: frame.api, provider: frame.provider, model: frame.model },
+            timestamp,
+          );
           this.put({
             id: `${row.id}:carrier`,
             message: carrier,
             replayable: true,
           });
         }
-        (carrier as { content: unknown[] }).content.push({
-          type: "toolCall",
-          id: row.toolCallId,
-          name: row.toolName,
-          arguments: toJsonObject(row.toolArgs),
-        });
-        (carrier as { stopReason?: string }).stopReason = "toolUse";
+        carryToolCall(carrier, row);
         this.put({
           id: row.id,
           message: this.readers.toolRow(row, timestamp),
