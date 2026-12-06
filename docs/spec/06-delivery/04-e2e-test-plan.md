@@ -4299,6 +4299,9 @@ validation still needed.
 
 #### E2E-018: Plan denies workspace mutation and plugin tools (SUPERSEDED — D670 / ADR 0343)
 > Superseded: Plan mode and its tool denials were removed; every primary Agent uses the one open harness. Body kept as history.
+> Current smoke coverage keeps the legacy positive contract: a `plan` request
+> still creates a session that normalizes to the primary Agent, and a workspace
+> `Write` under Ask is denied through `permissions.resolve` with no file written.
 
 - **Preconditions**: Plan mode active with Auto selected and a plugin agent tool registered.
 - **Steps**: 1) Ask the Agent to call Write, Edit, and the plugin tool. 2) Ask it
@@ -8910,6 +8913,59 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `context-compaction.test.mjs`, `assistant-turns.test.mjs`, host-core
   transcript/session unit tests); full provider/UI journey Draft
 
+#### E2E-COMPACTION-proven-checkpoint-write
+
+- **Preconditions**: An isolated run of the built Desktop JS, the Rust
+  host-core binary, and the agent sidecar; no real provider or account. A
+  session already holds several persisted messages, one of them a provisional
+  assistant row that can settle in place under a stable durable id, and at
+  least one checkpoint.
+- **Steps**:
+  1. Read `session.getCompactionSource` and capture the logical messages, the
+     checkpoint chain, and the `source`.
+  2. Append a new message after the source's boundary through the ordinary Host
+     write path.
+  3. Derive a checkpoint from the captured snapshot and append it with the
+     captured `source`.
+  4. Settle the provisional covered assistant row in place through
+     `session.appendMessage`, then try to append a checkpoint with the now
+     stale `source`.
+  5. Append a valid checkpoint filed at the same boundary, then try to append a
+     second checkpoint built from the snapshot taken before that append.
+  6. Restart the Host, reopen the session with a bounded `session.get` window,
+     and inspect the chain and the restored model context. Repeat the read for
+     a session whose only checkpoint was written before this contract.
+- **Expected**: The tail-append checkpoint is accepted and its divider is drawn
+  exactly once. The covered-prefix and base-change appends are refused with
+  `CONFLICT`, write no checkpoint line, and leave the transcript and chain
+  unchanged. After restart the stale proven record is not the active
+  checkpoint and is neither drawn nor restored, while the pre-contract record
+  still restores under the anchor rule without a `source` check. A bounded
+  `session.get` window still returns the whole still-valid chain.
+- **Specs linked**: `03-runtime/06-host-rpc-protocol.md` §Sessions,
+  `03-runtime/04-data-storage.md` §2.1, `03-runtime/02-agent-runtime.md` §5.1,
+  ADR 0347
+- **Acceptance**: C (chat/stream), F (persistence), Quality
+- **Milestone**: M5
+- **Status**: Partially automated. The named block
+  `E2E-COMPACTION-proven-checkpoint-write` in `scripts/e2e-smoke.mjs` is wired
+  against a real Rust Host and asserts the source contract end to end: the
+  tail-append checkpoint is accepted and filed once, a covered same-id settle,
+  a vanished boundary and a base change are each refused with code 1008 /
+  `CONFLICT` while writing no checkpoint line, a checkpoint at the captured
+  boundary is accepted, a checkpoint built from the pre-append snapshot is
+  refused, a record without `source` stays readable and restores under the
+  anchor rule, and after a Host restart a bounded `session.get` returns the
+  whole still-valid chain with the stale proven record neither drawn nor
+  restored. Run in isolation on the final Host build the block passes 39
+  assertions, and the full smoke run now reaches and passes it (25/25).
+  User paths around checkpoint install and undo are already covered
+  by `scripts/e2e-taskflow-rebuild.mjs` and `scripts/e2e-taskflow-undo.mjs` on
+  the real Desktop build, but neither asserts the compaction-source contract.
+  Still open: the transcript-window read in `pnpm test:e2e:transcript-cache`
+  and the rendered divider in `pnpm test:e2e:transcript`, both after
+  `pnpm build:js`.
+
 #### E2E-PROVIDER-custom-endpoint-session-identity: A self-hosted endpoint receives the session id
 
 - **Preconditions**: Two independent sessions, each with several turns, bound to
@@ -12569,6 +12625,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | D / E — Explicit image transport with informational capability metadata | E2E-CHAT-image-transport-metadata |
 | C / E / Security / Quality — Live Voice four-stage interaction | E2E-LIVE-VOICE-four-stage-ui |
 | C / F — Hourly task updates | E2E-SCHEDULED-manual-to-hourly |
+| C / F / Quality — Proven compaction checkpoint write and restore | E2E-COMPACTION-proven-checkpoint-write |
 | C / F / Quality — Saved project isolation | E2E-SCHEDULED-manual-workspace-binding |
 | C / F / Quality — Desktop automations | E2E-SCHEDULED-desktop-automation-lifecycle |
 | F / Security / Quality — Portable configuration sync | E2E-CONFIG-SYNC-s3-portable-configuration |

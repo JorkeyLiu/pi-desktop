@@ -469,6 +469,7 @@ fn checkpoint(id: &str, through: &str) -> CompactionRecord {
         details: None,
         provider_id: None,
         model_id: None,
+        source: None,
         created_at: CREATED_AT.into(),
     }
 }

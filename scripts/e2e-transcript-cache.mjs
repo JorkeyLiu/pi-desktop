@@ -39,6 +39,27 @@ function bytesAndOffsets(raw) {
   return { fileLength: offset, offsets };
 }
 
+// The cache header is Host-owned: `<magic> <version> <identity...>`. Tests
+// assert the shape and compare headers across rebuilds instead of pinning a
+// version literal that every format change would have to bump here too.
+const LAYOUT_MAGIC = "PI-DESKTOP-TRANSCRIPT-LAYOUT";
+
+function layoutHeader(raw) {
+  const [magic, version] = raw.split("\n", 1)[0].split(/\s+/);
+  return { magic, version };
+}
+
+function assertLayoutHeader(raw, expected, label) {
+  const header = layoutHeader(raw);
+  assert.equal(header.magic, LAYOUT_MAGIC, `${label}: unrecognized layout cache magic`);
+  assert.match(header.version, /^\d+$/, `${label}: layout cache version must be numeric`);
+  if (expected) {
+    assert.equal(header.magic, expected.magic, `${label}: layout cache magic changed`);
+    assert.equal(header.version, expected.version, `${label}: layout cache version changed`);
+  }
+  return header;
+}
+
 function writeLegacyLayout(fileLength, offsets) {
   const path = join(dataDir, "sessions", `${sessionId}.jsonl.layout`);
   const rows = [
@@ -126,9 +147,10 @@ try {
   const initialLayout = bytesAndOffsets(initialBytes);
   const layoutPath = join(dataDir, "sessions", `${sessionId}.jsonl.layout`);
   let hasDiskCache = false;
+  let warmedHeader = null;
   try {
     const cache = await readFile(layoutPath, "utf8");
-    assert.ok(cache.startsWith("PI-DESKTOP-TRANSCRIPT-LAYOUT 2\n"));
+    warmedHeader = assertLayoutHeader(cache, null, "warmed cache");
     hasDiskCache = true;
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
@@ -149,9 +171,14 @@ try {
   }, "终态回写 中文🙂 ".repeat(600));
   await host.call("session.appendMessage", { sessionId, message: terminalTask });
   messages[150] = terminalTask;
-  const rewrittenSize = (await stat(transcriptPath)).size;
-  assert.ok(rewrittenSize > appendedSize, "terminal Task update must grow the rewritten transcript");
-  assert.ok(rewrittenSize > initialLayout.fileLength, "rewritten transcript must remain longer than the old cached prefix");
+  const settledSize = (await stat(transcriptPath)).size;
+  // A settled Task is an append-only snapshot beside the transcript, not a
+  // splice of its original line: the physical coordinates stay valid.
+  assert.equal(settledSize, appendedSize, "terminal Task snapshot must not rewrite the transcript");
+  assert.ok(settledSize > initialLayout.fileLength, "transcript must remain longer than the old cached prefix");
+  const snapshotPath = join(dataDir, "sessions", `${sessionId}.snapshots.jsonl`);
+  const snapshotBytes = await readFile(snapshotPath);
+  assert.ok(snapshotBytes.byteLength > 0, "terminal Task update must be durable in the snapshot sidecar");
 
   const latestInProcess = await readLatest(sessionId);
   assert.deepEqual(
@@ -188,6 +215,16 @@ try {
     "completed",
   );
 
+  // The plain legacy file carries no recognized header, so the Host must have
+  // ignored it, rescanned the JSONL, and persisted a current-format cache.
+  if (hasDiskCache) {
+    assertLayoutHeader(
+      await readFile(layoutPath, "utf8"),
+      warmedHeader,
+      "cache rebuilt after legacy restore",
+    );
+  }
+
   const allIds = [];
   let before;
   while (true) {
@@ -204,6 +241,8 @@ try {
   }
   assert.deepEqual(allIds, messages.map((message) => message.id));
 
+  // A nested target keeps its physical navigation parent on the plain read,
+  // and the parent is the effective Task row, not the stale launch line.
   const around = await host.call("session.get", {
     id: sessionId,
     messageAround: "nested-child",
@@ -212,6 +251,17 @@ try {
   assert.ok(around.session.messages.some((message) => message.id === "nested-child"));
   assert.equal(around.session.navigationParent?.id, "task-middle");
   assert.equal(around.session.navigationParent?.toolResult?.details?.status, "completed");
+
+  // The delegation scope must agree with that plain navigation answer.
+  const scopedAround = await host.call("session.get", {
+    id: sessionId,
+    messageAround: "nested-child",
+    messageLimit: 20,
+    historyScope: { kind: "delegation", id: "delegate-middle" },
+  });
+  assert.ok(scopedAround.session.messages.some((message) => message.id === "nested-child"));
+  assert.equal(scopedAround.session.navigationParent?.id, "task-middle");
+  assert.equal(scopedAround.session.navigationParent?.toolResult?.details?.status, "completed");
 
   const full = await host.call("session.get", { id: sessionId });
   assert.deepEqual(full.session.messages.map((message) => message.id), messages.map((message) => message.id));
@@ -239,10 +289,11 @@ try {
     if (error.code !== "ENOENT") throw error;
   }
   if (hasDiskCache) {
-    assert.ok(rebuiltCache?.startsWith("PI-DESKTOP-TRANSCRIPT-LAYOUT 2\n"));
+    assert.ok(rebuiltCache, "restart must keep the warmed disk cache available");
+    assertLayoutHeader(rebuiltCache, warmedHeader, "rebuilt cache");
   }
 
-  console.log("PASS transcript cache: append, middle Task rewrite, legacy cache recovery, paging, message navigation, tool result and Host restart");
+  console.log("PASS transcript cache: append, middle Task snapshot, legacy cache recovery, paging, message navigation, tool result and Host restart");
 } finally {
   await host.stop();
   await rm(temp, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

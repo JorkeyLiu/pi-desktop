@@ -393,6 +393,18 @@ to later refresh and inference; the vendor picker does not collect them.
   silently filtered one. An unscoped reference client that keeps its legacy
   behavior must not receive the field at all, so absence — not an empty echo
   — is what marks a legacy answer.
+- `session.getCompactionSource` — sidecar-only read of the durable input the
+  next model-context checkpoint is derived from. It returns `{ messages,
+  compactions, source }`: `messages` is the persisted logical transcript in
+  message-row form (deduplicated keep-last, in transcript order), not a
+  display window; `compactions` is every still-valid checkpoint, oldest
+  first; `source` is opaque to the caller and carries `throughMessageId` (the
+  durable row the snapshot ends on), `prefixDigest` (the Host's digest of the
+  logical message prefix through that row), and `baseCheckpointId` (the
+  checkpoint in force at that row, or null when none). `source` is null when
+  the session holds no durable row to anchor a checkpoint to; the runtime
+  refuses rather than inventing a boundary. A missing session is `NOT_FOUND`.
+  Additive read.
 - `session.delete` — for an isolated session, also removes its worktree and
   branch (discarding unmerged work)
 - `session.getScratchPath` — the session's scratch directory (D114), created
@@ -440,9 +452,28 @@ to later refresh and inference; the vendor picker does not collect them.
   including `completed` turns as `complete`. Boot recovery skips completed
   leftovers so the outbox can append first. Returns `{ ok, count }`.
 - `session.appendCompaction` — sidecar-only append of the newest typed
-  model-context checkpoint. It requires non-empty checkpoint/summary/boundary
-  ids and non-negative `tokensBefore`; it does not insert a message/search row
-  or change the visible transcript projection
+  model-context checkpoint. It requires non-empty checkpoint/summary/
+  boundary ids and non-negative `tokensBefore`. A checkpoint that carries the
+  opaque `source` returned by `session.getCompactionSource` is written
+  conditionally; the record's `throughMessageId` must equal the source
+  boundary. Under the state lock the Host recomputes the digest of the
+  current logical prefix through that boundary and compares it with
+  `source.prefixDigest`. It appends when the covered prefix still matches,
+  including when new messages were appended after the boundary since the
+  snapshot (a tail append). It refuses with 1008 / `CONFLICT` and writes
+  nothing when a covered message changed, when the boundary no longer exists,
+  or when the checkpoint in force there is not `source.baseCheckpointId` (a
+  base change). A `source` whose shape does not decode is `INVALID_PARAMS`
+  (1002); a decoded `source` that no longer matches the durable line is one of
+  the 1008 / `CONFLICT` refusals above, never `INVALID_PARAMS`. A checkpoint
+  with no `source` from another producer, such as a record written before this
+  contract, is written under the legacy anchor rule. The current runtime never
+  sends one: when the read is unavailable or returns a null `source` it fails
+  the compaction instead of appending a source-less record. The call does not
+  insert a
+  message/search row or change the visible transcript projection. A written
+  record keeps its `source`, so a later read can re-verify it; records
+  written before this contract carry none and remain readable and unverified.
 - `session.replaceMessages` — atomic transcript rewrite (temp-file rename +
   one index transaction, D119) used by unanswered renderer smart-stop undo;
   it preserves the
@@ -1421,6 +1452,11 @@ Tool outcomes (`TOOL_DENIED`, `TOOL_TIMEOUT`, `PATH_OUTSIDE_WORKSPACE`,
    inclusively at `throughMessageId`. It still remaps message/tool-call ids and
    creates no runtime or revision state, so later child reseed/cache state is
    isolated by the new session id.
+10. A compaction source snapshot and a source-bearing append are serialized
+   by the same state lock as message appends and transcript rewrites. The
+   digest check and the checkpoint write are one critical section, so no
+   covered message can change between them; messages appended after the
+   source's boundary do not invalidate it.
 
 ## 9. Logging rules
 

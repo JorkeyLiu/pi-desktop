@@ -73,6 +73,7 @@ import type {
   AskToolRequest,
   AskToolResolution,
   ContextCompactionFallback,
+  CompactionSource,
   CommandShellOption,
   ContextCompactionReason,
   ContextCompactionStrategy,
@@ -148,6 +149,14 @@ import {
   sessionEntryToContextMessages,
 } from "./session-context.js";
 import { prepareCompaction } from "./pi-runtime-compaction-plan.js";
+import {
+  captureFromSnapshot,
+  insertCheckpointEntry,
+  isCompactionSourceSnapshot,
+  readCompactionSourceSnapshot,
+  type CompactionCapture,
+  type CompactionCaptureResult,
+} from "./compaction-source.js";
 import { compact } from "./pi-runtime-compaction-summary.js";
 import {
   ESTIMATED_TEXT_CHARS_PER_TOKEN,
@@ -338,6 +347,7 @@ import {
 import {
   SessionTranscript,
   type TranscriptAssistantFrame,
+  type TranscriptRowReaders,
 } from "./session-transcript.js";
 import {
   TOOL_SEARCH_NAME,
@@ -1133,9 +1143,36 @@ type ShapedPreparation = CompactionPreparation & {
 type CheckpointBuildSuccess = {
   ok: true;
   checkpoint: ContextCompactionRecord;
+  /** The read the checkpoint was generated from, before the model request. */
+  capture: CompactionCapture;
   entries: Entry[];
   budget: ContextBudget;
   preparation: ShapedPreparation;
+};
+
+/**
+ * A build that did not produce a checkpoint.
+ *
+ * `capture` is present whenever the operation got as far as reading the durable
+ * line, so the retained-tail recovery files its checkpoint against the same
+ * boundary instead of reading a newer one.
+ */
+type CheckpointBuildFailure = {
+  ok: false;
+  capture?: CompactionCapture;
+  entries: Entry[];
+  budget?: ContextBudget;
+  preparation?: ShapedPreparation;
+  message: string;
+  /** Recorded on the fallback checkpoint when this failure recovers to one. */
+  failureReason?: CompactionFailureReason;
+  tokensBefore?: number;
+  /**
+   * False when the failure must be reported as-is instead of falling back to a
+   * retained-tail checkpoint: the build was cancelled, or no consistent durable
+   * boundary was captured to anchor any checkpoint to.
+   */
+  recoverable: boolean;
 };
 
 /**
@@ -1149,23 +1186,6 @@ type CompactionFailureReason =
   | "summary_budget"
   | "summary_provider"
   | "checkpoint_oversized";
-
-type CheckpointBuildFailure = {
-  ok: false;
-  entries: Entry[];
-  budget: ContextBudget;
-  preparation?: ShapedPreparation;
-  message: string;
-  /** Recorded on the fallback checkpoint when this failure recovers to one. */
-  failureReason?: CompactionFailureReason;
-  tokensBefore?: number;
-  /**
-   * False when the failure must be reported as-is instead of falling back to a
-   * retained-tail checkpoint: the build was cancelled, or the transcript has no
-   * durable boundary to anchor any checkpoint to.
-   */
-  recoverable: boolean;
-};
 
 type CheckpointBuild = CheckpointBuildSuccess | CheckpointBuildFailure;
 
@@ -1932,13 +1952,29 @@ export class DesktopAgentRuntime {
    * failure rules, tool pairing, and window reads belong to the transcript;
    * see `session-transcript.ts`.
    */
-  private readonly transcript = new SessionTranscript({
-    systemRow: (row) => this.systemJournal.restore(row),
-    userRow: (row, timestamp) => this.restoredUserRow(row, timestamp),
-    toolRow: (row, timestamp) => toolResultFromUi(row, timestamp),
-    assistantFrame: () => this.restoredAssistantFrame(),
-  });
+  private readonly transcript = new SessionTranscript(this.transcriptReaders());
   private readonly systemJournal = new SystemTranscriptJournal();
+  /**
+   * The durable line a manual rebuild or undo is phrased against.
+   *
+   * Set for the duration of one operation that read it, so every read the
+   * shared lifecycle makes — the baseline, the window after it, the boundary
+   * the checkpoint is filed at — comes from the same rows the host holds rather
+   * than from this runtime's live transcript.
+   */
+  private durableOperationView?: CompactionCapture;
+  /** True while the durable operation view could not be read at all. */
+  private durableOperationUnavailable = false;
+  /**
+   * The boundary the last captured checkpoint was filed at, with its position
+   * among replayable entries.
+   *
+   * Installing a checkpoint splices its entry into the live transcript, which
+   * may name the same durable row differently (a tool result is recorded under
+   * the provider's call id there). The captured position is what lets an
+   * install find that boundary again without guessing.
+   */
+  private durableBoundary?: { throughMessageId: string; ordinal: number };
   private composedSections: Record<string, string> = {};
   private activeCompaction?: ContextCompactionRecord;
   /**
@@ -2004,15 +2040,35 @@ export class DesktopAgentRuntime {
       this.emitCompactionFailure("manual", tokensBefore, message, strategy),
     checkpoints: () => this.compactionChain,
     // The transcript's own read: provider-safe records after the boundary, and
-    // for a message-flow rebuild also the text of attempts replay refuses. One
-    // wire, no re-insert pass.
-    rawMessagesAfter: (entryId, mode) => this.transcript.windowAfter(entryId, mode),
+    // for a message-flow rebuild also the text of attempts replay refuses. When
+    // a durable capture is in force, that capture serves the same read over the
+    // rows the host holds, so the projection never sees this runtime's later
+    // appends. One wire, no re-insert pass.
+    rawMessagesAfter: (entryId, mode) => {
+      const view = this.durableOperationView;
+      if (view) return view.windowAfter(entryId, mode);
+      if (this.durableOperationUnavailable) {
+        // An unreadable durable line stays absent instead of being replaced by
+        // the live transcript, so the lifecycle refuses the operation.
+        return { found: false, messages: [], imageReferences: [] };
+      }
+      return this.transcript.windowAfter(entryId, mode);
+    },
     checkpointContextMessages: (record) =>
       sessionEntryToContextMessages(
         this.compactionEntryFor(record),
         this.reasoningReplayIdentity(),
       ),
-    throughEntryId: () => this.transcript.throughEntryId(),
+    // The boundary is filed against the durable row the capture named. With no
+    // capture there is no boundary to file, and the lifecycle refuses the
+    // operation with its own wording.
+    throughEntryId: () => {
+      const view = this.durableOperationView;
+      if (view) return view.throughMessageId;
+      return this.durableOperationUnavailable
+        ? undefined
+        : this.transcript.throughEntryId();
+    },
     beforeTokens: () =>
       this.contextBudget(this.liveSessionContext().messages).tokens,
     tailTokens: (tail) => this.tailTokens(tail),
@@ -2027,7 +2083,7 @@ export class DesktopAgentRuntime {
     createCheckpoint: ({ preparation, throughMessageId, summary, details }) =>
       this.createCheckpoint(
         preparation as ShapedPreparation,
-        throughMessageId,
+        { throughMessageId },
         summary,
         undefined,
         details,
@@ -3181,6 +3237,25 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return drop.messages;
   }
 
+  /** How this runtime turns one persisted row into the message it stands for. */
+  private transcriptReaders(): TranscriptRowReaders {
+    return {
+      systemRow: (row) => this.systemJournal.restore(row),
+      userRow: (row, timestamp) => this.restoredUserRow(row, timestamp),
+      toolRow: (row, timestamp) => toolResultFromUi(row, timestamp),
+      assistantFrame: () => this.restoredAssistantFrame(),
+    };
+  }
+
+  /**
+   * The live provider view with one checkpoint spliced in at its boundary.
+   *
+   * The boundary is the durable row the checkpoint was filed against. When the
+   * live transcript names that same row differently — a tool result recorded
+   * under the provider's call id, a row that arrived before its durable id —
+   * the position captured with the source is used instead of dropping the
+   * checkpoint and replaying history it already replaced.
+   */
   private entriesWithCompaction(
     checkpoint: ContextCompactionRecord | undefined = this.activeCompaction,
   ): Entry[] {
@@ -3189,21 +3264,20 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     if (isRecord(checkpoint.details) && checkpoint.details.systemMessageJson) {
       this.systemJournal.rememberCheckpoint(checkpoint.details.systemMessageJson);
     }
-    const throughIndex = entries.findIndex(
-      (entry) => entry.id === checkpoint.throughMessageId,
+    const durable = this.durableBoundary;
+    const anchor = {
+      throughMessageId: checkpoint.throughMessageId,
+      ...(durable && durable.throughMessageId === checkpoint.throughMessageId
+        ? { ordinal: durable.ordinal }
+        : {}),
+    };
+    const spliced = insertCheckpointEntry(
+      entries,
+      checkpoint,
+      anchor,
+      (record, seq) => this.compactionEntryFor(record, seq),
     );
-    if (throughIndex < 0) return entries;
-    entries.splice(
-      throughIndex + 1,
-      0,
-      this.compactionEntryFor(checkpoint, throughIndex + 1),
-    );
-    // Inserting mid-path breaks the seq/position correspondence the rest of
-    // this file maintains. Renumber into fresh objects: the transcript's own
-    // entry view must not be mutated through the copy.
-    return entries.map((entry, seq) =>
-      entry.seq === seq ? entry : { ...entry, seq },
-    );
+    return spliced ?? entries;
   }
 
   /**
@@ -6911,9 +6985,33 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return this.contextCheckpoints.request("undo");
   }
 
-  /** Drain a queued rebuild or undo at a safe turn boundary. */
+  /**
+   * Apply a queued rebuild or undo against the durable line it will be filed on.
+   *
+   * The read happens here, before the operation's own await: the projection,
+   * the boundary it is filed at, and the append all come from one capture, so a
+   * row that lands while the operation runs can never end up behind a boundary
+   * the projection already replaced.
+   */
   private async applyPendingContextOperation(): Promise<boolean> {
-    return this.contextCheckpoints.applyIfPending();
+    const captured = await this.captureCompactionInput();
+    if (!captured.ok) {
+      // The lifecycle reports the boundary it could not find with its own
+      // wording; handing it an unresolvable view keeps that message and refuses
+      // the operation instead of projecting the live transcript as a substitute.
+      this.durableOperationUnavailable = true;
+      try {
+        return await this.contextCheckpoints.applyIfPending();
+      } finally {
+        this.durableOperationUnavailable = false;
+      }
+    }
+    this.durableOperationView = captured.capture;
+    try {
+      return await this.contextCheckpoints.applyIfPending();
+    } finally {
+      this.durableOperationView = undefined;
+    }
   }
 
   /**
@@ -6948,6 +7046,66 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       const id = this.pendingSteering.get(message)?.id ?? randomUUID();
       this.transcript.appendMessage(id, message);
     }
+  }
+
+  /**
+   * Read the line a checkpoint will cover, before anything awaits.
+   *
+   * The host answers with the durable rows, the checkpoint chain, and the
+   * boundary they were read at. A host that does not serve that read cannot
+   * produce a checkpoint: the runtime holds no durable prefix to file it
+   * against, and a source-less record would replace history the host has no
+   * way to verify. Every other unusable reply is refused the same way, so a
+   * checkpoint is only ever written from a snapshot that names its boundary.
+   *
+   * Nothing here re-reads the boundary after the summary request, and nothing
+   * installs a checkpoint from a later read than the one its summary was
+   * generated from.
+   */
+  private async captureCompactionInput(): Promise<CompactionCaptureResult> {
+    let reply: unknown;
+    try {
+      reply = await readCompactionSourceSnapshot(this.host, this.sessionId);
+    } catch (error) {
+      return {
+        ok: false,
+        message:
+          error instanceof Error
+            ? error.message
+            : "Compaction source could not be read from the host",
+        recoverable: false,
+      };
+    }
+    if (reply === undefined) {
+      return {
+        ok: false,
+        message: "This host cannot provide the durable transcript a checkpoint is filed against",
+        recoverable: false,
+      };
+    }
+    if (!isCompactionSourceSnapshot(reply)) {
+      return {
+        ok: false,
+        message: "Compaction source is not a readable durable transcript",
+        recoverable: false,
+      };
+    }
+    return captureFromSnapshot(reply, this.transcriptReaders(), (record, seq) =>
+      this.compactionEntryFor(record, seq),
+    );
+  }
+
+  /** The durable boundary a checkpoint built from this capture is filed at. */
+  private checkpointBoundary(capture: CompactionCapture): {
+    throughMessageId: string;
+    source?: CompactionSource;
+    base?: ContextCompactionRecord;
+  } {
+    return {
+      throughMessageId: capture.throughMessageId,
+      ...(capture.source ? { source: capture.source } : {}),
+      ...(capture.base ? { base: capture.base } : {}),
+    };
   }
 
   private async runCompaction(
@@ -7142,9 +7300,20 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     };
   }
 
+  /**
+   * Build the durable record of one checkpoint.
+   *
+   * `boundary` is the captured read this checkpoint is filed against: the row
+   * it covers, the source the host verifies, and the checkpoint that was in
+   * force there — which is also the generation it continues from.
+   */
   private createCheckpoint(
     preparation: ShapedPreparation,
-    throughMessageId: string,
+    boundary: {
+      throughMessageId: string;
+      source?: CompactionSource;
+      base?: ContextCompactionRecord;
+    },
     summary: string,
     usage?: Usage,
     details?: unknown,
@@ -7153,11 +7322,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       id: randomUUID(),
       summary,
       firstKeptMessageId: preparation.firstKeptEntryId,
-      throughMessageId,
+      throughMessageId: boundary.throughMessageId,
+      ...(boundary.source ? { source: boundary.source } : {}),
       tokensBefore: preparation.tokensBefore,
       ...(usage ? { usage } : {}),
       retainedTail: preparation.retainedTail,
-      details: this.checkpointDetailsWithGeneration(details),
+      details: this.checkpointDetailsWithGeneration(
+        details,
+        boundary.base ?? this.activeCompaction,
+      ),
       providerId: this.provider.id,
       modelId: this.provider.modelId,
       createdAt: nowIso(),
@@ -7168,8 +7341,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * Stamp the checkpoint with its generation so the context inspector can show
    * how many times a session has been compacted. A non-object `details` value
    * is nested rather than dropped: it belongs to whoever produced it.
+   *
+   * The count continues from the checkpoint in force at the captured boundary,
+   * not from whichever checkpoint this runtime happens to have installed while
+   * the summary request was waiting.
    */
-  private checkpointDetailsWithGeneration(details: unknown): unknown {
+  private checkpointDetailsWithGeneration(
+    details: unknown,
+    previous: ContextCompactionRecord | undefined,
+  ): unknown {
     const base =
       details && typeof details === "object" && !Array.isArray(details)
         ? (details as Record<string, unknown>)
@@ -7178,9 +7358,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           : { value: details };
     return {
       ...base,
-      generation: this.activeCompaction
-        ? checkpointGeneration(this.activeCompaction.details) + 1
-        : 1,
+      generation: previous ? checkpointGeneration(previous.details) + 1 : 1,
     };
   }
 
@@ -7196,7 +7374,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    */
   private createFallbackCheckpoint(
     preparation: ShapedPreparation,
-    throughMessageId: string,
+    boundary: {
+      throughMessageId: string;
+      source?: CompactionSource;
+      base?: ContextCompactionRecord;
+    },
     maxSummaryChars: number,
     retentionMode: CompactionRetentionMode,
     budget: ContextBudget,
@@ -7229,7 +7411,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         ...preparation,
         retainedTail,
       },
-      throughMessageId,
+      boundary,
       summary,
       undefined,
       {
@@ -7464,6 +7646,20 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     };
   }
 
+  /**
+   * Append one checkpoint to the durable session line.
+   *
+   * `capture` is the read the checkpoint was generated from. Its boundary is
+   * what the record already carries; the captured view prices the context the
+   * checkpoint replaces, so the reported saving describes the line the summary
+   * saw rather than a line that moved while the request was in flight.
+   *
+   * A refused append is the end of this operation. The checkpoint was generated
+   * for a prefix the host no longer holds, and filing a new one against whatever
+   * the transcript says now would install a summary of history it never saw —
+   * the failure this source exists to make impossible — so nothing is installed
+   * and the active checkpoint stays exactly as it was.
+   */
   private async persistCheckpoint(
     checkpoint: ContextCompactionRecord,
     reason: ContextCompactionReason,
@@ -7471,6 +7667,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     mustFitSafeBudget: boolean,
     fallback?: ContextCompactionFallback,
     strategy?: ContextCompactionStrategy,
+    capture?: CompactionCapture,
   ): Promise<CheckpointPersistResult> {
     checkpoint = this.checkpointWithSystemJournal(checkpoint);
     const compactedBudget = this.contextBudget(
@@ -7483,17 +7680,19 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       return "oversized";
     }
     // Both readings come from this runtime's current estimator: the context in
-    // force now, and the candidate about to replace it. Provider usage and
+    // force, and the candidate about to replace it. Provider usage and
     // message counts are never substitutes for either number.
     //
     // A rebuild's boundary is not the view in force: that view is the previous
     // projection, and pricing it would report only the last rebuild's delta.
     // The operation measured the baseline plus the raw messages after it when
     // it built this record, so its own `tokensBefore` is the savings baseline.
+    // A captured read prices the same way for the same reason: it is the line
+    // the checkpoint was generated from, not the one installed meanwhile.
     const beforeBudget =
       strategy === "task_flow"
         ? { tokens: checkpoint.tokensBefore }
-        : this.contextBudget(this.liveSessionContext().messages);
+        : this.contextBudget(capture?.messages ?? this.liveSessionContext().messages);
     checkpoint = this.withContextUsageEstimate(checkpoint, {
       version: 1,
       beforeTokens: beforeBudget.tokens,
@@ -7514,6 +7713,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         strategy,
       );
       return "failed";
+    }
+
+    // The boundary is installed with the position it was captured at, so the
+    // live transcript can find it even when it names the same row differently.
+    if (checkpoint.source && capture?.boundaryOrdinal !== undefined) {
+      this.durableBoundary = {
+        throughMessageId: checkpoint.throughMessageId,
+        ordinal: capture.boundaryOrdinal,
+      };
     }
 
     this.activeCompaction = checkpoint;
@@ -7580,8 +7788,16 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     };
   }
 
+  /**
+   * Install the retained-tail checkpoint a failed summary falls back to.
+   *
+   * The fallback is generated from the same capture as the summary it replaces:
+   * same rows, same boundary, same source, so the host verifies it against the
+   * prefix the operation actually read. A refused append is reported and ends
+   * the operation — the fallback is not re-phrased against a later boundary.
+   */
   private async recoverCompactionFailure(
-    entries: Entry[],
+    capture: CompactionCapture,
     budget: ContextBudget,
     reason: ContextCompactionReason,
     willRetry: boolean,
@@ -7600,7 +7816,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     }
 
     const fallbackPreparation = this.fallbackPreparation(
-      entries,
+      capture.entries,
       budget,
       preparation,
       retentionMode,
@@ -7609,19 +7825,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       this.emitCompactionFailure(reason, undefined, failureMessage);
       return false;
     }
-    const throughMessageId = this.transcript.throughEntryId();
-    if (!throughMessageId) {
-      this.emitCompactionFailure(
-        reason,
-        fallbackPreparation.tokensBefore,
-        "Compaction has no durable transcript boundary",
-      );
-      return false;
-    }
+    const boundary = {
+      throughMessageId: capture.throughMessageId,
+      ...(capture.source ? { source: capture.source } : {}),
+      ...(capture.base ? { base: capture.base } : {}),
+    };
 
     const checkpoint = this.createFallbackCheckpoint(
       fallbackPreparation,
-      throughMessageId,
+      boundary,
       Math.max(
         256,
         Math.min(
@@ -7639,6 +7851,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       willRetry,
       true,
       "retained_tail",
+      undefined,
+      capture,
     );
     if (persisted === "persisted") return true;
     if (persisted === "oversized") {
@@ -7757,15 +7971,28 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * `activeCompaction` mutation, no events. Keeping generation separate from
    * installation is what lets a failed build fall through to the retained-tail
    * recovery path without having already changed the session.
+   *
+   * The line is captured before the summary request and only from that capture
+   * afterwards. Whatever the transcript does while the model is answering is
+   * not part of what this summary describes.
    */
   private async buildCheckpoint(
     signal: AbortSignal,
     retentionMode: CompactionRetentionMode,
   ): Promise<CheckpointBuild> {
     this.compactionDiagnosticBudget = undefined;
-    const entries = this.entriesWithCompaction();
-    const context = buildSessionContext(entries, this.reasoningReplayIdentity());
-    const budget = this.contextBudget(context.messages);
+    const captured = await this.captureCompactionInput();
+    if (!captured.ok) {
+      return {
+        ok: false,
+        entries: [],
+        message: captured.message,
+        recoverable: false,
+      };
+    }
+    const capture = captured.capture;
+    const entries = capture.entries;
+    const budget = this.contextBudget(capture.messages);
     const preparation = this.prepareCompactionInput(
       entries,
       budget,
@@ -7790,6 +8017,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       );
       return {
         ok: false,
+        capture,
         entries,
         budget,
         message: preparation.ok
@@ -7801,7 +8029,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     }
 
     if (this.compactionStrategy === "fresh_window") {
-      return this.buildRolloverCheckpoint(entries, budget, preparation.value);
+      return this.buildRolloverCheckpoint(capture, budget, preparation.value);
     }
 
     const summaryInput = this.fitSummaryInputToBudget(preparation.value, budget);
@@ -7837,6 +8065,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       );
       return {
         ok: false,
+        capture,
         entries,
         budget,
         preparation: preparation.value,
@@ -7859,6 +8088,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     } catch (error) {
       return {
         ok: false,
+        capture,
         entries,
         budget,
         preparation: preparation.value,
@@ -7871,6 +8101,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     if (!result.ok) {
       return {
         ok: false,
+        capture,
         entries,
         budget,
         preparation: preparation.value,
@@ -7881,26 +8112,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       };
     }
 
-    const throughMessageId = this.transcript.throughEntryId();
-    if (!throughMessageId) {
-      return {
-        ok: false,
-        entries,
-        budget,
-        preparation: preparation.value,
-        tokensBefore: result.value.tokensBefore,
-        message: "Compaction has no durable transcript boundary",
-        recoverable: false,
-      };
-    }
     return {
       ok: true,
+      capture,
       entries,
       budget,
       preparation: preparation.value,
       checkpoint: this.createCheckpoint(
         preparation.value,
-        throughMessageId,
+        this.checkpointBoundary(capture),
         result.value.summary,
         result.value.usage,
         {
@@ -7921,33 +8141,24 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * checkpoint, a `compaction_end`, and everything the user sees.
    */
   private buildRolloverCheckpoint(
-    entries: Entry[],
+    capture: CompactionCapture,
     budget: ContextBudget,
     preparation: ShapedPreparation,
   ): CheckpointBuild {
-    const throughMessageId = this.transcript.throughEntryId();
-    if (!throughMessageId) {
-      return {
-        ok: false,
-        entries,
-        budget,
-        preparation,
-        tokensBefore: preparation.tokensBefore,
-        message: "Compaction has no durable transcript boundary",
-        recoverable: false,
-      };
-    }
     // Codex clears history outright. Retaining nothing is the point of this
-    // family: it buys the whole window back instead of a summary's worth.
+    // family: it buys the whole window back instead of a summary's worth. It
+    // replaces exactly the captured range — rows that landed afterwards stay
+    // after the boundary and are still replayed.
     const rollover: ShapedPreparation = { ...preparation, retainedTail: [] };
     return {
       ok: true,
-      entries,
+      capture,
+      entries: capture.entries,
       budget,
       preparation: rollover,
       checkpoint: this.createCheckpoint(
         rollover,
-        throughMessageId,
+        this.checkpointBoundary(capture),
         CONTEXT_ROLLOVER_SUMMARY,
         undefined,
         {
@@ -7961,9 +8172,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
 
   /**
    * Install an already-generated checkpoint on the blocking path. The budget
-   * recheck inside `persistCheckpoint` runs against the current transcript, so
-   * a checkpoint built earlier is still validated against what it would
-   * actually produce now.
+   * recheck inside `persistCheckpoint` runs against the live view the install
+   * would produce — including anything accepted after the captured boundary —
+   * while the record itself stays filed against the capture.
    */
   private async installCheckpoint(
     build: CheckpointBuildSuccess,
@@ -7978,12 +8189,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       reason,
       willRetry,
       mustFitSafeBudget,
+      undefined,
+      undefined,
+      build.capture,
     );
     if (persisted === "persisted" || persisted === "failed") {
       return persisted === "persisted";
     }
     return await this.recoverCompactionFailure(
-      build.entries,
+      build.capture,
       build.budget,
       reason,
       willRetry,
@@ -8012,9 +8226,17 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         this.emitCompactionFailure(reason, build.tokensBefore, build.message);
         return false;
       }
+      // A recoverable failure still has its captured line: the fallback is
+      // filed against the same boundary, never against a later read. A failure
+      // without a capture (the pre-await read was refused) is not recoverable.
+      const capture = build.capture;
+      if (!capture) {
+        this.emitCompactionFailure(reason, build.tokensBefore, build.message);
+        return false;
+      }
       return await this.recoverCompactionFailure(
-        build.entries,
-        build.budget,
+        capture,
+        build.budget ?? this.contextBudget(capture.messages),
         reason,
         willRetry,
         build.preparation,

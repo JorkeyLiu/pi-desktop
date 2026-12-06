@@ -2997,6 +2997,17 @@ async fn handle_request(
             )?;
             Ok(json!({ "session": session }))
         }
+        "session.getCompactionSource" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            let snapshot = sessions::compaction_source_snapshot(&st.db, session_id)
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                .ok_or_else(|| rpc_err(1007, "session not found", "NOT_FOUND"))?;
+            serde_json::to_value(snapshot).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+        }
         "todos.get" => {
             let session_id = params
                 .get("sessionId")
@@ -3166,8 +3177,11 @@ async fn handle_request(
             )
             .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?;
             let st = state.lock().await;
+            // A stale source is a refused checkpoint, not an internal failure:
+            // the mapper turns the `CONFLICT:` message into code 1008 so the
+            // runtime can distinguish it from a transport error.
             sessions::append_compaction(&st.db, session_id, &compaction)
-                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+                .map_err(session_collaboration_rpc_err)?;
             Ok(json!({ "ok": true }))
         }
         "session.replaceMessages" => {

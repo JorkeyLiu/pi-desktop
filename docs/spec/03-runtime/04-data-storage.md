@@ -354,6 +354,20 @@ Rules:
   rebuild row for the inverse, and excludes `context_restore` from the ordinary
   compaction count. Every detail is opaque to the host, so no record schema
   version or migration follows.
+- A checkpoint appended with a captured source is a **proven** record: its
+  additive `source` object carries the durable boundary (`throughMessageId`),
+  the Host digest of the logical message prefix through that boundary
+  (`prefixDigest`), and the checkpoint in force there when the line was read
+  (`baseCheckpointId`, null when none). The Host writes it only while that
+  prefix and that checkpoint in force still match; new messages after the
+  boundary do not invalidate the source. A proven record is served only while
+  its recomputed prefix digest still matches, so a covered-prefix mutation
+  makes it stale: it is omitted from the active checkpoint instead of being
+  restored or drawn as current. Records written before this contract carry no
+  `source`; they keep the anchor-existence rule, stay readable, and cannot be
+  verified because nothing recorded the content they covered. `source` is
+  additive on the checkpoint line, so no record-schema version or migration
+  follows.
 - Writers append with flush + fsync (message durability ≈ WAL
   `synchronous=NORMAL`); full transcript rewrites (regenerate/edit, revision
   switch, import) go through a sibling temp file + atomic rename. A normal
@@ -1468,7 +1482,7 @@ is the source of truth, the index is derived and self-healing.
 | assistant/tool message end | append message line; remove the in-flight checkpoint when its id matches | validate optional `turnId` belongs to this session; if stale/missing, keep the message with a null turn link and emit a warning; otherwise insert the index row and touch session |
 | stale-turn outbox replay after an index failure | update all existing transcript lines for the message id to the latest snapshot; do not append another line | rebuild deduplicated message rows and `last_seq` from transcript order in one transaction, preserving only valid same-session turn links; FTS triggers stay synchronized |
 | streaming reply checkpoint (`session.saveInflightMessage`, D299) | atomically replace `<id>.inflight.json`; no-op for an empty message or an id already indexed | — |
-| context checkpoint (`session.appendCompaction`) | append typed checkpoint line after its referenced message boundary | — (checkpoint is not searchable transcript content) |
+| context checkpoint (`session.appendCompaction`) | conditional append of the typed checkpoint line when it carries a `source`: recompute the logical prefix digest through the boundary and require the checkpoint in force there to still be `baseCheckpointId`; messages appended after the boundary are allowed, a changed covered prefix or checkpoint in force is refused (`CONFLICT`, nothing written). A record without `source` keeps the legacy anchor rule | — (checkpoint is not searchable transcript content) |
 | tool succeeded (Write/Edit) | — | upsert `artifacts` + `audit_log` row, same tx as result persistence |
 | turn terminal via `session.endTurn` | `completed`/`error`: remove the in-flight checkpoint only when its id is already indexed; otherwise leave it for the outbox or boot (D327). `recoverInflight`: append the leftover as `complete` when the turn is `completed`, otherwise as `aborted`, when its final row never landed | update `turns`; for completed/error insert one notification and prune to 200 in the same tx; aborted inserts none; a promoted checkpoint gets an index row under the turn |
 | plan/goal submission *(historical — removed)* | host writes the exact Markdown bytes to a new unique `<workspaceRoot>/.pi/<kind>/*.md` file | insert one `plan_approvals(pending)` row with the kind, structured title/question, artifact path/hash/size, and expiry before emitting the approval request |
@@ -1477,7 +1491,7 @@ is the source of truth, the index is derived and self-healing.
 | unanswered smart Stop (`session.replaceMessages`) | atomic transcript rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; smart Stop keeps its structured composer snapshot only in renderer memory |
 | message delete by id (`session.deleteMessages`, D673) | host-owned bounded delete: read the canonical transcript under the RPC lock, resolve the target, select the user row through the row before the next user row (any other role: itself only), refuse that range with `PERMISSION_DENIED` when any selected row carries a protected collaboration `session_message`, then atomic transcript rewrite (temp + rename) that stores any regenerate family the cut drops; preserve only a checkpoint whose boundary remains | single tx through the same body as `replace_messages`: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; no transcript snapshot crosses JSON-RPC |
 
-| session fork (`session.fork`) | write a new transcript with remapped message/tool-call ids; copy/remap the checkpoint only when its boundary is included | single tx: clone session configuration, insert child index rows, set `last_seq`; remove child file on failure |
+| session fork (`session.fork`) | write a new transcript with remapped message/tool-call ids; copy/remap an anchor-only checkpoint only when its boundary is included, and drop a proven (source-bearing) checkpoint together with every proven record based on it — the child's remapped prefix cannot be re-proven without minting a proof for history the summary never saw | single tx: clone session configuration, insert child index rows, set `last_seq`; remove child file on failure |
 | regenerate branch save | append revision line (with `revisionIndex`: a refresh line for that existing variant) | index row with `message_count` (+ `is_active` flip); a refresh only updates `message_count` |
 | turn-completion branch archive (`session.saveActiveRevision`) | append a `revision_live` reference line — the branch is still live, so its payload is the transcript — then rewrite only the root user's transcript line for the pager stamp | index row with `message_count` (+ `is_active` flip); index rows for other messages untouched |
 | revision switch | append a full `revision` line for the live branch's own variant (it is about to leave the transcript, so its reference is materialized), read the target branch, atomic transcript rewrite keeping checkpoints whose anchors survive | flip `is_active`, rebuild index rows carrying each surviving message's owning `turn_id`, reset `last_seq` |

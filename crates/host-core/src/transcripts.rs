@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 pub mod layout;
 pub mod scope;
@@ -76,6 +77,13 @@ pub struct CompactionRecord {
     pub usage: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_tail: Option<Value>,
+    /// The durable boundary this checkpoint was generated from. Absent on
+    /// records written before the runtime captured a source, and on hosts that
+    /// serve no durable transcript read: those are resolved by their
+    /// `through_message_id` alone. A record that carries one is only valid
+    /// while the host still holds that same prefix and the same base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CompactionSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +91,54 @@ pub struct CompactionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     pub created_at: String,
+}
+
+/// The durable position a checkpoint covers, captured before the summary
+/// request and verified by the host on append.
+///
+/// A checkpoint replaces history the host has already written, so it is only
+/// valid for the transcript it was generated from. `prefix_digest` names the
+/// ordered rows through `through_message_id` at capture time, and
+/// `base_checkpoint_id` the checkpoint already in force there; an append is
+/// accepted only while both still describe the durable line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionSource {
+    pub through_message_id: String,
+    pub prefix_digest: String,
+    /// Serialized as an explicit `null` when no checkpoint was in force, so the
+    /// wire never confuses "none" with "not reported".
+    #[serde(default)]
+    pub base_checkpoint_id: Option<String>,
+}
+
+/// Digest of the ordered durable prefix ending at `anchor`.
+///
+/// Every row enters as its canonical JSON form, so identity, order *and*
+/// payload are covered: a row whose body is replaced in place — same id, same
+/// position, different text — invalidates a checkpoint filed against the old
+/// text instead of silently validating against it. `serde_json` maps are
+/// ordered, so the encoding is stable across reads of the same record.
+///
+/// The caller passes the projection it actually read (`live_records`), so
+/// duplicate ids are already collapsed onto their newest row and accepted Task
+/// snapshots already folded in. `None` when the anchor row is not present.
+pub fn prefix_digest(records: &[MessageRecord], anchor: &str) -> Result<Option<String>> {
+    let Some(end) = records.iter().position(|record| record.id == anchor) else {
+        return Ok(None);
+    };
+    Ok(Some(prefix_digest_of(&records[..=end])?))
+}
+
+/// Digest of an ordered row list, each row hashed in full.
+pub fn prefix_digest_of(records: &[MessageRecord]) -> Result<String> {
+    let mut digest = Sha256::new();
+    for record in records {
+        let row = serde_json::to_vec(record).context("encode transcript row for prefix digest")?;
+        digest.update(row);
+        digest.update(b"\n");
+    }
+    Ok(format!("sha256:{}", hex::encode(digest.finalize())))
 }
 
 /// One archived regenerate branch rooted at a user turn.
@@ -824,6 +880,13 @@ pub fn read_transcript(data_dir: &Path, session_id: &str) -> Result<Vec<MessageR
 /// last record is written -- so the newest checkpoint was dropped there. That
 /// one is the active model context and the source of the renderer's summary,
 /// usage and undo state, so the tail must carry it even when no message follows.
+///
+/// This is a line-position rule, which is the only position a legacy record has:
+/// it names no boundary of its own. A record that carries a source is placed by
+/// the rows it says it covers instead, and its line can sit anywhere after them
+/// -- a tail append between capture and filing moves it. Those records are
+/// therefore placed at the read layer against the durable chain, and this
+/// selection is their candidate set rather than their position.
 pub(crate) fn window_compaction_offsets(
     layout: &TranscriptLayout,
     window_start: u64,
@@ -1122,6 +1185,55 @@ pub fn read_transcript_with_compactions(
 #[allow(dead_code)]
 pub fn read_compactions(data_dir: &Path, session_id: &str) -> Result<Vec<CompactionRecord>> {
     Ok(read_transcript_with_compactions(data_dir, session_id)?.compactions)
+}
+///
+/// Whether the durable checkpoint chain holds any record that names the
+/// boundary it was generated from.
+///
+/// A window read picks its dividers by line position, which is the only
+/// position a legacy record has. A record that carries a source is placed by
+/// the boundary it names instead, so a window has to know the chain holds one
+/// even when the window itself carries none. The answer is bounded by the
+/// chain and not the transcript: only compaction lines are read, and the scan
+/// stops at the first proven record.
+pub(crate) fn chain_carries_source(
+    data_dir: &Path,
+    session_id: &str,
+    layout: &TranscriptLayout,
+) -> Result<bool> {
+    if layout.compaction_offsets.is_empty() {
+        return Ok(false);
+    }
+    let path = transcript_path(data_dir, session_id)?;
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    for offset in &layout.compaction_offsets {
+        read_layout_line(&mut reader, *offset, "compaction", &mut line)
+            .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
+        // The key only a proven record serializes, in the field order the record
+        // is written in. A payload that repeats the word costs one parse of that
+        // line and nothing else, so the scan stays a byte read for a chain that
+        // proves nothing.
+        if line.contains("\"source\"")
+            && serde_json::from_str::<CompactionRecord>(line.trim())
+                .with_context(|| {
+                    format!("decode indexed transcript compaction in {}", path.display())
+                })?
+                .source
+                .is_some()
+        {
+            return Ok(true);
+        }
+        if line.capacity() > 1024 * 1024 {
+            line = String::new();
+        }
+    }
+    Ok(false)
 }
 
 /// Atomically replace the live transcript (compaction, revision switch,
@@ -1666,6 +1778,7 @@ mod tests {
             details: None,
             provider_id: Some("provider-1".into()),
             model_id: Some("model-1".into()),
+            source: None,
             created_at: "2026-07-26T00:00:02Z".into(),
         }
     }

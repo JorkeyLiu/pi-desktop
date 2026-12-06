@@ -191,6 +191,39 @@ export type ContextCompactionSettings = {
   keepRecentTokens: number;
 };
 
+/**
+ * The durable position a checkpoint covers, captured before the summary request.
+ *
+ * A checkpoint replaces history the host has already written, so it is only
+ * valid for the transcript it was generated from. The runtime captures this
+ * triple together with the transcript rows before it awaits the model, records
+ * it on the checkpoint, and the append is accepted only while the durable rows
+ * up to `throughMessageId` still hash to `prefixDigest`. `baseCheckpointId`
+ * names the checkpoint in force when the capture was taken, so a concurrent
+ * rebuild cannot be summarized as if it were plain history.
+ */
+export type CompactionSource = {
+  /** Last durable row the checkpoint covers; nothing after it is summarized. */
+  throughMessageId: string;
+  /** Digest of the durable rows through `throughMessageId` at capture time. */
+  prefixDigest: string;
+  /** Checkpoint the captured line was already filed against, if any. */
+  baseCheckpointId: string | null;
+};
+
+/**
+ * One consistent read of the durable session line.
+ *
+ * `messages` is the persisted transcript in row order, `compactions` every
+ * durable checkpoint oldest first, and `source` the boundary those two were
+ * read at. `source: null` means the session has no durable row to anchor a
+ * checkpoint to, which is a refusal rather than a reason to invent one.
+ */
+export type CompactionSourceSnapshot = {
+  messages: UiMessage[];
+  compactions: ContextCompactionRecord[];
+  source: CompactionSource | null;
+};
 export type ContextCompactionRecord = {
   id: string;
   summary: string;
@@ -202,6 +235,15 @@ export type ContextCompactionRecord = {
   details?: unknown;
   providerId?: string;
   modelId?: string;
+  /**
+   * The durable boundary this checkpoint was generated from.
+   *
+   * Absent on records written before the runtime captured its source, and on
+   * hosts that do not serve a durable transcript read: those are read back by
+   * their `throughMessageId` alone. A record that has one is only valid while
+   * the host still holds that same prefix.
+   */
+  source?: CompactionSource;
   createdAt: string;
 };
 

@@ -211,10 +211,10 @@ test("every checkpoint is durable, not just the newest one", () => {
   assert.doesNotMatch(hostTranscripts, /pub fn read_latest_compaction\(/);
   assert.match(hostSessions, /pub compactions: Vec<CompactionRecord>/);
   assert.match(hostSessions, /compaction: compactions\.last\(\)\.cloned\(\)/);
-  assert.match(
-    hostSessions,
-    /\.filter\(\|record\| compaction_valid_for_records\(record, &records\)\)/,
-  );
+  // The chain is validated against the durable rows themselves: a record that
+  // no longer matches the transcript is dropped instead of projected. The
+  // exact call site is private; the argument contract is the invariant.
+  assert.match(hostSessions, /compaction_valid_for_records\(record, records\)/);
   assert.match(
     hostSessions,
     /\.filter_map\(\|record\| clone_compaction_for_fork\(record, &message_ids, &tool_call_ids\)\)/,

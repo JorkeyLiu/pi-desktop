@@ -1224,6 +1224,15 @@ fn clone_compaction_for_fork(
     message_ids: &std::collections::HashMap<String, String>,
     tool_call_ids: &std::collections::HashMap<String, String>,
 ) -> Option<CompactionRecord> {
+    // A fork renumbers every row, so a proven checkpoint's digest names a
+    // prefix that exists only in the source session. Copying it, or minting a
+    // proof for the copied rows, would file a summary against history the
+    // summary never saw; dropping it (and every proven record based on it) is
+    // the only honest outcome. Legacy records keep the anchor-only copy they
+    // were written under.
+    if compaction.source.is_some() {
+        return None;
+    }
     compaction.first_kept_message_id = compaction
         .first_kept_message_id
         .as_ref()
@@ -1743,9 +1752,16 @@ pub fn get_session_with_options(
                 )?;
                 let mut records = dedupe_records(read.messages);
                 transcripts::snapshots::overlay(db.data_dir(), id, &mut records)?;
+                let compactions = bounded_window_compactions(
+                    db,
+                    id,
+                    layout,
+                    page_span(&records),
+                    &read.compactions,
+                )?;
                 Ok(Some((
                     records,
-                    read.compactions,
+                    compactions,
                     Some(start as i64),
                     Some(start > 0),
                     Some(before as i64),
@@ -1766,7 +1782,8 @@ pub fn get_session_with_options(
                 // other's definition of a live record.
                 let preimage = TranscriptPreimage::read(db, id)?;
                 let records = preimage.live_records(db, id)?;
-                (records, preimage.compactions, None, None, None, None)
+                let compactions = project_compactions(&records, &preimage.compactions)?;
+                (records, compactions, None, None, None, None)
             }
         };
     // Content comes from the transcript file; SQLite only indexes it. A
@@ -1799,13 +1816,29 @@ pub fn get_session_with_options(
             .and_then(|message| message.parent_tool_call_id.as_deref())
     });
     let navigation_parent = match parent_call_id {
-        Some(call_id) => transcripts::layout::with_layout_recovery(db.data_dir(), id, |layout| {
-            transcripts::read_tool_call(db.data_dir(), id, layout, call_id)
-        })?
-        .map(|record| match options.content_limit {
-            Some(limit) => record_to_ui_for_display(record, limit),
-            None => record_to_ui(record),
-        }),
+        Some(call_id) => {
+            let record = transcripts::layout::with_layout_recovery(db.data_dir(), id, |layout| {
+                transcripts::read_tool_call(db.data_dir(), id, layout, call_id)
+            })?;
+            match record {
+                Some(mut record) => {
+                    // The owning Task row is a delegation record like any other:
+                    // a settled chain keeps its launch line and its accepted
+                    // snapshot beside it, so navigation reads the same effective
+                    // row instead of the stale launch status.
+                    transcripts::snapshots::overlay(
+                        db.data_dir(),
+                        id,
+                        std::slice::from_mut(&mut record),
+                    )?;
+                    Some(match options.content_limit {
+                        Some(limit) => record_to_ui_for_display(record, limit),
+                        None => record_to_ui(record),
+                    })
+                }
+                None => None,
+            }
+        }
         None => None,
     };
     Ok(Some(SessionDetail {
@@ -1993,11 +2026,23 @@ fn scoped_read_parts(
                 .map(|first| *first as i64),
         })
         .collect();
+    let compactions = match &page {
+        Some(_) => bounded_window_compactions(
+            db,
+            id,
+            layout,
+            page_span(&read.messages),
+            &read.compactions,
+        )?,
+        // Without a page the scope carries the whole chain, which is the same
+        // projection an unbounded read takes.
+        None => projected_window_compactions(db, id, &read.compactions)?,
+    };
     Ok(Some(ScopedReadParts {
         records: dedupe_records(read.messages),
         context,
         runs,
-        compactions: read.compactions,
+        compactions,
         message_start,
         message_end,
         has_more_before,
@@ -3165,7 +3210,287 @@ pub fn append_compaction(
         return Err(anyhow!("invalid compaction record"));
     }
     let session_created = session_created_at(db, session_id)?;
+    // A record that carries a source is only valid for the durable line it was
+    // captured from. The caller holds the host state lock, so the read below
+    // and the append that follows cannot interleave with another writer.
+    // Legacy records (no source) keep the anchor-only rule they were written
+    // under.
+    if compaction.source.is_some() {
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let records = preimage.live_records(db, session_id)?;
+        if verify_compaction_source(&records, &preimage.compactions, compaction)? {
+            // The identical record is already durably filed; a second line
+            // would only duplicate it.
+            return Ok(());
+        }
+    }
     transcripts::append_compaction(db.data_dir(), session_id, &session_created, compaction)
+}
+
+/// Check a source-bearing checkpoint against the durable line it names.
+///
+/// Returns `true` when the same checkpoint id is already filed byte-for-byte
+/// identically, which makes the append a no-op rather than a change.
+fn verify_compaction_source(
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+    compaction: &CompactionRecord,
+) -> Result<bool> {
+    let Some(source) = compaction.source.as_ref() else {
+        return Ok(false);
+    };
+    if source.through_message_id != compaction.through_message_id {
+        return Err(anyhow!(
+            "CONFLICT: the checkpoint source names another boundary than the checkpoint"
+        ));
+    }
+    if let Some(existing) = compactions.iter().find(|record| record.id == compaction.id) {
+        if existing.summary != compaction.summary
+            || existing.through_message_id != compaction.through_message_id
+            || existing.source != compaction.source
+        {
+            return Err(anyhow!(
+                "CONFLICT: checkpoint {} is already durably filed against another boundary",
+                compaction.id
+            ));
+        }
+        return Ok(true);
+    }
+    let resolved = resolve_compactions(records, compactions)?;
+    let base_matches = match &source.base_checkpoint_id {
+        None => resolved.is_empty(),
+        Some(id) => resolved.last().is_some_and(|base| &base.id == id),
+    };
+    if !base_matches {
+        return Err(anyhow!(
+            "CONFLICT: the checkpoint in force at this boundary changed since it was captured"
+        ));
+    }
+    match transcripts::prefix_digest(records, &source.through_message_id)? {
+        Some(digest) if digest == source.prefix_digest => Ok(false),
+        _ => Err(anyhow!(
+            "CONFLICT: the transcript prefix this checkpoint covers changed since it was captured"
+        )),
+    }
+}
+
+/// One consistent read of the durable session line.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionSourceSnapshot {
+    pub messages: Vec<UiMessage>,
+    pub compactions: Vec<CompactionRecord>,
+    /// The boundary those two were read at. `null` when the session holds no
+    /// durable row to anchor a checkpoint to; a caller must refuse rather than
+    /// invent one.
+    pub source: Option<transcripts::CompactionSource>,
+}
+
+/// Serve one read of the rows, the checkpoint chain, and the boundary between
+/// them, so a runtime can phrase a checkpoint against the line it actually
+/// captured instead of re-reading a line that may have moved since.
+pub fn compaction_source_snapshot(
+    db: &Database,
+    session_id: &str,
+) -> Result<Option<CompactionSourceSnapshot>> {
+    if session_summary(db, session_id)?.is_none() {
+        return Ok(None);
+    }
+    let preimage = TranscriptPreimage::read(db, session_id)?;
+    let records = preimage.live_records(db, session_id)?;
+    let compactions = resolve_compactions(&records, &preimage.compactions)?;
+    let source = match records.last() {
+        Some(last) => Some(transcripts::CompactionSource {
+            through_message_id: last.id.clone(),
+            prefix_digest: transcripts::prefix_digest_of(&records)?,
+            base_checkpoint_id: compactions.last().map(|base| base.id.clone()),
+        }),
+        None => None,
+    };
+    Ok(Some(CompactionSourceSnapshot {
+        messages: records.into_iter().map(record_to_ui).collect(),
+        compactions,
+        source,
+    }))
+}
+
+/// The checkpoint chain a read may project.
+///
+/// Legacy records keep the anchor-only rule they were written under. A record
+/// that carries a source survives only while the durable rows through its
+/// anchor still hash to the captured prefix and its base is the checkpoint
+/// already in force there. A stale record is dropped instead of shown:
+/// projecting it would summarize rows the summary never saw or hide rows it
+/// did.
+fn resolve_compactions(
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+) -> Result<Vec<CompactionRecord>> {
+    let mut resolved: Vec<CompactionRecord> = Vec::with_capacity(compactions.len());
+    for record in compactions {
+        let keep = match record.source.as_ref() {
+            None => compaction_valid_for_records(record, records),
+            Some(source) => {
+                let base_matches = match &source.base_checkpoint_id {
+                    None => resolved.is_empty(),
+                    Some(id) => resolved.last().is_some_and(|base| &base.id == id),
+                };
+                base_matches
+                    && source.through_message_id == record.through_message_id
+                    && compaction_valid_for_records(record, records)
+                    && transcripts::prefix_digest(records, &source.through_message_id)?
+                        .is_some_and(|digest| digest == source.prefix_digest)
+            }
+        };
+        if keep {
+            resolved.push(record.clone());
+        }
+    }
+    Ok(resolved)
+}
+
+/// The checkpoint chain one read may show.
+///
+/// Legacy records are returned exactly as filed, which is what every read
+/// returned before a source existed: they carry no boundary proof, so there is
+/// nothing to check them against. A source-bearing record is shown only while
+/// `resolve_compactions` accepts it; a stale divider is omitted rather than
+/// projected, because showing it would summarize rows the summary never saw.
+fn project_compactions(
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+) -> Result<Vec<CompactionRecord>> {
+    if !compactions.iter().any(|record| record.source.is_some()) {
+        return Ok(compactions.to_vec());
+    }
+    let resolved = resolve_compactions(records, compactions)?;
+    Ok(compactions
+        .iter()
+        .filter(|record| {
+            record.source.is_none() || resolved.iter().any(|valid| valid.id == record.id)
+        })
+        .cloned()
+        .collect())
+}
+
+/// The same rule for a read that carries the whole chain.
+///
+/// The chain a source-bearing record has to be checked against is the chain
+/// itself, so a read holding all of it takes the one full preimage read the
+/// digest needs. A session whose chain is still entirely legacy pays nothing.
+/// A bounded page cannot answer from its carried subset and goes through
+/// [`bounded_window_compactions`] instead.
+fn projected_window_compactions(
+    db: &Database,
+    session_id: &str,
+    compactions: &[CompactionRecord],
+) -> Result<Vec<CompactionRecord>> {
+    if !compactions.iter().any(|record| record.source.is_some()) {
+        return Ok(compactions.to_vec());
+    }
+    let preimage = TranscriptPreimage::read(db, session_id)?;
+    let records = preimage.live_records(db, session_id)?;
+    project_compactions(&records, compactions)
+}
+
+/// The dividers a bounded page may show.
+///
+/// A legacy record carries no boundary of its own, so the line it was written
+/// on is its only position and the layout has already placed it. A record that
+/// carries a source names the rows it covers, and that boundary is its
+/// position: the line is written after the capture, so a tail append between the
+/// two can leave it below rows the summary never saw, or beyond the older page
+/// that ends exactly at the boundary.
+///
+/// Placement therefore reads the whole durable chain rather than the page. The
+/// base a record continues from can be filed outside this page, and an invalid
+/// newest record has to expose the valid one it superseded instead of leaving
+/// the page with no divider at all: both are chain facts, not page facts. A
+/// session whose chain still holds no source pays neither -- its chain is
+/// scanned for that marker alone, and the page keeps the selection the layout
+/// already made.
+fn bounded_window_compactions(
+    db: &Database,
+    session_id: &str,
+    layout: &transcripts::TranscriptLayout,
+    page: Option<(&str, &str)>,
+    carried: &[CompactionRecord],
+) -> Result<Vec<CompactionRecord>> {
+    let proven = carried.iter().any(|record| record.source.is_some());
+    if !proven && !transcripts::chain_carries_source(db.data_dir(), session_id, layout)? {
+        return Ok(carried.to_vec());
+    }
+    let Some((first_row, last_row)) = page else {
+        return Ok(Vec::new());
+    };
+    let preimage = TranscriptPreimage::read(db, session_id)?;
+    // The chain and the layout must describe the same file: the page was
+    // selected at a layout boundary, and the offsets below place that chain back
+    // onto it. A length mismatch is the same torn read as a stale offset.
+    if preimage.compactions.len() != layout.compaction_offsets.len() {
+        return Err(transcripts::layout::invalid_boundary());
+    }
+    let records = preimage.live_records(db, session_id)?;
+    let resolved = resolve_compactions(&records, &preimage.compactions)?;
+    let boundary = |id: &str| records.iter().position(|record| record.id == id);
+    let (Some(first), Some(last)) = (boundary(first_row), boundary(last_row)) else {
+        // The page's own rows are missing from the live projection, so no
+        // boundary can be placed against them. Show only what the chain still
+        // accepts, and never a divider this read cannot vouch for.
+        return Ok(carried
+            .iter()
+            .filter(|record| {
+                record.source.is_none() || resolved.iter().any(|valid| valid.id == record.id)
+            })
+            .cloned()
+            .collect());
+    };
+    // The divider in force is the last accepted record whose boundary precedes
+    // the page. A stale newest record is already gone from `resolved`, which is
+    // what exposes the valid record it superseded.
+    let active = resolved.iter().rposition(|record| {
+        record.source.is_some() && boundary(&record.through_message_id).is_some_and(|at| at < first)
+    });
+    // A record whose boundary falls inside the page sits below the row it names.
+    let inside: Vec<usize> = resolved
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            record.source.is_some()
+                && boundary(&record.through_message_id).is_some_and(|at| at >= first && at <= last)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    // Filing order is line order, so a chain index is a line offset and the read
+    // below presents the dividers in the order the chain filed them.
+    let mut lines: Vec<u64> = Vec::new();
+    for record in carried.iter().filter(|record| record.source.is_none()) {
+        let index = preimage
+            .compactions
+            .iter()
+            .position(|filed| filed.id == record.id && filed.created_at == record.created_at)
+            .ok_or_else(transcripts::layout::invalid_boundary)?;
+        lines.push(layout.compaction_offsets[index]);
+    }
+    if let Some(active) = active {
+        lines.push(layout.compaction_offsets[active]);
+    }
+    lines.extend(inside.iter().map(|index| layout.compaction_offsets[*index]));
+    lines.sort_unstable();
+    lines.dedup();
+    let read = transcripts::read_transcript_indices_with_layout(
+        db.data_dir(),
+        session_id,
+        layout,
+        &[],
+        &lines,
+    )?;
+    Ok(read.compactions)
+}
+
+/// The first and last durable row a page shows, which bound its dividers.
+fn page_span(messages: &[MessageRecord]) -> Option<(&str, &str)> {
+    Some((messages.first()?.id.as_str(), messages.last()?.id.as_str()))
 }
 
 fn compaction_valid_for_records(compaction: &CompactionRecord, records: &[MessageRecord]) -> bool {
@@ -3332,12 +3657,7 @@ fn rewrite_transcript_body(
     let session_created = session_created_at(db, session_id)?;
     crate::session_collaboration::validate_replacement(messages, &preimage.records)?;
     let (records, texts) = records_and_texts(messages);
-    let compactions: Vec<CompactionRecord> = preimage
-        .compactions
-        .iter()
-        .filter(|record| compaction_valid_for_records(record, &records))
-        .cloned()
-        .collect();
+    let compactions = resolve_compactions(&records, &preimage.compactions)?;
     transcripts::write_transcript_with_compactions(
         db.data_dir(),
         session_id,
@@ -4193,12 +4513,7 @@ pub fn activate_message_revision(
     let (records, texts) = records_and_texts(&combined);
     // A checkpoint whose anchors survive the switch stays valid; the rest is
     // dropped with the branch it summarised, exactly as on truncation.
-    let compactions: Vec<CompactionRecord> = preimage
-        .compactions
-        .iter()
-        .filter(|record| compaction_valid_for_records(record, &records))
-        .cloned()
-        .collect();
+    let compactions = resolve_compactions(&records, &preimage.compactions)?;
     // The switch drops everything the restored variant does not contain. Any
     // other family whose root is in that prefix was referenced rather than
     // copied while it was live, so it has to be stored in full before the
@@ -5044,6 +5359,7 @@ mod tests {
             details: None,
             provider_id: Some("provider-1".into()),
             model_id: Some("model-1".into()),
+            source: None,
             created_at: "2026-07-28T00:00:03Z".into(),
         }
     }
@@ -5215,6 +5531,388 @@ mod tests {
             .unwrap()
             .compaction
             .is_none());
+    }
+
+    /// A checkpoint phrased against the captured tail commits while the line
+    /// it names is unchanged.
+    #[test]
+    fn a_checkpoint_captured_at_the_tail_commits() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for (id, ts) in [
+            ("c1", "2026-07-28T00:00:00Z"),
+            ("c2", "2026-07-28T00:00:01Z"),
+        ] {
+            append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
+        }
+        let snapshot = compaction_source_snapshot(&db, &session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.messages.len(), 2);
+        let source = snapshot
+            .source
+            .clone()
+            .expect("a populated line has a boundary");
+        assert_eq!(source.through_message_id, "c2");
+        assert_eq!(source.base_checkpoint_id, None);
+
+        let mut compaction = checkpoint("c1", "c2");
+        compaction.source = Some(source.clone());
+        append_compaction(&db, &session.id, &compaction).unwrap();
+
+        let restored = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(restored.compactions.len(), 1);
+        assert_eq!(restored.compaction.unwrap().source, Some(source));
+    }
+
+    /// A checkpoint id cannot be repointed at another boundary, and an
+    /// identical replay is a no-op rather than a second durable line.
+    #[test]
+    fn a_checkpoint_id_cannot_be_repointed() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for (id, ts) in [
+            ("c1", "2026-07-28T00:00:00Z"),
+            ("c2", "2026-07-28T00:00:01Z"),
+        ] {
+            append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
+        }
+        let snapshot = compaction_source_snapshot(&db, &session.id)
+            .unwrap()
+            .unwrap();
+        let mut compaction = checkpoint("c1", "c2");
+        compaction.source = snapshot.source;
+        append_compaction(&db, &session.id, &compaction).unwrap();
+
+        let mut updated = compaction.clone();
+        updated.summary = "another summary".into();
+        let error = append_compaction(&db, &session.id, &updated).unwrap_err();
+        assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
+
+        append_compaction(&db, &session.id, &compaction).unwrap();
+        let restored = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(restored.compactions.len(), 1);
+    }
+
+    /// The digest covers row payload, not just ids and order.
+    ///
+    /// A reply finalizes in place: same id, same position, another body. An
+    /// id-only digest cannot see that, so a checkpoint phrased against the
+    /// provisional row would keep validating against text the summary never
+    /// read. This drives the real streaming-to-settled update and asserts the
+    /// stale write is refused and the filed checkpoint stops being restored,
+    /// while a pure append after the boundary leaves the digest untouched.
+    #[test]
+    fn a_checkpoint_whose_row_payload_moved_is_refused_and_not_read_back() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        append_message(
+            &db,
+            &session.id,
+            &user_msg("c1", "first", "2026-07-28T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        let mut streaming = user_msg("a1", "provisional", "2026-07-28T00:00:01Z");
+        streaming.role = "assistant".into();
+        streaming.status = Some("streaming".into());
+        append_message(&db, &session.id, &streaming, None).unwrap();
+
+        let snapshot = compaction_source_snapshot(&db, &session.id)
+            .unwrap()
+            .unwrap();
+        let captured = snapshot
+            .source
+            .clone()
+            .expect("a populated line has a boundary");
+        assert_eq!(captured.through_message_id, "a1");
+        let captured_ordinal = snapshot.messages.len();
+
+        let mut filed = checkpoint("c1", "a1");
+        filed.first_kept_message_id = None;
+        filed.source = Some(captured.clone());
+        append_compaction(&db, &session.id, &filed).unwrap();
+        assert_eq!(
+            get_session(&db, &session.id)
+                .unwrap()
+                .unwrap()
+                .compactions
+                .len(),
+            1
+        );
+
+        // A pure append after the boundary is not a prefix change.
+        append_message(
+            &db,
+            &session.id,
+            &user_msg("c2", "after", "2026-07-28T00:00:02Z"),
+            None,
+        )
+        .unwrap();
+        let live = TranscriptPreimage::read(&db, &session.id)
+            .unwrap()
+            .live_records(&db, &session.id)
+            .unwrap();
+        assert_eq!(
+            transcripts::prefix_digest(&live, "a1").unwrap().unwrap(),
+            captured.prefix_digest,
+            "rows through the boundary are unchanged, so the digest must be"
+        );
+        let restored = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(restored.compactions.len(), 1, "still in force");
+
+        // The real finalize: same id, same position, another body.
+        let mut settled = user_msg("a1", "settled reply", "2026-07-28T00:00:01Z");
+        settled.role = "assistant".into();
+        settled.status = Some("complete".into());
+        append_message(&db, &session.id, &settled, None).unwrap();
+
+        let live = TranscriptPreimage::read(&db, &session.id)
+            .unwrap()
+            .live_records(&db, &session.id)
+            .unwrap();
+        assert_eq!(
+            live.iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c1", "a1", "c2"],
+            "the finalize must keep ids and order fixed"
+        );
+        assert_eq!(live.len(), captured_ordinal + 1);
+        assert_eq!(
+            live[1].blocks,
+            ui_to_record(&settled).0.blocks,
+            "the durable row must carry the settled body"
+        );
+        assert_ne!(
+            transcripts::prefix_digest(&live, "a1").unwrap().unwrap(),
+            captured.prefix_digest,
+            "another payload through the boundary must hash differently"
+        );
+        // The mutator kept the filed checkpoint on disk; the read rule is what
+        // must stop restoring it.
+        assert_eq!(
+            transcripts::read_transcript_with_compactions(db.data_dir(), &session.id)
+                .unwrap()
+                .compactions
+                .len(),
+            1
+        );
+
+        let mut stale = checkpoint("c1", "a1");
+        stale.first_kept_message_id = None;
+        stale.source = Some(captured.clone());
+        let error = append_compaction(&db, &session.id, &stale).unwrap_err();
+        assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
+
+        let restored = get_session(&db, &session.id).unwrap().unwrap();
+        assert!(
+            restored.compactions.is_empty(),
+            "a checkpoint filed against the old payload must not be restored"
+        );
+        assert!(restored.compaction.is_none());
+    }
+
+    fn durable_line(db: &Database, session_id: &str) -> Vec<MessageRecord> {
+        TranscriptPreimage::read(db, session_id)
+            .unwrap()
+            .live_records(db, session_id)
+            .unwrap()
+    }
+
+    /// The boundary a runtime captures before it asks for a summary.
+    fn captured_at(
+        records: &[MessageRecord],
+        through: &str,
+        base: Option<&str>,
+    ) -> transcripts::CompactionSource {
+        transcripts::CompactionSource {
+            through_message_id: through.into(),
+            prefix_digest: transcripts::prefix_digest(records, through)
+                .unwrap()
+                .unwrap(),
+            base_checkpoint_id: base.map(str::to_owned),
+        }
+    }
+
+    fn proven(id: &str, through: &str, source: transcripts::CompactionSource) -> CompactionRecord {
+        let mut record = checkpoint(through, through);
+        record.id = id.into();
+        record.first_kept_message_id = None;
+        record.source = Some(source);
+        record
+    }
+
+    fn append_row(db: &Database, session_id: &str, id: &str, minute: usize) {
+        append_message(
+            db,
+            session_id,
+            &user_msg(id, id, &format!("2026-07-28T00:{minute:02}:00Z")),
+            None,
+        )
+        .unwrap();
+    }
+
+    fn bounded_page(db: &Database, session_id: &str, before: i64, limit: i64) -> SessionDetail {
+        get_session_with_options(
+            db,
+            session_id,
+            SessionReadOptions {
+                message_before: Some(before),
+                message_limit: Some(limit),
+                ..SessionReadOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn divider_ids(detail: &SessionDetail) -> Vec<&str> {
+        detail
+            .compactions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect()
+    }
+
+    fn message_ids(detail: &SessionDetail) -> Vec<&str> {
+        detail
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect()
+    }
+
+    /// A checkpoint filed after rows the summary never saw still belongs to the
+    /// page that ends at the boundary it names: its line is not its position.
+    #[test]
+    fn a_page_ending_at_the_boundary_carries_the_divider() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for (minute, id) in ["m1", "m2", "m3", "m4", "m5"].iter().enumerate() {
+            append_row(&db, &session.id, id, minute);
+        }
+        let line = durable_line(&db, &session.id);
+        append_compaction(
+            &db,
+            &session.id,
+            &proven("logical", "m3", captured_at(&line, "m3", None)),
+        )
+        .unwrap();
+
+        let page = bounded_page(&db, &session.id, 3, 3);
+        assert_eq!(message_ids(&page), ["m1", "m2", "m3"]);
+        assert_eq!(
+            divider_ids(&page),
+            ["logical"],
+            "the page ending at the boundary carries the divider below it"
+        );
+        assert_eq!(
+            page.compaction.map(|record| record.id),
+            Some("logical".into())
+        );
+    }
+
+    /// A valid child continues a base filed outside this page, and only the
+    /// whole durable chain can confirm that; the page carries the child alone.
+    #[test]
+    fn a_child_whose_base_is_outside_the_page_stays_valid() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        append_row(&db, &session.id, "m1", 0);
+        append_row(&db, &session.id, "m2", 1);
+        let line = durable_line(&db, &session.id);
+        append_compaction(
+            &db,
+            &session.id,
+            &proven("base", "m2", captured_at(&line, "m2", None)),
+        )
+        .unwrap();
+        append_row(&db, &session.id, "m3", 2);
+        let line = durable_line(&db, &session.id);
+        append_compaction(
+            &db,
+            &session.id,
+            &proven("child", "m3", captured_at(&line, "m3", Some("base"))),
+        )
+        .unwrap();
+        append_row(&db, &session.id, "m4", 3);
+        append_row(&db, &session.id, "m5", 4);
+
+        let tail = bounded_page(&db, &session.id, 5, 2);
+        assert_eq!(message_ids(&tail), ["m4", "m5"]);
+        assert_eq!(
+            divider_ids(&tail),
+            ["child"],
+            "a base filed outside the page does not invalidate its child"
+        );
+        assert_eq!(
+            tail.compaction.map(|record| record.id),
+            Some("child".into())
+        );
+    }
+
+    /// The newest checkpoint was filed against a provisional row that later
+    /// settled in place, so its digest no longer names the line. The valid
+    /// record it superseded is what is in force at the page.
+    #[test]
+    fn a_stale_newest_divider_exposes_the_valid_one() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        append_row(&db, &session.id, "u1", 0);
+        append_row(&db, &session.id, "u2", 1);
+        let line = durable_line(&db, &session.id);
+        append_compaction(
+            &db,
+            &session.id,
+            &proven("valid", "u2", captured_at(&line, "u2", None)),
+        )
+        .unwrap();
+        let mut streaming = user_msg("a3", "provisional", "2026-08-01T00:00:00Z");
+        streaming.role = "assistant".into();
+        streaming.status = Some("streaming".into());
+        append_message(&db, &session.id, &streaming, None).unwrap();
+        let line = durable_line(&db, &session.id);
+        append_compaction(
+            &db,
+            &session.id,
+            &proven("stale", "a3", captured_at(&line, "a3", Some("valid"))),
+        )
+        .unwrap();
+        append_row(&db, &session.id, "u4", 4);
+        append_row(&db, &session.id, "u5", 5);
+        // Same id, same position, another body: the settle keeps the row order.
+        let mut settled = user_msg("a3", "settled reply", "2026-08-01T00:00:00Z");
+        settled.role = "assistant".into();
+        settled.status = Some("complete".into());
+        append_message(&db, &session.id, &settled, None).unwrap();
+        assert_eq!(
+            durable_line(&db, &session.id)
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            ["u1", "u2", "a3", "u4", "u5"],
+            "the settle must keep ids and order fixed"
+        );
+        assert_ne!(
+            transcripts::prefix_digest(&durable_line(&db, &session.id), "a3")
+                .unwrap()
+                .unwrap(),
+            transcripts::prefix_digest(&line, "a3").unwrap().unwrap(),
+            "settling in place must break the digest the stale record captured"
+        );
+
+        let tail = bounded_page(&db, &session.id, 5, 2);
+        assert_eq!(message_ids(&tail), ["u4", "u5"]);
+        assert_eq!(
+            divider_ids(&tail),
+            ["valid"],
+            "the stale newest record exposes the valid one it superseded"
+        );
+        assert_eq!(
+            tail.compaction.map(|record| record.id),
+            Some("valid".into())
+        );
     }
 
     fn delete_test_message(id: &str, role: &str, ts: &str) -> UiMessage {

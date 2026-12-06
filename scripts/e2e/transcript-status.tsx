@@ -105,6 +105,16 @@ export async function transcriptStatusProbe() {
   };
   const noStatus = (label: string) =>
     check(!host.querySelector(".transcript-runtime-status > *"), label);
+  // The later boundary is permanent furniture between the tail and the runtime
+  // status lane (ADR 0331), so geometry contracts measure past its reserved row
+  // instead of folding that row into the gap they assert.
+  const statusGap = (from: Element | null, label: Element | null) => {
+    const boundary = host.querySelector(".transcript-later-boundary");
+    const furniture = boundary?.getBoundingClientRect().height ?? 0;
+    return from && label
+      ? label.getBoundingClientRect().top - from.getBoundingClientRect().bottom - furniture
+      : Number.NaN;
+  };
   try {
     for (const mode of ["detailed", "compact"] as const) {
       flushSync(() =>
@@ -131,9 +141,7 @@ export async function transcriptStatusProbe() {
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       const userBubble = host.querySelector(".message-row.user .message-bubble");
       const waitingLabel = indicator("working-indicator")?.querySelector(".working-indicator-label");
-      const initialGap = userBubble && waitingLabel
-        ? waitingLabel.getBoundingClientRect().top - userBubble.getBoundingClientRect().bottom
-        : Number.NaN;
+      const initialGap = statusGap(userBubble, waitingLabel);
       check(Math.abs(initialGap - 52) <= 0.01,
         `${mode}: initial wait retains the user action row (${initialGap}px)`);
 
@@ -218,11 +226,7 @@ export async function transcriptStatusProbe() {
       const statusLabel = indicator("working-indicator")?.querySelector(
         ".working-indicator-label",
       );
-      const gap =
-        fragment && statusLabel
-          ? statusLabel.getBoundingClientRect().top -
-            fragment.getBoundingClientRect().bottom
-          : Number.NaN;
+      const gap = statusGap(fragment, statusLabel);
       check(
         Math.abs(gap - 24) <= 0.01,
         `${mode}: status stays adjacent to partial answer (${gap}px)`,
@@ -380,29 +384,11 @@ export async function transcriptStatusProbe() {
       "permission card keeps the normal message spacing",
     );
     await render({ pendingPermission: undefined });
-    flushSync(() =>
-      useAppStore.setState({
-        pendingPlans: {
-          [sessionId]: {
-            id: "proposal",
-            sessionId,
-            turnId: "turn",
-            toolCallId: "submit",
-            kind: "plan",
-            title: "Review plan",
-            markdown: "Plan",
-            plan: "Plan",
-            question: "Proceed?",
-            version: 1,
-            status: "pending",
-            createdAt,
-            updatedAt: createdAt,
-          },
-        },
-      }),
-    );
-    noStatus("plan approval yields to user interaction");
-    flushSync(() => useAppStore.setState({ pendingPlans: {} }));
+    // Plan approval left the renderer with the prompt-only agent model: ADR
+    // 0053 supersedes 0052 and nothing consumes `pendingPlans` any more, so a
+    // plan proposal has no interactive surface here. The permission card above
+    // is the current approval equivalent; resolving it is what restores the
+    // runtime phase.
     oneStatus("run-activity-indicator", "approval resolved restores activity");
     await render({ readingWindow: true });
     check(
