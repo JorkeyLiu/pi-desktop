@@ -54,6 +54,9 @@ const HOST_PROXY_ALLOWED = new Set([
   "tools.list",
   "session.get",
   "session.appendMessage",
+  // The one consistent read a checkpoint is generated from: durable rows, the
+  // checkpoint chain, and the boundary they were captured at.
+  "session.getCompactionSource",
   "session.appendCompaction",
   "session.replaceMessages",
   "workspace.get",

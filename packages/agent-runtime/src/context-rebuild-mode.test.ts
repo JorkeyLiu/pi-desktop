@@ -23,6 +23,8 @@ import {
   TASK_FLOW_SUMMARY_MARKER,
   projectTaskFlow,
 } from "./task-flow-projection.js";
+import { COMPACTION_SOURCE_METHOD } from "./compaction-source.js";
+import { compactionSourceResponder } from "./compaction-source-test-fixture.js";
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -95,11 +97,27 @@ function createRuntime(
     host?: { call: ReturnType<typeof vi.fn> };
   } = {},
 ) {
+  // Rebuilds read the durable line before they phrase a checkpoint, so a fake
+  // host has to answer that read with the same rows it handed the runtime.
+  const durable = compactionSourceResponder({
+    messages: overrides.history ?? history,
+    compactions: [],
+  });
+  const call = overrides.host
+    ? vi.fn(async (method: string, payload: Record<string, unknown>) =>
+        method === COMPACTION_SOURCE_METHOD
+          ? durable(method, payload)
+          : (overrides.host!.call as unknown as (
+              method: string,
+              payload: Record<string, unknown>,
+            ) => Promise<unknown>)(method, payload),
+      )
+    : vi.fn(durable);
   return new DesktopAgentRuntime({
-    host: (overrides.host ?? {
-      call: vi.fn().mockResolvedValue(undefined),
+    host: {
+      call,
       onNotification: vi.fn(() => () => {}),
-    }) as never,
+    } as never,
     sessionId: "session-1",
     provider,
     commandShell,

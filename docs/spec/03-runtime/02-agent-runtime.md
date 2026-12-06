@@ -454,6 +454,21 @@ without persisting anything or changing the active checkpoint; installation
 re-estimates, appends through host-core, updates the active checkpoint, and
 emits `compaction_end`. The blocking path composes the two back to back.
 
+The durable input for that installation is the Host's snapshot, not the
+runtime's live entry view. The operation reads `session.getCompactionSource`
+before it awaits the summary request and files the checkpoint against that one
+capture: the logical messages, the checkpoint chain, and the `source` triple
+(`throughMessageId`, `prefixDigest`, `baseCheckpointId`). The record's
+`throughMessageId` is the source's boundary and the append sends the same
+`source`, so a provider `toolCallId`, a live-only entry id, or an imported id
+can never become a checkpoint anchor. A Host that does not serve the read, or a
+snapshot whose `source` is null, fails the compaction on the existing failure
+path: the runtime does not fall back to a live capture, does not append the
+record without a `source`, does not install it locally, does not retry with a
+stale source, and does not substitute a later read. A record written before this
+contract, or one another producer appended without a `source`, stays readable
+under the legacy anchor rule; this runtime never writes one.
+
 **What survives a checkpoint.** A successful checkpoint leaves the model context
 as the summary plus, at most, one **user** message; assistant and tool messages
 are dropped from model context and remain in the visible transcript. The
@@ -1161,7 +1176,10 @@ that cannot be carried fails visibly.
   make the summary + tail appear as large as the discarded context.
 - Runtime recreation and model changes restore the newest valid checkpoint.
   Truncation keeps it only when its boundary remains in the live transcript;
-  a fork copies/remaps it only when the child includes that boundary.
+  a fork remaps and copies only an anchor-only record, and only when the child
+  includes that boundary. A proven record is dropped on fork: its digest names
+  the source session's prefix, and the child's remapped ids cannot be re-proven
+  without minting a proof for history the summary never saw.
 - A forked session receives a new session id and no shared runtime. Its first
   prompt creates a fresh pi runtime and restores context only from the child
   transcript, including the remapped tool call/result pairs.

@@ -408,6 +408,26 @@ export class SessionTranscript {
   }
 
   /**
+   * How many provider-safe records sit at or before `id`, or `undefined` when
+   * the transcript does not hold that row.
+   *
+   * A checkpoint is filed against a durable row, and the same line may name it
+   * differently in a live view — a tool result is recorded under the provider's
+   * call id there, and a row id after a reload. The count of replayable records
+   * through it is the one position both views agree on, so an install that
+   * cannot find the row id can still find the boundary it divides.
+   */
+  replayableCountThrough(id: string): number | undefined {
+    const position = this.positions.get(id);
+    if (position === undefined) return undefined;
+    let count = 0;
+    for (let index = 0; index <= position; index += 1) {
+      if (this.records[index]?.replayable) count += 1;
+    }
+    return count;
+  }
+
+  /**
    * The ordered records after `entryId`, or the whole transcript when it is
    * `undefined`.
    *

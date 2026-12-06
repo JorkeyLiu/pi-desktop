@@ -26,6 +26,7 @@ import {
   TASK_FLOW_SUMMARY_MARKER,
 } from "./task-flow-projection.js";
 import { TASK_FLOW_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
+import { compactionSourceResponder } from "./compaction-source-test-fixture.js";
 import { replayRetainedTail } from "./compaction-tail.js";
 
 /** The runtime's ordered provider-safe transcript view. */
@@ -91,7 +92,13 @@ function createRuntime(overrides: {
 } = {}) {
   return new DesktopAgentRuntime({
     host: (overrides.host ?? {
-      call: vi.fn().mockResolvedValue(undefined),
+      call: vi.fn(
+        compactionSourceResponder({
+          messages: overrides.history ?? history,
+          compactions:
+            overrides.compactions ?? (overrides.compaction ? [overrides.compaction] : []),
+        }),
+      ),
       onNotification: vi.fn(() => () => {}),
     }) as never,
     sessionId: "session-1",
@@ -1342,7 +1349,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
   });
 
   it("queues while streaming and installs at the next turn boundary, not before", async () => {
-    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const host = { call: vi.fn(compactionSourceResponder({ messages: history })) };
     const onEvent = vi.fn();
     const runtime = createRuntime({ host, onEvent });
     const agent = (runtime as any).agent;
@@ -1378,7 +1385,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
   });
 
   it("coalesces duplicate accepted requests into one rebuild", async () => {
-    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const host = { call: vi.fn(compactionSourceResponder({ messages: history })) };
     const onEvent = vi.fn();
     const runtime = createRuntime({ host, onEvent });
     const agent = (runtime as any).agent;
@@ -1557,7 +1564,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     await runtime.dispose();
   });
   it("admits a mid-turn rebuild on the live runtime, coalesces it, and applies at the boundary", async () => {
-    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const host = { call: vi.fn(compactionSourceResponder({ messages: history })) };
     const onEvent = vi.fn();
     const runtime = createRuntime({ host, onEvent });
     const agent = (runtime as any).agent;
@@ -1598,7 +1605,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     await runtime.dispose();
   });
   it("drains a rebuild queued mid-turn at the terminal agent_end boundary", async () => {
-    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const host = { call: vi.fn(compactionSourceResponder({ messages: history })) };
     const onEvent = vi.fn();
     const runtime = createRuntime({ host, onEvent });
     const agent = (runtime as any).agent;
@@ -1641,11 +1648,24 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       apiKey: "other-key",
       authKind: "key",
     };
+    // The durable line Main holds for this session by the time the queued
+    // rebuild runs: the restored history first, then every row the admitted
+    // turn commits. The host's durable read must report the whole line, so the
+    // array stays mutable and the test appends to it below.
+    const durableRows: UiMessage[] = [...history];
+    // System rows are written by the runtime itself through
+    // `session.appendMessage`; Main stores them, so the durable line carries
+    // them too.
+    const durable = compactionSourceResponder({ messages: durableRows });
     const host = {
-      call: vi.fn(async (method: string, _payload?: unknown) =>
+      call: vi.fn(async (method: string, payload?: Record<string, unknown>) =>
         method === "tools.execute"
-          ? { ok: true, content: { content: [{ type: "text", text: "probe output" }], details: {} } }
-          : undefined),
+          ? {
+              ok: true,
+              content: { content: [{ type: "text", text: "probe output" }], details: {} },
+            }
+          : durable(method, payload ?? {}),
+      ),
       onNotification: vi.fn(() => () => {}),
     };
     const onEvent = vi.fn();
@@ -1729,6 +1749,66 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       // user row to raw truth, and must not anchor past a row it just wrote.
       const entriesBeforeRequest = transcriptEntries(runtime).map(
         (entry: { id: string }) => entry.id,
+      );
+      const systemEntry = transcriptEntries(runtime).find(
+        (entry) => entry.message.role === "system",
+      );
+      // The rows Main persists for the admitted turn before the queued rebuild
+      // runs: the boundary system row, the turn's tool pair, the continuation
+      // reply that ended it, and the steer row it anchors on.
+      durableRows.push(
+        {
+          id: systemEntry!.id,
+          role: "system",
+          content: "",
+          modelSystem: {
+            version: 1,
+            messageJson: JSON.stringify(systemEntry!.message),
+            beforeMessageId: "initial-user",
+            afterMessageId: "recent-user",
+          },
+          createdAt: "2026-07-28T00:00:09Z",
+          status: "complete",
+        },
+        {
+          id: "initial-user",
+          role: "user",
+          content: "Start the task.",
+          createdAt: "2026-07-28T00:00:10Z",
+          status: "complete",
+        },
+        {
+          id: "assistant-turn-1",
+          role: "assistant",
+          content: "reading the task",
+          createdAt: "2026-07-28T00:00:11Z",
+          status: "complete",
+        },
+        {
+          id: "call-turn-1",
+          role: "tool",
+          content: "probe output",
+          toolCallId: "call-turn-1",
+          toolName: "plugin_demo_probe",
+          toolArgs: { RAW_CALL_ARG: "hidden" },
+          createdAt: "2026-07-28T00:00:12Z",
+          status: "complete",
+        },
+        {
+          id: "assistant-reply-2",
+          role: "assistant",
+          content: "reply-2",
+          createdAt: "2026-07-28T00:00:12Z",
+          status: "complete",
+        },
+        {
+          id: "steer-1",
+          role: "user",
+          content: steerText,
+          createdAt: "2026-07-28T00:00:13Z",
+          status: "complete",
+          steering: true,
+        },
       );
       await agent.continue();
 

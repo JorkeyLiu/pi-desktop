@@ -49,6 +49,8 @@ import {
   PROVIDER_RATE_LIMIT_MAX_RETRIES,
   PROVIDER_TRANSIENT_MAX_RETRIES,
 } from "./provider-retry.js";
+import { compactionSourceResponder } from "./compaction-source-test-fixture.js";
+import { COMPACTION_SOURCE_METHOD } from "./compaction-source.js";
 import { getGlobalDispatcher } from "undici";
 import { describeProviderFetchFailure } from "./provider-transport-recovery.js";
 import { scopeDelegateTools } from "./subagent-scope.js";
@@ -234,8 +236,33 @@ function createRuntime(
     onEvent: (envelope: unknown) => void;
   }> = {},
 ) {
+  const durable = compactionSourceResponder({
+    messages: overrides.history ?? [],
+    compactions: overrides.compaction ? [overrides.compaction] : [],
+  });
+  const provided = overrides.host;
+  // The durable read is the host's, not the test's: a fake that answers the
+  // methods under test still has to serve the line its checkpoints are filed
+  // against, so the read is answered here and everything else goes to the fake.
+  const call = provided
+    ? vi.fn(async (method: string, params: Record<string, unknown>, ...rest: unknown[]) =>
+        method === COMPACTION_SOURCE_METHOD
+          ? durable(method, params)
+          : (
+              provided.call as unknown as (
+                method: string,
+                params: Record<string, unknown>,
+                ...rest: unknown[]
+              ) => Promise<unknown>
+            )(method, params, ...rest),
+      )
+    : vi.fn(durable);
   return new DesktopAgentRuntime({
-    host: (overrides.host ?? { call: vi.fn(), onNotification: vi.fn(() => () => {}) }) as never,
+    host: {
+      ...provided,
+      call,
+      onNotification: provided?.onNotification ?? vi.fn(() => () => {}),
+    } as never,
     sessionId: "session-1",
     agentId: overrides.agentId,
     primaryAgentPrompt: overrides.primaryAgentPrompt,
@@ -5594,7 +5621,7 @@ describe("DesktopAgentRuntime compaction restore", () => {
     expect(preparation.value.retainedTail).toEqual([]);
     const checkpoint = (runtime as any).createCheckpoint(
       preparation.value,
-      "current-assistant",
+      { throughMessageId: "current-assistant" },
       "Fixes A and B are complete. Await the next requested fix.",
       undefined,
       { retainedTailMode: "completed_turn" },
@@ -6088,7 +6115,7 @@ describe("DesktopAgentRuntime per-turn context protection", () => {
 
     const checkpoint = (runtime as any).createCheckpoint(
       preparation.value,
-      "large-tool-call",
+      { throughMessageId: "large-tool-call" },
       "Older work was summarized.",
       undefined,
       { retainedTailMode: "active_turn" },
@@ -7044,7 +7071,7 @@ describe("DesktopAgentRuntime inline context compaction", () => {
 
     const first = (runtime as any).createCheckpoint(
       preparation,
-      "recent-user",
+      { throughMessageId: "recent-user" },
       "first summary",
     );
     expect((first.details as { generation: number }).generation).toBe(1);
@@ -7052,7 +7079,7 @@ describe("DesktopAgentRuntime inline context compaction", () => {
     (runtime as any).activeCompaction = first;
     const second = (runtime as any).createCheckpoint(
       preparation,
-      "recent-user",
+      { throughMessageId: "recent-user" },
       "second summary",
       undefined,
       { readFiles: ["a.ts"] },
@@ -10755,8 +10782,38 @@ describe("DesktopAgentRuntime compaction summary retry and sizing (#543, ADR 028
       },
     };
     const host = { call: vi.fn().mockResolvedValue(undefined) };
-    const runtime = createRuntime({ host, provider: constrainedProvider });
     const resultCount = 60;
+    const runtime = createRuntime({
+      host,
+      provider: constrainedProvider,
+      history: [
+        {
+          id: "old-user",
+          role: "user",
+          content: "inspect the repository",
+          createdAt: "2026-09-18T00:00:00Z",
+          status: "complete",
+        },
+        {
+          id: "carrier",
+          role: "assistant",
+          content: "",
+          createdAt: "2026-09-18T00:00:01Z",
+          status: "complete",
+        },
+        ...Array.from({ length: resultCount }, (_, index) => ({
+          id: `tool-${index}`,
+          role: "tool" as const,
+          content: "",
+          toolCallId: `tool-${index}`,
+          toolName: "Read",
+          toolArgs: { path: `large-${index}.txt` },
+          toolResult: "r".repeat(5_000),
+          createdAt: "2026-09-18T00:00:02Z",
+          status: "complete" as const,
+        })),
+      ] as UiMessage[],
+    });
     const toolCalls = Array.from({ length: resultCount }, (_, index) => ({
       type: "toolCall" as const,
       id: `tool-${index}`,
@@ -11166,7 +11223,50 @@ describe("compaction fallback retention (#827)", () => {
 
   it("keeps the real recent window when an automatic summary fails", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
-    const runtime = createRuntime({ host });
+    const runtime = createRuntime({
+      host,
+      history: [
+        {
+          id: "user-1",
+          role: "user",
+          content: "start the migration",
+          createdAt: "2026-09-21T18:00:00Z",
+          status: "complete",
+        },
+        {
+          id: "assistant-1",
+          role: "assistant",
+          content: "I mapped the schema.",
+          createdAt: "2026-09-21T18:00:01Z",
+          status: "complete",
+        },
+        {
+          id: "assistant-2",
+          role: "assistant",
+          content: "",
+          createdAt: "2026-09-21T18:00:02Z",
+          status: "complete",
+        },
+        {
+          id: "tool-1",
+          role: "tool",
+          content: "",
+          toolCallId: "tool-1",
+          toolName: "Read",
+          toolArgs: {},
+          toolResult: "CREATE TABLE projects (id TEXT)",
+          createdAt: "2026-09-21T18:00:03Z",
+          status: "complete",
+        },
+        {
+          id: "user-2",
+          role: "user",
+          content: "now rename the column",
+          createdAt: "2026-09-21T18:00:04Z",
+          status: "complete",
+        },
+      ] as UiMessage[],
+    });
     seedTranscript(runtime, [
       messageEntry("user-1", null, userNote("start the migration", 1), 0),
       messageEntry("assistant-1", "user-1", assistantNote("I mapped the schema.", 2), 1),
@@ -11228,7 +11328,50 @@ describe("compaction fallback retention (#827)", () => {
 
   it("restores the same window for a completed turn without inventing a request", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
-    const runtime = createRuntime({ host });
+    const runtime = createRuntime({
+      host,
+      history: [
+        {
+          id: "user-1",
+          role: "user",
+          content: "start the migration",
+          createdAt: "2026-09-21T18:00:00Z",
+          status: "complete",
+        },
+        {
+          id: "assistant-1",
+          role: "assistant",
+          content: "I mapped the schema.",
+          createdAt: "2026-09-21T18:00:01Z",
+          status: "complete",
+        },
+        {
+          id: "assistant-2",
+          role: "assistant",
+          content: "",
+          createdAt: "2026-09-21T18:00:02Z",
+          status: "complete",
+        },
+        {
+          id: "tool-1",
+          role: "tool",
+          content: "",
+          toolCallId: "tool-1",
+          toolName: "Read",
+          toolArgs: {},
+          toolResult: "CREATE TABLE projects (id TEXT)",
+          createdAt: "2026-09-21T18:00:03Z",
+          status: "complete",
+        },
+        {
+          id: "assistant-3",
+          role: "assistant",
+          content: "The migration is complete: 3 files changed.",
+          createdAt: "2026-09-21T18:00:04Z",
+          status: "complete",
+        },
+      ] as UiMessage[],
+    });
     seedTranscript(runtime, [
       messageEntry("user-1", null, userNote("start the migration", 1), 0),
       messageEntry("assistant-1", "user-1", assistantNote("I mapped the schema.", 2), 1),
@@ -11277,8 +11420,37 @@ describe("compaction fallback retention (#827)", () => {
         maxTokens: 4_096,
       },
     };
-    const runtime = createRuntime({ provider: constrained });
     const resultCount = 600;
+    const runtime = createRuntime({
+      provider: constrained,
+      history: [
+        {
+          id: "old-user",
+          role: "user",
+          content: "inspect the repository",
+          createdAt: "2026-09-21T18:00:00Z",
+          status: "complete",
+        },
+        {
+          id: "carrier",
+          role: "assistant",
+          content: "",
+          createdAt: "2026-09-21T18:00:01Z",
+          status: "complete",
+        },
+        ...Array.from({ length: resultCount }, (_, index) => ({
+          id: `tool-${index}`,
+          role: "tool" as const,
+          content: "",
+          toolCallId: `tool-${index}`,
+          toolName: "read",
+          toolArgs: { path: `large-${index}.txt` },
+          toolResult: "r".repeat(2_000),
+          createdAt: "2026-09-21T18:00:02Z",
+          status: "complete" as const,
+        })),
+      ] as UiMessage[],
+    });
     seedTranscript(runtime, [
       messageEntry(
         "old-user",
@@ -11368,14 +11540,23 @@ describe("compaction fallback retention (#827)", () => {
 
   it("records why a fallback had to run", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
-    const runtime = createRuntime({ host });
-    seedTranscript(runtime, [
-      messageEntry("user-1", null, userNote("continue the migration", 1), 0),
-    ]);
+    const runtime = createRuntime({
+      host,
+      history: [
+        {
+          id: "user-1",
+          role: "user",
+          content: "continue the migration",
+          createdAt: "2026-09-21T18:00:00Z",
+          status: "complete",
+        },
+      ] as UiMessage[],
+    });
+    const captured = await (runtime as any).captureCompactionInput();
 
     await expect(
       (runtime as any).recoverCompactionFailure(
-        (runtime as any).entriesWithCompaction(),
+        captured.capture,
         (runtime as any).contextBudget(
           (runtime as any).liveSessionContext().messages,
         ),
@@ -14605,6 +14786,130 @@ describe("DesktopAgentRuntime steer model binding", () => {
       expect(((runtime as any).agent.state.model as { id: string }).id).toBe("local-model");
       // No binding switch, so the transport registry is never rebuilt.
       expect(assignedRegistries).toHaveLength(0);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("durable compaction source", () => {
+  function sourceRows(): UiMessage[] {
+    return [
+      {
+        id: "row-a",
+        role: "user",
+        content: "older task context",
+        createdAt: "2026-01-01T00:00:00Z",
+        status: "complete",
+      },
+      {
+        id: "row-b",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-01-01T00:00:01Z",
+        status: "complete",
+      },
+    ] as UiMessage[];
+  }
+
+  function preparation(tokensBefore: number) {
+    return {
+      messagesToSummarize: [],
+      turnPrefixMessages: [],
+      retainedTail: [],
+      isSplitTurn: false,
+      tokensBefore,
+      fileOps: {
+        read: new Set<string>(),
+        written: new Set<string>(),
+        edited: new Set<string>(),
+      },
+      settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 0 },
+    };
+  }
+
+  it("files a checkpoint at the boundary captured before the summary request", async () => {
+    const rows = sourceRows();
+    const runtime = createRuntime({ history: rows, host: { call: vi.fn() } });
+    try {
+      const captured = await (runtime as any).captureCompactionInput();
+      expect(captured.ok).toBe(true);
+      expect(captured.capture.throughMessageId).toBe("row-b");
+      expect(captured.capture.source).toMatchObject({
+        throughMessageId: "row-b",
+        baseCheckpointId: null,
+      });
+      // A row that lands after the capture is not part of the summary: the
+      // checkpoint keeps the boundary the durable read named.
+      (runtime as any).transcript.appendMessage("late-row", {
+        role: "user",
+        content: "late request",
+        timestamp: 3,
+      });
+      const checkpoint = (runtime as any).createCheckpoint(
+        preparation(10),
+        (runtime as any).checkpointBoundary(captured.capture),
+        "summary of the captured line",
+      );
+      expect(checkpoint.throughMessageId).toBe("row-b");
+      expect(checkpoint.source).toEqual(captured.capture.source);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("leaves the installed checkpoint in place when the host refuses a stale append", async () => {
+    const rows = sourceRows();
+    const base = {
+      id: "base-checkpoint",
+      summary: "older summary",
+      firstKeptMessageId: "row-a",
+      throughMessageId: "row-a",
+      tokensBefore: 5,
+      createdAt: "2026-01-01T00:00:02Z",
+    } as ContextCompactionRecord;
+    const onEvent = vi.fn();
+    const host = {
+      call: vi.fn(async (method: string) => {
+        if (method === "session.appendCompaction") {
+          throw new Error("Compaction source prefix changed");
+        }
+        return undefined;
+      }),
+    };
+    const runtime = createRuntime({ history: rows, compaction: base, host, onEvent });
+    try {
+      const captured = await (runtime as any).captureCompactionInput();
+      expect(captured.ok).toBe(true);
+      const installed = (runtime as any).activeCompaction;
+      const checkpoint = (runtime as any).createCheckpoint(
+        preparation(10),
+        (runtime as any).checkpointBoundary(captured.capture),
+        "summary of the captured line",
+      );
+      const result = await (runtime as any).persistCheckpoint(
+        checkpoint,
+        "manual",
+        false,
+        false,
+        undefined,
+        undefined,
+        captured.capture,
+      );
+      expect(result).toBe("failed");
+      // Nothing was swapped in locally: the refused checkpoint never became
+      // this runtime's context.
+      expect((runtime as any).activeCompaction).toBe(installed);
+      const ends = (
+        onEvent.mock.calls as unknown as Array<[{ event?: { type?: string } }]>
+      )
+        .map(([envelope]) => envelope.event)
+        .filter((event) => event?.type === "compaction_end");
+      expect(ends).toHaveLength(1);
+      expect((ends[0] as { ok?: boolean }).ok).toBe(false);
+      expect(
+        (ends[0] as { error?: { message?: string } }).error?.message,
+      ).toContain("prefix changed");
     } finally {
       await runtime.dispose();
     }

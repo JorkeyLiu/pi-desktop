@@ -1293,6 +1293,7 @@ fn checkpoint(
         details: strategy.map(|strategy| json!({ "strategy": strategy })),
         provider_id: None,
         model_id: None,
+        source: None,
         created_at: timestamp(8),
     }
 }
@@ -1502,4 +1503,106 @@ fn an_older_main_page_does_not_carry_the_checkpoint_filed_after_the_tail() {
             .collect::<Vec<_>>()
     );
     assert!(older.compaction.is_none());
+}
+
+/// A source-bearing divider is placed by the boundary it names in a scoped page
+/// too, and the page resolves it against the whole durable chain: the newest
+/// record went stale against a provisional row that later settled in place, so
+/// the valid record it superseded is the one in force at the page.
+#[test]
+fn a_scoped_page_exposes_the_valid_divider_a_stale_newest_hid() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let rows: Vec<MessageRecord> = [
+        user_message("u1", "one", &timestamp(0)),
+        user_message("u2", "two", &timestamp(1)),
+    ]
+    .iter()
+    .map(|message| ui_to_record(message).0)
+    .collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &rows,
+        &[],
+    )
+    .unwrap();
+    let live = TranscriptPreimage::read(&db, &session.id)
+        .unwrap()
+        .live_records(&db, &session.id)
+        .unwrap();
+    let mut valid = checkpoint("valid", "u2", None);
+    valid.source = Some(crate::transcripts::CompactionSource {
+        through_message_id: "u2".into(),
+        prefix_digest: crate::transcripts::prefix_digest(&live, "u2")
+            .unwrap()
+            .unwrap(),
+        base_checkpoint_id: None,
+    });
+    append_compaction(&db, &session.id, &valid).unwrap();
+
+    let mut streaming = user_message("a3", "provisional", &timestamp(2));
+    streaming.role = "assistant".into();
+    streaming.status = Some("streaming".into());
+    append_message(&db, &session.id, &streaming, None).unwrap();
+    let live = TranscriptPreimage::read(&db, &session.id)
+        .unwrap()
+        .live_records(&db, &session.id)
+        .unwrap();
+    let mut stale = checkpoint("stale", "a3", None);
+    stale.source = Some(crate::transcripts::CompactionSource {
+        through_message_id: "a3".into(),
+        prefix_digest: crate::transcripts::prefix_digest(&live, "a3")
+            .unwrap()
+            .unwrap(),
+        base_checkpoint_id: Some("valid".into()),
+    });
+    append_compaction(&db, &session.id, &stale).unwrap();
+
+    append_message(
+        &db,
+        &session.id,
+        &user_message("u4", "four", &timestamp(4)),
+        None,
+    )
+    .unwrap();
+    append_message(
+        &db,
+        &session.id,
+        &user_message("u5", "five", &timestamp(5)),
+        None,
+    )
+    .unwrap();
+    // Same id, same position, another body: the settle keeps the row order.
+    let mut settled = user_message("a3", "settled reply", &timestamp(2));
+    settled.role = "assistant".into();
+    settled.status = Some("complete".into());
+    append_message(&db, &session.id, &settled, None).unwrap();
+
+    let page = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_before: Some(5),
+            message_limit: Some(2),
+            ..options()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ids(&page), ["u4", "u5"]);
+    assert_eq!(
+        page.compactions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["valid"],
+        "the stale newest record must expose the valid one it superseded"
+    );
+    assert_eq!(
+        page.compaction.map(|record| record.id),
+        Some("valid".into())
+    );
 }

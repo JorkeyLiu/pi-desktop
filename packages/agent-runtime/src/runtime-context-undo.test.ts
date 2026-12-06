@@ -19,6 +19,7 @@ import { buildSessionContext } from "./session-context.js";
 import { TASK_FLOW_SUMMARY_MARKER } from "./task-flow-projection.js";
 import { TASK_FLOW_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
 import { estimateContextTokens } from "./pi-runtime-estimates.js";
+import { compactionSourceResponder } from "./compaction-source-test-fixture.js";
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -267,7 +268,13 @@ function createRuntime(
 ) {
   return new DesktopAgentRuntime({
     host: (overrides.host ?? {
-      call: vi.fn().mockResolvedValue(undefined),
+      call: vi.fn(
+        compactionSourceResponder({
+          messages: overrides.history ?? history,
+          compactions:
+            overrides.compactions ?? (overrides.compaction ? [overrides.compaction] : []),
+        }),
+      ),
       onNotification: vi.fn(() => () => {}),
     }) as never,
     sessionId: "session-1",
@@ -693,7 +700,7 @@ describe("DesktopAgentRuntime context undo", () => {
   });
 
   it("coalesces a duplicate undo into the queued operation", async () => {
-    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const host = { call: vi.fn(compactionSourceResponder({ messages: history })) };
     const onEvent = vi.fn();
     const runtime = createRuntime({ host, onEvent });
     const agent = (runtime as any).agent;

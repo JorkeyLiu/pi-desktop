@@ -880,6 +880,479 @@ async function main() {
       );
     }
 
+    // E2E-COMPACTION-proven-checkpoint-write — the Host owns the compaction
+    // source. A checkpoint carrying the `source` returned by
+    // `session.getCompactionSource` is written only while the durable prefix
+    // through its boundary and the checkpoint in force there still hold. A
+    // proven record whose covered prefix was rewritten afterwards is not served
+    // as restored context, while a record written without a source keeps the
+    // anchor-only rule it was written under.
+    //
+    // Own data dir: this scenario restarts the Host, and the smoke host's data
+    // dir is shared by every other block.
+    {
+      const checkpointDataDir = mkdtempSync(
+        join(tmpdir(), "pi-desktop-e2e-compaction-"),
+      );
+      const stamp = (second) =>
+        `2026-02-01T00:00:${String(second).padStart(2, "0")}Z`;
+      const checks = {};
+      const check = (name, ok) => {
+        checks[name] = ok === true;
+      };
+      const sameKeys = (value, keys) =>
+        JSON.stringify(Object.keys(value ?? {}).sort()) ===
+        JSON.stringify([...keys].sort());
+      const sameSource = (left, right) =>
+        left?.throughMessageId === right?.throughMessageId &&
+        left?.prefixDigest === right?.prefixDigest &&
+        left?.baseCheckpointId === right?.baseCheckpointId;
+      const refuse = async (call) => {
+        try {
+          return { result: await call() };
+        } catch (error) {
+          return {
+            code: error?.code,
+            errorCode: error?.data?.errorCode,
+            message: error?.message ?? String(error),
+          };
+        }
+      };
+      const failedChecks = () =>
+        Object.entries(checks)
+          .filter(([, ok]) => !ok)
+          .map(([name]) => name);
+      let host = null;
+      let reopened = null;
+      try {
+        host = new Host(hostBin, checkpointDataDir);
+        const handshake = await host.call("app.handshake", {
+          protocolVersion: PROTOCOL_VERSION,
+        });
+        check("handshake", handshake.protocolVersion === PROTOCOL_VERSION);
+
+        const created = await host.call("session.create", {
+          title: "E2E proven checkpoint",
+          mode: "agent",
+        });
+        const sessionId = created.session.id;
+        const transcriptPath = join(
+          checkpointDataDir,
+          "sessions",
+          `${sessionId}.jsonl`,
+        );
+        // The file, not the resolved chain view: a refused append must leave no
+        // checkpoint line behind either.
+        const lineCount = (type) =>
+          existsSync(transcriptPath)
+            ? readFileSync(transcriptPath, "utf8")
+                .split("\n")
+                .filter((line) => line.includes(`"type":"${type}"`)).length
+            : 0;
+        const messageIds = (messages) =>
+          messages.map((message) => message.id).join(",");
+        const readSource = () =>
+          host.call("session.getCompactionSource", { sessionId });
+        const append = (message) =>
+          host.call("session.appendMessage", { sessionId, message });
+        const checkpoint = (id, throughMessageId, source) => ({
+          id,
+          summary: `summary for ${id}`,
+          firstKeptMessageId: throughMessageId,
+          throughMessageId,
+          tokensBefore: 120_000,
+          ...(source ? { source } : {}),
+          createdAt: stamp(55),
+        });
+        const refusedAppend = async (record) => {
+          const messagesBefore = lineCount("message");
+          const compactionsBefore = lineCount("compaction");
+          const outcome = await refuse(() =>
+            host.call("session.appendCompaction", {
+              sessionId,
+              compaction: record,
+            }),
+          );
+          return {
+            outcome,
+            wroteFile:
+              lineCount("message") !== messagesBefore ||
+              lineCount("compaction") !== compactionsBefore,
+          };
+        };
+
+        // 1. A committed prefix whose assistant row is still provisional, so a
+        //    later settlement under the same id is a real covered-prefix
+        //    mutation and not a new row.
+        const first = randomUUID();
+        const provisional = randomUUID();
+        const second = randomUUID();
+        const tail = randomUUID();
+        await append({
+          id: first,
+          role: "user",
+          content: "first prompt",
+          createdAt: stamp(1),
+          status: "complete",
+        });
+        await append({
+          id: provisional,
+          role: "assistant",
+          content: "partial answer",
+          createdAt: stamp(2),
+          status: "streaming",
+        });
+        await append({
+          id: second,
+          role: "user",
+          content: "second prompt",
+          createdAt: stamp(3),
+          status: "complete",
+        });
+        const snapshot = await readSource();
+        check(
+          "snapshot is the bare Host read",
+          sameKeys(snapshot, ["messages", "compactions", "source"]),
+        );
+        check(
+          "snapshot rows are the logical transcript",
+          messageIds(snapshot.messages) === [first, provisional, second].join(","),
+        );
+        check(
+          "snapshot carries the chain",
+          Array.isArray(snapshot.compactions) && snapshot.compactions.length === 0,
+        );
+        check(
+          "source is opaque",
+          sameKeys(snapshot.source, [
+            "throughMessageId",
+            "prefixDigest",
+            "baseCheckpointId",
+          ]),
+        );
+        check(
+          "source ends on the last durable row",
+          snapshot.source?.throughMessageId === second,
+        );
+        check(
+          "source names no checkpoint in force",
+          snapshot.source?.baseCheckpointId === null,
+        );
+        check(
+          "source carries the prefix digest",
+          typeof snapshot.source?.prefixDigest === "string" &&
+            snapshot.source.prefixDigest.length > 0,
+        );
+
+        // 2. A message appended after the boundary is a tail append: the
+        //    capture still describes the prefix the checkpoint covers.
+        await append({
+          id: tail,
+          role: "user",
+          content: "tail after the boundary",
+          createdAt: stamp(4),
+          status: "complete",
+        });
+        const firstCheckpoint = checkpoint(
+          "e2e-c1",
+          snapshot.source.throughMessageId,
+          snapshot.source,
+        );
+        const accepted = await host.call("session.appendCompaction", {
+          sessionId,
+          compaction: firstCheckpoint,
+        });
+        check(
+          "tail append accepted",
+          accepted.ok === true && lineCount("compaction") === 1,
+        );
+        const afterTail = await readSource();
+        check(
+          "proven record filed once",
+          afterTail.compactions.length === 1 &&
+            afterTail.compactions[0].id === firstCheckpoint.id,
+        );
+        check(
+          "the record keeps its source",
+          sameSource(afterTail.compactions[0]?.source, snapshot.source),
+        );
+        check(
+          "the boundary moved to the tail",
+          afterTail.source?.throughMessageId === tail,
+        );
+        check(
+          "a different boundary hashes differently",
+          afterTail.source?.prefixDigest !== snapshot.source?.prefixDigest,
+        );
+        check(
+          "the filed checkpoint is now in force",
+          afterTail.source?.baseCheckpointId === firstCheckpoint.id,
+        );
+
+        // 3. Settling the provisional row in place under the same id rewrites a
+        //    covered message, so the captured source is stale.
+        await append({
+          id: provisional,
+          role: "assistant",
+          content: "final answer",
+          createdAt: stamp(5),
+          status: "complete",
+        });
+        const sameId = await refusedAppend(
+          checkpoint(
+            "e2e-c2",
+            afterTail.source.throughMessageId,
+            afterTail.source,
+          ),
+        );
+        check(
+          "covered same-id mutation refused",
+          sameId.outcome.code === 1008 &&
+            sameId.outcome.errorCode === "CONFLICT",
+        );
+        check("refused covered mutation wrote nothing", sameId.wroteFile === false);
+        const afterSettle = await readSource();
+        check(
+          "the refused covered mutation is not in the chain",
+          !afterSettle.compactions.some((record) => record.id === "e2e-c2"),
+        );
+        check(
+          "the settle landed under the same id",
+          afterSettle.messages.find((message) => message.id === provisional)
+            ?.content === "final answer",
+        );
+
+        // 4. A rewrite that drops the boundary leaves no prefix to verify.
+        await host.call("session.replaceMessages", {
+          sessionId,
+          messages: afterSettle.messages.filter(
+            (message) => message.id !== tail,
+          ),
+        });
+        const goneBoundary = await refusedAppend(
+          checkpoint(
+            "e2e-c3",
+            afterSettle.source.throughMessageId,
+            afterSettle.source,
+          ),
+        );
+        check(
+          "vanished boundary refused",
+          goneBoundary.outcome.code === 1008 &&
+            goneBoundary.outcome.errorCode === "CONFLICT",
+        );
+        check(
+          "refused vanished boundary wrote nothing",
+          goneBoundary.wroteFile === false,
+        );
+        const afterRewrite = await readSource();
+        check(
+          "the refused rewrite record is not in the chain",
+          !afterRewrite.compactions.some((record) => record.id === "e2e-c3"),
+        );
+
+        // 5. A checkpoint filed at the same boundary between the capture and
+        //    the append changes the base, so the captured source is stale.
+        const sameBoundary = checkpoint(
+          "e2e-c4",
+          afterRewrite.source.throughMessageId,
+          afterRewrite.source,
+        );
+        const filed = await host.call("session.appendCompaction", {
+          sessionId,
+          compaction: sameBoundary,
+        });
+        check("checkpoint at the captured boundary accepted", filed.ok === true);
+        const baseChanged = await refusedAppend(
+          checkpoint(
+            "e2e-c5",
+            afterRewrite.source.throughMessageId,
+            afterRewrite.source,
+          ),
+        );
+        check(
+          "changed base refused",
+          baseChanged.outcome.code === 1008 &&
+            baseChanged.outcome.errorCode === "CONFLICT",
+        );
+        check("refused base change wrote nothing", baseChanged.wroteFile === false);
+
+        // 6. A record filed while valid and made stale by a later covered
+        //    mutation is not restored. A record with no source — the
+        //    pre-contract writer — stays readable under the anchor rule.
+        const laterProvisional = randomUUID();
+        const third = randomUUID();
+        await append({
+          id: laterProvisional,
+          role: "assistant",
+          content: "provisional reply",
+          createdAt: stamp(6),
+          status: "streaming",
+        });
+        await append({
+          id: third,
+          role: "user",
+          content: "third prompt",
+          createdAt: stamp(7),
+          status: "complete",
+        });
+        const beforeLaterMutation = await readSource();
+        const provenStale = checkpoint(
+          "e2e-stale",
+          beforeLaterMutation.source.throughMessageId,
+          beforeLaterMutation.source,
+        );
+        const staleFiling = await host.call("session.appendCompaction", {
+          sessionId,
+          compaction: provenStale,
+        });
+        check("checkpoint filed before the later mutation", staleFiling.ok === true);
+        await append({
+          id: laterProvisional,
+          role: "assistant",
+          content: "settled reply",
+          createdAt: stamp(8),
+          status: "complete",
+        });
+        const legacy = checkpoint("e2e-legacy", third);
+        const legacyFiling = await host.call("session.appendCompaction", {
+          sessionId,
+          compaction: legacy,
+        });
+        check("legacy record without a source accepted", legacyFiling.ok === true);
+        const beforeRestart = await readSource();
+        check(
+          "stale proven record omitted",
+          !beforeRestart.compactions.some((record) => record.id === provenStale.id),
+        );
+        check(
+          "stale proven record is not in force",
+          beforeRestart.source?.baseCheckpointId === legacy.id,
+        );
+        const legacyRecord = beforeRestart.compactions.find(
+          (record) => record.id === legacy.id,
+        );
+        check(
+          "legacy record stays readable unverified",
+          legacyRecord !== undefined && legacyRecord.source === undefined,
+        );
+
+        // 7. Restart: the reads must still agree with the line on disk.
+        await host.dispose();
+        host = null;
+        reopened = new Host(hostBin, checkpointDataDir);
+        await reopened.call("app.handshake", {
+          protocolVersion: PROTOCOL_VERSION,
+        });
+        const full = await reopened.call("session.get", { id: sessionId });
+        const bounded = await reopened.call("session.get", {
+          id: sessionId,
+          messageLimit: 2,
+        });
+        const afterRestart = await reopened.call(
+          "session.getCompactionSource",
+          { sessionId },
+        );
+        const logicalIds = [
+          first,
+          provisional,
+          second,
+          laterProvisional,
+          third,
+        ].join(",");
+        const chainIds = (detail) =>
+          JSON.stringify((detail.compactions ?? []).map((record) => record.id));
+        check(
+          "settled rows survive the restart",
+          full.session.messages.find((message) => message.id === laterProvisional)
+            ?.content === "settled reply",
+        );
+        check(
+          "restored logical transcript is whole",
+          messageIds(full.session.messages) === logicalIds,
+        );
+        check(
+          "stale proven record is not the restored context",
+          full.session.compaction?.id === legacy.id,
+        );
+        check(
+          "stale proven record is not drawn",
+          !full.session.compactions.some((record) => record.id === provenStale.id),
+        );
+        check(
+          "a window carries the whole still-valid chain",
+          chainIds(bounded.session) === chainIds(full.session),
+        );
+        check(
+          "the source read agrees with the session read",
+          JSON.stringify(afterRestart.compactions.map((record) => record.id)) ===
+            chainIds(full.session) &&
+            messageIds(afterRestart.messages) === logicalIds,
+        );
+        check(
+          "the source read ends on the durable tail",
+          afterRestart.source?.throughMessageId === third,
+        );
+        check(
+          "the source read names the checkpoint in force",
+          afterRestart.source?.baseCheckpointId === legacy.id,
+        );
+
+        // 8. A session holding no durable row has no boundary to offer, and a
+        //    missing session is NOT_FOUND rather than an empty snapshot.
+        const empty = await reopened.call("session.create", {
+          title: "E2E empty",
+          mode: "agent",
+        });
+        const emptySnapshot = await reopened.call(
+          "session.getCompactionSource",
+          { sessionId: empty.session.id },
+        );
+        check(
+          "no durable row, no source",
+          emptySnapshot.source === null &&
+            emptySnapshot.messages.length === 0 &&
+            emptySnapshot.compactions.length === 0,
+        );
+        const missing = await refuse(() =>
+          reopened.call("session.getCompactionSource", {
+            sessionId: randomUUID(),
+          }),
+        );
+        check(
+          "unknown session is NOT_FOUND",
+          missing.code === 1007 && missing.errorCode === "NOT_FOUND",
+        );
+
+        const failed = failedChecks();
+        record(
+          "E2E-COMPACTION-proven-checkpoint-write",
+          failed.length === 0,
+          failed.length === 0
+            ? `${Object.keys(checks).length} checks`
+            : `failed: ${failed.join("; ")}`,
+        );
+      } catch (error) {
+        const failed = failedChecks();
+        record(
+          "E2E-COMPACTION-proven-checkpoint-write",
+          false,
+          `aborted: ${error?.message ?? error}${
+            failed.length ? ` (failed first: ${failed.join("; ")})` : ""
+          }`,
+        );
+      } finally {
+        await host?.dispose();
+        await reopened?.dispose();
+        rmSync(checkpointDataDir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 100,
+        });
+      }
+    }
+
     // agent-runtime unit-ish import check
     try {
       await import(pathToFileURL(join(root, "packages/agent-runtime/dist/index.js")).href);
