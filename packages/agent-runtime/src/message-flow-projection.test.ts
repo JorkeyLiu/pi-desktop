@@ -168,7 +168,7 @@ describe("projectMessageFlow", () => {
     expect(JSON.stringify(messages)).not.toContain("internal");
   });
 
-  it("keeps the asktool Q&A pair and omits every other receipt", () => {
+  it("keeps the successful asktool and Skill pairs and omits every other receipt", () => {
     const source = [
       user("which colour"),
       assistant([call("ask-1", "asktool", { question: "red or blue?" })], "toolUse"),
@@ -193,20 +193,95 @@ describe("projectMessageFlow", () => {
       "assistant",
       "toolResult",
       "assistant",
+      "toolResult",
+      "assistant",
     ]);
     expect(toolCallsOf(messages[1]!)).toEqual(["ask-1"]);
     expect((messages[1] as { stopReason?: string }).stopReason).toBe("toolUse");
     expect(textsOf(messages[2]!)).toBe("blue, please");
-    expect(textsOf(messages[3]!)).toBe("blue it is");
+    // A successful Skill load is instruction, not execution noise: its real
+    // call and its document stay a pair, exactly as in task flow.
+    expect(toolCallsOf(messages[3]!)).toEqual(["skill-1"]);
+    expect(textsOf(messages[4]!)).toBe("loaded skill body");
+    expect(textsOf(messages[5]!)).toBe("blue it is");
     const serialized = JSON.stringify(messages);
-    for (const omitted of ["read-1", "todo-1", "skill-1", "task-1", "loaded skill body"]) {
+    for (const omitted of ["read-1", "todo-1", "task-1"]) {
       expect(serialized).not.toContain(omitted);
     }
     expect(stats.askToolCalls).toBe(1);
-    expect(stats.skillCalls).toBe(0);
+    expect(stats.skillCalls).toBe(1);
     expect(stats.toolReceipts).toBe(0);
     expect(stats.delegations).toBe(0);
     expect(stats.todoWrites).toBe(0);
+  });
+
+  it("keeps a successful Skill result's text and drops its image bytes", () => {
+    const source = [
+      user("use the skill"),
+      assistant([call("skill-1", "Skill", { id: "demo" })], "toolUse"),
+      {
+        role: "toolResult",
+        toolCallId: "skill-1",
+        toolName: "Skill",
+        content: [
+          text("skill document"),
+          { type: "image", data: "REVG", mimeType: "image/png" },
+        ],
+        isError: false,
+        timestamp: 3,
+      } as unknown as AgentMessage,
+    ];
+
+    const { messages, stats } = projectMessageFlow(source);
+
+    // The kept pair stays a pair; only the picture leaves the result.
+    expect(messages.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "toolResult",
+    ]);
+    expect((messages[2] as { content: unknown }).content).toEqual([
+      { type: "text", text: "skill document" },
+    ]);
+    expect(JSON.stringify(messages)).not.toContain("REVG");
+    expect(stats.skillCalls).toBe(1);
+  });
+
+  it("never keeps a failed Skill load's body or call", () => {
+    const source = [
+      user("use the skill"),
+      assistant([call("skill-1", "Skill", { id: "demo" })], "toolUse"),
+      toolResult("skill-1", "Skill", {
+        text: "the skill could not be loaded",
+        isError: true,
+      }),
+      assistant([text("I could not load it")]),
+    ];
+
+    const { messages, stats } = projectMessageFlow(source);
+
+    expect(messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+    const serialized = JSON.stringify(messages);
+    expect(serialized).not.toContain("skill-1");
+    expect(serialized).not.toContain("the skill could not be loaded");
+    expect(stats.skillCalls).toBe(0);
+  });
+
+  it("keeps one Skill pair per successful load across repeated rebuilds", () => {
+    const source = [
+      user("use the skill"),
+      assistant([call("skill-1", "Skill", { id: "demo" })], "toolUse"),
+      toolResult("skill-1", "Skill", { text: "skill document" }),
+    ];
+
+    const first = projectMessageFlow(source);
+    const second = projectMessageFlow(source);
+
+    for (const { messages } of [first, second]) {
+      expect(JSON.stringify(messages).split("skill document").length - 1).toBe(1);
+      expect(messages.filter((message) => message.role === "toolResult")).toHaveLength(1);
+    }
+    expect(JSON.stringify(second.messages)).toBe(JSON.stringify(first.messages));
   });
 
   it("never emits a dangling call or an orphan tool result", () => {

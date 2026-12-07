@@ -717,8 +717,10 @@ conversation-only view:
 - reasoning, process chatter (the intermediate status narration a turn emits
   while it works, which is not that turn's reply), historical ordinary tool
   calls and results, hosted-search rounds, delegation instructions and reports,
-  the `TodoWrite` checklist payload, and `Skill` load payloads are omitted
-  rather than folded into receipts;
+  the `TodoWrite` checklist payload are omitted rather than folded into
+  receipts; a successful `Skill` load keeps its complete call/result pair,
+  exactly as in `task_flow`, because a loaded document is instruction rather
+  than execution noise, and a failed or skipped one is omitted;
 - a successful `asktool` question with the answer the user actually gave is kept
   as one complete pair, because the answer is the user's own semantics rather
   than execution noise;
@@ -741,8 +743,9 @@ receipts and earlier reasoning was not retained, those receipts describe
 completed calls and are not calls awaiting action, and messages after the
 notice are the unmodified raw transcript. For `message_flow` it says the
 earlier conversation was rebuilt from the message flow, that assistant answers
-are kept as one reply per turn, and that process chatter, tool receipts,
-checklist and Skill payloads were omitted, with the same raw-transcript rule
+are kept as one reply per turn, and that process chatter, tool receipts, and
+checklist payloads were omitted while a successful Skill pair was kept, with
+the same raw-transcript rule
 after it. It is not a summary, carries no conversation content, and costs no
 provider request —
 it only tells the model how to read the rebuilt range. A second or third

@@ -114,6 +114,11 @@ const PRESERVED_PAIR_SET: ReadonlySet<string> = new Set(
   PRESERVED_PAIR_TOOL_NAMES,
 );
 
+/** Whether a tool's successful call/result pair is preserved verbatim. */
+export function isPreservedPairTool(name: string): boolean {
+  return PRESERVED_PAIR_SET.has(name);
+}
+
 export type ProjectedCall = {
   id: string;
   name: string;

@@ -25,6 +25,7 @@ import {
 } from "./task-flow-projection.js";
 import { COMPACTION_SOURCE_METHOD } from "./compaction-source.js";
 import { compactionSourceResponder } from "./compaction-source-test-fixture.js";
+import { loadedSkillDocumentDigests, skillDocumentDigest } from "./skill-context.js";
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -83,6 +84,20 @@ const history: UiMessage[] = [
     status: "complete",
   },
   {
+    id: "t2",
+    role: "tool",
+    content: "",
+    toolResult: [
+      { type: "text", text: "skill document body" },
+      { type: "image", data: "SKILLIMAGE", mimeType: "image/png" },
+    ],
+    toolCallId: "skill-1",
+    toolName: "Skill",
+    toolArgs: { id: "demo" },
+    createdAt: "2026-07-28T00:00:02Z",
+    status: "complete",
+  },
+  {
     id: "a2",
     role: "assistant",
     content: "There are two files.",
@@ -94,6 +109,8 @@ const history: UiMessage[] = [
 function createRuntime(
   overrides: {
     history?: UiMessage[];
+    compaction?: ContextCompactionRecord;
+    compactions?: ContextCompactionRecord[];
     host?: { call: ReturnType<typeof vi.fn> };
   } = {},
 ) {
@@ -101,7 +118,9 @@ function createRuntime(
   // host has to answer that read with the same rows it handed the runtime.
   const durable = compactionSourceResponder({
     messages: overrides.history ?? history,
-    compactions: [],
+    compactions:
+      overrides.compactions ??
+      (overrides.compaction ? [overrides.compaction] : []),
   });
   const call = overrides.host
     ? vi.fn(async (method: string, payload: Record<string, unknown>) =>
@@ -123,6 +142,8 @@ function createRuntime(
     commandShell,
     thinkingLevel: "medium" as SessionThinkingLevel,
     history: overrides.history ?? history,
+    compaction: overrides.compaction,
+    compactions: overrides.compactions,
     projectPath: undefined,
     workspaceRoot: undefined,
     scratchDir: undefined,
@@ -193,22 +214,26 @@ describe("context rebuild mode", () => {
     expect(mark.taskFlow).toMatchObject({
       version: 1,
       preservedUsers: 1,
-      preservedAssistants: 1,
+      preservedAssistants: 2,
       toolReceipts: 0,
       delegations: 0,
-      skillCalls: 0,
+      skillCalls: 1,
       todoWrites: 0,
       hostedSearchReceipts: 0,
     });
 
     const tail = JSON.stringify(checkpoint.retainedTail);
-    // The conversation survives; the work that produced it does not.
+    // The conversation and a successful Skill document survive; the work that produced them does not.
     expect(tail).toContain("list the files");
     expect(tail).toContain("There are two files.");
     expect(tail).not.toContain("Let me check the workspace first.");
     expect(tail).not.toContain("file-a");
     expect(tail).not.toContain("call-1");
     expect(tail).not.toContain("[historical tool record]");
+    // A successful Skill load is kept as a real pair, minus its image bytes:
+    // the loaded digest still derives from the rebuilt context.
+    expect(tail).toContain("skill document body");
+    expect(tail).not.toContain("SKILLIMAGE");
     expect(noticeCount(checkpoint.retainedTail as AgentMessage[], MESSAGE_FLOW_BOUNDARY_NOTICE)).toBe(
       1,
     );
@@ -370,6 +395,65 @@ describe("context rebuild mode", () => {
     });
     expect((checkpoint.details as { taskFlow: { preservedAssistants: number } }).taskFlow.preservedAssistants).toBe(2);
     await runtime.dispose();
+  });
+
+  it("keeps one Skill pair when a message-flow rebuild runs twice", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+    try {
+      expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);
+      expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);
+
+      const checkpoints = appendedCheckpoints(host);
+      expect(checkpoints).toHaveLength(2);
+      for (const checkpoint of checkpoints) {
+        const tail = JSON.stringify(checkpoint.retainedTail);
+        expect(tail.split("skill document body").length - 1).toBe(1);
+        expect(tail).not.toContain("SKILLIMAGE");
+        expect(
+          (checkpoint.details as { taskFlow: { skillCalls: number } }).taskFlow
+            .skillCalls,
+        ).toBe(1);
+      }
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("replays a kept Skill body from a reopened checkpoint and still detects the loaded digest", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+    let checkpoint: ContextCompactionRecord;
+    try {
+      expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);
+      checkpoint = appendedCheckpoints(host)[0]!;
+    } finally {
+      await runtime.dispose();
+    }
+
+    const reopened = createRuntime({
+      history,
+      compaction: checkpoint,
+      compactions: [checkpoint],
+    });
+    try {
+      const rows = (reopened as any).liveSessionContext()
+        .messages as AgentMessage[];
+      const serialized = JSON.stringify(rows);
+      // The reopened context is the persisted projection, not the raw history.
+      expect(serialized).toContain("skill document body");
+      expect(serialized).not.toContain("SKILLIMAGE");
+      expect(serialized).not.toContain("file-a");
+      // The retained body is exactly what the loaded-skill rule derives
+      // suppression from, so skill dedup keeps working after a reopen.
+      expect(
+        loadedSkillDocumentDigests(rows).has(
+          skillDocumentDigest("skill document body"),
+        ),
+      ).toBe(true);
+    } finally {
+      await reopened.dispose();
+    }
   });
 });
 

@@ -17,10 +17,11 @@
 //      `details.rebuildMode` is `message_flow`, no model request.
 //   3. The next provider request carries what was said and drops what was
 //      done: every original user turn verbatim, the turn's selected final
-//      reply, and the real `asktool` question/answer pair; the progress note,
-//      the ordinary tool result body, the generic historical receipts, the
-//      skill document, the checklist payload and the delegation record are
-//      all absent, and the message-flow boundary notice appears exactly once.
+//      reply, a successful `Skill` call, and the real `asktool` question/answer
+//      pair; the progress note, the ordinary tool result body, the generic
+//      historical receipts, the skill result's image bytes, the checklist
+//      payload and the delegation record are all absent, and the message-flow
+//      boundary notice appears exactly once.
 //   4. The transcript draws exactly one rebuild marker for the line in force,
 //      naming the installed mode and the checkpoint's own savings percent;
 //      the panel reports the checkpoint's after-tokens estimate.
@@ -111,6 +112,7 @@ const STALE_TODO = "STALE-TODO must not survive the rebuild";
 const COMMITTED_TODO = "Wire the rebuild channel";
 const TODO_PENDING = "Verify repeated markers";
 const SKILL_BODY = "SKILL-BODY-MARKER: deterministic rebuild instructions.";
+const SKILL_IMAGE = "SKILL-IMAGE-BASE64";
 const ASKTOOL_ANSWER = "ASKTOOL-ANSWER-MARKER: main";
 const DELEGATION_ID = "mf-delegation-1";
 /** The raw Task argument: the delegation brief the projection must not replay. */
@@ -178,7 +180,7 @@ const fixtureRows = [
   // Progress, not a reply: the tool rows below keep this turn working, so the
   // transcript's own rule classifies this text as process and drops it.
   row("mf-assistant-progress", "assistant", PROGRESS_TEXT, { createdAt: new Date(1_760_000_002_000).toISOString() }),
-  toolRow("mf-row-skill", "Skill", calls.skill, { name: "messageflow-demo" }, { content: [{ type: "text", text: SKILL_BODY }] }),
+  toolRow("mf-row-skill", "Skill", calls.skill, { name: "messageflow-demo" }, { content: [{ type: "text", text: SKILL_BODY }, { type: "image", data: SKILL_IMAGE, mimeType: "image/png" }] }),
   toolRow(
     "mf-row-ask",
     "asktool",
@@ -236,6 +238,7 @@ function assertTaskFlowProjection(payload, label) {
   assert.ok(!text.includes(STALE_TODO), `${label}: the superseded checklist write does not survive`);
   assert.ok(toolCallIds(payload).includes(calls.skill), `${label}: the Skill call stays an executable pair`);
   assert.ok(text.includes(SKILL_BODY), `${label}: the loaded skill document survives verbatim`);
+  assert.ok(!text.includes(SKILL_IMAGE), `${label}: the loaded skill's image bytes are dropped`);
   assert.ok(toolCallIds(payload).includes(calls.ask), `${label}: the asktool call stays an executable pair`);
   assert.ok(text.includes(ASKTOOL_ANSWER), `${label}: the real asktool answer survives verbatim`);
   assert.ok(text.includes(DELEGATION_RECEIPT), `${label}: the delegation becomes a historical record`);
@@ -255,7 +258,9 @@ function assertMessageFlowProjection(payload, label) {
   assert.ok(!text.includes(PROGRESS_TEXT), `${label}: the progress note is dropped as process`);
   assert.ok(!text.includes(ORDINARY_RESULT), `${label}: the raw tool result body is dropped`);
   assertNoHistoricalReceipts(text, label);
-  assert.ok(!text.includes(SKILL_BODY), `${label}: the loaded skill document is dropped`);
+  assert.ok(toolCallIds(payload).includes(calls.skill), `${label}: the successful Skill call stays a real executable pair`);
+  assert.ok(text.includes(SKILL_BODY), `${label}: the successful Skill document survives verbatim`);
+  assert.ok(!text.includes(SKILL_IMAGE), `${label}: the Skill result's image bytes are dropped`);
   assert.ok(!text.includes(COMMITTED_TODO), `${label}: the checklist payload is dropped`);
   assert.ok(!text.includes(TODO_PENDING), `${label}: the checklist pending item is dropped`);
   assert.ok(!text.includes(STALE_TODO), `${label}: no checklist write survives`);
@@ -265,7 +270,7 @@ function assertMessageFlowProjection(payload, label) {
   // inside the conversation body.
   assert.ok(!historyText(payload).includes(DELEGATION_ID), `${label}: the delegation record is dropped from the conversation history`);
   assert.ok(!text.includes(TASK_BRIEF), `${label}: the raw delegation brief is dropped`);
-  for (const id of [calls.ordinary, calls.todo, calls.staleTodo, calls.skill, calls.task]) {
+  for (const id of [calls.ordinary, calls.todo, calls.staleTodo, calls.task]) {
     assert.ok(!toolCallIds(payload).includes(id), `${label}: no raw ${id} call survives`);
   }
   assert.ok(toolCallIds(payload).includes(calls.ask), `${label}: the asktool question stays a real executable pair`);
@@ -481,6 +486,11 @@ async function main() {
       messageDetail.compaction?.details?.rebuildMode,
       MESSAGE_FLOW,
       "the checkpoint records details.rebuildMode = message_flow",
+    );
+    assert.equal(
+      messageDetail.compaction?.details?.taskFlow?.skillCalls,
+      1,
+      "the checkpoint counts exactly one preserved Skill call",
     );
     assert.equal(requests.length, requestsBeforeMessage, "the message-flow rebuild issued no model request");
     assert.notEqual(messageRebuild.mark.id, defaultRebuild.mark.id, "the second rebuild installed a new checkpoint");

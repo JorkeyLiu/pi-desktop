@@ -50,7 +50,8 @@ builtin command contracts.
   view — every original user text, one reply per assistant turn including an
   error or partial answer, the `asktool` question/answer pair, and the system
   journal frame, with reasoning, process chatter, tool and delegation receipts,
-  and checklist / Skill payloads omitted (runtime §5.1a, **D678**). Both modes
+  and checklist payloads omitted while a successful `Skill` pair is kept
+  (runtime §5.1a, **D678**). Both modes
   stamp `strategy: "task_flow"` and record the projection in
   `details.rebuildMode` and the mark's `rebuildMode`; a legacy record without it
   reads as `task_flow`. `/rebuild` always requests the default and gains no
@@ -120,8 +121,10 @@ type CommandExecutionResult =
    each assistant turn into one reply message that carries that turn's answer
    text, including recorded error and partial text, while omitting reasoning
    and process chatter, historical generic tool and delegation receipts,
-   `TodoWrite` payloads, and `Skill` payloads; the successful `asktool`
-   question/answer pair remains as a user-semantic exception, and image
+   `TodoWrite` payloads; a successful `Skill` load keeps its complete
+   call/result pair without original image bytes (a failed or skipped one is
+   omitted), the successful `asktool` question/answer pair remains as a
+   user-semantic exception, and image
    content keeps only the recorded `@path` reference. `/rebuild` without a
    `mode` argument requests `task_flow` and exposes no new slash argument.
    Switching mode reprojects the raw baseline (the latest actual compaction

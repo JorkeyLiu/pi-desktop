@@ -16,8 +16,9 @@
  *   failure. Text followed by more work was progress, and progress is
  *   dropped; so are thinking, hosted-search payloads, and every ordinary tool
  *   or delegation receipt.
- * - The one pair that is semantic input rather than work is `asktool`: its
- *   real question and the real answer the user gave are kept together. A call
+ * - The pairs that are semantic input rather than work are a successful
+ *   `Skill` load and a successful `asktool` question: the loaded document, the
+ *   real question, and the real answer the user gave are kept together. A call
  *   is never kept without its result, and a result is never kept without its
  *   call, so the prefix stays provider-valid.
  *
@@ -44,12 +45,13 @@ import {
 } from "@pi-desktop/shared";
 import { isRecord } from "./agent-messages.js";
 import {
-  ASKTOOL_TOOL_NAME,
   contentBlocks,
+  isPreservedPairTool,
   keptTextBlock,
   projectedCall,
   projectedToolResult,
   projectedUserContent,
+  SKILL_TOOL_NAME,
   type ProjectedCall,
 } from "./task-flow-projection.js";
 
@@ -237,9 +239,9 @@ export function projectMessageFlow(
       if (message.role !== "assistant") continue;
       for (const block of contentBlocks(message)) {
         const call = projectedCall(block);
-        if (!call || call.name !== ASKTOOL_TOOL_NAME) continue;
+        if (!call || !isPreservedPairTool(call.name)) continue;
         const result = results.get(call.id);
-        // A skipped or failed question never becomes an invented answer, and
+        // A failed or skipped preserved call never becomes instruction, and
         // an unanswered one is an outstanding call, not history.
         if (!result || result.isError) continue;
         const calls = pairCalls.get(index);
@@ -302,8 +304,11 @@ export function projectMessageFlow(
         name: call.name,
         arguments: call.arguments,
       }))];
-      for (const call of calls) pairResultIds.add(call.id);
-      stats.askToolCalls += calls.length;
+      for (const call of calls) {
+        pairResultIds.add(call.id);
+        if (call.name === SKILL_TOOL_NAME) stats.skillCalls += 1;
+        else stats.askToolCalls += 1;
+      }
       messages.push(
         projectedReply(message, content, calls.length > 0 ? "toolUse" : "stop"),
       );

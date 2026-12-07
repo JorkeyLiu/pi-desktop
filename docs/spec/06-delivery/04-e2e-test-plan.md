@@ -21867,8 +21867,11 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   that names the message-flow projection, then the projection: every original
   user text verbatim, one reply message per assistant turn carrying that turn's
   answer text including the recorded error and partial text, and no reasoning,
-  process narration, historical generic tool or delegation receipt, `TodoWrite`
-  payload, or `Skill` payload. The successful `asktool` question and answer stay
+  answer text including the recorded error and partial text, no reasoning or
+  process narration, no historical generic tool or delegation receipt or
+  `TodoWrite` payload, and a successful `Skill` load kept as its complete
+  call/result pair without original image bytes (a failed or skipped one is
+  omitted). The successful `asktool` question and answer stay
   as their complete pair, the system journal's declaration and tool activation
   survive, no provider-invalid empty message, unmatched tool result, or
   call-without-result appears, and image content is omitted with the `@path`

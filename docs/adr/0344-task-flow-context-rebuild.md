@@ -179,9 +179,12 @@ orphan tool result.
 **What `message_flow` leaves out.** Reasoning, process chatter — the
 intermediate status narration a turn emits while it works, which is not that
 turn's reply — historical ordinary tool calls and results, hosted-search
-rounds, delegation instructions and reports, the `TodoWrite` checklist payload,
-and `Skill` load payloads are dropped rather than folded into receipts. One
-exception is kept as user semantics rather than execution noise: a successful
+rounds, delegation instructions and reports, and the `TodoWrite` checklist
+payload are dropped rather than folded into receipts. A successful `Skill` load
+is an exception kept as instruction rather than execution noise: its complete
+call/result pair stays, with no original image bytes in the result, while a
+failed or skipped one is dropped. Another exception is kept as user semantics:
+a successful
 `asktool` question with the answer the user actually gave. The system journal's
 declarations and tool activation state, and whatever a running turn is currently
 using, stay the runtime's own frame on both modes; the projection neither
@@ -192,7 +195,8 @@ and the runtime keeps its own live resources.
 which projection built the earlier range. For `task_flow` it keeps its current
 text; for `message_flow` it says the earlier conversation was rebuilt from the
 message flow, that assistant answers are kept as one reply per turn, and that
-process chatter, tool receipts, checklist and Skill payloads were omitted. It
+process chatter, tool receipts, and checklist payloads were omitted while a
+successful Skill pair was kept. It
 is still one literal at the end of the replayed tail, still carries no
 conversation content, and adds no detail key.
 
