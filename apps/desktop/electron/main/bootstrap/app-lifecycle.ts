@@ -13,6 +13,8 @@ import {
   migrateKeybindingOverrides,
   type AppMenuCommand,
   type CloseBehavior,
+  type CloseShortcutDetails,
+  type CloseShortcutSource,
   type KeybindingOverrides,
   type NativeMenuAction,
 } from "@pi-desktop/shared";
@@ -340,6 +342,7 @@ export function createApplicationLifecycle({
       askCloseBehavior,
       applyCloseBehavior,
       createTray,
+      handleCloseShortcut,
       browserHost,
       pluginViews,
       logger,
@@ -462,6 +465,51 @@ export function createApplicationLifecycle({
       fullScreen: !target.isDestroyed() && isWindowFullScreen(target),
     };
   }
+
+  /**
+   * Route the macOS close chord by the surface that reported it. The
+   * shell renderer makes the tab-vs-window decision (it owns DOM focus
+   * and the tab store); the main process names the surface plus the
+   * guest's own tab identity. When no shell listener can receive the
+   * command — before boot, before the menu-ready gate opens, or the
+   * send itself fails — the chord must not be silently swallowed, so it
+   * falls back to closing the window directly.
+   */
+  function handleCloseShortcut(
+    source: CloseShortcutSource,
+    details?: CloseShortcutDetails,
+  ): boolean {
+    if (process.platform !== "darwin") return false;
+    const window = state.mainWindow;
+    if (!window || window.isDestroyed()) return false;
+    const gate = state.menuRendererReadyGate;
+    const rendererReady =
+      appState.applicationBooted &&
+      gate?.window === window &&
+      gate.ready &&
+      !window.webContents.isDestroyed();
+    if (!rendererReady) {
+      window.close();
+      return true;
+    }
+    try {
+      sendToRenderer(IPC.event.menuCommand, {
+        command: "closeActiveTabOrWindow",
+        source,
+        focusedTabId: details?.focusedTabId ?? null,
+        focusedPageId: details?.focusedPageId ?? null,
+        guestResource: details?.guestResource ?? null,
+      });
+    } catch {
+      window.close();
+    }
+    return true;
+  }
+
+  browserHost.onCloseShortcut = (source, details) =>
+    handleCloseShortcut(source, details);
+  pluginViews.onCloseShortcut = (source, details) =>
+    handleCloseShortcut(source, details);
 
   function dispatchNativeMenuAction(action: NativeMenuAction) {
     void executeNativeMenuAction(action);
@@ -687,6 +735,7 @@ export function createApplicationLifecycle({
     dispatchApplicationMenuCommand,
     executeNativeMenuAction,
     dispatchNativeMenuAction,
+    handleCloseShortcut,
     applyDeveloperMode,
     applyPreventScreenSleep,
     applyKeepAwakeWhileRunning,

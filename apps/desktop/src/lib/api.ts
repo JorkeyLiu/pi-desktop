@@ -112,6 +112,8 @@ import type {
   SubagentDefinition,
   WorkspaceDiff,
   AppMenuCommand,
+  CloseShortcutDetails,
+  CloseShortcutSource,
   AppNotification,
   NativeMenuAction,
   NotificationListResult,
@@ -161,6 +163,7 @@ import type {
 } from "@pi-desktop/shared";
 import {
   defaultCommandShellForPlatform,
+  CLOSE_SHORTCUT_SOURCES,
   IPC,
   isCommandShellId,
   normalizeLargePasteThreshold,
@@ -1755,11 +1758,36 @@ export const api = {
       ),
     );
   },
-  onMenuCommand: (listener: (command: AppMenuCommand) => void) => {
+  onMenuCommand: (
+    listener: (
+      command: AppMenuCommand,
+      source?: CloseShortcutSource,
+      details?: CloseShortcutDetails,
+    ) => void,
+  ) => {
     if (!window.piDesktop?.on) return () => undefined;
-    return window.piDesktop.on(IPC.event.menuCommand, (payload) =>
-      listener((payload as { command: AppMenuCommand }).command),
-    );
+    return window.piDesktop.on(IPC.event.menuCommand, (payload) => {
+      const parsed = payload as {
+        command: AppMenuCommand;
+        source?: CloseShortcutSource;
+        focusedTabId?: string | null;
+        focusedPageId?: string | null;
+        guestResource?: string | null;
+      };
+      const source = CLOSE_SHORTCUT_SOURCES.includes(
+        parsed.source as CloseShortcutSource,
+      )
+        ? parsed.source
+        : undefined;
+      listener(parsed.command, source, {
+        focusedTabId:
+          typeof parsed.focusedTabId === "string" ? parsed.focusedTabId : null,
+        focusedPageId:
+          typeof parsed.focusedPageId === "string" ? parsed.focusedPageId : null,
+        guestResource:
+          typeof parsed.guestResource === "string" ? parsed.guestResource : null,
+      });
+    });
   },
   onBrowserState: (listener: (state: BrowserState) => void) => {
     if (!window.piDesktop?.on) return () => undefined;

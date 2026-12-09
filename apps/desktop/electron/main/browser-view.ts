@@ -12,6 +12,7 @@ import { dirname, isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { BrowserState } from "@pi-desktop/shared";
 import { isAllowedHttpUrl, parseAllowedExternalUrl } from "./safe-open-external";
+import { isMacCloseShortcut } from "@pi-desktop/shared";
 
 /**
  * Work panel embedded preview browser (D100, ADR 0019).
@@ -197,6 +198,9 @@ export class BrowserPane {
    * page's automatic mute is applied before the replacement document loads.
    */
   private audioMuted = false;
+
+  /** Fired when the macOS close chord arrives while this guest holds focus. */
+  onCloseShortcut?: () => void;
 
   private readonly onOpenUrl?: (url: string) => void;
   private readonly onAudio?: (audible: boolean) => void;
@@ -789,6 +793,11 @@ export class BrowserPane {
     // keeps the browser's own default; no false call is issued.
     if (this.audioMuted) wc.setAudioMuted(true);
     wc.on("audio-state-changed", (event) => this.onAudio?.(event.audible));
+    wc.on("before-input-event", (event, input) => {
+      if (!isMacCloseShortcut(input, process.platform)) return;
+      event.preventDefault();
+      this.onCloseShortcut?.();
+    });
     wc.setWindowOpenHandler(({ url }) => {
       const allowed = parseAllowedExternalUrl(url);
       if (allowed) {

@@ -14,9 +14,25 @@ export const APP_MENU_COMMANDS = [
   "openHelp",
   "openLogs",
   "checkForUpdates",
+  "closeActiveTabOrWindow",
 ] as const;
 
 export type AppMenuCommand = (typeof APP_MENU_COMMANDS)[number];
+
+/**
+ * Which surface held keyboard focus when the macOS close chord arrived.
+ * `renderer` is the app shell document; `browserGuest`/`pluginGuest` are the
+ * native work-panel views while visible and active; `otherGuest` is any
+ * other native guest focus, which keeps the plain close-window meaning.
+ */
+export const CLOSE_SHORTCUT_SOURCES = [
+  "renderer",
+  "browserGuest",
+  "pluginGuest",
+  "otherGuest",
+] as const;
+
+export type CloseShortcutSource = (typeof CLOSE_SHORTCUT_SOURCES)[number];
 
 export const NATIVE_MENU_ACTIONS = [
   "undo",

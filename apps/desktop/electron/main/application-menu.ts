@@ -130,14 +130,24 @@ export function buildApplicationMenuTemplate({
           accelerator: accelerator("toggleWindow"),
           click: () => dispatchNative("toggleMainWindow"),
         },
-        // macOS reserves `Mod+W` for closing the focused window. The native
-        // role keeps that system chord on the normal window close lifecycle;
-        // it is not a configurable shortcut, so it must not revive a close
-        // command id or be folded into the window toggle above.
+        // macOS `Cmd+W` is routed per focused surface instead of by this
+        // menu: a menu accelerator (including the native close role's
+        // default) is consumed by the menu system before any web contents
+        // sees the key, so the native work-panel guests could never report
+        // it. Each surface watches its own before-input-event (see
+        // close-shortcut.ts in shared) and the shell closes the active
+        // work-panel tab from there, falling back to closing the window.
+        // This plain item keeps the mouse path: clicking it always closes
+        // the window through the normal close lifecycle. It carries no
+        // accelerator, is not a configurable shortcut, and must not be
+        // folded into the window toggle above.
         ...(isMac
           ? ([
               { type: "separator" },
-              { role: "close" },
+              {
+                label: labels.menu.closeMainWindow,
+                click: () => dispatchNative("close"),
+              },
             ] satisfies MenuItemConstructorOptions[])
           : []),
       ],

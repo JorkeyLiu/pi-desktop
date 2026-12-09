@@ -1,5 +1,5 @@
 import type { BrowserWindow, WebContents } from "electron";
-import type { BrowserPageInfo, BrowserPagesSnapshot, BrowserState } from "@pi-desktop/shared";
+import { guestCloseSource, type BrowserPageInfo, type BrowserPagesSnapshot, type BrowserState, type CloseShortcutDetails, type CloseShortcutSource } from "@pi-desktop/shared";
 import type { BrowserPane } from "./browser-view";
 import { BrowserCdp } from "./browser-cdp";
 import { writeFileSync, mkdirSync } from "node:fs";
@@ -166,6 +166,9 @@ export class BrowserHost {
   private readonly revealWaiters = new Set<BrowserRevealWaiter>();
   private active: BrowserPage | null = null;
   private window: BrowserWindow | null = null;
+
+  /** Fired when the macOS close chord arrives in a browser guest. */
+  onCloseShortcut?: (source: CloseShortcutSource, details?: CloseShortcutDetails) => void;
   private chrome: ChromeSurface | null = null;
   private hole: BrowserRect | null = null;
   private holePluginId: string | null = null;
@@ -383,6 +386,18 @@ export class BrowserHost {
           this.emitPages();
         },
       ),
+    };
+    page.pane.onCloseShortcut = () => {
+      if (this.pages.get(key) !== page) return;
+      const visibleActive =
+        this.active === page && page.started && this.guestBounds() !== null;
+      const source = guestCloseSource("browserGuest", visibleActive);
+      this.onCloseShortcut?.(
+        source,
+        source === "browserGuest"
+          ? { focusedTabId: page.tabId, focusedPageId: page.key }
+          : undefined,
+      );
     };
     page.pane.setWindow(this.window);
     this.pages.set(key, page);

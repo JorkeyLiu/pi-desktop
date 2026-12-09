@@ -164,6 +164,7 @@ export const zhCN = {
     openProject: "打开项目…",
     settings: "设置…",
     toggleWindow: "呼出 / 隐藏窗口",
+    closeMainWindow: "关闭窗口",
     refreshMarket: "刷新插件市场",
     search: "搜索…",
     toggleSidebar: "侧边栏",

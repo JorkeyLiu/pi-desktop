@@ -8220,8 +8220,12 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   remains disabled. 8) Restore Search individually and confirm its default
   returns; choose Restore defaults and confirm all rows return to defaults. 9) On
   macOS inspect the corresponding native application-menu accelerator after
-  each save/reset, and confirm File → Close Window exists with its native Cmd+W
-  accelerator (close-role E2E; physical Cmd+W injection is NOT RUN). 10) On Windows disable the
+  each save/reset, and confirm File → Close Window exists as a plain item with
+  no Cmd+W accelerator (Cmd+W is routed per surface by before-input-event:
+  panel/browser/plugin-guest focus closes the matching active tab — closing
+  the last tab leaves the panel open and empty — anything else closes the
+  window; close-role E2E + close-shortcut unit test; physical Cmd+W injection
+  is NOT RUN). 10) On Windows disable the
   plugin launcher and confirm its
   old global binding, focused fallback, and Alt+Space host fallback are all
   inactive. 11) Press and release Ctrl/Command alone, confirm an IME candidate,
@@ -8264,9 +8268,13 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   window hides to the tray, anything else shows and focuses — it never enters
   the close path, so it raises no close-behaviour prompt and never quits; it is
   globally registered and deliberately avoids `Cmd/Ctrl + W`; on macOS
-  that chord belongs to the native Close Window menu role, which closes the
-  focused window through the normal close lifecycle without quitting the app,
-  and Windows/Linux keep their operating-system close entry (`Alt + F4`); the
+  that chord is routed per surface by `before-input-event` (no menu
+  accelerator or close role): panel or active browser/plugin guest focus
+  closes the matching active tab — the last tab leaves the panel open and
+  empty — and anything else closes the focused window through the normal
+  close lifecycle without quitting the app; a stale guest identity falls
+  back to closing the window; Windows/Linux keep their operating-system
+  close entry (`Alt + F4`); the
   retired `Cmd/Ctrl + Shift + W`
   chord registers nothing, and a stored `closeWindow`/`summonWindow` override
   folds into the toggle (D438, D439). A Windows/Linux `Ctrl+...` spelling
@@ -8280,9 +8288,12 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: Shortcut unit-covered (`keyboard-shortcuts.test.ts`,
   `settings-keyboard-shortcuts.test.mjs`, `window-menu.test.mjs`,
   `window-toggle-shortcut.test.mjs`, `application-menu.test.mjs`,
-  `shortcut-dispatch.test.mjs`, `shortcut-wiring.test.mjs`);
-  `test:e2e:close-role` proves the macOS native close role in isolated Electron
-  (physical Cmd+W injection is NOT RUN: it needs OS accessibility permission),
+  `shortcut-dispatch.test.mjs`, `shortcut-wiring.test.mjs`,
+  `close-shortcut.test.mjs`);
+  `test:e2e:close-role` proves the per-surface Cmd+W routing in isolated
+  Electron against the real shared decision and production menu builder
+  (synthetic Cmd+W input events; physical Cmd+W injection is NOT RUN: it
+  needs OS accessibility permission),
   and `test:e2e:boot` verifies the main-window Ctrl+R input is consumed. The
   full rendered settings journey remains Draft.
 
