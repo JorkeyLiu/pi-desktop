@@ -3242,9 +3242,11 @@ the card and its live activity never create horizontal overflow.
 
 The card is not a disclosure. It has no caret, no extended body and no
 `aria-expanded`: what it opens is the child's own transcript, and the brief, the
-report and the child's rows live there. The card is one button — the whole tile
-opens that transcript — and it carries no stop control: a running child is
-cancelled by the parent model's `TaskStop`, never by a card action.
+report and the child's rows live there. The card tile itself is one button —
+the whole tile opens that transcript — and a running child's card carries the
+compact emergency stop as a sibling of that button (never nested inside it):
+stopping that one child is the user's direct action, while the parent model's
+`TaskStop` remains the model-owned cancellation path. There is no stop-all.
 
 An accepted steering message creates a new visual reply without ending the
 parent runtime turn. Earlier delegation cards in that running turn keep their
@@ -3597,10 +3599,18 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
 - Outcome prefers the structured `Task` result (`completed`, `truncated`,
   `aborted`, `stopped`, `failed`) and falls back to transport state (`running`,
   `error`, `denied`, `success`).
-- Cancellation is model-owned: a running child is stopped by the parent model's
-  `TaskStop`, never by a Desktop control. No card, dock row, tab footer, or
-  group header offers a per-child or session-wide stop (§11.3a); existing
-  output remains readable, including partial output from stopped delegates.
+- Cancellation is model-owned, with one emergency exception: a running
+  child's task card (non-compact sibling), transcript-tab footer (compact,
+  at the right end in the former composer stop slot, chain-latest id), and
+  dock row (compact sibling) each offer a stop handle
+  (`chat.stopSubagentNamed`) that stops exactly that child through
+  `agentStopSubagents`, so a runaway child can be contained without waiting
+  for the parent model. The handle renders only while that child is running
+  in a local session — never for a settled or still-creating child, a remote
+  session, or a native-Pi session — and there is no session-wide stop-all
+  and no group-header stop (§11.3a). Sending text to a child and resuming a settled one stay
+  model-owned (`TaskSteer` / `Task(resume)`); existing output remains
+  readable, including partial output from stopped delegates.
 - A card that appears while the turn is active is visible because its group is
   open; reloaded history keeps the same automatic defaults as any other group. The
   card is not a disclosure, so it has no expansion to restore, and later lifecycle
@@ -3963,8 +3973,9 @@ reasoning-level control.
   is per session and in renderer memory only — it survives live updates and a
   switch back to that session, and it is never persisted to the host.
 - The disclosure owns the dock's whole header and the header carries no
-  session-wide stop: child cancellation is the parent model's `TaskStop`, and
-  the dock offers no stop control at all.
+  session-wide stop (there is no stop-all anywhere): each running child's own
+  row carries that child's compact emergency stop as a sibling of its open
+  action, and the parent model's `TaskStop` remains the model-owned path.
 - The header is its own surface. The expanded rows begin below a deliberate gap,
   so the header's hover fill never touches the first row's tile and their hover
   states always read as two blocks; the list keeps the same inset at its sides
@@ -3976,8 +3987,9 @@ reasoning-level control.
   running it, the child's own localized label-and-value metrics line — turns,
   tool calls, context occupancy, then cumulative spend, the same figures in the
   same order with the same centred `·` separators the transcript card uses
-  (§9.9) — its status with its live duration. The row offers no stop control:
-  cancellation is the parent model's `TaskStop`.
+  (§9.9) — its status with its live duration. The row carries that child's
+  compact emergency-stop sibling, stopping exactly that one running child;
+  the parent model's `TaskStop` remains the model-owned cancellation path.
   The row holds the same four slots the card holds — turns, tool calls, context
   occupancy, cumulative spend — so a row never changes height or shape as its
   child reports, and the card above for the same child reads the same line. A
@@ -3989,8 +4001,8 @@ reasoning-level control.
   same child states the same one.
 - The row body is itself the open action: the whole row is one native button, so
   a click anywhere on it — or Enter or Space — opens that child's chain tab in
-  the work panel (§9.9). It carries no stop control of its own, so reading that
-  child is the row's only action. Hovering that open action — or reaching it
+  the work panel (§9.9). The stop handle is a sibling of this button, never
+  nested inside it, so stopping the child never opens it (and conversely). Hovering that open action — or reaching it
   with the keyboard — paints the row's own surface across its whole box while
   the button inside stays transparent, so a row never reads as a button nested
   inside a button. Before the Task handle lands there is no delegation id, so

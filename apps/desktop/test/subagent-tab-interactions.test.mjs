@@ -12,7 +12,8 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 
 /*
  * The subagent transcript tab is a read-only view (no user-side send, steer,
- * continue, or stop). A child's conversation is driven by the parent model's
+ * or continue; the sole exception is the running child's compact emergency
+ * stop in the footer). A child's conversation is driven by the parent model's
  * own `Task` / `TaskSteer` / `Task(resume)` / `TaskStop` calls, so the tab
  * ends in a compact model/reasoning footer and renders no input field.
  */
@@ -115,8 +116,9 @@ function seed(store, { messages, running }) {
   });
 }
 
-/** The one footer surface the tab renders: a compact binding, never a field. */
-function assertCompactFooter(html) {
+/** The footer surface the tab renders: a compact binding, never a field.
+ * `stop` expects the running child's compact emergency stop at its right end. */
+function assertCompactFooter(html, { stop = false } = {}) {
   assert.match(html, /data-testid="subagent-panel-footer"/);
   assert.match(html, /class="subagent-transcript-footer"/);
   assert.match(html, /class="subagent-transcript-footer-binding"/);
@@ -126,17 +128,22 @@ function assertCompactFooter(html) {
   assert.match(html, /test-model/);
   assert.match(html, /Reasoning/i);
   assert.match(html, /high/);
-  // No child control: no send button, no stop control, no image strip, no
-  // keyboard activation path.
+  // No send control, no image strip, no keyboard activation path. The stop
+  // control exists only as the running child's compact emergency stop.
   assert.doesNotMatch(html, /class="send-btn"/);
-  assert.doesNotMatch(html, /stop-btn/);
+  if (stop) {
+    assert.match(html, /class="stop-btn"/);
+    assert.match(html, /aria-label="Stop /);
+  } else {
+    assert.doesNotMatch(html, /stop-btn/);
+  }
   assert.doesNotMatch(html, /SubagentStopButton/);
   assert.doesNotMatch(html, /subagent-transcript-attachments$/m);
   assert.doesNotMatch(html, /aria-haspopup/);
   assert.doesNotMatch(html, /composer-model-thinking-chevron/);
 }
 
-test("a running delegation tab renders a compact footer with no child control", async () => {
+test("a running delegation tab renders a compact footer with the emergency stop only", async () => {
   const { vite, render, useAppStore } = await setup();
   try {
     seed(useAppStore, {
@@ -152,7 +159,12 @@ test("a running delegation tab renders a compact footer with no child control", 
     assert.match(html, /Running/);
     assert.match(html, /data-message-id="a1"/);
     assert.match(html, /working on it/);
-    assertCompactFooter(html);
+    assertCompactFooter(html, { stop: true });
+    // The stop sits inside the footer, after the model binding: the former
+    // composer stop slot, with no composer/input/send restored around it.
+    const footerAt = html.indexOf('data-testid="subagent-panel-footer"');
+    const stopAt = html.indexOf('class="stop-btn"', footerAt);
+    assert.ok(footerAt >= 0 && stopAt > footerAt, "stop control is not inside the tab footer");
   } finally { await vite.close(); }
 });
 
@@ -190,6 +202,8 @@ test("a historical user-origin marker still renders as chain history and stays r
     const html = render("d1");
     // The chain's later run is reachable from the same tab.
     assert.match(html, /second run/);
-    assertCompactFooter(html);
+    // The later run is still running, so the footer carries its compact
+    // emergency stop; read-only means no input/send/resume, not no stop.
+    assertCompactFooter(html, { stop: true });
   } finally { await vite.close(); }
 });

@@ -1,4 +1,5 @@
 import { toolResultPayload } from "../../lib/tool-presentation";
+import { SubagentStopButton } from "../../features/chat/transcript/SubagentStopButton";
 import {
   collectDelegationStatuses,
   collectDelegationTimings,
@@ -65,11 +66,14 @@ import { delegateModelId, delegateThinkingLevel } from "../../features/chat/tran
  * parent sent renders as a user row, and the rows the delegate produced under
  * that call render with the main transcript's own message-list language.
  *
- * This view is read-only. A child's conversation is driven by the parent
- * model alone — `Task` starts it, `TaskSteer` queues a follow-up into a
- * running one, `Task(resume)` continues a settled one, `TaskStop` cancels one
- * — so the footer is a compact read-only model/reasoning strip and offers no
- * send, steer, continue, or stop control.
+ * This view is read-only apart from one emergency control. A child's
+ * conversation is driven by the parent model alone — `Task` starts it,
+ * `TaskSteer` queues a follow-up into a running one, `Task(resume)`
+ * continues a settled one, `TaskStop` cancels one — so the footer is a
+ * compact model/reasoning strip with no send, steer, or continue control.
+ * While the chain's latest run is running, the footer's right end (the
+ * former composer stop slot) carries that one child's compact emergency
+ * stop; there is no composer to restore it beside.
  *
  * The tab is its whole chain, not one run of it: status and transcript resolve
  * the chain's newest run, so a continuation opened elsewhere (a new card,
@@ -837,6 +841,12 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
               <span className="composer-model-thinking-dot" aria-hidden="true">·</span>
               <span className="composer-model-thinking-level">{delegateSettings.thinkingLevel || "—"}</span>
             </span>
+            {/* Emergency stop at the former composer stop slot: the
+                chain-latest running child only, compact and stop-only.
+                The button itself enforces the local/native/remote gates. */}
+            {running ? (
+              <SubagentStopButton delegationId={activeDelegationId} running compact />
+            ) : null}
           </div>
         </footer>
       </div>

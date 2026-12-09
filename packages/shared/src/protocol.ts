@@ -120,6 +120,8 @@ export const IPC = {
     /** Undo the current rebuild; see `AgentUndoContextRebuildRequest`. */
     agentUndoContextRebuild: "pi-desktop/agent/undoContextRebuild",
     agentAbort: "pi-desktop/agent/abort",
+    /** Emergency per-child stop: exactly one running delegation; see `AgentStopSubagentsRequest`. */
+    agentStopSubagents: "pi-desktop/agent/stop-subagents",
     agentStop: "pi-desktop/agent/stop",
     agentQueuePush: "pi-desktop/agent/queue/push",
     agentQueueList: "pi-desktop/agent/queue/list",

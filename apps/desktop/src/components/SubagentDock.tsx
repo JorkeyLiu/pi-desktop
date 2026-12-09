@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "./ui";
 import { IconBot, IconChevronDown, IconChevronUp } from "./icons";
+import { SubagentStopButton } from "../features/chat/transcript/SubagentStopButton";
 import { formatToolDuration } from "../lib/tool-display";
 import {
   dockSubagentDuration,
@@ -184,6 +185,17 @@ function SubagentDockRow({
           </span>
         </span>
       </Button>
+      {/* Per-row emergency stop, a sibling of the open action: only a row
+          carrying a delegation id can stop its one running child, and a
+          still-creating row (no handle yet) has nothing to stop. */}
+      {agent.delegationId ? (
+        <SubagentStopButton
+          delegationId={agent.delegationId}
+          running={!agent.creating}
+          name={agent.role || title}
+          compact
+        />
+      ) : null}
     </div>
   );
 }

@@ -616,7 +616,7 @@ body:has(> .context-menu) .work-panel-header {
 }
 
 /* Static model/thinking label: display-only, never a fake menu. It is the
-   footer's only content, so it shrinks and ellipsizes inside the binding
+   footer's binding content, so it shrinks and ellipsizes inside the binding
    instead of pushing anything out of the box. */
 .subagent-transcript-model-static {
   display: inline-flex;
@@ -637,6 +637,17 @@ body:has(> .context-menu) .work-panel-header {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The footer's compact emergency stop sits at its right end, the former
+   composer stop slot, at the shared 26px action size. It pushes to the
+   trailing edge so the model label keeps its own width when no stop is
+   mounted. */
+.subagent-transcript-footer-binding > .stop-btn {
+  margin-left: auto;
+  width: 26px;
+  height: 26px;
+  flex-basis: 26px;
 }
 
 .subagent-transcript-error {

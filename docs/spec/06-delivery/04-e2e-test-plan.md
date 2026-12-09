@@ -3405,7 +3405,7 @@ validation still needed.
   the composer has exactly one submit button: with an empty draft it is Stop
   (`aria-label="Stop generating"`) and no Send button is present; type a draft
   and verify the same slot becomes Send (`aria-label="Send"`) with no Stop
-  button present. Send two more prompts and inspect the queue above the
+  button in that submit slot. Send two more prompts and inspect the queue above the
   composer. 3) Remove the second queued row and switch to B. 4) Send a prompt
   in B, then return to A before either run completes. 5) Choose Send now on A's
   remaining queued row, then choose Send now on a second row. 6) Observe A
@@ -9463,17 +9463,21 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      `Task(resume …)` for it (`error`, no delegation handle, no child rows, and
      the `TaskList` still reporting the original delegation running).
   5. Read the tab's footer for a live run, a settled run, and the rejected
-     resume, and assert the tab calls no subagent IPC.
+     resume, and assert the footer carries only the model binding plus, for a
+     live run, the compact emergency stop — and that no send/steer/resume IPC
+     is reachable from the tab.
 - **Expected**: The tab keeps following the chain-latest run through the same
   element — no rebuild, no identity change — and a rejected resume changes
   none of it: the tab keeps the original delegation's prompt and rows, renders
   no turn for the failed request, and stays `Running`. In every state the
   footer is one compact read-only model/reasoning strip (bot icon, model id,
-  reasoning level), with no textarea, disabled explanation, Send, Stop, attach,
-  draft, or error control. It holds no child-control channel at all: the retired
-  `agent/steerSubagent`, `agent/continueSubagent` and `agent/stopSubagents`
-  requests are absent from the protocol and the renderer API, so a click has
-  nothing to send.
+  reasoning level), with no textarea, disabled explanation, Send, attach,
+  draft, or error control. While the chain-latest run is running, the footer's
+  right end additionally carries that child's compact emergency stop (the sole
+  user-direct child control, exactly one delegation id); settled runs show no
+  stop. The retired `agent/steerSubagent` and `agent/continueSubagent`
+  requests stay absent from the protocol and the renderer API, so there is
+  still no send/resume path from the tab.
 - **Automation**: `apps/desktop/test/subagent-panel-chain-identity.test.mjs`
   drives the production tab and store through a parent-issued resume and the
   original card's reopen, asserting one focused tab for the child and the
@@ -9486,11 +9490,14 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   Electron, `PI_ELECTRON_BINARY` may reference an existing binary) mounts the
   production dock and tab over a two-live-run fixture with a rejected resume,
   asserting two dock entries and a `d1`-targeted open.
-  `apps/desktop/test/subagent-tab-interactions.test.mjs`,
-  `apps/desktop/test/subagent-panel.test.mjs`, and
-  `apps/desktop/test/subagent-direct-control-surface.test.mjs` pin the
-  compact read-only footer (static model/reasoning binding, no textarea or
-  read-only explanation, no send/stop symbols, no subagent IPC call).
+  `apps/desktop/test/subagent-tab-interactions.test.mjs` and
+  `apps/desktop/test/subagent-panel.test.mjs` pin the compact read-only
+  footer (static model/reasoning binding, no textarea or read-only
+  explanation, no send/steer/resume surface, and the tab component calling no
+  subagent IPC directly — the stop reaches the route only through the shared
+  button); `apps/desktop/test/subagent-direct-control-surface.test.mjs` pins
+  the narrowed control surface (steer/continue channels absent, emergency
+  stop exactly-one-id).
 - **Specs linked**: `04-ux/08-component-spec.md` (delegation tab),
   `04-ux/09-interaction-patterns.md` (work panel tabs),
   `03-runtime/02-agent-runtime.md` (model child steering and `Task(resume)`).
@@ -9550,8 +9557,9 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   1. Mount the tab over the persisted rows and assert the user row renders its
      image from the content-addressed ref.
   2. Assert the footer: a compact model/reasoning strip with the static model
-     line, no textarea or read-only explanation, and no send, stop, attach, or
-     staged-image control.
+     line, no textarea or read-only explanation, and no send, attach, or
+     staged-image control (a running chain-latest run additionally shows its
+     compact emergency stop at the footer's right end).
   3. Copy a text-only message and assert plain text.
   4. Assert the tab mounts no composer input, shell, or pending/permission
      surface.
@@ -9563,9 +9571,12 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Automation**: `apps/desktop/test/subagent-transcript-turns.test.mjs`
   (historical continuation seeds and image-only rows in the transcript
   projection), `apps/desktop/test/subagent-panel.test.mjs` and
-  `apps/desktop/test/subagent-tab-interactions.test.mjs` (read-only footer and
-  no subagent IPC call), `apps/desktop/test/subagent-direct-control-surface.test.mjs`
-  (the desktop surface cannot steer, continue, or stop a child), and
+  `apps/desktop/test/subagent-tab-interactions.test.mjs` (read-only footer;
+  the tab makes no direct child IPC call, and its emergency stop goes only
+  through the shared `SubagentStopButton`),
+  `apps/desktop/test/subagent-direct-control-surface.test.mjs` (no user
+  steer/continue channel; the single stop targets exactly one delegation
+  id), and
   `packages/agent-runtime/src/subagent-image-input.test.ts` (a resumed chain
   still replays its persisted image rows to the child endpoint).
 - **Specs linked**: `04-ux/08-component-spec.md` (delegation tab),
@@ -10263,15 +10274,46 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   strip-order `#n` suffix when it repeats; the tab body is the
   delegation's user/assistant message stream with follow-up prompts as user
   turns; the foot is one compact read-only model/reasoning strip with the chain's
-  model binding as plain display and no textarea, and the tab holds no channel
-  for child control (steer, continue, stop) because that control is model-owned
-  and never an independent child session; ended delegates' tabs persist until
+  model binding as plain display and no textarea, and the tab holds no
+  send/steer/continue/resume channel (its footer carries only the compact
+  emergency stop for the chain-latest running child, in the former composer
+  stop slot, with no composer/input restored) because that control is
+  model-owned and never an independent child session; ended delegates' tabs persist until
   closed; tabs are session-scoped.
 - **Specs linked**: `04-ux/08-component-spec.md` (delegation tab),
   `04-ux/09-interaction-patterns.md` (work panel tabs)
 - **Acceptance**: Quality
 - **Milestone**: M6
 - **Status**: Draft
+
+#### E2E-119a: Emergency stop of one running subagent (card, tab footer, dock row)
+
+- **Preconditions**: A local Agent session whose parent model has started at
+  least two running subagents (offline fixture delegates; no paid provider).
+- **Steps**: 1) Verify each running child's card, transcript-tab footer, and
+  dock row show the stop handle and settled/creating surfaces show none.
+  2) Click stop on one running child's surface. 3) Verify only that child
+  settles as stopped while the sibling keeps running and the parent turn
+  continues. 4) Verify the tab offers no composer/input, send, steer, or
+  resume control, and no surface offers stop-all.
+- **Expected**: The stop handle (card, tab footer, dock row) is the sole
+  user-direct child control kind: it stops exactly the one running local
+  child named by that surface — the tab footer naming the chain-latest id —
+  (emergency containment, ADR 0337 update), through the exactly-one-id
+  `agentStopSubagents` route into the shared `stopSubagents` kernel. No
+  stop is offered for a settled or still-creating child or in a remote or
+  native-Pi session; sending text to a child and
+  resuming a settled one remain the parent model's `TaskSteer` /
+  `Task(resume)`, and parent abort still cascades to all children.
+- **Specs linked**: `03-runtime/01-ipc-protocol.md` §5.2b,
+  `03-runtime/02-agent-runtime.md` (explicit child cancellation),
+  `04-ux/08-component-spec.md` (delegation card), ADR 0337 update
+- **Acceptance**: Quality + Security
+- **Milestone**: M6
+- **Status**: Unit-covered
+  (`apps/desktop/test/subagent-emergency-stop.test.mjs`,
+  `apps/desktop/test/subagent-direct-control-surface.test.mjs`); packaged
+  Electron journey NOT RUN.
 
 #### E2E-119: Parallel subagents report back without entering the parent's context
 
@@ -10380,12 +10422,13 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `subagent-topology.test.mjs` and `subagent-task-title.test.mjs` (delegate
   detection, structured outcomes). `node scripts/e2e-tool-cards.mjs` renders
   and drives the delegation card in a real renderer, asserting its progress
-  metrics, its single-card-per-call shape, and that it carries no stop handle
-  and no disclosure; the composer dock's rendered metrics are pinned by
+  metrics, its single-card-per-call shape, and that it carries no disclosure;
+  the composer dock's rendered metrics are pinned by
   `apps/desktop/test/subagent-dock-rendering.test.mjs` against the built
   renderer stylesheet alone (no source partial is appended to the page, so the
-  crate's import order is the one the user runs), including its lack of a
-  per-id or session-wide stop control. Full multi-provider fan-out and the
+  crate's import order is the one the user runs), including its per-row
+  emergency stop (exactly one id per row) and the absence of any dock-wide
+  stop-all control. Full multi-provider fan-out and the
   rendered cross-turn journeys remain manual.
 
 #### E2E-SUBAGENT-legacy-turn-limit-frontmatter-is-ignored
@@ -21134,19 +21177,23 @@ host-created files. The full app's file-preview viewer is covered separately.
   `TaskStop` for A. Verify B and the parent remain active, and that A's partial
   output stays readable in its card and in its transcript tab. Then stop the
   session's remaining running child with a second `TaskStop`: B stops and the
-  parent remains active. Neither the delegation card nor the subagent dock offers
-  a stop control, and the renderer carries no child-control request channel, so
-  the model's own tool call is the only stop path.
+  parent remains active. This scenario covers the model-owned path: the
+  running child's card, tab footer, and dock row also offer the user-direct
+  exactly-one-id emergency stop (E2E-119a), but no send, steer, resume, or
+  stop-all channel exists in the renderer.
 - Terminal cards state the `stopped` outcome and persisted Task snapshots record
   `stopped`; the stopped child's transcript tab stays read-only. An empty
   explicit id list is rejected rather than stopping every child.
 - **Status:** Model-owned path covered — `node scripts/e2e-tool-cards.mjs`
-  asserts in a real renderer that no delegation card carries a stop handle,
-  `apps/desktop/test/subagent-dock-rendering.test.mjs` asserts the dock has no
-  per-id or session-wide stop control,
-  `apps/desktop/test/subagent-direct-control-surface.test.mjs` asserts the retired
-  `agent/stopSubagents` request channel is absent while the runtime keeps
-  `stopSubagents` as the kernel `TaskStop` calls, and
+  asserts in a real renderer the delegation card's shape (including that it
+  carries no disclosure),
+  `apps/desktop/test/subagent-dock-rendering.test.mjs` and
+  `apps/desktop/test/subagent-emergency-stop-user-path.test.mjs` pin the
+  per-id emergency stop on card/tab/dock (exactly one id per click, no
+  stop-all),
+  `apps/desktop/test/subagent-direct-control-surface.test.mjs` asserts the
+  retired steer/continue channels stay absent and the restored
+  `agent/stopSubagents` route is exactly-one-id end to end, and
   `packages/agent-runtime/src/runtime.test.ts` drives `TaskStop` over the real
   runtime wiring (cross-session isolation, `TaskWait` unblocking, and a child
   that ignores abort remaining pending). The former

@@ -140,8 +140,11 @@ test("the dock lists every running child with the original title, in one collaps
     assert.match(html, />explorer</);
     assert.match(html, />auditor</);
     assert.match(plain(html), /Running · 30s/);
-    // No user-side stop control: the dock reports the child, it never stops it.
-    assert.doesNotMatch(html, /aria-label="Stop/);
+    // Each running row carries its own child's compact emergency stop; there
+    // is no dock-wide (stop-all) control.
+    assert.match(html, /aria-label="Stop explorer"/);
+    assert.match(html, /aria-label="Stop auditor"/);
+    assert.doesNotMatch(html, /Stop all/);
     // A long brief is never promoted to a title.
     assert.doesNotMatch(html, /a long brief/);
     assertNoNestedButtons(html);
@@ -166,7 +169,7 @@ test("no running child renders nothing at all", async () => {
 });
 
 
-test("the header is one disclosure and the dock offers no stop control", async () => {
+test("the header is one disclosure and the dock offers no dock-wide stop", async () => {
   const { server, useAppStore, render } = await setup();
   try {
     seed(useAppStore, {});
@@ -174,8 +177,8 @@ test("the header is one disclosure and the dock offers no stop control", async (
     const header = html.match(/<div class="subagent-dock-header">[\s\S]*?<\/div>/)?.[0] ?? "";
     assert.ok(header);
     // The disclosure is the header's only control: the dock has no stop action
-    // of its own and no per-row control either — stopping a child belongs to
-    // the parent model's `TaskStop`.
+    // of its own — stopping belongs to each row's own child (per-row stop),
+    // as well as to the parent model's `TaskStop`.
     assert.equal(buttons(header).length, 1, "the header holds the disclosure only");
     assert.match(header, /class="[^"]*subagent-dock-toggle[^"]*"[^>]*aria-expanded="false"/);
     assert.doesNotMatch(html, /Stop all subagents/);
@@ -185,14 +188,15 @@ test("the header is one disclosure and the dock offers no stop control", async (
       html.match(/<button[^>]*subagent-dock-toggle[^>]*>[\s\S]*?<\/button>/)?.[0] ?? "";
     assert.notEqual(toggleMarkup, "");
     assert.equal(buttons(toggleMarkup).length, 1);
-    // No row carries a stop action: the dock is a read-only status surface.
-    assert.doesNotMatch(html, /class="stop-btn"/);
+    // Every running row carries exactly one stop: its own child's, compact.
+    // No header or dock-wide stop exists alongside them.
+    assert.equal((html.match(/class="stop-btn"/g) ?? []).length, 2);
   } finally {
     await server.close();
   }
 });
 
-test("the whole row body is the row's one control", async () => {
+test("the whole row body is the open action, with the row's stop beside it", async () => {
   const { server, useAppStore, render } = await setup();
   try {
     seed(useAppStore, {});
@@ -200,8 +204,9 @@ test("the whole row body is the row's one control", async () => {
     const firstRow = html.match(/<div class="subagent-dock-row"[\s\S]*?<\/div>/)?.[0] ?? "";
     assert.notEqual(firstRow, "");
     const rowButtons = buttons(firstRow);
-    assert.equal(rowButtons.length, 1, "the row holds its open action only");
+    assert.equal(rowButtons.length, 2, "the row holds its open action and its own child's stop");
     assert.match(rowButtons[0], /class="[^"]*subagent-dock-row-main[^"]*"/);
+    assert.match(rowButtons[1], /class="stop-btn"/);
     assert.equal(rowButtons[0].includes("disabled"), false);
     assert.match(firstRow, /role="listitem"/);
     // The title, the role, the figures and the live state all live inside that
@@ -441,8 +446,7 @@ test("a child whose handle has not landed lists as creating with its actions dis
     const html = render();
     assert.match(html, /Starting subagent…/);
     assert.match(html, />explorer</);
-    // No delegation id yet: the row cannot open, and it has no stop control
-    // even once it can.
+    // No delegation id yet: the row cannot open, and there is nothing to stop.
     assert.doesNotMatch(html, /class="stop-btn"/);
     assert.match(
       html,
@@ -577,8 +581,8 @@ test("the whole row paints the hover and keyboard focus surface, not the inner b
     ),
     /outline:\s*2px solid/,
   );
-  // The shared Stop control keeps its own hover for the surfaces that still
-  // mount it; the dock is not one of them.
+  // The shared Stop control keeps its own hover on every surface that mounts
+  // it, including each dock row.
   const stopHover = blocksFor(css, ".stop-btn:hover");
   assert.equal(stopHover.length, 1, "the shared stop control keeps its own hover");
   assert.match(stopHover[0], /^background:/);

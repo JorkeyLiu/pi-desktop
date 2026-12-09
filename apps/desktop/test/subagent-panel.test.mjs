@@ -114,9 +114,11 @@ test("the delegation tab renders a message list with a compact model footer", ()
   assert.match(rowsSource, /className="message-row assistant"/);
   assert.match(rowsSource, /data-message-id=\{unit\.messageId\}/);
   assert.match(rowsSource, /data-message-id=\{message\.id\}/);
-  // The footer is a compact read-only model/reasoning strip, with no field or
-  // control that could steer, continue, or stop the child from the user side.
-  // The parent model owns those moves through its own Task tools.
+  // The footer is a compact model/reasoning strip with no field or control
+  // that could steer or continue the child from the user side; the parent
+  // model owns those moves through its own Task tools. Its right end (the
+  // former composer stop slot) carries only the chain-latest child's
+  // compact emergency stop while it runs.
   assert.match(tabSource, /<footer className="subagent-transcript-footer" data-testid="subagent-panel-footer">/);
   assert.match(tabSource, /<div className="subagent-transcript-footer-binding">/);
   assert.match(tabSource, /subagent-transcript-model-static/);
@@ -125,15 +127,19 @@ test("the delegation tab renders a message list with a compact model footer", ()
   assert.doesNotMatch(tabSource, /subagent-transcript-model-picker/);
   assert.match(tabSource, /delegateModelId\(result\)/);
   assert.match(tabSource, /delegateThinkingLevel\(result\)/);
-  // No user-direct child control survives: no steer/continue/stop submission
-  // path, no shared composer editor, no per-row stop button.
+  // No user-direct send/continue survives and the tab calls no stop API
+  // itself: it mounts the shared stop button (exactly one chain-latest id)
+  // in the footer, with no shared composer editor restored around it.
   assert.doesNotMatch(tabSource, /api\.(steerSubagent|continueSubagent|stopSubagents)\(/);
+  assert.match(
+    tabSource,
+    /<SubagentStopButton delegationId=\{activeDelegationId\} running compact \/>/,
+  );
   assert.doesNotMatch(
     tabSource,
     /captureSteerIdentity|captureContinueIdentity|shouldShowSubagentContinue|shouldClearSteerDraft|subagentSteerBlockedReason/,
   );
   assert.doesNotMatch(tabSource, /subagentChainInstantiated/);
-  assert.doesNotMatch(tabSource, /SubagentStopButton/);
   assert.doesNotMatch(tabSource, /ComposerShell|ComposerInput|ComposerImageStrip|ComposerSendButton/);
   assert.doesNotMatch(tabSource, /useComposerTextDraft|useComposerImageAttachments/);
   assert.doesNotMatch(tabSource, /panel\.subagentStale/);

@@ -194,18 +194,19 @@ window.subagentRejectedDockProbe = async (resume) => {
   const later = tab()?.textContent ?? "";
   check(later.includes(LATER_ROW), "later child row missing from the tab");
 
-  // Neither the dock row nor the tab offers a user-side stop or input field:
-  // the tab ends in a compact model footer and the row control no longer exists.
+  // The rejected resume adds no input field anywhere: the tab ends in its
+  // compact model footer, whose right end carries the running child's
+  // compact emergency stop, and each dock row carries its own.
   check(!footerField()?.querySelector("textarea"), "tab still offers a textarea");
   check(
     footerField()?.querySelector(".subagent-transcript-footer-binding .subagent-transcript-model-static"),
     "tab footer does not keep the model binding",
   );
-  check(!tab()?.querySelector(".stop-btn"), "tab still offers a user-side stop");
+  check(tab()?.querySelector(".stop-btn"), "tab footer lost the running child's emergency stop");
   const d1Row = dockRows().find((row) =>
     row.querySelector(".subagent-dock-row-title")?.textContent?.includes("Research X"));
   check(d1Row, "d1 dock row missing");
-  check(!d1Row.querySelector(".stop-btn"), "dock row still offers a user-side stop");
+  check(d1Row.querySelector(".stop-btn"), "dock row lost its per-row emergency stop");
 
   return { passed: true, resume, dockTitles: titles, header: headerStatus() };
 };

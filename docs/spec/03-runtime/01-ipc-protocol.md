@@ -332,14 +332,35 @@ cancel running tools, or open a second concurrent turn. An idle session returns
 The Host owns the persisted prompt queue. **Send now** uses queue promotion and
 steering into the active turn; it does not call this graceful-stop channel.
 
-### 5.2b Per-child control is model-owned
+### 5.2b Per-child control is model-owned, with one emergency stop
 
-There is no desktop channel that steers, continues, or stops one subagent
-directly. A child's conversation is driven by the parent model's own calls
-inside the agent runtime: `Task` starts it, `TaskSteer` queues a follow-up
-into a running one, `Task(resume)` continues a settled chain, and `TaskStop`
-cancels it. The runtime keeps the cancellation kernel behind `TaskStop`
-(`stopSubagents`), which stops the target child records themselves.
+```ts
+type AgentStopSubagentsRequest = {
+ sessionId: string;
+ delegationIds: string[]; // exactly one id
+};
+
+type AgentStopSubagentsResponse = {
+ pending: string[];
+};
+```
+
+`pi-desktop/agent/stop-subagents` stops exactly one running subagent: the
+emergency stop handle shown on that child's task card, in its transcript-tab
+footer (the former composer stop slot, chain-latest id), and on its dock
+row. It is the sole user-direct child control kind — there is no desktop
+channel that steers or continues one subagent directly, and no stop-all
+form: an omitted, empty, or multi-id list
+is rejected in main and in the sidecar, native-Pi sessions are rejected
+before dispatch, and remote sessions are refused both by the renderer's
+local-only guard and by main itself, which requires a locally persisted
+session in its own host before dispatch: `native-pi:` ids are rejected by
+prefix, `remote:` ids are refused by prefix, and a session from another host
+has no local row to resolve, so unknown ids fail closed. The runtime kernel behind it (`stopSubagents`, shared with
+`TaskStop`) stops only records that are still running. All other child
+control stays model-owned inside the agent runtime: `Task` starts it,
+`TaskSteer` queues a follow-up into a running one, `Task(resume)` continues a
+settled chain, and `TaskStop` cancels it.
 
 Parent-level control stays on this surface: `agent/stop` (graceful stop at the
 next turn boundary) and `agent/abort` (abort the turn, which cascades to the

@@ -438,3 +438,23 @@ export type AgentEventEnvelope = {
   agentName?: string;
 };
 
+/**
+ * Emergency stop of exactly one running subagent, requested directly by the
+ * user from that child's task card, transcript-tab footer, or dock row.
+ * This is the sole user-direct child
+ * control: there is no stop-all form (an omitted or multi-id list is
+ * rejected along the whole route), no message send, and no resume. The
+ * runtime kernel still stops only records that are still running, so a
+ * settled or unknown id is a no-op rather than an error.
+ */
+export type AgentStopSubagentsRequest = {
+  sessionId: string;
+  /** Exactly one delegation id: the running child to stop. */
+  delegationIds: string[];
+};
+
+export type AgentStopSubagentsResponse = {
+  /** Ids whose cancellation was requested but not yet confirmed. */
+  pending: string[];
+};
+
