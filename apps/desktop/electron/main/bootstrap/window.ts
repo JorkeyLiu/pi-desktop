@@ -8,6 +8,7 @@ import {
   builtinWindowBackground,
   IPC,
   MAC_TRAFFIC_LIGHT_POSITION,
+  isMacCloseShortcut,
   type CloseBehavior,
 } from "@pi-desktop/shared";
 import type { BrowserHost } from "../browser-host";
@@ -102,6 +103,8 @@ export type WindowLifecycleDependencies = {
   resetMenuRendererReady: (window: BrowserWindow) => void;
   safeOpenExternal: (rawUrl: unknown) => Promise<void>;
   showPluginLauncher: () => Promise<void>;
+  /** Routes the macOS close chord from the shell renderer surface. Returns whether it was handled. */
+  handleCloseShortcut: (source: "renderer") => boolean;
   askCloseBehavior: (window: BrowserWindow) => Promise<CloseBehavior | null>;
   applyCloseBehavior: (behavior: CloseBehavior) => void;
   createTray: () => void;
@@ -126,6 +129,7 @@ export async function createWindow({
   resetMenuRendererReady,
   safeOpenExternal,
   showPluginLauncher,
+  handleCloseShortcut,
   askCloseBehavior,
   applyCloseBehavior,
   createTray,
@@ -563,6 +567,13 @@ export async function createWindow({
       // be installed. The frameless shell has no system menu of its own.
       event.preventDefault();
       void showPluginLauncher();
+      return;
+    }
+    if (isMacCloseShortcut(input, process.platform)) {
+      // macOS close chord from the shell surface: the shell decides
+      // tab-vs-window from its own DOM focus and store, so this handler
+      // only names the surface and consumes the key.
+      if (handleCloseShortcut("renderer")) event.preventDefault();
       return;
     }
     if (input.type !== "keyDown" || !windowState.developerMode) return;

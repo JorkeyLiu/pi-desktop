@@ -169,6 +169,7 @@ export const en = {
     openProject: "Open Project…",
     settings: "Settings…",
     toggleWindow: "Show/Hide Window",
+    closeMainWindow: "Close Window",
     refreshMarket: "Refresh marketplace",
     search: "Search…",
     toggleSidebar: "Sidebar",

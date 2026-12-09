@@ -96,12 +96,18 @@
   retired `Cmd/Ctrl + Shift + W` summon chord is not registered either, and
   stored `closeWindow`/`summonWindow` overrides are folded into the toggle when
   the map is read (D438, D439).
-  On macOS the File menu also carries the native Close Window role, so
-  `Cmd + W` keeps its system meaning and closes the focused window through
-  the normal close lifecycle; it is not a configurable shortcut and is not
-  the toggle. Windows/Linux keep the operating system's close entry
-  (`Alt + F4`) and the frameless close control, and the retired configurable
-  close command is not revived.
+  On macOS, `Cmd + W` is routed per surface through `before-input-event` (the
+  application menu carries no `Cmd + W` accelerator and no close role): when
+  focus is inside the open work panel — the panel DOM, or the browser/plugin
+  guest of the currently active tab — it closes that active tab through the
+  normal tab-close lifecycle (closing the last tab leaves the panel open and
+  empty, exactly like the tab-strip close control); otherwise it closes the
+  focused window through the normal close lifecycle. A stale guest identity
+  or session switch falls back safely to closing the window, and the File
+  menu's plain Close Window item always closes the window when clicked. It
+  is not a configurable shortcut and is not the toggle. Windows/Linux keep
+  the operating system's close entry (`Alt + F4`) and the frameless close
+  control, and the retired configurable close command is not revived.
 
 ### 1.5 Plugin launcher shortcuts
 
@@ -120,8 +126,11 @@ recency only breaks ties between equally relevant matches.
 
 - macOS application-menu accelerators dispatch the same allowlisted shell
   commands as renderer controls. Native Edit/View/Window roles retain
-  platform text-editing, zoom, fullscreen, hide, and quit behavior, and the
-  File menu's native Close Window role owns `Cmd + W` for the focused window.
+  platform text-editing, zoom, fullscreen, hide, and quit behavior. `Cmd + W`
+  is not a menu accelerator: it is routed per surface by `before-input-event`
+  (see §1.4) to close the active work-panel tab when panel focus matches it,
+  or the focused window otherwise; the File menu's Close Window item has no
+  accelerator and always closes the window when clicked.
 - Windows/Linux render no application menu in the window. Their frameless
   titlebar keeps sidebar actions at the left edge and native window controls at
   the conversation pane's right edge while the work panel is closed. While the

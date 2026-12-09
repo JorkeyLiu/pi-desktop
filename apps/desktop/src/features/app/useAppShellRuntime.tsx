@@ -1,5 +1,9 @@
 import {
   type AppMenuCommand,
+  type CloseShortcutDetails,
+  type CloseShortcutSource,
+  decideCloseShortcutAction,
+  isDomFocusInWorkPanel,
   isActiveInProject,
   isThemeColorScheme,
   KEYBOARD_SHORTCUTS,
@@ -331,7 +335,7 @@ export function useAppShellRuntime() {
   }, [workPanelVisible]);
 
   const runMenuCommand = useCallback(
-    async (command: AppMenuCommand) => {
+    async (command: AppMenuCommand, closeShortcutSource?: CloseShortcutSource, closeShortcutDetails?: CloseShortcutDetails) => {
       try {
         const store = useAppStore.getState();
         switch (command) {
@@ -363,6 +367,35 @@ export function useAppShellRuntime() {
           case "openLogs":
             await api.openLogs();
             break;
+          case "closeActiveTabOrWindow": {
+            // The main process named the surface that held focus; the
+            // shell owns the tab store and DOM focus, so it decides here.
+            // A native guest focus never reads the shell document: its
+            // active element is stale while the guest owns the keyboard.
+            const activeTabId = store.activeWorkPanelTabId;
+            const activeTab =
+              activeTabId !== null
+                ? store.workPanelTabs.find((tab) => tab.id === activeTabId)
+                : undefined;
+            const action = decideCloseShortcutAction({
+              source: closeShortcutSource ?? "otherGuest",
+              domFocusInWorkPanel: isDomFocusInWorkPanel(document),
+              hasActiveTab: activeTab !== undefined,
+              workPanelOpen: store.workPanelOpen,
+              activeTabId,
+              activeTabResource: activeTab?.resource ?? null,
+              activeTabPageId: activeTab?.pageId ?? null,
+              focusedTabId: closeShortcutDetails?.focusedTabId ?? null,
+              focusedPageId: closeShortcutDetails?.focusedPageId ?? null,
+              guestResource: closeShortcutDetails?.guestResource ?? null,
+            });
+            if (action === "closeTab" && activeTabId) {
+              store.closeWorkPanelTab(activeTabId);
+            } else {
+              await api.windowControl("close");
+            }
+            break;
+          }
           case "checkForUpdates": {
             const updateState = await api.updatesCheck();
             if (updateState.status === "up-to-date") {
@@ -386,7 +419,9 @@ export function useAppShellRuntime() {
   );
 
   useEffect(() => {
-    const unsubscribe = api.onMenuCommand((command) => void runMenuCommand(command));
+    const unsubscribe = api.onMenuCommand(
+      (command, source, details) => void runMenuCommand(command, source, details),
+    );
     return unsubscribe;
   }, [runMenuCommand]);
 

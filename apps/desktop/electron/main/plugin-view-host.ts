@@ -19,6 +19,7 @@ import {
   pluginSessionPartition,
   type PluginPanelBlockedRequest,
 } from "./plugin-panel-host";
+import { guestCloseSource, isMacCloseShortcut, type CloseShortcutDetails, type CloseShortcutSource } from "@pi-desktop/shared";
 import {
   PLUGIN_PANEL_EMBEDDED_ARGUMENT,
   PLUGIN_PANEL_LOCALE_ARGUMENT_PREFIX,
@@ -118,6 +119,9 @@ export class PluginViewHost {
    * still belongs to its own plugin.
    */
   private senders = new PanelSenders();
+
+  /** Fired when the macOS close chord arrives in a docked guest. */
+  onCloseShortcut?: (source: CloseShortcutSource, details?: CloseShortcutDetails) => void;
 
   constructor(onBlockedRequest?: PluginPanelBlockedRequest) {
     this.onBlockedRequest = onBlockedRequest;
@@ -440,6 +444,16 @@ export class PluginViewHost {
       },
     });
     const wc = view.webContents;
+    const key = pluginViewKey(request.pluginId, request.viewId);
+    wc.on("before-input-event", (event, input) => {
+      if (!isMacCloseShortcut(input, process.platform)) return;
+      event.preventDefault();
+      const source = guestCloseSource("pluginGuest", this.visibleKey === key);
+      this.onCloseShortcut?.(
+        source,
+        source === "pluginGuest" ? { guestResource: key } : undefined,
+      );
+    });
     // A docked view gets exactly one web contents. `window.open` would mint a
     // chromeless window outside the egress policy applied above.
     wc.setWindowOpenHandler(({ url }) => {

@@ -51,19 +51,23 @@ function flatten(items) {
   ]);
 }
 
-test("macOS File menu wires native Close Window without a configurable command", () => {
+test("macOS File menu Close Window is a plain click-to-close item with no close role or accelerator", () => {
   const { template, native } = build("darwin");
   const file = submenu(template, labels.menu.file);
   const closeItems = file.filter((item) => item.role === "close");
+  assert.equal(closeItems.length, 0, "the native close role must not own Cmd+W");
 
-  assert.equal(closeItems.length, 1, "File menu must expose one native close role");
-  const [close] = closeItems;
-  // Electron assigns the platform default (Cmd+W) only when no accelerator is
-  // set; an explicit accelerator or label would override the native role.
+  const close = file.find((item) => item.label === labels.menu.closeMainWindow);
+  assert.ok(close, "File menu must expose the Close Window item");
+  // No accelerator: a menu accelerator would be consumed by the menu
+  // system before the focused web contents could report the chord, so
+  // Cmd+W is routed per surface instead (see close-shortcut).
   assert.equal(close.accelerator, undefined);
-  assert.equal(close.label, undefined);
-  assert.equal(close.click, undefined);
+  assert.equal(close.role, undefined);
   assert.equal(close.id, undefined, "close must not revive a configurable command id");
+  assert.equal(typeof close.click, "function");
+  close.click();
+  assert.deepEqual(native, ["close"], "menu click keeps the plain close-window fallback");
 
   // The window-visibility toggle stays a separate command item.
   const toggle = file.find((item) => item.label === labels.menu.toggleWindow);
@@ -71,7 +75,7 @@ test("macOS File menu wires native Close Window without a configurable command",
   assert.equal(toggle.role, undefined);
   assert.equal(typeof toggle.click, "function");
   toggle.click();
-  assert.deepEqual(native, ["toggleMainWindow"]);
+  assert.deepEqual(native, ["close", "toggleMainWindow"]);
   assert.ok(!closeItems.includes(toggle));
 
   // Other native roles remain untouched.
