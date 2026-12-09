@@ -7,7 +7,7 @@
  * so these tests observe exactly what the child would send and receive while
  * it is corrected inside the same delegation.
  */
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   createAssistantMessageEventStream,
   type AssistantMessage,
@@ -35,9 +35,6 @@ const provider: RuntimeProviderConfig = {
 };
 
 const TASK = "Find where the permission dialog is rendered and report the path.";
-
-const CORRECTION =
-  "[Report not submitted]\nIf there\'s more to do, keep working. When you\'re done, call `SubmitReport` on its own to submit your final report.";
 
 function definition(): SubagentDefinition {
   return {
@@ -112,27 +109,6 @@ function readTool(calls: string[]): AgentTool {
   };
 }
 
-/** A work tool whose first result terminates the batch, leaving a tool-result tail. */
-function terminatingReadTool(calls: string[]): AgentTool {
-  let first = true;
-  return {
-    name: "Read",
-    label: "Read",
-    description: "Read one file.",
-    parameters: Type.Object({ path: Type.String() }),
-    execute: async (toolCallId: string) => {
-      calls.push(toolCallId);
-      const terminate = first;
-      first = false;
-      return {
-        content: [{ type: "text" as const, text: `contents of ${toolCallId}` }],
-        details: {},
-        ...(terminate ? { terminate: true } : {}),
-      };
-    },
-  };
-}
-
 function readCall(id: string): ToolCall {
   return { type: "toolCall", id, name: "Read", arguments: { path: "a.ts" } };
 }
@@ -148,7 +124,6 @@ function reportCall(id: string, report: string): ToolCall {
 
 type ScriptedReply =
   | { kind: "tools"; calls: ToolCall[] }
-  | { kind: "empty" }
   | { kind: "text"; text: string }
   | { kind: "report"; id: string; text?: string; report: string }
   | { kind: "abort"; abort: () => void };
@@ -180,9 +155,7 @@ function scriptedProvider(
       return stream;
     }
     const message = assistantMessage(
-      reply.kind === "empty"
-        ? []
-        : reply.kind === "tools"
+      reply.kind === "tools"
         ? reply.calls
         : reply.kind === "report"
           ? [
@@ -265,37 +238,24 @@ describe("SubagentRun final report submission", () => {
     expect(settledAtCorrection).toBe(false);
     expect(run.isSettled()).toBe(true);
 
-    // The tool turn continued normally, without spending a correction; the
-    // progress-only and empty ends each earned exactly one transient
-    // correction on the next request, never accumulated into history.
-    expect(requestText(requests[1]!)).not.toContain(CORRECTION);
-    for (const index of [2, 3]) {
-      const correctedRequest = requests[index]!;
-      expect(countOf(requestText(correctedRequest), CORRECTION)).toBe(1);
-      expect(correctedRequest.at(-1)?.role).toBe("user");
-      expect(textOf(correctedRequest.at(-1)!)).toBe(CORRECTION);
-    }
     const corrected = requestText(requests[3]!);
+    expect(corrected).toContain("[Final report required]");
+    expect(corrected).toContain("corrective continuation 1 of 3");
     // Same delegation: the task and the earlier tool result are still there.
     expect(corrected).toContain(TASK);
     expect(corrected).toContain("contents of read-1");
-    expect(
-      agent.state.messages.some((message) =>
-        JSON.stringify(message).includes(CORRECTION),
-      ),
-    ).toBe(false);
 
     expect(result.status).toBe("completed");
     expect(result.report).toBe("Final: the dialog is in PermissionDialog.tsx.");
     expect(result.reportSubmitted).toBe(true);
   });
 
-  it("corrects a finished-looking plain-text end without repeating work, then accepts the solo report", async () => {
+  it("corrects a progress-only end and accepts the report submitted after it", async () => {
     const requests: LlmMessage[][] = [];
     const { run, agent } = createRun([]);
     agent.streamFunction = scriptedProvider(
       [
-        { kind: "text", text: "Final answer: the dialog is in PermissionDialog.tsx (plain text, not submitted)." },
+        { kind: "text", text: "I checked the layout." },
         { kind: "report", id: "submit-1", report: "The dialog is in PermissionDialog.tsx." },
       ],
       requests,
@@ -304,13 +264,10 @@ describe("SubagentRun final report submission", () => {
     const result = await run.run();
 
     expect(requests).toHaveLength(2);
-    expect(countOf(requestText(requests[1]!), CORRECTION)).toBe(1);
-    expect(requests[1]!.at(-1)?.role).toBe("user");
-    expect(textOf(requests[1]!.at(-1)!)).toBe(CORRECTION);
+    expect(requestText(requests[1]!)).toContain("corrective continuation 1 of 3");
     expect(result.status).toBe("completed");
     expect(result.reportSubmitted).toBe(true);
     expect(result.report).toBe("The dialog is in PermissionDialog.tsx.");
-    expect(result.report).not.toContain("plain text, not submitted");
   });
 
   it("keeps a successful submission authoritative over its own turn text", async () => {
@@ -378,13 +335,9 @@ describe("SubagentRun final report submission", () => {
     const result = await run.run();
 
     expect(requests).toHaveLength(MAX_SUBAGENT_REPORT_RECOVERY + 1);
-    // One transient correction per continuation request — the final request
-    // carries one copy, not the accumulated history of every correction.
-    expect(requestText(requests[0]!)).not.toContain(CORRECTION);
-    for (const request of requests.slice(1)) {
-      expect(countOf(requestText(request), CORRECTION)).toBe(1);
-      expect(request.at(-1)?.role).toBe("user");
-    }
+    expect(countOf(requestText(requests.at(-1)!), "[Final report required]")).toBe(
+      MAX_SUBAGENT_REPORT_RECOVERY,
+    );
     expect(result.status).toBe("failed");
     expect(result.error?.code).toBe("SUBAGENT_NO_REPORT");
     expect(result.reportSubmitted).toBe(false);
@@ -406,7 +359,7 @@ describe("SubagentRun final report submission", () => {
     const result = await run.run();
 
     expect(requests).toHaveLength(2);
-    expect(requests.some((request) => requestText(request).includes(CORRECTION))).toBe(
+    expect(requests.some((request) => requestText(request).includes("[Final report required]"))).toBe(
       false,
     );
     expect(result.status).toBe("aborted");
@@ -442,7 +395,6 @@ describe("SubagentRun final report submission", () => {
     expect(feedback).toContain("SubmitReport must be the only tool call");
     expect(feedback).toContain("Finish or handle the other tools");
     expect(feedback).not.toContain("Report submitted to the main agent");
-    expect(feedback).not.toContain(CORRECTION);
     expect(result.status).toBe("completed");
     expect(result.report).toBe("Standalone report with evidence.");
     expect(result.report).not.toContain("mixed batch");
@@ -484,114 +436,5 @@ describe("SubagentRun final report submission", () => {
     expect(result.error?.code).toBe("READ_TERMINAL");
     expect(result.reportSubmitted).toBe(false);
     expect(result.report).not.toContain("Report from a mixed batch.");
-  });
-
-  it("carries the correction on the first recovery request after a tool-result tail, then allows work tools and a solo report", async () => {
-    const requests: LlmMessage[][] = [];
-    const readCalls: string[] = [];
-    const { run, agent } = createRun([terminatingReadTool(readCalls)]);
-    agent.streamFunction = scriptedProvider(
-      [
-        { kind: "tools", calls: [readCall("read-1")] },
-        { kind: "tools", calls: [readCall("read-2")] },
-        {
-          kind: "report",
-          id: "submit-1",
-          report: "Final after terminating tool tail.",
-        },
-      ],
-      requests,
-    );
-
-    const result = await run.run();
-
-    expect(requests).toHaveLength(3);
-    expect(readCalls).toEqual(["read-1", "read-2"]);
-    const firstRecovery = requests[1]!;
-    expect(firstRecovery.at(-1)?.role).toBe("user");
-    expect(countOf(requestText(firstRecovery), CORRECTION)).toBe(1);
-    expect(textOf(firstRecovery.at(-1)!)).toBe(CORRECTION);
-    // One-shot: the work tool the correction allowed runs on its own result —
-    // the next request carries no second copy.
-    expect(requestText(requests[2]!)).not.toContain(CORRECTION);
-    expect(result.status).toBe("completed");
-    expect(result.report).toBe("Final after terminating tool tail.");
-    expect(result.reportSubmitted).toBe(true);
-  });
-
-  it("corrects an empty-content assistant end on the first recovery request", async () => {
-    const requests: LlmMessage[][] = [];
-    const { run, agent } = createRun([]);
-    agent.streamFunction = scriptedProvider(
-      [
-        { kind: "empty" },
-        { kind: "report", id: "submit-1", report: "After empty end." },
-      ],
-      requests,
-    );
-
-    const result = await run.run();
-
-    expect(requests).toHaveLength(2);
-    expect(requests[1]!.at(-1)?.role).toBe("user");
-    expect(textOf(requests[1]!.at(-1)!)).toBe(CORRECTION);
-    expect(result.status).toBe("completed");
-    expect(result.report).toBe("After empty end.");
-  });
-
-  it("delivers queued steering before spending a correction attempt", async () => {
-    const requests: LlmMessage[][] = [];
-    const { run, agent } = createRun([]);
-    agent.streamFunction = scriptedProvider(
-      [
-        { kind: "text", text: "Working." },
-        { kind: "text", text: "Still working after the steer." },
-        { kind: "report", id: "submit-1", report: "After steer and correction." },
-      ],
-      requests,
-      (round) => {
-        if (round === 0) run.steer("Please also check the second file.");
-      },
-    );
-
-    const result = await run.run();
-
-    expect(requests).toHaveLength(3);
-    expect(requestText(requests[1]!)).toContain("Please also check the second file.");
-    expect(requestText(requests[1]!)).not.toContain(CORRECTION);
-    expect(countOf(requestText(requests[2]!), CORRECTION)).toBe(1);
-    expect(textOf(requests[2]!.at(-1)!)).toBe(CORRECTION);
-    expect(result.status).toBe("completed");
-    expect(result.report).toBe("After steer and correction.");
-  });
-
-  it("logs a sanitized correction attempt without report or task text", async () => {
-    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-    try {
-      const requests: LlmMessage[][] = [];
-      const { run, agent } = createRun([]);
-      agent.streamFunction = scriptedProvider(
-        [
-          { kind: "text", text: "Progress only." },
-          { kind: "report", id: "submit-1", report: "SecretReportBody-12345" },
-        ],
-        requests,
-      );
-
-      const result = await run.run();
-
-      expect(result.status).toBe("completed");
-      const lines = write.mock.calls
-        .map((call) => String(call[0]))
-        .filter((line) => line.includes("report correction"));
-      expect(lines).toHaveLength(1);
-      expect(lines[0]).toContain("attempt=1/3");
-      expect(lines[0]).toContain("tail=assistant");
-      expect(lines[0]).toContain("stop=stop");
-      expect(lines[0]).not.toContain("SecretReportBody-12345");
-      expect(lines[0]).not.toContain(TASK);
-    } finally {
-      write.mockRestore();
-    }
   });
 });

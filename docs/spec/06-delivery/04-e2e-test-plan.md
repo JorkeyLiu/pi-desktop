@@ -84,22 +84,7 @@
   progress-only correction in the same child, parent waiting, retained
   context, authoritative submission over same-turn and later prose,
   recoverable whitespace-only report, bounded no-submit failure, and no
-  correction after cancellation. The correction itself is delivered inside
-  the same child loop: the loop's finish-turn hook refuses a natural end
-  that submitted nothing (a plain-text/empty end, or a batch whose every
-  result terminated), while ordinary tool turns, queued steering, and
-  follow-ups keep their existing priority and spend no attempt. The terse
-  internal feedback is carried as a transient user message on the first
-  continuation request only, through the same `transformContext` boundary
-  as the handoff request, so it never enters persisted history or the UI
-  and never accumulates across attempts; an arm displaced by late steering
-  or a context rewrite is dropped unspent. The first recovery request is
-  asserted after a tool-result tail (where the model may still use
-  whitelisted work tools before submitting alone), after an empty-content
-  assistant end, and after queued steering. Each injected correction writes
-  one sanitized stderr diagnostic (attempt/bound, tail role, stop reason,
-  session id; never prompt, payload, or report text).
-  `delegation-recovery.test.ts` covers restart
+  correction after cancellation. `delegation-recovery.test.ts` covers restart
   recovery ordering (TaskWait batch, then an accepted persisted SubmitReport
   row, then prose only for legacy rows without the `reportSubmitted` marker).
   `apps/desktop/test/subagent-report-section.test.mjs` (7 tests) drives the
