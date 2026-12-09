@@ -25,6 +25,8 @@ import type {
   SpeechSynthesizeResult,
   SpeechTranscribeRequest,
   AgentStopResponse,
+  AgentStopSubagentsRequest,
+  AgentStopSubagentsResponse,
   AgentQueueChangedEvent,
   AgentQueuePushRequest,
   QueuedTurnSummary,
@@ -1096,6 +1098,9 @@ export const api = {
     invoke<AgentRebuildContextResponse>(AGENT_UNDO_CONTEXT_REBUILD, req),
   abort: (sessionId: string) =>
     invoke(IPC.invoke.agentAbort, { sessionId }),
+  /** Emergency stop of exactly one running subagent (its card/tab/dock stop handle). */
+  stopSubagents: (req: AgentStopSubagentsRequest) =>
+    invoke<AgentStopSubagentsResponse>(IPC.invoke.agentStopSubagents, req),
   stop: (sessionId: string, turnId?: string) =>
     invoke<AgentStopResponse>(IPC.invoke.agentStop, { sessionId, ...(turnId ? { turnId } : {}) }),
   queuePrompt: (req: AgentQueuePushRequest) =>

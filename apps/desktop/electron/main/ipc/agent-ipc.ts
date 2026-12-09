@@ -1,5 +1,5 @@
 import { expandMcpInvocation } from "../composer-mcp";
-import { DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isRpcTimeoutError, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
+import { DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isRpcTimeoutError, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { expandSlashInvocation, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import {
@@ -937,6 +937,48 @@ export function registerAgentIpc({
     } finally {
       releaseSessionOperation?.();
     }
+  });
+
+  // Emergency per-child stop from the running child's card/tab footer/dock: exactly one
+  // delegation id, local sessions only. There is deliberately no stop-all
+  // form and no message/resume twin on this channel.
+  handle(IPC.invoke.agentStopSubagents, async (req: AgentStopSubagentsRequest) => {
+    if (!req || typeof req.sessionId !== "string" || !req.sessionId.trim() ||
+      !Array.isArray(req.delegationIds) || req.delegationIds.length !== 1 ||
+      req.delegationIds.some((id) => typeof id !== "string" || !id.trim() || id.length > 128)) {
+      throw Object.assign(new Error("Invalid subagent stop request"), {
+        errorCode: ErrorCodes.INVALID_ARGUMENT,
+      });
+    }
+    rejectNativeAgentOperation(req.sessionId);
+    // Main-process local-session gate, not just the renderer's remote guard.
+    // The host's `session.get` shape is `{ session: SessionDetail }` and
+    // SessionDetail carries no source field, so this gate does not judge by
+    // source: local sessions are exactly the ones persisted in this host.
+    // Native-Pi ids are rejected by prefix above, remote ids carry the
+    // `remote:` prefix (refused here and by the renderer guard) and remote
+    // sessions live on another host with no locally persisted row to find.
+    // Requiring a persisted local session therefore fails closed for every
+    // non-local id and never forwards an unverified stop to the sidecar.
+    if (req.sessionId.startsWith("remote:")) {
+      throw Object.assign(new Error("Subagent stop requires a local session"), {
+        errorCode: ErrorCodes.CAPABILITY_UNAVAILABLE,
+      });
+    }
+    if (!host) throw new Error("host unavailable");
+    const detail = await host.call<{ session?: { id: string } | null }>("session.get", {
+      id: req.sessionId,
+    });
+    if (!detail?.session) {
+      throw Object.assign(new Error("Subagent stop requires a local session"), {
+        errorCode: ErrorCodes.CAPABILITY_UNAVAILABLE,
+      });
+    }
+    if (!sidecar) throw new Error("sidecar unavailable");
+    return sidecar.call<AgentStopSubagentsResponse>("agent.stopSubagents", {
+      sessionId: req.sessionId,
+      delegationIds: [req.delegationIds[0].trim()],
+    });
   });
 
   handle(IPC.invoke.agentStop, async (req: AgentStopRequest) => {

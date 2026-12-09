@@ -238,9 +238,9 @@ test("a Task row names the delegate it used and opens its transcript", () => {
   assert.match(transcriptSource, /TOOL_RUNNING_KEYS.*delegate: "chat\.toolDelegating"/s);
   assert.match(transcriptSource, /className="tool-row-agent"/);
   assert.match(transcriptSource, /case "delegate":\n\s+return <IconBot/);
-  // The card names the role that ran the child and paints its live mark, but
-  // it carries no user-side stop handle: a child is stopped by the parent
-  // model's `TaskStop`, never from this card.
+  // The card names the role that ran the child and paints its live mark, and
+  // it carries the child's own emergency stop handle: while running, the
+  // non-compact stop sibling stops exactly this child.
   assert.match(taskCardSource, /const agentName = delegateAgentName\(message, delegate\)/);
   // One running flag drives the inline live mark: a call that is still
   // spawning is neither running nor stoppable.
@@ -389,10 +389,10 @@ test("every Task call renders as one accessible card", () => {
     taskCardSource,
     /className=\{`tool-row subagent-task\$\{panelOpen \? " is-panel-open" : ""\}/,
   );
-  // One button per card: a card opens a tab rather than expanding a body, and
-  // the card carries no user-side stop control of its own.
+  // One card button per card: a card opens a tab rather than expanding a
+  // body, and its emergency stop is a sibling after it, never nested inside.
   assert.match(taskCardSource, /<button\s+type="button"\s+className="subagent-task-card"/);
-  assert.doesNotMatch(taskCardSource, /SubagentStopButton/);
+  assert.match(taskCardSource, /<SubagentStopButton\s+delegationId=\{delegationId\}\s+running=\{running\}\s+name=\{agentName\}\s*\/>/);
   assert.doesNotMatch(taskCardSource, /aria-expanded/);
   assert.doesNotMatch(taskCardSource, /tool-row-caret/);
   assert.doesNotMatch(taskCardSource, /tool-row-body/);

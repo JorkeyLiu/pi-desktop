@@ -622,6 +622,21 @@ async function handle(method: string, params: any): Promise<unknown> {
       }
       return { ok: true };
     }
+    case "agent.stopSubagents": {
+      // Emergency per-child stop (card/tab-footer/dock stop handle). Exactly one id is
+      // accepted: there is no stop-all sidecar form. A native-Pi session has
+      // no entry in `runtimes`, so it fails here as no active runtime rather
+      // than reaching any child. The kernel re-filters to running records.
+      const sessionId = String(params.sessionId ?? "");
+      const runtime = sessionId ? runtimes.get(sessionId) : undefined;
+      if (!runtime) throw new Error("No active runtime for this session");
+      const ids = params.delegationIds;
+      if (!Array.isArray(ids) || ids.length !== 1 || ids.some((id) => typeof id !== "string" || !id.trim())) {
+        throw new Error("Invalid delegation IDs");
+      }
+      const result = await runtime.stopSubagents([ids[0].trim()]);
+      return { pending: result.details.stopPending?.flatMap((record) => typeof record.delegationId === "string" ? [record.delegationId] : []) ?? [] };
+    }
     case "agent.stop": {
       const sessionId = String(params.sessionId);
       const turnId = typeof params.turnId === "string" ? params.turnId : undefined;

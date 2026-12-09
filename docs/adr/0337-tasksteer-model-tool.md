@@ -82,21 +82,49 @@ to end as follows:
   or protocol contract beyond the new tool declaration that old readers
   never see.
 
-## Update: user-direct child control removed
+## Update: user-direct child control removed, then narrowed to an emergency stop
 
 The user-side steer, continue, and stop channels for one child
 (`agent.steerSubagent`, `agent.continueSubagent`, and `agent.stopSubagents`)
-were removed after this ADR landed. That changes the surrounding facts, not
+were removed after this ADR landed. That changed the surrounding facts, not
 the decision above:
 
-- `TaskSteer` is now the only steer surface. There is no second user
-  channel to authorize, so the `userOrigin`-based rejection inside
-  `subagent-steer.ts` no longer exists: every steerable target is one this
-  parent model started, and the live-run check alone decides.
-- The transcript tab is read-only again, so no renderer path calls a child
-  directly. A settled chain continues through `Task(resume)`; a running one
-  is steered through `TaskSteer`; one child is cancelled through
+- `TaskSteer` is the only steer surface. There is no second user channel to
+  authorize, so the `userOrigin`-based rejection inside `subagent-steer.ts`
+  no longer exists: every steerable target is one this parent model started,
+  and the live-run check alone decides.
+- The transcript tab is read-only, so no renderer path sends text to or
+  continues a child. A settled chain continues through `Task(resume)`; a
+  running one is steered through `TaskSteer`; one child is cancelled through
   `TaskStop` (which still calls the runtime's shared `stopSubagents`
   kernel). Parent-level abort continues to cascade to the children.
 - The queued row keeps the persisted `user` role and steering table; the
   model provenance still rides only the tool-result receipt.
+
+The per-child stop channel was then restored, alone, as an emergency
+containment exception to coordinator ownership. Rationale: a child's output
+can run out of control while the parent model is elsewhere, and the user who
+can see it must be able to stop that one child immediately rather than wait
+for the parent to notice and call `TaskStop` — or abort the whole parent
+turn. The restored surface is deliberately narrower than the channel that
+was removed:
+
+- The stop handle (`SubagentStopButton`, an icon-only `TooltipButton`)
+  appears in exactly three historical placements: as a sibling of the
+  running child's own task card in the parent transcript (non-compact);
+  at the right end of that child's transcript-tab footer — the former
+  composer stop slot, compact, carrying the chain-latest delegation id,
+  stop-only, with no composer/input restored; and as a compact sibling
+  of each running child's dock row. It renders only for a running, local
+  child — never for a settled or still-creating child, a remote session,
+  or a native-Pi session — and never nested inside the card/dock button.
+- The route (`agentStopSubagents` IPC → `agent.stopSubagents` sidecar) is
+  exactly-one-id end to end: main and the sidecar reject an omitted, empty,
+  or multi-id list, so there is no stop-all form anywhere. Main also rejects
+  native-Pi sessions before dispatch, and the renderer refuses remote
+  sessions through the local-only IPC guard. The shared `stopSubagents`
+  kernel still stops only records that are still running.
+- Nothing else returned: no user send or steer into a running child, no
+  resume/continue of a settled one, and no composer/input in the
+  transcript tab. Those remain model-owned through `TaskSteer`,
+  `Task(resume)`, and `TaskStop`, and parent abort still cascades.

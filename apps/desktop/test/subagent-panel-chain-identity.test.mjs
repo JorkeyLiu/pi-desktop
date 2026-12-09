@@ -290,7 +290,9 @@ test("a parent resume of a stopped subagent shows the resumed run in the tab tha
     const alreadyOpen = render("d1");
     assert.match(alreadyOpen, /Continue the review yourself\./);
     assert.match(alreadyOpen, /data-message-id="child-a2"/);
-    assert.doesNotMatch(alreadyOpen, /stop-btn/);
+    // The resumed run is live, so the tab footer now carries its
+    // chain-latest emergency stop (compact, stop-only).
+    assert.match(alreadyOpen, /stop-btn/);
 
     // The user clicks the new resume card, whose identity is the new delegation.
     // It is the same child, so the request lands in the tab already on screen.
@@ -327,7 +329,7 @@ test("a parent resume of a stopped subagent shows the resumed run in the tab tha
     assert.match(html, /data-message-id="child-a1"/);
     assert.match(html, /data-message-id="child-a2"/);
     assert.match(html, /Continuing the cache work\./);
-    assert.doesNotMatch(html, /stop-btn/, "a live resumed run still offers no user-side Stop");
+    assert.match(html, /stop-btn/, "a live resumed run offers the chain-latest emergency stop in the footer");
 
     // Opening the original card again is the same subagent: still one tab, same
     // identity, same conversation, no duplicate of either prompt.

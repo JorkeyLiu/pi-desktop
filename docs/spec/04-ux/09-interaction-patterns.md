@@ -1787,9 +1787,11 @@ Project drag/drop follows these patterns:
   parent model's own `Task`, `TaskSteer`, `Task(resume)`, and `TaskStop` calls,
   so the footer is a compact model/reasoning strip (bot icon, model id `·`
   reasoning level) rendered as plain display, and the transcript occupies the
-  rest of the pane. There is no textarea, disabled explanation, Send, Stop,
-  attach, or draft control in any state — running, settled, `stopped`, or
-  `aborted`. Every tab of a chain follows its newest run: a continuation opened
+  rest of the pane. There is no textarea, disabled explanation, Send, attach,
+  or draft control in any state. The sole exception is the emergency stop:
+  while the chain's latest run is running, the footer's right end (the former
+  composer stop slot) carries that one child's compact stop handle; settled,
+  `stopped`, or `aborted` runs render no stop control. Every tab of a chain follows its newest run: a continuation opened
   elsewhere (a new card, another tab, or the parent model's own `Task(resume)`)
   never strands the tab the user already had, and the main chat keeps the one
   card the work was dispatched from in the state that run ended in, gaining no

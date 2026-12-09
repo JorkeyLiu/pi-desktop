@@ -2248,6 +2248,28 @@
   margin: 4px 0;
 }
 
+/* The card's emergency stop handle sits over its trailing corner rather than
+   taking a line of its own below the card. The title row and the figures
+   already reserve its width, so the control never covers the child's name
+   or its own report. */
+.tool-row.subagent-task > .subagent-stop-button {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+}
+
+/* Icon-only TooltipButton composing with the shared `.stop-btn` look; this
+   rule pins the 26px box. */
+.subagent-stop-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+}
+
 .subagent-task-card {
   display: flex;
   width: 100%;

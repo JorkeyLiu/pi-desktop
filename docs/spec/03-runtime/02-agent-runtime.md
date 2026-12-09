@@ -1609,10 +1609,18 @@ transcript rewrite is required.
 **Explicit child cancellation.** Child cancellation belongs to the parent
 model: `TaskStop` stops the running delegations the parent started. Without
 `delegationIds` it stops every running delegate of this session, and an
-explicit list stops only those. The desktop exposes no per-child stop control
-and no `agentStopSubagents` IPC; the subagent card, transcript tab, and dock
-render read-only state. The runtime keeps that routine (`stopSubagents`) as
-the shared kernel behind the tool. Cancellation is cooperative: the tool
+explicit list stops only those. One narrow exception is user-direct: the
+running child's task card, transcript-tab footer (the former composer stop
+slot, chain-latest id), and dock row each carry an emergency stop that
+calls the `agentStopSubagents` IPC with exactly that child's delegation id,
+so a child whose output runs out of control can be contained without
+waiting for the parent model. The route rejects an omitted or multi-id
+list (there is no stop-all), rejects native-Pi sessions before dispatch,
+and the kernel still stops only records that are still running. The
+transcript tab otherwise remains read-only: no composer/input, send, steer,
+or resume control is restored there. The runtime keeps that routine
+(`stopSubagents`) as the shared kernel behind the tool and the stop
+handles. Cancellation is cooperative: the tool
 reports a delegate as `stopped` only after termination is confirmed, an
 unresponsive worker stays `running` in `stopPending`, and partial output is
 preserved. The parent's own Stop still aborts the children its turn started,
