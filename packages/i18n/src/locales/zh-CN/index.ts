@@ -768,6 +768,7 @@ export const zhCN = {
     subagentDeliveryUser: "用户接管",
     subagentDeliveryParentHelp: "完成后报告将交给主智能体，你的消息需等到那时。",
     subagentDeliveryUserHelp: "已由你接管——报告只留在这里，不会自动返回主智能体。",
+    subagentReportTitle: "报告",
     subagentWaitResults: "结果已送达",
     subagentWaitProgressTime: "正在等待子智能体 · 进度检查",
     subagentWaitProgressCalls: "正在等待子智能体 · 调用进度",

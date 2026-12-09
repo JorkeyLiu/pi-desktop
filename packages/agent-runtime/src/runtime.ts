@@ -223,6 +223,7 @@ import {
    type SubagentRunResult,
    type SubagentToolOutcome,
  } from "./subagent.js";
+import { SUBAGENT_REPORT_TOOL_NAME } from "./subagent-report.js";
 import type {
   InstalledSubagentHandoff,
   SubagentHandoffPersistenceError,
@@ -4885,7 +4886,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             systemPrompt: composeSubagentSystemPrompt({
               definition,
               guidance: this.subagentGuidance(definition),
-              toolNames: declaredToolNames,
+              // The runtime-owned report action is part of this run's tool
+              // loadout even though it is not in the host catalog.
+              toolNames: [...declaredToolNames, SUBAGENT_REPORT_TOOL_NAME],
             }),
             tools: scopedTools,
             onEvent: (envelope) => {
@@ -4924,6 +4927,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             report: "",
             turns: 0,
             toolCalls: 0,
+            reportSubmitted: false,
             error: {
               code: "SUBAGENT_INITIALIZATION_FAILED",
               message: "The subagent runtime could not be initialized.",
@@ -4954,6 +4958,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               status: "failed",
               report: "",
               turns: 0,
+              reportSubmitted: false,
               toolCalls: 0,
               error: {
                 code: "UNEXPECTED_DELEGATION_REJECTION",
@@ -8306,6 +8311,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         toolCallId: call.toolCallId,
         toolName: call.toolName,
         ...(call.taskTitle ? { taskTitle: call.taskTitle } : {}),
+        ...(call.reportPreview !== undefined ? { reportPreview: call.reportPreview } : {}),
         ...(call.ready ? { ready: true } : {}),
       });
     }

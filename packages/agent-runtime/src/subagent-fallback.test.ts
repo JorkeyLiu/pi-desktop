@@ -15,11 +15,25 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(
 function answer(res: ServerResponse, model: string, tool = false) {
   const delta = tool
     ? { role: "assistant", tool_calls: [{ index: 0, id: "once", type: "function", function: { name: "Edit", arguments: "{}" } }] }
-    : { role: "assistant", content: "Completed with retained work." };
+    : {
+        role: "assistant",
+        content: "Completed with retained work.",
+        tool_calls: [
+          {
+            index: 0,
+            id: "submit",
+            type: "function",
+            function: {
+              name: "SubmitReport",
+              arguments: JSON.stringify({ report: "Completed with retained work." }),
+            },
+          },
+        ],
+      };
   const base = { id: "fixture", object: "chat.completion.chunk", created: 1, model };
   res.writeHead(200, { "content-type": "text/event-stream" });
   res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
-  res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: tool ? "tool_calls" : "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`);
+  res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`);
   res.end("data: [DONE]\n\n");
 }
 
@@ -126,7 +140,8 @@ describe("subagent model fallback over real transport", () => {
       expect(tools).toHaveLength(1);
       expect(String(tools[0].content)).toContain("Saved exactly once");
     }
-    expect(result.toolCalls).toBe(1);
+    // The Edit and the final SubmitReport both executed.
+    expect(result.toolCalls).toBe(2);
     expect(result.usage?.outputTokens).toBe(10);
     expect(result.modelFailures).toEqual(failedModels.map((id) =>
       expect.objectContaining({ model: `${id}/${id}`, code: "MODEL_NOT_CONFIGURED" })));

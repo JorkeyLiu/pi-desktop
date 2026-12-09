@@ -3030,6 +3030,53 @@
   font-size: var(--text-sm-plus);
 }
 
+/*
+ * A delegate's terminal report: the run's deliverable, not ordinary assistant
+ * prose. A restrained tile with its own border and a quiet title keeps it a
+ * distinct section at its transcript position; it is always expanded, so no
+ * rule here introduces a collapse or an inner viewport of its own.
+ */
+.subagent-report {
+  min-width: 0;
+  margin: 10px 0 12px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--ds-border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--ds-tile);
+}
+/* A live submission keeps the accepted frame's geometry: only the border
+   style changes, so accepting the report shifts nothing. */
+.subagent-report[data-subagent-report="draft"] {
+  border-style: dashed;
+}
+
+
+.subagent-report-title {
+  margin: 0 0 6px;
+  color: var(--ds-text-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--leading-row);
+}
+
+.subagent-report-body {
+  min-width: 0;
+  color: var(--ds-text-secondary);
+  font-size: var(--text-sm-plus);
+  overflow-wrap: anywhere;
+}
+
+/* The body grows with its content; only Markdown's own wide blocks may scroll
+   sideways, and never wider than the narrow child panel. */
+.subagent-report-body > * {
+  max-width: 100%;
+}
+
+.subagent-report-body pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 /* Collapsed-row outcome badges: exit code, hit counts, truncation. */
 .tool-row-chips {
   display: inline-flex;

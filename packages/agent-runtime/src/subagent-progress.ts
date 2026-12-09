@@ -115,6 +115,8 @@ export type DelegationView = {
     throughput?: GenerationThroughputTotals;
     error?: { code: string; message: string };
     report?: string;
+    /** Whether the run ended with an explicit report submission. */
+    reportSubmitted?: boolean;
     modelFailures?: readonly unknown[];
     contextCompactions?: number;
     contextDegraded?: boolean;
@@ -152,6 +154,12 @@ export function delegationSummary(record: DelegationView): Record<string, unknow
     ...(record.completedAt ? { completedAt: record.completedAt } : {}),
     ...(record.result?.modelFailures ? { modelFailures: record.result.modelFailures } : {}),
     ...(record.result?.error ? { error: record.result.error } : {}),
+    // Present on every current-runtime settlement, including `false`. Recovery
+    // reads its absence as legacy and its value as the rule for whether
+    // assistant prose may ever stand in for a report.
+    ...(record.result?.reportSubmitted !== undefined
+      ? { reportSubmitted: record.result.reportSubmitted }
+      : {}),
     // A delegate that compacted or lost history says so in its lifecycle
     // details, not only in the report text (ADR 0299, decision 4).
     ...(record.result?.contextCompactions

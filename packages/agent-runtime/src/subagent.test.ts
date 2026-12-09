@@ -522,12 +522,18 @@ describe("SubagentRun reporting", () => {
       prompt: vi.fn().mockResolvedValue(undefined),
       waitForIdle: vi.fn().mockResolvedValue(undefined),
       abort: vi.fn(),
+      hasQueuedMessages: vi.fn(() => false),
+      followUp: vi.fn(),
+      continue: vi.fn().mockResolvedValue(undefined),
     };
 
     const result = await (run as unknown as SubagentRun).run();
 
     expect(result.status).toBe("failed");
     expect(result.error?.code).toBe("SUBAGENT_NO_REPORT");
+    // The missing report is corrected a bounded number of times, then failed.
+    expect(run.agent.followUp).toHaveBeenCalledTimes(3);
+    expect(run.agent.continue).toHaveBeenCalledTimes(3);
   });
 
   it("reports truncated output as a failure rather than a clean completion", async () => {
@@ -597,6 +603,7 @@ describe("SubagentRun reporting", () => {
           stopReason: "stop",
         }),
       });
+      run.acceptReportSubmission({ report: reportText });
       run.agent = {
         prompt: vi.fn().mockResolvedValue(undefined),
         waitForIdle: vi.fn().mockResolvedValue(undefined),
@@ -631,6 +638,7 @@ describe("SubagentRun reporting", () => {
         stopReason: "stop",
       }),
     });
+    run.acceptReportSubmission({ report: reportText });
     run.agent = {
       prompt: vi.fn().mockResolvedValue(undefined),
       waitForIdle: vi.fn().mockResolvedValue(undefined),
@@ -680,6 +688,7 @@ describe("SubagentRun reporting", () => {
         stopReason: "stop",
       }),
     });
+    run.acceptReportSubmission({ report: "Complete final report." });
     run.agent = {
       prompt: vi.fn().mockResolvedValue(undefined),
       waitForIdle: vi.fn().mockResolvedValue(undefined),
@@ -913,6 +922,7 @@ describe("SubagentRun turn accounting", () => {
             content: [{ type: "text", text: "Checked every file." }],
           }),
         });
+        run.acceptReportSubmission({ report: "Checked every file." });
       }),
       waitForIdle: vi.fn(async () => undefined),
       abort: vi.fn(),
@@ -1326,6 +1336,7 @@ describe("SubagentRun retries before fallback", () => {
       state.messages = [...state.messages, message];
       run.handleEvent({ type: "message_start", message });
       run.handleEvent({ type: "message_end", message });
+      if (!primary) run.acceptReportSubmission({ report: "Done" });
     };
     run.agent = {
       state,

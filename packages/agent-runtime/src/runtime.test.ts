@@ -11901,8 +11901,41 @@ describe("DesktopAgentRuntime delegation wait settlement safety", () => {
       expect(String((started.details as any)?.error)).toMatch(/initialize/i);
       expect((runtime as any).runningDelegations()).toHaveLength(0);
       await expect((runtime as any).resumeAfterDelegations()).resolves.toBeUndefined();
+      const settled = [...(runtime as any).delegations.values()].find(
+        (record: any) => record.status === "failed",
+      );
+      expect(delegationSummary(settled)).toMatchObject({
+        status: "failed",
+        reportSubmitted: false,
+      });
     } finally {
       subagentRuns.constructorError = undefined;
+      await runtime.dispose();
+    }
+  });
+
+  it("marks an unexpected run rejection as a current-runtime non-report", async () => {
+    const runtime = createRuntime({ subagents: [explorer] });
+    subagentRuns.calls.length = 0;
+    subagentRuns.result = Promise.reject(new Error("run rejected unexpectedly"));
+    try {
+      await taskTool(runtime).execute("task-rejected", {
+        agent: "explorer",
+        task: "Find it.",
+      });
+      let summary: Record<string, unknown> | undefined;
+      await vi.waitFor(() => {
+        const settled = [...(runtime as any).delegations.values()].find(
+          (record: any) => record.status === "failed",
+        );
+        summary = delegationSummary(settled);
+        expect(summary.error).toMatchObject({
+          code: "UNEXPECTED_DELEGATION_REJECTION",
+        });
+      });
+      expect(summary?.reportSubmitted).toBe(false);
+    } finally {
+      subagentRuns.result = undefined;
       await runtime.dispose();
     }
   });

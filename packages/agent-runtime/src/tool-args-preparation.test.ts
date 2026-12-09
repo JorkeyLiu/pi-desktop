@@ -196,6 +196,67 @@ describe("tool argument preparation tracker", () => {
     ]);
   });
 
+  it("streams cumulative decoded SubmitReport previews keyed by one call id", () => {
+    const tracker = createToolArgsPreparation();
+    const reportCall = (report: string) => [
+      toolCall({ id: "submit-1", name: "SubmitReport", arguments: { report } }),
+    ];
+    // Identity arrives before any readable report text: reported without a preview.
+    expect(
+      tracker.observe(event("toolcall_start", [toolCall({ id: "submit-1", name: "SubmitReport" })])),
+    ).toEqual([{ toolCallId: "submit-1", toolName: "SubmitReport" }]);
+    // Two cumulative decoded snapshots under the same id: each reports the
+    // whole draft written so far, verbatim — never a delta, never a new call.
+    expect(tracker.observe(event("toolcall_delta", reportCall("# Findings\n")))).toEqual([
+      { toolCallId: "submit-1", toolName: "SubmitReport", reportPreview: "# Findings\n" },
+    ]);
+    expect(
+      tracker.observe(event("toolcall_delta", reportCall("# Findings\nThe dialog is in X. "))),
+    ).toEqual([
+      {
+        toolCallId: "submit-1",
+        toolName: "SubmitReport",
+        reportPreview: "# Findings\nThe dialog is in X. ",
+      },
+    ]);
+    // An unchanged snapshot is not news.
+    expect(
+      tracker.observe(event("toolcall_delta", reportCall("# Findings\nThe dialog is in X. "))),
+    ).toEqual([]);
+    // Argument generation ends: the final cumulative text rides the ready frame.
+    expect(
+      tracker.observe(
+        event("toolcall_end", reportCall("# Findings\nThe dialog is in X. Done.")),
+      ),
+    ).toEqual([
+      {
+        toolCallId: "submit-1",
+        toolName: "SubmitReport",
+        reportPreview: "# Findings\nThe dialog is in X. Done.",
+        ready: true,
+      },
+    ]);
+    expect(
+      tracker.observe(
+        event("toolcall_end", reportCall("# Findings\nThe dialog is in X. Done.")),
+      ),
+    ).toEqual([]);
+  });
+
+  it("never streams another tool's report argument as a preview", () => {
+    const tracker = createToolArgsPreparation();
+    const read = (report: string) => [
+      toolCall({ id: "r1", name: "Read", arguments: { report } }),
+    ];
+    expect(tracker.observe(event("toolcall_start", read("")))).toEqual([
+      { toolCallId: "r1", toolName: "Read" },
+    ]);
+    expect(tracker.observe(event("toolcall_delta", read("half-written")))).toEqual([]);
+    expect(tracker.observe(event("toolcall_end", read("half-written")))).toEqual([
+      { toolCallId: "r1", toolName: "Read", ready: true },
+    ]);
+  });
+
   it("forgets the previous message when a new one starts", () => {
     const tracker = createToolArgsPreparation();
     const blocks = () => [toolCall({ id: "call-1", name: "Read" })];

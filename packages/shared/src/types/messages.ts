@@ -226,6 +226,13 @@ export type UiMessage = {
    */
   toolStatus?: "preparing" | "running" | "success" | "error" | "denied";
   /**
+   * Cumulative decoded Markdown of a `SubmitReport` call's `report` argument
+   * while it is still being written. Transient only: present only on a
+   * `preparing` row, never persisted, never delivered to the parent, and never
+   * a substitute for the accepted submission body.
+   */
+  reportPreview?: string;
+  /**
    * Renderer projection on a `preparing` row: the model finished writing this
    * call's arguments but execution has not started. The row stays visible at
    * its position and stops its preparing pulse; it still states no execution

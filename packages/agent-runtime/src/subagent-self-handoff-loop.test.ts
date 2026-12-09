@@ -24,6 +24,7 @@ import {
   MAX_SUBAGENT_HANDOFF_UNANSWERED,
   SUBAGENT_HANDOFF_TOOL_NAME,
 } from "./subagent-handoff.js";
+import { SUBAGENT_REPORT_TOOL_NAME } from "./subagent-report.js";
 import type { RuntimeProviderConfig } from "./provider-binding.js";
 
 const provider: RuntimeProviderConfig = {
@@ -202,7 +203,21 @@ function scriptedProvider(
         ? assistantMessage(reply.calls, "toolUse")
         : reply.kind === "truncated"
           ? assistantMessage(reply.calls, "length")
-          : assistantMessage([{ type: "text", text: reply.text }], "stop");
+          : // A scripted closing line is what a delegate writes when it is
+            // done: pair it with the explicit submission so the run closes the
+            // way production does, without adding a provider request.
+            assistantMessage(
+              [
+                { type: "text", text: reply.text },
+                {
+                  type: "toolCall",
+                  id: `submit-${round}`,
+                  name: SUBAGENT_REPORT_TOOL_NAME,
+                  arguments: { report: reply.text },
+                },
+              ],
+              "toolUse",
+            );
     queueMicrotask(() => {
       stream.push({ type: "start", partial: message });
       stream.push({
@@ -335,7 +350,8 @@ describe("SubagentRun self-handoff through the real loop", () => {
     expect(result.report).toContain("Final report");
     expect(result.handoffs).toBe(2);
     expect(result.turns).toBe(5);
-    expect(result.toolCalls).toBe(4);
+    // Two handoffs, two reads, and the final SubmitReport all executed.
+    expect(result.toolCalls).toBe(5);
     // The runtime's prompts never became transcript rows.
     expect(requestText(agent.state.messages as unknown as LlmMessage[])).not.toContain(
       "[Context handoff required]",

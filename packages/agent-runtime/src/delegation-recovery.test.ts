@@ -110,6 +110,7 @@ function taskRow(options: {
   channel?: "parent" | "user";
   steering?: boolean;
   resume?: string;
+  reportSubmitted?: boolean;
 }): UiMessage {
   const startedAt = options.startedAt ?? START;
   return {
@@ -138,6 +139,9 @@ function taskRow(options: {
         toolCalls: options.toolCalls ?? 3,
         modelId: "local-model",
         thinkingLevel: "medium",
+        ...(options.reportSubmitted !== undefined
+          ? { reportSubmitted: options.reportSubmitted }
+          : {}),
       },
     },
     toolStatus: "success",
@@ -202,6 +206,30 @@ function childRow(options: {
     createdAt: iso(options.createdAt ?? START + 500),
     parentToolCallId: options.callId,
     agentName: "explorer",
+  };
+}
+
+/** One persisted child `SubmitReport` row, owned by its parent `Task` call. */
+function submitRow(options: {
+  id: string;
+  callId: string;
+  report: string;
+  accepted?: boolean;
+}): UiMessage {
+  return {
+    id: options.id,
+    role: "tool",
+    content: "",
+    createdAt: iso(START + 600),
+    parentToolCallId: options.callId,
+    toolCallId: `${options.callId}-submit`,
+    toolName: "SubmitReport",
+    toolArgs: { report: options.report },
+    toolResult: {
+      content: [{ type: "text", text: "Report submitted." }],
+      details: { accepted: options.accepted ?? true },
+    },
+    toolStatus: options.accepted === false ? "error" : "success",
   };
 }
 
@@ -400,6 +428,73 @@ describe("historical TaskWait report reads", () => {
       expect((waited.content[0] as { text: string }).text).toContain(
         "The parser lives in src/parser.ts.",
       );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("never recovers prose for a current-runtime run that persisted reportSubmitted false", async () => {
+    const runtime = createRuntime([
+      taskRow({
+        callId: "task-1",
+        delegationId: "del-1",
+        completedAt: START + 5_000,
+        reportSubmitted: false,
+      }),
+      childRow({ id: "child-1", callId: "task-1", content: "Stale progress prose." }),
+    ]);
+    try {
+      const entry = recovered(runtime, "del-1");
+      expect(entry.reportSource).toBe("none");
+      expect(entry.report).toBe("");
+      const waited = await waitTool(runtime).execute("wait-1", {
+        delegationIds: ["del-1"],
+      });
+      expect((waited.content[0] as { text: string }).text).not.toContain(
+        "Stale progress prose.",
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("recovers an accepted SubmitReport row instead of the child's prose", async () => {
+    const runtime = createRuntime([
+      taskRow({
+        callId: "task-1",
+        delegationId: "del-1",
+        completedAt: START + 5_000,
+        reportSubmitted: true,
+      }),
+      submitRow({ id: "submit-1", callId: "task-1", report: "Submitted body." }),
+      childRow({ id: "child-1", callId: "task-1", content: "Earlier prose." }),
+    ]);
+    try {
+      const entry = recovered(runtime, "del-1");
+      expect(entry.reportSource).toBe("submitted-report");
+      expect(entry.report).toBe("Submitted body.");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("ignores a rejected SubmitReport row", async () => {
+    const runtime = createRuntime([
+      taskRow({
+        callId: "task-1",
+        delegationId: "del-1",
+        completedAt: START + 5_000,
+        reportSubmitted: false,
+      }),
+      submitRow({
+        id: "submit-1",
+        callId: "task-1",
+        report: "Rejected body.",
+        accepted: false,
+      }),
+    ]);
+    try {
+      expect(recovered(runtime, "del-1").reportSource).toBe("none");
     } finally {
       await runtime.dispose();
     }

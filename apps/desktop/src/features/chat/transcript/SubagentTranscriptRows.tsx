@@ -13,6 +13,7 @@ import { ImageViewer } from "../../../components/ImageViewer";
 import { useMessageImageViewer } from "./useMessageImageViewer";
 import { openRoutedAttachment } from "./attachment-open-routing";
 import { ToolRow } from "./ToolRow";
+import { SubagentReportSection, subagentReport } from "./SubagentReportSection";
 import { SubagentHandoffCheckpointRow, handoffCheckpoint } from "./SubagentHandoffCheckpoint";
 import { Markdown } from "../../../components/Markdown";
 
@@ -120,6 +121,13 @@ const SubagentUnitRow = memo(function SubagentUnitRow({
 }) {
   const message = unit.message;
   if (unit.kind === "tool") {
+    // An accepted final report is the run's terminal deliverable, not a tool
+    // invocation: it renders as its own always-expanded section at this exact
+    // transcript position. A pending, running, cancelled, or refused call
+    // keeps the ordinary tool row and its lifecycle.
+    if (subagentReport(message)) {
+      return <SubagentReportSection message={message} />;
+    }
     // An accepted self-handoff is a context checkpoint, not an ordinary tool
     // invocation: it renders as the transcript's own divider row. A pending,
     // running, or refused call keeps the tool row and its lifecycle.

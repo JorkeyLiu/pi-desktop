@@ -11,6 +11,7 @@ import {
   MAX_SUBAGENT_HANDOFF_UNANSWERED,
   SUBAGENT_HANDOFF_TOOL_NAME,
 } from "./subagent-handoff.js";
+import { SUBAGENT_REPORT_TOOL_NAME } from "./subagent-report.js";
 import type { RuntimeProviderConfig } from "./provider-binding.js";
 
 /**
@@ -194,9 +195,12 @@ const REQUEST_MARKER = "[Context handoff required]";
 describe("SubagentRun self-handoff", () => {
   it("attaches the handoff tool only when a trigger is enabled", () => {
     const off = createRun();
-    expect(off.agent.state.tools).toHaveLength(0);
+    expect(off.agent.state.tools.map((tool) => tool.name)).toEqual([
+      SUBAGENT_REPORT_TOOL_NAME,
+    ]);
     const enabled = createRun({ kind: "tool-calls", value: 5 });
     expect(enabled.agent.state.tools.map((tool) => tool.name)).toEqual([
+      SUBAGENT_REPORT_TOOL_NAME,
       SUBAGENT_HANDOFF_TOOL_NAME,
     ]);
   });

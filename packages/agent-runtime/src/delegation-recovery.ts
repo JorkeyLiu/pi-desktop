@@ -38,6 +38,7 @@ import {
   type UiMessage,
 } from "@pi-desktop/shared";
 import { isRecord, timestampMs } from "./agent-messages.js";
+import { SUBAGENT_REPORT_TOOL_NAME } from "./subagent-report.js";
 import type { SubagentHandoffPersistenceError } from "./subagent-handoff.js";
 import type { DelegationView, WaitResultSnapshot } from "./subagent-progress.js";
 
@@ -52,6 +53,7 @@ export const MAX_RECOVERED_DELEGATIONS = 100;
 /** Where a recovered entry's report text came from. */
 export type RecoveredReportSource =
   | "taskwait-result"
+  | "submitted-report"
   | "delegate-message"
   /** A settled live run this process cached before pruning dropped its record. */
   | "live-run"
@@ -306,7 +308,24 @@ export function buildRecoveredDelegations(
     }
   }
 
-  // Report evidence 2: the delegate's own final assistant row. Its call id
+  // Report evidence 2: an accepted `SubmitReport` call. Its arguments carry
+  // the report body the child submitted, and its result details record the
+  // acceptance. This is persisted submission, not prose: a current-runtime run
+  // that never submitted has no such row and no report to recover.
+  const submitted = new Map<string, string>();
+  for (const row of transcript) {
+    if (row.role !== "tool" || row.toolName !== SUBAGENT_REPORT_TOOL_NAME) continue;
+    const callId = typeof row.parentToolCallId === "string" ? row.parentToolCallId : undefined;
+    if (!callId || submitted.has(callId)) continue;
+    if (row.toolStatus === "error" || row.isError || row.error) continue;
+    const details = detailsOf(row);
+    if (details?.accepted !== true) continue;
+    const args = isRecord(row.toolArgs) ? row.toolArgs : undefined;
+    const report = typeof args?.report === "string" ? args.report : undefined;
+    if (report?.trim()) submitted.set(callId, report);
+  }
+
+  // Report evidence 3: the delegate's own final assistant row. Its call id
   // identifies the run, and its agent name pins the row to that chain.
   const lastAssistant = new Map<string, UiMessage>();
   const lastRowAt = new Map<string, number>();
@@ -325,16 +344,24 @@ export function buildRecoveredDelegations(
   for (const info of rows.values()) {
     const batch = delivered.get(info.delegationId);
     const finalRow = lastAssistant.get(info.toolCallId);
+    // A persisted `reportSubmitted` marker means the current runtime owned this
+    // run: only its explicit submission (or an authoritative delivered batch)
+    // can answer. A legacy row has no marker, so its final assistant text stays
+    // the compatible historical evidence it always was.
+    const submissionKnown = typeof info.details?.reportSubmitted === "boolean";
+    const submittedReport = submitted.get(info.toolCallId);
     const childReport =
-      finalRow && finalRow.agentName === info.agentName
+      !submissionKnown && finalRow && finalRow.agentName === info.agentName
         ? finalRow.content?.trim()
         : undefined;
-    const report = batch?.report || childReport || "";
+    const report = batch?.report || submittedReport || childReport || "";
     const reportSource: RecoveredReportSource = batch
       ? "taskwait-result"
-      : childReport
-        ? "delegate-message"
-        : "none";
+      : submittedReport
+        ? "submitted-report"
+        : childReport
+          ? "delegate-message"
+          : "none";
     const { status, statusSource } = statusFromTaskRow(info, batch);
     const settled = status !== "interrupted" && status !== "running";
     const completedAt = settled

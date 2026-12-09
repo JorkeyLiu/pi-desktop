@@ -137,8 +137,25 @@ const chatStream = () => {
       choices: [{ index: 0, delta: value, finish_reason: finish }],
     })}\n\n`;
   return new Response(
-    chunk({ role: "assistant", content: "seen" }, null) +
-      chunk({}, "stop") +
+    chunk(
+      {
+        role: "assistant",
+        content: "seen",
+        tool_calls: [
+          {
+            index: 0,
+            id: "submit",
+            type: "function",
+            function: {
+              name: "SubmitReport",
+              arguments: JSON.stringify({ report: "seen" }),
+            },
+          },
+        ],
+      },
+      null,
+    ) +
+      chunk({}, "tool_calls") +
       "data: [DONE]\n\n",
     { headers: { "content-type": "text/event-stream" } },
   );

@@ -100,6 +100,15 @@ import {
   type SubagentHandoffState,
 } from "./subagent-handoff.js";
 import {
+  MAX_SUBAGENT_REPORT_RECOVERY,
+  SUBAGENT_REPORT_TOOL_NAME,
+  rejectMixedSubagentReportBatch,
+  createSubagentReportTool,
+  normalizeSubagentReport,
+  subagentReportCorrection,
+  type SubagentReportSubmission,
+} from "./subagent-report.js";
+import {
   dedupeToolCallMessages,
   reportDuplicateToolCallDrop,
 } from "./tool-call-dedupe.js";
@@ -147,6 +156,15 @@ export type SubagentRunResult = {
   contextDegraded?: boolean;
   /** True when the delegate response hit the model's output token limit. */
   outputTruncated?: boolean;
+  /**
+   * Whether this run ended with an explicit report submission.
+   *
+   * Always written by the current runtime, including `false`, so a persisted
+   * `Task` row distinguishes a new-runtime run from a legacy one that had no
+   * submission action. Recovery must never treat arbitrary assistant prose as
+   * a report for a run that carries `false`.
+   */
+  reportSubmitted?: boolean;
   /** Context handoffs this run performed on its own context. */
   handoffs?: number;
   /**
@@ -302,7 +320,7 @@ export function composeSubagentSystemPrompt(options: {
     subagentCanMutate(definition, resolved)
       ? "You may change files, but only the ones the task is about; leave everything else untouched. If the task asks you to write a file, write it."
       : "You have no tools that change files or run commands, so never report an edit you could not have made.",
-    "Your final message is the report the main agent receives when you finish. Let it directly contain the result, the relevant evidence (what you did, what you found with exact paths and line numbers), and anything you could not finish; keep it concise and proportional to the task.",
+    "The report the main agent receives must directly contain the result, the relevant evidence (what you did, what you found with exact paths and line numbers), and anything you could not finish; keep it concise and proportional to the task. Deliver it with the SubmitReport tool as the only tool call in that assistant turn: finish or handle any other tools first. Ordinary assistant text stays in the transcript and is never delivered as the report.",
     "Report findings, not narration, and never pad it with a summary of your own process.",
     "If you discover in the first few turns that you lack a tool essential to the task (e.g. no Bash when shell commands are needed), stop immediately with a one-sentence report naming the missing capability. Do not attempt workarounds or pad the report with unrelated reading.",
   ].join("\n");
@@ -345,6 +363,15 @@ export class SubagentRun {
   /** `streamedRowChars` at the last emitted frame: bounds argument-only frames. */
   private emittedRowChars = 0;
   private lastReportText = "";
+  /**
+   * The report the child submitted through `SubmitReport`.
+   *
+   * Once set it is the run's authoritative result: later assistant prose is
+   * transcript only and never replaces it, and a second submission is refused.
+   */
+  private submittedReport?: string;
+  /** Corrective continuations already fed back for a loop that ended without a report. */
+  private reportRecoveryAttempts = 0;
   private streamStartedAt?: number;
   /** One monotonic generation-throughput sampler for the whole run: settled-only, approximate streamed output over each complete request's first-to-last content span. Parent and child share this collector, so both sessions measure the identical figure. */
   private readonly throughputSampler = new GenerationThroughputSampler();
@@ -354,6 +381,8 @@ export class SubagentRun {
   private usage?: MessageUsage;
   private streamError?: { code: string; message: string };
   private mutationTermination?: { code: string; message: string };
+  /** The parent's bookkeeping ended this loop through a tool outcome. */
+  private toolTermination = false;
   /** Set when a settled message reads as a cancel — `stopReason: "aborted"`, or
    * a local marker whose preserved cause name is `AbortError`. pi-ai can wrap
    * an abort that fired before the parent signal flipped, so this is the only
@@ -440,7 +469,7 @@ export class SubagentRun {
     // A resumed run continues the chain's numbering; a cold start begins at 1
     // on its first rollover.
     this.handoffState.handoffs = this.handoffGenerationBase;
-    const tools = this.selfHandoff.kind === "off" ? opts.tools : this.toolsWithHandoff(opts.tools);
+    const tools = this.toolsForRun(opts.tools);
     this.attemptedModels.add(`${opts.provider.id}/${opts.provider.modelId}`);
     const binding = this.modelBinding();
     this.agent = new Agent({
@@ -458,6 +487,9 @@ export class SubagentRun {
       prepareNextTurnWithContext: (context, signal) =>
         this.prepareNextTurn(context, signal),
       afterToolCall: async (context) => this.afterToolCall(context),
+      // The hook sees the provider's full finalized batch, so a report cannot
+      // be accepted alongside other tools regardless of tool start order.
+      beforeToolCall: async (context) => rejectMixedSubagentReportBatch(context),
       initialState: {
         systemPrompt: opts.systemPrompt,
         model: binding.model,
@@ -550,6 +582,8 @@ export class SubagentRun {
         } else if (this.streamError && this.useNextModel()) {
           await this.agent.continue();
           await this.agent.waitForIdle();
+        } else if (this.canRecoverMissingReport()) {
+          await this.recoverMissingReport();
         } else {
           break;
         }
@@ -585,6 +619,9 @@ export class SubagentRun {
     if (this.streamError) {
       return this.result("failed", "", this.terminalError(this.streamError));
     }
+    if (this.submittedReport !== undefined) {
+      return this.result("completed", this.submittedReport);
+    }
     if (!this.lastReportText.trim()) {
       return this.result("failed", "", {
         code: "SUBAGENT_NO_REPORT",
@@ -605,7 +642,62 @@ export class SubagentRun {
         charactersProduced: produced,
       });
     }
-    return this.result("completed", this.lastReportText);
+    // Ordinary assistant prose is transcript, never the delivered report. A
+    // run that ends without a submission fails instead of handing the parent a
+    // stale progress line as if it were a finished answer.
+    return this.result("failed", "", {
+      code: "SUBAGENT_NO_REPORT",
+      message:
+        this.reportRecoveryAttempts > 0
+          ? `The subagent ended without submitting a report after ${this.reportRecoveryAttempts} corrective continuation(s).`
+          : "The subagent finished without submitting a report.",
+    });
+  }
+
+  /**
+   * Whether the child loop ended in a state where a corrective continuation is
+   * both safe and still useful.
+   *
+   * A cancelled, aborted, stream-failed, mutation-terminated, or truncated run
+   * keeps its existing terminal outcome; only a loop that closed normally
+   * without a submission is corrected, and only up to a fixed bound.
+   */
+  private canRecoverMissingReport(): boolean {
+    return (
+      this.submittedReport === undefined &&
+      this.reportRecoveryAttempts < MAX_SUBAGENT_REPORT_RECOVERY &&
+      !this.runSignal().aborted &&
+      !this.turnAborted &&
+      !this.streamError &&
+      !this.mutationTermination &&
+      !this.toolTermination &&
+      !this.lastReportTruncated
+    );
+  }
+
+  /**
+   * Continue the SAME child conversation with one corrective message.
+   *
+   * The message is queued as a follow-up and the existing agent is continued:
+   * same run, same delegation, same tools, same context, no fresh dispatch.
+   * Steering already queued by the user is drained first and is never
+   * duplicated or discarded; the correction is added only when nothing is
+   * pending.
+   */
+  private async recoverMissingReport(): Promise<void> {
+    if (!this.agent.hasQueuedMessages()) {
+      this.reportRecoveryAttempts += 1;
+      this.agent.followUp({
+        role: "user",
+        content: subagentReportCorrection({
+          attempt: this.reportRecoveryAttempts,
+          maxAttempts: MAX_SUBAGENT_REPORT_RECOVERY,
+        }),
+        timestamp: Date.now(),
+      });
+    }
+    await this.agent.continue();
+    await this.agent.waitForIdle();
   }
 
   private modelBinding() {
@@ -761,21 +853,54 @@ export class SubagentRun {
   }
 
   /**
-   * The runtime-owned handoff tool, appended after the definition's own tools.
+   * The runtime-owned tools, appended after the definition's own tools.
    *
-   * Only attached when a trigger is enabled, so a run with self-handoff off
-   * carries exactly the tool list it carried before this feature. It reaches
-   * no host capability: it records a submission in the run that owns it, which
-   * is why it needs no entry in the definition's assignable tool names and no
-   * permission scope.
+   * `SubmitReport` is always attached: a delegate has one report relationship,
+   * and only an explicit submission closes it. The handoff tool joins only when
+   * a trigger is enabled, so a run with self-handoff off carries exactly the
+   * tool list it carried before that feature. Neither reaches a host
+   * capability: both record state in the run that owns them, which is why they
+   * need no entry in the definition's assignable tool names and no permission
+   * scope.
    */
-  private toolsWithHandoff(tools: AgentTool[]): AgentTool[] {
+  private toolsForRun(tools: AgentTool[]): AgentTool[] {
     return [
       ...tools,
-      createSubagentHandoffTool({
-        onSubmit: (args) => this.acceptHandoffSubmission(args),
+      createSubagentReportTool({
+        onSubmit: (args) => this.acceptReportSubmission(args),
       }),
+      ...(this.selfHandoff.kind === "off"
+        ? []
+        : [
+            createSubagentHandoffTool({
+              onSubmit: (args) => this.acceptHandoffSubmission(args),
+            }),
+          ]),
     ];
+  }
+
+  /**
+   * Record one final report.
+   *
+   * The first accepted submission wins for the rest of the run: a later call is
+   * refused instead of silently replacing text the parent may already be
+   * reading. An invalid call is a normal recoverable tool error, so the model
+   * corrects it in the same conversation.
+   */
+  private acceptReportSubmission(args: unknown): SubagentReportSubmission {
+    if (this.submittedReport !== undefined) {
+      return {
+        ok: false,
+        error:
+          "A final report was already submitted for this run and cannot be replaced. Do not call SubmitReport again.",
+      };
+    }
+    const normalized = normalizeSubagentReport(args);
+    if (!normalized.ok) return normalized;
+    this.submittedReport = normalized.report;
+    this.lastReportText = normalized.report;
+    this.lastReportTruncated = false;
+    return { ok: true, report: normalized.report };
   }
 
   /**
@@ -1375,6 +1500,10 @@ export class SubagentRun {
       ...(this.contextCompactions > 0 ? { contextCompactions: this.contextCompactions } : {}),
       ...(this.contextDegraded ? { contextDegraded: true } : {}),
       ...(this.lastReportTruncated ? { outputTruncated: true } : {}),
+      // Always present on a current-runtime result: recovery uses the
+      // distinction between `false` and a legacy row (field absent) to know
+      // whether assistant prose may ever stand in for a report.
+      reportSubmitted: this.submittedReport !== undefined,
       ...(this.handoffState.handoffs > this.handoffGenerationBase
         ? {
             handoffs: this.handoffState.handoffs - this.handoffGenerationBase,
@@ -1393,6 +1522,7 @@ export class SubagentRun {
   ): Promise<AfterToolCallResult | undefined> {
     const parent = this.opts.resolveToolOutcome?.(context);
     const terminate = parent?.terminate === true;
+    if (terminate) this.toolTermination = true;
     if (!parent?.isError && !terminate) return undefined;
     if (terminate && parent?.error) this.mutationTermination = parent.error;
     return {
@@ -1466,6 +1596,7 @@ export class SubagentRun {
         toolCallId: call.toolCallId,
         toolName: call.toolName,
         ...(call.taskTitle ? { taskTitle: call.taskTitle } : {}),
+        ...(call.reportPreview !== undefined ? { reportPreview: call.reportPreview } : {}),
         ...(call.ready ? { ready: true } : {}),
       });
     }
@@ -1661,8 +1792,15 @@ export class SubagentRun {
         const messageUsage = usageFromPi(message.usage);
         this.usage = addUsage(this.usage, messageUsage);
         // The report is the last assistant text; a call-only turn has none and
-        // must not clear the text an earlier turn already produced.
-        if (content.hasText && content.text.trim() && !failed) {
+        // must not clear the text an earlier turn already produced. After an
+        // explicit submission the prose is transcript only: it can never
+        // replace the authoritative report.
+        if (
+          this.submittedReport === undefined &&
+          content.hasText &&
+          content.text.trim() &&
+          !failed
+        ) {
           this.lastReportText = content.text;
           this.lastReportTruncated =
             stopReason === "length" || stopReason === "max_tokens";
@@ -1769,7 +1907,7 @@ export class SubagentRun {
   /** Close a bubble left streaming when the run died without a message_end. */
   private finalizeCurrentAssistant(): void {
     if (!this.currentAssistant) return;
-    if (this.currentAssistant.content.trim()) {
+    if (this.submittedReport === undefined && this.currentAssistant.content.trim()) {
       this.lastReportText = this.currentAssistant.content;
     }
     const terminalThinking = this.thinkingPhase.finish();

@@ -776,6 +776,7 @@ export const en = {
     subagentDeliveryUser: "User-owned",
     subagentDeliveryParentHelp: "Report goes to the main agent when it finishes. Your message waits until then.",
     subagentDeliveryUserHelp: "Taken over by you — its report stays here and never returns to the main agent on its own.",
+    subagentReportTitle: "Report",
     subagentWaitResults: "Results arrived",
     subagentWaitProgressTime: "Waiting for subagents · progress check",
     subagentWaitProgressCalls: "Waiting for subagents · tool-call progress",

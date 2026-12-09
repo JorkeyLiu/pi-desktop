@@ -505,6 +505,7 @@ class NativePiRuntime {
         toolCallId: call.toolCallId,
         toolName: call.toolName,
         ...(call.taskTitle ? { taskTitle: call.taskTitle } : {}),
+        ...(call.reportPreview !== undefined ? { reportPreview: call.reportPreview } : {}),
         ...(call.ready ? { ready: true } : {}),
       });
     }
