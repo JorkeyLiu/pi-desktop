@@ -17,7 +17,7 @@ const provider: RuntimeProviderConfig = {
 };
 
 type Failure = "network" | "rate-limit" | "stream";
-type Step = Failure | "tool" | "success" | "report";
+type Step = Failure | "tool" | "success";
 
 /** Real provider adapter and agent loop; replace only fetch and the host edge. */
 function fixture(steps: Step[]) {
@@ -46,23 +46,7 @@ function fixture(steps: Step[]) {
               },
             ],
           }
-        : step === "report"
-          ? {
-              role: "assistant",
-              content: "Recovered",
-              tool_calls: [
-                {
-                  index: 0,
-                  id: `submit_${requests}`,
-                  type: "function",
-                  function: {
-                    name: "SubmitReport",
-                    arguments: JSON.stringify({ report: "Recovered" }),
-                  },
-                },
-              ],
-            }
-          : { role: "assistant", content: step === "stream" ? "partial" : "Recovered" };
+        : { role: "assistant", content: step === "stream" ? "partial" : "Recovered" };
     const chunk = (value: unknown, finish: string | null) =>
       `data: ${JSON.stringify({ id: "completion", object: "chat.completion.chunk", created: 1, model: "fixture-model", choices: [{ index: 0, delta: value, finish_reason: finish }] })}\n\n`;
     if (step === "stream") {
@@ -81,7 +65,7 @@ function fixture(steps: Step[]) {
     }
     return new Response(
       chunk(delta, null) +
-        chunk({}, step === "tool" || step === "report" ? "tool_calls" : "stop") +
+        chunk({}, step === "tool" ? "tool_calls" : "stop") +
         "data: [DONE]\n\n",
       { headers: { "content-type": "text/event-stream" } },
     );
@@ -173,7 +157,7 @@ describe("provider recovery through real agent loops (#699)", () => {
         const f = fixture([
           ...Array.from({ length: 11 }, (): Step[] => [failure, "tool"]).flat(),
           failure,
-          owner === "subagent" ? "report" : "success",
+          "success",
         ]);
         try {
           if (owner === "session")

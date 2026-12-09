@@ -27,13 +27,6 @@ export type PreparingToolCall = {
   /** Bounded short description of a delegation start call, when parseable. */
   taskTitle?: string;
   /**
-   * Cumulative decoded Markdown of a `SubmitReport` call's `report` argument
-   * while it is still being written. Emitted only when the text changed since
-   * the previous frame for the same call, and always before `tool_start`.
-   * Preview only: never persisted and never delivered as the report.
-   */
-  reportPreview?: string;
-  /**
    * Set only when this update reports the end of argument generation: the call
    * is fully written and its identity is final, so the preparing pulse stops.
    * Execution itself is still a separate, later event.
@@ -55,8 +48,6 @@ const MAX_TASK_TITLE = 200;
 
 /** Delegation start calls: the only calls whose card names their work. */
 const DELEGATION_TOOLS = new Set(["task", "subagent"]);
-/** The delegate's explicit final report: the only call whose draft streams. */
-const REPORT_TOOL = "submitreport";
 
 function bareToolName(toolName: string): string {
   const tail = toolName.split(".").pop() ?? toolName;
@@ -72,28 +63,12 @@ function taskTitle(toolName: string, args: unknown): string | undefined {
   return title ? title.slice(0, MAX_TASK_TITLE) : undefined;
 }
 
-/**
- * Cumulative decoded Markdown of a `SubmitReport` call's `report` argument.
- *
- * Only this tool's draft streams: every other tool keeps its arguments
- * private, so a non-empty string here is always report text the model has
- * written so far, verbatim. Empty means nothing readable yet.
- */
-function reportPreview(toolName: string, args: unknown): string | undefined {
-  if (bareToolName(toolName) !== REPORT_TOOL) return undefined;
-  if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
-  const report = (args as { report?: unknown }).report;
-  return typeof report === "string" && report.length > 0 ? report : undefined;
-}
-
 type PreparedBlock = {
   toolCallId: string;
   toolName: string;
   /** Argument generation already ended for this content block. */
   ready: boolean;
-  /** Last preview already reported for this content block. */
-  lastPreview?: string;
-}
+};
 
 export function createToolArgsPreparation(): ToolArgsPreparation {
   /** Content index → what is already known about that call. */
@@ -121,51 +96,31 @@ export function createToolArgsPreparation(): ToolArgsPreparation {
         const toolCallId = typeof block.id === "string" ? block.id.trim() : "";
         const toolName = typeof block.name === "string" ? block.name.trim() : "";
         if (!toolCallId || !toolName) continue;
-        // The report draft is the call's own cumulative text: a frame reports
-        // it only when it changed since the previous frame for the same call.
-        const preview = reportPreview(toolName, block.arguments);
         const known = preparedContent.get(index);
         if (known) {
-          if (known.ready) continue;
-          if (index !== finalIndex) {
-            if (preview === undefined || preview === known.lastPreview) continue;
-            known.lastPreview = preview;
-            updates ??= [];
-            updates.push({ toolCallId, toolName, reportPreview: preview });
-            continue;
-          }
+          // Already identified: only the end of argument generation is news.
+          if (known.ready || index !== finalIndex) continue;
           known.ready = true;
-          known.lastPreview = preview ?? known.lastPreview;
           updates ??= [];
           // The description is complete only now, so this frame carries its
           // final bounded spelling — never a per-delta resend of a
-          // half-written argument. An ordinary tool carries no title. The
-          // report draft keeps its existing pulse shape and carries the final
-          // text with it.
+          // half-written argument. An ordinary tool carries no title.
           const title = taskTitle(toolName, block.arguments);
-          const finalPreview = known.lastPreview;
           updates.push({
             toolCallId,
             toolName,
             ...(title ? { taskTitle: title } : {}),
-            ...(finalPreview !== undefined ? { reportPreview: finalPreview } : {}),
             ready: true,
           });
           continue;
         }
         const title = taskTitle(toolName, block.arguments);
-        preparedContent.set(index, {
-          toolCallId,
-          toolName,
-          ready: index === finalIndex,
-          ...(preview !== undefined ? { lastPreview: preview } : {}),
-        });
+        preparedContent.set(index, { toolCallId, toolName, ready: index === finalIndex });
         updates ??= [];
         updates.push({
           toolCallId,
           toolName,
           ...(title ? { taskTitle: title } : {}),
-          ...(preview !== undefined ? { reportPreview: preview } : {}),
           // A call whose identity first appears with its final arguments never
           // pulses: it is already complete on arrival.
           ...(index === finalIndex ? { ready: true } : {}),

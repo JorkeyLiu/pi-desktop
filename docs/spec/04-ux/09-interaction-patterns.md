@@ -1757,20 +1757,6 @@ Project drag/drop follows these patterns:
   fixed gap above the composer's top edge, at any composer height — because the
   composer is outside the control's containing block. This keeps the
   conversation readable without a second scrollbar or an empty tail.
-- A delegate's final report is the run's deliverable, not another assistant
-  answer or an ordinary tool invocation. It renders at its own transcript
-  position as an always-open Markdown section: one quiet localized title above
-  the report body, with no disclosure, status badge, acknowledgement text,
-  icon, or inner scroll viewport. While `SubmitReport` is streaming, the same
-  row shows the cumulative report as a dashed-bordered `aria-busy` draft;
-  acceptance settles that row into the solid frame in place, and the accepted
-  call's own `report` argument is the only body. A refused, cancelled, or
-  otherwise non-accepted call stays an ordinary tool row and never becomes a
-  final report. A reopened transcript shows only persisted acceptance: an
-  unfinished draft is never resurrected as a report. Wide Markdown blocks stay
-  inside the narrow pane, scrolling only in their own code block. The parent
-  receives the accepted report once through the delegation result, not as a
-  duplicate child answer or a second section.
 - Clicking a delegation topology node opens (or activates) a dedicated
   `subagent` tab in the work panel instead of expanding the transcript or
   replacing the tab strip. Multiple delegations coexist as independent tabs —

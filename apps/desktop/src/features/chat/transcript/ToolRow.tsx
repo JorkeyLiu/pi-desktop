@@ -102,7 +102,6 @@ import {
   useMessageRevealRequest,
 } from "./shared";
 import { delegateAgentName, steerTargetDelegationId } from "./model";
-import { SubagentReportSection, subagentReport } from "./SubagentReportSection";
 import { PluginToolCard } from "./PluginToolCard";
 import { useSlotEntryForKey } from "../../../plugins/renderer-slots/use-slots";
 import { TaskTargetCluster } from "./TaskHeader";
@@ -917,11 +916,7 @@ function SubagentRunFollow({
           <div ref={contentRef}>
             {items.map((item) =>
               item.kind === "tool" ? (
-                subagentReport(item.message) ? (
-                  <SubagentReportSection key={item.message.id} message={item.message} />
-                ) : (
-                  <ToolRow key={item.message.id} message={item.message} />
-                )
+                <ToolRow key={item.message.id} message={item.message} />
               ) : item.kind === "thinking" ? (
                 <ThinkingRow
                   key={`thinking-${item.message.id}`}

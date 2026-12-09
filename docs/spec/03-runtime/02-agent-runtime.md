@@ -1345,37 +1345,6 @@ core set rather than the on-demand catalog of §7.1:
   ordinary-child semantics; those rows never enter the parent's model
   context, and no user data is rewritten or reset.
 
-**Final report submission.** A delegate's ordinary assistant text is transcript,
-not delivery. Every delegate run carries one runtime-owned
-`SubmitReport(report)` tool (no host capability and no permission scope):
-`report` is free-form Markdown with `minLength: 1`, and whitespace-only text is
-refused by the runtime normalizer with an actionable tool error. A report call
-must be the only tool call in its assistant turn: the child's pre-execute hook
-reads the provider's full finalized batch and blocks a mixed call before the
-tool runs, telling the model to finish or handle the other tools and then
-submit alone. Sibling calls continue normally; no report is recorded, and the
-blocked call carries a normal tool error without an `accepted` marker. The
-first accepted submission is authoritative for the run and cannot be replaced;
-a later call from the tool is refused. Its tool result carries
-`details.accepted: true` (a refusal from the tool carries `accepted: false` and
-`isError`), and a standalone acceptance terminates the tool batch. This keeps a
-terminal sibling from settling the parent as failed while the child believes
-its report was accepted.
-A loop that ends without an accepted submission — after progress
-prose, a tool-only batch, or an empty turn — is continued inside the SAME child
-run and delegation with one corrective follow-up message that keeps the task,
-context, tools, and transcript; no new delegation or run is started. The
-correction is bounded to 3 attempts and is skipped for a cancelled/aborted,
-provider-failed, parent-tool-terminated, or truncated run, preserving the
-existing terminal semantics. Exhausting the bound fails the delegation with
-`SUBAGENT_NO_REPORT`; ordinary prose is never delivered as a report. Because
-correction happens before settlement, `TaskWait` and idle delivery keep waiting
-and receive exactly one submitted report (or the existing terminal
-failure/timeout/cancel outcome). The settled `Task` row persists
-`details.reportSubmitted` so recovery can distinguish a current-runtime run
-from legacy history; synthetic initialization and unexpected-rejection
-settlements write the same `false` marker.
-
 **Restart recovery (`TaskList` / `TaskWait` read surface).** The live registry is
 process state — run handles, completion promises, and the accounting the parent
 owns — so a restart has none of it, and the delegation tools used to answer
@@ -1392,18 +1361,13 @@ and `details.delegations[]` row carry `recovered: true` with wording that states
 no execution runs for it here. `TaskWait` with an explicit recovered id returns
 that entry's full stored report verbatim, from the strongest available evidence
 in this order: a persisted `TaskWait` result batch (the exact text the parent
-received), then an accepted persisted `SubmitReport` child row for that `Task`
-call (`toolArgs.report` with `details.accepted: true`), then the delegate's own
-persisted final assistant row (`parentToolCallId` equal to that `Task` call) for
-a legacy run that settled without a wait. The prose fallback applies only when
-the persisted `Task` row carries no boolean `details.reportSubmitted` marker: a
-current-runtime row (marker present, true or false) without a delivered batch or
-accepted submission has no report to recover, and arbitrary prose is never
-promoted into one. A run this same process already settled and still holds in
-its live settled cache answers from that cache without a new read — it is
-process memory, never persisted, and gone after a restart, so the persisted
-sources are the only ones a relaunched session can use.
-The result's additive `recoveredDelegationIds` detail names the ids answered from history, and
+received), then the delegate's own persisted final assistant row
+(`parentToolCallId` equal to that `Task` call) for a run that settled without a
+wait. A run this same process already settled and still holds in its live
+settled cache answers from that cache without a new read — it is process
+memory, never persisted, and gone after a restart, so the two persisted sources
+are the only ones a relaunched session can use. The result's
+additive `recoveredDelegationIds` detail names the ids answered from history, and
 a mixed call answers live and recovered ids in one result while delivering only
 the live batch. Recovered entries never become wait targets, never join the
 delivery receipt, and never reach `markReportDelivered`: reading history can

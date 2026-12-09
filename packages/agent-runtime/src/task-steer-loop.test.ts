@@ -78,45 +78,6 @@ function sseToolCall(
   res.end("data: [DONE]\n\n");
 }
 
-function sseReport(
-  res: import("node:http").ServerResponse,
-  model: string,
-  text: string,
-) {
-  const base = { id: "fixture", object: "chat.completion.chunk", created: 1, model };
-  res.writeHead(200, { "content-type": "text/event-stream" });
-  res.write(
-    `data: ${JSON.stringify({
-      ...base,
-      choices: [
-        {
-          index: 0,
-          delta: {
-            role: "assistant",
-            content: text,
-            tool_calls: [
-              {
-                index: 0,
-                id: "call_report",
-                type: "function",
-                function: {
-                  name: "SubmitReport",
-                  arguments: JSON.stringify({ report: text }),
-                },
-              },
-            ],
-          },
-          finish_reason: null,
-        },
-      ],
-    })}\n\n`,
-  );
-  res.write(
-    `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
-  );
-  res.end("data: [DONE]\n\n");
-}
-
 const servers: Server[] = [];
 afterEach(async () => {
   for (const server of servers.splice(0)) {
@@ -139,7 +100,7 @@ async function fixture() {
     if (requests.length === 1) {
       sseToolCall(res, body.model, "Read", { path: "target.txt" });
     } else {
-      sseReport(res, body.model, "Checked the docs too. Done.");
+      sseText(res, body.model, "Checked the docs too. Done.");
     }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

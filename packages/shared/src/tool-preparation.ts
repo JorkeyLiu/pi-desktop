@@ -90,11 +90,8 @@ export function toolPreparationMatches(
  * The id is the call id, exactly the id `tool_start` and `tool_end` use, so the
  * row keeps its identity and its position for the whole call. `taskTitle` is a
  * parsed, bounded description — never the raw streaming arguments — and only a
- * delegation start call carries one. `reportPreview` is the cumulative decoded
- * `SubmitReport` draft for that call only: a blank preview carries no readable
- * text and leaves no field, so every other tool passes through untouched. A
- * `ready` frame marks argument completion on the same row and carries the final
- * text with it.
+ * delegation start call carries one. A `ready` frame marks argument completion
+ * on the same row.
  */
 export function preparingToolMessage(
   envelope: Pick<AgentEventEnvelope, "ts" | "parentToolCallId" | "nestedParentToolCallId" | "agentName">,
@@ -110,9 +107,6 @@ export function preparingToolMessage(
     toolStatus: "preparing",
     status: "streaming",
     ...(event.taskTitle ? { toolArgs: { description: event.taskTitle } } : {}),
-    ...(typeof event.reportPreview === "string" && event.reportPreview.trim()
-      ? { reportPreview: event.reportPreview }
-      : {}),
     ...(event.ready ? { toolArgsComplete: true } : {}),
     ...(envelope.parentToolCallId
       ? { parentToolCallId: envelope.parentToolCallId }

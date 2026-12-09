@@ -312,13 +312,7 @@ describe("same-turn tool batch execution", () => {
           { id: "child-glob", name: "Glob", arguments: { pattern: "*.ts" } },
         ]);
       } else {
-        sseToolCalls(res, body.model, [
-          {
-            id: "child-submit",
-            name: "SubmitReport",
-            arguments: { report: "child report" },
-          },
-        ]);
+        sseText(res, body.model, "child report");
       }
     });
     const harness = hostHarness();
