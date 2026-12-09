@@ -525,15 +525,19 @@ describe("SubagentRun reporting", () => {
       hasQueuedMessages: vi.fn(() => false),
       followUp: vi.fn(),
       continue: vi.fn().mockResolvedValue(undefined),
+      state: { messages: [] },
     };
 
     const result = await (run as unknown as SubagentRun).run();
 
     expect(result.status).toBe("failed");
     expect(result.error?.code).toBe("SUBAGENT_NO_REPORT");
-    // The missing report is corrected a bounded number of times, then failed.
-    expect(run.agent.followUp).toHaveBeenCalledTimes(3);
-    expect(run.agent.continue).toHaveBeenCalledTimes(3);
+    // The loop itself refuses to end without a report (finishTurn), so from
+    // the outside only the opening task prompt is driven here; no external
+    // restart prompt/follow-up/continue is issued by the run.
+    expect(run.agent.prompt).toHaveBeenCalledTimes(1);
+    expect(run.agent.followUp).not.toHaveBeenCalled();
+    expect(run.agent.continue).not.toHaveBeenCalled();
   });
 
   it("reports truncated output as a failure rather than a clean completion", async () => {

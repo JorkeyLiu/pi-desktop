@@ -402,8 +402,10 @@ try {
     entry.event.type === "tool_start" && entry.event.toolName === "TaskWait");
   assert.ok(waitStart, "Parent did not call TaskWait");
   const correctionText = JSON.stringify(childRequests[2]);
-  assert.match(correctionText, /\[Final report required\]/);
-  assert.match(correctionText, /corrective continuation 1 of 3/);
+  const CORRECTION = "[Report not submitted]\nIf there\'s more to do, keep working. When you\'re done, call `SubmitReport` on its own to submit your final report.";
+  assert.match(correctionText, /\[Report not submitted\]\\nIf there's more to do, keep working\. When you're done, call `SubmitReport` on its own to submit your final report\./);
+  assert.equal(countOf(correctionText, "[Report not submitted]"), 1,
+    "The first continuation request must carry exactly one correction");
   assert.match(correctionText, new RegExp(ROOT_TASK.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.match(correctionText, /fixture note: PermissionDialog\.tsx/);
   assert.ok(seqOf(waitStart) < requestSeq.get(childRequests[2]),

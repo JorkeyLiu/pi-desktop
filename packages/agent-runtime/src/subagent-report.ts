@@ -111,24 +111,18 @@ export function rejectMixedSubagentReportBatch(
 }
 
 /**
- * The runtime correction fed back when the child loop ends without a report.
+ * The internal feedback injected when this loop would otherwise end without
+ * a report.
  *
- * It enters the same delegate conversation as a follow-up user message: the
- * task, context, tools, and delegation stay exactly the same, and no new run is
- * started. The wording says that plainly so the model corrects its ending
- * instead of restating the task or delegating again.
+ * It is deliberately terse and carries no task restatement, retry accounting,
+ * or delivery policy: the delegate already has its task, tools, and context.
+ * The run feeds it back as a transient user message on the first continuation
+ * request only (see `SubagentRun`'s finish-turn handling), so it never enters
+ * the persisted transcript, the UI, or later requests.
  */
-export function subagentReportCorrection(input: {
-  attempt: number;
-  maxAttempts: number;
-}): string {
-  return [
-    "[Final report required]",
-    `This delegated run cannot end yet because no final report was submitted. Ordinary assistant text stays in the transcript; the main agent does not receive it as a report.`,
-    `Call the \`${SUBAGENT_REPORT_TOOL_NAME}\` tool alone, with the complete report in \`report\`. It must be the only tool call in the assistant turn: finish or handle any other tools first. Include the result, the evidence (paths and line numbers), and anything you could not finish.`,
-    `Keep working on the same task with the same context and tools; do not start over, and do not delegate. This is corrective continuation ${input.attempt} of ${input.maxAttempts}.`,
-  ].join("\n");
-}
+export const SUBAGENT_REPORT_CORRECTION =
+  `[Report not submitted]
+If there's more to do, keep working. When you're done, call \`${SUBAGENT_REPORT_TOOL_NAME}\` on its own to submit your final report.`;
 
 /**
  * The delegate-side submission tool.
