@@ -360,15 +360,6 @@ export type AgentEvent =
       toolCallId: string;
       toolName: string;
       /**
-       * Cumulative decoded Markdown of a `SubmitReport` call's `report`
-       * argument while it is still being written, keyed by the call's own id.
-       * A changed preview is emitted before `tool_start`; the `ready` frame
-       * keeps its existing meaning and carries the final text. Preview only:
-       * never persisted, never delivered to the parent, and never a substitute
-       * for the accepted submission body.
-       */
-      reportPreview?: string;
-      /**
        * Bounded, whitespace-collapsed `description` parsed from the partial
        * arguments of a delegation start call, so its card can name the work
        * before the call executes. Never the raw streamed arguments.

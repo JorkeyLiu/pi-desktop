@@ -29,7 +29,6 @@ import {
   type AgentLoopTurnUpdate,
   type AgentMessage,
   type AgentTool,
-  type AgentTurnContext,
   type PrepareNextTurnContext,
 } from "@earendil-works/pi-agent-core";
 import type {
@@ -101,15 +100,6 @@ import {
   type SubagentHandoffState,
 } from "./subagent-handoff.js";
 import {
-  MAX_SUBAGENT_REPORT_RECOVERY,
-  SUBAGENT_REPORT_TOOL_NAME,
-  rejectMixedSubagentReportBatch,
-  createSubagentReportTool,
-  normalizeSubagentReport,
-  SUBAGENT_REPORT_CORRECTION,
-  type SubagentReportSubmission,
-} from "./subagent-report.js";
-import {
   dedupeToolCallMessages,
   reportDuplicateToolCallDrop,
 } from "./tool-call-dedupe.js";
@@ -157,15 +147,6 @@ export type SubagentRunResult = {
   contextDegraded?: boolean;
   /** True when the delegate response hit the model's output token limit. */
   outputTruncated?: boolean;
-  /**
-   * Whether this run ended with an explicit report submission.
-   *
-   * Always written by the current runtime, including `false`, so a persisted
-   * `Task` row distinguishes a new-runtime run from a legacy one that had no
-   * submission action. Recovery must never treat arbitrary assistant prose as
-   * a report for a run that carries `false`.
-   */
-  reportSubmitted?: boolean;
   /** Context handoffs this run performed on its own context. */
   handoffs?: number;
   /**
@@ -321,7 +302,7 @@ export function composeSubagentSystemPrompt(options: {
     subagentCanMutate(definition, resolved)
       ? "You may change files, but only the ones the task is about; leave everything else untouched. If the task asks you to write a file, write it."
       : "You have no tools that change files or run commands, so never report an edit you could not have made.",
-    "The report the main agent receives must directly contain the result, the relevant evidence (what you did, what you found with exact paths and line numbers), and anything you could not finish; keep it concise and proportional to the task. Deliver it with the SubmitReport tool as the only tool call in that assistant turn: finish or handle any other tools first. Ordinary assistant text stays in the transcript and is never delivered as the report.",
+    "Your final message is the report the main agent receives when you finish. Let it directly contain the result, the relevant evidence (what you did, what you found with exact paths and line numbers), and anything you could not finish; keep it concise and proportional to the task.",
     "Report findings, not narration, and never pad it with a summary of your own process.",
     "If you discover in the first few turns that you lack a tool essential to the task (e.g. no Bash when shell commands are needed), stop immediately with a one-sentence report naming the missing capability. Do not attempt workarounds or pad the report with unrelated reading.",
   ].join("\n");
@@ -364,51 +345,6 @@ export class SubagentRun {
   /** `streamedRowChars` at the last emitted frame: bounds argument-only frames. */
   private emittedRowChars = 0;
   private lastReportText = "";
-  /**
-   * The report the child submitted through `SubmitReport`.
-   *
-   * Once set it is the run's authoritative result: later assistant prose is
-   * transcript only and never replaces it, and a second submission is refused.
-   */
-  private submittedReport?: string;
-  /** Corrections already injected for a loop that would have ended without a report. */
-  private reportRecoveryAttempts = 0;
-  /**
-   * A correction armed by `finishTurn` for the next provider request.
-   *
-   * Held outside `state.messages` like the handoff request: the transcript
-   * records what the delegate did, not the runtime's prompts, and an
-   * unanswered correction must not become permanent history. It is consumed
-   * one-shot by `transformContext` on the first continuation request whose
-   * tail still ends with the turn that armed it (see
-   * `consumePendingReportCorrection`).
-   */
-  private pendingReportCorrection?: {
-    turnMessage: AssistantMessage;
-    toolResultIds: ReadonlySet<string>;
-    tailRole: string;
-    stopReason: string;
-    /**
-     * The canonical context `prepareNextTurn` installed at the armed
-     * boundary after a same-segment compaction/degradation rewrite dropped
-     * the armed turn itself. Bound there — where the rewrite and its kind
-     * are known — so `transformContext` can still recognize the first
-     * request of the same approved continuation: it must begin with exactly
-     * these message objects. Never set across a self-handoff install (a new
-     * segment) or an overflow; never written into any snapshot or history.
-     */
-    rewrittenContext?: readonly AgentMessage[];
-  };
-  /**
-   * How many finalized results of each assistant turn terminated, tracked in
-   * `afterToolCall` because pi's tool-result messages do not carry the
-   * `terminate` flag. A batch whose every result terminates is a natural end
-   * point for the loop, exactly like a turn with no tool calls.
-   */
-  private readonly toolBatchTerminations = new WeakMap<
-    AssistantMessage,
-    { terminated: number }
-  >();
   private streamStartedAt?: number;
   /** One monotonic generation-throughput sampler for the whole run: settled-only, approximate streamed output over each complete request's first-to-last content span. Parent and child share this collector, so both sessions measure the identical figure. */
   private readonly throughputSampler = new GenerationThroughputSampler();
@@ -418,8 +354,6 @@ export class SubagentRun {
   private usage?: MessageUsage;
   private streamError?: { code: string; message: string };
   private mutationTermination?: { code: string; message: string };
-  /** The parent's bookkeeping ended this loop through a tool outcome. */
-  private toolTermination = false;
   /** Set when a settled message reads as a cancel — `stopReason: "aborted"`, or
    * a local marker whose preserved cause name is `AbortError`. pi-ai can wrap
    * an abort that fired before the parent signal flipped, so this is the only
@@ -506,7 +440,7 @@ export class SubagentRun {
     // A resumed run continues the chain's numbering; a cold start begins at 1
     // on its first rollover.
     this.handoffState.handoffs = this.handoffGenerationBase;
-    const tools = this.toolsForRun(opts.tools);
+    const tools = this.selfHandoff.kind === "off" ? opts.tools : this.toolsWithHandoff(opts.tools);
     this.attemptedModels.add(`${opts.provider.id}/${opts.provider.modelId}`);
     const binding = this.modelBinding();
     this.agent = new Agent({
@@ -515,22 +449,15 @@ export class SubagentRun {
       convertToLlm: (messages) =>
         convertToLlm(this.dedupeToolCalls(messages)),
       // The runtime's own request context; the durable transcript is untouched.
-      // See `withTransientRequests` for why the requests travel here rather than
+      // See `withHandoffRequest` for why the request travels here rather than
       // through the boundary's returned context.
-      transformContext: async (messages, signal) =>
-        this.withTransientRequests(messages, signal),
-      // Refuse a natural end that submitted nothing, inside this same loop:
-      // see `finishTurn` for the ordering against tools, queues, and errors.
-      finishTurn: async (turn, signal) => this.finishTurn(turn, signal),
+      transformContext: async (messages) => this.withHandoffRequest(messages),
       // The same turn-boundary context protection the session has (ADR 0299):
       // re-estimate at each boundary, compact before the next request, degrade
       // before failing. The budget derives from this run's resolved model.
       prepareNextTurnWithContext: (context, signal) =>
         this.prepareNextTurn(context, signal),
       afterToolCall: async (context) => this.afterToolCall(context),
-      // The hook sees the provider's full finalized batch, so a report cannot
-      // be accepted alongside other tools regardless of tool start order.
-      beforeToolCall: async (context) => rejectMixedSubagentReportBatch(context),
       initialState: {
         systemPrompt: opts.systemPrompt,
         model: binding.model,
@@ -658,9 +585,6 @@ export class SubagentRun {
     if (this.streamError) {
       return this.result("failed", "", this.terminalError(this.streamError));
     }
-    if (this.submittedReport !== undefined) {
-      return this.result("completed", this.submittedReport);
-    }
     if (!this.lastReportText.trim()) {
       return this.result("failed", "", {
         code: "SUBAGENT_NO_REPORT",
@@ -681,171 +605,7 @@ export class SubagentRun {
         charactersProduced: produced,
       });
     }
-    // Ordinary assistant prose is transcript, never the delivered report. A
-    // run that ends without a submission fails instead of handing the parent a
-    // stale progress line as if it were a finished answer.
-    return this.result("failed", "", {
-      code: "SUBAGENT_NO_REPORT",
-      message:
-        this.reportRecoveryAttempts > 0
-          ? `The subagent ended without submitting a report after ${this.reportRecoveryAttempts} corrective continuation(s).`
-          : "The subagent finished without submitting a report.",
-    });
-  }
-
-  /**
-   * pi-agent-core's finish-turn hook: keep this loop alive when it would end
-   * naturally without an accepted report, and arm the correction for the
-   * continuation request it buys.
-   *
-   * Ordering this relies on (pi-agent-core 1.1.0 agent-loop):
-   * - The hook runs after the turn's tool results, before `turn_end`. On a
-   *   normal turn `{ action: "continue" }` guarantees one more provider
-   *   request, but only when nothing else schedules one: a non-terminating
-   *   tool batch, queued steering, or a queued follow-up each satisfy that
-   *   request instead and clear the decision. Arming only at a true natural
-   *   end — a turn with no tool calls, or a batch whose every finalized
-   *   result terminated — is what keeps ordinary work from spending a
-   *   correction.
-   * - Queued steering/follow-ups keep their priority: when either queue is
-   *   non-empty the loop ends nothing here; it drains them first and the
-   *   correction is spent later, only if that work also ends without a
-   *   report. A queue that fills in the tiny window after this check is
-   *   caught again in `transformContext`, which refuses to inject onto a
-   *   request whose tail is no longer the armed turn.
-   * - Error and aborted turns are hard exits whose decision the loop
-   *   ignores, and a length-truncated end keeps its existing terminal
-   *   outcome. Neither arms anything, so a failure, a cancel, or a
-   *   provider-retry/fallback continuation never carries a stale correction.
-   *
-   * The pure-tool `terminate` of a batch is respected the same way the loop
-   * respects it: a terminating batch is a natural end only when every call
-   * terminated (tracked in `afterToolCall`). A solo accepted `SubmitReport`
-   * terminates its batch too, but `submittedReport` already settles the run,
-   * so it never arms a correction.
-   *
-   * The bound counts corrections actually injected (in `transformContext`),
-   * not arms: an arm that a late steer displaces is dropped unspent, and the
-   * next natural end re-arms if attempts remain. A same-segment compaction
-   * or degradation rewrite at this boundary does not displace it — the
-   * continuation was already approved, so `prepareNextTurn` binds the
-   * rewritten context and the first request still carries the correction
-   * once. A self-handoff install (a new segment) and an overflow boundary
-   * do displace it: nothing crosses a segment, and an overflow never fires.
-   */
-  private finishTurn(turn: AgentTurnContext, signal?: AbortSignal) {
-    try {
-      const message = turn.message;
-      const stopReason = message.stopReason;
-      if (
-        stopReason === "error" ||
-        stopReason === "aborted" ||
-        stopReason === "length"
-      ) {
-        return undefined;
-      }
-      if (signal?.aborted || this.runSignal().aborted || this.turnAborted) {
-        return undefined;
-      }
-      if (
-        this.submittedReport !== undefined ||
-        this.mutationTermination ||
-        this.streamError ||
-        this.lastReportTruncated
-      ) {
-        return undefined;
-      }
-      if (this.reportRecoveryAttempts >= MAX_SUBAGENT_REPORT_RECOVERY) {
-        return undefined;
-      }
-      if (this.agent.hasQueuedMessages()) return undefined;
-      const toolCalls = message.content.filter(
-        (block) => block.type === "toolCall",
-      );
-      if (toolCalls.length > 0) {
-        const terminated =
-          this.toolBatchTerminations.get(message)?.terminated ?? 0;
-        if (terminated < toolCalls.length) return undefined;
-      }
-      this.pendingReportCorrection = {
-        turnMessage: message,
-        toolResultIds: new Set(turn.toolResults.map((result) => result.toolCallId)),
-        tailRole: turn.toolResults.length > 0 ? "toolResult" : "assistant",
-        stopReason: String(stopReason ?? "unknown"),
-      };
-      return { action: "continue" } as const;
-    } catch {
-      // The hook must never throw into the loop; an unexpected shape simply
-      // preserves normal scheduling and the run's existing terminal outcome.
-      return undefined;
-    }
-  }
-
-  /**
-   * Spend the armed correction, if any, on the request being built now.
-   *
-   * `transformContext` sees every provider request's messages after
-   * `prepareNextTurn` and after queued steering/follow-ups have been
-   * appended, but before `convertToLlm` — the one boundary that knows
-   * whether this request is still the continuation the correction was armed
-   * for. The correction is injected only when the tail still ends with the
-   * armed turn and its own tool results: a steering or follow-up message
-   * appended after it, a rewritten (compacted/handed-off) context that no
-   * longer holds the turn, or an abort all disarm it unspent, so no stale
-   * prompt can leak into another request and none can accumulate in history.
-   *
-   * Injection is the spend: the attempt counter and the sanitized diagnostic
-   * move here, where the correction demonstrably reached a provider request.
-   * A provider retry or fallback that resumes through `agent.continue()`
-   * after this request failed therefore does not replay it; if that attempt
-   * also ends without a report, `finishTurn` arms a fresh correction.
-   */
-  private consumePendingReportCorrection(
-    messages: AgentMessage[],
-    signal?: AbortSignal,
-  ): UserMessage | undefined {
-    const pending = this.pendingReportCorrection;
-    if (!pending) return undefined;
-    this.pendingReportCorrection = undefined;
-    if (signal?.aborted || this.runSignal().aborted) return undefined;
-    if (pending.rewrittenContext) {
-      // Same approved continuation, rewritten by compaction/degradation at
-      // its boundary: `prepareNextTurn` already proved this boundary is the
-      // armed turn's own, so the identity to match is the rewritten context
-      // it installed, not the dropped turn. The loop appends queued
-      // steering/follow-ups after that boundary and before this hook, so
-      // anything non-system past the rewritten prefix is a new user
-      // instruction taking queue priority: disarm unspent, exactly as a
-      // displaced armed tail does, and let the next natural end re-arm.
-      const rewritten = pending.rewrittenContext;
-      const isRewrittenPrefix =
-        messages.length >= rewritten.length &&
-        rewritten.every((message, index) => messages[index] === message);
-      if (!isRewrittenPrefix) return undefined;
-      const appended = messages.slice(rewritten.length);
-      if (appended.some((message) => message.role !== "system")) {
-        return undefined;
-      }
-    } else {
-      const turnIndex = messages.indexOf(pending.turnMessage);
-      if (turnIndex < 0) return undefined;
-      const tail = messages.slice(turnIndex + 1);
-      const isArmedTail = tail.every(
-        (message) =>
-          message.role === "toolResult" &&
-          pending.toolResultIds.has(message.toolCallId),
-      );
-      if (!isArmedTail) return undefined;
-    }
-    this.reportRecoveryAttempts += 1;
-    process.stderr.write(
-      `[agent-runtime] subagent report correction attempt=${this.reportRecoveryAttempts}/${MAX_SUBAGENT_REPORT_RECOVERY} tail=${pending.tailRole} stop=${pending.stopReason} (session=${this.opts.sessionId})\n`,
-    );
-    return {
-      role: "user",
-      content: SUBAGENT_REPORT_CORRECTION,
-      timestamp: Date.now(),
-    };
+    return this.result("completed", this.lastReportText);
   }
 
   private modelBinding() {
@@ -1001,54 +761,21 @@ export class SubagentRun {
   }
 
   /**
-   * The runtime-owned tools, appended after the definition's own tools.
+   * The runtime-owned handoff tool, appended after the definition's own tools.
    *
-   * `SubmitReport` is always attached: a delegate has one report relationship,
-   * and only an explicit submission closes it. The handoff tool joins only when
-   * a trigger is enabled, so a run with self-handoff off carries exactly the
-   * tool list it carried before that feature. Neither reaches a host
-   * capability: both record state in the run that owns them, which is why they
-   * need no entry in the definition's assignable tool names and no permission
-   * scope.
+   * Only attached when a trigger is enabled, so a run with self-handoff off
+   * carries exactly the tool list it carried before this feature. It reaches
+   * no host capability: it records a submission in the run that owns it, which
+   * is why it needs no entry in the definition's assignable tool names and no
+   * permission scope.
    */
-  private toolsForRun(tools: AgentTool[]): AgentTool[] {
+  private toolsWithHandoff(tools: AgentTool[]): AgentTool[] {
     return [
       ...tools,
-      createSubagentReportTool({
-        onSubmit: (args) => this.acceptReportSubmission(args),
+      createSubagentHandoffTool({
+        onSubmit: (args) => this.acceptHandoffSubmission(args),
       }),
-      ...(this.selfHandoff.kind === "off"
-        ? []
-        : [
-            createSubagentHandoffTool({
-              onSubmit: (args) => this.acceptHandoffSubmission(args),
-            }),
-          ]),
     ];
-  }
-
-  /**
-   * Record one final report.
-   *
-   * The first accepted submission wins for the rest of the run: a later call is
-   * refused instead of silently replacing text the parent may already be
-   * reading. An invalid call is a normal recoverable tool error, so the model
-   * corrects it in the same conversation.
-   */
-  private acceptReportSubmission(args: unknown): SubagentReportSubmission {
-    if (this.submittedReport !== undefined) {
-      return {
-        ok: false,
-        error:
-          "A final report was already submitted for this run and cannot be replaced. Do not call SubmitReport again.",
-      };
-    }
-    const normalized = normalizeSubagentReport(args);
-    if (!normalized.ok) return normalized;
-    this.submittedReport = normalized.report;
-    this.lastReportText = normalized.report;
-    this.lastReportTruncated = false;
-    return { ok: true, report: normalized.report };
   }
 
   /**
@@ -1215,9 +942,9 @@ export class SubagentRun {
   }
 
   /**
-   * The transient requests the next provider request carries.
+   * The request the next provider request carries.
    *
-   * They ride on `transformContext` rather than on the boundary's returned
+   * It rides on `transformContext` rather than on the boundary's returned
    * context because a provider retry and a model fallback both resume through
    * `agent.continue()`, which rebuilds the loop's context from
    * `state.messages`. A message that only lived in the boundary's return value
@@ -1225,20 +952,9 @@ export class SubagentRun {
    * written into `state.messages` would become durable history the delegate
    * never wrote. This hook runs for every provider request and appends
    * nothing to either list.
-   *
-   * The handoff request stays parked until the delegate answers it; the
-   * no-report correction is one-shot (see `consumePendingReportCorrection`)
-   * and rides last, as the most recent instruction on that one request.
    */
-  private withTransientRequests(
-    messages: AgentMessage[],
-    signal?: AbortSignal,
-  ): AgentMessage[] {
-    const correction = this.consumePendingReportCorrection(messages, signal);
-    const withHandoff = this.handoffRequest
-      ? [...messages, this.handoffRequest]
-      : messages;
-    return correction ? [...withHandoff, correction] : withHandoff;
+  private withHandoffRequest(messages: AgentMessage[]): AgentMessage[] {
+    return this.handoffRequest ? [...messages, this.handoffRequest] : messages;
   }
 
   /**
@@ -1410,103 +1126,58 @@ export class SubagentRun {
     turn: PrepareNextTurnContext,
     signal?: AbortSignal,
   ): Promise<AgentLoopTurnUpdate | undefined> {
-    try {
-      // Install first: a handoff that lands here changes the context the rest of
-      // this boundary measures, compacts, and asks about.
-      const handedOff = await this.installPendingHandoff();
-      // A self-handoff install opens a new segment: an armed correction never
-      // crosses it, whatever protection does to the new segment afterwards.
-      if (handedOff) this.pendingReportCorrection = undefined;
-      const snapshot = this.handoffSnapshot();
-      const requested = this.scheduleHandoffRequest(snapshot);
-      const outcome: DelegateTurnUpdate =
-        requested && this.requestFitsWindow(snapshot)
-          ? { kind: "unchanged" }
-          : await prepareDelegateTurnContext({
-              messages: this.agent.state.messages,
-              systemPrompt: this.agent.state.systemPrompt,
-              tools: this.agent.state.tools,
-              model: this.agent.state.model,
-              taskBrief: this.opts.task,
-              retentionMode: delegateRetentionMode(turn),
-              summaryModels: () =>
-                delegateSummaryModels(
-                  this.provider,
-                  this.agent.state.model,
-                  this.opts.sessionId,
-                  usage => this.recordUsage(usage),
-                ),
-              thinkingLevel: this.agent.state.thinkingLevel,
-              signal: signal ?? this.runSignal(),
-            });
-      if (outcome.kind === "overflow") {
-        // The Agent wrapper converts this throw into the normal error/agent_end
-        // sequence; `message_end` picks the pending overflow up so the run
-        // surfaces SUBAGENT_CONTEXT_OVERFLOW instead of a classified provider
-        // error, and `useNextModel` still gets its fallback pass first. The
-        // parked request survives the throw, so a fallback attempt carries it.
-        // An armed correction never fires on this boundary.
-        this.pendingReportCorrection = undefined;
-        this.pendingContextOverflow = subagentContextOverflowError(
-          this.provider.modelId,
-        );
-        throw new Error(this.pendingContextOverflow.message);
-      }
-      if (outcome.kind !== "unchanged") this.installContextOutcome(outcome);
-      const rewritten =
-        outcome.kind === "compacted" || outcome.kind === "degraded";
-      const pending = this.pendingReportCorrection;
-      const aborted = signal?.aborted === true || this.runSignal().aborted;
-      // Only the correction armed for this completed turn may be bound: the
-      // hook receives that same turn (`lastCompletedTurn`), so identity of
-      // its assistant message plus its tool-result ids is the match.
-      const armedForThisTurn =
-        pending !== undefined &&
-        pending.turnMessage === turn.message &&
-        pending.toolResultIds.size === turn.toolResults.length &&
-        turn.toolResults.every((result) =>
-          pending.toolResultIds.has(result.toolCallId),
-        );
-      if (pending && (aborted || (rewritten && !armedForThisTurn))) {
-        this.pendingReportCorrection = undefined;
-      }
-      if (!handedOff && outcome.kind === "unchanged") return undefined;
-      const messages = [...this.agent.state.messages];
-      if (
-        pending &&
-        rewritten &&
-        armedForThisTurn &&
-        !aborted &&
-        this.pendingReportCorrection === pending
-      ) {
-        // Bind an element-identical snapshot of the exact array handed back
-        // to the loop. The loop appends queued steering/follow-ups to that
-        // array before `transformContext`, so the snapshot must not alias
-        // it: `consumePendingReportCorrection` compares the prefix by
-        // identity and treats anything past it as queue priority.
-        pending.rewrittenContext = [...messages];
-      }
-      return {
-        context: {
-          // The loop owns its context array: pi appends every streamed assistant
-          // message and every tool result to the array it was handed, while its
-          // own `message_end` listener appends the same message to
-          // `state.messages`. Handing over the live array stores each message of
-          // the run's later iterations twice, which doubles the estimate at the
-          // next boundary and leaves `useNextModel` a trailing assistant row it
-          // cannot resume from (D620). The handoff request travels through
-          // `transformContext` instead, so no prompt ever enters this array.
-          messages,
-          tools: this.agent.state.tools,
-        },
-      };
-    } catch (error) {
-      // Any failure at this boundary clears an armed correction (an overflow
-      // throw lands here too) while preserving the original error and the
-      // run's natural terminal outcome.
-      this.pendingReportCorrection = undefined;
-      throw error;
+    // Install first: a handoff that lands here changes the context the rest of
+    // this boundary measures, compacts, and asks about.
+    const handedOff = await this.installPendingHandoff();
+    const snapshot = this.handoffSnapshot();
+    const requested = this.scheduleHandoffRequest(snapshot);
+    const outcome: DelegateTurnUpdate =
+      requested && this.requestFitsWindow(snapshot)
+        ? { kind: "unchanged" }
+        : await prepareDelegateTurnContext({
+            messages: this.agent.state.messages,
+            systemPrompt: this.agent.state.systemPrompt,
+            tools: this.agent.state.tools,
+            model: this.agent.state.model,
+            taskBrief: this.opts.task,
+            retentionMode: delegateRetentionMode(turn),
+            summaryModels: () =>
+              delegateSummaryModels(
+                this.provider,
+                this.agent.state.model,
+                this.opts.sessionId,
+                usage => this.recordUsage(usage),
+              ),
+            thinkingLevel: this.agent.state.thinkingLevel,
+            signal: signal ?? this.runSignal(),
+          });
+    if (outcome.kind === "overflow") {
+      // The Agent wrapper converts this throw into the normal error/agent_end
+      // sequence; `message_end` picks the pending overflow up so the run
+      // surfaces SUBAGENT_CONTEXT_OVERFLOW instead of a classified provider
+      // error, and `useNextModel` still gets its fallback pass first. The
+      // parked request survives the throw, so a fallback attempt carries it.
+      this.pendingContextOverflow = subagentContextOverflowError(
+        this.provider.modelId,
+      );
+      throw new Error(this.pendingContextOverflow.message);
     }
+    if (outcome.kind !== "unchanged") this.installContextOutcome(outcome);
+    if (!handedOff && outcome.kind === "unchanged") return undefined;
+    return {
+      context: {
+        // The loop owns its context array: pi appends every streamed assistant
+        // message and every tool result to the array it was handed, while its
+        // own `message_end` listener appends the same message to
+        // `state.messages`. Handing over the live array stores each message of
+        // the run's later iterations twice, which doubles the estimate at the
+        // next boundary and leaves `useNextModel` a trailing assistant row it
+        // cannot resume from (D620). The handoff request travels through
+        // `transformContext` instead, so no prompt ever enters this array.
+        messages: [...this.agent.state.messages],
+        tools: this.agent.state.tools,
+      },
+    };
   }
 
   /** Continue the same agent at the failed request; never replay completed tools. */
@@ -1704,10 +1375,6 @@ export class SubagentRun {
       ...(this.contextCompactions > 0 ? { contextCompactions: this.contextCompactions } : {}),
       ...(this.contextDegraded ? { contextDegraded: true } : {}),
       ...(this.lastReportTruncated ? { outputTruncated: true } : {}),
-      // Always present on a current-runtime result: recovery uses the
-      // distinction between `false` and a legacy row (field absent) to know
-      // whether assistant prose may ever stand in for a report.
-      reportSubmitted: this.submittedReport !== undefined,
       ...(this.handoffState.handoffs > this.handoffGenerationBase
         ? {
             handoffs: this.handoffState.handoffs - this.handoffGenerationBase,
@@ -1725,20 +1392,7 @@ export class SubagentRun {
     context: AfterToolCallContext,
   ): Promise<AfterToolCallResult | undefined> {
     const parent = this.opts.resolveToolOutcome?.(context);
-    // Record this call's finalized terminate flag (our override wins over the
-    // tool's own, exactly as the loop composes them) so `finishTurn` can tell
-    // a terminating batch — a natural end — from ordinary continuing work.
-    // Blocked calls never reach this hook; they do not terminate, so they
-    // keep the batch non-terminating by omission.
-    if (context.result?.terminate === true || parent?.terminate === true) {
-      const entry = this.toolBatchTerminations.get(context.assistantMessage) ?? {
-        terminated: 0,
-      };
-      entry.terminated += 1;
-      this.toolBatchTerminations.set(context.assistantMessage, entry);
-    }
     const terminate = parent?.terminate === true;
-    if (terminate) this.toolTermination = true;
     if (!parent?.isError && !terminate) return undefined;
     if (terminate && parent?.error) this.mutationTermination = parent.error;
     return {
@@ -1812,7 +1466,6 @@ export class SubagentRun {
         toolCallId: call.toolCallId,
         toolName: call.toolName,
         ...(call.taskTitle ? { taskTitle: call.taskTitle } : {}),
-        ...(call.reportPreview !== undefined ? { reportPreview: call.reportPreview } : {}),
         ...(call.ready ? { ready: true } : {}),
       });
     }
@@ -2008,15 +1661,8 @@ export class SubagentRun {
         const messageUsage = usageFromPi(message.usage);
         this.usage = addUsage(this.usage, messageUsage);
         // The report is the last assistant text; a call-only turn has none and
-        // must not clear the text an earlier turn already produced. After an
-        // explicit submission the prose is transcript only: it can never
-        // replace the authoritative report.
-        if (
-          this.submittedReport === undefined &&
-          content.hasText &&
-          content.text.trim() &&
-          !failed
-        ) {
+        // must not clear the text an earlier turn already produced.
+        if (content.hasText && content.text.trim() && !failed) {
           this.lastReportText = content.text;
           this.lastReportTruncated =
             stopReason === "length" || stopReason === "max_tokens";
@@ -2123,7 +1769,7 @@ export class SubagentRun {
   /** Close a bubble left streaming when the run died without a message_end. */
   private finalizeCurrentAssistant(): void {
     if (!this.currentAssistant) return;
-    if (this.submittedReport === undefined && this.currentAssistant.content.trim()) {
+    if (this.currentAssistant.content.trim()) {
       this.lastReportText = this.currentAssistant.content;
     }
     const terminalThinking = this.thinkingPhase.finish();

@@ -522,22 +522,12 @@ describe("SubagentRun reporting", () => {
       prompt: vi.fn().mockResolvedValue(undefined),
       waitForIdle: vi.fn().mockResolvedValue(undefined),
       abort: vi.fn(),
-      hasQueuedMessages: vi.fn(() => false),
-      followUp: vi.fn(),
-      continue: vi.fn().mockResolvedValue(undefined),
-      state: { messages: [] },
     };
 
     const result = await (run as unknown as SubagentRun).run();
 
     expect(result.status).toBe("failed");
     expect(result.error?.code).toBe("SUBAGENT_NO_REPORT");
-    // The loop itself refuses to end without a report (finishTurn), so from
-    // the outside only the opening task prompt is driven here; no external
-    // restart prompt/follow-up/continue is issued by the run.
-    expect(run.agent.prompt).toHaveBeenCalledTimes(1);
-    expect(run.agent.followUp).not.toHaveBeenCalled();
-    expect(run.agent.continue).not.toHaveBeenCalled();
   });
 
   it("reports truncated output as a failure rather than a clean completion", async () => {
@@ -607,7 +597,6 @@ describe("SubagentRun reporting", () => {
           stopReason: "stop",
         }),
       });
-      run.acceptReportSubmission({ report: reportText });
       run.agent = {
         prompt: vi.fn().mockResolvedValue(undefined),
         waitForIdle: vi.fn().mockResolvedValue(undefined),
@@ -642,7 +631,6 @@ describe("SubagentRun reporting", () => {
         stopReason: "stop",
       }),
     });
-    run.acceptReportSubmission({ report: reportText });
     run.agent = {
       prompt: vi.fn().mockResolvedValue(undefined),
       waitForIdle: vi.fn().mockResolvedValue(undefined),
@@ -692,7 +680,6 @@ describe("SubagentRun reporting", () => {
         stopReason: "stop",
       }),
     });
-    run.acceptReportSubmission({ report: "Complete final report." });
     run.agent = {
       prompt: vi.fn().mockResolvedValue(undefined),
       waitForIdle: vi.fn().mockResolvedValue(undefined),
@@ -926,7 +913,6 @@ describe("SubagentRun turn accounting", () => {
             content: [{ type: "text", text: "Checked every file." }],
           }),
         });
-        run.acceptReportSubmission({ report: "Checked every file." });
       }),
       waitForIdle: vi.fn(async () => undefined),
       abort: vi.fn(),
@@ -1340,7 +1326,6 @@ describe("SubagentRun retries before fallback", () => {
       state.messages = [...state.messages, message];
       run.handleEvent({ type: "message_start", message });
       run.handleEvent({ type: "message_end", message });
-      if (!primary) run.acceptReportSubmission({ report: "Done" });
     };
     run.agent = {
       state,
