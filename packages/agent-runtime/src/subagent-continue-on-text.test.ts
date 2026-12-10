@@ -73,7 +73,7 @@ function textOf(message: LlmMessage): string {
     .join("\n");
 }
 
-const REMINDER_MARKER = "has not explicitly ended";
+const REMINDER_MARKER = "Do not end your turn with text alone";
 const FEEDBACK_MARKER = "Call SubagentTerminate alone, in a turn of its own";
 const ASK_MARKER = "[Context handoff required]";
 
@@ -303,7 +303,7 @@ describe("SubagentRun continue-on-text through the real loop", () => {
     // The reminder never enters the delegate's own message list.
     const history = requestText(agent.state.messages as unknown as LlmMessage[]);
     expect(history).not.toContain(REMINDER_MARKER);
-    expect(history).not.toContain("Runtime reminder");
+    expect(history).not.toContain("[Tool call required]");
     // The report is the whole contiguous interval — the transient reminder
     // between the two text turns never entered history, so it did not break
     // the interval, and the tool's own answer is not part of it.
