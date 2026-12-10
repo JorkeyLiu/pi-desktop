@@ -368,7 +368,7 @@ type SubagentSteeringEntry = {
  * fallback of that same request still carries it.
  */
 const SUBAGENT_TEXT_CONTINUATION_REMINDER =
-  "Runtime reminder: this run has not explicitly ended, and an ordinary reply does not end it in this mode. Keep working on the task, or call SubagentTerminate alone when the task is complete.";
+  "[Tool call required]\nDo not end your turn with text alone. If the task is complete, call `SubagentTerminate`; otherwise continue working with the appropriate tool.";
 const SUBAGENT_MIXED_TERMINATE_FEEDBACK =
   "Runtime feedback: the previous turn called SubagentTerminate together with other tool calls, so the run did not end. Call SubagentTerminate alone, in a turn of its own, when the task is complete.";
 
