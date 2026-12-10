@@ -471,6 +471,11 @@ pub(crate) fn accept(
     // launch row keeps everything else (args in particular are the authority of
     // the row that started the delegation).
     let mut candidate = existing.clone();
+    // The launch row's announcement coordinate is the sticky one; only a
+    // coordinate-less base row inherits the snapshot's.
+    if candidate.announce_order.is_none() {
+        candidate.announce_order = incoming.announce_order;
+    }
     let Some(block) = candidate
         .blocks
         .as_array_mut()

@@ -2774,6 +2774,39 @@ validation still needed.
   `e41187cf00e40ab7`, 23 status entries, both fingerprints taken over the tree
   the run itself saw before these notes were written into it.
 
+#### E2E-207h: Canonical announcement order survives resumed failures, inversion, paging, and restart
+
+- **Preconditions**: One delegation chain whose first two accepted `Task(resume)`
+  runs fail without child rows and whose third run succeeds; a separate pair of
+  parallel child rows whose completion order is the reverse of their
+  announcement order; a host that serves `announceOrder`, `order`, and rank
+  cursors, plus a legacy host or transcript without those fields.
+- **Steps**: 1) Issue the two failed resumes and the successful third run,
+  then open the delegate tab and page across every run boundary. 2) Let the
+  parallel pair finish B-before-A and record `.subagent-transcript-list`
+  `data-message-id` order live, after a durable refresh, after a reload, and
+  after crossing a page boundary in each direction. 3) Hold the newest durable
+  page while an inverted live tail is published. 4) Ask for older and newer
+  rank-cursor pages and record every echoed `messageStart` / `messageEnd`,
+  selected row id, and Task prompt identity. 5) Repeat with a legacy read that
+  omits `order` and with a transcript whose rows have no `announceOrder`.
+- **Expected**: Each accepted run, including the two zero-child failed ones,
+  draws its prompt exactly once at its canonical rank; a rejected resume draws
+  none. A/B stay in announcement order through inversion, refresh, reload, and
+  paging. Rank cursors produce no skipped or duplicated selected row, a change
+  of `order` replaces rather than joins the window, and the legacy read keeps
+  the physical order, cursors, and conservative prompt fallback of E2E-207g.
+- **Status**: The canonical assertions are automated by
+  `apps/desktop/test/canonical-announcement-order.test.mjs` (allocator,
+  shared write-once helpers, inversion, failed-resume ranks, cross-page
+  cursors, legacy fallback) and `crates/host-core/src/sessions/announcement_order_tests.rs`
+  (canonical scoped paging, seed, write-once append). The existing
+  `e2e-scoped-history-real-host.mjs` and `e2e-subagent-parallel-order.mjs`
+  Electron fixtures cover the unchanged physical default against the same
+  built tree; they do not send the canonical opt-in. A dedicated Electron
+  canonical fixture remains outstanding, so the full rendered scenario is
+  recorded as partially automated.
+
 #### E2E-207c: A main-window change never disturbs an open delegation panel
 
 - **Preconditions**: A session holding one chain of at least two runs with
@@ -8790,6 +8823,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
    `latest` refreshes, and when B ends while the parent session is parked on
    another session (the main view drops delegate rows by design; the tab
    keeps both rows from the entry until the durable row arrives).
+  Canonical durable ordering (ADR 0348) extends this claim to reload and rank
+  paging; see E2E-207h and `apps/desktop/test/canonical-announcement-order.test.mjs`.
 
 #### E2E-STREAM-long-turn-keeps-realtime
 

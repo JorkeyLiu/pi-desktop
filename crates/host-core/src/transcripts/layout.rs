@@ -25,7 +25,7 @@ use super::{sniff_line_kind, swap_into_place, transcript_path};
 const LAYOUT_CACHE_MIN_LEN: u64 = 2 * 1024 * 1024;
 const LAYOUT_CACHE_MAX_LAG: u64 = 4 * 1024 * 1024;
 const LAYOUT_CACHE_MAGIC: &str = "PI-DESKTOP-TRANSCRIPT-LAYOUT";
-const LAYOUT_CACHE_VERSION: &str = "3";
+const LAYOUT_CACHE_VERSION: &str = "4";
 /// Ownership token for a message whose `parentToolCallId` is absent.
 const TOP_LEVEL_OWNERSHIP: u32 = u32::MAX;
 
@@ -107,6 +107,10 @@ pub struct TranscriptLayout {
     pub(crate) parent_call_ids: Vec<String>,
     /// Every Task tool row, in physical order.
     pub(crate) task_calls: Vec<TaskCallIndex>,
+    /// Per message-line first-announcement coordinate (`announceOrder`).
+    /// `0` means the record carries none; canonical reads fall back to the
+    /// physical position for those rows. Parallel to `message_offsets`.
+    pub(crate) message_announce: Vec<i64>,
     /// Physical indexes of top-level messages, in file order.
     pub(crate) top_level: Vec<usize>,
 }
@@ -138,6 +142,34 @@ impl TranscriptLayout {
     /// Physical indexes of messages that no Task call owns.
     pub(crate) fn top_level_indices(&self) -> &[usize] {
         &self.top_level
+    }
+
+    /// First-announcement coordinate stored on a physical row (`0` = absent).
+    pub(crate) fn announce_order(&self, index: usize) -> i64 {
+        self.message_announce.get(index).copied().unwrap_or(0)
+    }
+
+    /// Global canonical rank of every physical row: rows sorted by
+    /// `(announceOrder ?? physicalPosition + 1, physicalPosition)`. Rows
+    /// without a coordinate (legacy records) keep physical order among
+    /// themselves. `ranks[i]` is the canonical position of physical row `i`.
+    pub(crate) fn canonical_ranks(&self) -> Vec<usize> {
+        let total = self.message_offsets.len();
+        let mut order: Vec<usize> = (0..total).collect();
+        order.sort_by_key(|&index| {
+            let coord = self.announce_order(index);
+            (if coord > 0 { coord } else { index as i64 + 1 }, index)
+        });
+        let mut ranks = vec![0usize; total];
+        for (rank, index) in order.into_iter().enumerate() {
+            ranks[index] = rank;
+        }
+        ranks
+    }
+
+    /// Largest stored announcement coordinate (`0` when none carry one).
+    pub(crate) fn max_announce(&self) -> i64 {
+        self.message_announce.iter().copied().max().unwrap_or(0)
     }
 
     pub(crate) fn task_calls(&self) -> &[TaskCallIndex] {
@@ -358,6 +390,7 @@ fn scan_current_file(data_dir: &Path, session_id: &str) -> Result<TranscriptLayo
 /// with a bounded byte scan; only Task rows are decoded.
 struct MessageProbe {
     parent_call_id: Option<String>,
+    announce_order: Option<i64>,
     task: Option<ProbedTask>,
 }
 
@@ -406,6 +439,61 @@ fn probe_string(line: &str, marker: &str) -> Option<String> {
     serde_json::from_slice::<String>(&bytes[index..next]).ok()
 }
 
+/// Read a top-level JSON number field without decoding the message body.
+///
+/// Only a key at object depth one counts: a nested `result.meta.announceOrder`
+/// must never shadow the record's own field. Quoted text is skipped, so a
+/// marker inside message content cannot impersonate a field either.
+fn probe_top_level_number(line: &str, marker: &str) -> Option<i64> {
+    let bytes = line.as_bytes();
+    let needle = marker.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut found = None;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if depth == 1 && bytes[index..].starts_with(needle) {
+            let mut cursor = index + needle.len();
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            let mut end = cursor;
+            if end < bytes.len() && bytes[end] == b'-' {
+                end += 1;
+            }
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > cursor && !(end == cursor + 1 && bytes[cursor] == b'-') {
+                found = line[cursor..end].parse::<i64>().ok();
+            }
+            index = end.max(index + needle.len());
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        index += 1;
+    }
+    found
+}
+
 fn probe_message(line: &str) -> MessageProbe {
     let parent_call_id = probe_string(line, "\"parentToolCallId\":");
     let task = line
@@ -447,6 +535,8 @@ fn probe_message(line: &str) -> MessageProbe {
         .flatten();
     MessageProbe {
         parent_call_id,
+        announce_order: probe_top_level_number(line, "\"announceOrder\":")
+            .filter(|order| *order > 0),
         task,
     }
 }
@@ -486,6 +576,9 @@ fn scan_layout(path: &Path, mut layout: TranscriptLayout) -> Result<TranscriptLa
                 let ownership = layout.extend_parent_call_id(probe.parent_call_id.as_deref());
                 layout.message_offsets.push(offset);
                 layout.message_parent.push(ownership);
+                layout
+                    .message_announce
+                    .push(probe.announce_order.unwrap_or(0));
                 if let Some(task) = probe.task {
                     if let Some(call_id) = task.call_id {
                         layout.task_calls.push(TaskCallIndex {
@@ -615,6 +708,28 @@ fn load_layout_cache(
             return Ok(None);
         }
     }
+    let mut announce_head = cache_next!(lines).split_ascii_whitespace();
+    if announce_head.next() != Some("announce") {
+        return Ok(None);
+    }
+    let Some(declared_announce) = announce_head.next().and_then(|n| n.parse::<usize>().ok()) else {
+        return Ok(None);
+    };
+    if declared_announce != message_count {
+        return Ok(None);
+    }
+    let mut message_announce = Vec::with_capacity(message_count);
+    while message_announce.len() < message_count {
+        for token in cache_next!(lines).split_ascii_whitespace() {
+            let Some(order) = token.parse::<i64>().ok() else {
+                return Ok(None);
+            };
+            message_announce.push(order);
+        }
+        if message_announce.len() > message_count {
+            return Ok(None);
+        }
+    }
     let mut pool_head = cache_next!(lines).split_ascii_whitespace();
     if pool_head.next() != Some("pool") {
         return Ok(None);
@@ -705,6 +820,7 @@ fn load_layout_cache(
         file_len,
         identity: cached_identity,
         message_parent,
+        message_announce,
         parent_call_ids,
         task_calls,
         top_level: Vec::new(),
@@ -739,6 +855,7 @@ fn offsets_are_valid(layout: &TranscriptLayout) -> bool {
             .windows(2)
             .any(|pair| pair[0] >= pair[1])
         || layout.message_parent.len() != layout.message_offsets.len()
+        || layout.message_announce.len() != layout.message_offsets.len()
     {
         return false;
     }
@@ -849,6 +966,10 @@ fn layout_cache_digest(layout: &TranscriptLayout) -> String {
     for parent in &layout.message_parent {
         digest.update(parent.map_or(u32::MAX, |index| index).to_le_bytes());
     }
+    digest.update((layout.message_announce.len() as u64).to_le_bytes());
+    for order in &layout.message_announce {
+        digest.update(order.to_le_bytes());
+    }
     digest.update((layout.parent_call_ids.len() as u64).to_le_bytes());
     for call_id in &layout.parent_call_ids {
         hash_text(&mut digest, call_id);
@@ -918,6 +1039,18 @@ fn store_layout_cache(data_dir: &Path, session_id: &str, layout: &TranscriptLayo
             }
         }
         if !layout.message_parent.is_empty() && !layout.message_parent.len().is_multiple_of(16) {
+            writeln!(writer)?;
+        }
+        writeln!(writer, "announce {}", layout.message_announce.len())?;
+        for (index, order) in layout.message_announce.iter().enumerate() {
+            if index % 16 == 15 {
+                writeln!(writer, "{order}")?;
+            } else {
+                write!(writer, "{order} ")?;
+            }
+        }
+        if !layout.message_announce.is_empty() && !layout.message_announce.len().is_multiple_of(16)
+        {
             writeln!(writer)?;
         }
         writeln!(writer, "pool {}", layout.parent_call_ids.len())?;

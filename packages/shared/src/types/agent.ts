@@ -427,6 +427,11 @@ export type AgentEventEnvelope = {
   nestedParentToolCallId?: string;
   /** Definition name of the emitting subagent. */
   agentName?: string;
+  /**
+   * Stable first-announcement coordinate stamped once by the owning agent
+   * process. Every frame derived from the same logical row reuses it.
+   */
+  announceOrder?: number;
 };
 
 /**

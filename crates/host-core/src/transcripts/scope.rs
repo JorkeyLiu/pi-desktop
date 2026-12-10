@@ -241,6 +241,52 @@ pub(crate) fn page(
     }
 }
 
+/// Rank-space twin of `page` for canonical (announcement-order) reads:
+/// `selected_ranks` are the selection's global canonical ranks in ascending
+/// order, and `before` / `around_rank` are canonical ranks. `start` / `end`
+/// come back in rank space; `from` / `to` index the rank array exactly as in
+/// `page`, so cursor semantics are identical once mapped.
+pub(crate) fn page_ranked(
+    selected_ranks: &[usize],
+    before: Option<i64>,
+    limit: usize,
+    around_rank: Option<usize>,
+) -> ScopedPage {
+    let total = selected_ranks.len();
+    let limit = limit.max(1);
+    let before_position = match around_rank {
+        Some(rank) => {
+            let count_at_or_before = selected_ranks.partition_point(|r| *r <= rank);
+            (count_at_or_before + limit / 2).min(total)
+        }
+        None => match before {
+            Some(cursor) => {
+                let cursor = usize::try_from(cursor.max(0)).unwrap_or(usize::MAX);
+                selected_ranks.partition_point(|r| *r < cursor).min(total)
+            }
+            None => total,
+        },
+    };
+    let end = before_position.min(total);
+    let start = end.saturating_sub(limit);
+    let (start_rank, end_rank) = if start < end {
+        (selected_ranks[start], selected_ranks[end - 1] + 1)
+    } else {
+        (
+            selected_ranks.get(start).copied().unwrap_or(0),
+            selected_ranks.get(start).copied().unwrap_or(0),
+        )
+    };
+    ScopedPage {
+        start: start_rank,
+        end: end_rank,
+        from: start,
+        to: end,
+        has_more_before: start > 0,
+        has_more_after: end < total,
+    }
+}
+
 /// Resolve a nested physical row to its owning top-level row. Returns `None`
 /// when the Task row that owns the row is missing or the chain cycles.
 pub(crate) fn owning_top_level(layout: &TranscriptLayout, mut index: usize) -> Option<usize> {

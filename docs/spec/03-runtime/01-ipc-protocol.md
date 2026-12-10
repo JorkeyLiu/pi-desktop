@@ -1183,6 +1183,8 @@ type UiMessage = {
  toolResult?: unknown;
  toolUsage?: ToolTokenUsage; // estimated tool call/result footprint
  error?: AppError;  // structured failure owned by this assistant turn
+/** Durable one-based first-announcement coordinate; absent on legacy rows. */
+announceOrder?: number;
  createdAt: string;
  // Rows produced inside a subagent (D201, ADR 0062); absent on the session's own
  parentToolCallId?: string;   // `Task` call that spawned the delegate
@@ -1214,6 +1216,8 @@ type SessionDetail = SessionSummary & {
    *  chain-global indexes, never page bounds, and no fabricated child index for
    *  a run without a selected child. Delegation scope only; omitted when absent. */
   historyRuns?: SessionHistoryRun[];
+  /** Canonical announcement-rank space; absence is the legacy physical read. */
+  order?: "announce";
 };
 
 type SessionHistoryRun = {
@@ -1223,6 +1227,10 @@ type SessionHistoryRun = {
   taskIndex: number;
   /** Smallest selected child index of this run, omitted when it has none. */
   firstChildIndex?: number;
+  /** Zero-based canonical Task rank; set only when `order === "announce"`. */
+  taskRank?: number;
+  /** Zero-based rank of the first selected child, when it has one. */
+  firstChildRank?: number;
 };
 
 type SessionHistoryScope =
@@ -1303,7 +1311,7 @@ Minimal interface:
   the newest page so a long branch does not cross the boundary twice; the child
   is still stored in full and older pages come from `session/get` windows.
   Callers that send no bound keep the legacy whole-transcript answer.
-- `session/get({ id, messageBefore?, messageAround?, messageLimit?, contentLimit?, historyScope? }) -> SessionDetail` — without
+- `session/get({ id, messageBefore?, messageAround?, messageLimit?, contentLimit?, historyScope?, announceOrder? }) -> SessionDetail` — without
   read-window options returns the complete UI projection; with them returns a
   bounded newest/older page plus `messageStart` and `hasMoreBefore`. The
   content limit applies only to display values and never changes the lossless
@@ -1346,6 +1354,15 @@ Minimal interface:
   one. A delegation id is trimmed and limited to 512 characters; an empty or
   otherwise invalid id falls back to the legacy read instead of an empty
   delegation page.
+  `announceOrder: true` is the renderer's opt-in for a bounded delegation read
+  (ADR 0348). Only a transcript with stored announcement coordinates and a
+  positive `messageLimit` answers with `order: "announce"`. In that space
+  `messageStart` / `messageEnd` are zero-based rank cursors, `historyRuns`
+  adds `taskRank` / `firstChildRank`, and rows carry one-based
+  `announceOrder`; the physical `taskIndex` / `firstChildIndex` fields stay.
+  Absence of `order` is the legacy physical contract, unchanged for unbounded,
+  main, and old-session reads. Only the literal `true` is normalized; remote
+  and native reads do not send this option.
   A delegation-scoped read first waits for a session fence: the appends this
   session already had queued are written before the host read, and the drain
   stops once that snapshot is written, so an unrelated conversation's queue or a

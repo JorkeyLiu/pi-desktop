@@ -1609,6 +1609,17 @@ not a working claim, is what the reader sees.
   the chain-wide `hasMoreBefore`. An older backend that serves scoped history
   without that metadata is handled conservatively: a partial window draws no
   prompt, and only a window that reaches the chain head may draw them.
+- When a scoped answer echoes `order: "announce"` (ADR 0348), that rule uses
+  the canonical coordinate space: child rows sort by their one-based
+  `announceOrder`, falling back to the host's physical-position rank
+  `(announceOrder ?? physicalPosition + 1, physicalPosition)` so unstamped rows
+  interleave by position instead of being hoisted after every stamped row; the
+  host's durable rank outranks an inverted live tail. A prompt anchors on the
+  zero-based `firstChildRank`, or on `taskRank` at the tail when an accepted run
+  failed without children. Rank and physical cursors are never joined: a change
+  of `order` replaces the retained window. A rejected `Task(resume)` still
+  joins no chain and draws no prompt; an answer without the echo keeps the
+  physical rule above exactly.
 - The dock has one scroll owner, the panel body. The scroll owner is
   keyboard-focusable and exposed as a polite `role="log"` so streamed rows
   remain discoverable without forcing focus changes. The live process is

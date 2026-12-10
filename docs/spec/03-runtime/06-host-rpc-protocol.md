@@ -387,12 +387,30 @@ to later refresh and inference; the vendor picker does not collect them.
   run's prompt is on screen — and it is omitted for `main`, unscoped, legacy,
   and empty answers. A renderer reading an older host that omits it must not
   guess a run head from `messageStart` / `hasMoreBefore`.
+  `session.get` also accepts `announceOrder: true` (ADR 0348). On a bounded
+  read whose transcript has at least one stored coordinate, the Host sorts the
+  selected scope by zero-based canonical ranks derived from the one-based
+  `announceOrder` stamp and physical position. It pages and echoes
+  `messageStart` / exclusive `messageEnd` in that rank space, maps ranks back to
+  physical rows for the file read, and answers with `order: "announce"`;
+  `historyRuns` adds `taskRank` and `firstChildRank`. A run with no selected
+  child has no `firstChildRank` but still has `taskRank`. An omitted option, an
+  unbounded read, or a transcript without stored coordinates keeps the exact
+  physical contract above with no `order` echo. The renderer sends this option
+  only for bounded delegation reads; the Host never invents a coordinate for a
+  legacy row.
 
   The shared boundary normalizes the field before it crosses IPC: an
   untrusted or malformed scope resolves to the unscoped read, never to a
   silently filtered one. An unscoped reference client that keeps its legacy
   behavior must not receive the field at all, so absence — not an empty echo
   — is what marks a legacy answer.
+- `session.announceSeed({ id })` — additive read of the next first-announcement
+  coordinate for a session. It returns `{ seed }`, one greater than the largest
+  stored positive `announceOrder` (or `1` when none is stored), so a restarted
+  allocator never reuses a coordinate. A missing session fails the read.
+  Electron main calls it only when creating or opening a local session and
+  tolerates an older host without the method. No protocol version bump.
 - `session.getCompactionSource` — sidecar-only read of the durable input the
   next model-context checkpoint is derived from. It returns `{ messages,
   compactions, source }`: `messages` is the persisted logical transcript in

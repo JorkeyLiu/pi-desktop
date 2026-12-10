@@ -141,6 +141,13 @@ export type SubagentHistoryEntry = {
   /** False when the backend answered the legacy physical transcript. */
   scoped: boolean;
   /**
+   * Coordinate space of `pages`, runs, and row sorting. `"announce"` means the
+   * backend echoed canonical ranks; an absent value is the legacy physical
+   * mode. A change of space replaces the window instead of joining cursors
+   * from different spaces.
+   */
+  order?: "announce";
+  /**
    * A newer page was requested from the window's own physical end and the
    * answer did not move past it, so automatic forward paging must stop asking
    * for the same page. The window keeps its rows and `hasMoreAfter`; the
@@ -238,36 +245,117 @@ export function aliasesWith(aliases: readonly string[], next: string | undefined
   return [...aliases, next].slice(-MAX_ALIASES);
 }
 
-
- /**
-  * History baseline order for the delegate view: creation time, arrival-tied.
-  *
+/**
+ * History baseline order for the delegate view: creation time, arrival-tied.
+ *
  * This is the durable skeleton's own order — the rows the live tail does not
  * name stay on it (paging and context keep the semantics the existing
  * scoped-history tests pin down). It is not the tool order
-  * authority: rows the live tail names keep the first-announcement order the
-  * transcript already showed (see `orderRowsByLiveAnnouncement`), because
-  * completion re-stamps `createdAt` and durable pages arrive in finish order.
-  * The base stays chronological; the overlay only repositions live-named
-  * rows among themselves.
-  */
- function orderedRows(rows: readonly UiMessage[]): UiMessage[] {
-   if (rows.length < 2) return [...rows];
-   const arrival = new Map<string, number>();
-   for (const [index, row] of rows.entries()) {
-     if (!arrival.has(row.id)) arrival.set(row.id, index);
-   }
-   return [...rows].sort((left, right) => {
-     const leftAt = left.createdAt;
-     const rightAt = right.createdAt;
-     if (leftAt !== rightAt) {
-       if (!leftAt) return 1;
-       if (!rightAt) return -1;
-       return leftAt < rightAt ? -1 : 1;
-     }
-     return (arrival.get(left.id) ?? 0) - (arrival.get(right.id) ?? 0);
-   });
- }
+ * authority: rows the live tail names keep the first-announcement order the
+ * transcript already showed (see `orderRowsByLiveAnnouncement`), because
+ * completion re-stamps `createdAt` and durable pages arrive in finish order.
+ * The base stays chronological; the overlay only repositions live-named
+ * rows among themselves. In canonical mode an unstamped row takes the host's
+ * rank fallback, so a partially stamped transcript interleaves legacy rows
+ * instead of hoisting every stamped row above them. When the host sent global
+ * canonical coordinates (context run ranks and page rank cursors), those
+ * coordinates place rows across context and page instead of a page-local index.
+ */
+function orderedRows(
+  rows: readonly UiMessage[],
+  canonical = false,
+  ranks?: ReadonlyMap<string, number>,
+  fallbackBase = 0,
+): UiMessage[] {
+  if (rows.length < 2) return [...rows];
+  const indexed = rows.map((row, index) => ({ row, index }));
+  const arrival = new Map<string, number>();
+  for (const [index, row] of rows.entries()) {
+    if (!arrival.has(row.id)) arrival.set(row.id, index);
+  }
+  indexed.sort((left, right) => {
+    if (canonical) {
+      const leftRank = ranks?.get(left.row.id);
+      const rightRank = ranks?.get(right.row.id);
+      if (leftRank !== undefined && rightRank !== undefined) {
+        return leftRank - rightRank || left.index - right.index;
+      }
+      // Host rank fallback: `announceOrder ?? fallbackBase + position + 1`.
+      // The rank base keeps an unstamped page row in the host's chain-global
+      // rank space instead of a page-local index; position breaks ties.
+      const leftOrder =
+        positiveAnnounceOrder(left.row.announceOrder) ?? fallbackBase + left.index + 1;
+      const rightOrder =
+        positiveAnnounceOrder(right.row.announceOrder) ?? fallbackBase + right.index + 1;
+      return leftOrder - rightOrder || left.index - right.index;
+    }
+    const leftAt = left.row.createdAt;
+    const rightAt = right.row.createdAt;
+    if (leftAt !== rightAt) {
+      if (!leftAt) return 1;
+      if (!rightAt) return -1;
+      return leftAt < rightAt ? -1 : 1;
+    }
+    return (arrival.get(left.row.id) ?? 0) - (arrival.get(right.row.id) ?? 0);
+  });
+  return indexed.map(({ row }) => row);
+}
+
+function positiveAnnounceOrder(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? value
+    : undefined;
+}
+/**
+ * Canonical ranks are zero-based cursor coordinates (unlike the one-based
+ * `announceOrder` row stamp), so rank zero is a valid first position.
+ */
+function canonicalRank(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+/**
+ * Global canonical coordinates already sent by the host, keyed by row id.
+ *
+ * A context `Task` row carries its own rank in `historyRuns`; a page row starts
+ * at the page's global rank cursor, and the page's exclusive end anchors its
+ * last row. Both are chain-global, so a context row preceding a page cannot
+ * shrink an unstamped child's fallback into a page-local index and invert the
+ * host's order. Page ranks are derived in the host's `ids` order, with the
+ * page's rank cursor as the fallback base for unstamped rows. Rows outside a
+ * ranked page (older hosts, live-only rows) keep the physical-position
+ * fallback in `orderedRows`.
+ */
+function canonicalRowRanks(
+  entry: SubagentHistoryEntry,
+  rows: readonly UiMessage[],
+): Map<string, number> {
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const ranks = new Map<string, number>();
+  for (const run of entry.runs ?? []) {
+    const rank = canonicalRank(run.taskRank);
+    if (rank !== undefined) ranks.set(run.taskMessageId, rank);
+  }
+  for (const page of entry.pages ?? []) {
+    const start = canonicalRank(page.start);
+    if (start === undefined) continue;
+    const end = canonicalRank(page.end);
+    const pageRows = page.ids
+      .map((id) => byId.get(id))
+      .filter((row): row is UiMessage => row !== undefined);
+    const last = pageRows.length - 1;
+    // Host `ids` are already global-rank sorted; the rank cursor keeps the
+    // fallback for unstamped rows in that same space.
+    orderedRows(pageRows, true, undefined, start).forEach((row, index) => {
+      const rank =
+        index === last && end !== undefined ? Math.max(start, end - 1) : start + index;
+      ranks.set(row.id, rank);
+    });
+  }
+  return ranks;
+}
 
 /** Every live row that belongs to the chain: its root `Task` rows and its children. */
 function ownedChainRows(
@@ -423,14 +511,16 @@ export function subagentHistoryMessages(
   live: readonly UiMessage[],
 ): UiMessage[] {
   if (!entry) return [...live];
+  const canonical = entry.order === "announce";
   const windowIds = subagentHistoryWindowIds(entry);
   const visible = windowIds
     ? entry.messages.filter((row) => windowIds.has(row.id))
     : entry.messages;
   const base = dedupeSessionMessages([...entry.context, ...visible]);
-  if (!live.length) return orderedRows(base);
+  const ranks = canonical ? canonicalRowRanks(entry, base) : undefined;
+  if (!live.length) return orderedRows(base, canonical, ranks);
   const owned = ownedChainRows(entry, live);
-  if (!owned.context.length && !owned.messages.length) return orderedRows(base);
+  if (!owned.context.length && !owned.messages.length) return orderedRows(base, canonical, ranks);
   const mergeable = windowIds
     ? owned.messages.filter((row) => windowIds.has(row.id))
     : owned.messages;
@@ -440,6 +530,11 @@ export function subagentHistoryMessages(
     if (!ownedIds.has(message.id)) continue;
     output = upsertLiveSessionMessage(output, message);
   }
+  // In canonical mode the durable coordinate outranks the live array's own
+  // order: a replay or completion frame that arrives inverted cannot move a
+  // row the host already placed. Legacy live-named rows keep the arrival
+  // overlay below.
+  if (canonical) return orderedRows(output, true, ranks);
   const liveOrder = new Map<string, number>();
   for (const [index, message] of live.entries()) {
     if (!liveOrder.has(message.id)) liveOrder.set(message.id, index);
@@ -451,7 +546,10 @@ export function subagentHistoryMessages(
   for (const [index, message] of output.entries()) {
     if (!liveOrder.has(message.id)) durablePositions.push(index);
   }
-  const sortedDurable = orderedRows(durablePositions.map((position) => output[position]));
+  const sortedDurable = orderedRows(
+    durablePositions.map((position) => output[position]),
+    canonical,
+  );
   let next = output.slice();
   durablePositions.forEach((position, step) => {
     next[position] = sortedDurable[step];
@@ -461,7 +559,7 @@ export function subagentHistoryMessages(
   return orderRowsByLiveAnnouncement(next, liveOrder, (message) => liveOrder.has(message.id));
 }
 /**
-* The delegate's current live activity, projected from the live tail — never
+ * The delegate's current live activity, projected from the live tail — never
  * from the reading window.
  *
  * The history viewport (`subagentHistoryMessages`) and this projection are
@@ -558,6 +656,33 @@ export function subagentHistoryRunPromptVisible(
     runs.find((item) => item.taskMessageId === call.id) ??
     runs.find((item) => item.callId === call.toolCallId);
   if (run) {
+    if (entry.order === "announce") {
+      const firstChildRank = canonicalRank(run.firstChildRank);
+      if (firstChildRank !== undefined) {
+        return (
+          windowStart !== undefined &&
+          windowEnd !== undefined &&
+          windowStart <= firstChildRank &&
+          firstChildRank < windowEnd
+        );
+      }
+      const taskRank = canonicalRank(run.taskRank);
+      if (taskRank !== undefined) {
+        const inWindow =
+          windowStart !== undefined &&
+          windowEnd !== undefined &&
+          windowStart <= taskRank &&
+          taskRank < windowEnd;
+        // A failed or live run has no child: its prompt still belongs on a
+        // window that reaches the tail at or after the run's own Task rank.
+        return (
+          inWindow ||
+          (entry.hasMoreAfter !== true &&
+            windowStart !== undefined &&
+            windowStart <= taskRank)
+        );
+      }
+    }
     const firstChild = run.firstChildIndex;
     if (firstChild !== undefined) {
       return (
@@ -958,12 +1083,16 @@ export function applySubagentHistoryPage(
   const rows = detail.messages ?? [];
   const pageIds = new Set(rows.map((row) => row.id));
   const page = pageOf(entry, detail);
+  const order: "announce" | undefined = detail.order === "announce" ? "announce" : undefined;
+  // A cursor in rank space cannot be joined to one in physical space.
+  const orderChanged = order !== entry.order;
   const held = entry.pages ?? [];
   const windowStart = held.length ? held[0].start : undefined;
   const windowEnd = held.length ? held[held.length - 1].end : undefined;
   const replaceWindow =
     direction === "initial" ||
     direction === "focus" ||
+    orderChanged ||
     (direction === "latest" &&
       (windowStart === undefined ||
         windowEnd === undefined ||
@@ -1044,7 +1173,14 @@ export function applySubagentHistoryPage(
   // seen yet is added; the window, not this list, decides visibility.
   const runsById = new Map((entry.runs ?? []).map((run) => [run.taskMessageId, run]));
   for (const run of detail.historyRuns ?? []) runsById.set(run.taskMessageId, run);
-  const runs = [...runsById.values()].sort((left, right) => left.taskIndex - right.taskIndex);
+  const runs = [...runsById.values()].sort((left, right) => {
+    if (order === "announce") {
+      const leftRank = canonicalRank(left.taskRank);
+      const rightRank = canonicalRank(right.taskRank);
+      if (leftRank !== undefined && rightRank !== undefined) return leftRank - rightRank;
+    }
+    return left.taskIndex - right.taskIndex;
+  });
   const canonicalId =
     detail.historyScope?.kind === "delegation" && detail.historyScope.id
       ? detail.historyScope.id
@@ -1093,6 +1229,7 @@ export function applySubagentHistoryPage(
       direction === "initial" || direction === "focus"
         ? detail.historyScope !== undefined
         : entry.scoped || detail.historyScope !== undefined,
+    order,
     pendingDurable: false,
     error: undefined,
     retryDirection: undefined,

@@ -264,6 +264,7 @@ fn parse_message(
         hosted_search: None,
         model_system: None,
         session_message: None,
+        announce_order: None,
     })
 }
 

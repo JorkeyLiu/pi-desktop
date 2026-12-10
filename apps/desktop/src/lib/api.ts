@@ -395,6 +395,11 @@ function normalizeSessionDetailScope(
   const scope = normalizeSessionHistoryScope(detail.historyScope);
   return scope ? { historyScope: scope } : {};
 }
+function normalizeSessionDetailOrder(
+  detail: Pick<SessionDetail, "order">,
+): Pick<SessionDetail, "order"> {
+  return detail.order === "announce" ? { order: "announce" } : {};
+}
 
 function normalizeSessionDetail(detail: SessionDetail | null): SessionDetail | null {
   if (!detail) return null;
@@ -410,6 +415,7 @@ function normalizeSessionDetail(detail: SessionDetail | null): SessionDetail | n
     // transport served the legacy physical transcript, and the reader must
     // keep its legacy behavior rather than filter it locally.
     ...normalizeSessionDetailScope(detail),
+    ...normalizeSessionDetailOrder(detail),
   };
 }
 // One definition, owned by the shared package (renderer, IPC, and remote
@@ -420,8 +426,12 @@ export function normalizeSessionHistoryReadOptions(
   options: SessionHistoryReadOptions,
 ): SessionHistoryReadOptions {
   const scope = normalizeSessionHistoryScope(options.historyScope);
-  const { historyScope: _rawScope, ...rest } = options;
-  return scope ? { ...rest, historyScope: scope } : rest;
+  const { historyScope: _rawScope, announceOrder: _rawAnnounce, ...rest } = options;
+  return {
+    ...rest,
+    ...(options.announceOrder === true ? { announceOrder: true } : {}),
+    ...(scope ? { historyScope: scope } : {}),
+  };
 }
 
 export function normalizeSettings(settings: AppSettings): AppSettings {

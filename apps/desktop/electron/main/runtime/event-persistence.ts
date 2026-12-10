@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { usageForEvent, ownsUsageTurn, applyMessageUpdate, tagMessageToolLineage, toolCallLineage, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
+import { usageForEvent, ownsUsageTurn, applyMessageUpdate, tagMessageAnnounceOrder, tagMessageToolLineage, toolCallLineage, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
 import type { FinishTurn } from "./plans";
 import type { RuntimeState } from "./context";
 import type { InflightCheckpointer } from "@pi-desktop/host-runtime";
@@ -59,7 +59,7 @@ export function createEventPersistence({
     }
   }
 function subagentTagged(message: UiMessage, envelope: AgentEventEnvelope): UiMessage {
-  return tagMessageToolLineage(message, envelope);
+  return tagMessageAnnounceOrder(tagMessageToolLineage(message, envelope), envelope);
 }
 
 
@@ -112,6 +112,7 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
       createdAt: new Date(envelope.ts).toISOString(),
       turnId: envelope.turnId ?? turnId,
       ...toolCallLineage(envelope),
+      announceOrder: envelope.announceOrder,
     });
   }
   if (event.type === "error") {
@@ -332,28 +333,31 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     const key = activeToolCallKey(envelope.sessionId, event.toolCallId);
     const started = activeToolCalls.get(key);
     activeToolCalls.delete(key);
-    const message: UiMessage = {
-      id: event.toolCallId,
-      role: "tool",
-      content:
-        typeof event.result === "string"
-          ? event.result
-          : JSON.stringify(event.result),
-      createdAt: started?.createdAt ?? new Date(envelope.ts).toISOString(),
-      toolCallId: event.toolCallId,
-      toolName: started?.toolName,
-      toolArgs: started?.args,
-      toolStatus: event.isError ? "error" : "success",
-      toolResult: event.result,
-      ...(event.toolUsage ? { toolUsage: event.toolUsage } : {}),
-      toolCompletedAt: new Date(envelope.ts).toISOString(),
-      toolDurationMs: started
-        ? Math.max(0, envelope.ts - Date.parse(started.createdAt))
-        : undefined,
-      isError: event.isError,
-      status: "complete",
-      ...toolCallLineage(started ?? {}, envelope),
-    };
+    const message = tagMessageAnnounceOrder(
+      {
+        id: event.toolCallId,
+        role: "tool",
+        content:
+          typeof event.result === "string"
+            ? event.result
+            : JSON.stringify(event.result),
+        createdAt: started?.createdAt ?? new Date(envelope.ts).toISOString(),
+        toolCallId: event.toolCallId,
+        toolName: started?.toolName,
+        toolArgs: started?.args,
+        toolStatus: event.isError ? "error" : "success",
+        toolResult: event.result,
+        ...(event.toolUsage ? { toolUsage: event.toolUsage } : {}),
+        toolCompletedAt: new Date(envelope.ts).toISOString(),
+        toolDurationMs: started
+          ? Math.max(0, envelope.ts - Date.parse(started.createdAt))
+          : undefined,
+        isError: event.isError,
+        status: "complete",
+        ...toolCallLineage(started ?? {}, envelope),
+      },
+      { ...envelope, announceOrder: envelope.announceOrder ?? started?.announceOrder },
+    );
     void persistenceOutbox
       .enqueue(
         {

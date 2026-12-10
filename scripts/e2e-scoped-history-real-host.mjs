@@ -266,6 +266,7 @@ function summary(id, title, createdSecond) {
     projectPath: null,
     modelId: null,
     providerId: null,
+    agentId: "default",
     mode: "agent",
     thinkingLevel: "medium",
     permissionMode: "auto",

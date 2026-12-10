@@ -28,6 +28,7 @@ import type { RuntimeState } from "./context";
 import type { FinishTurn } from "./plans";
 import { formatSkillToolContent, type LoadedSkillDocument } from "../skill-document";
 import { currentSystemProxyRelayUrl } from "../network-proxy";
+import { announcementAllocator } from "./announcement-order";
 
 export type SidecarRuntimeDependencies = {
   runtimeState: RuntimeState;
@@ -177,7 +178,7 @@ export function createSidecarRuntime({
       return;
     }
     if (method === "agent.event") {
-      const envelope = params as AgentEventEnvelope;
+      let envelope = announcementAllocator.attach(params as AgentEventEnvelope);
       const event = envelope.event;
       if (event.type === "tool_start") {
         activeToolCalls.set(toolKey(envelope.sessionId, event.toolCallId), {
