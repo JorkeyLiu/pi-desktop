@@ -81,6 +81,19 @@ const settledCompletion = taskWait({
   },
 });
 
+/** A wait whose live targets were all stopped; no report arrived. */
+const settledStopped = taskWait({
+  toolStatus: "success",
+  toolResult: {
+    content: [{ type: "text", text: "Stopped manifestor." }],
+    details: {
+      status: "stopped",
+      delegationIds: ["delegation-1"],
+      delegations: [{ ...delegations[0], status: "stopped" }],
+    },
+  },
+});
+
 /** A wait cut short: the outer bound elapsed, or new user input arrived. */
 const settledShort = (status) =>
   taskWait({
@@ -144,6 +157,14 @@ test("a returned wakeup checkpoint reads as a settled wait, not as a live one", 
   // Only a `completed` wait delivered reports, and it still says so.
   const completed = render(settledCompletion);
   assert.equal(stateBadge(completed).label, "Results arrived");
+
+  // Every live target stopped: inspectable history, never a result delivery.
+  const stoppedHtml = render(settledStopped);
+  assert.equal(stateBadge(stoppedHtml).label, "Subagents stopped");
+  assert.doesNotMatch(stoppedHtml, /Results arrived/);
+  assert.doesNotMatch(stoppedHtml, /still working/);
+  assert.match(stoppedHtml, /tool-row-agent is-count/);
+  assert.doesNotMatch(stoppedHtml, /tool-row-agent is-delivered/);
 });
 
 test("an active TaskList keeps its own progress wording", async (t) => {
@@ -195,6 +216,13 @@ test("the Chinese catalog prints the same settled wait", async (t) => {
   assert.doesNotMatch(settled, /正在等待子智能体/);
   assert.doesNotMatch(settled, /上下文进度/);
   assert.doesNotMatch(settled, /结果已送达/);
+
+  const stopped = render(settledStopped);
+  assert.equal(stateBadge(stopped).label, "子智能体已停止");
+  assert.doesNotMatch(stopped, /结果已送达/);
+  assert.doesNotMatch(stopped, /仍在继续/);
+  assert.match(stopped, /tool-row-agent is-count/);
+  assert.doesNotMatch(stopped, /tool-row-agent is-delivered/);
 
   // The live wait call is unchanged.
   const running = render(runningWait);

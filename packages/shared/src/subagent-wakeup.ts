@@ -101,7 +101,8 @@ export type SubagentWaitStatus =
   | "completed"
   | "timeout"
   | "wakeup"
-  | "interrupted";
+  | "interrupted"
+  | "stopped";
 
 function clampInt(value: number, minimum: number, maximum: number): number {
   return Math.min(maximum, Math.max(minimum, Math.floor(value)));

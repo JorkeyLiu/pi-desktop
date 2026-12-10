@@ -367,8 +367,8 @@ function HostToolRow({
   // called with, and its badge rolls up their statuses (D268). A settled
   // `TaskWait` names its own outcome from backend-owned wait fields
   // (`details.status`/`wakeReason`): only a `completed` wait delivered
-  // results; a `wakeup` wait is an interim progress checkpoint on
-  // still-running delegates, never a result.
+  // results; a `stopped` wait reports no delivery, and a `wakeup` wait is an
+  // interim progress checkpoint on still-running delegates, never a result.
   const lifecycle = action === "delegate" ? lifecycleKindOf(message) : null;
   const bareName = (message.toolName ?? "").split(/[._-]/).at(-1)?.toLowerCase();
   const identityKey =
@@ -401,13 +401,13 @@ function HostToolRow({
       ? taskWaitLifecycle(message)
       : null;
   // A settled wait names its backend-owned outcome (results arrived, timeout,
-  // interrupted). A `TaskWait` that woke on progress is the exception: the call
-  // returned, so the row must not keep saying it is waiting, while its delegates
-  // may still run and nothing arrived, so it must not claim results either — it
-  // falls back to the lifecycle verb below. An active `TaskList` that blocked on
-  // the coordinator keeps naming the reason it woke (its long-standing progress
-  // wording); a `TaskStop` and a cheap `TaskList` snapshot have no wait fields
-  // and keep their own settled label.
+  // interrupted, stopped). A `TaskWait` that woke on progress is the exception:
+  // the call returned, so the row must not keep saying it is waiting, while its
+  // delegates may still run and nothing arrived, so it must not claim results
+  // either — it falls back to the lifecycle verb below. An active `TaskList`
+  // that blocked on the coordinator keeps naming the reason it woke (its
+  // long-standing progress wording); a `TaskStop` and a cheap `TaskList`
+  // snapshot have no wait fields and keep their own settled label.
   const waitLabelKey =
     waitLifecycle?.kind === "completed"
       ? WAIT_SETTLED_LABEL_KEYS.completed
@@ -415,9 +415,11 @@ function HostToolRow({
         ? WAIT_SETTLED_LABEL_KEYS.timeout
         : waitLifecycle?.kind === "interrupted"
           ? WAIT_SETTLED_LABEL_KEYS.interrupted
-          : waitLifecycle?.kind === "progress" && lifecycle !== "wait"
-            ? WAIT_PROGRESS_LABEL_KEYS[waitLifecycle.reason]
-            : null;
+          : waitLifecycle?.kind === "stopped"
+            ? WAIT_SETTLED_LABEL_KEYS.stopped
+            : waitLifecycle?.kind === "progress" && lifecycle !== "wait"
+              ? WAIT_PROGRESS_LABEL_KEYS[waitLifecycle.reason]
+              : null;
    // A completed `TaskWait` keeps its four slots: the fixed identity, the full
    // roster agent summary the call was issued with, the delivered tasks' own
    // titles in place of the roster count chip, and the delivered outcome
@@ -425,9 +427,9 @@ function HostToolRow({
    // call waited on, including one that is still running. Only the third slot
    // is replaced — what a convergence call owes the reader is which work came
    // back. Every other lifecycle state — a progress checkpoint, a timeout, an
-   // interruption, a `TaskList` or `TaskStop` check — keeps the roster summary
-   // and its count, because it reports on work that has not delivered anything
-   // yet.
+   // interruption, a stopped wait, a `TaskList` or `TaskStop` check — keeps the
+   // roster summary and its count, because it reports on work that has not
+   // delivered anything yet.
    const deliveredRoster =
      lifecycle === "wait" && waitLifecycle?.kind === "completed"
        ? waitDeliveredRoster(message)

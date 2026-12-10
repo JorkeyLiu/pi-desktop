@@ -846,6 +846,12 @@ Frontmatter 新增 `permission: inherit | ask | accept-edits | auto`（默认
   该数组即便为空也具有权威性 —— 正文没携带块就不点名任何委托，读者不得回退到
   全量名册。需要已交付结果的读者应将其与 `details.delegations[]` 的已结算条目
   取交集；它不改变回执、`markReportDelivered`、唤醒 id 或任何时序。
+  等待结果的 `details.status` 在本次等待的非空目标全部为 `stopped`/`aborted`
+  时为 `stopped`，包括停止后按 id 显式重读；此时不携带 `wakeReason`。该状态
+  不是 UI 的“结果已送达”标签，也不改变既有交付语义：`TaskWait` 仍为正文
+  实际携带块的实时记录注册回执，仅在完整结果被父级转录接受时消费该回执，
+  并照常将对应的 `includedDelegationIds` 记录标记为已交付。混合目标与
+  其它状态仍按原有完成/唤醒/中断规则解释。
 - `TaskList()` — 报告会话的每个委托及其状态和运行中心跳。
 - `TaskStop(delegationIds?)` — 停止正在运行的委托（默认全部）；等待每次
   中止结算后，在 `details.stopped[]` 上持久化 `status: "stopped"` 与

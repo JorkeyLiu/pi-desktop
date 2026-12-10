@@ -1567,12 +1567,21 @@ parent `waiting` means the model is active inside a durable open turn, not block
 harness timer; a child running after the parent turn ended owns no parent turn at all
 (see direct continuation above).
 
-**Wait outcome.** A `TaskWait` result carries `status` (`completed`, `wakeup`, or
-`interrupted`), plus `wakeReason` (`time`, `completion`, `tool-calls`, or `context-tokens`)
-and `wakeDelegationIds` naming the delegates that crossed, when a program resume caused the
-return. There is no model-timeout status: a time heartbeat is a `wakeup` with
-`wakeReason: "time"`. Result headers and heartbeats append a compact metrics line (tool
-calls, estimated occupancy, billed spend). Result delivery is one path: attached settled
+**Wait outcome.** A `TaskWait` result carries `status` (`completed`, `wakeup`,
+`interrupted`, or `stopped`), plus `wakeReason` (`time`, `completion`,
+`tool-calls`, or `context-tokens`) and `wakeDelegationIds` naming the delegates
+that crossed, when a program resume caused the return. There is no model-timeout
+status: a time heartbeat is a `wakeup` with `wakeReason: "time"`. A wait whose
+non-empty live target set is entirely settled as `stopped`/`aborted` reports
+`stopped`, including an explicit re-read after `TaskStop`; it carries no
+`wakeReason`. This status is not the UI delivered-result label and does not alter
+delivery: `TaskWait` still registers its receipt for the included live records,
+consumes that receipt only when the complete result is accepted into the parent
+transcript, and marks those `includedDelegationIds` records delivered as usual.
+Mixed target sets and every other status keep the existing
+completion/interruption/wakeup rules.
+Result headers and heartbeats append a compact metrics line (tool calls,
+estimated occupancy, billed spend). Result delivery is one path: attached settled
 reports are consumed exactly once by the wait or the idle resume, `off` only silences
 progress resumption — it never withholds an attached result, and bounded-output omission
 leaves reports `pending`, never dropped. A child running after the parent turn ended never

@@ -785,6 +785,7 @@ export const en = {
     subagentWaitProgressContext: "Waiting for subagents · context progress",
     subagentWaitTimeout: "Wait timed out · still working",
     subagentWaitInterrupted: "Wait interrupted · still working",
+    subagentWaitStopped: "Subagents stopped",
     tool: "Tool",
     userMessage: "User message",
     assistantMessage: "Assistant message",

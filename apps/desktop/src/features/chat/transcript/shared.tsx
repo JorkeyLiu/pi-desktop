@@ -333,7 +333,9 @@ export const TOOL_ACTION_KEYS: Record<ToolAction, string> = {
  *   delegates may still be running and no result arrived, so the row claims
  *   neither a live wait nor a delivered result;
  * - a wait that hit its outer bound is `timeout`; cut by new user input is
- *   `interrupted`. An active `TaskList` waits through the same coordinator and
+ *   `interrupted`; a wait whose live targets were all stopped or aborted is
+ *   `stopped`, with no report delivered. An active `TaskList` waits through
+ *   the same coordinator and
  *   reads the same outcomes, but a `TaskList` checkpoint that woke on progress
  *   keeps naming the progress reason it woke (`WAIT_PROGRESS_LABEL_KEYS`): its
  *   roster-check wording is unchanged. A cheap `TaskList` snapshot (no pending
@@ -352,6 +354,7 @@ export const WAIT_SETTLED_LABEL_KEYS = {
   completed: "chat.subagentWaitResults",
   timeout: "chat.subagentWaitTimeout",
   interrupted: "chat.subagentWaitInterrupted",
+  stopped: "chat.subagentWaitStopped",
 } as const;
 
 /** Interim progress checkpoints by backend-owned wake reason. */

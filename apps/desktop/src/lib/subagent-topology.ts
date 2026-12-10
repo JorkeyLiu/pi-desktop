@@ -320,6 +320,8 @@ export function collectDelegationFailures(
  *   ongoing state, not a new standalone result row.
  * - `timeout` (no `wakeReason`): the outer bound elapsed with runners left.
  * - `interrupted`: new user input cut the wait; runners keep working.
+ * - `stopped` (no `wakeReason`): every live target was stopped or aborted by
+ *   TaskStop; no report arrived, so this is not a result delivery.
  * Anything else (including absent fields on legacy rows) is unknown: the row
  * stays inspectable but earns no lifecycle badge.
  *
@@ -334,6 +336,7 @@ export type TaskWaitLifecycle =
   | { kind: "progress"; reason: "time" | "tool-calls" | "context-tokens" }
   | { kind: "timeout" }
   | { kind: "interrupted" }
+  | { kind: "stopped" }
   | { kind: "unknown" };
 
 function asWaitRecord(value: unknown): Record<string, unknown> | null {
@@ -361,6 +364,7 @@ export function taskWaitLifecycle(message: UiMessage): TaskWaitLifecycle | null 
   if (status === "interrupted") return { kind: "interrupted" };
   if (status === "timeout") return { kind: "timeout" };
   if (status === "completed") return { kind: "completed" };
+  if (status === "stopped") return { kind: "stopped" };
   if (status === "wakeup") {
     if (wakeReason === "time" || wakeReason === "tool-calls" || wakeReason === "context-tokens") {
       return { kind: "progress", reason: wakeReason };
@@ -377,7 +381,8 @@ export function taskWaitLifecycle(message: UiMessage): TaskWaitLifecycle | null 
  * Whether a program-wait row (`TaskWait`, or an active `TaskList` that blocked
  * on the coordinator) is a live progress checkpoint on still-running delegates
  * (wakeup/time/threshold) rather than a delivered result.
- * Completed/timeout/interrupted/unknown rows are history and stay visible.
+ * Completed/timeout/interrupted/stopped/unknown rows are history and stay
+ * visible.
  */
 export function isLiveWaitCheckpoint(message: UiMessage): boolean {
   return taskWaitLifecycle(message)?.kind === "progress";
@@ -385,7 +390,7 @@ export function isLiveWaitCheckpoint(message: UiMessage): boolean {
 
 /**
  * Whether a program-wait row delivered at least one settled report
- * (`status: completed`). Only these rows read as "results arrived".
+ * (`status: completed`). A stopped wait never claims result delivery.
  */
 export function isWaitResultDelivery(message: UiMessage): boolean {
   return taskWaitLifecycle(message)?.kind === "completed";

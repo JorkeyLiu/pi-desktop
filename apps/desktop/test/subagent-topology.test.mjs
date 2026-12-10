@@ -581,6 +581,8 @@ test("a TaskWait row exposes its backend-owned wait lifecycle, never a generic w
   assert.deepEqual(taskWaitLifecycle(waitRow("w4", "wakeup", "context-tokens").message), { kind: "progress", reason: "context-tokens" });
   assert.deepEqual(taskWaitLifecycle(waitRow("w5", "timeout", undefined).message), { kind: "timeout" });
   assert.deepEqual(taskWaitLifecycle(waitRow("w6", "interrupted", undefined).message), { kind: "interrupted" });
+  assert.deepEqual(taskWaitLifecycle(waitRow("w8", "stopped", undefined).message), { kind: "stopped" });
+  assert.deepEqual(taskWaitLifecycle(waitRow("w9", "stopped", "completion").message), { kind: "stopped" });
   // Legacy rows without status stay inspectable but earn no lifecycle badge.
   assert.deepEqual(taskWaitLifecycle(waitRow("w7", undefined, undefined).message), { kind: "unknown" });
   assert.deepEqual(taskWaitLifecycle(lifecycle("TaskList", { delegations: [] }).message), null);
@@ -588,6 +590,10 @@ test("a TaskWait row exposes its backend-owned wait lifecycle, never a generic w
   assert.equal(isLiveWaitCheckpoint(waitRow("w1", "completed", "completion").message), false);
   assert.equal(isWaitResultDelivery(waitRow("w1", "completed", "completion").message), true);
   assert.equal(isWaitResultDelivery(waitRow("w2", "wakeup", "time").message), false);
+  const stopped = waitRow("w8", "stopped", undefined).message;
+  assert.equal(isLiveWaitCheckpoint(stopped), false);
+  assert.equal(isWaitResultDelivery(stopped), false);
+  assert.equal(isWaitResultDelivery(waitRow("w9", "stopped", "completion").message), false);
 });
 
 test("an active TaskList reads the same program-wait lifecycle, a cheap snapshot stays a roster check", () => {
@@ -633,6 +639,8 @@ test("repeated progress checkpoints on one live delegation fold to the latest ro
   // cheap TaskList snapshots are distinct history and never fold anything.
   assert.deepEqual([...collapsedWaitCheckpoints([first, timedOut])], []);
   assert.deepEqual([...collapsedWaitCheckpoints([first, listed])], []);
+  const stopped = waitRow("w6", "stopped", undefined);
+  assert.deepEqual([...collapsedWaitCheckpoints([first, stopped])], []);
   // A different delegation set is a different wait and stays separate.
   const other = waitRow("w5", "wakeup", "time", ["d2"]);
   assert.deepEqual([...collapsedWaitCheckpoints([first, other])], []);

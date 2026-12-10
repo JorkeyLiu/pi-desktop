@@ -777,6 +777,7 @@ export const zhCN = {
     subagentWaitProgressContext: "正在等待子智能体 · 上下文进度",
     subagentWaitTimeout: "等待超时 · 仍在继续",
     subagentWaitInterrupted: "等待被打断 · 仍在继续",
+    subagentWaitStopped: "子智能体已停止",
     tool: "工具",
     userMessage: "用户消息",
     assistantMessage: "助手消息",

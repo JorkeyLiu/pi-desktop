@@ -661,16 +661,24 @@ export function finalizeWaitResult(options: {
   receipt: DeliveryBatch;
 }
 {
+  const allTargetsStopped =
+    options.targets.length > 0 &&
+    options.targets.every(
+      (record) => record.status === "stopped" || record.status === "aborted",
+    );
+  // A stopped read reports an ended wait: keep stale wake/timeout/convergence
+  // inputs out of both the note and the model-facing details.
+  const wakeReason = allTargetsStopped ? undefined : options.wakeReason;
   const settledCount = options.snapshots.filter(
     (snapshot) => snapshot.status !== "running",
   ).length;
   const liveNote = buildWaitNote({
     interrupted: options.interrupted,
-    timedOut: options.timedOut,
+    timedOut: allTargetsStopped ? false : options.timedOut,
     deadlineSeconds: options.deadlineSeconds,
-    ...(options.wakeReason ? { wakeReason: options.wakeReason } : {}),
+    ...(wakeReason ? { wakeReason } : {}),
     wakeDelegationIds: options.wakeDelegationIds,
-    mode: options.mode,
+    mode: allTargetsStopped ? "all" : options.mode,
     settledCount,
     targetCount: options.targets.length,
     unknownIds: options.unknownIds,
@@ -685,14 +693,15 @@ export function finalizeWaitResult(options: {
   const status = subagentWaitStatus({
     interrupted: options.interrupted,
     timedOut: options.timedOut,
-    ...(options.wakeReason ? { wakeReason: options.wakeReason } : {}),
+    ...(wakeReason ? { wakeReason } : {}),
+    allTargetsStopped,
   });
   const recoveredIds = historical.map((snapshot) => snapshot.delegationId);
   return {
     content: [{ type: "text" as const, text: assembled.text }],
     details: {
       status,
-      ...(options.wakeReason ? { wakeReason: options.wakeReason } : {}),
+      ...(wakeReason ? { wakeReason } : {}),
       ...(options.wakeDelegationIds.length > 0 && !options.interrupted
         ? { wakeDelegationIds: options.wakeDelegationIds }
         : {}),
@@ -713,14 +722,18 @@ export function finalizeWaitResult(options: {
  * Map one wait's outcome onto its `TaskWait` result status. Completion and
  * periodic time wakes are the only outcomes the program wait produces, so a
  * timed-out wait reads as a `wakeup` (the historic `timeout` member stays in
- * the union for older persisted/UI consumers but is never generated).
+ * the union for older persisted/UI consumers but is never generated). A wait
+ * whose non-empty live targets are all settled as stopped/aborted reads as
+ * `stopped` — not `completed`, because no report was delivered.
  */
 export function subagentWaitStatus(input: {
   interrupted: boolean;
   timedOut: boolean;
   wakeReason?: SubagentWakeReason;
+  allTargetsStopped?: boolean;
 }): SubagentWaitStatus {
   if (input.interrupted) return "interrupted";
+  if (input.allTargetsStopped) return "stopped";
   if (input.timedOut) return "wakeup";
   return input.wakeReason === "completion" || input.wakeReason === undefined
     ? "completed"

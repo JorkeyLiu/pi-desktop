@@ -20,7 +20,7 @@ import {
   estimateContextTokens as estimateTranscriptTokens,
   estimateTextTokens,
 } from "@earendil-works/pi-ai/utils/estimate";
-import { delegationSummary } from "./subagent-progress.js";
+import { delegationSummary, type WaitResultSnapshot } from "./subagent-progress.js";
 import { buildSessionContext } from "./session-context.js";
 import { estimateContextTokens as estimateAgentContextTokens, estimateTokens } from "./pi-runtime-estimates.js";
 import {
@@ -36,9 +36,11 @@ import {
   type RuntimeMatchConfig,
   type RuntimeProviderConfig,
   type SteerModelBinding,
+  type DelegationRecord,
 } from "./runtime.js";
 import { estimateOutputCapInputTokens } from "./output-cap.js";
 import type { MessageEntry } from "./pi-runtime-types.js";
+import { finalizeWaitResult } from "./subagent-control.js";
 import { genericModelConfig } from "./model-capabilities.js";
 import { providerRequestKey } from "./provider-binding.js";
 
@@ -8765,10 +8767,84 @@ describe("DesktopAgentRuntime subagents", () => {
       delegationIds: [secondId],
     });
     expect(afterStop.content[0].text).toContain("stopped");
+    expect(afterStop.details.status).toBe("stopped");
+    expect(afterStop.details.wakeReason).toBeUndefined();
+    // A stopped read stays stopped on explicit re-read; a mixed
+    // completed/stopped target set is not mislabeled as stopped.
+    const reRead = await wait.execute("wait-3", {
+      delegationIds: [secondId],
+    });
+    expect(reRead.details.status).toBe("stopped");
+    expect(reRead.details.wakeReason).toBeUndefined();
+    const mixed = await wait.execute("wait-4", {
+      delegationIds: [firstId, secondId],
+    });
+    expect(mixed.details.status).not.toBe("stopped");
     expect(firstId).not.toBe(secondId);
     subagentRuns.deferred = false;
 
     await runtime.dispose();
+  });
+  it("maps a stopped TaskWait only from a non-empty all-stopped live target set", () => {
+    const target = (status: string): DelegationRecord =>
+      ({
+        delegationId: `d-${status}`,
+        agentName: "explorer",
+        status,
+        startedAt: 0,
+        toolCalls: 0,
+        turns: 0,
+      }) as unknown as DelegationRecord;
+    const snapshot = (status: string): WaitResultSnapshot => ({
+      delegationId: `d-${status}`,
+      agent: "explorer",
+      status,
+      startedAt: 0,
+      toolCalls: 0,
+      turns: 0,
+      report: "",
+    });
+    const finalize = (
+      statuses: string[],
+      overrides: Partial<Parameters<typeof finalizeWaitResult>[0]> = {},
+    ) =>
+      finalizeWaitResult({
+        targets: statuses.map(target),
+        snapshots: statuses.map(snapshot),
+        interrupted: false,
+        timedOut: false,
+        deadlineSeconds: null,
+        wakeDelegationIds: [],
+        mode: "all",
+        unknownIds: [],
+        ...overrides,
+      });
+
+    expect(finalize([]).details.status).not.toBe("stopped");
+    expect(finalize(["stopped"]).details.status).toBe("stopped");
+    expect(finalize(["aborted"]).details.status).toBe("stopped");
+    for (const statuses of [
+      ["stopped", "completed"],
+      ["stopped", "running"],
+      ["completed"],
+      ["failed"],
+      ["timed_out"],
+      ["denied"],
+      ["interrupted"],
+      ["running"],
+    ]) {
+      expect(finalize(statuses).details.status, statuses.join("+")).not.toBe("stopped");
+    }
+    const bogusWake = finalize(["stopped"], {
+      wakeReason: "completion",
+      mode: "any",
+    });
+    expect(bogusWake.details.status).toBe("stopped");
+    expect(bogusWake.details.wakeReason).toBeUndefined();
+    expect(bogusWake.content[0].text).not.toMatch(/Converged|Woke|Still running/);
+    expect(finalize(["stopped"], { interrupted: true }).details.status).toBe(
+      "interrupted",
+    );
   });
 
   it("scopes direct cancellation to selected IDs and the owning session", async () => {
