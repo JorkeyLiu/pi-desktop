@@ -10521,10 +10521,10 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      summary added by the runtime), and the delegate's prompt tool list names
      `SubagentTerminate`.
   4. Let the delegate write its report text and then call `SubagentTerminate`
-     alone. Confirm the run ends, the parent receives the last ordinary
-     assistant text as the report, and the delegate's own termination is
-     drawn as one static terminated line — no ordinary tool-row disclosure
-     and no raw arguments to open.
+     alone. Confirm the run ends, the parent receives the last contiguous
+     run of ordinary assistant text as the report, and the delegate's own
+     termination is drawn as one static terminated line — no ordinary
+     tool-row disclosure and no raw arguments to open.
   5. In one turn have the delegate call `SubagentTerminate` together with
      another tool call, in both orders (terminate first and terminate last).
      Confirm the sibling call still executes, the run does not end, and the
@@ -10532,16 +10532,17 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      when the delegate calls `SubagentTerminate` alone afterwards.
   6. In one turn have the delegate write text before and after the
      `SubagentTerminate` call, then terminate alone. Confirm the delivered
-     report is the loop's last ordinary assistant text, including the text
-     written after the call.
+     report is the last contiguous run of ordinary assistant text, including
+     the text written after the call and any immediately preceding
+     consecutive assistant text.
   7. Let a delegate answer with three consecutive text-only replies and no
      tool call between them (no ordinary work, handoff submission, or
      `SubagentTerminate` call breaks the count). Confirm the first two
      continuations each carry exactly one transient reminder, and the third
      passive end ends the run as a protective guard failure
      (`SUBAGENT_PASSIVE_END_GUARD_EXHAUSTED`, result `failed`) — never as a
-     successful explicit termination — with the last reply still delivered
-     as the report.
+     successful explicit termination — with the three replies still
+     delivered as one contiguous interval.
   8. Stop a continued delegate from the UI. Confirm it ends as aborted rather
      than looping forever.
 - **Expected**: Off is the passive loop unchanged (last text reply ends the run
@@ -10555,7 +10556,9 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   The runtime-owned terminate tool is the only intended exit, and a run that
   started before a save keeps its mode. A terminate call that shares its turn
   never ends the run or drops sibling work, and the report is always the
-  loop's last ordinary assistant text. Provider errors, aborts, and truncated
+  last non-empty contiguous run of ordinary assistant text: a persisted
+  tool result, steering/user row, or installed handoff/compaction summary
+  starts a new run, while the transient reminder never does. Provider errors, aborts, and truncated
   responses keep their hard exits and arm no reminder. The setting persists
   as a boolean `AppSettings.subagentContinueOnText` (default false) and a
   non-boolean write is rejected with `INVALID_PARAMS`.

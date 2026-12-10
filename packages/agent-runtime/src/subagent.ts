@@ -254,7 +254,8 @@ export type SubagentRunOptions = {
    * (`AppSettings.subagentContinueOnText`).
    *
    * Absent or false is the passive loop: a plain assistant text ends it and
-   * the last non-empty text is delivered as the result. True attaches the
+   * the last non-empty contiguous run of assistant text is delivered as the
+   * result. True attaches the
    * runtime-owned terminate tool and makes it the only way this run finishes;
    * a text-only turn continues the same loop, carrying one transient reminder
    * in the next request (never in history); three consecutive such turns
@@ -335,7 +336,7 @@ export function composeSubagentSystemPrompt(options: {
       ? "You may change files, but only the ones the task is about; leave everything else untouched. If the task asks you to write a file, write it."
       : "You have no tools that change files or run commands, so never report an edit you could not have made.",
     options.continueOnText
-      ? `Your final message is the report the main agent receives when you finish. This run does not end on an ordinary reply: the report delivered is your last ordinary assistant text, so write it as normal text and then call \`${SUBAGENT_TERMINATE_TOOL_NAME}\` to finish the run. Let the report directly contain the result, the relevant evidence (what you did, what you found with exact paths and line numbers), and anything you could not finish; keep it concise and proportional to the task.`
+      ? `Your final message is the report the main agent receives when you finish. This run does not end on an ordinary reply: the report delivered is the last contiguous run of your ordinary assistant text, so write it as normal text and then call \`${SUBAGENT_TERMINATE_TOOL_NAME}\` to finish the run. Let the report directly contain the result, the relevant evidence (what you did, what you found with exact paths and line numbers), and anything you could not finish; keep it concise and proportional to the task.`
       : "Your final message is the report the main agent receives when you finish. Let it directly contain the result, the relevant evidence (what you did, what you found with exact paths and line numbers), and anything you could not finish; keep it concise and proportional to the task.",
     "Report findings, not narration, and never pad it with a summary of your own process.",
     "If you discover in the first few turns that you lack a tool essential to the task (e.g. no Bash when shell commands are needed), stop immediately with a one-sentence report naming the missing capability. Do not attempt workarounds or pad the report with unrelated reading.",
@@ -403,11 +404,29 @@ export class SubagentRun {
   private streamedToolCallChars = 0;
   /** `streamedRowChars` at the last emitted frame: bounds argument-only frames. */
   private emittedRowChars = 0;
+  /**
+   * The delivered report: the last non-empty contiguous interval of
+   * assistant text this run settled, joined in order.
+   *
+   * Consecutive settled assistant messages form one interval. A persisted
+   * non-assistant message (a tool result, a steering/user direction) closes
+   * the interval, and a history replacement (handoff install, compaction
+   * install) closes it too — texts from before either boundary never join
+   * texts from after it. The closed interval is kept as the fallback the
+   * effective text falls back to when the interval after the boundary holds
+   * no text yet (a call-only turn, including the terminating batch), which
+   * preserves the old last-text delivery for those turns. Transient runtime
+   * reminders never enter persisted history and never close an interval.
+   * `lastReportText`/`lastReportTruncated` are the synced effective pair.
+   */
   private lastReportText = "";
+  private lastReportTruncated = false;
+  private reportInterval: { text: string; truncated: boolean }[] = [];
+  private fallbackReportText = "";
+  private fallbackReportTruncated = false;
   private streamStartedAt?: number;
   /** One monotonic generation-throughput sampler for the whole run: settled-only, approximate streamed output over each complete request's first-to-last content span. Parent and child share this collector, so both sessions measure the identical figure. */
   private readonly throughputSampler = new GenerationThroughputSampler();
-  private lastReportTruncated = false;
   private turns = 0;
   private toolCalls = 0;
   private usage?: MessageUsage;
@@ -845,6 +864,10 @@ export class SubagentRun {
       messages: this.agent.state.messages,
       replacement: outcome.messages,
     });
+    // A compaction/degradation install is a history replacement the loop
+    // never announces as a message: close the interval here so text settled
+    // before the replacement never joins text settled after it.
+    this.breakReportInterval();
     if (outcome.kind === "compacted") {
       this.contextCompactions += 1;
     } else {
@@ -1134,6 +1157,11 @@ export class SubagentRun {
       messages: this.agent.state.messages,
       replacement: buildSubagentHandoffContext({ header, steering, summary, now }),
     });
+    // The installed summary is persisted history, so it closes the current
+    // report interval: text settled before the rollover never joins text
+    // settled after it, even though the loop emits no message event for the
+    // replacement rows themselves.
+    this.breakReportInterval();
     this.handoffState.toolCalls = 0;
     this.handoffState.turns = 0;
     this.handoffState.segmentStartedAt = now;
@@ -1378,7 +1406,7 @@ export class SubagentRun {
       this.streamError = undefined;
       this.providerTransientRetryAttempt = 0;
       this.providerRateLimitRetryAttempt = 0;
-      this.lastReportText = "";
+      this.clearReportText();
       this.opts.onModelChange?.(this.provider, this.thinkingLevel);
       return !this.runSignal().aborted;
     }
@@ -1430,6 +1458,11 @@ export class SubagentRun {
     }
     // A failed provider stream can leave more than one assistant row after a
     // tool round. Remove the entire failed suffix before continuing.
+    // Removing the failed suffix rewrites persisted history: close the
+    // current interval first so text from rows this retry removes can
+    // never join the retry's own output. The closed interval stays as the
+    // fallback until the retry settles new text.
+    this.breakReportInterval();
     while (messages.at(-1)?.role === "assistant") messages.pop();
     this.agent.state.messages = messages;
     this.providerRetryInProgress = true;
@@ -1465,6 +1498,47 @@ export class SubagentRun {
       return subagentContextOverflowError(this.provider.modelId);
     }
     return error;
+  }
+
+  /** Append one settled assistant text to the current interval. */
+  private appendReportText(text: string, truncated: boolean): void {
+    this.reportInterval.push({ text, truncated });
+    this.syncReportText();
+  }
+
+  /**
+   * Close the current interval at a persisted-history boundary: the next
+   * assistant text starts a fresh interval instead of joining this one. The
+   * closed interval remains the fallback effective text until a later
+   * interval holds text, so a call-only turn after the boundary (the
+   * terminating batch included) still delivers the last non-empty interval.
+   */
+  private breakReportInterval(): void {
+    if (this.reportInterval.length === 0) return;
+    this.fallbackReportText = this.reportInterval.map((part) => part.text).join("\n\n");
+    this.fallbackReportTruncated =
+      this.reportInterval[this.reportInterval.length - 1]!.truncated;
+    this.reportInterval = [];
+    this.syncReportText();
+  }
+
+  /** Drop every report candidate (a model fallback carries no report over). */
+  private clearReportText(): void {
+    this.reportInterval = [];
+    this.fallbackReportText = "";
+    this.fallbackReportTruncated = false;
+    this.syncReportText();
+  }
+
+  private syncReportText(): void {
+    if (this.reportInterval.length > 0) {
+      this.lastReportText = this.reportInterval.map((part) => part.text).join("\n\n");
+      this.lastReportTruncated =
+        this.reportInterval[this.reportInterval.length - 1]!.truncated;
+    } else {
+      this.lastReportText = this.fallbackReportText;
+      this.lastReportTruncated = this.fallbackReportTruncated;
+    }
   }
 
   private result(
@@ -1657,7 +1731,7 @@ export class SubagentRun {
         {
           type: "text" as const,
           text: alone
-            ? "Run ended. The main agent receives this run's last ordinary assistant text."
+            ? "Run ended. The main agent receives this run's last contiguous run of ordinary assistant text."
             : "The run did not end: SubagentTerminate was not the only call in this turn. The other calls' results are above; call SubagentTerminate alone when the task is complete.",
         },
       ],
@@ -1771,7 +1845,10 @@ export class SubagentRun {
         this.handoffState.turns += 1;
         break;
       case "message_start": {
-        if (event.message.role !== "assistant") break;
+        if (event.message.role !== "assistant") {
+          this.breakReportInterval();
+          break;
+        }
         const content = assistantContent((event.message as AssistantMessage).content);
         const retryingAssistant = this.providerRetryInProgress
           ? this.currentAssistant
@@ -1877,7 +1954,14 @@ export class SubagentRun {
         break;
       }
       case "message_end": {
-        if (event.message.role !== "assistant") break;
+        if (event.message.role !== "assistant") {
+          // A persisted non-assistant row (tool result, steering direction)
+          // closes the current report interval. Transient runtime reminders
+          // ride `transformContext` only and never reach this handler, so
+          // they cannot close it.
+          this.breakReportInterval();
+          break;
+        }
         const message = event.message as AssistantMessage;
         const content = assistantContent(message.content);
         const stopReason = message.stopReason as string | undefined;
@@ -1923,12 +2007,16 @@ export class SubagentRun {
         }
         const messageUsage = usageFromPi(message.usage);
         this.usage = addUsage(this.usage, messageUsage);
-        // The report is the last assistant text; a call-only turn has none and
+        // The report is the last contiguous interval of assistant text: this
+        // settled text joins the current interval, whatever earlier
+        // intervals were closed by persisted non-assistant messages or
+        // history replacements. A call-only turn has no text to append and
         // must not clear the text an earlier turn already produced.
         if (content.hasText && content.text.trim() && !failed) {
-          this.lastReportText = content.text;
-          this.lastReportTruncated =
-            stopReason === "length" || stopReason === "max_tokens";
+          this.appendReportText(
+            content.text,
+            stopReason === "length" || stopReason === "max_tokens",
+          );
         }
         if (retryAttempt !== undefined) {
           // A provider retry is a new attempt on the same row: this attempt's
@@ -2033,7 +2121,7 @@ export class SubagentRun {
   private finalizeCurrentAssistant(): void {
     if (!this.currentAssistant) return;
     if (this.currentAssistant.content.trim()) {
-      this.lastReportText = this.currentAssistant.content;
+      this.appendReportText(this.currentAssistant.content, this.lastReportTruncated);
     }
     const terminalThinking = this.thinkingPhase.finish();
     const row: UiMessage = {

@@ -150,7 +150,8 @@ export type AppSettings = {
    *
    * Absent or false is the passive behavior every settings document written
    * before this field had: a plain assistant text ends the delegate's loop and
-   * the last non-empty assistant text is delivered as its result. True makes
+   * the last non-empty contiguous run of assistant text is delivered as its
+   * result. True makes
    * the runtime-owned terminate tool the only way a delegate finishes, so a
    * text-only turn continues the same loop. The runtime normalizes stored
    * values with `=== true` at launch and on a live settings save; the renderer

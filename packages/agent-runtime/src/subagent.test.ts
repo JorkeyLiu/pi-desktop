@@ -185,7 +185,7 @@ describe("composeSubagentSystemPrompt", () => {
 
     expect(prompt).toContain("Read, SubagentTerminate");
     expect(prompt).toContain("does not end on an ordinary reply");
-    expect(prompt).toContain("last ordinary assistant text");
+    expect(prompt).toContain("last contiguous run of your ordinary assistant text");
   });
 
   it("keeps the terminate tool out of the passive prompt", () => {
@@ -475,15 +475,17 @@ describe("SubagentRun event forwarding", () => {
 });
 
 describe("SubagentRun reporting", () => {
-  it("keeps the last non-empty assistant text as the report", () => {
+  it("concatenates consecutive assistant texts into one report interval", () => {
     const { run } = createRun();
+    const textTurn = (text: string) =>
+      run.handleEvent({
+        type: "message_end",
+        message: assistantMessage({
+          content: [{ type: "text", text }],
+        }),
+      });
 
-    run.handleEvent({
-      type: "message_end",
-      message: assistantMessage({
-        content: [{ type: "text", text: "First pass done." }],
-      }),
-    });
+    textTurn("First pass done.");
     // A tool-call-only turn has no text and must not clear the report.
     run.handleEvent({
       type: "message_end",
@@ -491,9 +493,72 @@ describe("SubagentRun reporting", () => {
         content: [{ type: "toolCall", name: "Read", id: "child-read" }],
       }),
     });
-
     expect(run.lastReportText).toBe("First pass done.");
-    expect(run.usage.totalTokens).toBe(30);
+
+    // No persisted non-assistant row intervened, so the next settled text
+    // joins the same interval instead of replacing it.
+    textTurn("Second pass adds the path.");
+    expect(run.lastReportText).toBe("First pass done.\n\nSecond pass adds the path.");
+    expect(run.usage.totalTokens).toBe(45);
+  });
+
+  it("starts a new report interval after a persisted tool result or user row", () => {
+    const { run } = createRun();
+    const textTurn = (text: string) =>
+      run.handleEvent({
+        type: "message_end",
+        message: assistantMessage({ content: [{ type: "text", text }] }),
+      });
+
+    textTurn("Before the tool.");
+    run.handleEvent({
+      type: "message_end",
+      message: {
+        role: "toolResult",
+        toolCallId: "child-read",
+        toolName: "Read",
+        content: [{ type: "text", text: "contents" }],
+        isError: false,
+        timestamp: 2,
+      },
+    });
+    // The closed interval survives as the fallback until new text settles:
+    // a call-only terminating batch still delivers it.
+    expect(run.lastReportText).toBe("Before the tool.");
+    textTurn("After the tool.");
+    expect(run.lastReportText).toBe("After the tool.");
+
+    // A persisted steering/user row closes the interval the same way.
+    run.handleEvent({
+      type: "message_end",
+      message: { role: "user", content: "steer", timestamp: 3 },
+    });
+    textTurn("After the steer.");
+    expect(run.lastReportText).toBe("After the steer.");
+  });
+
+  it("does not join text across a history replacement install", () => {
+    const { run } = createRun();
+    const textTurn = (text: string) =>
+      run.handleEvent({
+        type: "message_end",
+        message: assistantMessage({ content: [{ type: "text", text }] }),
+      });
+
+    textTurn("Stale interval one.");
+    textTurn("Stale interval two.");
+    // A compaction install replaces persisted history without any message
+    // event; it must still close the interval.
+    run.installContextOutcome({
+      kind: "compacted",
+      messages: [
+        { role: "user", content: "[compacted summary]", timestamp: 4 },
+      ],
+      tokensBefore: 10,
+    });
+    textTurn("Fresh interval.");
+    expect(run.lastReportText).toBe("Fresh interval.");
+    expect(run.contextCompactions).toBe(1);
   });
 
   it("keeps a runaway report whole in the result", () => {
@@ -556,6 +621,12 @@ describe("SubagentRun reporting", () => {
     run.handleEvent({
       type: "message_end",
       message: assistantMessage({
+        content: [{ type: "text", text: "Analysis head." }],
+      }),
+    });
+    run.handleEvent({
+      type: "message_end",
+      message: assistantMessage({
         content: [{ type: "text", text: "Analysis report cut off mid-sentence..." }],
         stopReason: "length",
       }),
@@ -575,7 +646,7 @@ describe("SubagentRun reporting", () => {
     expect(result.report).toContain(
       "The subagent response exceeded the model's output token limit and was truncated",
     );
-    expect(result.report).toContain("Analysis report cut off mid-sentence...");
+    expect(result.report).toContain("Analysis head.\n\nAnalysis report cut off mid-sentence...");
   });
 
   it("includes resume hint and size stats in truncated output when delegationId is provided", async () => {
@@ -729,7 +800,10 @@ describe("SubagentRun reporting", () => {
 
     expect(result.status).toBe("completed");
     expect(result.outputTruncated).toBeUndefined();
-    expect(result.report).toBe("Complete final report.");
+    // Both settled texts belong to the same contiguous interval, but the
+    // truncated flag follows the interval's last part, so the clean finish
+    // clears the truncated state the first part set.
+    expect(result.report).toBe("Initial attempt\n\nComplete final report.");
   });
 
   it("returns aborted without prompting when the parent call is already aborted", async () => {
@@ -1347,6 +1421,63 @@ describe("SubagentRun retries before fallback", () => {
 
     expect(run.agent.state.messages).toEqual([user, toolUse, toolResult]);
     expect(continued).toHaveBeenCalledOnce();
+  });
+
+  it("does not join retry output to text removed with the failed suffix", async () => {
+    const { run } = createRun();
+    // Two consecutive settled texts: the interval a text-only continuation
+    // would have delivered had the next request succeeded.
+    for (const text of ["removed one", "removed two"]) {
+      run.handleEvent({
+        type: "message_end",
+        message: assistantMessage({ content: [{ type: "text", text }] }),
+      });
+    }
+    expect(run.lastReportText).toBe("removed one\n\nremoved two");
+
+    const user = { role: "user", content: "task", timestamp: 1 };
+    const failed = {
+      ...assistantMessage({ content: [{ type: "text", text: "partial" }], stopReason: "error" }),
+      errorMessage: "stream terminated",
+    };
+    let fallbackAtRetry: string | undefined;
+    const continued = vi.fn(async () => {
+      // History was rewritten before the retry ran; the removed interval
+      // survives only as the fallback until the retry settles new text.
+      fallbackAtRetry = run.lastReportText;
+      run.handleEvent({
+        type: "message_end",
+        message: assistantMessage({
+          content: [{ type: "text", text: "retry report" }],
+        }),
+      });
+    });
+    run.agent = {
+      state: { ...run.agent.state, messages: [user, failed] },
+      continue: continued,
+      waitForIdle: async () => {},
+    };
+    run.pendingProviderRetry = {
+      code: "PROVIDER_ERROR",
+      message: "stream terminated",
+      retriable: true,
+    };
+    run.providerTransientRetryAttempt = 1;
+
+    vi.useFakeTimers();
+    try {
+      const retry = run.retryPendingProviderFailure();
+      await vi.runAllTimersAsync();
+      await retry;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(run.agent.state.messages).toEqual([user]);
+    expect(fallbackAtRetry).toBe("removed one\n\nremoved two");
+    // The retry's own text starts a fresh interval: removed history never
+    // joins it.
+    expect(run.lastReportText).toBe("retry report");
   });
 
   it.each([429, 503])("exhausts the shared retry budget before switching after HTTP %s", async (status) => {

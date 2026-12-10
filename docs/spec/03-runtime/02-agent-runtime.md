@@ -1490,24 +1490,32 @@ change.
 
 **Delegate explicit termination (`AppSettings.subagentContinueOnText`).** Default `false`,
 so every settings document written before the field keeps the passive loop: an ordinary
-assistant text ends the delegation and the last non-empty assistant text is delivered as
-its report. When true, a text-only assistant turn is no longer terminal: the loop is
+assistant text ends the delegation and the last non-empty contiguous run of assistant
+text is delivered as its report. When true, a text-only assistant turn is no longer terminal: the loop is
 asked for one more request carrying exactly one transient reminder — a one-shot
 runtime user message appended to that next logical request and never written to
 history or the transcript; an outstanding handoff ask, when present, supersedes
 the reminder for that request. Consecutive text-only turns are counted (the
 reminder itself stays boolean, armed once per passive end): the third
 consecutive passive end does not continue — it ends the run as a protective
-guard failure (`SUBAGENT_PASSIVE_END_GUARD_EXHAUSTED`, result `failed`, last
-reply still delivered as the report), never as an explicit termination. Any
+guard failure (`SUBAGENT_PASSIVE_END_GUARD_EXHAUSTED`, result `failed`, the
+three replies still delivered as one contiguous interval), never as an explicit termination. Any
 tool-call turn — ordinary work, a handoff submission, or a `SubagentTerminate`
 call, alone or mixed — breaks the consecutive count; provider errors, aborts,
 and truncated responses keep their hard exits and arm no reminder. The runtime-owned
 `SubagentTerminate` tool is attached to the delegate and is the intended way to finish;
 it carries no host capability and needs no entry in the definition's assignable tools,
 and the delegate's prompt tool list names it in this mode. The delivered report is
-always the loop's last ordinary assistant text, including any text written in the same
-assistant message as the terminate call. pi-agent-core ends a tool batch only when every
+the last non-empty contiguous run of ordinary assistant text, joined in order
+with a blank line between messages, including any text written in the same
+assistant message as the terminate call. A persisted non-assistant message —
+a tool result, a steering/user direction, or an installed handoff or
+compaction summary that replaced the history — closes the current run, and
+later assistant text starts a new one; the transient passive-end reminder
+never enters persisted history and never closes it. A closed run remains
+the delivered report until a later run holds text, so a call-only
+terminating batch (including a mixed terminate turn that ends alone
+afterwards) still delivers the text settled before it. pi-agent-core ends a tool batch only when every
 finalized result reports `terminate`, so a terminate call that shares its message with
 other calls does not end the run: every sibling call still executes, the terminate
 result tells the model the run continues, and the model calls it again alone. The flag is

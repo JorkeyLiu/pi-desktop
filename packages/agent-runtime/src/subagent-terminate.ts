@@ -8,11 +8,11 @@
  * runtime-owned tool with no host capability. It records nothing and reaches
  * nothing; it only marks the turn that finishes the delegation.
  *
- * The report is not an argument. The delivered result is the loop's last
- * ordinary assistant text, so the model writes its report as normal text and
- * calls the tool afterwards - the parent receives that text, not a second
- * paraphrase assembled for a tool call. Text the model writes in the same
- * message after the call is part of that same last text.
+ * The report is not an argument. The delivered result is the last contiguous
+ * run of ordinary assistant text, so the model writes its report as normal
+ * text and calls the tool afterwards - the parent receives that text, not a
+ * second paraphrase assembled for a tool call. Text the model writes in the
+ * same message after the call is part of that same run.
  *
  * `SUBTLE`: pi-agent-core ends a tool batch only when *every* finalized result
  * in it reports `terminate`. A terminate call that shares its turn with other
@@ -55,7 +55,7 @@ export function createSubagentTerminateTool(): AgentTool {
       content: [
         {
           type: "text" as const,
-          text: "Termination recorded: this run ends after the current tool batch, and the main agent receives this run's last ordinary assistant text.",
+          text: "Termination recorded: this run ends after the current tool batch, and the main agent receives this run's last contiguous run of ordinary assistant text.",
         },
       ],
       details: { terminated: true },

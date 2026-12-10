@@ -8,9 +8,11 @@
  * delegate would actually send and the tool batches it would actually run.
  *
  * The two modes are contrasted on purpose: off must keep the passive loop
- * exactly (one request, last text is the report), and on must continue after a
- * text-only turn with exactly one transient reminder in the next request —
- * never in the delegate's own history.
+ * exactly (one request, the settled text interval is the report), and on
+ * must continue after a text-only turn with exactly one transient reminder
+ * in the next request — never in the delegate's own history. The transient
+ * reminder does not break the delivered interval; persisted tool results
+ * and installed handoff summaries do.
  *
  * The self-handoff combinations are covered here too: a handoff ask answered
  * with plain text is re-carried (it is transient, so dropping it would erase
@@ -302,9 +304,11 @@ describe("SubagentRun continue-on-text through the real loop", () => {
     const history = requestText(agent.state.messages as unknown as LlmMessage[]);
     expect(history).not.toContain(REMINDER_MARKER);
     expect(history).not.toContain("Runtime reminder");
-    // The report is still the last ordinary text, not the tool's answer.
+    // The report is the whole contiguous interval — the transient reminder
+    // between the two text turns never entered history, so it did not break
+    // the interval, and the tool's own answer is not part of it.
     expect(result.status).toBe("completed");
-    expect(result.report).toBe("final report");
+    expect(result.report).toBe("draft findings\n\nfinal report");
   });
 
   it("injects no reminder after a tool-call turn or a cancelled turn", async () => {
@@ -375,7 +379,7 @@ describe("SubagentRun continue-on-text through the real loop", () => {
     expect(result.status).toBe("failed");
     expect(result.error?.code).toBe("SUBAGENT_PASSIVE_END_GUARD_EXHAUSTED");
     expect(result.error?.message).toContain("not an explicit termination");
-    expect(result.report).toContain("reply three");
+    expect(result.report).toContain("reply one\n\nreply two\n\nreply three");
   });
 
   it("resets the passive-end streak on tool work, so only consecutive text turns count", async () => {
@@ -402,7 +406,7 @@ describe("SubagentRun continue-on-text through the real loop", () => {
     expect(requests).toHaveLength(6);
     expect(result.status).toBe("completed");
     expect(result.error).toBeUndefined();
-    expect(result.report).toBe("final report.");
+    expect(result.report).toBe("reply three\n\nreply four\n\nfinal report.");
   });
 
   it("does not count a handoff submission toward the streak", async () => {
@@ -435,7 +439,7 @@ describe("SubagentRun continue-on-text through the real loop", () => {
     expect(result.status).toBe("completed");
     expect(result.error).toBeUndefined();
     expect(result.handoffs).toBe(1);
-    expect(result.report).toBe("final report.");
+    expect(result.report).toBe("reply three\n\nreply four\n\nfinal report.");
   });
 
   it("lets an explicit terminate call complete normally after two passive ends", async () => {
@@ -461,7 +465,7 @@ describe("SubagentRun continue-on-text through the real loop", () => {
     expect(requests).toHaveLength(3);
     expect(result.status).toBe("completed");
     expect(result.error).toBeUndefined();
-    expect(result.report).toBe("explicit final report.");
+    expect(result.report).toBe("reply one\n\nreply two\n\nexplicit final report.");
   });
 
   it("clears the streak on a terminate tool turn that does not end the run", async () => {
@@ -497,7 +501,7 @@ describe("SubagentRun continue-on-text through the real loop", () => {
     expect(requests).toHaveLength(6);
     expect(result.status).toBe("completed");
     expect(result.error).toBeUndefined();
-    expect(result.report).toBe("explicit final report.");
+    expect(result.report).toBe("reply three\n\nreply four\n\nexplicit final report.");
   });
 
   it("ends on the terminate tool and delivers the text written before it", async () => {
@@ -583,7 +587,7 @@ describe("SubagentRun continue-on-text through the real loop", () => {
     expect(result.report).toBe("report so far");
   });
 
-  it("delivers the loop's last ordinary assistant text, including text after the terminate call", async () => {
+  it("delivers the last contiguous assistant-text interval, including text after the terminate call", async () => {
     const requests: LlmMessage[][] = [];
     const { run, agent } = createRun(true, []);
     agent.streamFunction = scriptedProvider(
@@ -606,7 +610,57 @@ describe("SubagentRun continue-on-text through the real loop", () => {
     // The delivered report is the flattened text of the terminating message in
     // content order: the text written after the call is part of it, so the
     // report is not just the text that preceded the call.
-    expect(result.report).toBe("report before. report after.");
+    expect(result.report).toBe("earlier draft\n\nreport before. report after.");
+  });
+
+  it("does not join text across a persisted tool result", async () => {
+    const readCalls: string[] = [];
+    const requests: LlmMessage[][] = [];
+    const { run, agent } = createRun(true, [readTool(readCalls)]);
+    agent.streamFunction = scriptedProvider(
+      [
+        { kind: "text", text: "stale before tool" },
+        { kind: "tools", calls: [readCall("read-1")] },
+        { kind: "text", text: "fresh after tool one" },
+        { kind: "text", text: "fresh after tool two" },
+        { kind: "tools", calls: [terminateCall("terminate-1")] },
+      ],
+      requests,
+    );
+
+    const result = await run.run();
+
+    expect(readCalls).toEqual(["read-1"]);
+    expect(result.status).toBe("completed");
+    // The tool result is persisted history between the two groups, so only
+    // the interval after it is delivered.
+    expect(result.report).toBe("fresh after tool one\n\nfresh after tool two");
+  });
+
+  it("does not join a stale interval across a handoff install", async () => {
+    const requests: LlmMessage[][] = [];
+    const { run, agent } = createRun(true, [readTool([])], {
+      selfHandoff: { kind: "tool-calls", value: 1 },
+    });
+    agent.streamFunction = scriptedProvider(
+      [
+        { kind: "tools", calls: [readCall("read-1")] },
+        { kind: "text", text: "stale draft before handoff" },
+        { kind: "tools", calls: [handoffCall("handoff-1")] },
+        { kind: "text", text: "fresh one" },
+        { kind: "text", text: "fresh two" },
+        { kind: "tools", calls: [terminateCall("terminate-1")] },
+      ],
+      requests,
+    );
+
+    const result = await run.run();
+
+    expect(result.handoffs).toBe(1);
+    expect(result.status).toBe("completed");
+    // The installed handoff summary replaced the history that held the
+    // stale draft, so the delivered interval starts after the install.
+    expect(result.report).toBe("fresh one\n\nfresh two");
   });
 
   it("keeps the call-alone correction when a handoff absorbs a mixed terminate turn", async () => {

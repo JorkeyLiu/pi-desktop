@@ -80,7 +80,7 @@ function terminatedCall(id, callId) {
       content: [
         {
           type: "text",
-          text: "Run ended. The main agent receives this run's last ordinary assistant text.",
+          text: "Run ended. The main agent receives this run's last contiguous run of ordinary assistant text.",
         },
       ],
       details: { terminated: true },
