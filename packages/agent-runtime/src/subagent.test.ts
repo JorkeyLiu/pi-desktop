@@ -175,6 +175,27 @@ describe("composeSubagentSystemPrompt", () => {
     expect(prompt).not.toContain("no tools that change files");
     expect(prompt).not.toContain("inherit (parent tools)");
   });
+
+  it("names the terminate tool in continue-on-text mode", () => {
+    const prompt = composeSubagentSystemPrompt({
+      definition: definition(),
+      toolNames: ["Read"],
+      continueOnText: true,
+    });
+
+    expect(prompt).toContain("Read, SubagentTerminate");
+    expect(prompt).toContain("does not end on an ordinary reply");
+    expect(prompt).toContain("last ordinary assistant text");
+  });
+
+  it("keeps the terminate tool out of the passive prompt", () => {
+    const prompt = composeSubagentSystemPrompt({
+      definition: definition(),
+      toolNames: ["Read"],
+    });
+
+    expect(prompt).not.toContain("SubagentTerminate");
+  });
 });
 
 describe("SubagentRun event forwarding", () => {
@@ -654,14 +675,32 @@ describe("SubagentRun reporting", () => {
       message: "no route",
     });
 
+    // The error carries no period of its own, and the report adds none:
+    // "Its last output was:" starts on the next line instead of gluing on.
     expect(result.report).toContain(
-      "The explorer subagent failed after 2 turn(s): no route.",
+      "The explorer subagent failed after 2 turn(s): no route\nIts last output was:\nREPORT-HEAD",
     );
-    expect(result.report).toContain("Its last output was:");
-    expect(result.report).toContain("REPORT-HEAD");
+    expect(result.report).not.toContain("no route..");
+    expect(result.error?.message).toBe("no route");
     expect(result.report).toContain("REPORT-MIDDLE");
     expect(result.report).toContain("REPORT-TAIL");
     expect(result.report.length).toBeGreaterThan(12_000);
+  });
+
+  it("does not double the period when a failed run's error message ends with one", () => {
+    const { run } = createRun();
+    run.turns = 2;
+
+    const result = run.result("failed", "partial output", {
+      code: "NETWORK_ERROR",
+      message: "no route.",
+    });
+
+    expect(result.report).toBe(
+      "The explorer subagent failed after 2 turn(s): no route.\nIts last output was:\npartial output",
+    );
+    expect(result.report).not.toContain("no route..");
+    expect(result.error?.message).toBe("no route.");
   });
 
   it("clears truncated output state if a subsequent turn finishes cleanly", async () => {

@@ -75,7 +75,7 @@ async function settleSave() { await settle(); await new Promise((r) => setTimeou
 function check(condition, message) { if (!condition) throw new Error(message); }
 
 const text = () => document.body.textContent || "";
-// The two execution rows are full-width siblings under the one section
+// The three execution rows are full-width siblings under the one section
 // heading; each row's visible left label is its feature name.
 const executionSection = () =>
   document.getElementById("subagent-execution-heading")?.closest("section") ?? null;
@@ -148,8 +148,12 @@ function layoutProbe() {
   const rows = executionRows().map((row) => {
     const label = row.querySelector(".settings-row-title");
     const control = controlIn(row);
+    // Only the threshold rows carry the value/unit/selector cluster; the
+    // continue-on-text row is a plain switch, so its cluster is measured as
+    // absent instead of being read as a zero-size box.
     const cluster = row.querySelector(".settings-threshold-control");
     return {
+      threshold: Boolean(cluster),
       width: rect(row).width,
       left: rect(row).left,
       top: rect(row).top,
@@ -161,8 +165,8 @@ function layoutProbe() {
       controlLeft: rect(control).left,
       controlTop: rect(control).top,
       controlRight: rect(control).right,
-      clusterLeft: rect(cluster).left,
-      clusterRight: rect(cluster).right,
+      clusterLeft: cluster ? rect(cluster).left : null,
+      clusterRight: cluster ? rect(cluster).right : null,
       overflowX: row.scrollWidth - row.clientWidth,
       sectionOverflowX: section.scrollWidth - section.clientWidth,
       pageOverflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -447,26 +451,50 @@ window.narrowColumnsProbe = async () => {
     "execution section must come before the agent list",
   );
 
-  // Two full-width rows stacked inside the one execution section, each labelled
-  // on its left by its feature name and carrying the trigger cluster on the
-  // right.
+  // Three full-width rows stacked inside the one execution section, each
+  // labelled on its left by its feature name: the two threshold rows carry the
+  // trigger cluster on the right, the continue-on-text row a plain switch.
   const wakeName = i18n.t("settings.subagentWakeTitle");
   const handoffName = i18n.t("settings.subagentSelfHandoffTitle");
-  check(executionRows().length === 2, "expected two execution rows, got " + executionRows().length);
+  const continueName = i18n.t("settings.subagentContinueOnTextTitle");
+  // The row is named for the outcome it enables, in both locales: explicit
+  // termination, whose description says the terminate tool ends the subagent.
+  check(continueName === "Explicit termination", "explicit-termination row must carry its exact English name: " + continueName);
+  check(
+    i18n.t("settings.subagentContinueOnTextDesc").includes("terminate tool"),
+    "explicit-termination description must name the terminate tool: " + i18n.t("settings.subagentContinueOnTextDesc"),
+  );
+  const zhFlat = flattenCatalog(catalogs["zh-CN"]);
+  check(
+    zhFlat["settings.subagentContinueOnTextTitle"] === "显式终止",
+    "explicit-termination row must read 显式终止 in zh-CN: " + zhFlat["settings.subagentContinueOnTextTitle"],
+  );
+  check(
+    (zhFlat["settings.subagentContinueOnTextDesc"] || "").includes("终止工具"),
+    "the zh-CN description must name the terminate tool: " + zhFlat["settings.subagentContinueOnTextDesc"],
+  );
+  check(executionRows().length === 3, "expected three execution rows, got " + executionRows().length);
   const wakeRow = rowFor(wakeName);
   const handoffRow = rowFor(handoffName);
+  const continueRow = rowFor(continueName);
   check(wakeRow, "parent wake-up row missing");
   check(handoffRow, "self-handoff row missing");
+  check(continueRow, "continue-on-text row missing");
   check(executionRows()[0] === wakeRow, "parent wake-up must be the first row");
+  check(executionRows()[1] === handoffRow, "self-handoff must be the second row");
+  check(executionRows()[2] === continueRow, "continue-on-text must be the third row");
   check(Boolean(wakeRow.closest(".subagent-execution-rows")), "rows must share the execution stack");
+  check(!continueRow.querySelector(".settings-threshold-control"), "continue-on-text is a switch row, not a threshold row");
   // The feature name is the label INSIDE the row and appears exactly once in
   // the page: there is no card heading above or outside it, and the section's
   // own h2 stays the sole shared heading.
   const occurrences = (needle) => text().split(needle).length - 1;
   check(occurrences(wakeName) === 1, "wake feature name must label the row exactly once: " + occurrences(wakeName));
   check(occurrences(handoffName) === 1, "handoff feature name must label the row exactly once: " + occurrences(handoffName));
+  check(occurrences(continueName) === 1, "continue-on-text feature name must label the row exactly once: " + occurrences(continueName));
   check(rowLabel(wakeRow) === wakeName, "wake row label must be the feature name: " + rowLabel(wakeRow));
   check(rowLabel(handoffRow) === handoffName, "handoff row label must be the feature name: " + rowLabel(handoffRow));
+  check(rowLabel(continueRow) === continueName, "continue-on-text row label must be the feature name: " + rowLabel(continueRow));
   check(
     executionSection().querySelectorAll("h3").length === 0,
     "no per-row card heading may remain inside the execution section",
@@ -480,6 +508,7 @@ window.narrowColumnsProbe = async () => {
   for (const [row, hint] of [
     [wakeRow, "settings.subagentWakeKindDesc"],
     [handoffRow, "settings.subagentSelfHandoffKindDesc"],
+    [continueRow, "settings.subagentContinueOnTextDesc"],
   ]) {
     const help = row.querySelector(".settings-row-title .ui-help-icon");
     check(help, "row help icon missing beside the feature label");
@@ -491,19 +520,30 @@ window.narrowColumnsProbe = async () => {
   // Stacked full width at every width, with the label left and the controls
   // right: no second column, no side-by-side cards.
   const layout = layoutProbe();
-  check(layout.rows.length === 2, "layout probe must see two rows");
+  check(layout.rows.length === 3, "layout probe must see three rows");
   for (let index = 0; index < layout.rows.length; index += 1) {
     const item = layout.rows[index];
+    const contentRight = item.rowRight - item.paddingRight;
     check(Math.abs(item.width - layout.stackWidth) <= 2, "row must fill the section width");
     check(item.labelLeft <= item.controlLeft, "the label must sit left of the controls");
     check(item.controlRight <= item.rowRight + 1, "controls must stay inside the row");
-    // Flush to the row's content edge: the cluster is right-aligned, not merely
-    // somewhere in the right half of the tile.
-    check(
-      Math.abs(item.clusterRight - (item.rowRight - item.paddingRight)) <= 1,
-      "the control cluster must end on the row's right edge: " + item.clusterRight + " vs " + (item.rowRight - item.paddingRight),
-    );
-    check(item.clusterLeft >= item.labelLeft, "the label must sit left of the cluster");
+    if (item.threshold) {
+      // Flush to the row's content edge: the cluster is right-aligned, not
+      // merely somewhere in the right half of the tile.
+      check(
+        Math.abs(item.clusterRight - contentRight) <= 1,
+        "the control cluster must end on the row's right edge: " + item.clusterRight + " vs " + contentRight,
+      );
+      check(item.clusterLeft >= item.labelLeft, "the label must sit left of the cluster");
+    } else {
+      // A switch row keeps the same right edge with its single control; there
+      // is no threshold cluster to measure.
+      check(
+        Math.abs(item.controlRight - contentRight) <= 1,
+        "the switch must end on the row's right edge: " + item.controlRight + " vs " + contentRight,
+      );
+      check(item.controlLeft >= item.labelLeft, "the label must sit left of the switch");
+    }
     check(item.overflowX <= 1, "row must not overflow horizontally: " + item.overflowX);
     check(item.sectionOverflowX <= 1, "section must not overflow horizontally: " + item.sectionOverflowX);
     if (index > 0) {
@@ -511,6 +551,34 @@ window.narrowColumnsProbe = async () => {
       check(Math.abs(item.left - layout.rows[0].left) <= 2, "rows must start on the same left edge");
     }
   }
+
+  // --- Continue-on-text: a plain on/off row, third in the stack. Its switch is
+  // a user-path control like the threshold menus, so flipping it must save the
+  // section without dropping the other two.
+  const switchIn = (row) => row.querySelector('.settings-toggle[role="switch"]');
+  check(switchIn(continueRow), "continue-on-text switch missing");
+  check(
+    switchIn(continueRow).getAttribute("aria-checked") === "false",
+    "continue-on-text must default to off for a settings document that never had it",
+  );
+  flushSync(() => switchIn(continueRow).click());
+  await settleSave();
+  check(
+    lastSave().subagentContinueOnText === true,
+    "the switch must save the enabled flag: " + JSON.stringify(lastSave().subagentContinueOnText),
+  );
+  check(
+    JSON.stringify(lastSave().subagentWakeup) === JSON.stringify({ kind: "time", value: 600 }),
+    "a continue-on-text save must not drop the wake-up section: " + JSON.stringify(lastSave().subagentWakeup),
+  );
+  check(
+    !("subagentSelfHandoff" in lastSave()),
+    "a continue-on-text save must not invent a self-handoff section",
+  );
+  check(
+    switchIn(rowFor(continueName)).getAttribute("aria-checked") === "true",
+    "the switch must read back on after the save",
+  );
 
   // Search and create belong to the list they act on.
   const searchInput = document.querySelector('.agent-capability-toolbar input[type="search"], .agent-capability-toolbar input');
@@ -723,21 +791,28 @@ window.narrowColumnsProbe = async () => {
 window.narrowProbe = () => {
   const layout = layoutProbe();
   check(layout.width <= 420, "narrow probe must run in a narrow window: " + layout.width);
-  check(layout.rows.length === 2, "narrow probe must see two rows");
+  check(layout.rows.length === 3, "narrow probe must see three rows");
   for (let index = 0; index < layout.rows.length; index += 1) {
     const item = layout.rows[index];
     check(Math.abs(item.width - layout.stackWidth) <= 2, "a narrow row must still fill the section width");
     check(item.overflowX <= 1, "narrow row must not overflow: " + item.overflowX);
     check(item.sectionOverflowX <= 1, "narrow section must not overflow: " + item.sectionOverflowX);
     check(item.pageOverflowX <= 1, "narrow page must not scroll sideways: " + item.pageOverflowX);
-    check(item.clusterLeft >= item.left - 1, "the trigger cluster must start inside the row");
-    check(item.clusterRight <= item.rowRight + 1, "the trigger cluster must end inside the row");
-    // The stacked narrow row still right-aligns its cluster: it does not drop
-    // back to the left text edge the way a full-width form field would.
-    check(
-      Math.abs(item.clusterRight - (item.rowRight - item.paddingRight)) <= 1,
-      "the narrow cluster must stay flush to the row's right edge: " + item.clusterRight + " vs " + (item.rowRight - item.paddingRight),
-    );
+    if (item.threshold) {
+      check(item.clusterLeft >= item.left - 1, "the trigger cluster must start inside the row");
+      check(item.clusterRight <= item.rowRight + 1, "the trigger cluster must end inside the row");
+      // The stacked narrow row still right-aligns its cluster: it does not drop
+      // back to the left text edge the way a full-width form field would.
+      check(
+        Math.abs(item.clusterRight - (item.rowRight - item.paddingRight)) <= 1,
+        "the narrow cluster must stay flush to the row's right edge: " + item.clusterRight + " vs " + (item.rowRight - item.paddingRight),
+      );
+    } else {
+      // The switch row has no threshold cluster; at this width its control
+      // column is stacked under the label and only has to stay inside the row.
+      check(item.controlLeft >= item.left - 1, "the switch must start inside the row");
+      check(item.controlRight <= item.rowRight + 1, "the switch must end inside the row");
+    }
     check(item.labelLeft >= item.left - 1, "the row label must start inside the row");
     check(item.labelTop < item.controlTop, "the row label must sit above its control on one line of the narrow row");
     if (index > 0) check(item.top >= layout.rows[index - 1].bottom - 1, "narrow rows must stack");
@@ -751,7 +826,7 @@ window.teardownProbe = () => {
 };
 `;
 
-test("subagent execution settings: one section heading, two stacked full-width feature rows, k-token fields retained", {
+test("subagent execution settings: one section heading, three stacked full-width feature rows, k-token fields retained", {
   skip: process.platform === "linux" && !process.env.DISPLAY ? "Electron requires a display" : false,
 }, async () => {
   const temp = await mkdtemp(join(root, "apps/desktop/.execution-settings-ui-"));
@@ -821,7 +896,7 @@ app.whenReady().then(async () => {
     assert.ok(narrowLine, output.slice(-8000));
     const narrow = JSON.parse(narrowLine.slice("NARROW_PROBE ".length));
     assert.equal(narrow.passed, true);
-    assert.equal(narrow.rows, 2);
+    assert.equal(narrow.rows, 3);
     assert.ok(narrow.width <= 420, `narrow probe must run narrow, got ${narrow.width}`);
     const narrowColumnsLine = output.split(/\r?\n/).find((item) => item.startsWith("NARROW_COLUMNS_PROBE "));
     assert.ok(narrowColumnsLine, output.slice(-8000));

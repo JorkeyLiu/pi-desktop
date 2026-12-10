@@ -124,6 +124,15 @@ export function registerSettingsIpc({
             provisionedSettings,
             "subagentSelfHandoff",
           );
+        // The continue-on-text flag is forwarded on the same rule: only a save
+        // that carried it reaches live runtimes, and its value is the write
+        // itself (host-core answers `{ ok: true }`, not the stored settings).
+        const hasContinueOnTextWrite =
+          provisionedSettings !== null &&
+          Object.prototype.hasOwnProperty.call(
+            provisionedSettings,
+            "subagentContinueOnText",
+          );
         await sidecar.call("sidecar.configure", {
           hostBinary: host.binaryPath,
           dataDir,
@@ -134,6 +143,12 @@ export function registerSettingsIpc({
             : {}),
           ...(hasSelfHandoffWrite
             ? { subagentSelfHandoff: provisionedSettings?.subagentSelfHandoff }
+            : {}),
+          ...(hasContinueOnTextWrite
+            ? {
+                subagentContinueOnText:
+                  provisionedSettings?.subagentContinueOnText === true,
+              }
             : {}),
         });
       } catch {

@@ -9,6 +9,7 @@ import {
 } from "../../lib/subagent-settings-save";
 import { SubagentWakeSettings } from "./SubagentWakeSettings";
 import { SubagentSelfHandoffSettings } from "./SubagentSelfHandoffSettings";
+import { SubagentContinueOnTextSettings } from "./SubagentContinueOnTextSettings";
 import { useHostCollection } from "../../hooks/use-host-collection";
 import {
   AgentCapabilityPage,
@@ -433,6 +434,10 @@ export function AgentSubagentsPage() {
             <>
               <SubagentWakeSettings settings={settings} saveSettings={saveSettings} />
               <SubagentSelfHandoffSettings
+                settings={settings}
+                saveSettings={saveSettings}
+              />
+              <SubagentContinueOnTextSettings
                 settings={settings}
                 saveSettings={saveSettings}
               />

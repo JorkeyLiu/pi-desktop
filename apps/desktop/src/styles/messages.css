@@ -1671,6 +1671,27 @@
   white-space: pre-wrap;
 }
 
+/* A subagent's recorded termination is a static centred divider in the same
+   muted pattern: one directly readable line states the outcome, with no
+   disclosure, caret or tool detail to open. The label keeps its own line and
+   gives way only to the column's width. */
+.transcript-terminate-row {
+  min-width: 0;
+  margin: 14px 0;
+  color: var(--ds-text-muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.transcript-terminate-label {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* A task-context rebuild is a checkpoint the runtime installed from the raw
    conversation, not a summary it wrote. It is one centred static divider with
    the rounded saving when the checkpoint recorded an improved estimate; an

@@ -114,6 +114,8 @@ export const SUBAGENT_VIEW_KEYS = [
   "settings.subagentSelfHandoffKindToolCalls",
   "settings.subagentSelfHandoffKindRuntime",
   "settings.subagentSelfHandoffKindOff",
+  "settings.subagentContinueOnTextTitle",
+  "settings.subagentContinueOnTextDesc",
   "extensions.subagents.add",
   "extensions.subagents.edit",
   "extensions.subagents.remove",

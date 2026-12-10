@@ -14,6 +14,7 @@ import { useMessageImageViewer } from "./useMessageImageViewer";
 import { openRoutedAttachment } from "./attachment-open-routing";
 import { ToolRow } from "./ToolRow";
 import { SubagentHandoffCheckpointRow, handoffCheckpoint } from "./SubagentHandoffCheckpoint";
+import { SubagentTerminateRow, isSubagentTerminated } from "./SubagentTerminateRow";
 import { Markdown } from "../../../components/Markdown";
 
 /**
@@ -120,6 +121,12 @@ const SubagentUnitRow = memo(function SubagentUnitRow({
 }) {
   const message = unit.message;
   if (unit.kind === "tool") {
+    // A recorded explicit termination states its outcome directly: a static
+    // terminated line, not an ordinary tool invocation. A pending, running,
+    // refused, or shared-turn call keeps the tool row and its lifecycle.
+    if (isSubagentTerminated(message)) {
+      return <SubagentTerminateRow message={message} />;
+    }
     // An accepted self-handoff is a context checkpoint, not an ordinary tool
     // invocation: it renders as the transcript's own divider row. A pending,
     // running, or refused call keeps the tool row and its lifecycle.

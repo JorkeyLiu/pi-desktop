@@ -998,6 +998,14 @@ export type AgentRuntimeOptions = {
    */
   subagentSelfHandoff?: SubagentSelfHandoffSettings;
   /**
+   * Continue each delegate after an ordinary text-only turn
+   * (AppSettings.subagentContinueOnText). Absent or false is the passive loop
+   * every settings document written before this field had; true makes the
+   * runtime-owned terminate tool the only way a delegate finishes. The live
+   * setter refreshes it when the user saves settings.
+   */
+  subagentContinueOnText?: boolean;
+  /**
    * Which compaction family to use. Tests set it explicitly; production reads
    * `PI_DESKTOP_COMPACTION_STRATEGY` and otherwise summarizes.
    */
@@ -1836,6 +1844,12 @@ export class DesktopAgentRuntime {
    */
   private sessionSelfHandoff: ResolvedSubagentSelfHandoffSettings =
     normalizeSubagentSelfHandoffSettings(undefined);
+  /**
+   * Continue-on-text mode every delegate of this session inherits at spawn.
+   * Replaced only by launch options and `setSubagentContinueOnText`; a run
+   * that already started keeps the mode it was spawned with.
+   */
+  private sessionContinueOnText = false;
   /** One-shot listeners re-evaluating an in-flight wake-aware wait. */
   private readonly wakeWaiters: ReturnType<typeof createWakeWaiterRegistry>;
   private delegationCoordinator?: ReturnType<typeof createDelegationCoordinator>;
@@ -2174,6 +2188,7 @@ export class DesktopAgentRuntime {
     this.sessionSelfHandoff = normalizeSubagentSelfHandoffSettings(
       opts.subagentSelfHandoff,
     );
+    this.sessionContinueOnText = opts.subagentContinueOnText === true;
     this.compactionStrategy = resolveCompactionStrategy(opts.compactionStrategy);
 
     this.rebuildToolCatalog();
@@ -4886,6 +4901,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               definition,
               guidance: this.subagentGuidance(definition),
               toolNames: declaredToolNames,
+              continueOnText: this.sessionContinueOnText,
             }),
             tools: scopedTools,
             onEvent: (envelope) => {
@@ -4897,6 +4913,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             resolveToolOutcome: (context) => this.resolveOwnToolOutcome(context),
             signal: abortSignal,
             selfHandoff: this.sessionSelfHandoff,
+            continueOnText: this.sessionContinueOnText,
             // A continuation keeps the chain's handoff numbering, so one chain
             // never restarts its generations at 1 after a resume.
             handoffGenerationBase: Math.max(
@@ -6597,6 +6614,17 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   setSubagentSelfHandoff(input?: SubagentSelfHandoffSettings | null): void {
     if (this.disposed) throw new Error("runtime disposed");
     this.sessionSelfHandoff = normalizeSubagentSelfHandoffSettings(input ?? undefined);
+  }
+
+  /**
+   * Replace the session's continue-on-text mode. Delegates spawned after this
+   * call inherit it; runs already in flight keep the mode they started with,
+   * so a settings save never changes the termination rules of a loop that is
+   * already running.
+   */
+  setSubagentContinueOnText(input?: boolean | null): void {
+    if (this.disposed) throw new Error("runtime disposed");
+    this.sessionContinueOnText = input === true;
   }
 
   private programCoordinator(): ReturnType<typeof createDelegationCoordinator> {

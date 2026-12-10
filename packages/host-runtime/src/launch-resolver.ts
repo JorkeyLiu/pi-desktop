@@ -473,6 +473,11 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
           (settings as { subagentSelfHandoff?: SubagentSelfHandoffSettings })
             .subagentSelfHandoff,
         ),
+        // Continue-on-text, read the same way as session-launch: absent or
+        // non-boolean means the passive loop older documents had.
+        subagentContinueOnText:
+          (settings as { subagentContinueOnText?: unknown })
+            .subagentContinueOnText === true,
         commandShell,
         scratchDir: join(dataDir, "scratch", sessionId),
         attachmentsDir: join(dataDir, "attachments"),

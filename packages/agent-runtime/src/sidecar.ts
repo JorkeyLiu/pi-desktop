@@ -33,6 +33,7 @@ import {
 import { matchesExpectedTurnId } from "./turn-target.js";
 import { applySubagentWakeupConfigure } from "./sidecar-subagent-wakeup.js";
 import { applySubagentSelfHandoffConfigure } from "./sidecar-subagent-self-handoff.js";
+import { applySubagentContinueOnTextConfigure } from "./sidecar-subagent-continue-on-text.js";
 import { applyNodeNetworkProxy } from "./node-proxy.js";
 import { applyAdditiveDefaultCaCertificates } from "./system-ca.js";
 import { NATIVE_PI_SESSION_PREFIX } from "./native-pi-session-id.js";
@@ -152,6 +153,8 @@ type RuntimeParams = {
   subagentWakeup?: SubagentWakeupSettings;
   /** Persistent delegate self-handoff trigger (AppSettings.subagentSelfHandoff). */
   subagentSelfHandoff?: SubagentSelfHandoffSettings;
+  /** Continue each delegate after a text-only turn (AppSettings.subagentContinueOnText). */
+  subagentContinueOnText?: boolean;
   attachmentsDir?: string;
   userMessageId?: string;
   sessionMessage?: SessionMessageOrigin;
@@ -287,6 +290,7 @@ async function runtimeFor(
     reusable.setInfiniteProviderRetry(params.infiniteProviderRetry === true);
     reusable.setSubagentWakeup(params.subagentWakeup);
     reusable.setSubagentSelfHandoff(params.subagentSelfHandoff);
+    reusable.setSubagentContinueOnText(params.subagentContinueOnText);
     reusable.setPrimaryAgent(agentId);
     return reusable;
   }
@@ -346,6 +350,7 @@ async function runtimeFor(
     compactionSettings: params.compactionSettings,
     subagentWakeup: params.subagentWakeup,
     subagentSelfHandoff: params.subagentSelfHandoff,
+    subagentContinueOnText: params.subagentContinueOnText,
     pluginTools,
     pluginSkills,
     trustedExtensions,
@@ -438,6 +443,7 @@ async function handle(method: string, params: any): Promise<unknown> {
       // same persisted values and normalize identically.
       applySubagentWakeupConfigure(runtimes, params);
       applySubagentSelfHandoffConfigure(runtimes, params);
+      applySubagentContinueOnTextConfigure(runtimes, params);
       return { ok: true, mode: "host-proxy" };
     }
     case "sidecar.health":
