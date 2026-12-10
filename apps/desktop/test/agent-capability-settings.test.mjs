@@ -436,8 +436,8 @@ test("Settings lists shipped builtin subagents with a switch of their own", () =
   assert.match(subagents, /extensions\.subagents\.copy/);
   assert.match(subagents, /draftFromDefinition/);
   assert.match(subagents, /copyBuiltin/);
-  assert.match(subagents, /presetId: definition\.name/);
-  assert.match(subagents, /initialPresetId=\{editor\.presetId\}/);
+  assert.match(subagents, /draft: draftFromDefinition\(definition\)/);
+  assert.doesNotMatch(subagents, /initialPresetId|presetId:/);
   // A builtin row keeps its badge and Copy as mine, gains the switch, and still
   // has no Reveal or Delete: there is no file behind it.
   const builtinRow = subagents.slice(

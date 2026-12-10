@@ -1196,9 +1196,10 @@ that cannot be carried fails visibly.
 The session Agent can hand separable pieces of work to delegates that run in
 their own context, in the background, and report back on demand.
 
-**Catalog.** Definitions are Markdown documents from two sources: the five
-builtins shipped inline in `agent-runtime` (`explorer`, `code-reviewer`,
-`test-runner`, `fixer`, `ui-designer`) and the global user documents under
+**Catalog.** Definitions are Markdown documents from two sources: the one
+builtin shipped inline (`general`, defined once in `@pi-desktop/shared` as
+`BUILTIN_SUBAGENT_DOCUMENT` and parsed by both the runtime catalog and the
+Settings fallback) and the global user documents under
 `~/.agents/subagents/*.md`. There is no project-level subagent directory and
 `.pi/agents` is not scanned for capabilities. User documents are filtered by
 the app-local enabled state before they reach the loader, and the shipped
@@ -1207,13 +1208,18 @@ Electron main loads
 `subagentProviders` in the sidecar params, so editing a definition takes effect
 on the next prompt. The catalog is capped at `MAX_SUBAGENT_DEFINITIONS` (16);
 a malformed or unreadable document becomes a launch diagnostic and never fails
-the launch.
+the launch. Transcripts keep rendering the persisted agent name from history,
+so delegations made under retired builtin names still display; resuming one by
+a removed builtin name is incompatible (the catalog no longer contains it) and
+returns an unknown-agent tool error rather than migrating the record.
 
 Frontmatter adds `permission: inherit | ask | accept-edits | auto` (default
 `inherit`), which controls the scope the delegate's tool calls resolve under
 instead of the session mode (§5f.1). `tools: inherit` (alone or with assignable
 extras) opts a definition into the parent session's live tool catalog minus a
-deny list (ADR 0246 / D415); builtins stay on today's whitelist. `idle-timeout`
+deny list (ADR 0246 / D415); the shipped `general` builtin declares
+`tools: inherit`, pins no `model` or `thinkingLevel`, and therefore inherits
+the parent session's tools, model, and thinking level. `idle-timeout`
 and `max-duration` still parse for compatibility but no longer kill a run
 (D328). Only builtin and user definitions may declare a permission scope —
 both express a choice the user already made, whereas a project definition
@@ -1221,8 +1227,8 @@ arrives with the repository, so honoring its scope would let cloned code grant
 itself `auto`. A project document that declares a non-`inherit` scope keeps
 loading with a warning and its delegates run under the session's effective
 mode; a user who wants the scope copies the document into their own agents
-directory. Builtins, including the write-capable `fixer` and `ui-designer`, do
-not override the parent session by default: they follow `auto` completely
+directory. The builtin `general` does
+not override the parent session by default: it follows `auto` completely
 (including explicit external paths) while `ask` and `accept-edits` retain
 their normal approval behavior. An explicit builtin or user scope remains an
 intentional override.
@@ -1661,10 +1667,11 @@ so the adapter's derived `max_tokens` / `max_completion_tokens` /
 `max_output_tokens` carry it, and it binds that delegate's own responses only —
 the session's requests keep the model binding. A value past the ceiling is a
 typo and is clamped rather than forwarded to the provider.
-The built-in `explorer` declares `Read`,
-`Glob`, `Grep`, and `Bash`, while `code-reviewer` remains read-only;
-`fixer` and `ui-designer` write inside the workspace, and `ui-designer` adds
-`BrowserPreview` so it can open and inspect its rendered result before reporting.
+There are no role-specific builtins. The one builtin, `general`, declares
+`tools: inherit` (ADR 0246): it receives the parent session's live tool catalog
+minus the deny list, so it can write only insofar as the inherited catalog and
+the permission mode above allow, and it can open `BrowserPreview` only when the
+parent catalog includes it.
 `BrowserPreview` only opens a live-reloading workspace HTML page; responsive,
 keyboard-focus, and reduced-motion checks require project-provided browser
 tests or other tooling. Its statuses are `completed`, `failed`,

@@ -87,11 +87,12 @@ const EXPECTED_INHERITED_PARENT_TOOLS = [
   "plugin_fixture_echo",
   "Skill",
 ];
-const builtinExplorerDefinition = {
-  name: "explorer",
-  description: "Built-in codebase explorer.",
-  tools: ["Read", "Glob", "Grep", "Bash"],
-  prompt: "Search the requested files and report exact paths.",
+const builtinGeneralDefinition = {
+  name: "general",
+  description: "A general-purpose subagent.",
+  tools: [],
+  inheritTools: true,
+  prompt: "Do the delegated work and report back.",
   source: "builtin",
 };
 const definition = (name, pin, options = {}) => ({
@@ -151,7 +152,7 @@ async function run(id, args, expectedModel, keys = ["fixture/allowed"], sessionI
     { ...definition("reviewer", primaryModel),
       ...(fallbackModels ? { fallbackModels: fallbackModels.map((modelId) => ({ providerId: "fixture", modelId })) } : {}),
     },
-    inheritCatalog ? builtinExplorerDefinition : definition("explorer"),
+    inheritCatalog ? builtinGeneralDefinition : definition("explorer"),
     ...(inheritCatalog ? [definition("worker", undefined, { inheritTools: true, tools: [] })] : []),
   ];
   const marker = `scenario-${id}`;
@@ -259,9 +260,19 @@ async function run(id, args, expectedModel, keys = ["fixture/allowed"], sessionI
         assert.ok(!delegatedToolNames.includes(denied), `${denied} must not be inherited`);
       }
     } else {
-      assert.deepEqual(delegatedToolNames, ["Read", "Glob", "Grep", "Bash"]);
-      assert.ok(!delegatedToolNames.includes("Skill"), "builtin explorer must not inherit Skill");
-      assert.ok(!delegatedSystem.includes("# Skills"), "builtin explorer must not receive Skill guidance");
+      // The builtin `general` declares `tools: inherit` and pins no model or
+      // thinking level, so it receives the parent catalog (minus the deny
+      // list), Skill guidance, and the parent session's model.
+      assert.ok(delegatedToolNames.includes("Skill"), "builtin general receives Skill via inherit");
+      assert.ok(delegatedToolNames.includes("plugin_fixture_echo"), "builtin general receives the fixture plugin tool via inherit");
+      assert.match(delegatedSystem, /# Skills/);
+      assert.match(delegatedSystem, /fixture\.skills\/release-notes/);
+      for (const inherited of EXPECTED_INHERITED_PARENT_TOOLS) {
+        assert.ok(delegatedToolNames.includes(inherited), `builtin general receives parent catalog tool ${inherited}`);
+      }
+      for (const denied of INHERIT_DENY_TOOLS) {
+        assert.ok(!delegatedToolNames.includes(denied), `${denied} must not be inherited by builtin general`);
+      }
     }
   }
   if (!fallbackModels) console.log(`PASS E2E-166 ${id}`);
@@ -306,8 +317,8 @@ try {
     { inheritCatalog: true },
   );
   await run(
-    "builtin-explorer-no-inherit",
-    { agent: "explorer" },
+    "builtin-general-inherits",
+    { agent: "general" },
     "parent",
     ["fixture/allowed"],
     "inherit-tools",

@@ -755,10 +755,12 @@ A document may opt into the parent session's live tool catalog with
 the runtime unions `toolCatalog` keys (including deferred plugin/MCP tools)
 with any assignable extras, then drops `Task` / `TaskWait` / `TaskList` /
 `TaskStop`, `TaskSteer`, `asktool`, `new_context`, and
-`ToolSearch`. Builtins do not opt in. `inherit` is visible in the Markdown and
+`ToolSearch`. The one shipped builtin, `general`, does opt in: it declares
+`tools: inherit` and pins no `model` or `thinkingLevel`, so it inherits the
+parent session's tools, model, and thinking level. `inherit` is visible in the Markdown and
 in Settings; host-core keeps the token so an inherit-only document still
 loads. Plugin tools, `Skill`, and MCP tools are therefore available to a
-delegate only through this opt-in, never by putting those names on the
+delegate only through this opt-in (which `general` uses), never by putting those names on the
 assignable whitelist.
 
 Without `tools: inherit`, a delegate's available tools are its definition's,

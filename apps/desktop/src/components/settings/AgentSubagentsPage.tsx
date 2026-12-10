@@ -31,7 +31,7 @@ import {
   draftFromRecord,
   emptySubagentDraft,
   mergeSubagentToolGrant,
-  subagentPresetCopyKey,
+  builtinSubagentNameKey,
   type SubagentDraft,
 } from "./SubagentEditorSheet";
 import {
@@ -53,15 +53,13 @@ const GLOBAL_SUBAGENTS_PATH = "~/.agents/subagents";
 type SubagentEditorState = {
   draft: SubagentDraft;
   editing: UserSubagentRecord | null;
-  /** Selected template chip; set when Copy as mine pre-fills a builtin. */
-  presetId?: string;
 };
 
 function builtinDisplayName(
   id: string,
   t: (key: string) => string,
 ): string {
-  const key = subagentPresetCopyKey(id, "name");
+  const key = builtinSubagentNameKey(id);
   return key ? t(key) : id;
 }
 
@@ -192,7 +190,6 @@ export function AgentSubagentsPage() {
     setEditor({
       draft: draftFromDefinition(definition),
       editing: null,
-      presetId: definition.name,
     });
   };
 
@@ -299,9 +296,10 @@ export function AgentSubagentsPage() {
         }
         description={definition.description || t("settings.noCapabilityDescription")}
         meta={
-          definition.tools?.length ? (
+          definition.inheritTools || definition.tools?.length ? (
             <>
-              {definition.tools.map((tool) => (
+              {definition.inheritTools ? <code>inherit</code> : null}
+              {definition.tools?.map((tool) => (
                 <code key={tool}>{tool}</code>
               ))}
             </>
@@ -507,7 +505,6 @@ export function AgentSubagentsPage() {
           draft={editor.draft}
           setDraft={(draft) => setEditor((current) => (current ? { ...current, draft } : current))}
           editing={editor.editing}
-          initialPresetId={editor.presetId}
           saving={saving}
           onClose={() => {
             if (!saving) setEditor(null);

@@ -1,15 +1,17 @@
 /**
- * UI-side coverage for the Subagent editor changes from issue #60:
+ * UI-side coverage for the Subagent editor:
  *
- *  - The sheet ships a preset picker driven by `SUBAGENT_PRESETS`, so the
- *    user can start from `explorer`, `code-reviewer`, `test-runner` or
- *    `fixer` instead of an empty form.
+ *  - The create sheet's starting-point row offers blank start plus the one
+ *    general template — no role template chips. The general template's
+ *    fields are generated from the shared builtin document, not re-typed
+ *    in the editor.
+ *  - Copy as mine pre-fills a create draft from a catalog definition,
+ *    inherit grant included.
  *  - The model field is a picker over the configured, runnable providers'
- *    model bindings, with an explicit custom-model path.
+ *    model bindings.
  *
  * These tests scan the source files rather than mount React, so they verify
- * the wiring (preset ids, model filtering, custom fallback) without dragging
- * in a renderer harness.
+ * the wiring without dragging in a renderer harness.
  */
 
 import assert from "node:assert/strict";
@@ -37,22 +39,23 @@ const extensionsCss = await readFile(
   "utf8",
 );
 
-test("the editor imports the shared preset catalog", () => {
+test("the editor imports the shared builtin identity, not a preset catalog", () => {
   assert.match(editorSource, /from "@pi-desktop\/shared"/);
-  assert.match(editorSource, /SUBAGENT_PRESETS/);
+  assert.match(editorSource, /BUILTIN_SUBAGENT_NAME/);
+  assert.doesNotMatch(editorSource, /SUBAGENT_PRESETS/);
 });
 
 test("the shared index re-exports the preset catalog", () => {
   assert.match(sharedIndex, /export \* from "\.\/subagent-presets\.js"/);
 });
 
-test("the preset catalog covers the four builtin roles", () => {
-  for (const id of ["explorer", "code-reviewer", "test-runner", "fixer"]) {
-    assert.match(
-      sharedPresets,
-      new RegExp(`id: "${id}"`),
-      `expected preset id ${id} to be defined`,
-    );
+test("the shared catalog ships only the one general builtin", () => {
+  assert.match(sharedPresets, /BUILTIN_SUBAGENT_NAME = "general"/);
+  assert.match(sharedPresets, /name: general/);
+  assert.match(sharedPresets, /tools: inherit/);
+  for (const id of ["explorer", "code-reviewer", "test-runner", "fixer", "ui-designer"]) {
+    assert.doesNotMatch(sharedPresets, new RegExp(`name: ${id}`), `role builtin ${id} must be gone`);
+    assert.doesNotMatch(sharedPresets, new RegExp(`id: "${id}"`), `role preset ${id} must be gone`);
   }
 });
 
@@ -61,35 +64,56 @@ test("the preset catalog has unit-test coverage", () => {
   // (preset ids, non-empty tools/body, and no invented turn cap). Asserting the
   // file exists here guards against accidental deletion of those tests when
   // the catalog grows.
-  assert.match(sharedPresetsTest, /describe\("SUBAGENT_PRESETS"/);
-  assert.match(sharedPresetsTest, /describe\("findSubagentPreset"/);
-  assert.match(sharedPresetsTest, /describe\("defaultSubagentPresetTools"/);
+  assert.match(sharedPresetsTest, /describe\("BUILTIN_SUBAGENT_DOCUMENT"/);
+  assert.match(sharedPresetsTest, /describe\("fallbackBuiltinDefinitions"/);
+  assert.match(sharedPresetsTest, /tools: inherit/);
 });
 
-test("the editor renders the preset grid for new subagents only", () => {
+test("the editor renders the starting-point row for new subagents only", () => {
   assert.match(editorSource, /function PresetPicker/);
-  assert.match(editorSource, /\{!editing \? \(\s*<PresetPicker/);
+  assert.match(editorSource, /\{!editing \? \(/);
+  assert.match(editorSource, /<PresetPicker onSelectBlank=\{startBlank\} onSelectGeneral=\{startGeneral\} \/>/);
+  // Blank plus the one general template: no role chips are rendered.
+  assert.match(editorSource, /extensions\.subagents\.presetBlank/);
+  assert.match(editorSource, /extensions\.subagents\.presetGeneralName/);
+  assert.match(editorSource, /extensions\.subagents\.presetGeneralDesc/);
+  assert.doesNotMatch(editorSource, /presetExplorerName|presetReviewerName|presetTestRunnerName|presetFixerName|presetUiDesignerName/);
 });
 
-test("the editor applies a preset by overwriting the draft body and tools", () => {
-  assert.match(editorSource, /function applySubagentPreset\(/);
-  assert.match(
-    editorSource,
-    /export function applySubagentPreset\(draft: SubagentDraft, preset: SubagentPreset\)/,
-  );
-  // The replacement is wholesale: tools / body / description must all be
-  // overwritten so the runtime sees the preset the user picked.
-  assert.match(editorSource, /tools: \[\.\.\.preset\.tools\]/);
-  assert.match(editorSource, /body: preset\.body/);
-  assert.match(editorSource, /description: preset\.description/);
+test("the general template derives its fields from the shared builtin document", () => {
+  // Single source of truth: apply goes through fallbackBuiltinDefinitions
+  // (parsed BUILTIN_SUBAGENT_DOCUMENT) and draftFromDefinition, the same
+  // path Copy as mine uses — no template copy lives in the editor.
+  const m = editorSource.match(/export function applyGeneralSubagentTemplate\([\s\S]+?\n\}/);
+  assert.ok(m, "applyGeneralSubagentTemplate not found");
+  assert.match(m[0], /fallbackBuiltinDefinitions\(\)\[0\]/);
+  assert.match(m[0], /draftFromDefinition\(definition\)/);
+  for (const field of ["name", "description", "tools", "inheritTools", "body"]) {
+    assert.match(m[0], new RegExp(`${field}: template\\.${field}`), `template ${field} must come from the definition`);
+  }
+  // Applying preserves the draft's model/thinking/scope choices; the
+  // template itself pins none of them.
+  for (const preserved of ["model", "thinkingLevel", "fallbackModels", "scope"]) {
+    assert.doesNotMatch(m[0], new RegExp(`^\\s*${preserved}:`, "m"), `apply must not set ${preserved}`);
+  }
+  assert.match(editorSource, /setDraft\(applyGeneralSubagentTemplate\(draft\)\)/);
+  assert.match(editorSource, /fallbackBuiltinDefinitions,/);
 });
 
-test("the editor can prefill a create draft from a catalog definition", () => {
+test("starting blank resets the template fields and drops model choices never", () => {
+  assert.doesNotMatch(editorSource, /function applySubagentPreset\(/);
+  assert.doesNotMatch(editorSource, /preset\.tools/);
+  assert.match(editorSource, /export function resetSubagentTemplate\(/);
+  assert.match(editorSource, /setDraft\(resetSubagentTemplate\(draft\)\)/);
+});
+
+test("the editor can prefill a create draft from a catalog definition (Copy as mine)", () => {
   assert.match(editorSource, /export function draftFromDefinition\(/);
-  assert.match(editorSource, /findSubagentPreset\(definition\.name\)/);
   assert.match(editorSource, /body: definition\.prompt/);
-  assert.match(editorSource, /initialPresetId\?: string/);
-  assert.match(editorSource, /copiedPreset && initialPresetId \? initialPresetId/);
+  assert.match(editorSource, /BUILTIN_SUBAGENT_NAME \? "General" : definition\.name/);
+  // The inherit grant of the copied builtin survives into the draft.
+  assert.match(editorSource, /inheritTools: grant\.inheritTools/);
+  assert.doesNotMatch(editorSource, /initialPresetId/);
 });
 
 test("the model picker uses the configured provider catalog", () => {
@@ -135,50 +159,42 @@ test("the editor styles ship with the picker", () => {
   assert.doesNotMatch(extensionsCss, /minmax\(220px/);
 });
 
-test("hyphenated preset ids map to catalog keys instead of capitalizing the id", () => {
-  // `capitalize("code-reviewer")` produced `presetCode-reviewerName`, which is
-  // not in the catalog and rendered as a raw key. The map is the contract.
-  assert.match(editorSource, /export const SUBAGENT_PRESET_COPY/);
-  assert.match(
-    editorSource,
-    /"code-reviewer": \{ name: "presetReviewerName", desc: "presetReviewerDesc" \}/,
-  );
-  assert.match(
-    editorSource,
-    /"test-runner": \{ name: "presetTestRunnerName", desc: "presetTestRunnerDesc" \}/,
-  );
-  assert.doesNotMatch(editorSource, /capitalize\(preset\.id\)/);
-  assert.doesNotMatch(
-    editorSource,
-    /t\(`extensions\.subagents\.preset\$\{capitalize/,
-  );
+test("the builtin display name resolves through an explicit catalog key", () => {
+  // Settings localizes the builtin's human name (`General`) through a map
+  // keyed by its handle; the handle itself is never turned into a key.
+  assert.match(editorSource, /export const BUILTIN_SUBAGENT_NAME_KEYS/);
+  assert.match(editorSource, /\[BUILTIN_SUBAGENT_NAME\]: "presetGeneralName"/);
+  assert.match(editorSource, /export function builtinSubagentNameKey\(/);
+  assert.doesNotMatch(editorSource, /capitalize\(/);
 });
 
-test("the English catalog ships every mapped preset copy key", async () => {
+test("the English catalog ships the builtin name, blank-start, and general-template copy only", async () => {
   const enCatalog = await readFile(
     new URL("../../../packages/i18n/src/locales/en/index.ts", import.meta.url),
     "utf8",
   );
+  for (const key of ["presetGeneralName", "presetGeneralDesc", "presetBlank", "presetBlankDesc"]) {
+    assert.match(enCatalog, new RegExp(`${key}:`), `missing ${key}`);
+  }
+  // The description field is a neutral summary, not dispatch guidance.
+  assert.doesNotMatch(enCatalog, /"When to delegate to it"/);
+  assert.doesNotMatch(enCatalog, /Use when a change needs a second read/);
   for (const key of [
     "presetExplorerName",
-    "presetExplorerDesc",
     "presetReviewerName",
-    "presetReviewerDesc",
     "presetTestRunnerName",
-    "presetTestRunnerDesc",
     "presetFixerName",
-    "presetFixerDesc",
-    "presetBlank",
-    "presetBlankDesc",
+    "presetUiDesignerName",
   ]) {
-    assert.match(enCatalog, new RegExp(`${key}:`), `missing ${key}`);
+    assert.doesNotMatch(enCatalog, new RegExp(`${key}:`), `role copy ${key} must be gone`);
   }
 });
 
 test("the create sheet is a compact chip row with an Advanced disclosure", () => {
   // The preset blurb travels as the help mark's label, so the row of chips
   // stays one line high.
-  assert.match(editorSource, /\{descKey \? <HelpIcon label=\{t\(descKey\)\} \/> : null\}/);
+  assert.match(editorSource, /extensions\.subagents\.presetBlankDesc/);
+  assert.match(editorSource, /extensions\.subagents\.presetGeneralDesc/);
   assert.match(editorSource, /function AdvancedFields/);
   assert.match(editorSource, /useState\(!!editing\)/);
   assert.doesNotMatch(editorSource, /extensions\.subagents\.presetApply/);

@@ -399,8 +399,8 @@
 }
 /* ----------------------------------------------------------- preset picker */
 /*
- * Issue #60: the subagent editor offers built-in templates (explorer /
- * code-reviewer / test-runner / fixer). The chips are the same wrapping
+ * The subagent editor's create sheet offers a single blank-start chip.
+ * The chips are the same wrapping
  * pills as the tool-grant row: name only, one shared caption under the
  * row, accent-tint for the chosen option.
  */

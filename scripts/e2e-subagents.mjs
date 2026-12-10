@@ -207,23 +207,23 @@ try {
   // registry runs on every list, and the loader must drop the handle from the
   // delegation catalog while still reporting the builtin row.
   const beforeBuiltins = await call("agents.disabledBuiltins");
-  const offBuiltin = await call("agents.setBuiltinEnabled", { id: "fixer", enabled: false });
+  const offBuiltin = await call("agents.setBuiltinEnabled", { id: "general", enabled: false });
   const disabledNow = await call("agents.disabledBuiltins");
   check(
     "a builtin handle is switched off without writing a document",
-    offBuiltin.result?.id === "fixer" &&
+    offBuiltin.result?.id === "general" &&
       offBuiltin.result?.enabled === false &&
-      (beforeBuiltins.result?.disabled ?? []).includes("fixer") === false &&
-      (disabledNow.result?.disabled ?? []).includes("fixer") === true &&
-      !existsSync(join(agentsDir, "fixer.md")),
+      (beforeBuiltins.result?.disabled ?? []).includes("general") === false &&
+      (disabledNow.result?.disabled ?? []).includes("general") === true &&
+      !existsSync(join(agentsDir, "general.md")),
     JSON.stringify(disabledNow.result?.disabled),
   );
-  const fixed = await call("agents.setBuiltinEnabled", { id: "fixer", enabled: true });
+  const fixed = await call("agents.setBuiltinEnabled", { id: "general", enabled: true });
   const restoredBuiltins = await call("agents.disabledBuiltins");
   check(
     "switching it back on clears the stored override",
     fixed.result?.enabled === true &&
-      !(restoredBuiltins.result?.disabled ?? []).includes("fixer"),
+      !(restoredBuiltins.result?.disabled ?? []).includes("general"),
     JSON.stringify(restoredBuiltins.result?.disabled),
   );
 
@@ -313,24 +313,24 @@ try {
   // a builtin row, which is where Settings keeps its switch (ADR 0270).
   const withDisabledBuiltin = await loadSubagentDefinitions(projectA, {
     userDocuments,
-    disabledBuiltins: ["fixer"],
+    disabledBuiltins: ["general"],
   });
   check(
     "a switched-off builtin leaves the catalog and keeps its builtin row",
-    !withDisabledBuiltin.definitions.some((definition) => definition.name === "fixer") &&
+    !withDisabledBuiltin.definitions.some((definition) => definition.name === "general") &&
       withDisabledBuiltin.builtins.some(
-        (definition) => definition.name === "fixer" && definition.source === "builtin",
+        (definition) => definition.name === "general" && definition.source === "builtin",
       ),
     `${withDisabledBuiltin.definitions.length} definitions, ${withDisabledBuiltin.builtins.length} builtins`,
   );
-  const builtinNames = ["explorer", "code-reviewer", "test-runner", "fixer", "ui-designer"];
+  const builtinNames = ["general"];
   check(
     "the global registry document reaches the loader as a user definition",
     byName.get("log-reader")?.source === "user",
     `source=${byName.get("log-reader")?.source}`,
   );
   check(
-    "the five builtins remain available beside it",
+    "the one general builtin remains available beside it",
     merged.definitions.filter((definition) => definition.source === "builtin").length ===
       builtinNames.length &&
       builtinNames.every((name) => byName.get(name)?.source === "builtin"),
@@ -349,24 +349,16 @@ try {
       JSON.stringify(loadedWorker.tools) === JSON.stringify([]),
     JSON.stringify({ source: loadedWorker?.source, inheritTools: loadedWorker?.inheritTools, tools: loadedWorker?.tools }),
   );
-  const builtinExplorer = byName.get("explorer");
+  const builtinGeneral = byName.get("general");
   check(
-    "builtin explorer keeps its whitelist and does not inherit",
-    builtinExplorer?.source === "builtin" &&
-      JSON.stringify(builtinExplorer.tools) === JSON.stringify(["Read", "Glob", "Grep", "Bash"]) &&
-      builtinExplorer.inheritTools !== true,
-    JSON.stringify({ source: builtinExplorer?.source, tools: builtinExplorer?.tools, inheritTools: builtinExplorer?.inheritTools }),
-  );
-  const designer = byName.get("ui-designer");
-  check(
-    "the UI designer grants preview and editing and inherits permissions",
-    JSON.stringify(designer?.tools) ===
-      JSON.stringify(["Read", "Glob", "Grep", "BrowserPreview", "Bash", "Edit", "Write"]) &&
-      (designer?.permission ?? "inherit") === "inherit",
-    JSON.stringify({
-      tools: designer?.tools,
-      permission: designer?.permission ?? "inherit",
-    }),
+    "builtin general inherits parent tools and pins no model or thinking level",
+    builtinGeneral?.source === "builtin" &&
+      builtinGeneral.inheritTools === true &&
+      JSON.stringify(builtinGeneral.tools) === JSON.stringify([]) &&
+      !builtinGeneral.model &&
+      !builtinGeneral.thinkingLevel &&
+      !builtinGeneral.fallbackModels?.length,
+    JSON.stringify({ source: builtinGeneral?.source, tools: builtinGeneral?.tools, inheritTools: builtinGeneral?.inheritTools, model: builtinGeneral?.model, thinkingLevel: builtinGeneral?.thinkingLevel }),
   );
   check(
     "the declared tools survive the round trip to the loader",
@@ -376,18 +368,18 @@ try {
   );
 
   await call("agents.create", {
-    name: "explorer",
-    description: "My own explorer.",
+    name: "general",
+    description: "My own general.",
     tools: ["Read", "Glob"],
-    body: "You are my explorer.\n",
+    body: "You are my general.\n",
   });
   const merged2 = await loadSubagentDefinitions(projectB, {
     userDocuments: await readActive(projectB),
   });
-  const explorer = merged2.definitions.find((definition) => definition.name === "explorer");
+  const explorer = merged2.definitions.find((definition) => definition.name === "general");
   check(
     "a global user copy of a builtin outranks the builtin",
-    explorer?.source === "user" && explorer?.description === "My own explorer.",
+    explorer?.source === "user" && explorer?.description === "My own general.",
     `source=${explorer?.source}`,
   );
   check(

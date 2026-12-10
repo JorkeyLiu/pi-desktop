@@ -1,20 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  BUILTIN_SUBAGENT_NAME,
   DEFAULT_SUBAGENT_TOOLS,
+  fallbackBuiltinDefinitions,
   GLOBAL_SCOPE,
   MAX_SUBAGENT_MAX_TOKENS,
   SUBAGENT_ASSIGNABLE_TOOLS,
   SUBAGENT_INHERIT_TOKEN,
-  SUBAGENT_PRESETS,
   SUBAGENT_THINKING_LEVELS,
-  findSubagentPreset,
   isSubagentAssignableTool,
   isSubagentMutatingTool,
   resolveScope,
   type ActivationScope,
   type SubagentDefinition,
-  type SubagentPreset,
   type SubagentThinkingLevel,
   type ProviderPublic,
   type UserSubagentRecord,
@@ -106,30 +105,19 @@ Anything you must not do.
 `;
 }
 
-/** A "blank" starter so users who ignore the preset chips are not stuck. */
-export const BLANK_SUBAGENT_PRESET_ID = "" as const;
-
 /**
- * Catalog keys for each built-in preset. Hyphenated ids (`code-reviewer`)
- * cannot be turned into keys by capitalizing the first letter — the hyphen
- * stays in the middle of the key, which is not in the catalog.
+ * i18n key for the one shipped builtin's display name in Settings. The
+ * builtin's handle (`general`) is also its catalog id; only its human name
+ * is localized, everything else about the row comes from its definition.
  */
-export const SUBAGENT_PRESET_COPY = {
-  explorer: { name: "presetExplorerName", desc: "presetExplorerDesc" },
-  "code-reviewer": { name: "presetReviewerName", desc: "presetReviewerDesc" },
-  "test-runner": { name: "presetTestRunnerName", desc: "presetTestRunnerDesc" },
-  fixer: { name: "presetFixerName", desc: "presetFixerDesc" },
-  "ui-designer": { name: "presetUiDesignerName", desc: "presetUiDesignerDesc" },
-} as const satisfies Record<SubagentPreset["id"], { name: string; desc: string }>;
+export const BUILTIN_SUBAGENT_NAME_KEYS = {
+  [BUILTIN_SUBAGENT_NAME]: "presetGeneralName",
+} as const;
 
-/** Full i18n path for a preset chip, or null when `id` is blank / unknown. */
-export function subagentPresetCopyKey(
-  id: string,
-  kind: "name" | "desc",
-): string | null {
-  if (!Object.hasOwn(SUBAGENT_PRESET_COPY, id)) return null;
-  const entry = SUBAGENT_PRESET_COPY[id as keyof typeof SUBAGENT_PRESET_COPY];
-  return `extensions.subagents.${entry[kind]}`;
+/** Full i18n path for the builtin's display name, or null for any other id. */
+export function builtinSubagentNameKey(id: string): string | null {
+  if (!Object.hasOwn(BUILTIN_SUBAGENT_NAME_KEYS, id)) return null;
+  return `extensions.subagents.${BUILTIN_SUBAGENT_NAME_KEYS[id as keyof typeof BUILTIN_SUBAGENT_NAME_KEYS]}`;
 }
 
 export function emptySubagentDraft(): SubagentDraft {
@@ -169,7 +157,6 @@ export function draftFromRecord(record: UserSubagentRecord, body: string): Subag
 
 /** Prefill the create sheet from a shipped definition (Copy as mine). */
 export function draftFromDefinition(definition: SubagentDefinition): SubagentDraft {
-  const preset = findSubagentPreset(definition.name);
   const grant = splitSubagentToolGrant(
     definition.inheritTools
       ? [SUBAGENT_INHERIT_TOKEN, ...definition.tools]
@@ -177,7 +164,7 @@ export function draftFromDefinition(definition: SubagentDefinition): SubagentDra
   );
   return {
     ...emptySubagentDraft(),
-    name: preset?.name ?? definition.name,
+    name: definition.name === BUILTIN_SUBAGENT_NAME ? "General" : definition.name,
     description: definition.description,
     tools: grant.tools,
     inheritTools: grant.inheritTools,
@@ -207,24 +194,6 @@ export function subagentSlug(value: string): string {
   return slug.slice(0, 40).replace(/-+$/, "");
 }
 
-/**
- * Apply a built-in preset to a draft. Tool grants are replaced wholesale so a
- * preset that drops `Bash` truly drops it. Body and description are
- * overwritten — these are the values that make the preset worth picking.
- * Inherit is cleared: presets are the built-in delegates, not parent-catalog
- * workers.
- */
-export function applySubagentPreset(draft: SubagentDraft, preset: SubagentPreset): SubagentDraft {
-  return {
-    ...draft,
-    name: preset.name,
-    description: preset.description,
-    tools: [...preset.tools],
-    inheritTools: false,
-    body: preset.body,
-  };
-}
-
 /** Clear the template-owned fields while preserving the user's model choices. */
 export function resetSubagentTemplate(draft: SubagentDraft): SubagentDraft {
   return {
@@ -234,6 +203,28 @@ export function resetSubagentTemplate(draft: SubagentDraft): SubagentDraft {
     tools: [...DEFAULT_SUBAGENT_TOOLS],
     inheritTools: false,
     body: "",
+  };
+}
+
+/**
+ * Apply the one shipped builtin as the create sheet's template: its fields
+ * come from parsing `BUILTIN_SUBAGENT_DOCUMENT` in `@pi-desktop/shared`
+ * (the same source the runtime `Task` catalog loads), so the template can
+ * never drift from the delegate it describes. Model, thinking, fallback,
+ * output-cap and scope choices already in the draft are preserved, exactly
+ * as blank start preserves them; the template itself pins none.
+ */
+export function applyGeneralSubagentTemplate(draft: SubagentDraft): SubagentDraft {
+  const definition = fallbackBuiltinDefinitions()[0];
+  if (!definition) return draft;
+  const template = draftFromDefinition(definition);
+  return {
+    ...draft,
+    name: template.name,
+    description: template.description,
+    tools: template.tools,
+    inheritTools: template.inheritTools,
+    body: template.body,
   };
 }
 
@@ -274,9 +265,8 @@ export function subagentDraftError(draft: SubagentDraft): string | null {
 }
 
 /**
- * One subagent preset shown as a compact name chip. Selecting it replaces the
- * draft's name, description, tools and body; the model and scope
- * are left alone so the user's other choices survive a reroll.
+ * One compact name chip in the create sheet's starting-point row. The model
+ * and scope choices are left alone when it resets the template fields.
  */
 function PresetChip({
   selected,
@@ -300,54 +290,52 @@ function PresetChip({
 }
 
 /**
- * The "start from template" chip row shown above the form when creating a new
- * subagent. A blank chip sits alongside the built-ins so users who want a
- * clean slate are not forced into a preset. The row is hidden entirely on
- * edit — a draft that has already been saved owns its body.
+ * The create sheet's starting points: blank, or the one general template
+ * parsed from the shipped builtin definition. There are no role templates.
+ * The row is hidden entirely on edit — a draft that has already been saved
+ * owns its body.
  */
 function PresetPicker({
-  selectedId,
-  onSelect,
+  onSelectBlank,
+  onSelectGeneral,
 }: {
-  selectedId: string | null;
-  onSelect: (presetId: string) => void;
+  onSelectBlank: () => void;
+  onSelectGeneral: () => void;
 }) {
   const { t } = useTranslation();
-  const blankSelected = selectedId === BLANK_SUBAGENT_PRESET_ID;
-  const descKey =
-    selectedId === BLANK_SUBAGENT_PRESET_ID
-      ? "extensions.subagents.presetBlankDesc"
-      : selectedId
-        ? subagentPresetCopyKey(selectedId, "desc")
-        : null;
+  const [selected, setSelected] = useState<"blank" | "general">("blank");
   return (
     <div className="ext-field-group">
       <div className="ext-field-label">
         {t("extensions.subagents.presetLabel")}
-        {/* The chosen template's blurb explains what picking it does, and the
-            label is what the user is picking it for. */}
-        {descKey ? <HelpIcon label={t(descKey)} /> : null}
+        <HelpIcon
+          label={t(
+            selected === "general"
+              ? "extensions.subagents.presetGeneralDesc"
+              : "extensions.subagents.presetBlankDesc",
+          )}
+        />
       </div>
       <div
         className="ext-preset-pick"
         role="group"
         aria-label={t("extensions.subagents.presetLabel")}
       >
-        {SUBAGENT_PRESETS.map((preset) => {
-          const nameKey = subagentPresetCopyKey(preset.id, "name");
-          return (
-            <PresetChip
-              key={preset.id}
-              selected={selectedId === preset.id}
-              onSelect={() => onSelect(preset.id)}
-              nameLabel={nameKey ? t(nameKey) : preset.name}
-            />
-          );
-        })}
         <PresetChip
-          selected={blankSelected}
-          onSelect={() => onSelect(BLANK_SUBAGENT_PRESET_ID)}
+          selected={selected === "blank"}
+          onSelect={() => {
+            setSelected("blank");
+            onSelectBlank();
+          }}
           nameLabel={t("extensions.subagents.presetBlank")}
+        />
+        <PresetChip
+          selected={selected === "general"}
+          onSelect={() => {
+            setSelected("general");
+            onSelectGeneral();
+          }}
+          nameLabel={t("extensions.subagents.presetGeneralName")}
         />
       </div>
     </div>
@@ -564,7 +552,6 @@ export function SubagentEditorSheet({
   setDraft,
   editing,
   saving,
-  initialPresetId,
   onClose,
   onSave,
   onReveal,
@@ -573,8 +560,6 @@ export function SubagentEditorSheet({
   setDraft: (next: SubagentDraft) => void;
   editing: UserSubagentRecord | null;
   saving: boolean;
-  /** Template chip to select on create, e.g. after Copy as mine. */
-  initialPresetId?: string;
   onClose: () => void;
   onSave: () => void;
   onReveal?: () => void;
@@ -583,11 +568,7 @@ export function SubagentEditorSheet({
   const secondaryWindowActive = useSecondaryWindowActive();
   useEscapeOwner(secondaryWindowActive);
   const providers = useAppStore((state) => state.providers);
-  const copiedPreset = Boolean(initialPresetId && findSubagentPreset(initialPresetId));
-  const [nameTouched, setNameTouched] = useState(!!editing || copiedPreset);
-  const [presetId, setPresetId] = useState<string | null>(
-    copiedPreset && initialPresetId ? initialPresetId : BLANK_SUBAGENT_PRESET_ID,
-  );
+  const [nameTouched, setNameTouched] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(!!editing);
   const errorKey = subagentDraftError(draft);
   const pristine = !editing && !draft.name.trim() && !draft.description.trim();
@@ -634,16 +615,13 @@ export function SubagentEditorSheet({
         : draft.tools.filter((candidate) => candidate !== tool),
     );
 
-  const applyPreset = (nextId: string) => {
-    setPresetId(nextId);
-    if (!nextId || nextId === BLANK_SUBAGENT_PRESET_ID) {
-      setDraft(resetSubagentTemplate(draft));
-      setNameTouched(false);
-      return;
-    }
-    const preset = SUBAGENT_PRESETS.find((candidate) => candidate.id === nextId);
-    if (!preset) return;
-    setDraft(applySubagentPreset(draft, preset));
+  const startBlank = () => {
+    setDraft(resetSubagentTemplate(draft));
+    setNameTouched(false);
+  };
+
+  const startGeneral = () => {
+    setDraft(applyGeneralSubagentTemplate(draft));
     setNameTouched(true);
   };
 
@@ -682,7 +660,7 @@ export function SubagentEditorSheet({
 
         <div className="ext-sheet-body">
           {!editing ? (
-            <PresetPicker selectedId={presetId} onSelect={applyPreset} />
+            <PresetPicker onSelectBlank={startBlank} onSelectGeneral={startGeneral} />
           ) : null}
 
           <Field

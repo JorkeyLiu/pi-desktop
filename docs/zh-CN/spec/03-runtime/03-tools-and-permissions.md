@@ -582,9 +582,10 @@ MVP 可以通过写入 SQLite 或日志文件来启动。
 实时工具目录（ADR 0246 / D415）。`Task` 启动时运行时把 `toolCatalog`
 （含延迟的插件/MCP 工具）与可分配的额外工具取并集，再去掉 `Task` /
 `TaskWait` / `TaskList` / `TaskStop`、`EnterPlanMode` / `EnterGoalMode`、
-`asktool`、`new_context` 和 `ToolSearch`。内置定义不默认开启。`inherit`
+`asktool`、`new_context` 和 `ToolSearch`。唯一内置定义 `general` 默认开启：它声明
+`tools: inherit` 且不固定 `model` 与 `thinkingLevel`，因此继承父会话的工具、模型与思考强度。`inherit`
 写在 Markdown 和设置里；host-core 会保留该标记，因此只有 inherit 的文档
-仍能加载。插件工具、`Skill` 和 MCP 工具只通过这一 opt-in 到达委托，
+仍能加载。插件工具、`Skill` 和 MCP 工具只通过这一 opt-in（`general` 即使用此机制）到达委托，
 不能写进可分配白名单。
 
 没有 `tools: inherit` 时，委托可用的工具来自其定义，而不是其会话：它

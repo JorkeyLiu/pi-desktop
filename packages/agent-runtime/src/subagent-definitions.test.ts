@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECONDS,
   MAX_SUBAGENT_PROVIDERS,
-  findSubagentPreset,
+  BUILTIN_SUBAGENT_NAME,
+  fallbackBuiltinDefinitions,
   subagentCanMutate,
   type SubagentDefinition,
 } from "@pi-desktop/shared";
@@ -24,52 +25,41 @@ import {
 } from "./model-capabilities.js";
 
 describe("builtin subagent documents", () => {
-  it("parse into read-only delegates plus a write-capable fixer", async () => {
+  it("ship exactly one general-purpose builtin that inherits session tools/model/thinking", async () => {
     const { definitions, diagnostics } = await loadSubagentDefinitions(null);
 
     expect(diagnostics).toEqual([]);
-    expect(definitions.map((d) => d.name)).toEqual([
-      "explorer",
-      "code-reviewer",
-      "test-runner",
-      "fixer",
-      "ui-designer",
-    ]);
+    expect(definitions.map((d) => d.name)).toEqual([BUILTIN_SUBAGENT_NAME]);
     expect(definitions).toHaveLength(BUILTIN_SUBAGENT_DOCUMENTS.length);
     // The turn cap is gone (ADR 0253): no builtin document declares one.
     for (const document of BUILTIN_SUBAGENT_DOCUMENTS) {
       expect(document).not.toMatch(/max[_-]?turns/i);
     }
-    for (const definition of definitions) {
-      expect(definition.source).toBe("builtin");
-      expect(definition.description.length).toBeGreaterThan(20);
-      expect(definition.prompt.length).toBeGreaterThan(50);
-    }
-    // Only `fixer` and `ui-designer` may write to the workspace; every other
-    // builtin is read-only (the shell delegate reads and runs commands, which
-    // is a permission prompt, not an edit). Builtins inherit the parent
-    // session's permission mode unless they explicitly opt into a narrower
-    // scope.
-    const mutating = definitions.filter(
-      (definition) =>
-        definition.tools.includes("Write") || definition.tools.includes("Edit"),
-    );
-    expect(mutating.map((d) => d.name)).toEqual(["fixer", "ui-designer"]);
-    expect(mutating[0]?.permission ?? "inherit").toBe("inherit");
-    const explorer = definitions.find((definition) => definition.name === "explorer")!;
-    expect(explorer.tools).toEqual(["Read", "Glob", "Grep", "Bash"]);
-    expect(subagentCanMutate(explorer)).toBe(true);
-    expect("maxTurns" in explorer).toBe(false);
-    expect(explorer.idleTimeoutSeconds).toBe(
+    const general = definitions[0];
+    expect(general.source).toBe("builtin");
+    expect(general.description.length).toBeGreaterThan(20);
+    expect(general.prompt.length).toBeGreaterThan(50);
+    // `tools: inherit` with no assignable extras and no model/thinking pin:
+    // the delegate runs with the parent session's live tool catalog, model,
+    // and thinking level.
+    expect(general.inheritTools).toBe(true);
+    expect(general.tools).toEqual([]);
+    expect(general.model).toBeUndefined();
+    expect(general.thinkingLevel).toBeUndefined();
+    expect(subagentCanMutate(general)).toBe(true);
+    expect("maxTurns" in general).toBe(false);
+    expect(general.idleTimeoutSeconds).toBe(
       DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECONDS,
     );
-    expect(explorer.maxDurationSeconds).toBe(21_600);
-    expect(definitions[2].tools).toContain("Bash");
-    const designer = definitions.find((definition) => definition.name === "ui-designer")!;
-    expect(designer.tools).toContain("BrowserPreview");
-    expect("maxTurns" in designer).toBe(false);
-    expect(designer.description).toBe(findSubagentPreset("ui-designer")?.description);
-    expect(designer.prompt).toBe(findSubagentPreset("ui-designer")?.body.trim());
+    expect(general.maxDurationSeconds).toBe(21_600);
+    // The Settings fallback parses the same shared document, so it cannot
+    // drift from the catalog the runtime loads.
+    const fallback = fallbackBuiltinDefinitions();
+    expect(fallback).toHaveLength(1);
+    expect(fallback[0].name).toBe(general.name);
+    expect(fallback[0].description).toBe(general.description);
+    expect(fallback[0].prompt).toBe(general.prompt);
+    expect(fallback[0].inheritTools).toBe(general.inheritTools);
   });
 });
 
@@ -107,21 +97,20 @@ describe("loadSubagentDefinitions", () => {
     expect(explorer.source).toBe("user");
     expect(explorer.tools).toEqual(["Read"]);
     expect(definitions.filter((d) => d.name === "explorer")).toHaveLength(1);
-    // The shadowed builtin is gone, the other builtins stay.
-    expect(definitions.map((d) => d.name)).toContain("code-reviewer");
+    // A user `explorer` is a custom delegate now; the builtin stays beside it.
+    expect(definitions.map((d) => d.name)).toContain("general");
   });
 
   it("drops a switched-off builtin from the catalog and keeps it as a builtin row", async () => {
     const { definitions, builtins, diagnostics } = await loadSubagentDefinitions(null, {
-      disabledBuiltins: ["fixer"],
+      disabledBuiltins: ["general"],
     });
 
     expect(diagnostics).toEqual([]);
-    expect(definitions.map((d) => d.name)).not.toContain("fixer");
-    expect(definitions.map((d) => d.name)).toContain("explorer");
+    expect(definitions.map((d) => d.name)).not.toContain("general");
     // Settings needs the row back: its switch is the only way on again, and a
     // builtin has no document to delete.
-    expect(builtins.map((d) => d.name)).toContain("fixer");
+    expect(builtins.map((d) => d.name)).toContain("general");
     expect(builtins.every((d) => d.source === "builtin")).toBe(true);
   });
 
@@ -129,16 +118,16 @@ describe("loadSubagentDefinitions", () => {
     const { definitions, builtins } = await loadSubagentDefinitions(null, {
       userDocuments: [
         {
-          id: "fixer",
-          document: "---\nname: fixer\ndescription: Mine.\ntools: [Read]\n---\nMine.\n",
-          filePath: "/home/.agents/subagents/fixer.md",
+          id: "general",
+          document: "---\nname: general\ndescription: Mine.\ntools: [Read]\n---\nMine.\n",
+          filePath: "/home/.agents/subagents/general.md",
         },
       ],
-      disabledBuiltins: ["fixer"],
+      disabledBuiltins: ["general"],
     });
 
-    expect(definitions.find((d) => d.name === "fixer")?.source).toBe("user");
-    expect(builtins.map((d) => d.name)).not.toContain("fixer");
+    expect(definitions.find((d) => d.name === "general")?.source).toBe("user");
+    expect(builtins.map((d) => d.name)).not.toContain("general");
   });
 
   it("reports a malformed document without losing the others", async () => {
@@ -201,7 +190,7 @@ describe("loadSubagentDefinitions", () => {
     expect(byName.get("test-runner")!.source).toBe("user");
     expect(byName.get("test-runner")!.filePath).toBe("/home/.agents/subagents/test-runner.md");
     expect(byName.get("note-taker")!.tools).toEqual(["Read", "Write"]);
-    expect(byName.get("code-reviewer")!.source).toBe("builtin");
+    expect(byName.get("general")!.source).toBe("builtin");
     expect(definitions.filter((d) => d.name === "explorer")).toHaveLength(1);
   });
 
@@ -220,8 +209,8 @@ describe("loadSubagentDefinitions", () => {
     expect(definitions.map((d) => d.name)).not.toContain("broken");
     expect(diagnostics.join("\n")).toContain('user subagent "broken"');
     expect(diagnostics.join("\n")).toContain("missing `description`");
-    // The builtins are untouched by one bad registry entry.
-    expect(definitions.map((d) => d.name)).toContain("explorer");
+    // The builtin is untouched by one bad registry entry.
+    expect(definitions.map((d) => d.name)).toContain("general");
   });
 });
 

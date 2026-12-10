@@ -10583,13 +10583,13 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Preconditions**: Agent mode. A user document
   `~/.agents/subagents/worker.md` with `tools: inherit` (no assignable extras),
   at least one plugin or MCP tool in the parent catalog, and a non-empty Skill
-  catalog. Built-in `explorer` remains on its whitelist.
+  catalog. The built-in `general` also declares `tools: inherit`.
 - **Steps**:
   1. Confirm Settings → Agent → Subagents lists `worker` and that Edit shows
      Inherit parent tools on. Save without changing tools and reopen the file.
   2. Delegate `Task` to `worker` with a brief that needs a Skill id and a plugin
      tool the parent already had.
-  3. Delegate `Task` to builtin `explorer` in the same session.
+  3. Delegate `Task` to builtin `general` in the same session.
   4. Confirm `worker` cannot call `Task`, `ToolSearch`, `asktool`, or
      `new_context`.
 - **Expected**:
@@ -10599,13 +10599,15 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     the deny list. Its system prompt lists those names, includes the `# Skills`
     catalog, and says it may change files when the parent catalog includes
     Bash/Edit/Write.
-  - `explorer` still has only `Read, Glob, Grep, Bash` and cannot call Skill.
+  - `general` likewise receives the parent catalog minus the deny list,
+    including Skill and the plugin/MCP tool, and pins no model or thinking
+    level so it runs on the parent session's model and thinking level.
   - The Task catalog line for `worker` reads `(tools: inherit)`.
 - **Specs linked**: `03-runtime/03-tools-and-permissions.md` §10.2,
   `03-runtime/02-agent-runtime.md` §5f/§7.2b, ADR 0246, issue #215
 - **Acceptance**: E (tools & permissions), Security
 - **Milestone**: M6+
-- **Status**: Automated by `test:e2e:subagents` (host-core create/read/on-disk/active/loader inherit round-trip) and `test:e2e:subagent-models` (real sidecar/local transport Task spawn, inherited Skill/plugin catalog minus the deny list, and builtin explorer isolation). Unit coverage remains in `packages/shared`, `packages/agent-runtime`, and host-core `user_subagents`; the UI inherit-checkbox journey remains Draft. Required suites: `test:e2e`, `test:e2e:subagents`, `test:e2e:subagent-models`.
+- **Status**: Automated by `test:e2e:subagents` (host-core create/read/on-disk/active/loader inherit round-trip) and `test:e2e:subagent-models` (real sidecar/local transport Task spawn, inherited Skill/plugin catalog minus the deny list, and builtin general inheritance). Unit coverage remains in `packages/shared`, `packages/agent-runtime`, and host-core `user_subagents`; the UI inherit-checkbox journey remains Draft. Required suites: `test:e2e`, `test:e2e:subagents`, `test:e2e:subagent-models`.
 
 #### E2E-145: Tool results read as structured blocks, never JSON
 
@@ -11527,9 +11529,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
       a global file also removes its project overrides.
   11. Open Subagents. Confirm it is one global-only panel rooted at
       `~/.agents/subagents`, with no level filter, no project picker, and no
-      project-level controls. Confirm a Built-in group lists the five shipped
-      defaults (`explorer`, `code-reviewer`, `test-runner`, `fixer`,
-      `ui-designer`) even when the user directory is empty, each with a
+      project-level controls. Confirm a Built-in group lists the one shipped
+      default (`general`) even when the user directory is empty, with a
       Built-in badge, its tool grant, and an enablement switch, but no reveal
       or delete. Confirm the Global group header carries the global level label
       and item count, that create/edit/delete/reveal all work from the page
@@ -14733,13 +14734,12 @@ This test plan spec is accepted when:
 
 - **Preconditions**: A project-bound Agent session whose permission mode can be
   switched between `ask`, `accept-edits`, and `auto`, with a provider whose
-  stream can be driven; the five builtin subagents (`explorer`,
-  `code-reviewer`, `test-runner`, `fixer`, `ui-designer`) and a global
+  stream can be driven; the one builtin subagent (`general`) and a global
   `~/.agents/subagents/readonly.md` definition. Builtins use the default
   `permission: inherit` behavior.
 - **Steps**:
-  1. Prompt a turn in which the assistant emits two `Task` calls — `explorer`
-     on one direction and a second `explorer` on another — in one assistant
+  1. Prompt a turn in which the assistant emits two `Task` calls — `general`
+     on one direction and a second `general` on another — in one assistant
      message, then, without ending the turn, continues its own tool calls and
      converges with `TaskWait`.
   2. Confirm the parent's visible text keeps streaming between `Task` and
@@ -14747,9 +14747,10 @@ This test plan spec is accepted when:
      independent delegation card that opens only that child's transcript —
      two cards, never one shared card — and that `TaskWait`'s row shows both
      reports.
-  3. With the session in `ask`, prompt a turn that delegates to `fixer` with a
-     multi-file spec. Confirm its `Write`/`Edit`, `Bash`, and external-path
-     calls each render a card naming `fixer`. Switch the session to
+  3. With the session in `ask`, prompt a turn that delegates to `general` with a
+     multi-file spec. `general` inherits the parent catalog, so its
+     `Write`/`Edit`, `Bash`, and external-path
+     calls each render a card naming `general`. Switch the session to
      `accept-edits` and confirm only `Write`/`Edit` inside the workspace are
      auto-allowed. Switch it to `auto` and confirm the same delegate's
      `Write`/`Edit`, `Bash`, and external `Glob`/`Write` calls all resolve
@@ -14888,7 +14889,7 @@ This test plan spec is accepted when:
 
 - **Status**: Superseded by the single-scroll live process behavior in E2E-198.
 
-#### E2E-199: Subagent editor offers preset templates and a provider-bounded model picker
+#### E2E-199: Subagent editor starts blank and offers a provider-bounded model picker
 
 - **Preconditions**: A project-bound Agent session. At least one configured,
   runnable provider with model bindings exists in Settings. The
@@ -14896,24 +14897,24 @@ This test plan spec is accepted when:
   subagent file overrides them.
 - **Steps**:
   1. Open Settings → Agent → Subagents, click **New subagent**, and confirm
-     the sheet opens with a "Start from template" row of compact name
-     chips (Explorer, Code reviewer, Test runner, Fixer, plus a blank
-     chip). Chips show names only; the selected chip's one-line caption
-     appears once under the row. Confirm there is no long subtitle, no
-     per-chip Apply label, and that Advanced starts collapsed. Confirm
-     hyphenated ids (`code-reviewer`, `test-runner`) render catalog names,
-     not raw keys such as `presetCode-reviewerName`. At normal desktop width,
+     the sheet opens with a "Start from template" row holding a blank-start
+     chip and the one general-template chip — no role template chips. The selected chip's
+     one-line caption appears once under the row. Confirm there is no long
+     subtitle, no per-chip Apply label, and that Advanced starts collapsed.
+     At normal desktop width,
      confirm the name/description/select controls read as compact filled wells,
      the prompt editor is the only tall field, and the Save/Cancel actions stay
      visually subordinate to the form. Focus a field and confirm its accent
      ring remains visible without a permanent divider.
-  2. Click the **Explorer** chip without touching any field. Confirm the
-     form is pre-filled: name `Explorer`, the description from the
-     builtin, the `Read / Glob / Grep / Bash` tool grant, and the full
-     Explorer system prompt. Expand Advanced and confirm the model field is
-     unchanged (still inherit).
-  3. Reopen the sheet, click **Fixer**, and confirm the grant expands to
-     `Read / Glob / Grep / Edit / Write / Bash` and the Fixer body. The
+  2. Click the blank chip. Confirm the form resets to the blank template
+     (empty name/description/body, default tool grant, inherit off). Expand
+     Advanced and confirm the model field is unchanged (still inherit).
+  2a. Click the general chip. Confirm name, description, inherit tool grant
+     and the general-purpose body are filled from the shipped `general`
+     definition, with no model or thinking pin; changing the draft and
+     clicking blank again resets it. Confirm Advanced still shows inherit
+     model/thinking.
+  3. Grant a mutating tool in the blank draft and confirm the
      mutating-hint line appears under the tools row. Expand Advanced and
      confirm the output limit starts empty.
   4. Expand Advanced. Open the model picker. Confirm the picker lists every
@@ -14957,8 +14958,7 @@ This test plan spec is accepted when:
      empty state with an action button instead of a free-text input, and that
      the action opens Models.
   7. Switch the locale to Simplified Chinese. Confirm the preset chips
-     render the translated names (`探索者`, `代码审查员`, `测试执行者`,
-     `修复者`, `空白开始`) and the picker labels (`沿用当前会话的模型`,
+     render the translated names (`通用`, `空白开始`) and the picker labels (`沿用当前会话的模型`,
      `前往模型设置`) resolve; no raw i18n keys appear in
      either locale.
 - **Expected**: The editor offers only models the user already configured, so
@@ -14982,30 +14982,30 @@ This test plan spec is accepted when:
 
 #### E2E-SUBAGENT-settings-lists-builtin-defaults
 
-- **Preconditions**: A running app. `~/.agents/subagents` is empty. The five
-  shipped builtins are present, none is switched off, and no user document
-  shadows them.
+- **Preconditions**: A running app. `~/.agents/subagents` is empty. The one
+  shipped builtin `general` is present, not switched off, and no user document
+  shadows it.
 - **Steps**:
-  1. Open Settings → Agent → Subagents. Confirm a Built-in group lists
-     `explorer`, `code-reviewer`, `test-runner`, `fixer`, and `ui-designer`
-     with localized names, `Task(<handle>)` copy, tool grants, a Built-in
+  1. Open Settings → Agent → Subagents. Confirm a Built-in group lists the
+     one builtin `general` with its localized name, `Task(general)` copy, an
+     inherit tool grant, a Built-in
      badge, **Copy as mine**, and an enablement switch in the on position.
-     Confirm none of those rows has Reveal or Delete.
+     Confirm the row has no Reveal or Delete.
   2. Confirm the Global group still shows localized `settings.subagentsEmpty`
      copy and the New subagent action.
-  3. Switch `fixer` off from its Built-in row. Confirm the row dims with its
+  3. Switch `general` off from its Built-in row. Confirm the row dims with its
      switch off, the toast names it, nothing appears in `~/.agents/subagents`,
      and the row stays listed, because that switch is the way back on.
-  4. Send a prompt with `fixer` switched off. Confirm the Task catalog does not
-     offer it while the other four remain, then switch it back on and confirm
+  4. Send a prompt with `general` switched off. Confirm the Task catalog does not
+     offer the builtin, then switch it back on and confirm
      the next prompt offers it again.
-  5. Choose **Copy as mine** on explorer. Confirm the create sheet opens
-     pre-filled from that definition (name, description, tools, body) with
-     the Explorer template chip selected, not Blank. Save. Confirm
-     explorer now appears only as a user-owned Global row and is omitted from
+  5. Choose **Copy as mine** on `general`. Confirm the create sheet opens
+     pre-filled from that definition (name, description, tools, body, inherit
+     grant), with no role template chip selected. Save. Confirm
+     `general` now appears only as a user-owned Global row and is omitted from
      Built-in, and the next prompt's Task catalog uses the user document.
-  6. Disable the user explorer and reload the page. Confirm the user row is
-     off and explorer reappears under Built-in (disabled user documents do
+  6. Disable the user `general` and reload the page. Confirm the user row is
+     off and `general` reappears under Built-in (disabled user documents do
      not reach the loader, so the shipped definition wins again).
 - **Expected**: Settings shows the defaults the agent can actually delegate to,
   and every one of them can be turned off from its own row. Builtin activation
@@ -15580,8 +15580,7 @@ This test plan spec is accepted when:
   delivers its report once.
    Delegation entries and result headers separate estimated context
    occupancy from cumulative billed spend. No turn count ends a
-   delegate, and no status reports one. Explorer's catalog includes
-  `Bash` while code-reviewer remains read-only. A terminal parent 429 aborts
+   delegate, and no status reports one. The builtin `general` inherits the parent catalog (including `Bash` when the parent has it) and remains subject to the permission mode above. A terminal parent 429 aborts
   leftover delegates and Continue is not `AGENT_BUSY` (D352). In step 8 the
   capped delegate's request carries the declared output limit and the uncapped
   one carries the model's published limit, so the cap overrides the derived

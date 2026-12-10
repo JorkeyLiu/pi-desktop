@@ -861,7 +861,7 @@ export function installCaptureRig(): CaptureRig {
         },
       ];
       // The effective catalog main would compute: global user documents replace
-      // builtins by name, and the other builtins remain available.
+      // the builtin by name, and the general builtin remains available.
       const catalog: SubagentDefinition[] = [
         {
           name: "log-reader",
@@ -880,23 +880,17 @@ export function installCaptureRig(): CaptureRig {
           filePath: "/Users/pi/.agents/subagents/explorer.md",
         },
         {
-          name: "code-reviewer",
+          name: "general",
           description:
-            "Review a change for correctness, then report findings ranked by severity.",
-          prompt: "You are code-reviewer.\n",
-          tools: ["Read", "Glob", "Grep"],
-          source: "builtin",
-        },
-        {
-          name: "test-runner",
-          description: "Run the test suite, then report the first failure that is not flaky.",
-          prompt: "You are test-runner.\n",
-          tools: ["Read", "Glob", "Grep", "Bash"],
+            "A general-purpose subagent.",
+          prompt: "You are a general-purpose subagent.\n",
+          tools: [],
+          inheritTools: true,
           source: "builtin",
         },
       ];
 
-      // The shipped defaults the page lists separately, one of them switched
+      // The shipped default the page lists separately, switched
       // off, so a capture exercises the switch on a built-in row.
       const builtinRows = catalog
         .filter((item) => item.source === "builtin")

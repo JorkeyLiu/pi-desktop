@@ -1068,7 +1068,7 @@ object, written by host-core when the sidecar sends them:
 
 ```ts
 meta.parentToolCallId?: string  // the `Task` call that spawned the delegate
-meta.agentName?: string         // the definition name, e.g. "code-reviewer"
+meta.agentName?: string         // the definition name, e.g. "general"
 ```
 
 No column, no table, no migration: attribution is metadata about a message, and

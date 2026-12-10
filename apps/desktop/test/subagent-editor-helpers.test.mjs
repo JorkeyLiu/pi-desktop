@@ -1,10 +1,11 @@
 /**
- * Test for applySubagentPreset - the helper the editor relies on for
- * preset/template application (issue #60). Model-pin mapping is covered by the
- * dedicated subagent-models tests.
+ * Source-contract tests for the Subagent editor helpers: a new delegate
+ * starts blank or from the one general template, whose fields derive from
+ * the shipped builtin in `@pi-desktop/shared` (no role templates), and the
+ * inherit tool grant round-trips through the draft helpers.
  *
- * We test by re-implementing the same logic against the source string so this
- * stays a source-contract test (no React, no Node imports of the .tsx file).
+ * We test against the source strings so this stays a source-contract test
+ * (no React, no Node imports of the .tsx file).
  */
 
 import assert from "node:assert/strict";
@@ -20,27 +21,7 @@ const presetSource = await readFile(
   "utf8",
 );
 
-test("applySubagentPreset replaces only the template-owned fields", () => {
-  const m = editorSource.match(
-    /export function applySubagentPreset\([\s\S]+?\n\}/,
-  );
-  assert.ok(m, "applySubagentPreset not found");
-  const fn = m[0];
-  // The preset overwrites: name, description, tools (cloned) and body.
-  assert.match(fn, /name: preset\.name/);
-  assert.match(fn, /description: preset\.description/);
-  assert.match(fn, /tools: \[\.\.\.preset\.tools\]/);
-  assert.match(fn, /inheritTools: false/);
-  // The preset does NOT overwrite: id (slug), model, thinkingLevel, scope,
-  // enabled — these survive a reroll.
-  assert.doesNotMatch(fn, /id: preset/);
-  assert.doesNotMatch(fn, /model: preset/);
-  assert.doesNotMatch(fn, /thinkingLevel: preset/);
-  assert.doesNotMatch(fn, /scope: preset/);
-  assert.doesNotMatch(fn, /enabled: preset/);
-});
-
-test("resetSubagentTemplate clears a selected preset without dropping model choices", () => {
+test("resetSubagentTemplate clears the template fields without dropping model choices", () => {
   const m = editorSource.match(
     /export function resetSubagentTemplate\([\s\S]+?\n\}/,
   );
@@ -56,62 +37,43 @@ test("resetSubagentTemplate clears a selected preset without dropping model choi
   assert.match(editorSource, /setDraft\(resetSubagentTemplate\(draft\)\)/);
 });
 
-test("preset ids and builtin document ids agree", () => {
-  // The runtime ships the same five delegates in
-  // `agent-runtime/src/subagent-definitions.ts`; the shared preset catalog
-  // duplicates them as UI-ready data. A drift here would mean a user picks
-  // "explorer" in the editor and the runtime loads a different prompt.
-  const presetIds = [
-    ...presetSource.matchAll(
-      /id: "(explorer|code-reviewer|test-runner|fixer|ui-designer)",/g,
-    ),
-  ].map((m) => m[1]);
-  assert.deepEqual(presetIds, [
-    "explorer",
-    "code-reviewer",
-    "test-runner",
-    "fixer",
-    "ui-designer",
-  ]);
-});
-
-test("preset tools match the runtime builtin documents", () => {
-  // Spot-check explorer and fixer — they cover the read-only and
-  // write-capable extremes.
-  assert.match(presetSource, /id: "explorer"[\s\S]*?tools: \["Read", "Glob", "Grep", "Bash"\]/);
-  assert.match(presetSource, /id: "code-reviewer"[\s\S]*?tools: \["Read", "Glob", "Grep"\]/);
-  assert.match(presetSource, /id: "test-runner"[\s\S]*?tools: \["Read", "Glob", "Grep", "Bash"\]/);
-  assert.match(presetSource, /id: "fixer"[\s\S]*?tools: \["Read", "Glob", "Grep", "Edit", "Write", "Bash"\]/);
-  assert.match(presetSource, /id: "ui-designer"[\s\S]*?tools: \["Read", "Glob", "Grep", "BrowserPreview", "Bash", "Edit", "Write"\]/);
-});
-
-test("preset bodies mirror the runtime markdown frontmatter bodies", () => {
-  // The shared preset catalog embeds the body verbatim from the runtime docs
-  // so the editor pre-fills the same system prompt the sidecar will run. We
-  // spot-check the leading sentence of each prompt rather than full text so a
-  // typo in the prose still fails.
-  const bodies = [...presetSource.matchAll(/body:\s*\n?\s*`([^`]+)`/g)].map(
-    (m) => m[1],
+test("the general template applies the shared builtin fields without pinning model or thinking", () => {
+  const m = editorSource.match(
+    /export function applyGeneralSubagentTemplate\([\s\S]+?\n\}/,
   );
-  // explorer
-  assert.match(bodies[0], /Explorer/);
-  assert.match(bodies[0], /codebase navigation specialist/);
-  // code-reviewer
-  assert.match(bodies[1], /Review only what the task names/);
-  // test-runner
-  assert.match(bodies[2], /Run the command the task names/);
-  // fixer
-  assert.match(bodies[3], /fast, focused implementation specialist/);
-  // ui-designer (the extraction stops at the body's first escaped backtick,
-  // so only the leading bullets are visible here; the BrowserPreview grant is
-  // asserted by the tools test above)
-  assert.match(bodies[4], /UI designer/);
-  assert.match(bodies[4], /design contract/);
+  assert.ok(m, "applyGeneralSubagentTemplate not found");
+  assert.match(m[0], /fallbackBuiltinDefinitions\(\)\[0\]/);
+  assert.match(m[0], /draftFromDefinition\(definition\)/);
+  assert.match(m[0], /inheritTools: template\.inheritTools/);
+  assert.match(m[0], /body: template\.body/);
+  assert.doesNotMatch(m[0], /model:/);
+  assert.doesNotMatch(m[0], /thinkingLevel:/);
+  assert.match(editorSource, /setDraft\(applyGeneralSubagentTemplate\(draft\)\)/);
 });
 
-test("the removed turn cap leaves no trace in the editor or the presets", () => {
-  // ADR 0253 removed the delegate turn limit: neither the editor helpers nor
-  // the preset catalog may still declare one.
+test("the editor offers no role templates to apply", () => {
+  assert.doesNotMatch(editorSource, /applySubagentPreset/);
+  assert.doesNotMatch(editorSource, /SUBAGENT_PRESETS/);
+  assert.doesNotMatch(editorSource, /findSubagentPreset/);
+  for (const role of ["explorer", "code-reviewer", "test-runner", "fixer", "ui-designer"]) {
+    assert.doesNotMatch(editorSource, new RegExp(`"${role}"`), `editor still names ${role}`);
+  }
+});
+
+test("the shared builtin is the single general delegate inheriting session tools", () => {
+  assert.match(presetSource, /BUILTIN_SUBAGENT_NAME = "general"/);
+  assert.match(presetSource, /name: general/);
+  assert.match(presetSource, /tools: inherit/);
+  // No model or thinking pin: it follows the parent session.
+  assert.doesNotMatch(presetSource, /^model:/m);
+  assert.doesNotMatch(presetSource, /thinkingLevel:/);
+  for (const role of ["explorer", "code-reviewer", "test-runner", "fixer", "ui-designer"]) {
+    assert.doesNotMatch(presetSource, new RegExp(`name: ${role}`), `builtin still ships ${role}`);
+  }
+});
+
+test("the removed turn cap leaves no trace in the editor or the builtin document", () => {
+  // ADR 0253 removed the delegate turn limit: neither source may name it.
   assert.doesNotMatch(presetSource, /maxTurns/);
   assert.doesNotMatch(editorSource, /maxTurns/);
 });

@@ -2103,7 +2103,7 @@ does not ship the builtin list.
 
 Electron's `subagent/list` IPC channel exposes the same global-only list to
 Settings > Agent > Subagents. `subagent/catalog` returns the effective Task
-catalog — enabled user documents merged with the five shipped builtins, minus the
+catalog — enabled user documents merged with the one shipped builtin (`general`), minus the
 builtins the user switched off — together with `builtins`: every shipped
 definition that still wins its handle, each carrying `enabled`, so the page can
 render a switched-off default as a row with its own switch. The runtime catalog

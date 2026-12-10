@@ -1508,7 +1508,7 @@ type McpOAuthLoginEvent = {
 host-core 不携带内置清单。
 
 Electron 的 `subagent/list` IPC 通道向设置 > 智能体 > 子代理暴露同一份全局
-列表。`subagent/catalog` 返回当前 `Task` 目录（已启用的用户文档与五个内置定义
+列表。`subagent/catalog` 返回当前 `Task` 目录（已启用的用户文档与唯一内置定义 `general`
 合并后，再减去被用户关闭的内置项），并额外返回 `builtins`：每个仍然赢得自己句柄的
 内置定义，各自带 `enabled`，供设置页把关闭的默认项渲染成带自己开关的行。运行时
 目录使用同一套来源并应用同样的排除；不会扫描 `.pi/agents` 或任何项目能力目录。

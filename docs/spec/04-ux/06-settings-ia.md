@@ -764,15 +764,14 @@ ownership:
    control (Global / Project) with live counts: the project picker only
    appears in Project mode, because Global management is workspace-independent
    and never queries with a project path.
-  The panel still uses two in-panel groups: **Built-in** (the five shipped
-  definitions `explorer`, `code-reviewer`, `test-runner`, `fixer`, and
-  `ui-designer`) and **Global** (`~/.agents/subagents`, user-owned). An enabled
+  The panel still uses two in-panel groups: **Built-in** (the one shipped
+  definition `general`) and **Global** (`~/.agents/subagents`, user-owned). An enabled
   user document of the same name shadows that builtin in the Task catalog, so
   the Built-in row is omitted while the user row remains. A disabled user
   document of the same name leaves the builtin in the catalog (and on the
   Built-in list) because Task uses the shipped definition again. Built-in rows
   carry a source badge, **Copy as mine** (opens the create sheet pre-filled from
-  that definition, with the matching template chip selected), and the same
+  that definition), and the same
   enablement switch a user row has (D202 activation, ADR 0270): turning one off
  - The level filter narrows which groups the panel renders; it never hides the
    toolbar or moves the actions. New capabilities are created at the level the
@@ -901,17 +900,18 @@ ownership:
   visually distinct from the track.
 
 - Subagents open one **New subagent / Edit subagent** sheet that
-  pre-fills the same fields the runtime's `BUILTIN_SUBAGENT_DOCUMENTS` ship
-  with. Above the name field the sheet shows a "Start from template" row of
-  compact name chips (Explorer, Code reviewer, Test runner, Fixer, UI
-  designer, plus a blank option). Chips show the localized name only; the
-  selected chip's one-line caption sits once under the row. Hyphenated preset
-  ids (`code-reviewer`, `test-runner`, `ui-designer`) resolve through an
-  explicit catalog map (`presetReviewerName` / `presetTestRunnerName` /
-  `presetUiDesignerName`) — they must not be
-  turned into keys by capitalizing the first letter. Picking a chip
-  replaces the draft's description, tools and body wholesale and
-  clears inherit-parent-tools. The tool grant row includes an inherit checkbox
+  pre-fills the same fields the runtime's `BUILTIN_SUBAGENT_DOCUMENT` ships
+  with. Above the name field the create sheet shows a "Start from template"
+  row with two chips — blank start and the one general template; there are
+  no role template chips. Picking the blank chip resets the draft's name,
+  description, tools and body to the blank template. Picking the general
+  chip fills those fields from the shipped `general` definition parsed in
+  `@pi-desktop/shared` (`tools: inherit`, no model/thinking pin), the same
+  fields Copy as mine pre-fills. The description field of every subagent is
+  a neutral identity summary (labelled Description / 简介), not dispatch
+  guidance; the general template's is the one-line statement that it is a
+  general-purpose subagent. The builtin's display name resolves through the
+  explicit `builtinSubagentNameKey` map (`presetGeneralName` for `general`). The tool grant row includes an inherit checkbox
   (`tools: inherit`) plus the seven assignable tools; inherit-only drafts may
   leave the assignable boxes empty. Saving must keep the inherit token.
   The chip uses the same accent-tint pill as the tool grant row. Create

@@ -5623,3 +5623,20 @@ afterTokens, measurement: "estimate"}`，两个数值取自运行时自身的上
   以及 E2E-REBUILD-task-flow-user-path（本次修订在基线 `2f6b5c1297` 上的运行记录为 PASS：
   `scripts/e2e-taskflow-rebuild.mjs` 与 `scripts/e2e-taskflow-undo.mjs` 均通过；两个脚本都不含
   图片载荷，因此前缀图片规则改由聚焦的运行时测试套件作为证据）。
+
+## 2026-12-10 — 一个通用内置子代理（D679）
+
+- 五个角色化内置子代理预设（`explorer`、`code-reviewer`、`test-runner`、`fixer`、
+  `ui-designer`）不再作为随附定义与编辑器模板存在。目录只保留一个通用内置
+  `general`，在 `@pi-desktop/shared` 中只定义一次为 `BUILTIN_SUBAGENT_DOCUMENT`；
+  agent runtime 与设置页兜底解析同一文档，不存在兜底镜像清单。
+- `general` 声明 `tools: inherit`，不固定 `model`、`fallbackModels` 或
+  `thinkingLevel`：继承父会话的实时工具目录（减去拒绝清单）、模型与思考强度。
+  它在设置页照常以内置行显示（启停开关、「复制为我的定义」）；新建表单提供空白开始与由同一共享文档解析生成的通用模板两张 chip。
+- 运行时 `Task` 目录行与指引由定义驱动，不再推荐已移除的角色名。
+- 兼容性：转录仍按持久化的智能体名显示，因此旧内置名下的历史照常显示。按已移除内置名
+  resume 不兼容——目录中已无此项，调用返回未知智能体工具错误。不迁移数据；
+  需要旧行为的用户可把 `general` 复制为自己的定义，或按旧名自写文档。
+- 证据：`03-runtime/02-agent-runtime.md` §5f、`03-runtime/01-ipc-protocol.md` §12c、
+  `04-ux/06-settings-ia.md`、`06-delivery/04-e2e-test-plan.md`
+  （E2E-SUBAGENT-inherit-parent-tools、E2E-142、E2E-199、E2E-SUBAGENT-settings-lists-builtin-defaults）。

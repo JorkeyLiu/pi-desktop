@@ -33,9 +33,9 @@ export type SubagentModelPin = {
 };
 
 export type SubagentDefinition = {
-  /** Delegate id used as the `Task` argument, e.g. "code-reviewer". */
+  /** Delegate id used as the `Task` argument, e.g. "general". */
   name: string;
-  /** One line telling the parent model when to delegate to this agent. */
+  /** One-line identity summary of the delegate, shown in Settings and the Task catalog. */
   description: string;
   /** Tools the delegate may call; read-only by default. */
   tools: string[];

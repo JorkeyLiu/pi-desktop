@@ -122,11 +122,7 @@ export const SUBAGENT_VIEW_KEYS = [
   "extensions.subagents.reveal",
   "extensions.subagents.copy",
   "extensions.subagents.sourceBuiltin",
-  "extensions.subagents.presetExplorerName",
-  "extensions.subagents.presetReviewerName",
-  "extensions.subagents.presetTestRunnerName",
-  "extensions.subagents.presetFixerName",
-  "extensions.subagents.presetUiDesignerName",
+  "extensions.subagents.presetGeneralName",
   "extensions.subagents.tools",
 ] as const;
 

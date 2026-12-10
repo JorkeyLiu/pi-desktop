@@ -8453,3 +8453,30 @@ row content. The rest of this record stands.)*
   for the scope its message-flow runner executed, with error and
   partial-answer rendering, the image `@path` rule, and the RACP mode argument
   resting on the focused runtime and host contract suites.
+
+## 2026-12-10 — One generic builtin subagent (D679)
+
+- The five role-based builtin subagent presets (`explorer`, `code-reviewer`,
+  `test-runner`, `fixer`, `ui-designer`) are removed as shipped definitions
+  and as editor templates. The catalog ships one general-purpose builtin,
+  `general`, defined once in `@pi-desktop/shared` as
+  `BUILTIN_SUBAGENT_DOCUMENT`; the agent runtime and the Settings fallback
+  parse that same document, so there is no fallback mirror list.
+- `general` declares `tools: inherit` and pins no `model`, `fallbackModels`,
+  or `thinkingLevel`: it inherits the parent session's live tool catalog
+  (minus the deny list), model, and thinking level. It is shown in Settings
+  like any builtin row (enablement switch and Copy as mine); the create sheet
+  offers blank start plus this same definition as its one general template,
+  parsed from the shared document rather than re-typed.
+- The runtime `Task` catalog line and guidance are definition-driven and no
+  longer recommend the removed role names.
+- Compatibility: transcripts keep rendering persisted agent names, so history
+  written under a removed builtin name still displays. Resuming a chain by a
+  removed builtin name is incompatible — the catalog no longer contains it and
+  the call returns an unknown-agent tool error. No data migration; a user who
+  wants the old behavior copies `general` as their own definition or writes
+  their own document under the old name.
+- Evidence: `03-runtime/02-agent-runtime.md` §5f,
+  `03-runtime/01-ipc-protocol.md` §12c, `04-ux/06-settings-ia.md`,
+  `06-delivery/04-e2e-test-plan.md` (E2E-SUBAGENT-inherit-parent-tools,
+  E2E-142, E2E-199, E2E-SUBAGENT-settings-lists-builtin-defaults).
