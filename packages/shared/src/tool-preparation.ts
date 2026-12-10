@@ -94,7 +94,7 @@ export function toolPreparationMatches(
  * on the same row.
  */
 export function preparingToolMessage(
-  envelope: Pick<AgentEventEnvelope, "ts" | "parentToolCallId" | "nestedParentToolCallId" | "agentName">,
+  envelope: Pick<AgentEventEnvelope, "ts" | "announceOrder" | "parentToolCallId" | "nestedParentToolCallId" | "agentName">,
   event: ToolPrepareEvent,
 ): UiMessage {
   return {
@@ -105,6 +105,9 @@ export function preparingToolMessage(
     toolCallId: event.toolCallId,
     toolName: event.toolName,
     toolStatus: "preparing",
+    ...(typeof envelope.announceOrder === "number" && envelope.announceOrder > 0
+      ? { announceOrder: envelope.announceOrder }
+      : {}),
     status: "streaming",
     ...(event.taskTitle ? { toolArgs: { description: event.taskTitle } } : {}),
     ...(event.ready ? { toolArgsComplete: true } : {}),

@@ -38,6 +38,7 @@ import type { StoreAccess } from "../slices/types";
  */
 
 export type SubagentHistoryReadOptions = {
+  announceOrder?: boolean;
   historyScope: SessionHistoryScope;
   messageBefore?: number;
   messageAround?: string;
@@ -230,6 +231,7 @@ export function createSubagentHistoryRuntime(
 
   function pageOptions(entry: SubagentHistoryEntry): SubagentHistoryReadOptions {
     return {
+      announceOrder: true,
       historyScope: subagentHistoryScope(entry),
       messageLimit: SUBAGENT_HISTORY_PAGE_SIZE,
       contentLimit: SUBAGENT_HISTORY_CONTENT_LIMIT,

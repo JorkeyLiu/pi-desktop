@@ -17,6 +17,7 @@ fn message(id: &str, text: &str) -> MessageRecord {
         blocks: json!([{ "type": "text", "text": text }]),
         meta: None,
         created_at: CREATED_AT.into(),
+        announce_order: None,
     }
 }
 
@@ -40,6 +41,7 @@ fn task_message(status: &str, result: &str) -> MessageRecord {
         }]),
         meta: None,
         created_at: CREATED_AT.into(),
+        announce_order: None,
     }
 }
 
@@ -420,6 +422,7 @@ fn an_older_layout_cache_version_is_ignored_and_rebuilt() {
             blocks: json!([{ "type": "text", "text": "child" }]),
             meta: Some(json!({ "parentToolCallId": "task-150" })),
             created_at: CREATED_AT.into(),
+            announce_order: None,
         },
     ];
     seed_cache(dir.path(), &messages);
@@ -599,4 +602,31 @@ fn older_window_does_not_carry_the_checkpoint_filed_after_the_tail() {
             .collect::<Vec<_>>(),
         ["mid", "compact-tail"]
     );
+}
+
+#[test]
+fn layout_probe_reads_only_the_top_level_announce_order() {
+    let dir = tempdir().unwrap();
+    let path = transcript_path(dir.path(), "layout-regression").unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let line = json!({
+        "type": "message",
+        "id": "nested-stamp",
+        "role": "tool",
+        "blocks": [{
+            "type": "text",
+            "text": "quoted announceOrder\":77 must not count"
+        }],
+        "createdAt": CREATED_AT,
+        "announceOrder": 2,
+        "meta": { "result": { "meta": { "announceOrder": 99 } } }
+    });
+    fs::write(&path, format!("{{\"type\":\"session\"}}\n{line}\n")).unwrap();
+
+    let layout =
+        refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
+    assert_eq!(layout.message_count(), 1);
+    assert_eq!(layout.announce_order(0), 2);
+    assert_eq!(layout.max_announce(), 2);
+    assert_eq!(layout.canonical_ranks(), vec![0]);
 }

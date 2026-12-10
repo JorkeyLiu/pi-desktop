@@ -201,6 +201,13 @@ per message; `seq` is implied by line order:
 {"type":"compaction","id":"cp1","summary":"…","firstKeptMessageId":"m2","throughMessageId":"m3","tokensBefore":917000,"retainedTail":[…],"providerId":"…","modelId":"…","createdAt":"…"}
 ```
 
+A message line may carry an optional positive integer `announceOrder` (ADR
+0348): the first-announcement coordinate of that row, assigned once by Electron
+main and reused by every later event derived from it. Host transcript rewrites
+and forks preserve an existing stamp; a writer that predates the field leaves
+it absent and the host never invents one. It is ordering metadata, not model
+content, and needs no SQLite schema change, transcript version bump, or
+migration. Older app versions ignore the field.
 Internal system-state rows use role `system`, empty visible content, and optional
 `meta.modelSystem = { version: 1, messageJson, beforeMessageId?, afterMessageId? }`.
 `messageJson` is validated JSON text of a Pi system message with sections and tool

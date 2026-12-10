@@ -36,6 +36,7 @@ fn task_record(
         }]),
         meta: Some(json!({ "status": "success" })),
         created_at: CREATED_AT.into(),
+        announce_order: None,
     }
 }
 
@@ -378,6 +379,7 @@ fn user_record(id: &str, text: &str) -> MessageRecord {
         blocks: json!([{ "type": "text", "text": text }]),
         meta: None,
         created_at: CREATED_AT.into(),
+        announce_order: None,
     }
 }
 

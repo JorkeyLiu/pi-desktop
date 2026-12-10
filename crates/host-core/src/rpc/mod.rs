@@ -2904,6 +2904,17 @@ async fn handle_request(
             )?;
             Ok(json!({ "session": session }))
         }
+        "session.announceSeed" => {
+            let id = params
+                .get("id")
+                .and_then(|value| value.as_str())
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| rpc_err(1002, "id required", "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            let seed = sessions::announce_seed(&st.db, id)
+                .map_err(|error| rpc_err(1000, error.to_string(), "INTERNAL"))?;
+            Ok(json!({ "seed": seed }))
+        }
         "session.get" => {
             let id = params
                 .get("id")
@@ -2978,12 +2989,17 @@ async fn handle_request(
                     "INVALID_PARAMS",
                 ));
             }
+            let announce_order = params
+                .get("announceOrder")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let st = state.lock().await;
             let read_options = sessions::SessionReadOptions {
                 message_around,
                 message_before,
                 message_limit,
                 content_limit,
+                announce_order,
             };
             let session = match history_scope {
                 Some(scope) => sessions::get_session_scoped(&st.db, id, read_options, scope),
@@ -11304,6 +11320,90 @@ mod update_settings_tests {
                 .expect_err("a non-positive bound must be rejected");
             assert_eq!(error.code, 1002);
         }
+    }
+    #[tokio::test]
+    async fn announce_order_rpc_round_trips() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let state = Arc::new(Mutex::new(app_state));
+        let tx = mpsc::unbounded_channel().0;
+
+        let created = handle_request(state.clone(), "session.create", json!({}), tx.clone())
+            .await
+            .unwrap();
+        let id = created["session"]["id"].as_str().unwrap();
+        let (session, data_dir) = {
+            let guard = state.lock().await;
+            let session = sessions::session_summary(&guard.db, id).unwrap().unwrap();
+            (session, guard.db.data_dir().to_path_buf())
+        };
+        let mut messages = Vec::new();
+        for (name, order) in [("root", 1), ("slow", 3), ("fast", 2)] {
+            let value = json!({
+                "id": name,
+                "role": "user",
+                "content": name,
+                "createdAt": "2026-10-11T00:00:00.000Z",
+                "announceOrder": order,
+            });
+            let ui: sessions::UiMessage = serde_json::from_value(value).unwrap();
+            messages.push(sessions::ui_to_record(&ui).0);
+        }
+        crate::transcripts::write_transcript_with_compactions(
+            &data_dir,
+            id,
+            &session.created_at,
+            &messages,
+            &[],
+        )
+        .unwrap();
+
+        let seed = handle_request(
+            state.clone(),
+            "session.announceSeed",
+            json!({ "id": id }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seed, json!({ "seed": 4 }));
+
+        let canonical = handle_request(
+            state.clone(),
+            "session.get",
+            json!({
+                "id": id,
+                "historyScope": { "kind": "main" },
+                "messageLimit": 2,
+                "announceOrder": true,
+            }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(canonical["session"]["order"], json!("announce"));
+        let ids: Vec<&str> = canonical["session"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["fast", "slow"]);
+
+        let physical = handle_request(
+            state.clone(),
+            "session.get",
+            json!({
+                "id": id,
+                "historyScope": { "kind": "main" },
+                "messageLimit": 2,
+            }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(physical["session"].get("order").is_none());
     }
 }
 

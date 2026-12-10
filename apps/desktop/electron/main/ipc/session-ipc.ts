@@ -32,6 +32,7 @@ import { searchSessionsAcrossSources } from "../services/session-search";
 import type { IpcRegistrar } from "./types";
 import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts.js";
 import { historyScopeForwarding } from "./history-scope-forward";
+import { announcementAllocator } from "../runtime/announcement-order";
 
 type RuntimeSession = {
   id?: string;
@@ -145,6 +146,19 @@ export function registerSessionIpc({
     });
   };
 
+  const seedAnnouncementAllocator = async (sessionId: string): Promise<void> => {
+    if (!host || !sessionId) return;
+    try {
+      const result = await host.call<{ seed?: unknown }>("session.announceSeed", { id: sessionId });
+      const seed = result?.seed;
+      if (typeof seed === "number" && Number.isSafeInteger(seed) && seed > 0) {
+        announcementAllocator.seed(sessionId, seed);
+      }
+    } catch {
+      // An older host has no seed RPC; the live allocator still starts at 1.
+    }
+  };
+
   handle(IPC.invoke.sessionSearch, async (input) => {
     if (!host) throw new Error("host unavailable");
     return searchSessionsAcrossSources(host, sidecar, input);
@@ -192,6 +206,7 @@ export function registerSessionIpc({
     );
     logger.app("session", "info", "session created", { sessionId: res.session?.id });
     if (!res.session) return res;
+    if (res.session.id) await seedAnnouncementAllocator(res.session.id);
     const { providers, defaults } = await capabilityPromise;
     return { ...res, session: enrichSession(res.session, providers, defaults) };
   });
@@ -296,6 +311,8 @@ export function registerSessionIpc({
             contentLimit?: number;
             /** Which rows a read may select; validated below per backend. */
             historyScope?: unknown;
+            /** Canonical presentation order; only meaningful with a scope. */
+            announceOrder?: unknown;
           },
     ) => {
       if (!host) throw new Error("host unavailable");
@@ -307,7 +324,11 @@ export function registerSessionIpc({
         // Native Pi answers the legacy physical transcript: it has no scoped
         // read, so the field is dropped here and the renderer keeps its legacy
         // behavior on the missing echo instead of filtering the answer.
-        const { historyScope: _nativeScope, ...nativeRequest } = request;
+        const {
+          historyScope: _nativeScope,
+          announceOrder: _nativeAnnounceOrder,
+          ...nativeRequest
+        } = request;
         return sidecar.call("native.session.get", { id, ...nativeRequest });
       }
       const historyScope = historyScopeForwarding(request.historyScope, "host");
@@ -356,6 +377,9 @@ export function registerSessionIpc({
             ? { contentLimit: request.contentLimit }
             : {}),
           ...historyScope,
+          ...(request.announceOrder === true && historyScope.historyScope
+            ? { announceOrder: true }
+            : {}),
         }),
         sessionCapabilityContext(),
       ]);
@@ -395,6 +419,7 @@ export function registerSessionIpc({
         errorCode: ErrorCodes.NOT_FOUND,
       });
     }
+    await seedAnnouncementAllocator(sessionId);
     return { ...result, session: enrichSession(result.session, providers, defaults) };
   });
   handle(IPC.invoke.sessionDelete, async (id: string) => {

@@ -374,6 +374,10 @@ pub struct UiMessage {
     /// Internal model-context state, preserved outside visible message text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_system: Option<Value>,
+    /// First-announcement coordinate (transcript `announceOrder`): durable,
+    /// write-once, per-session monotonic. Absent on legacy rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announce_order: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -429,6 +433,10 @@ pub struct SessionDetail {
     /// Empty for the legacy physical read and for the main scope.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub history_runs: Vec<HistoryRun>,
+    /// Applied ordering echo: `"announce"` when the read paged in canonical
+    /// announcement order. Omitted on the legacy physical path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
 }
 
 /// Where one context Task row's run begins in the physical transcript.
@@ -445,6 +453,13 @@ pub struct HistoryRun {
     /// A run with no selected child yet is an empty or live opening.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_child_index: Option<i64>,
+    /// Canonical rank of the Task row; set only on announcement-ordered
+    /// reads. Ranks are global canonical positions (see `SessionDetail.order`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_rank: Option<i64>,
+    /// Canonical rank of the first selected child row, when the run has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_child_rank: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -458,6 +473,11 @@ pub struct SessionReadOptions {
     /// Maximum characters per UI text/value field. This is a presentation cap;
     /// the full transcript remains available to the sidecar's uncapped read.
     pub content_limit: Option<usize>,
+    /// Page bounded reads in canonical announcement order. Cursors
+    /// (`message_before`, `message_around` centering, and the
+    /// `messageStart`/`messageEnd` echo) are then global canonical ranks.
+    /// Uncapped reads stay physical.
+    pub announce_order: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -665,6 +685,7 @@ pub(crate) fn ui_to_record(message: &UiMessage) -> (MessageRecord, Option<String
             blocks: Value::Array(blocks),
             meta,
             created_at: message.created_at.clone(),
+            announce_order: message.announce_order,
         },
         text,
     )
@@ -861,6 +882,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             agent_name,
             hosted_search: hosted_search.clone(),
             model_system: None,
+            announce_order: record.announce_order,
         }
     } else {
         let content = blocks
@@ -908,6 +930,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             agent_name,
             hosted_search,
             model_system,
+            announce_order: record.announce_order,
         }
     }
 }
@@ -1073,6 +1096,52 @@ pub(crate) fn dedupe_records(records: Vec<MessageRecord>) -> Vec<MessageRecord> 
         }
     }
     ordered
+}
+
+/// Dedupe a physically-read page first (keep-last content at the first
+/// physical slot — the existing rule), then order the survivors by global
+/// canonical rank. `records` arrive in physical order paired with
+/// `physical_asc`, the ascending physical indexes they were read from; the
+/// reader returns one record per requested index in offset order, so the two
+/// zip-aligned sequences stay in lockstep.
+fn dedupe_and_order_canonical(
+    ranks: &[usize],
+    records: Vec<MessageRecord>,
+    physical_asc: &[usize],
+) -> Vec<MessageRecord> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut kept: Vec<usize> = Vec::with_capacity(records.len());
+    for (record, &physical) in records.iter().zip(physical_asc.iter()) {
+        if seen.insert(record.id.clone()) {
+            kept.push(physical);
+        }
+    }
+    let mut paired: Vec<(usize, MessageRecord)> =
+        kept.into_iter().zip(dedupe_records(records)).collect();
+    paired.sort_by_key(|(physical, _)| (ranks[*physical], *physical));
+    paired.into_iter().map(|(_, record)| record).collect()
+}
+
+/// Compaction offsets for a canonical page: the divider in force at the
+/// page's earliest physical row plus every divider inside its physical span
+/// (closed at the page's last physical row). Source-carrying checkpoints are
+/// re-resolved against the whole chain by `bounded_window_compactions`, so a
+/// divider filed after the span still surfaces on the page its boundary row
+/// belongs to.
+fn canonical_compaction_offsets(
+    layout: &transcripts::TranscriptLayout,
+    page_physical_asc: &[usize],
+) -> Vec<u64> {
+    let Some(&first) = page_physical_asc.first() else {
+        return Vec::new();
+    };
+    let Some(window_start) = layout.message_offsets.get(first).copied() else {
+        return Vec::new();
+    };
+    let window_last_row = page_physical_asc
+        .last()
+        .and_then(|&last| layout.message_offsets.get(last).copied());
+    transcripts::window_compaction_offsets(layout, window_start, window_last_row)
 }
 
 pub(crate) fn record_index_text(record: &MessageRecord) -> Option<String> {
@@ -1854,6 +1923,7 @@ pub fn get_session_with_options(
         history_scope: None,
         history_context: Vec::new(),
         history_runs: Vec::new(),
+        order: None,
     }))
 }
 
@@ -1892,6 +1962,7 @@ struct ScopedReadParts {
     has_more_after: Option<bool>,
     navigation_call: Option<String>,
     canonical: transcripts::scope::HistoryScope,
+    order: Option<String>,
 }
 
 /// The compaction divider in force at the page plus every divider inside it.
@@ -1931,7 +2002,7 @@ fn scoped_read_parts(
     options: &SessionReadOptions,
     scope: &transcripts::scope::HistoryScope,
 ) -> Result<Option<ScopedReadParts>> {
-    use transcripts::scope::{self, HistoryScope};
+    use transcripts::scope::{self, HistoryScope, ScopedPage};
 
     let selection = scope::select(layout, scope);
 
@@ -1942,8 +2013,41 @@ fn scoped_read_parts(
     if matches!(scope, HistoryScope::Delegation { .. }) && selection.context.is_empty() {
         return Ok(None);
     }
+    let limit = options
+        .message_limit
+        .filter(|limit| *limit > 0)
+        .map(|limit| limit.min(1_000) as usize);
+    // Canonical ordering is opt-in for bounded scoped reads only. A session
+    // with no stored coordinates stays physical even when the caller asks, so
+    // legacy rows keep their existing cursors and wire shape.
+    let canonical = options.announce_order && limit.is_some() && layout.max_announce() > 0;
+    let ranks = if canonical {
+        layout.canonical_ranks()
+    } else {
+        Vec::new()
+    };
+
+    // A run opens at its earliest announced child, which need not be the
+    // earliest physically appended child once rows are stamped by separate
+    // event frames. Keep the physical map intact for the legacy fields and
+    // derive a rank map only for canonical reads.
+    let mut first_child_ranks: HashMap<String, usize> = HashMap::new();
+    if canonical {
+        for &index in &selection.selected {
+            if let Some(parent) = layout.parent_call_id(index) {
+                let slot = first_child_ranks
+                    .entry(parent.to_owned())
+                    .or_insert(usize::MAX);
+                if ranks[index] < *slot {
+                    *slot = ranks[index];
+                }
+            }
+        }
+        first_child_ranks.retain(|_, rank| *rank != usize::MAX);
+    }
+
     let mut navigation_call = None;
-    let mut around = None;
+    let mut around_physical = None;
     if let Some(target_id) = options.message_around.as_deref() {
         let Some(position) =
             transcripts::find_message_position(db.data_dir(), id, layout, target_id)?
@@ -1953,7 +2057,7 @@ fn scoped_read_parts(
             return Ok(None);
         };
         navigation_call = layout.parent_call_id(position).map(str::to_owned);
-        around = Some(match scope {
+        around_physical = Some(match scope {
             HistoryScope::Main => {
                 let Some(root) = scope::owning_top_level(layout, position) else {
                     return Ok(None);
@@ -1963,69 +2067,75 @@ fn scoped_read_parts(
             HistoryScope::Delegation { .. } => position,
         });
     }
-    let limit = options
-        .message_limit
-        .filter(|limit| *limit > 0)
-        .map(|limit| limit.min(1_000) as usize);
-    let page = limit.map(|limit| {
-        scope::page(
-            &selection.selected,
-            options.message_before,
-            Some(limit),
-            around,
-        )
-    });
-    let (message_start, message_end, has_more_before, has_more_after, selected) = match &page {
+    let around_rank = canonical
+        .then(|| around_physical.map(|index| ranks[index]))
+        .flatten();
+
+    // The rank-space page is selected from sorted canonical ranks, then mapped
+    // back to physical rows for the file read. Cursor echoes stay in the
+    // space named by `order`, so a following page can continue without a skip.
+    let (page, selected_physical): (Option<ScopedPage>, Vec<usize>) = if canonical {
+        let limit = limit.expect("canonical reads are bounded");
+        let mut rank_to_physical = vec![usize::MAX; layout.message_count() + 1];
+        let mut selected_ranks: Vec<usize> = selection
+            .selected
+            .iter()
+            .map(|&physical| {
+                let rank = ranks[physical];
+                rank_to_physical[rank] = physical;
+                rank
+            })
+            .collect();
+        selected_ranks.sort_unstable();
+        let page = scope::page_ranked(&selected_ranks, options.message_before, limit, around_rank);
+        let selected = selected_ranks[page.from..page.to]
+            .iter()
+            .map(|&rank| rank_to_physical[rank])
+            .collect();
+        (Some(page), selected)
+    } else {
+        match limit.map(|limit| {
+            scope::page(
+                &selection.selected,
+                options.message_before,
+                Some(limit),
+                around_physical,
+            )
+        }) {
+            Some(page) => {
+                let selected = selection.selected[page.from..page.to].to_vec();
+                (Some(page), selected)
+            }
+            None => (None, selection.selected.clone()),
+        }
+    };
+    let (message_start, message_end, has_more_before, has_more_after) = match &page {
         Some(page) => (
             Some(page.start as i64),
             Some(page.end as i64),
             Some(page.has_more_before),
             Some(page.has_more_after),
-            selection.selected[page.from..page.to].to_vec(),
         ),
-        None => (None, None, None, None, selection.selected.clone()),
+        None => (None, None, None, None),
     };
     let compaction_offsets = match &page {
+        Some(_) if canonical => canonical_compaction_offsets(layout, &selected_physical),
         Some(page) => compaction_window_offsets(layout, &selection.selected, page),
         None => layout.compaction_offsets.clone(),
     };
+
+    // Rows are read in physical order (the reader's contract); canonical
+    // presentation order is applied after the keep-last dedupe.
+    let mut read_indices = selected_physical.clone();
+    read_indices.sort_unstable();
     let mut read = transcripts::read_transcript_indices_with_layout(
         db.data_dir(),
         id,
         layout,
-        &selected,
+        &read_indices,
         &compaction_offsets,
     )?;
     transcripts::snapshots::overlay(db.data_dir(), id, &mut read.messages)?;
-    let mut context = if selection.context.is_empty() {
-        Vec::new()
-    } else {
-        transcripts::read_transcript_indices_with_layout(
-            db.data_dir(),
-            id,
-            layout,
-            &selection.context,
-            &[],
-        )?
-        .messages
-    };
-    transcripts::snapshots::overlay(db.data_dir(), id, &mut context)?;
-    // The context records are read one-for-one from `selection.context`, so
-    // they pair with the aligned call ids the selection recorded.
-    let runs = context
-        .iter()
-        .zip(selection.context.iter())
-        .zip(selection.context_calls.iter())
-        .map(|((record, index), call_id)| HistoryRun {
-            call_id: call_id.clone(),
-            task_message_id: record.id.clone(),
-            task_index: *index as i64,
-            first_child_index: selection
-                .first_child
-                .get(call_id)
-                .map(|first| *first as i64),
-        })
-        .collect();
     let compactions = match &page {
         Some(_) => bounded_window_compactions(
             db,
@@ -2038,8 +2148,57 @@ fn scoped_read_parts(
         // projection an unbounded read takes.
         None => projected_window_compactions(db, id, &read.compactions)?,
     };
+    let records = if canonical {
+        dedupe_and_order_canonical(&ranks, read.messages, &read_indices)
+    } else {
+        dedupe_records(read.messages)
+    };
+
+    let mut context_indices = selection.context.clone();
+    let mut context_calls = selection.context_calls.clone();
+    if canonical {
+        let mut paired: Vec<(usize, usize, String)> = context_indices
+            .into_iter()
+            .zip(context_calls)
+            .map(|(index, call)| (ranks[index], index, call))
+            .collect();
+        paired.sort_unstable_by_key(|(rank, physical, _)| (*rank, *physical));
+        (context_indices, context_calls) = paired
+            .into_iter()
+            .map(|(_, physical, call)| (physical, call))
+            .unzip();
+    }
+    let mut context = if context_indices.is_empty() {
+        Vec::new()
+    } else {
+        transcripts::read_transcript_indices_with_layout(
+            db.data_dir(),
+            id,
+            layout,
+            &context_indices,
+            &[],
+        )?
+        .messages
+    };
+    transcripts::snapshots::overlay(db.data_dir(), id, &mut context)?;
+    let runs = context
+        .iter()
+        .zip(context_indices.iter())
+        .zip(context_calls.iter())
+        .map(|((record, index), call_id)| HistoryRun {
+            call_id: call_id.clone(),
+            task_message_id: record.id.clone(),
+            task_index: *index as i64,
+            first_child_index: selection
+                .first_child
+                .get(call_id)
+                .map(|first| *first as i64),
+            task_rank: canonical.then(|| ranks[*index] as i64),
+            first_child_rank: first_child_ranks.get(call_id).map(|rank| *rank as i64),
+        })
+        .collect();
     Ok(Some(ScopedReadParts {
-        records: dedupe_records(read.messages),
+        records,
         context,
         runs,
         compactions,
@@ -2049,7 +2208,19 @@ fn scoped_read_parts(
         has_more_after,
         navigation_call,
         canonical: selection.canonical.clone().unwrap_or_else(|| scope.clone()),
+        order: canonical.then(|| "announce".to_owned()),
     }))
+}
+
+/// Next announcement coordinate for a session, used by a fresh renderer or
+/// agent process to seed its allocator after a restart. The host's append
+/// fallback is the authority for writers that never stamp a coordinate.
+pub fn announce_seed(db: &Database, session_id: &str) -> Result<i64> {
+    if session_summary(db, session_id)?.is_none() {
+        return Err(anyhow!("session not found"));
+    }
+    let layout = transcripts::layout::session_layout(db.data_dir(), session_id)?;
+    Ok(layout.max_announce().max(0) + 1)
 }
 
 /// Load a session through a renderer history scope. The legacy
@@ -2121,6 +2292,7 @@ pub fn get_session_scoped(
         history_scope: Some(parts.canonical),
         history_context,
         history_runs: parts.runs,
+        order: parts.order,
     }))
 }
 
@@ -2382,9 +2554,9 @@ pub fn fork_session_through_with_window(
         history_scope: None,
         history_context: Vec::new(),
         history_runs: Vec::new(),
+        order: None,
     })))
 }
-
 /// Backwards-compatible configurator.  Omitting the thinking level preserves
 /// the current persisted value.
 #[allow(dead_code)]
@@ -3019,6 +3191,21 @@ fn append_record(
     text: Option<&str>,
     turn_id: Option<&str>,
 ) -> Result<()> {
+    // Host fallback for the announcement coordinate: a writer that did not
+    // stamp one (a legacy renderer) receives the next coordinate after the
+    // stored maximum, so file-append order alone can never move a row behind
+    // a row announced earlier. The transcript write below stays the source
+    // of truth.
+    let fallback_storage;
+    let record = if record.announce_order.is_none() {
+        let layout = transcripts::layout::session_layout(db.data_dir(), session_id)?;
+        let mut owned = record.clone();
+        owned.announce_order = Some(layout.max_announce().max(0) + 1);
+        fallback_storage = owned;
+        &fallback_storage
+    } else {
+        record
+    };
     // File first: the transcript is the source of truth. A crash before the
     // index commit costs one derived row (self-healed by the next rewrite),
     // never message content.
@@ -5196,6 +5383,8 @@ mod history_scope_tests;
 mod update_performance_tests;
 
 #[cfg(test)]
+mod announcement_order_tests;
+#[cfg(test)]
 mod fork_tests;
 
 #[cfg(test)]
@@ -5247,6 +5436,7 @@ mod tests {
             hosted_search: None,
             model_system: None,
             session_message: None,
+            announce_order: None,
         }
     }
 
@@ -6801,6 +6991,7 @@ mod tests {
             hosted_search: None,
             model_system: None,
             session_message: None,
+            announce_order: None,
         };
         append_message(&db, &session.id, &tool, None).unwrap();
         // Host recovery may replay the Electron persistence outbox; a message
@@ -7287,6 +7478,7 @@ mod tests {
                     message_before: before,
                     message_limit: Some(2),
                     content_limit: None,
+                    announce_order: false,
                 },
             )
             .unwrap()
@@ -7320,6 +7512,7 @@ mod tests {
                 message_before: None,
                 message_limit: Some(2),
                 content_limit: None,
+                announce_order: false,
             },
         )
         .unwrap()
@@ -7376,6 +7569,7 @@ mod tests {
                 message_before: None,
                 message_limit: Some(2),
                 content_limit: None,
+                announce_order: false,
             },
         )
         .unwrap()
@@ -7399,6 +7593,7 @@ mod tests {
                     message_before: Some(start),
                     message_limit: Some(2),
                     content_limit: None,
+                    announce_order: false,
                 },
             )
             .unwrap()
@@ -7448,6 +7643,7 @@ mod tests {
                 message_before: None,
                 message_limit: Some(4),
                 content_limit: None,
+                announce_order: false,
             },
         )
         .unwrap()
@@ -7510,6 +7706,7 @@ mod tests {
                 message_before: None,
                 message_limit: Some(1),
                 content_limit: Some(128),
+                announce_order: false,
             },
         )
         .unwrap()
@@ -7646,6 +7843,7 @@ mod tests {
             hosted_search: None,
             model_system: None,
             session_message: None,
+            announce_order: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
 
@@ -7918,6 +8116,7 @@ mod tests {
                 ]
             })),
             session_message: None,
+            announce_order: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
 
@@ -10577,6 +10776,7 @@ mod tests {
             }]),
             meta: None,
             created_at: "2026-10-18T00:00:00.000Z".into(),
+            announce_order: None,
         };
 
         let message = record_to_ui_for_display(record, 64 * 1024);

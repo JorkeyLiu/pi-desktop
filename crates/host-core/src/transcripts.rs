@@ -60,6 +60,11 @@ pub struct MessageRecord {
     pub meta: Option<Value>,
     /// RFC3339; storage keeps the wire spelling so files stay human-readable.
     pub created_at: String,
+    /// First-announcement coordinate: durable, write-once, per-session
+    /// monotonic. Absent on pre-feature rows; canonical host reads fall
+    /// back to the physical position for those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announce_order: Option<i64>,
 }
 
 /// Durable model-context checkpoint. The visible message transcript remains
@@ -1350,7 +1355,23 @@ fn swap_into_place(tmp: &Path, path: &Path) -> Result<()> {
 /// 21 MB, measured against the always-rewrite splice on the same fixture.
 pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord) -> Result<bool> {
     let path = transcript_path(data_dir, session_id)?;
-    let replacement = tagged("message", record)?;
+    // First-announcement coordinates are write-once: a stored positive value
+    // wins over the incoming record even when that record carries a different
+    // positive value (a stale replay). A copy without a coordinate inherits the
+    // stored one; the clone is paid only when the incoming value must change.
+    let last_line = read_last_line(&path)?;
+    let stored_coord = last_line
+        .as_deref()
+        .and_then(|line| line_announce_order(line, &record.id));
+    let inherited = stored_coord
+        .filter(|coord| record.announce_order != Some(*coord))
+        .map(|coord| {
+            let mut candidate = record.clone();
+            candidate.announce_order = Some(coord);
+            candidate
+        });
+    let effective = inherited.as_ref().unwrap_or(record);
+    let replacement = tagged("message", effective)?;
     // Fast path. A message is decided by the *last* occurrence of its id, so
     // when that occurrence is already the file's last line, appending the
     // replacement is indistinguishable from replacing it in place: same id, same
@@ -1358,8 +1379,8 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
     // whole-file rewrite below, which measured 4.5 ms at 1.3 MB and 27 ms at
     // 21 MB — about 1.3 s at 1 GB by the same arithmetic — and that rewrite, not
     // the device, is what bounds a reply in a session holding hundreds of MB.
-    if let Some(last) = read_last_line(&path)? {
-        if last != replacement && line_carries(&last, &record.id) {
+    if let Some(last) = last_line.as_ref() {
+        if last.as_str() != replacement.as_str() && line_carries(last, &record.id) {
             append_line(&path, None, replacement)?;
             // This row is the caller's explicit content for its Task call, so
             // any accepted overlay for the same call is now stale.
@@ -1380,19 +1401,39 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
         let mut writer = BufWriter::new(file);
         for line in raw.lines() {
             let trimmed = line.trim();
+            let mut stored_coord: Option<i64> = None;
             let is_target = !trimmed.is_empty()
                 && serde_json::from_str::<Value>(trimmed).is_ok_and(|value| {
-                    value.get("type").and_then(Value::as_str) == Some("message")
-                        && value.get("id").and_then(Value::as_str) == Some(record.id.as_str())
+                    let hit = value.get("type").and_then(Value::as_str) == Some("message")
+                        && value.get("id").and_then(Value::as_str) == Some(record.id.as_str());
+                    if hit {
+                        stored_coord = value
+                            .get("announceOrder")
+                            .and_then(Value::as_i64)
+                            .filter(|coord| *coord > 0);
+                    }
+                    hit
                 });
             if is_target {
                 carries_target = true;
-            }
-            if is_target && line != replacement {
-                // A retried append can leave the same id on two lines; keep-last
-                // dedupe means every copy has to carry the new metadata.
-                writer.write_all(replacement.as_bytes())?;
-                rewrote = true;
+                // Every copy of a retried id carries the stored coordinate,
+                // not whichever value that copy happened to be written with.
+                let line_replacement: String = match stored_coord {
+                    Some(coord) if effective.announce_order != Some(coord) => {
+                        let mut merged = record.clone();
+                        merged.announce_order = Some(coord);
+                        tagged("message", &merged)?
+                    }
+                    _ => replacement.clone(),
+                };
+                if line != line_replacement {
+                    // A retried append can leave the same id on two lines; keep-last
+                    // dedupe means every copy has to carry the new metadata.
+                    writer.write_all(line_replacement.as_bytes())?;
+                    rewrote = true;
+                } else {
+                    writer.write_all(line.as_bytes())?;
+                }
             } else {
                 writer.write_all(line.as_bytes())?;
             }
@@ -1414,6 +1455,22 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
     // for its Task call, so its accepted overlay is discarded.
     snapshots::forget(data_dir, session_id, record)?;
     Ok(true)
+}
+
+/// The announcement coordinate stored on one transcript line, when the line
+/// is the `id` message and carries one.
+fn line_announce_order(line: &str, id: &str) -> Option<i64> {
+    let value: Value = serde_json::from_str(line.trim()).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("message") {
+        return None;
+    }
+    if value.get("id").and_then(Value::as_str) != Some(id) {
+        return None;
+    }
+    value
+        .get("announceOrder")
+        .and_then(Value::as_i64)
+        .filter(|coord| *coord > 0)
 }
 
 /// The file's last line, if it can be read on its own. `None` means the file is
@@ -1763,6 +1820,7 @@ mod tests {
             blocks: json!([{ "type": "text", "text": text }]),
             meta: None,
             created_at: "2026-07-26T00:00:00.000Z".into(),
+            announce_order: None,
         }
     }
 
@@ -2509,6 +2567,7 @@ mod tests {
             blocks: json!([{ "type": "tool_result", "callId": call_id, "text": "x" }]),
             meta: None,
             created_at: "2026-07-26T00:00:00.000Z".into(),
+            announce_order: None,
         }
     }
 

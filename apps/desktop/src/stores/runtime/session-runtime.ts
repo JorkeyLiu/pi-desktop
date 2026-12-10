@@ -392,6 +392,9 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
           toolArgs: event.args,
           toolStatus: "running",
           status: "streaming",
+          ...(typeof envelope.announceOrder === "number" && envelope.announceOrder > 0
+            ? { announceOrder: envelope.announceOrder }
+            : {}),
           ...(envelope.parentToolCallId
             ? { parentToolCallId: envelope.parentToolCallId }
             : {}),
@@ -438,6 +441,9 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
           ...(event.toolUsage ? { toolUsage: event.toolUsage } : {}),
           status: "complete",
           isError: event.isError,
+          ...(typeof envelope.announceOrder === "number" && envelope.announceOrder > 0
+            ? { announceOrder: envelope.announceOrder }
+            : {}),
         };
         const existing = current.find(
           (message) => message.toolCallId === event.toolCallId,

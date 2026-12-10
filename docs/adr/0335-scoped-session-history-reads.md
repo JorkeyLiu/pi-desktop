@@ -5,6 +5,11 @@
   desktop renderer; the four desktop scenarios and the restart-recovery scenario
   passed as host-unit plus real rendered evidence, `node scripts/e2e-scoped-history-real-host.mjs`
   exit 0 at base `2d5f6f893`)
+- Amendment (2026-12, [ADR 0348](0348-canonical-announcement-order.md)): a
+  bounded scoped read may opt into canonical announcement ranks, echoing
+  `order: "announce"` and rank cursors. Every caller that omits the option, and
+  every transcript without announcement coordinates, keeps the physical
+  scope, cursor, and contiguity contract below.
 - Date: 2026-11-14
 - Deciders: PI-Desktop core
 - Related: [ADR 0062](0062-bounded-subagents-behind-a-task-tool.md) ·

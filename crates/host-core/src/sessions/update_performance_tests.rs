@@ -68,6 +68,7 @@ fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
         hosted_search: None,
         model_system: None,
         session_message: None,
+        announce_order: None,
     }
 }
 

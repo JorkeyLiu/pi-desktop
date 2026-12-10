@@ -33,6 +33,11 @@ export type SessionHistoryReadOptions = {
   messageLimit?: number;
   /** Maximum characters per displayed message/value field. */
   contentLimit?: number;
+  /**
+   * Request canonical announcement ordering for bounded scoped reads.
+   * Legacy hosts ignore the field; do not send it on remote/native reads.
+   */
+  announceOrder?: boolean;
   /** Absent leaves the legacy full/physical read unchanged. */
   historyScope?: SessionHistoryScope;
 };
@@ -57,6 +62,10 @@ export type SessionHistoryRun = {
   taskIndex: number;
   /** Physical index of the run's first selected child, when it has one. */
   firstChildIndex?: number;
+  /** Canonical rank of the Task row, set only on announcement-ordered reads. */
+  taskRank?: number;
+  /** Canonical rank of the run's first selected child, when it has one. */
+  firstChildRank?: number;
 };
 
 /**
@@ -165,6 +174,12 @@ export type SessionDetail = SessionSummary & {
    * whole-chain rule instead of guessing a run head.
    */
   historyRuns?: SessionHistoryRun[];
+  /**
+   * Present (`"announce"`) when the page's messages and cursors use canonical
+   * announcement ranks instead of physical offsets. Its absence is the
+   * legacy physical contract.
+   */
+  order?: "announce";
   /** Zero-based offset of the first message returned by a bounded history read. */
   messageStart?: number;
   /** Exclusive physical end of a bounded read; not the deduplicated length. */

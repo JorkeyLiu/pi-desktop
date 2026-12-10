@@ -8480,3 +8480,27 @@ row content. The rest of this record stands.)*
   `03-runtime/01-ipc-protocol.md` §12c, `04-ux/06-settings-ia.md`,
   `06-delivery/04-e2e-test-plan.md` (E2E-SUBAGENT-inherit-parent-tools,
   E2E-142, E2E-199, E2E-SUBAGENT-settings-lists-builtin-defaults).
+## 2026-12-10 — Canonical announcement ordering for scoped delegate history
+
+- Electron main assigns one write-once positive `announceOrder` per logical
+  row within a process, keyed by tool-call/message id and seeded from the host
+  only to raise that process's allocator. The stored coordinate wins over a
+  later conflicting positive; the identity map is not restored after a main
+  restart, though a replay carrying the stored coordinate rebinds the row.
+  Later frames and transcript rewrites preserve the first stamp; no SQLite or
+  transcript schema migration follows.
+- A bounded delegation read may opt into canonical announcement ranks. The host
+  pages and echoes rank cursors, adds canonical `taskRank` / `firstChildRank`
+  to run metadata, and answers with `order: "announce"`. The renderer sorts by
+  the stored coordinate or, for a partially stamped transcript, the host's
+  physical-position fallback `(announceOrder ?? physicalPosition + 1,
+  physicalPosition)`; it anchors Task prompts on canonical ranks including
+  accepted zero-child failed runs, and never joins rank and physical windows.
+  An omitted opt-in, an old host, or a transcript without stamps keeps the
+  existing physical path unchanged.
+- Evidence: ADR 0348, `03-runtime/01-ipc-protocol.md` §7,
+  `03-runtime/04-data-storage.md` §2.1,
+  `03-runtime/06-host-rpc-protocol.md` §Sessions,
+  `04-ux/08-component-spec.md` §5.7, E2E-207g / E2E-207h,
+  `apps/desktop/test/canonical-announcement-order.test.mjs`, and
+  `crates/host-core/src/sessions/announcement_order_tests.rs`.

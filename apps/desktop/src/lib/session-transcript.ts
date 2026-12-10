@@ -4,6 +4,7 @@ import type { ToolPreparationScope } from "@pi-desktop/shared";
 import {
   isUnexecutedTool,
   locateInlineAttachmentPlacements,
+  preserveAnnounceOrder,
   toolPreparationMatches,
 } from "@pi-desktop/shared";
 import {
@@ -241,7 +242,10 @@ export function upsertLiveSessionMessage(
   if (index === undefined) return registerSessionMessageAppend(normalized, [...normalized, message]);
   if (normalized[index] === message) return normalized;
   const next = normalized.slice();
-  next[index] = preservePlanHistory(message, normalized[index]);
+  next[index] = preservePlanHistory(
+    preserveAnnounceOrder(message, normalized[index]),
+    normalized[index],
+  );
   return registerSessionMessageReplacement(normalized, next, index);
 }
 
@@ -267,7 +271,10 @@ export function applyPreparingTool(
   if (!isUnexecutedTool(existing)) return normalized;
   const next = normalized.slice();
   next[index] = preservePlanHistory(
-    { ...existing, ...prepared, createdAt: existing.createdAt || prepared.createdAt },
+    preserveAnnounceOrder(
+      { ...existing, ...prepared, createdAt: existing.createdAt || prepared.createdAt },
+      existing,
+    ),
     existing,
   );
   return registerSessionMessageReplacement(normalized, next, index);
@@ -295,14 +302,17 @@ export function beginLiveToolExecution(
   }
   const next = normalized.slice();
   next[index] = preservePlanHistory(
-    {
-      ...existing,
-      ...executed,
-      // Execution owns the row from here on: the prepared-only marker never
-      // survives into a running call.
-      toolArgsComplete: undefined,
-      createdAt: existing.createdAt || executed.createdAt,
-    },
+    preserveAnnounceOrder(
+      {
+        ...existing,
+        ...executed,
+        // Execution owns the row from here on: the prepared-only marker never
+        // survives into a running call.
+        toolArgsComplete: undefined,
+        createdAt: existing.createdAt || executed.createdAt,
+      },
+      existing,
+    ),
     existing,
   );
   return registerSessionMessageReplacement(normalized, next, index);

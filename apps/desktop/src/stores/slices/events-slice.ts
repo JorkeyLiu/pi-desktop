@@ -716,6 +716,9 @@ export function createEventsSlice({
               toolArgs: event.args,
               toolStatus: "running",
               status: "streaming",
+              ...(typeof envelope.announceOrder === "number" && envelope.announceOrder > 0
+                ? { announceOrder: envelope.announceOrder }
+                : {}),
               ...(envelope.parentToolCallId
                 ? { parentToolCallId: envelope.parentToolCallId }
                 : {}),
@@ -757,6 +760,9 @@ export function createEventsSlice({
               ...(event.toolUsage ? { toolUsage: event.toolUsage } : {}),
               status: "complete" as const,
               isError: event.isError,
+              ...(typeof envelope.announceOrder === "number" && envelope.announceOrder > 0
+                ? { announceOrder: envelope.announceOrder }
+                : {}),
             } satisfies UiMessage;
             return {
               messages: existing

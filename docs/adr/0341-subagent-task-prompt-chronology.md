@@ -7,6 +7,11 @@
   the renderer now uses for a loaded page are stated in
   `04-ux/08-component-spec.md` §5.7 and E2E-207g; neither changes this
   decision's claim about where a prompt may appear.
+- Amended by [ADR 0348](0348-canonical-announcement-order.md): for a scoped
+  read that echoes `order: "announce"`, prompt visibility and row order use
+  zero-based `firstChildRank` / `taskRank` and one-based `announceOrder`. The
+  physical rule below remains the legacy fallback for every read without that
+  echo.
 - Date: 2026-11-26
 - Deciders: PI-Desktop core
 - Related: [ADR 0335](0335-scoped-session-history-reads.md) ·

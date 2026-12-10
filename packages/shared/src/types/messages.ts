@@ -179,6 +179,12 @@ export type UiMessage = {
    * restored history carries no phase and uses the documented status fallback.
    */
   thinkingStatus?: ThinkingStatus;
+  /**
+   * Durable first-announcement coordinate, assigned once for this row by the
+   * session's owning agent process. Absent on legacy rows and on rows whose
+   * writer predates announcement ordering.
+   */
+  announceOrder?: number;
   createdAt: string;
   status?: "streaming" | "complete" | "error" | "aborted";
   /** Provider/model that produced this assistant turn, when known. */
