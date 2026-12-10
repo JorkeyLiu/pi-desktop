@@ -888,6 +888,44 @@ globalThis.toolCardsProbe = async () => {
         cluster?.textContent,
       );
     }
+
+    // A TaskList is a completed tool call even when the delegates it reports
+    // on failed or were denied: the roster stays inspectable, but only the
+    // call's own status colours its badge.
+    const mixedRoster = [
+      { delegationId: "del-failed", agent: "fixer", status: "failed" },
+      { delegationId: "del-denied", agent: "guard", status: "denied" },
+      { delegationId: "del-aborted", agent: "halter", status: "aborted" },
+    ];
+    const listWithRoster = (status: "success" | "error" | "denied") =>
+      mount(wide, <ToolRow message={message(`lifecycle-TaskList-${status}`, "", {
+        toolName: "TaskList",
+        toolStatus: status,
+        toolArgs: {},
+        toolResult: { details: { delegations: mixedRoster } },
+      })} />);
+    const settledList = listWithRoster("success");
+    const settledBadge = settledList.querySelector<HTMLElement>(".tool-row-state");
+    check(
+      "a settled TaskList keeps the success tone despite failed and denied delegates",
+      settledBadge?.classList.contains("is-done") === true &&
+        settledBadge.textContent === "Checked subagents" &&
+        settledList.querySelector(".tool-row-state.is-error") === null &&
+        settledList.querySelector(".tool-row-state.is-denied") === null &&
+        settledList.querySelector<HTMLElement>(".tool-row-summary")?.textContent === "fixer, guard, halter" &&
+        settledList.querySelector<HTMLElement>(".tool-row-agent.is-count")?.textContent === "3 subagents",
+      { badge: settledBadge?.className, text: settledList.textContent },
+    );
+    for (const status of ["error", "denied"] as const) {
+      const ownFailure = listWithRoster(status);
+      const badge = ownFailure.querySelector<HTMLElement>(".tool-row-state");
+      check(
+        `a TaskList with its own ${status} keeps the ${status} tone`,
+        badge?.classList.contains(status === "error" ? "is-error" : "is-denied") === true &&
+          badge.textContent === "Checked subagents",
+        { badge: badge?.className, text: ownFailure.textContent },
+      );
+    }
      // The delivered wait: the full roster agent summary stays in its summary
      // slot, and the task this body carried is named in the chip that replaces
      // the roster total. This mount carries no conversation titles, so the

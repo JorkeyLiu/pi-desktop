@@ -101,10 +101,11 @@ test("a lifecycle row summarizes by agent name, never by delegation id", () => {
   assert.match(topologySource, /Array\.isArray\(payload\.stopped\)/);
   // A repeated definition is counted rather than listed twice.
   assert.match(topologySource, /count > 1 \? `\$\{name\} ×\$\{count\}` : name/);
-  // The row's status carries the roster's rollup tint: a failed or denied
-  // delegate colours the state dot even when the wait itself settled.
-  assert.match(transcriptSource, /rosterOutcome === "failed"/);
-  assert.match(transcriptSource, /rosterOutcome === "denied"/);
+  // A lifecycle row's badge tone is the invocation's own status: a settled
+  // TaskList stays a successful call even when its roster reports failed or
+  // denied delegates. Their states stay in the roster summary and count,
+  // which the badge does not tint.
+  assert.doesNotMatch(transcriptSource, /rosterOutcome/);
   // A lifecycle row keeps its fixed tool identity and states its own wait on
   // the right, not as a "Delegated" label. A settled TaskWait, or an active
   // TaskList that blocked on the coordinator, names its backend-owned wait

@@ -67,6 +67,24 @@ const taskListSettled = (wakeReason) => ({
   toolCallId: "list-1",
 });
 
+/** A cheap `TaskList` snapshot reporting the roster the coordinator returned. */
+const taskListSnapshot = (roster, extra = {}) => ({
+  id: "list-roster",
+  role: "tool",
+  content: "",
+  createdAt: "2026-10-13T00:00:00.000Z",
+  status: "complete",
+  toolName: "TaskList",
+  toolCallId: "list-roster",
+  toolArgs: {},
+  toolStatus: "success",
+  toolResult: {
+    content: [{ type: "text", text: "Checked subagents" }],
+    details: { delegations: roster },
+  },
+  ...extra,
+});
+
 /** A wait whose delegates settled and whose reports are in this result. */
 const settledCompletion = taskWait({
   toolStatus: "success",
@@ -183,6 +201,36 @@ test("an active TaskList keeps its own progress wording", async (t) => {
     assert.equal(stateBadge(html).label, label, `TaskList wakeup/${reason}`);
     assert.match(html, new RegExp(`title="${label} · manifestor"`));
   }
+});
+
+test("a settled TaskList keeps the success tone whatever its roster reports", async (t) => {
+  const ssr = await slotSsr(t);
+  const { ToolRow } = await ssr.load("/src/features/chat/transcript/ToolRow.tsx");
+  const render = (message) => ssr.render(createElement(ToolRow, { message }));
+  const roster = [
+    { delegationId: "d-failed", agent: "fixer", status: "failed" },
+    { delegationId: "d-denied", agent: "guard", status: "denied" },
+    { delegationId: "d-aborted", agent: "halter", status: "aborted" },
+  ];
+
+  // The call returned: its own success controls the badge, while the roster
+  // keeps naming each delegate and its count in the row's own summary and chip.
+  const settled = render(taskListSnapshot(roster));
+  assert.deepEqual(stateBadge(settled), { tone: "is-done", label: "Checked subagents" });
+  assert.match(settled, /fixer, guard, halter/);
+  assert.match(settled, /tool-row-agent is-count/);
+  assert.match(settled, /3 subagents/);
+  assert.doesNotMatch(settled, /tool-row-state is-error/);
+  assert.doesNotMatch(settled, /tool-row-state is-denied/);
+
+  // The same roster under an actually failed, denied or running invocation:
+  // only that status changes the tone, never the subagent states it reports.
+  const failed = stateBadge(render(taskListSnapshot(roster, { toolStatus: "error" })));
+  assert.deepEqual(failed, { tone: "is-error", label: "Checked subagents" });
+  const denied = stateBadge(render(taskListSnapshot(roster, { toolStatus: "denied" })));
+  assert.deepEqual(denied, { tone: "is-denied", label: "Checked subagents" });
+  const running = stateBadge(render(taskListSnapshot(roster, { toolStatus: "running" })));
+  assert.deepEqual(running, { tone: "is-running", label: "Checking subagents" });
 });
 
 test("the Chinese catalog prints the same settled wait", async (t) => {

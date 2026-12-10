@@ -59,7 +59,6 @@ import {
 } from "../../../lib/assistant-turns";
 import {
   delegationRoster,
-  delegationRosterOutcome,
   delegationRosterSummary,
   lifecycleKindOf,
   taskWaitLifecycle,
@@ -364,7 +363,8 @@ function HostToolRow({
   const chips = headerToolChips(message);
   // A lifecycle row (ADR 0089) is about subagents, so it is presented as one:
   // the agent names it reports on replace the bare delegation ids it was
-  // called with, and its badge rolls up their statuses (D268). A settled
+  // called with; the roster summarizes who was checked. The badge colours
+  // only this call's own status, never the delegates' states. A settled
   // `TaskWait` names its own outcome from backend-owned wait fields
   // (`details.status`/`wakeReason`): only a `completed` wait delivered
   // results; a `stopped` wait reports no delivery, and a `wakeup` wait is an
@@ -392,7 +392,6 @@ function HostToolRow({
   const rawName = browserName ?? (identityKey ? t(identityKey) : formattedName || t("chat.tool"));
   const roster = lifecycle ? delegationRoster(message) : [];
   const rosterSummary = lifecycle ? delegationRosterSummary(roster) : "";
-  const rosterOutcome = lifecycle ? delegationRosterOutcome(roster) : null;
   // A `TaskWait`, and a `TaskList` that blocked on the program coordinator,
   // both carry backend-owned wait fields; a cheap `TaskList` snapshot does not
   // and stays a roster check.
@@ -566,11 +565,9 @@ function HostToolRow({
   const statusTone =
     run === "running" || (!run && status === "running")
       ? "is-running"
-      : failed || rosterOutcome === "failed"
+      : failed
         ? "is-error"
-        : run === "denied" ||
-            (!run && status === "denied") ||
-            rosterOutcome === "denied"
+        : run === "denied" || (!run && status === "denied")
           ? "is-denied"
           : "is-done";
   const caret = hasDetails ? <IconChevronRight size={12} /> : null;
