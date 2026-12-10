@@ -290,6 +290,21 @@ export function createProviderCatalogRuntime({
           );
       }
     }
+    if (Object.prototype.hasOwnProperty.call(value, "subagentContinueOnText")) {
+      const continueOnText = (value as { subagentContinueOnText?: unknown })
+        .subagentContinueOnText;
+      // A boolean flag: `undefined`/`null` clears it back to the default
+      // (off), and any other type is a mistake the caller should see.
+      if (
+        continueOnText !== undefined &&
+        continueOnText !== null &&
+        typeof continueOnText !== "boolean"
+      ) {
+        throw Object.assign(new Error("subagentContinueOnText is invalid"), {
+          errorCode: ErrorCodes.INVALID_PARAMS,
+        });
+      }
+    }
     return settings;
   };
 

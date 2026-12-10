@@ -129,6 +129,14 @@ export function isSubagentHandoffTool(toolName?: string): boolean {
   return bareToolName(toolName) === "subagenthandoff";
 }
 
+/**
+ * The explicit-termination built-in, matched on the exact bare name for the
+ * same reason as the self-handoff built-in.
+ */
+export function isSubagentTerminateTool(toolName?: string): boolean {
+  return bareToolName(toolName) === "subagentterminate";
+}
+
 /** The tool that STARTS a subagent (ADR 0062). The lifecycle tools of ADR 0089
  * (TaskWait/TaskList/TaskStop) drive an existing delegation and are not
  * delegation activity items themselves. */
@@ -299,7 +307,8 @@ export type ToolIdentityKey =
   | "chat.toolIdentityImage"
   | "chat.toolIdentitySchedule"
   | "chat.toolIdentityAskTool"
-  | "chat.toolIdentitySubagentHandoff";
+  | "chat.toolIdentitySubagentHandoff"
+  | "chat.toolIdentitySubagentTerminate";
 
 const TOOL_IDENTITY_KEYS: Record<ToolAction, ToolIdentityKey | null> = {
   read: "chat.toolIdentityRead",
@@ -340,6 +349,12 @@ export function getToolIdentityKey(toolName?: string): ToolIdentityKey | null {
   // own name.
   if (isSubagentHandoffTool(toolName)) {
     return "chat.toolIdentitySubagentHandoff";
+  }
+  // The explicit-termination built-in likewise has no action of its own and
+  // is matched exactly, so its still-running or shared-turn rows name it in
+  // the session language instead of the formatted protocol identifier.
+  if (isSubagentTerminateTool(toolName)) {
+    return "chat.toolIdentitySubagentTerminate";
   }
   // The shipped Browser plugin is an exact built-in for its displayed
   // identity only: its action stays `fetch` (globe icon, suffix behavior),

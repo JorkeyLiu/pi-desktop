@@ -1407,8 +1407,9 @@ accepts the legacy stored shape and clamps out-of-range values on read; a legacy
 session base is normalized at launch by Electron main (`session-launch`) and the headless
 `launch-resolver`, validated by shape at the settings-set boundary (mistyped values rejected,
 out-of-range values persist and read back clamped), and carried as sidecar launch/runtime
-options plus a live setter for settings changes. A save forwards the two delegation triggers
-(`subagentWakeup`, `subagentSelfHandoff`) to the agent sidecar only when it touched them, and
+options plus a live setter for settings changes. A save forwards the three delegation
+triggers (`subagentWakeup`, `subagentSelfHandoff`, `subagentContinueOnText`) to the agent
+sidecar only when it touched them, and
 every live runtime rebinds through that setter (in-flight `TaskWait` / idle waits re-evaluate,
 delegates spawned afterwards inherit the new self-handoff trigger); the forwarded value is the
 validated write itself, because host-core acknowledges `settings.set` with `{ ok: true }` rather
@@ -1486,6 +1487,35 @@ compacted or degraded exactly as before. The normalizer is applied at launch
 rejected), on the sidecar launch/runtime options,
 and through the live `setSubagentSelfHandoff` setter; there is no Rust or storage-schema
 change.
+
+**Delegate explicit termination (`AppSettings.subagentContinueOnText`).** Default `false`,
+so every settings document written before the field keeps the passive loop: an ordinary
+assistant text ends the delegation and the last non-empty assistant text is delivered as
+its report. When true, a text-only assistant turn is no longer terminal: the loop is
+asked for one more request carrying exactly one transient reminder — a one-shot
+runtime user message appended to that next logical request and never written to
+history or the transcript; an outstanding handoff ask, when present, supersedes
+the reminder for that request. Consecutive text-only turns are counted (the
+reminder itself stays boolean, armed once per passive end): the third
+consecutive passive end does not continue — it ends the run as a protective
+guard failure (`SUBAGENT_PASSIVE_END_GUARD_EXHAUSTED`, result `failed`, last
+reply still delivered as the report), never as an explicit termination. Any
+tool-call turn — ordinary work, a handoff submission, or a `SubagentTerminate`
+call, alone or mixed — breaks the consecutive count; provider errors, aborts,
+and truncated responses keep their hard exits and arm no reminder. The runtime-owned
+`SubagentTerminate` tool is attached to the delegate and is the intended way to finish;
+it carries no host capability and needs no entry in the definition's assignable tools,
+and the delegate's prompt tool list names it in this mode. The delivered report is
+always the loop's last ordinary assistant text, including any text written in the same
+assistant message as the terminate call. pi-agent-core ends a tool batch only when every
+finalized result reports `terminate`, so a terminate call that shares its message with
+other calls does not end the run: every sibling call still executes, the terminate
+result tells the model the run continues, and the model calls it again alone. The flag is
+normalized with `=== true` at launch (`session-launch`, `launch-resolver`), validated as a
+boolean at the settings-set boundary, carried as a sidecar launch/runtime option, and applied
+live through `setSubagentContinueOnText`; delegates spawned afterwards inherit it, and a
+run already in flight keeps the mode it started with. There is no Rust or
+storage-schema change.
 
 **Installed handoff checkpoint (ADR 0333).** A handoff is durable only when the
 context was actually replaced. After the boundary installs the replacement, the

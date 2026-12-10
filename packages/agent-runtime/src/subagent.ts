@@ -29,6 +29,8 @@ import {
   type AgentLoopTurnUpdate,
   type AgentMessage,
   type AgentTool,
+  type AgentTurnContext,
+  type AgentTurnDecision,
   type PrepareNextTurnContext,
 } from "@earendil-works/pi-agent-core";
 import type {
@@ -99,6 +101,11 @@ import {
   type SubagentHandoffSnapshot,
   type SubagentHandoffState,
 } from "./subagent-handoff.js";
+import {
+  SUBAGENT_TERMINATE_TOOL_NAME,
+  createSubagentTerminateTool,
+} from "./subagent-terminate.js";
+import { MAX_MUTATION_RECOVERY_FAILURES } from "./mutation-recovery.js";
 import {
   dedupeToolCallMessages,
   reportDuplicateToolCallDrop,
@@ -243,6 +250,19 @@ export type SubagentRunOptions = {
   selfHandoff?: SubagentSelfHandoffSettings;
 
   /**
+   * Continue the delegate loop after an ordinary text-only assistant turn
+   * (`AppSettings.subagentContinueOnText`).
+   *
+   * Absent or false is the passive loop: a plain assistant text ends it and
+   * the last non-empty text is delivered as the result. True attaches the
+   * runtime-owned terminate tool and makes it the only way this run finishes;
+   * a text-only turn continues the same loop, carrying one transient reminder
+   * in the next request (never in history); three consecutive such turns
+   * stop the run as a protective guard failure instead.
+   */
+  continueOnText?: boolean;
+
+  /**
    * The fixed instruction header this run rebuilds a rollover from.
    *
    * Exactly the chain's delivered instructions — its original task and every
@@ -289,20 +309,34 @@ export function composeSubagentSystemPrompt(options: {
   guidance?: string[];
   /** Spawn-time tool names after inherit resolution. */
   toolNames?: readonly string[];
+  /**
+   * The run continues after an ordinary text reply, so only the
+   * `SubagentTerminate` tool finishes it. Adds the one framing line that tells
+   * the delegate how its report is delivered in that mode; absent keeps the
+   * passive wording.
+   */
+  continueOnText?: boolean;
 }): string {
   const { definition } = options;
   const resolved = options.toolNames;
-  const toolList =
+  const declaredTools =
     resolved && resolved.length > 0
       ? resolved.join(", ")
       : subagentToolsLabel(definition);
+  // Continue-on-text attaches the runtime-owned terminate tool after the
+  // definition's tools, so the prompt's tool list must name it too.
+  const toolList = options.continueOnText
+    ? `${declaredTools}, ${SUBAGENT_TERMINATE_TOOL_NAME}`
+    : declaredTools;
   const framing = [
     `You are the \"${definition.name}\" subagent inside PI-Desktop, working on one task delegated by the main agent.`,
     `You cannot see the user, ask questions, or delegate further. Finish the task with the tools you have: ${toolList}.`,
     subagentCanMutate(definition, resolved)
       ? "You may change files, but only the ones the task is about; leave everything else untouched. If the task asks you to write a file, write it."
       : "You have no tools that change files or run commands, so never report an edit you could not have made.",
-    "Your final message is the report the main agent receives when you finish. Let it directly contain the result, the relevant evidence (what you did, what you found with exact paths and line numbers), and anything you could not finish; keep it concise and proportional to the task.",
+    options.continueOnText
+      ? `Your final message is the report the main agent receives when you finish. This run does not end on an ordinary reply: the report delivered is your last ordinary assistant text, so write it as normal text and then call \`${SUBAGENT_TERMINATE_TOOL_NAME}\` to finish the run. Let the report directly contain the result, the relevant evidence (what you did, what you found with exact paths and line numbers), and anything you could not finish; keep it concise and proportional to the task.`
+      : "Your final message is the report the main agent receives when you finish. Let it directly contain the result, the relevant evidence (what you did, what you found with exact paths and line numbers), and anything you could not finish; keep it concise and proportional to the task.",
     "Report findings, not narration, and never pad it with a summary of your own process.",
     "If you discover in the first few turns that you lack a tool essential to the task (e.g. no Bash when shell commands are needed), stop immediately with a one-sentence report naming the missing capability. Do not attempt workarounds or pad the report with unrelated reading.",
   ].join("\n");
@@ -321,6 +355,31 @@ type SubagentSteeringEntry = {
 };
 /** One delegate execution. A resumed run is still a new instance; it is
  * seeded with the prior chain's messages rather than kept warm in memory. */
+/**
+ * Transient feedback for a continue-on-text run, injected through
+ * `transformContext` into exactly the next logical provider request and
+ * never written to `state.messages`. The first is armed per passive-end
+ * event (an ordinary text-only turn) by `finishTurn`; the second is armed
+ * only when a handoff install at the same boundary would otherwise absorb
+ * the tool result that told the delegate its mixed terminate call did not
+ * end the run. Neither is a counter: each arming rides until the next
+ * normally completed turn consumes it, so a provider retry or model
+ * fallback of that same request still carries it.
+ */
+const SUBAGENT_TEXT_CONTINUATION_REMINDER =
+  "Runtime reminder: this run has not explicitly ended, and an ordinary reply does not end it in this mode. Keep working on the task, or call SubagentTerminate alone when the task is complete.";
+const SUBAGENT_MIXED_TERMINATE_FEEDBACK =
+  "Runtime feedback: the previous turn called SubagentTerminate together with other tool calls, so the run did not end. Call SubagentTerminate alone, in a turn of its own, when the task is complete.";
+
+
+/** Whether this assistant turn mixed a terminate call with other calls. */
+function isMixedTerminateTurn(message: AssistantMessage): boolean {
+  const calls = message.content.filter((block) => block.type === "toolCall");
+  return (
+    calls.length > 1 &&
+    calls.some((call) => call.name === SUBAGENT_TERMINATE_TOOL_NAME)
+  );
+}
 export class SubagentRun {
   private readonly agent: Agent;
   private readonly opts: SubagentRunOptions;
@@ -353,7 +412,19 @@ export class SubagentRun {
   private toolCalls = 0;
   private usage?: MessageUsage;
   private streamError?: { code: string; message: string };
-  private mutationTermination?: { code: string; message: string };
+  /**
+   * A runtime guard stopped this run after its batch/turn: the mutation
+   * recovery budget exhausted by the parent, or the passive-end streak
+   * below. One result path (`failed` with this coded error) serves both.
+   */
+  private guardTermination?: { code: string; message: string };
+  /**
+   * Consecutive ordinary text-only turns in continue-on-text mode. Any
+   * tool-call turn (work, handoff, or the terminate tool itself) resets it;
+   * error/aborted turns neither increment nor reset it, so a provider
+   * logical request keeps its place. Never a session-lifetime total.
+   */
+  private passiveTextEndStreak = 0;
   /** Set when a settled message reads as a cancel — `stopReason: "aborted"`, or
    * a local marker whose preserved cause name is `AbortError`. pi-ai can wrap
    * an abort that fired before the parent signal flipped, so this is the only
@@ -426,6 +497,20 @@ export class SubagentRun {
    * issues after a provider retry or a model fallback.
    */
   private handoffRequest?: AgentMessage;
+  /**
+   * Armed by `finishTurn` for one passive-end continuation; consumed by the
+   * next normally completed turn. A boolean, never a count: one event arms
+   * the next logical request once, and a further text-only turn re-arms it
+   * for its own continuation.
+   */
+  private textContinuationReminder = false;
+  /**
+   * Armed at a turn boundary when a handoff install absorbs a mixed
+   * terminate turn's tool results; consumed like the reminder above.
+   */
+  private mixedTerminateFeedback = false;
+  /** Continue-on-text mode: only the terminate tool ends this run. */
+  private readonly continueOnText: boolean;
 
   constructor(opts: SubagentRunOptions) {
     this.opts = opts;
@@ -440,7 +525,11 @@ export class SubagentRun {
     // A resumed run continues the chain's numbering; a cold start begins at 1
     // on its first rollover.
     this.handoffState.handoffs = this.handoffGenerationBase;
-    const tools = this.selfHandoff.kind === "off" ? opts.tools : this.toolsWithHandoff(opts.tools);
+    this.continueOnText = opts.continueOnText === true;
+    const baseTools = this.selfHandoff.kind === "off" ? opts.tools : this.toolsWithHandoff(opts.tools);
+    const tools = this.continueOnText
+      ? [...baseTools, createSubagentTerminateTool()]
+      : baseTools;
     this.attemptedModels.add(`${opts.provider.id}/${opts.provider.modelId}`);
     const binding = this.modelBinding();
     this.agent = new Agent({
@@ -449,15 +538,18 @@ export class SubagentRun {
       convertToLlm: (messages) =>
         convertToLlm(this.dedupeToolCalls(messages)),
       // The runtime's own request context; the durable transcript is untouched.
-      // See `withHandoffRequest` for why the request travels here rather than
-      // through the boundary's returned context.
-      transformContext: async (messages) => this.withHandoffRequest(messages),
+      // See `withTransientRequests` for why these requests travel here
+      // rather than through the boundary's returned context.
+      transformContext: async (messages) => this.withTransientRequests(messages),
       // The same turn-boundary context protection the session has (ADR 0299):
       // re-estimate at each boundary, compact before the next request, degrade
       // before failing. The budget derives from this run's resolved model.
       prepareNextTurnWithContext: (context, signal) =>
         this.prepareNextTurn(context, signal),
       afterToolCall: async (context) => this.afterToolCall(context),
+      // Only attached in continue-on-text mode: with it off the loop keeps
+      // pi's passive scheduling exactly as before.
+      ...(this.continueOnText ? { finishTurn: (turn: AgentTurnContext) => this.finishTurn(turn) } : {}),
       initialState: {
         systemPrompt: opts.systemPrompt,
         model: binding.model,
@@ -573,8 +665,8 @@ export class SubagentRun {
     if (this.turnAborted) {
       return this.result("aborted", "The delegated task was aborted.");
     }
-    if (this.mutationTermination) {
-      return this.result("failed", this.lastReportText, this.mutationTermination);
+    if (this.guardTermination) {
+      return this.result("failed", this.lastReportText, this.guardTermination);
     }
     if (caughtError) {
       if (caughtError.code === "TURN_ABORTED") {
@@ -914,9 +1006,19 @@ export class SubagentRun {
    *
    * A boundary that stops asking also drops the parked message: the request is
    * bound to the boundary that made it, so no stale instruction can leak into
-   * a later request.
+   * a later request. The one exception is `preserveOutstanding`: in
+   * continue-on-text mode a text-only reply does not end the run, and the
+   * parked ask is transient — once dropped it exists nowhere in the
+   * delegate's context, unlike the passive loop this gate was written for,
+   * where that same reply ends the run and the ask is moot. There the ask
+   * is re-carried uncharged (no new `unanswered` count, no re-render) until
+   * the delegate submits, does real work, or terminates; only the
+   * awaiting-submission wait is preserved, never an exhausted budget.
    */
-  private scheduleHandoffRequest(snapshot: SubagentHandoffSnapshot): boolean {
+  private scheduleHandoffRequest(
+    snapshot: SubagentHandoffSnapshot,
+    preserveOutstanding = false,
+  ): boolean {
     if (this.selfHandoff.kind === "off") return false;
     const decision = decideSubagentHandoff({
       settings: this.selfHandoff,
@@ -924,8 +1026,12 @@ export class SubagentRun {
       snapshot,
     });
     if (decision.action !== "request") {
-      this.handoffRequest = undefined;
-      return false;
+      const keep =
+        preserveOutstanding &&
+        decision.reason === "awaiting-submission" &&
+        this.handoffRequest !== undefined;
+      if (!keep) this.handoffRequest = undefined;
+      return keep;
     }
     this.handoffState.requested = true;
     this.handoffState.unanswered += 1;
@@ -942,9 +1048,9 @@ export class SubagentRun {
   }
 
   /**
-   * The request the next provider request carries.
+   * The transient messages the next provider request carries.
    *
-   * It rides on `transformContext` rather than on the boundary's returned
+   * They ride on `transformContext` rather than on the boundary's returned
    * context because a provider retry and a model fallback both resume through
    * `agent.continue()`, which rebuilds the loop's context from
    * `state.messages`. A message that only lived in the boundary's return value
@@ -952,9 +1058,32 @@ export class SubagentRun {
    * written into `state.messages` would become durable history the delegate
    * never wrote. This hook runs for every provider request and appends
    * nothing to either list.
+   *
+   * Precedence: an outstanding handoff ask supersedes the passive-end
+   * reminder for that request (the ask is the instruction the delegate must
+   * act on; the reminder is spent with it). The mixed-terminate feedback is
+   * independent and rides alongside either.
    */
-  private withHandoffRequest(messages: AgentMessage[]): AgentMessage[] {
-    return this.handoffRequest ? [...messages, this.handoffRequest] : messages;
+  private withTransientRequests(messages: AgentMessage[]): AgentMessage[] {
+    const extras: AgentMessage[] = [];
+    if (this.handoffRequest) {
+      extras.push(this.handoffRequest);
+      this.textContinuationReminder = false;
+    } else if (this.textContinuationReminder) {
+      extras.push({
+        role: "user",
+        content: SUBAGENT_TEXT_CONTINUATION_REMINDER,
+        timestamp: Date.now(),
+      });
+    }
+    if (this.mixedTerminateFeedback) {
+      extras.push({
+        role: "user",
+        content: SUBAGENT_MIXED_TERMINATE_FEEDBACK,
+        timestamp: Date.now(),
+      });
+    }
+    return extras.length > 0 ? [...messages, ...extras] : messages;
   }
 
   /**
@@ -1129,8 +1258,24 @@ export class SubagentRun {
     // Install first: a handoff that lands here changes the context the rest of
     // this boundary measures, compacts, and asks about.
     const handedOff = await this.installPendingHandoff();
+    // A handoff install absorbs this turn's tool results into the summary.
+    // When the absorbed turn mixed a terminate call with other calls, its
+    // "did not end" tool result — the only place the delegate was told to
+    // call SubagentTerminate alone — disappears with them, whatever order
+    // the batch ran in. Park the correction for the post-install request;
+    // `turn.message` is the same list `terminateOutcome` decided on.
+    if (
+      handedOff &&
+      this.continueOnText &&
+      isMixedTerminateTurn(turn.message)
+    ) {
+      this.mixedTerminateFeedback = true;
+    }
     const snapshot = this.handoffSnapshot();
-    const requested = this.scheduleHandoffRequest(snapshot);
+    const requested = this.scheduleHandoffRequest(
+      snapshot,
+      this.continueOnText && this.textContinuationReminder,
+    );
     const outcome: DelegateTurnUpdate =
       requested && this.requestFitsWindow(snapshot)
         ? { kind: "unchanged" }
@@ -1340,9 +1485,9 @@ export class SubagentRun {
         : status === "aborted"
           ? `The ${name} subagent was aborted after ${this.turns} turn(s).`
           : [
-              `The ${name} subagent failed after ${this.turns} turn(s): ${error?.message ?? "unknown error"}.`,
+              `The ${name} subagent failed after ${this.turns} turn(s): ${error?.message ?? "unknown error"}`,
               ...(body ? ["Its last output was:", body] : []),
-            ].join("\n\n");
+            ].join("\n");
     // A degraded run must say so, or the parent would read a partial answer
     // as a complete one (ADR 0299, decision 4).
     const degradationNote = this.contextDegraded
@@ -1387,17 +1532,135 @@ export class SubagentRun {
     };
   }
 
-  /** Parent bookkeeping: host failures and a mutation-failure terminate. */
+  /**
+   * Continue-on-text scheduling: an ordinary text-only assistant turn is not
+   * terminal, so the same loop is asked for one more request.
+   *
+   * pi fulfills the decision with a context-only turn unless tool-result,
+   * steering, or follow-up scheduling already yields that request; either
+   * way this turn arms the one-shot reminder `transformContext` appends to
+   * that next logical request. It is feedback, not a forced end and not a
+   * queue: a boolean armed per passive-end event, consumed by the next
+   * normally completed turn, never written to history. Tool-call turns
+   * (including handoff submissions and the terminate batch, alone or mixed)
+   * arm nothing and reset the passive-end streak. The reminder itself stays
+   * a plain boolean from the first event; only the streak counts, and at
+   * the shared three-strike bound (`MAX_MUTATION_RECOVERY_FAILURES`, the
+   * consecutive-failure guard's own bound) this turn ends the run instead:
+   * a protective guard stop reported through the same `guardTermination`
+   * failure path as the mutation guard, never as an explicit termination.
+   * A provider error, an abort, or a truncated response still ends the run
+   * through pi's hard exits.
+   *
+   * Returns undefined outside continue-on-text mode, which leaves pi's passive
+   * scheduling untouched.
+   */
+  private finishTurn(turn: AgentTurnContext): AgentTurnDecision | undefined {
+    if (!this.continueOnText) return undefined;
+    const message = turn.message;
+    if (message.role !== "assistant") return undefined;
+    const assistant = message as AssistantMessage;
+    const stopReason = assistant.stopReason as string | undefined;
+    // A failed or cancelled response never arms a reminder, and — unlike a
+    // completed turn — does not consume one armed by an earlier boundary:
+    // pi still calls this hook on its hard-exit path, but the run may resume
+    // the same logical request through provider retry or model fallback
+    // (`agent.continue()`), which rebuilds from history that never held the
+    // reminder. Preserving it there is what makes delivery reliable
+    // without persisting it.
+    if (stopReason === "error" || stopReason === "aborted") {
+      return undefined;
+    }
+    // This turn completed normally, so any transient feedback an earlier
+    // boundary armed for its request is now spent.
+    this.textContinuationReminder = false;
+    this.mixedTerminateFeedback = false;
+    // A truncated response is not a normal text turn: continuing it would
+    // replay a broken row or hide the truncation.
+    if (stopReason === "length" || stopReason === "max_tokens") {
+      this.passiveTextEndStreak = 0;
+      return undefined;
+    }
+    // A tool-call turn is already continued by the loop itself, and the
+    // terminate batch must be allowed to end it. Real work — including a
+    // handoff submission or the terminate tool itself — breaks the streak,
+    // exactly as a landed write clears the mutation guard's history.
+    if (assistant.content.some((block) => block.type === "toolCall")) {
+      this.passiveTextEndStreak = 0;
+      return undefined;
+    }
+    this.passiveTextEndStreak += 1;
+    if (this.passiveTextEndStreak >= MAX_MUTATION_RECOVERY_FAILURES) {
+      // Protective stop, reported as a failure through the shared guard
+      // path — explicitly not an explicit termination, so the result is
+      // `failed` with this code while the last reply still rides as report.
+      this.guardTermination = {
+        code: "SUBAGENT_PASSIVE_END_GUARD_EXHAUSTED",
+        message:
+          `Stopped after ${MAX_MUTATION_RECOVERY_FAILURES} consecutive ordinary replies without explicitly ending this run (SubagentTerminate was not called). ` +
+          "This is a runtime safeguard stop, not an explicit termination; resume the delegation to continue the task.",
+      };
+      return { action: "end" };
+    }
+    this.textContinuationReminder = true;
+    return { action: "continue" };
+  }
+
+  /**
+   * Tool-result overrides: parent bookkeeping, plus the terminate batch rule.
+   *
+   * pi-agent-core ends a batch only when every finalized result reports
+   * `terminate`, so a terminate call sharing its turn with other calls could
+   * neither end the run nor be reported as having ended it. The run resolves
+   * that explicitly: the terminate call reports `terminate` only when it is
+   * the sole call of its assistant message, and otherwise tells the model that
+   * the run continues so it can call the tool again on its own. Every sibling
+   * call has already executed by this point, so no ordinary work is dropped.
+   */
   private async afterToolCall(
     context: AfterToolCallContext,
   ): Promise<AfterToolCallResult | undefined> {
+    const termination = this.terminateOutcome(context);
+    if (termination) return termination;
     const parent = this.opts.resolveToolOutcome?.(context);
     const terminate = parent?.terminate === true;
     if (!parent?.isError && !terminate) return undefined;
-    if (terminate && parent?.error) this.mutationTermination = parent.error;
+    if (terminate && parent?.error) this.guardTermination = parent.error;
     return {
       ...(parent?.isError ? { isError: true } : {}),
       ...(terminate ? { terminate: true } : {}),
+    };
+  }
+
+  /**
+   * The terminate tool's own batch outcome, or undefined for any other call.
+   *
+   * `alone` is read from the assistant message that issued the batch, not from
+   * a counter: it is the same list pi iterates when it applies its
+   * every-result-terminates rule.
+   */
+  private terminateOutcome(
+    context: AfterToolCallContext,
+  ): AfterToolCallResult | undefined {
+    if (!this.continueOnText) return undefined;
+    if (context.toolCall.name !== SUBAGENT_TERMINATE_TOOL_NAME) return undefined;
+    const calls = context.assistantMessage.content.filter(
+      (block) => block.type === "toolCall",
+    );
+    const alone = calls.length === 1;
+    return {
+      terminate: alone,
+      // The tool's own result claims a termination; a shared turn must not
+      // leave that claim in the transcript it did not earn.
+      details: { terminated: alone },
+      content: [
+        {
+          type: "text" as const,
+          text: alone
+            ? "Run ended. The main agent receives this run's last ordinary assistant text."
+            : "The run did not end: SubagentTerminate was not the only call in this turn. The other calls' results are above; call SubagentTerminate alone when the task is complete.",
+        },
+      ],
     };
   }
 

@@ -103,6 +103,7 @@ import {
 } from "./shared";
 import { delegateAgentName, steerTargetDelegationId } from "./model";
 import { PluginToolCard } from "./PluginToolCard";
+import { SubagentTerminateRow, isSubagentTerminated } from "./SubagentTerminateRow";
 import { useSlotEntryForKey } from "../../../plugins/renderer-slots/use-slots";
 import { TaskTargetCluster } from "./TaskHeader";
 
@@ -195,6 +196,13 @@ export const ToolRow = memo(function ToolRow(props: ToolRowProps) {
       ? message.toolName
       : undefined,
   );
+  // A recorded explicit termination is not an ordinary tool invocation: it
+  // renders as its own static terminated line, with no disclosure or raw
+  // arguments. A still-running, refused, or shared-turn call keeps the
+  // ordinary row below.
+  if (isSubagentTerminated(message)) {
+    return <SubagentTerminateRow message={message} />;
+  }
   if (variant === "task") return <SubagentTaskCard {...props} />;
   const proposal = planSubmission(message);
   if (proposal && message.toolStatus !== "denied") {

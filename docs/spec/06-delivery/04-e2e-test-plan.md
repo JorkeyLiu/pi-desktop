@@ -10389,18 +10389,21 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Steps**:
   1. Open Settings → Subagents. Confirm an **Execution management** section
      (zh-CN 运行管理) sits above **Available subagents**, that its heading is the
-     only heading over the two program-owned rows, and that the check-progress
-     row (left label Check subagent progress / zh-CN 主动检查子代理) comes
-     first with the self-handoff row (left label Subagent self-handoff /
-     zh-CN 子代理自交接) second. Confirm no
+     only heading over the three program-owned rows, and that the
+     check-progress row (left label Check subagent progress / zh-CN 主动检查子代理)
+     comes first, the self-handoff row (left label Subagent self-handoff /
+     zh-CN 子代理自交接) second, and the explicit-termination toggle row
+     (zh-CN 显式终止) last. Confirm no
      feature name appears a second time above or outside a row, and that search
-     and create belong to the agent list below them. Open both selectors and
-     confirm they offer the same option texts in the same order: context size,
-     tool calls, elapsed runtime, off.
+     and create belong to the agent list below them. Open both threshold
+     selectors and confirm they offer the same option texts in the same order:
+     context size, tool calls, elapsed runtime, off.
   2. Resize the destination from a wide window down to its narrowest workbench
-     width. Confirm both rows stay stacked and full width at every width, with
-     the feature label on the left and the selector plus compact value on the
-     right, a readable selector, and no horizontal overflow. In both rows switch
+     width. Confirm both threshold rows stay stacked and full width at every
+     width, with the feature label on the left and the selector plus compact
+     value on the right, a readable selector, and no horizontal overflow; the
+     toggle row stays full width with its label left and its switch right. In
+     both threshold rows switch
      through every kind (context size, tool calls, elapsed runtime, off) at both
      widths and confirm the selector's x position and width do not move, the
      value and unit keep their own columns, and the value field is a 64 px,
@@ -10440,7 +10443,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      the kind is `Off`) without reopening it or restarting the app; repeat for
      self-handoff and confirm a delegate started after the save uses the new
      trigger while one already running keeps its own.
-- **Expected**: Both rows use one compact row on the control line, flush to the
+- **Expected**: The two threshold rows use one compact row on the control line, flush to the
   row's right edge — a compact spinner-free numeric field on the shared field
   height, its unit, then the kind selector last, each in its own reserved
   column — so the selector is the row's rightmost control at both wide and
@@ -10449,7 +10452,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   every kind, including `off`, which removes the field and unit from the page
   (no invisible or disabled focus target) while their columns stay reserved; a
   long localized unit elides inside its column and keeps its full text as its
-  title. Both rows order their options identically: context size,
+  title. Both threshold rows order their options identically: context size,
   tool calls, elapsed runtime, off. New kinds start from the shared defaults
   (200000 tokens, 50 calls, 900 seconds) while every explicitly saved value,
   including 1500 tokens or 90/100 seconds, keeps its exact figure. Context triggers of
@@ -10495,6 +10498,82 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `node --test apps/desktop/test/settings-subagent-live-forward.test.mjs` (real
   handler, real wire line, real apply helpers) and the idle cadence by
   `packages/agent-runtime/src/runtime.test.ts`.
+
+#### E2E-SUBAGENT-continue-on-text: A delegate keeps running after text and ends on SubagentTerminate or the passive-end guard
+
+- **Preconditions**: Agent mode, a provider that answers deterministically, and
+  a settings document with no `subagentContinueOnText` field (the shape every
+  document written before the setting reads as).
+- **Steps**:
+  1. Open Settings → Subagents. Confirm the explicit-termination row is
+     the last program-owned row of **Execution management**, that its switch is
+     off, and that its description is the shared
+     `settings.subagentContinueOnTextDesc` copy in the current locale. Toggle it
+     on, reopen Settings, and confirm it reads back on; toggle it off again.
+  2. With the setting off, delegate a task whose delegate writes one text reply
+     and stops. Confirm the run ends after that reply and the parent receives
+     it as the report.
+  3. Turn the setting on, keep one Agent session open with a delegate running,
+     then delegate again. Confirm the running delegate keeps the mode it started
+     with while the new one continues after its first text-only reply: it sends
+     another request carrying exactly one transient runtime reminder after its
+     own assistant row (never written to history or the transcript, and no
+     summary added by the runtime), and the delegate's prompt tool list names
+     `SubagentTerminate`.
+  4. Let the delegate write its report text and then call `SubagentTerminate`
+     alone. Confirm the run ends, the parent receives the last ordinary
+     assistant text as the report, and the delegate's own termination is
+     drawn as one static terminated line — no ordinary tool-row disclosure
+     and no raw arguments to open.
+  5. In one turn have the delegate call `SubagentTerminate` together with
+     another tool call, in both orders (terminate first and terminate last).
+     Confirm the sibling call still executes, the run does not end, and the
+     terminate result tells the model the run did not end; then confirm it ends
+     when the delegate calls `SubagentTerminate` alone afterwards.
+  6. In one turn have the delegate write text before and after the
+     `SubagentTerminate` call, then terminate alone. Confirm the delivered
+     report is the loop's last ordinary assistant text, including the text
+     written after the call.
+  7. Let a delegate answer with three consecutive text-only replies and no
+     tool call between them (no ordinary work, handoff submission, or
+     `SubagentTerminate` call breaks the count). Confirm the first two
+     continuations each carry exactly one transient reminder, and the third
+     passive end ends the run as a protective guard failure
+     (`SUBAGENT_PASSIVE_END_GUARD_EXHAUSTED`, result `failed`) — never as a
+     successful explicit termination — with the last reply still delivered
+     as the report.
+  8. Stop a continued delegate from the UI. Confirm it ends as aborted rather
+     than looping forever.
+- **Expected**: Off is the passive loop unchanged (last text reply ends the run
+  and is the report). On continues a text-only turn in the same loop with
+  exactly one transient reminder on the next logical request (never in
+  history or the transcript; an outstanding handoff ask supersedes it for
+  that request), and is capped: the third consecutive passive end ends the
+  run as a `failed` protective guard stop, never as an explicit termination.
+  Any tool-call turn — ordinary work, a handoff submission, or a
+  `SubagentTerminate` call, alone or mixed — resets the consecutive count.
+  The runtime-owned terminate tool is the only intended exit, and a run that
+  started before a save keeps its mode. A terminate call that shares its turn
+  never ends the run or drops sibling work, and the report is always the
+  loop's last ordinary assistant text. Provider errors, aborts, and truncated
+  responses keep their hard exits and arm no reminder. The setting persists
+  as a boolean `AppSettings.subagentContinueOnText` (default false) and a
+  non-boolean write is rejected with `INVALID_PARAMS`.
+- **Specs linked**: `03-runtime/02-agent-runtime.md` §5f,
+  `04-ux/06-settings-ia.md` §7
+- **Acceptance**: C (conversation), Quality
+- **Milestone**: M6
+- **Status**: Automated at the runtime layer: `packages/agent-runtime/src/
+  subagent-continue-on-text.test.ts` drives the real `SubagentRun.run()` loop
+  with a scripted provider and covers both modes, one transient reminder per
+  passive-end continuation outside history, the third-consecutive-passive-end
+  guard stop as a `failed` result, streak resets on tool work, handoff
+  submissions, and terminate turns, terminate-alone delivery,
+  terminate-first and terminate-last mixed turns, same-turn text
+  before/after the call, and the live configure helper; `subagent.test.ts`
+  covers the prompt tool list and report framing.
+  The full UI journey (toggle persistence and the delegate card) remains
+  Draft and needs a capable environment.
 
 #### E2E-SUBAGENT-inherit-parent-tools
 

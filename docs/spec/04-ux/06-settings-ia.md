@@ -937,12 +937,14 @@ ownership:
   form state is announced from the shared error region.
 
 - The 子代理 / Subagent view opens with an **Execution management** section
-  (zh-CN 运行管理), whose heading is the section's only heading: it holds two
-  program-owned rows — check subagent progress (zh-CN 主动检查子代理) and
-  self-handoff (zh-CN 子代理自交接) — each a
+  (zh-CN 运行管理), whose heading is the section's only heading: it holds three
+  program-owned rows — check subagent progress (zh-CN 主动检查子代理),
+  self-handoff (zh-CN 子代理自交接), and explicit termination
+  (zh-CN 显式终止) — each a
   full-width shaded row with its feature name as the row's left label and the
   controls on the right, stacked at every width, above the Available subagents
-  section (search, create, and the Built-in / Global groups). Both rows use the
+  section (search, create, and the Built-in / Global groups). The two threshold
+  rows use the
   same compact threshold cluster on the control line, flush to the row's right
   edge: a bounded numeric field (64 px wide on the shared field height, centred
   on tabular figures, no native stepper) with its unit, then the kind selector
@@ -962,7 +964,7 @@ ownership:
   as its title) instead of separating the number from its unit or moving the
   selector, and a narrow destination stacks label above controls and shrinks the
   selector column without horizontal overflow.
-- Both rows read one vocabulary: the selector offers the same option texts in
+- The two threshold rows read one vocabulary: the selector offers the same option texts in
   both rows, in the same order (context size, tool calls, elapsed runtime, off —
   from the shared `settings.subagentSelfHandoffKind*` copy), and the units are
   shared too. The
@@ -1009,6 +1011,18 @@ ownership:
   runtime trigger in whole minutes; only the display converts, so the persisted
   shape and runtime semantics stay as documented in
   `../03-runtime/02-agent-runtime.md`.
+
+- Explicit termination is the persistent program-owned
+  `AppSettings.subagentContinueOnText` boolean, default `false`, which is
+  also how every settings document written before the field reads. It is a
+  single toggle row rather than a threshold cluster: the row carries the
+  shared `settings.subagentContinueOnTextTitle` /
+  `settings.subagentContinueOnTextDesc` copy and one switch. Off keeps the
+  passive delegate loop (the last text reply ends the run and is delivered as
+  its report); on keeps a delegate running after an ordinary text reply, so
+  only its call to the runtime-owned terminate tool ends it. Saves use the
+  same settings-set boundary and live runtime setter as the other two rows;
+  runtime semantics are in `../03-runtime/02-agent-runtime.md`.
 
 ### Instructions (`instructions` tab)
 - Edit the global instruction Markdown used by every PI-Desktop Agent session.
