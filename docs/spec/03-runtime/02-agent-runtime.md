@@ -1827,6 +1827,29 @@ snapshots. The immediate `Task` result and the lifecycle details add
 `resumedFrom` for audit; the transcript renders a chain as one continuous
 multi-turn conversation under its latest `Task` card, with no separate
 "resumed" marker.
+**Superseded reports in a resumed chain.** Creating a `Task(resume)`
+continuation never invalidates or consumes the ancestor's report. A report
+becomes superseded only when a run on that same existing `delegateSessionId`
+chain has status `completed` with a nonblank `result.report`, and that
+descendant report is actually accepted into the parent context (the exact
+`TaskWait` tool result or the auto-resume `message_end` marked by the delivery
+receipt). Acceptance records the earlier undelivered, unsuperseded reports on
+that chain as `reportSupersededBy = <descendant delegationId>`; it never lies
+by setting `reportDelivered=true` for them. Chain identity and order reuse the
+existing `delegateSessionId` / `resumedFrom` registry, so no second chain fact
+is introduced, and the disposition is live in-memory delegation state: no new
+persisted schema, transcript row, event, IPC, or Plugin SDK contract. Explicit
+`TaskWait` by id keeps its receipt semantics, including tool-wait errors, and
+can still deliver any report that remains eligible.
+
+During idle automatic recovery, a chain with a deliverable success narrows its
+implicit wait to the newest pending run and its assembly to the newest
+successful report, so a stale ancestor is never delivered alongside a newer
+success. A descendant that settles just after the implicit wait began can
+still win because the wait names the selected newest ids. Only `completed`
+with a nonblank final report counts: a failed, aborted, stopped, timed-out, or
+empty continuation creates no supersession and never suppresses the earlier
+deliverable report.
 
 **Model child steering.** `TaskSteer` queues one follow-up into one running
 delegate through the retained loop handle on its delegation record — never

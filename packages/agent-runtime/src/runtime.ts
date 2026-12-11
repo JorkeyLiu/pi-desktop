@@ -234,6 +234,11 @@ import {
 } from "./delegation-coordinator.js";
 import { DeliveryReceipts } from "./delivery-receipt.js";
 import {
+  markSupersededAncestors,
+  selectAutoDeliveryCandidates,
+  selectAutoWaitTargets,
+} from "./delegation-report-supersession.js";
+import {
   createSubagentWakeState,
   createWakeWaiterRegistry,
   type SubagentWakeState,
@@ -632,6 +637,10 @@ export type DelegationRecord = {
    * `TaskWait` result or the resume-after-idle prompt. Auto-delivery is a
    * single shot per record. */
   reportDelivered: boolean;
+  /** Accepted successful descendant whose final report replaced this still
+   * undelivered report for automatic delivery. Explicit disposition: this is
+   * not a receipt, so `reportDelivered` stays false. */
+  reportSupersededBy?: string;
   /** Stable chain identity; never appears in a tool parameter (ADR 0279). */
   delegateSessionId: string;
   /** Prior `delegationId` this run continues, when `Task.resume` was set. */
@@ -5248,6 +5257,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         record.parentTurnId === this.turnId &&
         record.startedEpoch === this.turnEpoch &&
         !record.reportDelivered &&
+        !record.reportSupersededBy &&
         record.status !== "stopped" &&
         record.status !== "aborted",
     );
@@ -5416,7 +5426,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       epoch === this.turnEpoch &&
       this.pendingCurrentTurnDelegations().length > 0
     ) {
-      const targets = this.pendingCurrentTurnDelegations();
+      const targets = selectAutoWaitTargets(
+        this.pendingCurrentTurnDelegations(),
+        (delegationId) => this.delegationChains.lookup(delegationId),
+      );
       this.beginDelegationWait(targets);
       const waitAbort = new AbortController();
       this.steeringWaitAbort = waitAbort;
@@ -5424,10 +5437,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       let timedOut = false;
       try {
         if (!this.pendingSteering.size) {
-          // Same shared checkpoint as TaskWait: query `any/min1` so one
-          // settled report resolves immediately while siblings run on.
+          // Same shared checkpoint as TaskWait: query `any/min1` on the
+          // selected chain targets so a stale ancestor cannot settle this wait
+          // before a newer continuation reports.
           const outcome = await this.programCoordinator().waitForProgramTargets(
-            { mode: "any", minCompleted: 1 },
+            {
+              ids: targets.map((record) => record.delegationId),
+              mode: "any",
+              minCompleted: 1,
+            },
             {
               registerWakeWaiter: (listener) => this.wakeWaiters.register(listener),
               signal: waitAbort.signal,
@@ -5479,8 +5497,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         }
         continue;
       }
-      const settled = targets.filter(
-        (record) => record.status !== "running" && !record.reportDelivered,
+      const settled = selectAutoDeliveryCandidates(
+        targets.filter(
+          (record) =>
+            record.status !== "running" &&
+            !record.reportDelivered &&
+            !record.reportSupersededBy,
+        ),
+        (delegationId) => this.delegationChains.lookup(delegationId),
       );
       if (settled.length === 0) {
         // A pure time heartbeat resolved without progress or settlement:
@@ -8508,7 +8532,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         // pi pushes an accepted message into `state.messages` before awaiting
         // listeners, so this is the delivery acceptance boundary: a report
         // batch is consumed here and nowhere earlier.
-        this.deliveryReceipts.accept(event.message);
+        const marked = this.deliveryReceipts.accept(event.message);
+        if (marked.length > 0) {
+          markSupersededAncestors(
+            marked,
+            [...this.delegations.values()],
+            (delegationId) => this.delegationChains.lookup(delegationId),
+          );
+        }
         if (event.message.role === "user") {
           const steering = this.pendingSteering.get(event.message);
           const id = steering?.id ?? this.pendingUserMessageId ?? randomUUID();
