@@ -971,6 +971,19 @@ model id (#841).
 委托。`Task` 的立即返回结果与生命周期 details 会增加 `resumedFrom` 以便追溯；
 transcript 把一条链渲染成它最新 `Task` 卡片下的一段连续多轮对话，不带单独的
 “已恢复”标记。
+**恢复链中的报告取代。** 创建 `Task(resume)` 续跑绝不使祖先报告作废或被消费。只有同一既有
+`delegateSessionId` 链上的某次运行以 `completed` 结束且 `result.report` 非空，并且该后代报告
+确实被父模型上下文接受（`TaskWait` 的精确工具结果，或被 delivery receipt 标记的 auto-resume
+`message_end`），才会发生取代：接受时把该链上尚未交付且未被取代的更早记录标为
+`reportSupersededBy = <后代 delegationId>`，绝不把它们伪标成 `reportDelivered=true`。链身份与
+顺序复用既有 `delegateSessionId` / `resumedFrom` 注册信息，不建立第二套链事实；这个 disposition
+仅是运行时内存状态，不新增持久化 schema、转录行、事件、IPC 或 Plugin SDK 契约。按 id 显式
+`TaskWait` 的 receipt 语义与工具等待错误保持不变，仍可交付任何仍合格的报告。
+
+空闲自动补送时，只要某链存在可交付成功报告，隐式等待就收敛到该链最新的待结算运行，组装只取
+最新的成功报告，因此过期祖先不会与新报告一起进入父级结果。即使后代在隐式等待开始后才结算，
+按所选最新 id 等待也让新报告胜出。成功仅指 `completed` 且有非空 final report：失败、aborted、
+stopped、timed-out 或空报告续跑都不会造成取代，也不会压掉此前可交付的报告。
 
 **模型引脚。** Frontmatter 中的 `model: <provider>/<model>` 在每次启动时于
 Electron main 里解析一次——凭据与 Pi catalog 快照都在那里——匹配提供商 id、

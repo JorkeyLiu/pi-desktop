@@ -392,6 +392,33 @@ and read-budget exclusions in §5, §7, and §8.
   migration, schema-version change, new event type, or Plugin SDK / IPC protocol
   change.
 
+### 16. Accepted descendant reports supersede earlier undelivered chain reports
+
+This section states the current delivery contract for `Task(resume)` chains;
+§15's continuation rules are unchanged.
+
+- **Creation is not acceptance.** Starting a continuation never invalidates,
+  consumes, or hides the ancestor's report. Supersession is a delivery
+  disposition, not a change to the run's historical outcome.
+- **Acceptance is the only boundary.** Only a report newly marked accepted by
+  the delivery receipt — the exact `TaskWait` tool result or an auto-resume
+  `message_end` — can supersede anything; settlement alone cannot. Earlier
+  undelivered, unsuperseded records on the same chain then record
+  `reportSupersededBy = <accepted delegationId>`, while `reportDelivered`
+  remains truthfully `false`. Chain identity and order reuse the existing
+  `delegateSessionId` / `resumedFrom` registry; no parallel chain fact is
+  added. The disposition is live in-memory state only: no database migration,
+  schema version, transcript row, event type, IPC, or Plugin SDK change.
+- **Success only.** The accepted run must be `completed` with a nonblank
+  `result.report`. A `failed`, `aborted`, `stopped`, `timed_out`, or empty
+  continuation supersedes nothing and never suppresses an earlier deliverable
+  report; when no successor success exists the old report remains available.
+- **Automatic recovery selects the newest success.** A chain with a
+  deliverable success narrows its implicit idle wait to the newest pending run
+  and auto-assembly to the newest successful report, so a late descendant
+  settling after the wait began still wins and an ancestor is never delivered
+  together with its successful descendant. Explicit `TaskWait` by id, its
+  acceptance semantics, and its tool-wait errors are unchanged.
 ## Consequences
 
 - `Task`'s parameter schema widens by one optional field. Every existing call is

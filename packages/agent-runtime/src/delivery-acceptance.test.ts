@@ -167,6 +167,8 @@ type DelegationView = {
   status: string;
   delivery?: "parent" | "user";
   reportDelivered: boolean;
+  reportSupersededBy?: string;
+  result?: { report?: string };
 };
 
 function internalsOf(runtime: DesktopAgentRuntime): Internals {
@@ -275,12 +277,53 @@ function occurrences(haystack: string, needle: string): number {
 async function settleStatus(
   runtime: DesktopAgentRuntime,
   delegationId: string,
+  status = "completed",
 ) {
   await vi.waitFor(() => {
     expect(internalsOf(runtime).delegations.get(delegationId)?.status).toBe(
-      "completed",
+      status,
     );
   });
+}
+
+/** Stub only the parent model: each prompt becomes an accepted user message. */
+function stubAcceptedPrompt(runtime: DesktopAgentRuntime): string[] {
+  const internals = internalsOf(runtime);
+  const prompts: string[] = [];
+  const agent = internals.agent;
+  agent.prompt = vi.fn(async (input: unknown) => {
+    const text = typeof input === "string" ? input : textOf(input as AgentMessage);
+    prompts.push(text);
+    agent.state.messages.push({
+      role: "user",
+      content: [{ type: "text", text }],
+      timestamp: Date.now(),
+    });
+    await internals.handleAgentEvent({
+      type: "message_end",
+      message: agent.state.messages.at(-1),
+    });
+  });
+  (runtime as unknown as { waitForIdleAndSteering: () => Promise<void> })
+    .waitForIdleAndSteering = vi.fn(async () => undefined);
+  return prompts;
+}
+
+/** Start a run held open by the fixture so settlement order is controllable. */
+async function startDeferredTask(
+  runtime: DesktopAgentRuntime,
+  toolCallId: string,
+  args: { agent: string; task: string; resume?: string },
+): Promise<string> {
+  subagentRuns.deferred = true;
+  const started = await taskTool(runtime).execute(toolCallId, args);
+  const delegationId = (started.details as { delegationId: string }).delegationId;
+  await vi.waitFor(() => {
+    expect(
+      subagentRuns.instances.filter((instance) => !instance.settled),
+    ).toHaveLength(1);
+  });
+  return delegationId;
 }
 
 /** Spawn one parent-owned delegation through the real Task tool. */
@@ -667,6 +710,175 @@ describe("batch boundaries", () => {
       await internals.resumeAfterDelegations();
       expect(prompts).toHaveLength(2);
       expect(acceptedUserMessages(runtime, oversized)).toHaveLength(1);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("resumed chain report supersession", () => {
+  it("supersedes an undelivered ancestor only after the descendant report is accepted", async () => {
+    const runtime = createRuntime();
+    const internals = internalsOf(runtime);
+    const prompts = stubAcceptedPrompt(runtime);
+    try {
+      const ancestorId = await startDeferredTask(runtime, "task-a", {
+        agent: "explorer",
+        task: "Ancestor work.",
+      });
+      subagentRuns.resolveRun!(completedResult("ancestor-report-alpha"));
+      await settleStatus(runtime, ancestorId);
+
+      const descendantId = await startDeferredTask(runtime, "task-b", {
+        agent: "explorer",
+        task: "Continue the chain.",
+        resume: ancestorId,
+      });
+      // Creating the continuation never invalidates the ancestor.
+      expect(internals.delegations.get(ancestorId)!.reportSupersededBy).toBeUndefined();
+      expect(internals.delegations.get(ancestorId)!.reportDelivered).toBe(false);
+
+      // The idle wait starts while the descendant is still running, so the
+      // late-success ordering is exercised at the real acceptance boundary.
+      const resume = internals.resumeAfterDelegations();
+      subagentRuns.resolveRun!(completedResult("descendant-report-bravo"));
+      await resume;
+
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain("descendant-report-bravo");
+      expect(prompts[0]).not.toContain("ancestor-report-alpha");
+      expect(internals.delegations.get(ancestorId)!.reportSupersededBy).toBe(
+        descendantId,
+      );
+      expect(internals.delegations.get(ancestorId)!.reportDelivered).toBe(false);
+      expect(internals.delegations.get(descendantId)!.reportDelivered).toBe(true);
+
+      await internals.resumeAfterDelegations();
+      expect(prompts).toHaveLength(1);
+      expect(acceptedUserMessages(runtime, "ancestor-report-alpha")).toHaveLength(0);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("keeps an earlier successful report available when the continuation fails", async () => {
+    const runtime = createRuntime();
+    const internals = internalsOf(runtime);
+    try {
+      const ancestorId = await startDeferredTask(runtime, "task-a", {
+        agent: "explorer",
+        task: "Ancestor work.",
+      });
+      subagentRuns.resolveRun!(completedResult("ancestor-report-alpha"));
+      await settleStatus(runtime, ancestorId);
+
+      const descendantId = await startDeferredTask(runtime, "task-b", {
+        agent: "explorer",
+        task: "Try again.",
+        resume: ancestorId,
+      });
+      subagentRuns.resolveRun!({
+        agentName: "explorer",
+        status: "failed",
+        report: "descendant-report-failed",
+        turns: 1,
+        toolCalls: 0,
+      });
+      await settleStatus(runtime, descendantId, "failed");
+
+      const prompts = stubAcceptedPrompt(runtime);
+      await internals.resumeAfterDelegations();
+      // One idle recovery consumes both settled reports: the failed
+      // continuation first, then the still-usable ancestor.
+      expect(prompts).toHaveLength(2);
+      expect(prompts[0]).toContain("descendant-report-failed");
+      expect(prompts[1]).toContain("ancestor-report-alpha");
+      expect(internals.delegations.get(ancestorId)!.reportSupersededBy).toBeUndefined();
+      expect(internals.delegations.get(ancestorId)!.reportDelivered).toBe(true);
+
+      // The failed continuation cannot consume the ancestor's disposition.
+      await internals.resumeAfterDelegations();
+      expect(prompts).toHaveLength(2);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("assembles only the newest success when both chain runs settled before idle", async () => {
+    const runtime = createRuntime();
+    const internals = internalsOf(runtime);
+    subagentRuns.result = completedResult("ancestor-report-charlie");
+    const ancestorStarted = await taskTool(runtime).execute("task-a", {
+      agent: "explorer",
+      task: "Ancestor work.",
+    });
+    const ancestorId = (ancestorStarted.details as { delegationId: string }).delegationId;
+    await settleStatus(runtime, ancestorId);
+
+    subagentRuns.result = completedResult("descendant-report-delta");
+    const descendantStarted = await taskTool(runtime).execute("task-b", {
+      agent: "explorer",
+      task: "Continue the chain.",
+      resume: ancestorId,
+    });
+    const descendantId = (descendantStarted.details as { delegationId: string }).delegationId;
+    await settleStatus(runtime, descendantId);
+
+    const prompts = stubAcceptedPrompt(runtime);
+    try {
+      await internals.resumeAfterDelegations();
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain("descendant-report-delta");
+      expect(prompts[0]).not.toContain("ancestor-report-charlie");
+      expect(internals.delegations.get(ancestorId)!.reportSupersededBy).toBe(
+        descendantId,
+      );
+      expect(internals.delegations.get(ancestorId)!.reportDelivered).toBe(false);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("leaves explicit TaskWait by ancestor id unchanged", async () => {
+    const runtime = createRuntime();
+    const internals = internalsOf(runtime);
+    subagentRuns.result = completedResult("ancestor-report-echo");
+    const ancestorStarted = await taskTool(runtime).execute("task-a", {
+      agent: "explorer",
+      task: "Ancestor work.",
+    });
+    const ancestorId = (ancestorStarted.details as { delegationId: string }).delegationId;
+    await settleStatus(runtime, ancestorId);
+
+    subagentRuns.result = completedResult("descendant-report-foxtrot");
+    await taskTool(runtime).execute("task-b", {
+      agent: "explorer",
+      task: "Continue the chain.",
+      resume: ancestorId,
+    });
+    const prompts = stubAcceptedPrompt(runtime);
+    try {
+      const assembled = await waitTool(runtime).execute("wait-a", {
+        delegationIds: [ancestorId],
+      });
+      await internals.handleAgentEvent({
+        type: "message_end",
+        message: {
+          role: "toolResult",
+          toolCallId: "wait-a",
+          toolName: "TaskWait",
+          content: assembled.content,
+          isError: false,
+          timestamp: Date.now(),
+        },
+      });
+      expect(internals.delegations.get(ancestorId)!.reportDelivered).toBe(true);
+      expect(internals.delegations.get(ancestorId)!.reportSupersededBy).toBeUndefined();
+      expect(prompts).toHaveLength(0);
+
+      await internals.resumeAfterDelegations();
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain("descendant-report-foxtrot");
     } finally {
       await runtime.dispose();
     }
