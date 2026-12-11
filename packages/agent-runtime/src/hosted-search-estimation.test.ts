@@ -3,7 +3,8 @@ import { ESTIMATED_TEXT_CHARS_PER_TOKEN } from "./pi-runtime-estimates.js";
 import type { AssistantMessage, Model, Api } from "@earendil-works/pi-ai";
 import { estimateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
-import { LocalRequestError, localRequestErrorDetails, normalizeHostedSearchContent, normalizeContext } from "@earendil-works/pi-ai";
+import { LocalRequestError } from "@earendil-works/pi-ai/utils/local-request-error";
+import { localRequestErrorDetails, normalizeHostedSearchContent, normalizeContext} from "@earendil-works/pi-ai";
 import type { HostedSearchContent, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {

@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { createModels, createProvider, type AssistantImages, type ImageModel } from "@earendil-works/pi-ai";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+import { OPENROUTER_IMAGE_MODELS } from "@earendil-works/pi-ai/providers/openrouter.models";
 import { createImageBinding, generateImageBatch, type ImageOperationMetadata } from "./index.js";
 
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8=";
@@ -149,4 +150,23 @@ it("keeps an already-prefixed Codex base URL and still requires the account toke
   expect(String(transport.mock.calls[0][0])).toBe("https://chatgpt.example/backend-api/codex/images/generations");
   expect(() => createImageBinding({ ...codexAccount, resolveAuth: undefined }))
     .toThrow("IMAGE_AUTH_UNSUPPORTED");
+});
+
+it("routes a catalogued openrouter-images model to POST /images, not chat completions", async () => {
+  const known = Object.values(OPENROUTER_IMAGE_MODELS).find((model) => model.id === "black-forest-labs/flux.2-pro");
+  expect(known).toBeDefined();
+  expect(known!.api).toBe("openrouter-images");
+  const binding = createImageBinding({ ...endpoint, vendorKey: "openrouter", modelId: known!.id, nativeModel: known });
+  expect(binding.model.api).toBe("openrouter-images");
+  const generate = vi.spyOn(binding.models, "generateImages");
+  const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data: [{ b64_json: png, media_type: "image/png" }] }));
+  const result = await generateImageBatch({ binding, input, signal: signal(), save, fetchImpl: transport });
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(generate.mock.calls[0][2]).toMatchObject({ maxRetries: 0 });
+  expect(transport).toHaveBeenCalledTimes(1);
+  const url = String(transport.mock.calls[0][0]);
+  expect(url).toContain("/images");
+  expect(url).not.toContain("chat/completions");
+  expect(JSON.parse(String(transport.mock.calls[0][1]?.body))).toMatchObject({ model: known!.id, prompt: "draw", response_format: "b64_json" });
+  expect(result.map(item => item.status)).toEqual(["succeeded"]);
 });

@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Agent, type AgentMessage, type AgentTool } from "@earendil-works/pi-agent-core";
+import { Type } from "typebox";
 import {
   createAssistantMessageEventStream,
   getCurrentSystemMessage,
   getCurrentSystemPrompt,
   getCurrentTools,
   toToolDeclaration,
-  Type,
   type AssistantMessage,
   type SystemMessage,
   type Tool,

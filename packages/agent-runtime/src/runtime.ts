@@ -1,4 +1,5 @@
 import { estimateVisibleResponseOutputTokens } from "./response-token-estimate.js";
+import { Type } from "typebox";
 import {
   MAX_MUTATION_RECOVERY_FAILURES, BASH_PATCH_FAILURE_KEY,
   RECOVERABLE_MUTATION_ERROR_CODES, mutationFailureKey, isPatchCommand,
@@ -34,11 +35,11 @@ import {
   type PrepareNextTurnContext,
 } from "@earendil-works/pi-agent-core";
 import {
+  cleanupSessionResources,
   isContextOverflow,
   getCurrentTools,
   getToolStateChanges,
   toToolDeclaration,
-  Type,
   type Api,
   type AssistantMessage,
   type AssistantMessageEvent,
@@ -9629,5 +9630,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     if (this.compactionInProgress) this.compactionAborted = true;
     this.compactionAbort?.abort();
     await closingExtensions;
+    // Release pi-ai's per-session provider state (Anthropic message-thread
+    // continuation, strict-tool downgrades) once nothing can send for it.
+    cleanupSessionResources(this.sessionId);
   }
 }

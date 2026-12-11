@@ -1,10 +1,8 @@
 import { describe, expect, it } from "vitest";
-import {
-  AssistantMessageFrameEncoder,
-  LocalRequestError,
+import { LocalRequestError } from "@earendil-works/pi-ai/utils/local-request-error";
+import {AssistantMessageFrameEncoder,
   normalizeContext,
-  reduceAssistantMessageFrames,
-} from "@earendil-works/pi-ai";
+  reduceAssistantMessageFrames} from "@earendil-works/pi-ai";
 import type {
   AssistantMessage,
   AssistantMessageEvent,

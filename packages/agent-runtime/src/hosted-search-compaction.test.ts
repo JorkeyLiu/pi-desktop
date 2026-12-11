@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LocalRequestError } from "@earendil-works/pi-ai";
+import { LocalRequestError } from "@earendil-works/pi-ai/utils/local-request-error";
 import type { Api, AssistantMessage, HostedSearchContent, Message } from "@earendil-works/pi-ai";
 import { hostedSearchReplayProjection } from "@earendil-works/pi-ai/utils/hosted-search";
 import { serializeConversation } from "./pi-runtime-messages.js";

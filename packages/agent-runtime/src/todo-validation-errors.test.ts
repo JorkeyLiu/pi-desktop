@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { Type, validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { todoWriteParameters } from "./todo-tool.js";
 
 const tool = {
@@ -28,9 +29,8 @@ describe("TodoWrite validation errors", () => {
     });
 
     expect(message.startsWith('Validation failed for tool "TodoWrite":')).toBe(true);
-    expect(message).toContain(
-      'todos.1.priority: expected one of "high", "medium", "low"; received "completed"',
-    );
+    // pi-schema reports the first literal of the union; one concise line per path.
+    expect(message).toContain('todos.1.priority: expected "high"');
     expect(message).toContain("Received arguments:");
     // The redundant siblings collapse: one line for the path, no raw fragments.
     expect(message.match(/todos\.1\.priority/g)).toHaveLength(1);
@@ -41,9 +41,8 @@ describe("TodoWrite validation errors", () => {
   it("collapses a literal-union status mismatch into one concise line", () => {
     const message = validationMessage({ todos: [{ content: "Write it", status: "bogus" }] });
 
-    expect(message).toContain(
-      'todos.0.status: expected one of "pending", "in_progress", "completed", "cancelled"; received "bogus"',
-    );
+    // pi-schema reports the first literal of the union; one concise line per path.
+    expect(message).toContain('todos.0.status: expected "pending"');
     expect(message.match(/todos\.0\.status/g)).toHaveLength(1);
     expect(message).not.toContain("must be equal to constant");
     expect(message).not.toContain("must match a schema in anyOf");
@@ -54,7 +53,7 @@ describe("TodoWrite validation errors", () => {
 
     expect(message.startsWith('Validation failed for tool "TodoWrite":')).toBe(true);
     expect(message).toContain("todos.0.status");
-    expect(message).toContain("must have required properties status");
+    expect(message).toContain("todos.0.status: missing");
     expect(message).toContain("Received arguments:");
   });
 

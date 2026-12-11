@@ -168,7 +168,7 @@ describe("TodoWrite Agent user path", () => {
       expect(replay).toMatchObject({ isError: true });
       const blocks = (replay as { content: Array<{ text?: string }> }).content;
       const replayText = blocks.map((block) => block.text ?? "").join("\n");
-      expect(replayText).toContain('todos.1.priority: expected one of "high", "medium", "low"; received "completed"');
+      expect(replayText).toContain('todos.1.priority: expected "high"');
       expect(replayText).not.toContain("must be equal to constant");
       expect(hostCall).not.toHaveBeenCalledWith("tools.execute", expect.anything());
     } finally {

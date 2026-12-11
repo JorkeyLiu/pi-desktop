@@ -4,7 +4,7 @@ import {
   estimateMessageTokens as estimateProviderMessageTokens,
   getLastAssistantUsageInfo,
 } from "@earendil-works/pi-ai/utils/estimate";
-import { LocalRequestError } from "@earendil-works/pi-ai";
+import { LocalRequestError } from "@earendil-works/pi-ai/utils/local-request-error";
 import { validateHostedSearchMessages } from "@earendil-works/pi-ai/utils/hosted-search";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 
