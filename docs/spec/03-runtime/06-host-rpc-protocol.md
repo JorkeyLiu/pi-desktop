@@ -393,12 +393,18 @@ to later refresh and inference; the vendor picker does not collect them.
   `announceOrder` stamp and physical position. It pages and echoes
   `messageStart` / exclusive `messageEnd` in that rank space, maps ranks back to
   physical rows for the file read, and answers with `order: "announce"`;
-  `historyRuns` adds `taskRank` and `firstChildRank`. A run with no selected
-  child has no `firstChildRank` but still has `taskRank`. An omitted option, an
-  unbounded read, or a transcript without stored coordinates keeps the exact
-  physical contract above with no `order` echo. The renderer sends this option
-  only for bounded delegation reads; the Host never invents a coordinate for a
-  legacy row.
+  `historyRuns` adds `taskRank` and `firstChildRank`. Rows carry the one-based
+  write-once `announceOrder` stamp: it is the sole canonical row key, and the
+  renderer orders canonical rows by it. The host's rank cursors and
+  `historyRuns.taskRank` / `firstChildRank` still govern paging and Task
+  prompt visibility; they are not row sort keys. A row without a stamp keeps
+  the host array order, the explicit legacy/native path; no position is
+  interpolated from a page cursor or a page-local index. A run with no
+  selected child has no `firstChildRank` but still has `taskRank`.
+  An omitted option, an unbounded read, or a transcript without stored
+  coordinates keeps the exact physical contract above with no `order` echo.
+  The renderer sends this option only for bounded delegation reads; the Host
+  never invents a coordinate for a legacy row.
 
   The shared boundary normalizes the field before it crosses IPC: an
   untrusted or malformed scope resolves to the unscoped read, never to a

@@ -2,10 +2,11 @@
  * Canonical announcement order end-to-end in the JS layers.
  *
  * The allocator owns first announcement in Electron main; the shared helpers
- * keep that coordinate through later frames; a canonical scoped page carries
- * rank cursors and a rank-based `order` echo; the delegate renderer sorts by
- * that coordinate and decides Task prompt visibility in the same space. A
- * missing or unsupported echo keeps the physical legacy path untouched.
+ * keep that coordinate through later frames; a canonical scoped page is ordered
+ * by the write-once `announceOrder` stamp the desktop path attaches to every
+ * row; the delegate renderer sorts by that one coordinate and decides Task
+ * prompt visibility in the page's own cursor space. A row without a stamp keeps
+ * the host array order, which is the explicit legacy/native path.
  */
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -133,17 +134,17 @@ test("shared stamping helpers keep a positive coordinate write-once", () => {
   assert.equal(untagged.announceOrder, 4);
 });
 
-const child = (id, order, parent = "task-1", createdAt = stamp(order * 10)) => ({
+const child = (id, order, parent = "task-1", createdAt = stamp((order ?? 0) * 10)) => ({
   id,
   role: "assistant",
   content: id,
   parentToolCallId: parent,
-  announceOrder: order,
+  ...(order === undefined ? {} : { announceOrder: order }),
   createdAt,
   status: "complete",
 });
 
-const task = (callId, order, createdAt = stamp(order * 10)) => ({
+const task = (callId, order, createdAt = stamp((order ?? 0) * 10)) => ({
   id: `${callId}-row`,
   role: "tool",
   toolName: "Task",
@@ -151,9 +152,39 @@ const task = (callId, order, createdAt = stamp(order * 10)) => ({
   toolArgs: { prompt: "delegate" },
   toolResult: { details: { delegationId: "d1" } },
   content: "delegated",
-  announceOrder: order,
+  ...(order === undefined ? {} : { announceOrder: order }),
   createdAt,
   status: "complete",
+});
+
+const toolChild = (id, order, parent = "task-1", createdAt = stamp((order ?? 0) * 10 + 5)) => ({
+  id,
+  role: "tool",
+  toolName: "Read",
+  toolCallId: `${id}-call`,
+  parentToolCallId: parent,
+  content: id,
+  ...(order === undefined ? {} : { announceOrder: order }),
+  createdAt,
+  toolStatus: "completed",
+});
+
+const streamingChild = (id, order, createdAt = stamp(900), parent = "task-1") => ({
+  id,
+  role: "assistant",
+  content: id,
+  parentToolCallId: parent,
+  ...(order === undefined ? {} : { announceOrder: order }),
+  createdAt,
+  status: "streaming",
+});
+
+const taskRun = (callId, taskIndex, taskRank, extra = {}) => ({
+  callId,
+  taskMessageId: `${callId}-row`,
+  taskIndex,
+  taskRank,
+  ...extra,
 });
 
 const detailPage = (messages, options = {}) => ({
@@ -169,7 +200,7 @@ const detailPage = (messages, options = {}) => ({
   ...(options.runs ? { historyRuns: options.runs } : {}),
 });
 
-test("canonical scoped pages sort parallel completions by rank, not finish order", () => {
+test("canonical scoped pages sort parallel completions by stamp, not finish order", () => {
   let entry = createSubagentHistoryEntry("s", "d1", 1);
   const finishOrdered = [child("b", 3), child("a", 2)];
   entry = applySubagentHistoryPage(
@@ -189,8 +220,8 @@ test("canonical scoped pages sort parallel completions by rank, not finish order
     ["task-1-row", "a", "b"],
   );
 
-  // Even a completion-inverted live tail cannot move a canonical row: the
-  // host's durable coordinate, not live arrival order, owns the position.
+  // Even a completion-inverted live tail cannot move a stamped row: the
+  // write-once coordinate, not live arrival order, owns the position.
   const invertedLive = [child("b", 3, "task-1", stamp(30)), child("a", 2, "task-1", stamp(20))];
   assert.deepEqual(
     subagentHistoryMessages(entry, invertedLive).map((row) => row.id),
@@ -200,26 +231,9 @@ test("canonical scoped pages sort parallel completions by rank, not finish order
 
 test("repeated failed resumes and a successful third run use canonical Task ranks", () => {
   const runs = [
-    {
-      callId: "1",
-      taskMessageId: "1-row",
-      taskIndex: 0,
-      taskRank: 0,
-    },
-    {
-      callId: "2",
-      taskMessageId: "2-row",
-      taskIndex: 1,
-      taskRank: 1,
-    },
-    {
-      callId: "3",
-      taskMessageId: "3-row",
-      taskIndex: 2,
-      taskRank: 2,
-      firstChildIndex: 3,
-      firstChildRank: 3,
-    },
+    taskRun("1", 0, 0),
+    taskRun("2", 1, 1),
+    taskRun("3", 2, 2, { firstChildIndex: 3, firstChildRank: 3 }),
   ];
   const entry = {
     ...createSubagentHistoryEntry("s", "d1", 1),
@@ -308,88 +322,205 @@ test("rank cursor pages walk a gapped canonical chain without skip or duplicate"
   );
 });
 
-test("canonical rows without a stamp use the host physical-position fallback", () => {
-  const rows = [
-    { ...child("legacy-first", 0, "task-1", stamp(10)), announceOrder: undefined },
-    child("stamped-three", 3, "task-1", stamp(20)),
-    { ...child("legacy-middle", 0, "task-1", stamp(30)), announceOrder: undefined },
-    child("stamped-one", 1, "task-1", stamp(40)),
+test("a sparse multi-run page orders by the announcement stamp, not page-local order", () => {
+  // Two runs on one sparse page. Out-of-scope rows leave gaps in the host's
+  // global order (t1 Task 0, A 1, t2 Task 3, B 4, C 5), but the selected rows'
+  // own write-once stamps keep their relative order. Folding page rows into a
+  // dense `start + index` rank puts t2 below B; one stamp comparator does not.
+  const runs = [
+    taskRun("t1", 0, 0, { firstChildIndex: 1, firstChildRank: 1 }),
+    taskRun("t2", 2, 3, { firstChildIndex: 3, firstChildRank: 4 }),
   ];
   const entry = applySubagentHistoryPage(
     createSubagentHistoryEntry("s", "d1", 1),
-    detailPage(rows, { order: "announce", messageStart: 0, messageEnd: rows.length }),
+    detailPage(
+      [child("A", 4, "t1", stamp(10)), child("B", 21, "t2", stamp(20)), child("C", 22, "t1", stamp(30))],
+      {
+        order: "announce",
+        messageStart: 1,
+        messageEnd: 6,
+        context: [task("t1", 1), task("t2", 20)],
+        runs,
+      },
+    ),
     "initial",
     2,
   );
-  assert.equal(entry.order, "announce");
   assert.deepEqual(
     subagentHistoryMessages(entry, []).map((row) => row.id),
-    ["legacy-first", "stamped-one", "stamped-three", "legacy-middle"],
-    "an unstamped row falls back to physical position + 1 instead of being pushed last",
+    ["t1-row", "A", "t2-row", "B", "C"],
   );
 });
 
-test("canonical context rows interleave by global ranks with unstamped children", () => {
-  // Physical rows: t1(0, coord 1), X(1, unstamped -> fallback 2),
-  // t2(2, coord 3), S(3, coord 2). The host's global canonical order is
-  // t1, X, S, t2; the scoped page holds only X and S in that rank order.
-  const runs = [
-    { callId: "t1", taskMessageId: "t1-row", taskIndex: 0, taskRank: 0 },
-    { callId: "t2", taskMessageId: "t2-row", taskIndex: 2, taskRank: 3 },
-  ];
-  const pageRows = [
-    { ...child("X", undefined, "t2", stamp(10)), announceOrder: undefined },
-    child("S", 2, "t2", stamp(20)),
-  ];
+test("a pending row outside the current live array keeps its stamp", () => {
+  // The row lives in `entry.messages` but the current live array does not name
+  // it. It still carries the coordinate it was announced with, so it keeps its
+  // place instead of freezing the whole view into array order.
+  const pending = child("L", 5, "t1", stamp(50));
+  const entry = {
+    ...applySubagentHistoryPage(
+      createSubagentHistoryEntry("s", "d1", 1),
+      detailPage(
+        [child("A", 4, "t1", stamp(10)), child("B", 21, "t2", stamp(20)), child("C", 22, "t1", stamp(30))],
+        {
+          order: "announce",
+          messageStart: 1,
+          messageEnd: 6,
+          context: [task("t1", 1), task("t2", 20)],
+        },
+      ),
+      "initial",
+      2,
+    ),
+    messages: [child("A", 4, "t1", stamp(10)), pending, child("B", 21, "t2", stamp(20)), child("C", 22, "t1", stamp(30))],
+    livePending: [pending],
+  };
+  assert.deepEqual(
+    subagentHistoryMessages(entry, []).map((row) => row.id),
+    ["t1-row", "A", "L", "t2-row", "B", "C"],
+  );
+});
+
+test("a live-only row is placed by its stamp, not the post-upsert tail", () => {
+  // The live frame names L between t1 and t2. Upserting it onto the merged tail
+  // hides that neighbour slot; the write-once stamp does not, and the reopened
+  // page (which holds L) is the oracle for the view.
+  const page = (messages) =>
+    detailPage(messages, {
+      order: "announce",
+      messageStart: 1,
+      messageEnd: 6,
+      context: [task("t1", 1), task("t2", 20)],
+      runs: [taskRun("t1", 0, 0), taskRun("t2", 2, 3)],
+    });
   const entry = applySubagentHistoryPage(
     createSubagentHistoryEntry("s", "d1", 1),
-    detailPage(pageRows, {
+    page([
+      child("A", 4, "t1", stamp(10)),
+      child("B", 21, "t2", stamp(20)),
+      child("C", 22, "t1", stamp(30)),
+    ]),
+    "initial",
+    2,
+  );
+  const live = [
+    child("A", 4, "t1", stamp(10)),
+    task("t1", 1),
+    streamingChild("L", 5, stamp(900), "t1"),
+    task("t2", 20),
+    child("B", 21, "t2", stamp(20)),
+    child("C", 22, "t1", stamp(30)),
+  ];
+  const expected = ["t1-row", "A", "L", "t2-row", "B", "C"];
+  assert.deepEqual(subagentHistoryMessages(entry, live).map((row) => row.id), expected);
+
+  const reopened = applySubagentHistoryPage(
+    createSubagentHistoryEntry("s", "d1", 1),
+    page([
+      child("A", 4, "t1", stamp(10)),
+      child("L", 5, "t1", stamp(15)),
+      child("B", 21, "t2", stamp(20)),
+      child("C", 22, "t1", stamp(30)),
+    ]),
+    "initial",
+    2,
+  );
+  assert.deepEqual(
+    subagentHistoryMessages(reopened, []).map((row) => row.id),
+    expected,
+    "the live view and the reopened page agree on L's slot",
+  );
+});
+
+test("a canonical page interleaves stamped tool and assistant live rows", () => {
+  // Tool and assistant rows share the one announcement coordinate, so a live
+  // tool call between two assistant messages lands where the reopened page
+  // puts it.
+  const entry = applySubagentHistoryPage(
+    createSubagentHistoryEntry("s", "d1", 1),
+    detailPage([child("intro", 39), child("text", 41)], {
+      order: "announce",
+      messageStart: 38,
+      messageEnd: 41,
+      context: [task("task-1", 38)],
+      runs: [taskRun("task-1", 37, 37)],
+    }),
+    "initial",
+    2,
+  );
+  const toolLive = toolChild("tool-live", 42);
+  const assistantLive = streamingChild("assistant-live", 43);
+  const expected = ["task-1-row", "intro", "text", "tool-live", "assistant-live"];
+  assert.deepEqual(
+    subagentHistoryMessages(entry, [toolLive, assistantLive]).map((row) => row.id),
+    expected,
+  );
+
+  const reopened = applySubagentHistoryPage(
+    createSubagentHistoryEntry("s", "d1", 1),
+    detailPage(
+      [child("intro", 39), child("text", 41), toolChild("tool-live", 42), child("assistant-live", 43)],
+      {
+        order: "announce",
+        messageStart: 38,
+        messageEnd: 42,
+        context: [task("task-1", 38)],
+        runs: [taskRun("task-1", 37, 37)],
+      },
+    ),
+    "initial",
+    2,
+  );
+  assert.deepEqual(
+    subagentHistoryMessages(reopened, []).map((row) => row.id),
+    expected,
+    "the live interleave and the reopened page agree",
+  );
+});
+
+test("a live replay cannot move a durable row to a conflicting stamp", () => {
+  const entry = applySubagentHistoryPage(
+    createSubagentHistoryEntry("s", "d1", 1),
+    detailPage([child("a", 4), child("b", 21)], {
       order: "announce",
       messageStart: 1,
       messageEnd: 3,
-      context: [task("t1", 1), task("t2", 3)],
-      runs,
+      context: [task("t1", 1)],
     }),
     "initial",
     2,
   );
-  assert.equal(entry.order, "announce");
   assert.deepEqual(
-    subagentHistoryMessages(entry, []).map((row) => row.id),
-    ["t1-row", "X", "S", "t2-row"],
-    "context ranks and page rank cursors outrank page-array-local fallback indexes",
+    subagentHistoryMessages(entry, [child("a", 99), child("b", 2)]).map((row) => row.id),
+    ["t1-row", "a", "b"],
   );
 });
-test("a sparse canonical page keeps host order when an unstamped row precedes a stamped one", () => {
-  // Physical keys: t1(0, coord 1), S(1, coord 3), X(4, unstamped -> key 5).
-  // Global rank order is t1(0), S(2), X(4); the sparse page echoes start=2,
-  // end=5 and sends ids [S, X] in that global-rank order. A page-local
-  // fallback would give X key 2 and invert the host page to t1, X, S.
-  const runs = [
-    { callId: "t1", taskMessageId: "t1-row", taskIndex: 0, taskRank: 0 },
-  ];
-  const pageRows = [
-    child("S", 3, "t1", stamp(10)),
-    { ...child("X", undefined, "t1", stamp(20)), announceOrder: undefined },
-  ];
+
+test("an announce view without a complete stamp set keeps the host array order", () => {
+  // A native/remote writer or a pre-stamp legacy row carries no coordinate.
+  // The host array is then the only stated order, and it is kept verbatim:
+  // no page cursor, page-local index, or createdAt interpolation is applied.
   const entry = applySubagentHistoryPage(
     createSubagentHistoryEntry("s", "d1", 1),
-    detailPage(pageRows, {
-      order: "announce",
-      messageStart: 2,
-      messageEnd: 5,
-      context: [task("t1", 1)],
-      runs,
-    }),
+    detailPage(
+      [
+        { ...child("legacy-first", 0, "task-1", stamp(10)), announceOrder: undefined },
+        child("stamped-one", 1, "task-1", stamp(20)),
+      ],
+      {
+        order: "announce",
+        messageStart: 0,
+        messageEnd: 2,
+        context: [{ ...task("t1", 1), announceOrder: undefined }],
+      },
+    ),
     "initial",
     2,
   );
-  assert.equal(entry.order, "announce");
-  assert.deepEqual(entry.pages[0].ids, ["S", "X"]);
   assert.deepEqual(
     subagentHistoryMessages(entry, []).map((row) => row.id),
-    ["t1-row", "S", "X"],
-    "the host page order outranks a page-local fallback for an unstamped row",
+    ["t1-row", "legacy-first", "stamped-one"],
+    "an incomplete coordinate set falls back to the host's own array order",
   );
 });
 
@@ -436,5 +567,39 @@ test("legacy physical reads and mixed-mode answers keep the old cursor space", (
   assert.deepEqual(
     subagentHistoryMessages(mixed, []).map((row) => row.id),
     ["legacy"],
+  );
+});
+
+test("an owned child-steer user row sorts by its stamp with the canonical rows", () => {
+  // A delegate's steering turn is a user row, not a reply: once it carries the
+  // same write-once stamp it must take its place in the one comparator instead
+  // of making the whole view fall back to array order.
+  const user = (id, order, parent = "t1") => ({
+    id,
+    role: "user",
+    content: id,
+    parentToolCallId: parent,
+    announceOrder: order,
+    createdAt: stamp(order * 10),
+    status: "complete",
+  });
+  const entry = applySubagentHistoryPage(
+    createSubagentHistoryEntry("s", "d1", 1),
+    detailPage(
+      [child("A", 4, "t1", stamp(10)), user("U", 15), child("B", 21, "t2", stamp(20))],
+      {
+        order: "announce",
+        messageStart: 1,
+        messageEnd: 6,
+        context: [task("t1", 1), task("t2", 20)],
+        runs: [taskRun("t1", 0, 0), taskRun("t2", 2, 3)],
+      },
+    ),
+    "initial",
+    2,
+  );
+  assert.deepEqual(
+    subagentHistoryMessages(entry, []).map((row) => row.id),
+    ["t1-row", "A", "U", "t2-row", "B"],
   );
 });

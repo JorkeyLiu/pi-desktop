@@ -1359,7 +1359,13 @@ Minimal interface:
   positive `messageLimit` answers with `order: "announce"`. In that space
   `messageStart` / `messageEnd` are zero-based rank cursors, `historyRuns`
   adds `taskRank` / `firstChildRank`, and rows carry one-based
-  `announceOrder`; the physical `taskIndex` / `firstChildIndex` fields stay.
+  `announceOrder`. That write-once stamp is the sole canonical row key: the
+  renderer orders canonical rows by it and never derives another rank. The
+  host's rank cursors and `historyRuns.taskRank` / `firstChildRank` still
+  govern paging and Task prompt visibility; they are not row sort keys. A row
+  without a stamp keeps the host array order, which is the explicit
+  legacy/native path; no position is interpolated from a page cursor or a
+  page-local index. The physical `taskIndex` / `firstChildIndex` fields stay.
   Absence of `order` is the legacy physical contract, unchanged for unbounded,
   main, and old-session reads. Only the literal `true` is normalized; remote
   and native reads do not send this option.

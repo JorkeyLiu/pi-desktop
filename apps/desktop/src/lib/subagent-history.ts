@@ -142,7 +142,8 @@ export type SubagentHistoryEntry = {
   scoped: boolean;
   /**
    * Coordinate space of `pages`, runs, and row sorting. `"announce"` means the
-   * backend echoed canonical ranks; an absent value is the legacy physical
+   * backend answered the announcement-ordered transcript, whose rows carry the
+   * write-once `announceOrder` stamp; an absent value is the legacy physical
    * mode. A change of space replaces the window instead of joining cursors
    * from different spaces.
    */
@@ -246,27 +247,12 @@ export function aliasesWith(aliases: readonly string[], next: string | undefined
 }
 
 /**
- * History baseline order for the delegate view: creation time, arrival-tied.
+ * Chronological history order for physical (non-announce) reads.
  *
- * This is the durable skeleton's own order — the rows the live tail does not
- * name stay on it (paging and context keep the semantics the existing
- * scoped-history tests pin down). It is not the tool order
- * authority: rows the live tail names keep the first-announcement order the
- * transcript already showed (see `orderRowsByLiveAnnouncement`), because
- * completion re-stamps `createdAt` and durable pages arrive in finish order.
- * The base stays chronological; the overlay only repositions live-named
- * rows among themselves. In canonical mode an unstamped row takes the host's
- * rank fallback, so a partially stamped transcript interleaves legacy rows
- * instead of hoisting every stamped row above them. When the host sent global
- * canonical coordinates (context run ranks and page rank cursors), those
- * coordinates place rows across context and page instead of a page-local index.
+ * Canonical reads never use creation time: their one position fact is the
+ * host's rank coordinate (see `orderCanonicalRows`).
  */
-function orderedRows(
-  rows: readonly UiMessage[],
-  canonical = false,
-  ranks?: ReadonlyMap<string, number>,
-  fallbackBase = 0,
-): UiMessage[] {
+function orderedRows(rows: readonly UiMessage[]): UiMessage[] {
   if (rows.length < 2) return [...rows];
   const indexed = rows.map((row, index) => ({ row, index }));
   const arrival = new Map<string, number>();
@@ -274,21 +260,6 @@ function orderedRows(
     if (!arrival.has(row.id)) arrival.set(row.id, index);
   }
   indexed.sort((left, right) => {
-    if (canonical) {
-      const leftRank = ranks?.get(left.row.id);
-      const rightRank = ranks?.get(right.row.id);
-      if (leftRank !== undefined && rightRank !== undefined) {
-        return leftRank - rightRank || left.index - right.index;
-      }
-      // Host rank fallback: `announceOrder ?? fallbackBase + position + 1`.
-      // The rank base keeps an unstamped page row in the host's chain-global
-      // rank space instead of a page-local index; position breaks ties.
-      const leftOrder =
-        positiveAnnounceOrder(left.row.announceOrder) ?? fallbackBase + left.index + 1;
-      const rightOrder =
-        positiveAnnounceOrder(right.row.announceOrder) ?? fallbackBase + right.index + 1;
-      return leftOrder - rightOrder || left.index - right.index;
-    }
     const leftAt = left.row.createdAt;
     const rightAt = right.row.createdAt;
     if (leftAt !== rightAt) {
@@ -301,11 +272,13 @@ function orderedRows(
   return indexed.map(({ row }) => row);
 }
 
+/** The one-based first-announcement stamp, when a row has one. */
 function positiveAnnounceOrder(value: number | undefined): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0
     ? value
     : undefined;
 }
+
 /**
  * Canonical ranks are zero-based cursor coordinates (unlike the one-based
  * `announceOrder` row stamp), so rank zero is a valid first position.
@@ -317,44 +290,30 @@ function canonicalRank(value: number | undefined): number | undefined {
 }
 
 /**
- * Global canonical coordinates already sent by the host, keyed by row id.
+ * Order one announce view by its single coordinate: the write-once
+ * announcement stamp every desktop row carries.
  *
- * A context `Task` row carries its own rank in `historyRuns`; a page row starts
- * at the page's global rank cursor, and the page's exclusive end anchors its
- * last row. Both are chain-global, so a context row preceding a page cannot
- * shrink an unstamped child's fallback into a page-local index and invert the
- * host's order. Page ranks are derived in the host's `ids` order, with the
- * page's rank cursor as the fallback base for unstamped rows. Rows outside a
- * ranked page (older hosts, live-only rows) keep the physical-position
- * fallback in `orderedRows`.
+ * The host's canonical rank is a deterministic sort derivation of this same
+ * stamp, so sorting by it reproduces the host's order for the rows a page
+ * selected without re-deriving any rank in the renderer. When every row is
+ * stamped, a stable sort places them (ties keep array order). When any row is
+ * unstamped the view has no complete coordinate, so it keeps the incoming
+ * array order: that is the host's own order for native, remote, and pre-stamp
+ * legacy rows. No position is interpolated from a page cursor or a page-local
+ * index, and there is no second sorter.
  */
-function canonicalRowRanks(
-  entry: SubagentHistoryEntry,
-  rows: readonly UiMessage[],
-): Map<string, number> {
-  const byId = new Map(rows.map((row) => [row.id, row]));
-  const ranks = new Map<string, number>();
-  for (const run of entry.runs ?? []) {
-    const rank = canonicalRank(run.taskRank);
-    if (rank !== undefined) ranks.set(run.taskMessageId, rank);
-  }
-  for (const page of entry.pages ?? []) {
-    const start = canonicalRank(page.start);
-    if (start === undefined) continue;
-    const end = canonicalRank(page.end);
-    const pageRows = page.ids
-      .map((id) => byId.get(id))
-      .filter((row): row is UiMessage => row !== undefined);
-    const last = pageRows.length - 1;
-    // Host `ids` are already global-rank sorted; the rank cursor keeps the
-    // fallback for unstamped rows in that same space.
-    orderedRows(pageRows, true, undefined, start).forEach((row, index) => {
-      const rank =
-        index === last && end !== undefined ? Math.max(start, end - 1) : start + index;
-      ranks.set(row.id, rank);
-    });
-  }
-  return ranks;
+function orderCanonicalRows(rows: readonly UiMessage[]): UiMessage[] {
+  const indexed = rows.map((row, index) => ({
+    row,
+    index,
+    order: positiveAnnounceOrder(row.announceOrder),
+  }));
+  if (indexed.some(({ order }) => order === undefined)) return [...rows];
+  indexed.sort(
+    (left, right) =>
+      (left.order as number) - (right.order as number) || left.index - right.index,
+  );
+  return indexed.map(({ row }) => row);
 }
 
 /** Every live row that belongs to the chain: its root `Task` rows and its children. */
@@ -489,17 +448,14 @@ export function subagentHistoryLiveTaskState(
  * page and the live tail together keeps that segment on the tab that already
  * represents the chain.
  *
- * Two position rules, one authority each. The history baseline is
- * chronological (`orderedRows`): rows the live tail does not name keep the
- * creation-time order the existing scoped-history tests pin down, so paging and
- * context keep their semantics. The live overlay
- * (`orderRowsByLiveAnnouncement`) owns rows the live tail names: they keep the
- * first-announcement order the transcript already showed, because completion
- * re-stamps `createdAt` and durable pages arrive in finish order. For those
- * live-named rows `createdAt` is display metadata, never a position key — a
- * re-stamp or refresh only replaces values. Live rows stay authoritative for an
- * id the cache already holds, so a completed child row replaces its streaming
- * copy.
+ * Physical reads keep the chronological baseline (`orderedRows`) and the
+ * first-announcement overlay (`orderRowsByLiveAnnouncement`): completion
+ * re-stamps `createdAt`, so it is display metadata there, never a position key.
+ * Canonical reads use only the single announcement coordinate
+ * (`orderCanonicalRows`): a live-only frame takes its place among the others by
+ * that stamp, never by the post-upsert append index. Live rows still replace the
+ * cached value of an id the entry already holds, so a completed child replaces
+ * its streaming copy.
  *
  * A window that does not reach the tail is a historical range: the live tail
  * it cannot show is not part of that conversation, so only rows the window
@@ -517,10 +473,11 @@ export function subagentHistoryMessages(
     ? entry.messages.filter((row) => windowIds.has(row.id))
     : entry.messages;
   const base = dedupeSessionMessages([...entry.context, ...visible]);
-  const ranks = canonical ? canonicalRowRanks(entry, base) : undefined;
-  if (!live.length) return orderedRows(base, canonical, ranks);
+  const durableOrder = (): UiMessage[] =>
+    canonical ? orderCanonicalRows(base) : orderedRows(base);
+  if (!live.length) return durableOrder();
   const owned = ownedChainRows(entry, live);
-  if (!owned.context.length && !owned.messages.length) return orderedRows(base, canonical, ranks);
+  if (!owned.context.length && !owned.messages.length) return durableOrder();
   const mergeable = windowIds
     ? owned.messages.filter((row) => windowIds.has(row.id))
     : owned.messages;
@@ -530,11 +487,13 @@ export function subagentHistoryMessages(
     if (!ownedIds.has(message.id)) continue;
     output = upsertLiveSessionMessage(output, message);
   }
-  // In canonical mode the durable coordinate outranks the live array's own
-  // order: a replay or completion frame that arrives inverted cannot move a
-  // row the host already placed. Legacy live-named rows keep the arrival
-  // overlay below.
-  if (canonical) return orderedRows(output, true, ranks);
+  if (canonical) {
+    // One coordinate for durable and live rows alike: the write-once stamp the
+    // desktop allocator attached to every frame. A live row that replaced a
+    // durable one kept the durable stamp (upsert preserves it), so the merged
+    // view cannot disagree with a reopen.
+    return orderCanonicalRows(output);
+  }
   const liveOrder = new Map<string, number>();
   for (const [index, message] of live.entries()) {
     if (!liveOrder.has(message.id)) liveOrder.set(message.id, index);
@@ -546,10 +505,7 @@ export function subagentHistoryMessages(
   for (const [index, message] of output.entries()) {
     if (!liveOrder.has(message.id)) durablePositions.push(index);
   }
-  const sortedDurable = orderedRows(
-    durablePositions.map((position) => output[position]),
-    canonical,
-  );
+  const sortedDurable = orderedRows(durablePositions.map((position) => output[position]));
   let next = output.slice();
   durablePositions.forEach((position, step) => {
     next[position] = sortedDurable[step];
@@ -1016,8 +972,8 @@ function pageOf(entry: SubagentHistoryEntry, detail: SessionDetail): PageWindowP
  * Rows a replacing page keeps but cannot position: the live rows it does not
  * name.
  *
- * A live row has no physical index yet, so the page cannot say where it
- * belongs in the new range; the order the entry already held can. The row
+ * A live row has no host rank yet, so the page cannot say where it belongs in
+ * the new range; the order the held array already gives it can. The row
  * lands after every page row that preceded it in that order, before the first
  * one that followed it, and at the end when the held order names no page row at
  * all (the entry held only live rows, which are newer than this read).
@@ -1137,8 +1093,8 @@ export function applySubagentHistoryPage(
   // values are the newest answer for the ids it names), and a newer one
   // appends over the rows the entry already holds. A replacing page takes the
   // old selected range with it, but not the live rows the reader is already
-  // watching: those have no physical index yet, so they keep the place the
-  // announcement order gave them (see `placeLiveRows`).
+  // watching: the host has not ranked those rows yet, so they keep their
+  // neighbour slot in the merged order (see `placeLiveRows`).
   const pendingIds = new Set((entry.livePending ?? []).map((row) => row.id));
   const heldLive = entry.messages.filter(
     (row) => pendingIds.has(row.id) && !pageIds.has(row.id),
