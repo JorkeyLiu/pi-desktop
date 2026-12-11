@@ -21,6 +21,7 @@ import {
   mergeLiveSessionMessages,
   projectMessageEnd,
   removeLiveSessionMessage,
+  tagProjectedMessageAnnouncement,
   upsertLiveSessionMessage,
 } from "../../lib/session-transcript";
 import { getSessionMessageSnapshot, getSessionToolMessagePositions } from "../../lib/session-transcript-updates";
@@ -354,18 +355,24 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
           event.message.role === "assistant"
             ? clearLivePreparedTools(current, toolPreparationScope(envelope))
             : current;
-        next = upsertLiveSessionMessage(base, event.message);
+        next = upsertLiveSessionMessage(base, tagProjectedMessageAnnouncement(event.message, envelope));
         break;
       }
       case "message_update": {
         const normalized = dedupeSessionMessages(current);
         const index = getSessionMessageSnapshot(normalized).positions.get(event.message.id);
         const previous = index === undefined ? undefined : normalized[index];
-        next = upsertLiveSessionMessage(normalized, applyMessageUpdate(previous, event));
+        next = upsertLiveSessionMessage(normalized, applyMessageUpdate(previous, {
+          ...event,
+          message: tagProjectedMessageAnnouncement(event.message, envelope),
+        }));
         break;
       }
       case "message_end": {
-        const projected = projectMessageEnd(current, event);
+        const projected = projectMessageEnd(current, {
+          ...event,
+          message: tagProjectedMessageAnnouncement(event.message, envelope),
+        });
         next =
           event.message.role === "assistant" &&
           (event.message.status === "error" || event.message.status === "aborted")

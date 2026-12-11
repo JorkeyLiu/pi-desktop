@@ -143,6 +143,94 @@ test("a delta before message_start appends once and terminal events flush the ex
   assert.equal(beforeTerminal.at(-1).content, "partial");
 }));
 
+const announceEnvelope = (sessionId, event, announceOrder, parentToolCallId) => ({
+  sessionId, ts: 1,
+  ...(announceOrder === undefined ? {} : { announceOrder }),
+  ...(parentToolCallId ? { parentToolCallId } : {}),
+  event,
+});
+
+test("foreground assistant projections carry the envelope announcement coordinate", () => withFrames((flush) => {
+  const h = harness([]);
+  const row = () => h.get().messages.find((message) => message.id === "m1");
+  h.get().handleAgentEvent(announceEnvelope("active", {
+    type: "message_start", message: message("m1", { content: "", status: "streaming" }),
+  }, 7));
+  assert.equal(row().announceOrder, 7);
+  h.get().handleAgentEvent(announceEnvelope("active", {
+    type: "message_update", stream: "delta",
+    message: message("m1", { content: "", status: "streaming" }), deltaText: "hello",
+  }, 7));
+  flush();
+  assert.equal(row().announceOrder, 7, "a stream update keeps the row's coordinate");
+  assert.equal(row().content, "hello");
+  h.get().handleAgentEvent(announceEnvelope("active", {
+    type: "message_end", message: message("m1", { content: "hello", status: "complete" }),
+  }, 7));
+  assert.equal(row().announceOrder, 7, "the terminal projection keeps the same coordinate");
+  assert.equal(row().status, "complete");
+  h.get().handleAgentEvent(announceEnvelope("active", {
+    type: "message_end", message: message("m1", { content: "hello", status: "complete" }),
+  }, 99));
+  assert.equal(row().announceOrder, 7, "a later frame cannot move a stamped row");
+}));
+
+test("background assistant projections keep the envelope coordinate in the cache", () => withFrames((flush) => {
+  const h = harness([message("active")], []);
+  const cached = () => h.runtime.sessionTranscriptCache.get("background")?.find((message) => message.id === "m1");
+  h.get().handleAgentEvent(announceEnvelope("background", {
+    type: "message_start", message: message("m1", { content: "", status: "streaming" }),
+  }, 3));
+  h.get().handleAgentEvent(announceEnvelope("background", {
+    type: "message_update", stream: "delta",
+    message: message("m1", { content: "", status: "streaming" }), deltaText: "hi",
+  }, 3));
+  flush();
+  h.get().handleAgentEvent(announceEnvelope("background", {
+    type: "message_end", message: message("m1", { content: "hi", status: "complete" }),
+  }, 3));
+  assert.equal(cached().announceOrder, 3);
+  assert.equal(cached().content, "hi");
+}));
+
+test("an owned child-steer user projection shares the envelope coordinate", () => withFrames(() => {
+  const h = harness([]);
+  h.get().handleAgentEvent(announceEnvelope("active", {
+    type: "message_end",
+    message: message("u1", {
+      role: "user", content: "steer", parentToolCallId: "task-1", status: "complete",
+    }),
+  }, 11, "task-1"));
+  const row = h.get().messages.find((entry) => entry.id === "u1");
+  assert.equal(row.parentToolCallId, "task-1", "ownership comes from the row, never the envelope");
+  assert.equal(row.announceOrder, 11);
+}));
+
+test("an unowned user projection keeps its native row", () => withFrames(() => {
+  const h = harness([]);
+  h.get().handleAgentEvent(announceEnvelope("active", {
+    type: "message_end",
+    message: message("u2", { role: "user", content: "hello", status: "complete" }),
+  }, 12, "task-1"));
+  const row = h.get().messages.find((entry) => entry.id === "u2");
+  assert.equal(row.parentToolCallId, undefined, "an envelope parent does not attribute an ordinary user row");
+  assert.equal(row.announceOrder, undefined);
+}));
+
+test("a persisted child-steer user row keeps the envelope coordinate", () => withFrames(() => {
+  const h = harness([message("optimistic", { role: "user", content: "steer" })]);
+  h.get().handleAgentEvent(announceEnvelope("active", {
+    type: "user_message_persisted",
+    optimisticMessageId: "optimistic",
+    message: message("durable", {
+      role: "user", content: "steer", parentToolCallId: "task-1", status: "complete",
+    }),
+  }, 13, "task-1"));
+  const row = h.get().messages.find((entry) => entry.id === "durable");
+  assert.ok(row, "the persisted row replaces the optimistic identity");
+  assert.equal(row.announceOrder, 13);
+}));
+
 const partialTool = (sessionId, toolCallId, partialResult) => ({
   sessionId, ts: 1, event: { type: "tool_update", toolCallId, partialResult },
 });

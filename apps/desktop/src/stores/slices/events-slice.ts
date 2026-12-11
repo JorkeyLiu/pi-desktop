@@ -8,6 +8,7 @@ import {
   projectMessageEnd,
   projectMessageRevisionUpdated,
   reconcilePersistedUserMessage,
+  tagProjectedMessageAnnouncement,
   upsertLiveSessionMessage,
 } from "../../lib/session-transcript";
 import {
@@ -121,7 +122,7 @@ function applyStreamMessageEvent(
     const index = getSessionMessageSnapshot(normalized).positions.get(event.message.id);
     const nextMessage = applyMessageUpdate(
       index === undefined ? undefined : normalized[index],
-      event,
+      { ...event, message: tagProjectedMessageAnnouncement(event.message, envelope) },
     );
     return upsertLiveSessionMessage(normalized, nextMessage);
   }
@@ -251,7 +252,11 @@ export function createEventsSlice({
       if (event.type === "user_message_persisted") {
         const sessionId = envelope.sessionId;
         const reconcile = (messages: UiMessage[]) =>
-          reconcilePersistedUserMessage(messages, event.optimisticMessageId, event.message);
+          reconcilePersistedUserMessage(
+            messages,
+            event.optimisticMessageId,
+            tagProjectedMessageAnnouncement(event.message, envelope),
+          );
         runtime.liveSessionTranscripts.add(sessionId);
         runtime.cacheSessionTranscript(sessionId, reconcile(
           runtime.sessionTranscriptCache.get(sessionId) ??
@@ -297,12 +302,16 @@ export function createEventsSlice({
         // Exact native stream re-key: the durable SDK entry replaces its own
         // provisional row in the caches a reselect can paint from, while a
         // generic Desktop completion never touches unrelated rows.
+        const rekeyed = {
+          ...event,
+          message: tagProjectedMessageAnnouncement(event.message, envelope),
+        };
         if (get().activeSessionId === envelope.sessionId) {
           const cached = runtime.sessionTranscriptCache.get(envelope.sessionId);
           if (cached) {
             runtime.cacheSessionTranscript(
               envelope.sessionId,
-              projectMessageEnd(cached, event),
+              projectMessageEnd(cached, rekeyed),
             );
           }
         }
@@ -312,7 +321,7 @@ export function createEventsSlice({
               ...state.retainedTranscripts,
               [envelope.sessionId]: projectMessageEnd(
                 state.retainedTranscripts[envelope.sessionId],
-                event,
+                rekeyed,
               ),
             },
           }));
@@ -673,14 +682,23 @@ export function createEventsSlice({
             if (getSessionMessageSnapshot(messages).positions.has(event.message.id)) {
               return messages === state.messages ? state : { messages };
             }
-            return { messages: upsertLiveSessionMessage(messages, event.message) };
+            return {
+              messages: upsertLiveSessionMessage(
+                messages,
+                tagProjectedMessageAnnouncement(event.message, envelope),
+              ),
+            };
           });
           break;
         }
         case "message_end": {
           const settled = projectMessageEnd;
+          const terminal = {
+            ...event,
+            message: tagProjectedMessageAnnouncement(event.message, envelope),
+          };
           set((state) => {
-            const next = settled(state.messages, event);
+            const next = settled(state.messages, terminal);
             if (
               event.message.role !== "assistant" ||
               (event.message.status !== "error" && event.message.status !== "aborted")

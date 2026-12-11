@@ -8491,13 +8491,16 @@ row content. The rest of this record stands.)*
   transcript schema migration follows.
 - A bounded delegation read may opt into canonical announcement ranks. The host
   pages and echoes rank cursors, adds canonical `taskRank` / `firstChildRank`
-  to run metadata, and answers with `order: "announce"`. The renderer sorts by
-  the stored coordinate or, for a partially stamped transcript, the host's
-  physical-position fallback `(announceOrder ?? physicalPosition + 1,
-  physicalPosition)`; it anchors Task prompts on canonical ranks including
-  accepted zero-child failed runs, and never joins rank and physical windows.
-  An omitted opt-in, an old host, or a transcript without stamps keeps the
-  existing physical path unchanged.
+  to run metadata, and answers with `order: "announce"`. The one-based
+  write-once `announceOrder` stamp is the sole canonical row key: the renderer
+  orders canonical rows by it, while the host's rank cursors and run ranks
+  still govern paging and Task prompt visibility (they are not row sort keys).
+  A row without a stamp keeps the host array
+  order (the explicit legacy/native path), with no interpolation from a page
+  cursor or a page-local index. It anchors Task prompts on canonical ranks
+  including accepted zero-child failed runs, and never joins rank and physical
+  windows. An omitted opt-in, an old host without the announce echo, or a
+  transcript without stamps keeps the existing physical path unchanged.
 - Evidence: ADR 0348, `03-runtime/01-ipc-protocol.md` §7,
   `03-runtime/04-data-storage.md` §2.1,
   `03-runtime/06-host-rpc-protocol.md` §Sessions,

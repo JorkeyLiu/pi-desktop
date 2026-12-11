@@ -1,10 +1,11 @@
 import { preservePlanHistory } from "./plan-history";
-import type { AgentEvent, MessageAttachment, UiMessage } from "@pi-desktop/shared";
+import type { AgentEvent, AgentEventEnvelope, MessageAttachment, UiMessage } from "@pi-desktop/shared";
 import type { ToolPreparationScope } from "@pi-desktop/shared";
 import {
   isUnexecutedTool,
   locateInlineAttachmentPlacements,
   preserveAnnounceOrder,
+  tagMessageAnnounceOrder,
   toolPreparationMatches,
 } from "@pi-desktop/shared";
 import {
@@ -111,6 +112,26 @@ export function projectMessageEnd(
   return failed && empty && !event.message.error
     ? removeLiveSessionMessage(next, event.message.id)
     : upsertLiveSessionMessage(next, event.message);
+}
+
+/**
+ * Stamp a projected row with its envelope's announcement coordinate.
+ *
+ * Persistence stamps the assistant `message_end` and child-steer user rows
+ * from the same envelope field, so a live row and its durable row share one
+ * write-once coordinate and a reopen sorts them identically. Assistant rows are
+ * the reply stream. A user row is part of a delegate's transcript only when the
+ * row itself names the owning Task call; an ordinary session user row has no
+ * parent and is left exactly as the producer sent it. Stamping never adds
+ * ownership metadata, so an envelope parent cannot move a user row into a
+ * subagent view.
+ */
+export function tagProjectedMessageAnnouncement(
+  message: UiMessage,
+  envelope: Pick<AgentEventEnvelope, "announceOrder">,
+): UiMessage {
+  if (message.role !== "assistant" && !message.parentToolCallId) return message;
+  return tagMessageAnnounceOrder(message, envelope);
 }
 
 /**
