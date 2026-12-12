@@ -355,9 +355,11 @@ test("stopping a turn undoes an unanswered prompt or settles the partial reply",
     /const merged = mergeLiveSessionMessages\(fullMessages, get\(\)\.messages\)/,
   );
   assert.match(storeSource, /resolveComposerSmartStop\(merged, submittedDraft\)/);
+  // The rewrite is a committed transaction the local undo waits for: the
+  // restore publishes only once the host holds the surviving rows.
   assert.match(
     storeSource,
-    /replaceSessionMessages\(sessionId,\s*fullStop\.kept\)/,
+    /const withdrawn =\s*fullStop\.kept\.length >= merged\.length \|\|\s*\(await replaceSessionMessagesDurably\(sessionId, fullStop\.kept\)\)/,
   );
   // Settling a partial reply is renderer-only: the runtime's aborted final row
   // (or its checkpoint) is the durable copy, and a rewrite from this snapshot

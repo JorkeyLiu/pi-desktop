@@ -48,6 +48,25 @@ const FULL_TRANSCRIPT_WINDOW: SessionHistoryWindow = {
   hasMoreBefore: false,
 };
 
+/**
+ * Rewrite the durable transcript for a smart-stop withdrawal.
+ *
+ * Returns whether the host now holds exactly `kept`. A failed rewrite leaves
+ * the previous transcript in place, which the caller must treat as "the send
+ * stands": its rows stay visible and the stop settles without a draft restore.
+ */
+async function replaceSessionMessagesDurably(
+  sessionId: string,
+  kept: UiMessage[],
+): Promise<boolean> {
+  try {
+    await api.replaceSessionMessages(sessionId, kept);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function createTranscriptSlice({
   get,
   set,
@@ -617,26 +636,58 @@ export function createTranscriptSlice({
         const merged = mergeLiveSessionMessages(fullMessages, get().messages);
         const fullStop = resolveComposerSmartStop(merged, submittedDraft);
         if (fullStop.kind === "restore") {
-          runtime.submittedComposerDrafts.delete(sessionId);
-          submittedDraft?.resolveAbort?.(true);
-          const fullWindow = { messageStart: 0, hasMoreBefore: false };
-          runtime.cacheSessionTranscript(sessionId, fullStop.kept, fullWindow);
-          set((current) => ({
-            messages: fullStop.kept,
-            sessionHistory: { ...current.sessionHistory, [sessionId]: fullWindow },
-            composerPrefill: { ...fullStop.draft, sessionId },
-            isRunning: false,
-            runningSessions: { ...current.runningSessions, [sessionId]: false },
-          }));
-          if (fullStop.kept.length < merged.length) {
-            try {
-              await api.replaceSessionMessages(sessionId, fullStop.kept);
-            } catch {
-              // Best effort — the local transcript already reflects the undo.
+          // The withdrawal is only real once the durable transcript has lost
+          // those rows. Publishing the local undo first showed a restore the
+          // host never committed, and the next canonical read brought the whole
+          // turn back with the draft already refilled.
+          const withdrawn =
+            fullStop.kept.length >= merged.length ||
+            (await replaceSessionMessagesDurably(sessionId, fullStop.kept));
+          if (get().activeSessionId !== sessionId) {
+            // The user left this session while the host call was in flight:
+            // record the outcome against that session, never against the
+            // transcript on screen now.
+            runtime.submittedComposerDrafts.delete(sessionId);
+            submittedDraft?.resolveAbort?.(withdrawn);
+            if (withdrawn) {
+              runtime.cacheSessionTranscript(
+                sessionId,
+                fullStop.kept,
+                FULL_TRANSCRIPT_WINDOW,
+              );
             }
+            set((current) => ({
+              ...(withdrawn
+                ? { composerPrefill: { ...fullStop.draft, sessionId } }
+                : {}),
+              runningSessions: { ...current.runningSessions, [sessionId]: false },
+            }));
+            void flushPendingSessionConfiguration(sessionId);
+            return;
           }
-          void flushPendingSessionConfiguration(sessionId);
-          return;
+          if (withdrawn) {
+            runtime.submittedComposerDrafts.delete(sessionId);
+            submittedDraft?.resolveAbort?.(true);
+            runtime.cacheSessionTranscript(
+              sessionId,
+              fullStop.kept,
+              FULL_TRANSCRIPT_WINDOW,
+            );
+            set((current) => ({
+              messages: fullStop.kept,
+              sessionHistory: {
+                ...current.sessionHistory,
+                [sessionId]: FULL_TRANSCRIPT_WINDOW,
+              },
+              composerPrefill: { ...fullStop.draft, sessionId },
+              isRunning: false,
+              runningSessions: { ...current.runningSessions, [sessionId]: false },
+            }));
+            void flushPendingSessionConfiguration(sessionId);
+            return;
+          }
+          // The host kept the rows, so the transcript keeps them too: fall
+          // through to the settled stop instead of inventing an undo.
         }
         set((current) =>
           current.activeSessionId === sessionId
@@ -644,7 +695,7 @@ export function createTranscriptSlice({
                 messages: merged,
                 sessionHistory: {
                   ...current.sessionHistory,
-                  [sessionId]: { messageStart: 0, hasMoreBefore: false },
+                  [sessionId]: FULL_TRANSCRIPT_WINDOW,
                 },
               }
             : {},

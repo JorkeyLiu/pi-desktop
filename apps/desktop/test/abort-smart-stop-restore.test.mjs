@@ -1,0 +1,294 @@
+/**
+ * An unanswered Stop withdraws the just-sent user row and puts its draft back
+ * in the composer — but only once the host committed that withdrawal. The
+ * renderer used to publish the local undo first and swallow a failed transcript
+ * rewrite, so the user saw a restored draft while the durable session still
+ * held the message: reopening the session brought it back.
+ *
+ * This drives the real slice against stubbed IPC, where the stub owns the
+ * durable transcript. Every published row set can therefore be compared with
+ * what a later canonical read of the same session returns.
+ */
+import assert from "node:assert/strict";
+import { register } from "node:module";
+import test from "node:test";
+
+register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
+const { createTranscriptSlice } = await import("../src/stores/slices/transcript-slice.ts");
+const { api } = await import("../src/lib/api.ts");
+
+const message = (id, role) => ({
+  id,
+  role,
+  content: id,
+  createdAt: "2026-10-01T00:00:00.000Z",
+});
+const assistant = (id) => message(id, "assistant");
+const user = (id) => message(id, "user");
+const ids = (rows) => rows.map((row) => row.id);
+
+const FULL_WINDOW = { messageStart: 0, hasMoreBefore: false };
+const DRAFT = {
+  text: "inspect these\n@src/one/index.ts",
+  fileReferences: [{ path: "src/one/index.ts", name: "index.ts" }],
+};
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const deferred = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+async function until(check, label) {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (check()) return;
+    await flush();
+  }
+  assert.fail(`timed out waiting for ${label}`);
+}
+/** Reports whether a promise has already settled without awaiting it. */
+const settlement = (promise) =>
+  Promise.race([
+    promise.then((value) => ({ state: "resolved", value })),
+    Promise.resolve({ state: "pending" }),
+  ]);
+
+function harness({ durable = [assistant("a1"), user("u2")] } = {}) {
+  // The host's own transcript: what a canonical read returns after any rewrite.
+  const host = new Map([["s1", durable.map((row) => ({ ...row }))]]);
+  const cached = new Map();
+  const windows = new Map();
+  // The send the Stop is answering: one trailing user row was appended.
+  const draft = {
+    messageCountBeforeSend: durable.length - 1,
+    draft: {
+      text: DRAFT.text,
+      fileReferences: DRAFT.fileReferences.map((reference) => ({ ...reference })),
+    },
+  };
+  let state = {
+    activeSessionId: "s1",
+    sessions: [
+      { id: "s1", title: "One", source: "desktop" },
+      { id: "s2", title: "Two", source: "desktop" },
+    ],
+    messages: durable.map((row) => ({ ...row })),
+    retainedTranscripts: {},
+    sessionHistory: { s1: { messageStart: 4, hasMoreBefore: true } },
+    pendingPermissions: {},
+    runningSessions: { s1: true },
+    isRunning: true,
+    composerPrefill: null,
+    error: null,
+    errorCode: null,
+  };
+  const runtime = {
+    submittedComposerDrafts: new Map([["s1", draft]]),
+    cacheSessionTranscript: (id, rows, window) => {
+      cached.set(id, ids(rows));
+      if (window) windows.set(id, window);
+    },
+    // A full canonical read caches what it returned: the runtime treats an
+    // uncapped read as the session's new transcript window.
+    loadFullSessionMessages: async (id) => {
+      const rows = (host.get(id) ?? []).map((row) => ({ ...row }));
+      runtime.cacheSessionTranscript(id, rows, FULL_WINDOW);
+      return rows;
+    },
+  };
+  const set = (update) => {
+    const patch = typeof update === "function" ? update(state) : update;
+    const next = { ...state, ...patch };
+    if (patch.messages && next.activeSessionId) {
+      runtime.cacheSessionTranscript(
+        next.activeSessionId,
+        patch.messages,
+        next.sessionHistory?.[next.activeSessionId],
+      );
+    }
+    state = next;
+  };
+  return {
+    get: () => state,
+    draft,
+    runtime,
+    /** The host commits the surviving rows: a durable rewrite. */
+    commit: (sessionId, rows) => {
+      host.set(sessionId, rows.map((row) => ({ ...row })));
+    },
+    /** What a canonical read of that session now returns. */
+    canonical: (sessionId) => ids(host.get(sessionId) ?? []),
+    cacheFor: (sessionId) => cached.get(sessionId),
+    windowFor: (sessionId) => windows.get(sessionId),
+    switchTo: (sessionId, rows) => {
+      state = {
+        ...state,
+        activeSessionId: sessionId,
+        messages: rows,
+        sessionHistory: {
+          ...state.sessionHistory,
+          [sessionId]: { ...FULL_WINDOW },
+        },
+        isRunning: true,
+      };
+    },
+    slice: () =>
+      createTranscriptSlice({
+        get: () => state,
+        set,
+        runtime,
+        promptAttachmentsFromMessage: () => [],
+        viewingSessionIdForPrompt: () => null,
+        flushPendingSessionConfiguration: async () => undefined,
+      }),
+  };
+}
+
+/** The IPC boundary the Stop crosses; `replace` owns the durable outcome. */
+function stubApi(replace) {
+  const original = {
+    abort: api.abort,
+    getSession: api.getSession,
+    replace: api.replaceSessionMessages,
+  };
+  const calls = [];
+  api.abort = async (sessionId) => {
+    calls.push(["abort", sessionId]);
+    return { ok: true };
+  };
+  api.getSession = () => assert.fail("a stop must settle from its canonical read");
+  api.replaceSessionMessages = (sessionId, rows) => {
+    calls.push(["replace", sessionId, ids(rows)]);
+    return replace(sessionId, rows);
+  };
+  return {
+    calls,
+    replaced: () => calls.filter((call) => call[0] === "replace"),
+    restore: () => {
+      api.abort = original.abort;
+      api.getSession = original.getSession;
+      api.replaceSessionMessages = original.replace;
+    },
+  };
+}
+
+test("an unanswered stop refills the composer only after the durable rewrite lands", async () => {
+  const h = harness();
+  const gate = deferred();
+  const stub = stubApi(async (sessionId, rows) => {
+    await gate.promise;
+    h.commit(sessionId, rows);
+  });
+  try {
+    const pending = h.slice().abort();
+    await until(() => stub.replaced().length === 1, "the durable rewrite to start");
+
+    assert.deepEqual(stub.replaced(), [["replace", "s1", ["a1"]]], "the host is asked for the surviving rows");
+    assert.deepEqual(ids(h.get().messages), ["a1", "u2"], "the withdrawn row waits for the host");
+    assert.equal(h.get().composerPrefill, null, "no draft comes back before the rewrite lands");
+    assert.deepEqual(
+      h.cacheFor("s1"),
+      ["a1", "u2"],
+      "the cache still holds the full canonical read, not the withdrawn rows",
+    );
+    assert.equal(
+      (await settlement(h.draft.abortResolution)).state,
+      "pending",
+      "the send keeps waiting instead of reporting a restore it does not have",
+    );
+
+    gate.resolve();
+    await pending;
+
+    assert.deepEqual(ids(h.get().messages), ["a1"]);
+    assert.deepEqual(h.canonical("s1"), ["a1"], "durable and visible state agree");
+    assert.deepEqual(h.cacheFor("s1"), ["a1"]);
+    assert.deepEqual(h.windowFor("s1"), FULL_WINDOW, "the transcript window matches the full rewrite");
+    assert.deepEqual(h.get().sessionHistory.s1, FULL_WINDOW);
+    assert.deepEqual(h.get().composerPrefill, { ...h.draft.draft, sessionId: "s1" });
+    assert.equal(await h.draft.abortResolution, true);
+    assert.equal(h.runtime.submittedComposerDrafts.has("s1"), false);
+    assert.equal(h.get().isRunning, false);
+    assert.equal(h.get().runningSessions.s1, false);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a failed durable rewrite keeps the send and restores no draft", async () => {
+  const h = harness();
+  const stub = stubApi(async () => {
+    throw Object.assign(new Error("transcript rewrite refused"), { code: "INTERNAL" });
+  });
+  try {
+    await h.slice().abort();
+
+    assert.deepEqual(stub.replaced(), [["replace", "s1", ["a1"]]]);
+    assert.deepEqual(ids(h.get().messages), ["a1", "u2"], "the user row stays in the transcript");
+    assert.deepEqual(h.canonical("s1"), ["a1", "u2"], "the host kept the row the renderer shows");
+    assert.deepEqual(h.cacheFor("s1"), ["a1", "u2"], "the cache keeps the surviving rows too");
+    assert.equal(h.get().composerPrefill, null, "an undo that never committed restores nothing");
+    assert.equal(await h.draft.abortResolution, false);
+    assert.equal(h.runtime.submittedComposerDrafts.has("s1"), false);
+    assert.equal(h.get().isRunning, false, "the run settles like any stop");
+    assert.equal(h.get().runningSessions.s1, false);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a rewrite that lands after a session switch publishes into the session it belongs to", async () => {
+  const h = harness();
+  const gate = deferred();
+  const stub = stubApi(async (sessionId, rows) => {
+    await gate.promise;
+    h.commit(sessionId, rows);
+  });
+  try {
+    const pending = h.slice().abort();
+    await until(() => stub.replaced().length === 1, "the durable rewrite to start");
+    h.switchTo("s2", [assistant("s2-a1")]);
+    gate.resolve();
+    await pending;
+
+    assert.deepEqual(ids(h.get().messages), ["s2-a1"], "the visible session keeps its own transcript");
+    assert.equal(h.get().isRunning, true, "the visible session keeps its own run state");
+    assert.deepEqual(h.canonical("s1"), ["a1"], "the durable rewrite landed for the stopped session");
+    assert.deepEqual(h.cacheFor("s1"), ["a1"]);
+    assert.equal(h.get().composerPrefill?.sessionId, "s1", "the draft is restored where it was written");
+    assert.equal(await h.draft.abortResolution, true);
+    assert.equal(h.get().runningSessions.s1, false);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a rewrite that fails after a session switch leaves the new session untouched", async () => {
+  const h = harness();
+  const gate = deferred();
+  const stub = stubApi(async () => {
+    await gate.promise;
+    throw new Error("transcript rewrite refused");
+  });
+  try {
+    const pending = h.slice().abort();
+    await until(() => stub.replaced().length === 1, "the durable rewrite to start");
+    h.switchTo("s2", [assistant("s2-a1")]);
+    gate.resolve();
+    await pending;
+
+    assert.deepEqual(ids(h.get().messages), ["s2-a1"]);
+    assert.equal(h.get().isRunning, true);
+    assert.deepEqual(h.canonical("s1"), ["a1", "u2"], "the stopped session keeps the message");
+    assert.equal(h.get().composerPrefill, null);
+    assert.equal(await h.draft.abortResolution, false);
+    assert.equal(h.runtime.submittedComposerDrafts.has("s1"), false);
+    assert.equal(h.get().runningSessions.s1, false);
+  } finally {
+    stub.restore();
+  }
+});

@@ -974,7 +974,10 @@ it cannot be dragged or resized, and it never reaches the platform titlebar.
 1. Cancel the current agent turn immediately
 2. Cancel any pending permission request (per [03-permission-ux.md](03-permission-ux.md) §7)
 3. If no assistant text, thinking, or tool row has begun, remove the just-sent
-   user row and restore its pre-serialization composer draft
+   user row and restore its pre-serialization composer draft. The row is
+   removed and the draft refilled only after the Host committed that transcript
+   rewrite; a refused rewrite leaves the send in the transcript, restores no
+   draft, and settles the run like an ordinary stop
 4. The restored draft keeps ordinary text and file-reference chips as separate
    state; serialized canonical paths never occupy the textarea
 5. If a reply has begun, preserve the user turn and partial assistant/tool rows
