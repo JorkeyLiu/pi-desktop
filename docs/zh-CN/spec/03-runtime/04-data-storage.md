@@ -1137,6 +1137,7 @@ CREATE INDEX idx_notifications_unread
 | 转录本截断/重试/编辑 (`session.truncateFrom`) | 主机拥有的后缀截断：中止残留 running 回合，归档被丢弃的重新生成尾巴，原子前缀重写（临时+重命名）；只保留边界仍然存在的检查点 | 经 `replace_messages` 的 single tx：删除索引行，批量重新插入携带每个幸存消息所属的 `turn_id`，重置 `last_seq`；删除进行中检查点 |
 | 无应答智能停止 (`session.replaceMessages`) | 原子记录重写（临时+重命名）；只保留边界仍然存在的检查点 | single tx：删除索引行，批量重新插入携带每个幸存消息所属的 `turn_id`，重置 `last_seq`； smart Stop 仅将其结构化输入框快照保留在渲染器内存中 |
 | 按 id 删除消息 (`session.deleteMessages`，D673) | 主机拥有的有界删除：在 RPC 锁内读取规范转录本并定位目标；目标是用户行时，选中该行直到下一条用户行之前（其他角色只选自身）；选中范围内只要有行携带受保护的协作 `session_message`，整段以 `PERMISSION_DENIED` 拒绝；随后原子记录重写（临时+重命名），并为这次删除丢弃的重新生成家族存档；只保留边界仍然存在的检查点 | 经与 `replace_messages` 相同的 single tx 主体：删除索引行，批量重新插入携带每个幸存消息所属的 `turn_id`，重置 `last_seq`；转录本快照不经过 JSON-RPC |
+| 无应答智能停止的物理切尾 (`session.deleteTailFrom`) | 主机拥有的字节截断：从转录布局解析首个待撤消息的物理偏移，就地截断文件（`set_len` + `sync_all`）并使布局缓存失效；锚点不存在返回 `NOT_FOUND`，尾巴含压缩记录、带 source 的检查点依赖被删行、快照覆盖改变尾行或存在进行中检查点时返回 `CONFLICT` | single tx：按物理 id 删除尾段索引行（`messages_fts` 的 AFTER DELETE 触发器清理 trigram 行），用幸存行数重置 `last_seq`，更新 `sessions.updated_at`；开销与幸存前缀长度无关，智能停止遇到拒绝时回退到 `session.replaceMessages` 重写 |
 
 | 会话分叉 (`session.fork`) | 使用重新映射的 message/tool-call id 编写新的转录本； copy/remap 仅当包含其边界时才为检查点 | single tx：克隆会话配置，插入子索引行，设置`last_seq`；失败时删除子文件 |
 | 重新生成分支保存 | 追加修订行（带 `revisionIndex` 时为该已有变体的刷新行） | 带有 `message_count` 的索引行（+ `is_active` 翻转）；刷新只更新 `message_count` |

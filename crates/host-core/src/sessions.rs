@@ -4079,6 +4079,31 @@ pub fn delete_tail_from(
         ));
     }
 
+    // A physical cut drops every regenerate family rooted in the tail exactly
+    // as `replace_messages` does. A `revision_live` line carries only the
+    // identity of its branch, so its payload must be written out of the OLD
+    // transcript before the file shrinks; otherwise the variant is lost and a
+    // later switch reports "revision payload missing". Sessions with no
+    // revision families skip the full preimage read, keeping the cut's cost
+    // independent of the row count in the common case.
+    let has_revisions: bool = db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_revisions WHERE session_id = ?1)",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    if has_revisions {
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let before = preimage.messages(db, session_id)?;
+        let Some(anchor_position) = before
+            .iter()
+            .position(|message| message.id == anchor_message_id)
+        else {
+            return Err(anyhow!(
+                "CONFLICT: tail deletion cannot resolve the anchor in the live transcript"
+            ));
+        };
+        archive_dropped_live_branches(db, session_id, &before, &before[..anchor_position], &[])?;
+    }
     // Mirror the rewrite path's ordering: the file becomes the authority first,
     // then the index transaction reseats itself against it.
     let file = std::fs::OpenOptions::new()
@@ -6449,14 +6474,28 @@ mod tests {
         for (id, ts) in rows {
             append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
         }
-        assert_eq!(
-            crate::session_search::search(&db, "tailgamma", 0, 20)
+        let fts_mid = |id: &str| -> i64 {
+            db.conn()
+                .query_row(
+                    "SELECT mid FROM messages WHERE session_id = ?1 AND id = ?2",
+                    params![session.id, id],
+                    |row| row.get(0),
+                )
                 .unwrap()
-                .hits
-                .len(),
-            1,
-            "the deleted row is searchable before the cut"
-        );
+        };
+        let fts_rows = |mid: i64| -> i64 {
+            db.conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM messages_fts WHERE rowid = ?1",
+                    params![mid],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let alpha_mid = fts_mid("keepalpha");
+        let gamma_mid = fts_mid("tailgamma");
+        let delta_mid = fts_mid("taildelta");
+        assert_eq!(fts_rows(gamma_mid), 1, "trigram row exists before the cut");
 
         let result = delete_tail_from(&db, &session.id, "tailgamma").unwrap();
         assert_eq!(result.deleted_ids, vec!["tailgamma", "taildelta"]);
@@ -6491,29 +6530,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(last_seq, 2);
-        // The AFTER DELETE trigger clears the external-content trigram index in
-        // the same transaction; no explicit FTS DELETE is needed.
-        assert_eq!(
-            crate::session_search::search(&db, "keepalpha", 0, 20)
+        // Read messages_fts itself: session_search JOINs the messages table, so
+        // it cannot reveal a leftover trigram row for a deleted message.
+        assert_eq!(fts_rows(alpha_mid), 1, "kept row keeps its trigram row");
+        assert_eq!(fts_rows(gamma_mid), 0, "anchor trigram row was deleted");
+        assert_eq!(fts_rows(delta_mid), 0, "tail trigram row was deleted");
+        let fts_match = |term: &str| -> i64 {
+            db.conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH ?1",
+                    params![term],
+                    |row| row.get(0),
+                )
                 .unwrap()
-                .hits
-                .len(),
-            1
-        );
-        assert_eq!(
-            crate::session_search::search(&db, "tailgamma", 0, 20)
-                .unwrap()
-                .hits
-                .len(),
-            0
-        );
-        assert_eq!(
-            crate::session_search::search(&db, "taildelta", 0, 20)
-                .unwrap()
-                .hits
-                .len(),
-            0
-        );
+        };
+        assert_eq!(fts_match("keepalpha"), 1);
+        assert_eq!(fts_match("tailgamma"), 0);
+        assert_eq!(fts_match("taildelta"), 0);
     }
 
     #[test]
@@ -6595,6 +6628,234 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// A smart-stop cut can remove the user turn that owns a regenerate family.
+    /// The `revision_live` line names the branch but carries no payload, so the
+    /// cut has to store that payload from the pre-cut transcript; otherwise the
+    /// variant is unrecoverable and switching back to it fails.
+    #[test]
+    fn delete_tail_from_stores_a_dropped_live_branch_before_truncating() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let turn = begin_turn(&db, &session.id, Some("p1"), Some("m1")).unwrap();
+        let prefix = user_msg("u0", "earlier question", "2025-05-01T00:00:00Z");
+        append_message(&db, &session.id, &prefix, Some(&turn)).unwrap();
+        let mut root = user_msg("u1", "regenerate me", "2025-05-01T00:00:01Z");
+        root.revision_count = Some(1);
+        root.active_revision = Some(1);
+        append_message(&db, &session.id, &root, Some(&turn)).unwrap();
+        let mut answer = user_msg("a1", "variant payload", "2025-05-01T00:00:02Z");
+        answer.role = "assistant".into();
+        append_message(&db, &session.id, &answer, Some(&turn)).unwrap();
+        save_active_branch_revision(&db, &session.id)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            transcripts::read_revision(db.data_dir(), &session.id, "u1", 1)
+                .unwrap()
+                .unwrap(),
+            transcripts::RevisionPayload::Live(_)
+        ));
+
+        let result = delete_tail_from(&db, &session.id, "u1").unwrap();
+        assert_eq!(result.deleted_ids, vec!["u1", "a1"]);
+        assert_eq!(result.kept_count, 1);
+        let raw = std::fs::read_to_string(
+            transcripts::transcript_path(db.data_dir(), &session.id).unwrap(),
+        )
+        .unwrap();
+        assert!(raw.contains("earlier question"));
+        assert!(!raw.contains("variant payload"), "the live tail is gone");
+
+        let stored = match transcripts::read_revision(db.data_dir(), &session.id, "u1", 1)
+            .unwrap()
+            .expect("the dropped branch was stored before the cut")
+        {
+            transcripts::RevisionPayload::Stored(record) => record,
+            transcripts::RevisionPayload::Live(_) => {
+                panic!("a branch that left the transcript must be stored")
+            }
+        };
+        assert_eq!(
+            stored
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1", "a1"]
+        );
+        assert_eq!(
+            record_to_ui(stored.messages[1].clone()).content,
+            "variant payload"
+        );
+        let remaining = get_session(&db, &session.id).unwrap().unwrap().messages;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "u0");
+
+        // The stored payload still restores the variant; no "revision payload
+        // missing" from the switch that used to fail after a physical cut.
+        let restored = activate_message_revision(&db, &session.id, "u1", 1, &remaining).unwrap();
+        assert_eq!(
+            restored.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["u0", "u1", "a1"]
+        );
+        assert_eq!(restored[2].content, "variant payload");
+    }
+
+    fn file_and_index_state(db: &Database, session_id: &str) -> (String, i64) {
+        let raw = std::fs::read_to_string(
+            transcripts::transcript_path(db.data_dir(), session_id).unwrap(),
+        )
+        .unwrap();
+        let count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (raw, count)
+    }
+
+    #[test]
+    fn delete_tail_from_refuses_a_protected_session_message_without_mutation() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        append_message(
+            &db,
+            &session.id,
+            &user_msg("u1", "kept", "2026-01-01T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        // Write the protected line straight to the transcript: the provenance
+        // guard rejects it at append time without a real delegation handshake,
+        // and the tail-delete guard reads raw records, not index rows.
+        let mut protected = user_msg("u2", "agent handoff", "2026-01-01T00:00:01Z");
+        protected.session_message = Some(json!({ "senderId": "agent-1" }));
+        let (record, _) = ui_to_record(&protected);
+        transcripts::append_message(
+            db.data_dir(),
+            &session.id,
+            &session_created_at(&db, &session.id).unwrap(),
+            &record,
+        )
+        .unwrap();
+        let before = file_and_index_state(&db, &session.id);
+
+        let error = delete_tail_from(&db, &session.id, "u2").unwrap_err();
+        assert!(error.to_string().contains("PERMISSION_DENIED"));
+        assert_eq!(file_and_index_state(&db, &session.id), before);
+    }
+
+    #[test]
+    fn delete_tail_from_refuses_an_inflight_checkpoint_without_mutation() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for id in ["u1", "u2"] {
+            append_message(
+                &db,
+                &session.id,
+                &user_msg(id, id, "2026-01-01T00:00:00Z"),
+                None,
+            )
+            .unwrap();
+        }
+        transcripts::write_inflight(
+            db.data_dir(),
+            &session.id,
+            &transcripts::InflightRecord {
+                schema: transcripts::INFLIGHT_SCHEMA,
+                session_id: session.id.clone(),
+                turn_id: None,
+                saved_at: "2026-01-01T00:00:01Z".into(),
+                message: ui_to_record(&user_msg(
+                    "pending",
+                    "checkpointed answer",
+                    "2026-01-01T00:00:01Z",
+                ))
+                .0,
+            },
+        )
+        .unwrap();
+        let before = file_and_index_state(&db, &session.id);
+
+        let error = delete_tail_from(&db, &session.id, "u2").unwrap_err();
+        assert!(error.to_string().contains("CONFLICT"));
+        assert_eq!(file_and_index_state(&db, &session.id), before);
+    }
+
+    #[test]
+    fn delete_tail_from_refuses_a_source_bearing_compaction_dependency_without_mutation() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for id in ["u1", "u2"] {
+            append_message(
+                &db,
+                &session.id,
+                &user_msg(id, id, "2026-01-01T00:00:00Z"),
+                None,
+            )
+            .unwrap();
+        }
+        let records = TranscriptPreimage::read(&db, &session.id)
+            .unwrap()
+            .live_records(&db, &session.id)
+            .unwrap();
+        let mut divider = checkpoint("u1", "u2");
+        divider.source = Some(transcripts::CompactionSource {
+            through_message_id: "u2".into(),
+            prefix_digest: transcripts::prefix_digest(&records, "u2").unwrap().unwrap(),
+            base_checkpoint_id: None,
+        });
+        append_compaction(&db, &session.id, &divider).unwrap();
+        let before = file_and_index_state(&db, &session.id);
+
+        let error = delete_tail_from(&db, &session.id, "u2").unwrap_err();
+        assert!(error.to_string().contains("CONFLICT"));
+        assert_eq!(file_and_index_state(&db, &session.id), before);
+    }
+
+    #[test]
+    fn delete_tail_from_refuses_an_overlaid_task_snapshot_without_mutation() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let task = |status: &str, turns: i64| {
+            let mut row = user_msg(
+                "task-1",
+                "Delegation delegate-1 started.",
+                "2026-01-01T00:00:00Z",
+            );
+            row.role = "tool".into();
+            row.tool_name = Some("Task".into());
+            row.tool_call_id = Some("call-1".into());
+            row.tool_args = Some(json!({ "agent": "explorer" }));
+            row.tool_result = Some(json!({
+                "details": {
+                    "delegationId": "delegate-1",
+                    "agent": "explorer",
+                    "status": status,
+                    "turns": turns,
+                }
+            }));
+            row
+        };
+        append_message(&db, &session.id, &task("running", 0), None).unwrap();
+        let before = file_and_index_state(&db, &session.id);
+        transcripts::snapshots::accept(
+            db.data_dir(),
+            &session.id,
+            &ui_to_record(&task("running", 0)).0,
+            &ui_to_record(&task("completed", 2)).0,
+            "2026-01-01T00:00:01Z",
+        )
+        .unwrap();
+
+        let error = delete_tail_from(&db, &session.id, "task-1").unwrap_err();
+        assert!(error.to_string().contains("CONFLICT"));
+        assert_eq!(file_and_index_state(&db, &session.id), before);
     }
 
     #[test]
