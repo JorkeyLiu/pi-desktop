@@ -148,12 +148,15 @@ function harness({ durable = [assistant("a1"), user("u2")] } = {}) {
   };
 }
 
-/** The IPC boundary the Stop crosses; `replace` owns the durable outcome. */
-function stubApi(replace) {
+/** The IPC boundary the Stop crosses; `tail` and `replace` own the durable outcome. */
+function stubApi(replace, tail = async () => {
+  throw Object.assign(new Error("tail cut refused"), { code: "CONFLICT" });
+}) {
   const original = {
     abort: api.abort,
     getSession: api.getSession,
     replace: api.replaceSessionMessages,
+    tail: api.deleteSessionTailFrom,
   };
   const calls = [];
   api.abort = async (sessionId) => {
@@ -165,13 +168,19 @@ function stubApi(replace) {
     calls.push(["replace", sessionId, ids(rows)]);
     return replace(sessionId, rows);
   };
+  api.deleteSessionTailFrom = (sessionId, anchorMessageId) => {
+    calls.push(["tail", sessionId, anchorMessageId]);
+    return tail(sessionId, anchorMessageId);
+  };
   return {
     calls,
     replaced: () => calls.filter((call) => call[0] === "replace"),
+    tailed: () => calls.filter((call) => call[0] === "tail"),
     restore: () => {
       api.abort = original.abort;
       api.getSession = original.getSession;
       api.replaceSessionMessages = original.replace;
+      api.deleteSessionTailFrom = original.tail;
     },
   };
 }
@@ -288,6 +297,86 @@ test("a rewrite that fails after a session switch leaves the new session untouch
     assert.equal(await h.draft.abortResolution, false);
     assert.equal(h.runtime.submittedComposerDrafts.has("s1"), false);
     assert.equal(h.get().runningSessions.s1, false);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a successful tail cut refills the composer without a full rewrite", async () => {
+  const h = harness();
+  const gate = deferred();
+  const stub = stubApi(
+    () => assert.fail("a successful tail cut must not rewrite the transcript"),
+    async (sessionId, anchorMessageId) => {
+      assert.equal(anchorMessageId, "u2", "the first withdrawn row names the cut");
+      await gate.promise;
+      h.commit(sessionId, [assistant("a1")]);
+      return { ok: true, deletedIds: ["u2"] };
+    },
+  );
+  try {
+    const pending = h.slice().abort();
+    await until(() => stub.tailed().length === 1, "the durable tail cut to start");
+    assert.deepEqual(ids(h.get().messages), ["a1", "u2"], "the cut has not landed yet");
+    assert.equal(h.get().composerPrefill, null, "no draft before the commit");
+    gate.resolve();
+    await pending;
+
+    assert.deepEqual(stub.tailed(), [["tail", "s1", "u2"]]);
+    assert.deepEqual(stub.replaced(), [], "the full rewrite is not needed");
+    assert.deepEqual(ids(h.get().messages), ["a1"]);
+    assert.deepEqual(h.canonical("s1"), ["a1"], "durable and visible state agree");
+    assert.deepEqual(h.cacheFor("s1"), ["a1"]);
+    assert.deepEqual(h.get().composerPrefill, { ...h.draft.draft, sessionId: "s1" });
+    assert.equal(await h.draft.abortResolution, true);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a refused tail cut falls back to a successful full rewrite", async () => {
+  const h = harness();
+  const stub = stubApi(
+    async (sessionId, rows) => {
+      h.commit(sessionId, rows);
+    },
+    async () => {
+      throw Object.assign(new Error("checkpoint crosses the tail"), { code: "CONFLICT" });
+    },
+  );
+  try {
+    await h.slice().abort();
+
+    assert.deepEqual(stub.tailed(), [["tail", "s1", "u2"]]);
+    assert.deepEqual(stub.replaced(), [["replace", "s1", ["a1"]]]);
+    assert.deepEqual(ids(h.get().messages), ["a1"]);
+    assert.deepEqual(h.canonical("s1"), ["a1"]);
+    assert.deepEqual(h.get().composerPrefill, { ...h.draft.draft, sessionId: "s1" });
+    assert.equal(await h.draft.abortResolution, true);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a refused tail cut and a failed full rewrite restore no draft", async () => {
+  const h = harness();
+  const stub = stubApi(
+    async () => {
+      throw Object.assign(new Error("transcript rewrite refused"), { code: "INTERNAL" });
+    },
+    async () => {
+      throw Object.assign(new Error("checkpoint crosses the tail"), { code: "CONFLICT" });
+    },
+  );
+  try {
+    await h.slice().abort();
+
+    assert.deepEqual(stub.tailed(), [["tail", "s1", "u2"]]);
+    assert.deepEqual(stub.replaced(), [["replace", "s1", ["a1"]]]);
+    assert.deepEqual(ids(h.get().messages), ["a1", "u2"]);
+    assert.deepEqual(h.canonical("s1"), ["a1", "u2"]);
+    assert.equal(h.get().composerPrefill, null);
+    assert.equal(await h.draft.abortResolution, false);
   } finally {
     stub.restore();
   }

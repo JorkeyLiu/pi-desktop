@@ -3217,6 +3217,20 @@ async fn handle_request(
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             Ok(json!({ "ok": true }))
         }
+        "session.deleteTailFrom" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
+            let anchor_message_id = params
+                .get("anchorMessageId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "anchorMessageId required", "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            let deleted = sessions::delete_tail_from(&st.db, session_id, anchor_message_id)
+                .map_err(session_collaboration_rpc_err)?;
+            serde_json::to_value(deleted).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+        }
         "session.deleteMessages" => {
             let session_id = params
                 .get("sessionId")

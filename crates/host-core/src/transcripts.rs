@@ -264,6 +264,38 @@ pub fn find_message_position(
     Ok(None)
 }
 
+/// Resolve the physical row and byte offset of the newest message with an id.
+///
+/// A tail cut needs a file offset, not a UI index. The reverse walk agrees with
+/// last-write-wins deduplication; a verbatim-id byte prefilter keeps serde off
+/// rows whose bytes cannot name the anchor.
+pub fn find_message_offset(
+    data_dir: &Path,
+    session_id: &str,
+    layout: &TranscriptLayout,
+    message_id: &str,
+) -> Result<Option<(usize, u64)>> {
+    #[derive(Deserialize)]
+    struct Identity {
+        id: String,
+    }
+    let verbatim = is_json_verbatim(message_id);
+    let mut reader = BufReader::new(File::open(transcript_path(data_dir, session_id)?)?);
+    let mut line = String::new();
+    for (position, offset) in layout.message_offsets.iter().enumerate().rev() {
+        read_layout_line(&mut reader, *offset, "message", &mut line)?;
+        if verbatim && !line.contains(message_id) {
+            continue;
+        }
+        let identity: Identity =
+            serde_json::from_str(&line).context("decode indexed transcript message identity")?;
+        if identity.id == message_id {
+            return Ok(Some((position, *offset)));
+        }
+    }
+    Ok(None)
+}
+
 /// Read the owning tool row for a nested message, even outside its page.
 /// Inspect only call identities while scanning; materialize just the parent.
 pub fn read_tool_call(

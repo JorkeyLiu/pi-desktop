@@ -183,6 +183,8 @@ export const IPC = {
     modelConfigImportScan: "pi-desktop/modelConfig/importScan",
     modelConfigImportRun: "pi-desktop/modelConfig/importRun",
     sessionReplaceMessages: "pi-desktop/session/replaceMessages",
+    /** Cut a transcript tail at a message id without sending the prefix back. */
+    sessionDeleteTailFrom: "pi-desktop/session/deleteTailFrom",
     /** Delete a message range in host-core without sending the transcript. */
     sessionDeleteMessages: "pi-desktop/session/deleteMessages",
     sessionSaveRevision: "pi-desktop/session/saveRevision",

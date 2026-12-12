@@ -14,6 +14,7 @@ import {
   type PrimaryAgentId,
   type SessionThinkingLevel,
   type SessionDeleteMessagesResult,
+  type SessionDeleteTailFromResult,
 } from "@pi-desktop/shared";
 import {
   convertSession,
@@ -156,6 +157,23 @@ export function registerSessionIpc({
       }
     } catch {
       // An older host has no seed RPC; the live allocator still starts at 1.
+    }
+  };
+
+  /**
+   * Fence a physical tail cut exactly like a transcript replacement: drain
+   * this session's queued appends, drop what could not land, and dispose the
+   * live agent before the host truncates. A row queued after the fence cannot
+   * cross the cut and resurrect the deleted tail.
+   */
+  const prepareSessionTailDelete = async (sessionId: string): Promise<void> => {
+    await persistenceOutbox.prepareSessionReplacement(sessionId, () => host);
+    if (sidecar) {
+      sidecar.clearProjectInstructionRoot(sessionId);
+      sidecar.clearVendorAuthBindings(sessionId);
+      await sidecar
+        .call("agent.disposeSession", { sessionId })
+        .catch(() => undefined);
     }
   };
 
@@ -591,6 +609,22 @@ export function registerSessionIpc({
       return host.call("session.replaceMessages", {
         sessionId,
         messages: input.messages ?? [],
+      });
+    },
+  );
+  handle(
+    IPC.invoke.sessionDeleteTailFrom,
+    async (input: { sessionId: string; anchorMessageId: string }) => {
+      if (!host) throw new Error("host unavailable");
+      const sessionId = String(input?.sessionId || "");
+      const anchorMessageId = String(input?.anchorMessageId || "");
+      if (!sessionId) throw new Error("sessionId required");
+      if (!anchorMessageId) throw new Error("anchorMessageId required");
+      rejectNativeMutation(sessionId, "transcript tail deletion");
+      await prepareSessionTailDelete(sessionId);
+      return host.call<SessionDeleteTailFromResult>("session.deleteTailFrom", {
+        sessionId,
+        anchorMessageId,
       });
     },
   );

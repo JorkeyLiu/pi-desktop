@@ -3963,6 +3963,160 @@ pub fn delete_messages(
     })
 }
 
+/// Host-owned result of a physical tail cut; no transcript payload crosses IPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteTailFromResult {
+    pub ok: bool,
+    pub session_id: String,
+    pub deleted_ids: Vec<String>,
+    pub kept_count: i64,
+    pub last_seq: i64,
+}
+
+/// Delete every physical record from `anchor_message_id` to end of file.
+///
+/// The cut is a byte offset from the transcript layout, so its cost is
+/// independent of how many rows survive. Compactions, source-bearing
+/// checkpoints that depend on the tail, and unsettled overlays are refused with
+/// `CONFLICT:` so the caller can fall back to the full rewrite; a missing anchor
+/// is `NOT_FOUND:`.
+pub fn delete_tail_from(
+    db: &Database,
+    session_id: &str,
+    anchor_message_id: &str,
+) -> Result<DeleteTailFromResult> {
+    use std::collections::HashSet;
+
+    let anchor_message_id = anchor_message_id.trim();
+    if anchor_message_id.is_empty() {
+        return Err(anyhow!("INVALID_PARAMS: anchorMessageId required"));
+    }
+    if session_summary(db, session_id)?.is_none() {
+        return Err(anyhow!("NOT_FOUND: session not found"));
+    }
+    let data_dir = db.data_dir();
+    let layout = transcripts::layout::session_layout(data_dir, session_id)?;
+    let Some((anchor_index, cut_offset)) =
+        transcripts::find_message_offset(data_dir, session_id, &layout, anchor_message_id)?
+    else {
+        // A checkpoint id is not a message offset. Name the refusal explicitly
+        // so the caller does not mistake it for a bad request.
+        let compactions = transcripts::read_compactions(data_dir, session_id)?;
+        if compactions
+            .iter()
+            .any(|record| record.id == anchor_message_id)
+        {
+            return Err(anyhow!(
+                "CONFLICT: tail deletion cannot start at a compaction record"
+            ));
+        }
+        return Err(anyhow!("NOT_FOUND: anchorMessageId is not in this session"));
+    };
+    let read = transcripts::read_transcript_window_with_layout(
+        data_dir,
+        session_id,
+        &layout,
+        anchor_index,
+        None,
+    )?;
+    let tail_records = read.messages;
+    let tail_ids: HashSet<&str> = tail_records
+        .iter()
+        .map(|record| record.id.as_str())
+        .collect();
+    let compactions = transcripts::read_compactions(data_dir, session_id)?;
+    // A checkpoint filed below the cut can still name a row inside it; folding
+    // or projecting it after the cut would summarize history that no longer
+    // exists. `compaction_offsets` is the physical evidence of a divider in the
+    // discarded suffix; the source check covers the logical dependency.
+    let source_depends_on_tail = compactions.iter().any(|record| {
+        record.id == anchor_message_id
+            || record
+                .source
+                .as_ref()
+                .is_some_and(|source| tail_ids.contains(source.through_message_id.as_str()))
+            || record
+                .first_kept_message_id
+                .as_ref()
+                .is_some_and(|id| tail_ids.contains(id.as_str()))
+    });
+    if layout
+        .compaction_offsets
+        .iter()
+        .any(|offset| *offset >= cut_offset)
+        || source_depends_on_tail
+    {
+        return Err(anyhow!(
+            "CONFLICT: tail deletion crosses a compaction record"
+        ));
+    }
+    // A running Task row whose accepted snapshot is the effective content must
+    // not be cut from underneath the sidecar; an inflight checkpoint is the
+    // same unsettled evidence in another file.
+    let mut overlaid = tail_records.clone();
+    transcripts::snapshots::overlay(data_dir, session_id, &mut overlaid)?;
+    if overlaid.iter().zip(&tail_records).any(|(after, before)| {
+        serde_json::to_value(after).ok() != serde_json::to_value(before).ok()
+    }) {
+        return Err(anyhow!(
+            "CONFLICT: tail deletion crosses an unsettled snapshot"
+        ));
+    }
+    if transcripts::read_inflight(data_dir, session_id)?.is_some() {
+        return Err(anyhow!(
+            "CONFLICT: tail deletion crosses an inflight checkpoint"
+        ));
+    }
+    if tail_records.iter().any(|record| {
+        record
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.get("sessionMessage").is_some())
+    }) {
+        return Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        ));
+    }
+
+    // Mirror the rewrite path's ordering: the file becomes the authority first,
+    // then the index transaction reseats itself against it.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(transcripts::transcript_path(data_dir, session_id)?)?;
+    file.set_len(cut_offset)?;
+    file.sync_all()?;
+    transcripts::layout::invalidate(data_dir, session_id);
+
+    let tx = db.conn().unchecked_transaction()?;
+    {
+        let mut delete =
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND id = ?2")?;
+        for id in &tail_ids {
+            delete.execute(params![session_id, id])?;
+        }
+    }
+    // The FTS table is an external-content trigram index with an AFTER DELETE
+    // trigger (db/schema.rs), so these deletes clear the index rows in the same
+    // transaction without a second FTS statement.
+    let kept_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
+        .execute(params![kept_count, now_ms(), session_id])?;
+    tx.commit()?;
+
+    Ok(DeleteTailFromResult {
+        ok: true,
+        session_id: session_id.to_string(),
+        deleted_ids: tail_records.into_iter().map(|record| record.id).collect(),
+        kept_count,
+        last_seq: kept_count,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TruncateRevisionMeta {
@@ -6280,6 +6434,167 @@ mod tests {
                 .collect()
         };
         assert_eq!(turns, vec![Some(turn.clone()), Some(turn)]);
+    }
+
+    #[test]
+    fn delete_tail_from_keeps_only_the_prefix_file_index_and_fts_rows() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let rows = [
+            ("keepalpha", "2026-01-01T00:00:00Z"),
+            ("keepbeta", "2026-01-01T00:00:01Z"),
+            ("tailgamma", "2026-01-01T00:00:02Z"),
+            ("taildelta", "2026-01-01T00:00:03Z"),
+        ];
+        for (id, ts) in rows {
+            append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
+        }
+        assert_eq!(
+            crate::session_search::search(&db, "tailgamma", 0, 20)
+                .unwrap()
+                .hits
+                .len(),
+            1,
+            "the deleted row is searchable before the cut"
+        );
+
+        let result = delete_tail_from(&db, &session.id, "tailgamma").unwrap();
+        assert_eq!(result.deleted_ids, vec!["tailgamma", "taildelta"]);
+        assert_eq!(result.kept_count, 2);
+        assert_eq!(result.last_seq, 2);
+
+        let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("keepalpha"));
+        assert!(raw.contains("keepbeta"));
+        assert!(!raw.contains("tailgamma"), "anchor row is physically gone");
+        assert!(!raw.contains("taildelta"), "whole tail is physically gone");
+        let detail = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(detail.messages.len(), 2);
+        assert_eq!(detail.messages[0].id, "keepalpha");
+        assert_eq!(detail.messages[1].id, "keepbeta");
+        let indexed: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+                params![session.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, 2);
+        let last_seq: i64 = db
+            .conn()
+            .query_row(
+                "SELECT last_seq FROM sessions WHERE id = ?1",
+                params![session.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(last_seq, 2);
+        // The AFTER DELETE trigger clears the external-content trigram index in
+        // the same transaction; no explicit FTS DELETE is needed.
+        assert_eq!(
+            crate::session_search::search(&db, "keepalpha", 0, 20)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(
+            crate::session_search::search(&db, "tailgamma", 0, 20)
+                .unwrap()
+                .hits
+                .len(),
+            0
+        );
+        assert_eq!(
+            crate::session_search::search(&db, "taildelta", 0, 20)
+                .unwrap()
+                .hits
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn delete_tail_from_rejects_an_unknown_anchor_without_touching_the_file() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        append_message(
+            &db,
+            &session.id,
+            &user_msg("u1", "hello", "2026-01-01T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let error = delete_tail_from(&db, &session.id, "gone").unwrap_err();
+        assert!(error.to_string().contains("NOT_FOUND"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(
+            get_session(&db, &session.id)
+                .unwrap()
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn delete_tail_from_refuses_a_tail_carrying_a_compaction() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for (id, ts) in [
+            ("u1", "2026-01-01T00:00:00Z"),
+            ("u2", "2026-01-01T00:00:01Z"),
+            ("u3", "2026-01-01T00:00:02Z"),
+        ] {
+            append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
+        }
+        append_compaction(&db, &session.id, &checkpoint("u2", "u2")).unwrap();
+        let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let error = delete_tail_from(&db, &session.id, "u2").unwrap_err();
+        assert!(error.to_string().contains("CONFLICT"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(
+            get_session(&db, &session.id)
+                .unwrap()
+                .unwrap()
+                .messages
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn delete_tail_from_refuses_a_compaction_id_as_the_anchor() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        append_message(
+            &db,
+            &session.id,
+            &user_msg("u1", "u1", "2026-01-01T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        let divider = checkpoint("u1", "u1");
+        let compaction_id = divider.id.clone();
+        append_compaction(&db, &session.id, &divider).unwrap();
+
+        let error = delete_tail_from(&db, &session.id, &compaction_id).unwrap_err();
+        assert!(error.to_string().contains("CONFLICT"));
+        assert_eq!(
+            get_session(&db, &session.id)
+                .unwrap()
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
     }
 
     #[test]

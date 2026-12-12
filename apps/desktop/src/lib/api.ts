@@ -17,6 +17,7 @@ import type {
   UiMessage,
   MessageRevisionSummary,
   SessionDeleteMessagesResult,
+  SessionDeleteTailFromResult,
   AgentPromptRequest,
   AgentPromptResponse,
   AgentSteerRequest,
@@ -1056,6 +1057,11 @@ export const api = {
     ),
   replaceSessionMessages: (sessionId: string, messages: UiMessage[]) =>
     invoke(IPC.invoke.sessionReplaceMessages, { sessionId, messages }),
+  deleteSessionTailFrom: (sessionId: string, anchorMessageId: string) =>
+    invoke<SessionDeleteTailFromResult>(IPC.invoke.sessionDeleteTailFrom, {
+      sessionId,
+      anchorMessageId,
+    }),
   deleteSessionMessages: (sessionId: string, messageId: string) =>
     invoke<SessionDeleteMessagesResult>(IPC.invoke.sessionDeleteMessages, {
       sessionId,
