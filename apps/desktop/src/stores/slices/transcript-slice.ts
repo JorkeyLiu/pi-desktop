@@ -67,6 +67,29 @@ async function replaceSessionMessagesDurably(
   }
 }
 
+/**
+ * Prefer a physical tail cut for a smart-stop withdrawal. The first row the
+ * renderer is about to drop names the cut; a host refusal (compaction,
+ * unsettled overlay, missing anchor) falls back to the full rewrite so the undo
+ * still lands when it is safe. Both paths share the same publish rule: the
+ * caller only restores the draft after the durable write succeeds.
+ */
+async function deleteWithdrawnTailDurably(
+  sessionId: string,
+  merged: UiMessage[],
+  kept: UiMessage[],
+): Promise<boolean> {
+  if (kept.length >= merged.length) return true;
+  const anchorMessageId = merged[kept.length]?.id;
+  if (!anchorMessageId) return false;
+  try {
+    await api.deleteSessionTailFrom(sessionId, anchorMessageId);
+    return true;
+  } catch {
+    return replaceSessionMessagesDurably(sessionId, kept);
+  }
+}
+
 export function createTranscriptSlice({
   get,
   set,
@@ -642,7 +665,7 @@ export function createTranscriptSlice({
           // turn back with the draft already refilled.
           const withdrawn =
             fullStop.kept.length >= merged.length ||
-            (await replaceSessionMessagesDurably(sessionId, fullStop.kept));
+            (await deleteWithdrawnTailDurably(sessionId, merged, fullStop.kept));
           if (get().activeSessionId !== sessionId) {
             // The user left this session while the host call was in flight:
             // record the outcome against that session, never against the

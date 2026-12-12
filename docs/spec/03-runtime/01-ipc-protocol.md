@@ -377,15 +377,21 @@ type AgentAbortRequest = {
 
 The abort request and response carry no Composer draft or file-reference data.
 If renderer smart Stop undoes an unanswered user turn, restoration comes from
-the renderer's session/turn-scoped pre-serialization snapshot; the existing
-transcript rewrite removes the sent row without changing protocol version. That
-rewrite is computed from the full durable transcript (`session.get` without a
-window) merged with the live rows, never from the renderer's paged,
-display-capped window, and it is re-evaluated on that merge: a reply row that
-landed between the abort and the read turns the undo into a settle (D299). A
-Stop that finds a started reply settles it in renderer memory only (streaming
-assistant → `aborted`, running tools → error) and performs no transcript
-rewrite; the durable copy is the runtime's own aborted final row or, if that
+the renderer's session/turn-scoped pre-serialization snapshot; the durable
+removal no longer requires a full transcript rewrite. The renderer first calls
+`session/deleteTailFrom` with the first row it is about to drop as the anchor;
+the host resolves that row's byte offset and physically cuts the tail. A
+refusal (missing anchor, a compaction in or depending on the tail, an unsettled
+snapshot or inflight checkpoint, or a protected collaboration message) falls
+back to `session/replaceMessages`, which rewrites from the full durable
+transcript (`session.get` without a window) merged with the live rows, never
+from the renderer's paged, display-capped window, and re-evaluates on that
+merge: a reply row that landed between the abort and the read turns the undo
+into a settle (D299). Neither the protocol version nor the publish rule
+changes: the renderer restores the draft only after the durable write
+succeeds. A Stop that finds a started reply settles it in renderer memory only
+(streaming assistant → `aborted`, running tools → error) and performs no
+transcript rewrite; the durable copy is the runtime's own aborted final row or, if that
 never arrives, the host's promoted in-flight checkpoint.
 
 ### 5.4 compact (protocol v10)
@@ -1397,6 +1403,21 @@ Minimal interface:
   local-only, so `guardRemoteInvocation` rejects a `remote:` session id with
   `CAPABILITY_UNAVAILABLE`. No transcript snapshot crosses IPC in either
   direction.
+- `session/deleteTailFrom({ sessionId, anchorMessageId }) -> SessionDeleteTailFromResult`
+  forwards to the host method of the same name and returns
+  `{ ok, sessionId, deletedIds, keptCount, lastSeq }`. The host resolves the
+  anchor in the canonical transcript layout, truncates the file at the
+  anchor's byte offset, and deletes the tail's index rows in one transaction
+  (the FTS AFTER DELETE trigger clears the trigram index), so the cost is
+  independent of the surviving prefix. The host returns `NOT_FOUND` when the
+  anchor is absent, `CONFLICT` when the cut crosses a compaction record, when
+  the anchor is a compaction id or a source-bearing checkpoint depends on a
+  deleted row, when a snapshot overlay would change a tail row, or when an
+  checkpoint exists, and `PERMISSION_DENIED` for a protected collaboration
+  `session_message`. Smart Stop treats any of these as a refusal and falls
+  back to `session/replaceMessages`. Electron main flushes that session's
+  persistence outbox and drops/disposes its agent before the host call, with
+  the same `remote:` guard and no transcript payload in either direction.
 - `session/rename({ id, title }) -> { ok: boolean }` trims the title and
   accepts 1–80 Unicode code points. Blank or overlong titles are rejected as
   `INVALID_PARAMS`; a successful rename changes only session metadata and does

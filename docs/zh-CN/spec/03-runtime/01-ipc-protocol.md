@@ -268,10 +268,13 @@ type AgentAbortRequest = {
 
 中止请求和响应不携带 Composer 草稿或文件参考数据。
 如果渲染器智能停止撤消未应答的用户回合，则恢复来自
-渲染器的 session/turn-scoped 预序列化快照；现有的
-转录重写会删除发送的行而不更改协议版本。该重写从完整持久转录（不带窗口的
-`session.get`）与实时行的合并结果计算，绝不使用渲染器分页且显示截断的窗口，并在
-该合并结果上重新判定：在中止与读取之间落盘的回复行会把撤销变成落定（D299）。
+渲染器的 session/turn-scoped 预序列化快照；持久化删除不再需要完整转录重写。
+渲染器首先用即将丢弃的第一行作为锚点调用 `session/deleteTailFrom`；
+主机解析该行的字节偏移并物理截断尾巴。遇到拒绝（锚点不存在、压缩记录位于尾巴中或依赖尾巴、
+未落定的快照或进行中检查点、受保护的协作消息）时，回退到 `session/replaceMessages`，
+它从完整持久转录（不带窗口的 `session.get`）与实时行的合并结果重写，绝不使用渲染器分页且
+显示截断的窗口，并在该合并结果上重新判定：在中止与读取之间落盘的回复行会把撤销变成落定（D299）。
+协议版本和发布规则都不变：渲染器只在持久化写入成功后才恢复草稿。
 发现回复已开始的停止只在渲染器内存中落定（流式助手 → `aborted`，运行中工具 →
 错误），不做任何转录重写；持久副本是运行时自己的中止最终行，若它始终未到，则是
 主机提升的进行中检查点。
@@ -1016,6 +1019,15 @@ ID、或会话无法解析出默认目标时，得到 `supportsReasoning: false`
   失败则保留 outbox 与代理。该通道为本地独占，`guardRemoteInvocation` 会以
   `CAPABILITY_UNAVAILABLE` 拒绝 `remote:` 会话 id。两个方向都不经 IPC 传输转录本
   快照。
+- `session/deleteTailFrom({ sessionId, anchorMessageId }) -> SessionDeleteTailFromResult`
+  转发到同名主机方法，返回 `{ ok, sessionId, deletedIds, keptCount, lastSeq }`。
+  主机在规范转录布局中解析锚点，在该消息的字节偏移处截断文件，并在同一个事务中删除尾段的索引行
+  （`messages_fts` 的 AFTER DELETE 触发器清除 trigram 索引），因此开销与幸存前缀的长度无关。
+  锚点不存在时返回 `NOT_FOUND`；截断线跨越压缩记录、锚点是压缩 id 或带 source 的检查点依赖被删行、
+  快照覆盖会改变尾行、存在进行中检查点，或命中受保护的协作 `session_message` 时返回 `CONFLICT`
+  或 `PERMISSION_DENIED`。智能停止收到上述任一拒绝都会回退到 `session/replaceMessages`。
+  Electron 主进程在主机调用前排空该会话的持久化 outbox 并丢弃/释放其代理，遵守同样的 `remote:` 守卫，
+  两个方向都不传输转录本内容。
 - `session/rename`
 - `session/deriveTitle({ id, title }) -> { updated: boolean }` 应用确定性的首条提示兜底标题。
   只有当存储标题仍是可识别的占位标题且标题来源为 `default` 时，host-core 才接受它；该写入

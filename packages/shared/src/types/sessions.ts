@@ -419,6 +419,15 @@ export type SessionDeleteMessagesResult = {
   lastSeq: number;
 };
 
+/** Host-owned result of a physical tail deletion; no transcript payload. */
+export type SessionDeleteTailFromResult = {
+  ok: boolean;
+  sessionId: string;
+  deletedIds: string[];
+  keptCount: number;
+  lastSeq: number;
+};
+
 export type AgentStatus = {
   sessionId: string;
   isRunning: boolean;
