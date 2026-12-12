@@ -1,5 +1,6 @@
 //! Preserve session-owned inputs without inheriting arbitrary scratch outputs.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -45,70 +46,172 @@ fn reference_start(prefix: &str) -> bool {
     })
 }
 
-fn replace_reference(text: &mut String, source: &str, target: &str) -> bool {
+/// One pasted path spelling that must become the child's path. Replacements
+/// are stored in the order the old per-file scan applied them (source path,
+/// canonical path, Windows spelling for each directory entry), so a filename
+/// that prefixes another filename keeps the same winner.
+#[derive(Clone)]
+struct Replacement {
+    source: String,
+    target: String,
+    input: usize,
+}
+
+struct ReplacementTrie {
+    /// Cheap first-byte filter: most transcript bytes cannot start a path.
+    starts: [bool; 256],
+    children: HashMap<u8, ReplacementTrie>,
+    /// Replacement indices ending at this node, in application order.
+    matches: Vec<usize>,
+}
+
+impl Default for ReplacementTrie {
+    fn default() -> Self {
+        Self {
+            starts: [false; 256],
+            children: HashMap::new(),
+            matches: Vec::new(),
+        }
+    }
+}
+
+impl ReplacementTrie {
+    fn insert(&mut self, source: &str, replacement: usize) {
+        let bytes = source.as_bytes();
+        self.starts[bytes[0] as usize] = true;
+        let mut node = self;
+        for byte in bytes {
+            node = node.children.entry(*byte).or_default();
+        }
+        node.matches.push(replacement);
+    }
+}
+
+/// Replace every known pasted reference in one pass. Every target lives under
+/// the child session id, so no replacement can produce a source of another
+/// replacement; the old sequence of whole-transcript scans and this single
+/// trie walk therefore produce the same text and the same per-file flags.
+fn replace_references(
+    text: &mut String,
+    trie: &ReplacementTrie,
+    replacements: &[Replacement],
+    referenced: &mut [bool],
+) -> bool {
+    let bytes = text.as_bytes();
     let mut result = String::new();
-    let mut start = 0;
+    let mut copied = 0;
+    let mut position = 0;
     let mut changed = false;
-    for (offset, _) in text.match_indices(source) {
-        let end = offset + source.len();
-        if reference_start(&text[..offset]) && reference_end(&text[end..]) {
-            result.push_str(&text[start..offset]);
-            result.push_str(target);
-            start = end;
+    while position < bytes.len() {
+        if !trie.starts[bytes[position] as usize] {
+            position += if bytes[position].is_ascii() {
+                1
+            } else {
+                text[position..].chars().next().unwrap().len_utf8()
+            };
+            continue;
+        }
+        let Some(mut node) = trie.children.get(&bytes[position]) else {
+            position += 1;
+            continue;
+        };
+        let starts_reference = reference_start(&text[..position]);
+        let mut best: Option<(usize, usize)> = None;
+        let mut cursor = position + 1;
+        while cursor < bytes.len() {
+            let Some(next) = node.children.get(&bytes[cursor]) else {
+                break;
+            };
+            node = next;
+            cursor += 1;
+            for &index in &node.matches {
+                if best.is_some_and(|(current, _)| current <= index) {
+                    continue;
+                }
+                if starts_reference && reference_end(&text[cursor..]) {
+                    best = Some((index, cursor));
+                    break;
+                }
+            }
+        }
+        if let Some((index, end)) = best {
+            let replacement = &replacements[index];
+            if result.is_empty() {
+                result.reserve(text.len());
+            }
+            result.push_str(&text[copied..position]);
+            result.push_str(&replacement.target);
+            copied = end;
+            position = end;
+            referenced[replacement.input] = true;
             changed = true;
+        } else {
+            position += if bytes[position].is_ascii() {
+                1
+            } else {
+                text[position..].chars().next().unwrap().len_utf8()
+            };
         }
     }
     if changed {
-        result.push_str(&text[start..]);
+        result.push_str(&text[copied..]);
         *text = result;
     }
     changed
 }
 
-fn rewrite_value(value: &mut Value, source: &str, target: &str) -> bool {
+fn rewrite_value(
+    value: &mut Value,
+    trie: &ReplacementTrie,
+    replacements: &[Replacement],
+    referenced: &mut [bool],
+) {
     match value {
-        Value::String(text) => replace_reference(text, source, target),
+        Value::String(text) => {
+            replace_references(text, trie, replacements, referenced);
+        }
         Value::Array(values) => {
-            let mut changed = false;
             for value in values {
-                changed |= rewrite_value(value, source, target);
+                rewrite_value(value, trie, replacements, referenced);
             }
-            changed
         }
         Value::Object(values) => {
-            let mut changed = false;
             for value in values.values_mut() {
-                changed |= rewrite_value(value, source, target);
+                rewrite_value(value, trie, replacements, referenced);
             }
-            changed
         }
-        _ => false,
+        _ => {}
     }
 }
 
-fn rewrite(
+fn rewrite_transcript(
     records: &mut [MessageRecord],
     compactions: &mut [CompactionRecord],
-    source: &str,
-    target: &str,
-) -> bool {
-    let mut changed = false;
+    trie: &ReplacementTrie,
+    replacements: &[Replacement],
+    referenced: &mut [bool],
+) {
     for record in records {
-        changed |= rewrite_value(&mut record.blocks, source, target);
+        rewrite_value(&mut record.blocks, trie, replacements, referenced);
         if let Some(meta) = &mut record.meta {
-            changed |= rewrite_value(meta, source, target);
+            rewrite_value(meta, trie, replacements, referenced);
         }
     }
     for record in compactions {
-        changed |= replace_reference(&mut record.summary, source, target);
+        replace_references(&mut record.summary, trie, replacements, referenced);
         for value in [&mut record.retained_tail, &mut record.details]
             .into_iter()
             .flatten()
         {
-            changed |= rewrite_value(value, source, target);
+            rewrite_value(value, trie, replacements, referenced);
         }
     }
-    changed
+}
+
+struct PastedInput {
+    path: PathBuf,
+    target: PathBuf,
+    is_file: bool,
 }
 
 pub(super) fn preserve(
@@ -140,34 +243,61 @@ pub(super) fn preserve(
             Err(error) => return Err(error.into()),
         }
     }
+    // Collect every spelling once, then walk the transcript a single time.
+    // The replacement table keeps the old order (source, canonical, Windows)
+    // for each entry so overlapping file names resolve identically.
+    let mut inputs: Vec<PastedInput> = Vec::new();
+    let mut replacements: Vec<Replacement> = Vec::new();
     for entry in fs::read_dir(&pasted)? {
         let entry = entry?;
         let path = entry.path();
         let target = guard.destination.join("pasted").join(entry.file_name());
-        let source_path = path.to_string_lossy();
-        let target_path = target.to_string_lossy();
-        let mut referenced = rewrite(records, compactions, &source_path, &target_path);
-        if entry.file_type()?.is_file() {
+        let is_file = entry.file_type()?.is_file();
+        let source_path = path.to_string_lossy().into_owned();
+        let target_path = target.to_string_lossy().into_owned();
+        let input = inputs.len();
+        replacements.push(Replacement {
+            source: source_path.clone(),
+            target: target_path.clone(),
+            input,
+        });
+        if is_file {
             let canonical = path.canonicalize()?;
             let canonical_path = canonical.to_string_lossy();
             if canonical_path != source_path {
-                referenced |= rewrite(records, compactions, &canonical_path, &target_path);
+                replacements.push(Replacement {
+                    source: canonical_path.into_owned(),
+                    target: target_path.clone(),
+                    input,
+                });
             }
         }
         // Renderer path references may use forward slashes on Windows.
         #[cfg(windows)]
         {
-            referenced |= rewrite(
-                records,
-                compactions,
-                &source_path.replace('\\', "/"),
-                &target_path.replace('\\', "/"),
-            );
+            replacements.push(Replacement {
+                source: source_path.replace('\\', "/"),
+                target: target_path.replace('\\', "/"),
+                input,
+            });
         }
-        if !referenced {
+        inputs.push(PastedInput {
+            path,
+            target,
+            is_file,
+        });
+    }
+    let mut trie = ReplacementTrie::default();
+    for (index, replacement) in replacements.iter().enumerate() {
+        trie.insert(&replacement.source, index);
+    }
+    let mut referenced = vec![false; inputs.len()];
+    rewrite_transcript(records, compactions, &trie, &replacements, &mut referenced);
+    for (index, input) in inputs.iter().enumerate() {
+        if !referenced[index] {
             continue;
         }
-        if !entry.file_type()?.is_file() {
+        if !input.is_file {
             return Err(anyhow!("referenced fork input is not a regular file"));
         }
         let mut options = OpenOptions::new();
@@ -184,8 +314,8 @@ pub(super) fn preserve(
                 windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
             );
         }
-        let mut input = options.open(&path).context("open fork input")?;
-        let metadata = input.metadata()?;
+        let mut source_file = options.open(&input.path).context("open fork input")?;
+        let metadata = source_file.metadata()?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(anyhow!("referenced fork input is not a regular file"));
         }
@@ -193,9 +323,9 @@ pub(super) fn preserve(
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&target)
+            .open(&input.target)
             .context("create fork input copy")?;
-        std::io::copy(&mut input, &mut output).context("copy fork input")?;
+        std::io::copy(&mut source_file, &mut output).context("copy fork input")?;
         output.sync_all()?;
     }
     Ok(guard)
@@ -205,6 +335,55 @@ pub(super) fn preserve(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Measurement fixture for the pasted-input scan: one direct `preserve`
+    /// call over a 4,000-record transcript with P referenced pasted files.
+    /// Run explicitly with `--ignored --nocapture`; it reports wall-clock time
+    /// only and is not an assertion fixture.
+    #[test]
+    #[ignore = "measurement fixture: run explicitly with --ignored --nocapture"]
+    fn pasted_scan_performance_fixture_reports_work() {
+        const ROWS: usize = 4_000;
+        const ROW_TEXT: usize = 2_048;
+        let body = "x".repeat(ROW_TEXT);
+        let dir = tempfile::tempdir().unwrap();
+        for pasted_count in [1, 4, 16] {
+            let source_id = format!("source-{pasted_count}");
+            let pasted = dir.path().join("scratch").join(&source_id).join("pasted");
+            fs::create_dir_all(&pasted).unwrap();
+            let files: Vec<PathBuf> = (0..pasted_count)
+                .map(|index| {
+                    let path = pasted.join(format!("paste-{index:02}.txt"));
+                    fs::write(&path, format!("bytes {index}")).unwrap();
+                    path
+                })
+                .collect();
+            let mut records: Vec<MessageRecord> = (0..ROWS)
+                .map(|index| {
+                    let mut blocks = json!([{
+                        "type": "text",
+                        "text": format!("row {index} {body}")
+                    }]);
+                    if let Some(file) = files.get(index) {
+                        blocks.as_array_mut().unwrap().push(json!({
+                            "type": "attachment",
+                            "ref": format!("@\"{}\"", file.display())
+                        }));
+                    }
+                    message(blocks)
+                })
+                .collect();
+            let child_id = format!("child-{pasted_count}");
+            let started = std::time::Instant::now();
+            let guard = preserve(dir.path(), &source_id, &child_id, &mut records, &mut []).unwrap();
+            let elapsed = started.elapsed();
+            guard.commit();
+            println!(
+                "pasted scan: pasted_count={pasted_count} rows={ROWS} elapsed={:.2} ms",
+                elapsed.as_secs_f64() * 1_000.0
+            );
+        }
+    }
 
     fn message(blocks: Value) -> MessageRecord {
         MessageRecord {
@@ -305,6 +484,39 @@ mod tests {
         assert!(preserve(dir.path(), "source", "child", &mut [], &mut []).is_err());
     }
 
+    /// Two pasted names where one prefixes the other must resolve in the
+    /// original per-entry order, not by longest match.
+    #[test]
+    fn replacement_priority_matches_the_old_entry_order() {
+        let rewrite = |pairs: [(&str, &str); 2]| {
+            let replacements = pairs
+                .map(|(source, target)| Replacement {
+                    source: source.into(),
+                    target: target.into(),
+                    input: 0,
+                })
+                .to_vec();
+            let mut trie = ReplacementTrie::default();
+            for (index, replacement) in replacements.iter().enumerate() {
+                trie.insert(&replacement.source, index);
+            }
+            let mut value = Value::String("/scratch/source/pasted/a,b".into());
+            let mut referenced = [false; 2];
+            rewrite_value(&mut value, &trie, &replacements, &mut referenced);
+            value.as_str().unwrap().to_owned()
+        };
+        let long_first = rewrite([
+            ("/scratch/source/pasted/a,b", "/child/long"),
+            ("/scratch/source/pasted/a", "/child/short"),
+        ]);
+        let short_first = rewrite([
+            ("/scratch/source/pasted/a", "/child/short"),
+            ("/scratch/source/pasted/a,b", "/child/long"),
+        ]);
+        assert_eq!(long_first, "/child/long");
+        assert_eq!(short_first, "/child/short,b");
+    }
+
     #[test]
     fn rewrites_nested_paths_without_matching_file_name_prefixes() {
         let mut value = json!({"blocks": [
@@ -312,11 +524,16 @@ mod tests {
             {"text": "Read @\"/scratch/source/pasted/note.txt\" twice /scratch/source/pasted/note.txt"},
             {"text": "/scratch/source/pasted/note.txt.bak"}
         ]});
-        assert!(rewrite_value(
-            &mut value,
-            "/scratch/source/pasted/note.txt",
-            "/child/note.txt"
-        ));
+        let replacements = [Replacement {
+            source: "/scratch/source/pasted/note.txt".into(),
+            target: "/child/note.txt".into(),
+            input: 0,
+        }];
+        let mut trie = ReplacementTrie::default();
+        trie.insert(&replacements[0].source, 0);
+        let mut referenced = [false];
+        rewrite_value(&mut value, &trie, &replacements, &mut referenced);
+        assert!(referenced[0]);
         assert_eq!(value["blocks"][0]["path"], "/child/note.txt");
         assert_eq!(
             value["blocks"][1]["text"],

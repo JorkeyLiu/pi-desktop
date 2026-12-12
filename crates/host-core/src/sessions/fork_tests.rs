@@ -337,6 +337,103 @@ fn a_bounded_message_fork_stays_within_the_anchor_prefix() {
     assert_eq!(returned_last.role, "user");
 }
 
+/// A fork keeps only the pasted files its transcript refers to, including a
+/// canonical alias of a real file, and rewrites every reference to the child.
+#[test]
+fn a_fork_copies_only_referenced_pasted_files_and_rewrites_their_paths() {
+    let root = tempfile::tempdir().unwrap();
+    // An ancestor symlink forces a canonical path distinct from the path the
+    // renderer stores, exercising the second spelling of the same input.
+    #[cfg(unix)]
+    let data_dir = {
+        let link = root.path().join("data-link");
+        std::os::unix::fs::symlink(root.path(), &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let data_dir = root.path().to_path_buf();
+    let db = Database::open(&data_dir.join("test.sqlite")).unwrap();
+
+    let source = create_session(&db, None, None, None, None, None).unwrap();
+    let source_pasted = crate::scratch::session_dir(db.data_dir(), &source.id)
+        .unwrap()
+        .join("pasted");
+    std::fs::create_dir_all(&source_pasted).unwrap();
+    let kept = source_pasted.join("kept.txt");
+    let skipped = source_pasted.join("skipped.txt");
+    let aliased = source_pasted.join("aliased.txt");
+    std::fs::write(&kept, "kept").unwrap();
+    std::fs::write(&skipped, "skipped").unwrap();
+    std::fs::write(&aliased, "aliased").unwrap();
+    let canonical = aliased.canonicalize().unwrap();
+
+    let mut prompt = message(
+        "pasted-prompt",
+        "user",
+        &format!(
+            "read @\"{}\" and @\"{}\"",
+            kept.display(),
+            canonical.display()
+        ),
+        "2025-05-01T00:00:00.000Z",
+    );
+    prompt.attachments = Some(vec![
+        MessageAttachment {
+            kind: "file".into(),
+            name: "kept.txt".into(),
+            reference: kept.to_string_lossy().into_owned(),
+            mime_type: None,
+            size: None,
+            text: None,
+            inline_path: None,
+        },
+        MessageAttachment {
+            kind: "file".into(),
+            name: "aliased.txt".into(),
+            reference: canonical.to_string_lossy().into_owned(),
+            mime_type: None,
+            size: None,
+            text: None,
+            inline_path: None,
+        },
+    ]);
+    replace_messages(&db, &source.id, &[prompt]).unwrap();
+
+    let ForkSessionResult::Created(child) =
+        fork_session_through(&db, &source.id, None, None).unwrap()
+    else {
+        panic!("a completed source must fork")
+    };
+
+    let child_pasted = crate::scratch::session_dir(db.data_dir(), &child.summary.id)
+        .unwrap()
+        .join("pasted");
+    assert_eq!(
+        std::fs::read_to_string(child_pasted.join("kept.txt")).unwrap(),
+        "kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(child_pasted.join("aliased.txt")).unwrap(),
+        "aliased"
+    );
+    assert!(!child_pasted.join("skipped.txt").exists());
+
+    let stored = get_session(&db, &child.summary.id).unwrap().unwrap();
+    let kept_target = child_pasted.join("kept.txt").to_string_lossy().into_owned();
+    let aliased_target = child_pasted
+        .join("aliased.txt")
+        .to_string_lossy()
+        .into_owned();
+    let attachments = stored.messages[0].attachments.as_ref().unwrap();
+    assert_eq!(attachments[0].reference, kept_target);
+    assert_eq!(attachments[1].reference, aliased_target);
+    assert!(stored.messages[0].content.contains(&kept_target));
+    assert!(stored.messages[0].content.contains(&aliased_target));
+    assert!(!stored.messages[0]
+        .content
+        .contains(&canonical.to_string_lossy().into_owned()));
+}
+
 /// The fork's own read is a single whole-file pass, not one per consumer.
 #[test]
 fn a_fork_reads_the_source_transcript_once() {
