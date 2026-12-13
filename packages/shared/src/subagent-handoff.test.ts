@@ -302,6 +302,17 @@ describe("delegation handoff checkpoint records", () => {
     ).toBe(false);
     expect(isDelegationHandoffCheckpoint(null)).toBe(false);
   });
+  it("accepts an additive trigger reading and still accepts records written before it", () => {
+    expect(isDelegationHandoffCheckpoint(valid)).toBe(true);
+    expect(isDelegationHandoffCheckpoint({ ...valid, contextTokens: 200_000 })).toBe(true);
+    expect(isDelegationHandoffCheckpoint({ ...valid, contextTokens: "200k" })).toBe(false);
+    expect(
+      latestDelegationHandoffCheckpoint([
+        valid,
+        { ...valid, generation: 2, contextTokens: 123 },
+      ])?.contextTokens,
+    ).toBe(123);
+  });
 
   it("keeps directive identity in toolCallId so repeated text stays distinct", () => {
     const withIdentity = {

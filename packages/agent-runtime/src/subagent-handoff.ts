@@ -102,6 +102,8 @@ export type InstalledSubagentHandoff = {
    */
   absorbedRowIds: string[];
   installedAt: number;
+  /** Occupancy measured at the boundary that requested this handoff. */
+  contextTokens?: number;
 };
 
 /** A checkpoint write that failed after the context was already installed. */

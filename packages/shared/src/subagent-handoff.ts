@@ -275,6 +275,8 @@ export type DelegationHandoffCheckpoint = {
   directives: DelegationHandoffDirective[];
   /** RFC3339 stamp of the install, for ordering two checkpoints. */
   installedAt: string;
+  /** Occupancy measured when the request for this handoff was scheduled. */
+  contextTokens?: number;
 };
 
 /** The checkpoint record shape this build reads and writes. */
@@ -347,6 +349,13 @@ export function isDelegationHandoffCheckpoint(
   }
   const directives = candidate.directives;
   if (!Array.isArray(directives)) return false;
+  if (
+    candidate.contextTokens !== undefined &&
+    (typeof candidate.contextTokens !== "number" ||
+      !Number.isFinite(candidate.contextTokens))
+  ) {
+    return false;
+  }
   return directives.every(isDelegationHandoffDirective);
 }
 

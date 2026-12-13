@@ -78,7 +78,7 @@ export function createBranchSummaryMessage(
   };
 }
 
-function bashExecutionToText(message: BashExecutionMessage): string {
+export function bashExecutionToText(message: BashExecutionMessage): string {
   let text = `Ran \`${message.command}\`\n`;
   if (message.output) text += `\`\`\`\n${message.output}\n\`\`\``;
   else text += "(no output)";

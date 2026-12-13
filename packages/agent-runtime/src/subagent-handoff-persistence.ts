@@ -166,6 +166,9 @@ export async function writeInstalledHandoffCheckpoint(options: {
       boundary,
     }),
     installedAt: new Date(options.installed.installedAt).toISOString(),
+    ...(options.installed.contextTokens !== undefined
+      ? { contextTokens: options.installed.contextTokens }
+      : {}),
   };
   const row = settledDelegationMessage(
     taskMessage,

@@ -28,6 +28,7 @@ import type { UiMessage } from "@pi-desktop/shared";
 import type { DelegationChainRegistry } from "./delegation-chain.js";
 import { delegationSummary } from "./subagent-progress.js";
 import { DesktopAgentRuntime } from "./runtime.js";
+import { writeInstalledHandoffCheckpoint } from "./subagent-handoff-persistence.js";
 
 import { seedResumedDelegate, seedResumedDelegateContext } from "./subagent-resume.js";
 
@@ -599,6 +600,85 @@ describe("handoff checkpoint persistence", () => {
     expect(result.handoffCheckpointError).toMatchObject({
       code: "SUBAGENT_HANDOFF_CHECKPOINT_FAILED",
       message: "the device rejected the checkpoint",
+    });
+  });
+  it("carries the trigger token reading into the installed handoff", async () => {
+    const onHandoffInstalled = vi.fn(async (_installed: InstalledSubagentHandoff) => {});
+    const harness = createRun({
+      selfHandoff: { kind: "context-tokens", value: 1_000 },
+      onHandoffInstalled,
+    });
+    // The context trigger's floor is 1 000 tokens; make the seeded request
+    // actually cross it.
+    harness.agent.state.messages = [
+      { role: "system", content: "You are the explorer subagent.", timestamp: 0 },
+      { role: "user", content: "Find the dialog. " + "x".repeat(5_000), timestamp: 1 },
+    ];
+    emitSettledAssistant(harness.run, "assistant-1");
+    recordToolCalls(harness.run, 1);
+    await boundary(harness.agent);
+    const trigger = (harness.run as unknown as {
+      handoffSnapshot: () => { contextTokens?: number };
+    }).handoffSnapshot();
+    expect(trigger.contextTokens).toBeGreaterThan(0);
+
+    await submit(harness.run, { handoff: "Continue the task." });
+    await boundary(harness.agent);
+    expect(onHandoffInstalled).toHaveBeenCalledTimes(1);
+    expect(onHandoffInstalled.mock.calls[0]![0].contextTokens).toBe(
+      trigger.contextTokens,
+    );
+  });
+
+  it("writes the trigger reading into the Task row checkpoint details", async () => {
+    const task: UiMessage = {
+      id: FIRST_CALL,
+      role: "tool",
+      content: "",
+      createdAt: CREATED,
+      toolCallId: FIRST_CALL,
+      toolName: "Task",
+      toolArgs: { agent: AGENT, task: "Find the permission dialog." },
+      toolResult: {
+        content: [],
+        details: { delegationId: "delegation-1", agent: AGENT, status: "running" },
+      },
+    };
+    const child = row("child-1", "assistant", "work");
+    const chain = rebuildChainsFromTranscript([task, child])[0]!;
+    const call = vi.fn(async (_method: string, _params: unknown) => undefined);
+    const host = { call } as unknown as Parameters<
+      typeof writeInstalledHandoffCheckpoint
+    >[0]["host"];
+
+    const written = await writeInstalledHandoffCheckpoint({
+      host,
+      sessionId: "session-1",
+      transcriptHistory: [task, child],
+      chain,
+      task: {
+        delegationId: "delegation-1",
+        sourceToolCallId: FIRST_CALL,
+        taskMessage: task,
+        details: { delegationId: "delegation-1", agent: AGENT, status: "running" },
+      },
+      recorded: [],
+      installed: {
+        generation: 1,
+        summary: "[Delegated-task handoff 1]\nSummary text.",
+        absorbedRowIds: ["child-1"],
+        installedAt: Date.parse(CREATED),
+        contextTokens: 200_000,
+      },
+    });
+
+    expect(written.checkpoint.contextTokens).toBe(200_000);
+    expect(call.mock.calls[0]?.[1]).toMatchObject({
+      message: {
+        toolResult: {
+          details: { handoffCheckpoint: { contextTokens: 200_000 } },
+        },
+      },
     });
   });
 });

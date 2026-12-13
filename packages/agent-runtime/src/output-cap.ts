@@ -215,6 +215,9 @@ function replayOptionsFor(
  *
  * `model` is the request's target model; pass it whenever it is known so
  * hosted-search history is charged the way the adapter replays it.
+ * A system message carries the instruction text and tool declarations in its
+ * content/sections/toolsAdded, so parallel `systemPrompt`/`tools` fields are
+ * ignored when one is present; without one those fields are charged once.
  */
 export function estimateOutputCapInputTokens(
   context: OutputCapContext,
@@ -238,11 +241,14 @@ export function estimateOutputCapInputTokens(
     baseline += estimated.baseline;
     cjkChars += estimated.cjkChars;
   }
-  if (context.systemPrompt) {
+  const hasSystemMessage = context.messages.some(
+    (message) => message.role === "system",
+  );
+  if (!hasSystemMessage && context.systemPrompt) {
     baseline += Math.ceil(context.systemPrompt.length / CHARS_PER_TOKEN);
     cjkChars += countCjkChars(context.systemPrompt);
   }
-  if (context.tools?.length) {
+  if (!hasSystemMessage && context.tools?.length) {
     baseline += Math.ceil(
       stringifyForEstimate(context.tools).length / CHARS_PER_TOKEN,
     );

@@ -47,10 +47,17 @@ import {
 } from "./compaction-summary-input.js";
 import { prepareCompaction } from "./pi-runtime-compaction-plan.js";
 import { generateSummaryWithUsage } from "./pi-runtime-compaction-summary.js";
-import { createCompactionSummaryMessage, type CompactionSummaryMessage } from "./pi-runtime-messages.js";
+import {
+  bashExecutionToText,
+  createCompactionSummaryMessage,
+  type CompactionSummaryMessage,
+} from "./pi-runtime-messages.js";
 import type { CompactionSettings, Entry, MessageEntry } from "./pi-runtime-types.js";
 import type { UsageObserver } from "./request-usage.js";
-import { ESTIMATED_TEXT_CHARS_PER_TOKEN } from "./pi-runtime-estimates.js";
+import {
+  estimateContextTokens,
+  ESTIMATED_TEXT_CHARS_PER_TOKEN,
+} from "./pi-runtime-estimates.js";
 import { withCompactionRequestHeaders } from "./compaction-request.js";
 import {
   DEFAULT_MAX_TOKENS,
@@ -248,12 +255,54 @@ export async function prepareDelegateTurnContext(input: {
 function outputCapContextMessages(
   messages: AgentMessage[],
 ): OutputCapContext["messages"] {
-  return messages.filter(
-    (message): message is Extract<AgentMessage, { content: unknown }> =>
-      "content" in message,
-  );
-}
+  const output: OutputCapContext["messages"] = [];
+  for (const message of messages) {
+    if ("content" in message) {
+      output.push(message);
+      continue;
+    }
+    const row = message as unknown as { role?: unknown; [key: string]: unknown };
+    // Summary rows carry their text in `summary`, not `content`. The provider
+    // path maps them to text-bearing user rows in `convertToLlm`; mirror that
+    // payload here so the replay counts the same text once (chars/4 + CJK).
+    if (
+      (row.role === "compactionSummary" || row.role === "branchSummary") &&
+      typeof row.summary === "string"
+    ) {
+      output.push({ ...message, role: row.role, content: row.summary });
+      continue;
+    }
+    // Bash rows carry their text in `command`/`output` plus framing. Use the
+    // very helper `convertToLlm` uses, so the replay charges exactly the text
+    // the next provider request carries. Rows excluded from context are not
+    // carried and must not be charged.
+    if (row.role === "bashExecution") {
+      if (row.excludeFromContext) continue;
+      output.push({
+        ...message,
+        role: row.role,
+        content: bashExecutionToText(
+          message as Parameters<typeof bashExecutionToText>[0],
+        ),
+      });
+      continue;
+    }
+    // No contentless variant is dropped. The known set is system/user/
+    // assistant/toolResult/custom (content), compactionSummary/branchSummary
+    // (summary), and bashExecution (handled above). Anything else keeps its
+    // row and is charged by whatever text fields it carries.
+    const text = [row.text, row.summary, row.output, row.command]
+      .filter((value): value is string => typeof value === "string")
+      .join("\n");
+    output.push({
+      ...message,
+      role: typeof row.role === "string" ? row.role : "custom",
+      content: text,
+    });
+  }
+  return output;
 
+}
 function outputCapReplayTarget(
   model: ContextBudgetModelInput,
 ): OutputCapReplayTarget | undefined {
@@ -270,6 +319,19 @@ function delegateContextBudgetFor(
 ): ContextBudget {
   const requestMessages = [...messages, ...additionalMessages];
   const estimate = contextBudgetFor(model, requestMessages);
+  // The budget exposes only a final token count. Read the estimator's existing
+  // anchor field: with a usage anchor its tokens already include the system
+  // prompt and tools that were present for that provider request.
+  const usage = estimateContextTokens(
+    requestMessages,
+    "api" in model ? model : undefined,
+  );
+  if (usage.lastUsageIndex !== null) return estimate;
+  // Without an anchor the normalized replay is the single definition of the
+  // next request's occupancy: chars/4 with the CJK correction, charging prompt
+  // and tools once. It also covers param-only callers (preflight filters the
+  // system row; additionalMessages carries no system row), where a replay of
+  // the messages alone would drop that overhead.
   const requestTokens = estimateOutputCapInputTokens(
     {
       messages: outputCapContextMessages(requestMessages),
@@ -278,7 +340,7 @@ function delegateContextBudgetFor(
     },
     outputCapReplayTarget(model),
   );
-  return { ...estimate, tokens: Math.max(estimate.tokens, requestTokens) };
+  return { ...estimate, tokens: requestTokens };
 }
 
 /**

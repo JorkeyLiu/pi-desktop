@@ -62,6 +62,61 @@ describe("estimateOutputCapInputTokens", () => {
       }),
     ).toBe(0);
   });
+  it("counts system text and tools once whether they arrive in a message or in params", () => {
+    const prompt = "p".repeat(4_000);
+    const tools = [{ name: "x", description: "t".repeat(4_000) }];
+    const fromMessage = estimateOutputCapInputTokens({
+      messages: [{ role: "system", content: prompt, toolsAdded: tools }],
+    });
+    const fromParams = estimateOutputCapInputTokens({
+      messages: [],
+      systemPrompt: prompt,
+      tools,
+    });
+    const fromBoth = estimateOutputCapInputTokens({
+      messages: [{ role: "system", content: prompt, toolsAdded: tools }],
+      systemPrompt: prompt,
+      tools,
+    });
+
+    expect(fromMessage).toBeGreaterThan(0);
+    expect(fromParams).toBe(fromMessage);
+    expect(fromBoth).toBe(fromMessage);
+  });
+
+  it("keeps prompt and tool params when no system message carries them", () => {
+    const messages = [{ role: "user", content: "hello" }];
+    const withoutParams = estimateOutputCapInputTokens({ messages });
+    const withParams = estimateOutputCapInputTokens({
+      messages,
+      systemPrompt: "p".repeat(4_000),
+      tools: [{ name: "x", description: "t".repeat(4_000) }],
+    });
+
+    expect(withParams - withoutParams).toBe(2_008);
+  });
+
+  it("still charges later system sections and tool deltas", () => {
+    const initial = {
+      role: "system" as const,
+      content: "a".repeat(4_000),
+      timestamp: 1,
+    };
+    const update = {
+      role: "system" as const,
+      content: "",
+      sections: { rules: "r".repeat(400) },
+      toolsAdded: [{ name: "x" }],
+      toolsRemoved: [{ name: "y" }],
+      timestamp: 2,
+    };
+    const base = estimateOutputCapInputTokens({ messages: [initial] });
+    const updated = estimateOutputCapInputTokens({ messages: [initial, update] });
+
+    expect(updated - base).toBe(
+      estimateOutputCapInputTokens({ messages: [update] }),
+    );
+  });
 });
 
 describe("hosted search output budget", () => {

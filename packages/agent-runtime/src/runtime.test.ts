@@ -3122,9 +3122,14 @@ describe("DesktopAgentRuntime request accounting", () => {
       },
       internal.model,
     );
+    const transcriptMessages = messages.filter((message) => "content" in message);
+    const transcriptOnlyEstimate = estimateOutputCapInputTokens(
+      { messages: transcriptMessages },
+      internal.model,
+    );
     const duplicatedEstimate = estimateOutputCapInputTokens(
       {
-        messages: messages.filter((message) => "content" in message),
+        messages: transcriptMessages,
         systemPrompt: agent.state.systemPrompt,
         tools: internal.activeTools(),
       },
@@ -3134,9 +3139,10 @@ describe("DesktopAgentRuntime request accounting", () => {
     expect(messages.some((message) => message.role === "system")).toBe(true);
     expect(agent.state.systemPrompt.length).toBeGreaterThan(0);
     expect(internal.activeTools().length).toBeGreaterThan(0);
-    expect(duplicatedEstimate).toBeGreaterThan(requestEstimate);
+    // A system message already carries the prompt and tool declarations; the
+    // parallel fields must not be charged on top of it.
+    expect(duplicatedEstimate).toBe(transcriptOnlyEstimate);
     expect(budget.tokens).toBeGreaterThanOrEqual(requestEstimate);
-    expect(budget.tokens).toBeLessThan(duplicatedEstimate);
 
     await runtime.dispose();
   });

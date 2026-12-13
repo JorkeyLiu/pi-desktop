@@ -517,6 +517,12 @@ export class SubagentRun {
    */
   private handoffRequest?: AgentMessage;
   /**
+   * Occupancy measured at the boundary that requested the parked handoff.
+   * It follows the request until a submission is installed so the durable
+   * checkpoint records the reading that caused the ask.
+   */
+  private handoffTriggerContextTokens?: number;
+  /**
    * Armed by `finishTurn` for one passive-end continuation; consumed by the
    * next normally completed turn. A boolean, never a count: one event arms
    * the next logical request once, and a further text-only turn re-arms it
@@ -955,6 +961,7 @@ export class SubagentRun {
    */
   private chargeInvalidHandoffSubmission(): void {
     this.handoffRequest = undefined;
+    this.handoffTriggerContextTokens = undefined;
     this.handoffState.failures += 1;
     this.handoffState.unanswered = 0;
   }
@@ -1053,12 +1060,18 @@ export class SubagentRun {
         preserveOutstanding &&
         decision.reason === "awaiting-submission" &&
         this.handoffRequest !== undefined;
-      if (!keep) this.handoffRequest = undefined;
+      if (!keep) {
+        this.handoffRequest = undefined;
+        this.handoffTriggerContextTokens = undefined;
+      }
       return keep;
     }
     this.handoffState.requested = true;
     this.handoffState.unanswered += 1;
     this.handoffState.requestedAtToolCalls = snapshot.toolCalls;
+    // Decision-time reading: the checkpoint later records this, not whatever
+    // the context looked like when the delegate finally submitted.
+    this.handoffTriggerContextTokens = snapshot.contextTokens;
     this.handoffRequest = {
       role: "user",
       content: renderSubagentHandoffRequest({
@@ -1184,11 +1197,14 @@ export class SubagentRun {
       occupancy >= threshold
         ? this.handoffState.noProgress + 1
         : 0;
+    const contextTokens = this.handoffTriggerContextTokens;
+    this.handoffTriggerContextTokens = undefined;
     await this.persistInstalledHandoff({
       generation: this.handoffState.handoffs,
       summary,
       absorbedRowIds: this.absorbedRowIds(steering),
       installedAt: now,
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
     });
     return true;
   }

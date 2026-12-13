@@ -3,7 +3,10 @@ import {
   type AgentMessage,
   type PrepareNextTurnContext,
 } from "@earendil-works/pi-agent-core";
-import { createCompactionSummaryMessage } from "./pi-runtime-messages.js";
+import {
+  createBranchSummaryMessage,
+  createCompactionSummaryMessage,
+} from "./pi-runtime-messages.js";
 import type {
   Api,
   AssistantMessage,
@@ -21,6 +24,7 @@ import { automaticCompactionThresholdFor, contextBudgetFor } from "./context-bud
 import {
   degradedDelegateMessages,
   delegateRetentionMode,
+  delegateRequestTokens,
   prepareDelegateTurnContext,
   replaceContextMessages,
   subagentContextOverflowError,
@@ -190,6 +194,148 @@ describe("delegateRetentionMode", () => {
   });
 });
 
+describe("delegateRequestTokens", () => {
+  const prompt = "p".repeat(4_000);
+  const tools = [{ name: "x", description: "t".repeat(4_000), parameters: { type: "object" } }];
+  const system: AgentMessage = {
+    role: "system",
+    content: prompt,
+    toolsAdded: tools,
+    timestamp: 1,
+  };
+
+  it("uses the usage anchor instead of a replay that double-counts system text and tools", () => {
+    const model = smallModel();
+    const messages: AgentMessage[] = [
+      system,
+      { ...assistantText("ok"), usage: { ...ZERO_USAGE, totalTokens: 100 } },
+      userMessage("tail"),
+    ];
+    const expected = contextBudgetFor(model, messages).tokens;
+
+    expect(delegateRequestTokens({
+      messages,
+      model,
+      systemPrompt: prompt,
+      tools,
+    })).toBe(expected);
+  });
+
+  it("ignores redundant params beside a system message but keeps param-only overhead", () => {
+    const model = smallModel();
+    const messages = [system, userMessage("tail")];
+    const withParams = delegateRequestTokens({
+      messages,
+      model,
+      systemPrompt: prompt,
+      tools,
+    });
+    expect(withParams).toBe(delegateRequestTokens({ messages, model }));
+
+    const withoutSystem = [userMessage("tail")];
+    expect(delegateRequestTokens({
+      messages: withoutSystem,
+      model,
+      systemPrompt: prompt,
+      tools,
+    })).toBeGreaterThan(
+      delegateRequestTokens({ messages: withoutSystem, model }),
+    );
+  });
+});
+  it("counts a compactionSummary's text when no usage anchor exists", () => {
+    const model = smallModel();
+    const summary = createCompactionSummaryMessage("s".repeat(12_000), 3_000, 1);
+    const messages: AgentMessage[] = [summary, userMessage("tail")];
+    const replay = delegateRequestTokens({ messages, model });
+    // The anchor estimator charges summary.length / 4 for the same row; the
+    // replay must be the same order of magnitude, never the ~1 a dropped row
+    // produced.
+    const anchored = [
+      { ...assistantText("prior"), timestamp: 0 },
+      ...messages,
+    ];
+    const anchoredTokens = contextBudgetFor(model, anchored).tokens;
+
+    expect(replay).toBeGreaterThan(2_000);
+    expect(replay / anchoredTokens).toBeGreaterThan(0.8);
+    expect(replay / anchoredTokens).toBeLessThan(1.2);
+  });
+
+  it("counts a branchSummary's text when no usage anchor exists", () => {
+    const model = smallModel();
+    const summary = createBranchSummaryMessage("b".repeat(12_000), "from-1", 1);
+    const messages: AgentMessage[] = [summary, userMessage("tail")];
+    const replay = delegateRequestTokens({ messages, model });
+    const anchoredTokens = contextBudgetFor(model, [
+      { ...assistantText("prior"), timestamp: 0 },
+      ...messages,
+    ]).tokens;
+
+    expect(replay).toBeGreaterThan(2_000);
+    expect(replay / anchoredTokens).toBeGreaterThan(0.8);
+    expect(replay / anchoredTokens).toBeLessThan(1.2);
+  });
+
+describe("outputCapContextMessages replay projection", () => {
+  it("counts a bashExecution's command and output text when no usage anchor exists", () => {
+    const model = smallModel();
+    const bash: AgentMessage = {
+      role: "bashExecution",
+      command: "c".repeat(6_000),
+      output: "o".repeat(6_000),
+      cancelled: false,
+      truncated: false,
+      timestamp: 1,
+    } as unknown as AgentMessage;
+    const messages = [bash, userMessage("tail")];
+    const replay = delegateRequestTokens({ messages, model });
+    // The anchor path charges (command.length + output.length) / 4. The
+    // replay uses convertToLlm's own framing text, so a few extra chars are
+    // expected, but the row must never collapse to zero.
+    const anchoredTokens = contextBudgetFor(model, [
+      { ...assistantText("prior"), timestamp: 0 },
+      ...messages,
+    ]).tokens;
+
+    expect(replay).toBeGreaterThan(2_000);
+    expect(replay / anchoredTokens).toBeGreaterThan(0.8);
+    expect(replay / anchoredTokens).toBeLessThan(1.2);
+  });
+
+  it("retains every message variant instead of dropping contentless rows", () => {
+    const model = smallModel();
+    const variants: AgentMessage[] = [
+      { role: "system", content: "s".repeat(4_000), timestamp: 1 },
+      userMessage("u".repeat(4_000)),
+      assistantText("a".repeat(4_000)),
+      toolResult("t".repeat(4_000), "call-1"),
+      { role: "custom", content: "c".repeat(4_000), timestamp: 1 } as unknown as AgentMessage,
+      createCompactionSummaryMessage("m".repeat(4_000), 1, 1),
+      createBranchSummaryMessage("b".repeat(4_000), null, 1),
+      {
+        role: "bashExecution",
+        command: "x".repeat(4_000),
+        output: "y".repeat(4_000),
+        cancelled: false,
+        truncated: false,
+        timestamp: 1,
+      } as unknown as AgentMessage,
+    ];
+    const total = delegateRequestTokens({ messages: variants, model });
+
+    for (const [index, variant] of variants.entries()) {
+      const without = delegateRequestTokens({
+        messages: variants.filter((_, i) => i !== index),
+        model,
+      });
+      // Every variant contributes roughly 1 000 tokens at 4 000 chars; a
+      // contentless variant must not silently vanish from the replay.
+      expect(total - without).toBeGreaterThan(500);
+    }
+  });
+});
+
 describe("prepareDelegateTurnContext", () => {
   it("leaves a context below the hard limit untouched and never builds the summary registry", () => {
     const { factory, prompts } = summaryModels(() => summarySuccess("S"));
@@ -216,9 +362,16 @@ describe("prepareDelegateTurnContext", () => {
     const messages: AgentMessage[] = [
       userMessage(taskBrief),
       assistantToolCall("soft-trigger"),
-      toolResult("x".repeat(7_000), "soft-trigger"),
+      // 7_600 chars: replay ≈1912 crosses the 90% trigger (1843) but stays
+      // below the hard limit (2048), as the old per-message fixture did.
+      toolResult("x".repeat(7_600), "soft-trigger"),
     ];
-    const budget = contextBudgetFor(smallModel(), messages);
+    // Occupancy now means the unified no-anchor replay, not the per-message
+    // estimate; keep the limits from the shared budget helper.
+    const budget = {
+      ...contextBudgetFor(smallModel(), messages),
+      tokens: delegateRequestTokens({ messages, model: smallModel() }),
+    };
     const { factory, prompts } = summaryModels(() => summarySuccess("SUMMARY TEXT"));
 
     expect(budget.tokens).toBeLessThan(budget.hardLimit);
@@ -561,7 +714,9 @@ describe("replaceContextMessages", () => {
     // protection pass and installing it through the shared helper proves the
     // extraction changed nothing about what a compaction leaves in place.
     const taskBrief = "Read the permission flow.";
-    const segment = "$".repeat(7_000);
+    // 7_600 chars: replay ≈1920 crosses the 90% trigger (1843) but stays
+    // below the hard limit (2048), as the old per-message fixture did.
+    const segment = "$".repeat(7_600);
     const systemRow = {
       role: "system" as const,
       content: "You are the explorer subagent.",

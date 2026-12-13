@@ -1547,6 +1547,34 @@ describe("SubagentRun progress and steer", () => {
     expect(progress.usage?.totalTokens).toBe(15);
     expect(typeof progress.contextTokens).toBe("number");
   });
+  it("matches the handoff snapshot when no live row is streaming", () => {
+    const { run } = createRun({ selfHandoff: { kind: "context-tokens", value: 1_000 } });
+    run.agent.state.messages = [
+      {
+        role: "system",
+        content: "system",
+        toolsAdded: [{ name: "Read", description: "read", parameters: {} }],
+        timestamp: 1,
+      },
+      assistantMessage({
+        content: [{ type: "text", text: "anchored" }],
+        usage: {
+          input: 1_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 1_000,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+      }),
+      { role: "user", content: "tail", timestamp: 2 },
+    ];
+    run.agent.state.streamingMessage = undefined;
+
+    const snapshot = run.handoffSnapshot();
+    expect(snapshot.contextTokens).toBeGreaterThan(0);
+    expect(run.progress().contextTokens).toBe(snapshot.contextTokens);
+  });
 
   it("forwards one user turn into the live loop and refuses a settled run", async () => {
     const { run } = createRun();
