@@ -367,8 +367,9 @@ function HostToolRow({
   // only this call's own status, never the delegates' states. A settled
   // `TaskWait` names its own outcome from backend-owned wait fields
   // (`details.status`/`wakeReason`): only a `completed` wait delivered
-  // results; a `stopped` wait reports no delivery, and a `wakeup` wait is an
-  // interim progress checkpoint on still-running delegates, never a result.
+  // results; a `wakeup` wait is an interim progress checkpoint on still-running
+  // delegates, never a result. A `stopped` wait reports no delivery and reuses
+  // the settled lifecycle wording, as does the row left by the main stop path.
   const lifecycle = action === "delegate" ? lifecycleKindOf(message) : null;
   const bareName = (message.toolName ?? "").split(/[._-]/).at(-1)?.toLowerCase();
   const identityKey =
@@ -400,10 +401,10 @@ function HostToolRow({
       ? taskWaitLifecycle(message)
       : null;
   // A settled wait names its backend-owned outcome (results arrived, timeout,
-  // interrupted, stopped). A `TaskWait` that woke on progress is the exception:
-  // the call returned, so the row must not keep saying it is waiting, while its
-  // delegates may still run and nothing arrived, so it must not claim results
-  // either — it falls back to the lifecycle verb below. An active `TaskList`
+  // interrupted). A `TaskWait` that woke on progress, or whose targets were all
+  // stopped, has no result to claim: the call returned, so the row must not keep
+  // saying it is waiting; both fall back to the settled lifecycle verb below,
+  // exactly as the row left by the main stop path does. An active `TaskList`
   // that blocked on the coordinator keeps naming the reason it woke (its
   // long-standing progress wording); a `TaskStop` and a cheap `TaskList`
   // snapshot have no wait fields and keep their own settled label.
@@ -414,11 +415,9 @@ function HostToolRow({
         ? WAIT_SETTLED_LABEL_KEYS.timeout
         : waitLifecycle?.kind === "interrupted"
           ? WAIT_SETTLED_LABEL_KEYS.interrupted
-          : waitLifecycle?.kind === "stopped"
-            ? WAIT_SETTLED_LABEL_KEYS.stopped
-            : waitLifecycle?.kind === "progress" && lifecycle !== "wait"
-              ? WAIT_PROGRESS_LABEL_KEYS[waitLifecycle.reason]
-              : null;
+          : waitLifecycle?.kind === "progress" && lifecycle !== "wait"
+            ? WAIT_PROGRESS_LABEL_KEYS[waitLifecycle.reason]
+            : null;
    // A completed `TaskWait` keeps its four slots: the fixed identity, the full
    // roster agent summary the call was issued with, the delivered tasks' own
    // titles in place of the roster count chip, and the delivered outcome

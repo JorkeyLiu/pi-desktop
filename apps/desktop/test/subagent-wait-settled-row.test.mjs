@@ -176,9 +176,11 @@ test("a returned wakeup checkpoint reads as a settled wait, not as a live one", 
   const completed = render(settledCompletion);
   assert.equal(stateBadge(completed).label, "Results arrived");
 
-  // Every live target stopped: inspectable history, never a result delivery.
+  // Every live target stopped: the badge reuses the settled lifecycle wording,
+  // the backend status stays `stopped`, and no result is claimed.
   const stoppedHtml = render(settledStopped);
-  assert.equal(stateBadge(stoppedHtml).label, "Subagents stopped");
+  assert.deepEqual(stateBadge(stoppedHtml), { tone: "is-done", label: "Waited for subagents" });
+  assert.doesNotMatch(stoppedHtml, /Subagents stopped/);
   assert.doesNotMatch(stoppedHtml, /Results arrived/);
   assert.doesNotMatch(stoppedHtml, /still working/);
   assert.match(stoppedHtml, /tool-row-agent is-count/);
@@ -265,8 +267,11 @@ test("the Chinese catalog prints the same settled wait", async (t) => {
   assert.doesNotMatch(settled, /上下文进度/);
   assert.doesNotMatch(settled, /结果已送达/);
 
+  // The main stop path leaves the same settled wording, so a stopped wait
+  // reuses it while its backend status stays `stopped`.
   const stopped = render(settledStopped);
-  assert.equal(stateBadge(stopped).label, "子智能体已停止");
+  assert.deepEqual(stateBadge(stopped), { tone: "is-done", label: "已等待子智能体" });
+  assert.doesNotMatch(stopped, /子智能体已停止/);
   assert.doesNotMatch(stopped, /结果已送达/);
   assert.doesNotMatch(stopped, /仍在继续/);
   assert.match(stopped, /tool-row-agent is-count/);

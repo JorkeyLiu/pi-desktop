@@ -334,7 +334,10 @@ export const TOOL_ACTION_KEYS: Record<ToolAction, string> = {
  *   neither a live wait nor a delivered result;
  * - a wait that hit its outer bound is `timeout`; cut by new user input is
  *   `interrupted`; a wait whose live targets were all stopped or aborted is
- *   `stopped`, with no report delivered. An active `TaskList` waits through
+ *   `stopped`, with no report delivered. `stopped` has no dedicated badge
+ *   wording: it reuses the settled lifecycle verb below, like the row left by
+ *   the main stop path, while the backend `status` stays `stopped`. An
+ *   active `TaskList` waits through
  *   the same coordinator and
  *   reads the same outcomes, but a `TaskList` checkpoint that woke on progress
  *   keeps naming the progress reason it woke (`WAIT_PROGRESS_LABEL_KEYS`): its
@@ -354,7 +357,6 @@ export const WAIT_SETTLED_LABEL_KEYS = {
   completed: "chat.subagentWaitResults",
   timeout: "chat.subagentWaitTimeout",
   interrupted: "chat.subagentWaitInterrupted",
-  stopped: "chat.subagentWaitStopped",
 } as const;
 
 /** Interim progress checkpoints by backend-owned wake reason. */
