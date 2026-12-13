@@ -95,7 +95,6 @@ import {
   PREVIEWABLE_ACTIONS,
   ThinkingRow,
   ToolActionIcon,
-  WAIT_PROGRESS_LABEL_KEYS,
   WAIT_SETTLED_LABEL_KEYS,
   useAutomaticDisclosure,
   useMessageRevealRequest,
@@ -367,8 +366,8 @@ function HostToolRow({
   // only this call's own status, never the delegates' states. A settled
   // `TaskWait` names its own outcome from backend-owned wait fields
   // (`details.status`/`wakeReason`): only a `completed` wait delivered
-  // results; a `wakeup` wait is an interim progress checkpoint on still-running
-  // delegates, never a result. A `stopped` wait reports no delivery and reuses
+  // results; a `wakeup` wait is either an interim progress checkpoint on
+  // still-running delegates or a neutral return, never a result. A `stopped` wait reports no delivery and reuses
   // the settled lifecycle wording, as does the row left by the main stop path.
   const lifecycle = action === "delegate" ? lifecycleKindOf(message) : null;
   const bareName = (message.toolName ?? "").split(/[._-]/).at(-1)?.toLowerCase();
@@ -393,41 +392,31 @@ function HostToolRow({
   const rawName = browserName ?? (identityKey ? t(identityKey) : formattedName || t("chat.tool"));
   const roster = lifecycle ? delegationRoster(message) : [];
   const rosterSummary = lifecycle ? delegationRosterSummary(roster) : "";
-  // A `TaskWait`, and a `TaskList` that blocked on the program coordinator,
-  // both carry backend-owned wait fields; a cheap `TaskList` snapshot does not
-  // and stays a roster check.
-  const waitLifecycle =
-    lifecycle === "wait" || lifecycle === "list"
-      ? taskWaitLifecycle(message)
-      : null;
-  // A settled wait names its backend-owned outcome (results arrived, timeout,
-  // interrupted). A `TaskWait` that woke on progress, or whose targets were all
-  // stopped, has no result to claim: the call returned, so the row must not keep
-  // saying it is waiting; both fall back to the settled lifecycle verb below,
-  // exactly as the row left by the main stop path does. An active `TaskList`
-  // that blocked on the coordinator keeps naming the reason it woke (its
-  // long-standing progress wording); a `TaskStop` and a cheap `TaskList`
-  // snapshot have no wait fields and keep their own settled label.
+  // Only a `TaskWait` carries a backend-owned wait lifecycle. `TaskList` is a
+  // roster check and always uses its own settled label.
+  const waitLifecycle = lifecycle === "wait" ? taskWaitLifecycle(message) : null;
+  // A settled wait names its backend-owned outcome (results arrived or
+  // interrupted). A `TaskWait` that woke on progress, timed out, or whose
+  // targets were all stopped has no result to claim: the call returned, so the
+  // row must not keep saying it is waiting; all these fall back to the settled
+  // lifecycle verb below, exactly as the row left by the main stop path does.
+  // `TaskStop` and `TaskList` have no wait lifecycle and keep their own labels.
   const waitLabelKey =
     waitLifecycle?.kind === "completed"
       ? WAIT_SETTLED_LABEL_KEYS.completed
-      : waitLifecycle?.kind === "timeout"
-        ? WAIT_SETTLED_LABEL_KEYS.timeout
-        : waitLifecycle?.kind === "interrupted"
-          ? WAIT_SETTLED_LABEL_KEYS.interrupted
-          : waitLifecycle?.kind === "progress" && lifecycle !== "wait"
-            ? WAIT_PROGRESS_LABEL_KEYS[waitLifecycle.reason]
-            : null;
+      : waitLifecycle?.kind === "interrupted"
+        ? WAIT_SETTLED_LABEL_KEYS.interrupted
+        : null;
    // A completed `TaskWait` keeps its four slots: the fixed identity, the full
    // roster agent summary the call was issued with, the delivered tasks' own
    // titles in place of the roster count chip, and the delivered outcome
    // (D268). The second slot never changes: it still names every delegate the
    // call waited on, including one that is still running. Only the third slot
    // is replaced — what a convergence call owes the reader is which work came
-   // back. Every other lifecycle state — a progress checkpoint, a timeout, an
-   // interruption, a stopped wait, a `TaskList` or `TaskStop` check — keeps the
-   // roster summary and its count, because it reports on work that has not
-   // delivered anything yet.
+   // back. Every other lifecycle state — a progress checkpoint, a neutral
+   // wakeup, an interruption, a stopped wait, a `TaskList` or `TaskStop` check
+   // — keeps the roster summary and its count, because it reports on work that
+   // has not delivered anything yet.
    const deliveredRoster =
      lifecycle === "wait" && waitLifecycle?.kind === "completed"
        ? waitDeliveredRoster(message)

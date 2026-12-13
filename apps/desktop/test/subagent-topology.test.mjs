@@ -13,7 +13,6 @@ const {
   collectDelegationTimings,
   delegationIsCreating,
   delegationRoster,
-  delegationRosterOutcome,
   delegationRosterSummary,
   delegationTimingBounds,
   foldedWaitCheckpointGroups,
@@ -218,17 +217,6 @@ test("preserves denied lifecycle outcomes", () => {
     }),
   ]);
   assert.equal(statuses.get("denied"), "denied");
-  assert.equal(
-    delegationRosterOutcome(delegationRoster({
-      toolName: "TaskWait",
-      toolResult: {
-        details: {
-          delegations: [{ delegationId: "denied", agent: "reviewer", status: "denied" }],
-        },
-      },
-    })),
-    "denied",
-  );
 });
 
 test("reads stopped status from TaskStop, including a running snapshot", () => {
@@ -451,8 +439,6 @@ test("a lifecycle row names the subagents it reports on (D268)", () => {
     { delegationId: "d2", agentName: "fixer", status: "failed" },
   ]);
   assert.equal(delegationRosterSummary(roster), "explorer, fixer");
-  // A failure in the roster outranks a completed sibling.
-  assert.equal(delegationRosterOutcome(roster), "failed");
 });
 
 test("a repeated agent is counted, not listed twice", () => {
@@ -465,8 +451,6 @@ test("a repeated agent is counted, not listed twice", () => {
   });
   const roster = delegationRoster(list.message);
   assert.equal(delegationRosterSummary(roster), "explorer ×2, code-reviewer");
-  // Anything still running keeps the whole row reading as running.
-  assert.equal(delegationRosterOutcome(roster), "running");
 });
 
 test("TaskStop reads its roster from `stopped`, and Task has none", () => {
@@ -475,17 +459,14 @@ test("TaskStop reads its roster from `stopped`, and Task has none", () => {
   });
   assert.equal(lifecycleKindOf(stop.message), "stop");
   assert.equal(delegationRosterSummary(delegationRoster(stop.message)), "test-runner");
-  assert.equal(delegationRosterOutcome(delegationRoster(stop.message)), "stopped");
   const stale = lifecycle("TaskStop", {
     stopped: [{ delegationId: "s2", agent: "explorer", status: "running" }],
   });
-  assert.equal(delegationRosterOutcome(delegationRoster(stale.message)), "stopped");
   // The start call is not a lifecycle row: it keeps the topology card.
   const start = task("one", "running");
   assert.equal(lifecycleKindOf(start.message), null);
   assert.deepEqual(delegationRoster(start.message), []);
   assert.equal(delegationRosterSummary([]), "");
-  assert.equal(delegationRosterOutcome([]), null);
 });
 
 test("topology elapsed bounds follow this card's Task ids, not a later fan-out", () => {
@@ -579,7 +560,9 @@ test("a TaskWait row exposes its backend-owned wait lifecycle, never a generic w
   assert.deepEqual(taskWaitLifecycle(waitRow("w2", "wakeup", "time").message), { kind: "progress", reason: "time" });
   assert.deepEqual(taskWaitLifecycle(waitRow("w3", "wakeup", "tool-calls").message), { kind: "progress", reason: "tool-calls" });
   assert.deepEqual(taskWaitLifecycle(waitRow("w4", "wakeup", "context-tokens").message), { kind: "progress", reason: "context-tokens" });
-  assert.deepEqual(taskWaitLifecycle(waitRow("w5", "timeout", undefined).message), { kind: "timeout" });
+  // A persisted `timeout` row no longer decodes into a wait lifecycle kind:
+  // it degrades to the generic "waited" label without claiming delivery.
+  assert.deepEqual(taskWaitLifecycle(waitRow("w5", "timeout", undefined).message), { kind: "unknown" });
   assert.deepEqual(taskWaitLifecycle(waitRow("w6", "interrupted", undefined).message), { kind: "interrupted" });
   assert.deepEqual(taskWaitLifecycle(waitRow("w8", "stopped", undefined).message), { kind: "stopped" });
   assert.deepEqual(taskWaitLifecycle(waitRow("w9", "stopped", "completion").message), { kind: "stopped" });
@@ -596,17 +579,22 @@ test("a TaskWait row exposes its backend-owned wait lifecycle, never a generic w
   assert.equal(isWaitResultDelivery(waitRow("w9", "stopped", "completion").message), false);
 });
 
-test("an active TaskList reads the same program-wait lifecycle, a cheap snapshot stays a roster check", () => {
+test("a TaskList never reads a wait lifecycle, even with wait fields", () => {
   const list = (id, status, wakeReason) =>
     waitRow(id, status, wakeReason, ["d1"], "TaskList").message;
-  // The blocking TaskList path returns the coordinator's status fields, so it
-  // reads as program waiting/progress/result exactly like a TaskWait.
-  assert.deepEqual(taskWaitLifecycle(list("l1", "completed", "completion")), { kind: "completed" });
-  assert.deepEqual(taskWaitLifecycle(list("l2", "wakeup", "time")), { kind: "progress", reason: "time" });
-  assert.deepEqual(taskWaitLifecycle(list("l3", "wakeup", "tool-calls")), { kind: "progress", reason: "tool-calls" });
-  assert.deepEqual(taskWaitLifecycle(list("l4", "wakeup", "context-tokens")), { kind: "progress", reason: "context-tokens" });
-  assert.deepEqual(taskWaitLifecycle(list("l5", "timeout", undefined)), { kind: "timeout" });
-  assert.deepEqual(taskWaitLifecycle(list("l6", "interrupted", undefined)), { kind: "interrupted" });
+  // A `TaskList` is a point-in-time roster check: the runtime does not put
+  // `details.status` on it, and a historic payload carrying wait fields must
+  // not turn it into a wait event.
+  for (const row of [
+    list("l1", "completed", "completion"),
+    list("l2", "wakeup", "time"),
+    list("l3", "wakeup", "tool-calls"),
+    list("l4", "wakeup", "context-tokens"),
+    list("l5", "timeout", undefined),
+    list("l6", "interrupted", undefined),
+  ]) {
+    assert.equal(taskWaitLifecycle(row), null);
+  }
   // The cheap snapshot never waited: no lifecycle, so the row keeps "Checked
   // subagents" as a roster check (historic payload compatibility).
   assert.equal(taskWaitLifecycle(lifecycle("TaskList", {
@@ -626,7 +614,7 @@ test("repeated progress checkpoints on one live delegation fold to the latest ro
   // still renders, and history itself is never deleted by the projection.
   assert.ok(folded.has("w1"));
   assert.ok(!folded.has("w2"));
-  // Result deliveries, timeouts, interruptions, and cheap TaskList snapshots
+  // Result deliveries, neutral wakeups, interruptions, and TaskList snapshots
   // never fold.
   const delivered = waitRow("w3", "completed", "completion");
   const timedOut = waitRow("w4", "timeout", undefined);
@@ -646,12 +634,14 @@ test("repeated progress checkpoints on one live delegation fold to the latest ro
   assert.deepEqual([...collapsedWaitCheckpoints([first, other])], []);
 });
 
-test("folded checkpoints keep every earlier row inspectable, including an active TaskList wait", () => {
+test("folded checkpoints keep every earlier TaskWait row inspectable", () => {
   const first = waitRow("w1", "wakeup", "time");
-  const firstList = waitRow("w2", "wakeup", "tool-calls", ["d1"], "TaskList");
+  const secondCheckpoint = waitRow("w2", "wakeup", "tool-calls");
+  const firstList = waitRow("w-list", "wakeup", "tool-calls", ["d1"], "TaskList");
   const latest = waitRow("w3", "wakeup", "context-tokens");
-  const projection = foldedWaitCheckpointGroups([first, firstList, latest]);
-  // Every non-latest checkpoint is folded out of the top level...
+  const projection = foldedWaitCheckpointGroups([first, secondCheckpoint, firstList, latest]);
+  // Every non-latest TaskWait checkpoint is folded out of the top level; a
+  // TaskList row with wait fields is a roster check and never folds.
   assert.deepEqual([...projection.folded].sort(), ["w1", "w2"]);
   // ...and preserved, in order, under the group's first row so the disclosure
   // can render it. Nothing is deleted from history.
@@ -747,9 +737,9 @@ test("a delivered wait names the tasks its own result body carried (D268)", () =
   assert.deepEqual(waitDeliveredRoster(empty.message), []);
   assert.equal(waitDeliveredSummary(waitDeliveredRoster(empty.message), titles), "");
 
-  // A row persisted before the field existed falls back to its settled roster —
-  // the strongest evidence it still carries — and never treats a running
-  // delegate as delivered.
+  // A row persisted before the field existed carries no delivery evidence:
+  // without `includedDelegationIds` there is no chip, never a settled-roster
+  // fallback.
   const legacy = lifecycle("TaskWait", {
     status: "completed",
     delegations: [
@@ -757,10 +747,7 @@ test("a delivered wait names the tasks its own result body carried (D268)", () =
       { delegationId: "d2", agent: "fixer", status: "running" },
     ],
   });
-  assert.deepEqual(
-    waitDeliveredRoster(legacy.message).map((entry) => entry.delegationId),
-    ["d1"],
-  );
+  assert.deepEqual(waitDeliveredRoster(legacy.message), []);
 
   // Only a settled wait is a delivery: a progress checkpoint's blocks are live
   // heartbeats, so nothing in it reads as a delivered task.

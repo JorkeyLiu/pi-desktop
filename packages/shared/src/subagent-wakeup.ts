@@ -99,7 +99,6 @@ export type SubagentWakeReason =
 /** How a delegation wait settled. */
 export type SubagentWaitStatus =
   | "completed"
-  | "timeout"
   | "wakeup"
   | "interrupted"
   | "stopped";

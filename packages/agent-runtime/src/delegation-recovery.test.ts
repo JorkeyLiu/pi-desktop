@@ -337,6 +337,7 @@ describe("historical TaskList after a restart", () => {
         "None of the requested delegation ids exist in this session.",
       );
       expect((waited.details as any).unknownIds).toEqual(["del-user"]);
+      expect((waited.details as any).status).toBe("wakeup");
     } finally {
       await runtime.dispose();
     }
@@ -365,6 +366,8 @@ describe("historical TaskWait report reads", () => {
       });
       const text = (waited.content[0] as { text: string }).text;
       const details = waited.details as any;
+      // A recovered-only read has no live wait target: nothing completed here.
+      expect(details.status).toBe("wakeup");
       expect(details.recoveredDelegationIds).toEqual(["del-1"]);
       expect(details.delegations).toHaveLength(1);
       expect(details.delegations[0]).toMatchObject({
@@ -441,6 +444,7 @@ describe("historical TaskWait report reads", () => {
         "None of the requested delegation ids exist in this session. Call TaskList to see them.",
       );
       expect((waited.details as any).unknownIds).toEqual(["ghost"]);
+      expect((waited.details as any).status).toBe("wakeup");
       expect((waited.details as any).recoveredDelegationIds).toBeUndefined();
     } finally {
       await runtime.dispose();

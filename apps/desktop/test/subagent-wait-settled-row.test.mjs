@@ -59,7 +59,7 @@ const settledWakeup = (wakeReason) =>
     },
   });
 
-/** An active `TaskList`: it blocked on the coordinator and woke on progress. */
+/** A TaskList that might carry wait fields from an old or synthetic row. */
 const taskListSettled = (wakeReason) => ({
   ...settledWakeup(wakeReason),
   id: "list-1",
@@ -165,10 +165,13 @@ test("a returned wakeup checkpoint reads as a settled wait, not as a live one", 
   assert.equal(running.label, "Waiting for subagents");
   assert.equal(running.tone, "is-running");
 
-  // The settled outcomes that already had their own wording keep it: a wait
-  // whose bound elapsed or that new input cut says so while the delegates run.
-  const timeout = render(settledShort("timeout"));
-  assert.equal(stateBadge(timeout).label, "Wait timed out · still working");
+  // New input still names the interruption while delegates run. A row
+  // persisted with the retired `timeout` status has no dedicated badge: it
+  // degrades to the generic waited wording, claiming neither a timeout nor a
+  // delivered result.
+  const legacyTimeout = render(settledShort("timeout"));
+  assert.equal(stateBadge(legacyTimeout).label, "Waited for subagents");
+  assert.doesNotMatch(legacyTimeout, /still working|Results arrived/);
   const interrupted = render(settledShort("interrupted"));
   assert.equal(stateBadge(interrupted).label, "Wait interrupted · still working");
 
@@ -187,21 +190,17 @@ test("a returned wakeup checkpoint reads as a settled wait, not as a live one", 
   assert.doesNotMatch(stoppedHtml, /tool-row-agent is-delivered/);
 });
 
-test("an active TaskList keeps its own progress wording", async (t) => {
+test("a TaskList carrying wait fields still reads as a roster check", async (t) => {
   const ssr = await slotSsr(t);
   const { ToolRow } = await ssr.load("/src/features/chat/transcript/ToolRow.tsx");
 
-  // Untouched by the settled TaskWait wording: a `TaskList` that blocked on the
-  // coordinator still names the reason it woke, with the roster in its tooltip.
-  const labels = {
-    time: "Waiting for subagents · progress check",
-    "tool-calls": "Waiting for subagents · tool-call progress",
-    "context-tokens": "Waiting for subagents · context progress",
-  };
-  for (const [reason, label] of Object.entries(labels)) {
+  // The runtime never puts wait status on a TaskList result, so even a row
+  // carrying wait fields keeps its own "checked subagents" label and tooltip.
+  for (const reason of ["time", "tool-calls", "context-tokens"]) {
     const html = ssr.render(createElement(ToolRow, { message: taskListSettled(reason) }));
-    assert.equal(stateBadge(html).label, label, `TaskList wakeup/${reason}`);
-    assert.match(html, new RegExp(`title="${label} · manifestor"`));
+    assert.equal(stateBadge(html).label, "Checked subagents", `TaskList wakeup/${reason}`);
+    assert.match(html, /title="manifestor"/);
+    assert.match(html, /aria-label="Tool: Task list, Checked subagents"/);
   }
 });
 
@@ -526,7 +525,7 @@ test("the same delivered row reads the same in Chinese", async (t) => {
    assert.equal(nameTitle(html), "结果已送达 · explorer, code-reviewer");
 });
 
-test("a delivered wait without the delivered ids falls back to its settled roster", async (t) => {
+test("a delivered wait without the delivered ids has no delivery chip", async (t) => {
   const ssr = await slotSsr(t);
   const { ToolRow } = await ssr.load("/src/features/chat/transcript/ToolRow.tsx");
   const { SubagentTitleProvider } = await ssr.load(
@@ -542,24 +541,22 @@ test("a delivered wait without the delivered ids falls back to its settled roste
        ),
      );
 
-   // A row persisted before the runtime recorded its delivered blocks: the
-   // settled members of its roster are the best evidence it still has, and a
-   // delegate that was still running was never a delivered result. The roster
-   // summary still names the whole roster; only the chip falls back.
-   const legacy = render(
-     deliveredWait({
-       delegations: [
-         { delegationId: "d-a", agent: "explorer", status: "completed" },
-         { delegationId: "d-run", agent: "fixer", status: "running" },
-       ],
-     }),
-   );
-   assert.equal(summaryText(legacy), "explorer, fixer");
-   assert.equal(chipText(legacy), "Find the slow query");
-   assert.doesNotMatch(chipText(legacy) ?? "", /fixer/);
-   assert.match(legacy, /tool-row-agent is-delivered/);
-   assert.doesNotMatch(legacy, /tool-row-agent is-count/);
-   assert.equal(stateBadge(legacy).label, "Results arrived");
+  // A row persisted before the runtime recorded its delivered blocks has no
+  // evidence of delivery: it keeps the count chip, never a settled-roster
+  // fallback naming a task that may never have been delivered.
+  const legacy = render(
+    deliveredWait({
+      delegations: [
+        { delegationId: "d-a", agent: "explorer", status: "completed" },
+        { delegationId: "d-run", agent: "fixer", status: "running" },
+      ],
+    }),
+  );
+  assert.equal(summaryText(legacy), "explorer, fixer");
+  assert.equal(chipText(legacy), null);
+  assert.doesNotMatch(legacy, /tool-row-agent is-delivered/);
+  assert.doesNotMatch(legacy, /tool-row-agent is-count/);
+  assert.equal(stateBadge(legacy).label, "Results arrived");
 
    // An explicit empty list says this body carried no block at all: the chip
    // stays absent while the roster summary still names who was waited on.
@@ -597,7 +594,7 @@ test("a delivered wait without the delivered ids falls back to its settled roste
   assert.match(progressed, /1 subagent/);
   assert.equal(summaryText(progressed), "manifestor");
 
-  const timedOut = render(settledShort("timeout"));
-  assert.match(timedOut, /tool-row-agent is-count/);
-  assert.equal(summaryText(timedOut), "manifestor");
+  const neutral = render(settledShort("interrupted"));
+  assert.match(neutral, /tool-row-agent is-count/);
+  assert.equal(summaryText(neutral), "manifestor");
 });

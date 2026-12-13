@@ -1570,16 +1570,33 @@ harness timer; a child running after the parent turn ended owns no parent turn a
 **Wait outcome.** A `TaskWait` result carries `status` (`completed`, `wakeup`,
 `interrupted`, or `stopped`), plus `wakeReason` (`time`, `completion`,
 `tool-calls`, or `context-tokens`) and `wakeDelegationIds` naming the delegates
-that crossed, when a program resume caused the return. There is no model-timeout
-status: a time heartbeat is a `wakeup` with `wakeReason: "time"`. A wait whose
-non-empty live target set is entirely settled as `stopped`/`aborted` reports
-`stopped`, including an explicit re-read after `TaskStop`; it carries no
-`wakeReason`. This status is not the UI delivered-result label and does not alter
+that crossed, when a program resume caused the return. `subagentWaitStatus`
+maps these explicitly, in order: interruption → `interrupted`; every live
+target stopped/aborted → `stopped` (decided before any settled/completion
+check); outer bound elapsed → `wakeup`; `completion` → `completed`; any other
+wake reason → `wakeup`; with no wake reason, an empty target set or a target
+set with any still-running record → `wakeup`, and a non-empty, entirely settled
+set → `completed`. A missing wake reason never defaults to `completed`. The
+two early returns that issue no wait (explicit ids that all do not exist, and
+an omitted-id wait with no pending target) also report `status: "wakeup"`.
+There is no timeout status: a time heartbeat is a `wakeup` with
+`wakeReason: "time"`, and a wait whose outer bound elapsed while runners remain
+is a neutral `wakeup` without a completion claim. A wait whose non-empty live
+target set is entirely settled as `stopped`/`aborted` reports `stopped`,
+including an explicit re-read after `TaskStop`; it carries no `wakeReason`.
+The status is not the UI delivered-result label: `completed` means this result
+assembled a report batch from settled targets, and a `completed` with no wake
+reason requires every target to be settled. The UI chip names the settled
+reports this result assembled; the runtime's delivery
+receipt is the later acceptance/deduplication of that batch inside the agent.
+That is a production → acceptance relationship, not two independent judges of
 delivery: `TaskWait` still registers its receipt for the included live records,
 consumes that receipt only when the complete result is accepted into the parent
 transcript, and marks those `includedDelegationIds` records delivered as usual.
-Mixed target sets and every other status keep the existing
-completion/interruption/wakeup rules.
+Older persisted rows carrying the retired `timeout` status are no longer
+decoded: they degrade to an unknown lifecycle and use the generic waited-for-
+subagents wording without claiming delivery or timeout. Mixed target sets and
+every other status keep the existing completion/interruption/wakeup rules.
 Result headers and heartbeats append a compact metrics line (tool calls,
 estimated occupancy, billed spend). Result delivery is one path: attached settled
 reports are consumed exactly once by the wait or the idle resume, `off` only silences

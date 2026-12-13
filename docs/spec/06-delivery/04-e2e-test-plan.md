@@ -14353,9 +14353,11 @@ This test plan spec is accepted when:
      still exposes its existing copy controls.
   2e) Trigger `TaskWait`, `TaskList`, and `TaskStop` on a live delegation.
      Confirm each row keeps its own fixed name, and that the number of subagents
-     it reports on and its wait outcome (`Results arrived`, `Wait timed out ·
-     still working`, `Interrupted`, or `Waited for subagents` when every target
-     stopped — the backend `status` still reports `stopped`) are stated on the right.
+     it reports on and its wait outcome (`Results arrived`, `Wait interrupted ·
+     still working`, or `Waited for subagents` when a wake was neutral or every
+     target stopped — the backend `status` still reports `stopped` for the
+     latter) are stated on the right. A retired persisted `timeout` row also
+     reads `Waited for subagents`, with no timeout or delivery claim.
   3) Confirm the collapsed row has no copy button. Expand it, copy from the
      command pane and output pane, and confirm each clipboard value matches its
      own pane (including multi-line command bytes and exact output bytes).

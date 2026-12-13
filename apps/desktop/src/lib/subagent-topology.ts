@@ -313,28 +313,29 @@ export function collectDelegationFailures(
  * Lifecycle outcome of one `TaskWait` result (backend-owned `details`).
  *
  * `TaskWait` returns `status` + optional `wakeReason`:
- * - `completed` (+`completion`): at least one awaited delegate settled and its
- *   report is in this result — inspectable history, never deleted.
+ * - `completed` (+`completion`): settled targets' reports are in this result —
+ *   inspectable history, never deleted. A `completed` with no wake reason has
+ *   all awaited targets settled.
  * - `wakeup` (+`time`/`tool-calls`/`context-tokens`): an interim progress
  *   checkpoint on still-running delegates — the live delegation is one stable
- *   ongoing state, not a new standalone result row.
- * - `timeout` (no `wakeReason`): the outer bound elapsed with runners left.
+ *   ongoing state, not a new standalone result row. A `wakeup` without a
+ *   reason is a neutral return (empty target set, unsettled targets, or an
+ *   interrupted outer wait) and earns no progress badge.
  * - `interrupted`: new user input cut the wait; runners keep working.
  * - `stopped` (no `wakeReason`): every live target was stopped or aborted by
  *   TaskStop; no report arrived, so this is not a result delivery.
  * Anything else (including absent fields on legacy rows) is unknown: the row
- * stays inspectable but earns no lifecycle badge.
+ * stays inspectable but earns no lifecycle badge. Rows persisted with the
+ * retired `timeout` status therefore decode as unknown and use the generic
+ * waited-for-subagents wording without claiming delivery.
  *
- * `TaskList` is also read here. When it has expected pending delegates it waits
- * through the same program coordinator and returns the same `status` fields, so
- * an active `TaskList` reads as a program wait (progress/result) exactly like a
- * `TaskWait`. A cheap snapshot — no pending delegates — carries no `status` and
- * stays a roster check with its own settled label.
+ * `TaskList` is a point-in-time roster check: the runtime does not put
+ * `details.status` on its results, so it has no wait lifecycle here and keeps
+ * its own "checked subagents" label.
  */
 export type TaskWaitLifecycle =
   | { kind: "completed" }
   | { kind: "progress"; reason: "time" | "tool-calls" | "context-tokens" }
-  | { kind: "timeout" }
   | { kind: "interrupted" }
   | { kind: "stopped" }
   | { kind: "unknown" };
@@ -352,17 +353,12 @@ function asWaitRecord(value: unknown): Record<string, unknown> | null {
  * must never read as a wait event.
  */
 export function taskWaitLifecycle(message: UiMessage): TaskWaitLifecycle | null {
-  const kind = lifecycleKindOf(message);
-  // A `TaskWait`, or a `TaskList` that blocked through the shared program
-  // coordinator and returned the same `status` fields. A `TaskList` that only
-  // read the current snapshot never waited, so it returns null below.
-  if (kind !== "wait" && kind !== "list") return null;
+  if (lifecycleKindOf(message) !== "wait") return null;
   const payload = asWaitRecord(toolResultPayload(message));
-  if (!payload) return kind === "wait" ? { kind: "unknown" } : null;
+  if (!payload) return { kind: "unknown" };
   const status = typeof payload.status === "string" ? payload.status : "";
   const wakeReason = typeof payload.wakeReason === "string" ? payload.wakeReason : "";
   if (status === "interrupted") return { kind: "interrupted" };
-  if (status === "timeout") return { kind: "timeout" };
   if (status === "completed") return { kind: "completed" };
   if (status === "stopped") return { kind: "stopped" };
   if (status === "wakeup") {
@@ -371,18 +367,17 @@ export function taskWaitLifecycle(message: UiMessage): TaskWaitLifecycle | null 
     }
     return { kind: "unknown" };
   }
-  // A `TaskWait` without status/wakeReason predates the field (or is still
-  // settling): inspectable, never a lifecycle badge. A `TaskList` here is the
-  // cheap snapshot path, which has no wait lifecycle at all.
-  return kind === "wait" ? { kind: "unknown" } : null;
+  // A `TaskWait` without a recognized status predates the field, comes from a
+  // retired status such as `timeout`, or is still settling: inspectable, but
+  // never a lifecycle badge and never a claim that a result was delivered.
+  return { kind: "unknown" };
 }
 
 /**
- * Whether a program-wait row (`TaskWait`, or an active `TaskList` that blocked
- * on the coordinator) is a live progress checkpoint on still-running delegates
- * (wakeup/time/threshold) rather than a delivered result.
- * Completed/timeout/interrupted/stopped/unknown rows are history and stay
- * visible.
+ * Whether a `TaskWait` row is a live progress checkpoint on still-running
+ * delegates (wakeup/time/threshold) rather than a delivered result.
+ * Completed/neutral wakeup/interrupted/stopped/unknown rows are history and
+ * stay visible.
  */
 export function isLiveWaitCheckpoint(message: UiMessage): boolean {
   return taskWaitLifecycle(message)?.kind === "progress";
@@ -391,6 +386,13 @@ export function isLiveWaitCheckpoint(message: UiMessage): boolean {
 /**
  * Whether a program-wait row delivered at least one settled report
  * (`status: completed`). A stopped wait never claims result delivery.
+ *
+ * `status: completed` is produced only when the runtime assembled a report
+ * batch from settled targets into this result (with no wake reason, every
+ * target must be settled). That chip therefore reports "this result assembled
+ * these subagents' settled reports"; the runtime's delivery receipt is the
+ * later acceptance/deduplication of that batch inside the agent. Production then acceptance is one direction — these
+ * are not two independent judges of delivery.
  */
 export function isWaitResultDelivery(message: UiMessage): boolean {
   return taskWaitLifecycle(message)?.kind === "completed";
@@ -476,21 +478,21 @@ export function delegationRosterSummary(
  * that set intersected with the roster's settled entries — a heartbeat is a
  * block, never a delivered result.
  *
- * An explicit empty list means this body carried nothing and stays empty; the
- * roster the call was issued with is never a fallback for a row that says so.
- * Only a row persisted before the field existed falls back to its settled
- * roster, the strongest evidence such a row still carries.
+ * An explicit empty list means this body carried nothing and stays empty. A
+ * missing or malformed field gives no evidence of delivery, so it yields no
+ * chips either — the issued roster is never a fallback.
  */
 export function waitDeliveredRoster(
   message: UiMessage,
 ): DelegationRosterEntry[] {
-  const settled = delegationRoster(message).filter(
-    (entry) => entry.status !== "running",
-  );
-  const included = asRecord(toolResultPayload(message))?.includedDelegationIds;
-  if (!Array.isArray(included)) return settled;
+  const payload = asRecord(toolResultPayload(message));
+  const included = payload?.includedDelegationIds;
+  if (!Array.isArray(included)) return [];
   const delivered = new Set(
     included.filter((id): id is string => typeof id === "string" && Boolean(id)),
+  );
+  const settled = delegationRoster(message).filter(
+    (entry) => entry.status !== "running",
   );
   return settled.filter((entry) => delivered.has(entry.delegationId));
 }
@@ -518,29 +520,15 @@ export function waitDeliveredSummary(
   return labels.join(", ");
 }
 
-/** Roster status rolled up for the row's own badge. */
-export function delegationRosterOutcome(
-  roster: readonly DelegationRosterEntry[],
-): SubagentOutcome | null {
-  if (roster.length === 0) return null;
-  if (roster.some((entry) => entry.status === "running")) return "running";
-  const failed = roster.find(
-    (entry) => entry.status === "failed" || entry.status === "denied",
-  );
-  if (failed) return failed.status;
-  const warned = roster.find((entry) => entry.status !== "completed");
-  return warned ? warned.status : "completed";
-}
-
 /**
  * Group wait checkpoints with the live delegation interval they belong to.
  *
- * Repeated `TaskWait`/active-`TaskList` progress checkpoints on the same live
- * delegation read as one stable ongoing wait. The redundant earlier rows are
+ * Repeated `TaskWait` progress checkpoints on the same live delegation read as
+ * one stable ongoing wait. The redundant earlier rows are
  * not deleted: the caller renders them inside a small disclosure attached to
  * the group's first row, so every checkpoint stays inspectable. Result
- * deliveries (`completed`), timeouts, interruptions, and cheap `TaskList`
- * snapshots are never folded — they are distinct history.
+ * deliveries (`completed`), interruptions, neutral wakeups, and cheap
+ * `TaskList` snapshots are never folded — they are distinct history.
  *
  * `folded` is the message ids suppressed from the top level (every row of a
  * group except the last). `groups` maps each group's first folded row id to the
@@ -591,6 +579,10 @@ export function lifecycleKindOf(
   return delegationLifecycleKind(message.toolName);
 }
 
+/**
+ * Legacy display fallback for card outcome inference; unrelated to the
+ * `TaskWait` result status mapping above.
+ */
 export function subagentOutcome(
   message: UiMessage,
   statuses?: ReadonlyMap<string, SubagentOutcome>,

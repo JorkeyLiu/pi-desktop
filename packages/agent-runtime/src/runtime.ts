@@ -5640,7 +5640,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           if (named.length === 0 && recovered.length === 0) {
             return {
               content: [{ type: "text", text: "None of the requested delegation ids exist in this session. Call TaskList to see them." }],
-              details: { delegations: [], ...(unknownIds.length ? { unknownIds } : {}) },
+              details: { status: "wakeup", delegations: [], ...(unknownIds.length ? { unknownIds } : {}) },
             };
           }
           // Explicit settled re-reads (already delivered, stopped, or a prior
@@ -5657,7 +5657,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           if (targets.length === 0) {
             return {
               content: [{ type: "text", text: "No subagents are currently running." }],
-              details: { delegations: [] },
+              details: { status: "wakeup", delegations: [] },
             };
           }
         }

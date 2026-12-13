@@ -8353,6 +8353,12 @@ describe("DesktopAgentRuntime subagents", () => {
       await vi.waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(3));
       expect(JSON.stringify(requests[2])).toContain("Correct the plan now.");
       expect(JSON.stringify(requests[2])).toContain("Interrupted by new user input");
+      const waitResult = requests[2]?.find(
+        (message) =>
+          (message as { role?: string }).role === "toolResult" &&
+          (message as { toolName?: string }).toolName === "TaskWait",
+      ) as { details?: { status?: string } } | undefined;
+      expect(waitResult?.details?.status).toBe("interrupted");
       const delegate = subagentRuns.calls[0] as { signal: AbortSignal };
       expect(delegate.signal.aborted).toBe(false);
       expect(runtime.getStatus().currentTurnId).toBe("active-turn");
@@ -8791,6 +8797,22 @@ describe("DesktopAgentRuntime subagents", () => {
 
     await runtime.dispose();
   });
+  it("reports a wakeup when no pending target can be selected", async () => {
+    const runtime = createRuntime({ subagents: [explorer] });
+    try {
+      const wait = (runtime as any).agent.state.tools.find(
+        (tool: any) => tool.name === "TaskWait",
+      );
+      const result = await wait.execute("wait-empty", {});
+      expect((result.content[0] as { text: string }).text).toBe(
+        "No subagents are currently running.",
+      );
+      expect(result.details).toMatchObject({ status: "wakeup", delegations: [] });
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
   it("maps a stopped TaskWait only from a non-empty all-stopped live target set", () => {
     const target = (status: string): DelegationRecord =>
       ({
@@ -8827,6 +8849,13 @@ describe("DesktopAgentRuntime subagents", () => {
       });
 
     expect(finalize([]).details.status).not.toBe("stopped");
+    // No wake reason is a neutral fact, not a completion: an empty target set
+    // had nothing to settle, and a still-running set has not settled yet.
+    expect(finalize([]).details.status).toBe("wakeup");
+    expect(finalize(["completed"]).details.status).toBe("completed");
+    expect(finalize(["stopped", "completed"]).details.status).toBe("completed");
+    expect(finalize(["running"]).details.status).toBe("wakeup");
+    expect(finalize(["stopped", "running"]).details.status).toBe("wakeup");
     expect(finalize(["stopped"]).details.status).toBe("stopped");
     expect(finalize(["aborted"]).details.status).toBe("stopped");
     for (const statuses of [

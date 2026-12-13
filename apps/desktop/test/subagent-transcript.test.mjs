@@ -107,25 +107,21 @@ test("a lifecycle row summarizes by agent name, never by delegation id", () => {
   // which the badge does not tint.
   assert.doesNotMatch(transcriptSource, /rosterOutcome/);
   // A lifecycle row keeps its fixed tool identity and states its own wait on
-  // the right, not as a "Delegated" label. A settled TaskWait, or an active
-  // TaskList that blocked on the coordinator, names its backend-owned wait
-  // outcome (results arrived vs timeout/interrupted); a cheap TaskList snapshot
-  // and TaskStop keep their own settled labels.
+  // the right, not as a "Delegated" label. A settled TaskWait names its
+  // backend-owned wait outcome (results arrived vs interrupted); a TaskList,
+  // TaskStop, or a neutral wakeup keeps the generic settled label.
   assert.match(transcriptSource, /waitLabelKey/);
   assert.match(transcriptSource, /WAIT_SETTLED_LABEL_KEYS/);
   // A TaskWait that woke on progress settles as the lifecycle verb: the row
-  // states that it waited, never a live wait and never a delivered result. The
-  // per-wake-reason progress wording stays where it always was — an active
-  // TaskList checkpoint — so the badge contract is pinned by which lifecycle
-  // may read it rather than by banning the key outright.
-  assert.match(
-    transcriptSource,
-    /waitLifecycle\?\.kind === "progress" && lifecycle !== "wait"\s*\n\s*\? WAIT_PROGRESS_LABEL_KEYS\[waitLifecycle\.reason\]/,
-  );
+  // states that it waited, never a live wait and never a delivered result.
+  // No per-wake-reason progress label survives: TaskList never reads a wait
+  // lifecycle, so the mapping and its keys were removed outright.
+  assert.doesNotMatch(transcriptSource, /WAIT_PROGRESS_LABEL_KEYS/);
+  assert.doesNotMatch(topologySource, /WAIT_PROGRESS_LABEL_KEYS/);
   assert.match(transcriptSource, /t\(waitLabelKey \?\? LIFECYCLE_LABEL_KEYS\[lifecycle\]\)/);
   assert.match(transcriptSource, /taskWaitLifecycle\(message\)/);
-  // The wait lifecycle is read for both program-wait tools, never only wait.
-  assert.match(transcriptSource, /lifecycle === "wait" \|\| lifecycle === "list"/);
+  // The wait lifecycle is read only for TaskWait, never for TaskList.
+  assert.match(transcriptSource, /waitLifecycle = lifecycle === "wait" \? taskWaitLifecycle\(message\) : null;/);
   // A row that settles on an outcome label still keeps it in its tooltip, so
   // repeated waits on one live delegation read as one ongoing state without
   // losing inspectable history.
@@ -150,7 +146,7 @@ test("a lifecycle row summarizes by agent name, never by delegation id", () => {
      /const summary = lifecycle\s*\? rosterSummary\s*: argSummary === formattedName\s*\?\s*""\s*: argSummary;/,
    );
    // Only a delivered `TaskWait` swaps its chip: a progress checkpoint, a
-   // timeout, an interruption, `TaskList` and `TaskStop` keep the roster
+   // neutral wakeup, an interruption, `TaskList` and `TaskStop` keep the roster
    // summary and its count.
    assert.match(
      transcriptSource,
@@ -175,12 +171,9 @@ test("a TaskWait row states its wait outcome on the right and keeps it in the to
   assert.match(transcriptSource, /t\(waitLabelKey \?\? LIFECYCLE_LABEL_KEYS\[lifecycle\]\)/);
    assert.match(transcriptSource, /const waitTitle = waitLabelKey\s*\n?\s*\? \[t\(waitLabelKey\), rosterSummary\]/);
   assert.match(transcriptSource, /WAIT_SETTLED_LABEL_KEYS\.completed/);
-  // No per-wake-reason progress label reaches a settled TaskWait: that wording
-  // belongs to an active TaskList checkpoint.
-  assert.match(
-    transcriptSource,
-    /waitLifecycle\?\.kind === "progress" && lifecycle !== "wait"/,
-  );
+  // No per-wake-reason progress label reaches a TaskWait: the mapping and its
+  // keys were removed with the TaskList progress branch.
+  assert.doesNotMatch(transcriptSource, /WAIT_PROGRESS_LABEL_KEYS/);
   assert.match(transcriptSource, /taskWaitLifecycle\(message\)/);
   assert.match(transcriptSource, /title=\{waitTitle\}/);
   assert.doesNotMatch(transcriptSource, /\{\s*lifecycle\s*\n?\s*\?\s*t\(\s*\(status === "running"/);

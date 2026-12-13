@@ -328,23 +328,21 @@ export const TOOL_ACTION_KEYS: Record<ToolAction, string> = {
  * `TaskWait` settled labels read from backend-owned `details.status` /
  * `details.wakeReason`, never from the row's transport status:
  * - a wait that delivered settled reports is `completed` ("results arrived");
- * - a wait that woke on progress (`wakeup` + time/tool-calls/context-tokens)
- *   settled as the lifecycle verb below ("waited"): the call returned, the
- *   delegates may still be running and no result arrived, so the row claims
- *   neither a live wait nor a delivered result;
- * - a wait that hit its outer bound is `timeout`; cut by new user input is
- *   `interrupted`; a wait whose live targets were all stopped or aborted is
- *   `stopped`, with no report delivered. `stopped` has no dedicated badge
- *   wording: it reuses the settled lifecycle verb below, like the row left by
- *   the main stop path, while the backend `status` stays `stopped`. An
- *   active `TaskList` waits through
- *   the same coordinator and
- *   reads the same outcomes, but a `TaskList` checkpoint that woke on progress
- *   keeps naming the progress reason it woke (`WAIT_PROGRESS_LABEL_KEYS`): its
- *   roster-check wording is unchanged. A cheap `TaskList` snapshot (no pending
- *   delegates) carries no `status` and keeps its own roster-check label. The
- *   renderer never invents timing control: the program's chosen progress cadence
- *   decides when a wait wakes; worker results arrive immediately on settlement.
+ * - a wait that woke on progress (`wakeup` + time/tool-calls/context-tokens),
+ *   or returned neutrally with no wake reason, settles as the lifecycle verb
+ *   below ("waited"): the call returned, the delegates may still be running
+ *   and no result arrived, so the row claims neither a live wait nor a
+ *   delivered result;
+ * - a wait cut by new user input is `interrupted`; a wait whose live targets
+ *   were all stopped or aborted is `stopped`, with no report delivered.
+ *   `stopped` has no dedicated badge wording: it reuses the settled lifecycle
+ *   verb below, like the row left by the main stop path, while the backend
+ *   `status` stays `stopped`. `TaskList` is a roster check and always keeps its
+ *   own "checked subagents" label. Old rows persisted with a `timeout` status
+ *   decode as unknown and fall back to the same generic "waited" wording.
+ *   The renderer never invents timing control: the program's chosen progress
+ *   cadence decides when a wait wakes; worker results arrive immediately on
+ *   settlement.
  */
 export const LIFECYCLE_LABEL_KEYS: Record<"wait" | "list" | "stop", string> = {
   wait: "chat.subagentWaited",
@@ -355,15 +353,7 @@ export const LIFECYCLE_LABEL_KEYS: Record<"wait" | "list" | "stop", string> = {
 /** Settled `TaskWait` outcomes by backend-owned wait status. */
 export const WAIT_SETTLED_LABEL_KEYS = {
   completed: "chat.subagentWaitResults",
-  timeout: "chat.subagentWaitTimeout",
   interrupted: "chat.subagentWaitInterrupted",
-} as const;
-
-/** Interim progress checkpoints by backend-owned wake reason. */
-export const WAIT_PROGRESS_LABEL_KEYS = {
-  time: "chat.subagentWaitProgressTime",
-  "tool-calls": "chat.subagentWaitProgressCalls",
-  "context-tokens": "chat.subagentWaitProgressContext",
 } as const;
 
 /** A wait in progress is the one lifecycle row that visibly takes time. */

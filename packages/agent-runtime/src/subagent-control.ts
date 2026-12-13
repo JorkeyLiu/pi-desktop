@@ -666,6 +666,11 @@ export function finalizeWaitResult(options: {
     options.targets.every(
       (record) => record.status === "stopped" || record.status === "aborted",
     );
+  // With no wake reason the only evidence that reports were assembled is the
+  // target records themselves: a non-empty all-settled set means completion,
+  // an empty or still-running set is a neutral wakeup.
+  const noTargets = options.targets.length === 0;
+  const allTargetsSettled = !noTargets && options.targets.every((record) => record.status !== "running");
   // A stopped read reports an ended wait: keep stale wake/timeout/convergence
   // inputs out of both the note and the model-facing details.
   const wakeReason = allTargetsStopped ? undefined : options.wakeReason;
@@ -695,6 +700,8 @@ export function finalizeWaitResult(options: {
     timedOut: options.timedOut,
     ...(wakeReason ? { wakeReason } : {}),
     allTargetsStopped,
+    noTargets,
+    allTargetsSettled,
   });
   const recoveredIds = historical.map((snapshot) => snapshot.delegationId);
   return {
@@ -719,23 +726,25 @@ export function finalizeWaitResult(options: {
 }
 
 /**
- * Map one wait's outcome onto its `TaskWait` result status. Completion and
- * periodic time wakes are the only outcomes the program wait produces, so a
- * timed-out wait reads as a `wakeup` (the historic `timeout` member stays in
- * the union for older persisted/UI consumers but is never generated). A wait
- * whose non-empty live targets are all settled as stopped/aborted reads as
- * `stopped` — not `completed`, because no report was delivered.
+ * Explicitly map one wait's outcome onto its `TaskWait` result status. The
+ * order is significant: a stopped read and a timeout are never completion,
+ * and a missing wake reason describes the target facts instead of defaulting
+ * to completion.
  */
 export function subagentWaitStatus(input: {
   interrupted: boolean;
   timedOut: boolean;
   wakeReason?: SubagentWakeReason;
   allTargetsStopped?: boolean;
+  noTargets: boolean;
+  allTargetsSettled: boolean;
 }): SubagentWaitStatus {
   if (input.interrupted) return "interrupted";
   if (input.allTargetsStopped) return "stopped";
   if (input.timedOut) return "wakeup";
-  return input.wakeReason === "completion" || input.wakeReason === undefined
-    ? "completed"
-    : "wakeup";
+  if (input.wakeReason === "completion") return "completed";
+  if (input.wakeReason !== undefined) return "wakeup";
+  if (input.noTargets) return "wakeup";
+  if (input.allTargetsSettled) return "completed";
+  return "wakeup";
 }

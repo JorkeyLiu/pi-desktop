@@ -3304,9 +3304,9 @@ never summarizes from its own arguments:
    and neither a delegation id nor the task brief ever reaches the row. A
    results body that carried no settled block leaves the chip absent while the
    roster summary stays. Every other lifecycle state — a progress checkpoint, a
-   timeout, an interruption, a `TaskList` or `TaskStop` check — keeps the roster
-   summary and its count, because it reports on work that has delivered nothing
-   yet.
+   neutral wakeup, an interruption, a `TaskList` or `TaskStop` check — keeps the
+   roster summary and its count, because it reports on work that has delivered
+   nothing yet.
 
  ```text
  └─ [bot] Task wait  manifestor  Reconcile child card titles   Results arrived  [›]
