@@ -1,10 +1,14 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useAppStore } from "../../../../stores/app-store";
 import { getTranscriptProjection } from "../../../../lib/transcript-projection";
 import {
   collectDockSubagents,
   type DockSubagent,
 } from "../subagent-dock-model";
+import {
+  createSubagentIndexCache,
+  incrementalSubagentTranscriptIndex,
+} from "../../../../lib/subagent-index-incremental";
 
 const EMPTY_EXPANSION: Record<string, boolean> = {};
 
@@ -18,6 +22,7 @@ const EMPTY_EXPANSION: Record<string, boolean> = {};
  */
 export function useSubagentDock(sessionId: string | undefined): DockSubagent[] {
   const messages = useAppStore((state) => state.messages);
+  const indexCache = useRef(createSubagentIndexCache());
   const running = useAppStore((state) => state.isRunning);
   const compactions = useAppStore((state) =>
     sessionId ? state.sessionCompactions[sessionId] : undefined,
@@ -26,6 +31,13 @@ export function useSubagentDock(sessionId: string | undefined): DockSubagent[] {
     () => getTranscriptProjection(messages, compactions),
     [messages, compactions],
   );
+  // Streamed text changes the messages array without changing the chain
+  // analysis. The cursor keeps the last answer for those frames and rebuilds
+  // only when a delegation row actually changes.
+  const index = useMemo(
+    () => incrementalSubagentTranscriptIndex(messages, indexCache.current),
+    [messages],
+  );
   return useMemo(
     () =>
       collectDockSubagents({
@@ -33,8 +45,9 @@ export function useSubagentDock(sessionId: string | undefined): DockSubagent[] {
         history: projection.history,
         tail: projection.entries.at(-1),
         running,
+        index,
       }),
-    [messages, projection, running],
+    [messages, projection, running, index],
   );
 }
 

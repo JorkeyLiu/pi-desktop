@@ -127,19 +127,22 @@ export function collectDockSubagents({
   history,
   tail,
   running,
+  index: providedIndex,
 }: {
   /** Full session messages: titles resolve across a whole resume chain. */
   messages: readonly UiMessage[];
   history: readonly TranscriptEntry[];
   tail: TranscriptEntry | undefined;
   running: boolean;
+  /** A caller-held analysis of the same messages; built here when absent. */
+  index?: SubagentTranscriptIndex;
 }): DockSubagent[] {
   if (!running) return [];
   const live = collectLiveDelegationEntries(history, tail, running);
   if (live.size === 0) return [];
   // One analysis of this transcript answers every row's chain question: the
   // live row set is what the dock iterates, not what it re-scans for.
-  const index = subagentTranscriptIndex(messages);
+  const index = providedIndex ?? subagentTranscriptIndex(messages);
   const entries = tail ? [...history, tail] : [...history];
   const rows = new Map<string, DockSubagent>();
   for (const entry of entries) {
