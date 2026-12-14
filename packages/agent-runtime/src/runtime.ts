@@ -1340,13 +1340,13 @@ export function commandShellGuidance(
 
 /**
  * The `description` argument is display metadata the user sees in place of the
- * raw command. It is advertised as optional so providers, logs, and older
+ * raw command. It is kept optional in the schema so providers, logs, and older
  * callers that only send `command` keep working, and it never reaches the
  * runner: execution, permissions, timeout, output, and safety checks are
  * unaffected by whether a call carries it.
  */
 const BASH_DESCRIPTION_PARAM_GUIDANCE =
-  'Optional short, active-voice title of the command\'s user-facing purpose, for example "Install dependencies". Display metadata only: the command still runs exactly as written and every permission and safety check applies unchanged.';
+  'Short, active-voice title of the command\'s user-facing purpose, for example "Install dependencies". Display metadata only: the command still runs exactly as written and every permission and safety check applies unchanged.';
 
 /**
  * The `description` argument of an asktool call is display metadata: the user
@@ -1368,7 +1368,7 @@ function commandShellToolDescription(
     shellSyntaxGuidance(shell),
     `The session scratch directory variable is ${shellScratchVariable(shell)}.`,
     `An optional timeout from 1 to ${MAX_COMMAND_TIMEOUT_SECONDS} seconds may be supplied; without it, the command defaults to a 60-second timeout.`,
-    'Describe a command the user will care about with the optional `description`: a short, active-voice title of its user-facing purpose, for example "Install dependencies", so the interface shows intent instead of the raw command text. It labels the command for the user; it never replaces or alters the command that runs, its permissions, its timeout, or any safety check.',
+    'Describe a command the user will care about with `description`: a short, active-voice title of its user-facing purpose, for example "Install dependencies", so the interface shows intent instead of the raw command text. It labels the command for the user; it never replaces or alters the command that runs, its permissions, its timeout, or any safety check.',
     ...(formattedScratch ? [`The session scratch directory is ${formattedScratch}.`] : []),
   ].join(" ");
 }

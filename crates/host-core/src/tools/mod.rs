@@ -3267,7 +3267,7 @@ pub fn builtin_tool_defs() -> Value {
                  last {}KB, and anything over budget is spilled to a file named in the truncation marker. \
                  Use Read/Glob/Grep for reading and searching instead of shell equivalents; when a shell search \
                  is genuinely needed prefer `rg` and exclude build output. \
-                 Describe a command the user will care about with the optional `description`: a short, \
+                 Describe a command the user will care about with `description`: a short, \
                  active-voice title of its user-facing purpose, for example \"Install dependencies\", so the \
                  interface shows intent instead of the raw command text. It labels the command for the user; it \
                  never replaces or alters the command that runs, its permissions, its timeout, or any safety check.",
@@ -3283,7 +3283,7 @@ pub fn builtin_tool_defs() -> Value {
                     // just `command` stays valid. Never read by the runner.
                     "description": {
                         "type": "string",
-                        "description": "Optional short, active-voice title of the command's user-facing purpose, for example \"Install dependencies\". Display metadata only: the command still runs exactly as written and every permission and safety check applies unchanged."
+                        "description": "Short, active-voice title of the command's user-facing purpose, for example \"Install dependencies\". Display metadata only: the command still runs exactly as written and every permission and safety check applies unchanged."
                     }
                 },
                 "required": ["command"]
@@ -4753,7 +4753,7 @@ mod tests {
         assert!(bash["description"]
             .as_str()
             .unwrap()
-            .contains("optional `description`"));
+            .contains("with `description`"));
     }
 
     #[tokio::test]

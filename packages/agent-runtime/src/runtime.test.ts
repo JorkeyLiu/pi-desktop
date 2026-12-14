@@ -1739,7 +1739,7 @@ describe("DesktopAgentRuntime configuration matching", () => {
     await runtime.dispose();
   });
 
-  it("advertises Bash description as optional display metadata", async () => {
+  it("advertises Bash description as display metadata", async () => {
     const host = {
       call: vi.fn().mockResolvedValue({ ok: true, content: "done" }),
     };
@@ -1755,7 +1755,7 @@ describe("DesktopAgentRuntime configuration matching", () => {
     expect(description.description).toContain("user-facing purpose");
     expect(description.description).toContain("still runs exactly as written");
     expect((bash.parameters as any).required).toEqual(["command"]);
-    expect(bash.description).toContain("optional `description`");
+    expect(bash.description).toContain("with `description`");
     expect(bash.description).toContain("never replaces or alters the command");
 
     // The provider sees what a JSON round trip keeps: the field survives as an
