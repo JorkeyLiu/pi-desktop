@@ -342,6 +342,11 @@ window.todoChecklistProbe = async () => {
   })) as Omit<Written, "snapshot">;
   const refusedCard = append(toolMessage("call-todo-7", refused));
   await until(() => Boolean(header(refusedCard)), "the refused row renders");
+  // A failed row starts collapsed; expand it before reading its error.
+  if (header(refusedCard)?.getAttribute("aria-expanded") !== "true") {
+    flushSync(() => header(refusedCard)!.click());
+  }
+  await until(() => Boolean(body(refusedCard)), "the refused row expands to show its error");
   assert(rows(refusedCard).length === 0, "a refused write shows no checklist rows");
   assert(
     body(refusedCard)!.textContent!.includes("does not belong to this session"),

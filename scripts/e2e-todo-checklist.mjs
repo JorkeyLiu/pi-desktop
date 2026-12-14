@@ -178,7 +178,7 @@ app.whenReady().then(async () => {
     console.log("TODO_CHECKLIST " + JSON.stringify(result));
     clearTimeout(watchdog);
     await host.stop(); app.exit(0);
-  } catch (error) { console.error(error); await host?.stop(); app.exit(1); }
+  } catch (error) { console.error(error?.stack ?? error); await host?.stop(); app.exit(1); }
 });
 `);
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
