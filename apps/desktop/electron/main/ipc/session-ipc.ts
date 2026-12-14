@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import {
   ErrorCodes,
   IPC,
+  announcementAllocator,
   modelConfigImportKey,
   publicModelConfigCandidate,
   draftMatchesExisting,
@@ -33,7 +34,6 @@ import { searchSessionsAcrossSources } from "../services/session-search";
 import type { IpcRegistrar } from "./types";
 import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts.js";
 import { historyScopeForwarding } from "./history-scope-forward";
-import { announcementAllocator } from "../runtime/announcement-order";
 
 type RuntimeSession = {
   id?: string;

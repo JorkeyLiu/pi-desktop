@@ -17,6 +17,7 @@ import ts from "typescript";
 import * as historyScopeForward from "../electron/main/ipc/history-scope-forward.ts";
 import { ErrorCodes } from "../../../packages/shared/src/errors.ts";
 import { IPC, IPC_WHITELIST } from "../../../packages/shared/src/protocol.ts";
+import { createAnnouncementAllocator } from "../../../packages/shared/src/announcement-order.ts";
 
 function load(relative, imports) {
   const file = new URL(relative, import.meta.url);
@@ -36,9 +37,9 @@ function load(relative, imports) {
   return module.exports;
 }
 
-// The real allocator, loaded the same way, so the assertion below reads the
-// coordinate a resumed row would actually carry after the handler ran.
-const { createAnnouncementAllocator } = load("../electron/main/runtime/announcement-order.ts", {});
+// The real allocator (the single implementation in @pi-desktop/shared), so
+// the assertion below reads the coordinate a resumed row would actually
+// carry after the handler ran.
 
 const shared = { ErrorCodes, IPC, IPC_WHITELIST };
 
@@ -47,6 +48,7 @@ const SEED = HISTORICAL_MAX + 1;
 
 function harness() {
   const allocator = createAnnouncementAllocator();
+  shared.announcementAllocator = allocator;
   // Re-load registration against this test's allocator instance.
   const { registerSessionIpc: register } = load("../electron/main/ipc/session-ipc.ts", {
     electron: { shell: {} },
@@ -58,7 +60,7 @@ function harness() {
     "../services/session-collaboration": { readSessionCollaboration: async () => ({}) },
     "../bootstrap/remote-hosts.js": { getActiveRemoteHostsBoot: () => null },
     "../services/session-search": { searchSessionsAcrossSources: async () => ({}) },
-    "../runtime/announcement-order": { announcementAllocator: allocator },
+
   });
   const handlers = new Map();
   const calls = [];

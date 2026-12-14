@@ -5,8 +5,10 @@ import {
   DEFAULT_CONTEXT_REBUILD_MODE,
   ErrorCodes,
   compactionRecordId,
+  createAnnouncementAllocator,
   isRpcTimeoutError,
   type AgentEventEnvelope,
+  type AnnouncementAllocator,
   type AgentStatus,
   type AskToolResolution,
   type ContextRebuildMode,
@@ -117,6 +119,9 @@ export class RuntimeService implements RuntimePort {
   private readonly sessionOperations = new Map<string, Promise<void>>();
   private readonly listeners = new Set<(envelope: AgentEventEnvelope) => void>();
   private readonly turnEndListeners = new Set<(info: TurnEndedInfo) => void>();
+  /** One allocator per process, shared by the user row here and every row
+   * TurnPersistence stamps for this process's turns. */
+  private readonly allocator: AnnouncementAllocator = createAnnouncementAllocator();
   private readonly events: TurnEventPipeline;
   private readonly detachers: Array<() => void> = [];
   private readonly now: () => number;
@@ -136,6 +141,7 @@ export class RuntimeService implements RuntimePort {
       log: options.log,
       now: this.now,
       checkpointIntervalMs: options.checkpointIntervalMs,
+      allocator: this.allocator,
     });
   }
 
@@ -296,6 +302,33 @@ export class RuntimeService implements RuntimePort {
     return stored !== undefined && stored !== effective;
   }
 
+  /**
+   * Seed this process's announcement allocator from the durable transcript
+   * max before the session's first write, mirroring Electron's
+   * `seedAnnouncementAllocator`: a failure only warns and leaves the
+   * allocator unseeded, and the main flow is never blocked. The seed is the
+   * primary defense; while unseeded, stamps pass rows through with no
+   * coordinate so host-core's append-time max+1 fallback orders them
+   * durably, instead of this process minting small reused numbers that
+   * write-once would preserve.
+   */
+  private async seedAnnouncementAllocator(sessionId: string): Promise<void> {
+    const host = this.options.getHost();
+    if (!host || !sessionId) return;
+    try {
+      const result = await host.call<{ seed?: unknown }>("session.announceSeed", { id: sessionId });
+      const seed = result?.seed;
+      if (typeof seed === "number" && Number.isSafeInteger(seed) && seed > 0) {
+        this.allocator.seed(sessionId, seed);
+      }
+    } catch (error) {
+      this.options.log("warn", "announceOrder seed failed; allocator stays unseeded", {
+        sessionId,
+        error: String(error),
+      });
+    }
+  }
+
   private async startTurn(sessionId: string, request: TurnStartRequest): Promise<{ turnId: string }> {
     const host = this.requireHost();
     const sidecar = this.requireSidecar();
@@ -310,6 +343,7 @@ export class RuntimeService implements RuntimePort {
     });
     const session = detail.session;
     if (!session) throw typedError("Session not found", ErrorCodes.NOT_FOUND);
+    await this.seedAnnouncementAllocator(sessionId);
     if (this.activeTurns.has(sessionId)) {
       throw typedError("Session already has an active turn", ErrorCodes.AGENT_BUSY);
     }
@@ -332,7 +366,7 @@ export class RuntimeService implements RuntimePort {
       }
     }
     const existing = Array.isArray(session.messages) ? (session.messages as Array<{ id?: unknown }>) : [];
-    const userMessage: UiMessage = {
+    const userMessage: UiMessage = this.allocator.stampMessage(sessionId, {
       id: durableUserMessageId(request.userMessageId, existing),
       role: "user",
       content,
@@ -340,7 +374,7 @@ export class RuntimeService implements RuntimePort {
       createdAt: new Date(this.now()).toISOString(),
       status: "complete",
       ...(command ? { command } : {}),
-    };
+    });
     try {
       await host.call("session.appendMessage", { sessionId, message: userMessage, turnId });
     } catch (error) {

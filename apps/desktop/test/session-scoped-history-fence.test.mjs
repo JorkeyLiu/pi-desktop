@@ -36,7 +36,12 @@ function load(relative, imports) {
   return module.exports;
 }
 
-const shared = { ErrorCodes, IPC, IPC_WHITELIST };
+const shared = {
+  ErrorCodes,
+  IPC,
+  IPC_WHITELIST,
+  announcementAllocator: { seed() {}, attach: (value) => value, stampMessage: (_sessionId, message) => message, peek: () => undefined },
+};
 const { registerSessionIpc } = load("../electron/main/ipc/session-ipc.ts", {
   electron: { shell: {} },
   "node:fs": fs,
@@ -47,7 +52,7 @@ const { registerSessionIpc } = load("../electron/main/ipc/session-ipc.ts", {
   "../services/session-collaboration": { readSessionCollaboration: async () => ({}) },
   "../bootstrap/remote-hosts.js": { getActiveRemoteHostsBoot: () => null },
   "../services/session-search": { searchSessionsAcrossSources: async () => ({}) },
-  "../runtime/announcement-order": { announcementAllocator: { seed() {}, attach: (value) => value, peek: () => undefined } },
+
 });
 
 const session = (id) => ({ id, title: "Conversation", messages: [], messageCount: 0 });

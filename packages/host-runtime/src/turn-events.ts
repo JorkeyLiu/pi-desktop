@@ -4,6 +4,7 @@ import {
   ownsUsageTurn,
   applyMessageUpdate,
   type AgentEventEnvelope,
+  type AnnouncementAllocator,
   type MessageUsage,
   type UiMessage,
 } from "@pi-desktop/shared";
@@ -51,6 +52,8 @@ export type TurnEventPipelineOptions = {
   log: TurnEventLogger;
   now?: () => number;
   checkpointIntervalMs?: number;
+  /** Shared with the RuntimeService user row; one allocator per process. */
+  allocator?: AnnouncementAllocator;
 };
 
 /**
@@ -75,6 +78,7 @@ export class TurnEventPipeline {
     this.persistence = new TurnPersistence({
       getHost: () => options.getHost(),
       log: (level, message, data) => options.log(level, message, data),
+      allocator: options.allocator,
     });
     this.checkpointer = new InflightCheckpointer(
       async (checkpoint) => {

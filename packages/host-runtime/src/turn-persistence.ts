@@ -1,4 +1,10 @@
-import { ErrorCodes, type MessageUsage, type UiMessage } from "@pi-desktop/shared";
+import {
+  ErrorCodes,
+  createAnnouncementAllocator,
+  type AnnouncementAllocator,
+  type MessageUsage,
+  type UiMessage,
+} from "@pi-desktop/shared";
 
 import type { HostRpc } from "./host-ports.js";
 
@@ -35,19 +41,42 @@ function isDuplicateMessageIdError(error: unknown): boolean {
  * written (the host already has the row). The queue is process memory: the
  * desktop keeps a file-backed outbox because a window can close mid-turn,
  * whereas a `pi-host` process ends only with its supervisor.
+ *
+ * This is the one persistence exit of the host-runtime domain, so it is also
+ * where every message row is stamped with its announcement coordinate:
+ * `append` stamps synchronously (call order is first-announcement order and
+ * retries reuse the stamped row) under the message's identity key — the same
+ * `message:`/`tool:` keys the shared allocator derives from envelopes. The
+ * allocator is seeded from host-core (`session.announceSeed`) by the
+ * RuntimeService before a session's first write; the seed is the primary
+ * defense. Without a seed the row is passed through unstamped (no
+ * coordinate), so host-core's append-time max+1 fallback assigns it a
+ * durably correct position instead of a locally minted small number that
+ * write-once would preserve. Usage-only appends carry no message and are
+ * never stamped.
  */
 export class TurnPersistence {
   private readonly chains = new Map<string, Promise<void>>();
   private pendingCount = 0;
   private disposed = false;
+  private readonly allocator: AnnouncementAllocator;
 
   constructor(
     private readonly deps: {
       getHost: () => HostAvailability | null;
       log: TurnPersistenceLogger;
       sleep?: (ms: number) => Promise<void>;
+      /** Shared with the RuntimeService user row; one allocator per process. */
+      allocator?: AnnouncementAllocator;
     },
-  ) {}
+  ) {
+    this.allocator = deps.allocator ?? createAnnouncementAllocator();
+  }
+
+  /** The allocator stamping this queue's rows (seeded by the RuntimeService). */
+  get announcementAllocator(): AnnouncementAllocator {
+    return this.allocator;
+  }
 
   /** Number of appends not yet acknowledged by host-core. */
   size(): number {
@@ -57,6 +86,11 @@ export class TurnPersistence {
   /** Queue one append behind the session's earlier ones; resolves once it landed or was given up. */
   append(entry: MessageAppend): Promise<void> {
     if (this.disposed) return Promise.resolve();
+    // Stamp at enqueue: call order is first-announcement order in this
+    // domain, and a retried write must carry the same coordinate.
+    if (entry.message && !entry.usage) {
+      entry = { ...entry, message: this.allocator.stampMessage(entry.sessionId, entry.message) };
+    }
     this.pendingCount += 1;
     const previous = this.chains.get(entry.sessionId) ?? Promise.resolve();
     const run = previous

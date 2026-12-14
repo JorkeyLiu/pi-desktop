@@ -13,6 +13,8 @@ class FakeHost implements RuntimeHostLink {
   private turnCounter = 0;
   messages = new Map<string, UiMessage[]>();
   failAppend = false;
+  announceSeedValue = 1;
+  failAnnounceSeed = false;
   session: Record<string, unknown> = { id: "s1", mode: "agent", permissionMode: "ask", providerId: "p1", modelId: "m1" };
 
   async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
@@ -31,6 +33,10 @@ class FakeHost implements RuntimeHostLink {
         list.push(params.message as UiMessage);
         this.messages.set(String(params.sessionId), list);
         return {} as T;
+      }
+      case "session.announceSeed": {
+        if (this.failAnnounceSeed) throw new Error("seed RPC unavailable");
+        return { seed: this.announceSeedValue } as T;
       }
       case "session.endTurn":
         return { ok: true } as T;
@@ -380,6 +386,45 @@ describe("RuntimeService prompt lifecycle", () => {
     expect(await service.steer({ sessionId: "s1", turnId: "turn-1", content: "also", principal: owner })).toEqual({ accepted: true });
     expect(sidecar.calls.at(-1)?.params).toMatchObject({ expectedTurnId: "turn-1", content: "also" });
     expect(await service.steer({ sessionId: "s1", turnId: "turn-9", content: "no", principal: owner })).toEqual({ accepted: false });
+  });
+
+  it("seeds from the durable max and stamps the user row above it, then later rows keep increasing", async () => {
+    const { host, sidecar, service } = build();
+    host.announceSeedValue = 42;
+    const { turnId } = await service.prompt({ sessionId: "s1", content: "hello", effectivePermissionMode: "ask", principal: owner });
+    const seedCall = host.calls.find((call) => call.method === "session.announceSeed");
+    expect(seedCall?.params).toMatchObject({ id: "s1" });
+    expect(host.calls.indexOf(seedCall!)).toBeLessThan(host.calls.findIndex((call) => call.method === "session.appendMessage"));
+    const userRow = host.messages.get("s1")?.[0];
+    expect(userRow?.announceOrder).toBe(42);
+    // A tool row persisted through the same turn pipeline continues the sequence.
+    sidecar.notify?.("agent.event", {
+      sessionId: "s1",
+      turnId,
+      ts: Date.parse("2026-09-18T00:00:01.000Z"),
+      event: { type: "tool_start", toolCallId: "t1", toolName: "Read", args: { path: "a.ts" } },
+    } satisfies AgentEventEnvelope);
+    sidecar.notify?.("agent.event", {
+      sessionId: "s1",
+      turnId,
+      ts: Date.parse("2026-09-18T00:00:02.000Z"),
+      event: { type: "tool_end", toolCallId: "t1", result: "contents" },
+    } satisfies AgentEventEnvelope);
+    await settle();
+    const toolRow = host.messages.get("s1")?.find((message) => message.role === "tool");
+    expect(toolRow?.announceOrder).toBe(43);
+  });
+
+  it("warns and continues unseeded when the seed RPC fails", async () => {
+    const { host, service, logs } = build();
+    host.failAnnounceSeed = true;
+    await service.prompt({ sessionId: "s1", content: "hello", effectivePermissionMode: "ask", principal: owner });
+    expect(logs).toContainEqual(
+      expect.objectContaining({ level: "warn", message: "announceOrder seed failed; allocator stays unseeded" }),
+    );
+    // Unseeded: no locally minted coordinate — the row goes out with none so
+    // host-core's append-time max+1 fallback orders it durably.
+    expect(host.messages.get("s1")?.[0]?.announceOrder).toBeUndefined();
   });
 
   it("refuses native Pi sessions and attachments the headless runtime cannot serve", async () => {
