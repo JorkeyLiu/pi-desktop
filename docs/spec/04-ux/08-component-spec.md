@@ -1592,31 +1592,34 @@ not a working claim, is what the reader sees.
   titles, the task brief, and step summaries use the available width and wrap or
   clamp to multiple lines; long paths, commands, and tool summaries in the live
   process wrap inside the dock instead of becoming one-line ellipses.
-- The task prompt is a chronological opening, not a context header. A run's
-  prompt is drawn only when the retained contiguous window actually covers that
-  run's first selected child, and then exactly once, in run order; a run with no
-  selected child yet (known empty, or live and not yet durable) is an opening at
-  the scope tail rather than a fabricated position. Every chain `Task` row stays
-  available out of band as context for chain identity, tab naming, and metrics,
-  but ownership alone never makes a prompt visible. A latest or focused window
-  cut inside a run — and every older page that still starts inside it — draws no
-  prompt above children the window already holds; the page that reaches the
-  run's first child introduces the prompt once and the visible-fragment hold
-  keeps the reader's offset. A later `Task(resume)` run opens at its own chain
-  position even while the chain has older rows. Visibility comes from the
-  backend's per-run physical opening (§ `historyRuns` in
-  `03-runtime/06-host-rpc-protocol.md`), never from `createdAt`, prompt text, or
-  the chain-wide `hasMoreBefore`. An older backend that serves scoped history
-  without that metadata is handled conservatively: a partial window draws no
-  prompt, and only a window that reaches the chain head may draw them.
+- The task prompt is a turn opening, not a context header or a page header.
+  Its visibility is decided by one fact: whether that turn has a child row in
+  any projection the tab draws — a retained history page, live activity, or a
+  hydration-mounted unit. A visible child brings its prompt with it, exactly
+  once, in run order; a turn with no visible child (a known empty chain, a live
+  Task row with no child, or children that settled without entering the window)
+  draws no orphan prompt. A window cut inside a run therefore draws the prompt
+  above the children it holds, and older pages add children under that same
+  opening. Every chain `Task` row stays available out of band as context for
+  chain identity, tab naming, and metrics, but ownership alone never makes a
+  prompt visible. Live activity rows join the same turn list as the durable
+  window, never a second transcript: a streaming child makes its turn's prompt
+  visible outside the history window, and a child that settles without entering
+  the window takes that visibility away with it. A later `Task(resume)` run
+  opens with its own children at its own chain position while earlier runs keep
+  theirs. Host rank cursors and `historyRuns` (`taskRank` / `firstChildRank`)
+  remain paging and sort metadata (§ `historyRuns` in
+  `03-runtime/06-host-rpc-protocol.md`); they are never downscaled into a UI
+  visibility gate, so a rank outside the window says nothing about whether a
+  live child of that turn is on screen.
 - When a scoped answer echoes `order: "announce"` (ADR 0348), that rule uses
   the canonical coordinate space: child rows sort by their one-based
   `announceOrder`, falling back to the host's physical-position rank
   `(announceOrder ?? physicalPosition + 1, physicalPosition)` so unstamped rows
   interleave by position instead of being hoisted after every stamped row; the
-  host's durable rank outranks an inverted live tail. A prompt anchors on the
-  zero-based `firstChildRank`, or on `taskRank` at the tail when an accepted run
-  failed without children. Rank and physical cursors are never joined: a change
+  host's durable rank outranks an inverted live tail. `firstChildRank` and
+  `taskRank` order and page rows only; they do not decide whether a prompt is
+  drawn. Rank and physical cursors are never joined: a change
   of `order` replaces the retained window. A rejected `Task(resume)` still
   joins no chain and draws no prompt; an answer without the echo keeps the
   physical rule above exactly.
@@ -1637,7 +1640,8 @@ not a working claim, is what the reader sees.
 - The tab is the child's own conversation. Its strip label names the work the
   delegate was given — the delegation chain's original task description, the
   role when an older log carries none, then the localized unnamed label — and the
-  tab body opens with that same brief as its first user row, followed by the
+  tab body opens with that same brief as a turn's first user row whenever that
+  turn has a visible child, followed by the
   delegate's thinking, tool rows, and answer fragments, which reuse the same
   components and styling as the main conversation. The tab header carries the
   outcome and one localized metrics group (occupancy, spend,

@@ -2563,17 +2563,22 @@ validation still needed.
   distant child row replaces the window with the contiguous page around that
   target and draws nothing else — no island, no omission marker, no second
   range.
-  A Task prompt is a chronological opening, not a context header: the user rows
-  read from `.subagent-transcript-list .message-row.user` — never the main pane's
-  Task card, never assistant-only rows — are absent while a window is cut inside
-  a run, stay absent across consecutive older pages that still start inside it,
-  and appear exactly once, as that run's own Task row, only on the page whose
-  window reaches that run's first selected child. Probes taken before, during,
-  and after each held commit show the same prompt set, so no prompt flashes
-  above children a partial window already holds. A later `Task(resume)` run
-  opens at its own chain position even while the chain still has older rows, and
-  a known-empty chain or live-only run still draws its opening. Every chain
-  `Task` row stays available out of band for chain identity and tab naming.
+  A Task prompt is a turn opening, not a context header: it appears exactly once,
+  in run order, whenever that turn has a child row in the one projection the
+  tab draws; no visible child means no prompt. A window cut inside a run
+  therefore already draws the prompt above the children it holds, crossing
+  older page boundaries adds children under that same opening, and a live
+  streaming child outside the window brings its prompt into the same turn.
+  The prompt is the `.subagent-transcript-list .message-row.user` turn opening,
+  never the main pane's Task card and never an assistant-only row.
+  When that child settles and no durable page has collected it, both child and
+  prompt disappear together; no retained prompt state stands in. Probes taken
+  before, during, and after each held commit show the same prompt set, so no
+  prompt flashes above children the window does not hold. A later
+  `Task(resume)` run opens with its own children at its own chain position,
+  while a known-empty chain or live Task row with no child draws no prompt.
+  Rank cursors and `historyRuns` order/page rows only. Every chain `Task` row
+  stays available out of band for chain identity and tab naming.
   A live child arriving while an older read is pending leaves the loading
   label visible and the hold intact; the requested page's commit is what
   restores the anchor. The checkpoint root carries its source message id
@@ -2583,12 +2588,12 @@ validation still needed.
   The jump control reads the newest page first (one tail read, no cursor)
   — even when a boundary read is still outstanding, which it supersedes rather
   than waiting for — and then scrolls to the bottom of that fresh window, so it
-  can never land on the bottom of a stale range. While a historical window is open, live
-  rows outside it are not drawn as adjacent in the history list — the chain's
-  in-flight rows render instead in the live-activity section below the rows,
-  two projections of one state: the window draws the opened range while the
-  section shows the current `preparing`/`running` tools and `streaming`
-  replies, deduplicated by message id so a following tail never doubles them;
+  While a historical window is open, rows outside it are not drawn as adjacent
+  in the history list; an in-flight child of the chain joins the same turn list
+  as the durable window (not a second live-activity section), deduplicated by
+  message id so a following tail never doubles it. Its prompt is mounted in
+  the same commit as that child; once the row settles outside the window, both
+  child and prompt leave together;
   a reopen that no live row touched
   costs no read, and a live-touched one costs exactly one newest-page read that
   extends the window when that page is adjacent and replaces it when it is not.
@@ -2811,12 +2816,14 @@ validation still needed.
   rank-cursor pages and record every echoed `messageStart` / `messageEnd`,
   selected row id, and Task prompt identity. 5) Repeat with a legacy read that
   omits `order` and with a transcript whose rows have no `announceOrder`.
-- **Expected**: Each accepted run, including the two zero-child failed ones,
-  draws its prompt exactly once at its canonical rank; a rejected resume draws
-  none. A/B stay in announcement order through inversion, refresh, reload, and
+- **Expected**: Only a run with a child in the rendered projection draws its
+  prompt once: the successful third run's prompt appears with its first visible
+  child, while the two zero-child failed runs and a rejected resume draw none.
+  A/B stay in announcement order through inversion, refresh, reload, and
   paging. Rank cursors produce no skipped or duplicated selected row, a change
-  of `order` replaces rather than joins the window, and the legacy read keeps
-  the physical order, cursors, and conservative prompt fallback of E2E-207g.
+  of `order` replaces rather than joins the window, and rank/run metadata only
+  pages and orders rows, never decides a prompt. The legacy read keeps physical
+  order, cursors, and the same visible-children prompt rule.
 - **Status**: The canonical assertions are automated by
   `apps/desktop/test/canonical-announcement-order.test.mjs` (allocator,
   shared write-once helpers, inversion, failed-resume ranks, cross-page

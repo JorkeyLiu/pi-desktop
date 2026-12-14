@@ -203,7 +203,10 @@ export function subagentVisibleCount(state: SubagentHydration): number {
  * The rows to mount for one render.
  *
  * The array keeps its identity when nothing is hidden, so a hydrated pane
- * hands its render units the same list it handed them last commit.
+ * hands its render units the same list it handed them last commit. A prompt is
+ * the row immediately before its turn's first child; if a batch starts at
+ * that child, the prompt is mounted with it in the same commit rather than a
+ * frame later. No child is ever mounted without its turn's opening.
  */
 export function subagentVisibleRows<T>(
   rows: readonly T[],
@@ -212,7 +215,25 @@ export function subagentVisibleRows<T>(
   const count = subagentVisibleCount(state);
   if (count >= rows.length) return rows;
   const start = Math.max(0, Math.min(state.start, rows.length));
-  return rows.slice(start, start + count);
+  const visible = rows.slice(start, start + count);
+  if (!start || !visible.length || isPromptUnit(visible[0])) return visible;
+  // The run can start several rows into a turn. Walk back to that turn's
+  // opening only; no earlier row is mounted early, and the prompt lands in the
+  // very commit that first mounts one of its children.
+  for (let index = start - 1; index >= 0; index -= 1) {
+    if (isPromptUnit(rows[index])) return [rows[index], ...visible];
+  }
+  return visible;
+}
+
+/** The flat transcript places a turn's prompt directly before its first row. */
+function isPromptUnit(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "kind" in value &&
+    value.kind === "prompt"
+  );
 }
 
 /** Whether a row at `index` is inside the mounted run. */
@@ -375,10 +396,10 @@ export type SubagentTranscriptUnit = SubagentPromptUnit | SubagentRowUnit;
 /**
  * Flatten the turns into the one ordered list the pane mounts.
  *
- * A turn contributes its prompt row first - when the retained interval reaches
- * that run's opening - and then its own rows in physical order, so the flat
- * list is the transcript, and a batch boundary is just a row offset inside
- * it.
+ * A turn contributes its prompt row first - the opening of a turn whose
+ * children are on screen - and then its own rows in physical order, so the
+ * flat list is the transcript, and a batch boundary is just a row offset
+ * inside it.
  */
 export function buildSubagentTranscriptUnits(
   turns: readonly SubagentTranscriptTurn[] | undefined,

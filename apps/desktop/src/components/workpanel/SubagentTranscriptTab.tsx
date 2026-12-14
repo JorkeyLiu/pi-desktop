@@ -41,7 +41,6 @@ import {
   buildSubagentTranscript,
   subagentLatestReplyStartedAt,
 } from "../../lib/subagent-transcript";
-import { subagentHistoryRunPromptVisible } from "../../lib/subagent-history";
 import { handoffCheckpoint } from "../../features/chat/transcript/SubagentHandoffCheckpoint";
 import { WorkingIndicator } from "../../features/chat/transcript/ActivityGroup";
 import { SubagentTranscriptRows } from "../../features/chat/transcript/SubagentTranscriptRows";
@@ -53,10 +52,8 @@ import {
   buildSubagentTranscriptUnits,
   stabilizeSubagentTranscriptUnits,
   subagentVisibleRows,
-  type SubagentRowUnit,
   type SubagentTranscriptUnit,
 } from "../../lib/subagent-hydration";
-import { messageThinking } from "../../lib/assistant-turns";
 import { delegateModelId, delegateThinkingLevel } from "../../features/chat/transcript/model";
 
 /**
@@ -167,12 +164,12 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
       thinkingLevel: result ? delegateThinkingLevel(result) : undefined,
     };
   }, [messages, activeDelegationId]);
+  // Turns are built from the one child projection the tab draws: retained
+  // page rows plus in-flight activity the page has not confirmed. A child in
+  // either source brings its prompt, and no source can leave an orphan prompt.
   const transcriptResult = useMemo(
-    () =>
-      buildSubagentTranscript(messages, activeDelegationId, {
-        promptVisible: (call) => subagentHistoryRunPromptVisible(history.entry, call),
-      }),
-    [messages, activeDelegationId, history.entry],
+    () => buildSubagentTranscript(history.transcriptMessages, activeDelegationId),
+    [history.transcriptMessages, activeDelegationId],
   );
   // The turns are the data; the flat unit list is what the pane mounts, so a
   // hydration batch is a row offset inside it rather than a second projection.
@@ -339,29 +336,8 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
    * deferred top read all ask this question, so they all read this answer.
    */
   const hydrationPending = visibleUnits.length < transcriptUnits.length;
-  // The chain's current activity as its own rows, in the transcript's own
-  // language: tool rows keep ToolRow, reasoning and answers keep theirs. The
-  // projection already excluded everything the history window draws, so this
-  // list is empty — and renders nothing — whenever the tail merged those
-  // rows inline.
-  const liveActivityUnits = useMemo<readonly SubagentRowUnit[]>(() => {
-    const units: SubagentRowUnit[] = [];
-    for (const message of history.liveActivity) {
-      const key = `live-activity-${message.id}`;
-      if (message.role === "tool") {
-        units.push({ kind: "tool", key, messageId: message.id, message });
-        continue;
-      }
-      if (message.role !== "assistant") continue;
-      if (messageThinking(message)) {
-        units.push({ kind: "thinking", key, messageId: message.id, message });
-      }
-      if ((message.content || "").trim() || message.error) {
-        units.push({ kind: "answer", key, messageId: message.id, message });
-      }
-    }
-    return units;
-  }, [history.liveActivity]);
+  // In-flight activity is part of `transcriptMessages`, so it mounts with its
+  // own turn and opening instead of a second section below the transcript.
   useLayoutEffect(() => {
     if (history.messages.length) presented.current = true;
   }, [history.messages]);
@@ -811,24 +787,6 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
             </TooltipButton>
           ) : null}
         </div>
-        {liveActivityUnits.length > 0 ? (
-          <section
-            className="subagent-transcript-live-activity"
-            aria-label={t("panel.subagentLiveActivity")}
-            data-testid="subagent-live-activity"
-          >
-            <div className="subagent-transcript-live-activity-title">
-              {t("panel.subagentLiveActivity")}
-            </div>
-            <div className="subagent-transcript-live-activity-rows">
-              <SubagentTranscriptRows
-                units={liveActivityUnits}
-                handoffOrdinals={handoffOrdinals}
-                running
-              />
-            </div>
-          </section>
-        ) : null}
         <footer className="subagent-transcript-footer" data-testid="subagent-panel-footer">
           <div className="subagent-transcript-footer-binding">
             <span

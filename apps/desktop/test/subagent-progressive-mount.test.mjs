@@ -203,17 +203,20 @@ test("a long scoped window mounts a bounded run near the tail first", async () =
     );
     assert.equal(
       ids.length,
-      hydration.SUBAGENT_HYDRATION_FIRST_ROWS,
-      `the first commit mounts a bounded run (${ids.length} rows)`,
+      hydration.SUBAGENT_HYDRATION_FIRST_ROWS + 1,
+      `the first commit mounts a bounded run plus its opening (${ids.length} rows)`,
     );
     assert.deepEqual(
-      ids,
-      entry.messages.slice(-hydration.SUBAGENT_HYDRATION_FIRST_ROWS).map((row) => row.id),
-      "the first commit is the newest rows of the window, not its head",
+      [ids[0], ...ids.slice(1)],
+      [
+        "call-1-row",
+        ...entry.messages.slice(-hydration.SUBAGENT_HYDRATION_FIRST_ROWS).map((row) => row.id),
+      ],
+      "the first commit is the newest rows of the window, with this turn's prompt",
     );
     assert.ok(ids.includes(childId(2999)), "the tail row the reader opens on is drawn");
     assert.ok(!ids.includes(childId(2500)), "the window's head waits for a batch");
-    assert.doesNotMatch(html, /Investigate the cache/, "the prompt is not a page header");
+    assert.match(html, /Investigate the cache/, "the prompt mounts with its first visible child");
   } finally {
     await vite.close();
   }
@@ -246,22 +249,24 @@ test("the batches mount every loaded row of the window in true order", async () 
     const firstIds = renderedMessageIds(html);
     const transcript = subagentHistoryTranscript(entry, [], "d1");
     const units = unitsOf(transcript.turns, hydration);
-    assert.equal(units.length, 500, "the projection is the whole loaded window");
+    assert.equal(units.length, 501, "the projection is the prompt plus every loaded row");
     const state = hydration.initialSubagentHydration(units.length);
     const steps = drain(state, hydration);
     const mounted = steps.map((step) => idsOf(hydration.subagentVisibleRows(units, step)));
     assert.deepEqual(mounted[0], firstIds, "the markup is the first commit, not the whole page");
     for (const [index, ids] of mounted.entries()) {
+      assert.equal(ids[0], "call-1-row", `batch ${index} mounts the opening with its children`);
+      const children = ids.slice(1);
       assert.deepEqual(
-        ids,
-        entry.messages.slice(entry.messages.length - ids.length).map((row) => row.id),
+        children,
+        entry.messages.slice(entry.messages.length - children.length).map((row) => row.id),
         `batch ${index} is one contiguous trailing run of the window`,
       );
     }
     assert.deepEqual(
       mounted.at(-1),
-      entry.messages.map((row) => row.id),
-      "the finished list is every loaded row in physical order",
+      ["call-1-row", ...entry.messages.map((row) => row.id)],
+      "the finished list is every loaded row in physical order under its prompt",
     );
     assert.ok(steps.length > 1, "a 500-row page costs more than one commit");
     assert.ok(
@@ -325,33 +330,44 @@ test("an older page is revealed under the rows the reader already had", async ()
     );
     const transcript = subagentHistoryTranscript(entry, [], "d1");
     const units = unitsOf(transcript.turns, hydration);
-    assert.equal(units.length, 1000, "the window keeps both pages");
+    assert.equal(units.length, 1001, "the window keeps both pages under one prompt");
     assert.deepEqual(
-      idsOf(units).slice(0, 2),
-      [childId(2000), childId(2001)],
-      "the older page sits at the head of the projection",
+      idsOf(units).slice(0, 3),
+      ["call-1-row", childId(2000), childId(2001)],
+      "the prompt heads the projection and the older page sits behind it",
     );
 
     // The reader's page is hydrated, so growth keeps it mounted and hides only
-    // the new head rows. Each batch then mounts rows above it, never below.
-    let state = { rowCount: 500, start: 0, end: 500 };
-    state = hydration.reduceSubagentHydration(state, {
-      kind: "rows",
-      change: hydration.classifySubagentRowChange(
-        entry.messages.slice(500).map((row) => `answer-${row.id}`),
-        entry.messages.map((row) => `answer-${row.id}`),
-      ),
-    });
-    assert.equal(hydration.subagentVisibleCount(state), 500, "no row the reader was reading is dropped");
+    // the new head rows. Child indices map into unit indices with one prompt
+    // ahead of them; each batch then mounts rows above, never below.
+    const childState = hydration.reduceSubagentHydration(
+      { rowCount: 500, start: 0, end: 500 },
+      {
+        kind: "rows",
+        change: hydration.classifySubagentRowChange(
+          entry.messages.slice(500).map((row) => `answer-${row.id}`),
+          entry.messages.map((row) => `answer-${row.id}`),
+        ),
+      },
+    );
+    assert.equal(childState.start, 500, "no row the reader was reading is dropped");
+    let state = {
+      rowCount: units.length,
+      start: childState.start + 1,
+      end: childState.end + 1,
+    };
     const steps = drain(state, hydration);
-    let previous = idsOf(hydration.subagentVisibleRows(units, steps[0]));
+    const children = (ids) => ids.slice(1);
+    let previous = children(idsOf(hydration.subagentVisibleRows(units, steps[0])));
     assert.deepEqual(
       previous,
       Array.from({ length: 500 }, (_, offset) => childId(2500 + offset)),
       "the mounted run is still the page the reader had",
     );
     for (const step of steps.slice(1)) {
-      const visible = idsOf(hydration.subagentVisibleRows(units, step));
+      const ids = idsOf(hydration.subagentVisibleRows(units, step));
+      assert.equal(ids[0], "call-1-row", "the prompt is mounted with every batch");
+      const visible = children(ids);
       assert.deepEqual(
         visible.slice(visible.length - previous.length),
         previous,
@@ -360,7 +376,7 @@ test("an older page is revealed under the rows the reader already had", async ()
       assert.ok(visible.length > previous.length, "each batch mounts more of the older page");
       previous = visible;
     }
-    assert.deepEqual(previous, idsOf(units), "every loaded row of both pages ends up mounted");
+    assert.deepEqual(previous, children(idsOf(units)), "every loaded row of both pages ends up mounted");
   } finally {
     await vite.close();
   }

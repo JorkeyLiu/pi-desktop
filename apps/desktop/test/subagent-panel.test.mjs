@@ -99,11 +99,12 @@ test("the delegation tab renders a message list with a compact model footer", ()
   // through the latest id and no tab is stranded.
   assert.match(tabSource, /subagentChainLatestDelegationId\(messages, delegationId\)/);
   assert.doesNotMatch(tabSource, /isStaleSubagentTab/);
-  // The tab builds from the chain's scoped rows with the run-prompt
-  // visibility of the retained window, so a partial window never redraws a
-  // prompt it has not reached.
-  assert.match(tabSource, /buildSubagentTranscript\(messages, activeDelegationId, \{/);
-  assert.match(tabSource, /promptVisible: \(call\) => subagentHistoryRunPromptVisible/);
+  // The tab builds one transcript from the visible projection (history window
+  // plus live activity). A prompt follows its visible children; there is no
+  // separate prompt-visibility callback or second live rule.
+  assert.match(tabSource, /buildSubagentTranscript\(history\.transcriptMessages, activeDelegationId\)/);
+  assert.doesNotMatch(tabSource, /promptVisible:/);
+  assert.doesNotMatch(tabSource, /subagentHistoryRunPromptVisible/);
   // The row language lives in the dedicated row module; the tab mounts it from
   // the projected units, so a hydration batch grows the mounted run without the
   // surface rebuilding every row.
@@ -202,10 +203,10 @@ test("the jump control anchors to the transcript viewport, not the footer", () =
     tabSource,
     /<div className="subagent-transcript-viewport">\s*<div\s+data-scroll-owner="follow"/,
   );
-  assert.match(
-    tabSource,
-    /<\/div>\s*\{liveActivityUnits\.length > 0 \? \([\s\S]*?\) : null\}\s*<footer className="subagent-transcript-footer"/,
-  );
+  // Live activity is part of the same transcript turn list: no independent
+  // live-activity section renders beside the rows.
+  assert.doesNotMatch(tabSource, /liveActivityUnits/);
+  assert.doesNotMatch(tabSource, /subagent-transcript-live-activity/);
 });
 
 test("the compact footer needs no read-only copy, per locale", () => {
