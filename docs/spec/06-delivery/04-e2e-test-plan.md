@@ -615,9 +615,10 @@ switch/send/queue driver awaits a runnable UI harness.
   states no hint at all: no question quoted, no `(+N)` remainder. One click
   expands a row to the **first question only**: one numbered entry with its
   Markdown, answer or localized `Skipped`, and every original option in source
-  order, with only recorded answers marked `✓` and a custom answer confined to
-  the answer line. Progress reads `Question 1 of 3`, prev is disabled, next is
-  enabled; next reaches the multi-select question with two marks, then the
+  order, with no answer row rendered: recorded answers and a custom answer
+  appended as the final entry carry the selected-row tint and primary label
+  (no checkmark, no start rail), while a skip keeps its hint. Progress reads `Question 1 of 3`, prev is disabled, next is
+  enabled; next reaches the multi-select question with two selections, then the
   skipped question with no answer and next disabled; prev walks back without
   wrapping. Re-expanding starts at the first question again, and the static
   option list exposes no buttons or inputs. Copy still yields all three

@@ -116,6 +116,19 @@ function AskToolResult({
     setPosition((current) => Math.min(Math.max(current + step, 0), total - 1));
   const targetLabel = (target: number) =>
     t("askTool.progress", { current: Math.min(Math.max(target, 1), total), total });
+  // A recorded answer that matches no preset option label is the user's own
+  // text. When the question offered presets, that text joins the options
+  // list as its final entry (selected, like a chosen preset): the list then
+  // says everything the answer line used to, and the left/right answer row
+  // would only repeat it beside the question-number layout it never matched.
+  // So a question with presets renders no answer row at all — except a skip,
+  // which still needs its hint and grows no pseudo-option. Without presets
+  // there is no list to join, so the answer line stays the only record.
+  const presetLabels = entry.options?.map(askToolOptionLabel) ?? [];
+  const customAnswers =
+    entry.options?.length && entry.answers
+      ? entry.answers.filter((answer) => !presetLabels.includes(answer))
+      : [];
 
   return (
     <dl className="tool-asktool-results" aria-label={t("askTool.historyTitle")}>
@@ -155,6 +168,7 @@ function AskToolResult({
             <AskToolRichText source={entry.question} />
           </span>
         </dt>
+        {!entry.options?.length || !entry.answers?.length ? (
         <dd className="tool-asktool-answer">
           <span className="tool-asktool-answer-label">
             {t("askTool.answerLabel")}
@@ -174,6 +188,7 @@ function AskToolResult({
             )}
           </span>
         </dd>
+        ) : null}
         {entry.options?.length ? (
           <dd className="tool-asktool-options">
             <ul className="asktool-history-options">
@@ -186,16 +201,27 @@ function AskToolResult({
                     className={cx("asktool-history-option", selected && "is-selected")}
                     key={`${optionIndex}-${label}`}
                   >
-                    <span className="asktool-history-option-mark" aria-hidden>
-                      {selected ? "✓" : ""}
-                    </span>
                     <span className="asktool-history-option-copy">
-                      <AskToolRichText source={label} />
+                      <span className="asktool-history-option-label">
+                        <AskToolRichText source={label} />
+                      </span>
                       {description ? <span className="muted">{description}</span> : null}
                     </span>
                   </li>
                 );
               })}
+              {customAnswers.map((answer, customIndex) => (
+                <li
+                  className="asktool-history-option is-selected"
+                  key={`custom-${customIndex}-${answer}`}
+                >
+                  <span className="asktool-history-option-copy">
+                    <span className="asktool-history-option-label">
+                      <AskToolRichText source={answer} />
+                    </span>
+                  </span>
+                </li>
+              ))}
             </ul>
           </dd>
         ) : null}

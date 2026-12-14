@@ -584,7 +584,9 @@ export async function asktoolCardProbe() {
       ].map((node) => ({
         text: node.querySelector<HTMLElement>(".asktool-history-option-copy")?.textContent ?? "",
         selected: node.classList.contains("is-selected"),
-        mark: node.querySelector<HTMLElement>(".asktool-history-option-mark")?.textContent ?? "",
+        tint: getComputedStyle(node).backgroundColor,
+        rail: getComputedStyle(node).borderInlineStartWidth,
+        railColor: getComputedStyle(node).borderInlineStartColor,
       }));
     const historySnapshot = () => {
       const snapshot = {
@@ -697,7 +699,7 @@ export async function asktoolCardProbe() {
     const firstView = assertReview(
       {
         question: "Which deployment target?",
-        answers: ["Desktop"],
+        answers: [],
         options: [
           { text: "WebRuns in a browser", selected: false },
           { text: "DesktopInstalled on your computer", selected: true },
@@ -719,9 +721,11 @@ export async function asktoolCardProbe() {
     );
     assert(
       firstView.options.every(
-        (option) => option.mark === (option.selected ? "✓" : ""),
+        (option) =>
+          (option.tint !== "rgba(0, 0, 0, 0)") === option.selected &&
+          option.rail === "0px",
       ),
-      "only the selected option carries the check mark",
+      "the selected option carries the accent tint and no start-edge rail",
     );
     assert(
       !historyBody!.textContent!.includes('"answers"') &&
@@ -756,7 +760,7 @@ export async function asktoolCardProbe() {
     const secondView = assertReview(
       {
         question: "Which platforms should be supported?",
-        answers: ["macOS", "Linux"],
+        answers: [],
         options: [
           { text: "macOSApple desktop", selected: true },
           { text: "Windows", selected: false },
@@ -801,7 +805,7 @@ export async function asktoolCardProbe() {
     const backView = assertReview(
       {
         question: "Which platforms should be supported?",
-        answers: ["macOS", "Linux"],
+        answers: [],
         options: [
           { text: "macOSApple desktop", selected: true },
           { text: "Windows", selected: false },
@@ -821,7 +825,7 @@ export async function asktoolCardProbe() {
     const resetView = assertReview(
       {
         question: "Which deployment target?",
-        answers: ["Desktop"],
+        answers: [],
         options: [
           { text: "WebRuns in a browser", selected: false },
           { text: "DesktopInstalled on your computer", selected: true },
@@ -837,9 +841,9 @@ export async function asktoolCardProbe() {
         historyHost!.querySelectorAll(".asktool-history-options input").length === 0,
       "reviewing an answer never exposes a way to change it",
     );
-    // Runtime typography evidence: the visible question, label and answer read
-    // at the tool detail size from the one rule on the container; the skipped
-    // state is checked below on the question that actually carries it.
+    // Runtime typography evidence: the visible question and option labels
+    // read at the tool detail size from the one rule on the container; the
+    // skipped state is checked below on the question that actually carries it.
     const historyResults = historyElement<HTMLElement>(".tool-asktool-results");
     const answersSize = getComputedStyle(historyResults).fontSize;
     assert(
@@ -849,8 +853,7 @@ export async function asktoolCardProbe() {
     for (const selector of [
       ".tool-asktool-question-number",
       ".tool-asktool-question-copy",
-      ".tool-asktool-answer-label",
-      ".tool-asktool-answer-value",
+      ".asktool-history-option-label",
     ]) {
       const size = getComputedStyle(historyElement(selector)).fontSize;
       assert(
@@ -904,9 +907,11 @@ export async function asktoolCardProbe() {
     );
     assert(
       historyHost!.querySelectorAll(".tool-asktool-entry").length === 1 &&
-        historyAnswers().join("|") === "Desktop" &&
+        historyAnswers().length === 0 &&
+        !historyHost!.querySelector(".tool-asktool-answer") &&
+        historyOptions()[1]!.selected &&
         historyProgress() === "Question 1 of 3",
-      "re-expanding returns to the first persisted question and answer",
+      "re-expanding returns to the first persisted question and selection",
     );
 
     // The same persisted result in a zh-CN session under a namespaced tool
@@ -975,7 +980,9 @@ export async function asktoolCardProbe() {
     assert(
       zhFirst.entries === 1 &&
         zhFirst.question === "Which deployment target?" &&
-        zhFirst.answers.join("|") === "Desktop" &&
+        zhFirst.answers.length === 0 &&
+        !historyHost!.querySelector(".tool-asktool-answer") &&
+        zhFirst.options[1]!.selected &&
         !zhFirst.skipped,
       `the zh-CN review starts on the answered first question (${JSON.stringify(zhFirst)})`,
     );
@@ -1043,7 +1050,9 @@ export async function asktoolCardProbe() {
     );
     assert(
       historyHost!.querySelectorAll(".tool-asktool-entry").length === 1 &&
-        historyAnswers().join("|") === "Desktop" &&
+        historyAnswers().length === 0 &&
+        !historyHost!.querySelector(".tool-asktool-answer") &&
+        historyOptions()[1]!.selected &&
         !historyHost!.querySelector(".tool-asktool-skipped"),
       "the first answered question stays reachable without a hint",
     );
@@ -1053,8 +1062,10 @@ export async function asktoolCardProbe() {
       "the row without a description reaches question 2",
     );
     assert(
-      historyAnswers().join("|") === "macOS|Linux",
-      "the multi-select answer stays reachable without a hint",
+      historyAnswers().length === 0 &&
+        !historyHost!.querySelector(".tool-asktool-answer") &&
+        historyOptions().filter((option) => option.selected).length === 2,
+      "the multi-select answers stay reachable without a hint",
     );
     flushSync(() => historyNav().next.click());
     await until(
@@ -1097,11 +1108,102 @@ export async function asktoolCardProbe() {
     );
     assert(
       historyQuestion() === "Only one?" &&
-        historyAnswers().join("|") === "Yes" &&
+        historyAnswers().length === 0 &&
+        !historyHost!.querySelector(".tool-asktool-answer") &&
         historyOptions().length === 1 &&
         historyOptions()[0]!.selected &&
-        historyOptions()[0]!.mark === "✓",
-      "the single question keeps its answer and selected option",
+        historyOptions()[0]!.tint !== "rgba(0, 0, 0, 0)" &&
+        historyOptions()[0]!.rail === "0px",
+      "the single question keeps its selected option and no answer row",
+    );
+
+    // A recorded answer that matches no preset label is the user's own text.
+    // With presets offered it joins the options list as the final selected
+    // entry and the answer line above disappears, so the same long text is
+    // never shown twice in one entry. Copy keeps the recorded text verbatim.
+    await mountHistory(
+      i18n,
+      askHistoryMessage(
+        "asktool-history-custom",
+        "asktool",
+        HISTORY_DESCRIPTION,
+        [
+          {
+            question: "Which path?",
+            options: [
+              { label: "Alpha", description: "First choice" },
+              { label: "Beta", description: "Second choice" },
+            ],
+          },
+        ],
+        [["My own answer"]],
+      ),
+    );
+    flushSync(() => historyHeader().click());
+    await until(
+      () => historyHeader().getAttribute("aria-expanded") === "true",
+      "the custom-answer row expands",
+    );
+    const customEntry = historyElement(".tool-asktool-entry").textContent ?? "";
+    assert(
+      historyOptions().length === 3 &&
+        historyOptions().map((option) => option.selected).join(",") ===
+          "false,false,true" &&
+        historyOptions()[2]!.text.includes("My own answer") &&
+        historyOptions()[2]!.tint !== "rgba(0, 0, 0, 0)" &&
+        historyOptions()[0]!.tint === "rgba(0, 0, 0, 0)" &&
+        historyOptions()[1]!.tint === "rgba(0, 0, 0, 0)" &&
+        historyOptions()[2]!.rail === "0px" &&
+        !historyHost!.querySelector(".tool-asktool-answer") &&
+        customEntry.split("My own answer").length - 1 === 1,
+      "a custom answer joins the options list as the final selected entry",
+    );
+    const copiesBefore = copiedText.length;
+    flushSync(() => historyElement<HTMLButtonElement>(".tool-row-copy").click());
+    await until(
+      () => copiedText.length > copiesBefore,
+      "the custom-answer copy control runs",
+    );
+    assert(
+      (copiedText[copiedText.length - 1] ?? "").includes("My own answer"),
+      "copy keeps the recorded custom answer verbatim",
+    );
+
+    // Mixed multi-select: the chosen preset and the custom text both carry
+    // the selected tint, and neither other preset is marked.
+    await mountHistory(
+      i18n,
+      askHistoryMessage(
+        "asktool-history-mixed",
+        "asktool",
+        HISTORY_DESCRIPTION,
+        [
+          {
+            question: "Which platforms?",
+            options: ["macOS", "Windows", "Linux"],
+            multiSelect: true,
+          },
+        ],
+        [["macOS", "My pick"]],
+      ),
+    );
+    flushSync(() => historyHeader().click());
+    await until(
+      () => historyHeader().getAttribute("aria-expanded") === "true",
+      "the mixed-answer row expands",
+    );
+    assert(
+      historyOptions().length === 4 &&
+        historyOptions().map((option) => option.selected).join(",") ===
+          "true,false,false,true" &&
+        historyOptions()[3]!.text.includes("My pick") &&
+        historyOptions()[0]!.tint !== "rgba(0, 0, 0, 0)" &&
+        historyOptions()[3]!.tint !== "rgba(0, 0, 0, 0)" &&
+        historyOptions()[1]!.tint === "rgba(0, 0, 0, 0)" &&
+        historyOptions()[2]!.tint === "rgba(0, 0, 0, 0)" &&
+        historyOptions()[0]!.rail === "0px" &&
+        historyAnswers().length === 0,
+      "a mixed answer marks the preset and the custom entry selected",
     );
 
     const navigationEvidence = [
@@ -1130,7 +1232,7 @@ export async function asktoolCardProbe() {
       ok: true,
       resolutions: resolutions.length,
       history: {
-        collapsedAndExpandedRows: 4,
+        collapsedAndExpandedRows: 6,
         locales: ["en", "zh-CN"],
         questions: 3,
         answers: 2,

@@ -114,9 +114,11 @@ the generic tool-block fallback.
 
 The current question keeps its number, rendered Markdown, recorded answer or
 `Skipped`, and every original option in source order. String and object options
-use the pending card's label and description treatment; answers mark matching
-options with a visible `✓`, while a custom answer that is not one of the options
-appears only in the answer line. Options are static list items, never buttons or
+use the pending card's label and description treatment. When options are
+present there is no answer row: matching options and any custom answer
+(appended as the final entry) carry the selected-row tint and primary
+label (no checkmark, no start rail), and a skip still shows its hint. A
+question without presets has no list, so its answer line is the only record.
 inputs, and offer no way to re-answer. Replacing the recorded call resets the
 review to question one, and collapsing or expanding a row does not carry a
 question position into another row. The row's copy action still copies every

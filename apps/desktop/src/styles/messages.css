@@ -3312,6 +3312,14 @@
   scrollbar-gutter: stable;
 }
 
+/* A history that remembers its options needs the question and every
+   remembered choice readable at once; the shared 260px cap cut the last
+   options in half at narrow widths. Raised only for asktool history
+   blocks that actually carry options — every other tool block keeps 260px. */
+.tool-asktool-results:has(.asktool-history-options) {
+  max-height: 420px;
+}
+
 .tool-asktool-entry + .tool-asktool-entry {
   border-top: 1px solid var(--ds-border-subtle);
   padding-top: 10px;
@@ -3420,48 +3428,66 @@
 /* Remembered choices from an answered card. These are inert history, not the
    interactive `.asktool-option` buttons used while the question is pending. */
 .tool-asktool-options {
-  margin: 6px 0 0;
+  margin: 8px 0 0;
 }
 
 .asktool-history-options {
   display: grid;
-  gap: 3px;
+  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
+/* A restrained read-only list inside the results tile, not a nested card:
+   no full border, no button padding, no hover or press affordance. A
+   selected row reads like the pending card's selected option — a light
+   accent tint over the tile with a primary label — so the choice is legible
+   at a glance without pretending the row can be clicked again. */
 .asktool-history-option {
-  display: flex;
+  display: block;
   min-width: 0;
-  gap: 6px;
-  color: var(--ds-text-muted);
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  color: var(--ds-text-secondary);
+  cursor: default;
   line-height: var(--leading-normal);
   overflow-wrap: anywhere;
 }
 
 .asktool-history-option.is-selected {
+  background: color-mix(in oklab, var(--ds-accent) 12%, var(--ds-tile));
   color: var(--ds-text-primary);
-}
-
-.asktool-history-option-mark {
-  flex: none;
-  width: 14px;
-  color: var(--ds-accent);
-  text-align: center;
 }
 
 .asktool-history-option-copy {
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.asktool-history-option-label {
+  display: block;
+  min-width: 0;
+  color: var(--ds-text-secondary);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--leading-snug);
+  overflow-wrap: anywhere;
+}
+
+.asktool-history-option.is-selected .asktool-history-option-label {
+  color: var(--ds-text-primary);
 }
 
 .asktool-history-option .muted {
+  display: block;
+  min-width: 0;
   color: var(--ds-text-muted);
   font-size: var(--text-xs);
   line-height: var(--leading-snug);
+  overflow-wrap: anywhere;
 }
 
 /* Scalar payload entries (plugin tools, argument previews). Bounded like every

@@ -101,9 +101,11 @@ test("completed asktool transcript rows show a readable Q&A summary", async (t) 
   assert.doesNotMatch(details, /Which platforms should be supported\?/);
   assert.doesNotMatch(details, /Should beta updates be enabled\?/);
   assert.match(details, /Question 1 of 3/);
-  assert.equal((details.match(/class="tool-asktool-answer-value"/g) ?? []).length, 1);
-  assert.match(details, /Answer/);
-  assert.match(details, /Desktop/);
+  // A question rendered from its options states the choice in the list
+  // itself: no separate left/right answer row repeats it.
+  assert.equal((details.match(/class="tool-asktool-answer-value"/g) ?? []).length, 0);
+  assert.doesNotMatch(details, /class="tool-asktool-answer"/);
+  assert.equal((details.match(/Desktop/g) ?? []).length, 1);
   assert.doesNotMatch(details, /Skipped/);
   assert.match(details, /asktool-history-nav/);
   assert.match(details, /class="asktool-history-nav-prev[^"]*"[^>]*disabled=""/);
@@ -114,7 +116,7 @@ test("completed asktool transcript rows show a readable Q&A summary", async (t) 
 
   // The current question keeps every original choice, not just the answer
   // text. Rich labels and descriptions stay static, and only the chosen row
-  // carries the check mark. Later questions are covered in the E2E click path.
+  // carries the selected tint. Later questions are covered in the E2E path.
   const lists = [
     ...details.matchAll(/<ul class="asktool-history-options">([\s\S]*?)<\/ul>/g),
   ].map((match) => match[1]);
@@ -128,11 +130,9 @@ test("completed asktool transcript rows show a readable Q&A summary", async (t) 
   assert.match(deployment[0].text, /Runs in a browser/);
   assert.match(deployment[1].text, /Desktop/);
   assert.match(deployment[1].text, /Installed on your computer/);
-  assert.equal(
-    (details.match(/class="asktool-history-option-mark" aria-hidden="true"/g) ?? []).length,
-    2,
-  );
-  assert.equal((details.match(/✓<\/span>/g) ?? []).length, 1);
+  // Selection reads from the accent tint and the primary label colour
+  // only: no left rail, no check-mark element and no checkbox column.
+  assert.doesNotMatch(details, /asktool-history-option-mark|✓/);
   for (const list of lists) {
     assert.doesNotMatch(list, /<button|role="radio"|role="checkbox"|class="asktool-option"/);
   }
@@ -210,9 +210,10 @@ test("answered asktool history tolerates custom answers and missing options", as
   const { buildToolPresentation } = await ssr.load("/src/lib/tool-presentation.ts");
   const { ToolDetailBlocks } = await ssr.load("/src/components/ToolDetails.tsx");
 
-  // A custom answer is not one of the choices: show the choices unselected
-  // and leave the answer text to the existing answer row. Malformed options
-  // from a truncated preview are dropped instead of rendering as empty rows.
+  // A custom answer matches no preset: it joins the options list as the
+  // final entry, selected like a chosen preset, and the answer line is
+  // omitted so the text appears exactly once. Malformed options from a
+  // truncated preview are dropped instead of rendering as empty rows.
   const custom = buildToolPresentation({
     ...message,
     toolResult: {
@@ -239,13 +240,46 @@ test("answered asktool history tolerates custom answers and missing options", as
   ]);
   const customHtml = ssr.render(createElement(ToolDetailBlocks, { blocks: custom }));
   const customList = customHtml.match(/<ul class="asktool-history-options">([\s\S]*?)<\/ul>/)[1];
+  const customRows = historyOptionRows(customList);
   assert.deepEqual(
-    historyOptionRows(customList).map(({ selected }) => selected),
-    [false, false],
+    customRows.map(({ selected }) => selected),
+    [false, false, true],
   );
+  assert.match(customRows[2].text, /My own answer/);
   assert.match(customList, /First choice/);
-  assert.doesNotMatch(customHtml, /✓|is-selected/);
-  assert.match(customHtml, /My own answer/);
+  assert.doesNotMatch(customHtml, /✓|asktool-history-option-mark/);
+  assert.equal((customHtml.match(/tool-asktool-answer-value/g) ?? []).length, 0);
+  assert.equal((customHtml.match(/My own answer/g) ?? []).length, 1);
+
+  // Mixed multi-select: the chosen preset and the custom entry both carry
+  // the selected tint, every other preset stays unselected, and the answer
+  // line is still omitted rather than repeating half of it.
+  const mixed = buildToolPresentation({
+    ...message,
+    toolResult: {
+      content: [{ type: "text", text: "Pick many：macOS、My pick" }],
+      details: {
+        questions: [
+          {
+            question: "Pick many",
+            options: ["macOS", "Windows", "Linux"],
+            multiSelect: true,
+          },
+        ],
+        answers: [["macOS", "My pick"]],
+      },
+    },
+  });
+  const mixedHtml = ssr.render(createElement(ToolDetailBlocks, { blocks: mixed }));
+  const mixedList = mixedHtml.match(/<ul class="asktool-history-options">([\s\S]*?)<\/ul>/)[1];
+  const mixedRows = historyOptionRows(mixedList);
+  assert.deepEqual(
+    mixedRows.map(({ selected }) => selected),
+    [true, false, false, true],
+  );
+  assert.match(mixedRows[3].text, /My pick/);
+  assert.equal((mixedHtml.match(/tool-asktool-answer-value/g) ?? []).length, 0);
+  assert.equal((mixedHtml.match(/My pick/g) ?? []).length, 1);
 
   // Sessions recorded before options existed still get their Q&A summary and
   // no empty options list.
