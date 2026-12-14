@@ -2,11 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   DELEGATION_TOOL_NAMES,
-  normalizeTaskFlowReasoningReplay,
   PRESERVED_PAIR_TOOL_NAMES,
   projectTaskFlow,
   TASK_FLOW_IMAGE_OMISSION_MARKER,
-  TASK_FLOW_REASONING_STANDIN,
 } from "./task-flow-projection.js";
 
 const usage = {
@@ -577,73 +575,5 @@ describe("projectTaskFlow", () => {
       "TaskStop",
     ]);
     expect(PRESERVED_PAIR_TOOL_NAMES).toEqual(["Skill", "asktool"]);
-  });
-});
-
-describe("normalizeTaskFlowReasoningReplay", () => {
-  const projected = [
-    user("hello"),
-    assistant([{ type: "text", text: "hi there" }]),
-    user("again"),
-    assistant([{ type: "text", text: "still here" }]),
-  ];
-
-  it("adds one non-substantive thinking block per assistant for strict relays", () => {
-    const identity = {
-      api: "openai-completions" as const,
-      provider: "deepseek",
-      model: "deepseek-chat",
-      requiresCompletionsReasoningReplay: true,
-    };
-
-    const messages = normalizeTaskFlowReasoningReplay(projected, identity);
-
-    for (const message of messages) {
-      if (message.role !== "assistant") continue;
-      const assistantMessage = message as {
-        api?: string;
-        provider?: string;
-        model?: string;
-        content: Array<Record<string, unknown>>;
-      };
-      expect(assistantMessage.api).toBe("openai-completions");
-      expect(assistantMessage.provider).toBe("deepseek");
-      expect(assistantMessage.model).toBe("deepseek-chat");
-      expect(assistantMessage.content[0]).toEqual({
-        type: "thinking",
-        thinking: TASK_FLOW_REASONING_STANDIN,
-        thinkingSignature: "reasoning_content",
-      });
-      const thinking = assistantMessage.content
-        .filter((block) => block.type === "thinking")
-        .map((block) => String(block.thinking));
-      expect(thinking).toEqual([TASK_FLOW_REASONING_STANDIN]);
-      expect(text(message)).toContain(
-        message === messages[1] ? "hi there" : "still here",
-      );
-    }
-    // Roles are untouched: no assistant text becomes a user turn.
-    expect(messages.map((message) => message.role)).toEqual([
-      "user",
-      "assistant",
-      "user",
-      "assistant",
-    ]);
-    expect(messages.some((message) => text(message) === TASK_FLOW_REASONING_STANDIN)).toBe(false);
-  });
-
-  it("leaves non-strict identities without thinking blocks", () => {
-    const messages = normalizeTaskFlowReasoningReplay(projected, {
-      api: "anthropic-messages",
-      provider: "anthropic",
-      model: "claude",
-    });
-
-    expect(messages.map((message) => kinds(message))).toEqual([
-      ["text"],
-      ["text"],
-      ["text"],
-      ["text"],
-    ]);
   });
 });

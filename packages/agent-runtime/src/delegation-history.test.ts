@@ -1161,15 +1161,14 @@ describe("delegated rows reach the provider view", () => {
       { type: "text", text: "the answer" },
     ]);
     expect(answer.stopReason).toBe("stop");
-    // A delegate replays under its own bound model, not the account row id and
-    // not whatever source the row recorded: that binding is this reader's, not
-    // the shared leaf shape's.
+    // This row recorded no source identity, so it replays under the bound
+    // model; a row that recorded an account keeps that account's identity.
     const bound = buildProviderModel(provider());
     expect(answer.provider).toBe(bound.provider);
     expect(answer.model).toBe(bound.id);
   });
 
-  it("signs restored reasoning only when the binding replays it", () => {
+  it("never synthesizes a signature for restored reasoning", () => {
     const answer = delegateView([reasoningRow()], deepSeekProvider())[0] as {
       content: unknown[];
     };
@@ -1177,8 +1176,6 @@ describe("delegated rows reach the provider view", () => {
       {
         type: "thinking",
         thinking: "weighing the question",
-        // A Completions DeepSeek replay reads reasoning from this marker (#296).
-        thinkingSignature: "reasoning_content",
       },
       { type: "text", text: "the answer" },
     ]);

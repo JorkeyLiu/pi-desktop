@@ -309,6 +309,12 @@ pub struct UiMessage {
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Verbatim provider reasoning signature carried by the thinking block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_signature: Option<String>,
+    /// Whether the provider marked the reasoning block as redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_redacted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -602,8 +608,22 @@ pub(crate) fn ui_to_record(message: &UiMessage) -> (MessageRecord, Option<String
     };
 
     let mut blocks = Vec::with_capacity(2 + message.attachments.as_ref().map_or(0, Vec::len));
-    if let Some(thinking) = &message.thinking {
-        blocks.push(json!({ "type": "thinking", "text": thinking }));
+    if message.thinking.is_some()
+        || message.thinking_signature.is_some()
+        || message.thinking_redacted.is_some()
+    {
+        let mut block = serde_json::Map::new();
+        block.insert("type".into(), json!("thinking"));
+        if let Some(thinking) = &message.thinking {
+            block.insert("text".into(), json!(thinking));
+        }
+        if let Some(signature) = &message.thinking_signature {
+            block.insert("thinkingSignature".into(), json!(signature));
+        }
+        if let Some(redacted) = message.thinking_redacted {
+            block.insert("redacted".into(), json!(redacted));
+        }
+        blocks.push(Value::Object(block));
     }
     if let Some(hosted_search) = &message.hosted_search {
         let mut block = serde_json::Map::new();
@@ -786,6 +806,22 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
         })
         .collect::<Vec<_>>();
     let thinking = (!thinking.is_empty()).then(|| thinking.concat());
+    let mut thinking_signature: Option<String> = None;
+    let mut thinking_redacted: Option<bool> = None;
+    for block in blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+    {
+        if thinking_signature.is_none() {
+            thinking_signature = block
+                .get("thinkingSignature")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        if thinking_redacted.is_none() {
+            thinking_redacted = block.get("redacted").and_then(Value::as_bool);
+        }
+    }
     let hosted_search = blocks
         .iter()
         .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("hostedSearch"))
@@ -848,6 +884,8 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             steering,
             created_at: record.created_at,
             thinking,
+            thinking_signature,
+            thinking_redacted,
             status,
             model_id,
             provider_id,
@@ -905,6 +943,8 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             steering,
             created_at: record.created_at,
             thinking,
+            thinking_signature,
+            thinking_redacted,
             status,
             model_id,
             provider_id,
@@ -5589,6 +5629,8 @@ mod tests {
             steering: None,
             created_at: ts.into(),
             thinking: None,
+            thinking_signature: None,
+            thinking_redacted: None,
             status: None,
             model_id: None,
             provider_id: None,
@@ -7541,6 +7583,8 @@ mod tests {
             steering: None,
             created_at: "2025-05-01T00:00:02Z".into(),
             thinking: None,
+            thinking_signature: None,
+            thinking_redacted: None,
             status: Some("complete".into()),
             model_id: None,
             provider_id: None,
@@ -8385,6 +8429,8 @@ mod tests {
             steering: None,
             created_at: "2025-05-01T00:00:01Z".into(),
             thinking: Some("first plan\nsecond plan".into()),
+            thinking_signature: None,
+            thinking_redacted: None,
             status: Some("complete".into()),
             model_id: Some("model-1".into()),
             provider_id: Some("provider-1".into()),
@@ -8645,6 +8691,8 @@ mod tests {
             steering: None,
             created_at: "2025-05-01T00:00:01Z".into(),
             thinking: None,
+            thinking_signature: None,
+            thinking_redacted: None,
             status: Some("complete".into()),
             model_id: Some("model-1".into()),
             provider_id: Some("provider-1".into()),
@@ -11398,5 +11446,49 @@ mod tests {
         assert_eq!(preview["status"], json!("modified"));
         assert!(preview.get("additions").is_none());
         assert!(preview.get("deletions").is_none());
+    }
+
+    #[test]
+    fn thinking_signature_roundtrips_and_legacy_json_has_none() {
+        let signature = r#"[{"type":"reasoning.text","text":"trace","signature":"upstream-sig"}]"#;
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let mut assistant = user_msg("replay-1", "answer", "2026-01-01T00:00:00Z");
+        assistant.role = "assistant".into();
+        assistant.thinking = Some("trace".into());
+        assistant.thinking_signature = Some(signature.into());
+        assistant.thinking_redacted = Some(false);
+        append_message(&db, &session.id, &assistant, None).unwrap();
+
+        let records = transcripts::read_transcript(db.data_dir(), &session.id).unwrap();
+        assert_eq!(
+            records[0].blocks[0],
+            json!({
+                "type": "thinking",
+                "text": "trace",
+                "thinkingSignature": signature,
+                "redacted": false,
+            })
+        );
+        let detail = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(
+            detail.messages[0].thinking_signature.as_deref(),
+            Some(signature)
+        );
+        assert_eq!(detail.messages[0].thinking_redacted, Some(false));
+
+        let legacy = json!({
+            "id": "legacy-1",
+            "role": "assistant",
+            "content": "answer",
+            "createdAt": "2025-01-01T00:00:00Z",
+            "thinking": "old trace",
+        });
+        let parsed: UiMessage = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.thinking.as_deref(), Some("old trace"));
+        assert_eq!(parsed.thinking_signature, None);
+        assert_eq!(parsed.thinking_redacted, None);
+        let rewritten = serde_json::to_value(&parsed).unwrap();
+        assert!(rewritten.get("thinkingSignature").is_none());
     }
 }

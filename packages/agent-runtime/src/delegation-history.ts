@@ -20,7 +20,8 @@
  * and text blocks, how an orphan tool row gets a carrier, how a persisted result
  * becomes a pi-ai tool result. What stays here is this reader's own policy:
  * admission (failed rows stay transcript-only, an aborted row is kept), the
- * delegate's bound provider identity, emission order, image hydration from
+ * per-row provider identity each row recorded (the resume model only fills
+ * rows with no recorded source), emission order, image hydration from
  * `delegateUserContent`, and the budget and checkpoint arithmetic. The session
  * transcript additionally replays hosted-search parts, which a delegate never
  * carries.
@@ -56,7 +57,6 @@ import {
 import {
   assistantRowMessage,
   carryToolCall,
-  replaysDeepSeekReasoning,
   syntheticToolCarrier,
   toolResultFromUi,
   type AssistantTransportIdentity,
@@ -531,17 +531,28 @@ export function chainRowsToMessages(
   model: Model<Api>,
 ): Message[] {
   const api = apiBindingForProviderModel(provider).api;
-  // Assistant transport identity is `model.provider` / `model.id` — the values
-  // live requests use — not the account row id: a vendorKey-bound model has
-  // `model.provider !== provider.id`, and tagging history with the account id
-  // makes pi-ai treat the delegate's own reasoning as foreign on Task(resume).
-  const identity: AssistantTransportIdentity = {
+  // Each history row replays under the identity it recorded, not the resume
+  // model's: `providerId` is the account row that produced the turn, so a
+  // resume bound to a different account (same model id is enough to match a
+  // resume binding) must see that row as foreign and drop its thinking whole
+  // in the request projection, signature included. Only a row from this
+  // resume account — or a legacy row with no recorded source — is translated
+  // to the bound model's transport identity (`model.provider` / `model.id`),
+  // which is what live requests use. The row records no wire api, so the
+  // api is the resume binding's, as in the session frame.
+  const resumeIdentity: AssistantTransportIdentity = {
     api,
     provider: model.provider,
     model: model.id,
   };
-  const deepSeekCompletionsReplay = replaysDeepSeekReasoning(api, model);
-
+  const identityForRow = (row: UiMessage): AssistantTransportIdentity => ({
+    api,
+    provider:
+      !row.providerId || row.providerId === provider.id
+        ? model.provider
+        : row.providerId,
+    model: row.modelId || model.id,
+  });
   const messages: Message[] = [];
   let toolCarrier: AssistantMessage | undefined;
 
@@ -558,15 +569,13 @@ export function chainRowsToMessages(
       // Failed provider responses stay transcript-only: replaying one would
       // hand the model a stopReason the provider never agreed to.
       if (row.status === "error" || row.isError || row.error) continue;
-      const assistant = assistantRowMessage(row, identity, timestamp, {
-        deepSeekCompletionsReplay,
-      });
+      const assistant = assistantRowMessage(row, identityForRow(row), timestamp);
       messages.push(assistant);
       toolCarrier = assistant;
     } else if (row.role === "tool") {
       if (!row.toolCallId || !row.toolName) continue;
       if (!toolCarrier) {
-        toolCarrier = syntheticToolCarrier(identity, timestamp);
+        toolCarrier = syntheticToolCarrier(resumeIdentity, timestamp);
         messages.push(toolCarrier);
       }
       carryToolCall(toolCarrier, row);

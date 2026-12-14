@@ -42,6 +42,8 @@ fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
         steering: None,
         created_at: ts.into(),
         thinking: None,
+        thinking_signature: None,
+        thinking_redacted: None,
         status: None,
         model_id: None,
         provider_id: None,

@@ -45,9 +45,7 @@ import {
   projectMessageFlow,
 } from "./message-flow-projection.js";
 import type { CompactionPreparation } from "./pi-runtime-types.js";
-import type { ReasoningReplayIdentity } from "./reasoning-replay.js";
 import {
-  normalizeTaskFlowReasoningReplay,
   projectTaskFlow,
   TASK_FLOW_SUMMARY_MARKER,
 } from "./task-flow-projection.js";
@@ -158,7 +156,6 @@ export type ContextCheckpointHost = {
   /** Budget the candidate checkpoint would install. */
   candidateBudget: (checkpoint: ContextCompactionRecord) => ContextBudget;
   isCompactionEnabled: () => boolean;
-  reasoningIdentity: () => ReasoningReplayIdentity;
   /** Provider-safe duplicate-tool-call removal for replayed raw messages. */
   normalizeToolCalls: (messages: AgentMessage[]) => AgentMessage[];
   createCheckpoint: (input: {
@@ -479,10 +476,6 @@ export class ContextCheckpointLifecycle {
           : "The transcript has no task flow to rebuild from",
       );
     }
-    const projection = normalizeTaskFlowReasoningReplay(
-      messages,
-      this.host.reasoningIdentity(),
-    );
     const throughId = this.host.throughEntryId();
     if (!throughId) {
       return this.finishFailure(
@@ -498,7 +491,7 @@ export class ContextCheckpointLifecycle {
     // that names the mode and tells the model what those records are.
     const retainedTail = [
       ...this.baselineMessages(baseline),
-      ...projection,
+      ...messages,
       boundaryNoticeMessage(boundaryNoticeFor(mode), Date.now()),
     ];
     const checkpoint = this.host.createCheckpoint({

@@ -22,7 +22,6 @@ import { estimateContextTokens } from "./pi-runtime-estimates.js";
 import {
   TASK_FLOW_IMAGE_OMISSION_MARKER,
   TASK_FLOW_RETAINED_TAIL_SHAPE,
-  TASK_FLOW_REASONING_STANDIN,
   TASK_FLOW_SUMMARY_MARKER,
 } from "./task-flow-projection.js";
 import { TASK_FLOW_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
@@ -476,13 +475,6 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       },
     ];
     const runtime = createRuntime({ host, history: pairHistory });
-    vi.spyOn(runtime as any, "reasoningReplayIdentity").mockReturnValue({
-      api: "openai-completions",
-      provider: "local",
-      model: "local-model",
-      requiresCompletionsReasoningReplay: true,
-    });
-
     expect(await runtime.rebuildContext()).toBe(true);
 
     const messages = (runtime as any).liveSessionContext()
@@ -502,15 +494,19 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       "call-skill",
     );
     expect(noticeIndexes(messages)[0]!).toBeGreaterThan(callIndex + 1);
-    // Strict reasoning relays keep their fixed stand-in on every assistant; the
-    // notice adds no fabricated assistant reasoning of its own.
+    // A rebuild never fabricates reasoning: no thinking block is added to its
+    // assistants, and the notice adds none of its own.
     const assistants = messages.filter((message) => message.role === "assistant");
     expect(assistants.length).toBeGreaterThan(0);
     for (const assistant of assistants) {
-      expect((assistant.content as unknown[])[0]).toMatchObject({
-        type: "thinking",
-        thinking: TASK_FLOW_REASONING_STANDIN,
-      });
+      expect(
+        (assistant.content as unknown[]).some(
+          (block) =>
+            Boolean(block) &&
+            typeof block === "object" &&
+            (block as { type?: unknown }).type === "thinking",
+        ),
+      ).toBe(false);
     }
 
     // The tail itself is provider-valid: nothing the notice added is dropped.

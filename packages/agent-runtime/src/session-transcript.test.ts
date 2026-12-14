@@ -347,13 +347,17 @@ describe("restored rows reach the provider view", () => {
     }
   });
 
-  it("signs restored reasoning only when the binding replays it", async () => {
+  it("restores a stored signature without synthesizing one", async () => {
+    const signature = JSON.stringify([
+      { type: "reasoning.text", text: "weighing", signature: "upstream-sig" },
+    ]);
     const history: UiMessage[] = [
       {
         id: "a1",
         role: "assistant",
         content: "the answer",
         thinking: "weighing the question",
+        thinkingSignature: signature,
         createdAt: "2026-07-28T00:00:01Z",
         status: "complete",
       },
@@ -365,8 +369,7 @@ describe("restored rows reach the provider view", () => {
         {
           type: "thinking",
           thinking: "weighing the question",
-          // A Completions DeepSeek replay reads reasoning from this marker (#296).
-          thinkingSignature: "reasoning_content",
+          thinkingSignature: signature,
         },
         { type: "text", text: "the answer" },
       ]);

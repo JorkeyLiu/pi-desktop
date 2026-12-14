@@ -3426,7 +3426,7 @@ describe("DesktopAgentRuntime thinking configuration", () => {
     await runtime.dispose();
   });
 
-  it("stamps reasoning_content only for DeepSeek-compatible Completions history", async () => {
+  it("does not stamp reasoning_content for DeepSeek-compatible Completions history", async () => {
     const runtime = createRuntime({
       provider: {
         ...provider,
@@ -3454,11 +3454,7 @@ describe("DesktopAgentRuntime thinking configuration", () => {
     );
 
     expect(assistant.content).toEqual([
-      {
-        type: "thinking",
-        thinking: "private plan",
-        thinkingSignature: "reasoning_content",
-      },
+      { type: "thinking", thinking: "private plan" },
       { type: "text", text: "answer" },
     ]);
 

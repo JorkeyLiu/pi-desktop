@@ -92,8 +92,91 @@ export function bashExecutionToText(message: BashExecutionMessage): string {
   return text;
 }
 
+/**
+ * Minimal non-empty assistant content for a signed reasoning-only turn.
+ * The upstream adapter otherwise drops the whole message before it can put
+ * `reasoning_details` / `reasoning_opaque` on the wire.
+ */
+export const REASONING_REPLAY_STANDIN = ".";
+
+/** The api/provider/model triple pi-ai compares for same-model replay. */
+export type RequestModelIdentity = {
+  api: string;
+  provider: string;
+  model: string;
+};
+
+function isSameRequestModel(message: Message, identity: RequestModelIdentity): boolean {
+  const row = message as { api?: unknown; provider?: unknown; model?: unknown };
+  return row.api === identity.api && row.provider === identity.provider && row.model === identity.model;
+}
+
+/**
+ * Provider-independent reasoning policy, applied immediately before the
+ * request: a thinking block is model-local, so a different model loses it
+ * whole (never as visible text). A same-model signed reasoning-only assistant
+ * keeps a minimal body so the adapter cannot discard its replay metadata.
+ * Tool-call `thoughtSignature` normalization stays with pi-ai's own
+ * `transformMessages`, where the paired result IDs are known.
+ */
+export function projectReasoningForRequest(
+  messages: readonly Message[],
+  identity: RequestModelIdentity | undefined,
+): Message[] {
+  if (!identity) return [...messages];
+  return messages.map((message) => {
+    if (message.role !== "assistant" || isSameRequestModel(message, identity)) {
+      return message;
+    }
+    const content = message.content as unknown[];
+    if (!Array.isArray(content) || !content.some((block) =>
+      Boolean(block) && typeof block === "object" &&
+      (block as { type?: unknown }).type === "thinking",
+    )) {
+      return message;
+    }
+    return {
+      ...message,
+      content: content.filter((block) =>
+        !block || typeof block !== "object" ||
+        (block as { type?: unknown }).type !== "thinking",
+      ),
+    } as Message;
+  }).map((message) => {
+    if (message.role !== "assistant" || !isSameRequestModel(message, identity)) {
+      return message;
+    }
+    const content = message.content as unknown[];
+    if (!Array.isArray(content)) return message;
+    const hasVisibleText = content.some((block) =>
+      Boolean(block) && typeof block === "object" &&
+      (block as { type?: unknown; text?: unknown }).type === "text" &&
+      typeof (block as { text?: unknown }).text === "string" &&
+      ((block as { text: string }).text).trim().length > 0,
+    );
+    const hasToolCall = content.some((block) =>
+      Boolean(block) && typeof block === "object" &&
+      (block as { type?: unknown }).type === "toolCall",
+    );
+    const hasSignedThinking = content.some((block) =>
+      Boolean(block) && typeof block === "object" &&
+      (block as { type?: unknown }).type === "thinking" &&
+      typeof (block as { thinkingSignature?: unknown }).thinkingSignature === "string" &&
+      ((block as { thinkingSignature: string }).thinkingSignature).length > 0,
+    );
+    if (hasVisibleText || hasToolCall || !hasSignedThinking) return message;
+    return {
+      ...message,
+      content: [...content, { type: "text", text: REASONING_REPLAY_STANDIN }],
+    } as Message;
+  });
+}
+
 /** Convert desktop-only transcript rows into provider messages. */
-export function convertToLlm(messages: AgentMessage[]): Message[] {
+export function convertToLlm(
+  messages: AgentMessage[],
+  identity?: RequestModelIdentity,
+): Message[] {
   const converted: Message[] = [];
   for (const message of messages) {
     const runtimeMessage = message as RuntimeMessage;
@@ -145,7 +228,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
         break;
     }
   }
-  return converted;
+  return projectReasoningForRequest(converted, identity);
 }
 
 function asProviderMessage(message: unknown): Message {

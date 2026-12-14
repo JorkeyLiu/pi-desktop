@@ -106,11 +106,11 @@ describe("published Flash transcript compatibility", () => {
 
 describe("Flash reasoning after Desktop session restoration", () => {
   it.each([
-    { providerId: "flash-fixture", modelId: "deepseek-flash", sameModel: true },
-    { providerId: undefined, modelId: undefined, sameModel: true },
-    { providerId: "another-account", modelId: "deepseek-flash", sameModel: false },
-    { providerId: "flash-fixture", modelId: "another-model", sameModel: false },
-  ])("preserves source identity when restoring %j", async ({ providerId, modelId, sameModel }) => {
+    { providerId: "flash-fixture", modelId: "deepseek-flash", signed: true },
+    { providerId: undefined, modelId: undefined, signed: true },
+    { providerId: "another-account", modelId: "deepseek-flash", signed: false },
+    { providerId: "flash-fixture", modelId: "another-model", signed: false },
+  ])("replays only a persisted signature when restoring %j", async ({ providerId, modelId, signed }) => {
     const provider = { ...flashProvider(), vendorKey: "deepseek" };
     let captured: Payload | undefined;
     const runtime = new DesktopAgentRuntime({
@@ -119,6 +119,7 @@ describe("Flash reasoning after Desktop session restoration", () => {
       history: [{
         id: "old-answer", role: "assistant", content: "answer", thinking: "private plan",
         providerId, modelId, status: "complete", createdAt: "2026-10-01T00:00:00.000Z",
+        ...(signed ? { thinkingSignature: "reasoning_content" } : {}),
       }],
       host: { call: async <T>(): Promise<T> => undefined as T }, onEvent: () => {},
     });
@@ -133,10 +134,10 @@ describe("Flash reasoning after Desktop session restoration", () => {
       await runtime.prompt("Continue", "new-user", "new-turn");
       expect(captured).toBeDefined();
       const assistant = captured!.messages.find((message) => message.role === "assistant");
-      if (sameModel) {
+      if (signed) {
         expect(assistant).toMatchObject({ content: "answer", reasoning_content: "private plan" });
       } else {
-        expect(assistant?.content).toContain("private plan");
+        expect(assistant?.content).toBe("answer");
         expect(assistant).not.toMatchObject({ reasoning_content: "private plan" });
       }
     } finally { await runtime.dispose(); }

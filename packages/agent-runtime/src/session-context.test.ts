@@ -119,7 +119,14 @@ describe("buildSessionContext", () => {
     const keptUser = user("u2", "keep me", 3).message;
     const entry = compaction("c1", 2, [keptUser]);
     entry.details = {
-      retainedReasoning: [{ thinking: "prior plan", text: "prior answer" }],
+      retainedReasoning: [{
+        thinking: "prior plan",
+        text: "prior answer",
+        thinkingSignature: "reasoning_content",
+        api: "openai-completions",
+        provider: "local",
+        model: "local",
+      }],
     };
     const messages = buildSessionContext([
       user("u0", "old", 0),
@@ -138,27 +145,27 @@ describe("buildSessionContext", () => {
     expect(JSON.stringify(messages)).not.toContain("old answer");
   });
 
-  it("does not replay DeepSeek reasoning into a different provider", () => {
+  it("does not replay unsigned retained reasoning", () => {
     const keptUser = user("u2", "keep me", 3).message;
     const entry = compaction("c1", 2, [keptUser]);
     entry.details = {
-      retainedReasoning: [{ thinking: "prior DeepSeek plan", text: "answer" }],
+      retainedReasoning: [{
+        thinking: "prior unsigned plan",
+        text: "answer",
+        api: "openai-completions",
+        provider: "local",
+        model: "local",
+      }],
     };
     const messages = buildSessionContext(
       [entry, user("u3", "next", 4)],
-      {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        model: "claude-opus-4-6",
-        requiresCompletionsReasoningReplay: false,
-      },
     ).messages;
     expect(messages.map((message) => message.role)).toEqual([
       "compactionSummary",
       "user",
       "user",
     ]);
-    expect(JSON.stringify(messages)).not.toContain("prior DeepSeek plan");
+    expect(JSON.stringify(messages)).not.toContain("prior unsigned plan");
   });
 
 });

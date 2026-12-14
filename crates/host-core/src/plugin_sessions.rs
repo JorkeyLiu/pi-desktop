@@ -238,6 +238,8 @@ fn parse_message(
         steering: None,
         created_at,
         thinking: None,
+        thinking_signature: None,
+        thinking_redacted: None,
         status: None,
         model_id,
         provider_id,
