@@ -67,8 +67,8 @@ describe("TodoWrite Agent user path", () => {
     // the host committed — normalized, not the argument that was sent — has to
     // survive the runtime's own result mapping intact.
     const committed = [
-      { content: "x".repeat(500), status: "in_progress", priority: "high" },
-      { content: "Second active item", status: "pending", priority: "medium" },
+      { content: "x".repeat(500), status: "in_progress" },
+      { content: "Second active item", status: "pending" },
     ];
     const content = {
       text: "Checklist updated: 0/2 completed; current: xxx",
@@ -142,7 +142,7 @@ describe("TodoWrite Agent user path", () => {
       requests.push({ ...context, messages: [...context.messages] });
       round += 1;
       const toolCall: ToolCall | undefined = round === 1
-        ? { type: "toolCall" as const, id: "write-todos-bad", name: "TodoWrite", arguments: { todos: [{ content: "Write the migration", status: "in_progress" }, { content: "Verify the checklist", status: "pending", priority: "completed" }] } }
+        ? { type: "toolCall" as const, id: "write-todos-bad", name: "TodoWrite", arguments: { todos: [{ content: "Write the migration", status: "in_progress" }, { content: "Verify the checklist", status: "bogus" }] } }
         : undefined;
       const message: AssistantMessage = {
         role: "assistant", api: "openai-completions", provider: "local", model: "local-model",
@@ -168,7 +168,7 @@ describe("TodoWrite Agent user path", () => {
       expect(replay).toMatchObject({ isError: true });
       const blocks = (replay as { content: Array<{ text?: string }> }).content;
       const replayText = blocks.map((block) => block.text ?? "").join("\n");
-      expect(replayText).toContain('todos.1.priority: expected "high"');
+      expect(replayText).toContain('todos.1.status: expected "pending"');
       expect(replayText).not.toContain("must be equal to constant");
       expect(hostCall).not.toHaveBeenCalledWith("tools.execute", expect.anything());
     } finally {

@@ -401,7 +401,7 @@ mod tests {
                     &turn_id,
                     json!({"todos": [
                         {"content": "done", "status": "completed"},
-                        {"content": "now", "status": "in_progress", "priority": "high"},
+                        {"content": "now", "status": "in_progress"},
                         {"content": "dropped", "status": "cancelled"}
                     ]}),
                 ),
@@ -422,9 +422,9 @@ mod tests {
         assert_eq!(
             result["content"]["todos"],
             json!([
-                {"content": "done", "status": "completed", "priority": "medium"},
-                {"content": "now", "status": "in_progress", "priority": "high"},
-                {"content": "dropped", "status": "cancelled", "priority": "medium"}
+                {"content": "done", "status": "completed"},
+                {"content": "now", "status": "in_progress"},
+                {"content": "dropped", "status": "cancelled"}
             ]),
             "{result}"
         );
@@ -582,8 +582,6 @@ mod tests {
         // Invalid payloads are refused before anything is read or written.
         for args in [
             json!({"todos": [{"content": "x", "status": "nope"}]}),
-            json!({"todos": [{"content": "x", "status": "pending", "priority": 1}]}),
-            json!({"todos": [{"content": "x", "status": "pending", "priority": null}]}),
             json!({"todos": [{"content": "  ", "status": "pending"}]}),
             json!({"todos": [], "sessionId": "other-session"}),
             json!({"todos": vec![json!({"content": "x", "status": "pending"});

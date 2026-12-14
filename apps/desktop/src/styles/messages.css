@@ -3768,7 +3768,7 @@
   overflow-wrap: anywhere;
 }
 
-.tool-todo-priority {
+.tool-todo-index {
   flex: none;
   border-radius: var(--radius-xs);
   background: var(--ds-tile-deep);

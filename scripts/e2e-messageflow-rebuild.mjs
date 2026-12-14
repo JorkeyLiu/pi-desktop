@@ -155,8 +155,8 @@ const fixtureRows = [
     "mf-row-todo-stale",
     "TodoWrite",
     calls.staleTodo,
-    { todos: [{ content: STALE_TODO, status: "pending", priority: "low" }] },
-    { details: { todos: [{ content: STALE_TODO, status: "pending", priority: "low" }] } },
+    { todos: [{ content: STALE_TODO, status: "pending" }] },
+    { details: { todos: [{ content: STALE_TODO, status: "pending" }] } },
   ),
   toolRow(
     "mf-row-todo-committed",
@@ -164,15 +164,15 @@ const fixtureRows = [
     calls.todo,
     {
       todos: [
-        { content: COMMITTED_TODO, status: "completed", priority: "high" },
-        { content: TODO_PENDING, status: "pending", priority: "medium" },
+        { content: COMMITTED_TODO, status: "completed" },
+        { content: TODO_PENDING, status: "pending" },
       ],
     },
     {
       details: {
         todos: [
-          { content: COMMITTED_TODO, status: "completed", priority: "high" },
-          { content: TODO_PENDING, status: "pending", priority: "medium" },
+          { content: COMMITTED_TODO, status: "completed" },
+          { content: TODO_PENDING, status: "pending" },
         ],
       },
     },

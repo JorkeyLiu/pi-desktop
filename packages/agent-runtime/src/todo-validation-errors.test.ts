@@ -20,20 +20,20 @@ function validationMessage(args: ToolCall["arguments"]): string {
 }
 
 describe("TodoWrite validation errors", () => {
-  it("collapses a literal-union priority mismatch into one concise line", () => {
+  it("collapses a literal-union status mismatch into one concise line", () => {
     const message = validationMessage({
       todos: [
         { content: "Write the migration", status: "in_progress" },
-        { content: "Verify the checklist", status: "pending", priority: "completed" },
+        { content: "Verify the checklist", status: "bogus" },
       ],
     });
 
     expect(message.startsWith('Validation failed for tool "TodoWrite":')).toBe(true);
     // pi-schema reports the first literal of the union; one concise line per path.
-    expect(message).toContain('todos.1.priority: expected "high"');
+    expect(message).toContain('todos.1.status: expected "pending"');
     expect(message).toContain("Received arguments:");
     // The redundant siblings collapse: one line for the path, no raw fragments.
-    expect(message.match(/todos\.1\.priority/g)).toHaveLength(1);
+    expect(message.match(/todos\.1\.status/g)).toHaveLength(1);
     expect(message).not.toContain("must be equal to constant");
     expect(message).not.toContain("must match a schema in anyOf");
   });
@@ -61,7 +61,7 @@ describe("TodoWrite validation errors", () => {
     const args: ToolCall["arguments"] = {
       todos: [
         { content: "Write it", status: "in_progress" },
-        { content: "Verify it", status: "pending", priority: "high" },
+        { content: "Verify it", status: "pending" },
       ],
     };
     const validated = validateToolArguments(tool, { type: "toolCall", id: "todo-test", name: "TodoWrite", arguments: args });

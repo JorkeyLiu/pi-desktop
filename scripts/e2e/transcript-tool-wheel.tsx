@@ -56,7 +56,7 @@ function prose(index: number): UiMessage {
   };
 }
 
-type Item = { content: string; status: string; priority?: string };
+type Item = { content: string; status: string };
 
 function todoCard(id: string, items: Item[]): UiMessage {
   const completed = items.filter((item) => item.status === "completed").length;
@@ -89,15 +89,14 @@ function todoCard(id: string, items: Item[]): UiMessage {
 }
 
 const SHORT_ITEMS: Item[] = [
-  { content: "Read the row", status: "completed", priority: "medium" },
-  { content: "Unify the card", status: "in_progress", priority: "high" },
-  { content: "Write the check", status: "pending", priority: "medium" },
+  { content: "Read the row", status: "completed" },
+  { content: "Unify the card", status: "in_progress" },
+  { content: "Write the check", status: "pending" },
 ];
 
 const LONG_ITEMS: Item[] = Array.from({ length: 25 }, (_, index) => ({
   content: `Checklist item ${index + 1}: keep the row readable while the list scrolls`,
   status: index < 4 ? "completed" : index === 4 ? "in_progress" : "pending",
-  priority: "medium",
 }));
 
 /** A `ToolSearch` answer: the activated tools as a labelled scalar list. */

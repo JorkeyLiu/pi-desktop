@@ -259,7 +259,7 @@ function delegationReceipt(
 
 /**
  * The committed checklist, rendered verbatim from the host's own result
- * details: item text, status, and priority are committed state the next turn
+ * details: item text and status are committed state the next turn
  * continues from, so this receipt is never shortened.
  */
 function todoReceipt(
@@ -278,10 +278,7 @@ function todoReceipt(
   for (const item of todos) {
     if (!isRecord(item) || typeof item.content !== "string") continue;
     const status = typeof item.status === "string" ? item.status : "pending";
-    const priority = typeof item.priority === "string" ? item.priority : "";
-    lines.push(
-      `- [${status}] ${item.content}${priority ? ` (priority: ${priority})` : ""}`,
-    );
+    lines.push(`- [${status}] ${item.content}`);
   }
   return { text: lines.join("\n"), counted: 1 };
 }

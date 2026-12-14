@@ -860,7 +860,7 @@ test("TodoWrite renders the checklist it wrote, not a serialized argument", () =
     toolName: "TodoWrite",
     toolArgs: {
       todos: [
-        { content: "Inspect", status: "pending", priority: "high" },
+        { content: "Inspect", status: "pending" },
         { content: "Patch", status: "in_progress" },
         { content: "Obsolete", status: "cancelled" },
         { content: "", status: "pending" },
@@ -881,11 +881,11 @@ test("TodoWrite renders the checklist it wrote, not a serialized argument", () =
   // Rows come from the call's own list, with the schema's four states; an
   // entry the schema cannot describe is left out rather than rendered blank.
   assert.deepEqual(
-    checklist.items.map((item) => [item.content, item.status, item.priority ?? null]),
+    checklist.items.map((item) => [item.content, item.status]),
     [
-      ["Inspect", "pending", "high"],
-      ["Patch", "in_progress", null],
-      ["Obsolete", "cancelled", null],
+      ["Inspect", "pending"],
+      ["Patch", "in_progress"],
+      ["Obsolete", "cancelled"],
     ],
   );
   assert.deepEqual(
@@ -1044,7 +1044,7 @@ test("a TodoWrite card reads the list the host committed, not the raw argument",
     toolStatus: "success",
     toolArgs: {
       todos: [
-        { content: "x".repeat(600), status: "in_progress", priority: "high" },
+        { content: "x".repeat(600), status: "in_progress" },
         { content: "Second active item", status: "in_progress" },
       ],
     },
@@ -1054,8 +1054,8 @@ test("a TodoWrite card reads the list the host committed, not the raw argument",
       summary: { completed: 0, total: 2, inProgress: 1, cancelled: 0 },
       warnings: ["1 item(s) were truncated to 500 characters"],
       todos: [
-        { content: "x".repeat(500), status: "in_progress", priority: "high" },
-        { content: "Second active item", status: "pending", priority: "medium" },
+        { content: "x".repeat(500), status: "in_progress" },
+        { content: "Second active item", status: "pending" },
       ],
     }),
   });

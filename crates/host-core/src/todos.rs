@@ -25,10 +25,6 @@ pub const STATUS_IN_PROGRESS: &str = "in_progress";
 pub const STATUS_COMPLETED: &str = "completed";
 pub const STATUS_CANCELLED: &str = "cancelled";
 
-pub const PRIORITY_HIGH: &str = "high";
-pub const PRIORITY_MEDIUM: &str = "medium";
-pub const PRIORITY_LOW: &str = "low";
-
 /// Keep in sync with the `session_todo` CHECK constraints in
 /// `crate::db::schema::SESSION_TODO_DDL`.
 pub const TODO_STATUSES: [&str; 4] = [
@@ -37,7 +33,6 @@ pub const TODO_STATUSES: [&str; 4] = [
     STATUS_COMPLETED,
     STATUS_CANCELLED,
 ];
-pub const TODO_PRIORITIES: [&str; 3] = [PRIORITY_HIGH, PRIORITY_MEDIUM, PRIORITY_LOW];
 
 /// The only argument `TodoWrite` accepts. The owner session and turn come
 /// from the transport, so anything else — `sessionId` included — is refused
@@ -49,7 +44,6 @@ const TODOS_ARG: &str = "todos";
 pub struct TodoItem {
     pub content: String,
     pub status: String,
-    pub priority: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -207,27 +201,10 @@ fn normalize_item(value: &Value, index: usize) -> Result<(TodoItem, bool)> {
         ));
     }
 
-    // A missing priority defaults to medium; an explicitly non-string or
-    // unknown priority is a mistake the model can fix, not something to
-    // silently repair.
-    let priority = match object.get("priority") {
-        None => PRIORITY_MEDIUM,
-        Some(Value::String(priority)) if TODO_PRIORITIES.contains(&priority.as_str()) => {
-            priority.as_str()
-        }
-        Some(_) => {
-            return Err(anyhow!(
-                "todos[{index}].priority must be one of {}",
-                TODO_PRIORITIES.join(", ")
-            ));
-        }
-    };
-
     Ok((
         TodoItem {
             content,
             status: status.to_string(),
-            priority: priority.to_string(),
         },
         truncated,
     ))
@@ -259,7 +236,7 @@ fn read_tx(tx: &Transaction<'_>, session_id: &str) -> Result<Option<TodoSnapshot
         return Ok(None);
     };
     let mut stmt = tx.prepare(
-        "SELECT content, status, priority FROM session_todo
+        "SELECT content, status FROM session_todo
           WHERE session_id = ?1 ORDER BY position ASC",
     )?;
     let todos = stmt
@@ -267,7 +244,6 @@ fn read_tx(tx: &Transaction<'_>, session_id: &str) -> Result<Option<TodoSnapshot
             Ok(TodoItem {
                 content: row.get(0)?,
                 status: row.get(1)?,
-                priority: row.get(2)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -358,16 +334,9 @@ fn replace_tx(
     for (position, item) in normalized.items.iter().enumerate() {
         tx.execute(
             "INSERT INTO session_todo
-               (session_id, position, content, status, priority, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                session_id,
-                position as i64,
-                item.content,
-                item.status,
-                item.priority,
-                now
-            ],
+               (session_id, position, content, status, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, position as i64, item.content, item.status, now],
         )?;
     }
     Ok(TodoSnapshot {
@@ -408,18 +377,16 @@ mod tests {
     }
 
     #[test]
-    fn normalization_trims_defaults_priority_and_keeps_only_one_active_item() {
+    fn normalization_trims_and_keeps_only_one_active_item() {
         let normalized = normalize_input(&json!({
             "todos": [
                 {"content": "  first  ", "status": "in_progress"},
-                {"content": "second", "status": "in_progress", "priority": "high"}
+                {"content": "second", "status": "in_progress"}
             ]
         }))
         .unwrap();
         assert_eq!(normalized.items[0].content, "first");
-        assert_eq!(normalized.items[0].priority, PRIORITY_MEDIUM);
         assert_eq!(normalized.items[1].status, STATUS_PENDING);
-        assert_eq!(normalized.items[1].priority, PRIORITY_HIGH);
         assert_eq!(normalized.warnings.len(), 1);
         assert!(normalized.warnings[0].contains("in_progress"));
     }
@@ -464,9 +431,6 @@ mod tests {
             json!({"todos": [{"content": 7, "status": "pending"}]}),
             json!({"todos": [{"content": "x"}]}),
             json!({"todos": [{"content": "x", "status": "doing"}]}),
-            json!({"todos": [{"content": "x", "status": "pending", "priority": null}]}),
-            json!({"todos": [{"content": "x", "status": "pending", "priority": 3}]}),
-            json!({"todos": [{"content": "x", "status": "pending", "priority": "urgent"}]}),
         ] {
             assert!(
                 normalize_input(&value).is_err(),
@@ -501,7 +465,7 @@ mod tests {
             json!({"todos": [
                 {"content": "one", "status": "pending"},
                 {"content": "two", "status": "in_progress"},
-                {"content": "three", "status": "cancelled", "priority": "low"}
+                {"content": "three", "status": "cancelled"}
             ]}),
         );
         assert_eq!(snapshot.revision, 1);
@@ -515,7 +479,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["one", "two", "three"]
         );
-        assert_eq!(stored.todos[2].priority, PRIORITY_LOW);
 
         let cleared = write(&db, &session_id, json!({"todos": []}));
         assert_eq!(cleared.revision, 2);
@@ -831,34 +794,27 @@ mod tests {
     fn the_database_rejects_out_of_contract_rows() {
         let db = db();
         let session_id = session(&db);
-        let insert = |content: &str, position: i64, status: &str, priority: &str| {
+        let insert = |content: &str, position: i64, status: &str| {
             db.conn()
                 .execute(
                     "INSERT INTO session_todo
-                       (session_id, position, content, status, priority, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 1)",
-                    params![session_id, position, content, status, priority],
+                       (session_id, position, content, status, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1)",
+                    params![session_id, position, content, status],
                 )
                 .map(|_| ())
         };
-        assert!(insert("ok", 0, "pending", "medium").is_ok());
-        assert!(insert("", 1, "pending", "medium").is_err());
-        assert!(insert("nul\0byte", 2, "pending", "medium").is_err());
-        assert!(insert(
-            &"x".repeat(MAX_TODO_CONTENT_CHARS + 1),
-            3,
-            "pending",
-            "medium"
-        )
-        .is_err());
-        assert!(insert("x", -1, "pending", "medium").is_err());
-        assert!(insert("x", MAX_TODOS as i64, "pending", "medium").is_err());
-        assert!(insert("x", 4, "done", "medium").is_err());
-        assert!(insert("x", 5, "pending", "urgent").is_err());
+        assert!(insert("ok", 0, "pending").is_ok());
+        assert!(insert("", 1, "pending").is_err());
+        assert!(insert("nul\0byte", 2, "pending").is_err());
+        assert!(insert(&"x".repeat(MAX_TODO_CONTENT_CHARS + 1), 3, "pending").is_err());
+        assert!(insert("x", -1, "pending").is_err());
+        assert!(insert("x", MAX_TODOS as i64, "pending").is_err());
+        assert!(insert("x", 4, "done").is_err());
         // The partial unique index keeps a single active item even for a write
         // that never went through normalization.
-        assert!(insert("active", 6, "in_progress", "medium").is_ok());
-        assert!(insert("second active", 7, "in_progress", "medium").is_err());
+        assert!(insert("active", 6, "in_progress").is_ok());
+        assert!(insert("second active", 7, "in_progress").is_err());
         let count: i64 = db
             .conn()
             .query_row("SELECT COUNT(*) FROM session_todo", [], |row| row.get(0))

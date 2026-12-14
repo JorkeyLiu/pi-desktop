@@ -15,9 +15,6 @@ export const todoWriteParameters = {
         Type.Literal("completed"),
         Type.Literal("cancelled"),
       ]),
-      priority: Type.Optional(
-        Type.Union([Type.Literal("high"), Type.Literal("medium"), Type.Literal("low")]),
-      ),
     }),
     { maxItems: 50 },
   ),

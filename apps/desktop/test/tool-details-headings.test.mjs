@@ -51,7 +51,7 @@ const todoMessage = (warnings) => ({
   toolArgs: {
     todos: [
       { content: "Read the row", status: "completed" },
-      { content: "Unify the card", status: "in_progress", priority: "high" },
+      { content: "Unify the card", status: "in_progress" },
     ],
   },
   toolResult: {

@@ -388,7 +388,7 @@ ids 和非负 `tokensBefore`；它不会插入 message/search 行
   `{ sessionId, todos, revision, updatedAt }`。未知或软删除会话返回 `NOT_FOUND`；
   原生 Pi 会话和空 id 返回 `INVALID_ARGUMENT`。
 - `tools.execute` 的 `toolName: "TodoWrite"` 只接受 `{ todos }`，并替换整个有序清单。
-  主机会裁剪内容、将 priority 默认设为 `medium`，把超长 Unicode 内容限制在 500 个字符并
+  主机会裁剪内容，把超长 Unicode 内容限制在 500 个字符并
   返回警告，把后续 `in_progress` 降级为 `pending`，并拒绝超过 50 项或格式错误的值。
   所属 session 和 turn 来自可信传输字段，不来自工具参数。
 - TodoWrite 只允许 Agent 会话自己的 turn。Plan/Goal、委托、插件和 MCP 调用会返回工具错误，

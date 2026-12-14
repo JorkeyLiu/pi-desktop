@@ -146,9 +146,9 @@ window.todoChecklistProbe = async () => {
 
   // ── The row the agent wrote: open by default, committed rows, no JSON ──
   const initial = await write(first, [
-    { content: "Read the row", status: "completed", priority: "medium" },
-    { content: "Unify the card", status: "in_progress", priority: "high" },
-    { content: "Write the check", status: "pending", priority: "medium" },
+    { content: "Read the row", status: "completed" },
+    { content: "Unify the card", status: "in_progress" },
+    { content: "Write the check", status: "pending" },
   ]);
   assert(initial.snapshot.revision === 1, "the first write must commit revision 1");
   const firstCard = toolMessage("call-todo-1", initial);
@@ -161,6 +161,10 @@ window.todoChecklistProbe = async () => {
   assert(
     rows().map((row) => row.className.replace(/.*is-/, "")).join(",") === "completed,in_progress,pending",
     "the rows keep the host's order and states",
+  );
+  assert(
+    rows().map((row) => row.querySelector(".tool-todo-index")?.textContent).join(",") === "#1,#2,#3",
+    "each row labels its 1-based list position, not a priority",
   );
   // The body is the checklist itself: the progress line heads it, so the
   // generic block frame above it would leave an empty header row holding only
@@ -188,8 +192,8 @@ window.todoChecklistProbe = async () => {
 
   // ── A second write is its own card; the first keeps its own list ──
   const replacement = await write(first, [
-    { content: "Only this remains", status: "completed", priority: "medium" },
-    { content: "And this one", status: "completed", priority: "medium" },
+    { content: "Only this remains", status: "completed" },
+    { content: "And this one", status: "completed" },
   ]);
   assert(replacement.snapshot.revision === 2, "the second write advances the revision");
   const secondCard = append(toolMessage("call-todo-2", replacement));
@@ -207,9 +211,9 @@ window.todoChecklistProbe = async () => {
 
   // ── Cancellation: counted, never silently folded into the ratio ──
   const mixed = await write(first, [
-    { content: "Verified item", status: "completed", priority: "medium" },
-    { content: "Dropped item", status: "cancelled", priority: "medium" },
-    { content: "Still open", status: "pending", priority: "medium" },
+    { content: "Verified item", status: "completed" },
+    { content: "Dropped item", status: "cancelled" },
+    { content: "Still open", status: "pending" },
   ]);
   const mixedCard = append(toolMessage("call-todo-3", mixed));
   await until(() => rows(mixedCard).length === 3, "the cancelled item is still listed");
@@ -225,8 +229,8 @@ window.todoChecklistProbe = async () => {
   checks.push("mixed-cancellation-names-the-cancelled-count");
 
   const allCancelled = await write(first, [
-    { content: "First dropped item", status: "cancelled", priority: "medium" },
-    { content: "Second dropped item", status: "cancelled", priority: "medium" },
+    { content: "First dropped item", status: "cancelled" },
+    { content: "Second dropped item", status: "cancelled" },
   ]);
   const cancelledCard = append(toolMessage("call-todo-4", allCancelled));
   await until(() => rows(cancelledCard).length === 2, "an all-cancelled list still lists its rows");
@@ -261,8 +265,8 @@ window.todoChecklistProbe = async () => {
 
   // ── The host's normalization is what the card shows ──
   const normalized = await write(first, [
-    { content: "😀".repeat(501), status: "in_progress", priority: "high" },
-    { content: "Second active item", status: "in_progress", priority: "medium" },
+    { content: "😀".repeat(501), status: "in_progress" },
+    { content: "Second active item", status: "in_progress" },
   ]);
   const normalizedCard = append(toolMessage("call-todo-6", normalized));
   await until(() => rows(normalizedCard).length === 2, "the normalized list renders");
@@ -334,7 +338,7 @@ window.todoChecklistProbe = async () => {
   // ── A refused write is an error, never a list ──
   const refused = (await action("refuse", {
     sessionId: second,
-    todos: [{ content: "Never committed", status: "in_progress", priority: "medium" }],
+    todos: [{ content: "Never committed", status: "in_progress" }],
   })) as Omit<Written, "snapshot">;
   const refusedCard = append(toolMessage("call-todo-7", refused));
   await until(() => Boolean(header(refusedCard)), "the refused row renders");
@@ -356,7 +360,7 @@ window.todoChecklistProbe = async () => {
   // turn or leave a running one behind (the next write begins its own turn).
   const settledWrite = (await action("write-settled", {
     sessionId: second,
-    todos: [{ content: "Written after the round ended", status: "in_progress", priority: "medium" }],
+    todos: [{ content: "Written after the round ended", status: "in_progress" }],
   })) as Omit<Written, "snapshot">;
   assert(!settledWrite.isError, `an ended turn of the session still writes (${JSON.stringify(settledWrite.toolResult)})`);
   const settledCard = append(toolMessage("call-todo-8", settledWrite));
@@ -376,8 +380,8 @@ window.todoChecklistProbe = async () => {
     toolMessage("call-todo-legacy", {
       toolArgs: {
         todos: [
-          { content: "Inspect", status: "completed", priority: "medium" },
-          { content: "Patch", status: "cancelled", priority: "medium" },
+          { content: "Inspect", status: "completed" },
+          { content: "Patch", status: "cancelled" },
         ],
       },
       toolResult: {
@@ -398,7 +402,7 @@ window.todoChecklistProbe = async () => {
 
   // ── The snapshot contract: revisions order the pushes, nothing else ──
   const latest = await write(second, [
-    { content: "Second session item", status: "in_progress", priority: "medium" },
+    { content: "Second session item", status: "in_progress" },
   ]);
   await until(
     () => useAppStore.getState().sessionTodos[second]?.revision === latest.snapshot.revision,
@@ -413,7 +417,7 @@ window.todoChecklistProbe = async () => {
   checks.push("a-stale-todos.changed-cannot-replace-a-newer-snapshot");
 
   await action("suppressEvents", true);
-  const durable = await write(first, [{ content: "Durable item", status: "pending", priority: "medium" }]);
+  const durable = await write(first, [{ content: "Durable item", status: "pending" }]);
   await action("restart");
   await action("suppressEvents", false);
   const recovered = await snapshot(first);

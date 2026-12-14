@@ -88,7 +88,7 @@ const todos = (id: string, status: "running" | "success"): UiMessage =>
     toolArgs: {
       todos: [
         { content: "Read the current tool row", status: "completed" },
-        { content: "Unify every tool card", status: "in_progress", priority: "high" },
+        { content: "Unify every tool card", status: "in_progress" },
         { content: "Write the rendered check", status: "pending" },
       ],
     },

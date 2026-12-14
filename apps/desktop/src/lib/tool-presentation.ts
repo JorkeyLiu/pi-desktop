@@ -110,7 +110,6 @@ type BlockBase = {
 export type ToolTodoItem = {
   content: string;
   status: string;
-  priority?: string;
 };
 
 /**
@@ -693,9 +692,7 @@ function todosBlock(
       typeof record?.content === "string" ? record.content.trim() : "";
     const status = typeof record?.status === "string" ? record.status : "";
     if (!content || !TODO_STATUSES.has(status)) continue;
-    const priority =
-      typeof record?.priority === "string" ? record.priority : undefined;
-    items.push({ content, status, ...(priority ? { priority } : {}) });
+    items.push({ content, status });
   }
   // An argument the schema cannot describe is left to the generic fallback; a
   // committed empty list is not that case, it is the checklist being cleared.

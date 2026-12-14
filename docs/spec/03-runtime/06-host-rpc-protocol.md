@@ -657,8 +657,8 @@ deletes per 60 seconds. P2/P3 methods are not present in protocol v11.
   soft-deleted sessions return `NOT_FOUND`; native Pi sessions and blank ids are
   rejected as `INVALID_ARGUMENT`.
 - `tools.execute` with `toolName: "TodoWrite"` accepts only `{ todos }` and
-  replaces the complete ordered checklist. The host trims content, defaults
-  priority to `medium`, truncates overlong Unicode content at 500 characters
+  replaces the complete ordered checklist. The host trims content,
+  truncates overlong Unicode content at 500 characters
   with a warning, demotes later `in_progress` items to `pending`, and rejects
   more than 50 items or malformed values. The owner session and turn come from
   the trusted transport fields, never from tool arguments.

@@ -177,7 +177,7 @@ describe("projectMessageFlow", () => {
       toolResult("read-1", "Read"),
       assistant([call("todo-1", "TodoWrite")], "toolUse"),
       toolResult("todo-1", "TodoWrite", {
-        details: { todos: [{ content: "finish", status: "pending", priority: "high" }] },
+        details: { todos: [{ content: "finish", status: "pending" }] },
       }),
       assistant([call("skill-1", "Skill")], "toolUse"),
       toolResult("skill-1", "Skill", { text: "loaded skill body" }),

@@ -10,7 +10,7 @@ import { IconInfo } from "../icons";
  * The checklist a `TodoWrite` call committed, as rows (D192 follow-up).
  *
  * The card shows what the host counts: a progress line, one row per item with
- * the shared status glyph, and the item's priority when the call carried one.
+ * the shared status glyph, and the item's 1-based list position (`#<n>`).
  * Nothing here is a serialized argument — the committed list is the content.
  *
  * A cancelled item is neither completed nor outstanding, so the host's total
@@ -21,12 +21,6 @@ import { IconInfo } from "../icons";
  */
 
 type TodosBlock = Extract<ToolBlock, { kind: "todos" }>;
-
-const PRIORITY_KEYS: Record<string, string> = {
-  high: "chat.toolTodoPriorityHigh",
-  medium: "chat.toolTodoPriorityMedium",
-  low: "chat.toolTodoPriorityLow",
-};
 
 export function ToolChecklist({ block }: { block: TodosBlock }) {
   const { t } = useTranslation();
@@ -78,9 +72,6 @@ export function ToolChecklist({ block }: { block: TodosBlock }) {
         <ul className="tool-todo-list" data-scroll-owner={SCROLL_OWNER_CHAINED}>
           {block.items.map((item, index) => {
             const label = t(`chat.todo.status.${item.status}`);
-            const priorityKey = item.priority
-              ? PRIORITY_KEYS[item.priority]
-              : undefined;
             return (
               <li
                 className={cx("tool-todo-row", `is-${item.status}`)}
@@ -94,9 +85,7 @@ export function ToolChecklist({ block }: { block: TodosBlock }) {
                 <span className="tool-todo-content" title={item.content}>
                   {item.content}
                 </span>
-                {priorityKey ? (
-                  <span className="tool-todo-priority">{t(priorityKey)}</span>
-                ) : null}
+                <span className="tool-todo-index">{`#${index + 1}`}</span>
               </li>
             );
           })}

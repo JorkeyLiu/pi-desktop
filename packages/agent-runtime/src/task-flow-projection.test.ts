@@ -227,7 +227,7 @@ describe("projectTaskFlow", () => {
         "toolUse",
       ),
       toolResult("todo-1", "TodoWrite", {
-        details: { todos: [{ content: "first step", status: "in_progress", priority: "high" }] },
+        details: { todos: [{ content: "first step", status: "in_progress" }] },
       }),
       assistant(
         [call("todo-2", "TodoWrite", { todos: [{ content: "wrong step", status: "pending" }] })],
@@ -243,7 +243,7 @@ describe("projectTaskFlow", () => {
         "toolUse",
       ),
       toolResult("todo-3", "TodoWrite", {
-        details: { todos: [{ content: "final step", status: "completed", priority: "medium" }] },
+        details: { todos: [{ content: "final step", status: "completed" }] },
       }),
     ];
 
@@ -255,7 +255,8 @@ describe("projectTaskFlow", () => {
 
     expect(stats.todoWrites).toBe(1);
     expect(todo).toContain("[historical todo list] callId=todo-3 status=ok");
-    expect(todo).toContain("- [completed] final step (priority: medium)");
+    expect(todo).toContain("- [completed] final step");
+    expect(todo).not.toContain("priority");
     expect(todo).not.toContain("first step");
     expect(todo).not.toContain("wrong step");
   });

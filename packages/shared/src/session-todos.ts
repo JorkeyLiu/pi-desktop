@@ -6,12 +6,9 @@ export const TODO_STATUSES = [
 ] as const;
 
 export type TodoStatus = (typeof TODO_STATUSES)[number];
-export type TodoPriority = "high" | "medium" | "low";
-
 export type SessionTodo = {
   content: string;
   status: TodoStatus;
-  priority: TodoPriority;
 };
 
 export type SessionTodoSnapshot = {

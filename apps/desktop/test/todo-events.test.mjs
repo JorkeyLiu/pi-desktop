@@ -48,15 +48,15 @@ function makeSlice() {
 test("Todo events keep the newest valid session snapshot only", () => {
   const { slice, read } = makeSlice();
   const apply = slice.applyTodosChanged;
-  apply(snapshot(2, [{ content: "new", status: "pending", priority: "medium" }]));
-  apply(snapshot(1, [{ content: "old", status: "pending", priority: "medium" }]));
+  apply(snapshot(2, [{ content: "new", status: "pending" }]));
+  apply(snapshot(1, [{ content: "old", status: "pending" }]));
   assert.equal(read().sessionTodos["session-1"].todos[0].content, "new");
   assert.equal(read().sessionTodos["session-1"].revision, 2);
 
   apply({ sessionId: "session-1", revision: 3, updatedAt: 3 });
-  apply(snapshot(3, [{ content: "bad status", status: "unknown", priority: "medium" }]));
+  apply(snapshot(3, [{ content: "bad status", status: "unknown" }]));
   assert.equal(read().sessionTodos["session-1"].revision, 2);
 
-  apply(snapshot(3, [{ content: "cleared", status: "cancelled", priority: "low" }]));
+  apply(snapshot(3, [{ content: "cleared", status: "cancelled" }]));
   assert.equal(read().sessionTodos["session-1"].revision, 3);
 });

@@ -10697,7 +10697,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     mode, a path list in `filesWithMatches`, and per-file totals in `count`; the
     failing command carries an `exit 1` chip.
   - A `TodoWrite` row opens itself on its checklist (progress line plus one row
-    per item with its state and priority, never the serialized `todos`
+    per item with its state and 1-based position label, never the serialized `todos`
     argument), collapses when the reader closes it, and stays closed through the
     turn's streaming updates. A `Skill` row shows the loaded document's name,
     its `location`/`references` and its Markdown body, and a failed `Skill` call

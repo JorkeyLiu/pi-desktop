@@ -1702,7 +1702,7 @@ pi-ai 结果信封携带 `details` 中的结构化有效负载并重复它
 | 重击 | `Command`（外壳、高亮）与 `Output`、`Errors`（错误色调）并列成为终端面板（D226 后续、§9.10）；每个面板有标题、复制自身字节，空通道被省略而不是渲染为空面板 |
 | 全局 | `Files` — 可点击的工作空间路径 |
 | 格雷普 | `Matches` — 按文件分组，带有 `line` 装订线和 `outputMode: content` 的可点击路径标题； `filesWithMatches` 的可点击路径列表； `path` → `count` 的点击计数字段 |
-| TodoWrite | 本次调用写入的清单：宿主计数得到的进度行，加每个条目一行（含状态与优先级）；绝不显示序列化的 `todos` 参数 |
+| TodoWrite | 本次调用写入的清单：宿主计数得到的进度行，加每个条目一行（含状态与从 1 起的位置序号 `#<n>`）；绝不显示序列化的 `todos` 参数 |
 | AskTool | 本次调用提出的问题与它记录的回答，位于会话语言的历史标题下：每个条目一个问题、带编号，并附其选中的回答或 `Skipped`。问题自身的 Markdown 按其内容渲染，有效负载的 `questions`／`answers` 数组绝不打印为 JSON |
 | Skill | 已加载文档卡片：技能名、工具报告的 `location`／`references`，正文按 Markdown 渲染；调用失败时改为 `Error` 说明 |
 | ScheduledTaskList/Create/Update/Delete | 每个自动化一行：标题、周期、时刻、**按会话语言命名的星期**（模式以周一 = 0 编号，因此绝不打印裸索引）、启用／暂停 |

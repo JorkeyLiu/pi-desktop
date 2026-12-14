@@ -100,8 +100,7 @@ function isSessionTodoSnapshot(value: unknown): value is SessionTodoSnapshot {
     const item = todo as SessionTodoSnapshot["todos"][number];
     return (
       typeof item.content === "string" &&
-      ["pending", "in_progress", "completed", "cancelled"].includes(item.status) &&
-      ["high", "medium", "low"].includes(item.priority)
+      ["pending", "in_progress", "completed", "cancelled"].includes(item.status)
     );
   });
 }

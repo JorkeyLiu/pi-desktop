@@ -39,16 +39,16 @@ test("a mixed checklist keeps its ratio and names the cancelled items", async (t
         summary: { completed: 1, total: 2, inProgress: 0, cancelled: 1 },
         warnings: [],
         todos: [
-          { content: "Verified item", status: "completed", priority: "medium" },
-          { content: "Dropped item", status: "cancelled", priority: "medium" },
-          { content: "Still open", status: "pending", priority: "medium" },
+          { content: "Verified item", status: "completed" },
+          { content: "Dropped item", status: "cancelled" },
+          { content: "Still open", status: "pending" },
         ],
       },
       {
         todos: [
-          { content: "Verified item", status: "completed", priority: "medium" },
-          { content: "Dropped item", status: "cancelled", priority: "medium" },
-          { content: "Still open", status: "pending", priority: "medium" },
+          { content: "Verified item", status: "completed" },
+          { content: "Dropped item", status: "cancelled" },
+          { content: "Still open", status: "pending" },
         ],
       },
     ),
@@ -78,14 +78,14 @@ test("an all-cancelled checklist states it instead of showing 0/0", async (t) =>
         summary: { completed: 0, total: 0, inProgress: 0, cancelled: 2 },
         warnings: [],
         todos: [
-          { content: "First dropped item", status: "cancelled", priority: "medium" },
-          { content: "Second dropped item", status: "cancelled", priority: "medium" },
+          { content: "First dropped item", status: "cancelled" },
+          { content: "Second dropped item", status: "cancelled" },
         ],
       },
       {
         todos: [
-          { content: "First dropped item", status: "cancelled", priority: "medium" },
-          { content: "Second dropped item", status: "cancelled", priority: "medium" },
+          { content: "First dropped item", status: "cancelled" },
+          { content: "Second dropped item", status: "cancelled" },
         ],
       },
     ),
@@ -159,8 +159,8 @@ test("an expanded checklist row renders the checklist without a frame header", a
   const ssr = await slotSsr(t);
   const { ToolRow } = await ssr.load("/src/features/chat/transcript/ToolRow.tsx");
   const todos = [
-    { content: "Read the row", status: "completed", priority: "medium" },
-    { content: "Unify the card", status: "in_progress", priority: "high" },
+    { content: "Read the row", status: "completed" },
+    { content: "Unify the card", status: "in_progress" },
   ];
   const html = ssr.render(
     createElement(ToolRow, {
@@ -191,9 +191,12 @@ test("an expanded checklist row renders the checklist without a frame header", a
   assert.match(html, /class="tool-todo"/);
   assert.match(html, /1\/2 completed/);
   assert.equal(html.match(/class="tool-todo-row/g)?.length, 2);
-  // Each row still carries its state glyph and its priority.
+  // Each row still carries its state glyph and its 1-based position label.
   assert.match(html, /tool-todo-symbol/);
-  assert.match(html, /tool-todo-priority/);
+  assert.match(html, /tool-todo-index">#1</);
+  assert.match(html, /tool-todo-index">#2</);
+  assert.doesNotMatch(html, /tool-todo-priority/);
+  assert.doesNotMatch(html, /High priority|Medium priority|Low priority/);
 });
 
 /*
@@ -206,7 +209,7 @@ test("a failed TodoWrite validation starts collapsed with an enabled disclosure"
   const ssr = await slotSsr(t);
   const { ToolRow } = await ssr.load("/src/features/chat/transcript/ToolRow.tsx");
   const todos = [
-    { content: "Read the row", status: "in_progress", priority: "medium" },
+    { content: "Read the row", status: "in_progress" },
   ];
   const failed = {
     id: "todo-failed",

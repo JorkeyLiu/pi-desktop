@@ -5330,7 +5330,7 @@ eleven-tool-round desktop paths are verified by
     路径列表；Grep 在 `content` 模式下按文件分组显示行号，
     `filesWithMatches` 显示路径列表，`count` 显示每个文件的合计；
     失败的命令携带 `exit 1` 芯片。
-  - `TodoWrite` 行默认展开其清单（进度行加每个条目一行，含状态与优先级，
+  - `TodoWrite` 行默认展开其清单（进度行加每个条目一行，含状态与从 1 起的位置序号，
     绝不显示序列化的 `todos` 参数），读者收起后保持收起，本轮后续
     流式更新不会再次展开。`Skill` 行显示已加载文档的名称、
     它报告的 `location`／`references` 以及 Markdown 正文；调用失败时改为
