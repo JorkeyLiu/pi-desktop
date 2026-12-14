@@ -3275,12 +3275,18 @@ fn append_record(
     // stored maximum, so file-append order alone can never move a row behind
     // a row announced earlier. The transcript write below stays the source
     // of truth.
-    // This fallback is load-bearing, not merely legacy tolerance: writers in
-    // the host-runtime process domain, sidecar system rows, and inflight
-    // recovery promotions still have no stamping authority, so they depend
-    // on this issuance. Do not remove it until coordinate issuance moves
-    // into Rust and covers those writers. Electron-domain writers must stamp
-    // via announceAndEmit and never rely on this fallback.
+    // This fallback is load-bearing, not merely legacy tolerance. The
+    // Electron domain stamps via announceAndEmit and the host-runtime domain
+    // stamps at its TurnPersistence exit (seeded from `announce_seed`), so
+    // the writers still depending on this issuance are: sidecar system rows
+    // (agent-runtime journal, unstamped by design for now), inflight
+    // recovery promotions, and legacy repairs. Do not remove it until
+    // coordinate issuance moves into Rust and covers those writers.
+    // Electron- and host-runtime-domain writers must stamp and never rely
+    // on this fallback. Note there is no cross-process mutex when two
+    // host-core processes share a data directory: the fallback reads the
+    // stored maximum per append, so concurrent unwriters in an unsupported
+    // dual-instance deployment can still collide.
     let fallback_storage;
     let record = if record.announce_order.is_none() {
         let layout = transcripts::layout::session_layout(db.data_dir(), session_id)?;

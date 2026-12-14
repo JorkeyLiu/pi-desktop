@@ -361,6 +361,51 @@ fn reload_rebuilds_coordinates_and_announce_coordinate_is_write_once() {
     .unwrap();
 }
 
+/// The append-time fallback is load-bearing for writers that never stamp a
+/// coordinate (system rows, inflight recovery promotions, legacy repairs):
+/// a `None` row must land at durable max + 1, and the next one right after.
+/// This exercises the `append_record` fallback directly, not through a read.
+#[test]
+fn append_without_coordinate_falls_back_to_max_plus_one() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    // Preset the durable maximum at N=7 through the direct transcript write.
+    write(&db, &session, &[user("seeded", 7)]);
+    assert_eq!(announce_seed(&db, &session.id).unwrap(), 8);
+
+    append_message(
+        &db,
+        &session.id,
+        &message("fallback-1", "assistant", None, json!({})),
+        None,
+    )
+    .unwrap();
+    assert_eq!(announce_seed(&db, &session.id).unwrap(), 9);
+    append_message(
+        &db,
+        &session.id,
+        &message("fallback-2", "assistant", None, json!({})),
+        None,
+    )
+    .unwrap();
+    assert_eq!(announce_seed(&db, &session.id).unwrap(), 10);
+
+    let path = transcript_path(db.data_dir(), &session.id).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let rows: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let by_id = |id: &str| {
+        rows.iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("row {id} missing"))
+            .clone()
+    };
+    assert_eq!(by_id("fallback-1")["announceOrder"], 8);
+    assert_eq!(by_id("fallback-2")["announceOrder"], 9);
+}
+
 #[test]
 fn conflicting_positive_stamps_never_replace_a_stored_coordinate() {
     let db = test_db();

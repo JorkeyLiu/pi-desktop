@@ -1,4 +1,4 @@
-import { IPC, tagMessageAnnounceOrder, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
+import { IPC, announcementAllocator, tagMessageAnnounceOrder, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
 import {
   findSubagentProviderSource,
   modelConfigWithBinding,
@@ -28,7 +28,6 @@ import type { RuntimeState } from "./context";
 import type { FinishTurn } from "./plans";
 import { formatSkillToolContent, type LoadedSkillDocument } from "../skill-document";
 import { currentSystemProxyRelayUrl } from "../network-proxy";
-import { announcementAllocator } from "./announcement-order";
 
 export type SidecarRuntimeDependencies = {
   runtimeState: RuntimeState;
@@ -137,6 +136,11 @@ export function createSidecarRuntime({
     sendToRenderer(IPC.event.agentMessage, envelope);
   };
   /**
+   * Single-writer invariant: this process is the sole runtime instance owning
+   * a session in a supported deployment (see the module head of
+   * `@pi-desktop/shared`'s announcement-order), so its allocator coordinates
+   * never race another writer on the same data directory.
+   *
    * The one announce+emit entry: attach the allocator coordinate, run the
    * caller's pre-emit persistence hook when it has one, emit through
    * `emitAgentEvent` (so the stale-terminal check above applies to every
