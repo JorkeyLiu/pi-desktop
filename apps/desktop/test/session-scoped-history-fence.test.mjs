@@ -47,6 +47,7 @@ const { registerSessionIpc } = load("../electron/main/ipc/session-ipc.ts", {
   "../services/session-collaboration": { readSessionCollaboration: async () => ({}) },
   "../bootstrap/remote-hosts.js": { getActiveRemoteHostsBoot: () => null },
   "../services/session-search": { searchSessionsAcrossSources: async () => ({}) },
+  "../runtime/announcement-order": { announcementAllocator: { seed() {}, attach: (value) => value, peek: () => undefined } },
 });
 
 const session = (id) => ({ id, title: "Conversation", messages: [], messageCount: 0 });
@@ -106,7 +107,7 @@ test("a delegation-scoped read waits for its session fence before reading the ho
   assert.equal(calls.length, 0, "the host read waits for the fence to finish");
   release();
   const result = await pending;
-  assert.deepEqual(calls.map((entry) => entry.method), ["session.get"]);
+  assert.deepEqual(calls.map((entry) => entry.method), ["session.get", "session.announceSeed"]);
   assert.deepEqual(calls[0].input.historyScope, { kind: "delegation", id: "call-1" });
   assert.equal(result.session.id, "session-1");
 });
@@ -128,7 +129,7 @@ test("an incomplete fence is reported and the read still answers", async () => {
     historyScope: { kind: "delegation", id: "call-1" },
   });
   assert.equal(result.session.id, "session-1", "a paused outbox is not a read failure");
-  assert.deepEqual(calls.map((entry) => entry.method), ["session.get"]);
+  assert.deepEqual(calls.map((entry) => entry.method), ["session.get", "session.announceSeed"]);
   const warn = logs.find(
     (entry) => entry[1] === "warn" && entry[2] === "scoped history outbox fence incomplete",
   );
@@ -147,7 +148,7 @@ test("a fence failure is reported and the read still answers", async () => {
     historyScope: { kind: "delegation", id: "call-1" },
   });
   assert.equal(result.session.id, "session-1", "a fence failure is not a read failure");
-  assert.deepEqual(calls.map((entry) => entry.method), ["session.get"]);
+  assert.deepEqual(calls.map((entry) => entry.method), ["session.get", "session.announceSeed"]);
   const warn = logs.find(
     (entry) => entry[1] === "warn" && entry[2] === "scoped history outbox fence failed",
   );

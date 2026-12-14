@@ -517,6 +517,11 @@ export function createSessionSlice({
         const retainedMessages =
           runtime.sessionTranscriptCache.get(id) ?? get().retainedTranscripts[id];
         if (retainedMessages && get().activeSessionId !== id && summary) {
+          // Race (known, accepted): this retained preview commits before
+          // detailPromise resolves, so a prompt arriving in that short
+          // window is not yet gated by the sessionGet seed. A dense
+          // retained window is covered by the insert guard; the window
+          // closes when the detail read lands and seeds.
           commitSelection(retainedMessages, true);
         } else if (
           summary &&

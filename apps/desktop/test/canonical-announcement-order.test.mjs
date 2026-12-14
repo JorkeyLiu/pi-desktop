@@ -35,6 +35,7 @@ const {
   subagentHistoryTranscript,
   subagentLiveActivityRows,
 } = await import("../src/lib/subagent-history.ts");
+const { subagentTranscriptIndex } = await import("../src/lib/subagent-index.ts");
 
 const stamp = (ms) =>
   new Date(Date.parse("2026-10-11T00:00:00.000Z") + ms).toISOString();
@@ -798,5 +799,106 @@ test("a late child steering row takes its coordinate slot in the delegate view",
   assert.deepEqual(
     upsertLiveSessionMessage(parentLive, user("U", 15)).map((entryRow) => entryRow.id),
     ["A", "U", "B"],
+  );
+});
+
+test("restart-unseeded allocator stamps a resume below stamped history, but the insert guard keeps it at the tail", () => {
+  // Main-process restart: a fresh allocator has issued nothing (next=1). The
+  // durable history already carries dense coordinates 1..41. If a seed is
+  // missed (older host / bypass), the resume row reuses coordinate 1 — a
+  // duplicate of the first historical row — yet it is the newest physical
+  // row (created after every historical row), so it must not jump to the top.
+  const history = [
+    task("call-1", 1, stamp(10)),
+    ...Array.from({ length: 40 }, (_, index) =>
+      child(`h${index + 2}`, index + 2, "call-1", stamp((index + 2) * 10)),
+    ),
+  ];
+  const allocator = createAnnouncementAllocator();
+  const stamped = allocator.attach({
+    sessionId: "s",
+    ts: 9999,
+    event: { type: "tool_start", toolCallId: "call-2", name: "Task" },
+  });
+  assert.equal(stamped.announceOrder, 1, "an unseeded restart allocator reuses small coordinates");
+  const resume = {
+    ...task("call-2", stamped.announceOrder, stamp(9000)),
+    toolArgs: { prompt: "resume", resume: "d1" },
+    toolResult: { details: { delegationId: "d2", status: "running", resumedFrom: "d1" } },
+  };
+  const merged = upsertLiveSessionMessage(history, resume);
+  assert.equal(merged.at(-1).id, "call-2-row", "the newest physical row stays at the tail");
+  assert.equal(merged[0].id, "call-1-row", "the first historical row keeps the top slot");
+  assert.equal(
+    subagentTranscriptIndex(merged).latestCallId("d1"),
+    "call-2",
+    "chain latest follows the physical tail, not the reused coordinate",
+  );
+});
+
+test("seeded restart allocator stamps a resume above stamped history and it lands at the tail", () => {
+  const history = [
+    task("call-1", 1, stamp(10)),
+    ...Array.from({ length: 40 }, (_, index) =>
+      child(`h${index + 2}`, index + 2, "call-1", stamp((index + 2) * 10)),
+    ),
+  ];
+  const allocator = createAnnouncementAllocator();
+  allocator.seed("s", 42);
+  const stamped = allocator.attach({
+    sessionId: "s",
+    ts: 9999,
+    event: { type: "tool_start", toolCallId: "call-2", name: "Task" },
+  });
+  assert.equal(stamped.announceOrder, 42);
+  assert.ok(stamped.announceOrder > 41);
+  const resume = {
+    ...task("call-2", stamped.announceOrder, stamp(9000)),
+    toolArgs: { prompt: "resume", resume: "d1" },
+    toolResult: { details: { delegationId: "d2", status: "running", resumedFrom: "d1" } },
+  };
+  const merged = upsertLiveSessionMessage(history, resume);
+  assert.deepEqual(merged.slice(-2).map((row) => row.id), ["h41", "call-2-row"]);
+  assert.equal(subagentTranscriptIndex(merged).latestCallId("d1"), "call-2");
+  assert.equal(subagentTranscriptIndex(merged).latestDelegationId("d1"), "d2");
+});
+
+test("guard does not pull a withheld completion out of its own coordinate slot", () => {
+  // A late completion created after the tail but carrying a unique
+  // non-duplicate coordinate inside the window must keep its coordinate
+  // slot — neither tail-appended by the guard nor lifted to the window top.
+  const rows = [
+    { id: "r4", role: "assistant", content: "", createdAt: stamp(40), announceOrder: 4 },
+    { id: "r21", role: "assistant", content: "", createdAt: stamp(210), announceOrder: 21 },
+  ];
+  const withheld = {
+    id: "r15",
+    role: "assistant",
+    content: "",
+    createdAt: stamp(9000),
+    announceOrder: 15,
+  };
+  const inserted = insertMessageByAnnouncementOrder(rows, withheld);
+  assert.deepEqual(
+    inserted.map((row) => row.id),
+    ["r4", "r15", "r21"],
+    "a unique in-window coordinate keeps its slot despite a late createdAt",
+  );
+});
+
+test("guard does not fire when createdAt is missing: a duplicate coordinate takes its slot", () => {
+  // The guard requires both rows' createdAt; without them a duplicate
+  // coordinate insert falls back to the plain coordinate-slot behavior
+  // instead of being tail-appended as if it were a reused seed number.
+  const rows = [
+    { id: "r3", role: "assistant", content: "", announceOrder: 3 },
+    { id: "r10", role: "assistant", content: "", announceOrder: 10 },
+  ];
+  const dup = { id: "dup3", role: "assistant", content: "", announceOrder: 3 };
+  const inserted = insertMessageByAnnouncementOrder(rows, dup);
+  assert.deepEqual(
+    inserted.map((row) => row.id),
+    ["r3", "dup3", "r10"],
+    "no createdAt on either side: coordinate slot wins, no tail-append",
   );
 });

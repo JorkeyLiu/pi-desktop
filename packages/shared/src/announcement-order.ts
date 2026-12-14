@@ -103,6 +103,17 @@ export function sortMessagesByAnnouncementOrder<T extends UiMessage>(
  * stops at the first tail row that is coordinateless or carries a coordinate
  * no larger than the insert's, so arrival order survives everywhere the
  * coordinate does not speak.
+ *
+ * Guard for a missed allocator seed: coordinates are unique per session, so
+ * an inserted row that duplicates an existing row's coordinate while being
+ * created after the current tail is a reused number from an unseeded
+ * allocator, not a late completion taking its old slot. Such a row appends
+ * at the tail instead of beneath durable history. A non-duplicating
+ * coordinate keeps the coordinate slot (the withheld-completion and
+ * steering cases), and the comparator/sort semantics are unchanged. In a
+ * sparse/paged window the guard does not fire when the reused coordinate's
+ * original row is outside the window; the allocator seed is the primary
+ * defense there.
  */
 export function insertMessageByAnnouncementOrder<T extends UiMessage>(
   messages: readonly T[],
@@ -110,6 +121,16 @@ export function insertMessageByAnnouncementOrder<T extends UiMessage>(
 ): T[] {
   const order = positiveOrder(message.announceOrder) ? message.announceOrder : undefined;
   if (order === undefined) return [...messages, message];
+  const tail = messages.at(-1);
+  if (
+    tail &&
+    typeof tail.createdAt === "string" &&
+    typeof message.createdAt === "string" &&
+    message.createdAt > tail.createdAt &&
+    messages.some((row) => row.announceOrder === order)
+  ) {
+    return [...messages, message];
+  }
   let at = messages.length;
   while (at > 0) {
     const previous = messages[at - 1].announceOrder;
