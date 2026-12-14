@@ -10025,7 +10025,8 @@ mod tests {
     }
 
     /// The fixed `session.get` scope contract: absent means the exact legacy
-    /// physical read, `main` returns top-level rows, `delegation` returns the
+    /// physical read, `main` counts top-level rows but returns the page span
+    /// (including span children), `delegation` returns the
     /// selected chain's children plus the root Task context, and a malformed
     /// scope is rejected instead of silently read as legacy.
     #[tokio::test]
@@ -10099,7 +10100,10 @@ mod tests {
             .iter()
             .map(|message| message["id"].as_str().unwrap())
             .collect();
-        assert_eq!(main_ids, vec!["root-user", "task-msg", "tail-user"]);
+        assert_eq!(
+            main_ids,
+            vec!["root-user", "task-msg", "child-msg", "tail-user"]
+        );
         assert!(main["session"].get("historyContext").is_none());
 
         let delegation = handle_request(

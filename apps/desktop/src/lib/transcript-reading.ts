@@ -1,4 +1,5 @@
 import type { SessionDetail, SessionHistoryScope, UiMessage } from "@pi-desktop/shared";
+import { preserveAnnounceOrder, sortMessagesByAnnouncementOrder } from "@pi-desktop/shared";
 import { mergePageWindow, type PageWindow, type PageWindowPage } from "./page-window";
 import { dedupeSessionMessages, mergeLiveSessionMessages, upsertLiveSessionMessage } from "./session-transcript";
 import {
@@ -55,7 +56,13 @@ export function transcriptViewFromSession(
   // the range stays the legacy full physical transcript.
   const scope = session.historyScope;
   return {
-    messages: session.messages,
+    // One ordering point for every window entering the reading view: the
+    // shared announcement comparator, exactly as a full reload orders its
+    // rows. The sorting promise covers fully stamped windows only: a window
+    // with any coordinateless row keeps the host/physical order verbatim
+    // (the comparator's documented no-op). The extend path below preserves
+    // coordinates across duplicates so a stamped window stays stamped.
+    messages: sortMessagesByAnnouncementOrder(session.messages ?? []),
     messageStart: session.messageStart ?? 0,
     messageEnd: session.messageEnd,
     hasMoreBefore: session.hasMoreBefore === true,
@@ -129,14 +136,13 @@ export function transcriptViewMessages(live: UiMessage[], view?: TranscriptView)
   // the live transcript when it cannot contribute anything to this view.
   if (view.focus || view.restored) return withNavigationParent(view.messages, view.parentMessage);
 
-  // A main-scoped range owns the session's top-level rows: the delegate child
-  // rows the live turn still produces belong to their own delegate pages, not
-  // to this conversation's page budget. A legacy range keeps every row it
-  // always merged, unchanged.
-  const normalized =
-    view.scope?.kind === "main"
-      ? dedupeSessionMessages(live.filter((message) => !message.parentToolCallId))
-      : dedupeSessionMessages(live);
+  // The live array is the one authority for the window, child rows included:
+  // `buildTranscriptEntries` folds rows carrying `parentToolCallId` under
+  // their Task card and excludes them from visible transcript rows, so
+  // keeping them here costs no page budget and lets a completed historical
+  // run render its body without waiting for a fresh live event. The delegate
+  // tab still reads its own scope as the separate authority for its page.
+  const normalized = dedupeSessionMessages(live);
   const source = getSessionMessageSnapshot(normalized);
   let projections = readingProjections.get(view);
   if (!projections) {
@@ -161,15 +167,40 @@ export function transcriptViewMessages(live: UiMessage[], view?: TranscriptView)
   return messages;
 }
 
+/**
+ * Dedupe by id keeping the last copy's content at the first copy's position,
+ * but preserve an announcement coordinate from any copy: if the kept copy is
+ * unstamped while an earlier copy was stamped, the whole window would fall
+ * back to physical order. Mirrors `upsertLiveSessionMessage`.
+ */
+function dedupePreservingCoordinates(messages: UiMessage[]): UiMessage[] {
+  const positions = new Map<string, number>();
+  const next: UiMessage[] = [];
+  for (const message of messages) {
+    const previous = positions.get(message.id);
+    if (previous === undefined) {
+      positions.set(message.id, next.length);
+      next.push(message);
+    } else {
+      next[previous] = preserveAnnounceOrder(message, next[previous]);
+    }
+  }
+  return next.length === messages.length ? messages : next;
+}
+
 export function extendTranscriptView(
   view: TranscriptView,
   session: SessionDetail,
   direction: "before" | "after",
 ): TranscriptView {
-  const merged = dedupeSessionMessages(
-    direction === "before"
-      ? [...session.messages, ...view.messages]
-      : [...view.messages, ...session.messages],
+  // The joined window is ordered by the shared announcement coordinates,
+  // never by the physical concatenation of two pages.
+  const merged = sortMessagesByAnnouncementOrder(
+    dedupePreservingCoordinates(
+      direction === "before"
+        ? [...session.messages, ...view.messages]
+        : [...view.messages, ...session.messages],
+    ),
   );
   const focused = view.messages.find((message) => message.id === view.focus?.messageId);
   const messages = focused ? upsertLiveSessionMessage(merged, focused) : merged;

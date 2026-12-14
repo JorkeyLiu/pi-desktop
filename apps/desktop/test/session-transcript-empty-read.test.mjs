@@ -58,7 +58,7 @@ test("the empty read is retried once and then recovered instead of committed", (
   );
   assert.match(
     sessionSlice,
-    /sessionReadLooksEmpty\(reread\.session\)[\s\S]{0,500}?retained && retained\.length > 0[\s\S]{0,200}?commitSelection\(retained, true\)/,
+    /sessionReadLooksEmpty\(reread\.session\)[\s\S]{0,500}?retained && retained\.length > 0[\s\S]{0,300}?commitSelection\(retained, true, undefined, "recovered"\)/,
     "a still-empty read keeps what the user already has",
   );
   assert.match(

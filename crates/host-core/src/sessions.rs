@@ -2159,14 +2159,53 @@ fn scoped_read_parts(
         None => (None, None, None, None),
     };
     let compaction_offsets = match &page {
-        Some(_) if canonical => canonical_compaction_offsets(layout, &selected_physical),
+        // Canonical pages hold `selected_physical` in rank order, but
+        // `canonical_compaction_offsets` reads first()/last() as the physical
+        // window edges — hand it a physically ascending copy so the window
+        // start never exceeds its end when rank order inverts physical order.
+        Some(_) if canonical => {
+            let mut physical_asc = selected_physical.clone();
+            physical_asc.sort_unstable();
+            canonical_compaction_offsets(layout, &physical_asc)
+        }
         Some(page) => compaction_window_offsets(layout, &selection.selected, page),
         None => layout.compaction_offsets.clone(),
     };
 
+    // MAIN counting and MAIN returning are separate sets: the page above
+    // counts top-level rows only (limit, cursors, compaction edges all stay
+    // defined by `selected_physical`), but a bounded MAIN page also returns
+    // the child rows physically inside its span, so a historical Task card
+    // expands on a cold open. There is NO physical cap on that span (see
+    // `main_return_indices`): a pathological session's open payload can be
+    // dominated by one Task's children — accepted, because capping would
+    // reintroduce missing cold-open children; per-row text stays bounded by
+    // `record_to_ui_for_display` under the caller's `contentLimit`.
+    // Canonical pages intersect the physical span with the page's rank
+    // window `[page.start, page.end)` (rank windows partition rank space, so
+    // adjacent pages can never repeat a span child even when their physical
+    // spans overlap) and are then ordered by rank over the returned set.
+    // Unbounded MAIN reads keep the exact counting set.
+    let return_physical = if matches!(scope, HistoryScope::Main) && page.is_some() {
+        if canonical {
+            let page = page.as_ref().expect("bounded canonical page");
+            scope::main_return_indices_ranked(
+                layout,
+                &selected_physical,
+                &ranks,
+                page.start,
+                page.end,
+            )
+        } else {
+            scope::main_return_indices(layout, &selected_physical)
+        }
+    } else {
+        selected_physical.clone()
+    };
+
     // Rows are read in physical order (the reader's contract); canonical
     // presentation order is applied after the keep-last dedupe.
-    let mut read_indices = selected_physical.clone();
+    let mut read_indices = return_physical;
     read_indices.sort_unstable();
     let mut read = transcripts::read_transcript_indices_with_layout(
         db.data_dir(),

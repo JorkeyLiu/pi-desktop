@@ -447,7 +447,14 @@ export function createSessionSlice({
             messageStart: 0,
             hasMoreBefore: false,
           },
-      ) => {
+        // The label is passed explicitly by each call site, never inferred
+        // from commit history: the first commit under a label wins, so the
+        // post-alignment repeat cannot overwrite the first cached offset.
+        commitLabel?: string,
+      ): void => {
+        if (commitLabel) {
+          commitOffsets[commitLabel] ??= Math.round(performance.now() - openStartedAt);
+        }
         const record = opts?.record !== false;
         if (record && opts?.rememberSelection !== false) saveLastSelectedSession(id);
         const commit = (state: AppState) => ({
@@ -477,8 +484,34 @@ export function createSessionSlice({
         });
       };
 
+      // Opening-path timing: one structured line per selection, in the
+      // console style this store already uses, so a slow open can be split
+      // into alignment-queue wait vs detail-read vs snapshot landing.
+      const openStartedAt = performance.now();
+      let alignBranch: string | undefined;
+      let alignQueuedMs: number | undefined;
+      let detailSettledMs: number | undefined;
+      let timingEmitted = false;
+      let settled = false;
+      const commitOffsets: Record<string, number> = {};
+      const emitOpenTiming = () => {
+        if (timingEmitted) return;
+        timingEmitted = true;
+        console.debug("[session-open timing]", {
+          sessionId: id,
+          totalMs: Math.round(performance.now() - openStartedAt),
+          alignBranch,
+          alignQueuedMs,
+          detailMs: detailSettledMs,
+          commits: { ...commitOffsets },
+          intentCurrentAtEmit: runtime.navigationIntentIsCurrent(intent),
+        });
+      };
       const alignWorkspace = async (session?: SessionSummary | null) => {
-        if (isRemoteSession(session)) return runtime.navigationIntentIsCurrent(intent);
+        if (isRemoteSession(session)) {
+          alignBranch = "remote";
+          return runtime.navigationIntentIsCurrent(intent);
+        }
         const projectPath = session?.projectPath;
         if (projectPath) {
           if (
@@ -487,6 +520,7 @@ export function createSessionSlice({
               projectPath,
             )
           ) {
+            alignBranch = "mismatch";
             // Opening a conversation aligns the project without moving it in
             // the sidebar: activation always keeps the retained-tab order.
             const workspace = await get().activateProject(projectPath, {
@@ -494,8 +528,11 @@ export function createSessionSlice({
             });
             if (!runtime.navigationIntentIsCurrent(intent)) return false;
             if (!workspace) throw new Error(i18n.t("errors.workspaceActivationFailed"));
+          } else {
+            alignBranch = "match";
           }
         } else if (get().workspace) {
+          alignBranch = "none";
           await get().clearProject({ navigationIntent: intent });
           if (!runtime.navigationIntentIsCurrent(intent)) return false;
         }
@@ -522,7 +559,7 @@ export function createSessionSlice({
           // window is not yet gated by the sessionGet seed. A dense
           // retained window is covered by the insert guard; the window
           // closes when the detail read lands and seeds.
-          commitSelection(retainedMessages, true);
+          commitSelection(retainedMessages, true, undefined, "retained");
         } else if (
           summary &&
           get().activeSessionId !== id &&
@@ -533,8 +570,46 @@ export function createSessionSlice({
           })
         ) {
           runtime.cacheSessionTranscript(id, [], EMPTY_SESSION_WINDOW);
-          commitSelection([], true, EMPTY_SESSION_WINDOW);
+          commitSelection([], true, EMPTY_SESSION_WINDOW, "retained");
         }
+        // Invariant: cached content for this same session may land as soon
+        // as the detail read fills the cache, without waiting for the
+        // serialized workspace alignment queue. Alignment only decides
+        // project ownership; it must finish before the final commit below,
+        // but it never gates content the cache already holds for the exact
+        // session this intent selected. The commit below is guarded by the
+        // same navigation intent, so a superseded selection stays silent.
+        const commitCachedSelection = (commitLabel: string) => {
+          if (settled) return;
+          const cachedMessages = runtime.sessionTranscriptCache.get(id);
+          if (!cachedMessages || !runtime.navigationIntentIsCurrent(intent)) return;
+          runtime.cacheSessionTranscript(
+            id,
+            cachedMessages,
+            runtime.sessionHistoryCache.get(id),
+          );
+          commitSelection(
+            cachedMessages,
+            true,
+            runtime.sessionHistoryCache.get(id),
+            commitLabel,
+          );
+        };
+        void detailPromise.then(
+          () => {
+            if (settled) return;
+            detailSettledMs = Math.round(performance.now() - openStartedAt);
+            commitCachedSelection("cached");
+          },
+          () => {
+            if (settled) return;
+            detailSettledMs = Math.round(performance.now() - openStartedAt);
+          },
+        );
+        // The alignment window starts at the queue call itself: in the
+        // no-summary branch the detail wait happens before it, so
+        // alignQueuedMs never mixes in detail-read time.
+        let alignStartedAt = performance.now();
         if (summary) {
           if (
             !(await runtime.queueWorkspaceAlignment(() =>
@@ -546,6 +621,7 @@ export function createSessionSlice({
         } else {
           detail = await detailPromise;
           if (!runtime.navigationIntentIsCurrent(intent)) return;
+          alignStartedAt = performance.now();
           if (
             !(await runtime.queueWorkspaceAlignment(() =>
               alignWorkspace(detail?.session),
@@ -554,20 +630,9 @@ export function createSessionSlice({
             return;
           }
         }
+        alignQueuedMs = Math.round(performance.now() - alignStartedAt);
 
-        const cachedMessages = runtime.sessionTranscriptCache.get(id);
-        if (cachedMessages && runtime.navigationIntentIsCurrent(intent)) {
-          runtime.cacheSessionTranscript(
-            id,
-            cachedMessages,
-            runtime.sessionHistoryCache.get(id),
-          );
-          commitSelection(
-            cachedMessages,
-            true,
-            runtime.sessionHistoryCache.get(id),
-          );
-        }
+        commitCachedSelection("cachedAgain");
 
         detail ??= await detailPromise;
         if (!runtime.navigationIntentIsCurrent(intent)) return;
@@ -588,7 +653,10 @@ export function createSessionSlice({
               runtime.sessionTranscriptCache.get(id) ??
               get().retainedTranscripts[id];
             if (retained && retained.length > 0) {
-              commitSelection(retained, true);
+              // Distinct label from the post-alignment "cachedAgain" repeat:
+              // this is the empty-window recovery commit, and the timing
+              // line must be able to tell the two apart.
+              commitSelection(retained, true, undefined, "recovered");
             } else {
               get().showToast(i18n.t("chat.sessionTranscriptEmpty"), {
                 variant: "error",
@@ -620,12 +688,9 @@ export function createSessionSlice({
               : runtime.sessionTranscriptCache.get(id) ??
                 currentState.retainedTranscripts[id]
             : undefined;
-        // A main-scoped answer keeps only the conversation's own rows: live
-        // delegate rows belong to the delegate pages that read them.
-        const liveMessages =
-          detail.session?.historyScope?.kind === "main"
-            ? retainedLive?.filter((message) => !message.parentToolCallId)
-            : retainedLive;
+        // The retained live array is committed whole: child rows are folded
+        // under their Task card by the projection, never shown as rows.
+        const liveMessages = retainedLive;
         const selectedMessages = detail.session
           ? liveMessages
             ? mergeLiveSessionMessages(detail.session.messages ?? [], liveMessages)
@@ -640,7 +705,7 @@ export function createSessionSlice({
           }
           runtime.cacheSessionTranscript(id, selectedMessages, historyWindow);
         }
-        commitSelection(selectedMessages, false, historyWindow);
+        commitSelection(selectedMessages, false, historyWindow, "final");
         if (
           currentState.runningSessions[id] !== true &&
           durableCoversLiveSessionMessages(detail.session?.messages ?? [], liveMessages)
@@ -689,6 +754,8 @@ export function createSessionSlice({
           }
         }
       } finally {
+        settled = true;
+        emitOpenTiming();
         await outcomeAcknowledgement;
         if (runtime.isCurrentSessionSelection(selection)) {
           runtime.clearSessionSelection(selection);

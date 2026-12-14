@@ -714,3 +714,85 @@ test("a search snapshot is never thawed by a turn ending", async () => {
   assert.equal(r.view().focus.messageId, "hit");
   assert.deepEqual(r.visible().map((row) => row.id), ["hit"]);
 });
+
+test("a main-scoped reading view keeps child rows for the Task card in the same window", () => {
+  const parent = message("task-row", "", {
+    role: "tool",
+    toolName: "Task",
+    toolCallId: "task-call",
+  });
+  const child = message("child-answer", "delegate report", {
+    role: "assistant",
+    parentToolCallId: "task-call",
+    agentName: "reviewer",
+  });
+  const view = transcriptViewFromSession(page([parent], {
+    historyScope: { kind: "main" },
+  }).session);
+  const visible = transcriptViewMessages([parent, child], view);
+  assert.deepEqual(visible.map((row) => row.id), ["task-row", "child-answer"]);
+  const { entries, visible: transcriptRows } = buildTranscriptEntries(visible);
+  assert.deepEqual(
+    transcriptRows.map((row) => row.id),
+    ["task-row"],
+    "child rows stay out of the visible transcript rows",
+  );
+  const activity = entries.find((entry) => entry.kind === "assistant-turn")?.parts
+    .find((part) => part.kind === "activity");
+  assert.deepEqual(
+    activity?.items[0]?.delegate?.items.map((item) => item.message.id),
+    ["child-answer"],
+    "the Task card receives its completed child rows from the main window",
+  );
+});
+
+test("paging splices pages in announcement order, not physical concatenation order", async () => {
+  const stamped = (id, announceOrder) => message(id, id, { announceOrder });
+  const r = reader(async () => page([stamped("a", 30), stamped("b", 10)], {
+    messageStart: 0,
+    messageEnd: 2,
+    hasMoreBefore: false,
+    hasMoreAfter: true,
+  }));
+  r.set({
+    transcriptViews: {
+      s: {
+        messages: [stamped("c", 20), stamped("d", 40)],
+        messageStart: 2,
+        messageEnd: 4,
+        hasMoreBefore: true,
+        hasMoreAfter: true,
+        focus: null,
+        loading: null,
+      },
+    },
+  });
+  await r.loadTranscriptPage("s", "before");
+  assert.deepEqual(
+    r.view().messages.map((row) => row.id),
+    ["b", "c", "a", "d"],
+    "the joined window follows the shared announcement coordinates",
+  );
+});
+test("extending a page preserves the announcement coordinate of a duplicate whose last copy is unstamped (F2)", async () => {
+  const stamped = (id, announceOrder, content = id) => message(id, content, { announceOrder });
+  const r = reader(async () => page([stamped("b", 10), stamped("dup", 30, "page copy")], {
+    messageStart: 0, messageEnd: 2, hasMoreBefore: false, hasMoreAfter: true,
+  }));
+  r.set({
+    transcriptViews: {
+      s: {
+        messages: [message("dup", "view copy"), stamped("c", 20), stamped("d", 40)],
+        messageStart: 2, messageEnd: 5, hasMoreBefore: true, hasMoreAfter: true, focus: null, loading: null,
+      },
+    },
+  });
+  await r.loadTranscriptPage("s", "before");
+  assert.deepEqual(
+    r.view().messages.map((row) => row.id),
+    ["b", "c", "dup", "d"],
+    "the kept duplicate keeps its stamped coordinate, so the whole window sorts by coordinate",
+  );
+  assert.equal(r.view().messages.find((row) => row.id === "dup").content, "view copy", "last copy content wins");
+  assert.equal(r.view().messages.find((row) => row.id === "dup").announceOrder, 30);
+});
