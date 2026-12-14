@@ -314,8 +314,33 @@ export function buildTranscriptEntries(
   // before anchoring. An anchor that is loaded but hidden has no row to
   // follow, so its mark falls back to the nearest preceding visible row —
   // or leads the projection when no visible row precedes it; an anchor that
-  // is not loaded at all still drops from this projection.
+  // is not loaded at all still drops from this projection — unless it carries
+  // throughCoord, which places it by coordinate (leading when it precedes
+  // every visible row).
+  const effectiveCoord = (message: UiMessage): number | undefined => {
+    if (typeof message.canonicalCoord === "number" && Number.isFinite(message.canonicalCoord)) return message.canonicalCoord;
+    return typeof message.announceOrder === "number" && message.announceOrder > 0 ? message.announceOrder : undefined;
+  };
   for (const mark of projectableCompactionMarks(compactions)) {
+    // Coord placement (host-stamped): place after last visible row with
+    // coord <= throughCoord; lead when all defined visible coords exceed it.
+    // Rows with undefined coord do not participate; if no visible row has a
+    // defined coord, fall through to the exact legacy anchor logic below.
+    if (typeof mark.throughCoord === "number" && Number.isFinite(mark.throughCoord)) {
+      let sawDefined = false;
+      let predecessorId: string | undefined;
+      for (const candidate of visible) {
+        const coord = effectiveCoord(candidate);
+        if (coord === undefined) continue;
+        sawDefined = true;
+        if (coord <= mark.throughCoord) predecessorId = candidate.id;
+      }
+      if (sawDefined) {
+        if (predecessorId) addAnchored(predecessorId, mark);
+        else leading.push(mark);
+        continue;
+      }
+    }
     if (visibleIds.has(mark.throughMessageId)) {
       addAnchored(mark.throughMessageId, mark);
       continue;

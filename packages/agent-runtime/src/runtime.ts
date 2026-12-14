@@ -7727,10 +7727,16 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       measurement: "estimate",
     });
     try {
-      await this.host.call("session.appendCompaction", {
+      const appended = await this.host.call("session.appendCompaction", {
         sessionId: this.sessionId,
         compaction: checkpoint,
       });
+      // Host is stamp authority: build live state/mark from returned record
+      // when it carries the stamp. Old host/plain {ok:true} => keep local.
+      const returned = (appended as { compaction?: ContextCompactionRecord } | undefined)?.compaction;
+      if (returned && typeof returned === "object" && returned.id === checkpoint.id) {
+        checkpoint = returned;
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.emitCompactionFailure(

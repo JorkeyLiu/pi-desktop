@@ -198,7 +198,7 @@ per message; `seq` is implied by line order:
 {"type":"message","id":"m1","role":"user","createdAt":"…","blocks":[{"type":"text","text":"…"}]}
 {"type":"message","id":"m2","role":"tool","toolName":"Write","blocks":[{"type":"tool_call","callId":"c1","args":{},"result":{},"status":"success"}]}
 {"type":"message","id":"m3","role":"assistant","createdAt":"…","blocks":[{"type":"thinking","text":"…"},{"type":"text","text":"…"}],"meta":{"usage":{},"modelId":"…"}}
-{"type":"compaction","id":"cp1","summary":"…","firstKeptMessageId":"m2","throughMessageId":"m3","tokensBefore":917000,"retainedTail":[…],"providerId":"…","modelId":"…","createdAt":"…"}
+{"type":"compaction","id":"cp1","summary":"…","firstKeptMessageId":"m2","throughMessageId":"m3","throughCoord":3,"tokensBefore":917000,"retainedTail":[…],"providerId":"…","modelId":"…","createdAt":"…"}
 ```
 
 A message line may carry an optional positive integer `announceOrder` (ADR
@@ -298,7 +298,13 @@ Rules:
   what the transcript draws its rows from, so a checkpoint outlives the
   compaction that produced it. A record whose `throughMessageId` anchor no
   longer exists is dropped, per record, on read and on fork.
-  `throughMessageId` is the durable transcript boundary;
+  `throughMessageId` is the durable transcript boundary. The host stamps an
+  optional `throughCoord` at append: the through row's effective canonical
+  coordinate (stored `announceOrder` when >0, else physical message-line
+  index+1, first occurrence). It is placement metadata only — absence (legacy
+  records) means anchor placement; `throughMessageId`/`firstKeptMessageId`,
+  digest/proof and replay semantics are unchanged. A single i64 may
+  tie-collide with a legacy fallback row.
   `firstKeptMessageId` and `retainedTail` reproduce the summary + applicable
   context after restart. `retainedTail` holds at most the latest user message
   for an active turn; a completed-turn checkpoint has an empty tail. The
@@ -1489,7 +1495,7 @@ is the source of truth, the index is derived and self-healing.
 | assistant/tool message end | append message line; remove the in-flight checkpoint when its id matches | validate optional `turnId` belongs to this session; if stale/missing, keep the message with a null turn link and emit a warning; otherwise insert the index row and touch session |
 | stale-turn outbox replay after an index failure | update all existing transcript lines for the message id to the latest snapshot; do not append another line | rebuild deduplicated message rows and `last_seq` from transcript order in one transaction, preserving only valid same-session turn links; FTS triggers stay synchronized |
 | streaming reply checkpoint (`session.saveInflightMessage`, D299) | atomically replace `<id>.inflight.json`; no-op for an empty message or an id already indexed | — |
-| context checkpoint (`session.appendCompaction`) | conditional append of the typed checkpoint line when it carries a `source`: recompute the logical prefix digest through the boundary and require the checkpoint in force there to still be `baseCheckpointId`; messages appended after the boundary are allowed, a changed covered prefix or checkpoint in force is refused (`CONFLICT`, nothing written). A record without `source` keeps the legacy anchor rule | — (checkpoint is not searchable transcript content) |
+| context checkpoint (`session.appendCompaction`) | conditional append of the typed checkpoint line when it carries a `source`: recompute the logical prefix digest through the boundary and require the checkpoint in force there to still be `baseCheckpointId`; messages appended after the boundary are allowed, a changed covered prefix or checkpoint in force is refused (`CONFLICT`, nothing written). A record without `source` keeps the legacy anchor rule. The host stamps `throughCoord` on the filed record and returns it (`{ok:true, compaction}`) | — (checkpoint is not searchable transcript content) |
 | tool succeeded (Write/Edit) | — | upsert `artifacts` + `audit_log` row, same tx as result persistence |
 | turn terminal via `session.endTurn` | `completed`/`error`: remove the in-flight checkpoint only when its id is already indexed; otherwise leave it for the outbox or boot (D327). `recoverInflight`: append the leftover as `complete` when the turn is `completed`, otherwise as `aborted`, when its final row never landed | update `turns`; for completed/error insert one notification and prune to 200 in the same tx; aborted inserts none; a promoted checkpoint gets an index row under the turn |
 | plan/goal submission *(historical — removed)* | host writes the exact Markdown bytes to a new unique `<workspaceRoot>/.pi/<kind>/*.md` file | insert one `plan_approvals(pending)` row with the kind, structured title/question, artifact path/hash/size, and expiry before emitting the approval request |

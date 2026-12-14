@@ -267,6 +267,7 @@ fn parse_message(
         model_system: None,
         session_message: None,
         announce_order: None,
+        canonical_coord: None,
     })
 }
 

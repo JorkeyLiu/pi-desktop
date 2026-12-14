@@ -384,6 +384,12 @@ pub struct UiMessage {
     /// write-once, per-session monotonic. Absent on legacy rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub announce_order: Option<i64>,
+    /// Comparable per-message canonical coordinate served by the host:
+    /// stored announceOrder when >0, else physical message-line index + 1
+    /// (first occurrence). Absent when no first-occurrence index is known
+    /// in this builder; renderer then falls back to announceOrder/anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_coord: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -921,6 +927,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             hosted_search: hosted_search.clone(),
             model_system: None,
             announce_order: record.announce_order,
+            canonical_coord: None,
         }
     } else {
         let content = blocks
@@ -971,6 +978,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             hosted_search,
             model_system,
             announce_order: record.announce_order,
+            canonical_coord: None,
         }
     }
 }
@@ -1347,6 +1355,10 @@ fn clone_compaction_for_fork(
         .as_ref()
         .and_then(|id| message_ids.get(id).cloned());
     compaction.through_message_id = message_ids.get(&compaction.through_message_id)?.clone();
+    // Fork renumbers rows and may truncate the prefix; a copied coordinate
+    // names the source enumeration, not the fork's. Drop it (anchor remap
+    // is the fallback) rather than carry a stale value verbatim.
+    compaction.through_coord = None;
     compaction.id = Uuid::new_v4().to_string();
     if let Some(tail) = compaction.retained_tail.as_mut() {
         remap_value_strings(tail, tool_call_ids);
@@ -1474,12 +1486,17 @@ pub fn restore_orphaned_session(db: &Database, session_id: &str) -> Result<bool>
             .first()
             .map(|record| record.created_at.clone())
             .unwrap_or_else(|| ms_to_ts(now_ms()));
+        // Choice: restamp against the deduped/remapped records actually
+        // written (a verbatim coord names the pre-dedupe enumeration and may
+        // be stale); an anchor that no longer resolves (e.g. remapped id)
+        // drops to None and falls back to anchor placement.
+        let compactions = restamp_for_rewrite(&records, &read.compactions);
         transcripts::write_transcript_with_compactions(
             db.data_dir(),
             session_id,
             &header,
             &records,
-            &read.compactions,
+            &compactions,
         )?;
     }
     let created_at = records
@@ -1859,6 +1876,17 @@ pub fn get_session_with_options(
                     start,
                     Some(before.saturating_sub(start)),
                 )?;
+                // Coords are first-occurrence-in-served-set: for a duplicated id
+                // whose first occurrence lies outside this window the served
+                // coord may differ from the global stamp (accepted residual).
+                let mut coords: HashMap<String, i64> = HashMap::new();
+                for (offset, record) in read.messages.iter().enumerate() {
+                    // layout announce is authoritative for the physical row; record carries same stamp
+                    let physical = start + offset;
+                    coords
+                        .entry(record.id.clone())
+                        .or_insert_with(|| layout.effective_coord(physical));
+                }
                 let mut records = dedupe_records(read.messages);
                 transcripts::snapshots::overlay(db.data_dir(), id, &mut records)?;
                 let compactions = bounded_window_compactions(
@@ -1869,6 +1897,7 @@ pub fn get_session_with_options(
                     &read.compactions,
                 )?;
                 Ok(Some((
+                    coords,
                     records,
                     compactions,
                     Some(start as i64),
@@ -1881,7 +1910,7 @@ pub fn get_session_with_options(
     } else {
         None
     };
-    let (records, compactions, message_start, has_more_before, message_end, has_more_after) =
+    let (coords, records, compactions, message_start, has_more_before, message_end, has_more_after) =
         match bounded {
             Some(Some(window)) => window,
             Some(None) => return Ok(None),
@@ -1890,16 +1919,17 @@ pub fn get_session_with_options(
                 // both project it identically, so neither can drift from the
                 // other's definition of a live record.
                 let preimage = TranscriptPreimage::read(db, id)?;
+                let coords = first_coord_map(&preimage.records);
                 let records = preimage.live_records(db, id)?;
                 let compactions = project_compactions(&records, &preimage.compactions)?;
-                (records, compactions, None, None, None, None)
+                (coords, records, compactions, None, None, None, None)
             }
         };
     // Content comes from the transcript file; SQLite only indexes it. A
     // renderer window may additionally request a display cap so a single
     // pasted or tool-produced multi-megabyte message never crosses the UI IPC
     // boundary. The uncapped path remains lossless for model reconstruction.
-    let messages: Vec<UiMessage> = match options.content_limit {
+    let mut messages: Vec<UiMessage> = match options.content_limit {
         Some(limit) => records
             .into_iter()
             .map(|record| {
@@ -1918,6 +1948,7 @@ pub fn get_session_with_options(
             .collect(),
         None => records.into_iter().map(record_to_ui).collect(),
     };
+    fill_canonical_coords(&mut messages, &coords);
     let parent_call_id = options.message_around.as_deref().and_then(|target| {
         messages
             .iter()
@@ -1967,6 +1998,32 @@ pub fn get_session_with_options(
     }))
 }
 
+/// Effective canonical coordinate for a record at enumeration index `idx`
+/// in a physical-order enumeration: stored announceOrder when >0, else idx+1.
+/// Callers pass the SAME first-occurrence physical enumeration used at stamp
+/// time (layout physical line index), so coords are comparable to throughCoord.
+fn effective_coord_of(announce: Option<i64>, idx: usize) -> i64 {
+    match announce {
+        Some(v) if v > 0 => v,
+        _ => idx as i64 + 1,
+    }
+}
+fn first_coord_map(raw_physical: &[MessageRecord]) -> HashMap<String, i64> {
+    let mut map = HashMap::new();
+    for (idx, r) in raw_physical.iter().enumerate() {
+        map.entry(r.id.clone())
+            .or_insert_with(|| effective_coord_of(r.announce_order, idx));
+    }
+    map
+}
+fn fill_canonical_coords(messages: &mut [UiMessage], map: &HashMap<String, i64>) {
+    for m in messages.iter_mut() {
+        if let Some(c) = map.get(&m.id) {
+            m.canonical_coord = Some(*c);
+        }
+    }
+}
+
 /// Convert persisted records for a renderer read, applying the presentation
 /// cap and keeping the focused message's original text when one was named.
 fn records_to_messages(
@@ -1992,6 +2049,7 @@ fn records_to_messages(
 }
 
 struct ScopedReadParts {
+    coords: HashMap<String, i64>,
     records: Vec<MessageRecord>,
     context: Vec<MessageRecord>,
     runs: Vec<HistoryRun>,
@@ -2227,6 +2285,14 @@ fn scoped_read_parts(
         // projection an unbounded read takes.
         None => projected_window_compactions(db, id, &read.compactions)?,
     };
+    // Coords are first-occurrence-in-served-set (see bounded builder note):
+    // may differ from the global stamp for duplicated ids outside the page.
+    let mut coords: HashMap<String, i64> = HashMap::new();
+    for (record, &physical) in read.messages.iter().zip(read_indices.iter()) {
+        coords
+            .entry(record.id.clone())
+            .or_insert_with(|| layout.effective_coord(physical));
+    }
     let records = if canonical {
         dedupe_and_order_canonical(&ranks, read.messages, &read_indices)
     } else {
@@ -2277,6 +2343,7 @@ fn scoped_read_parts(
         })
         .collect();
     Ok(Some(ScopedReadParts {
+        coords,
         records,
         context,
         runs,
@@ -2320,7 +2387,8 @@ pub fn get_session_scoped(
     else {
         return Ok(None);
     };
-    let messages = records_to_messages(parts.records, &options);
+    let mut messages = records_to_messages(parts.records, &options);
+    fill_canonical_coords(&mut messages, &parts.coords);
     let history_context = records_to_messages(parts.context, &options);
     let navigation_parent = match parts.navigation_call {
         Some(call_id) => {
@@ -2610,7 +2678,8 @@ pub fn fork_session_through_with_window(
         .filter(|limit| *limit > 0 && *limit < total)
         .map(|limit| total - limit);
     let bounded = window.message_limit.is_some_and(|limit| limit > 0);
-    let messages = records
+    let fork_coords = first_coord_map(&records);
+    let mut messages: Vec<UiMessage> = records
         .iter()
         .skip(page_start.unwrap_or(0))
         .cloned()
@@ -2619,6 +2688,7 @@ pub fn fork_session_through_with_window(
             None => record_to_ui(record),
         })
         .collect();
+    fill_canonical_coords(&mut messages, &fork_coords);
     let page_start = page_start.map(|start| start as i64);
     Ok(ForkSessionResult::Created(Box::new(SessionDetail {
         summary,
@@ -3479,7 +3549,7 @@ pub fn append_compaction(
     db: &Database,
     session_id: &str,
     compaction: &CompactionRecord,
-) -> Result<()> {
+) -> Result<CompactionRecord> {
     if compaction.id.trim().is_empty()
         || compaction.summary.trim().is_empty()
         || compaction.through_message_id.trim().is_empty()
@@ -3492,17 +3562,38 @@ pub fn append_compaction(
     // captured from. The caller holds the host state lock, so the read below
     // and the append that follows cannot interleave with another writer.
     // Legacy records (no source) keep the anchor-only rule they were written
-    // under.
+    // under (plus the throughCoord stamp below).
+    // Stamp authority: host computes through row effective coord from layout
+    // (first physical occurrence, matching live dedupe slot) at append.
+    let stamp = |record: &CompactionRecord| -> Option<i64> {
+        let layout = transcripts::layout::session_layout(db.data_dir(), session_id).ok()?;
+        let pos = transcripts::find_first_message_position(
+            db.data_dir(),
+            session_id,
+            &layout,
+            &record.through_message_id,
+        )
+        .ok()
+        .flatten()?;
+        Some(layout.effective_coord(pos))
+    };
     if compaction.source.is_some() {
         let preimage = TranscriptPreimage::read(db, session_id)?;
         let records = preimage.live_records(db, session_id)?;
         if verify_compaction_source(&records, &preimage.compactions, compaction)? {
-            // The identical record is already durably filed; a second line
-            // would only duplicate it.
-            return Ok(());
+            // Idempotent re-append: return the filed record verbatim (coord as
+            // filed, incl. None) so the return equals what a later read serves.
+            // No write on this path; normal appends still stamp.
+            if let Some(existing) = preimage.compactions.iter().find(|r| r.id == compaction.id) {
+                return Ok(existing.clone());
+            }
+            return Ok(compaction.clone());
         }
     }
-    transcripts::append_compaction(db.data_dir(), session_id, &session_created, compaction)
+    let mut stamped = compaction.clone();
+    // Never trust a caller-supplied coord; recompute (single i64, ties possible).
+    stamped.through_coord = stamp(compaction);
+    transcripts::append_compaction(db.data_dir(), session_id, &session_created, &stamped)
 }
 
 /// Check a source-bearing checkpoint against the durable line it names.
@@ -3585,8 +3676,11 @@ pub fn compaction_source_snapshot(
         }),
         None => None,
     };
+    let coords = first_coord_map(&preimage.records);
+    let mut snap_messages: Vec<UiMessage> = records.into_iter().map(record_to_ui).collect();
+    fill_canonical_coords(&mut snap_messages, &coords);
     Ok(Some(CompactionSourceSnapshot {
-        messages: records.into_iter().map(record_to_ui).collect(),
+        messages: snap_messages,
         compactions,
         source,
     }))
@@ -3600,6 +3694,26 @@ pub fn compaction_source_snapshot(
 /// already in force there. A stale record is dropped instead of shown:
 /// projecting it would summarize rows the summary never saw or hide rows it
 /// did.
+/// Recompute throughCoord against a rewrite's NEW records list (which becomes
+/// the new physical order). Used only at rewrite persistence sites; reads keep
+/// filed coords. Missing anchor -> None (anchor fallback).
+fn restamp_for_rewrite(
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+) -> Vec<CompactionRecord> {
+    compactions
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            c.through_coord = records
+                .iter()
+                .position(|r| r.id == c.through_message_id)
+                .map(|idx| effective_coord_of(records[idx].announce_order, idx));
+            c
+        })
+        .collect()
+}
+
 fn resolve_compactions(
     records: &[MessageRecord],
     compactions: &[CompactionRecord],
@@ -3935,7 +4049,10 @@ fn rewrite_transcript_body(
     let session_created = session_created_at(db, session_id)?;
     crate::session_collaboration::validate_replacement(messages, &preimage.records)?;
     let (records, texts) = records_and_texts(messages);
-    let compactions = resolve_compactions(&records, &preimage.compactions)?;
+    let compactions = restamp_for_rewrite(
+        &records,
+        &resolve_compactions(&records, &preimage.compactions)?,
+    );
     transcripts::write_transcript_with_compactions(
         db.data_dir(),
         session_id,
@@ -4970,7 +5087,10 @@ pub fn activate_message_revision(
     let (records, texts) = records_and_texts(&combined);
     // A checkpoint whose anchors survive the switch stays valid; the rest is
     // dropped with the branch it summarised, exactly as on truncation.
-    let compactions = resolve_compactions(&records, &preimage.compactions)?;
+    let compactions = restamp_for_rewrite(
+        &records,
+        &resolve_compactions(&records, &preimage.compactions)?,
+    );
     // The switch drops everything the restored variant does not contain. Any
     // other family whose root is in that prefix was referenced rather than
     // copied while it was live, so it has to be stored in full before the
@@ -5032,6 +5152,10 @@ pub fn activate_message_revision(
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![records.len() as i64, now_ms(), session_id])?;
     tx.commit()?;
+    // Serve canonicalCoord on the switch return exactly like main builders:
+    // same first-occurrence enumeration over the records just written.
+    let coords = first_coord_map(&records);
+    fill_canonical_coords(&mut combined, &coords);
     Ok(combined)
 }
 
@@ -5709,6 +5833,7 @@ mod tests {
             model_system: None,
             session_message: None,
             announce_order: None,
+            canonical_coord: None,
         }
     }
 
@@ -5811,6 +5936,7 @@ mod tests {
             summary: "durable summary".into(),
             first_kept_message_id: Some(first.into()),
             through_message_id: through.into(),
+            through_coord: None,
             tokens_before: 120_000,
             usage: None,
             retained_tail: Some(json!([{
@@ -6029,6 +6155,141 @@ mod tests {
 
     /// A checkpoint id cannot be repointed at another boundary, and an
     /// identical replay is a no-op rather than a second durable line.
+    #[test]
+    fn append_compaction_stamps_through_coord_and_old_lines_still_parse() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for (id, ts) in [
+            ("c1", "2026-07-28T00:00:00Z"),
+            ("c2", "2026-07-28T00:00:01Z"),
+            ("c3", "2026-07-28T00:00:02Z"),
+        ] {
+            append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
+        }
+        // stamped rows: announceOrder fallback stamps 1,2,3 at append.
+        let stamped = append_compaction(&db, &session.id, &checkpoint("c1", "c2")).unwrap();
+        assert_eq!(stamped.through_coord, Some(2));
+        let restored = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(restored.compaction.unwrap().through_coord, Some(2));
+        // old JSONL line without the field still parses
+        let old = r#"{"id":"old1","summary":"s","throughMessageId":"c1","tokensBefore":1,"createdAt":"2026-07-28T00:00:03Z"}"#;
+        let parsed: CompactionRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.through_coord, None);
+    }
+
+    #[test]
+    fn append_compaction_stamps_legacy_row_by_physical_index() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let created = session_created_at(&db, &session.id).unwrap();
+        for id in ["l1", "l2", "l3"] {
+            let record = MessageRecord {
+                id: id.into(),
+                role: "user".into(),
+                tool_name: None,
+                is_error: false,
+                blocks: json!([{ "type": "text", "text": id }]),
+                meta: None,
+                created_at: "2026-07-28T00:00:00Z".into(),
+                announce_order: None,
+            };
+            transcripts::append_message(db.data_dir(), &session.id, &created, &record).unwrap();
+        }
+        let stamped = append_compaction(&db, &session.id, &checkpoint("l1", "l2")).unwrap();
+        assert_eq!(stamped.through_coord, Some(2)); // physical index 1 + 1
+                                                    // UiMessage canonicalCoord matches for the stamped row universe
+        let restored = get_session(&db, &session.id).unwrap().unwrap();
+        let u2 = restored.messages.iter().find(|m| m.id == "l2").unwrap();
+        assert_eq!(u2.canonical_coord, Some(2));
+    }
+
+    #[test]
+    fn idempotent_reappend_returns_filed_record_verbatim() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for (id, ts) in [
+            ("c1", "2026-07-28T00:00:00Z"),
+            ("c2", "2026-07-28T00:00:01Z"),
+        ] {
+            append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
+        }
+        let snapshot = compaction_source_snapshot(&db, &session.id)
+            .unwrap()
+            .unwrap();
+        let mut filed = checkpoint("c1", "c2");
+        filed.source = snapshot.source.clone();
+        filed.through_coord = None;
+        let created = session_created_at(&db, &session.id).unwrap();
+        transcripts::append_compaction(db.data_dir(), &session.id, &created, &filed).unwrap();
+        // Idempotent re-append: returned coord must equal what a later read serves (None as filed).
+        let returned = append_compaction(&db, &session.id, &filed).unwrap();
+        assert_eq!(returned.through_coord, None);
+        let restored = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(restored.compaction.unwrap().through_coord, None);
+        // Normal path stamping unaffected.
+        let stamped = append_compaction(&db, &session.id, &checkpoint("c1", "c2")).unwrap();
+        assert_eq!(stamped.through_coord, Some(2));
+    }
+
+    #[test]
+    fn caller_supplied_through_coord_is_overwritten_by_stamp() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for (id, ts) in [
+            ("c1", "2026-07-28T00:00:00Z"),
+            ("c2", "2026-07-28T00:00:01Z"),
+        ] {
+            append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
+        }
+        let mut bogus = checkpoint("c1", "c2");
+        bogus.through_coord = Some(999);
+        let stamped = append_compaction(&db, &session.id, &bogus).unwrap();
+        assert_eq!(stamped.through_coord, Some(2));
+        let restored = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(restored.compaction.unwrap().through_coord, Some(2));
+    }
+
+    #[test]
+    fn fork_cloned_legacy_compaction_drops_through_coord() {
+        let mut record = checkpoint("u1", "u2");
+        record.through_coord = Some(7);
+        let message_ids: std::collections::HashMap<String, String> = [
+            ("u1".to_string(), "fork-u1".to_string()),
+            ("u2".to_string(), "fork-u2".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let cloned =
+            clone_compaction_for_fork(record, &message_ids, &std::collections::HashMap::new())
+                .unwrap();
+        assert_eq!(cloned.through_message_id, "fork-u2");
+        assert_eq!(cloned.through_coord, None);
+    }
+
+    #[test]
+    fn orphan_restore_rewrite_does_not_carry_stale_through_coord() {
+        let db = test_db();
+        let first = create_session(&db, None, None, None, None, None).unwrap();
+        let second = create_session(&db, None, None, None, None, None).unwrap();
+        let colliding = user_msg("call_421522", "orphan", "2026-09-16T15:42:41Z");
+        append_message(&db, &first.id, &colliding, None).unwrap();
+        let (record, _) = ui_to_record(&colliding);
+        transcripts::append_message(db.data_dir(), &second.id, &second.created_at, &record)
+            .unwrap();
+        let mut stale = checkpoint("call_421522", "call_421522");
+        stale.through_coord = Some(999);
+        transcripts::append_compaction(db.data_dir(), &second.id, &second.created_at, &stale)
+            .unwrap();
+        db.conn()
+            .execute("DELETE FROM sessions WHERE id = ?1", params![second.id])
+            .unwrap();
+        assert!(restore_orphaned_session(&db, &second.id).unwrap());
+        let restored = get_session(&db, &second.id).unwrap().unwrap();
+        let coord = restored.compaction.as_ref().and_then(|c| c.through_coord);
+        assert_ne!(coord, Some(999));
+        assert_eq!(coord, None);
+    }
+
     #[test]
     fn a_checkpoint_id_cannot_be_repointed() {
         let db = test_db();
@@ -7663,6 +7924,7 @@ mod tests {
             model_system: None,
             session_message: None,
             announce_order: None,
+            canonical_coord: None,
         };
         append_message(&db, &session.id, &tool, None).unwrap();
         // Host recovery may replay the Electron persistence outbox; a message
@@ -8517,6 +8779,7 @@ mod tests {
             model_system: None,
             session_message: None,
             announce_order: None,
+            canonical_coord: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
 
@@ -8792,6 +9055,7 @@ mod tests {
             })),
             session_message: None,
             announce_order: None,
+            canonical_coord: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
 
@@ -9815,6 +10079,9 @@ mod tests {
         assert_eq!(activated[0].revision_root_id.as_deref(), Some("u1"));
         assert_eq!(activated[0].active_revision, Some(1));
         assert_eq!(activated[0].revision_count, Some(2));
+        // Revision-switch return serves canonicalCoord like main builders (F3).
+        assert_eq!(activated[0].canonical_coord, Some(1));
+        assert_eq!(activated[1].canonical_coord, Some(2));
         let detail = get_session(&db, &session.id).unwrap().unwrap();
         assert_eq!(detail.messages[1].content, "first");
         assert_eq!(detail.messages[0].active_revision, Some(1));

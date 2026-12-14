@@ -70,6 +70,7 @@ fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
         model_system: None,
         session_message: None,
         announce_order: None,
+        canonical_coord: None,
     }
 }
 

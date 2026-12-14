@@ -1427,6 +1427,7 @@ fn checkpoint(
         summary: format!("summary {id}"),
         first_kept_message_id: None,
         through_message_id: through.into(),
+        through_coord: None,
         tokens_before: 42_000,
         usage: Some(json!({ "input": 100, "output": 20 })),
         retained_tail: None,

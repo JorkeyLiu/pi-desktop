@@ -185,6 +185,9 @@ export function contextCompactionMark(
     ...(undoOf ? { undoOf } : {}),
     ...(contextUsage ? { contextUsage } : {}),
     ...(fallback ? { fallback } : {}),
+    ...(typeof record.throughCoord === "number" && Number.isFinite(record.throughCoord)
+      ? { throughCoord: record.throughCoord }
+      : {}),
   };
 }
 

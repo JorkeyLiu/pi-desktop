@@ -77,6 +77,13 @@ pub struct CompactionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_kept_message_id: Option<String>,
     pub through_message_id: String,
+    /// Host-stamped effective canonical coordinate of the through row:
+    /// its stored `announceOrder` when >0, else physical message-line
+    /// index + 1 (mirroring layout canonical key). Optional/additive:
+    /// absent on legacy records, which place by anchor. Single i64; may
+    /// tie-collide with a legacy fallback row of a stamped counterpart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_coord: Option<i64>,
     pub tokens_before: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
@@ -254,6 +261,31 @@ pub fn find_message_position(
     let mut reader = BufReader::new(File::open(transcript_path(data_dir, session_id)?)?);
     let mut line = String::new();
     for (position, offset) in layout.message_offsets.iter().enumerate().rev() {
+        read_layout_line(&mut reader, *offset, "message", &mut line)?;
+        let identity: Identity =
+            serde_json::from_str(&line).context("decode indexed transcript message identity")?;
+        if identity.id == message_id {
+            return Ok(Some(position));
+        }
+    }
+    Ok(None)
+}
+
+/// First physical message-line index with `message_id` (forward scan).
+/// Matches the keep-first-slot dedupe slot a live read presents for the id.
+pub fn find_first_message_position(
+    data_dir: &Path,
+    session_id: &str,
+    layout: &TranscriptLayout,
+    message_id: &str,
+) -> Result<Option<usize>> {
+    #[derive(Deserialize)]
+    struct Identity {
+        id: String,
+    }
+    let mut reader = BufReader::new(File::open(transcript_path(data_dir, session_id)?)?);
+    let mut line = String::new();
+    for (position, offset) in layout.message_offsets.iter().enumerate() {
         read_layout_line(&mut reader, *offset, "message", &mut line)?;
         let identity: Identity =
             serde_json::from_str(&line).context("decode indexed transcript message identity")?;
@@ -887,14 +919,15 @@ pub fn append_compaction(
     session_id: &str,
     session_created_at: &str,
     record: &CompactionRecord,
-) -> Result<()> {
+) -> Result<CompactionRecord> {
     let path = transcript_path(data_dir, session_id)?;
     append_line(
         &path,
         Some(header_line(session_id, session_created_at)?),
         tagged("compaction", record)?,
     )
-    .with_context(|| format!("append compaction {}", path.display()))
+    .with_context(|| format!("append compaction {}", path.display()))?;
+    Ok(record.clone())
 }
 
 /// Load the live transcript. A missing file is an empty transcript; unknown
@@ -1862,6 +1895,7 @@ mod tests {
             summary: "summary".into(),
             first_kept_message_id: Some("m1".into()),
             through_message_id: "m2".into(),
+            through_coord: None,
             tokens_before: 42_000,
             usage: Some(json!({ "input": 100, "output": 20 })),
             retained_tail: Some(json!([{ "role": "user", "content": "again", "timestamp": 1 }])),

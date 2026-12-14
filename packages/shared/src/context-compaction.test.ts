@@ -240,6 +240,15 @@ describe("contextCompactionMark for task flow", () => {
   });
 });
 
+describe("contextCompactionMark throughCoord", () => {
+  it("copies throughCoord from record to mark", () => {
+    expect(contextCompactionMark(record({ throughCoord: 42 })).throughCoord).toBe(42);
+  });
+  it("omits throughCoord on legacy records", () => {
+    expect(contextCompactionMark(record())).not.toHaveProperty("throughCoord");
+  });
+});
+
 describe("contextCompactionMark", () => {
   it("describes one compaction for its transcript row and the inspector", () => {
     expect(contextCompactionMark(record({ details: { generation: 3 } }))).toEqual({

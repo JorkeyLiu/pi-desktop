@@ -167,6 +167,18 @@ impl TranscriptLayout {
         ranks
     }
 
+    /// Effective canonical coordinate of physical row `index`: stored
+    /// announceOrder when >0, else physical index + 1. Ties between a
+    /// stamped row and a legacy fallback row are possible.
+    pub(crate) fn effective_coord(&self, index: usize) -> i64 {
+        let coord = self.announce_order(index);
+        if coord > 0 {
+            coord
+        } else {
+            index as i64 + 1
+        }
+    }
+
     /// Largest stored announcement coordinate (`0` when none carry one).
     pub(crate) fn max_announce(&self) -> i64 {
         self.message_announce.iter().copied().max().unwrap_or(0)
