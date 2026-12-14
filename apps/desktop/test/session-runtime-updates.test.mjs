@@ -214,7 +214,29 @@ test("an unowned user projection keeps its native row", () => withFrames(() => {
   }, 12, "task-1"));
   const row = h.get().messages.find((entry) => entry.id === "u2");
   assert.equal(row.parentToolCallId, undefined, "an envelope parent does not attribute an ordinary user row");
-  assert.equal(row.announceOrder, undefined);
+  assert.equal(row.announceOrder, 12, "stamping the shared coordinate adds no ownership metadata");
+}));
+
+test("a withheld tool completion inserts by coordinate ahead of a later steering row", () => withFrames(() => {
+  const h = harness([
+    message("first-user", { role: "user", content: "work", announceOrder: 1 }),
+    message("intro", { content: "waiting", announceOrder: 2 }),
+  ]);
+  h.get().handleAgentEvent(announceEnvelope("active", {
+    type: "message_end",
+    message: message("steer", { role: "user", content: "steer", status: "complete" }),
+  }, 20));
+  h.set({ pendingPermissions: {}, pendingAsks: {} });
+  h.get().handleAgentEvent({
+    sessionId: "active", ts: 2, announceOrder: 5,
+    event: { type: "tool_end", toolCallId: "wait-call", result: "interrupted", isError: true },
+  });
+  assert.deepEqual(
+    h.get().messages.map((entry) => entry.id),
+    ["first-user", "intro", "wait-call", "steer"],
+    "the tail-add branch places the earlier coordinate before the steering boundary",
+  );
+  assert.equal(h.get().messages[2].announceOrder, 5);
 }));
 
 test("a persisted child-steer user row keeps the envelope coordinate", () => withFrames(() => {

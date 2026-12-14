@@ -1,11 +1,24 @@
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import test from "node:test";
-import { IPC } from "@pi-desktop/shared";
+import { IPC, tagMessageAnnounceOrder } from "@pi-desktop/shared";
 
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const { resolveSessionMessageInput } = await import("../../../packages/host-runtime/src/session-message-input.ts");
 const { registerAgentIpc } = await import("../electron/main/ipc/agent-ipc.ts");
+const { announcementAllocator } = await import("../electron/main/runtime/announcement-order.ts");
+
+/** Mirrors the production sidecar entry: attach, stamp when asked, persist, emit, afterEmit. */
+async function announceAndEmit(envelope, options, emit) {
+  let announced = announcementAllocator.attach(envelope);
+  if (options?.stampEventMessage && announced.event?.message) {
+    announced = { ...announced, event: { ...announced.event, message: tagMessageAnnounceOrder(announced.event.message, announced) } };
+  }
+  await options?.persist?.(announced);
+  emit?.(announced);
+  options?.afterEmit?.(announced);
+  return announced;
+}
 
 const message = {
   id: "delivery-1", pluginId: "demo.sessions", sourceSessionId: "sender",
@@ -93,7 +106,7 @@ test("prompt IPC persists original session text, skips slash expansion and binds
     }),
     acquireSessionOperation: async () => () => { released = true; },
     finishTurn: async () => { assert.fail("the prompt should succeed"); },
-    emitAgentEvent: (event) => events.push(event), setNotificationViewingSessionId() {},
+    announceAndEmit: (envelope, options) => announceAndEmit(envelope, options, (event) => events.push(event)), setNotificationViewingSessionId() {},
     optionalWorkspaceRoot: async () => { assert.fail("session text must not expand slash commands"); },
     composerCommandService: { buildComposerCommands: async () => { assert.fail("session text must not expand slash commands"); } },
     loadComposerTemplatesCached: async () => { assert.fail("session text must not expand slash commands"); },
@@ -165,7 +178,7 @@ test("abort waits for prompt admission before dispatching to the sidecar", async
     },
     finishTurn: async (...args) => { finishedTurns.push(args); },
     lockAbortReason() {}, async finishApprovedExecution() {}, async dispatchApprovedPlan() {},
-    async dispatchExecutionForProposal() {}, emitAgentEvent() {}, setNotificationViewingSessionId() {},
+    async dispatchExecutionForProposal() {}, announceAndEmit: (envelope, options) => announceAndEmit(envelope, options, undefined), setNotificationViewingSessionId() {},
     optionalWorkspaceRoot: async () => null,
     composerCommandService: { buildComposerCommands: async () => [] },
     loadComposerTemplatesCached: async () => [],

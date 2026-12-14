@@ -28,7 +28,19 @@ test("slash source lists only ready MCP servers in the current project without c
 
 const { expandMcpInvocation } = await import("../electron/main/composer-mcp.ts");
 const { registerAgentIpc } = await import("../electron/main/ipc/agent-ipc.ts");
-const { findSkillMentions, formatCommandInsert, IPC } = await import("@pi-desktop/shared");
+const { findSkillMentions, formatCommandInsert, IPC, tagMessageAnnounceOrder } = await import("@pi-desktop/shared");
+const { announcementAllocator } = await import("../electron/main/runtime/announcement-order.ts");
+
+/** Mirrors the production sidecar entry: attach, stamp when asked, persist, emit, afterEmit. */
+async function announceAndEmit(envelope, options) {
+  let announced = announcementAllocator.attach(envelope);
+  if (options?.stampEventMessage && announced.event?.message) {
+    announced = { ...announced, event: { ...announced.event, message: tagMessageAnnounceOrder(announced.event.message, announced) } };
+  }
+  await options?.persist?.(announced);
+  options?.afterEmit?.(announced);
+  return announced;
+}
 
 test("selection uses stable encoded IDs even when labels match", async () => {
   const records = [record("docs one"), record("docs/two")];
@@ -81,7 +93,7 @@ function promptFixture(commandService, projectPath = "/repo", remoteWorkspace) {
     }),
     acquireSessionOperation: async () => () => { released = true; },
     finishTurn: async () => { assert.fail("no turn failure expected"); },
-    emitAgentEvent() {}, setNotificationViewingSessionId() {},
+    announceAndEmit: (envelope, options) => announceAndEmit(envelope, options), setNotificationViewingSessionId() {},
     optionalWorkspaceRoot: async () => projectPath,
     composerCommandService: commandService,
     loadComposerTemplatesCached: async () => [],

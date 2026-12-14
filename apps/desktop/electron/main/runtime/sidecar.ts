@@ -1,4 +1,4 @@
-import { IPC, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
+import { IPC, tagMessageAnnounceOrder, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
 import {
   findSubagentProviderSource,
   modelConfigWithBinding,
@@ -66,6 +66,33 @@ export type SidecarRuntimeDependencies = {
   currentNetworkProxy: () => any;
 };
 
+/**
+ * Hooks for the single announce+emit entry shared by the sidecar event path
+ * and the locally-originated prompt path. The two paths persist at different
+ * moments — the sidecar event path announces to the renderer first and then
+ * enqueues its durable write, while a prompt's own user row must be durable
+ * (through the admission fence) before it is announced — so the entry takes
+ * one hook on each side of the emit instead of two implementations.
+ */
+export type AnnounceAndEmitOptions = {
+  /**
+   * Stamp the envelope coordinate onto `event.message` before persist/emit.
+   * Only the prompt path sets this: that caller durable-appends the row
+   * itself, so the persisted row must carry the coordinate. The sidecar
+   * event path leaves it off; `persistAgentEvent` and the renderer derive
+   * stamped rows from the envelope coordinate, exactly as before.
+   */
+  stampEventMessage?: boolean;
+  /**
+   * Runs after attach (and stamping) and before emit. May be async: the
+   * entry awaits a returned promise before emitting, and stays synchronous
+   * when the hook is synchronous.
+   */
+  persist?: (announced: AgentEventEnvelope) => void | Promise<void>;
+  /** Runs after emit, e.g. to persist and replay a completed row. */
+  afterEmit?: (announced: AgentEventEnvelope) => void;
+};
+
 export function createSidecarRuntime({
   runtimeState,
   steeringReplies,
@@ -94,6 +121,10 @@ export function createSidecarRuntime({
   currentNetworkProxy,
 }: SidecarRuntimeDependencies): {
   emitAgentEvent: (envelope: AgentEventEnvelope) => void;
+  announceAndEmit: (
+    envelope: AgentEventEnvelope,
+    options?: AnnounceAndEmitOptions,
+  ) => Promise<AgentEventEnvelope>;
   wireSidecar: (sidecar: AgentSidecar) => void;
   startSidecar: () => Promise<void>;
 } {
@@ -104,6 +135,48 @@ export function createSidecarRuntime({
     if (isStaleTerminalEvent(envelope)) return;
     runtimeState.agentHostBridge?.ingest(envelope);
     sendToRenderer(IPC.event.agentMessage, envelope);
+  };
+  /**
+   * The one announce+emit entry: attach the allocator coordinate, run the
+   * caller's pre-emit persistence hook when it has one, emit through
+   * `emitAgentEvent` (so the stale-terminal check above applies to every
+   * path exactly as before — it only ever fires for `agent_end`/`error`),
+   * then run the post-emit hook. A synchronous pre-emit hook keeps the
+   * whole sequence synchronous; only an async hook (the prompt path's
+   * durable append) defers the emit behind its promise.
+   */
+  const announceAndEmit = async (
+    envelope: AgentEventEnvelope,
+    options?: AnnounceAndEmitOptions,
+  ): Promise<AgentEventEnvelope> => {
+    let announced = announcementAllocator.attach(envelope);
+    if (options?.stampEventMessage) {
+      const event = announced.event;
+      if (
+        event.type === "message_start" ||
+        event.type === "message_update" ||
+        event.type === "message_end" ||
+        event.type === "user_message_persisted"
+      ) {
+        announced = {
+          ...announced,
+          event: {
+            ...event,
+            message: tagMessageAnnounceOrder(event.message, announced),
+          },
+        };
+      }
+    }
+    const persisted = options?.persist?.(announced);
+    if (
+      persisted &&
+      typeof (persisted as Promise<void>).then === "function"
+    ) {
+      await persisted;
+    }
+    emitAgentEvent(announced);
+    options?.afterEmit?.(announced);
+    return announced;
   };
   const activeToolCalls = new Map<
     string,
@@ -178,7 +251,7 @@ export function createSidecarRuntime({
       return;
     }
     if (method === "agent.event") {
-      let envelope = announcementAllocator.attach(params as AgentEventEnvelope);
+      const envelope = params as AgentEventEnvelope;
       const event = envelope.event;
       if (event.type === "tool_start") {
         activeToolCalls.set(toolKey(envelope.sessionId, event.toolCallId), {
@@ -225,18 +298,24 @@ export function createSidecarRuntime({
           },
         );
       }
-      emitAgentEvent(envelope);
-      const persistedMessage = persistAgentEvent(envelope);
-      if (persistedMessage) {
-        // The renderer may have reloaded while a long-running tool was open.
-        // Replay the completed row through the existing message_end contract so
-        // it can append the row when the original tool_start is no longer in
-        // the in-memory transcript.
-        emitAgentEvent({
-          ...envelope,
-          event: { type: "message_end", message: persistedMessage },
-        } satisfies AgentEventEnvelope);
-      }
+      // Announce through the shared entry: attach, emit, then persist and
+      // replay a completed row — the order this path has always used. The
+      // entry runs synchronously here because the post-emit hook is sync.
+      void announceAndEmit(envelope, {
+        afterEmit: (announced) => {
+          const persistedMessage = persistAgentEvent(announced);
+          if (persistedMessage) {
+            // The renderer may have reloaded while a long-running tool was open.
+            // Replay the completed row through the existing message_end contract so
+            // it can append the row when the original tool_start is no longer in
+            // the in-memory transcript.
+            emitAgentEvent({
+              ...announced,
+              event: { type: "message_end", message: persistedMessage },
+            } satisfies AgentEventEnvelope);
+          }
+        },
+      });
     }
     if (method === "agent.diagnostic") {
       const diagnostic = params as {
@@ -674,5 +753,5 @@ export function createSidecarRuntime({
   });
   logger.app("runtime", "info", "agent sidecar configured");
   };
-  return { emitAgentEvent, wireSidecar, startSidecar };
+  return { emitAgentEvent, announceAndEmit, wireSidecar, startSidecar };
 }

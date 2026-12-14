@@ -253,9 +253,16 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     if (preceding) steeringReplies.add(preceding.id);
     for (const message of [preceding, event.message]) {
       if (!message) continue;
+      // The steering user row carries this envelope's coordinate, the same
+      // one the live projection stamps, so a reopen sorts it identically.
+      // The preceding assistant snapshot keeps its own frame's coordinate:
+      // this envelope belongs to the user row, never to the reserved reply.
+      const stamped = message === event.message
+        ? tagMessageAnnounceOrder(message, envelope)
+        : message;
       void persistenceOutbox.enqueue({
         key: `message:${envelope.sessionId}:${message.id}`,
-        sessionId: envelope.sessionId, message, turnId: envelope.turnId ?? turnId,
+        sessionId: envelope.sessionId, message: stamped, turnId: envelope.turnId ?? turnId,
       }, () => runtimeState.host).catch((error) => {
         logger.app("persistence", "warn", "steering transcript enqueue failed", {
           sessionId: envelope.sessionId, data: String(error),

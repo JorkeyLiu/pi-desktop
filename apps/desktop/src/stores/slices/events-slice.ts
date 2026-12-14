@@ -25,7 +25,9 @@ import type {
 } from "@pi-desktop/shared";
 import {
   applyMessageUpdate,
+  insertMessageByAnnouncementOrder,
   mergeAgentEventEnvelopes,
+  preserveAnnounceOrder,
   preparingToolMessage,
   toolPreparationScope,
 } from "@pi-desktop/shared";
@@ -786,16 +788,22 @@ export function createEventsSlice({
               messages: existing
                 ? state.messages.map((message) =>
                     message.toolCallId === event.toolCallId
-                      ? {
-                          ...message,
-                          ...completed,
-                          toolName: message.toolName ?? completed.toolName,
-                          toolArgs: message.toolArgs ?? completed.toolArgs,
-                          createdAt: message.createdAt || completed.createdAt,
-                        }
+                      ? preserveAnnounceOrder(
+                          {
+                            ...message,
+                            ...completed,
+                            toolName: message.toolName ?? completed.toolName,
+                            toolArgs: message.toolArgs ?? completed.toolArgs,
+                            createdAt: message.createdAt || completed.createdAt,
+                          },
+                          message,
+                        )
                       : message,
                   )
-                : [...state.messages, completed],
+                // A completion with no live row takes its coordinate slot,
+                // not the tail: its tool_start coordinate predates any
+                // steering boundary that arrived while it was withheld.
+                : insertMessageByAnnouncementOrder(state.messages, completed),
             };
           });
           break;

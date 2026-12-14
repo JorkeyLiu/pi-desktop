@@ -15,9 +15,16 @@ register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 
 const {
   announceOrderFromEnvelope,
+  insertMessageByAnnouncementOrder,
   preserveAnnounceOrder,
+  sortMessagesByAnnouncementOrder,
   tagMessageAnnounceOrder,
 } = await import("@pi-desktop/shared");
+const {
+  tagProjectedMessageAnnouncement,
+  upsertLiveSessionMessage,
+} = await import("../src/lib/session-transcript.ts");
+const { buildTranscriptEntries } = await import("../src/lib/assistant-turns.ts");
 const { createAnnouncementAllocator } = await import(
   "../electron/main/runtime/announcement-order.ts"
 );
@@ -688,5 +695,108 @@ test("an owned child-steer user row sorts by its stamp with the canonical rows",
   assert.deepEqual(
     subagentHistoryMessages(entry, []).map((row) => row.id),
     ["t1-row", "A", "U", "t2-row", "B"],
+  );
+});
+
+test("shared announcement sort orders a fully stamped window and keeps a mixed window verbatim", () => {
+  const rows = [child("c", 30), child("a", 10), child("b", 20)];
+  assert.deepEqual(
+    sortMessagesByAnnouncementOrder(rows).map((row) => row.id),
+    ["a", "b", "c"],
+  );
+  const mixed = [child("newer", 50), { ...child("legacy", 0), announceOrder: undefined }, child("older", 5)];
+  assert.deepEqual(
+    sortMessagesByAnnouncementOrder(mixed).map((row) => row.id),
+    ["newer", "legacy", "older"],
+    "an incomplete coordinate set keeps the incoming array order",
+  );
+  assert.deepEqual(
+    insertMessageByAnnouncementOrder(rows, child("late", 15)).map((row) => row.id),
+    ["c", "a", "late", "b"],
+    "insertion scans only the stamped tail it passes",
+  );
+  assert.deepEqual(
+    insertMessageByAnnouncementOrder(mixed, child("stamped", 1)).map((row) => row.id),
+    ["newer", "legacy", "stamped", "older"],
+    "an unstamped row is a barrier: a stamped insert never crosses it",
+  );
+  assert.deepEqual(
+    insertMessageByAnnouncementOrder(rows, { ...child("plain", 0), announceOrder: undefined }).map((row) => row.id),
+    ["c", "a", "b", "plain"],
+    "a coordinateless row keeps arrival order at the tail",
+  );
+});
+
+test("reverse-arrival live inserts project a waiting tool before the steering user boundary", () => {
+  const row = (id, role, order, extra = {}) => ({
+    id, role, content: id, createdAt: stamp(order * 10), announceOrder: order, ...extra,
+  });
+  let messages = [];
+  messages = upsertLiveSessionMessage(messages, row("first-user", "user", 1));
+  messages = upsertLiveSessionMessage(messages, row("intro", "assistant", 2));
+  // The steering user row reaches the live transcript before the withheld
+  // TaskWait completion row, which carries the earlier tool_start coordinate.
+  const { announceOrder: _unstamped, ...steerRow } = row("steer", "user", 20);
+  const steering = tagProjectedMessageAnnouncement(
+    steerRow,
+    { announceOrder: 20 },
+  );
+  assert.equal(steering.announceOrder, 20, "a top-level user row carries its envelope coordinate live");
+  assert.equal(steering.parentToolCallId, undefined, "stamping adds no ownership metadata");
+  messages = upsertLiveSessionMessage(messages, steering);
+  messages = upsertLiveSessionMessage(messages, row("wait", "tool", 5, {
+    toolName: "TaskWait", toolCallId: "wait-call", toolStatus: "error",
+  }));
+  messages = upsertLiveSessionMessage(messages, row("reply", "assistant", 21));
+  assert.deepEqual(
+    messages.map((entry) => entry.id),
+    ["first-user", "intro", "wait", "steer", "reply"],
+  );
+  const third = buildTranscriptEntries(messages).entries;
+  assert.deepEqual(
+    third.map((entry) => entry.kind),
+    ["message", "assistant-turn", "message", "assistant-turn"],
+  );
+  assert.equal(third[2].message.id, "steer");
+  const activity = third[1].parts.flatMap((part) =>
+    part.kind === "activity" ? part.items.map((item) => item.message.id) : []);
+  assert.ok(activity.includes("wait"), "the withheld completion stays in the turn it closed");
+});
+
+test("a late child steering row takes its coordinate slot in the delegate view", () => {
+  const user = (id, order, parent = "t1") => ({
+    id,
+    role: "user",
+    content: id,
+    parentToolCallId: parent,
+    announceOrder: order,
+    createdAt: stamp(order * 10),
+    status: "complete",
+  });
+  const entry = applySubagentHistoryPage(
+    createSubagentHistoryEntry("s", "d1", 1),
+    detailPage([child("A", 4, "t1", stamp(10)), child("B", 21, "t2", stamp(20))], {
+      order: "announce",
+      messageStart: 1,
+      messageEnd: 6,
+      context: [task("t1", 1), task("t2", 20)],
+      runs: [taskRun("t1", 0, 0), taskRun("t2", 2, 3)],
+    }),
+    "initial",
+    2,
+  );
+  // The live array names the steering row last; its coordinate places it
+  // between A and B, not at the tail.
+  const live = [child("B", 21, "t2", stamp(20)), user("U", 15), child("A", 4, "t1", stamp(10))];
+  assert.deepEqual(
+    subagentHistoryMessages(entry, live).map((entryRow) => entryRow.id),
+    ["t1-row", "A", "U", "t2-row", "B"],
+  );
+  // The same late row in the parent's live array is placed by the shared
+  // insert helper instead of tail-appended.
+  const parentLive = [child("A", 4, "t1", stamp(10)), child("B", 21, "t2", stamp(20))];
+  assert.deepEqual(
+    upsertLiveSessionMessage(parentLive, user("U", 15)).map((entryRow) => entryRow.id),
+    ["A", "U", "B"],
   );
 });

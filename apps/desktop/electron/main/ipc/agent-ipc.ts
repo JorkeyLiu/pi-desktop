@@ -20,6 +20,7 @@ import type { PersistenceOutbox } from "../persistence-outbox";
 import type { ComposerCommandService } from "./composer-ipc";
 import type { IpcRegistrar } from "./types";
 import type { NativePiAgentPrompt } from "../runtime/primary-agent-launch";
+import type { AnnounceAndEmitOptions } from "../runtime/sidecar";
 
 export type AgentIpcDependencies = {
   registrar: IpcRegistrar;
@@ -44,7 +45,10 @@ export type AgentIpcDependencies = {
    * completion. A session without a live turn locks nothing.
    */
   lockAbortReason: (sessionId: string, turnId: string | null | undefined) => void;
-  emitAgentEvent: (envelope: AgentEventEnvelope) => void;
+  announceAndEmit: (
+    envelope: AgentEventEnvelope,
+    options?: AnnounceAndEmitOptions,
+  ) => Promise<AgentEventEnvelope>;
   setNotificationViewingSessionId: (sessionId: string | null) => void;
   optionalWorkspaceRoot: () => Promise<string | null>;
   composerCommandService: Pick<ComposerCommandService, "buildComposerCommands">;
@@ -162,7 +166,7 @@ export function registerAgentIpc({
   acquireSessionOperation,
   finishTurn,
   lockAbortReason,
-  emitAgentEvent,
+  announceAndEmit,
   setNotificationViewingSessionId,
   optionalWorkspaceRoot,
   composerCommandService,
@@ -642,18 +646,44 @@ export function registerAgentIpc({
           }
         : {}),
     };
+    // Announce + durable-append through the shared sidecar entry: it stamps
+    // this row with the session allocator's coordinate before the pre-emit
+    // hook appends it, so the persisted row and the live rows share the one
+    // coordinate. This direct-append path otherwise fell back to the host's
+    // own numbering — a second source a late tool_end (announced earlier,
+    // persisted later) could invert or collide with. attach keys on the
+    // message id and is idempotent, so a refused append retried under the
+    // same id reuses this coordinate.
+    let stampedUserMessage: UiMessage = userMessage;
     try {
-      // Admission checkpoint: an older turn can queue its final row while this
-      // prompt awaits launch setup and `session.beginTurn`; that row is ahead of
-      // this turn's user row and must be durable before it. Revalidate here,
-      // inside this try, so a refusal closes the just-opened turn through the
-      // existing error path and no user row or sidecar dispatch follows.
-      await assertSessionPersistenceReady(persistenceOutbox, logger, req.sessionId, () => host, "admission");
-      await host.call("session.appendMessage", {
-        sessionId: req.sessionId,
-        message: userMessage,
-        turnId: durableTurnId,
-      });
+      await announceAndEmit(
+        {
+          sessionId: req.sessionId,
+          ts: Date.now(),
+          event: { type: "message_start", message: userMessage },
+        } satisfies AgentEventEnvelope,
+        {
+          stampEventMessage: true,
+          persist: async (announced) => {
+            if (announced.event.type === "message_start") {
+              stampedUserMessage = announced.event.message;
+            }
+            // Admission checkpoint: an older turn can queue its final row while this
+            // prompt awaits launch setup and `session.beginTurn`; that row is ahead of
+            // this turn's user row and must be durable before it. Revalidate here,
+            // inside this try, so a refusal closes the just-opened turn through the
+            // existing error path and no user row or sidecar dispatch follows.
+            const currentHost = host;
+            if (!currentHost) throw new Error("backend unavailable");
+            await assertSessionPersistenceReady(persistenceOutbox, logger, req.sessionId, () => currentHost, "admission");
+            await currentHost.call("session.appendMessage", {
+              sessionId: req.sessionId,
+              message: stampedUserMessage,
+              turnId: durableTurnId,
+            });
+          },
+        },
+      );
     } catch (error) {
       await finishTurn(
         req.sessionId,
@@ -667,15 +697,10 @@ export function registerAgentIpc({
       // restarting it here would run a prompt the transcript does not contain.
       throw error;
     }
-    emitAgentEvent({
+    await announceAndEmit({
       sessionId: req.sessionId,
       ts: Date.now(),
-      event: { type: "message_start", message: userMessage },
-    } satisfies AgentEventEnvelope);
-    emitAgentEvent({
-      sessionId: req.sessionId,
-      ts: Date.now(),
-      event: { type: "message_end", message: userMessage },
+      event: { type: "message_end", message: stampedUserMessage },
     } satisfies AgentEventEnvelope);
 
     let result: { accepted: boolean; turnId: string };

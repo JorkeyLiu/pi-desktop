@@ -60,7 +60,7 @@ import { installLiveMicrophonePermissionHandlers } from "./live-voice/microphone
 import { MainProcessState } from "./bootstrap/main-state";
 import { registerApplicationActivation } from "./bootstrap/app-activation";
 import { createHostRuntime } from "./runtime/host";
-import { createSidecarRuntime } from "./runtime/sidecar";
+import { createSidecarRuntime, type AnnounceAndEmitOptions } from "./runtime/sidecar";
 import { createEventPersistence } from "./runtime/event-persistence";
 import { createPlanRuntime } from "./runtime/plans";
 import { createRuntimeLifecycle } from "./runtime/lifecycle";
@@ -647,6 +647,10 @@ const superviseRestart = (kind: "host" | "sidecar"): Promise<void> => {
 };
 
 let emitAgentEvent: (envelope: AgentEventEnvelope) => void = () => undefined;
+let announceAndEmit: (
+  envelope: AgentEventEnvelope,
+  options?: AnnounceAndEmitOptions,
+) => Promise<AgentEventEnvelope> = async (envelope) => envelope;
 
 const sessionCollaboration = createSessionCollaborationService({
   getHost,
@@ -723,6 +727,7 @@ const sidecarRuntime = createSidecarRuntime({
   currentNetworkProxy,
 });
 emitAgentEvent = sidecarRuntime.emitAgentEvent;
+announceAndEmit = sidecarRuntime.announceAndEmit;
 const { startSidecar } = sidecarRuntime;
 
 const { startHost } = createHostRuntime({
@@ -886,7 +891,7 @@ function registerIpc() {
     resolveAgentRuntimeLaunch,
     finishTurn,
     lockAbortReason,
-    emitAgentEvent,
+    announceAndEmit,
     userMcp,
     mcpOAuth,
     refreshUserMcp,

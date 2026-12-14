@@ -205,7 +205,7 @@ test("a terminal tool event repairs a row lost during renderer reload", () => {
   assert.match(eventsSource, /const existing = state\.messages\.some\(/);
   assert.match(
     eventsSource,
-    /messages: existing\s*\? state\.messages\.map\([\s\S]*?: \[\.\.\.state\.messages, completed\]/,
+    /messages: existing\s*\? state\.messages\.map\([\s\S]*?: insertMessageByAnnouncementOrder\(state\.messages, completed\)/,
   );
   assert.match(eventsSource, /toolDurationMs: toolStart\s*\n\s*\? Math\.max/);
   assert.match(eventsSource, /toolName: message\.toolName \?\? completed\.toolName/);

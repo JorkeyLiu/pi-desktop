@@ -2,6 +2,7 @@ import { preservePlanHistory } from "./plan-history";
 import type { AgentEvent, AgentEventEnvelope, MessageAttachment, UiMessage } from "@pi-desktop/shared";
 import type { ToolPreparationScope } from "@pi-desktop/shared";
 import {
+  insertMessageByAnnouncementOrder,
   isUnexecutedTool,
   locateInlineAttachmentPlacements,
   preserveAnnounceOrder,
@@ -117,20 +118,20 @@ export function projectMessageEnd(
 /**
  * Stamp a projected row with its envelope's announcement coordinate.
  *
- * Persistence stamps the assistant `message_end` and child-steer user rows
- * from the same envelope field, so a live row and its durable row share one
- * write-once coordinate and a reopen sorts them identically. Assistant rows are
- * the reply stream. A user row is part of a delegate's transcript only when the
- * row itself names the owning Task call; an ordinary session user row has no
- * parent and is left exactly as the producer sent it. Stamping never adds
- * ownership metadata, so an envelope parent cannot move a user row into a
- * subagent view.
+ * Persistence stamps the assistant `message_end`, child-steer user rows, and
+ * top-level steering user rows from the same envelope field, so a live row
+ * and its durable row share one write-once coordinate and a reopen sorts
+ * them identically. Every role is stamped: the coordinate is the single
+ * ordering clock for live insertion and reload alike, including an ordinary
+ * top-level user row whose boundary a late tool completion must not cross.
+ * Stamping never adds ownership metadata, so an envelope parent cannot move
+ * a user row into a subagent view — the row's own `parentToolCallId` still
+ * decides that, and an envelope without a coordinate leaves the row as sent.
  */
 export function tagProjectedMessageAnnouncement(
   message: UiMessage,
   envelope: Pick<AgentEventEnvelope, "announceOrder">,
 ): UiMessage {
-  if (message.role !== "assistant" && !message.parentToolCallId) return message;
   return tagMessageAnnounceOrder(message, envelope);
 }
 
@@ -260,7 +261,17 @@ export function upsertLiveSessionMessage(
 ): UiMessage[] {
   const normalized = dedupeSessionMessages(messages);
   const index = getSessionMessageSnapshot(normalized).positions.get(message.id);
-  if (index === undefined) return registerSessionMessageAppend(normalized, [...normalized, message]);
+  if (index === undefined) {
+    // A new row takes its announcement-coordinate slot instead of the tail
+    // whenever its coordinate precedes stamped tail rows (a completion that
+    // arrives after the steering boundary it belongs before). A row without
+    // a coordinate, or one behind a coordinateless barrier, appends exactly
+    // as before and keeps the append fast path.
+    const inserted = insertMessageByAnnouncementOrder(normalized, message);
+    return inserted[inserted.length - 1] === message
+      ? registerSessionMessageAppend(normalized, inserted)
+      : registerSessionMessageRewrite(normalized, inserted);
+  }
   if (normalized[index] === message) return normalized;
   const next = normalized.slice();
   next[index] = preservePlanHistory(

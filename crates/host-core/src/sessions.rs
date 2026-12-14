@@ -3236,6 +3236,12 @@ fn append_record(
     // stored maximum, so file-append order alone can never move a row behind
     // a row announced earlier. The transcript write below stays the source
     // of truth.
+    // This fallback is load-bearing, not merely legacy tolerance: writers in
+    // the host-runtime process domain, sidecar system rows, and inflight
+    // recovery promotions still have no stamping authority, so they depend
+    // on this issuance. Do not remove it until coordinate issuance moves
+    // into Rust and covers those writers. Electron-domain writers must stamp
+    // via announceAndEmit and never rely on this fallback.
     let fallback_storage;
     let record = if record.announce_order.is_none() {
         let layout = transcripts::layout::session_layout(db.data_dir(), session_id)?;

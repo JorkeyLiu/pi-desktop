@@ -8,6 +8,7 @@ import type {
 import {
   applyMessageUpdate,
   preparingToolMessage,
+  sortMessagesByAnnouncementOrder,
   toolPreparationScope,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
@@ -300,7 +301,10 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
   async function loadFullSessionMessages(id: string, cache = true): Promise<UiMessage[] | null> {
     const detail = await api.getSession(id);
     if (!detail.session) return null;
-    const messages = detail.session.messages ?? [];
+    // The single announcement coordinate orders a reload exactly as it
+    // ordered the live inserts; a window with any coordinateless row keeps
+    // the host's array order. Sorting stays inside this read window.
+    const messages = sortMessagesByAnnouncementOrder(detail.session.messages ?? []);
     if (cache) cacheSessionTranscript(id, messages, {
         messageStart: 0,
         hasMoreBefore: false,

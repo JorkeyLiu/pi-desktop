@@ -41,7 +41,8 @@ register(pathToFileURL(join(here, "helpers", "ts-import-hooks.mjs")));
 
 const { registerAgentIpc } = await import("../electron/main/ipc/agent-ipc.ts");
 const { PersistenceOutbox } = await import("../electron/main/persistence-outbox.ts");
-const { IPC, ErrorCodes } = await import("@pi-desktop/shared");
+const { announcementAllocator } = await import("../electron/main/runtime/announcement-order.ts");
+const { IPC, ErrorCodes, tagMessageAnnounceOrder } = await import("@pi-desktop/shared");
 
 /** A macrotask boundary: one full settle, not a wait for wall-clock time. */
 const macrotask = () => new Promise((resolve) => setImmediate(resolve));
@@ -132,7 +133,16 @@ function harness({ host, outbox, sidecarCalls, resolveLaunch, events = { finishT
     finishApprovedExecution: async () => undefined,
     dispatchApprovedPlan: async () => undefined,
     dispatchExecutionForProposal: async () => undefined,
-    emitAgentEvent() {},
+    async announceAndEmit(envelope, options) {
+      let announced = announcementAllocator.attach(envelope);
+      if (options?.stampEventMessage && announced.event?.message) {
+        announced = { ...announced, event: { ...announced.event, message: tagMessageAnnounceOrder(announced.event.message, announced) } };
+      }
+      await options?.persist?.(announced);
+      events.emitted?.push(announced);
+      options?.afterEmit?.(announced);
+      return announced;
+    },
     setNotificationViewingSessionId() {},
     optionalWorkspaceRoot: async () => null,
     composerCommandService: { buildComposerCommands: async () => [] },
@@ -526,4 +536,53 @@ test("a row settled during launch is written before the user row, not after it",
   assert.equal(run.calls.filter((call) => call.method === "session.beginTurn").length, 1);
   assert.equal(run.sidecarCalls.length, 1);
   assert.deepEqual(run.events.finishTurns, []);
+});
+
+test("the prompt user row takes a same-source allocator coordinate after a late tool row", async () => {
+  const sessionId = "session-q1-late-tool";
+  // A tool row announced first (e.g. its tool_start) owns coordinate 41 of
+  // this session's allocator; a tool_end arriving after this prompt must
+  // sort before the user row, which therefore needs a coordinate > 41 from
+  // the same allocator — not the host's max+1 fallback, whose source is a
+  // different counter that can collide with or invert the allocator's.
+  announcementAllocator.seed(sessionId, 41);
+  const toolEnvelope = announcementAllocator.attach({
+    sessionId,
+    ts: 1,
+    event: { type: "tool_start", toolCallId: "late-tool-1" },
+  });
+  assert.equal(toolEnvelope.announceOrder, 41);
+
+  const dir = await mkdtemp(join(tmpdir(), "pi-order-"));
+  const { outbox } = createOutbox(dir);
+  const { host, appended } = createHost();
+  const sidecarCalls = [];
+  const events = { finishTurns: [], emitted: [] };
+  const prompt = harness({ host, outbox, sidecarCalls, events });
+
+  const result = await prompt({
+    sessionId,
+    content: "next question",
+    messageId: USER_NEW_ID,
+    viewingSessionId: sessionId,
+  });
+
+  assert.equal(result.accepted, true);
+  const user = appended.find((message) => message.id === USER_NEW_ID);
+  assert.ok(user, "the prompt must append its user row");
+  assert.ok(
+    typeof user.announceOrder === "number" && user.announceOrder > 41,
+    `persisted user row must carry an allocator coordinate > 41, got ${user.announceOrder}`,
+  );
+  const emittedUser = events.emitted.filter(
+    (envelope) => envelope.event?.message?.id === USER_NEW_ID,
+  );
+  assert.ok(emittedUser.length >= 1, "the prompt must announce its user row live");
+  for (const envelope of emittedUser) {
+    assert.equal(
+      envelope.announceOrder,
+      user.announceOrder,
+      "live and persisted user rows share the one allocator coordinate",
+    );
+  }
 });

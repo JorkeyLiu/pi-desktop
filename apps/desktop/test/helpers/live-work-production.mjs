@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { IPC } from "@pi-desktop/shared";
+import { IPC, tagMessageAnnounceOrder } from "@pi-desktop/shared";
+const { announcementAllocator } = await import("../../electron/main/runtime/announcement-order.ts");
 import { sessionWorkspaceIdentity } from "@pi-desktop/host-runtime";
 
 export const WORK_SESSION_ID = "live-work-production-session";
@@ -82,7 +83,16 @@ export async function createProductionWorkHarness(t, server, options = {}) {
     async finishTurn() { throw new Error("unexpected turn finalization in prompt path"); },
     lockAbortReason() {}, async finishApprovedExecution() {}, async dispatchApprovedPlan() {},
     async dispatchExecutionForProposal() {},
-    emitAgentEvent(event) { agentHostBridge?.ingest(event); },
+    async announceAndEmit(envelope, options) {
+      let announced = announcementAllocator.attach(envelope);
+      if (options?.stampEventMessage && announced.event?.message) {
+        announced = { ...announced, event: { ...announced.event, message: tagMessageAnnounceOrder(announced.event.message, announced) } };
+      }
+      await options?.persist?.(announced);
+      agentHostBridge?.ingest(announced);
+      options?.afterEmit?.(announced);
+      return announced;
+    },
     setNotificationViewingSessionId() {}, async optionalWorkspaceRoot() { return null; },
     composerCommandService: { async buildComposerCommands() { return []; } },
     async loadComposerTemplatesCached() { return []; },

@@ -47,3 +47,77 @@ export function preserveAnnounceOrder(
   }
   return { ...next, announceOrder: previous.announceOrder };
 }
+
+/**
+ * The one announcement-coordinate ordering for every renderer consumer.
+ *
+ * The host's canonical rank sorts physical rows by
+ * `(announceOrder ?? physicalPosition + 1, physicalPosition)`. In a renderer
+ * window the physical position is the window-local index, so this comparator
+ * is the window-local form of that key. Two documented deviations keep a
+ * mixed window from being misread as a complete coordinate:
+ *
+ * - {@link sortMessagesByAnnouncementOrder} sorts only when every row is
+ *   stamped; a window with any coordinateless row keeps its incoming array
+ *   order verbatim (the host's order for native/remote/legacy rows).
+ * - {@link insertMessageByAnnouncementOrder} never moves a stamped row
+ *   across a coordinateless row; coordinateless rows are barriers that keep
+ *   their relative order, and a coordinateless insert appends at the tail.
+ *
+ * On a fully stamped window both helpers reproduce the host's canonical
+ * order exactly (ties keep array order), which is the case every live and
+ * reloaded desktop row now takes.
+ */
+export function compareMessagesByAnnouncementOrder(
+  left: Pick<UiMessage, "announceOrder">,
+  right: Pick<UiMessage, "announceOrder">,
+  leftIndex: number,
+  rightIndex: number,
+): number {
+  const leftOrder = positiveOrder(left.announceOrder)
+    ? left.announceOrder
+    : leftIndex + 1;
+  const rightOrder = positiveOrder(right.announceOrder)
+    ? right.announceOrder
+    : rightIndex + 1;
+  return leftOrder - rightOrder || leftIndex - rightIndex;
+}
+
+/** Order a window by the shared coordinate; a mixed window is kept verbatim. */
+export function sortMessagesByAnnouncementOrder<T extends UiMessage>(
+  messages: readonly T[],
+): T[] {
+  if (messages.length < 2) return [...messages];
+  if (messages.some((message) => !positiveOrder(message.announceOrder))) {
+    return [...messages];
+  }
+  return messages
+    .map((message, index) => ({ message, index }))
+    .sort((left, right) =>
+      compareMessagesByAnnouncementOrder(left.message, right.message, left.index, right.index))
+    .map(({ message }) => message);
+}
+
+/**
+ * Insert one row by its coordinate into an already ordered array. Scanning
+ * stops at the first tail row that is coordinateless or carries a coordinate
+ * no larger than the insert's, so arrival order survives everywhere the
+ * coordinate does not speak.
+ */
+export function insertMessageByAnnouncementOrder<T extends UiMessage>(
+  messages: readonly T[],
+  message: T,
+): T[] {
+  const order = positiveOrder(message.announceOrder) ? message.announceOrder : undefined;
+  if (order === undefined) return [...messages, message];
+  let at = messages.length;
+  while (at > 0) {
+    const previous = messages[at - 1].announceOrder;
+    if (!positiveOrder(previous) || previous <= order) break;
+    at -= 1;
+  }
+  if (at === messages.length) return [...messages, message];
+  const next = [...messages];
+  next.splice(at, 0, message);
+  return next;
+}

@@ -4,7 +4,7 @@ import type {
   SessionHistoryScope,
   UiMessage,
 } from "@pi-desktop/shared";
-import { delegationHistoryScope } from "@pi-desktop/shared";
+import { delegationHistoryScope, sortMessagesByAnnouncementOrder } from "@pi-desktop/shared";
 import { dedupeSessionMessages, orderRowsByLiveAnnouncement, upsertLiveSessionMessage } from "./session-transcript";
 import { subagentChainCallIds } from "./subagent-chain";
 import { delegationIdForMessage } from "./subagent-panel";
@@ -272,13 +272,6 @@ function orderedRows(rows: readonly UiMessage[]): UiMessage[] {
   return indexed.map(({ row }) => row);
 }
 
-/** The one-based first-announcement stamp, when a row has one. */
-function positiveAnnounceOrder(value: number | undefined): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
-    ? value
-    : undefined;
-}
-
 /**
  * Canonical ranks are zero-based cursor coordinates (unlike the one-based
  * `announceOrder` row stamp), so rank zero is a valid first position.
@@ -303,17 +296,9 @@ function canonicalRank(value: number | undefined): number | undefined {
  * index, and there is no second sorter.
  */
 function orderCanonicalRows(rows: readonly UiMessage[]): UiMessage[] {
-  const indexed = rows.map((row, index) => ({
-    row,
-    index,
-    order: positiveAnnounceOrder(row.announceOrder),
-  }));
-  if (indexed.some(({ order }) => order === undefined)) return [...rows];
-  indexed.sort(
-    (left, right) =>
-      (left.order as number) - (right.order as number) || left.index - right.index,
-  );
-  return indexed.map(({ row }) => row);
+  // The shared comparator is the one ordering authority: this view adds no
+  // sorter of its own. A window with any unstamped row keeps array order.
+  return sortMessagesByAnnouncementOrder(rows);
 }
 
 /** Every live row that belongs to the chain: its root `Task` rows and its children. */

@@ -26,7 +26,8 @@ register(pathToFileURL(join(here, "..", "..", "helpers", "ts-import-hooks.mjs"))
 
 const { registerAgentIpc } = await import("../../../electron/main/ipc/agent-ipc.ts");
 const { PersistenceOutbox } = await import("../../../electron/main/persistence-outbox.ts");
-const { IPC, ErrorCodes } = await import("@pi-desktop/shared");
+const { IPC, ErrorCodes, tagMessageAnnounceOrder } = await import("@pi-desktop/shared");
+const { announcementAllocator } = await import("../../../electron/main/runtime/announcement-order.ts");
 
 const hostBin = resolveHostBinary();
 const USER_NEW_ID = "9d0b6f0e-2f3a-4a1b-9c5d-0f4e2a7b6c31";
@@ -197,7 +198,15 @@ function promptHandler(fx, { resolveLaunch } = {}) {
     finishApprovedExecution: async () => undefined,
     dispatchApprovedPlan: async () => undefined,
     dispatchExecutionForProposal: async () => undefined,
-    emitAgentEvent() {},
+    async announceAndEmit(envelope, options) {
+      let announced = announcementAllocator.attach(envelope);
+      if (options?.stampEventMessage && announced.event?.message) {
+        announced = { ...announced, event: { ...announced.event, message: tagMessageAnnounceOrder(announced.event.message, announced) } };
+      }
+      await options?.persist?.(announced);
+      options?.afterEmit?.(announced);
+      return announced;
+    },
     setNotificationViewingSessionId() {},
     optionalWorkspaceRoot: async () => null,
     composerCommandService: { buildComposerCommands: async () => [] },
