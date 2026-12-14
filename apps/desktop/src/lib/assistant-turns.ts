@@ -279,10 +279,14 @@ function chainLatestCalls(
  *
  * `compactions` (oldest first) each produce a divider row right after the
  * message they cover, mirroring how the runtime splices its checkpoint entry
- * after the same anchor. A mark whose anchor is no longer in the transcript —
- * rewritten, forked away — has nowhere to sit and is dropped. A rebuilt
- * checkpoint is drawn only as its newest instance; every ordinary compaction
- * keeps its row.
+ * after the same anchor. A mark whose anchor is loaded but hidden (a
+ * system/model-system row, an empty assistant fragment, a delegate row) has
+ * no row of its own to follow, so it sits right after the nearest preceding
+ * visible row — or leads the projection when the anchor precedes every
+ * visible row. Only a mark whose anchor is not in the loaded messages at
+ * all — rewritten, forked away, or outside this window — has nowhere to sit
+ * and is dropped from this projection. A rebuilt checkpoint is drawn only
+ * as its newest instance; every ordinary compaction keeps its row.
  */
 export function buildTranscriptEntries(
   messages: UiMessage[],
@@ -294,13 +298,40 @@ export function buildTranscriptEntries(
   const runs = collectSubagentRuns(messages);
   const visible = messages.filter(isTranscriptRow);
   const anchored = new Map<string, ContextCompactionMark[]>();
+  const visibleIds = new Set(visible.map((message) => message.id));
+  const positionById = new Map<string, number>();
+  messages.forEach((message, index) => {
+    if (!positionById.has(message.id)) positionById.set(message.id, index);
+  });
+  const leading: ContextCompactionMark[] = [];
+  const addAnchored = (anchorId: string, mark: ContextCompactionMark) => {
+    const marks = anchored.get(anchorId);
+    if (marks) marks.push(mark);
+    else anchored.set(anchorId, [mark]);
+  };
   // Rebuilds describe the same earlier region each time, so only the newest
   // one is drawn; ordinary compaction rows all stay. Selection happens here,
-  // before anchoring, so an orphaned anchor drops the same way it always has.
+  // before anchoring. An anchor that is loaded but hidden has no row to
+  // follow, so its mark falls back to the nearest preceding visible row —
+  // or leads the projection when no visible row precedes it; an anchor that
+  // is not loaded at all still drops from this projection.
   for (const mark of projectableCompactionMarks(compactions)) {
-    const marks = anchored.get(mark.throughMessageId);
-    if (marks) marks.push(mark);
-    else anchored.set(mark.throughMessageId, [mark]);
+    if (visibleIds.has(mark.throughMessageId)) {
+      addAnchored(mark.throughMessageId, mark);
+      continue;
+    }
+    const anchorIndex = positionById.get(mark.throughMessageId);
+    if (anchorIndex === undefined) continue;
+    let predecessorId: string | undefined;
+    for (let index = anchorIndex - 1; index >= 0; index -= 1) {
+      const candidate = messages[index]!;
+      if (isTranscriptRow(candidate)) {
+        predecessorId = candidate.id;
+        break;
+      }
+    }
+    if (predecessorId) addAnchored(predecessorId, mark);
+    else leading.push(mark);
   }
   const entries: TranscriptEntry[] = [];
   let turn: AssistantTurnEntry | undefined;
@@ -392,6 +423,8 @@ export function buildTranscriptEntries(
       }
     }
   };
+
+  for (const mark of leading) entries.push({ kind: "compaction", mark });
 
   for (const message of visible) {
     appendMessage(message);

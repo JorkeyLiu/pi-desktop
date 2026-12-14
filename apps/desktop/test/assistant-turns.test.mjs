@@ -385,6 +385,107 @@ test("every checkpoint gets its own row, and an orphaned one gets none", () => {
   );
 });
 
+test("a mark anchored to a hidden system row sits after the nearest preceding visible row", () => {
+  const taskFlowStats = {
+    version: 1,
+    sourceMessages: 8,
+    projectedMessages: 6,
+    preservedUsers: 3,
+    preservedAssistants: 3,
+    droppedThinking: 2,
+    toolReceipts: 1,
+    hostedSearchReceipts: 0,
+    delegations: 1,
+    skillCalls: 0,
+    askToolCalls: 0,
+    todoWrites: 0,
+    droppedMessages: 1,
+    truncatedReceipts: 0,
+  };
+  const { entries, visible } = buildTranscriptEntries(
+    [
+      message("a", "user", "Before the rebuild"),
+      message("x-anchor", "system", "", { modelSystem: true }),
+      message("b", "assistant", "", {
+        error: { code: "PROVIDER_ERROR", message: "upstream failed" },
+      }),
+      message("c", "user", "After"),
+    ],
+    [
+      mark("cp-rebuild", "x-anchor", {
+        strategy: "task_flow",
+        summarized: false,
+        summaryTokens: 0,
+        taskFlow: taskFlowStats,
+      }),
+    ],
+  );
+
+  // The anchor row is loaded but hidden, so it is not a visible row.
+  assert.deepEqual(
+    visible.map((entry) => entry.id),
+    ["a", "b", "c"],
+  );
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ["message", "compaction", "assistant-turn", "message"],
+  );
+  assert.equal(entries[1].mark.id, "cp-rebuild");
+});
+
+test("a mark whose anchor is not loaded at all is still dropped", () => {
+  const { entries } = buildTranscriptEntries(
+    [
+      message("a", "user", "Before"),
+      message("b", "assistant", "After"),
+    ],
+    [mark("cp-absent", "not-loaded")],
+  );
+
+  assert.equal(
+    entries.some((entry) => entry.kind === "compaction"),
+    false,
+  );
+});
+
+test("multiple marks falling back to one predecessor keep their order", () => {
+  const { entries } = buildTranscriptEntries(
+    [
+      message("a", "user", "Before"),
+      message("x-anchor", "system", "", { modelSystem: true }),
+      message("b", "user", "After"),
+    ],
+    [mark("cp-1", "x-anchor"), mark("cp-2", "x-anchor", { generation: 2 })],
+  );
+
+  assert.deepEqual(
+    entries
+      .filter((entry) => entry.kind === "compaction")
+      .map((entry) => entry.mark.id),
+    ["cp-1", "cp-2"],
+  );
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ["message", "compaction", "compaction", "message"],
+  );
+});
+
+test("a hidden anchor before every visible row leads the projection", () => {
+  const { entries } = buildTranscriptEntries(
+    [
+      message("x-anchor", "system", "", { modelSystem: true }),
+      message("b", "user", "After"),
+    ],
+    [mark("cp-leading", "x-anchor")],
+  );
+
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ["compaction", "message"],
+  );
+  assert.equal(entries[0].mark.id, "cp-leading");
+});
+
 test("delegate runs compare by rows so memoized groups still update", () => {
   const rowA = message("a", "tool", "one", { toolCallId: "a" });
   const rowB = message("b", "tool", "two", { toolCallId: "b" });
