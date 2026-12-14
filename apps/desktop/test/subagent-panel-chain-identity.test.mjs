@@ -121,6 +121,9 @@ async function setup() {
     "/src/plugins/renderer-slots/use-slots.tsx",
   );
   const { useAppStore } = await vite.ssrLoadModule("/src/stores/app-store.ts");
+  const { upsertLiveSessionMessage } = await vite.ssrLoadModule(
+    "/src/lib/session-transcript.ts",
+  );
   const chain = await vite.ssrLoadModule("/src/lib/subagent-chain.ts");
   const render = (delegationId) =>
     renderToStaticMarkup(
@@ -171,6 +174,7 @@ async function setup() {
     renderCard,
     paint,
     useAppStore,
+    upsertLiveSessionMessage,
     ...chain,
   };
 }
@@ -602,6 +606,72 @@ test("the child speed metric reads Speed in tok/s from the client estimate", asy
     assert.match(metric, />50 tok\/s</);
     assert.doesNotMatch(metric, /est\.|estimated|\(est/i, "no estimate marker on the child speed");
     assert.doesNotMatch(metric, /title=/, "the speed slot carries no tooltip of its own");
+  } finally {
+    await vite.close();
+  }
+});
+
+test("a stamped resume after a restart renders after the stamped history, running, with its stop and working states", async () => {
+  const { vite, render, paint, useAppStore, upsertLiveSessionMessage } = await setup();
+  try {
+    // Durable history from before the restart: coordinates in the hundreds.
+    // The resume Task row and its child carry coordinates above that max,
+    // as the seeded allocator stamps them (seed = max + 1, then +1 per row).
+    // Canonical runtime chain: the resume mints a NEW delegation id (d2)
+    // linked back via resumedFrom/toolArgs.resume=d1 — never a same-id row.
+    const stopped = {
+      ...taskRow({ id: "call-task-1", delegationId: "d1", status: "completed", at: 2 }),
+      announceOrder: 848,
+    };
+    const oldChild = { ...childAnswer("child-a1", "call-task-1", "Reading the cache module.", 4), announceOrder: 850 };
+    const resumed = {
+      ...taskRow({
+        id: "call-task-2",
+        delegationId: "d2",
+        status: "running",
+        task: "Continue the review yourself.",
+        resume: "d1",
+        at: 20,
+      }),
+      announceOrder: 851,
+    };
+    resumed.toolResult.details.resumedFrom = "d1";
+    const newChild = { ...childAnswer("child-a2", "call-task-2", "Continuing the cache work.", 24), announceOrder: 852 };
+    // Drive rows through the real live insert in arrival order — never a
+    // verbatim pre-sorted array — so placement goes through
+    // insertMessageByAnnouncementOrder here as well as in the canonical
+    // announcement-order tests. Seeded history arrives first, then the
+    // resume segment lands after it by coordinate.
+    const user = { id: "u1", role: "user", content: "Investigate the cache layer.", createdAt: at(0), announceOrder: 847 };
+    let messages = [user];
+    for (const row of [stopped, oldChild, resumed, newChild]) {
+      messages = upsertLiveSessionMessage(messages, row);
+    }
+    assert.deepEqual(
+      messages.map((row) => row.id),
+      ["u1", "call-task-1", "child-a1", "call-task-2", "child-a2"],
+      "the seeded resume segment inserts after the stamped history",
+    );
+    seed(
+      useAppStore,
+      messages,
+      { running: true, tabs: [reviewTab, openChainTab()] },
+    );
+    paint(useAppStore);
+    const html = render("d1");
+
+    // Relative order, not mere presence: the old run's rows precede the
+    // resume prompt, which precedes the resumed child, and the live
+    // working indicator trails the child instead of leading the panel.
+    const atIndex = (needle) => {
+      const index = html.indexOf(needle);
+      assert.ok(index >= 0, `expected ${needle} in the rendered panel`);
+      return index;
+    };
+    assert.ok(atIndex("Reading the cache module.") < atIndex("Continue the review yourself."));
+    assert.ok(atIndex("Continue the review yourself.") < atIndex("data-message-id=\"child-a2\""));
+    assert.ok(atIndex("data-message-id=\"child-a2\"") < atIndex("data-testid=\"working-indicator\""));
+    assert.match(html, /stop-btn/, "a running resumed segment offers the emergency stop");
   } finally {
     await vite.close();
   }

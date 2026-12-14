@@ -361,6 +361,53 @@ test("a finished turn treats leftover running delegates as aborted", () => {
   );
 });
 
+test("a canonical resume chain (d1 completed, d2 running via resumedFrom) needs no status clearing: sorting alone suffices", () => {
+  // The runtime mints a NEW delegation id on resume (packages/agent-runtime
+  // runtime.ts randomUUID) and links the segment only via resumedFrom /
+  // toolArgs.resume. There is no same-id terminal-then-running shape in
+  // production, so collectDelegationStatuses must NOT clear anything: the
+  // d2 row's own running payload decides its outcome while d1 stays
+  // completed. This locks that the ordering fix (announceOrder seed +
+  // insert guard), not a topology status rewrite, carries the resume.
+  const completed = task("call-1", "success", "completed");
+  completed.message.toolResult.details.delegationId = "d1";
+  const resumed = task("call-2", "success", "running");
+  resumed.message.toolResult.details.delegationId = "d2";
+  resumed.message.toolResult.details.resumedFrom = "d1";
+  resumed.message.toolArgs = { ...resumed.message.toolArgs, resume: "d1" };
+  const items = [completed, resumed];
+
+  // Live parent turn: d2 is running by its own payload; d1 keeps its
+  // terminal snapshot untouched.
+  const live = collectDelegationStatuses(items, { turnLive: true });
+  assert.equal(live.get("d1"), "completed", "the earlier segment keeps its terminal snapshot");
+  assert.equal(live.get("d2"), undefined, "a running payload writes no terminal status");
+  assert.equal(subagentOutcome(resumed.message, live), "running");
+  assert.equal(subagentOutcome(completed.message, live), "completed");
+  assert.equal(summarizeSubagentActivity(items, live).running, 1);
+
+  // Finished parent turn keeps the existing reconstruction: only the
+  // leftover running segment (d2) becomes aborted; d1 stays completed.
+  const settled = collectDelegationStatuses(items, { turnLive: false });
+  assert.equal(settled.get("d1"), "completed");
+  assert.equal(subagentOutcome(resumed.message, settled), "aborted");
+  assert.equal(subagentOutcome(completed.message, settled), "completed");
+  assert.equal(summarizeSubagentActivity(items, settled).running, 0);
+
+  // A lifecycle terminal for the still-running first segment settles it:
+  // TaskWait's completed snapshot wins for its own delegation id.
+  const firstRunning = task("call-9", "success", "running");
+  firstRunning.message.toolResult.details.delegationId = "d9";
+  const waitSettled = collectDelegationStatuses(
+    [
+      firstRunning,
+      lifecycle("TaskWait", { delegations: [{ delegationId: "d9", status: "completed" }] }),
+    ],
+    { turnLive: true },
+  );
+  assert.equal(subagentOutcome(firstRunning.message, waitSettled), "completed");
+});
+
 test("a user-owned running run survives the parent turn ending", () => {
   // A detached continuation owns its own execution turn: the parent going idle
   // is not evidence that the child ended, so its own snapshot stays

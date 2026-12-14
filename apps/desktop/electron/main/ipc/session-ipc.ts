@@ -155,8 +155,16 @@ export function registerSessionIpc({
       if (typeof seed === "number" && Number.isSafeInteger(seed) && seed > 0) {
         announcementAllocator.seed(sessionId, seed);
       }
-    } catch {
+    } catch (error) {
       // An older host has no seed RPC; the live allocator still starts at 1.
+      // Boundary: the insert guard only rescues display order — coordinates
+      // are write-once, so rows stamped from an unseeded allocator persist
+      // small reused numbers that the guard cannot rewrite. Warn so a
+      // missed seed is diagnosable instead of silent.
+      logger.app("session", "warn", "announceOrder seed failed; allocator stays unseeded", {
+        sessionId,
+        data: String(error),
+      });
     }
   };
 
@@ -310,6 +318,11 @@ export function registerSessionIpc({
         sessionId: (result.session as { id?: string }).id,
         data: { sourceSessionId: sessionId },
       });
+      // The fork copies the source transcript's coordinates, so the child
+      // session seeds from the same durable max before any live row stamps.
+      if ((result.session as { id?: string }).id) {
+        await seedAnnouncementAllocator((result.session as { id?: string }).id!);
+      }
       return {
         ...result,
         session: enrichSession(result.session, providers, defaults),
@@ -401,6 +414,17 @@ export function registerSessionIpc({
         }),
         sessionCapabilityContext(),
       ]);
+      // Every host read of an existing session is the normal open path
+      // (main read, prefetch, scoped delegate read, empty-window reread),
+      // so it seeds the allocator from the host's durable max exactly like
+      // sessionOpen: after a restart the next live row must stamp above
+      // every coordinate already on disk, never reuse small numbers. The
+      // native-pi branch above returns early and never seeds — it has no
+      // host allocator coordinate space. This seed is also the primary
+      // defense in sparse/paged windows: the insert guard cannot fire
+      // there when the reused coordinate's original row is outside the
+      // window, so only a correct seed prevents the misplacement.
+      if (result.session) await seedAnnouncementAllocator(id);
       return result.session
         ? { ...result, session: enrichSession(result.session, providers, defaults) }
         : result;
