@@ -101,3 +101,23 @@ request. Switching chats or advancing the pending queue mounts a fresh card at
 question one with empty answers and enabled actions. State from the previous
 request must not leak into the destination request. Unsubmitted card drafts are
 local to the mounted card and are reset when it is replaced.
+
+## Completed ask review
+
+The transcript row for a completed ask stays collapsed until opened. Its
+expanded body is read-only and shows one question at a time, starting with the
+first, with localized progress (`Question N of M`) and left/right chevrons that
+reuse the pending card's navigation vocabulary. The previous arrow is disabled on
+the first question and the next arrow on the last; navigation never wraps. A
+one-question call shows neither progress nor arrows, and an empty history keeps
+the generic tool-block fallback.
+
+The current question keeps its number, rendered Markdown, recorded answer or
+`Skipped`, and every original option in source order. String and object options
+use the pending card's label and description treatment; answers mark matching
+options with a visible `✓`, while a custom answer that is not one of the options
+appears only in the answer line. Options are static list items, never buttons or
+inputs, and offer no way to re-answer. Replacing the recorded call resets the
+review to question one, and collapsing or expanding a row does not carry a
+question position into another row. The row's copy action still copies every
+question and answer, not only the visible one.

@@ -1,7 +1,12 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import {
+  askToolOptionDescription,
+  askToolOptionLabel,
+} from "@pi-desktop/shared";
 import { HighlightedCode } from "./Markdown";
 import { LargeTextPreview } from "./LargeTextPreview";
-import { IconCircleAlert, IconInfo } from "./icons";
+import { IconCircleAlert, IconChevronLeft, IconChevronRight, IconInfo } from "./icons";
 import { TooltipButton, cx } from "./ui";
 import { toWorkspaceRel } from "../lib/chat-links";
 import { useOpenPreviewTarget } from "../hooks/use-preview-target";
@@ -89,45 +94,112 @@ function blockCopyText(block: ToolBlock): string {
   }
 }
 
+/**
+ * Read-only review of a completed ask. It follows the pending card's one
+ * question at a time so expanding a row never turns a short question into a
+ * wall of answers; nothing here can change the recorded result.
+ */
 function AskToolResult({
   block,
 }: {
   block: Extract<ToolBlock, { kind: "asktool" }>;
 }) {
   const { t } = useTranslation();
+  const [position, setPosition] = useState(0);
+  const total = block.questions.length;
+  if (total === 0) return null;
+  // A stored call can be replaced while its row stays mounted. Clamp instead
+  // of reading a question that no longer exists.
+  const index = Math.min(position, total - 1);
+  const entry = block.questions[index];
+  const move = (step: number) =>
+    setPosition((current) => Math.min(Math.max(current + step, 0), total - 1));
+  const targetLabel = (target: number) =>
+    t("askTool.progress", { current: Math.min(Math.max(target, 1), total), total });
+
   return (
     <dl className="tool-asktool-results" aria-label={t("askTool.historyTitle")}>
-      {block.questions.map((entry, index) => (
-        <div className="tool-asktool-entry" key={`${index}-${entry.question}`}>
-          <dt className="tool-asktool-question">
-            <span className="tool-asktool-question-number">
-              {t("askTool.questionNumber", { number: index + 1 })}
-            </span>
-            <span className="tool-asktool-question-copy">
-              <AskToolRichText source={entry.question} />
-            </span>
-          </dt>
-          <dd className="tool-asktool-answer">
-            <span className="tool-asktool-answer-label">
-              {t("askTool.answerLabel")}
-            </span>
-            <span className="tool-asktool-answer-values">
-              {entry.answers?.length ? (
-                entry.answers.map((answer, answerIndex) => (
-                  <span
-                    className="tool-asktool-answer-value"
-                    key={`${answerIndex}-${answer}`}
-                  >
-                    <AskToolRichText source={answer} />
-                  </span>
-                ))
-              ) : (
-                <span className="tool-asktool-skipped">{t("askTool.skipped")}</span>
-              )}
-            </span>
-          </dd>
+      {total > 1 ? (
+        <div className="tool-asktool-nav">
+          <span className="asktool-card-progress" role="status" aria-live="polite">
+            {t("askTool.progress", { current: index + 1, total })}
+          </span>
+          <div className="tool-asktool-nav-actions">
+            <TooltipButton
+              className="asktool-history-nav-prev"
+              tooltip={targetLabel(index)}
+              ariaLabel={targetLabel(index)}
+              disabled={index === 0}
+              onClick={() => move(-1)}
+            >
+              <IconChevronLeft size={14} />
+            </TooltipButton>
+            <TooltipButton
+              className="asktool-history-nav-next"
+              tooltip={targetLabel(index + 2)}
+              ariaLabel={targetLabel(index + 2)}
+              disabled={index === total - 1}
+              onClick={() => move(1)}
+            >
+              <IconChevronRight size={14} />
+            </TooltipButton>
+          </div>
         </div>
-      ))}
+      ) : null}
+      <div className="tool-asktool-entry" key={`${index}-${entry.question}`}>
+        <dt className="tool-asktool-question">
+          <span className="tool-asktool-question-number">
+            {t("askTool.questionNumber", { number: index + 1 })}
+          </span>
+          <span className="tool-asktool-question-copy">
+            <AskToolRichText source={entry.question} />
+          </span>
+        </dt>
+        <dd className="tool-asktool-answer">
+          <span className="tool-asktool-answer-label">
+            {t("askTool.answerLabel")}
+          </span>
+          <span className="tool-asktool-answer-values">
+            {entry.answers?.length ? (
+              entry.answers.map((answer, answerIndex) => (
+                <span
+                  className="tool-asktool-answer-value"
+                  key={`${answerIndex}-${answer}`}
+                >
+                  <AskToolRichText source={answer} />
+                </span>
+              ))
+            ) : (
+              <span className="tool-asktool-skipped">{t("askTool.skipped")}</span>
+            )}
+          </span>
+        </dd>
+        {entry.options?.length ? (
+          <dd className="tool-asktool-options">
+            <ul className="asktool-history-options">
+              {entry.options.map((option, optionIndex) => {
+                const label = askToolOptionLabel(option);
+                const description = askToolOptionDescription(option);
+                const selected = entry.answers?.includes(label) ?? false;
+                return (
+                  <li
+                    className={cx("asktool-history-option", selected && "is-selected")}
+                    key={`${optionIndex}-${label}`}
+                  >
+                    <span className="asktool-history-option-mark" aria-hidden>
+                      {selected ? "✓" : ""}
+                    </span>
+                    <span className="asktool-history-option-copy">
+                      <AskToolRichText source={label} />
+                      {description ? <span className="muted">{description}</span> : null}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          </dd>
+        ) : null}
+      </div>
     </dl>
   );
 }
@@ -271,7 +343,14 @@ function BlockBody({
 }) {
   switch (block.kind) {
     case "asktool":
-      return <AskToolResult block={block} />;
+      // A different recorded call must open at its first question even when
+      // the row component itself is reused by the transcript list.
+      return (
+        <AskToolResult
+          block={block}
+          key={block.questions.map((entry) => entry.question).join("\u0000")}
+        />
+      );
     case "code":
       return (
         <LargeTextPreview

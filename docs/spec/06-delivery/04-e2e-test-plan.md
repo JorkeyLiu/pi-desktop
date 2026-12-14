@@ -584,7 +584,9 @@ switch/send/queue driver awaits a runnable UI harness.
 
 - **Preconditions:** No live provider is required; the fixture stubs
   `api.resolveAskTool` and seeds one two-question ask through the real store
-  slice.
+  slice. The completed-ask fixtures carry their original question options,
+  including a multi-select question, a skipped question, and a single-question
+  call, in the persisted result.
 - **Steps:** Mount the production `AskToolCard`, assert the header Tab order
   (decline, skip, next) with no legacy bottom action row, then walk select →
   next → submit, skip → submit, decline-all, and a custom answer, remounting
@@ -593,8 +595,12 @@ switch/send/queue driver awaits a runnable UI harness.
   the 300-character limit. Finally mount the production transcript `ToolRow`
   over a completed ask persisted with three questions (the third skipped), once
   in English and once in zh-CN under a namespaced `functions.asktool` call, once
-  more through a call that carried no `description`, click each header, and
-  measure the computed type size of the answered and skipped entries.
+  more through a call that carried no `description`, and once with only one
+  question. Click each header; in the multi-question rows walk next → second →
+  last → prev → second → prev → first and read the progress, arrow state,
+  answers, and option marks at every step; copy the row while only the first
+  question is visible. Measure the computed type size of the answered and
+  skipped entries.
 - **Expected:** Every flow resolves through the store's `resolveAsk` with the
   exact answers (skips recorded as `null`), and no render errors are reported.
   The two question blocks stack vertically on a shared left edge that spans
@@ -607,18 +613,33 @@ switch/send/queue driver awaits a runnable UI harness.
   both locales and never counted), and carries `2/3 answered` — a skipped
   question stays in the total. A row mounted for a call without a description
   states no hint at all: no question quoted, no `(+N)` remainder. One click
-  expands each row to all three questions, both answers and the skipped third,
-  the question body keeps its Markdown, the expanded body never repeats the hint,
-  the wire tool name appears nowhere in the row, and the computed type size of
-  the questions, labels, answers and skip equals the expanded tool-detail size
+  expands a row to the **first question only**: one numbered entry with its
+  Markdown, answer or localized `Skipped`, and every original option in source
+  order, with only recorded answers marked `✓` and a custom answer confined to
+  the answer line. Progress reads `Question 1 of 3`, prev is disabled, next is
+  enabled; next reaches the multi-select question with two marks, then the
+  skipped question with no answer and next disabled; prev walks back without
+  wrapping. Re-expanding starts at the first question again, and the static
+  option list exposes no buttons or inputs. Copy still yields all three
+  questions and answers from the first-question view. The zh-CN row uses its
+  localized progress, arrow labels, and skip text; the single-question row has
+  neither progress nor arrows. The expanded body never repeats the hint, the
+  wire tool name appears nowhere in the row, and the computed type size of the
+  question, labels, answers and skip equals the expanded tool-detail size
   (12px) while the pending card keeps its own tokens.
 - **Status:** Automated in `pnpm test:e2e:asktool-card`, which mounts the
   production `AskToolCard` and the production transcript `ToolRow` in a real
-  Chromium page, clicks through the header actions, expands the ask's history
-  rows, measures the multi-block question layout, and reads the computed type
-  size of the answered and skipped entries. Runtime boundary validation and the
+  Chromium page, clicks through the header actions and the completed ask's
+  read-only question navigation, copies the whole history, expands the rows,
+  measures the multi-block question layout, and reads the computed type size
+  of the answered and skipped entries. Runtime boundary validation and the
   optional `description` argument are covered by
   `packages/agent-runtime/src/runtime.test.ts`.
+  Latest run: PASS in the isolated scratch worktree at base
+  `7f151d21c080a63b81504642d59a9f9e64e4a136`, using the worktree's own pnpm
+  link tree and cached Electron 43.6.0. The probe returned `ok: true` with
+  five pending resolutions, the five-step read-only navigation, three copied
+  questions, and localized zh-CN progress.
 
 ### E2E-POWER-keep-awake-setting
 

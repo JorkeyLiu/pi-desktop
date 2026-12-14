@@ -3371,6 +3371,99 @@
   font-style: italic;
 }
 
+/* Read-only review uses the pending card's progress line and two icon arrows
+   so moving between answers feels the same as moving between questions. */
+.tool-asktool-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tool-asktool-nav-actions {
+  display: flex;
+  flex: none;
+  gap: 2px;
+}
+
+.asktool-history-nav-prev,
+.asktool-history-nav-next {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ds-text-secondary);
+  cursor: pointer;
+}
+
+.asktool-history-nav-prev:hover:not(:disabled),
+.asktool-history-nav-next:hover:not(:disabled) {
+  background: var(--ds-tile-deep);
+  color: var(--ds-text-primary);
+}
+
+.asktool-history-nav-prev:disabled,
+.asktool-history-nav-next:disabled {
+  color: var(--ds-text-faint);
+  cursor: default;
+}
+
+.asktool-history-nav-prev:focus-visible,
+.asktool-history-nav-next:focus-visible {
+  outline: 2px solid var(--ds-accent);
+  outline-offset: -2px;
+}
+
+/* Remembered choices from an answered card. These are inert history, not the
+   interactive `.asktool-option` buttons used while the question is pending. */
+.tool-asktool-options {
+  margin: 6px 0 0;
+}
+
+.asktool-history-options {
+  display: grid;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.asktool-history-option {
+  display: flex;
+  min-width: 0;
+  gap: 6px;
+  color: var(--ds-text-muted);
+  line-height: var(--leading-normal);
+  overflow-wrap: anywhere;
+}
+
+.asktool-history-option.is-selected {
+  color: var(--ds-text-primary);
+}
+
+.asktool-history-option-mark {
+  flex: none;
+  width: 14px;
+  color: var(--ds-accent);
+  text-align: center;
+}
+
+.asktool-history-option-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.asktool-history-option .muted {
+  color: var(--ds-text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--leading-snug);
+}
+
 /* Scalar payload entries (plugin tools, argument previews). Bounded like every
    other detail block (`.tool-row-content`, `.tool-file-list`): a roster of ten
    delegates or a payload with thirty fields must not push the reading position

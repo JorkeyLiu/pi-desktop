@@ -1,4 +1,8 @@
-import type { UiMessage } from "@pi-desktop/shared";
+import {
+  normalizeAskToolOption,
+  type AskToolOption,
+  type UiMessage,
+} from "@pi-desktop/shared";
 import {
   delegationLifecycleKind,
   getToolAction,
@@ -124,7 +128,12 @@ export type ToolSkillDocument = {
 export type ToolBlock =
   | (BlockBase & {
       kind: "asktool";
-      questions: { question: string; answers: string[] | null }[];
+      questions: {
+        question: string;
+        answers: string[] | null;
+        /** Original choices, when the recorded payload still carries them. */
+        options?: AskToolOption[];
+      }[];
     })
   | (BlockBase & {
       kind: "code";
@@ -933,9 +942,14 @@ function askToolResultBlock(
     return null;
   }
 
-  const questions: Array<{ question: string; answers: string[] | null }> = [];
+  const questions: Array<{
+    question: string;
+    answers: string[] | null;
+    options?: AskToolOption[];
+  }> = [];
   for (let index = 0; index < rawQuestions.length; index += 1) {
-    const question = stringAt(asRecord(rawQuestions[index]), "question");
+    const rawQuestion = asRecord(rawQuestions[index]);
+    const question = stringAt(rawQuestion, "question");
     const answer = rawAnswers[index];
     if (
       question === null ||
@@ -944,9 +958,18 @@ function askToolResultBlock(
     ) {
       return null;
     }
+    // Old or preview-truncated sessions may have no options at all. Keep the
+    // history honest: only well-formed choices are carried into the renderer.
+    const rawOptions = rawQuestion?.options;
+    const options = Array.isArray(rawOptions)
+      ? rawOptions
+          .map(normalizeAskToolOption)
+          .filter((option): option is AskToolOption => option !== undefined)
+      : [];
     questions.push({
       question,
       answers: answer === null || answer.length === 0 ? null : [...answer],
+      ...(options.length > 0 ? { options } : {}),
     });
   }
 

@@ -6,11 +6,18 @@ import { slotSsr } from "./helpers/slot-ssr.mjs";
 const questions = [
   {
     question: "Which **deployment** target?",
-    options: ["Web", "Desktop"],
+    options: [
+      { label: "Web", description: "Runs in a browser" },
+      { label: "Desktop", description: "Installed on your computer" },
+    ],
   },
   {
     question: "Which platforms should be supported?",
-    options: ["macOS", "Windows", "Linux"],
+    options: [
+      { label: "macOS", description: "Apple desktop" },
+      "Windows",
+      "Linux",
+    ],
     multiSelect: true,
   },
   {
@@ -43,6 +50,12 @@ const message = {
     details: { questions, answers: [["Desktop"], ["macOS", "Linux"], null] },
   },
 };
+
+function historyOptionRows(listHtml) {
+  return [...listHtml.matchAll(/<li class="asktool-history-option( is-selected)?">([\s\S]*?)<\/li>/g)].map(
+    (match) => ({ selected: Boolean(match[1]), text: match[2].replace(/<[^>]*>/g, "") }),
+  );
+}
 
 test("completed asktool transcript rows show a readable Q&A summary", async (t) => {
   const ssr = await slotSsr(t, {
@@ -82,16 +95,47 @@ test("completed asktool transcript rows show a readable Q&A summary", async (t) 
   assert.match(details, /tool-asktool-results/);
   assert.match(details, /Questions and answers/);
   assert.match(details, /Which <strong>deployment<\/strong> target\?/);
-  assert.match(details, /Which platforms should be supported\?/);
-  assert.match(details, /Should beta updates be enabled\?/);
-  assert.equal((details.match(/class="tool-asktool-answer-value"/g) ?? []).length, 3);
+  // Read-only review is one question at a time, like the pending card: the
+  // other questions are reachable only through the arrows, not stacked below.
+  assert.equal((details.match(/class="tool-asktool-entry"/g) ?? []).length, 1);
+  assert.doesNotMatch(details, /Which platforms should be supported\?/);
+  assert.doesNotMatch(details, /Should beta updates be enabled\?/);
+  assert.match(details, /Question 1 of 3/);
+  assert.equal((details.match(/class="tool-asktool-answer-value"/g) ?? []).length, 1);
   assert.match(details, /Answer/);
   assert.match(details, /Desktop/);
-  assert.match(details, /Skipped/);
-  assert.match(details, /tool-asktool-skipped/);
+  assert.doesNotMatch(details, /Skipped/);
+  assert.match(details, /asktool-history-nav/);
+  assert.match(details, /class="asktool-history-nav-prev[^"]*"[^>]*disabled=""/);
+  assert.doesNotMatch(details, /class="asktool-history-nav-next[^"]*"[^>]*disabled=""/);
   assert.doesNotMatch(details, /"answers"|"questions"|<pre/);
   // The head already said the summary, so the body never repeats it.
   assert.doesNotMatch(details, /Choose the deployment target/);
+
+  // The current question keeps every original choice, not just the answer
+  // text. Rich labels and descriptions stay static, and only the chosen row
+  // carries the check mark. Later questions are covered in the E2E click path.
+  const lists = [
+    ...details.matchAll(/<ul class="asktool-history-options">([\s\S]*?)<\/ul>/g),
+  ].map((match) => match[1]);
+  assert.equal(lists.length, 1);
+  const deployment = historyOptionRows(lists[0]);
+  assert.deepEqual(
+    deployment.map(({ selected }) => selected),
+    [false, true],
+  );
+  assert.match(deployment[0].text, /Web/);
+  assert.match(deployment[0].text, /Runs in a browser/);
+  assert.match(deployment[1].text, /Desktop/);
+  assert.match(deployment[1].text, /Installed on your computer/);
+  assert.equal(
+    (details.match(/class="asktool-history-option-mark" aria-hidden="true"/g) ?? []).length,
+    2,
+  );
+  assert.equal((details.match(/✓<\/span>/g) ?? []).length, 1);
+  for (const list of lists) {
+    assert.doesNotMatch(list, /<button|role="radio"|role="checkbox"|class="asktool-option"/);
+  }
 });
 
 test("a namespaced asktool call keeps its identity, summary and progress", async (t) => {
@@ -146,7 +190,8 @@ test("an asktool row without a description keeps its name, chip and answers", as
   assert.doesNotMatch(row, /\(\+\d+\)/);
   assert.match(row, /2\/3 answered/);
 
-  // Every question and answer stays reachable in the expanded body.
+  // The chip and the expanded body still describe the whole call, while the
+  // body itself shows only the first question until the reader moves forward.
   const blocks = buildToolPresentation(withoutSummary, { hideSummaryArg: true });
   assert.equal(blocks.length, 1);
   assert.equal(blocks[0].kind, "asktool");
@@ -156,7 +201,106 @@ test("an asktool row without a description keeps its name, chip and answers", as
   );
   const details = ssr.render(createElement(ToolDetailBlocks, { blocks }));
   assert.match(details, /Which <strong>deployment<\/strong> target\?/);
-  assert.match(details, /Which platforms should be supported\?/);
-  assert.match(details, /Should beta updates be enabled\?/);
-  assert.match(details, /Skipped/);
+  assert.doesNotMatch(details, /Which platforms should be supported\?/);
+  assert.doesNotMatch(details, /Should beta updates be enabled\?/);
+});
+
+test("answered asktool history tolerates custom answers and missing options", async (t) => {
+  const ssr = await slotSsr(t);
+  const { buildToolPresentation } = await ssr.load("/src/lib/tool-presentation.ts");
+  const { ToolDetailBlocks } = await ssr.load("/src/components/ToolDetails.tsx");
+
+  // A custom answer is not one of the choices: show the choices unselected
+  // and leave the answer text to the existing answer row. Malformed options
+  // from a truncated preview are dropped instead of rendering as empty rows.
+  const custom = buildToolPresentation({
+    ...message,
+    toolResult: {
+      content: [{ type: "text", text: "Pick one：My own answer" }],
+      details: {
+        questions: [
+          {
+            question: "Pick one",
+            options: [
+              { label: "Alpha", description: "First choice" },
+              "Beta",
+              7,
+              { label: "   " },
+            ],
+          },
+        ],
+        answers: [["My own answer"]],
+      },
+    },
+  });
+  assert.deepEqual(custom[0].questions[0].options, [
+    { label: "Alpha", description: "First choice" },
+    "Beta",
+  ]);
+  const customHtml = ssr.render(createElement(ToolDetailBlocks, { blocks: custom }));
+  const customList = customHtml.match(/<ul class="asktool-history-options">([\s\S]*?)<\/ul>/)[1];
+  assert.deepEqual(
+    historyOptionRows(customList).map(({ selected }) => selected),
+    [false, false],
+  );
+  assert.match(customList, /First choice/);
+  assert.doesNotMatch(customHtml, /✓|is-selected/);
+  assert.match(customHtml, /My own answer/);
+
+  // Sessions recorded before options existed still get their Q&A summary and
+  // no empty options list.
+  const legacy = buildToolPresentation({
+    ...message,
+    toolResult: {
+      content: [{ type: "text", text: "Old question：Legacy" }],
+      details: { questions: [{ question: "Old question" }], answers: [["Legacy"]] },
+    },
+  });
+  assert.equal("options" in legacy[0].questions[0], false);
+  const legacyHtml = ssr.render(createElement(ToolDetailBlocks, { blocks: legacy }));
+  assert.doesNotMatch(legacyHtml, /asktool-history-options|tool-asktool-options/);
+  assert.match(legacyHtml, /Old question/);
+  assert.match(legacyHtml, /Legacy/);
+
+  const invalidOnly = buildToolPresentation({
+    ...message,
+    toolResult: {
+      content: [{ type: "text", text: "Invalid：Answer" }],
+      details: {
+        questions: [{ question: "Invalid", options: [42, null, { label: "  " }] }],
+        answers: [["Answer"]],
+      },
+    },
+  });
+  assert.equal("options" in invalidOnly[0].questions[0], false);
+});
+
+test("a one-question history needs no arrows and an empty history keeps its fallback", async (t) => {
+  const ssr = await slotSsr(t);
+  const { buildToolPresentation } = await ssr.load("/src/lib/tool-presentation.ts");
+  const { ToolDetailBlocks } = await ssr.load("/src/components/ToolDetails.tsx");
+
+  const single = buildToolPresentation({
+    ...message,
+    toolResult: {
+      content: [{ type: "text", text: "Only question：Yes" }],
+      details: { questions: [{ question: "Only question" }], answers: [["Yes"]] },
+    },
+  });
+  const singleHtml = ssr.render(createElement(ToolDetailBlocks, { blocks: single }));
+  assert.match(singleHtml, /Only question/);
+  assert.doesNotMatch(singleHtml, /tool-asktool-nav|asktool-history-nav/);
+  assert.equal((singleHtml.match(/class="tool-asktool-entry"/g) ?? []).length, 1);
+
+  const empty = buildToolPresentation({
+    ...message,
+    toolResult: {
+      content: [{ type: "text", text: "nothing recorded" }],
+      details: { questions: [], answers: [] },
+    },
+  });
+  assert.equal(empty.some((block) => block.kind === "asktool"), false);
+  const emptyHtml = ssr.render(createElement(ToolDetailBlocks, { blocks: empty }));
+  assert.match(emptyHtml, /tool-raw/);
+  assert.doesNotMatch(emptyHtml, /tool-asktool-results/);
 });

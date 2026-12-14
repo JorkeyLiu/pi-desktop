@@ -16,9 +16,11 @@
  * collapsed row must name the tool in the session language, state the short
  * description the model wrote for the call, and state how many questions were
  * answered; one row without a description must state no hint at all. Clicking a
- * row must reveal every question, answer and skip. It runs in English and in
- * zh-CN, including a namespaced `functions.asktool` call, and measures the
- * rendered type of the answered and skipped entries.
+ * row must reveal the current question with its answer, all original options,
+ * and left/right arrows to review the rest without changing them. It runs in
+ * English and in zh-CN, including a namespaced `functions.asktool` call, and
+ * checks navigation boundaries, the localized progress, and a copy of the
+ * whole history from every step.
  */
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
@@ -56,6 +58,13 @@ type FixtureQuestion = {
   question: string;
   options: Array<{ label: string; description: string }>;
 };
+
+type HistoryQuestion = {
+  question: string;
+  options: Array<string | { label: string; description?: string }>;
+  multiSelect?: boolean;
+};
+type HistoryAnswer = string[] | null;
 
 function askRequest(requestId: string, questions: FixtureQuestion[]) {
   return {
@@ -115,18 +124,28 @@ const MAX_LENGTH_QUESTION: FixtureQuestion = {
 // asked, their options, and one answer per question (`null` for a skip). The
 // first question carries Markdown so the expanded card's rendering can be
 // checked independently of the call's plain-text display summary.
-const HISTORY_QUESTIONS = [
-  { question: "Which **deployment** target?", options: ["Web", "Desktop"] },
+const HISTORY_QUESTIONS: HistoryQuestion[] = [
+  {
+    question: "Which **deployment** target?",
+    options: [
+      { label: "Web", description: "Runs in a browser" },
+      { label: "Desktop", description: "Installed on your computer" },
+    ],
+  },
   {
     question: "Which platforms should be supported?",
-    options: ["macOS", "Windows", "Linux"],
+    options: [
+      { label: "macOS", description: "Apple desktop" },
+      "Windows",
+      "Linux",
+    ],
     multiSelect: true,
   },
   { question: "Should beta updates be enabled?", options: ["Yes", "No"] },
 ];
 // One answer per question, in the order they were asked: the second question
 // was multi-select, and the third was skipped.
-const HISTORY_ANSWERS: Array<string[] | null> = [
+const HISTORY_ANSWERS: HistoryAnswer[] = [
   ["Desktop"],
   ["macOS", "Linux"],
   null,
@@ -140,6 +159,8 @@ function askHistoryMessage(
   id: string,
   toolName: string,
   description: string | null = HISTORY_DESCRIPTION,
+  questions: HistoryQuestion[] = HISTORY_QUESTIONS,
+  answers: HistoryAnswer[] = HISTORY_ANSWERS,
 ) {
   return {
     id,
@@ -153,19 +174,19 @@ function askHistoryMessage(
     // The call's own display metadata: present in the ordinary row, absent in
     // the legacy row below that proves a missing summary states no hint.
     toolArgs: description
-      ? { description, questions: HISTORY_QUESTIONS }
-      : { questions: HISTORY_QUESTIONS },
+      ? { description, questions }
+      : { questions },
     toolResult: {
       content: [
         {
           type: "text",
-          text: HISTORY_QUESTIONS.map(
+          text: questions.map(
             (entry, index) =>
-              `${entry.question}：${(HISTORY_ANSWERS[index] ?? []).join("、")}`,
+              `${entry.question}：${(answers[index] ?? []).join("、")}`,
           ).join("\n---\n"),
         },
       ],
-      details: { questions: HISTORY_QUESTIONS, answers: HISTORY_ANSWERS },
+      details: { questions, answers },
     },
   };
 }
@@ -231,6 +252,14 @@ export async function asktoolCardProbe() {
     );
     return request;
   };
+  // The copy control is the only way to prove that reviewing one question at
+  // a time did not trim the clipboard payload to the visible question. Keep
+  // the descriptor outside the try so the probe restores it in every path.
+  const clipboardDescriptor = Object.getOwnPropertyDescriptor(
+    navigator,
+    "clipboard",
+  );
+  let lastHistorySnapshot: unknown = null;
   try {
     mount("ask-dom");
     await until(
@@ -483,6 +512,17 @@ export async function asktoolCardProbe() {
       resources: { "zh-CN": { translation: zhCN } },
       interpolation: { escapeValue: false },
     });
+    // The copy control is the only way to prove that reviewing one question at
+    // a time did not trim the clipboard payload to the visible question.
+    const copiedText: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copiedText.push(text);
+        },
+      },
+    });
     historyHost = document.createElement("div");
     historyHost.id = "asktool-history";
     historyHost.style.cssText =
@@ -506,7 +546,7 @@ export async function asktoolCardProbe() {
         historyRoot!.render(
           <I18nextProvider i18n={instance}>
             <TranscriptDisclosureProvider>
-              <ToolRow message={message} />
+              <ToolRow key={message.id} message={message} />
             </TranscriptDisclosureProvider>
           </I18nextProvider>,
         ),
@@ -526,6 +566,77 @@ export async function asktoolCardProbe() {
       historyElement(".tool-row-chips").textContent ?? "";
     const historyHeader = () =>
       historyElement<HTMLButtonElement>(".tool-row-header");
+    const historyProgress = () =>
+      historyElement(".asktool-card-progress").textContent ?? "";
+    const historyNav = () => ({
+      prev: historyElement<HTMLButtonElement>(".asktool-history-nav-prev"),
+      next: historyElement<HTMLButtonElement>(".asktool-history-nav-next"),
+    });
+    const historyQuestion = () =>
+      historyElement(".tool-asktool-question-copy").textContent ?? "";
+    const historyAnswers = () =>
+      [
+        ...historyHost!.querySelectorAll<HTMLElement>(".tool-asktool-answer-value"),
+      ].map((node) => node.textContent ?? "");
+    const historyOptions = () =>
+      [
+        ...historyHost!.querySelectorAll<HTMLElement>(".asktool-history-option"),
+      ].map((node) => ({
+        text: node.querySelector<HTMLElement>(".asktool-history-option-copy")?.textContent ?? "",
+        selected: node.classList.contains("is-selected"),
+        mark: node.querySelector<HTMLElement>(".asktool-history-option-mark")?.textContent ?? "",
+      }));
+    const historySnapshot = () => {
+      const snapshot = {
+        question: historyQuestion(),
+        answers: historyAnswers(),
+        progress: historyProgress(),
+        options: historyOptions(),
+        skipped: Boolean(historyHost!.querySelector(".tool-asktool-skipped")),
+        prevDisabled: historyNav().prev.disabled,
+        nextDisabled: historyNav().next.disabled,
+        prevLabel: historyNav().prev.getAttribute("aria-label"),
+        nextLabel: historyNav().next.getAttribute("aria-label"),
+        entries: historyHost!.querySelectorAll(".tool-asktool-entry").length,
+      };
+      lastHistorySnapshot = snapshot;
+      return snapshot;
+    };
+    const assertReview = (
+      expected: {
+        question: string;
+        answers: string[];
+        skipped?: boolean;
+        options: Array<{ text: string; selected: boolean }>;
+        prevDisabled: boolean;
+        nextDisabled: boolean;
+      },
+      label: string,
+    ) => {
+      const view = historySnapshot();
+      assert(view.entries === 1, `${label}: only the current question is in the DOM`);
+      assert(view.question === expected.question, `${label}: question (${view.question})`);
+      assert(
+        view.answers.join("|") === expected.answers.join("|"),
+        `${label}: answers (${view.answers.join("|")})`,
+      );
+      assert(view.skipped === Boolean(expected.skipped), `${label}: skipped state`);
+      assert(
+        view.options.length === expected.options.length &&
+          view.options.every(
+            (option, index) =>
+              option.text === expected.options[index]!.text &&
+              option.selected === expected.options[index]!.selected,
+          ),
+        `${label}: options (${JSON.stringify(view.options)})`,
+      );
+      assert(
+        view.prevDisabled === expected.prevDisabled &&
+          view.nextDisabled === expected.nextDisabled,
+        `${label}: arrow boundaries (${view.prevDisabled}/${view.nextDisabled})`,
+      );
+      return view;
+    };
 
     await mountHistory(i18n, askHistoryMessage("asktool-history-en", "asktool"));
     // Identity is the session language, never the wire name.
@@ -583,52 +694,34 @@ export async function asktoolCardProbe() {
       results.getAttribute("aria-label") === "Questions and answers",
       `the answers keep their accessible heading (${results.getAttribute("aria-label")})`,
     );
-    const questionCopies = [
-      ...historyHost!.querySelectorAll<HTMLElement>(
-        ".tool-asktool-question-copy",
-      ),
-    ];
-    assert(
-      questionCopies.length === 3,
-      `every question renders (${questionCopies.length})`,
+    const firstView = assertReview(
+      {
+        question: "Which deployment target?",
+        answers: ["Desktop"],
+        options: [
+          { text: "WebRuns in a browser", selected: false },
+          { text: "DesktopInstalled on your computer", selected: true },
+        ],
+        prevDisabled: true,
+        nextDisabled: false,
+      },
+      "first question",
     );
     assert(
-      questionCopies.map((node) => node.textContent).join("|") ===
-        "Which deployment target?|Which platforms should be supported?|Should beta updates be enabled?",
-      "the card lists the questions in the order they were asked",
-    );
-    assert(
-      Boolean(questionCopies[0]!.querySelector("strong")),
+      Boolean(historyElement(".tool-asktool-question-copy").querySelector("strong")),
       "the expanded question renders the Markdown in full",
     );
-    const answerValues = [
-      ...historyHost!.querySelectorAll<HTMLElement>(
-        ".tool-asktool-answer-value",
+    assert(firstView.progress === "Question 1 of 3", `progress (${firstView.progress})`);
+    assert(
+      firstView.prevLabel === "Question 1 of 3" &&
+        firstView.nextLabel === "Question 2 of 3",
+      `arrows carry localized labels (${firstView.prevLabel} / ${firstView.nextLabel})`,
+    );
+    assert(
+      firstView.options.every(
+        (option) => option.mark === (option.selected ? "✓" : ""),
       ),
-    ];
-    assert(
-      answerValues.length === 3,
-      `both answered questions list their answers (${answerValues.length})`,
-    );
-    assert(
-      answerValues.map((node) => node.textContent).join("|") ===
-        "Desktop|macOS|Linux",
-      "the card shows the answers the request resolved with",
-    );
-    const historyEntries = [
-      ...historyHost!.querySelectorAll<HTMLElement>(".tool-asktool-entry"),
-    ];
-    assert(
-      historyEntries.length === 3,
-      `the card keeps one entry per question (${historyEntries.length})`,
-    );
-    assert(
-      Boolean(historyEntries[2]!.querySelector(".tool-asktool-skipped")),
-      "the unanswered third question is shown as skipped",
-    );
-    assert(
-      historyEntries[2]!.textContent!.includes("Skipped"),
-      "the skipped entry says so",
+      "only the selected option carries the check mark",
     );
     assert(
       !historyBody!.textContent!.includes('"answers"') &&
@@ -639,9 +732,114 @@ export async function asktoolCardProbe() {
       !historyBody!.textContent!.includes(HISTORY_DESCRIPTION),
       "the expanded body does not repeat the head's summary",
     );
-    // Runtime typography evidence: the whole question-and-answer history —
-    // question, label, answers and the skipped state — reads at the tool detail
-    // size from the one rule on its container.
+
+    // Copy is independent of the visible question: it still carries the whole
+    // answered call, in the format pinned by the SSR tests.
+    flushSync(() => historyElement<HTMLButtonElement>(".tool-row-copy").click());
+    await until(() => copiedText.length > 0, "the copy control runs");
+    const expectedCopy = HISTORY_QUESTIONS.map(
+      (entry, index) =>
+        `${entry.question}：${(HISTORY_ANSWERS[index] ?? []).join("、")}`,
+    ).join("\n---\n");
+    assert(
+      copiedText[0] === expectedCopy,
+      `copy keeps every question and answer (${copiedText[0]})`,
+    );
+
+    // Read-only navigation: forward to the multi-select question, then to the
+    // skipped last question, then back. No option or answer is reselectable.
+    flushSync(() => historyNav().next.click());
+    await until(
+      () => historyQuestion() === "Which platforms should be supported?",
+      "next reaches the second question",
+    );
+    const secondView = assertReview(
+      {
+        question: "Which platforms should be supported?",
+        answers: ["macOS", "Linux"],
+        options: [
+          { text: "macOSApple desktop", selected: true },
+          { text: "Windows", selected: false },
+          { text: "Linux", selected: true },
+        ],
+        prevDisabled: false,
+        nextDisabled: false,
+      },
+      "second question",
+    );
+    assert(secondView.progress === "Question 2 of 3", `progress (${secondView.progress})`);
+    assert(
+      secondView.options.filter((option) => option.selected).length === 2,
+      "both multi-select answers stay highlighted",
+    );
+    flushSync(() => historyNav().next.click());
+    await until(
+      () => historyQuestion() === "Should beta updates be enabled?",
+      "next reaches the last question",
+    );
+    const lastView = assertReview(
+      {
+        question: "Should beta updates be enabled?",
+        answers: [],
+        skipped: true,
+        options: [
+          { text: "Yes", selected: false },
+          { text: "No", selected: false },
+        ],
+        prevDisabled: false,
+        nextDisabled: true,
+      },
+      "last question",
+    );
+    assert(lastView.progress === "Question 3 of 3", `progress (${lastView.progress})`);
+    assert(lastView.nextLabel === "Question 3 of 3", "next stops at the last question");
+    flushSync(() => historyNav().prev.click());
+    await until(
+      () => historyQuestion() === "Which platforms should be supported?",
+      "prev returns to the second question",
+    );
+    const backView = assertReview(
+      {
+        question: "Which platforms should be supported?",
+        answers: ["macOS", "Linux"],
+        options: [
+          { text: "macOSApple desktop", selected: true },
+          { text: "Windows", selected: false },
+          { text: "Linux", selected: true },
+        ],
+        prevDisabled: false,
+        nextDisabled: false,
+      },
+      "returned second question",
+    );
+    assert(backView.progress === "Question 2 of 3", `progress (${backView.progress})`);
+    flushSync(() => historyNav().prev.click());
+    await until(
+      () => historyQuestion() === "Which deployment target?",
+      "prev returns to the first question",
+    );
+    const resetView = assertReview(
+      {
+        question: "Which deployment target?",
+        answers: ["Desktop"],
+        options: [
+          { text: "WebRuns in a browser", selected: false },
+          { text: "DesktopInstalled on your computer", selected: true },
+        ],
+        prevDisabled: true,
+        nextDisabled: false,
+      },
+      "returned first question",
+    );
+    assert(resetView.progress === "Question 1 of 3", `progress (${resetView.progress})`);
+    assert(
+      historyHost!.querySelectorAll(".asktool-history-options button").length === 0 &&
+        historyHost!.querySelectorAll(".asktool-history-options input").length === 0,
+      "reviewing an answer never exposes a way to change it",
+    );
+    // Runtime typography evidence: the visible question, label and answer read
+    // at the tool detail size from the one rule on the container; the skipped
+    // state is checked below on the question that actually carries it.
     const historyResults = historyElement<HTMLElement>(".tool-asktool-results");
     const answersSize = getComputedStyle(historyResults).fontSize;
     assert(
@@ -653,7 +851,6 @@ export async function asktoolCardProbe() {
       ".tool-asktool-question-copy",
       ".tool-asktool-answer-label",
       ".tool-asktool-answer-value",
-      ".tool-asktool-skipped",
     ]) {
       const size = getComputedStyle(historyElement(selector)).fontSize;
       assert(
@@ -670,6 +867,23 @@ export async function asktoolCardProbe() {
           liveType.option &&
         liveType.label !== answersSize,
       `the pending card keeps its own typography (label ${liveType.label}, option ${liveType.option})`,
+    );
+    flushSync(() => historyNav().next.click());
+    await until(
+      () => historyProgress() === "Question 2 of 3",
+      "typography check reaches question 2",
+    );
+    flushSync(() => historyNav().next.click());
+    await until(
+      () => historyProgress() === "Question 3 of 3",
+      "typography check reaches the skipped question",
+    );
+    const skippedSize = getComputedStyle(
+      historyElement(".tool-asktool-skipped"),
+    ).fontSize;
+    assert(
+      skippedSize === answersSize,
+      `the skipped state inherits the history size (${skippedSize} vs ${answersSize})`,
     );
 
     // The toggle is two-way: collapsing hides the answers, and expanding again
@@ -689,8 +903,10 @@ export async function asktoolCardProbe() {
       "the ask row re-expands",
     );
     assert(
-      historyHost!.querySelectorAll(".tool-asktool-answer-value").length === 3,
-      "re-expanding shows the same persisted answers",
+      historyHost!.querySelectorAll(".tool-asktool-entry").length === 1 &&
+        historyAnswers().join("|") === "Desktop" &&
+        historyProgress() === "Question 1 of 3",
+      "re-expanding returns to the first persisted question and answer",
     );
 
     // The same persisted result in a zh-CN session under a namespaced tool
@@ -698,6 +914,9 @@ export async function asktoolCardProbe() {
     const zhIdentity = zh.t("chat.toolIdentityAskTool");
     const zhChip = zh.t("chat.toolChipAnswered", { answered: 2, total: 3 });
     const zhTitle = zh.t("askTool.historyTitle");
+    const zhProgress1 = zh.t("askTool.progress", { current: 1, total: 3 });
+    const zhProgress2 = zh.t("askTool.progress", { current: 2, total: 3 });
+    const zhProgress3 = zh.t("askTool.progress", { current: 3, total: 3 });
     const zhSkipped = zh.t("askTool.skipped");
     assert(
       zhIdentity !== "chat.toolIdentityAskTool",
@@ -743,13 +962,50 @@ export async function asktoolCardProbe() {
         zhTitle,
       "the zh-CN answers keep their localized heading",
     );
-    assert(
-      historyHost!.querySelectorAll(".tool-asktool-question-copy").length === 3,
-      "the zh-CN card lists every question",
+    await until(
+      () => historyProgress() === zhProgress1,
+      "zh-CN progress follows the session language",
     );
     assert(
-      historyElement(".tool-asktool-skipped").textContent === zhSkipped,
+      historyElement(".tool-asktool-results").getAttribute("aria-label") ===
+        zhTitle,
+      "the zh-CN answers keep their localized heading",
+    );
+    const zhFirst = historySnapshot();
+    assert(
+      zhFirst.entries === 1 &&
+        zhFirst.question === "Which deployment target?" &&
+        zhFirst.answers.join("|") === "Desktop" &&
+        !zhFirst.skipped,
+      `the zh-CN review starts on the answered first question (${JSON.stringify(zhFirst)})`,
+    );
+    assert(
+      historyNav().prev.disabled && !historyNav().next.disabled,
+      "the zh-CN review starts at the first boundary",
+    );
+    assert(
+      historyNav().prev.getAttribute("aria-label") === zhProgress1 &&
+        historyNav().next.getAttribute("aria-label") === zhProgress2,
+      "the zh-CN arrows name their target questions",
+    );
+    flushSync(() => historyNav().next.click());
+    await until(
+      () => historyProgress() === zhProgress2,
+      "zh-CN next reaches question 2",
+    );
+    flushSync(() => historyNav().next.click());
+    await until(
+      () => historyProgress() === zhProgress3,
+      "zh-CN next reaches the skipped question",
+    );
+    assert(
+      historyElement(".tool-asktool-skipped").textContent === zhSkipped &&
+        historyAnswers().length === 0,
       `the zh-CN skip is named (${historyElement(".tool-asktool-skipped").textContent})`,
+    );
+    assert(
+      historyNav().next.disabled && !historyNav().prev.disabled,
+      "the zh-CN review stops at the last question",
     );
     // A row recorded without the optional summary states no hint at all: it
     // never quotes the first question and never counts the rest, while the
@@ -781,31 +1037,117 @@ export async function asktoolCardProbe() {
       () => historyHeader().getAttribute("aria-expanded") === "true",
       "the row without a description expands",
     );
-    assert(
-      historyHost!.querySelectorAll(".tool-asktool-question-copy").length === 3,
-      "every question stays reachable without a hint",
+    await until(
+      () => historyProgress() === "Question 1 of 3",
+      "the row without a description starts on question 1",
     );
     assert(
-      (historyHost!.querySelectorAll(".tool-asktool-answer-value").length) === 3 &&
-        Boolean(historyHost!.querySelector(".tool-asktool-skipped")),
-      "the answers and the skip stay reachable without a hint",
+      historyHost!.querySelectorAll(".tool-asktool-entry").length === 1 &&
+        historyAnswers().join("|") === "Desktop" &&
+        !historyHost!.querySelector(".tool-asktool-skipped"),
+      "the first answered question stays reachable without a hint",
     );
+    flushSync(() => historyNav().next.click());
+    await until(
+      () => historyProgress() === "Question 2 of 3",
+      "the row without a description reaches question 2",
+    );
+    assert(
+      historyAnswers().join("|") === "macOS|Linux",
+      "the multi-select answer stays reachable without a hint",
+    );
+    flushSync(() => historyNav().next.click());
+    await until(
+      () => historyProgress() === "Question 3 of 3",
+      "the row without a description reaches the skipped question",
+    );
+    assert(
+      Boolean(historyHost!.querySelector(".tool-asktool-skipped")) &&
+        historyAnswers().length === 0,
+      "the skipped question stays reachable without a hint",
+    );
+
+    // A single-question result has nothing to switch to, so its review shows
+    // no progress or arrows and still renders the recorded answer and option.
+    await mountHistory(
+      i18n,
+      askHistoryMessage(
+        "asktool-history-single",
+        "asktool",
+        HISTORY_DESCRIPTION,
+        [
+          {
+            question: "Only one?",
+            options: [{ label: "Yes", description: "Agree" }],
+          },
+        ],
+        [["Yes"]],
+      ),
+    );
+    flushSync(() => historyHeader().click());
+    await until(
+      () => historyHeader().getAttribute("aria-expanded") === "true",
+      "the single-question row expands",
+    );
+    assert(
+      !historyHost!.querySelector(".tool-asktool-nav") &&
+        !historyHost!.querySelector(".asktool-card-progress") &&
+        historyHost!.querySelectorAll(".tool-asktool-entry").length === 1,
+      "a one-question review shows no navigation",
+    );
+    assert(
+      historyQuestion() === "Only one?" &&
+        historyAnswers().join("|") === "Yes" &&
+        historyOptions().length === 1 &&
+        historyOptions()[0]!.selected &&
+        historyOptions()[0]!.mark === "✓",
+      "the single question keeps its answer and selected option",
+    );
+
+    const navigationEvidence = [
+      firstView,
+      secondView,
+      lastView,
+      backView,
+      resetView,
+    ].map((view, step) => ({
+      step: step + 1,
+      question: view.question,
+      progress: view.progress,
+      answers: view.answers,
+      selected: view.options
+        .filter((option) => option.selected)
+        .map((option) => option.text),
+      skipped: view.skipped,
+      entries: view.entries,
+      prevDisabled: view.prevDisabled,
+      nextDisabled: view.nextDisabled,
+      prevLabel: view.prevLabel,
+      nextLabel: view.nextLabel,
+    }));
     assert(errors.length === 0, `render errors: ${errors.map(String)}`);
     return {
       ok: true,
       resolutions: resolutions.length,
       history: {
-        collapsedAndExpandedRows: 3,
+        collapsedAndExpandedRows: 4,
         locales: ["en", "zh-CN"],
         questions: 3,
         answers: 2,
         skipped: 1,
+        navigation: navigationEvidence,
+        copyQuestions: copiedText[0]?.split("\n---\n").length ?? 0,
+        localizedProgress: [zhProgress1, zhProgress2, zhProgress3],
+        singleQuestionHasNavigation: Boolean(
+          historyHost!.querySelector(".tool-asktool-nav"),
+        ),
       },
     };
   } catch (error) {
     return {
       ok: false,
       error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+      history: lastHistorySnapshot,
     };
   } finally {
     if (historyRoot !== null) {
@@ -814,7 +1156,11 @@ export async function asktoolCardProbe() {
     }
     historyHost?.remove();
     flushSync(() => root.unmount());
-    host.remove();
+    if (clipboardDescriptor) {
+      Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
+    } else {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
     api.resolveAskTool = originalResolve;
     useAppStore.setState({
       pendingAsks: initial.pendingAsks,
