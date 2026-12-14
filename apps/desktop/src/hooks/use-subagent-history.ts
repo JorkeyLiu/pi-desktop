@@ -3,6 +3,7 @@ import {
   findSubagentHistoryEntry,
   subagentHistoryIsFollowing,
   subagentHistoryMessages,
+  subagentHistoryViewMessages,
   subagentLiveActivityRows,
 } from "../lib/subagent-history";
 import { EMPTY_TRANSCRIPT } from "../lib/transcript-reading";
@@ -57,10 +58,18 @@ export function useSubagentHistory(sessionId: string, tabKey: string) {
     const visibleIds = new Set(messages.map((message) => message.id));
     return subagentLiveActivityRows(entry, live, tabKey, visibleIds);
   }, [entry, live, messages, tabKey]);
+  // One child projection for the transcript: durable window rows plus the
+  // live activity the window has not drawn. Turns and their prompts are built
+  // from this list, so a live child can never be separated from its opening.
+  const transcriptMessages = useMemo(
+    () => subagentHistoryViewMessages(messages, liveActivity),
+    [messages, liveActivity],
+  );
   return {
     entry,
     messages,
     liveActivity,
+    transcriptMessages,
     status: entry?.status ?? "loading",
     /** A read of already loaded rows is in flight; the rows stay rendered. */
     refreshing: entry?.refreshing === true,

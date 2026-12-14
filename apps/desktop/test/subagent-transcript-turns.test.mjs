@@ -164,6 +164,10 @@ test("a chain is recognized from either end of the resume links", () => {
       role: "assistant",
       parentToolCallId: "call-1",
     }),
+    message("answer-2", "Follow-up answer.", {
+      role: "assistant",
+      parentToolCallId: "call-2",
+    }),
   ];
   const transcript = buildSubagentTranscript(messages, "del-1");
   assert.equal(transcript.turns.length, 2);
@@ -241,6 +245,9 @@ test("a call with no task argument degrades to an empty prompt", () => {
       toolArgs: {},
       toolResult: { delegationId: "del-1" },
     }),
+    // A child keeps the turn on screen; the empty task text is what this case
+    // is about, not the orphan-prompt rule.
+    message("answer-1", "Answer.", { role: "assistant", parentToolCallId: "call-1" }),
   ];
   const transcript = buildSubagentTranscript(messages, "del-1");
   assert.equal(transcript.turns[0].task, "");

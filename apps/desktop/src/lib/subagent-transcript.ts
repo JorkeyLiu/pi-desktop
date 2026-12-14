@@ -17,9 +17,10 @@ export type SubagentTranscriptTurn = {
   task: string;
   attachments?: MessageAttachment[];
   /**
-   * Whether the turn's prompt is an opening the retained window actually
-   * reaches. A partial window inside a run keeps its children without
-   * redrawing the prompt above them; a run cut away entirely draws nothing.
+   * Whether this turn has a child row in the view the tab draws. The prompt is
+   * the opening of that visible turn, never an independent header: a child in
+   * any visible projection brings its prompt with it, and a turn with no
+   * visible child draws neither.
    */
   showPrompt: boolean;
   rows: SubagentRunItem[];
@@ -66,7 +67,10 @@ function chainCallIds(messages: readonly UiMessage[], delegationId: string): Set
 export function buildSubagentTranscript(
   messages: readonly UiMessage[],
   delegationId: string,
-  options: { promptVisible?: (call: UiMessage) => boolean } = {},
+  options: {
+    /** Override the visible-children rule with a turn-specific decision. */
+    promptVisible?: (call: UiMessage, rows: readonly SubagentRunItem[]) => boolean;
+  } = {},
 ): SubagentTranscript | null {
   const target = delegationId.trim();
   if (!target) return null;
@@ -157,13 +161,20 @@ export function buildSubagentTranscript(
       }
     }
     const identity = { callId, messageId: call.id };
-    const showPrompt = options.promptVisible ? options.promptVisible(call) : true;
+    // The rows of this turn are the whole visibility authority: a prompt is
+    // the opening of a turn that is actually on screen, never a header that
+    // can outlive its children. Callers may override this for their own view,
+    // but the default is the one fact every surface shares.
+    const showPrompt = options.promptVisible
+      ? options.promptVisible(call, rows)
+      : rows.length > 0;
     const turn = turnAttachments
       ? { ...identity, task, attachments: turnAttachments, showPrompt, rows }
       : { ...identity, task, showPrompt, rows };
-    // A run whose opening is outside the window contributes no row at all:
-    // its children are outside too, and an empty turn would only redraw the
-    // prompt the reader's partial window has not reached.
+    // A run with no visible child contributes no row at all: drawing its
+    // prompt alone would be an orphan opening for a turn the view does not
+    // contain. An override that hides the prompt but keeps rows is a caller's
+    // deliberate choice, not the default.
     if (!showPrompt && !rows.length) continue;
     turns.push(turn);
   }

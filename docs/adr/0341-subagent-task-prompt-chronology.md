@@ -12,6 +12,14 @@
   zero-based `firstChildRank` / `taskRank` and one-based `announceOrder`. The
   physical rule below remains the legacy fallback for every read without that
   echo.
+
+- Superseded in part on 2026-12-14: the renderer's prompt-visibility rule in
+  Decision items 2 and 4 and the mid-run consequence below are historical.
+  A turn's prompt now follows one fact — a child row of that turn is in a
+  visible projection (retained page, live activity, or mounted hydration unit).
+  `historyRuns` and its indices remain additive paging/ordering facts; a rank
+  window is no longer a UI visibility gate. The host wire addition and this
+  decision's page-cadence evidence still stand.
 - Date: 2026-11-26
 - Deciders: PI-Desktop core
 - Related: [ADR 0335](0335-scoped-session-history-reads.md) ·

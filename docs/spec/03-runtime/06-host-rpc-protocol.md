@@ -383,8 +383,9 @@ to later refresh and inference; the vendor picker does not collect them.
   position; `firstChildIndex` is the smallest selected child position of that
   call and is omitted when the call has no selected child, so no position is
   fabricated. The field describes chain-global physical facts, not page
-  bounds — the renderer decides from its retained contiguous window whether a
-  run's prompt is on screen — and it is omitted for `main`, unscoped, legacy,
+  bounds — the renderer uses the retained window only to page and sort rows;
+  prompt visibility follows visible child rows, not this field — and it is
+  omitted for `main`, unscoped, legacy,
   and empty answers. A renderer reading an older host that omits it must not
   guess a run head from `messageStart` / `hasMoreBefore`.
   `session.get` also accepts `announceOrder: true` (ADR 0348). On a bounded
@@ -396,8 +397,9 @@ to later refresh and inference; the vendor picker does not collect them.
   `historyRuns` adds `taskRank` and `firstChildRank`. Rows carry the one-based
   write-once `announceOrder` stamp: it is the sole canonical row key, and the
   renderer orders canonical rows by it. The host's rank cursors and
-  `historyRuns.taskRank` / `firstChildRank` still govern paging and Task
-  prompt visibility; they are not row sort keys. A row without a stamp keeps
+  `historyRuns.taskRank` / `firstChildRank` stay paging and ordering metadata:
+  they are not row sort keys, and they do not decide which Task prompts are
+  drawn. A row without a stamp keeps
   the host array order, the explicit legacy/native path; no position is
   interpolated from a page cursor or a page-local index. A run with no
   selected child has no `firstChildRank` but still has `taskRank`.

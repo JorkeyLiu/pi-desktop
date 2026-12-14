@@ -1751,10 +1751,11 @@ Project drag/drop follows these patterns:
 - Click button: scrolls to bottom, resumes auto-scroll
 - Button disappears when at bottom
 - A delegation tab uses the same single-body scroll owner as the work panel.
-  It renders the delegate's conversation — each `Task` call's prompt as a user
-  row followed by the delegate's live thinking, tool, and answer rows — in
-  normal content flow; it does not mount a nested `.subagent-run-rows`
-  workflow scrollbar. While the panel is pinned, new rows stay in view; a real
+  It renders the delegate's conversation — a turn's prompt as a user row
+  followed by that turn's thinking, tool, and answer rows when a child of the
+  turn is visible — in normal content flow; a turn with no visible child draws
+  no orphan prompt. It does not mount a nested `.subagent-run-rows` workflow
+  scrollbar. While the panel is pinned, new rows stay in view; a real
   upward gesture pauses follow and shows the standard jump-to-latest control,
   which anchors to that tab's own transcript viewport — horizontally centred a
   fixed gap above the composer's top edge, at any composer height — because the
@@ -1765,14 +1766,17 @@ Project drag/drop follows these patterns:
   replacing the tab strip. Multiple delegations coexist as independent tabs —
   ten subagents yield ten tabs — with the standard tab affordances (activate,
   drag-reorder, close via ×, middle-click, or Delete, and wheel overflow).
-  A tab shows the delegation as a message list: every executed `Task` call of the
-  resume chain renders its prompt as a user row, and the rows the delegate
-  produced under that call render with the main transcript's message-list
-  language, so a follow-up prompt reads as the next user turn. A rejected resume
-  started no run, so it renders no row there: its brief was never delivered, and
-  the failed request stays visible only as the parent's failed tool row. A
-  continuation's prompt appears once — its `Task` marker row — never again as a
-  repeated child echo. The tab is read-only: child control belongs to the
+  A tab shows the delegation as a message list: a turn renders its prompt as a
+  user row only when one of its children is in the visible projection. A live
+  streaming child joins that same turn with its prompt; once it settles
+  outside the history window, child and prompt disappear together. The rows
+  the delegate produced under that call render with the main transcript's
+  message-list language, so a follow-up prompt reads as the next user turn. A
+  rejected resume started no run, so it renders no row there: its brief was
+  never delivered, and the failed request stays visible only as the parent's
+  failed tool row. A continuation's prompt appears once — its `Task` marker
+  row — never again as a repeated child echo. The tab is read-only: child
+  control belongs to the
   parent model's own `Task`, `TaskSteer`, `Task(resume)`, and `TaskStop` calls,
   so the footer is a compact model/reasoning strip (bot icon, model id `·`
   reasoning level) rendered as plain display, and the transcript occupies the

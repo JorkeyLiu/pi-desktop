@@ -8501,9 +8501,33 @@ row content. The rest of this record stands.)*
   including accepted zero-child failed runs, and never joins rank and physical
   windows. An omitted opt-in, an old host without the announce echo, or a
   transcript without stamps keeps the existing physical path unchanged.
+  *(Superseded on 2026-12-14 by the entry below: rank cursors and run ranks no
+  longer govern prompt visibility; they remain paging and ordering metadata.
+  The ordering, wire, and rejected-resume claims of this entry stand.)*
 - Evidence: ADR 0348, `03-runtime/01-ipc-protocol.md` §7,
   `03-runtime/04-data-storage.md` §2.1,
   `03-runtime/06-host-rpc-protocol.md` §Sessions,
   `04-ux/08-component-spec.md` §5.7, E2E-207g / E2E-207h,
   `apps/desktop/test/canonical-announcement-order.test.mjs`, and
   `crates/host-core/src/sessions/announcement_order_tests.rs`.
+## 2026-12-14 — Subagent prompt visibility follows visible child rows
+
+- A turn's Task prompt is drawn if and only if that turn has a child row in a
+  projection the tab actually draws: a retained history page, live activity,
+  or a hydration-mounted unit. A visible child brings its prompt with it;
+  a turn with no visible child draws no orphan prompt. A streaming child
+  outside the history window therefore shows its prompt, and a child that
+  settles without entering the window takes that visibility away with it.
+- Host rank cursors and `historyRuns.taskRank` / `firstChildRank` stay paging
+  and ordering metadata only. The former rank-window proxy for prompt
+  visibility was removed: it could not show a live child's own prompt and
+  needed a second renderer-side visibility rule. The renderer now derives the
+  fact from the same rows it renders, with no prompt-specific host read,
+  state, or live list. Live activity joins the one transcript turn list, and
+  hydration mounts a prompt with its first child in the same batch, so no
+  child-only window appears.
+- Evidence: `04-ux/08-component-spec.md` §5.7,
+  `03-runtime/06-host-rpc-protocol.md` §Sessions,
+  `apps/desktop/test/canonical-announcement-order.test.mjs`,
+  `apps/desktop/test/subagent-hydration.test.mjs`,
+  `apps/desktop/test/subagent-tab-scoped-history.test.mjs`.

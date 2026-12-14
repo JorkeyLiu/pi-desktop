@@ -4,9 +4,8 @@
  * The allocator owns first announcement in Electron main; the shared helpers
  * keep that coordinate through later frames; a canonical scoped page is ordered
  * by the write-once `announceOrder` stamp the desktop path attaches to every
- * row; the delegate renderer sorts by that one coordinate and decides Task
- * prompt visibility in the page's own cursor space. A row without a stamp keeps
- * the host array order, which is the explicit legacy/native path.
+ * row; the delegate renderer sorts by that one coordinate and builds one
+ * transcript from the visible projection, where a prompt follows its children.
  */
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -26,7 +25,8 @@ const {
   applySubagentHistoryPage,
   createSubagentHistoryEntry,
   subagentHistoryMessages,
-  subagentHistoryRunPromptVisible,
+  subagentHistoryTranscript,
+  subagentLiveActivityRows,
 } = await import("../src/lib/subagent-history.ts");
 
 const stamp = (ms) =>
@@ -229,7 +229,12 @@ test("canonical scoped pages sort parallel completions by stamp, not finish orde
   );
 });
 
-test("repeated failed resumes and a successful third run use canonical Task ranks", () => {
+const visiblePromptCallIds = (entry, live = []) =>
+  subagentHistoryTranscript(entry, live, "d1")?.turns
+    .filter((turn) => turn.showPrompt)
+    .map((turn) => turn.callId) ?? [];
+
+test("run ranks stay paging metadata while prompts follow visible children", () => {
   const runs = [
     taskRun("1", 0, 0),
     taskRun("2", 1, 1),
@@ -242,37 +247,119 @@ test("repeated failed resumes and a successful third run use canonical Task rank
     pages: [{ start: 0, end: 4, ids: [] }],
     hasMoreAfter: false,
     runs,
+    context: [task("1", 0), task("2", 1), task("3", 2)],
+    messages: [child("1-c", 0, "1"), child("2-c", 1, "2"), child("3-c", 3, "3")],
   };
-  for (const run of runs) {
-    assert.equal(
-      subagentHistoryRunPromptVisible(entry, {
-        id: run.taskMessageId,
-        toolCallId: run.callId,
-      }),
-      true,
-    );
-  }
+  assert.deepEqual(
+    visiblePromptCallIds(entry),
+    ["1", "2", "3"],
+    "a following window draws every child and every matching prompt",
+  );
 
-  // A historical window only shows the openings it actually reached; a
-  // zero-child failed run at the tail is still accepted by its own Task rank
-  // rather than by a fabricated child rank.
+  // A historical window shows the prompt of the run whose child it actually
+  // holds. The firstChildRank is still paging metadata, not the visibility
+  // switch: the same rank with no visible child draws no orphan prompt.
   const historical = {
     ...entry,
-    pages: [{ start: 2, end: 4, ids: [] }],
+    pages: [{ start: 2, end: 4, ids: ["3-c"] }],
     hasMoreAfter: true,
   };
-  assert.equal(subagentHistoryRunPromptVisible(historical, { id: "1-row", toolCallId: "1" }), false);
-  assert.equal(subagentHistoryRunPromptVisible(historical, { id: "2-row", toolCallId: "2" }), false);
-  assert.equal(subagentHistoryRunPromptVisible(historical, { id: "3-row", toolCallId: "3" }), true);
+  assert.deepEqual(visiblePromptCallIds(historical), ["3"]);
+  const noChildren = { ...historical, pages: [{ start: 2, end: 4, ids: [] }] };
+  assert.deepEqual(
+    visiblePromptCallIds(noChildren),
+    [],
+    "an empty window draws no prompt even when a rank is inside it",
+  );
   const zeroChildTail = {
     ...historical,
-    pages: [{ start: 2, end: 4, ids: [] }],
     hasMoreAfter: false,
+    messages: [],
     runs: [{ ...runs[2], firstChildIndex: undefined, firstChildRank: undefined }],
   };
   assert.equal(
-    subagentHistoryRunPromptVisible(zeroChildTail, { id: "3-row", toolCallId: "3" }),
-    true,
+    subagentHistoryTranscript(zeroChildTail, [], "d1")?.turns.length,
+    0,
+    "a run with no child has no prompt to attach to",
+  );
+  assert.equal(zeroChildTail.runs[0].firstChildRank, undefined);
+});
+
+test("a prompt attaches to its own run's visible child, never to another run's", () => {
+  const resumed = {
+    ...task("2", 1),
+    toolArgs: { prompt: "resume", resume: "1" },
+  };
+  const entry = {
+    ...createSubagentHistoryEntry("s", "d1", 1),
+    order: "announce",
+    scoped: true,
+    pages: [{ start: 0, end: 2, ids: ["1-c"] }],
+    hasMoreAfter: true,
+    context: [task("1", 0), resumed],
+    messages: [child("1-c", 0, "1"), child("2-c", 1, "2")],
+  };
+  assert.deepEqual(
+    subagentHistoryTranscript(entry, [], "d1")?.turns.map((turn) => ({
+      callId: turn.callId,
+      showPrompt: turn.showPrompt,
+      rows: turn.rows.map((row) => row.message.id),
+    })),
+    [{ callId: "1", showPrompt: true, rows: ["1-c"] }],
+    "only the run whose child is in the projection keeps a prompt-bearing turn",
+  );
+});
+
+test("a live streaming child makes its Task prompt visible outside the history window", () => {
+  const entry = {
+    ...createSubagentHistoryEntry("s", "d1", 1),
+    order: "announce",
+    scoped: true,
+    pages: [{ start: 72, end: 163, ids: [] }],
+    hasMoreAfter: true,
+    context: [task("d-task", 389)],
+    runs: [taskRun("d-task", 389, 389, { firstChildIndex: 391, firstChildRank: 391 })],
+  };
+  const live = [streamingChild("live-child", 850, stamp(950), "d-task")];
+  assert.deepEqual(
+    subagentLiveActivityRows(entry, live, "d1", new Set()).map((row) => row.id),
+    ["live-child"],
+    "the run's child is on screen in the live projection",
+  );
+  assert.deepEqual(
+    visiblePromptCallIds(entry, live),
+    ["d-task"],
+    "a visible child of the run, not its firstChildRank, decides the prompt",
+  );
+  assert.deepEqual(
+    visiblePromptCallIds(entry, []),
+    [],
+    "a child that settles without entering the window takes its prompt away",
+  );
+});
+
+test("an empty streaming child is not a visible child of its run", () => {
+  const entry = {
+    ...createSubagentHistoryEntry("s", "d1", 1),
+    order: "announce",
+    scoped: true,
+    pages: [{ start: 72, end: 163, ids: [] }],
+    hasMoreAfter: true,
+    context: [task("d-task", 389)],
+    runs: [taskRun("d-task", 389, 389, { firstChildIndex: 391, firstChildRank: 391 })],
+  };
+  const silent = streamingChild("silent-child", 850, stamp(950), "d-task");
+  silent.content = "";
+  const live = [silent];
+  assert.deepEqual(
+    subagentLiveActivityRows(entry, live, "d1", new Set()).map((row) => row.id),
+    ["silent-child"],
+    "the message is live activity",
+  );
+  assert.deepEqual(
+    subagentHistoryTranscript(entry, live, "d1")?.turns,
+    [],
+    "a streaming child with no renderable row leaves no turn and no orphan prompt",
   );
 });
 

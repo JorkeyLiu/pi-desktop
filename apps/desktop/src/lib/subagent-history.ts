@@ -79,11 +79,11 @@ export type SubagentHistoryEntry = {
   /**
    * Physical run openings the backend stated for the same context chain.
    *
-   * Chain-global facts, not page bounds: the renderer decides whether a run's
-   * prompt belongs on screen by asking whether the retained contiguous window
-   * actually covers its opening. An empty list on a scoped entry means the
-   * backend served no such metadata, and the reader falls back to the
-   * conservative whole-chain rule rather than guessing a run head.
+   * Chain-global facts about paging and ordering. They are not the UI prompt
+   * gate: a turn is visible when one of its children is in a visible
+   * projection, whether that child came from a page or from live activity.
+   * An empty list on a scoped entry only means the backend served no such
+   * metadata; paging still works from the page cursors.
    */
   runs: SessionHistoryRun[];
   messageStart: number;
@@ -578,102 +578,52 @@ export function subagentLiveActivityRows(
 }
 
 /**
- * Whether the retained contiguous window covers this run's opening.
+ * The child rows the panel actually draws, in one list.
  *
- * The backend's `historyRuns` are physical facts (the run's Task row index and
- * its first selected child). Visibility is decided here from the window's own
- * physical bounds, never from `createdAt`, prompt text, or "the chain still has
- * older rows": a window cut in the middle of a run has not reached its opening,
- * and a later run's opening only appears when the window reaches that run.
- *
- * A run with no selected child yet is an empty or live opening: it is visible
- * when the window reaches the scope's tail at or after its physical Task row,
- * and its opening is never given a fabricated child position. Live Task rows
- * (no durable record, hence no run metadata) follow the tail the same way.
- *
- * Fallbacks are explicit, not guessed:
- * - The legacy physical read holds every row, so its prompts are visible.
- * - A scoped answer with no `historyRuns` at all is an older backend: only a
- *   window that provably reaches the chain head (`hasMoreBefore` false) can
- *   assert every run opening; a partial window drops the prompt rather than
- *   drawing one at the page head.
+ * Two sources can put a child on screen: the durable reading window and the
+ * live activity projection for rows that window has not confirmed yet. They
+ * are projections of one chain, not two transcript coordinate systems:
+ * merging them here is what lets a turn and its prompt be built from the same
+ * rows. A row already in the window is never drawn twice.
  */
-export function subagentHistoryRunPromptVisible(
-  entry: SubagentHistoryEntry | undefined,
-  call: Pick<UiMessage, "id" | "toolCallId">,
-): boolean {
-  if (!entry) return true;
-  if (!entry.scoped) return true;
-  const pages = entry.pages ?? [];
-  const windowStart = pages[0]?.start;
-  const windowEnd = pages[pages.length - 1]?.end;
-  const runs = entry.runs ?? [];
-  const run =
-    runs.find((item) => item.taskMessageId === call.id) ??
-    runs.find((item) => item.callId === call.toolCallId);
-  if (run) {
-    if (entry.order === "announce") {
-      const firstChildRank = canonicalRank(run.firstChildRank);
-      if (firstChildRank !== undefined) {
-        return (
-          windowStart !== undefined &&
-          windowEnd !== undefined &&
-          windowStart <= firstChildRank &&
-          firstChildRank < windowEnd
-        );
-      }
-      const taskRank = canonicalRank(run.taskRank);
-      if (taskRank !== undefined) {
-        const inWindow =
-          windowStart !== undefined &&
-          windowEnd !== undefined &&
-          windowStart <= taskRank &&
-          taskRank < windowEnd;
-        // A failed or live run has no child: its prompt still belongs on a
-        // window that reaches the tail at or after the run's own Task rank.
-        return (
-          inWindow ||
-          (entry.hasMoreAfter !== true &&
-            windowStart !== undefined &&
-            windowStart <= taskRank)
-        );
-      }
-    }
-    const firstChild = run.firstChildIndex;
-    if (firstChild !== undefined) {
-      return (
-        windowStart !== undefined &&
-        windowEnd !== undefined &&
-        windowStart <= firstChild &&
-        firstChild < windowEnd
-      );
-    }
-    return (
-      entry.hasMoreAfter !== true &&
-      (windowStart === undefined || windowStart <= run.taskIndex)
-    );
-  }
-  if (windowStart === undefined) return true;
-  if (!entry.runs.length) return entry.hasMoreBefore !== true;
-  return entry.hasMoreAfter !== true;
+export function subagentHistoryViewMessages(
+  visibleHistory: readonly UiMessage[],
+  liveActivity: readonly UiMessage[],
+): UiMessage[] {
+  if (!liveActivity.length) return [...visibleHistory];
+  const visibleIds = new Set(visibleHistory.map((row) => row.id));
+  return [
+    ...visibleHistory,
+    ...liveActivity.filter((row) => !visibleIds.has(row.id)),
+  ];
 }
 
+/** The same visible projection, derived once from an entry and its live tail. */
+function subagentVisibleProjection(
+  entry: SubagentHistoryEntry | undefined,
+  live: readonly UiMessage[],
+): UiMessage[] {
+  const messages = subagentHistoryMessages(entry, live);
+  const visibleIds = new Set(messages.map((row) => row.id));
+  return subagentHistoryViewMessages(
+    messages,
+    subagentLiveActivityRows(entry, live, entry?.tabKey ?? "", visibleIds),
+  );
+}
+
+
 /**
- * The delegate transcript for the entry's retained window.
+ * The delegate transcript for the rows the tab draws.
  *
- * One place wires the window to the prompt rule: the model and the rendered
- * panel cannot disagree about whether a run opening is on screen.
+ * One place builds the turns and their prompt rule, so the model and the
+ * rendered panel cannot disagree about whether a run opening is on screen.
  */
 export function subagentHistoryTranscript(
   entry: SubagentHistoryEntry | undefined,
   live: readonly UiMessage[],
   delegationId: string,
 ): SubagentTranscript | null {
-  return buildSubagentTranscript(
-    subagentHistoryMessages(entry, live),
-    delegationId,
-    { promptVisible: (call) => subagentHistoryRunPromptVisible(entry, call) },
-  );
+  return buildSubagentTranscript(subagentVisibleProjection(entry, live), delegationId);
 }
 
 /**

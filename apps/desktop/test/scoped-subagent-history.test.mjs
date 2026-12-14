@@ -27,7 +27,7 @@ const {
   subagentHistoryIsFollowing,
   subagentHistoryLiveTailRows,
   subagentHistoryMessages,
-  subagentHistoryRunPromptVisible,
+  subagentHistoryTranscript,
 } = await import("../src/lib/subagent-history.ts");
 
 const stamp = (index) => new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString();
@@ -2245,15 +2245,12 @@ test("an over-cap following tail re-anchors through the newest page", async (t) 
     [[0, 155]],
     "the same-start overlap collapses to one page record",
   );
-  assert.equal(
-    subagentHistoryRunPromptVisible(afterFirst, { id: "call-2-row", toolCallId: "call-2" }),
-    true,
-    "a resumed run opening past the old end stays visible",
-  );
-  assert.equal(
-    subagentHistoryRunPromptVisible(afterFirst, { id: "call-1-row", toolCallId: "call-1" }),
-    true,
-    "the original run opening stays visible",
+  assert.deepEqual(
+    subagentHistoryTranscript(afterFirst, [], "d1")?.turns
+      .filter((turn) => turn.showPrompt)
+      .map((turn) => turn.callId) ?? [],
+    ["call-1"],
+    "the original run opening stays visible; a childless resumed run draws no prompt past the old end",
   );
   assert.equal(
     subagentHistoryLiveTailRows(afterFirst).length,
@@ -2283,10 +2280,12 @@ test("an over-cap following tail re-anchors through the newest page", async (t) 
     [[0, 305]],
     "repeated bursts collapse to the newest page record",
   );
-  assert.equal(
-    subagentHistoryRunPromptVisible(afterSecond, { id: "call-2-row", toolCallId: "call-2" }),
-    true,
-    "the resumed run opening stays visible after the second re-anchor",
+  assert.deepEqual(
+    subagentHistoryTranscript(afterSecond, [], "d1")?.turns
+      .filter((turn) => turn.showPrompt)
+      .map((turn) => turn.callId) ?? [],
+    ["call-1"],
+    "repeated re-anchors keep the childless resumed run prompt-free",
   );
   assert.equal(
     subagentHistoryLiveTailRows(afterSecond).length,

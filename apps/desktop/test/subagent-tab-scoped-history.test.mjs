@@ -125,8 +125,8 @@ async function setup() {
 }
 /**
  * The transcript the panel draws, flattened to the identities that reach the
- * DOM: a turn contributes its Task brief only when the retained window covers
- * the run's opening, then its own rows in physical order.
+ * DOM: a turn contributes its Task brief whenever one of its child rows is in
+ * the visible projection, then its own rows in physical order.
  */
 function transcriptMessageIds(entry, subagentHistoryTranscript, live = []) {
   const transcript = subagentHistoryTranscript(entry, live, "d1");
@@ -253,7 +253,7 @@ test("a failed delegate read states its own error and retry inline", async () =>
   }
 });
 
-test("a known chain with no rows renders its empty state, not an unavailable panel", async () => {
+test("a known chain with no rows renders its empty state, not an unavailable panel or an orphan prompt", async () => {
   const { vite, render, useAppStore } = await setup();
   try {
     seed(useAppStore, {
@@ -272,7 +272,8 @@ test("a known chain with no rows renders its empty state, not an unavailable pan
     const html = render();
     assert.doesNotMatch(html, /no longer available/i, "a known chain is not unavailable");
     assert.doesNotMatch(html, /data-testid="subagent-history-error"/, "no failure is claimed");
-    assert.match(html, /Investigate the cache/, "the chain's own task is rendered");
+    assert.doesNotMatch(html, /Investigate the cache/, "no visible child means no orphan prompt");
+    assert.match(html, /data-hydration-loaded="0"/, "the empty chain still renders an empty list");
   } finally {
     await vite.close();
   }
@@ -388,13 +389,75 @@ test("a window at the tail draws the live rows it follows", async () => {
   }
 });
 
+test("streaming and settled children share the one projection with their prompt", async () => {
+  const { vite, render, useAppStore } = await setup();
+  try {
+    const windowWithoutChild = delegateEntry({
+      messages: [],
+      context: [taskRecord()],
+      // A historical window that holds no child of this run at all.
+      pages: [{ start: 10, end: 10, ids: [], hasMoreBefore: true, hasMoreAfter: true }],
+      hasMoreBefore: true,
+      hasMoreAfter: true,
+    });
+    const streaming = message("a-stream", "assistant", "partial cache result", {
+      role: "assistant",
+      parentToolCallId: "call-1",
+      agentName: "explorer",
+      status: "streaming",
+    });
+
+    seed(useAppStore, { mainMessages: [streaming], entries: [windowWithoutChild] });
+    const streamingHtml = render();
+    assert.deepEqual(
+      renderedMessageIds(streamingHtml).filter((id) => ["call-1-row", "a-stream"].includes(id)),
+      ["call-1-row", "a-stream"],
+      "the live child brings its own prompt with it into the same turn",
+    );
+
+    // Settled without a durable page naming it: both the row and its prompt
+    // leave together. No retained prompt state stands in for the missing row.
+    const settled = message("a-stream", "assistant", "final cache result", {
+      role: "assistant",
+      parentToolCallId: "call-1",
+      agentName: "explorer",
+      status: "complete",
+    });
+    seed(useAppStore, { mainMessages: [settled], entries: [windowWithoutChild] });
+    const settledHtml = render();
+    assert.deepEqual(
+      renderedMessageIds(settledHtml).filter((id) => ["call-1-row", "a-stream"].includes(id)),
+      [],
+      "a settled child outside the window takes its prompt with it",
+    );
+
+    // The newest durable page finally names the child: both come back.
+    const collected = delegateEntry({
+      ...windowWithoutChild,
+      messages: [settled],
+      pages: [{ start: 10, end: 11, ids: [settled.id], hasMoreBefore: true, hasMoreAfter: true }],
+      hasMoreAfter: true,
+    });
+    seed(useAppStore, { mainMessages: [settled], entries: [collected] });
+    const collectedHtml = render();
+    assert.deepEqual(
+      renderedMessageIds(collectedHtml).filter((id) => ["call-1-row", "a-stream"].includes(id)),
+      ["call-1-row", "a-stream"],
+      "a durable child brings the same prompt back in one turn",
+    );
+    assert.match(collectedHtml, /final cache result/);
+  } finally {
+    await vite.close();
+  }
+});
+
 /**
- * A run's prompt is its chronological opening, not a page header. A window cut
- * inside the run keeps the children it holds and draws no prompt; the opening
- * appears once, at the head of the run, when an older page actually reaches the
- * run's first selected child.
+ * A run's prompt follows its visible children, not a page boundary: a window
+ * cut inside the run still draws the prompt beside the children it holds, and
+ * older pages add children under the same opening. Host ranks only page and
+ * sort rows; they never gate which prompt is on screen.
  */
-test("a window cut inside a run draws children without its prompt until the page reaches the first child", async () => {
+test("a window cut inside a run still draws the prompt with its children", async () => {
   const {
     vite,
     render,
@@ -421,18 +484,17 @@ test("a window cut inside a run draws children without its prompt until the page
     ], 6, [root], true, runs), "initial", 1);
     assert.deepEqual(
       transcriptMessageIds(entry, subagentHistoryTranscript),
-      ["a-06", "a-07", "a-08"],
-      "a latest window cut inside the run draws its children and no prompt",
+      ["call-1-row", "a-06", "a-07", "a-08"],
+      "a latest window cut inside the run draws its children and their prompt",
     );
     const ordinaryMainRow = message("u-main", "user", "ordinary parent prompt");
     seed(useAppStore, { mainMessages: [ordinaryMainRow], entries: [entry] });
     const partialHtml = render();
-    assert.doesNotMatch(partialHtml, /message-row user/, "a partial window draws no prompt row");
-    assert.doesNotMatch(partialHtml, /Investigate the cache/, "the Task prompt is not a sticky page header");
+    assert.match(partialHtml, /message-row user/, "the visible children bring their prompt row");
+    assert.match(partialHtml, /Investigate the cache/, "the prompt follows a visible child, not a page head");
     assert.doesNotMatch(partialHtml, /ordinary parent prompt/, "ordinary top-level main rows stay outside the local scope");
 
-    // Several older pages prepend children in true order, still without the
-    // prompt: the retained window has not reached the run's first child.
+    // Several older pages prepend children in true order under the same prompt.
     entry = applySubagentHistoryPage(entry, scopedDetail([
       childAnswer("a-03", "call-1", "older row"),
       childAnswer("a-04", "call-1", "older answer"),
@@ -440,15 +502,15 @@ test("a window cut inside a run draws children without its prompt until the page
     ], 3, [root], true, runs), "before", 2);
     assert.deepEqual(
       transcriptMessageIds(entry, subagentHistoryTranscript),
-      ["a-03", "a-04", "a-05", "a-06", "a-07", "a-08"],
-      "an older page inside the run stays prompt-free",
+      ["call-1-row", "a-03", "a-04", "a-05", "a-06", "a-07", "a-08"],
+      "an older page inside the run keeps the prompt with all visible children",
     );
     seed(useAppStore, { mainMessages: [ordinaryMainRow], entries: [entry] });
     const olderHtml = render();
-    assert.doesNotMatch(olderHtml, /message-row user/, "no prompt row reappears above the older children");
-    assert.doesNotMatch(olderHtml, /Investigate the cache/);
+    assert.match(olderHtml, /message-row user/, "the prompt stays above the older children");
+    assert.match(olderHtml, /Investigate the cache/);
 
-    // The page that reaches the run's first child introduces the prompt once.
+    // A page that reaches the run's first child adds it under the same opening.
     entry = applySubagentHistoryPage(entry, scopedDetail([
       childAnswer("a-02", "call-1", "first child"),
     ], 2, [root], false, runs), "before", 3);
@@ -472,7 +534,7 @@ test("a window cut inside a run draws children without its prompt until the page
     assert.deepEqual(renderedMessageIds(headHtml), expected, "every fragment, including a thinking-only row, anchors");
     assert.equal(renderedMessageIds(headHtml).filter((id) => id === "call-1-row").length, 1);
     assert.equal(renderedMessageIds(headHtml).filter((id) => id === "a-05").length, 1);
-    assert.match(headHtml, /Investigate the cache/, "the opening is drawn once the window covers it");
+    assert.match(headHtml, /Investigate the cache/, "the opening is drawn with its visible children");
     assert.doesNotMatch(headHtml, /ordinary parent prompt/);
   } finally {
     await vite.close();
@@ -480,11 +542,11 @@ test("a window cut inside a run draws children without its prompt until the page
 });
 
 /**
- * A later Task/resume prompt belongs to its own run start, not to the chain
- * head: the chain keeps older rows, and only the resume run's opening is inside
- * the retained window.
+ * A later Task/resume prompt opens with its own children, even while the chain
+ * keeps older rows: each turn's prompt follows the child rows actually on
+ * screen, not the rank of a run's opening.
  */
-test("a later resume opening appears at its own run start even while the chain has older rows", async () => {
+test("a later resume opening appears with its own children while the chain keeps older rows", async () => {
   const {
     vite,
     render,
@@ -512,8 +574,8 @@ test("a later resume opening appears at its own run start even while the chain h
     ], 10, [root, resume], true, runs), "initial", 1);
     assert.deepEqual(
       transcriptMessageIds(entry, subagentHistoryTranscript),
-      ["a-10"],
-      "neither run's opening is inside a window that covers neither first child",
+      ["call-1-row", "a-10"],
+      "the root prompt follows its visible child even before a window reaches its rank",
     );
 
     entry = applySubagentHistoryPage(entry, scopedDetail([
@@ -522,14 +584,14 @@ test("a later resume opening appears at its own run start even while the chain h
     ], 20, [root, resume], true, runs, true), "after", 2);
     assert.deepEqual(
       transcriptMessageIds(entry, subagentHistoryTranscript),
-      ["a-10", "call-2-row", "a-20", "a-21"],
-      "the resume prompt appears at its run start, not at the chain's older rows",
+      ["call-1-row", "a-10", "call-2-row", "a-20", "a-21"],
+      "each run's prompt sits at its own run start beside its children, not at the chain head",
     );
     seed(useAppStore, { mainMessages: [], entries: [entry] });
     const resumeHtml = render();
-    assert.equal((resumeHtml.match(/message-row user/g) ?? []).length, 1, "exactly one prompt row is drawn");
+    assert.equal((resumeHtml.match(/message-row user/g) ?? []).length, 2, "each run with visible children draws one prompt");
     assert.match(resumeHtml, /data-message-id="call-2-row"/);
-    assert.doesNotMatch(resumeHtml, /Investigate the cache/, "the root prompt stays out of a window that has not reached it");
+    assert.match(resumeHtml, /Investigate the cache/, "the root prompt shows with its visible child");
     assert.match(resumeHtml, /Continue the cache investigation/);
 
     entry = applySubagentHistoryPage(entry, scopedDetail([
@@ -555,10 +617,10 @@ test("a later resume opening appears at its own run start even while the chain h
 });
 
 /**
- * "No child row yet" is not "no prompt": a chain that is known but empty, and a
- * run that exists only in the live tail, still open with their Task row.
+ * No child on screen means no prompt: a known-but-empty chain and a live Task
+ * row with no child must not draw an orphan opening.
  */
-test("an empty known chain and a live-only run still draw their opening prompt", async () => {
+test("an empty known chain and a live-only run draw no orphan prompt", async () => {
   const { vite, render, useAppStore, createSubagentHistoryEntry, subagentHistoryTranscript } =
     await setup();
   try {
@@ -571,16 +633,16 @@ test("an empty known chain and a live-only run still draw their opening prompt",
     });
     seed(useAppStore, { mainMessages: [], entries: [empty] });
     const emptyHtml = render();
-    assert.match(emptyHtml, /Investigate the cache/, "a known empty chain still states its prompt");
-    assert.equal((emptyHtml.match(/message-row user/g) ?? []).length, 1);
+    assert.doesNotMatch(emptyHtml, /Investigate the cache/, "a known empty chain has no visible child to anchor a prompt");
+    assert.equal((emptyHtml.match(/message-row user/g) ?? []).length, 0);
     assert.deepEqual(
       transcriptMessageIds(empty, subagentHistoryTranscript),
-      ["call-1-row"],
-      "the empty run is an opening with no child rows",
+      [],
+      "an empty run has no prompt without a child row",
     );
 
-    // Live-only: no durable page names this run, so no physical position is
-    // invented; the live Task row opens the run it announces.
+    // Live-only: a lone Task row is a brief, not a child of itself, so it does
+    // not make its own prompt visible.
     const liveTask = message("call-9-row", "tool", "", {
       toolName: "Task",
       toolCallId: "call-9",
@@ -591,8 +653,8 @@ test("an empty known chain and a live-only run still draw their opening prompt",
     const liveEntry = createSubagentHistoryEntry("s1", "d1", 1);
     assert.deepEqual(
       transcriptMessageIds(liveEntry, subagentHistoryTranscript, [liveTask]),
-      ["call-9-row"],
-      "a live-only run keeps its prompt",
+      [],
+      "a live-only Task row with no child draws no prompt",
     );
   } finally {
     await vite.close();
@@ -600,11 +662,11 @@ test("an empty known chain and a live-only run still draw their opening prompt",
 });
 
 /**
- * An older backend serves scope and context without per-run physical openings.
- * The panel must not guess a head from the chain-wide page bounds: only a
- * window that provably reaches the chain head may draw the prompts.
+ * Host run ranks are paging metadata, not a prompt gate: a scoped window with
+ * no `historyRuns` still draws the prompt beside the child it holds, whether
+ * or not the window reaches a physical head.
  */
-test("a scoped answer without run metadata drops partial-window prompts instead of guessing a head", async () => {
+test("a scoped answer without run metadata still draws the prompt with its children", async () => {
   const { vite, render, useAppStore, subagentHistoryTranscript } = await setup();
   try {
     const row = childAnswer("a-30", "call-1", "a row inside the chain");
@@ -616,11 +678,11 @@ test("a scoped answer without run metadata drops partial-window prompts instead 
       hasMoreBefore: true,
       runs: [],
     });
-    assert.deepEqual(transcriptMessageIds(partial, subagentHistoryTranscript), ["a-30"]);
+    assert.deepEqual(transcriptMessageIds(partial, subagentHistoryTranscript), ["call-1-row", "a-30"]);
     seed(useAppStore, { mainMessages: [], entries: [partial] });
     const partialHtml = render();
-    assert.doesNotMatch(partialHtml, /message-row user/, "an unstated head is not drawn at the page head");
-    assert.doesNotMatch(partialHtml, /Investigate the cache/);
+    assert.match(partialHtml, /message-row user/, "the visible child brings its prompt");
+    assert.match(partialHtml, /Investigate the cache/);
 
     const head = delegateEntry({
       messages: [row],
@@ -633,7 +695,7 @@ test("a scoped answer without run metadata drops partial-window prompts instead 
     assert.deepEqual(
       transcriptMessageIds(head, subagentHistoryTranscript),
       ["call-1-row", "a-30"],
-      "a window at the chain head may state the prompt",
+      "a window at the chain head states the prompt beside its child",
     );
 
     // The legacy physical read holds every selected row, so its prompt is

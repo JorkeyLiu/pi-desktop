@@ -612,6 +612,82 @@ test("the flat projection is the turn list, prompt rows included once", () => {
   );
 });
 
+test("a mounted child keeps its turn's prompt mounted across a hydration batch", () => {
+  const turns = [
+    {
+      callId: "call-1",
+      messageId: "call-1",
+      task: "first run",
+      showPrompt: true,
+      rows: ids(40).map((id) => ({ kind: "answer", message: message(id, id) })),
+    },
+  ];
+  const units = buildSubagentTranscriptUnits(turns);
+  const state = initialSubagentHydration(units.length, POLICY);
+  const mounted = subagentVisibleRows(units, state);
+  assert.ok(
+    mounted.some((unit) => unit.kind === "answer"),
+    "the first commit has mounted some of this turn's children",
+  );
+  assert.ok(
+    mounted.some((unit) => unit.kind === "prompt" && unit.messageId === "call-1"),
+    "a mounted child never appears without its turn's prompt",
+  );
+});
+
+test("a second turn's tool child mounts with its prompt at a real batch boundary", () => {
+  const read = (id, parent) =>
+    message(id, `read ${id}`, {
+      role: "tool",
+      toolName: "Read",
+      toolCallId: `${id}-call`,
+      parentToolCallId: parent,
+      toolStatus: "completed",
+    });
+  const messages = [
+    taskCall("call-1", "first run", { toolResult: { delegationId: "del-1" } }),
+    read("first-tool", "call-1"),
+    taskCall("call-2", "second run", {
+      toolArgs: { task: "second run", resume: "call-1" },
+      toolResult: { delegationId: "del-1" },
+    }),
+    ...Array.from({ length: 40 }, (_, index) => read(`second-tool-${index}`, "call-2")),
+  ];
+  const transcript = buildSubagentTranscript(messages, "del-1");
+  const units = buildSubagentTranscriptUnits(transcript.turns);
+  const promptIndex = units.findIndex((unit) => unit.kind === "prompt" && unit.messageId === "call-2");
+  const firstChildIndex = units.findIndex((unit) => unit.messageId === "second-tool-0");
+  assert.equal(promptIndex, 2, "the second prompt sits between the two runs");
+  assert.equal(firstChildIndex, promptIndex + 1, "the second turn opens with a tool row");
+
+  // A state with start === 0 whose batch ends just before that first tool row:
+  // the prompt is mounted one step before the child, never one step after it.
+  const atPrompt = { rowCount: units.length, start: 0, end: firstChildIndex };
+  assert.ok(
+    subagentVisibleRows(units, atPrompt).some((unit) => unit.messageId === "call-2"),
+    "the second prompt is already mounted at start 0",
+  );
+  const withFirstChild = reduceSubagentHydration(atPrompt, { kind: "step" }, POLICY);
+  const mounted = subagentVisibleRows(units, withFirstChild);
+  assert.ok(
+    mounted.some((unit) => unit.kind === "prompt" && unit.messageId === "call-2"),
+    "the prompt is still mounted when its first tool child arrives",
+  );
+  assert.ok(
+    mounted.some((unit) => unit.messageId === "second-tool-0"),
+    "the first tool child is mounted by that same step",
+  );
+
+  // The other boundary: the batch starts at that tool row, so the prompt is
+  // pulled back into the very commit that mounts the child.
+  const atChild = { rowCount: units.length, start: firstChildIndex, end: firstChildIndex + 1 };
+  assert.deepEqual(
+    subagentVisibleRows(units, atChild).map((unit) => unit.messageId),
+    ["call-2", "second-tool-0"],
+    "a tool-first turn never mounts its child without its prompt",
+  );
+});
+
 test("stabilization reuses unchanged row units and replaces changed ones", () => {
   const turns = [
     {

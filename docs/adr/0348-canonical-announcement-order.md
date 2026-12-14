@@ -15,6 +15,12 @@
   with a durable canonical coordinate. The legacy physical scoped-read
   contract of ADR 0335 stays in force for every caller that does not opt in.
 
+- Superseded in part on 2026-12-14: item 3's rank-window prompt anchor (and the
+  zero-child fallback it implies) is historical. A prompt now follows a visible
+  child of its turn in the one rendered projection; zero-child runs draw no
+  prompt. `announceOrder`, `order`, rank cursors, and `firstChildRank` still own
+  row order and paging, and the rejected-resume and coordinate-space rules stand.
+
 ## Context
 
 The live transcript already preserves the first-announcement order of parallel
