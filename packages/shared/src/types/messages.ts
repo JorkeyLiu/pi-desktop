@@ -189,6 +189,12 @@ export type UiMessage = {
    * writer predates announcement ordering.
    */
   announceOrder?: number;
+  /**
+   * Host-served comparable canonical coordinate (stored announceOrder when
+   * >0, else first-occurrence physical index+1). Absent when builder has no
+   * physical index; renderer falls back to announceOrder, then anchor logic.
+   */
+  canonicalCoord?: number;
   createdAt: string;
   status?: "streaming" | "complete" | "error" | "aborted";
   /** Provider/model that produced this assistant turn, when known. */

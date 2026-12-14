@@ -244,6 +244,13 @@ export type ContextCompactionRecord = {
   summary: string;
   firstKeptMessageId?: string;
   throughMessageId: string;
+  /**
+   * Host-stamped effective canonical coordinate of the through row (stored
+   * announceOrder when >0, else physical index+1). Optional/additive: absent
+   * on legacy records (anchor placement) and on returns from an old host.
+   * Single number; may tie-collide with a legacy fallback row.
+   */
+  throughCoord?: number;
   tokensBefore: number;
   usage?: unknown;
   retainedTail?: unknown[];
@@ -369,6 +376,8 @@ export type ContextCompactionMark = ContextCompactionStatus & {
   id: string;
   /** Last message the checkpoint covers; the row renders right after it. */
   throughMessageId: string;
+  /** Host-stamped coordinate of throughMessageId; absent = anchor rule. */
+  throughCoord?: number;
   /** False when the window rolled over without asking for a summary. */
   summarized: boolean;
   /** Checkpoint family; absent on records written before it was stamped. */

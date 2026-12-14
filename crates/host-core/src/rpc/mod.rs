@@ -3196,9 +3196,9 @@ async fn handle_request(
             // A stale source is a refused checkpoint, not an internal failure:
             // the mapper turns the `CONFLICT:` message into code 1008 so the
             // runtime can distinguish it from a transport error.
-            sessions::append_compaction(&st.db, session_id, &compaction)
+            let stamped = sessions::append_compaction(&st.db, session_id, &compaction)
                 .map_err(session_collaboration_rpc_err)?;
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "compaction": stamped }))
         }
         "session.replaceMessages" => {
             let session_id = params

@@ -122,8 +122,13 @@ retained-tail recovery, ADR 0061's model-window-derived budgets, and ADR 0061's
    instead of ADR 0061's `status`, and drops `phase` entirely; the durable
    records supply the same marks on session open or fork.
    `buildTranscriptEntries()` inserts a `kind: "compaction"` entry after the
-   anchor message, ending whatever assistant turn contains it, and discards a
-   mark whose anchor no longer exists. A successful compaction also raises an
+   anchor message, ending whatever assistant turn contains it. A mark whose
+   anchor is loaded but hidden falls back to the nearest preceding visible
+   row (or leads the projection); a mark whose anchor is not loaded is
+   discarded — unless it carries the host-stamped `throughCoord`, in which
+   case it places by coordinate against visible rows' canonical coordinates
+   (after the last row at or before it, leading the page when its boundary
+   precedes every visible row). Absent `throughCoord` keeps the anchor rule. A successful compaction also raises an
    unconditional warning toast; the fallback, overflow, and manual toasts stay,
    because each says something more specific. The context inspector keeps its
    line, now reading the newest mark.

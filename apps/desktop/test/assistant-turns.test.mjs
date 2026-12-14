@@ -486,6 +486,76 @@ test("a hidden anchor before every visible row leads the projection", () => {
   assert.equal(entries[0].mark.id, "cp-leading");
 });
 
+test("coord mark leads page when anchor is off-page (all visible coords greater)", () => {
+  const { entries } = buildTranscriptEntries(
+    [
+      message("b", "user", "After", { canonicalCoord: 10 }),
+      message("c", "user", "Later", { canonicalCoord: 11 }),
+    ],
+    [{ id: "cp-off", throughMessageId: "gone", generation: 1, summaryTokens: 1, summarized: true, throughCoord: 3 }],
+  );
+  assert.deepEqual(entries.map((e) => e.kind), ["compaction", "message", "message"]);
+  assert.equal(entries[0].mark.id, "cp-off");
+});
+
+test("coord mark after preceding visible by coord when anchor invisible/not loaded", () => {
+  const { entries } = buildTranscriptEntries(
+    [
+      message("a", "user", "Before", { canonicalCoord: 1 }),
+      message("b", "user", "Same", { canonicalCoord: 5 }),
+      message("c", "user", "After", { canonicalCoord: 9 }),
+    ],
+    [{ id: "cp-mid", throughMessageId: "gone", generation: 1, summaryTokens: 1, summarized: true, throughCoord: 5 }],
+  );
+  // throughCoord 5 == b's coord, so the divider sits after b, before c.
+  assert.deepEqual(entries.map((e) => e.kind), ["message", "message", "compaction", "message"]);
+  assert.equal(entries[2].mark.id, "cp-mid");
+});
+
+test("coord placement wins over a visible anchor elsewhere", () => {
+  const { entries } = buildTranscriptEntries(
+    [
+      message("a", "user", "A", { canonicalCoord: 1 }),
+      message("b", "user", "B", { canonicalCoord: 5 }),
+      message("c", "user", "C", { canonicalCoord: 9 }),
+    ],
+    [{ id: "cp-coord", throughMessageId: "c", generation: 1, summaryTokens: 1, summarized: true, throughCoord: 1 }],
+  );
+  assert.deepEqual(entries.map((e) => e.kind), ["message", "compaction", "message", "message"]);
+  assert.equal(entries[1].mark.id, "cp-coord");
+});
+
+test("coord mark with no defined visible coords falls through to legacy anchor", () => {
+  const { entries } = buildTranscriptEntries(
+    [
+      message("a", "user", "Before"),
+      message("x-anchor", "system", "", { modelSystem: true }),
+      message("b", "user", "After"),
+    ],
+    [{ id: "cp-fallback", throughMessageId: "x-anchor", generation: 1, summaryTokens: 1, summarized: true, throughCoord: 99 }],
+  );
+  assert.deepEqual(entries.map((e) => e.kind), ["message", "compaction", "message"]);
+  assert.equal(entries[1].mark.id, "cp-fallback");
+});
+
+test("multiple coord marks on one predecessor keep their order", () => {
+  const { entries } = buildTranscriptEntries(
+    [
+      message("a", "user", "A", { canonicalCoord: 1 }),
+      message("b", "user", "B", { canonicalCoord: 9 }),
+    ],
+    [
+      { id: "cp-1", throughMessageId: "gone", generation: 1, summaryTokens: 1, summarized: true, throughCoord: 1 },
+      { id: "cp-2", throughMessageId: "gone", generation: 2, summaryTokens: 1, summarized: true, throughCoord: 1 },
+    ],
+  );
+  assert.deepEqual(
+    entries.filter((e) => e.kind === "compaction").map((e) => e.mark.id),
+    ["cp-1", "cp-2"],
+  );
+  assert.deepEqual(entries.map((e) => e.kind), ["message", "compaction", "compaction", "message"]);
+});
+
 test("delegate runs compare by rows so memoized groups still update", () => {
   const rowA = message("a", "tool", "one", { toolCallId: "a" });
   const rowB = message("b", "tool", "two", { toolCallId: "b" });

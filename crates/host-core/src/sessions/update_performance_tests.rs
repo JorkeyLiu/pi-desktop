@@ -24,6 +24,18 @@ const LONG_ROWS: usize = 4_000;
 /// the shape that made a per-update full read expensive.
 const ROW_TEXT: usize = 2_048;
 
+fn without_canonical_coord(messages: &[UiMessage]) -> serde_json::Value {
+    let mut value = serde_json::to_value(messages).unwrap();
+    if let Some(rows) = value.as_array_mut() {
+        for row in rows {
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove("canonicalCoord");
+            }
+        }
+    }
+    value
+}
+
 fn fixture_db() -> Database {
     let dir = std::env::temp_dir().join(format!("pi-desktop-perf-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -71,6 +83,7 @@ fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
         model_system: None,
         session_message: None,
         announce_order: None,
+        canonical_coord: None,
     }
 }
 
@@ -270,7 +283,7 @@ fn a_stamp_free_revision_save_stores_nothing() {
     assert_eq!(revisions(&db), 0, "a no-op answer wrote revision history");
     // Nothing changed in the transcript either: the same rows, same order.
     assert_eq!(
-        serde_json::to_value(get_session(&db, &session.id).unwrap().unwrap().messages).unwrap(),
+        without_canonical_coord(&get_session(&db, &session.id).unwrap().unwrap().messages),
         serde_json::to_value(messages).unwrap()
     );
 }
@@ -325,7 +338,7 @@ fn delete_and_truncate_rewrite_from_one_transcript_read() {
     assert_eq!(deleted.deleted_ids, vec![victim]);
     assert_eq!(deleted.kept_count, (SHORT_ROWS - 1) as i64);
     assert_eq!(
-        serde_json::to_value(get_session(&db, &session.id).unwrap().unwrap().messages).unwrap(),
+        without_canonical_coord(&get_session(&db, &session.id).unwrap().unwrap().messages),
         serde_json::to_value(messages[..SHORT_ROWS - 1].to_vec()).unwrap()
     );
 
@@ -340,7 +353,7 @@ fn delete_and_truncate_rewrite_from_one_transcript_read() {
     );
     assert_eq!(truncated.kept_count, (SHORT_ROWS / 2) as i64);
     assert_eq!(
-        serde_json::to_value(get_session(&db, &session.id).unwrap().unwrap().messages).unwrap(),
+        without_canonical_coord(&get_session(&db, &session.id).unwrap().unwrap().messages),
         serde_json::to_value(messages[..SHORT_ROWS / 2].to_vec()).unwrap()
     );
 }

@@ -15027,4 +15027,59 @@ describe("durable compaction source", () => {
       await runtime.dispose();
     }
   });
+
+  it("builds the live compaction_end mark from the host-stamped returned record", async () => {
+    const rows = sourceRows();
+    const onEvent = vi.fn();
+    const host = {
+      call: vi.fn(async (method: string, params?: any) => {
+        if (method === "session.appendCompaction") {
+          return { ok: true, compaction: { ...params.compaction, throughCoord: 77 } };
+        }
+        return undefined;
+      }),
+    };
+    const runtime = createRuntime({ history: rows, host, onEvent });
+    try {
+      const captured = await (runtime as any).captureCompactionInput();
+      const checkpoint = (runtime as any).createCheckpoint(preparation(10), (runtime as any).checkpointBoundary(captured.capture), "summary of the captured line");
+      const result = await (runtime as any).persistCheckpoint(checkpoint, "manual", false, false, undefined, undefined, captured.capture);
+      expect(result).toBe("persisted");
+      const ends = (onEvent.mock.calls as unknown as Array<[{ event?: any }]>).map(([e]) => e.event).filter((e) => e?.type === "compaction_end");
+      expect(ends).toHaveLength(1);
+      expect(ends[0].mark.throughCoord).toBe(77);
+      expect((runtime as any).activeCompaction.throughCoord).toBe(77);
+    } finally { await runtime.dispose(); }
+  });
+
+  it("falls back to local checkpoint when host returns plain ok (old host)", async () => {
+    const rows = sourceRows();
+    const onEvent = vi.fn();
+    const host = { call: vi.fn(async (method: string) => method === "session.appendCompaction" ? { ok: true } : undefined) };
+    const runtime = createRuntime({ history: rows, host, onEvent });
+    try {
+      const captured = await (runtime as any).captureCompactionInput();
+      const checkpoint = (runtime as any).createCheckpoint(preparation(10), (runtime as any).checkpointBoundary(captured.capture), "summary");
+      const result = await (runtime as any).persistCheckpoint(checkpoint, "manual", false, false, undefined, undefined, captured.capture);
+      expect(result).toBe("persisted");
+      const ends = (onEvent.mock.calls as unknown as Array<[{ event?: any }]>).map(([e]) => e.event).filter((e) => e?.type === "compaction_end");
+      expect(ends[0].mark).not.toHaveProperty("throughCoord");
+    } finally { await runtime.dispose(); }
+  });
+
+  it("keeps local checkpoint when returned record id mismatches", async () => {
+    const rows = sourceRows();
+    const onEvent = vi.fn();
+    const host = { call: vi.fn(async (method: string, params?: any) => method === "session.appendCompaction" ? { ok: true, compaction: { ...params.compaction, id: "other-id", throughCoord: 77 } } : undefined) };
+    const runtime = createRuntime({ history: rows, host, onEvent });
+    try {
+      const captured = await (runtime as any).captureCompactionInput();
+      const checkpoint = (runtime as any).createCheckpoint(preparation(10), (runtime as any).checkpointBoundary(captured.capture), "summary");
+      const result = await (runtime as any).persistCheckpoint(checkpoint, "manual", false, false, undefined, undefined, captured.capture);
+      expect(result).toBe("persisted");
+      const ends = (onEvent.mock.calls as unknown as Array<[{ event?: any }]>).map(([e]) => e.event).filter((e) => e?.type === "compaction_end");
+      expect(ends[0].mark).not.toHaveProperty("throughCoord");
+      expect((runtime as any).activeCompaction.id).toBe(checkpoint.id);
+    } finally { await runtime.dispose(); }
+  });
 });
