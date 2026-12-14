@@ -56,8 +56,36 @@ import {
 } from "./native-pi-session-lease.js";
 import { NATIVE_PI_SESSION_PREFIX } from "./native-pi-session-id.js";
 import { createToolArgsPreparation } from "./tool-args-preparation.js";
+import { projectReasoningForRequest } from "./pi-runtime-messages.js";
 
 export { NATIVE_PI_SESSION_PREFIX };
+
+/**
+ * Apply the desktop reasoning projection to a native pi session's requests.
+ *
+ * `createAgentSession` exposes no convertToLlm option, but the session's
+ * agent is public and its `convertToLlm` field is writable — AgentSession
+ * itself rewrites `agent.transformContext` the same way. Wrapping the
+ * session's own conversion (which passes assistant rows through with their
+ * recorded api/provider/model) adds the shared policy: foreign-model
+ * thinking is dropped whole, and a same-model signed thinking-only turn
+ * keeps a minimal body instead of being discarded by the adapter. The
+ * identity is read per request so a mid-session model switch is honored.
+ */
+function installNativeReasoningProjection(session: AgentSession): void {
+  const agent = session.agent;
+  const previous = agent.convertToLlm;
+  agent.convertToLlm = async (messages) => {
+    const converted = await previous(messages);
+    const model = agent.state.model;
+    if (!model) return converted;
+    return projectReasoningForRequest(converted, {
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+    });
+  };
+}
 
 export type NativePiReadOnlyReason =
   | "busy"
@@ -101,21 +129,46 @@ function inside(root: string, candidate: string): boolean {
   return child === "" || (!child.startsWith("..") && !isAbsolute(child));
 }
 
-function textContent(content: unknown): { text: string; thinking?: string } {
+function textContent(content: unknown): {
+  text: string;
+  thinking?: string;
+  thinkingSignature?: string;
+  thinkingRedacted?: boolean;
+} {
   if (typeof content === "string") return { text: content };
   if (!Array.isArray(content)) return { text: "" };
   const text: string[] = [];
   const thinking: string[] = [];
+  let thinkingSignature: string | undefined;
+  let thinkingRedacted: boolean | undefined;
   for (const block of content) {
     if (!block || typeof block !== "object") continue;
     if (Reflect.get(block, "type") === "text" && typeof Reflect.get(block, "text") === "string") {
       text.push(Reflect.get(block, "text"));
     }
-    if (Reflect.get(block, "type") === "thinking" && typeof Reflect.get(block, "thinking") === "string") {
-      thinking.push(Reflect.get(block, "thinking"));
+    if (Reflect.get(block, "type") === "thinking") {
+      if (typeof Reflect.get(block, "thinking") === "string") {
+        thinking.push(Reflect.get(block, "thinking"));
+      }
+      const signature = Reflect.get(block, "thinkingSignature");
+      if (
+        thinkingSignature === undefined &&
+        typeof signature === "string" &&
+        signature.length > 0
+      ) {
+        thinkingSignature = signature;
+      }
+      if (thinkingRedacted === undefined && Reflect.get(block, "redacted") === true) {
+        thinkingRedacted = true;
+      }
     }
   }
-  return { text: text.join("\n"), ...(thinking.length ? { thinking: thinking.join("\n") } : {}) };
+  return {
+    text: text.join("\n"),
+    ...(thinking.length ? { thinking: thinking.join("\n") } : {}),
+    ...(thinkingSignature !== undefined ? { thinkingSignature } : {}),
+    ...(thinkingRedacted !== undefined ? { thinkingRedacted } : {}),
+  };
 }
 
 function uiMessage(entry: SessionMessageEntry): UiMessage | undefined {
@@ -130,6 +183,12 @@ function uiMessage(entry: SessionMessageEntry): UiMessage | undefined {
       role: "assistant",
       content: content.text,
       ...(content.thinking ? { thinking: content.thinking } : {}),
+      ...(content.thinkingSignature !== undefined
+        ? { thinkingSignature: content.thinkingSignature }
+        : {}),
+      ...(content.thinkingRedacted !== undefined
+        ? { thinkingRedacted: content.thinkingRedacted }
+        : {}),
       createdAt: entry.timestamp,
       status: message.stopReason === "error" ? "error" : message.stopReason === "aborted" ? "aborted" : "complete",
       ...(typeof message.model === "string" ? { modelId: message.model } : {}),
@@ -529,6 +588,12 @@ class NativePiRuntime {
           role: "assistant",
           content: content.text,
           ...(content.thinking ? { thinking: content.thinking } : {}),
+          ...(content.thinkingSignature !== undefined
+            ? { thinkingSignature: content.thinkingSignature }
+            : {}),
+          ...(content.thinkingRedacted !== undefined
+            ? { thinkingRedacted: content.thinkingRedacted }
+            : {}),
           createdAt: new Date().toISOString(),
           status: "streaming",
         };
@@ -542,6 +607,8 @@ class NativePiRuntime {
           ...this.currentAssistant,
           content: content.text,
           thinking: content.thinking,
+          thinkingSignature: content.thinkingSignature,
+          thinkingRedacted: content.thinkingRedacted,
           status: "streaming",
         };
         this.emit({ type: "message_update", message: this.currentAssistant });
@@ -1311,6 +1378,7 @@ export class NativePiSessionService {
       // The persistent manager has already parsed the complete native branch;
       // AgentSession owns all later appends to that same file.
       session = created.session;
+      installNativeReasoningProjection(session);
       runtime = new NativePiRuntime(id, session, lease, notify, persona);
       const unsupported = async (): Promise<never> => {
         throw Object.assign(new Error("Native Pi session control is unsupported"), { errorCode: "NATIVE_PI_UNSUPPORTED" });

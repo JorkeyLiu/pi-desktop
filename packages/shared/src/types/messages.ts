@@ -168,6 +168,10 @@ export type UiMessage = {
   steering?: boolean;
   /** Model reasoning kept separate from the answer text. */
   thinking?: string;
+  /** Verbatim provider replay metadata from the captured thinking block. */
+  thinkingSignature?: string;
+  /** Opaque/encrypted reasoning marker from the captured thinking block. */
+  thinkingRedacted?: boolean;
   /**
    * Block-level thinking phase for one assistant message, independent of the
    * message-level `status` (which stays `streaming` through thinking, tools,

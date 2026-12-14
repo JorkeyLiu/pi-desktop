@@ -4,8 +4,8 @@
  * Three readers carry rows into a provider request: the session transcript that
  * owns the ordered history, the runtime that owns the frame a row replays in,
  * and a rebuilt delegate context. This module shares only the leaves they have
- * in common: the reasoning and text blocks an assistant row restores (with the
- * `thinkingSignature` a Completions DeepSeek replay needs), the carrier a
+ * in common: the reasoning and text blocks an assistant row restores, with any
+ * verbatim `thinkingSignature` the provider captured, the carrier a
  * call/result pair borrows when its assistant row is gone, and the tool result
  * restored from whatever shape a host or plugin tool actually produced.
  *
@@ -53,25 +53,6 @@ export function safeJson(value: unknown): string {
 }
 
 /**
- * Whether this frame is a Completions DeepSeek replay, which needs
- * `thinkingSignature` so `convertMessages` maps reasoning to
- * `reasoning_content` instead of dropping it (#296).
- */
-export function replaysDeepSeekReasoning(
-  api: AssistantMessage["api"],
-  model: { compat?: unknown } | undefined,
-): boolean {
-  return (
-    api === "openai-completions" &&
-    (
-      model?.compat as
-        | { requiresReasoningContentOnAssistantMessages?: boolean }
-        | undefined
-    )?.requiresReasoningContentOnAssistantMessages === true
-  );
-}
-
-/**
  * Assistant content one persisted row restores, in provider block order.
  *
  * `replay` is what the caller restored between reasoning and text: a session
@@ -79,20 +60,17 @@ export function replaysDeepSeekReasoning(
  * restart only by replaying them (D120). A delegate carries none.
  */
 function restoredContent(
-  row: Pick<UiMessage, "thinking" | "content">,
-  options: {
-    deepSeekCompletionsReplay: boolean;
-    replay?: AssistantMessage["content"];
-  },
+  row: Pick<UiMessage, "thinking" | "content" | "thinkingSignature" | "thinkingRedacted">,
+  options: { replay?: AssistantMessage["content"] } = {},
 ): AssistantMessage["content"] {
   const content: AssistantMessage["content"] = [];
-  if (row.thinking?.trim()) {
+  const signature = typeof row.thinkingSignature === "string" ? row.thinkingSignature : undefined;
+  if (row.thinking?.trim() || signature !== undefined) {
     content.push({
       type: "thinking",
-      thinking: row.thinking,
-      ...(options.deepSeekCompletionsReplay
-        ? { thinkingSignature: "reasoning_content" as const }
-        : {}),
+      thinking: row.thinking ?? "",
+      ...(signature !== undefined ? { thinkingSignature: signature } : {}),
+      ...(row.thinkingRedacted === true ? { redacted: true } : {}),
     });
   }
   content.push(...(options.replay ?? []));
@@ -106,16 +84,17 @@ function restoredContent(
  * One persisted or settled assistant row as the assistant message it stands
  * for — the same blocks, usage and stop reason whether or not provider replay
  * may carry the row. An empty result is a caller's signal that the row showed
- * nothing.
+ * nothing. The identity is the caller's to resolve per row; this leaf only
+ * stamps it, never rewrites it to the bound model.
  */
 export function assistantRowMessage(
-  row: Pick<UiMessage, "thinking" | "content" | "usage">,
+  row: Pick<
+    UiMessage,
+    "thinking" | "content" | "usage" | "thinkingSignature" | "thinkingRedacted"
+  >,
   identity: AssistantTransportIdentity,
   timestamp: number,
-  options: {
-    deepSeekCompletionsReplay: boolean;
-    replay?: AssistantMessage["content"];
-  },
+  options: { replay?: AssistantMessage["content"] } = {},
 ): AssistantMessage {
   return {
     role: "assistant",

@@ -22,7 +22,6 @@ import type { Entry } from "./pi-runtime-types.js";
 import {
   retainedReasoningFromDetails,
   retainedReasoningToMessages,
-  type ReasoningReplayIdentity,
 } from "./reasoning-replay.js";
 
 /**
@@ -77,7 +76,6 @@ export function buildContextEntries(pathEntries: readonly Entry[]): Entry[] {
 
 export function sessionEntryToContextMessages(
   entry: Entry,
-  identity?: ReasoningReplayIdentity,
 ): AgentMessage[] {
   switch (entry.type) {
     case "message":
@@ -120,13 +118,10 @@ export function sessionEntryToContextMessages(
           entry.tokensBefore,
           entry.timestamp,
         ),
-        ...(identity?.requiresCompletionsReasoningReplay === false
-          ? []
-          : retainedReasoningToMessages(
-              retainedReasoningFromDetails(entry.details),
-              entry.timestamp,
-              identity,
-            )),
+        ...retainedReasoningToMessages(
+          retainedReasoningFromDetails(entry.details),
+          entry.timestamp,
+        ),
         ...entry.retainedTail.filter((message) => isContextMessage(message) &&
           !(message.role === "system" && entry.details && typeof entry.details === "object" && "systemMessageJson" in entry.details)),
       ];
@@ -148,13 +143,12 @@ export function sessionEntryToContextMessages(
 
 export function buildSessionContext(
   pathEntries: readonly Entry[],
-  identity?: ReasoningReplayIdentity,
 ): {
   messages: AgentMessage[];
 } {
   return {
     messages: buildContextEntries(pathEntries).flatMap((entry) =>
-      sessionEntryToContextMessages(entry, identity),
+      sessionEntryToContextMessages(entry),
     ),
   };
 }

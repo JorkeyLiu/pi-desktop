@@ -5,7 +5,6 @@ import {
   assistantRowMessage,
   carryToolCall,
   isMissingToolResultPlaceholder,
-  replaysDeepSeekReasoning,
   safeJson,
   syntheticToolCarrier,
   toolResultFromUi,
@@ -37,7 +36,6 @@ describe("assistantRowMessage", () => {
       identity,
       timestamp,
       {
-        deepSeekCompletionsReplay: false,
         // What a session restores between reasoning and text.
         replay: [{ type: "text", text: "restored search part" }],
       },
@@ -59,23 +57,37 @@ describe("assistantRowMessage", () => {
     });
   });
 
-  it("keeps the reasoning signature only for a Completions DeepSeek replay", () => {
-    const thinking = { thinking: "reasoning held for replay", content: "" };
-    const replayed = assistantRowMessage(thinking, identity, timestamp, {
-      deepSeekCompletionsReplay: true,
-    });
-    const plain = assistantRowMessage(thinking, identity, timestamp, {
-      deepSeekCompletionsReplay: false,
-    });
+  it("restores the original signature and redaction verbatim", () => {
+    const signature = '[{"type":"reasoning.text","text":"held","signature":"sig"}]';
+    const message = assistantRowMessage(
+      {
+        thinking: "reasoning held for replay",
+        content: "",
+        thinkingSignature: signature,
+        thinkingRedacted: true,
+      },
+      { api: "openai-completions", provider: "deepseek", model: "deepseek-chat" },
+      timestamp,
+    );
 
-    expect(replayed.content).toEqual([
+    expect(message.content).toEqual([
       {
         type: "thinking",
         thinking: "reasoning held for replay",
-        thinkingSignature: "reasoning_content",
+        thinkingSignature: signature,
+        redacted: true,
       },
     ]);
-    expect(plain.content).toEqual([
+  });
+
+  it("never synthesizes a signature for unsigned reasoning on DeepSeek", () => {
+    const message = assistantRowMessage(
+      { thinking: "reasoning held for replay", content: "" },
+      { api: "openai-completions", provider: "deepseek", model: "deepseek-chat" },
+      timestamp,
+    );
+
+    expect(message.content).toEqual([
       { type: "thinking", thinking: "reasoning held for replay" },
     ]);
   });
@@ -85,36 +97,10 @@ describe("assistantRowMessage", () => {
       { thinking: "   ", content: "\n" },
       identity,
       timestamp,
-      { deepSeekCompletionsReplay: false },
     );
 
     expect(message.content).toEqual([]);
     expect(message.stopReason).toBe("stop");
-  });
-});
-
-describe("replaysDeepSeekReasoning", () => {
-  it.each([
-    [
-      "openai-completions with the compat opt-in",
-      "openai-completions" as const,
-      { requiresReasoningContentOnAssistantMessages: true },
-      true,
-    ],
-    ["openai-completions without the opt-in", "openai-completions" as const, {}, false],
-    [
-      "a non-completions api with the opt-in",
-      "anthropic-messages" as const,
-      { requiresReasoningContentOnAssistantMessages: true },
-      false,
-    ],
-  ])("is %s -> %s", (_label, api, compat, expected) => {
-    expect(replaysDeepSeekReasoning(api, { compat })).toBe(expected);
-  });
-
-  it("reads a model without compatibility settings as no replay", () => {
-    expect(replaysDeepSeekReasoning("openai-completions", {})).toBe(false);
-    expect(replaysDeepSeekReasoning("openai-completions", undefined)).toBe(false);
   });
 });
 

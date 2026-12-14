@@ -135,6 +135,7 @@ import type { RuntimeHost } from "./host-client.js";
 import { classifyAgentError } from "./agent-errors.js";
 import {
   assistantContent,
+  assistantReplayFields,
   isRecord,
   nowIso,
   timestampMs,
@@ -300,11 +301,7 @@ import {
   DEFAULT_RUNTIME_SYSTEM_PROMPT,
 } from "./mode-prompts.js";
 import { agentThinkingLevel, clampThinkingLevel, omitThinkingModel } from "./thinking-level.js";
-import {
-  alignRetainedReasoningIdentity,
-  harvestRetainedReasoning,
-  type ReasoningReplayIdentity,
-} from "./reasoning-replay.js";
+import { harvestRetainedReasoning } from "./reasoning-replay.js";
 import {
   capabilitiesFromModelConfig,
   genericModelConfig,
@@ -358,7 +355,6 @@ import {
 import {
   TOOL_SEARCH_NAME,
   isMissingToolResultPlaceholder,
-  replaysDeepSeekReasoning,
   safeJson,
   toolNameList,
   toolResultFromUi,
@@ -2079,10 +2075,7 @@ export class DesktopAgentRuntime {
       return this.transcript.windowAfter(entryId, mode);
     },
     checkpointContextMessages: (record) =>
-      sessionEntryToContextMessages(
-        this.compactionEntryFor(record),
-        this.reasoningReplayIdentity(),
-      ),
+      sessionEntryToContextMessages(this.compactionEntryFor(record)),
     // The boundary is filed against the durable row the capture named. With no
     // capture there is no boundary to file, and the lifecycle refuses the
     // operation with its own wording.
@@ -2102,7 +2095,6 @@ export class DesktopAgentRuntime {
           .messages,
       ),
     isCompactionEnabled: () => this.compactionEnabled,
-    reasoningIdentity: () => this.reasoningReplayIdentity(),
     normalizeToolCalls: (messages) => this.dropDuplicateToolCalls(messages),
     createCheckpoint: ({ preparation, throughMessageId, summary, details }) =>
       this.createCheckpoint(
@@ -2428,9 +2420,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         for (const row of persisted) {
           this.transcript.appendSystem(row.id, row.message, row.beforeEntryId);
         }
-        return alignRetainedReasoningIdentity(
-          convertToLlm(this.dropDuplicateToolCalls(messages)), this.reasoningReplayIdentity(),
-        );
+        return convertToLlm(this.dropDuplicateToolCalls(messages), {
+          api: this.model.api,
+          provider: this.model.provider,
+          model: this.model.id,
+        });
       },
       prepareRequest: ({ context }) => this.prepareRequestUpdate(context),
       prepareNextTurnWithContext: (context, signal) =>
@@ -3220,7 +3214,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    */
   private restoredAssistantFrame(): TranscriptAssistantFrame {
     const api = apiBindingForProviderModel(this.provider).api;
-    const deepSeekCompletionsReplay = replaysDeepSeekReasoning(api, this.model);
     return {
       api,
       // Persisted providerId identifies a local account; Pi compares its vendor
@@ -3235,7 +3228,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       modelFor: (row) => row.modelId || this.model.id,
       provider: this.model.provider,
       model: this.model.id,
-      deepSeekCompletionsReplay,
     };
   }
 
@@ -7278,20 +7270,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     });
   }
 
-
-  private reasoningReplayIdentity(): ReasoningReplayIdentity {
-    const requiresCompletionsReasoningReplay = replaysDeepSeekReasoning(
-      this.model.api,
-      this.model,
-    );
-    return {
-      api: this.model.api,
-      provider: this.model.provider,
-      model: this.model.id,
-      requiresCompletionsReasoningReplay,
-    };
-  }
-
   private skillBatchFor(toolCallId: string): SameBatchSkillLoads | undefined {
     const messages = this.delegateCallContexts.get(toolCallId)?.() ?? this.liveSessionContext().messages;
     let assistant: AgentMessage | undefined;
@@ -7319,22 +7297,18 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   ): { messages: AgentMessage[] } {
     return buildSessionContext(
       this.entriesWithCompaction(checkpoint),
-      this.reasoningReplayIdentity(),
     );
   }
 
   /**
-   * When the bound model requires DeepSeek-style reasoning replay, keep the
-   * last few thinking turns inside opaque checkpoint details so post-compaction
-   * context can echo real reasoning without restoring tool-call pairs (#296).
+   * Keep the last few signed thinking turns inside opaque checkpoint details
+   * so post-compaction context can replay real reasoning without restoring
+   * tool-call pairs (#296). Unsigned turns are filtered when the checkpoint is
+   * read back, never invented here.
    */
   private retainedReasoningForCheckpoint(preparation: ShapedPreparation): {
     retainedReasoning?: ReturnType<typeof harvestRetainedReasoning>;
   } {
-    const compat = this.model.compat as
-      | { requiresReasoningContentOnAssistantMessages?: boolean }
-      | undefined;
-    if (!compat?.requiresReasoningContentOnAssistantMessages) return {};
     const retainedReasoning = harvestRetainedReasoning(
       preparation.messagesToSummarize,
     );
@@ -8434,6 +8408,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             ...(content.hasThinking && content.thinking
               ? { thinking: content.thinking }
               : {}),
+            ...assistantReplayFields(content),
             ...(carriedThinking !== undefined
               ? { thinkingStatus: carriedThinking }
               : {}),
@@ -8504,6 +8479,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               : content.hasThinking
                 ? { thinking: undefined }
                 : {}),
+            ...assistantReplayFields(content),
             ...(phaseChange !== undefined ? { thinkingStatus: phaseChange } : {}),
             status: "streaming",
           };
@@ -8883,6 +8859,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               : content.hasThinking
                 ? { thinking: undefined }
                 : {}),
+            ...assistantReplayFields(content),
             ...(terminalThinking !== undefined
               ? { thinkingStatus: terminalThinking }
               : {}),

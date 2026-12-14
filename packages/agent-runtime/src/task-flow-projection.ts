@@ -44,7 +44,6 @@ import {
   CHECKPOINT_TRUNCATION_MARKER,
   TASK_FLOW_RETAINED_TAIL_SHAPE,
 } from "./compaction-tail.js";
-import type { ReasoningReplayIdentity } from "./reasoning-replay.js";
 
 /**
  * Fixed, non-narrative checkpoint summary. The host rejects an empty summary,
@@ -53,14 +52,6 @@ import type { ReasoningReplayIdentity } from "./reasoning-replay.js";
  */
 export const TASK_FLOW_SUMMARY_MARKER =
   "[task-flow rebuild: conversation history was rebuilt deterministically from the raw transcript; no model summary was generated]";
-
-/**
- * Non-substantive reasoning stand-in for strict Completions relays that reject
- * an assistant message without a `reasoning_content` field. It states the
- * truth — earlier reasoning was not retained — and never invents thoughts.
- */
-export const TASK_FLOW_REASONING_STANDIN =
-  "[context rebuilt: earlier reasoning was not retained]";
 
 /**
  * Tool names whose calls are folded into historical records rather than kept
@@ -631,44 +622,6 @@ export function projectTaskFlow(
 
   stats.projectedMessages = messages.length;
   return { messages, stats };
-}
-
-/**
- * Satisfy a strict Completions relay that rejects an assistant message without
- * `reasoning_content`.
- *
- * The rebuild drops pre-boundary thinking on purpose, so nothing real is left
- * to replay. When the bound model requires reasoning replay, every assistant
- * message gets one fixed, non-substantive thinking block stating that earlier
- * reasoning was not retained, and the live request identity so pi-ai
- * `transformMessages` keeps the block on the wire. The assistant's own text
- * stays assistant text; nothing is relabelled as a user turn and no reasoning
- * content is invented.
- */
-export function normalizeTaskFlowReasoningReplay(
-  messages: readonly AgentMessage[],
-  identity?: ReasoningReplayIdentity,
-): AgentMessage[] {
-  if (identity?.requiresCompletionsReasoningReplay !== true) {
-    return [...messages];
-  }
-  return messages.map((message) => {
-    if (message.role !== "assistant") return message;
-    return {
-      ...message,
-      api: identity.api,
-      provider: identity.provider,
-      model: identity.model,
-      content: [
-        {
-          type: "thinking",
-          thinking: TASK_FLOW_REASONING_STANDIN,
-          thinkingSignature: "reasoning_content",
-        },
-        ...contentBlocks(message),
-      ],
-    } as AgentMessage;
-  });
 }
 
 /**

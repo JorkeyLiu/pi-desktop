@@ -87,6 +87,141 @@ describe("NativePiSessionService", () => {
     expect(readFileSync(f.file)).toEqual(before);
   });
 
+  it("preserves a signed thinking block in native detail projection", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pi-desktop-native-signature-"));
+    roots.push(root);
+    const agentDir = join(root, "agent");
+    const sessionRoot = join(agentDir, "sessions");
+    const project = join(root, "project");
+    const group = join(sessionRoot, "--project--");
+    mkdirSync(group, { recursive: true });
+    mkdirSync(project);
+    const file = join(group, "signed.jsonl");
+    const entries = [
+      { type: "session", version: 3, id: "signed-id", timestamp: "2026-09-14T00:00:00.000Z", cwd: project },
+      {
+        type: "message", id: "signed-a1", parentId: null,
+        timestamp: "2026-09-14T00:00:01.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinkingSignature: "" },
+            { type: "thinking", thinking: "private plan", thinkingSignature: "reasoning_content", redacted: true },
+            { type: "text", text: "answer" },
+          ],
+          provider: "test-provider", model: "test-model", stopReason: "stop", timestamp: 1,
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        },
+      },
+    ];
+    writeFileSync(file, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    const service = new NativePiSessionService({ agentDir, sessionRoot });
+    const [summary] = await service.list();
+    const detail = service.detail(summary.id);
+    expect(detail?.messages).toContainEqual(expect.objectContaining({
+      id: "signed-a1",
+      thinking: "private plan",
+      thinkingSignature: "reasoning_content",
+      thinkingRedacted: true,
+    }));
+  });
+
+  it("projects native reasoning before the request: foreign dropped, same-model thinking-only kept", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pi-desktop-native-projection-"));
+    roots.push(root);
+    const agentDir = join(root, "agent");
+    const sessionRoot = join(agentDir, "sessions");
+    const project = join(root, "project");
+    const group = join(sessionRoot, "--project--");
+    mkdirSync(group, { recursive: true });
+    mkdirSync(project);
+    const file = join(group, "projection.jsonl");
+    const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    const entries = [
+      { type: "session", version: 3, id: "projection-id", timestamp: "2026-09-14T00:00:00.000Z", cwd: project },
+      { type: "message", id: "u1", parentId: null, timestamp: "2026-09-14T00:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "hello" }], timestamp: 1 } },
+      { type: "model_change", id: "m1", parentId: "u1", timestamp: "2026-09-14T00:00:02.000Z", provider: "test-provider", modelId: "test-model" },
+      {
+        type: "message", id: "foreign-a1", parentId: "m1", timestamp: "2026-09-14T00:00:03.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "foreign plan", thinkingSignature: "foreign-sig" },
+            { type: "text", text: "foreign answer" },
+          ],
+          api: "openai-completions", provider: "other-provider", model: "other-model", stopReason: "stop", timestamp: 2, usage,
+        },
+      },
+      {
+        type: "message", id: "own-a2", parentId: "foreign-a1", timestamp: "2026-09-14T00:00:04.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "", thinkingSignature: "own-sig" },
+          ],
+          api: "openai-completions", provider: "test-provider", model: "test-model", stopReason: "stop", timestamp: 3, usage,
+        },
+      },
+    ];
+    writeFileSync(file, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    const model = {
+      id: "test-model", name: "Test Model", api: "openai-completions", provider: "test-provider",
+      baseUrl: "http://127.0.0.1/unused", reasoning: false, input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 16_000, maxTokens: 1_000,
+    };
+    const reply: AssistantMessage = {
+      role: "assistant", content: [{ type: "text", text: "fixture response" }],
+      api: "openai-completions", provider: "test-provider", model: "test-model",
+      stopReason: "stop", timestamp: Date.now(), usage,
+    };
+    let captured: unknown;
+    const service = new NativePiSessionService({
+      agentDir, sessionRoot,
+      modelRuntimeFactory: async () => ({
+        getModel: () => model,
+        hasConfiguredAuth: () => true,
+        streamSimple: (_model: unknown, context: { messages: unknown }) => {
+          captured = structuredClone(context.messages);
+          const stream = createAssistantMessageEventStream();
+          queueMicrotask(() => {
+            stream.push({ type: "start", partial: reply });
+            stream.push({ type: "done", reason: "stop", message: reply });
+            stream.end(reply);
+          });
+          return stream;
+        },
+      }) as any,
+    });
+    const events: import("@pi-desktop/shared").AgentEventEnvelope[] = [];
+    try {
+      const [summary] = await service.list();
+      await service.prompt(summary.id, "continue", (envelope) => events.push(envelope));
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+      expect(events.filter((envelope) => envelope.event.type === "error"), JSON.stringify(events)).toEqual([]);
+      await expect.poll(() => captured).toBeDefined();
+      const assistants = (captured as Array<{ role: string; provider?: string; content: unknown }>).filter(
+        (message) => message.role === "assistant",
+      );
+      const foreign = assistants.find((message) => message.provider === "other-provider") as
+        | { content: Array<{ type: string; text?: string }> }
+        | undefined;
+      expect(foreign).toBeDefined();
+      expect(foreign!.content.some((block) => block.type === "thinking")).toBe(false);
+      expect(foreign!.content.map((block) => block.text)).toEqual(["foreign answer"]);
+
+      const own = assistants.find((message) => message.provider === "test-provider") as
+        | { content: Array<{ type: string; text?: string; thinkingSignature?: string }> }
+        | undefined;
+      expect(own).toBeDefined();
+      expect(own!.content).toContainEqual(
+        expect.objectContaining({ type: "thinking", thinkingSignature: "own-sig" }),
+      );
+      expect(own!.content).toContainEqual({ type: "text", text: "." });
+    } finally {
+      service.disposeAll();
+    }
+  });
+
   it("collapses copied session files onto one entry per native id (#1359)", async () => {
     const f = fixture();
 

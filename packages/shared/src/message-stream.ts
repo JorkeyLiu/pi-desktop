@@ -45,6 +45,12 @@ export function streamingMessageIdentity(message: UiMessage): UiMessage {
     ...(message.thinkingStatus !== undefined
       ? { thinkingStatus: message.thinkingStatus }
       : {}),
+    ...(message.thinkingSignature !== undefined
+      ? { thinkingSignature: message.thinkingSignature }
+      : {}),
+    ...(message.thinkingRedacted !== undefined
+      ? { thinkingRedacted: message.thinkingRedacted }
+      : {}),
     ...(message.modelId ? { modelId: message.modelId } : {}),
     ...(message.providerId ? { providerId: message.providerId } : {}),
     ...(message.parentToolCallId
@@ -197,6 +203,16 @@ export function applyMessageUpdate(
     content,
     ...(thinking ? { thinking } : { thinking: undefined }),
     ...(thinkingStatus !== undefined ? { thinkingStatus } : {}),
+    ...(event.message.thinkingSignature !== undefined
+      ? { thinkingSignature: event.message.thinkingSignature }
+      : seed.thinkingSignature !== undefined
+        ? { thinkingSignature: seed.thinkingSignature }
+        : {}),
+    ...(event.message.thinkingRedacted !== undefined
+      ? { thinkingRedacted: event.message.thinkingRedacted }
+      : seed.thinkingRedacted !== undefined
+        ? { thinkingRedacted: seed.thinkingRedacted }
+        : {}),
     ...(event.message.modelId ? { modelId: event.message.modelId } : {}),
     ...(event.message.providerId ? { providerId: event.message.providerId } : {}),
     ...(event.message.parentToolCallId

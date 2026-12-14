@@ -33,7 +33,6 @@ const readers: TranscriptRowReaders = {
     modelFor: () => "test-model",
     provider: "test-provider",
     model: "test-model",
-    deepSeekCompletionsReplay: false,
   }),
 };
 

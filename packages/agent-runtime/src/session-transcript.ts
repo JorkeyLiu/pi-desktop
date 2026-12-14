@@ -81,7 +81,6 @@ export type TranscriptAssistantFrame = {
   /** The bound model's own identities, for a carrier this transcript synthesizes. */
   provider: string;
   model: string;
-  deepSeekCompletionsReplay: boolean;
 };
 
 /**
@@ -161,7 +160,6 @@ function restoredAssistantMessage(
   frame: TranscriptAssistantFrame,
 ): AssistantMessage {
   return assistantRowMessage(row, rowIdentity(row, frame), timestamp, {
-    deepSeekCompletionsReplay: frame.deepSeekCompletionsReplay,
     replay: restoreHostedSearchReplay(row.hostedSearch),
   });
 }

@@ -116,8 +116,11 @@ export type AssistantContent = {
   thinking: string;
   hasText: boolean;
   hasThinking: boolean;
+  /** Verbatim replay metadata of the first signed thinking block. */
+  thinkingSignature?: string;
+  /** Opaque/encrypted marker of the first thinking block that carries it. */
+  thinkingRedacted?: boolean;
 };
-
 /** Flatten a pi-ai assistant content array into visible text and reasoning. */
 export function assistantContent(content: unknown): AssistantContent {
   if (typeof content === "string") {
@@ -131,18 +134,32 @@ export function assistantContent(content: unknown): AssistantContent {
   let thinking = "";
   let hasText = false;
   let hasThinking = false;
+  let thinkingSignature: string | undefined;
+  let thinkingRedacted: boolean | undefined;
   for (const part of content) {
     if (!part || typeof part !== "object") continue;
     const block = part as {
       type?: string;
       text?: string;
       thinking?: string;
+      thinkingSignature?: string;
+      redacted?: boolean;
     };
     if (block.type === "text" && typeof block.text === "string") {
       hasText = true;
       text += block.text;
     } else if (block.type === "thinking") {
       hasThinking = true;
+      if (
+        thinkingSignature === undefined &&
+        typeof block.thinkingSignature === "string" &&
+        block.thinkingSignature.length > 0
+      ) {
+        thinkingSignature = block.thinkingSignature;
+      }
+      if (thinkingRedacted === undefined && block.redacted === true) {
+        thinkingRedacted = true;
+      }
       if (typeof block.thinking === "string") {
         thinking += block.thinking;
       } else if (typeof block.text === "string") {
@@ -151,7 +168,30 @@ export function assistantContent(content: unknown): AssistantContent {
       }
     }
   }
-  return { text, thinking, hasText, hasThinking };
+  return {
+    text,
+    thinking,
+    hasText,
+    hasThinking,
+    ...(thinkingSignature !== undefined ? { thinkingSignature } : {}),
+    ...(thinkingRedacted !== undefined ? { thinkingRedacted } : {}),
+  };
+}
+
+/**
+ * Replay metadata a streamed assistant frame contributes to its durable row.
+ * Only a frame that actually carried a thinking block may replace the row's
+ * captured signature; a later text/tool frame must not clear it.
+ */
+export function assistantReplayFields(content: AssistantContent): {
+  thinkingSignature?: string;
+  thinkingRedacted?: boolean;
+} {
+  if (!content.hasThinking) return {};
+  return {
+    thinkingSignature: content.thinkingSignature,
+    thinkingRedacted: content.thinkingRedacted,
+  };
 }
 
 /**

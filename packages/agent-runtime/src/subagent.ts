@@ -64,6 +64,7 @@ import { readLocalRequestErrorDetails } from "./local-request-errors.js";
 import { withProviderFetchFailure } from "./provider-transport-recovery.js";
 import {
   assistantContent,
+  assistantReplayFields,
   nowIso,
   usageFromPi,
 } from "./agent-messages.js";
@@ -561,7 +562,11 @@ export class SubagentRun {
       streamFn: binding.streamFn,
       getApiKey: binding.getApiKey,
       convertToLlm: (messages) =>
-        convertToLlm(this.dedupeToolCalls(messages)),
+        convertToLlm(this.dedupeToolCalls(messages), {
+          api: binding.model.api,
+          provider: binding.model.provider,
+          model: binding.model.id,
+        }),
       // The runtime's own request context; the durable transcript is untouched.
       // See `withTransientRequests` for why these requests travel here
       // rather than through the boundary's returned context.
@@ -1888,6 +1893,7 @@ export class SubagentRun {
           ...(content.hasThinking && content.thinking
             ? { thinking: content.thinking }
             : {}),
+          ...assistantReplayFields(content),
           ...(carriedThinking !== undefined ? { thinkingStatus: carriedThinking } : {}),
           status: "streaming",
         };
@@ -1930,6 +1936,7 @@ export class SubagentRun {
           ...this.currentAssistant,
           content: nextText,
           ...(nextThinking ? { thinking: nextThinking } : {}),
+          ...assistantReplayFields(content),
           ...(phaseChange !== undefined ? { thinkingStatus: phaseChange } : {}),
           status: "streaming",
         };
@@ -2046,6 +2053,7 @@ export class SubagentRun {
             ...(content.hasThinking && content.thinking
               ? { thinking: content.thinking }
               : {}),
+            ...assistantReplayFields(content),
             ...(attemptThinking !== undefined
               ? { thinkingStatus: attemptThinking }
               : {}),
@@ -2073,6 +2081,7 @@ export class SubagentRun {
           ...(content.hasThinking && content.thinking
             ? { thinking: content.thinking }
             : {}),
+          ...assistantReplayFields(content),
           ...(terminalThinking !== undefined
             ? { thinkingStatus: terminalThinking }
             : {}),
