@@ -182,6 +182,52 @@ fn rank_cursors_with_gaps_do_not_skip_or_duplicate_across_pages() {
 }
 
 #[test]
+fn canonical_main_counts_top_level_but_returns_span_children_in_rank_order() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    // Physical: root(o1), task(o2), child-a(o4), child-b(o3), tail(o5).
+    // MAIN counting sees top-level [root, task, tail]; limit=2 keeps the
+    // rank tail [task, tail], whose physical span [1, 4] also carries both
+    // children. Canonical order inside the span is by rank: task, child-b,
+    // child-a, tail. Rank cursors stay in rank space as before.
+    write(
+        &db,
+        &session,
+        &[
+            user("root", 1),
+            task("task", 2, "call-1", "completed", None),
+            child("child-a", 4, "call-1"),
+            child("child-b", 3, "call-1"),
+            user("tail", 5),
+        ],
+    );
+
+    let first = read(&db, &session.id, 2, None, true);
+    assert_eq!(first.order.as_deref(), Some("announce"));
+    assert_eq!(ids(&first), vec!["task", "child-b", "child-a", "tail"]);
+    assert_eq!(first.message_start, Some(1));
+    assert_eq!(first.message_end, Some(5));
+    assert_eq!(first.has_more_before, Some(true));
+    assert_eq!(first.has_more_after, Some(false));
+
+    let older = read(&db, &session.id, 2, first.message_start, true);
+    assert_eq!(ids(&older), vec!["root"]);
+    assert_eq!(older.message_start, Some(0));
+    assert_eq!(older.message_end, Some(1));
+    assert_eq!(older.has_more_after, Some(true));
+    // The overlap above is the general guarantee, not a fixture accident:
+    // see canonical_pages_never_repeat_a_span_child_when_rank_order_inverts_physical_spans.
+    let overlap: Vec<&str> = ids(&older)
+        .into_iter()
+        .filter(|id| ids(&first).contains(id))
+        .collect();
+    assert!(
+        overlap.is_empty(),
+        "pages must not repeat rows: {overlap:?}"
+    );
+}
+
+#[test]
 fn repeated_failed_resumes_and_successful_third_run_carry_canonical_ranks() {
     let db = test_db();
     let session = create_session(&db, None, None, None, None, None).unwrap();
@@ -350,4 +396,58 @@ fn conflicting_positive_stamps_never_replace_a_stored_coordinate() {
     let canonical = read(&db, &session.id, 2, None, true);
     assert_eq!(ids(&canonical), vec!["early", "b"]);
     assert_eq!(announce_seed(&db, &session.id).unwrap(), 4);
+}
+
+/// Adjacent canonical pages must never repeat a widened span child when
+/// rank order inverts physical order. Physical rows and announce coords:
+/// u0(o40) phys0, task(o10) phys1, cx(o50, child of task) phys2,
+/// u1(o20) phys3, cy(o30, child of task) phys4, u2(o60) phys5.
+/// Ranks: task0, u1 1, cy2, u0 3, cx4, u2 5. Counted top-level ranks are
+/// [0,1,3,5]; limit=2 gives tail window ranks [3,6) (physical span [0,5])
+/// and older window [0,2) (physical span [1,3]). Under pure physical
+/// widening cx (phys2) rides BOTH spans and would repeat; rank-window
+/// filtering keeps cx only on the tail page (rank4 in [3,6)) and leaves the
+/// older page with its counted rows. cy (rank2) falls in neither page's
+/// rank window ∩ physical span, so it is returned by no canonical page —
+/// the documented trade-off of intersecting both windows.
+#[test]
+fn canonical_pages_never_repeat_a_span_child_when_rank_order_inverts_physical_spans() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    write(
+        &db,
+        &session,
+        &[
+            user("u0", 40),
+            task("task", 10, "call-1", "completed", None),
+            child("cx", 50, "call-1"),
+            user("u1", 20),
+            child("cy", 30, "call-1"),
+            user("u2", 60),
+        ],
+    );
+
+    let tail = read(&db, &session.id, 2, None, true);
+    assert_eq!(tail.order.as_deref(), Some("announce"));
+    assert_eq!(ids(&tail), vec!["u0", "cx", "u2"]);
+    assert_eq!(tail.message_start, Some(3));
+    assert_eq!(tail.message_end, Some(6));
+    assert_eq!(tail.has_more_before, Some(true));
+    assert_eq!(tail.has_more_after, Some(false));
+
+    let older = read(&db, &session.id, 2, tail.message_start, true);
+    assert_eq!(ids(&older), vec!["task", "u1"]);
+    assert_eq!(older.message_start, Some(0));
+    assert_eq!(older.message_end, Some(2));
+    assert_eq!(older.has_more_before, Some(false));
+    assert_eq!(older.has_more_after, Some(true));
+
+    let overlap: Vec<&str> = ids(&older)
+        .into_iter()
+        .filter(|id| ids(&tail).contains(id))
+        .collect();
+    assert!(
+        overlap.is_empty(),
+        "adjacent canonical pages must not repeat rows: {overlap:?}"
+    );
 }

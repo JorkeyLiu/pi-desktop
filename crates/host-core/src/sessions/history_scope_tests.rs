@@ -186,7 +186,7 @@ fn options() -> SessionReadOptions {
 }
 
 #[test]
-fn main_scope_skips_child_rows_and_counts_top_level_only() {
+fn main_scope_counts_top_level_only_but_returns_span_children() {
     let (db, session_id) = scoped_fixture();
     let detail = get_session_scoped(
         &db,
@@ -199,15 +199,49 @@ fn main_scope_skips_child_rows_and_counts_top_level_only() {
     )
     .unwrap()
     .unwrap();
-    // A nested Task row carries `parentToolCallId`, so it belongs to the
-    // delegation that launched it, not to the main transcript.
-    assert_eq!(ids(&detail), vec![TASK_3, FINAL_USER]);
+    // Counting still covers top-level rows only (limit=2 -> TASK_3, FINAL),
+    // but the returned window also carries the child rows physically inside
+    // the page span [1007, 1011], so a historical Task card can expand on a
+    // cold open without a fresh live event. The nested Task row is a child
+    // row for this purpose and rides along inside the span.
+    assert_eq!(
+        ids(&detail),
+        vec![TASK_3, CHILD_3_A, NESTED_TASK, NESTED_CHILD, FINAL_USER]
+    );
     assert_eq!(detail.message_start, Some(1007));
     assert_eq!(detail.message_end, Some(1012));
     assert_eq!(detail.has_more_before, Some(true));
     assert_eq!(detail.has_more_after, Some(false));
     assert!(detail.history_context.is_empty());
     assert_eq!(detail.history_scope, Some(HistoryScope::Main));
+
+    // Paging before the page start returns the previous counting window plus
+    // its span children, with no row repeated from the tail page.
+    let older = get_session_scoped(
+        &db,
+        &session_id,
+        SessionReadOptions {
+            message_before: detail.message_start,
+            message_limit: Some(2),
+            ..options()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ids(&older), vec![TASK_2, CHILD_2_A, CHILD_2_B, FOLLOW_USER]);
+    assert_eq!(older.message_start, Some(1003));
+    assert_eq!(older.message_end, Some(1007));
+    assert_eq!(older.has_more_before, Some(true));
+    assert_eq!(older.has_more_after, Some(true));
+    let overlap: Vec<&str> = ids(&older)
+        .into_iter()
+        .filter(|id| ids(&detail).contains(id))
+        .collect();
+    assert!(
+        overlap.is_empty(),
+        "pages must not repeat rows: {overlap:?}"
+    );
 
     // The absent-scope read keeps its exact physical semantics: the last two
     // message lines include a child row.
@@ -350,6 +384,16 @@ fn delegation_history_runs_mark_each_context_call_and_its_first_selected_child()
         .unwrap()
         .unwrap();
     assert!(main.history_runs.is_empty());
+    // An unbounded MAIN read (page=None) is not widened: child rows riding
+    // inside a bounded page's physical span stay out, so the returned ids
+    // are exactly the top-level counting set.
+    assert_eq!(
+        ids(&main),
+        vec![ROOT_USER, TASK_1, TASK_2, FOLLOW_USER, TASK_3, FINAL_USER],
+        "unbounded MAIN returns the pure top-level set, no span children"
+    );
+    assert_eq!(main.message_start, None);
+    assert_eq!(main.message_end, None);
     let legacy = get_session_with_options(&db, &session_id, options())
         .unwrap()
         .unwrap();
@@ -462,8 +506,26 @@ fn main_around_a_nested_target_centres_on_its_owning_root() {
     .unwrap()
     .unwrap();
     // The page is a main-scope window centred on the top-level row that owns
-    // the searched child, so the requested row itself is not in `messages`.
-    assert_eq!(ids(&detail), vec![ROOT_USER, TASK_1, TASK_2, FOLLOW_USER]);
+    // the searched child. Counting/cursors are unchanged (top-level rows
+    // ROOT, TASK_1, TASK_2, FOLLOW with span [0, 1006]), but the returned
+    // window now also carries span children. The searched nested child
+    // (physical 1010) lies outside this page's span [0, 1006], so it still
+    // is not returned; children inside the span (CHILD_2_A at 1004) are.
+    // Exact returned ids, not a filtered subsequence: counted top-level
+    // [ROOT, TASK_1, TASK_2, FOLLOW] (span [0, 1006]) plus every span child
+    // in physical order — call-1's 1001 children, then CHILD_2_A/B. The
+    // nested rows at physical 1009/1010 and TASK_3/FINAL beyond the around
+    // page are outside both sets and must stay absent.
+    let mut expected: Vec<String> = vec![ROOT_USER.into(), TASK_1.into()];
+    expected.extend((0..1000).map(|index| format!("child-1-{index}")));
+    expected.push(CHILD_1_LAST.into());
+    expected.push(TASK_2.into());
+    expected.push(CHILD_2_A.into());
+    expected.push(CHILD_2_B.into());
+    expected.push(FOLLOW_USER.into());
+    let actual: Vec<String> = ids(&detail).into_iter().map(str::to_owned).collect();
+    assert_eq!(actual, expected, "around page returns span-exact rows");
+    assert!(!actual.contains(&NESTED_CHILD.to_string()));
     assert_eq!(detail.message_start, Some(0));
     assert_eq!(detail.message_end, Some(1007));
     assert_eq!(detail.history_scope, Some(HistoryScope::Main));
@@ -549,10 +611,24 @@ fn open_main_then_read_delegation_then_paginate() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(
-        ids(&main),
-        vec![ROOT_USER, TASK_1, TASK_2, FOLLOW_USER, TASK_3, FINAL_USER]
-    );
+    // Exact returned ids: counting covers all 6 top-level rows, whose span
+    // is the whole physical transcript [0, 1011], so the return set is every
+    // fixture row in physical order — top-level rows, call-1's 1001 children,
+    // CHILD_2_A/B, CHILD_3_A, NESTED_TASK and NESTED_CHILD included.
+    let mut expected: Vec<String> = vec![ROOT_USER.into(), TASK_1.into()];
+    expected.extend((0..1000).map(|index| format!("child-1-{index}")));
+    expected.push(CHILD_1_LAST.into());
+    expected.push(TASK_2.into());
+    expected.push(CHILD_2_A.into());
+    expected.push(CHILD_2_B.into());
+    expected.push(FOLLOW_USER.into());
+    expected.push(TASK_3.into());
+    expected.push(CHILD_3_A.into());
+    expected.push(NESTED_TASK.into());
+    expected.push(NESTED_CHILD.into());
+    expected.push(FINAL_USER.into());
+    let actual: Vec<String> = ids(&main).into_iter().map(str::to_owned).collect();
+    assert_eq!(actual, expected, "full-span MAIN page returns every row");
 
     let delegation = get_session_scoped(
         &db,
@@ -1669,4 +1745,190 @@ fn a_scoped_page_exposes_the_valid_divider_a_stale_newest_hid() {
         page.compaction.map(|record| record.id),
         Some("valid".into())
     );
+}
+/// A bounded MAIN page widened with span children must keep the divider
+/// partition the counting (top-level) page had: the checkpoint filed after
+/// the first counting row is inside the page (`window_compaction_offsets`
+/// selects on counting edges), and bounded_window_compactions places it by
+/// its named row within page_span(read.messages) — whose edges are still the
+/// counting rows because the span ends are counted rows. An older page
+/// stepping before the counting edge must not gain it.
+#[test]
+fn a_widened_main_page_keeps_its_counting_checkpoint_divider() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let messages: Vec<UiMessage> = vec![
+        user_message("u1", "one", &timestamp(0)),
+        task_message(
+            "task-a",
+            "call-a",
+            "delegation-a",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        child_message("child-a", "child a", &timestamp(2), "call-a"),
+        child_message("child-b", "child b", &timestamp(3), "call-a"),
+        user_message("u2", "two", &timestamp(4)),
+        user_message("u3", "three", &timestamp(5)),
+    ];
+    let records: Vec<MessageRecord> = messages
+        .iter()
+        .map(|message| ui_to_record(message).0)
+        .collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    // Checkpoint filed after the Task row: inside the tail page whose
+    // counting rows are [task-a, u2, u3]; limit=3 counting rows are
+    // [task-a, u2, u3], widened return adds child-a/child-b. The checkpoint
+    // carries a source + prefix digest (as in the valid/stale fixture
+    // above) so `bounded_window_compactions` really re-places it by its
+    // named row inside the page span instead of passing `carried` through.
+    let live = TranscriptPreimage::read(&db, &session.id)
+        .unwrap()
+        .live_records(&db, &session.id)
+        .unwrap();
+    let mut mid = checkpoint("compact-mid", "task-a", None);
+    mid.source = Some(crate::transcripts::CompactionSource {
+        through_message_id: "task-a".into(),
+        prefix_digest: crate::transcripts::prefix_digest(&live, "task-a")
+            .unwrap()
+            .unwrap(),
+        base_checkpoint_id: None,
+    });
+    append_compaction(&db, &session.id, &mid).unwrap();
+
+    let page = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(3),
+            ..options()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        ids(&page),
+        vec!["task-a", "child-a", "child-b", "u2", "u3"],
+        "widened ids: counting tail plus span children"
+    );
+    assert_eq!(page.message_start, Some(1));
+    assert_eq!(page.message_end, Some(6));
+    assert_eq!(
+        page.compactions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["compact-mid"],
+        "the divider inside the counting page survives widening"
+    );
+    assert_eq!(
+        page.compaction.map(|record| record.id),
+        Some("compact-mid".to_string())
+    );
+
+    let older = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_before: page.message_start,
+            message_limit: Some(3),
+            ..options()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ids(&older), vec!["u1"]);
+    assert!(
+        older.compactions.is_empty(),
+        "an older page before the counting edge gains no divider: {:?}",
+        older
+            .compactions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(older.compaction.is_none());
+}
+
+/// Shape coverage for the accepted payload amplification: a bounded MAIN
+/// page with a 100-row counting budget whose span carries 350 child rows
+/// must return every span child in physical order. This pins the form
+/// (counting page width 100 << physical span 452), not any performance
+/// bound; there is deliberately no row-count cap to assert against.
+#[test]
+fn a_wide_span_main_page_returns_every_span_child_in_order() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    // Physical layout: 50 head users (0..49), one Task (50), 350 children
+    // (51..400), then 50 tail users (401..450). Top-level total = 101, so
+    // limit=100 drops exactly the first head row; the counted span [1, 450]
+    // still contains the Task and all 350 children.
+    let mut messages: Vec<UiMessage> = (0..50)
+        .map(|index| user_message(&format!("head-{index}"), "head", &timestamp(index % 60)))
+        .collect();
+    messages.push(task_message(
+        "task-wide",
+        "call-wide",
+        "delegation-wide",
+        "completed",
+        &timestamp(50),
+        None,
+        None,
+    ));
+    messages.extend((0..350).map(|index| {
+        child_message(
+            &format!("wide-child-{index}"),
+            "wide child",
+            &timestamp(index % 60),
+            "call-wide",
+        )
+    }));
+    messages.extend(
+        (0..50).map(|index| user_message(&format!("tail-{index}"), "tail", &timestamp(index % 60))),
+    );
+    let records: Vec<MessageRecord> = messages
+        .iter()
+        .map(|message| ui_to_record(message).0)
+        .collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+
+    let page = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..options()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(page.message_start, Some(1));
+    assert_eq!(page.message_end, Some(451));
+    assert_eq!(page.has_more_before, Some(true));
+    let mut expected: Vec<String> = (1..50).map(|index| format!("head-{index}")).collect();
+    expected.push("task-wide".into());
+    expected.extend((0..350).map(|index| format!("wide-child-{index}")));
+    expected.extend((0..50).map(|index| format!("tail-{index}")));
+    let actual: Vec<String> = ids(&page).into_iter().map(str::to_owned).collect();
+    assert_eq!(actual.len(), 450, "100 counted rows + 350 span children");
+    assert_eq!(actual, expected, "wide span returns complete and in order");
 }

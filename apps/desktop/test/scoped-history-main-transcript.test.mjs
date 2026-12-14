@@ -18,6 +18,7 @@ register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const { useAppStore } = await import("../src/stores/app-store.ts");
 const { api } = await import("../src/lib/api.ts");
 const { MAIN_HISTORY_SCOPE } = await import("@pi-desktop/shared");
+const { buildTranscriptEntries } = await import("../src/lib/assistant-turns.ts");
 
 const stamp = (index) => new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString();
 
@@ -157,6 +158,14 @@ test("a main-scoped open reads one bounded page of the conversation's own rows",
     contentLimited: true,
     scope: { kind: "main" },
   });
+  // Visible-row count is the scoped page size: child rows folded under a
+  // Task card are not transcript rows, so retaining any that the live cache
+  // already holds does not change what the reader counts as rows.
+  assert.equal(
+    buildTranscriptEntries(state.messages).visible.length,
+    100,
+    "the visible transcript rows are exactly the scoped page",
+  );
 });
 
 test("older main paging keeps the main scope and the physical cursor", async (t) => {
@@ -344,4 +353,207 @@ test("a scoped child search opens the delegate's own view and keeps the main ran
   const entry = state.subagentHistory[id]["task-9"];
   assert.equal(entry.focus?.messageId, "child-30", "the target focus is kept");
   assert.equal(entry.focus?.query, "file-30");
+});
+const deferred = () => {
+  let resolve; let reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+};
+const flush = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0)); };
+function seedMismatch(id) {
+  seedStore(id);
+  useAppStore.setState({
+    sessions: [{ id, title: "Conversation", mode: "agent", providerId: "p", modelId: "m", messageCount: 2, projectPath: "/other" }],
+    activeProjectPath: "/mine",
+  });
+}
+function captureOpenTiming(t) {
+  const lines = [];
+  t.mock.method(console, "debug", (...args) => { if (args[0] === "[session-open timing]") lines.push(args[1]); });
+  return lines;
+}
+
+test("behavior: cached detail commits before workspace alignment completes (F4)", async (t) => {
+  const id = "topic-open-cached-before-align";
+  seedMismatch(id);
+  const detailGate = deferred();
+  const alignGate = deferred();
+  t.mock.method(api, "getSession", async () => detailGate.promise);
+  useAppStore.setState({ activateProject: async () => alignGate.promise });
+  const opening = useAppStore.getState().selectSession(id);
+  detailGate.resolve(mainPage(id, [assistantRow(1), assistantRow(2)], { messageStart: 0, messageEnd: 2, hasMoreBefore: false, historyScope: MAIN_HISTORY_SCOPE }));
+  await flush();
+  const during = useAppStore.getState();
+  assert.equal(during.activeSessionId, id, "cached content is visible while alignment is still pending");
+  assert.deepEqual(during.messages.map((m) => m.id), ["a-1", "a-2"]);
+  alignGate.resolve({ path: "/other" });
+  await opening;
+  const after = useAppStore.getState();
+  assert.equal(after.selectingSessionId, undefined);
+  assert.deepEqual(after.messages.map((m) => m.id), ["a-1", "a-2"]);
+});
+
+test("behavior: alignment failure settles the open so a late detail cannot resurrect selecting (F3)", async (t) => {
+  const id = "topic-open-align-fails-late-detail";
+  seedMismatch(id);
+  const detailGate = deferred();
+  t.mock.method(api, "getSession", async () => detailGate.promise);
+  useAppStore.setState({ activateProject: async () => null });
+  const opening = useAppStore.getState().selectSession(id);
+  const rejection = assert.rejects(opening, Error);
+  await flush();
+  await rejection;
+  // finally has run: selecting cleared, nothing committed yet.
+  assert.equal(useAppStore.getState().selectingSessionId, undefined);
+  assert.notEqual(useAppStore.getState().activeSessionId, id);
+  detailGate.resolve(mainPage(id, [assistantRow(7)], { messageStart: 0, messageEnd: 1, hasMoreBefore: false, historyScope: MAIN_HISTORY_SCOPE }));
+  await flush();
+  const state = useAppStore.getState();
+  assert.equal(state.selectingSessionId, undefined, "late detail must not resurrect selectingSessionId");
+  assert.notEqual(state.activeSessionId, id, "late detail must not commit after the open settled");
+  assert.ok(!state.messages.some((m) => m.id === "a-7"));
+});
+
+test("behavior: opening emits exactly one timing line, cached offset precedes the post-alignment repeat (F1/F5)", async (t) => {
+  const id = "topic-open-timing-single";
+  seedMismatch(id);
+  const lines = captureOpenTiming(t);
+  const alignGate = deferred();
+  t.mock.method(api, "getSession", async () => mainPage(id, [assistantRow(3)], { messageStart: 0, messageEnd: 1, hasMoreBefore: false, historyScope: MAIN_HISTORY_SCOPE }));
+  useAppStore.setState({ activateProject: async () => { await new Promise((r) => setTimeout(r, 15)); return alignGate.promise; } });
+  const opening = useAppStore.getState().selectSession(id);
+  await flush();
+  alignGate.resolve({ path: "/other" });
+  await opening;
+  assert.equal(lines.length, 1, "exactly one session-open timing line");
+  assert.equal(lines[0].intentCurrentAtEmit, true);
+  assert.equal(lines[0].alignBranch, "mismatch");
+  assert.equal(typeof lines[0].commits.cached, "number", "first cached commit is recorded");
+  assert.equal(typeof lines[0].commits.cachedAgain, "number", "post-alignment repeat uses its own label");
+  assert.ok(lines[0].commits.cached < lines[0].commits.cachedAgain, "cached offset is not overwritten by the later repeat");
+  assert.equal(typeof lines[0].commits.final, "number");
+});
+
+test("behavior: a superseded intent never commits its cached detail and its timing line says intentCurrentAtEmit=false", async (t) => {
+  const idA = "topic-open-superseded-a";
+  const idB = "topic-open-replacing-b";
+  seedMismatch(idA);
+  useAppStore.setState({
+    sessions: [
+      ...useAppStore.getState().sessions,
+      { id: idB, title: "Conversation B", mode: "agent", providerId: "p", modelId: "m", messageCount: 1, projectPath: "/other" },
+    ],
+  });
+  const lines = captureOpenTiming(t);
+  const detailGateA = deferred();
+  const alignGate = deferred();
+  t.mock.method(api, "getSession", async (sessionId) => {
+    if (sessionId === idA) return detailGateA.promise;
+    return mainPage(idB, [assistantRow(50)], { messageStart: 0, messageEnd: 1, hasMoreBefore: false, historyScope: MAIN_HISTORY_SCOPE });
+  });
+  useAppStore.setState({ activateProject: async () => alignGate.promise });
+  const openingA = useAppStore.getState().selectSession(idA);
+  const openingB = useAppStore.getState().selectSession(idB);
+  await flush();
+  assert.equal(useAppStore.getState().activeSessionId, idB, "the replacing open paints its cached row");
+  assert.deepEqual(useAppStore.getState().messages.map((m) => m.id), ["a-50"]);
+  // A's detail lands late, after B superseded A's intent: the cache fills
+  // but the guarded cached commit must stay silent.
+  detailGateA.resolve(mainPage(idA, [assistantRow(1)], { messageStart: 0, messageEnd: 1, hasMoreBefore: false, historyScope: MAIN_HISTORY_SCOPE }));
+  await flush();
+  const during = useAppStore.getState();
+  assert.equal(during.activeSessionId, idB, "superseded intent does not reclaim the pane");
+  assert.deepEqual(during.messages.map((m) => m.id), ["a-50"], "superseded cached rows never commit");
+  alignGate.resolve({ path: "/other" });
+  await Promise.all([openingA, openingB]);
+  const after = useAppStore.getState();
+  assert.equal(after.activeSessionId, idB);
+  assert.deepEqual(after.messages.map((m) => m.id), ["a-50"]);
+  const lineA = lines.find((line) => line.sessionId === idA);
+  const lineB = lines.find((line) => line.sessionId === idB);
+  assert.equal(lines.length, 2, "one timing line per open");
+  assert.equal(lineA.intentCurrentAtEmit, false, "superseded open labels its timing line");
+  assert.equal(lineA.commits.cached, undefined, "superseded intent recorded no cached commit");
+  assert.equal(lineB.intentCurrentAtEmit, true);
+  assert.equal(typeof lineB.commits.cached, "number");
+});
+
+test("behavior: a detail settling before the cache fills (empty window not cached) commits nothing and errors nothing until alignment lands", async (t) => {
+  const id = "topic-open-empty-window-detail";
+  seedMismatch(id);
+  const alignGate = deferred();
+  let calls = 0;
+  t.mock.method(api, "getSession", async () => {
+    calls += 1;
+    if (calls === 1) {
+      // Suspiciously empty unscoped window: messageCount 5000 (mainPage
+      // default) with no messages and no scope echo, so the runtime keeps
+      // it out of the cache (#795 guard) and the cached commit no-ops.
+      return mainPage(id, [], { messageStart: 0, messageEnd: 0, hasMoreBefore: false });
+    }
+    return mainPage(id, [assistantRow(8), assistantRow(9)], { messageStart: 0, messageEnd: 2, hasMoreBefore: false, historyScope: MAIN_HISTORY_SCOPE });
+  });
+  useAppStore.setState({ activateProject: async () => alignGate.promise });
+  const opening = useAppStore.getState().selectSession(id);
+  await flush();
+  const during = useAppStore.getState();
+  assert.notEqual(during.activeSessionId, id, "nothing cached means nothing to paint early");
+  assert.equal(during.messages.length, 0);
+  assert.equal(during.selectingSessionId, id, "the open is still in flight behind alignment");
+  alignGate.resolve({ path: "/other" });
+  await opening;
+  // Post-alignment the empty-looking read re-reads once and commits the
+  // recovered rows; the silent cached no-op left no error behind.
+  const after = useAppStore.getState();
+  assert.equal(after.activeSessionId, id);
+  assert.deepEqual(after.messages.map((m) => m.id), ["a-8", "a-9"]);
+  assert.equal(after.selectingSessionId, undefined);
+  assert.equal(calls, 2, "exactly the first read plus the empty-window re-read");
+});
+
+test("behavior: live-ingested and cold-opened (Rust span-page shape) windows project identical visible ids and delegate items", async (t) => {
+  const makeRows = () => [
+    userRow(1),
+    taskRow(3),
+    childRow(4, "task-3"),
+    childRow(5, "task-3"),
+    assistantRow(6),
+  ];
+  const delegateItems = (entries) => entries.flatMap((entry) =>
+    (entry.parts ?? []).flatMap((part) =>
+      (part.items ?? [])
+        .filter((item) => item.delegate)
+        .flatMap((item) => item.delegate.items.map((child) => ({ kind: child.kind, id: child.message.id })))));
+  // Cold open: stub shaped like the bounded Rust MAIN page — counting rows
+  // are the top-level [u-1, task-3, a-6], return set widened with the span
+  // children child-4/child-5 in physical order.
+  const coldId = "topic-open-cold-span";
+  seedStore(coldId);
+  t.mock.method(api, "getSession", async () => mainPage(coldId, makeRows(), {
+    messageStart: 0, messageEnd: 6, hasMoreBefore: false, historyScope: MAIN_HISTORY_SCOPE,
+  }));
+  await useAppStore.getState().selectSession(coldId);
+  const cold = buildTranscriptEntries(useAppStore.getState().messages);
+  // Live ingestion of the same rows through the agent-event path.
+  const liveId = "topic-open-live-span";
+  seedStore(liveId);
+  useAppStore.setState({ activeSessionId: liveId, messages: [] });
+  makeRows().forEach((row, index) => {
+    useAppStore.getState().handleAgentEvent({
+      sessionId: liveId, ts: index + 1,
+      event: { type: "message_start", message: row },
+    });
+    useAppStore.getState().handleAgentEvent({
+      sessionId: liveId, ts: index + 1,
+      event: { type: "message_end", message: row },
+    });
+  });
+  const live = buildTranscriptEntries(useAppStore.getState().messages);
+  assert.deepEqual(live.visible.map((m) => m.id), cold.visible.map((m) => m.id), "visible ids match across live and cold paths");
+  assert.deepEqual(live.visible.map((m) => m.id), ["u-1", "task-3", "a-6"]);
+  assert.deepEqual(delegateItems(live.entries), delegateItems(cold.entries), "delegate items match across live and cold paths");
+  assert.deepEqual(delegateItems(cold.entries), [
+    { kind: "tool", id: "child-4" },
+    { kind: "tool", id: "child-5" },
+  ]);
 });

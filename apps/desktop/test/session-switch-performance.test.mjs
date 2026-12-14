@@ -79,7 +79,7 @@ test("only the latest navigation may commit a loaded transcript", () => {
   assert.match(selection, /navigationIntentIsCurrent\(intent\)/);
   assert.match(
     selection,
-    /commitSelection\(selectedMessages, false, historyWindow\)/,
+    /commitSelection\(selectedMessages, false, historyWindow, "final"\)/,
   );
   assert.ok(
     selection.indexOf("const detailPromise = runtime.loadSessionDetail(id)") <
@@ -89,7 +89,7 @@ test("only the latest navigation may commit a loaded transcript", () => {
   // already fully painted still waits for workspace alignment to show up.
   assert.match(
     selection,
-    /commitSelection\(retainedMessages, true\)/,
+    /commitSelection\(retainedMessages, true, undefined, "retained"\)/,
   );
   assert.ok(
     selection.indexOf("const retainedMessages") <
@@ -99,9 +99,9 @@ test("only the latest navigation may commit a loaded transcript", () => {
   // Reusing an empty New Task slot is also a first-frame reveal: there is no
   // transcript to load, so the previous conversation must not linger.
   assert.match(selection, /sessionIsReusableEmpty/);
-  assert.match(selection, /commitSelection\(\[\], true, EMPTY_SESSION_WINDOW\)/);
+  assert.match(selection, /commitSelection\(\[\], true, EMPTY_SESSION_WINDOW, "retained"\)/);
   assert.ok(
-    selection.indexOf("commitSelection([], true, EMPTY_SESSION_WINDOW)") <
+    selection.indexOf('commitSelection([], true, EMPTY_SESSION_WINDOW, "retained")') <
       selection.indexOf("await runtime.queueWorkspaceAlignment"),
     "an empty destination must be revealed before workspace alignment is awaited",
   );
@@ -222,4 +222,37 @@ test("a cold switch keeps the visible pane legible instead of dimming it", () =>
     styles,
     /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.session-switch-progress > span[\s\S]*?animation: none/,
   );
+});
+
+// Source-contract tests below assert wiring shape only; the behavioral
+// counterparts (cached-before-alignment visible, alignment-failure settle,
+// single timing line, superseded-intent silence) live in
+// scoped-history-main-transcript.test.mjs as behavior tests driving
+// selectSession with deferred detail/alignment gates.
+test("contract: the cached first revalidation commit is not gated by workspace alignment", () => {
+  const selection = sessionSlice.match(
+    /selectSession: async[\s\S]*?\n    newSession: async/,
+  )?.[0] ?? "";
+  // The detail read populates the transcript cache itself; the first
+  // revalidation commit must be reachable from that cache landing without
+  // first awaiting the serialized alignment queue.
+  assert.match(selection, /detailPromise\.then\(/);
+  assert.match(selection, /commitCachedSelection\("cached"\)/);
+  assert.match(selection, /commitCachedSelection\("cachedAgain"\)/);
+  assert.ok(
+    selection.indexOf('commitCachedSelection("cached")') <
+      selection.indexOf("await runtime.queueWorkspaceAlignment"),
+    "the cached commit hook is registered before alignment is awaited",
+  );
+  // Alignment still runs, and a stale intent still stops the selection.
+  assert.match(selection, /await runtime\.queueWorkspaceAlignment/);
+});
+
+test("contract: session opening records one structured timing line", () => {
+  assert.match(sessionSlice, /session-open timing/);
+  assert.match(sessionSlice, /alignBranch/);
+  assert.match(sessionSlice, /alignQueuedMs/);
+  assert.match(sessionSlice, /detailMs/);
+  assert.match(sessionSlice, /intentCurrentAtEmit/);
+  assert.match(sessionSlice, /let settled = false/);
 });

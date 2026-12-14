@@ -287,6 +287,66 @@ pub(crate) fn page_ranked(
     }
 }
 
+/// The MAIN return set for one counting page: the page's counted (top-level)
+/// physical rows plus every child row physically inside their span
+/// `[min, max]` inclusive, ascending. Counting, cursors and page edges stay
+/// defined by the top-level selection alone; this only widens what is
+/// returned so a historical Task card can expand from the rows already in
+/// the window. An empty counting page returns empty.
+///
+/// There is deliberately NO physical cap on the widened span: one Task card
+/// whose children span hundreds of physical rows returns them all, however
+/// far that exceeds the counted page width. Capping the return set would
+/// reintroduce the cold-open missing-child failure this widening exists to
+/// fix, so the accepted cost is payload amplification on pathological
+/// sessions; per-row text is still bounded downstream by
+/// `record_to_ui_for_display` under the caller's `contentLimit`. The counted
+/// page size (<=1000) bounds cursor arithmetic, never the returned rows.
+pub(crate) fn main_return_indices(
+    layout: &TranscriptLayout,
+    counting_page: &[usize],
+) -> Vec<usize> {
+    let (Some(&lo), Some(&hi)) = (counting_page.iter().min(), counting_page.iter().max()) else {
+        return Vec::new();
+    };
+    let counted: std::collections::HashSet<usize> = counting_page.iter().copied().collect();
+    (lo..=hi)
+        .filter(|index| counted.contains(index) || layout.parent_call_id(*index).is_some())
+        .collect()
+}
+
+/// Canonical (rank-space) twin of [`main_return_indices`]: counted rows are
+/// always returned; a child row inside the physical span rides along only
+/// when its canonical rank also falls in this page's rank window
+/// `[rank_lo, rank_hi)`. Adjacent canonical pages partition rank space into
+/// disjoint windows, so no span child can repeat across pages even when
+/// rank order inverts physical order and neighbouring pages' physical
+/// spans overlap. A child whose rank falls in a different page's window
+/// than its physical span is returned by no canonical page (the same rows
+/// the pre-widening canonical read never returned); counted rows are
+/// unaffected. No physical cap applies, exactly as in `main_return_indices`.
+pub(crate) fn main_return_indices_ranked(
+    layout: &TranscriptLayout,
+    counting_page: &[usize],
+    ranks: &[usize],
+    rank_lo: usize,
+    rank_hi: usize,
+) -> Vec<usize> {
+    let (Some(&lo), Some(&hi)) = (counting_page.iter().min(), counting_page.iter().max()) else {
+        return Vec::new();
+    };
+    let counted: std::collections::HashSet<usize> = counting_page.iter().copied().collect();
+    (lo..=hi)
+        .filter(|index| {
+            counted.contains(index)
+                || (layout.parent_call_id(*index).is_some()
+                    && ranks
+                        .get(*index)
+                        .is_some_and(|rank| *rank >= rank_lo && *rank < rank_hi))
+        })
+        .collect()
+}
+
 /// Resolve a nested physical row to its owning top-level row. Returns `None`
 /// when the Task row that owns the row is missing or the chain cycles.
 pub(crate) fn owning_top_level(layout: &TranscriptLayout, mut index: usize) -> Option<usize> {
@@ -345,6 +405,26 @@ mod tests {
         }
         layout.rebuild_top_level();
         layout
+    }
+
+    #[test]
+    fn main_return_indices_widen_the_counting_page_by_its_physical_span() {
+        // Physical: 0 top, 1 child, 2 top (Task), 3 child.
+        let layout = layout(&[
+            (None, None),
+            (Some("task-1"), None),
+            (None, Some(("task-1", None))),
+            (Some("task-1"), None),
+        ]);
+        // Counting set is unchanged: only top-level rows are selected.
+        assert_eq!(select(&layout, &HistoryScope::Main).selected, vec![0, 2]);
+        // A page over both counted rows returns the whole span, children included.
+        assert_eq!(main_return_indices(&layout, &[0, 2]), vec![0, 1, 2]);
+        // A single-row page returns just that row: span children outside the
+        // span stay out, so pages never repeat a child.
+        assert_eq!(main_return_indices(&layout, &[0]), vec![0]);
+        assert_eq!(main_return_indices(&layout, &[2]), vec![2]);
+        assert!(main_return_indices(&layout, &[]).is_empty());
     }
 
     #[test]

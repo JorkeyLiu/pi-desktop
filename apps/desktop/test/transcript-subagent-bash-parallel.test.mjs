@@ -415,13 +415,14 @@ async function runBashScenario(label, { sameMs = false, lateOpen = false, backgr
        await snapshot("parked-on-other", { expectLive: [], expectEntry: PAIR, expectDom: [] });
        feedThrough(endB);
        await useAppStore.getState().selectSession(SESSION, { rememberSelection: false, record: false });
-       // Reselect commits the main-scope detail, which drops delegate rows by
-       // design (they belong to delegate pages). The entry still holds the
-       // running A/B copies ingested while active, so the tab shows both in
-       // announcement order; B's durable row arrives with the next refresh.
-       await snapshot("b-ended-a-running-background", { expectLive: [], expectEntry: PAIR });
-       await useAppStore.getState().loadLatestSubagentHistory({ sessionId: SESSION, tabKey: TASK_T1 });
-       await snapshot("latest-after-b-end-background", { expectLive: [] });
+      // Reselect commits the main-scope detail over the retained live array:
+      // the main window now keeps child rows (folded under their Task card),
+      // so B's row stays in the live tail instead of waiting for a fresh
+      // event. The entry still holds the running A/B copies ingested while
+      // active, so the tab shows both in announcement order.
+      await snapshot("b-ended-a-running-background", { expectEntry: PAIR });
+      await useAppStore.getState().loadLatestSubagentHistory({ sessionId: SESSION, tabKey: TASK_T1 });
+      await snapshot("latest-after-b-end-background", {});
      } else {
        feedThrough(endB);
        await snapshot("b-ended-a-running");
@@ -435,12 +436,12 @@ async function runBashScenario(label, { sameMs = false, lateOpen = false, backgr
      }
 
      feedThrough(envelopes.length - 1);
-     // Backgrounded B-end never re-enters the main live tail: the reselect
-     // commits the main-scope detail, which drops delegate rows by design.
-     // The delegate tab still shows both rows in announcement order.
-     await snapshot("a-ended", background ? { expectLive: [CALL_A] } : {});
-     await useAppStore.getState().loadLatestSubagentHistory({ sessionId: SESSION, tabKey: TASK_T1 });
-     await snapshot("latest-after-a-end", background ? { expectLive: [CALL_A] } : {});
+    // The main window keeps child rows over the retained live array, so the
+    // backgrounded B-end stays in the live tail after the reselect. The
+    // delegate tab still shows both rows in announcement order.
+    await snapshot("a-ended", {});
+    await useAppStore.getState().loadLatestSubagentHistory({ sessionId: SESSION, tabKey: TASK_T1 });
+    await snapshot("latest-after-a-end", {});
   } finally {
     api.getSession = original;
   }

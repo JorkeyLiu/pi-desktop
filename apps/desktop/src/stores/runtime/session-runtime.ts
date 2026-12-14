@@ -245,13 +245,11 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
         const state = get();
         const cachedLive =
           sessionTranscriptCache.get(id) ?? state.retainedTranscripts[id];
-        // A main-scoped window owns the session's top-level rows only. Live
-        // delegate rows belong to their delegate pages, so merging them here
-        // would grow the parent cache with every child row of a long turn.
-        const liveMessages =
-          detail.session.historyScope?.kind === "main"
-            ? cachedLive?.filter((message) => !message.parentToolCallId)
-            : cachedLive;
+        // The cache is the one authority for the opened window: live child
+        // rows merged here are folded under their Task card by the
+        // transcript projection and never become visible rows, so a scoped
+        // read must not strip them out of the main array.
+        const liveMessages = cachedLive;
         const messages =
           (liveSessionTranscripts.has(id) || state.runningSessions[id]) &&
           liveMessages
