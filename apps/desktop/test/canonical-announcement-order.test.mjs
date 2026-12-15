@@ -10,6 +10,8 @@
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import test from "node:test";
+import { createElement } from "react";
+import { slotSsr } from "./helpers/slot-ssr.mjs";
 
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 
@@ -36,6 +38,12 @@ const {
   subagentLiveActivityRows,
 } = await import("../src/lib/subagent-history.ts");
 const { subagentTranscriptIndex } = await import("../src/lib/subagent-index.ts");
+const { collectLiveDelegationEntries } = await import(
+  "../src/lib/live-delegation-entries.ts"
+);
+const { delegationRoster, subagentOutcome, taskWaitLifecycle } = await import(
+  "../src/lib/subagent-topology.ts"
+);
 
 const stamp = (ms) =>
   new Date(Date.parse("2026-10-11T00:00:00.000Z") + ms).toISOString();
@@ -728,16 +736,28 @@ test("shared announcement sort orders a fully stamped window and keeps a mixed w
   );
 });
 
-test("reverse-arrival live inserts project a waiting tool before the steering user boundary", () => {
+test("reverse-arrival live inserts project a waiting tool before the steering user boundary", async (t) => {
+  const ssr = await slotSsr(t);
   const row = (id, role, order, extra = {}) => ({
     id, role, content: id, createdAt: stamp(order * 10), announceOrder: order, ...extra,
   });
   let messages = [];
   messages = upsertLiveSessionMessage(messages, row("first-user", "user", 1));
   messages = upsertLiveSessionMessage(messages, row("intro", "assistant", 2));
+  // Turn A delegates first; the child is still running when the wait ends.
+  messages = upsertLiveSessionMessage(messages, row("task", "tool", 3, {
+    content: "",
+    toolName: "Task",
+    toolCallId: "task-call",
+    toolStatus: "success",
+    toolArgs: { agent: "manifestor", task: "Investigate" },
+    toolResult: {
+      details: { delegationId: "delegate-1", status: "running", startedAt: 1000 },
+    },
+  }));
   // The steering user row reaches the live transcript before the withheld
   // TaskWait completion row, which carries the earlier tool_start coordinate.
-  const { announceOrder: _unstamped, ...steerRow } = row("steer", "user", 20);
+  const { announceOrder: _unstamped, ...steerRow } = row("steer", "user", 20, { steering: true });
   const steering = tagProjectedMessageAnnouncement(
     steerRow,
     { announceOrder: 20 },
@@ -746,22 +766,78 @@ test("reverse-arrival live inserts project a waiting tool before the steering us
   assert.equal(steering.parentToolCallId, undefined, "stamping adds no ownership metadata");
   messages = upsertLiveSessionMessage(messages, steering);
   messages = upsertLiveSessionMessage(messages, row("wait", "tool", 5, {
-    toolName: "TaskWait", toolCallId: "wait-call", toolStatus: "error",
+    content: "",
+    toolName: "TaskWait",
+    toolCallId: "wait-call",
+    toolStatus: "success",
+    toolArgs: { delegationIds: ["delegate-1"], timeoutMs: 300_000 },
+    toolResult: {
+      content: [{ type: "text", text: "Subagents are still running." }],
+      details: {
+        status: "interrupted",
+        delegationIds: ["delegate-1"],
+        delegations: [
+          { delegationId: "delegate-1", agent: "manifestor", status: "running", startedAt: 1000 },
+        ],
+      },
+    },
   }));
   messages = upsertLiveSessionMessage(messages, row("reply", "assistant", 21));
   assert.deepEqual(
     messages.map((entry) => entry.id),
-    ["first-user", "intro", "wait", "steer", "reply"],
+    ["first-user", "intro", "task", "wait", "steer", "reply"],
   );
   const third = buildTranscriptEntries(messages).entries;
   assert.deepEqual(
     third.map((entry) => entry.kind),
     ["message", "assistant-turn", "message", "assistant-turn"],
   );
+  // The steering user row opens Turn B; the interrupted wait stays in Turn A.
   assert.equal(third[2].message.id, "steer");
   const activity = third[1].parts.flatMap((part) =>
     part.kind === "activity" ? part.items.map((item) => item.message.id) : []);
   assert.ok(activity.includes("wait"), "the withheld completion stays in the turn it closed");
+  assert.ok(activity.includes("task"), "the delegation that was waited on stays in Turn A");
+
+  const taskMessage = messages.find((entry) => entry.id === "task");
+  const waitMessage = messages.find((entry) => entry.id === "wait");
+  assert.deepEqual(
+    taskWaitLifecycle(waitMessage),
+    { kind: "interrupted" },
+    "the wait's backend lifecycle is the interruption, not a transport error",
+  );
+  assert.deepEqual(
+    delegationRoster(waitMessage),
+    [{ delegationId: "delegate-1", agentName: "manifestor", status: "running" }],
+    "the interrupted wait still reports its delegate as running",
+  );
+  assert.equal(
+    subagentOutcome(taskMessage),
+    "running",
+    "the delegation card outcome stays running across the steering boundary",
+  );
+
+  // The rendered transcript agrees with the projection: the wait row prints
+  // the interrupted badge (chat.subagentWaitInterrupted in the shipped en
+  // catalog) before the steering user row, and the delegation card above it
+  // still reads as the running child.
+  const { TranscriptHistory } = await ssr.load(
+    "/src/features/chat/transcript/AssistantTurn.tsx",
+  );
+  const history = third.slice(0, -1);
+  const html = ssr.render(createElement(TranscriptHistory, {
+    entries: history,
+    isRunning: true,
+    liveDelegations: collectLiveDelegationEntries(history, third.at(-1), true),
+  }));
+  const badgeAt = html.indexOf("Wait interrupted · still working");
+  assert.ok(badgeAt >= 0, `the wait row rendered no interrupted badge:\n${html}`);
+  assert.ok(
+    badgeAt < html.indexOf("steer"),
+    "the interrupted wait renders before the steering user row that opens Turn B",
+  );
+  assert.match(html, /data-outcome="running"/, "the delegation card stays running");
+  assert.match(html, /class="subagent-task-status"[^>]*>Running</);
 });
 
 test("a late child steering row takes its coordinate slot in the delegate view", () => {
