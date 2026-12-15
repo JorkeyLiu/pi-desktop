@@ -13,7 +13,12 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { addSummaryUsage } from "./compaction-summary-input.js";
-import { convertToLlm, serializeConversation, textFromContent } from "./pi-runtime-messages.js";
+import {
+  convertToLlm,
+  imageBlocksFromMessages,
+  serializeConversation,
+  textFromContent,
+} from "./pi-runtime-messages.js";
 import type {
   CompactResult,
   CompactionPreparation,
@@ -142,7 +147,12 @@ async function requestSummary(
   const summaryPrompt = options.customInstructions
     ? `${basePrompt}\n\nAdditional focus: ${options.customInstructions}`
     : basePrompt;
-  const conversation = serializeConversation(convertToLlm(messages));
+  const converted = convertToLlm(messages);
+  const conversation = serializeConversation(converted);
+  // The serialized form is text-only, so the image blocks themselves ride
+  // alongside the prompt text: the summary model sees the same pictures the
+  // canonical view carries instead of a silent drop at this boundary.
+  const images = imageBlocksFromMessages(converted);
   let promptText = `<conversation>\n${conversation}\n</conversation>\n\n`;
   if (options.previousSummary) {
     promptText += `<previous-summary>\n${options.previousSummary}\n</previous-summary>\n\n`;
@@ -152,7 +162,7 @@ async function requestSummary(
     systemPrompt: SUMMARY_SYSTEM_PROMPT,
     messages: [{
       role: "user",
-      content: [{ type: "text", text: promptText }],
+      content: [{ type: "text", text: promptText }, ...images],
       timestamp: Date.now(),
     }],
   };

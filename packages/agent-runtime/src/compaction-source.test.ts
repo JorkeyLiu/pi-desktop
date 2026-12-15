@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import { join, resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ContextCompactionRecord, UiMessage } from "@pi-desktop/shared";
 import { describe, expect, it } from "vitest";
@@ -34,6 +37,62 @@ const readers: TranscriptRowReaders = {
     provider: "test-provider",
     model: "test-model",
   }),
+};
+
+/**
+ * Readers that project attachments the way the runtime's restored user row
+ * does: image bytes become image blocks, file attachments are named by
+ * `@path`, and a row with neither text nor a block keeps its references as
+ * text instead of becoming an empty user message.
+ */
+const imagingReaders: TranscriptRowReaders = {
+  systemRow: readers.systemRow,
+  toolRow: readers.toolRow,
+  assistantFrame: readers.assistantFrame,
+  userRow: (row, timestamp) => {
+    const attachments = row.attachments ?? [];
+    let text = row.content;
+    for (const attachment of attachments) {
+      if (attachment.kind !== "file") continue;
+      const ref = `@${attachment.ref}`;
+      if (!text.includes(ref) && !text.includes(attachment.ref)) {
+        text = text ? `${text}\n${ref}` : ref;
+      }
+    }
+    const images = attachments.filter(
+      (attachment) => attachment.kind === "image" && attachment.data,
+    );
+    const imageReferences = attachments
+      .filter((attachment) => attachment.kind === "image")
+      .map((attachment) => `@${attachment.ref}`);
+    if (!text.trim() && images.length === 0) {
+      if (imageReferences.length === 0) return undefined;
+      return {
+        message: {
+          role: "user",
+          content: imageReferences.map((ref) => ({ type: "text", text: ref })),
+          timestamp,
+        } as AgentMessage,
+        imageReferences,
+      };
+    }
+    const content = [
+      ...(text ? [{ type: "text", text }] : []),
+      ...images.map((attachment) => ({
+        type: "image" as const,
+        data: attachment.data!,
+        mimeType: attachment.mimeType ?? "image/png",
+      })),
+    ];
+    return {
+      message: {
+        role: "user",
+        content: images.length === 0 ? text : content,
+        timestamp,
+      } as AgentMessage,
+      imageReferences,
+    };
+  },
 };
 
 function row(index: number): UiMessage {
@@ -77,14 +136,14 @@ function entryFor(record: ContextCompactionRecord, seq: number): CompactionEntry
 const settings = { enabled: true, reserveTokens: 0, keepRecentTokens: 1 };
 
 describe("captureFromSnapshot", () => {
-  it("keeps the rows recorded after the base checkpoint in the captured view", () => {
+  it("keeps the rows recorded after the base checkpoint in the captured view", async () => {
     const messages = [row(1), row(2), row(3), row(4)];
     const snapshot = durableTranscriptSnapshot({
       messages,
       compactions: [checkpoint("row-2")],
     });
 
-    const captured = captureFromSnapshot(snapshot, readers, entryFor);
+    const captured = await captureFromSnapshot(snapshot, readers, entryFor);
     expect(captured.ok).toBe(true);
     if (!captured.ok) return;
 
@@ -102,13 +161,13 @@ describe("captureFromSnapshot", () => {
     expect(JSON.stringify(captured.capture.messages)).toContain("USER-TURN-4");
   });
 
-  it("prepares a summary from the rows after the base checkpoint", () => {
+  it("prepares a summary from the rows after the base checkpoint", async () => {
     const snapshot = durableTranscriptSnapshot({
       messages: [row(1), row(2), row(3), row(4)],
       compactions: [checkpoint("row-2")],
     });
 
-    const captured = captureFromSnapshot(snapshot, readers, entryFor);
+    const captured = await captureFromSnapshot(snapshot, readers, entryFor);
     expect(captured.ok).toBe(true);
     if (!captured.ok) return;
 
@@ -123,13 +182,13 @@ describe("captureFromSnapshot", () => {
     expect(JSON.stringify(prepared.value?.messagesToSummarize)).not.toContain("USER-TURN-2");
   });
 
-  it("still reports nothing to compact when the checkpoint is the last row", () => {
+  it("still reports nothing to compact when the checkpoint is the last row", async () => {
     const snapshot = durableTranscriptSnapshot({
       messages: [row(1), row(2)],
       compactions: [checkpoint("row-2")],
     });
 
-    const captured = captureFromSnapshot(snapshot, readers, entryFor);
+    const captured = await captureFromSnapshot(snapshot, readers, entryFor);
     expect(captured.ok).toBe(true);
     if (!captured.ok) return;
 
@@ -137,5 +196,188 @@ describe("captureFromSnapshot", () => {
     expect(prepared.ok).toBe(true);
     if (!prepared.ok) return;
     expect(prepared.value).toBeUndefined();
+  });
+});
+
+async function withTempDir(run: (path: string) => Promise<void>): Promise<void> {
+  const path = await mkdtemp(join(os.tmpdir(), "test-compaction-source-"));
+  try {
+    await run(path);
+  } finally {
+    await rm(path, { recursive: true, force: true });
+  }
+}
+
+type AttachmentScenario = {
+  scratchDir: string;
+  projectPath: string;
+  pastedPath: string;
+  imagePath: string;
+  filePath: string;
+};
+
+async function attachmentScenario(root: string): Promise<AttachmentScenario> {
+  const scratchDir = join(root, "scratch", "session-1");
+  const projectPath = join(root, "project");
+  const pastedRoot = join(scratchDir, "pasted", "text");
+  await mkdir(pastedRoot, { recursive: true });
+  await mkdir(projectPath, { recursive: true });
+  const pastedPath = join(pastedRoot, "pasted-text-abc.txt");
+  const imagePath = resolve(projectPath, "shot.png");
+  const filePath = resolve(projectPath, "notes.md");
+  await writeFile(pastedPath, "PASTE-BODY-XYZ");
+  await writeFile(imagePath, "fake-png-bytes");
+  await writeFile(filePath, "FILE-BODY-SECRET");
+  return { scratchDir, projectPath, pastedPath, imagePath, filePath };
+}
+
+function attachmentRows(scenario: AttachmentScenario): UiMessage[] {
+  return [
+    {
+      id: "row-paste",
+      role: "user",
+      content: `summarize @${scenario.pastedPath} please`,
+      createdAt: "2026-01-01T00:00:00Z",
+      status: "complete",
+    },
+    {
+      id: "row-image",
+      role: "user",
+      content: "",
+      createdAt: "2026-01-01T00:00:01Z",
+      status: "complete",
+      attachments: [
+        { name: "shot.png", ref: scenario.imagePath, kind: "image", mimeType: "image/png", size: 14 },
+      ],
+    },
+    {
+      id: "row-file",
+      role: "user",
+      content: "",
+      createdAt: "2026-01-01T00:00:02Z",
+      status: "complete",
+      attachments: [
+        { name: "notes.md", ref: scenario.filePath, kind: "file", mimeType: "text/markdown", size: 16 },
+      ],
+    },
+  ] as UiMessage[];
+}
+
+function imageBlocksOf(value: unknown): Array<{ data?: string }> {
+  const found: Array<{ data?: string }> = [];
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    const record = node as { type?: unknown; data?: string };
+    if (record.type === "image") found.push(record);
+    Object.values(record).forEach(visit);
+  };
+  visit(value);
+  return found;
+}
+
+describe("captureFromSnapshot attachment materialization by consumer", () => {
+  it("materializes paste text and image bytes for the summary consumer", async () => {
+    await withTempDir(async (root) => {
+      const scenario = await attachmentScenario(root);
+      const snapshot = durableTranscriptSnapshot({ messages: attachmentRows(scenario), compactions: [] });
+      const captured = await captureFromSnapshot(snapshot, imagingReaders, entryFor, {
+        consumer: "summary",
+        attachmentContext: { scratchDir: scenario.scratchDir, projectPath: scenario.projectPath },
+      });
+      expect(captured.ok).toBe(true);
+      if (!captured.ok) return;
+      const json = JSON.stringify(captured.capture.messages);
+      expect(json).toContain("PASTE-BODY-XYZ");
+      expect(json).not.toContain(`@${scenario.pastedPath}`);
+      const blocks = imageBlocksOf(captured.capture.messages);
+      expect(blocks).toHaveLength(1);
+      expect(blocks[0]?.data).toBe(Buffer.from("fake-png-bytes").toString("base64"));
+      // File attachments stay a path reference; their body is never inlined.
+      expect(json).toContain("notes.md");
+      expect(json).not.toContain("FILE-BODY-SECRET");
+      // The durable snapshot itself is unchanged by materialization.
+      expect(captured.capture.snapshot?.messages[0]?.content).toContain(`@${scenario.pastedPath}`);
+    });
+  });
+
+  it("keeps the compact form for the rebuild consumer", async () => {
+    await withTempDir(async (root) => {
+      const scenario = await attachmentScenario(root);
+      const snapshot = durableTranscriptSnapshot({ messages: attachmentRows(scenario), compactions: [] });
+      const captured = await captureFromSnapshot(snapshot, imagingReaders, entryFor, {
+        consumer: "rebuild",
+        attachmentContext: { scratchDir: scenario.scratchDir, projectPath: scenario.projectPath },
+      });
+      expect(captured.ok).toBe(true);
+      if (!captured.ok) return;
+      const json = JSON.stringify(captured.capture.messages);
+      expect(json).toContain(`@${scenario.pastedPath}`);
+      expect(json).not.toContain("PASTE-BODY-XYZ");
+      expect(imageBlocksOf(captured.capture.messages)).toHaveLength(0);
+      expect(json).toContain("notes.md");
+      expect(json).not.toContain("FILE-BODY-SECRET");
+      // No empty user message may appear (B-1 source closure).
+      for (const message of captured.capture.messages) {
+        if (message.role !== "user") continue;
+        const content = (message as { content?: unknown }).content;
+        const blank = typeof content === "string" ? !content.trim() : !(content as unknown[])?.length;
+        expect(blank).toBe(false);
+      }
+    });
+  });
+
+  it("applies the aggregate image budget newest-first for the summary consumer", async () => {
+    await withTempDir(async (root) => {
+      const projectPath = join(root, "project");
+      await mkdir(projectPath, { recursive: true });
+      const rows: UiMessage[] = [];
+      for (let i = 1; i <= 3; i++) {
+        const imagePath = resolve(projectPath, `shot-${i}.png`);
+        await writeFile(imagePath, "x".repeat(100));
+        rows.push({
+          id: `row-image-${i}`,
+          role: "user",
+          content: "",
+          createdAt: `2026-01-01T00:00:0${i}Z`,
+          status: "complete",
+          attachments: [{ name: `shot-${i}.png`, ref: imagePath, kind: "image", mimeType: "image/png", size: 100 }],
+        } as UiMessage);
+      }
+      const snapshot = durableTranscriptSnapshot({ messages: rows, compactions: [] });
+      const captured = await captureFromSnapshot(snapshot, imagingReaders, entryFor, {
+        consumer: "summary",
+        attachmentContext: { projectPath, maxInlinedImageBytes: 250 },
+      });
+      expect(captured.ok).toBe(true);
+      if (!captured.ok) return;
+      const blocks = imageBlocksOf(captured.capture.messages);
+      expect(blocks.map((block) => block.data)).toEqual([
+        Buffer.from("x".repeat(100)).toString("base64"),
+        Buffer.from("x".repeat(100)).toString("base64"),
+      ]);
+      const json = JSON.stringify(captured.capture.messages);
+      expect(json).toContain("shot-1.png");
+    });
+  });
+
+  it("degrades to the compact form without a scratch directory (remote)", async () => {
+    await withTempDir(async (root) => {
+      const scenario = await attachmentScenario(root);
+      const snapshot = durableTranscriptSnapshot({ messages: attachmentRows(scenario), compactions: [] });
+      const captured = await captureFromSnapshot(snapshot, imagingReaders, entryFor, {
+        consumer: "summary",
+        attachmentContext: {},
+      });
+      expect(captured.ok).toBe(true);
+      if (!captured.ok) return;
+      const json = JSON.stringify(captured.capture.messages);
+      expect(json).toContain(`@${scenario.pastedPath}`);
+      expect(json).not.toContain("PASTE-BODY-XYZ");
+      expect(imageBlocksOf(captured.capture.messages)).toHaveLength(0);
+    });
   });
 });

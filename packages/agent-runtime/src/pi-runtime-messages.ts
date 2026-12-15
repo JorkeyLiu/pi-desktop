@@ -249,6 +249,37 @@ export function textFromContent(content: unknown, separator = "\n"): string {
   }).join(separator);
 }
 
+export type ImageBlock = { type: "image"; data: string; mimeType: string };
+
+/** Every image block carried by these messages, in order. */
+export function imageBlocksFromMessages(messages: Message[]): ImageBlock[] {
+  const blocks: ImageBlock[] = [];
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (!block || typeof block !== "object") continue;
+      if (Reflect.get(block, "type") !== "image") continue;
+      const data = Reflect.get(block, "data");
+      const mimeType = Reflect.get(block, "mimeType");
+      if (typeof data !== "string" || typeof mimeType !== "string") continue;
+      blocks.push({ type: "image", data, mimeType });
+    }
+  }
+  return blocks;
+}
+
+function imageMarkerLines(content: unknown): string[] {
+  if (!Array.isArray(content)) return [];
+  const markers: string[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    if (Reflect.get(block, "type") !== "image") continue;
+    const mimeType = Reflect.get(block, "mimeType");
+    markers.push(typeof mimeType === "string" && mimeType ? `[image: ${mimeType}]` : "[image]");
+  }
+  return markers;
+}
+
 function safeJsonStringify(value: unknown): string {
   try {
     return JSON.stringify(value) ?? "undefined";
@@ -268,7 +299,9 @@ export function serializeConversation(messages: Message[]): string {
   for (const message of messages) {
     if (message.role === "user") {
       const content = textFromContent(message.content, "");
-      if (content) parts.push(`[User]: ${content}`);
+      const markers = imageMarkerLines(message.content);
+      const body = [content, ...markers].filter(Boolean).join("\n");
+      if (body) parts.push(`[User]: ${body}`);
       continue;
     }
     if (message.role === "assistant") {
@@ -297,7 +330,14 @@ export function serializeConversation(messages: Message[]): string {
     }
     if (message.role === "toolResult") {
       const content = textFromContent(message.content, "");
-      if (content) parts.push(`[Tool result]: ${truncateForSummary(content, 2_000)}`);
+      const markers = imageMarkerLines(message.content);
+      const body = [
+        content ? truncateForSummary(content, 2_000) : "",
+        ...markers,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      if (body) parts.push(`[Tool result]: ${body}`);
     }
   }
   return parts.join("\n\n");

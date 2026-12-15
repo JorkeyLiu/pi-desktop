@@ -27,6 +27,10 @@ import type {
 } from "@pi-desktop/shared";
 import type { ContextRebuildMode } from "@pi-desktop/shared";
 import { isRecord } from "./agent-messages.js";
+import {
+  hydrateAttachmentHistory,
+  type AttachmentHistoryContext,
+} from "./attachment-history.js";
 import type { CompactionEntry, Entry } from "./pi-runtime-types.js";
 import { buildSessionContext } from "./session-context.js";
 import {
@@ -132,17 +136,35 @@ export async function readCompactionSourceSnapshot(
 }
 
 /**
+ * Who a capture is read for, and therefore which attachment form it carries.
+ *
+ * Both consumers share this one capture pipeline and the one hydrate core;
+ * the policy only decides whether attachments are materialized into the
+ * canonical model view before restore. `"summary"` (automatic compaction)
+ * compresses the whole canonical view, so pasted bodies and image bytes are
+ * restored exactly as resume restores them. `"rebuild"` (manual rebuild and
+ * undo) keeps the compact traces a rebuild is defined to project.
+ */
+export type CompactionCaptureConsumer = "summary" | "rebuild";
+
+export type CompactionCaptureOptions = {
+  consumer?: CompactionCaptureConsumer;
+  attachmentContext?: AttachmentHistoryContext;
+};
+
+/**
  * Restore the provider entries of one durable snapshot.
  *
  * The base checkpoint named by the snapshot is spliced at its own boundary, so
  * the same line the live transcript would produce is produced here — from rows
  * the host has, not rows this runtime happens to hold.
  */
-export function captureFromSnapshot(
+export async function captureFromSnapshot(
   snapshot: CompactionSourceSnapshot,
   readers: TranscriptRowReaders,
   entryFor: (record: ContextCompactionRecord, seq: number) => CompactionEntry,
-): CompactionCaptureResult {
+  options?: CompactionCaptureOptions,
+): Promise<CompactionCaptureResult> {
   const source = snapshot.source;
   if (!source) {
     return {
@@ -152,7 +174,15 @@ export function captureFromSnapshot(
     };
   }
   const transcript = new SessionTranscript(readers);
-  transcript.restore(snapshot.messages);
+  // The summary consumer reads the canonical model view, so its rows are
+  // materialized through the same hydrate core resume uses; every other
+  // consumer restores the durable rows in their compact form. The snapshot
+  // recorded on the capture stays the durable read either way.
+  const rows =
+    options?.consumer === "summary"
+      ? await hydrateAttachmentHistory(snapshot.messages, options.attachmentContext ?? {})
+      : snapshot.messages;
+  transcript.restore(rows);
   const base = source.baseCheckpointId
     ? snapshot.compactions.find((record) => record.id === source.baseCheckpointId)
     : undefined;

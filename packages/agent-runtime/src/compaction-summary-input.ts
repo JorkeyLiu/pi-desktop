@@ -4,10 +4,15 @@ import {
 import type { RetryPolicy, Usage } from "@earendil-works/pi-ai";
 import { truncateMessageText } from "./agent-messages.js";
 import {
+  ESTIMATED_IMAGE_CHARS,
   ESTIMATED_TEXT_CHARS_PER_TOKEN,
   estimateTokens,
 } from "./pi-runtime-estimates.js";
-import { convertToLlm, serializeConversation } from "./pi-runtime-messages.js";
+import {
+  convertToLlm,
+  imageBlocksFromMessages,
+  serializeConversation,
+} from "./pi-runtime-messages.js";
 import type { CompactionPreparation } from "./pi-runtime-types.js";
 import { DEFAULT_MAX_TOKENS } from "./provider-binding.js";
 
@@ -84,8 +89,13 @@ export type CompactionSummaryInput = Pick<
  * the larger one is the one that has to fit.
  */
 export function estimateSummaryPromptTokens(input: CompactionSummaryInput): number {
+  const historyMessages = convertToLlm(input.messagesToSummarize);
+  // Image blocks ride the request alongside the serialized text (see
+  // requestSummary), so each one charges the estimator's per-image rate on
+  // top of the serialized characters.
   const historyChars =
-    serializeConversation(convertToLlm(input.messagesToSummarize)).length +
+    serializeConversation(historyMessages).length +
+    imageBlocksFromMessages(historyMessages).length * ESTIMATED_IMAGE_CHARS +
     (input.previousSummary?.length ?? 0);
   const turnPrefixChars =
     input.isSplitTurn && input.turnPrefixMessages.length > 0

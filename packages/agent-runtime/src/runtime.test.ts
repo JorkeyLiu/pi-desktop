@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { type Agent, type AgentMessage, type AgentTool, type AgentToolResult } from "@earendil-works/pi-agent-core";
 import {
@@ -15081,5 +15081,134 @@ describe("durable compaction source", () => {
       expect(ends[0].mark).not.toHaveProperty("throughCoord");
       expect((runtime as any).activeCompaction.id).toBe(checkpoint.id);
     } finally { await runtime.dispose(); }
+  });
+});
+
+describe("compaction capture attachment materialization by consumer", () => {
+  async function attachmentScenario() {
+    const root = await mkdtemp(join(tmpdir(), "test-compaction-capture-"));
+    const scratchDir = join(root, "scratch", "session-1");
+    const projectPath = join(root, "project");
+    const pastedRoot = join(scratchDir, "pasted", "text");
+    await mkdir(pastedRoot, { recursive: true });
+    await mkdir(projectPath, { recursive: true });
+    const pastedPath = join(pastedRoot, "pasted-text-abc.txt");
+    const imagePath = resolve(projectPath, "shot.png");
+    const filePath = resolve(projectPath, "notes.md");
+    await writeFile(pastedPath, "PASTE-BODY-XYZ");
+    await writeFile(imagePath, "fake-png-bytes");
+    await writeFile(filePath, "FILE-BODY-SECRET");
+    const history = [
+      { id: "row-a", role: "user", content: "older task context", createdAt: "2026-01-01T00:00:00Z", status: "complete" },
+      { id: "row-paste", role: "user", content: `summarize @${pastedPath} please`, createdAt: "2026-01-01T00:00:01Z", status: "complete" },
+      {
+        id: "row-file", role: "user", content: "", createdAt: "2026-01-01T00:00:02Z", status: "complete",
+        attachments: [{ name: "notes.md", ref: filePath, kind: "file", mimeType: "text/markdown", size: 16 }],
+      },
+      {
+        id: "row-image", role: "user", content: "look at this shot", createdAt: "2026-01-01T00:00:03Z", status: "complete",
+        attachments: [{ name: "shot.png", ref: imagePath, kind: "image", mimeType: "image/png", size: 14 }],
+      },
+      { id: "row-assistant", role: "assistant", content: "done", createdAt: "2026-01-01T00:00:04Z", status: "complete" },
+    ] as UiMessage[];
+    return { root, scratchDir, projectPath, pastedPath, imagePath, filePath, history };
+  }
+
+  function imageBlocks(value: unknown): Array<{ data?: string }> {
+    const found: Array<{ data?: string }> = [];
+    const visit = (node: unknown): void => {
+      if (Array.isArray(node)) { node.forEach(visit); return; }
+      if (!node || typeof node !== "object") return;
+      const record = node as { type?: unknown; data?: string };
+      if (record.type === "image") found.push(record);
+      Object.values(record).forEach(visit);
+    };
+    visit(value);
+    return found;
+  }
+
+  it("materializes paste text and images into the summary capture, files stay @path only", async () => {
+    const scenario = await attachmentScenario();
+    const runtime = createRuntime({
+      history: scenario.history,
+      scratchDir: scenario.scratchDir,
+      projectPath: scenario.projectPath,
+    });
+    try {
+      const summary = await (runtime as any).captureCompactionInput("summary");
+      expect(summary.ok).toBe(true);
+      const summaryJson = JSON.stringify(summary.capture.messages);
+      expect(summaryJson).toContain("PASTE-BODY-XYZ");
+      expect(summaryJson).not.toContain(`@${scenario.pastedPath}`);
+      expect(imageBlocks(summary.capture.messages).map((b) => b.data)).toEqual([
+        Buffer.from("fake-png-bytes").toString("base64"),
+      ]);
+      expect(summaryJson).toContain("notes.md");
+      expect(summaryJson).not.toContain("FILE-BODY-SECRET");
+
+      const rebuild = await (runtime as any).captureCompactionInput("rebuild");
+      expect(rebuild.ok).toBe(true);
+      const rebuildJson = JSON.stringify(rebuild.capture.messages);
+      expect(rebuildJson).toContain(`@${scenario.pastedPath}`);
+      expect(rebuildJson).not.toContain("PASTE-BODY-XYZ");
+      expect(imageBlocks(rebuild.capture.messages)).toHaveLength(0);
+
+      const budget = (runtime as any).contextBudget(summary.capture.messages);
+      const preparation = (runtime as any).prepareCompactionInput(
+        summary.capture.entries,
+        budget,
+        1_000_000,
+        "active_turn",
+      );
+      expect(preparation.ok).toBe(true);
+      expect(preparation.value).toBeDefined();
+      const summarizeJson = JSON.stringify(preparation.value.messagesToSummarize);
+      expect(summarizeJson).toContain("PASTE-BODY-XYZ");
+      expect(imageBlocks(preparation.value.messagesToSummarize)).toHaveLength(1);
+      // Retained tail under a generous budget keeps the latest user message
+      // in its live/resume form: text plus the image block.
+      expect(preparation.value.retainedTail).toHaveLength(1);
+      expect(JSON.stringify(preparation.value.retainedTail)).toContain("look at this shot");
+      expect(imageBlocks(preparation.value.retainedTail)).toHaveLength(1);
+
+      // A small retained budget (below the image-inclusive estimate, above
+      // the flattened text) truncates to text with the omission marker, and
+      // never leaves an empty user message behind (B-1).
+      const truncated = (runtime as any).prepareCompactionInput(
+        summary.capture.entries,
+        budget,
+        20,
+        "active_turn",
+      );
+      expect(truncated.ok).toBe(true);
+      expect(truncated.value.retainedTail).toHaveLength(1);
+      const tail = truncated.value.retainedTail[0];
+      expect(imageBlocks(tail)).toHaveLength(0);
+      const tailText = typeof tail.content === "string" ? tail.content : JSON.stringify(tail.content);
+      expect(tailText).toContain("[image content omitted from checkpoint]");
+      expect(tailText.trim().length).toBeGreaterThan(0);
+    } finally {
+      await runtime.dispose();
+      await rm(scenario.root, { recursive: true, force: true });
+    }
+  });
+
+  it("degrades to the compact capture without a scratch directory (remote mode)", async () => {
+    const scenario = await attachmentScenario();
+    const runtime = createRuntime({
+      history: scenario.history,
+      remoteWorkspace: { hostKey: "ssh", path: "/remote/project" },
+    });
+    try {
+      const captured = await (runtime as any).captureCompactionInput("summary");
+      expect(captured.ok).toBe(true);
+      const json = JSON.stringify(captured.capture.messages);
+      expect(json).toContain(`@${scenario.pastedPath}`);
+      expect(json).not.toContain("PASTE-BODY-XYZ");
+      expect(imageBlocks(captured.capture.messages)).toHaveLength(0);
+    } finally {
+      await runtime.dispose();
+      await rm(scenario.root, { recursive: true, force: true });
+    }
   });
 });

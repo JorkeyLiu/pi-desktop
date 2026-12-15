@@ -160,6 +160,7 @@ import {
   isCompactionSourceSnapshot,
   readCompactionSourceSnapshot,
   type CompactionCapture,
+  type CompactionCaptureConsumer,
   type CompactionCaptureResult,
 } from "./compaction-source.js";
 import { compact } from "./pi-runtime-compaction-summary.js";
@@ -7141,7 +7142,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     // compact form a busy queued rebuild reads — so both timings project the
     // same traces. Best effort: a host that cannot serve the durable read
     // falls back to the live window, exactly as before.
-    const captured = await this.captureCompactionInput();
+    const captured = await this.captureCompactionInput("rebuild");
     if (!captured.ok) return this.contextCheckpoints.request("rebuild", mode);
     const window = captured.capture.windowAfter(undefined, mode);
     const overlay = new Map<
@@ -7194,7 +7195,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * the projection already replaced.
    */
   private async applyPendingContextOperation(): Promise<boolean> {
-    const captured = await this.captureCompactionInput();
+    const captured = await this.captureCompactionInput("rebuild");
     if (!captured.ok) {
       // The lifecycle reports the boundary it could not find with its own
       // wording; handing it an unresolvable view keeps that message and refuses
@@ -7262,7 +7263,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * installs a checkpoint from a later read than the one its summary was
    * generated from.
    */
-  private async captureCompactionInput(): Promise<CompactionCaptureResult> {
+  private async captureCompactionInput(
+    consumer: CompactionCaptureConsumer = "rebuild",
+  ): Promise<CompactionCaptureResult> {
     let reply: unknown;
     try {
       reply = await readCompactionSourceSnapshot(this.host, this.sessionId);
@@ -7290,8 +7293,18 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         recoverable: false,
       };
     }
-    return captureFromSnapshot(reply, this.transcriptReaders(), (record, seq) =>
-      this.compactionEntryFor(record, seq),
+    return captureFromSnapshot(
+      reply,
+      this.transcriptReaders(),
+      (record, seq) => this.compactionEntryFor(record, seq),
+      {
+        consumer,
+        attachmentContext: {
+          scratchDir: this.scratchDir,
+          projectPath: this.remoteWorkspace ? undefined : this.projectPath,
+          attachmentsDir: this.attachmentsDir,
+        },
+      },
     );
   }
 
@@ -8169,7 +8182,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     retentionMode: CompactionRetentionMode,
   ): Promise<CheckpointBuild> {
     this.compactionDiagnosticBudget = undefined;
-    const captured = await this.captureCompactionInput();
+    const captured = await this.captureCompactionInput("summary");
     if (!captured.ok) {
       return {
         ok: false,

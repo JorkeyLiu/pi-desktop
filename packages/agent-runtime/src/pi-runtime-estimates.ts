@@ -11,6 +11,9 @@ import type { Api, Message, Model } from "@earendil-works/pi-ai";
 /** Keep character caps aligned with pi-ai 1.1.0's text-token estimator. */
 export const ESTIMATED_TEXT_CHARS_PER_TOKEN = 3.5;
 
+/** Per-image character charge pi-ai's estimator applies to an image block. */
+export const ESTIMATED_IMAGE_CHARS = 4_800;
+
 export type ContextUsageEstimate = {
   tokens: number;
   usageTokens: number;
@@ -28,7 +31,7 @@ function textAndImageChars(content: unknown): number {
       const text = Reflect.get(block, "text");
       if (typeof text === "string") chars += text.length;
     } else if (Reflect.get(block, "type") === "image") {
-      chars += 4_800;
+      chars += ESTIMATED_IMAGE_CHARS;
     }
   }
   return chars;
