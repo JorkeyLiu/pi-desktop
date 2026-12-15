@@ -267,7 +267,9 @@ test("sidebar row menus omit project reassignment and switching actions", () => 
   assert.doesNotMatch(sidebarSource, /data-action="move-session-to-project"/);
   assert.doesNotMatch(sidebarSource, /t\("nav\.moveToProject"/);
   assert.doesNotMatch(sidebarSource, /t\("project\.switch"/);
-  assert.match(
+  // The project title/gutter only toggle collapse; they never activate the
+  // clicked project (the current project follows the open session).
+  assert.doesNotMatch(
     sidebarSource,
     /if \(!entry\.active && !\(await selectProject\(entry\.path\)\)\) return;/,
   );

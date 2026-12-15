@@ -13,6 +13,7 @@ import { useOpenPreviewTarget } from "../hooks/use-preview-target";
 import { useChatFileMenu } from "../hooks/use-chat-file-menu";
 import { ContextMenu } from "./ContextMenu";
 import { useAppStore } from "../stores/app-store";
+import { resolveCurrentProjectPath } from "../lib/session-panes";
 import { AskToolRichText } from "./AskToolRichText";
 import { BlockHead, MoreNote } from "./tool/BlockHead";
 import { SCROLL_OWNER_CHAINED } from "../lib/transcript-scroll";
@@ -233,7 +234,7 @@ function AskToolResult({
 /** A workspace path list (Glob results, plugin string arrays). */
 function FileList({ paths }: { paths: string[] }) {
   const { t } = useTranslation();
-  const root = useAppStore((s) => s.workspace?.path);
+  const root = useAppStore((s) => resolveCurrentProjectPath(s));
   const openTarget = useOpenPreviewTarget();
   const { fileMenu, openFileMenu, closeFileMenu } = useChatFileMenu();
   return (
@@ -268,7 +269,7 @@ function FileList({ paths }: { paths: string[] }) {
 /** Grep hits grouped by file: the path opens, each line keeps its number. */
 function MatchList({ block }: { block: Extract<ToolBlock, { kind: "matches" }> }) {
   const { t } = useTranslation();
-  const root = useAppStore((s) => s.workspace?.path);
+  const root = useAppStore((s) => resolveCurrentProjectPath(s));
   const openTarget = useOpenPreviewTarget();
   const { fileMenu, openFileMenu, closeFileMenu } = useChatFileMenu();
   return (

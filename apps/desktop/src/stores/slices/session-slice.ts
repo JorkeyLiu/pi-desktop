@@ -17,6 +17,8 @@ import {
 } from "../../lib/session-model";
 import {
   retainSessionPane,
+  resolveCurrentProjectPath,
+  resolveFocusedSessionId,
 } from "../../lib/session-panes";
 import {
   projectPathsForNewSessions,
@@ -512,29 +514,44 @@ export function createSessionSlice({
           alignBranch = "remote";
           return runtime.navigationIntentIsCurrent(intent);
         }
-        const projectPath = session?.projectPath;
-        if (projectPath) {
-          if (
-            !sessionMatchesProject(
-              { projectPath: get().activeProjectPath },
-              projectPath,
-            )
-          ) {
-            alignBranch = "mismatch";
-            // Opening a conversation aligns the project without moving it in
-            // the sidebar: activation always keeps the retained-tab order.
-            const workspace = await get().activateProject(projectPath, {
-              navigationIntent: intent,
-            });
-            if (!runtime.navigationIntentIsCurrent(intent)) return false;
-            if (!workspace) throw new Error(i18n.t("errors.workspaceActivationFailed"));
-          } else {
-            alignBranch = "match";
+        // Alignment only re-syncs the stored workspace/host context to the
+        // session being opened. Project focus is derived from the open
+        // session itself, so an alignment failure (host unavailable, null
+        // workspace) must never roll back the preview already committed or
+        // break the selection: it settles as a no-op and opening proceeds.
+        try {
+          const projectPath = session?.projectPath;
+          if (projectPath) {
+            if (
+              !sessionMatchesProject(
+                { projectPath: get().activeProjectPath },
+                projectPath,
+              )
+            ) {
+              alignBranch = "mismatch";
+              // Opening a conversation aligns the project without moving it in
+              // the sidebar: activation always keeps the retained-tab order.
+              const workspace = await get().activateProject(projectPath, {
+                navigationIntent: intent,
+              });
+              if (!workspace) alignBranch = "mismatch-failed";
+            } else {
+              alignBranch = "match";
+            }
+          } else if (get().workspace) {
+            alignBranch = "none";
+            await get().clearProject({ navigationIntent: intent });
           }
-        } else if (get().workspace) {
-          alignBranch = "none";
-          await get().clearProject({ navigationIntent: intent });
-          if (!runtime.navigationIntentIsCurrent(intent)) return false;
+        } catch (error) {
+          alignBranch = session?.projectPath ? "mismatch-failed" : "none-failed";
+          // Alignment is host-sync only (focus derives from the session), so
+          // the failure is logged for diagnosis and never rolls back the
+          // selection already committed above.
+          console.error(
+            "[session-open] workspace alignment failed; selection kept",
+            { sessionId: session?.id, projectPath: session?.projectPath, branch: alignBranch },
+            error,
+          );
         }
         return runtime.navigationIntentIsCurrent(intent);
       };
@@ -769,19 +786,31 @@ export function createSessionSlice({
     },
 
     newSession: async (options) => {
-      const activeSession = get().sessions.find((session) => session.id === get().activeSessionId);
+      // The no-arg default follows the session on screen (focused pane,
+      // then active), exactly like the sidebar current project: an open
+      // session's project is the creation target even while the stored
+      // workspace still names another project, and a temporary/remote
+      // session on screen names no local project. Only with no session
+      // open does the stored workspace remain the creation fallback.
+      const focusedSessionId = resolveFocusedSessionId(get());
+      const activeSession =
+        get().sessions.find((session) => session.id === focusedSessionId) ??
+        get().sessions.find((session) => session.id === get().activeSessionId);
       const remoteProject = options?.remoteProject ?? (
         options && "projectPath" in options ? undefined
           : remoteProjectForSession(activeSession)
       );
       if (remoteProject) return openRemoteProjectSession({ get, set, runtime }, remoteProject);
-      if (!(options && "projectPath" in options) && isRemoteSession(activeSession ?? (
-        get().activeSessionId?.startsWith("remote:") ? { id: get().activeSessionId! } : undefined
-      ))) throw new Error(i18n.t("remote:REMOTE_PROJECT_REQUIRED"));
+      const remoteProbe = activeSession ?? (
+        (focusedSessionId ?? get().activeSessionId)?.startsWith("remote:")
+          ? { id: (focusedSessionId ?? get().activeSessionId)! }
+          : undefined
+      );
+      if (!(options && "projectPath" in options) && isRemoteSession(remoteProbe)) throw new Error(i18n.t("remote:REMOTE_PROJECT_REQUIRED"));
       const requestedProjectPath =
         options && "projectPath" in options
           ? options.projectPath ?? null
-          : get().workspace?.path ?? null;
+          : resolveCurrentProjectPath(get());
       const isolated = options?.isolated === true;
       const scopeKey = `${runtime.newSessionScopeKey(requestedProjectPath)}${isolated ? "\u0000isolated" : ""}`;
       const pending = runtime.pendingNewSessionRequests.get(scopeKey);

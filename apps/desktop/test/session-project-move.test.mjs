@@ -108,7 +108,7 @@ test("sidebar sessions drag onto project groups without a menu fallback", () => 
   );
 });
 
-test("dropping a folder on the projects list adds or switches that project", () => {
+test("dropping a folder on the projects list adds that project without moving focus", () => {
   assert.match(sidebar, /onDragOver=\{onProjectsAreaDragOver\}/);
   assert.match(sidebar, /onDrop=\{onProjectsAreaDrop\}/);
   const dropBlock = sidebar.match(
@@ -116,7 +116,7 @@ test("dropping a folder on the projects list adds or switches that project", () 
   )?.[0] ?? "";
   assert.match(dropBlock, /composerDropItems\(event\.dataTransfer, api\.getDroppedFilePath\)/);
   assert.match(dropBlock, /item\.isDirectory/);
-  assert.match(dropBlock, /await activateProject\(directory\.path!\)/);
+  assert.match(dropBlock, /await activateProject\(directory\.path!, \{\s*preserveOpenSession: true,\s*\}\)/);
   assert.match(dropBlock, /nav\.dropFolderToAddProject/);
   assert.match(sessionsCss, /\.project-group\.is-drop-target\s*\{[\s\S]*?outline:/);
   assert.match(sessionsCss, /\.thread-item\.is-dragging\s*\{[\s\S]*?opacity: 0\.5/);
@@ -134,7 +134,7 @@ test("a composer folder drop asks for an explicit project decision", () => {
   assert.doesNotMatch(dropBlock, /attachDroppedItems\(items\)/);
   assert.match(composer, /data-action="open-dropped-folder-project"/);
   assert.match(composer, /data-action="reference-dropped-folder"/);
-  assert.match(composer, /activateProject\(directory\.path\)/);
+  assert.match(composer, /activateProject\(directory\.path, \{\s*preserveOpenSession: true,\s*\}\)/);
   assert.match(composer, /void attachDroppedItems\(directories\)/);
   assert.match(composerCss, /\.composer-directory-drop\s*\{/);
 });

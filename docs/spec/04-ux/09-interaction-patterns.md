@@ -1806,8 +1806,17 @@ Project drag/drop follows these patterns:
   tooltip/accessible-description only and never forces horizontal scroll.
 - Right-clicking a project row or opening its overflow menu exposes **Open
   folder** as a project action, along with the project management actions. It
-  does not expose project activation; click the directory row to activate it.
-  Conversation overflow no longer carries the folder action.
+  does not expose project activation; clicking the directory row only
+  collapses/expands it. Project focus follows the session on screen: only
+  opening, creating, or selecting a session moves it. UI-only actions
+  (directory-row collapse, ProjectsPage Open/row-open, folder drops,
+  clone/create groups, plugin creation, host syncs without a session
+  selection) must not move project focus and must not evict or clear the
+  open session. Flows that create or open a session immediately after such
+  an action (for example the home switcher's clone/pick-folder-then-create
+  and ProjectsPage start-task) move focus by that creation, per the norm
+  above — the group action alone never does. Conversation overflow no
+  longer carries the folder action.
 - Choosing **Open folder** opens the project directory in the system file
   manager without changing the active session transcript.
 

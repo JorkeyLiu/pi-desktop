@@ -1,4 +1,6 @@
-import type { UiMessage } from "@pi-desktop/shared";
+import type { SessionSummary, UiMessage } from "@pi-desktop/shared";
+import { isRemoteSession } from "./remote-session-safety.ts";
+import { normalizeProjectPath } from "./sidebar-session-groups.ts";
 
 /**
  * How many session panes stay mounted at once (ADR 0137): the visible one plus
@@ -8,6 +10,54 @@ import type { UiMessage } from "@pi-desktop/shared";
  * growing into every session the user has ever opened.
  */
 export const RETAINED_SESSION_PANE_LIMIT = 3;
+
+/**
+ * The session on screen: the head of the retained pane order first, then the
+ * active session. The retained head differs from `activeSessionId` only
+ * during a cold switch, where the destination has no pane yet and the old
+ * pane is still the one painted. This is the one focused-session selector;
+ * the sidebar current-project marker, the chat surface's visible pane, and
+ * every session-derived project target read it instead of re-deriving
+ * `retainedSessionIds[0]` locally.
+ */
+export function resolveFocusedSessionId(state: {
+  retainedSessionIds?: readonly string[] | null;
+  activeSessionId?: string | null;
+}): string | undefined {
+  return state.retainedSessionIds?.[0] ?? state.activeSessionId ?? undefined;
+}
+
+/** Structural store slice both current-project selectors read. */
+export type CurrentProjectState = {
+  sessions: readonly Pick<SessionSummary, "id" | "projectPath" | "source">[];
+  activeSessionId?: string | null;
+  retainedSessionIds?: readonly string[] | null;
+  activeProjectPath?: string | null;
+  workspace?: { path?: string | null } | null;
+};
+
+/**
+ * The current project (focus) is the project of the session on screen: the
+ * focused pane first, then `activeSessionId`. An unknown focused id falls
+ * through to the active session; a known temporary or remote session on
+ * screen belongs to no local project, so the result is `null` and the stored
+ * workspace must not be consulted. Only when no known session is on screen
+ * does the stored workspace (`activeProjectPath ?? workspace.path`) name the
+ * current project, so home/no-session creation keeps its fallback target.
+ * The stored workspace is a creation fallback and host-sync cache, never
+ * focus itself: divergent stored state (alignment pending/failed) cannot
+ * make this disagree with the session on screen.
+ */
+export function resolveCurrentProjectPath(state: CurrentProjectState): string | null {
+  for (const sessionId of [resolveFocusedSessionId(state), state.activeSessionId]) {
+    if (!sessionId) continue;
+    const session = state.sessions.find((candidate) => candidate.id === sessionId);
+    if (!session) continue;
+    if (isRemoteSession(session)) return null;
+    return normalizeProjectPath(session.projectPath);
+  }
+  return normalizeProjectPath(state.activeProjectPath ?? state.workspace?.path);
+}
 
 export type RetainedPanes = {
   /** Most recently visible first; the head is the pane on screen. */

@@ -1,4 +1,6 @@
 import { isRemoteSession } from "../lib/remote-session-safety";
+import { resolveCurrentProjectPath } from "../lib/session-panes";
+import { normalizeProjectPath } from "../lib/sidebar-session-groups";
 import {
   KEYBOARD_SHORTCUTS,
   keybindingDisplayParts,
@@ -46,6 +48,9 @@ export function ConversationTopbar({
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const sessions = useAppStore((s) => s.sessions);
   const workspace = useAppStore((s) => s.workspace);
+  const currentProjectPath = useAppStore((s) =>
+    resolveCurrentProjectPath(s),
+  );
   const keybindings = useAppStore((s) => s.settings?.keybindings);
   const setPage = useAppStore((s) => s.setPage);
   const platform = (
@@ -104,9 +109,20 @@ export function ConversationTopbar({
   const fullTaskTitle = isDefaultSessionTitle(activeSession?.title)
     ? t("chat.untitledTask")
     : activeSession?.title || t("chat.untitledTask");
+  // The label names project focus (the open session's project), so it
+  // cannot disagree with the sidebar dot under divergent stored state.
+  // The stored workspace's display name applies only when it is the
+  // project focus actually resolved.
   const project = isRemoteSession(activeSession)
     ? activeSession?.remoteWorkspaceLabel
-    : projectName(workspace?.path, workspace?.name);
+    : projectName(
+        currentProjectPath,
+        workspace &&
+          currentProjectPath &&
+          normalizeProjectPath(workspace.path) === currentProjectPath
+          ? workspace.name
+          : undefined,
+      );
 
   return (
     <div

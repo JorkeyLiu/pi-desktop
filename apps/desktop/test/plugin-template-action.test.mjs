@@ -115,7 +115,7 @@ test("the scaffolded folder is opened as the project", () => {
   assert.match(create, /await activateTemplateProject\(created\)/);
   assert.match(pageSrc, /const activateProject = useAppStore\(\(s\) => s\.activateProject\)/);
   assert.match(pageSrc, /const activateTemplateProject = async \(created: \{ dir\?: string \}\)/);
-  assert.match(pageSrc, /created\.dir \? await activateProject\(created\.dir\) : null/);
+  assert.match(pageSrc, /created\.dir\s*\? await activateProject\(created\.dir, \{ preserveOpenSession: true \}\)\s*: null/);
   // A folder that refuses to open must not erase the created result.
   assert.match(pageSrc, /return e;/);
   // The toast is emitted by the shared finisher, and it tells the truth about

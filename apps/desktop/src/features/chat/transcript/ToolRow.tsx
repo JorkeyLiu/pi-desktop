@@ -69,6 +69,7 @@ import {
 } from "../../../lib/subagent-topology";
 import { useSubagentTaskAgents, useSubagentTaskTitles } from "../../../lib/subagent-title-provider";
 import { useAppStore } from "../../../stores/app-store";
+import { resolveCurrentProjectPath } from "../../../lib/session-panes";
 import { Markdown } from "../../../components/Markdown";
 import {
   ReviewChangeBody,
@@ -238,7 +239,9 @@ function HostToolRow({
   // who needs the directory hears it without it taking the hint's line.
   const pathId = useId();
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
-  const root = useAppStore((s) => localToolsAllowed ? s.workspace?.path : undefined);
+  const root = useAppStore((s) =>
+    localToolsAllowed ? (resolveCurrentProjectPath(s) ?? undefined) : undefined,
+  );
   // The tasks this row reports on are named by the conversation, not by this
   // row's own part: a delegation's description lives on the `Task` call that
   // started it, which may sit in a different activity part.

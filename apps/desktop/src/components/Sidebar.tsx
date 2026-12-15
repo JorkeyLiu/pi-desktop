@@ -35,6 +35,7 @@ import {
   sessionArchived,
   sessionPinned,
 } from "../lib/sidebar-session-groups";
+import { resolveCurrentProjectPath } from "../lib/session-panes";
 import {
   getVisibleProjectSessions,
   updateProjectSessionExpansion,
@@ -212,7 +213,6 @@ export function Sidebar({
   const workspace = useAppStore((s) => s.workspace);
   const openProjects = useAppStore((s) => s.openProjects);
   const openProjectPathsState = useAppStore((s) => s.openProjectPaths);
-  const activeProjectPathState = useAppStore((s) => s.activeProjectPath);
   const projectMeta = useAppStore((s) => s.projectMeta);
   const projectCollapsed = useAppStore((s) => s.projectCollapsed);
   const sessionMeta = useAppStore((s) => s.sessionMeta);
@@ -230,7 +230,6 @@ export function Sidebar({
   const forkSessionAction = useAppStore((s) => s.forkSession);
   const openProject = useAppStore((s) => s.openProject);
   const refreshProject = useAppStore((s) => s.refreshProject);
-  const clearProject = useAppStore((s) => s.clearProject);
   const activateProject = useAppStore((s) => s.activateProject);
   const renameProject = useAppStore((s) => s.renameProject);
   const toggleSessionPinned = useAppStore((s) => s.toggleSessionPinned);
@@ -474,7 +473,15 @@ export function Sidebar({
   // activity. Only the mode name is normalized.
   const effectiveSessionSort = resolveSessionSort(sessionSort);
   const displayProjectSort: ProjectSort = projectSort;
-  const activeProjectPath = normalizeProjectPath(activeProjectPathState ?? workspace?.path);
+  // Project focus (active dot, data-current-workspace, and sibling
+  // markers fed by `entry.active`) is the shared derived selector: the
+  // session on screen's project, with the stored workspace only as the
+  // no-session fallback. It is a primitive string subscription, so the
+  // sidebar re-renders only when focus itself moves. Expanding/collapsing
+  // a project never feeds this.
+  const currentProjectPath = useAppStore((s) =>
+    resolveCurrentProjectPath(s),
+  );
   const selectedSessionId = selectingSessionId ?? activeSessionId;
   const openProjectPaths = useMemo(
     () =>
@@ -735,7 +742,7 @@ export function Sidebar({
         name: projectName(rawPath, meta.name ?? name),
         sessions: [],
         open,
-        active: normalized === activeProjectPath,
+        active: normalized === currentProjectPath,
         meta,
         branch,
       });
@@ -769,7 +776,7 @@ export function Sidebar({
     openProjectPaths,
     openProjects,
     workspace,
-    activeProjectPath,
+    currentProjectPath,
     projectMeta,
     showArchived,
     displayProjectSort,
@@ -1112,18 +1119,6 @@ export function Sidebar({
       document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
     });
   }, []);
-
-  const selectProject = async (path: string): Promise<boolean> => {
-    const normalized = normalizeProjectPath(path);
-    if (!normalized) return false;
-    if (normalized === activeProjectPath) return true;
-    try {
-      return Boolean(await activateProject(path));
-    } catch (error) {
-      reportError(error);
-      return false;
-    }
-  };
 
   const selectProjectSession = async (session: SessionSummary): Promise<boolean> => {
     try {
@@ -1480,34 +1475,18 @@ export function Sidebar({
     closeMenus();
   };
 
-  const archiveProject = async (entry: ProjectEntry) => {
-    const archived = Boolean(entry.meta.archived);
-    const wasActive = entry.active;
-    const next = !archived
-      ? projectEntries.find(
-          (candidate) =>
-            candidate.key !== entry.key && !candidate.meta.archived,
-        )
-      : undefined;
-    try {
-      closeMenus();
-      if (archived) {
-        restoreProject(entry.path);
-        return;
-      }
-      // Move the visible context before hiding the active project. This
-      // prevents an archived, invisible project from remaining active.
-      if (wasActive) {
-        if (next) {
-          if (!(await selectProject(next.path))) return;
-        } else {
-          await clearProject();
-        }
-      }
-      archiveProjectAction(entry.path);
-    } catch (error) {
-      reportError(error);
+  const archiveProject = (entry: ProjectEntry) => {
+    // Archiving is presentation state plus, when the archived project owns
+    // the session on screen, natural focus fallthrough inside the store:
+    // that session leaves the open panes and focus falls to the next
+    // still-open session or none. No next project is activated as focus
+    // and no blank session is manufactured.
+    closeMenus();
+    if (entry.meta.archived) {
+      restoreProject(entry.path);
+      return;
     }
+    archiveProjectAction(entry.path);
   };
 
   const createSession = async (options?: { projectPath?: string | null }) => {
@@ -1701,7 +1680,8 @@ export function Sidebar({
     void moveSessionToProject(dragged.id, entry.path, entry.name);
   };
 
-  // Native folder drops on the projects list add or switch to that project.
+  // Native folder drops on the projects list add that project as a tab
+  // without moving project focus away from the open session.
   const onProjectsAreaDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
     if (!hasComposerFileDrag(event.dataTransfer)) return;
     event.preventDefault();
@@ -1732,7 +1712,11 @@ export function Sidebar({
     }
     for (const directory of directories) {
       try {
-        await activateProject(directory.path!);
+        // A folder drop adds the project group and moves UI focus only:
+        // it must not evict the open session or move project focus.
+        await activateProject(directory.path!, {
+          preserveOpenSession: true,
+        });
       } catch (error) {
         reportError(error);
       }
@@ -1960,10 +1944,9 @@ export function Sidebar({
             // control still activates and toggles the group.
             const target = event.target as HTMLElement | null;
             if (target?.closest("button, [data-action]")) return;
-            void (async () => {
-              if (!entry.active && !(await selectProject(entry.path))) return;
-              setCollapsed(entry.path, !collapsedProject);
-            })();
+            // Collapsing is navigation only: it must never switch the
+            // current project or the session on screen.
+            setCollapsed(entry.path, !collapsedProject);
           }}
           onContextMenu={(event) => {
             if (projectReorderRef.current) {
@@ -2004,10 +1987,9 @@ export function Sidebar({
                 suppressProjectTitleClickRef.current = false;
                 return;
               }
-              void (async () => {
-                if (!entry.active && !(await selectProject(entry.path))) return;
-                setCollapsed(entry.path, !collapsedProject);
-              })();
+              // Collapsing is navigation only: it must never switch the
+              // current project or the session on screen.
+              setCollapsed(entry.path, !collapsedProject);
             }}
           >
             <IconChevronDown

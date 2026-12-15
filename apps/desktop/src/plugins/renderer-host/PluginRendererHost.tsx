@@ -9,6 +9,7 @@
 import { useEffect, useLayoutEffect } from "react";
 import { sessionAwaitsDecision, useHostSafetySurfaceMounted } from "../../lib/host-safety-layer";
 import { useAppStore } from "../../stores/app-store";
+import { resolveCurrentProjectPath } from "../../lib/session-panes";
 import { pluginLayers } from "../renderer-layers/layer-stack";
 import { installRendererImportMap } from "./import-map";
 import { rendererLoadSpecs, rendererModules } from "./loader";
@@ -16,7 +17,7 @@ import "../renderer-slots/slot-shell.css";
 
 export function PluginRendererHost(): null {
   const plugins = useAppStore((state) => state.plugins);
-  const projectPath = useAppStore((state) => state.workspace?.path ?? null);
+  const projectPath = useAppStore((state) => resolveCurrentProjectPath(state));
   const awaitsDecision = useAppStore(sessionAwaitsDecision);
   const safetySurfaceMounted = useHostSafetySurfaceMounted();
   const suspended = awaitsDecision || safetySurfaceMounted;

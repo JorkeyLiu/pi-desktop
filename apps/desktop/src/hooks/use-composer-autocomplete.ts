@@ -21,6 +21,7 @@ import {
   readComposerCommandsCache,
 } from "../lib/composer-command-source";
 import { useAppStore } from "../stores/app-store";
+import { resolveCurrentProjectPath } from "../lib/session-panes";
 
 /**
  * Composer autocomplete state machine (D123–D125): trigger detection over
@@ -136,7 +137,7 @@ export type ComposerCommandResolution =
 export async function resolveComposerCommand(
   name: string,
 ): Promise<ComposerCommandResolution> {
-  const key = useAppStore.getState().workspace?.path ?? "";
+  const key = resolveCurrentProjectPath(useAppStore.getState()) ?? "";
   let commands = readComposerCommandsCache(key);
   if (!commands) {
     try {
@@ -166,7 +167,7 @@ export function useComposerAutocomplete({
   enabled: boolean;
 }) {
   const sessionId = useAppStore((s) => s.activeSessionId);
-  const workspaceKey = useAppStore((s) => s.workspace?.path ?? "");
+  const workspaceKey = useAppStore((s) => resolveCurrentProjectPath(s) ?? "");
   const hasWorkspace = workspaceKey !== "";
   const ready = useAppStore((s) => s.ready);
   const [commands, setCommands] = useState<ComposerCommand[] | null>(null);

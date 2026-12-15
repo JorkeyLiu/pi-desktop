@@ -67,6 +67,7 @@ import {
   remarkLatexBracketDisplay,
 } from "../lib/latex-math";
 import { useAppStore } from "../stores/app-store";
+import { resolveCurrentProjectPath } from "../lib/session-panes";
 import { useReferencedImageDataUrl } from "../lib/use-referenced-image-data-url";
 import { absoluteImagePath, remarkLocalImagePaths } from "../lib/markdown-image-paths";
 import { remarkNormalizeWrappedMarkdownLinkDestinations } from "../lib/markdown-link-destinations";
@@ -525,7 +526,9 @@ function InlineCode({
   ...rest
 }: ComponentProps<"code"> & { node?: unknown }) {
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
-  const root = useAppStore((s) => localToolsAllowed ? s.workspace?.path : undefined);
+  const root = useAppStore((s) =>
+    localToolsAllowed ? (resolveCurrentProjectPath(s) ?? undefined) : undefined,
+  );
   const baseDir = useContext(MarkdownBaseDirContext);
   const openFileRef = useOpenChatFileRef();
   const openFileMenu = useContext(MarkdownFileMenuContext);
@@ -584,7 +587,9 @@ function Anchor({
 }: ComponentProps<"a"> & { node?: unknown }) {
   const { t } = useTranslation();
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
-  const root = useAppStore((s) => localToolsAllowed ? s.workspace?.path : undefined);
+  const root = useAppStore((s) =>
+    localToolsAllowed ? (resolveCurrentProjectPath(s) ?? undefined) : undefined,
+  );
   const baseDir = useContext(MarkdownBaseDirContext);
   const openFileRef = useOpenChatFileRef();
   const openFileMenu = useContext(MarkdownFileMenuContext);
@@ -713,7 +718,9 @@ function MarkdownImage({
   ...rest
 }: ComponentProps<"img"> & SourcePositionProps & { node?: unknown }) {
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
-  const root = useAppStore((s) => localToolsAllowed ? s.workspace?.path : undefined);
+  const root = useAppStore((s) =>
+    localToolsAllowed ? (resolveCurrentProjectPath(s) ?? undefined) : undefined,
+  );
   const baseDir = useContext(MarkdownBaseDirContext);
   const openFileRef = useOpenChatFileRef();
   const openFileMenu = useContext(MarkdownFileMenuContext);
@@ -974,7 +981,7 @@ export const Markdown = memo(function Markdown({
   /** Workspace-relative directory of the source file, for `./` / `../` links. */
   baseDir?: string;
 }) {
-  const workspaceRoot = useAppStore((s) => s.workspace?.path);
+  const workspaceRoot = useAppStore((s) => resolveCurrentProjectPath(s));
 
   /*
     One menu for every file reference in this tree. Its blocks are memoized and

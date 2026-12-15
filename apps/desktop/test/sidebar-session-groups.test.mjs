@@ -8,6 +8,9 @@ import {
   projectPathsForNewSessions,
   sessionMatchesProject,
 } from "../src/lib/sidebar-session-groups.ts";
+import {
+  resolveCurrentProjectPath,
+} from "../src/lib/session-panes.ts";
 
 function session(overrides) {
   return {
@@ -60,6 +63,82 @@ test("strips Windows extended-length path prefix", () => {
   assert.equal(normalizeProjectPath("\\\\?\\C:\\"), "C:/");
   // Non-drive UNC paths are left intact (stripped of leading slashes by the normalize logic)
   assert.equal(normalizeProjectPath("//?/UNC/server/share"), "//?/UNC/server/share");
+});
+
+test("current project follows the open session, across a cross-project switch", () => {
+  const sessions = [
+    session({ id: "in-a", projectPath: "/work/a" }),
+    session({ id: "in-b", projectPath: "C:\\work\\b\\" }),
+  ];
+  // Session in B is open even though the stored workspace still names A:
+  // B is current, so the dot moves to B when its session is opened.
+  assert.equal(
+    resolveCurrentProjectPath({
+      sessions,
+      activeSessionId: "in-b",
+      activeProjectPath: "/work/a",
+    }),
+    "C:/work/b",
+  );
+  // Switching back to the A session moves the current project back to A;
+  // a later collapse click on B cannot move it (it never calls activation).
+  assert.equal(
+    resolveCurrentProjectPath({
+      sessions,
+      activeSessionId: "in-a",
+      activeProjectPath: "/work/b",
+    }),
+    "/work/a",
+  );
+});
+
+test("the visible pane decides during a cold switch, before activeSessionId catches up", () => {
+  const sessions = [
+    session({ id: "in-a", projectPath: "/work/a" }),
+    session({ id: "in-b", projectPath: "/work/b" }),
+  ];
+  assert.equal(
+    resolveCurrentProjectPath({
+      sessions,
+      activeSessionId: "in-b",
+      retainedSessionIds: ["in-a"],
+      activeProjectPath: "/work/b",
+    }),
+    "/work/a",
+  );
+});
+
+test("a temporary or remote open session belongs to no local project", () => {
+  const sessions = [
+    session({ id: "temporary" }),
+    session({ id: "remote:1", projectPath: "/work/a", source: "remote" }),
+  ];
+  assert.equal(
+    resolveCurrentProjectPath({ sessions, activeSessionId: "temporary", activeProjectPath: "/work/a" }),
+    null,
+  );
+  assert.equal(
+    resolveCurrentProjectPath({ sessions, activeSessionId: "remote:1", activeProjectPath: "/work/a" }),
+    null,
+  );
+});
+
+test("with no session open, the stored workspace remains the fallback current project", () => {
+  const sessions = [session({ id: "in-a", projectPath: "/work/a" })];
+  assert.equal(
+    resolveCurrentProjectPath({ sessions, activeProjectPath: "/work/a/" }),
+    "/work/a",
+  );
+  // An unknown/stale session id is no session on screen, so fallback applies.
+  assert.equal(
+    resolveCurrentProjectPath({
+      sessions,
+      activeSessionId: "deleted",
+      activeProjectPath: "/work/a",
+    }),
+    "/work/a",
+  );
+  assert.equal(resolveCurrentProjectPath({ sessions }), null);
 });
 
 test("treats blank project paths as temporary", () => {

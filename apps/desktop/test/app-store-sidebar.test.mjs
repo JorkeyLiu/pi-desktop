@@ -121,6 +121,16 @@ test("project title toggles its conversation group without forcing it open", () 
   assert.match(projectTitleBlock, /setCollapsed\(entry\.path, !collapsedProject\)/);
   assert.doesNotMatch(projectTitleBlock, /setCollapsed\(entry\.path, false\)/);
   assert.doesNotMatch(sidebarSource, /className="project-collapse-toggle"/);
+  // Regression: toggling a project is navigation only. The title and the
+  // header gutter must not activate the project, so clicking an inactive
+  // project cannot steal the session (or the send target) from the open one.
+  assert.doesNotMatch(projectTitleBlock, /selectProject|activateProject/);
+  const gutterBlock = sidebarSource.match(
+    /className="sidebar-session-group-header"[\s\S]*?onContextMenu=/,
+  )?.[0] ?? "";
+  assert.match(gutterBlock, /setCollapsed\(entry\.path, !collapsedProject\)/);
+  assert.doesNotMatch(gutterBlock, /selectProject|activateProject/);
+  assert.doesNotMatch(sidebarSource, /!entry\.active && !\(await selectProject\(entry\.path\)\)/);
 });
 
 test("collapsing a project resets its expanded session history", () => {

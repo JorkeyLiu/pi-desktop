@@ -33,6 +33,7 @@ import {
 } from "../../lib/work-panel-resize";
 import { browserPluginTabForReveal } from "../../lib/work-panel-tabs";
 import { useAppStore } from "../../stores/app-store";
+import { resolveCurrentProjectPath } from "../../lib/session-panes";
 import { dispatchShortcut } from "./shortcut-dispatch";
 import { useSidebarTransition } from "./useSidebarTransition";
 import { useStartupWatchdog } from "./useStartupWatchdog";
@@ -60,7 +61,7 @@ export function useAppShellRuntime() {
   const pluginThemes = useAppStore((s) => s.pluginThemes);
   const refreshPluginThemes = useAppStore((s) => s.refreshPluginThemes);
   const plugins = useAppStore((s) => s.plugins);
-  const projectPath = useAppStore((s) => s.workspace?.path ?? null);
+  const projectPath = useAppStore((s) => resolveCurrentProjectPath(s));
   const workPanelVisible = workPanelOpen;
 
   const [searchOpen, setSearchOpen] = useState(false);
@@ -714,9 +715,18 @@ export function useAppShellRuntime() {
         )
         .then(async () => {
           if (event.projectPath) {
-            await useAppStore.getState().openProjectPath(event.projectPath);
+            // Without a session selection this is stored-workspace sync
+            // only: preserveOpenSession keeps the open session and its
+            // project focus (and skips the host global switch while one
+            // is on screen). With a selection, the selectSession below
+            // drives alignment and focus.
+            await useAppStore.getState().activateProject(event.projectPath, {
+              preserveOpenSession: !event.selectSessionId,
+            });
           } else if (event.projectPath === null && !event.selectSessionId) {
-            await useAppStore.getState().clearProject();
+            await useAppStore.getState().clearProject({
+              preserveOpenSession: true,
+            });
           }
           if (event.selectSessionId) {
             await useAppStore.getState().selectSession(event.selectSessionId);

@@ -16,6 +16,7 @@ import { sessionAllows } from "../../../lib/remote-session-safety";
 import { sessionSummaryById } from "../../../lib/session-index";
 import { useSlotSessionId } from "../../../plugins/renderer-slots/use-slots";
 import { useAppStore } from "../../../stores/app-store";
+import { resolveCurrentProjectPath } from "../../../lib/session-panes";
 import { Markdown } from "../../../components/Markdown";
 import { ImageViewer } from "../../../components/ImageViewer";
 import {
@@ -98,7 +99,7 @@ export const MessageRow = memo(function MessageRow({
   const isUser = message.role === "user";
   const isSessionMessage = Boolean(message.sessionMessage);
   const editableUserMessage = isUser && !isSessionMessage && canEditMessages;
-  const localWorkspaceRoot = useAppStore((s) => s.workspace?.path);
+  const localWorkspaceRoot = useAppStore((s) => resolveCurrentProjectPath(s));
   const workspaceRoot = canUseLocalTools ? localWorkspaceRoot : undefined;
   const openFileRef = useOpenChatFileRef();
   const imageViewer = useMessageImageViewer();

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ScheduledTask } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
+import { resolveCurrentProjectPath } from "../lib/session-panes";
 import { Button, Panel } from "../components/ui";
 import { IconClock } from "../components/icons";
 import { ScheduledEditor, type ScheduledDraft } from "../features/scheduled/ScheduledEditor";
@@ -22,7 +23,7 @@ export function ScheduledPage() {
   const showToast = useAppStore((s) => s.showToast);
   const selectSession = useAppStore((s) => s.selectSession);
   const setPage = useAppStore((s) => s.setPage);
-  const currentWorkspacePath = useAppStore((s) => s.workspace?.path ?? "");
+  const currentWorkspacePath = useAppStore((s) => resolveCurrentProjectPath(s) ?? "");
   const providers = useAppStore((s) => s.providers);
   const [editor, setEditor] = useState<ScheduledTask | "new" | null>(null);
   const workspace = useScheduledWorkspace((message) => showToast(message, { variant: "error" }));

@@ -5,6 +5,8 @@ import { useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { isActiveInProject } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
+import { resolveCurrentProjectPath } from "../lib/session-panes";
+import { normalizeProjectPath } from "../lib/sidebar-session-groups";
 import { api } from "../lib/api";
 import { isAbsoluteFilePath, isHtmlFilePath, toWorkspaceRel, type ChatPreviewTarget } from "../lib/chat-links";
 import { openHttpUrl } from "../lib/open-http-url";
@@ -128,6 +130,20 @@ export type ResolvedChatFileRef = {
  */
 const fileManagerViewLoads = new Map<string, Promise<boolean>>();
 
+/** The stored workspace counts as remote only when it is the resolved root
+ * itself; a focused local session resolves locally even while the stored
+ * fallback still names a remote workspace. */
+function storedWorkspaceIsRemoteRoot(
+  state: ReturnType<typeof useAppStore.getState>,
+  root: string | null,
+): boolean {
+  return Boolean(
+    state.workspace?.remote &&
+      root !== null &&
+      normalizeProjectPath(state.workspace.path) === root,
+  );
+}
+
 async function ensureFileManagerView(workspacePath: string | null): Promise<boolean> {
   const key = workspacePath ?? "";
   const pending = fileManagerViewLoads.get(key);
@@ -146,7 +162,7 @@ async function ensureFileManagerView(workspacePath: string | null): Promise<bool
       if (
         !fileManager?.bundled ||
         !fileManager.permissions.includes("ui.view") ||
-        useAppStore.getState().workspace?.path !== workspacePath ||
+        resolveCurrentProjectPath(useAppStore.getState()) !== workspacePath ||
         !isActiveInProject(
           { ...fileManager, enabled: true },
           workspacePath,
@@ -183,7 +199,7 @@ async function ensureFileManagerView(workspacePath: string | null): Promise<bool
 function useResolveChatFileRef() {
   const paneSessionId = useSlotSessionId();
   const { t } = useTranslation();
-  const workspacePath = useAppStore((s) => s.workspace?.path ?? null);
+  const workspacePath = useAppStore((s) => resolveCurrentProjectPath(s));
   const sessionId = useAppStore((s) => s.activeSessionId);
   const showToast = useAppStore((s) => s.showToast);
 
@@ -275,7 +291,7 @@ export function useOpenChatFileRef() {
   const { t } = useTranslation();
   const paneSessionId = useSlotSessionId();
   const resolveRef = useResolveChatFileRef();
-  const workspacePath = useAppStore((s) => s.workspace?.path ?? null);
+  const workspacePath = useAppStore((s) => resolveCurrentProjectPath(s));
   const sessionId = useAppStore((s) => paneSessionId || s.activeSessionId);
   const openFile = useAppStore((s) => s.openFileInWorkPanel);
   const openUrl = useAppStore((s) => s.openUrlInWorkPanel);
@@ -297,7 +313,7 @@ export function useOpenChatFileRef() {
         if (!target) return;
         const current = useAppStore.getState();
         if (
-          (current.workspace?.path ?? null) !== workspacePath ||
+          resolveCurrentProjectPath(current) !== workspacePath ||
           current.activeSessionId !== sessionId
         ) {
           return;
@@ -311,14 +327,14 @@ export function useOpenChatFileRef() {
             showToast(t("chat.fileRefRestricted", { name: String(path ?? "").trim() }), { variant: "error" });
             return;
           }
-          if (current.workspace?.remote) return;
+          if (storedWorkspaceIsRemoteRoot(current, workspacePath)) return;
           openFile(target.path, mimeType, { line, column }, { userLink: true });
           return;
         }
         const resolved = target.ref;
         const hasPosition = line !== undefined || column !== undefined;
         if (
-          !current.workspace?.remote &&
+          !storedWorkspaceIsRemoteRoot(current, workspacePath) &&
           !hasPosition &&
           (resolved.inProject || resolved.scratch) &&
           isHtmlFilePath(resolved.absolutePath)
@@ -330,11 +346,11 @@ export function useOpenChatFileRef() {
           openUrl(resolved.absolutePath);
           return;
         }
-        if (!current.workspace?.remote && resolved.inProject && !hasPosition) {
+        if (!storedWorkspaceIsRemoteRoot(current, workspacePath) && resolved.inProject && !hasPosition) {
           if (await ensureFileManagerView(workspacePath)) {
             const latest = useAppStore.getState();
             if (
-              (latest.workspace?.path ?? null) !== workspacePath ||
+              resolveCurrentProjectPath(latest) !== workspacePath ||
               latest.activeSessionId !== sessionId
             ) {
               return;
@@ -344,7 +360,7 @@ export function useOpenChatFileRef() {
           }
           const latest = useAppStore.getState();
           if (
-            (latest.workspace?.path ?? null) !== workspacePath ||
+            resolveCurrentProjectPath(latest) !== workspacePath ||
             latest.activeSessionId !== sessionId
           ) {
             return;

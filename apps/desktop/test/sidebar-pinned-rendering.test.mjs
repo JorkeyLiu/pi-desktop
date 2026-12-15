@@ -166,13 +166,36 @@ test("sidebar renders global pins once, outside project folding and history limi
     const selectedRows = (markup) => [...markup.matchAll(
       /class="thread-item active[^"]*" data-sidebar-session-row="([^"]+)"/g,
     )].map((match) => match[1]);
-    for (const id of ["normal-00", "open-pin", "temporary-normal", "temporary-pin"]) {
+    for (const id of ["normal-00", "open-pin"]) {
       const selected = render({ activeProjectPath: "/open", activeSessionId: id });
       assert.deepEqual(selectedRows(selected), [id]);
       assert.match(selected, /data-sidebar-project-group="\/open" data-current-workspace="true"/);
       assert.match(selected, /sidebar-project-active-dot/);
       assert.doesNotMatch(selected, /class="sidebar-session-group project-group [^"]*\bactive\b/);
     }
+    // A temporary session is open, so the stored workspace no longer names a
+    // current project: no dot anywhere.
+    for (const id of ["temporary-normal", "temporary-pin"]) {
+      const selected = render({ activeProjectPath: "/open", activeSessionId: id });
+      assert.deepEqual(selectedRows(selected), [id]);
+      assert.doesNotMatch(selected, /data-current-workspace="true"/);
+      assert.doesNotMatch(selected, /sidebar-project-active-dot/);
+    }
+    // The dot follows the open session's project, not the stored workspace:
+    // opening a /collapsed session moves it there even while
+    // activeProjectPath still names /open.
+    const crossProject = render({ activeProjectPath: "/open", activeSessionId: "collapsed-pin" });
+    assert.match(crossProject, /data-sidebar-project-group="\/collapsed" data-current-workspace="true"/);
+    assert.doesNotMatch(crossProject, /data-sidebar-project-group="\/open" data-current-workspace="true"/);
+    // During a cold switch the visible pane (head of the retained order) is
+    // still on screen, so it decides over the incoming activeSessionId.
+    const coldSwitch = render({
+      activeProjectPath: "/open",
+      activeSessionId: "normal-00",
+      retainedSessionIds: ["collapsed-pin"],
+    });
+    assert.match(coldSwitch, /data-sidebar-project-group="\/collapsed" data-current-workspace="true"/);
+    assert.doesNotMatch(coldSwitch, /data-sidebar-project-group="\/open" data-current-workspace="true"/);
     const selecting = render({
       activeProjectPath: "/open", activeSessionId: "normal-00", selectingSessionId: "open-pin",
     });

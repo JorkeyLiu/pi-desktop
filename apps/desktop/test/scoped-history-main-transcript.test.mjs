@@ -393,25 +393,23 @@ test("behavior: cached detail commits before workspace alignment completes (F4)"
   assert.deepEqual(after.messages.map((m) => m.id), ["a-1", "a-2"]);
 });
 
-test("behavior: alignment failure settles the open so a late detail cannot resurrect selecting (F3)", async (t) => {
+test("behavior: alignment failure does not break the open (F3, stage-2 convergence)", async (t) => {
   const id = "topic-open-align-fails-late-detail";
   seedMismatch(id);
   const detailGate = deferred();
   t.mock.method(api, "getSession", async () => detailGate.promise);
   useAppStore.setState({ activateProject: async () => null });
   const opening = useAppStore.getState().selectSession(id);
-  const rejection = assert.rejects(opening, Error);
   await flush();
-  await rejection;
-  // finally has run: selecting cleared, nothing committed yet.
-  assert.equal(useAppStore.getState().selectingSessionId, undefined);
-  assert.notEqual(useAppStore.getState().activeSessionId, id);
+  // Alignment returned null (host sync failed): the open must not reject
+  // or settle early. It proceeds to the detail read and commits normally;
+  // project focus is derived from the open session, not the alignment.
   detailGate.resolve(mainPage(id, [assistantRow(7)], { messageStart: 0, messageEnd: 1, hasMoreBefore: false, historyScope: MAIN_HISTORY_SCOPE }));
-  await flush();
+  await opening;
   const state = useAppStore.getState();
-  assert.equal(state.selectingSessionId, undefined, "late detail must not resurrect selectingSessionId");
-  assert.notEqual(state.activeSessionId, id, "late detail must not commit after the open settled");
-  assert.ok(!state.messages.some((m) => m.id === "a-7"));
+  assert.equal(state.activeSessionId, id, "selection commits despite failed alignment");
+  assert.equal(state.selectingSessionId, undefined, "selecting cleared after the open settles");
+  assert.ok(state.messages.some((m) => m.id === "a-7"), "detail content committed");
 });
 
 test("behavior: opening emits exactly one timing line, cached offset precedes the post-alignment repeat (F1/F5)", async (t) => {

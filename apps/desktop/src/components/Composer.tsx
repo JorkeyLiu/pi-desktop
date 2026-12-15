@@ -1,4 +1,5 @@
 import { isRemoteSession, sessionAllows } from "../lib/remote-session-safety";
+import { resolveCurrentProjectPath } from "../lib/session-panes";
 import { inheritedSessionModelBinding } from "../lib/session-model";
 import {
   useEffect,
@@ -106,8 +107,12 @@ export function Composer({
   const nativeReadOnly =
     nativeSession && activeSessionSummary.capabilities?.canPrompt !== true;
   const nativeInputBlocked = nativeReadOnly || !promptAllowed || ((nativeSession || remoteSession) && isRunning);
-  const localWorkspacePath = useAppStore((s) => s.workspace?.path ?? "");
-  const workspacePath = remoteSession ? "" : localWorkspacePath;
+  // Composer context follows project focus (the session on screen), not
+  // the stored workspace: under divergent stored state the draft still
+  // resolves against the open session's project, and a temporary session
+  // names no project. Only the no-session state falls back to stored.
+  const currentProjectPath = useAppStore((s) => resolveCurrentProjectPath(s));
+  const workspacePath = remoteSession ? "" : (currentProjectPath ?? "");
   const providers = useAppStore((s) => s.providers);
   const providerModels = useAppStore((s) => s.providerModels);
   const liveMessages = useAppStore((s) => s.messages);

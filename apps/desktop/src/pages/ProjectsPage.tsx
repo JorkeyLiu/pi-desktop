@@ -21,6 +21,7 @@ import {
 import { loadRecentProjects, type RecentProject } from "../lib/recent-projects";
 import { collectSessionProjects } from "../lib/session-projects";
 import { normalizeProjectPath } from "../lib/sidebar-session-groups";
+import { resolveCurrentProjectPath } from "../lib/session-panes";
 import { ProjectInstructionsDialog } from "../components/ProjectInstructionsDialog";
 import { ProjectMemoryDialog } from "../components/ProjectMemoryDialog";
 import { ProjectEditDialog } from "../components/ProjectEditDialog";
@@ -47,11 +48,15 @@ import { ProjectDetailPanel } from "../features/projects/ProjectDetailPanel";
 export function ProjectsPage() {
   const { t, i18n } = useTranslation();
   const workspace = useAppStore((s) => s.workspace);
+  // Project focus for active/Open visibility: the open session's project,
+  // never the stored workspace alone.
+  const currentProjectPath = useAppStore((s) =>
+    resolveCurrentProjectPath(s),
+  );
   const openProjectPaths = useAppStore((s) => s.openProjectPaths);
   const projectMeta = useAppStore((s) => s.projectMeta);
   const openProject = useAppStore((s) => s.openProject);
   const activateProject = useAppStore((s) => s.activateProject);
-  const clearProject = useAppStore((s) => s.clearProject);
   const renameProject = useAppStore((s) => s.renameProject);
   const toggleProjectPinned = useAppStore((s) => s.toggleProjectPinned);
   const archiveProject = useAppStore((s) => s.archiveProject);
@@ -60,7 +65,6 @@ export function ProjectsPage() {
   const selectSession = useAppStore((s) => s.selectSession);
   const restoreSession = useAppStore((s) => s.restoreSession);
   const setPage = useAppStore((s) => s.setPage);
-  const setSettingsTab = useAppStore((s) => s.setSettingsTab);
   const renameSession = useAppStore((s) => s.renameSession);
   const sessions = useAppStore((s) => s.sessions);
   const runningSessions = useAppStore((s) => s.runningSessions);
@@ -173,21 +177,21 @@ export function ProjectsPage() {
     ? displayedProjectSessions(sessions, project, query)
     : { related: [] as SessionIndexRecord[], displayed: [] as SessionIndexRecord[], sessionSearchMatch: false };
 
-  const activate = async (path: string): Promise<boolean> => {
+  // Open/row-open is UI navigation only: it adds the project tab and moves
+  // the stored fallback without evicting the open session or moving
+  // project focus. Focus moves only when a session is opened/created.
+  const openProjectUiFocus = async (path: string): Promise<boolean> => {
     try {
       const key = normalizeProjectPath(path);
       const archived = Boolean(key && projectMeta[key]?.archived);
-      if (normalizeProjectPath(workspace?.path) === normalizeProjectPath(path)) {
-        if (archived) restoreProject(path);
-        setPage("chat");
-        return true;
-      }
-      const activated = await activateProject(path);
+      if (archived) restoreProject(path);
+      const activated = await activateProject(path, {
+        preserveOpenSession: true,
+      });
       if (!activated) {
         showToast(t("project.none"), { variant: "error" });
         return false;
       }
-      if (archived) restoreProject(path);
       setRecents(loadRecentProjects());
       return true;
     } catch (e) {
@@ -208,14 +212,12 @@ export function ProjectsPage() {
     }
   };
 
+  // Selecting an actual session is session-driven: selectSession aligns
+  // the stored workspace to the session's project as part of opening it.
+  // No pre-activation is needed (or wanted: it would evict the session
+  // currently on screen before the chosen one commits).
   const openProjectSession = async (path: string, sessionId: string) => {
-    if (!(await activate(path))) return;
-    if (
-      normalizeProjectPath(useAppStore.getState().workspace?.path) !==
-      normalizeProjectPath(path)
-    ) {
-      return;
-    }
+    void path;
     try {
       await selectSession(sessionId);
       if (useAppStore.getState().sessionMeta[sessionId]?.archived === true) {
@@ -244,24 +246,10 @@ export function ProjectsPage() {
       return;
     }
     try {
-      const projectKey = normalizeProjectPath(project.path);
-      const isActive = normalizeProjectPath(workspace?.path) === projectKey;
-      if (isActive) {
-        const fallbackPath = [...openProjectPaths]
-          .reverse()
-          .find((path) => {
-            const key = normalizeProjectPath(path);
-            return key !== projectKey && !(key && projectMeta[key]?.archived);
-          });
-        if (fallbackPath) {
-          const activated = await activateProject(fallbackPath);
-          if (!activated) throw new Error(t("project.none"));
-          // Project management actions should keep the archive visible.
-          setSettingsTab("projects");
-        } else {
-          await clearProject();
-        }
-      }
+      // The store archives the project, releases any open session it owns
+      // (focus falls to the next still-open session or none), and moves
+      // the stored fallback silently. It never activates a next project
+      // as focus or manufactures a blank session.
       archiveProject(project.path);
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error), {
@@ -286,7 +274,8 @@ export function ProjectsPage() {
   const menuOpen = Boolean(project && menuFor === project.path);
   const selectedActive =
     project != null &&
-    normalizeProjectPath(workspace?.path) === normalizeProjectPath(project.path);
+    normalizeProjectPath(currentProjectPath) ===
+      normalizeProjectPath(project.path);
   const selectedArchived = project?.archived === true;
 
   /*
@@ -320,7 +309,7 @@ export function ProjectsPage() {
     }
     if (event.key === "Enter" && openPath) {
       event.preventDefault();
-      void activate(openPath);
+      void openProjectUiFocus(openPath);
     }
   };
 
@@ -427,7 +416,7 @@ export function ProjectsPage() {
           <ProjectArchiveIndex
             groups={groups}
             openPath={openPath}
-            workspacePath={workspace?.path}
+            workspacePath={currentProjectPath}
             openProjectPaths={openProjectPaths}
             locale={locale}
             sessionCounts={sessionCounts}
@@ -435,7 +424,7 @@ export function ProjectsPage() {
               setOpenPath((current) => nextArchiveOpenPath(current, path));
               setMenuFor(null);
             }}
-            onActivate={(path) => void activate(path)}
+            onActivate={(path) => void openProjectUiFocus(path)}
             detail={
               project ? (
                 <ProjectDetailPanel
@@ -468,7 +457,7 @@ export function ProjectsPage() {
                         <Button
                           size="sm"
                           variant="primary"
-                          onClick={() => void activate(project.path)}
+                          onClick={() => void openProjectUiFocus(project.path)}
                         >
                           {t("project.open")}
                         </Button>

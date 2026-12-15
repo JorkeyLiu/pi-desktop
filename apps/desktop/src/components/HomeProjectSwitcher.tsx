@@ -28,6 +28,7 @@ import { cx } from "./ui";
 import { useRemoteProjects } from "../hooks/use-remote-projects";
 import { remoteProjectKey, type RemoteProjectEntry } from "../lib/remote-project-catalog";
 import { isRemoteSession } from "../lib/remote-session-safety";
+import { resolveCurrentProjectPath } from "../lib/session-panes";
 
 type ProjectMenuEntry = { key: string; name: string; title: string; localPath?: string; remoteProject?: RemoteProjectEntry };
 
@@ -44,7 +45,9 @@ export function HomeProjectSwitcher({
   const workspace = useAppStore((state) => state.workspace);
   const projectMeta = useAppStore((state) => state.projectMeta);
   const projectSort = useAppStore((state) => state.projectSort);
-  const activeProjectPath = useAppStore((state) => state.activeProjectPath);
+  const currentProjectPath = useAppStore((state) =>
+    resolveCurrentProjectPath(state),
+  );
   const activeSession = useAppStore((state) => state.sessions.find((session) => session.id === state.activeSessionId));
   const newSession = useAppStore((state) => state.newSession);
   const openProject = useAppStore((state) => state.openProject);
@@ -84,9 +87,12 @@ export function HomeProjectSwitcher({
     ],
     [projects, query, remoteCatalog.projects, openProjects, workspace],
   );
+  // The checkmark follows project focus: the session on screen's project
+  // first (the selector's own precedence), then the path prop the chat
+  // surface feeds session-first, never the stored workspace alone.
   const activeKey = isRemoteSession(activeSession) && activeSession?.remoteHostKey && activeSession.remoteProjectId
     ? `remote:${remoteProjectKey(activeSession.remoteHostKey, activeSession.remoteProjectId)}`
-    : normalizeProjectPath(activeProjectPath ?? path);
+    : normalizeProjectPath(currentProjectPath ?? path);
   const cloneTarget = parseGitCloneUrl(cloneUrl, {
     allowInsecureHttp: allowInsecureUserEndpoints(settings),
   });

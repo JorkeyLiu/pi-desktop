@@ -15,6 +15,8 @@ import {
 import {
   clearSessionPanes,
   releaseSessionPane,
+  resolveCurrentProjectPath,
+  resolveFocusedSessionId,
 } from "../../lib/session-panes";
 import {
   clearSessionAsks,
@@ -32,6 +34,7 @@ import {
   sortProjects,
   sortSessions,
   normalizeProjectName,
+  projectWorkspaceFromPath,
   type ProjectMeta,
 } from "../../lib/sidebar-preferences";
 import {
@@ -48,6 +51,7 @@ import {
 import type { AppState } from "../app-state";
 import type { SessionRuntime } from "../runtime/session-runtime";
 import type { StoreAccess } from "./types";
+import { switchWorkPanelSession } from "./work-panel-slice";
 
 export type ProjectSliceDependencies = StoreAccess & {
   runtime: SessionRuntime;
@@ -66,10 +70,10 @@ export type ProjectSliceDependencies = StoreAccess & {
 };
 
 /**
- * Create one logical project group from already-resolved folders and activate
- * its primary root. The Create project dialog reaches this through a local
- * folder pick and through a git checkout, so both sources share one project
- * semantic and one activation path.
+ * Create one logical project group from already-resolved folders and make
+ * its primary root the stored fallback (UI-only: an open session keeps
+ * focus). The Create project dialog reaches this through a local folder
+ * pick and through a git checkout, so both sources share one semantics.
  */
 async function createNamedProjectGroup(
   {
@@ -122,6 +126,7 @@ async function createNamedProjectGroup(
       const existingPrimary = existing.primaryPath || orderedFolders[0];
       const workspace = await get().activateProject(existingPrimary, {
         navigationIntent: intent,
+        preserveOpenSession: true,
       });
       if (!workspace || !runtime.navigationIntentIsCurrent(intent)) return;
       const onboarding = await api.getOnboarding();
@@ -135,6 +140,7 @@ async function createNamedProjectGroup(
   const groupPrimary = created.group.primaryPath || primary;
   const workspace = await get().activateProject(groupPrimary, {
     navigationIntent: intent,
+    preserveOpenSession: true,
   });
   if (!workspace || !runtime.navigationIntentIsCurrent(intent)) return;
   // Keep the existing renderer-local metadata in sync so the sidebar can
@@ -144,6 +150,68 @@ async function createNamedProjectGroup(
   const onboarding = await api.getOnboarding();
   if (!runtime.navigationIntentIsCurrent(intent)) return;
   set({ createProjectDialogOpen: false, createProjectDialogRemoteHostKey: undefined, onboarding, page: "chat" });
+}
+
+
+/**
+ * Release every open pane belonging to `releasedIds` (the archived or closed
+ * project's sessions) from the retained order, wherever it sits — head,
+ * later, or only reachable through `activeSessionId`/`selectingSessionId`
+ * during a cold switch. When the active (or, with no active session, the
+ * focused pane) was released, focus falls to the next still-retained pane or
+ * to none, and the live transcript projection resets coherently. Sessions
+ * outside the released set keep their panes, transcripts, and run state
+ * untouched. `activeChanged` tells callers to switch the work-panel context
+ * so the released session's tabs cannot render under the next session.
+ */
+function releaseProjectSessionsFromOpenState(
+  state: AppState,
+  releasedIds: ReadonlySet<string>,
+): {
+  retainedSessionIds: string[];
+  retainedTranscripts: AppState["retainedTranscripts"];
+  activeSessionId: string | undefined;
+  selectingSessionId: string | undefined;
+  messages: AppState["messages"];
+  isRunning: boolean;
+  activeChanged: boolean;
+} {
+  const retainedSessionIds = state.retainedSessionIds.filter(
+    (id) => !releasedIds.has(id),
+  );
+  const retainedTranscripts = Object.fromEntries(
+    Object.entries(state.retainedTranscripts ?? {}).filter(
+      ([id]) => !releasedIds.has(id),
+    ),
+  ) as AppState["retainedTranscripts"];
+  const activeReleased = Boolean(
+    state.activeSessionId && releasedIds.has(state.activeSessionId),
+  );
+  const selectingReleased = Boolean(
+    state.selectingSessionId && releasedIds.has(state.selectingSessionId),
+  );
+  const focusedId = resolveFocusedSessionId(state);
+  const focusedReleased = Boolean(focusedId && releasedIds.has(focusedId));
+  let activeSessionId = state.activeSessionId;
+  let messages = state.messages;
+  let isRunning = state.isRunning;
+  let activeChanged = false;
+  if (activeReleased || (!state.activeSessionId && focusedReleased)) {
+    const next = retainedSessionIds[0];
+    activeChanged = next !== state.activeSessionId;
+    activeSessionId = next;
+    messages = next ? (retainedTranscripts[next] ?? []) : [];
+    isRunning = next ? (state.runningSessions?.[next] ?? false) : false;
+  }
+  return {
+    retainedSessionIds,
+    retainedTranscripts,
+    activeSessionId,
+    selectingSessionId: selectingReleased ? undefined : state.selectingSessionId,
+    messages,
+    isRunning,
+    activeChanged,
+  };
 }
 
 /**
@@ -272,7 +340,6 @@ export function createProjectSlice({
   | "archiveProject"
   | "toggleProjectPinned"
   | "renameProject"
-  | "toggleProjectArchived"
   | "restoreProject"
   | "restoreProjects"
   | "setProjectCollapsed"
@@ -330,14 +397,37 @@ export function createProjectSlice({
   return {
     activateProject: async (path, opts) => {
       const intent = opts?.navigationIntent ?? runtime.beginNavigationIntent();
-      const preserveConversation = runtime.isSessionSelectionForIntent(intent);
+      const preserveOpenSession = opts?.preserveOpenSession === true;
+      const preserveConversation =
+        preserveOpenSession || runtime.isSessionSelectionForIntent(intent);
       const requestedPath = path.trim();
       if (!requestedPath) return null;
-      const result = await api.setProject(requestedPath);
-      if (!runtime.navigationIntentIsCurrent(intent)) return null;
-      const workspace = result.workspace
-        ? withProjectDisplayName(result.workspace, get().projectMeta)
-        : null;
+      // UI-only navigation while a session is on screen updates the stored
+      // fallback locally. The host's `workspace.set` switches the single
+      // global execution context (host WorkspaceState + persisted
+      // currentProjectId + Electron currentWorkspacePath), so it must not
+      // run under a focused session; session-driven alignment re-syncs it
+      // when a session from that project is actually opened/created.
+      const skipHostSet =
+        preserveOpenSession && resolveFocusedSessionId(get()) !== undefined;
+      let workspace: ProjectWorkspace | null;
+      if (skipHostSet) {
+        const known = get().openProjects.find(
+          (project) =>
+            normalizeProjectPath(project.path) ===
+            normalizeProjectPath(requestedPath),
+        );
+        workspace = withProjectDisplayName(
+          known ?? projectWorkspaceFromPath(requestedPath),
+          get().projectMeta,
+        );
+      } else {
+        const result = await api.setProject(requestedPath);
+        if (!runtime.navigationIntentIsCurrent(intent)) return null;
+        workspace = result.workspace
+          ? withProjectDisplayName(result.workspace, get().projectMeta)
+          : null;
+      }
       if (!workspace?.path) return null;
       if (
         normalizeProjectPath(get().activeProjectPath) !==
@@ -418,7 +508,10 @@ export function createProjectSlice({
       return applied ? workspace : null;
     },
 
-    openProjectPath: async (path) => get().activateProject(path),
+    // UI-only open (no session selection): adds the tab and updates the
+    // stored fallback without evicting an open session.
+    openProjectPath: async (path) =>
+      get().activateProject(path, { preserveOpenSession: true }),
     switchProjectPath: async (path) => get().activateProject(path),
 
     closeProjectPath: async (path) => {
@@ -426,9 +519,17 @@ export function createProjectSlice({
       const key = normalizeProjectPath(path);
       if (!key) return;
       const state = get();
-      const isActive = normalizeProjectPath(state.activeProjectPath) === key;
+      // Derived focus names the project only when a session on screen owns
+      // it; with no session open the derived value is the stored workspace,
+      // so the aligned case below preserves prior behavior exactly.
+      const derivedFocus = resolveCurrentProjectPath(state);
+      const isFocused = normalizeProjectPath(derivedFocus) === key;
+      const isStoredFallback =
+        normalizeProjectPath(state.activeProjectPath ?? state.workspace?.path) === key;
       const nextPaths = removeProjectPath(state.openProjectPaths, path);
-      if (isActive) {
+      if (isFocused && isStoredFallback) {
+        // Aligned close (focus and stored fallback agree, or no session is
+        // open): activate the newest remaining tab or clear, as before.
         const fallbackPath = nextPaths[nextPaths.length - 1];
         if (fallbackPath) {
           await get().activateProject(fallbackPath, { navigationIntent: intent });
@@ -436,13 +537,68 @@ export function createProjectSlice({
           await get().clearProject({ navigationIntent: intent });
         }
         if (!runtime.navigationIntentIsCurrent(intent)) return;
+        set((current) => ({
+          openProjectPaths: removeProjectPath(current.openProjectPaths, path),
+          openProjects: current.openProjects.filter(
+            (project) => normalizeProjectPath(project.path) !== key,
+          ),
+        }));
+      } else {
+        // Divergent close — renderer-local only: no host call, focus and the
+        // open session are preserved unless the closed project owns them.
+        // Closing the stored fallback moves it to a still-open project (the
+        // focused session's project first, else the newest remaining tab,
+        // else clears) so the sidebar cannot resurrect the closed tab.
+        // Closing the focused project releases its panes explicitly; focus
+        // falls to the next retained pane or none and the stored fallback
+        // (another still-open project) stays where it was.
+        const closedSessionIds = new Set(
+          state.sessions
+            .filter((session) => normalizeProjectPath(session.projectPath) === key)
+            .map((session) => session.id),
+        );
+        set((current) => {
+          const released = releaseProjectSessionsFromOpenState(current, closedSessionIds);
+          let workspace = current.workspace;
+          let activeProjectPath = current.activeProjectPath;
+          if (isStoredFallback) {
+            const focusKey = normalizeProjectPath(resolveCurrentProjectPath(current));
+            const fallbackCandidate =
+              (focusKey &&
+                nextPaths.find((candidate) => normalizeProjectPath(candidate) === focusKey)) ||
+              nextPaths[nextPaths.length - 1];
+            const fallbackWorkspace = fallbackCandidate
+              ? withProjectDisplayName(
+                  current.openProjects.find(
+                    (project) =>
+                      normalizeProjectPath(project.path) ===
+                      normalizeProjectPath(fallbackCandidate),
+                  ) ?? projectWorkspaceFromPath(fallbackCandidate),
+                  current.projectMeta,
+                )
+              : null;
+            workspace = fallbackWorkspace;
+            activeProjectPath = fallbackWorkspace?.path;
+          }
+          return {
+            openProjectPaths: removeProjectPath(current.openProjectPaths, path),
+            openProjects: current.openProjects.filter(
+              (project) => normalizeProjectPath(project.path) !== key,
+            ),
+            retainedSessionIds: released.retainedSessionIds,
+            retainedTranscripts: released.retainedTranscripts,
+            activeSessionId: released.activeSessionId,
+            selectingSessionId: released.selectingSessionId,
+            messages: released.messages,
+            isRunning: released.isRunning,
+            workspace,
+            activeProjectPath,
+            ...(released.activeChanged
+              ? switchWorkPanelSession(current, released.activeSessionId)
+              : {}),
+          };
+        });
       }
-      set((current) => ({
-        openProjectPaths: removeProjectPath(current.openProjectPaths, path),
-        openProjects: current.openProjects.filter(
-          (project) => normalizeProjectPath(project.path) !== key,
-        ),
-      }));
       persistCurrentSidebar(get);
     },
     closeProject: async (path) => get().closeProjectPath(path),
@@ -452,8 +608,11 @@ export function createProjectSlice({
       const result = await api.cloneProject(url);
       if (!runtime.navigationIntentIsCurrent(intent)) return null;
       if (result.canceled || !result.workspace?.path) return null;
+      // Clone adds the project group only; focus moves when a session is
+      // created/opened in it, not by the clone itself.
       return get().activateProject(result.workspace.path, {
         navigationIntent: intent,
+        preserveOpenSession: true,
       });
     },
 
@@ -474,7 +633,10 @@ export function createProjectSlice({
       const intent = runtime.beginNavigationIntent();
       const { group } = await api.createRemoteProjectGroup(normalizedName, hostKey, path);
       if (!runtime.navigationIntentIsCurrent(intent)) return;
-      const workspace = await get().activateProject(group.primaryPath, { navigationIntent: intent });
+      const workspace = await get().activateProject(group.primaryPath, {
+        navigationIntent: intent,
+        preserveOpenSession: true,
+      });
       if (!workspace || !runtime.navigationIntentIsCurrent(intent)) return;
       get().renameProject(group.primaryPath, normalizedName);
       const onboarding = await api.getOnboarding();
@@ -493,8 +655,17 @@ export function createProjectSlice({
 
     clearProject: async (opts) => {
       const intent = opts?.navigationIntent ?? runtime.beginNavigationIntent();
-      const preserveConversation = runtime.isSessionSelectionForIntent(intent);
-      await api.clearProject();
+      const preserveOpenSession = opts?.preserveOpenSession === true;
+      const preserveConversation =
+        preserveOpenSession || runtime.isSessionSelectionForIntent(intent);
+      // Preserving the open session also preserves the host's global
+      // workspace: clearing it would switch execution context under the
+      // session on screen. The stored fallback clears locally only.
+      if (
+        !(preserveOpenSession && resolveFocusedSessionId(get()) !== undefined)
+      ) {
+        await api.clearProject();
+      }
       if (!runtime.navigationIntentIsCurrent(intent)) return;
       if (!preserveConversation) get().resetWorkPanelContext();
       set({
@@ -754,12 +925,87 @@ export function createProjectSlice({
     archiveProject: (path) => {
       const key = normalizeProjectPath(path);
       if (!key) return;
-      set((state) => ({
-        projectMeta: {
+      set((state) => {
+        const projectMeta = {
           ...state.projectMeta,
           [key]: { ...(state.projectMeta[key] || {}), archived: true },
-        },
-      }));
+        };
+        // Archiving the project that owns the session on screen removes
+        // that session from being open; focus then falls to the next
+        // still-open pane or to none. No other project is activated and
+        // no blank session is manufactured elsewhere. Sessions of the
+        // archived project leave the retained pane order; other retained
+        // panes stay exactly as they were.
+        const archivedSessionIds = new Set(
+          state.sessions
+            .filter(
+              (session) =>
+                normalizeProjectPath(session.projectPath) === key,
+            )
+            .map((session) => session.id),
+        );
+        // Every archived-project pane leaves the retained order, wherever
+        // it sits; when the active (or, with no active session, the focused
+        // pane, or an in-flight selecting target) was archived, focus falls
+        // to the next still-retained pane or to none.
+        const released = releaseProjectSessionsFromOpenState(state, archivedSessionIds);
+        const {
+          retainedSessionIds,
+          retainedTranscripts,
+          activeSessionId,
+          selectingSessionId,
+          messages,
+          isRunning,
+        } = released;
+        // The stored fallback must not keep naming an archived project.
+        // It moves silently (renderer-local only) to the newest remaining
+        // open, non-archived tab, or clears; that is fallback naming, not
+        // focus, and never activates a session.
+        let workspace = state.workspace;
+        let activeProjectPath = state.activeProjectPath;
+        if (
+          normalizeProjectPath(state.activeProjectPath ?? state.workspace?.path) ===
+          key
+        ) {
+          const fallbackPath = [...state.openProjectPaths]
+            .reverse()
+            .find((candidate) => {
+              const candidateKey = normalizeProjectPath(candidate);
+              return (
+                candidateKey !== key &&
+                !(candidateKey && projectIsArchived(candidateKey, projectMeta))
+              );
+            });
+          const fallbackWorkspace = fallbackPath
+            ? withProjectDisplayName(
+                state.openProjects.find(
+                  (project) =>
+                    normalizeProjectPath(project.path) ===
+                    normalizeProjectPath(fallbackPath),
+                ) ?? projectWorkspaceFromPath(fallbackPath),
+                projectMeta,
+              )
+            : null;
+          workspace = fallbackWorkspace;
+          activeProjectPath = fallbackWorkspace?.path;
+        }
+        return {
+          projectMeta,
+          retainedSessionIds,
+          retainedTranscripts,
+          activeSessionId,
+          selectingSessionId,
+          messages,
+          isRunning,
+          workspace,
+          activeProjectPath,
+          // The released session's panel tabs must not render under the
+          // session that takes focus.
+          ...(released.activeChanged
+            ? switchWorkPanelSession(state, released.activeSessionId)
+            : {}),
+        };
+      });
       persistCurrentSidebar(get);
     },
 
@@ -810,21 +1056,6 @@ export function createProjectSlice({
       } catch {
         // Recent projects are a best-effort renderer cache.
       }
-      persistCurrentSidebar(get);
-    },
-
-    toggleProjectArchived: (path) => {
-      const key = normalizeProjectPath(path);
-      if (!key) return;
-      set((state) => {
-        const archived = !projectIsArchived(key, state.projectMeta);
-        return {
-          projectMeta: {
-            ...state.projectMeta,
-            [key]: { ...(state.projectMeta[key] || {}), archived },
-          },
-        };
-      });
       persistCurrentSidebar(get);
     },
 

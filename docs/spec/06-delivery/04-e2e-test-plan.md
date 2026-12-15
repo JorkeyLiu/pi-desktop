@@ -5722,35 +5722,58 @@ window; opening a normal panel afterward must still work.
 
 - **Preconditions**: Projects A and B each have at least one durable session;
   neither path is archived; a Temporary session also exists.
-- **Steps**: 1) Open project A from Settings → Project archive. 2) Open project B without closing
-  A. 3) Click A's directory row on its chevron, folder, label, and trailing
-  disclosure hit area in turn to collapse/expand it; use B's directory row to
-  activate and collapse B; verify `+` and overflow do not toggle B. 4) Hover and
-  keyboard-focus A's project title and confirm the full path is exposed; open
-  A's project overflow or right-click menu and choose Open folder; confirm
-  conversation overflow no longer offers Open folder. 5) Select A's conversation.
-  6) Close B. 7) Restart the app. 8) Reopen B from Settings → Project archive.
+- **Steps**: 1) Open project A from Settings → Project archive (UI navigation:
+  A becomes the stored fallback; no session opens). 2) Open project B the
+  same way without closing A. 3) Click A's directory row on its chevron,
+  folder, label, and trailing disclosure hit area in turn to collapse/expand
+  it; use B's directory row to collapse/expand B only; verify `+` and
+  overflow do not toggle B and no collapse click activates a project.
+  4) Hover and keyboard-focus A's project title and confirm the full path is
+  exposed; open A's project overflow or right-click menu and choose Open
+  folder; confirm conversation overflow no longer offers Open folder.
+  5) Select A's conversation: the sidebar current-project dot, topbar label,
+  home switcher checkmark, and the no-arg New Task / send-time creation
+  target all follow A's session even if stored-workspace alignment is still
+  pending or failed. 6) While A's session is open, use Open on B, drop a
+  folder, and clone/create a group: A's session stays open and focused.
+  7) Archive B (not focused): A stays open. 8) Archive A (focused): A's
+  session leaves the open panes, focus falls to the next still-open session
+  or none, and no blank session is manufactured in another project.
+  9) Close B. 10) Restart the app. 11) Reopen B from Settings → Project archive.
 - **Expected**: A and B render as separate exact-path sidebar groups in a
   compact continuous list with one keyboard stop per directory disclosure;
-  every non-action point in A's row toggles only A, project activation is owned
-  by the directory row rather than its overflow menu, and project actions appear on
-  hover/focus without shifting labels, the project title hover/focus path shows
-  A's full absolute path in a content-sized tooltip (long paths wrap within a
+  every non-action point in A's row toggles only A; collapse and the
+  UI-only actions above never activate a project, evict the open session, or
+  move project focus, and project actions appear on hover/focus without
+  shifting labels; the project title hover/focus path shows A's full
+  absolute path in a content-sized tooltip (long paths wrap within a
   420px maximum), Open folder is a project-menu action only and opens A
-  in the system file manager, and collapse survives restart;
-  activating a group or its conversation
-  clears the previous visible transcript, updates the selected workspace and
-  session binding, and then loads only the selected project's conversation;
-  Temporary remains separate; closing B removes only its retained tab and
-  deletes neither its project row nor sessions; reopening B restores the same
-  sessions without duplication.
+  in the system file manager, and collapse survives restart; project focus
+  is the project of the session on screen - opening/creating/selecting a
+  session moves it, and the stored workspace is only the no-session
+  creation fallback and host-sync cache. The enumerated system targets
+  agree with the dot because they all derive from the session on screen:
+  the sidebar dot, the no-argument new-session default, send-time draft
+  materialization, composer context, the conversation topbar, the home
+  project switcher, and ProjectsPage. Host-global legacy consumers follow
+  the focus-aligned host sync instead, so during an alignment-failure
+  window they may still name the previous project until the next
+  session-driven alignment. Archiving the focused session's project
+  releases that session
+  from being open and focus falls to the next still-open session or none
+  without auto-activating a next project or manufacturing a blank session;
+  Temporary remains separate with no project focus; closing B removes only
+  its retained tab and deletes neither its project row nor sessions;
+  reopening B restores the same sessions without duplication.
 - **Specs linked**: `04-ux/01-ui-ia.md`, `04-ux/08-component-spec.md`,
   `04-ux/09-interaction-patterns.md`, ADR 0016
 - **Acceptance**: C (switch sessions), D (workspace), F (local presentation
   persistence)
 - **Milestone**: M5
 - **Status**: Unit-covered (`sidebar-preferences.test.mjs` for retained paths
-  and collapse persistence); full UI scenario Draft
+  and collapse persistence; `current-project-focus.test.mjs` for derived
+  focus, UI-only activation, archive fallthrough, and divergent-state
+  targets); full UI scenario Draft
 
 #### E2E-047b: Sidebar session hover card surfaces rich metadata
 

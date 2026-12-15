@@ -25,7 +25,10 @@ test("topbar preserves complete titles for width-based clipping and tooltips", a
     for (const title of ["Draft reference check", "修复会话标题在窗口顶部的显示", "New task"]) {
       Object.assign(useAppStore.getInitialState(), {
         activeSessionId: "title-test",
-        sessions: [{ id: "title-test", title }],
+        // The session belongs to the seeded workspace's project: a session
+        // with no projectPath is temporary and, by the current-project
+        // ruling, names no project in the topbar at all.
+        sessions: [{ id: "title-test", title, projectPath: "/project" }],
         workspace: { path: "/project", name: "Project" },
       });
       for (const sidebarCollapsed of [false, true]) {

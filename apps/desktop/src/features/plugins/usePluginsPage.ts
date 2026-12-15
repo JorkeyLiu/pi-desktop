@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useAppStore } from "../../stores/app-store";
+import { resolveCurrentProjectPath } from "../../lib/session-panes";
 import { api } from "../../lib/api";
 import { useEscapeOwner, useSecondaryWindowActive } from "../../lib/secondary-window-context";
 import { usePluginBrowseState } from "./browse-state";
@@ -46,7 +47,7 @@ export function usePluginsPage() {
    * The folder open in this window. Scoping something to "this project" is only
    * meaningful relative to it, so the control needs it as its default target.
    */
-  const currentProjectPath = useAppStore((s) => s.workspace?.path ?? null);
+  const currentProjectPath = useAppStore((s) => resolveCurrentProjectPath(s));
 
   const { tab, setTab, installedQuery, setInstalledQuery, query, setQuery, category, setCategory } = usePluginBrowseState();
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
@@ -445,7 +446,9 @@ export function usePluginsPage() {
   /** Open the scaffolded folder so the sources land in the workspace. */
   const activateTemplateProject = async (created: { dir?: string }) => {
     try {
-      return created.dir ? await activateProject(created.dir) : null;
+      return created.dir
+        ? await activateProject(created.dir, { preserveOpenSession: true })
+        : null;
     } catch (e) {
       // The plugin exists on disk either way; a failed open is reported on its
       // own instead of replacing the result.

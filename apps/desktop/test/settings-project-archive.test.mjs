@@ -52,7 +52,10 @@ test("settings owns the project archive destination", () => {
 test("project archive includes archived projects without a visibility toggle", () => {
   assert.doesNotMatch(projectArchiveSource, /setSessionArchiveVisibility/);
   assert.match(projectArchiveSource, /Archived records are grouped last/);
-  assert.match(projectsPageSource, /setSettingsTab\("projects"\)/);
+  // Archiving delegates to the store, which releases any open session of
+  // the archived project instead of activating a fallback project here.
+  assert.match(projectsPageSource, /archiveProject\(project\.path\)/);
+  assert.doesNotMatch(projectsPageSource, /activateProject\(fallbackPath\)/);
   assert.match(projectArchiveSource, /if \(project\.archived === true\) return "archived"/);
 });
 
@@ -131,7 +134,7 @@ test("project archive is a toolbar over a list, with no page-level prose", () =>
   assert.doesNotMatch(archiveUiSource, /projects-group-head" role="presentation"/);
   assert.doesNotMatch(archiveUiSource, /projects-expand/);
   assert.match(projectsIndexSource, /onDoubleClick=\{\(\) => onActivate\(project\.path\)\}/);
-  assert.match(projectsPageSource, /onActivate=\{\(path\) => void activate\(path\)\}/);
+  assert.match(projectsPageSource, /onActivate=\{\(path\) => void openProjectUiFocus\(path\)\}/);
 });
 
 test("the index row carries identity and the selected row is its own card header", () => {

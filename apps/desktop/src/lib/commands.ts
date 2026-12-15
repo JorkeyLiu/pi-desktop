@@ -1,6 +1,7 @@
 import i18n from "i18next";
 import { api } from "./api";
 import { useAppStore } from "../stores/app-store";
+import { resolveCurrentProjectPath } from "./session-panes";
 import { trustedExtensionCommandName } from "@pi-desktop/shared";
 import { BUILTIN_PRIMARY_AGENT_ID } from "@pi-desktop/shared";
 
@@ -40,7 +41,7 @@ export async function runPaletteCommand(commandId: string): Promise<void> {
         const current = useAppStore.getState();
         current.rememberPrimaryAgent(
           { id: BUILTIN_PRIMARY_AGENT_ID, scope: "builtin" },
-          current.workspace?.path,
+          resolveCurrentProjectPath(current) ?? undefined,
         );
       } else if (store.settings) {
         // Keep the command useful from the empty home, where no session has

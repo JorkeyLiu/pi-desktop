@@ -125,7 +125,11 @@ test("each retained session keeps its own mounted pane", () => {
     chatSurface,
     /retainedSessionIds\.map\(\(id\) => \(\s*<SessionPane\s*key=\{id\}\s*sessionId=\{id\}\s*visible=\{visible && id === visibleSessionId\}\s*\/>/,
   );
-  assert.match(chatSurface, /const visibleSessionId = retainedSessionIds\[0\]/);
+  // The visible pane id comes from the single shared focused-session
+  // selector (retained head, then activeSessionId), not a local derivation.
+  assert.match(chatSurface, /const visibleSessionId = useAppStore\(\(state\) =>\s*resolveFocusedSessionId\(state\),\s*\);/);
+  assert.match(panes, /export function resolveFocusedSessionId\(/);
+  assert.match(panes, /state\.retainedSessionIds\?\.\[0\] \?\? state\.activeSessionId/);
   // The retention bound lives in a pure module, so eviction is unit-testable
   // (see session-panes.test.mjs) and other store paths can release a pane
   // without reaching into the component tree.

@@ -603,7 +603,10 @@ export function useComposerAttachments({
     setDroppedDirectories([]);
     try {
       for (const directory of directories) {
-        if (directory.path) await useAppStore.getState().activateProject(directory.path);
+        if (directory.path)
+          await useAppStore.getState().activateProject(directory.path, {
+            preserveOpenSession: true,
+          });
       }
     } catch (error) {
       showErrorToast(error);

@@ -23,6 +23,7 @@ import { inheritedSessionModelBinding } from "../../lib/session-model";
 import {
   clearSessionPanes,
   retainSessionPane,
+  resolveCurrentProjectPath,
 } from "../../lib/session-panes";
 import {
   sessionIsArchived,
@@ -275,10 +276,15 @@ export function createSessionCoordination({
     const active = options.intent ?? runtime.beginNavigationIntent();
     const state = get();
     const settings = state.settings;
+    // The default creation target is the current project derived from the
+    // session on screen, not the stored workspace: a draft sent while a
+    // session from another project is open materializes in that session's
+    // project, and only the no-session state falls back to the stored
+    // workspace inside the selector.
     const projectPath =
       options && "projectPath" in options
         ? options.projectPath
-        : state.workspace?.path ?? null;
+        : resolveCurrentProjectPath(state);
     const draftConfig =
       options && "draftConfiguration" in options
         ? options.draftConfiguration
@@ -347,7 +353,7 @@ export function createSessionCoordination({
     intent?: number,
   ): Promise<string | null> {
     const state = get();
-    const scopeKey = runtime.newSessionScopeKey(state.workspace?.path ?? null);
+    const scopeKey = runtime.newSessionScopeKey(resolveCurrentProjectPath(state));
     const pending = runtime.pendingNewSessionRequests.get(scopeKey);
     if (pending) {
       await pending;

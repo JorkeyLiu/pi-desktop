@@ -9,6 +9,8 @@ import {
 import { useTranslation } from "react-i18next";
 import type { FsEntry, FsReadResult } from "@pi-desktop/shared";
 import { useAppStore } from "../../stores/app-store";
+import { resolveCurrentProjectPath } from "../../lib/session-panes";
+import { normalizeProjectPath } from "../../lib/sidebar-session-groups";
 import { api } from "../../lib/api";
 import { Markdown } from "../Markdown";
 import { fileDirOf } from "../../lib/chat-links";
@@ -161,8 +163,16 @@ export function FilesTab() {
   const fileRequest = useAppStore((s) => s.workPanelFileRequest);
   const showToast = useAppStore((s) => s.showToast);
   const sessionId = useAppStore((state) => state.activeSessionId);
-  const remote = workspace?.remote;
-  const root = workspace?.path ?? null;
+  const derivedRoot = useAppStore((s) => resolveCurrentProjectPath(s));
+  const root = derivedRoot;
+  // Remote only when the resolved root is the stored remote workspace itself;
+  // a local focused session browses locally even if the stored fallback
+  // still names a remote workspace.
+  const remote = Boolean(
+    workspace?.remote &&
+      root !== null &&
+      normalizeProjectPath(workspace?.path) === root,
+  );
   const scopeRef = useRef({ root, sessionId });
   scopeRef.current = { root, sessionId };
 

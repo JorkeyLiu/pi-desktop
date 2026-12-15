@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 import type { ProjectRecord } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
 import { useAppStore } from "../../stores/app-store";
+import { resolveCurrentProjectPath } from "../../lib/session-panes";
 import { Button, HelpIcon, SegmentedControl, SettingsToggle, TooltipButton, cx } from "../ui";
 import { AnchoredMenu } from "./AnchoredMenu";
 import { SettingsMenuSelect } from "./SettingsMenuSelect";
@@ -35,7 +36,7 @@ export function projectDisplayName(path: string, fallback?: string): string {
 
 /** Recent projects plus the project currently open in the window. */
 export function useAgentProjects() {
-  const currentProjectPath = useAppStore((state) => state.workspace?.path ?? null);
+  const currentProjectPath = useAppStore((state) => resolveCurrentProjectPath(state));
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [selectedProjectPath, setSelectedProjectPath] = useState<string | null>(
     currentProjectPath,

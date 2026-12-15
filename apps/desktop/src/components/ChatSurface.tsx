@@ -17,6 +17,11 @@ import { headPermission } from "../lib/pending-permissions";
 import { headAsk } from "../lib/pending-asks";
 
 import { isRemoteSession } from "../lib/remote-session-safety";
+import {
+  resolveCurrentProjectPath,
+  resolveFocusedSessionId,
+} from "../lib/session-panes";
+import { normalizeProjectPath } from "../lib/sidebar-session-groups";
 const StableComposer = memo(Composer);
 
 function i18nHasError(t: (key: string) => string, code: string) {
@@ -91,15 +96,27 @@ export const ChatSurface = memo(function ChatSurface({
   // is one, because a temporary session deliberately belongs to no project. A
   // project the user has just opened has no session yet, so its active
   // workspace names the hero instead of falling back to the generic title.
+  const currentProjectPath = useAppStore((state) =>
+    resolveCurrentProjectPath(state),
+  );
   const heroProject = useMemo(() => {
     if (isRemoteSession(activeSession)) {
       return projectName(activeSession?.remoteWorkspaceLabel) ?? activeSession?.remoteHostLabel ?? null;
     }
-    const path = activeSession
-      ? activeSession.projectPath?.trim()
-      : workspace?.path?.trim();
-    return path ? projectName(path, workspace?.name) : null;
-  }, [activeSession, workspace?.path, workspace?.name]);
+    // The hero names project focus: the session on screen's project first,
+    // with the stored workspace only as the no-session fallback (inside
+    // the selector). The stored workspace's display name applies only
+    // when it is the project that resolved.
+    const workspaceName =
+      workspace &&
+      currentProjectPath &&
+      normalizeProjectPath(workspace.path) === currentProjectPath
+        ? workspace.name
+        : undefined;
+    return currentProjectPath
+      ? projectName(currentProjectPath, workspaceName)
+      : null;
+  }, [activeSession, currentProjectPath, workspace?.path, workspace?.name]);
   const isTemporarySession = Boolean(
     activeSessionId && activeSession && !isRemoteSession(activeSession) && !activeSession.projectPath?.trim(),
   );
@@ -115,7 +132,9 @@ export const ChatSurface = memo(function ChatSurface({
   // pane yet: the surface then keeps showing the pane it already has instead of
   // blanking or dimming it, and the store promotes the destination once its
   // transcript commits.
-  const visibleSessionId = retainedSessionIds[0];
+  const visibleSessionId = useAppStore((state) =>
+    resolveFocusedSessionId(state),
+  );
   // Only a cold switch is a wait worth marking. Once the destination is the
   // visible pane the user is already reading it, so a warm switch (including
   // re-selecting the session already on screen) shows no progress track even
@@ -181,7 +200,7 @@ export const ChatSurface = memo(function ChatSurface({
                   {heroProject ? (
                     <>
                       {emptyTitleParts.before}
-                      <HomeProjectSwitcher name={heroProject} path={isRemoteSession(activeSession) ? null : workspace?.path || activeSession?.projectPath || null} />
+                      <HomeProjectSwitcher name={heroProject} path={isRemoteSession(activeSession) ? null : currentProjectPath} />
                       {emptyTitleParts.after}
                     </>
                   ) : isTemporarySession ? (

@@ -104,6 +104,15 @@ export type SessionHistoryWindow = {
 export type NavigationOptions = {
   /** Reuse an owning navigation's generation across nested async operations. */
   navigationIntent?: number;
+  /**
+   * UI-only project navigation (folder drops, ProjectsPage Open, clone/create
+   * groups, plugin scaffolds, host syncs without a session selection):
+   * update the stored workspace fallback WITHOUT evicting the open session
+   * or moving project focus, and without calling the host's global
+   * `workspace.set`/`workspace.clear` while a session is on screen. Focus
+   * moves only when a session is opened/created/selected.
+   */
+  preserveOpenSession?: boolean;
 };
 
 /**
@@ -411,7 +420,6 @@ export type AppState = {
   setShowArchived: (show: boolean) => void;
   renameProject: (path: string, name: string) => void;
   toggleProjectPinned: (path: string, pinned?: boolean) => void;
-  toggleProjectArchived: (path: string) => void;
   restoreProject: (path: string) => void;
   restoreProjects: (paths: string[]) => void;
   archiveProject: (path: string) => void;
