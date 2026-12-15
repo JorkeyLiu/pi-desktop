@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
@@ -518,8 +519,8 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
   it("persists the before/after estimate and emits its mark after the append", async () => {
     const order: string[] = [];
     const host = {
-      call: vi.fn(async () => {
-        order.push("append");
+      call: vi.fn(async (method: string) => {
+        if (method === "session.appendCompaction") order.push("append");
         return undefined;
       }),
     };
@@ -1068,6 +1069,339 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     }
   });
 
+  it("strips hydrated auto-pasted text from an idle rebuild in both flows, keeping only its @path trace", async () => {
+    const pastedRef = "@/data/scratch/session-1/pasted/text/pasted-abc.txt";
+    const body = "PASTE-BODY-9f3a should not survive a manual rebuild";
+    const durableRows: UiMessage[] = [
+      {
+        id: "auto-user",
+        role: "user",
+        content: `summarize ${pastedRef} please`,
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+      },
+      {
+        id: "auto-answer",
+        role: "assistant",
+        content: "summary done",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+      {
+        id: "recent-user",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-07-28T00:00:02Z",
+        status: "complete",
+      },
+    ];
+    const host = {
+      call: vi.fn(compactionSourceResponder({ messages: durableRows })),
+    };
+    const runtime = createRuntime({ host, history: [] });
+    // The live record holds the model copy: the paste already hydrated into
+    // the surrounding words, with no `@path` left to find. The durable row
+    // for the same id still holds the compact reference form.
+    (runtime as any).transcript.appendMessage("auto-user", {
+      role: "user",
+      content: `summarize ${body} please`,
+      timestamp: 1_700_100_000_000,
+    } as AgentMessage);
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const taskTail = JSON.stringify(appendedCheckpoints(host).at(-1)!.retainedTail);
+    expect(taskTail).not.toContain(body);
+    expect(taskTail).toContain(pastedRef);
+    expect(taskTail).toContain("summarize");
+    expect(taskTail).toContain("please");
+    expect(taskTail.split(pastedRef).length - 1).toBe(1);
+
+    expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);
+    const messageTail = JSON.stringify(
+      appendedCheckpoints(host).at(-1)!.retainedTail,
+    );
+    expect(messageTail).not.toContain(body);
+    expect(messageTail.split(pastedRef).length - 1).toBe(1);
+
+    // Undo is not a rebuild: it replays the live view, hydrated body included.
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    expect(JSON.stringify(appendedCheckpoints(host).at(-1)!.retainedTail)).toContain(
+      body,
+    );
+    await runtime.dispose();
+  });
+
+  it("keeps the same @path-only trace for an auto-pasted text queued while busy", async () => {
+    const pastedRef = "@/data/scratch/session-1/pasted/text/pasted-busy.txt";
+    const body = "PASTE-BODY-BUSY-77qw queued rebuild body";
+    const durableRows: UiMessage[] = [
+      {
+        id: "auto-user",
+        role: "user",
+        content: `summarize ${pastedRef} please`,
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+      },
+      {
+        id: "recent-user",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+    ];
+    const host = {
+      call: vi.fn(compactionSourceResponder({ messages: durableRows })),
+    };
+    const runtime = createRuntime({ host, history: [] });
+    (runtime as any).transcript.appendMessage("auto-user", {
+      role: "user",
+      content: `summarize ${body} please`,
+      timestamp: 1_700_100_000_000,
+    } as AgentMessage);
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+    expect(await runtime.rebuildContext()).toBe(true);
+    agent.state.isStreaming = false;
+    await (runtime as any).prepareNextTurn(nextTurn);
+
+    const tail = JSON.stringify(appendedCheckpoints(host).at(-1)!.retainedTail);
+    expect(tail).not.toContain(body);
+    expect(tail.split(pastedRef).length - 1).toBe(1);
+    expect(tail).toContain("summarize");
+    await runtime.dispose();
+  });
+
+  it("keeps placed and fallback file references exactly once in idle and busy rebuilds", async () => {
+    const durableRows: UiMessage[] = [
+      {
+        id: "file-placed",
+        role: "user",
+        content: "read @/proj/notes.md now",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+        attachments: [
+          { kind: "file", name: "notes.md", ref: "/proj/notes.md" },
+        ],
+      },
+      {
+        id: "file-fallback",
+        role: "user",
+        content: "compare the figures",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+        attachments: [
+          { kind: "file", name: "data.csv", ref: "/proj/data.csv" },
+        ],
+      },
+      {
+        id: "recent-user",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-07-28T00:00:02Z",
+        status: "complete",
+      },
+    ];
+    const liveRows = (runtime: DesktopAgentRuntime) => {
+      (runtime as any).transcript.appendMessage("file-placed", {
+        role: "user",
+        content: "read @/proj/notes.md now",
+        timestamp: 1_700_100_000_000,
+      } as AgentMessage);
+      // Main appends the fallback path to the model copy; the durable row
+      // above carries it only as attachment metadata, so the rebuild must
+      // surface that one reference itself, exactly once.
+      (runtime as any).transcript.appendMessage("file-fallback", {
+        role: "user",
+        content: "compare the figures\n@/proj/data.csv",
+        timestamp: 1_700_100_001_000,
+      } as AgentMessage);
+    };
+    const expectTracesOnce = (tail: string) => {
+      expect(tail.split("@/proj/notes.md").length - 1).toBe(1);
+      expect(tail.split("@/proj/data.csv").length - 1).toBe(1);
+    };
+
+    const idleHost = {
+      call: vi.fn(compactionSourceResponder({ messages: durableRows })),
+    };
+    const idle = createRuntime({ host: idleHost, history: [] });
+    liveRows(idle);
+    expect(await idle.rebuildContext()).toBe(true);
+    expectTracesOnce(JSON.stringify(appendedCheckpoints(idleHost).at(-1)!.retainedTail));
+    await idle.dispose();
+
+    const busyHost = {
+      call: vi.fn(compactionSourceResponder({ messages: durableRows })),
+    };
+    const busy = createRuntime({ host: busyHost, history: [] });
+    liveRows(busy);
+    const agent = (busy as any).agent;
+    agent.state.isStreaming = true;
+    expect(await busy.rebuildContext()).toBe(true);
+    agent.state.isStreaming = false;
+    await (busy as any).prepareNextTurn(nextTurn);
+    expectTracesOnce(JSON.stringify(appendedCheckpoints(busyHost).at(-1)!.retainedTail));
+    await busy.dispose();
+  });
+
+  it("keeps an image-only durable row's trace in a busy rebuild instead of dropping the turn", async () => {
+    const durableRows: UiMessage[] = [
+      {
+        id: "img-only",
+        role: "user",
+        content: "",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+        attachments: [
+          {
+            kind: "image",
+            name: "only.png",
+            ref: "attachments/abc123",
+            mimeType: "image/png",
+          },
+        ],
+      },
+      {
+        id: "recent-user",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+    ];
+    const host = {
+      call: vi.fn(compactionSourceResponder({ messages: durableRows })),
+    };
+    const runtime = createRuntime({ host, history: [] });
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+    expect(await runtime.rebuildContext()).toBe(true);
+    agent.state.isStreaming = false;
+    await (runtime as any).prepareNextTurn(nextTurn);
+
+    const tail = JSON.stringify(appendedCheckpoints(host).at(-1)!.retainedTail);
+    expect(tail).toContain("@attachments/abc123");
+    expect(tail).not.toContain(TASK_FLOW_IMAGE_OMISSION_MARKER);
+    await runtime.dispose();
+  });
+
+  it("never installs an empty user message from an image-only durable row on resume or busy undo", async () => {
+    const durableRows: UiMessage[] = [
+      {
+        id: "img-only",
+        role: "user",
+        content: "",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+        attachments: [
+          {
+            kind: "image",
+            name: "only.png",
+            ref: "attachments/abc123",
+            mimeType: "image/png",
+          },
+        ],
+      },
+      {
+        id: "recent-user",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+    ];
+    const host = {
+      call: vi.fn(compactionSourceResponder({ messages: durableRows })),
+    };
+    const runtime = createRuntime({ host, history: durableRows });
+    const isBlankUser = (message: AgentMessage) => {
+      const content = (message as { content?: unknown }).content;
+      if (typeof content === "string") return !content.trim();
+      if (Array.isArray(content)) {
+        return !content.some((block) => {
+          const value = block as { type?: string; text?: string };
+          return value.type === "image" || Boolean(value.text?.trim());
+        });
+      }
+      return true;
+    };
+    const blankUsers = (messages: readonly AgentMessage[]) =>
+      messages.filter(
+        (message) => message.role === "user" && isBlankUser(message),
+      );
+
+    // The restore choke point: the resumed view carries the trace as text,
+    // never an empty user message a provider would receive verbatim.
+    const resumed = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    expect(blankUsers(resumed)).toEqual([]);
+    expect(JSON.stringify(resumed)).toContain("@attachments/abc123");
+
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+    expect(await runtime.rebuildContext()).toBe(true);
+    agent.state.isStreaming = false;
+    await (runtime as any).prepareNextTurn(nextTurn);
+
+    // Busy undo replays the durable raw rows into its retained tail; the
+    // image-only row must arrive there as its trace, not as empty content.
+    agent.state.isStreaming = true;
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    agent.state.isStreaming = false;
+    await (runtime as any).prepareNextTurn(nextTurn);
+
+    const tail = appendedCheckpoints(host).at(-1)!
+      .retainedTail as AgentMessage[];
+    expect(blankUsers(tail)).toEqual([]);
+    expect(JSON.stringify(tail)).toContain("@attachments/abc123");
+    await runtime.dispose();
+  });
+
+  it("does not append a second file reference to a hydrated resume row", async () => {
+    const ref = "attachments/abc123hash";
+    const suffix = createHash("sha256").update(ref).digest("hex").slice(0, 12);
+    const canonical = `@/data/scratch/replayed/data.csv-${suffix}`;
+    const durableRows: UiMessage[] = [
+      {
+        id: "file-resume",
+        role: "user",
+        // The shape history hydration leaves behind: the canonical replayed
+        // path already appended after the user's words.
+        content: `compare the figures\n${canonical} `,
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+        attachments: [{ kind: "file", name: "data.csv", ref }],
+      },
+      {
+        id: "file-relative",
+        role: "user",
+        content: "read the notes\n@/proj/notes/data.csv ",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+        attachments: [
+          { kind: "file", name: "data.csv", ref: "notes/data.csv" },
+        ],
+      },
+      {
+        id: "recent-user",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-07-28T00:00:02Z",
+        status: "complete",
+      },
+    ];
+    const runtime = createRuntime({ history: durableRows });
+    const messages = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    const serialized = JSON.stringify(messages);
+    expect(serialized.split(canonical).length - 1).toBe(1);
+    expect(serialized).not.toContain(`@${ref}`);
+    expect(serialized.split("@/proj/notes/data.csv").length - 1).toBe(1);
+    expect(serialized).not.toContain("\n@notes/data.csv");
+    await runtime.dispose();
+  });
+
   it("keeps a bare image block behind the omission marker when no reference was recorded", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });
@@ -1413,7 +1747,11 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
 
     await runtime.rebuildContext();
 
-    expect(order).toEqual(["session.appendCompaction:activeCompaction=false"]);
+    // The idle durable read precedes the publish; neither installs it yet.
+    expect(order).toEqual([
+      "session.getCompactionSource:activeCompaction=false",
+      "session.appendCompaction:activeCompaction=false",
+    ]);
     expect((runtime as any).activeCompaction).toBeDefined();
     await runtime.dispose();
   });
@@ -1435,7 +1773,10 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       strategy: "task_flow",
     });
     expect(ends[0].error.message).toContain("safe model budget");
-    expect(host.call).not.toHaveBeenCalled();
+    // The idle durable read may run, but nothing is ever appended.
+    expect(
+      host.call.mock.calls.filter(([method]) => method === "session.appendCompaction"),
+    ).toEqual([]);
     // The rebuild never falls back to a model-generated summary.
     expect(generateCompaction).not.toHaveBeenCalled();
     await runtime.dispose();

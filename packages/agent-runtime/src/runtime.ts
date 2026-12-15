@@ -103,6 +103,8 @@ import {
   cumulativeDelta,
   askToolOptionLabel,
   attachmentReferenceText,
+  formatPromptPathText,
+  findPromptPathMarkers,
   formatAskToolOutput,
   formatSessionMessage,
   hostedSearchFromMessage,
@@ -133,6 +135,7 @@ import { createStreamCoalescer, type StreamCoalescer } from "./stream-coalescer.
 import { createToolArgsPreparation } from "./tool-args-preparation.js";
 import type { RuntimeHost } from "./host-client.js";
 import { classifyAgentError } from "./agent-errors.js";
+import { replayedAttachmentCopyName } from "./attachment-history.js";
 import {
   assistantContent,
   assistantReplayFields,
@@ -526,6 +529,60 @@ function runtimeAttachmentFromMessage(
     ...(attachment.inlinePath ? { inlinePath: attachment.inlinePath } : {}),
     ...(data ? { data } : {}),
   };
+}
+
+/**
+ * Whether prompt text already names this attachment under an equivalent path.
+ * History hydration appends the canonical (possibly replayed-copy) path, so a
+ * resumed row can name the same file without containing the storage ref's
+ * serialization: exact, suffix-aligned (relative ref vs canonical absolute
+ * and back), the replayed-copy name, or a same-basename marker on the
+ * trailing path-only line hydration appends. A same-basename mention in the
+ * user's own words does not count.
+ */
+function promptNamesAttachment(
+  text: string,
+  attachment: RuntimePromptAttachment,
+): boolean {
+  const path = attachment.path;
+  if (!path) return false;
+  const basenameOf = (value: string) => value.split("/").at(-1) ?? "";
+  const basename = basenameOf(path);
+  const replayed = path.startsWith("attachments/")
+    ? replayedAttachmentCopyName({ name: attachment.name, ref: path })
+    : undefined;
+  const markers = findPromptPathMarkers(text);
+  const trailingStart = text.lastIndexOf("\n") + 1;
+  const trailingMarkers = markers.filter(
+    (marker) => marker.start >= trailingStart,
+  );
+  let trailingIsPaths = false;
+  if (trailingMarkers.length > 0) {
+    let rest = text.slice(trailingStart);
+    for (const marker of trailingMarkers) {
+      rest =
+        rest.slice(0, marker.start - trailingStart) +
+        rest.slice(marker.end - trailingStart);
+    }
+    trailingIsPaths = rest.trim() === "";
+  }
+  return markers.some((marker) => {
+    const candidate = marker.path;
+    if (
+      candidate === path ||
+      candidate.endsWith(`/${path}`) ||
+      path.endsWith(`/${candidate}`)
+    ) {
+      return true;
+    }
+    if (replayed && basenameOf(candidate) === replayed) return true;
+    return Boolean(
+      trailingIsPaths &&
+        basename &&
+        marker.start >= trailingStart &&
+        basenameOf(candidate) === basename,
+    );
+  });
 }
 
 /** Attribute-safe text: a session title may contain quotes or angle brackets. */
@@ -1986,6 +2043,17 @@ export class DesktopAgentRuntime {
   /** True while the durable operation view could not be read at all. */
   private durableOperationUnavailable = false;
   /**
+   * Durable user rows (by row id) overlaid on the live window for one idle
+   * manual rebuild: the live record holds the model copy (a pasted text
+   * already hydrated into its body), while the durable row keeps the compact
+   * `@path` form a busy queued rebuild reads. Set only for that request and
+   * cleared in `finally`, so undo and every other live read are untouched.
+   */
+  private rebuildDurableOverlay?: Map<
+    string,
+    { message: AgentMessage; imageReferences?: readonly string[] }
+  >;
+  /**
    * The boundary the last captured checkpoint was filed at, with its position
    * among replayable entries.
    *
@@ -2070,9 +2138,22 @@ export class DesktopAgentRuntime {
       if (this.durableOperationUnavailable) {
         // An unreadable durable line stays absent instead of being replaced by
         // the live transcript, so the lifecycle refuses the operation.
-        return { found: false, messages: [], imageReferences: [] };
+        return { found: false, messages: [], imageReferences: [], ids: [] };
       }
-      return this.transcript.windowAfter(entryId, mode);
+      const live = this.transcript.windowAfter(entryId, mode);
+      const overlay = this.rebuildDurableOverlay;
+      if (!overlay) return live;
+      const messages = live.messages.map((message, index) => {
+        if (message.role !== "user") return message;
+        return overlay.get(live.ids[index] ?? "")?.message ?? message;
+      });
+      const imageReferences = live.imageReferences.map((refs, index) => {
+        const message = live.messages[index];
+        if (message?.role !== "user") return refs;
+        const hit = overlay.get(live.ids[index] ?? "");
+        return hit && "imageReferences" in hit ? hit.imageReferences : refs;
+      });
+      return { ...live, messages, imageReferences };
     },
     checkpointContextMessages: (record) =>
       sessionEntryToContextMessages(this.compactionEntryFor(record)),
@@ -3184,23 +3265,65 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     const attachments = (row.attachments ?? []).map((attachment) =>
       runtimeAttachmentFromMessage(attachment, attachment.data),
     );
-    const prompt: RuntimePrompt = {
-      text: row.sessionMessage
-        ? formatSessionMessage(row.content, row.sessionMessage)
-        : row.content,
-      attachments,
-    };
-    if (
-      !(row.content || "").trim() &&
-      !attachments.some((attachment) => attachment.data)
-    ) {
+    let text = row.sessionMessage
+      ? formatSessionMessage(row.content, row.sessionMessage)
+      : row.content;
+    const prompt: RuntimePrompt = { text, attachments };
+    // An attachment is evidence whose narrative trace survives even when the
+    // row carries no text and no bytes: keep the row so a rebuild can leave
+    // its `@path` behind instead of dropping the turn.
+    if (!(text || "").trim() && attachments.length === 0) {
       return undefined;
     }
+    // References for image blocks, in prompt order. An image without bytes
+    // never becomes a block, so name every image attachment instead.
+    const imageAttachments = attachments.filter((a) => a.kind === "image");
+    const imageReferences =
+      imageAttachments.length > 0 &&
+      imageAttachments.some((a) => !a.data)
+        ? imageAttachments.map((a) => attachmentReferenceText(a))
+        : imageBlockReferences(prompt);
+    // A non-image file the prompt did not place inline was named only in the
+    // model copy Main built at send time; the durable row holds just the
+    // attachment. Restore that one reference so every source names it once.
+    for (const attachment of attachments) {
+      if (attachment.kind !== "file") continue;
+      const refText = formatPromptPathText(attachment.path);
+      if (!refText || text.includes(refText)) continue;
+      if (promptNamesAttachment(text, attachment)) continue;
+      if (attachment.inlinePath === refText) continue;
+      text = text ? `${text}\n${refText}` : refText;
+      prompt.text = text;
+    }
+    const content = promptContent(prompt);
+    const blank =
+      typeof content === "string"
+        ? !content.trim()
+        : !content.some(
+            (block) =>
+              block.type === "image" ||
+              (typeof block.text === "string" && Boolean(block.text.trim())),
+          );
+    if (blank) {
+      // No text and no image block: the recorded references are the whole
+      // message. Leaving an empty user content here would send one verbatim
+      // on resume, undo, and compaction tails alike.
+      const refs = [...new Set(imageReferences.filter((r) => r.trim()))];
+      if (refs.length === 0) return undefined;
+      return {
+        message: {
+          role: "user",
+          content: refs.map((text) => ({ type: "text" as const, text })),
+          timestamp,
+        },
+        imageReferences,
+      };
+    }
     return {
-      message: { role: "user", content: promptContent(prompt), timestamp },
+      message: { role: "user", content, timestamp },
       // Keep the `@path` each image block replaced, so a rebuild can put the
       // reference back where it drops the bytes.
-      imageReferences: imageBlockReferences(prompt),
+      imageReferences,
     };
   }
 
@@ -7007,7 +7130,39 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   async requestTaskFlowRebuild(
     mode?: ContextRebuildMode,
   ): Promise<boolean> {
-    return this.contextCheckpoints.request("rebuild", mode);
+    const busy =
+      this.agent.state.isStreaming ||
+      this.compactionInProgress ||
+      this.getStatus().isRunning;
+    if (busy) return this.contextCheckpoints.request("rebuild", mode);
+    // Idle rebuilds read the live transcript, whose user records hold the
+    // model copy: a pasted text's body is already hydrated there and carries
+    // no `@path` to find. Overlay the durable rows for the same ids — the
+    // compact form a busy queued rebuild reads — so both timings project the
+    // same traces. Best effort: a host that cannot serve the durable read
+    // falls back to the live window, exactly as before.
+    const captured = await this.captureCompactionInput();
+    if (!captured.ok) return this.contextCheckpoints.request("rebuild", mode);
+    const window = captured.capture.windowAfter(undefined, mode);
+    const overlay = new Map<
+      string,
+      { message: AgentMessage; imageReferences?: readonly string[] }
+    >();
+    window.messages.forEach((message, index) => {
+      if (message.role !== "user") return;
+      const id = window.ids[index];
+      if (!id) return;
+      overlay.set(id, {
+        message,
+        imageReferences: window.imageReferences[index],
+      });
+    });
+    this.rebuildDurableOverlay = overlay;
+    try {
+      return await this.contextCheckpoints.request("rebuild", mode);
+    } finally {
+      this.rebuildDurableOverlay = undefined;
+    }
   }
 
   /**

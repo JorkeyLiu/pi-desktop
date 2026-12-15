@@ -343,7 +343,13 @@ export function projectedUserContent(
   content: unknown,
   references: readonly string[] | undefined,
 ): string | unknown[] | undefined {
-  if (typeof content === "string") return content.trim() ? content : undefined;
+  if (typeof content === "string") {
+    if (content.trim()) return content;
+    const refs = [...new Set((references ?? []).filter((r) => r?.trim()))];
+    return refs.length > 0
+      ? refs.map((text) => ({ type: "text", text }))
+      : undefined;
+  }
   if (!Array.isArray(content)) return undefined;
   const retained = content.filter(
     (block): block is { type: "text"; text: string } =>

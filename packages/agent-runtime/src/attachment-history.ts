@@ -42,6 +42,20 @@ function pathInside(root: string, candidate: string): boolean {
   return child === "" || (!child.startsWith("..") && !isAbsolute(child));
 }
 
+/** The file name a replayed `attachments/<hash>` copy is written under. */
+export function replayedAttachmentCopyName(attachment: {
+  name: string;
+  ref: string;
+}): string {
+  const safeName =
+    attachment.name.replace(/[^\p{L}\p{N}._-]+/gu, "_") || "attachment";
+  const suffix = createHash("sha256")
+    .update(attachment.ref)
+    .digest("hex")
+    .slice(0, 12);
+  return `${safeName}-${suffix}`;
+}
+
 async function replayedAttachmentPath(
   params: AttachmentHistoryContext,
   attachment: NonNullable<UiMessage["attachments"]>[number],
@@ -52,13 +66,7 @@ async function replayedAttachmentPath(
   }
   const root = resolve(params.scratchDir, "replayed");
   await mkdir(root, { recursive: true });
-  const safeName =
-    attachment.name.replace(/[^\p{L}\p{N}._-]+/gu, "_") || "attachment";
-  const suffix = createHash("sha256")
-    .update(attachment.ref)
-    .digest("hex")
-    .slice(0, 12);
-  const target = resolve(root, `${safeName}-${suffix}`);
+  const target = resolve(root, replayedAttachmentCopyName(attachment));
   try {
     await copyFile(source, target, fsConstants.COPYFILE_EXCL);
   } catch (error) {

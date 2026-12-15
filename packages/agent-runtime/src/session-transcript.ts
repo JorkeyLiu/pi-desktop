@@ -69,6 +69,8 @@ export type TranscriptWindow = {
   messages: AgentMessage[];
   /** `imageReferences[i]` describes `messages[i]`; absent when it carried no link. */
   imageReferences: ReadonlyArray<readonly string[] | undefined>;
+  /** Row id of `messages[i]`; lets a caller align a second window by id. */
+  ids: string[];
 };
 
 /** The provider frame a persisted or settled assistant row is written in. */
@@ -440,7 +442,7 @@ export class SessionTranscript {
     const start =
       entryId === undefined ? 0 : (this.positions.get(entryId) ?? -1) + 1;
     if (entryId !== undefined && start === 0) {
-      return { found: false, messages: [], imageReferences: [] };
+      return { found: false, messages: [], imageReferences: [], ids: [] };
     }
     const kept = this.records
       .slice(start)
@@ -449,6 +451,7 @@ export class SessionTranscript {
       found: true,
       messages: kept.map((record) => record.message),
       imageReferences: kept.map((record) => record.imageReferences),
+      ids: kept.map((record) => record.id),
     };
   }
 
