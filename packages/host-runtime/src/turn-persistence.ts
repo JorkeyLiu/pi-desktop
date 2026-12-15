@@ -89,7 +89,13 @@ export class TurnPersistence {
     // Stamp at enqueue: call order is first-announcement order in this
     // domain, and a retried write must carry the same coordinate.
     if (entry.message && !entry.usage) {
-      entry = { ...entry, message: this.allocator.stampMessage(entry.sessionId, entry.message) };
+      // The append's turnId (when the caller resolved one) puts the row in
+      // that turn's reserved segment; steering user rows stay exempt inside
+      // the allocator, and appends without a turnId keep the global mint.
+      entry = {
+        ...entry,
+        message: this.allocator.stampMessage(entry.sessionId, entry.message, entry.turnId),
+      };
     }
     this.pendingCount += 1;
     const previous = this.chains.get(entry.sessionId) ?? Promise.resolve();

@@ -172,8 +172,59 @@ export function insertMessageByAnnouncementOrder<T extends UiMessage>(
  * This is the single implementation; processes instantiate it (one allocator
  * per process, keyed internally by session id) rather than keeping their own.
  * See the single-writer invariant at the top of this module.
+ *
+ * Turn-atomic minting: coordinates order rows by turn/context sequence, not
+ * by first-frame arrival. When a row identity first appears on an envelope
+ * carrying a `turnId`, the allocator reserves one contiguous segment for
+ * that (session, turnId) — `base = next`, `next += RANGE` — and mints the
+ * turn's rows from inside it (`base`, `base + 1`, ...). A steering user row
+ * sent while that turn is generating is exempt from the segment: it mints
+ * from the global counter, which the reservation has already pushed past
+ * the turn's whole segment, so the steering row sorts after every row of
+ * the current turn (including tool rows whose first frame arrives after
+ * the steering row was sent) and before the next turn's segment. Ordinary
+ * prompt rows minted without a turnId stay on the global counter and land
+ * between the previous turn's segment and the next one. Overflow (a turn
+ * announcing more rows than the range) reserves a continuation segment at
+ * the global tail; see `segmentFor` for the degraded ordering that accepts.
  */
 const MAX_TRACKED_ROWS_PER_SESSION = 4096;
+
+/**
+ * Coordinates reserved per (session, turnId) on the turn's first frame.
+ *
+ * Sizing: one model turn announces its assistant message(s) plus one row
+ * per tool call — normally a handful, dozens in extreme parallel fan-out —
+ * so 1024 leaves more than an order of magnitude of headroom while keeping
+ * overflow (and its degraded ordering) a tool-heavy-turn residual.
+ *
+ * The unused tail of most segments is harmless: coordinates are only ever
+ * compared relatively (renderer sort/insert, host canonical rank), never
+ * used as dense array positions, and `seed(max + 1)` still holds because
+ * the seed raises `next` past every stored stamp, gaps included. Numeric
+ * inflation is bounded at 1024 per turn; exhausting the safe-integer range
+ * would take ~8.8e12 turns.
+ */
+export const ANNOUNCEMENT_TURN_SEGMENT_RANGE = 1024;
+
+/**
+ * Turn segments tracked per session. Segments are not deleted when a turn
+ * ends, so eviction is not about concurrent turns: a segment is evicted
+ * once at least this many segment reservations (new turns or overflow
+ * continuations) have happened since its turn last announced a frame (a
+ * new-row mint or a later frame of a known row refreshes it). An evicted
+ * turn that later announces a new row reserves a fresh segment at the
+ * global tail, so that row can sort past a steering coordinate minted in
+ * between — the same degradation class as segment overflow.
+ */
+const MAX_TRACKED_TURN_SEGMENTS_PER_SESSION = 64;
+
+type TurnSegment = {
+  /** Next coordinate to mint inside this segment. */
+  cursor: number;
+  /** Exclusive segment end (`base + ANNOUNCEMENT_TURN_SEGMENT_RANGE`). */
+  end: number;
+};
 
 type StoredCoordinate = {
   order: number;
@@ -186,6 +237,8 @@ type SessionAllocator = {
   /** True only after `seed` accepted a positive value for this session. */
   seeded: boolean;
   coordinates: Map<string, StoredCoordinate>;
+  /** Reserved turn segments by turnId, in first-frame (then use) order. */
+  turnSegments: Map<string, TurnSegment>;
 };
 
 export type AnnouncementAllocator = {
@@ -208,8 +261,14 @@ export type AnnouncementAllocator = {
    * host-core assign max+1 at append time, which is correctly ordered.
    * `attach` has no such gate: Electron's envelope path keeps its existing
    * semantics.
+   *
+   * When `turnId` is given, a new row of that turn mints from the turn's
+   * reserved segment instead of the global counter — except a steering user
+   * row (`role: "user"`, `steering: true`), which always mints globally so
+   * it sorts after the turn it steered. Omitting `turnId` keeps the global
+   * mint, which is the ordinary prompt-row position.
    */
-  stampMessage(sessionId: string, message: UiMessage): UiMessage;
+  stampMessage(sessionId: string, message: UiMessage, turnId?: string): UiMessage;
   /** Exposed for focused tests and diagnostics only. */
   peek(sessionId: string, identity: string): number | undefined;
 };
@@ -235,6 +294,37 @@ function envelopeRowIdentity(envelope: AgentEventEnvelope): string | undefined {
   return undefined;
 }
 
+/** A steering user row: accepted input to a running turn, not part of it. */
+function isSteeringUserMessage(message: UiMessage | undefined): boolean {
+  return message?.role === "user" && message.steering === true;
+}
+
+/**
+ * Whether an envelope announces a steering user row (synthetic steer frames
+ * are message_start/end carrying the user message). Detection reads only the
+ * message's role/steering fields — never tool names or text — and covers the
+ * child side too: a delegate's steering row carries `steering: true` on its
+ * message alongside the envelope's `parentToolCallId`.
+ */
+function envelopeIsSteeringUser(envelope: AgentEventEnvelope): boolean {
+  const event = envelope.event;
+  if (
+    event.type === "message_start" ||
+    event.type === "message_update" ||
+    event.type === "message_end" ||
+    event.type === "user_message_persisted"
+  ) {
+    return isSteeringUserMessage(event.message);
+  }
+  return false;
+}
+
+/** Trimmed non-empty turn id, or undefined when the frame carries none. */
+function segmentTurnId(turnId: string | undefined): string | undefined {
+  const trimmed = typeof turnId === "string" ? turnId.trim() : "";
+  return trimmed ? trimmed : undefined;
+}
+
 /** The identity key `stampMessage` allocates under; mirrors `attach`. */
 export function announcementMessageKey(message: UiMessage): string | undefined {
   if (message.role === "tool" && message.toolCallId) return `tool:${message.toolCallId}`;
@@ -248,7 +338,7 @@ export function createAnnouncementAllocator(
   const stateFor = (sessionId: string): SessionAllocator => {
     let state = sessions.get(sessionId);
     if (!state) {
-      state = { next: 1, seeded: false, coordinates: new Map() };
+      state = { next: 1, seeded: false, coordinates: new Map(), turnSegments: new Map() };
       sessions.set(sessionId, state);
     }
     return state;
@@ -267,12 +357,55 @@ export function createAnnouncementAllocator(
       state.coordinates.delete(oldest);
     }
   };
+  /**
+   * The live segment for one turn, reserving it at the global tail on the
+   * turn's first mint. Segments are allocated in first-frame order, so
+   * interleaved main/child turns get disjoint segments that never interfere.
+   *
+   * Overflow semantics: a turn announcing more rows than the range reserves
+   * a continuation segment at the then-current global tail. Coordinates in
+   * the continuation can therefore sort after a steering row minted from
+   * the global counter in between — the tail tool rows of an extremely
+   * tool-heavy turn may land in the next turn's region. That residual is
+   * accepted: it needs more than ANNOUNCEMENT_TURN_SEGMENT_RANGE rows in
+   * one turn before the steering row, and no smaller-range trade-off
+   * removes it without unbounded reservation.
+   *
+   * The map is bounded: an evicted turn that announces a new row later
+   * simply reserves a fresh segment at the tail (the same degradation).
+   * Eviction eligibility is counted in reservations since the turn last
+   * announced any frame — see MAX_TRACKED_TURN_SEGMENTS_PER_SESSION.
+   */
+  const segmentFor = (state: SessionAllocator, turnId: string): TurnSegment => {
+    const existing = state.turnSegments.get(turnId);
+    if (existing && existing.cursor < existing.end) {
+      // Refresh use order so eviction drops the longest-idle segment.
+      state.turnSegments.delete(turnId);
+      state.turnSegments.set(turnId, existing);
+      return existing;
+    }
+    if (existing) state.turnSegments.delete(turnId);
+    const base = state.next;
+    state.next += ANNOUNCEMENT_TURN_SEGMENT_RANGE;
+    const segment: TurnSegment = { cursor: base, end: base + ANNOUNCEMENT_TURN_SEGMENT_RANGE };
+    state.turnSegments.set(turnId, segment);
+    while (state.turnSegments.size > MAX_TRACKED_TURN_SEGMENTS_PER_SESSION) {
+      const oldest = state.turnSegments.keys().next().value;
+      if (oldest === undefined) break;
+      state.turnSegments.delete(oldest);
+    }
+    return segment;
+  };
   /** Resolve the coordinate for one row identity. `incoming` is a durable
-   * replay value when positive. Returns the coordinate to carry. */
+   * replay value when positive. `turnId` is the row's turn segment key when
+   * the caller resolved one (undefined = global mint: no turnId, or a
+   * steering user row exempt from its turn's segment). Returns the
+   * coordinate to carry. */
   const coordinateFor = (
     state: SessionAllocator,
     identity: string,
     incoming: unknown,
+    turnId?: string,
   ): { order: number; keepIncoming: boolean } => {
     const existing = state.coordinates.get(identity);
     if (positiveOrder(incoming)) {
@@ -281,11 +414,35 @@ export function createAnnouncementAllocator(
       // first coordinate stays write-once.
       if (existing?.durable) return { order: existing.order, keepIncoming: false };
       state.next = Math.max(state.next, incoming + 1);
+      if (turnId) {
+        // Keep the segment cursor from reissuing this durable value to a
+        // later new row of the same turn.
+        const segment = state.turnSegments.get(turnId);
+        if (segment && incoming >= segment.cursor && incoming < segment.end) {
+          segment.cursor = incoming + 1;
+        }
+      }
       remember(state, identity, incoming, true);
       return { order: incoming, keepIncoming: true };
     }
-    if (existing !== undefined) return { order: existing.order, keepIncoming: false };
-    const order = state.next++;
+    if (existing !== undefined) {
+      if (turnId) {
+        // A later frame of a known row is turn activity: refresh the
+        // segment's eviction recency without reserving anything new.
+        const segment = state.turnSegments.get(turnId);
+        if (segment) {
+          state.turnSegments.delete(turnId);
+          state.turnSegments.set(turnId, segment);
+        }
+      }
+      return { order: existing.order, keepIncoming: false };
+    }
+    let order: number;
+    if (turnId) {
+      order = segmentFor(state, turnId).cursor++;
+    } else {
+      order = state.next++;
+    }
     remember(state, identity, order, false);
     return { order, keepIncoming: false };
   };
@@ -293,24 +450,55 @@ export function createAnnouncementAllocator(
     seed(sessionId, nextOrder) {
       if (!positiveOrder(nextOrder)) return;
       const state = stateFor(sessionId);
-      state.next = Math.max(state.next, nextOrder);
       state.seeded = true;
+      if (nextOrder <= state.next) {
+        // No-op seed: the durable max lags coordinates this process already
+        // minted (single-writer normal state). Callers seed on paths with
+        // no active-turn guard — every sessionGet host read in Electron
+        // main, and host-runtime startTurn before its active-turn check —
+        // so this fires mid-generation. Clearing segments here would push
+        // the active turn's later rows past an already-minted steering
+        // coordinate and break turn-atomic ordering. Keep every segment.
+        // (The boundary nextOrder === state.next raises nothing and is a
+        // no-op by the same rule.)
+        return;
+      }
+      state.next = nextOrder;
+      // Raising seed (restart/reopen ahead of this process): retire the
+      // segments lying entirely behind the new floor — their turns' new
+      // rows reserve a fresh segment at the seeded counter instead of
+      // resuming a stale cursor below durable coordinates. A segment
+      // extending past the seed value is kept (defensive: under the
+      // allocator invariant next >= every segment end, so a raising seed
+      // exceeds all ends and this retains nothing; if that invariant ever
+      // changes, a covering segment keeps its turn-atomic guarantee).
+      // Established row coordinates are kept either way (write-once).
+      for (const [turnId, segment] of state.turnSegments) {
+        if (segment.end <= nextOrder) state.turnSegments.delete(turnId);
+      }
     },
     attach(envelope) {
       const identity = envelopeRowIdentity(envelope);
       if (!identity) return envelope;
       const state = stateFor(envelope.sessionId);
-      const { order, keepIncoming } = coordinateFor(state, identity, envelope.announceOrder);
+      // Steering user rows (main or child) are exempt from the turn segment
+      // even when they carry the running turn's id: the global mint lands
+      // past the whole reservation. Rows without a turnId mint globally.
+      const turnId = envelopeIsSteeringUser(envelope)
+        ? undefined
+        : segmentTurnId(envelope.turnId);
+      const { order, keepIncoming } = coordinateFor(state, identity, envelope.announceOrder, turnId);
       return keepIncoming ? envelope : { ...envelope, announceOrder: order };
     },
-    stampMessage(sessionId, message) {
+    stampMessage(sessionId, message, turnId) {
       const identity = announcementMessageKey(message);
       if (!identity) return message;
       const state = stateFor(sessionId);
       // Unseeded gate (see the type doc): never mint a coordinate from a
       // counter that was not seeded from the durable max.
       if (!state.seeded && !positiveOrder(message.announceOrder)) return message;
-      const { order, keepIncoming } = coordinateFor(state, identity, message.announceOrder);
+      const rowTurnId = isSteeringUserMessage(message) ? undefined : segmentTurnId(turnId);
+      const { order, keepIncoming } = coordinateFor(state, identity, message.announceOrder, rowTurnId);
       return keepIncoming ? message : { ...message, announceOrder: order };
     },
     peek(sessionId, identity) {

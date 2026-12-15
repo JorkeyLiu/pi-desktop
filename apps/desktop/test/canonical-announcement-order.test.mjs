@@ -978,3 +978,102 @@ test("guard does not fire when createdAt is missing: a duplicate coordinate take
     "no createdAt on either side: coordinate slot wins, no tail-append",
   );
 });
+
+test("turn-segment coordinates keep a late-announced tool row in its turn, before the steering row", async (t) => {
+  const ssr = await slotSsr(t);
+  // Mint with the real allocator in announcement order: the turn opens, the
+  // steering row is sent during it, and only afterwards does the current
+  // turn's tool row get its first frame (tool_prepare). Under turn-segment
+  // minting the tool row still carries a coordinate inside its turn's
+  // segment — before the steering row — instead of landing in the next turn.
+  const allocator = createAnnouncementAllocator();
+  const messageAo = (turnId, message) =>
+    allocator.attach({
+      sessionId: "s",
+      ...(turnId ? { turnId } : {}),
+      ts: 1000,
+      event: { type: "message_start", message },
+    }).announceOrder;
+  const promptAo = messageAo(undefined, {
+    id: "first-user", role: "user", content: "first-user", createdAt: stamp(10),
+  });
+  const introAo = messageAo("turn-a", {
+    id: "intro", role: "assistant", content: "intro", createdAt: stamp(20),
+  });
+  const steerAo = messageAo("turn-a", {
+    id: "steer", role: "user", content: "steer", steering: true, createdAt: stamp(30),
+  });
+  const waitAo = allocator.attach({
+    sessionId: "s",
+    turnId: "turn-a",
+    ts: 1000,
+    event: { type: "tool_prepare", toolCallId: "wait-call", toolName: "TaskWait" },
+  }).announceOrder;
+  const replyAo = messageAo("turn-b", {
+    id: "reply", role: "assistant", content: "reply", createdAt: stamp(40),
+  });
+  assert.ok(waitAo < steerAo, "the late tool row mints before the steering row");
+  assert.ok(steerAo < replyAo, "the next turn's segment starts after the steering row");
+  assert.ok(introAo < waitAo, "the tool row stays inside its own turn");
+
+  const row = (id, role, order, createdAt, extra = {}) => ({
+    id, role, content: id, createdAt, announceOrder: order, ...extra,
+  });
+  let messages = [];
+  messages = upsertLiveSessionMessage(messages, row("first-user", "user", promptAo, stamp(10)));
+  messages = upsertLiveSessionMessage(messages, row("intro", "assistant", introAo, stamp(20)));
+  // The steering row reaches the live transcript before the tool row, whose
+  // first frame (and physical arrival) is later still.
+  messages = upsertLiveSessionMessage(messages, row("steer", "user", steerAo, stamp(30), { steering: true }));
+  messages = upsertLiveSessionMessage(messages, row("wait", "tool", waitAo, stamp(900), {
+    content: "",
+    toolName: "TaskWait",
+    toolCallId: "wait-call",
+    toolStatus: "success",
+    toolArgs: { delegationIds: ["delegate-1"], timeoutMs: 300_000 },
+    toolResult: {
+      content: [{ type: "text", text: "Subagents are still running." }],
+      details: {
+        status: "interrupted",
+        delegationIds: ["delegate-1"],
+        delegations: [
+          { delegationId: "delegate-1", agent: "manifestor", status: "running", startedAt: 1000 },
+        ],
+      },
+    },
+  }));
+  messages = upsertLiveSessionMessage(messages, row("reply", "assistant", replyAo, stamp(40)));
+  assert.deepEqual(
+    messages.map((entry) => entry.id),
+    ["first-user", "intro", "wait", "steer", "reply"],
+    "the tool row sorts into the previous turn, ahead of the steering row",
+  );
+  const third = buildTranscriptEntries(messages).entries;
+  assert.deepEqual(
+    third.map((entry) => entry.kind),
+    ["message", "assistant-turn", "message", "assistant-turn"],
+  );
+  // The steering user row opens the next turn; the wait stays in the turn it closed.
+  assert.equal(third[2].message.id, "steer");
+  const activity = third[1].parts.flatMap((part) =>
+    part.kind === "activity" ? part.items.map((item) => item.message.id) : []);
+  assert.ok(activity.includes("wait"), "the late tool row stays in the turn it belongs to");
+
+  // The rendered transcript keeps the interrupted badge on the wait row,
+  // before the steering user row that opens the next turn.
+  const { TranscriptHistory } = await ssr.load(
+    "/src/features/chat/transcript/AssistantTurn.tsx",
+  );
+  const history = third.slice(0, -1);
+  const html = ssr.render(createElement(TranscriptHistory, {
+    entries: history,
+    isRunning: true,
+    liveDelegations: collectLiveDelegationEntries(history, third.at(-1), true),
+  }));
+  const badgeAt = html.indexOf("Wait interrupted · still working");
+  assert.ok(badgeAt >= 0, `the wait row rendered no interrupted badge:\n${html}`);
+  assert.ok(
+    badgeAt < html.indexOf("steer"),
+    "the interrupted wait renders before the steering user row that opens the next turn",
+  );
+});
