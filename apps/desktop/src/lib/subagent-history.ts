@@ -11,6 +11,7 @@ import { delegationIdForMessage } from "./subagent-panel";
 import { isDelegationStartTool } from "./tool-display";
 import { mergePageWindow, type PageWindowPage } from "./page-window";
 import { buildSubagentTranscript, type SubagentTranscript } from "./subagent-transcript";
+import type { SubagentOutcome } from "./subagent-topology";
 
 /**
  * One delegate's conversation, read from its own scoped history page instead
@@ -602,13 +603,19 @@ function subagentVisibleProjection(
  *
  * One place builds the turns and their prompt rule, so the model and the
  * rendered panel cannot disagree about whether a run opening is on screen.
+ * `statuses` is the caller's reconstructed outcome map (the tab header's,
+ * with the restart reconstruction); it is forwarded so a persisted
+ * `running` row reclassified there draws no prompt here either. Callers
+ * without a map — live-session projections, where `turnLive` reconstruction
+ * is a no-op — read the payload as-is.
  */
 export function subagentHistoryTranscript(
   entry: SubagentHistoryEntry | undefined,
   live: readonly UiMessage[],
   delegationId: string,
+  statuses?: ReadonlyMap<string, SubagentOutcome>,
 ): SubagentTranscript | null {
-  return buildSubagentTranscript(subagentVisibleProjection(entry, live), delegationId);
+  return buildSubagentTranscript(subagentVisibleProjection(entry, live), delegationId, { statuses });
 }
 
 /**

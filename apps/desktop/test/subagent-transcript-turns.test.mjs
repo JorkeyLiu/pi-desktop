@@ -18,6 +18,10 @@ const { isUserOriginTaskMarker } = await import("../src/lib/subagent-actions.ts"
 const { isDelegationStartTool } = await import("../src/lib/tool-display.ts");
 const { subagentChainCallIds } = await import("../src/lib/subagent-chain.ts");
 const { delegateTaskAgent } = await import("../src/lib/subagent-task-call.ts");
+const { buildSubagentTranscriptUnits, stabilizeSubagentTranscriptUnits } = await import(
+  "../src/lib/subagent-hydration.ts"
+);
+const { collectDelegationStatuses } = await import("../src/lib/subagent-topology.ts");
 
 function message(id, content, extra = {}) {
   return { id, content, ...extra };
@@ -254,6 +258,226 @@ test("a call with no task argument degrades to an empty prompt", () => {
 });
 
 /**
+ * A persisted `status: "running"` Task row only means this process never
+ * observed a settlement. After a restart the header reconstruction
+ * (`collectDelegationStatuses` with `turnLive: false`) reads it as
+ * `aborted`; the transcript prompt rule must read the same map, or an
+ * interrupted delegation's brief resurrects as an orphan prompt and
+ * disagrees with the header outcome.
+ */
+function statusesFor(messages, turnLive) {
+  const toolItems = messages
+    .filter((entry) => entry.role === "tool")
+    .map((entry) => ({ kind: "tool", message: entry }));
+  return collectDelegationStatuses(toolItems, { turnLive });
+}
+
+test("a restart-interrupted running row draws no prompt when statuses reconstruct it aborted", () => {
+  const messages = [
+    taskCall("call-1", "Interrupted brief", {
+      toolStatus: "success",
+      toolResult: { details: { delegationId: "del-1", status: "running" } },
+    }),
+  ];
+  const statuses = statusesFor(messages, false);
+  assert.equal(statuses.get("del-1"), "aborted", "fixture sanity: still-running reconstructs to aborted");
+  const transcript = buildSubagentTranscript(messages, "del-1", { statuses });
+  assert.ok(transcript);
+  assert.deepEqual(transcript.turns, [], "no turn, no prompt unit for an interrupted delegation");
+  assert.deepEqual(buildSubagentTranscriptUnits(transcript.turns), []);
+});
+
+test("the same running row still draws its prompt on a live turn", () => {
+  const messages = [
+    taskCall("call-1", "Live brief", {
+      toolStatus: "success",
+      toolResult: { details: { delegationId: "del-1", status: "running" } },
+    }),
+  ];
+  const statuses = statusesFor(messages, true);
+  assert.notEqual(statuses.get("del-1"), "aborted", "a live turn never reconstructs still-running");
+  const transcript = buildSubagentTranscript(messages, "del-1", { statuses });
+  assert.ok(transcript);
+  assert.deepEqual(
+    buildSubagentTranscriptUnits(transcript.turns).map((unit) => [unit.kind, unit.task]),
+    [["prompt", "Live brief"]],
+  );
+});
+
+test("a user-origin running row keeps its prompt under turnLive:false reconstruction", () => {
+  const messages = [
+    taskCall("call-1", "User-started brief", {
+      toolArgs: { task: "User-started brief", source: "user", resume: "del-0" },
+      toolStatus: "success",
+      toolResult: { details: { delegationId: "del-1", status: "running" } },
+    }),
+  ];
+  const statuses = statusesFor(messages, false);
+  assert.notEqual(statuses.get("del-1"), "aborted", "user-origin runs are exempt from reconstruction");
+  const transcript = buildSubagentTranscript(messages, "del-1", { statuses });
+  assert.ok(transcript);
+  assert.deepEqual(
+    buildSubagentTranscriptUnits(transcript.turns).map((unit) => unit.task),
+    ["User-started brief"],
+  );
+});
+
+/**
+ * Prompt visibility follows the call being accepted and in flight, not the
+ * delegate having produced a row yet: between a resume being dispatched and
+ * the delegate's first row, the brief is already on screen.
+ */
+test("an in-flight resume with no child rows still draws its prompt", () => {
+  const prior = [
+    taskCall("call-1", "First prompt", {
+      toolResult: { details: { delegationId: "del-1", status: "completed" } },
+    }),
+    message("answer-1", "First answer.", { role: "assistant", parentToolCallId: "call-1" }),
+  ];
+  const inFlightForms = [
+    [
+      "spawning (running, no handle yet)",
+      taskCall("call-2", "Resume brief", {
+        toolArgs: { task: "Resume brief", resume: "del-1" },
+        toolStatus: "running",
+      }),
+    ],
+    [
+      "handle returned, delegate running",
+      taskCall("call-2", "Resume brief", {
+        toolArgs: { task: "Resume brief", resume: "del-1" },
+        toolStatus: "success",
+        toolResult: { details: { delegationId: "del-1", status: "running" } },
+      }),
+    ],
+  ];
+  for (const [label, resumeCall] of inFlightForms) {
+    const transcript = buildSubagentTranscript([...prior, resumeCall], "del-1");
+    assert.ok(transcript, label);
+    assert.equal(transcript.turns.length, 2, `${label}: the in-flight turn is retained`);
+    assert.equal(transcript.turns[1].showPrompt, true, label);
+    assert.deepEqual(transcript.turns[1].rows, [], label);
+    const prompts = buildSubagentTranscriptUnits(transcript.turns).filter(
+      (unit) => unit.kind === "prompt",
+    );
+    assert.deepEqual(
+      prompts.map((unit) => unit.task),
+      ["First prompt", "Resume brief"],
+      `${label}: the resume brief reaches the provider units before any child row`,
+    );
+  }
+});
+
+test("an in-flight initial delegation with no child rows draws its prompt", () => {
+  const transcript = buildSubagentTranscript(
+    [
+      taskCall("call-1", "Initial brief", {
+        toolStatus: "running",
+      }),
+    ],
+    "call-1",
+  );
+  assert.ok(transcript);
+  assert.equal(transcript.turns.length, 1);
+  assert.equal(transcript.turns[0].showPrompt, true);
+  assert.deepEqual(
+    buildSubagentTranscriptUnits(transcript.turns).map((unit) => [unit.kind, unit.task]),
+    [["prompt", "Initial brief"]],
+  );
+});
+
+test("a failed-start resume with no handle and no child rows draws no prompt", () => {
+  const transcript = buildSubagentTranscript(
+    [
+      taskCall("call-1", "First prompt", {
+        toolResult: { details: { delegationId: "del-1", status: "completed" } },
+      }),
+      message("answer-1", "First answer.", { role: "assistant", parentToolCallId: "call-1" }),
+      taskCall("call-2", "Never delivered brief", {
+        toolArgs: { task: "Never delivered brief", resume: "del-1" },
+        toolStatus: "error",
+        toolResult: { error: { code: "RESUME_REJECTED", message: "still running" } },
+      }),
+    ],
+    "del-1",
+  );
+  assert.ok(transcript);
+  assert.equal(transcript.turns.length, 1, "the failed start opens no turn");
+  assert.deepEqual(
+    buildSubagentTranscriptUnits(transcript.turns)
+      .filter((unit) => unit.kind === "prompt")
+      .map((unit) => unit.task),
+    ["First prompt"],
+  );
+});
+
+test("a settled call with no child rows in the projection draws no prompt", () => {
+  // A historical window holds settled context rows whose children live
+  // outside the window; their prompts must not resurrect as orphans.
+  const transcript = buildSubagentTranscript(
+    [
+      taskCall("call-1", "First prompt", {
+        toolResult: { details: { delegationId: "del-1", status: "completed" } },
+      }),
+      message("answer-1", "First answer.", { role: "assistant", parentToolCallId: "call-1" }),
+      taskCall("call-2", "Settled follow-up", {
+        toolArgs: { task: "Settled follow-up", resume: "del-1" },
+        toolStatus: "success",
+        toolResult: { details: { delegationId: "del-1", status: "completed" } },
+      }),
+    ],
+    "del-1",
+  );
+  assert.ok(transcript);
+  assert.deepEqual(
+    transcript.turns.map((turn) => turn.task),
+    ["First prompt"],
+  );
+});
+
+test("the first child row does not duplicate an already-drawn in-flight prompt", () => {
+  const dispatch = taskCall("call-2", "Resume brief", {
+    toolArgs: { task: "Resume brief", resume: "del-1" },
+    toolStatus: "success",
+    toolResult: { details: { delegationId: "del-1", status: "running" } },
+  });
+  const prior = [
+    taskCall("call-1", "First prompt", {
+      toolResult: { details: { delegationId: "del-1", status: "completed" } },
+    }),
+    message("answer-1", "First answer.", { role: "assistant", parentToolCallId: "call-1" }),
+  ];
+  const before = buildSubagentTranscriptUnits(
+    buildSubagentTranscript([...prior, dispatch], "del-1").turns,
+  );
+  const after = buildSubagentTranscriptUnits(
+    buildSubagentTranscript(
+      [
+        ...prior,
+        dispatch,
+        message("answer-2", "Resumed answer.", { role: "assistant", parentToolCallId: "call-2" }),
+      ],
+      "del-1",
+    ).turns,
+  );
+  const promptsBefore = before.filter((unit) => unit.kind === "prompt" && unit.task === "Resume brief");
+  const promptsAfter = after.filter((unit) => unit.kind === "prompt" && unit.task === "Resume brief");
+  assert.equal(promptsBefore.length, 1);
+  assert.equal(promptsAfter.length, 1, "the prompt mounts once, before and after the first child");
+  assert.equal(promptsAfter[0].key, promptsBefore[0].key);
+  const stable = stabilizeSubagentTranscriptUnits(before, after);
+  assert.equal(
+    stable.find((unit) => unit.key === promptsBefore[0].key),
+    promptsBefore[0],
+    "the mounted prompt unit is reused across the child's arrival commit",
+  );
+  assert.deepEqual(
+    after.map((unit) => unit.messageId),
+    ["call-1", "answer-1", "call-2", "answer-2"],
+  );
+});
+
+/**
  * The builder as it was before the children index: the same rules, stated as
  * one full scan of the conversation per accepted `Task` call. It exists only
  * as this suite's differential reference, so the indexed builder's output can
@@ -324,7 +548,12 @@ function referenceTranscript(messages, delegationId, options = {}) {
       }
     }
     const identity = { callId, messageId: call.id };
-    const showPrompt = options.promptVisible ? options.promptVisible(call) : true;
+    const payload = call.toolResult?.details ?? call.toolResult;
+    const inFlight =
+      call.toolStatus === "running" || call.toolStatus === "preparing" || payload?.status === "running";
+    const showPrompt = options.promptVisible
+      ? options.promptVisible(call)
+      : rows.length > 0 || inFlight;
     const turn = turnAttachments
       ? { ...identity, task, attachments: turnAttachments, showPrompt, rows }
       : { ...identity, task, showPrompt, rows };

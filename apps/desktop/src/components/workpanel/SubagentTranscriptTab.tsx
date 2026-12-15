@@ -167,9 +167,11 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   // Turns are built from the one child projection the tab draws: retained
   // page rows plus in-flight activity the page has not confirmed. A child in
   // either source brings its prompt, and no source can leave an orphan prompt.
+  // The header's reconstructed statuses ride along, so a persisted `running`
+  // row reclassified after a restart draws no prompt either.
   const transcriptResult = useMemo(
-    () => buildSubagentTranscript(history.transcriptMessages, activeDelegationId),
-    [history.transcriptMessages, activeDelegationId],
+    () => buildSubagentTranscript(history.transcriptMessages, activeDelegationId, { statuses }),
+    [history.transcriptMessages, activeDelegationId, statuses],
   );
   // The turns are the data; the flat unit list is what the pane mounts, so a
   // hydration batch is a row offset inside it rather than a second projection.

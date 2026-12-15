@@ -617,10 +617,11 @@ test("a later resume opening appears with its own children while the chain keeps
 });
 
 /**
- * No child on screen means no prompt: a known-but-empty chain and a live Task
- * row with no child must not draw an orphan opening.
+ * Prompt visibility follows acceptance and flight, not child rows: a
+ * settled known-but-empty chain draws no orphan opening, while a live Task
+ * row whose delegate is still running draws its brief before any child.
  */
-test("an empty known chain and a live-only run draw no orphan prompt", async () => {
+test("an empty settled chain draws no prompt and a live-only run draws its brief", async () => {
   const { vite, render, useAppStore, createSubagentHistoryEntry, subagentHistoryTranscript } =
     await setup();
   try {
@@ -640,9 +641,8 @@ test("an empty known chain and a live-only run draw no orphan prompt", async () 
       [],
       "an empty run has no prompt without a child row",
     );
-
-    // Live-only: a lone Task row is a brief, not a child of itself, so it does
-    // not make its own prompt visible.
+    // Live-only: the returned handle says the delegate is running, so the
+    // brief is on screen before its first child row exists.
     const liveTask = message("call-9-row", "tool", "", {
       toolName: "Task",
       toolCallId: "call-9",
@@ -653,8 +653,8 @@ test("an empty known chain and a live-only run draw no orphan prompt", async () 
     const liveEntry = createSubagentHistoryEntry("s1", "d1", 1);
     assert.deepEqual(
       transcriptMessageIds(liveEntry, subagentHistoryTranscript, [liveTask]),
-      [],
-      "a live-only Task row with no child draws no prompt",
+      ["call-9-row"],
+      "a live-only accepted Task row draws its prompt before any child row",
     );
   } finally {
     await vite.close();

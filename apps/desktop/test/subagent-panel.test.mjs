@@ -100,9 +100,11 @@ test("the delegation tab renders a message list with a compact model footer", ()
   assert.match(tabSource, /subagentChainLatestDelegationId\(messages, delegationId\)/);
   assert.doesNotMatch(tabSource, /isStaleSubagentTab/);
   // The tab builds one transcript from the visible projection (history window
-  // plus live activity). A prompt follows its visible children; there is no
-  // separate prompt-visibility callback or second live rule.
-  assert.match(tabSource, /buildSubagentTranscript\(history\.transcriptMessages, activeDelegationId\)/);
+  // plus live activity), passing the header's reconstructed statuses so a
+  // restart-reclassified `running` row shares the header outcome. A prompt
+  // follows its visible children or its in-flight call; there is no separate
+  // prompt-visibility callback or second live rule.
+  assert.match(tabSource, /buildSubagentTranscript\(history\.transcriptMessages, activeDelegationId, \{ statuses \}\)/);
   assert.doesNotMatch(tabSource, /promptVisible:/);
   assert.doesNotMatch(tabSource, /subagentHistoryRunPromptVisible/);
   // The row language lives in the dedicated row module; the tab mounts it from

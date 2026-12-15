@@ -1,5 +1,6 @@
 import type { MessageAttachment, UiMessage } from "@pi-desktop/shared";
- import { isAcceptedSubagentCall, messageThinking, type SubagentRunItem } from "./assistant-turns";
+import { isAcceptedSubagentCall, messageThinking, type SubagentRunItem } from "./assistant-turns";
+import { subagentOutcome, type SubagentOutcome } from "./subagent-topology";
 import { isUserOriginTaskMarker } from "./subagent-actions";
 import { isDelegationStartTool } from "./tool-display";
 import { subagentChainCallIds } from "./subagent-chain";
@@ -17,10 +18,12 @@ export type SubagentTranscriptTurn = {
   task: string;
   attachments?: MessageAttachment[];
   /**
-   * Whether this turn has a child row in the view the tab draws. The prompt is
-   * the opening of that visible turn, never an independent header: a child in
-   * any visible projection brings its prompt with it, and a turn with no
-   * visible child draws neither.
+   * Whether this turn's prompt is drawn in the view the tab draws. The
+   * prompt is the opening of that visible turn, never an independent
+   * header: a visible child row brings its prompt with it, and so does an
+   * accepted call that is still in flight, whose brief is on screen before
+   * the delegate's first row. A settled call with no visible child draws
+   * neither.
    */
   showPrompt: boolean;
   rows: SubagentRunItem[];
@@ -70,6 +73,12 @@ export function buildSubagentTranscript(
   options: {
     /** Override the visible-children rule with a turn-specific decision. */
     promptVisible?: (call: UiMessage, rows: readonly SubagentRunItem[]) => boolean;
+    /**
+     * Delegation outcomes the caller already reconstructed (e.g. the tab
+     * header's `collectDelegationStatuses`). A persisted `running` payload
+     * counts as in flight only when this map has not reclassified it.
+     */
+    statuses?: ReadonlyMap<string, SubagentOutcome>;
   } = {},
 ): SubagentTranscript | null {
   const target = delegationId.trim();
@@ -161,19 +170,28 @@ export function buildSubagentTranscript(
       }
     }
     const identity = { callId, messageId: call.id };
-    // The rows of this turn are the whole visibility authority: a prompt is
-    // the opening of a turn that is actually on screen, never a header that
-    // can outlive its children. Callers may override this for their own view,
-    // but the default is the one fact every surface shares.
+    // A prompt is the opening of a turn that is on screen, and two facts
+    // put a turn on screen: one of its child rows is in the projection, or
+    // its call was accepted and is still in flight, so its brief is shown
+    // before the delegate's first row. In flight is decided with the
+    // caller's reconstructed statuses when supplied: a persisted
+    // `running` payload on its own only means no settlement was observed,
+    // so after a restart the header reconstruction (`turnLive: false`)
+    // reclassifies it (e.g. `aborted`) and the prompt stays hidden, while a
+    // user-origin run is exempt from that reconstruction upstream.
+    // Acceptance itself was already decided above, so a failed start never
+    // reaches here. A settled or reconstructed call with no visible child
+    // still draws nothing: its prompt alone would be an orphan opening for
+    // a turn the view does not contain. Callers may override this for their
+    // own view, but the default is the one fact every surface shares.
     const showPrompt = options.promptVisible
       ? options.promptVisible(call, rows)
-      : rows.length > 0;
+      : rows.length > 0 || subagentOutcome(call, options.statuses) === "running";
     const turn = turnAttachments
       ? { ...identity, task, attachments: turnAttachments, showPrompt, rows }
       : { ...identity, task, showPrompt, rows };
-    // A run with no visible child contributes no row at all: drawing its
-    // prompt alone would be an orphan opening for a turn the view does not
-    // contain. An override that hides the prompt but keeps rows is a caller's
+    // A turn with neither a prompt nor a row contributes nothing. An
+    // override that hides the prompt but keeps rows is a caller's
     // deliberate choice, not the default.
     if (!showPrompt && !rows.length) continue;
     turns.push(turn);
