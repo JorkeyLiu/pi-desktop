@@ -306,14 +306,7 @@ function orderCanonicalRows(rows: readonly UiMessage[]): UiMessage[] {
   return sortMessagesByAnnouncementOrder(rows);
 }
 
-/**
- * The chain over one entry's context, its held rows and the live tail.
- *
- * A caller that streams (the panel hook, the store ingest) passes its chain
- * cursor so consecutive frames over freshly concatenated evidence reuse the
- * previous membership instead of rebuilding the analysis per question; a
- * caller without one resolves the full analysis for that array.
- */
+/** The chain over an entry's context, held rows and live tail; a streaming caller passes its cursor to reuse membership across frames. */
 function chainCallIdsForEvidence(
   entry: SubagentHistoryEntry,
   live: readonly UiMessage[],
