@@ -137,6 +137,64 @@ export function registerSessionMessageReplacement(
   return registerSessionMessageReplacements(previous, next, [index]);
 }
 
+/**
+ * One consumer's cursor over the rows a predicate selects.
+ *
+ * The predicate must be stable for the life of the cursor (a module-level
+ * function): the per-block selections are reused by block identity, so a
+ * different predicate would need a fresh cursor.
+ */
+export type RelevantRowsCache = {
+  owner?: object;
+  blocks?: readonly (readonly UiMessage[])[];
+  rowsByBlock?: readonly UiMessage[][];
+  result?: UiMessage[];
+};
+
+export function createRelevantRowsCache(): RelevantRowsCache {
+  return {};
+}
+
+/**
+ * The rows `predicate` selects from `messages`, recomputed only for the
+ * 64-row blocks whose identity changed since this cursor last ran.
+ *
+ * Streamed frames replace one tail row, so one block is re-filtered instead
+ * of the whole transcript; a new owner (session switch, history rewrite)
+ * re-filters every block once. The result is the selected rows in session
+ * order, identical to a full filter of the same array.
+ */
+export function relevantRowsIncremental(
+  messages: readonly UiMessage[],
+  predicate: (message: UiMessage) => boolean,
+  cache: RelevantRowsCache,
+): UiMessage[] {
+  const snapshot = getSessionMessageSnapshot(messages as UiMessage[]);
+  const blocks = snapshot.blocks;
+  const previousBlocks = cache.blocks;
+  const previousRows = cache.rowsByBlock;
+  const reusable = cache.owner === snapshot.owner && previousBlocks && previousRows;
+  if (
+    reusable &&
+    cache.result &&
+    previousBlocks.length === blocks.length &&
+    blocks.every((block, index) => block === previousBlocks[index])
+  ) {
+    return cache.result;
+  }
+  const rowsByBlock = blocks.map((block, index) =>
+    reusable && previousBlocks[index] === block
+      ? previousRows[index]
+      : block.filter(predicate),
+  );
+  const result = rowsByBlock.flat();
+  cache.owner = snapshot.owner;
+  cache.blocks = blocks;
+  cache.rowsByBlock = rowsByBlock;
+  cache.result = result;
+  return result;
+}
+
 /** Register a single append without rereading historical message identities. */
 export function registerSessionMessageAppend(previous: UiMessage[], next: UiMessage[]): UiMessage[] {
   const { snapshot, toolPositions } = getTrackedMessages(previous);

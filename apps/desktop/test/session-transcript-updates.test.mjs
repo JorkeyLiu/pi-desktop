@@ -4,8 +4,10 @@ import test from "node:test";
 
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const {
+  createRelevantRowsCache,
   getSessionMessageSnapshot,
   getSessionToolMessagePositions,
+  relevantRowsIncremental,
   SESSION_MESSAGE_BLOCK_SIZE,
 } = await import("../src/lib/session-transcript-updates.ts");
 const {
@@ -159,4 +161,60 @@ test("tool-call positions follow same-id rekeys, role/status changes and structu
   assert.deepEqual(getSessionToolMessagePositions(shortened, "b"), [0, 2]);
   const unknown = [shortened[2], shortened[0]];
   assert.deepEqual(getSessionToolMessagePositions(unknown, "b"), [0, 1]);
+});
+
+test("relevant rows reuse untouched blocks and stay correct across streamed frames", () => {
+  let predicateCalls = 0;
+  const isTaskRow = (row) => {
+    predicateCalls += 1;
+    return row.role === "tool" && row.toolName === "Task";
+  };
+  const taskRow = (id) => message(id, { role: "tool", toolName: "Task", toolCallId: `call-${id}` });
+  const rows = history(SESSION_MESSAGE_BLOCK_SIZE * 4);
+  rows[10] = taskRow("early-task");
+  rows[200] = taskRow("late-task");
+  rows.push(message("tail", { status: "streaming" }));
+
+  const cache = createRelevantRowsCache();
+  const first = relevantRowsIncremental(rows, isTaskRow, cache);
+  assert.deepEqual(first.map((row) => row.id), ["early-task", "late-task"]);
+  assert.deepEqual(first, rows.filter(isTaskRow));
+
+  // Same array again: the cached result itself is handed back.
+  predicateCalls = 0;
+  assert.equal(relevantRowsIncremental(rows, isTaskRow, cache), first);
+  assert.equal(predicateCalls, 0);
+
+  // An inert streamed tail replacement re-filters only its own block and
+  // selects the very same relevant row objects.
+  const streamed = upsertLiveSessionMessage(rows, message("tail", { content: "token", status: "streaming" }));
+  predicateCalls = 0;
+  const afterStream = relevantRowsIncremental(streamed, isTaskRow, cache);
+  assert.deepEqual(afterStream.map((row) => row.id), ["early-task", "late-task"]);
+  assert.equal(afterStream[0], first[0]);
+  assert.equal(afterStream[1], first[1]);
+  assert.ok(
+    predicateCalls <= SESSION_MESSAGE_BLOCK_SIZE,
+    `only the touched block is re-filtered, saw ${predicateCalls} predicate calls`,
+  );
+
+  // A replaced relevant row is picked up in its new version.
+  const settled = upsertLiveSessionMessage(streamed, { ...taskRow("late-task"), content: "settled" });
+  const afterSettle = relevantRowsIncremental(settled, isTaskRow, cache);
+  assert.equal(afterSettle[1].content, "settled");
+  assert.deepEqual(afterSettle, settled.filter(isTaskRow));
+
+  // An appended relevant row joins the selection.
+  const appended = upsertLiveSessionMessage(settled, taskRow("new-task"));
+  assert.deepEqual(
+    relevantRowsIncremental(appended, isTaskRow, cache).map((row) => row.id),
+    ["early-task", "late-task", "new-task"],
+  );
+
+  // An unrelated array is a new owner and resolves by a full filter.
+  const other = [taskRow("other-task"), message("other-tail")];
+  assert.deepEqual(
+    relevantRowsIncremental(other, isTaskRow, cache).map((row) => row.id),
+    ["other-task"],
+  );
 });

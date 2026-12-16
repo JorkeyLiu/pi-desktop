@@ -8,7 +8,12 @@ import {
 import type { UiMessage } from "@pi-desktop/shared";
 import { reuseReadonlyMap } from "./assistant-turns";
 import { reuseReferences } from "./transcript-summary";
-import { isDelegationStartTool } from "./tool-display";
+import {
+  createRelevantRowsCache,
+  relevantRowsIncremental,
+  type RelevantRowsCache,
+} from "./session-transcript-updates";
+import { isTaskCallRow } from "./subagent-task-call";
 import { subagentTranscriptIndex } from "./subagent-index";
 
 /**
@@ -50,16 +55,14 @@ export function SubagentChainKeyProvider({
 }) {
   // Only a `Task` call can change a chain, so the projection keeps its identity
   // across ordinary streaming updates and the index below is not re-read per
-  // token. The map itself is reused while its entries are unchanged, which
-  // keeps every card's render boundary intact.
+  // token. The block cursor re-filters only the block a streamed frame
+  // touched instead of scanning the whole transcript per token. The map
+  // itself is reused while its entries are unchanged, which keeps every
+  // card's render boundary intact.
+  const relevantCacheRef = useRef<RelevantRowsCache | null>(null);
+  relevantCacheRef.current ??= createRelevantRowsCache();
   const rawCalls = useMemo(
-    () =>
-      messages.filter(
-        (message) =>
-          message.role === "tool" &&
-          isDelegationStartTool(message.toolName) &&
-          Boolean(message.toolCallId),
-      ),
+    () => relevantRowsIncremental(messages, isTaskCallRow, relevantCacheRef.current!),
     [messages],
   );
   const callsRef = useRef<UiMessage[]>([]);
