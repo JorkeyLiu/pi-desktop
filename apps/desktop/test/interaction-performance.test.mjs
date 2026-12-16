@@ -373,7 +373,10 @@ test("minimap separates resize checks from message-position measurement", () => 
   assert.match(minimap, /const markerIdentity = useMemo/);
   assert.match(minimap, /new ResizeObserver\(scheduleContentSettle\)/);
   assert.doesNotMatch(minimap, /new ResizeObserver\(scheduleResize\)/);
-  assert.match(minimap, /setTimeout\(scheduleResize, CONTENT_SETTLE_MS\)/);
+  assert.match(minimap, /setTimeout\(runContentMeasure, CONTENT_SETTLE_MS\)/);
+  assert.match(minimap, /setTimeout\(runContentMeasure, CONTENT_MAX_WAIT_MS\)/);
+  assert.match(minimap, /contentMaxWaitTimer \?\?= setTimeout/);
+  assert.match(minimap, /clearContentTimers\(\);\s*cancelAnimationFrame\(scrollRaf\)/);
   assert.match(minimap, /resizeRaf = requestAnimationFrame\(\(\) => \{/);
   assert.match(minimap, /recomputeOffsets\(\);[\s\S]*?updateOverflow\(\);/);
   assert.match(minimap, /addEventListener\("scroll", scheduleScroll/);
