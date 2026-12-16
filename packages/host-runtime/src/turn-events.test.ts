@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AgentEventEnvelope, UiMessage } from "@pi-desktop/shared";
+import { createAnnouncementAllocator, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
 import { TurnEventPipeline } from "./turn-events.js";
 
 for (const delegate of [false, true]) {
@@ -181,5 +181,77 @@ describe("detached execution-turn persistence", () => {
     // whatever parent turn happens to be active.
     expect(written.find((row) => row.message.id === "child-a")?.turnId).toBe("exec-turn");
     expect(written.find((row) => row.message.id === "parent-a")?.turnId).toBe("parent-turn");
+  });
+});
+
+describe("steering delivery segment roll in the headless pipeline", () => {
+  it("stamps the post-delivery generation after the steering row under the same turnId", async () => {
+    const written: Array<{ message: UiMessage; turnId: string }> = [];
+    const allocator = createAnnouncementAllocator();
+    allocator.seed("s", 100);
+    const pipeline = new TurnEventPipeline({
+      getHost: () => ({
+        async call<T>(method: string, params: unknown): Promise<T> {
+          if (method === "session.appendMessage") {
+            written.push(params as { message: UiMessage; turnId: string });
+          }
+          return {} as T;
+        },
+      }),
+      ownership: {
+        activeTurnId: () => "turn-1",
+        isStaleTerminalEvent: () => false,
+        finishTurn: async () => undefined,
+      },
+      emit: () => undefined,
+      log: () => undefined,
+      allocator,
+    });
+    const assistant = (id: string): UiMessage => ({
+      id,
+      role: "assistant",
+      content: id,
+      createdAt: "2026-09-30T00:00:00.000Z",
+      status: "complete",
+    });
+    const frame = (event: AgentEventEnvelope["event"], ts: number) =>
+      pipeline.handle({ sessionId: "s", turnId: "turn-1", ts, event });
+
+    // Real agent-loop frame order under one durable turnId: G1 starts, the
+    // steering echo arrives mid-generation (message_start + message_end
+    // carrying the preceding streaming assistant), G1's tool completes, the
+    // turn boundary drains the steering, and G2 starts. The pipeline only
+    // stamps at append (message_end / tool_end), so the message_start frames
+    // are its observation of generation starts.
+    frame({ type: "message_start", message: assistant("a1") }, 1_000);
+    frame({ type: "message_update", message: assistant("a1") }, 1_100);
+    const steer: UiMessage = {
+      id: "steer-1",
+      role: "user",
+      content: "Focus on auth.",
+      createdAt: "2026-09-30T00:00:00.000Z",
+      status: "complete",
+      steering: true,
+    };
+    frame({ type: "message_start", message: steer }, 1_200);
+    frame({ type: "message_end", message: steer, precedingAssistant: assistant("a1") }, 1_200);
+    frame({ type: "tool_start", toolCallId: "tool-1", toolName: "Read", args: {} }, 1_300);
+    frame({ type: "tool_end", toolCallId: "tool-1", result: "contents" }, 1_400);
+    frame({ type: "message_start", message: assistant("a2") }, 1_500);
+    frame({ type: "message_end", message: assistant("a2") }, 1_600);
+    frame({ type: "tool_start", toolCallId: "tool-2", toolName: "Read", args: {} }, 1_700);
+    frame({ type: "tool_end", toolCallId: "tool-2", result: "more" }, 1_800);
+    await pipeline.dispose();
+
+    const orderOf = (id: string) =>
+      written.find((row) => row.message.id === id)?.message.announceOrder;
+    // Append order is a1 (reserved for steering), steering, G1 tool, G2, its
+    // tool — but coordinates must read a1 < G1 tool < steering < G2 < G2 tool.
+    expect(written.map((row) => row.message.id)).toEqual(["a1", "steer-1", "tool-1", "a2", "tool-2"]);
+    expect(orderOf("a1")).toBe(100);
+    expect(orderOf("tool-1")).toBe(101);
+    expect(orderOf("steer-1")).toBe(100 + 1024);
+    expect(orderOf("a2")).toBe(100 + 1024 + 1);
+    expect(orderOf("tool-2")).toBe(100 + 1024 + 2);
   });
 });

@@ -177,14 +177,25 @@ export function insertMessageByAnnouncementOrder<T extends UiMessage>(
  * by first-frame arrival. When a row identity first appears on an envelope
  * carrying a `turnId`, the allocator reserves one contiguous segment for
  * that (session, turnId) — `base = next`, `next += RANGE` — and mints the
- * turn's rows from inside it (`base`, `base + 1`, ...). A steering user row
- * sent while that turn is generating is exempt from the segment: it mints
- * from the global counter, which the reservation has already pushed past
- * the turn's whole segment, so the steering row sorts after every row of
- * the current turn (including tool rows whose first frame arrives after
- * the steering row was sent) and before the next turn's segment. Ordinary
- * prompt rows minted without a turnId stay on the global counter and land
- * between the previous turn's segment and the next one. Overflow (a turn
+ * turn's rows from inside it (`base`, `base + 1`, ...). A segment is one
+ * context generation of a durable turn, not the whole durable turn: the
+ * desktop runtime keeps one turnId for an entire prompt run, across the
+ * several assistant generations that run inside it, and steering delivered
+ * at a turn boundary starts a new generation under that same turnId. A
+ * steering user row sent while that turn is generating is exempt from the
+ * segment: it mints from the global counter, which the reservation has
+ * already pushed past the turn's whole segment, so the steering row sorts
+ * after every row of the generation that was running when it was sent
+ * (including tool rows whose first frame arrives after the steering row
+ * was sent). When the first assistant generation after that delivery
+ * starts (a `message_start` for a previously unseen assistant identity)
+ * while the turn's steering-pending flag is set, the segment rolls: the
+ * old segment is retired and a fresh one is reserved at the global tail —
+ * past every steering coordinate minted meanwhile — and the flag clears.
+ * Rows already stamped keep their coordinates (write-once), and later
+ * frames of pre-delivery rows still reuse them. Ordinary prompt rows
+ * minted without a turnId stay on the global counter and land between the
+ * previous turn's segment and the next one. Overflow (a generation
  * announcing more rows than the range) reserves a continuation segment at
  * the global tail; see `segmentFor` for the degraded ordering that accepts.
  */
@@ -239,6 +250,26 @@ type SessionAllocator = {
   coordinates: Map<string, StoredCoordinate>;
   /** Reserved turn segments by turnId, in first-frame (then use) order. */
   turnSegments: Map<string, TurnSegment>;
+  /**
+   * Turns whose segment must roll at the next generation start of the
+   * steered party, keyed `${turnId}\0${party}` where party is the envelope's
+   * `parentToolCallId` (or nested equivalent) — "" for the main session.
+   * Child rows are attributed to the spawning parent turn, so the segment
+   * key alone cannot tell a child's delivery from the parent's own next
+   * generation; the party scope keeps each party's roll for its own first
+   * post-delivery generation. Set when a steering row for that party is
+   * first stamped; cleared by the roll itself, by a raising seed retiring
+   * the turn's segment (see `seed`), and never by a no-op seed.
+   */
+  steeringPending: Set<string>;
+  /**
+   * Assistant identities already observed at a generation start, so a
+   * repeated `message_start` for one generation cannot roll twice. The
+   * stamped-coordinate map is the primary record on the `attach` path; this
+   * bounded set is what the `noteAssistantGenerationStart` path (whose rows
+   * are stamped later, at append) dedupes against.
+   */
+  notedGenerationStarts: Set<string>;
 };
 
 export type AnnouncementAllocator = {
@@ -265,10 +296,36 @@ export type AnnouncementAllocator = {
    * When `turnId` is given, a new row of that turn mints from the turn's
    * reserved segment instead of the global counter — except a steering user
    * row (`role: "user"`, `steering: true`), which always mints globally so
-   * it sorts after the turn it steered. Omitting `turnId` keeps the global
-   * mint, which is the ordinary prompt-row position.
+   * it sorts after the generation it steered. Stamping a steering row also
+   * marks that (turn, party) steering-pending; the segment rolls at the
+   * party's next assistant generation start (observed via `attach` on the
+   * envelope path, or `noteAssistantGenerationStart` where rows are only
+   * stamped at append). Omitting `turnId` keeps the global mint, which is
+   * the ordinary prompt-row position.
    */
   stampMessage(sessionId: string, message: UiMessage, turnId?: string): UiMessage;
+  /**
+   * Observe an assistant generation start (a `message_start` frame for a
+   * new assistant identity) without stamping a row. This is the same single
+   * trigger `attach` runs internally for such frames; it exists for the
+   * headless host-runtime, whose persistence exit stamps rows only at
+   * append (`stampMessage` at message_end) and therefore cannot see the
+   * start frame through the stamping path — its event pipeline sees every
+   * envelope and reports the start here instead. Semantics are identical
+   * to the `attach` trigger: pending + previously unseen identity rolls
+   * the turn's segment (retire + reserve at the global tail) and clears
+   * the flag; anything else is a no-op. `party` is the envelope's
+   * `parentToolCallId` (or nested equivalent), "" for the main session.
+   * `identity` is the row identity the caller observed (`message:<id>`);
+   * omit it only when the caller cannot name the generation, accepting
+   * that a repeated start frame for the same generation may roll again.
+   */
+  noteAssistantGenerationStart(
+    sessionId: string,
+    turnId: string,
+    identity?: string,
+    party?: string,
+  ): void;
   /** Exposed for focused tests and diagnostics only. */
   peek(sessionId: string, identity: string): number | undefined;
 };
@@ -325,6 +382,23 @@ function segmentTurnId(turnId: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+/**
+ * The party a frame belongs to for steering-pending scoping: the parent
+ * tool call that owns a delegate's rows (its nested equivalent for deeper
+ * delegates), or "" for the main session. Child rows carry the spawning
+ * parent turn as their turnId, so this is what separates a child's
+ * delivery from the parent's own next generation under one segment.
+ */
+function partyKeyOf(parentToolCallId: unknown, nestedParentToolCallId: unknown): string {
+  const parent = typeof parentToolCallId === "string" ? parentToolCallId.trim() : "";
+  if (parent) return parent;
+  return typeof nestedParentToolCallId === "string" ? nestedParentToolCallId.trim() : "";
+}
+
+function pendingKey(turnId: string, party: string): string {
+  return `${turnId}\u0000${party}`;
+}
+
 /** The identity key `stampMessage` allocates under; mirrors `attach`. */
 export function announcementMessageKey(message: UiMessage): string | undefined {
   if (message.role === "tool" && message.toolCallId) return `tool:${message.toolCallId}`;
@@ -338,7 +412,14 @@ export function createAnnouncementAllocator(
   const stateFor = (sessionId: string): SessionAllocator => {
     let state = sessions.get(sessionId);
     if (!state) {
-      state = { next: 1, seeded: false, coordinates: new Map(), turnSegments: new Map() };
+      state = {
+        next: 1,
+        seeded: false,
+        coordinates: new Map(),
+        turnSegments: new Map(),
+        steeringPending: new Set(),
+        notedGenerationStarts: new Set(),
+      };
       sessions.set(sessionId, state);
     }
     return state;
@@ -395,6 +476,48 @@ export function createAnnouncementAllocator(
       state.turnSegments.delete(oldest);
     }
     return segment;
+  };
+  /**
+   * The single segment-roll trigger: an assistant generation start for a
+   * previously unseen identity, observed while its (turn, party) is
+   * steering-pending. Both entry surfaces funnel here — `attach` calls it
+   * for `message_start`/assistant envelopes before minting, and
+   * `noteAssistantGenerationStart` calls it for callers (the headless
+   * pipeline) that see the start frame but stamp rows only at append — so
+   * the precondition and the roll are defined exactly once.
+   *
+   * The roll retires the turn's live segment and eagerly reserves a fresh
+   * one at the global tail via `segmentFor`. Eager reservation matters on
+   * the append path: a steering row stamped during the new generation must
+   * mint globally past the whole fresh segment, and rows of the new
+   * generation stamped later (at append) must land inside it. On the
+   * `attach` path the same reservation precedes the mint in the same call.
+   * A generation start for an already-observed identity (a later frame or a
+   * replay of a pre-delivery row) never rolls: established rows keep their
+   * segment and coordinate.
+   * Residual (shared segment): a roll retires the whole turn segment, so another party's not-yet-stamped first frame under the same turnId lands in the fresh segment (narrow window when parties are steered in succession).
+   * Residual (retry): a failure retry reusing an old identity via `message_update` never rolls; the pending flag is consumed only at the next brand-new generation.
+   */
+  const observeAssistantGenerationStart = (
+    state: SessionAllocator,
+    turnId: string,
+    party: string,
+    identity: string | undefined,
+  ): void => {
+    if (identity !== undefined) {
+      const alreadyObserved =
+        state.coordinates.has(identity) || state.notedGenerationStarts.has(identity);
+      if (alreadyObserved) return;
+      state.notedGenerationStarts.add(identity);
+      while (state.notedGenerationStarts.size > maxTrackedRows) {
+        const oldest = state.notedGenerationStarts.values().next().value;
+        if (oldest === undefined) break;
+        state.notedGenerationStarts.delete(oldest);
+      }
+    }
+    if (!state.steeringPending.delete(pendingKey(turnId, party))) return;
+    state.turnSegments.delete(turnId);
+    segmentFor(state, turnId);
   };
   /** Resolve the coordinate for one row identity. `incoming` is a durable
    * replay value when positive. `turnId` is the row's turn segment key when
@@ -458,7 +581,9 @@ export function createAnnouncementAllocator(
         // main, and host-runtime startTurn before its active-turn check —
         // so this fires mid-generation. Clearing segments here would push
         // the active turn's later rows past an already-minted steering
-        // coordinate and break turn-atomic ordering. Keep every segment.
+        // coordinate and break turn-atomic ordering. Keep every segment —
+        // and every steering-pending flag with it, so the roll still fires
+        // at the party's next generation start.
         // (The boundary nextOrder === state.next raises nothing and is a
         // no-op by the same rule.)
         return;
@@ -476,6 +601,16 @@ export function createAnnouncementAllocator(
       for (const [turnId, segment] of state.turnSegments) {
         if (segment.end <= nextOrder) state.turnSegments.delete(turnId);
       }
+      // Pending-roll flags retire with their turn's segment: the fresh
+      // segment the turn reserves at the seeded counter already sorts past
+      // every steering coordinate minted before the seed (a raising seed
+      // exceeds the old counter, hence every minted coordinate), so no
+      // second reservation is owed at the next generation start. A flag
+      // whose segment survives the seed (end past the new floor) is kept.
+      for (const key of [...state.steeringPending]) {
+        const turnId = key.slice(0, key.indexOf("\u0000"));
+        if (!state.turnSegments.has(turnId)) state.steeringPending.delete(key);
+      }
     },
     attach(envelope) {
       const identity = envelopeRowIdentity(envelope);
@@ -484,10 +619,31 @@ export function createAnnouncementAllocator(
       // Steering user rows (main or child) are exempt from the turn segment
       // even when they carry the running turn's id: the global mint lands
       // past the whole reservation. Rows without a turnId mint globally.
-      const turnId = envelopeIsSteeringUser(envelope)
-        ? undefined
-        : segmentTurnId(envelope.turnId);
+      const steering = envelopeIsSteeringUser(envelope);
+      const turnId = steering ? undefined : segmentTurnId(envelope.turnId);
+      const party = partyKeyOf(envelope.parentToolCallId, envelope.nestedParentToolCallId);
+      // The roll trigger, envelope path: a fresh assistant `message_start`
+      // is a new generation of its party. It runs before minting so this
+      // row lands in the rolled segment; a known identity never rolls.
+      if (
+        !steering &&
+        turnId &&
+        envelope.event.type === "message_start" &&
+        envelope.event.message?.role === "assistant"
+      ) {
+        observeAssistantGenerationStart(state, turnId, party, identity);
+      }
+      const firstSight = !state.coordinates.has(identity);
       const { order, keepIncoming } = coordinateFor(state, identity, envelope.announceOrder, turnId);
+      // First stamp of a steering row arms the roll for its (turn, party).
+      // The exemption above discards the segment key for the mint itself;
+      // the pending flag is keyed by the turn the envelope carried, before
+      // that exemption. Later frames of the same steering row (already in
+      // the identity map) must not re-arm after the roll consumed it.
+      if (firstSight && steering) {
+        const steeringTurnId = segmentTurnId(envelope.turnId);
+        if (steeringTurnId) state.steeringPending.add(pendingKey(steeringTurnId, party));
+      }
       return keepIncoming ? envelope : { ...envelope, announceOrder: order };
     },
     stampMessage(sessionId, message, turnId) {
@@ -497,9 +653,37 @@ export function createAnnouncementAllocator(
       // Unseeded gate (see the type doc): never mint a coordinate from a
       // counter that was not seeded from the durable max.
       if (!state.seeded && !positiveOrder(message.announceOrder)) return message;
-      const rowTurnId = isSteeringUserMessage(message) ? undefined : segmentTurnId(turnId);
+      const steering = isSteeringUserMessage(message);
+      const rowTurnId = steering ? undefined : segmentTurnId(turnId);
+      const firstSight = !state.coordinates.has(identity);
       const { order, keepIncoming } = coordinateFor(state, identity, message.announceOrder, rowTurnId);
+      // Same pending arming as the envelope path: first stamp of a steering
+      // row marks its (turn, party) pending. This path cannot observe
+      // generation starts (rows arrive completed), so it never rolls here;
+      // the roll is observed via `noteAssistantGenerationStart`.
+      if (firstSight && steering) {
+        const steeringTurnId = segmentTurnId(turnId);
+        if (steeringTurnId) {
+          state.steeringPending.add(
+            pendingKey(
+              steeringTurnId,
+              partyKeyOf(message.parentToolCallId, message.nestedParentToolCallId),
+            ),
+          );
+        }
+      }
       return keepIncoming ? message : { ...message, announceOrder: order };
+    },
+    noteAssistantGenerationStart(sessionId, turnId, identity, party) {
+      const key = segmentTurnId(turnId);
+      if (!key) return;
+      const state = stateFor(sessionId);
+      observeAssistantGenerationStart(
+        state,
+        key,
+        typeof party === "string" ? party.trim() : "",
+        identity,
+      );
     },
     peek(sessionId, identity) {
       return sessions.get(sessionId)?.coordinates.get(identity)?.order;

@@ -203,11 +203,31 @@ export class TurnEventPipeline {
           this.options.log("warn", "turn finalization failed", { sessionId, error: String(error) });
         });
     switch (event.type) {
-      case "message_start":
+      case "message_start": {
+        if (event.message.role === "assistant") {
+          // Report the generation start to the shared allocator trigger:
+          // rows here are stamped only at append (message_end), so this
+          // frame is the pipeline's sole observation of a new generation.
+          // A child frame without its own envelope turn must not fall back
+          // to the active parent turn — that would roll the parent party's
+          // segment for a child start.
+          const generationTurnId =
+            envelope.turnId ??
+            (!envelope.parentToolCallId && !envelope.nestedParentToolCallId ? turnId : undefined);
+          if (generationTurnId) {
+            this.persistence.announcementAllocator.noteAssistantGenerationStart(
+              sessionId,
+              generationTurnId,
+              event.message.id ? `message:${event.message.id}` : undefined,
+              envelope.parentToolCallId ?? envelope.nestedParentToolCallId ?? "",
+            );
+          }
+        }
         if (event.message.role === "assistant" && !envelope.parentToolCallId) {
           this.inflightSnapshots.set(sessionId, event.message);
         }
         return;
+      }
       case "message_update":
         if (event.message.role === "assistant" && !envelope.parentToolCallId) {
           const message = applyMessageUpdate(this.inflightSnapshots.get(sessionId), event);

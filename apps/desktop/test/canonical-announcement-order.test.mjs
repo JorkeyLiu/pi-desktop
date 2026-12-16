@@ -1077,3 +1077,233 @@ test("turn-segment coordinates keep a late-announced tool row in its turn, befor
     "the interrupted wait renders before the steering user row that opens the next turn",
   );
 });
+
+
+test("same-turn post-steering generation sorts below the steering row, pre-delivery tool stays above", () => {
+  // Real frame order of the agent loop under one durable turnId: G1 starts,
+  // steering is echoed mid-generation, G1's tool frames announce, the turn
+  // boundary drains the steering into context (the drained user frame is
+  // ignored by the runtime and never reaches this allocator), then the next
+  // generation G2 starts under the SAME turnId. Every frame goes through the
+  // real allocator's attach, exactly as Electron main's announceAndEmit does.
+  const allocator = createAnnouncementAllocator();
+  const attach = (event, turnId) =>
+    allocator.attach({
+      sessionId: "s",
+      ...(turnId ? { turnId } : {}),
+      ts: 1000,
+      event,
+    }).announceOrder;
+  const ts = (ms) => stamp(ms);
+
+  // Ordinary prompt row (no turnId: global mint).
+  const promptAo = attach({
+    type: "message_start",
+    message: { id: "first-user", role: "user", content: "first-user", createdAt: ts(10) },
+  });
+  // G1: assistant generation starts under turn-a.
+  const introAo = attach({
+    type: "message_start",
+    message: { id: "intro", role: "assistant", content: "intro", createdAt: ts(20) },
+  }, "turn-a");
+  attach({
+    type: "message_update",
+    message: { id: "intro", role: "assistant", content: "intro…", createdAt: ts(20) },
+  }, "turn-a");
+  // Steering echo frames (message_start then message_end carrying the
+  // preceding streaming assistant), stamped while G1 is still generating.
+  const steerMessage = {
+    id: "steer", role: "user", content: "steer", steering: true, createdAt: ts(30),
+  };
+  const steerAo = attach({ type: "message_start", message: steerMessage }, "turn-a");
+  attach({
+    type: "message_end",
+    message: steerMessage,
+    precedingAssistant: { id: "intro", role: "assistant", content: "intro…", createdAt: ts(20) },
+  }, "turn-a");
+  // G1's tool row announces only now — its first frame is after the steering
+  // stamp but it belongs to the pre-delivery generation.
+  const waitAo = attach(
+    { type: "tool_prepare", toolCallId: "wait-call", toolName: "TaskWait" },
+    "turn-a",
+  );
+  attach({ type: "tool_start", toolCallId: "wait-call", toolName: "TaskWait", args: {} }, "turn-a");
+  attach({ type: "tool_end", toolCallId: "wait-call", result: "done" }, "turn-a");
+  // Turn boundary: pi-agent-core drains the steering into the context; the
+  // runtime ignores the drained user frame. No allocator frame occurs here.
+  // G2: a fresh assistant generation under the same durable turnId.
+  const replyAo = attach({
+    type: "message_start",
+    message: { id: "reply", role: "assistant", content: "reply", createdAt: ts(40) },
+  }, "turn-a");
+  attach({
+    type: "message_update",
+    message: { id: "reply", role: "assistant", content: "reply…", createdAt: ts(40) },
+  }, "turn-a");
+  const todoAo = attach(
+    { type: "tool_prepare", toolCallId: "todo-call", toolName: "TodoWrite" },
+    "turn-a",
+  );
+  attach({ type: "tool_end", toolCallId: "todo-call", result: "done" }, "turn-a");
+  attach({
+    type: "message_end",
+    message: { id: "reply", role: "assistant", content: "reply", createdAt: ts(40) },
+  }, "turn-a");
+
+  assert.ok(waitAo < steerAo, "the pre-delivery tool row mints before the steering row");
+  assert.ok(steerAo < replyAo, "the post-delivery generation mints after the steering row");
+  assert.ok(replyAo < todoAo, "the new generation's tool row follows its assistant row");
+  assert.ok(introAo < waitAo, "the tool row stays inside the pre-delivery generation");
+
+  const row = (id, role, order, createdAt, extra = {}) => ({
+    id, role, content: id, createdAt, announceOrder: order, ...extra,
+  });
+  // Physical arrival (the defect's arrival order): the steering row lands
+  // before the late G1 tool row, and G2 rows land last.
+  let messages = [];
+  messages = upsertLiveSessionMessage(messages, row("first-user", "user", promptAo, ts(10)));
+  messages = upsertLiveSessionMessage(messages, row("intro", "assistant", introAo, ts(20)));
+  messages = upsertLiveSessionMessage(messages, row("steer", "user", steerAo, ts(30), { steering: true }));
+  messages = upsertLiveSessionMessage(messages, row("wait", "tool", waitAo, ts(900), {
+    content: "",
+    toolName: "TaskWait",
+    toolCallId: "wait-call",
+    toolStatus: "success",
+    toolArgs: { delegationIds: ["delegate-1"], timeoutMs: 300_000 },
+    toolResult: {
+      content: [{ type: "text", text: "Subagents are still running." }],
+      details: {
+        status: "interrupted",
+        delegationIds: ["delegate-1"],
+      },
+    },
+  }));
+  messages = upsertLiveSessionMessage(messages, row("reply", "assistant", replyAo, ts(40)));
+  messages = upsertLiveSessionMessage(messages, row("todo", "tool", todoAo, ts(50), {
+    toolName: "TodoWrite",
+    toolCallId: "todo-call",
+    toolStatus: "success",
+    toolArgs: { todos: [] },
+    toolResult: "done",
+  }));
+  assert.deepEqual(
+    messages.map((entry) => entry.id),
+    ["first-user", "intro", "wait", "steer", "reply", "todo"],
+    "projection is G1 segment, steering row, then the post-delivery generation",
+  );
+  const entries = buildTranscriptEntries(messages).entries;
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ["message", "assistant-turn", "message", "assistant-turn"],
+  );
+  // The steering user row opens the post-delivery turn; G1's tool row stays
+  // in the turn it closed and G2's tool row joins the new turn.
+  assert.equal(entries[2].message.id, "steer");
+  const activityIds = (entry) =>
+    entry.parts.flatMap((part) =>
+      part.kind === "activity" ? part.items.map((item) => item.message.id) : []);
+  assert.ok(activityIds(entries[1]).includes("wait"), "the pre-delivery tool row stays in G1's turn");
+  assert.ok(!activityIds(entries[1]).includes("todo"), "the post-delivery tool row is not in G1's turn");
+  assert.ok(activityIds(entries[3]).includes("todo"), "the post-delivery tool row joins G2's turn");
+});
+
+test("child steering rolls only the child segment: the steer block leaves the subagent page bottom", () => {
+  // Real frame order for a delegate under TaskSteer. Child rows and the child
+  // steer echo are attributed to the SPAWNING parent turn (the runtime stamps
+  // child rows with the turn whose Task call started them, and the steer echo
+  // owner turn is that same parent turn), while parentToolCallId marks the
+  // child party. The segment is therefore keyed by that shared turnId, and
+  // the pending roll must be scoped to the steered party: a parent generation
+  // starting meanwhile must not consume the child's pending roll.
+  const allocator = createAnnouncementAllocator();
+  const attach = (event, extra = {}) =>
+    allocator.attach({
+      sessionId: "s",
+      turnId: "turn-parent",
+      ts: 1000,
+      ...extra,
+      event,
+    }).announceOrder;
+  const childStart = (id) => attach(
+    { type: "message_start", message: { id, role: "assistant", content: id, createdAt: stamp(20), parentToolCallId: "task-1" } },
+    { parentToolCallId: "task-1" },
+  );
+
+  const g1Ao = childStart("g1");
+  const g1ToolAo = attach(
+    { type: "tool_prepare", toolCallId: "g1-tool-call", toolName: "Read" },
+    { parentToolCallId: "task-1" },
+  );
+  // Child steer echo (TaskSteer delivery): user row, steering, attributed to
+  // the child party under the parent turn.
+  const steerMessage = {
+    id: "child-steer", role: "user", content: "child-steer", steering: true,
+    parentToolCallId: "task-1", createdAt: stamp(30),
+  };
+  const steerAo = attach(
+    { type: "message_start", message: steerMessage },
+    { parentToolCallId: "task-1" },
+  );
+  const steerEndAo = attach(
+    { type: "message_end", message: steerMessage },
+    { parentToolCallId: "task-1" },
+  );
+  assert.equal(steerEndAo, steerAo, "the echo's later frame reuses the steering stamp");
+  // The parent's own next generation starts before the child delivers: it is
+  // not the steered party, so it must not roll (or consume) the child's
+  // pending segment — it mints inside the current segment.
+  const mainNextAo = attach({
+    type: "message_start",
+    message: { id: "main-next", role: "assistant", content: "main-next", createdAt: stamp(35) },
+  });
+  assert.ok(mainNextAo < steerAo, "a parent generation does not roll the child's pending segment");
+  // The child's pre-delivery generation still announces a late tool row.
+  const g1LateAo = attach(
+    { type: "tool_prepare", toolCallId: "g1-late-call", toolName: "Read" },
+    { parentToolCallId: "task-1" },
+  );
+  assert.ok(g1LateAo < steerAo, "the child's pre-delivery tool row stays above the steer row");
+  // Delivery at the child's next turn boundary: its fresh generation rolls.
+  const g2Ao = childStart("g2");
+  const g2ToolAo = attach(
+    { type: "tool_prepare", toolCallId: "g2-tool-call", toolName: "Read" },
+    { parentToolCallId: "task-1" },
+  );
+  assert.ok(g1Ao < g1ToolAo && g1ToolAo < steerAo, "G1 rows and their stamp precede the steer row");
+  assert.ok(steerAo < g2Ao && g2Ao < g2ToolAo, "post-delivery child rows stamp after the steer row");
+
+  // Subagent-page projection from a scrambled live array: the steer block
+  // sits between G1 and G2, not at the bottom.
+  const user = (id, order) => ({
+    id, role: "user", content: id, parentToolCallId: "task-1", steering: true,
+    announceOrder: order, createdAt: stamp(order * 10 + 9000), status: "complete",
+  });
+  const entry = applySubagentHistoryPage(
+    createSubagentHistoryEntry("s", "d1", 1),
+    detailPage(
+      [child("g1", g1Ao, "task-1", stamp(20)), toolChild("g1-tool", g1ToolAo, "task-1", stamp(25))],
+      {
+        order: "announce",
+        messageStart: 1,
+        messageEnd: 3,
+        context: [task("task-1", 1)],
+        runs: [taskRun("task-1", 0, 0)],
+      },
+    ),
+    "initial",
+    2,
+  );
+  const live = [
+    child("g2", g2Ao, "task-1", stamp(40)),
+    toolChild("g2-tool", g2ToolAo, "task-1", stamp(45)),
+    user("child-steer", steerAo),
+    toolChild("g1-late", g1LateAo, "task-1", stamp(900)),
+    child("g1", g1Ao, "task-1", stamp(20)),
+    toolChild("g1-tool", g1ToolAo, "task-1", stamp(25)),
+  ];
+  assert.deepEqual(
+    subagentHistoryMessages(entry, live).map((row) => row.id),
+    ["task-1-row", "g1", "g1-tool", "g1-late", "child-steer", "g2", "g2-tool"],
+    "the steer block projects between the child's G1 and G2 rows",
+  );
+});

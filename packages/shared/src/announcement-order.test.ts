@@ -375,4 +375,143 @@ describe("turn-segment announcement coordinates", () => {
     const nextTurn = allocator.stampMessage("s", message("a2", "assistant"), "T2");
     expect(nextTurn.announceOrder).toBe(100 + RANGE + 2);
   });
+
+  it("rolls the segment when a post-steering assistant generation starts under the same turn", () => {
+    const allocator = createAnnouncementAllocator();
+    // Multi-generation turn with no steering: the segment does not roll; the
+    // second generation continues the first generation's segment.
+    const g1 = ao(allocator, messageStart({ turnId: "T" }, message("a1", "assistant")));
+    expect(g1).toBe(1);
+    const g1Second = ao(
+      allocator,
+      messageStart({ turnId: "T" }, message("a1-second", "assistant")),
+    );
+    expect(g1Second).toBe(2);
+
+    // Steering is stamped globally while the turn generates.
+    const steering = ao(
+      allocator,
+      messageStart({ turnId: "T" }, message("steer-1", "user", { steering: true })),
+    );
+    expect(steering).toBe(1 + RANGE);
+
+    // A tool row of the pre-delivery generation announces late (first frame
+    // after the steering stamp): it stays inside the old segment.
+    const g1Tool = ao(allocator, toolPrepare({ turnId: "T", toolCallId: "tool-1" }));
+    expect(g1Tool).toBe(3);
+    expect(g1Tool).toBeLessThan(steering);
+
+    // A later frame of a pre-steering assistant row reuses its coordinate.
+    const g1Update = allocator.attach({
+      sessionId: "s",
+      turnId: "T",
+      ts: 2000,
+      event: { type: "message_update", message: message("a1", "assistant") },
+    } as AgentEventEnvelope);
+    expect(g1Update.announceOrder).toBe(g1);
+
+    // Steering is delivered at the next turn boundary; the following
+    // generation starts under the SAME durable turnId. Its message_start
+    // retires the old segment and reserves a fresh one past the steering
+    // coordinate, so the whole new generation sorts below the user row.
+    const g2 = ao(allocator, messageStart({ turnId: "T" }, message("a2", "assistant")));
+    expect(g2).toBeGreaterThan(steering);
+    expect(g2).toBe(steering + 1);
+    const g2Tool = ao(allocator, toolPrepare({ turnId: "T", toolCallId: "tool-2" }));
+    expect(g2Tool).toBe(g2 + 1);
+    expect(g2Tool).toBeGreaterThan(steering);
+
+    // Write-once across the roll: pre-steering rows keep their coordinates
+    // on later frames arriving after the roll.
+    const g1End = allocator.attach({
+      sessionId: "s",
+      turnId: "T",
+      ts: 3000,
+      event: { type: "message_end", message: message("a1", "assistant") },
+    } as AgentEventEnvelope);
+    expect(g1End.announceOrder).toBe(g1);
+    const g1SecondUpdate = allocator.attach({
+      sessionId: "s",
+      turnId: "T",
+      ts: 3100,
+      event: { type: "message_update", message: message("a1-second", "assistant") },
+    } as AgentEventEnvelope);
+    expect(g1SecondUpdate.announceOrder).toBe(g1Second);
+    const g1ToolEnd = allocator.attach({
+      sessionId: "s",
+      turnId: "T",
+      ts: 3200,
+      event: { type: "tool_end", toolCallId: "tool-1", result: "done" },
+    } as AgentEventEnvelope);
+    expect(g1ToolEnd.announceOrder).toBe(g1Tool);
+  });
+
+  it("rolls past every steering row stamped before the next generation starts", () => {
+    const allocator = createAnnouncementAllocator();
+    const g1 = ao(allocator, messageStart({ turnId: "T" }, message("a1", "assistant")));
+    expect(g1).toBe(1);
+    const steer1 = ao(
+      allocator,
+      messageStart({ turnId: "T" }, message("steer-1", "user", { steering: true })),
+    );
+    const steer2 = ao(
+      allocator,
+      messageStart({ turnId: "T" }, message("steer-2", "user", { steering: true })),
+    );
+    expect(steer1).toBe(1 + RANGE);
+    expect(steer2).toBe(steer1 + 1);
+
+    const g1Tool = ao(allocator, toolPrepare({ turnId: "T", toolCallId: "tool-1" }));
+    expect(g1Tool).toBe(2);
+    expect(g1Tool).toBeLessThan(steer1);
+
+    const g2 = ao(allocator, messageStart({ turnId: "T" }, message("a2", "assistant")));
+    expect(g2).toBeGreaterThan(steer2);
+    expect(g2).toBe(steer2 + 1);
+    const g2Tool = ao(allocator, toolPrepare({ turnId: "T", toolCallId: "tool-2" }));
+    expect(g2Tool).toBeGreaterThan(steer2);
+    expect(g2Tool).toBe(g2 + 1);
+  });
+
+  it("keeps the pending roll across a no-op seed and drops it with a raising seed's retired segment", () => {
+    // No-op seed (lagging durable max): segments and the pending-roll flag
+    // both survive, so the post-steering generation still rolls.
+    const noOp = createAnnouncementAllocator();
+    const a1 = ao(noOp, messageStart({ turnId: "T" }, message("a1", "assistant")));
+    expect(a1).toBe(1);
+    const steering = ao(
+      noOp,
+      messageStart({ turnId: "T" }, message("steer", "user", { steering: true })),
+    );
+    noOp.seed("s", 500);
+    const tool = ao(noOp, toolPrepare({ turnId: "T", toolCallId: "tool-1" }));
+    expect(tool).toBe(2);
+    expect(tool).toBeLessThan(steering);
+    const g2 = ao(noOp, messageStart({ turnId: "T" }, message("a2", "assistant")));
+    expect(g2).toBeGreaterThan(steering);
+    expect(g2).toBe(steering + 1);
+
+    // Raising seed (restart/reopen ahead of this process): the seed retires
+    // the turn's segment together with its pending-roll flag. The fresh
+    // segment the turn reserves at the seeded counter already sorts past
+    // every steering coordinate minted before the seed (the seed exceeds
+    // the old counter, hence every minted coordinate), so no second
+    // reservation happens at the next generation start: post-seed rows of
+    // the turn share the one fresh segment.
+    const raising = createAnnouncementAllocator();
+    const r1 = ao(raising, messageStart({ turnId: "T" }, message("a1", "assistant")));
+    expect(r1).toBe(1);
+    const rSteering = ao(
+      raising,
+      messageStart({ turnId: "T" }, message("steer", "user", { steering: true })),
+    );
+    raising.seed("s", 5000);
+    const rTool = ao(raising, toolPrepare({ turnId: "T", toolCallId: "tool-1" }));
+    expect(rTool).toBe(5000);
+    expect(rTool).toBeGreaterThan(rSteering);
+    const rG2 = ao(raising, messageStart({ turnId: "T" }, message("a2", "assistant")));
+    expect(rG2).toBe(5001);
+    const rG2Tool = ao(raising, toolPrepare({ turnId: "T", toolCallId: "tool-2" }));
+    expect(rG2Tool).toBe(5002);
+  });
 });
