@@ -176,3 +176,103 @@ test("history live routing with a shared chain cursor matches the uncached routi
     await server.close();
   }
 });
+
+test("settle, handle-landing and envelope-only delegation shapes match the full build", async () => {
+  const server = await createServer({
+    root,
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, ws: false },
+    esbuild: { jsx: "automatic" },
+    appType: "custom",
+    optimizeDeps: { noDiscovery: true, include: [] },
+  });
+  try {
+    const { createSubagentChainCache, incrementalSubagentChainCallIds } =
+      await server.ssrLoadModule("/src/lib/subagent-index-incremental.ts");
+    const { subagentChainCallIds } = await server.ssrLoadModule("/src/lib/subagent-chain.ts");
+
+    let cache = createSubagentChainCache();
+    let heldChain;
+    const commit = (evidence, delegationId = "d1", { reuse } = {}) => {
+      const chain = incrementalSubagentChainCallIds(evidence, delegationId, cache);
+      assert.deepEqual(
+        [...chain].sort(),
+        [...subagentChainCallIds(evidence, delegationId)].sort(),
+        "incremental chain must equal the full analysis",
+      );
+      if (reuse === true) {
+        assert.equal(cache.chain, heldChain, "an inert streamed frame must reuse the chain");
+      } else if (reuse === false) {
+        assert.notEqual(cache.chain, heldChain, "a chain-relevant frame must rebuild");
+      }
+      heldChain = cache.chain;
+      return chain;
+    };
+    const reset = () => {
+      cache = createSubagentChainCache();
+      heldChain = undefined;
+    };
+    const taskRow = (id, callId, extra = {}) =>
+      message(id, "tool", "", {
+        toolName: "Task",
+        toolCallId: callId,
+        toolArgs: { agent: "explorer", task: "brief" },
+        ...extra,
+      });
+
+    // Settle running -> error at the same position: the toolStatus fact moves.
+    reset();
+    let evidence = [message("u1", "user", "go"), taskRow("t9", "call-9", { toolStatus: "running" })];
+    assert.deepEqual([...commit(evidence, "call-9")].sort(), ["call-9"]);
+    evidence = [evidence[0], taskRow("t9", "call-9", { toolStatus: "error" })];
+    assert.deepEqual([...commit(evidence, "call-9", { reuse: false })].sort(), []);
+
+    // Settle running -> success with a recorded handle: status and both
+    // delegation extractions move, and the chain follows the new identity.
+    reset();
+    evidence = [message("u1", "user", "go"), taskRow("t9", "call-9", { toolStatus: "running" })];
+    commit(evidence, "call-9");
+    evidence = [
+      evidence[0],
+      taskRow("t9", "call-9", {
+        toolStatus: "success",
+        toolResult: { details: { delegationId: "d9", agent: "explorer", status: "running", startedAt: 1_000 } },
+      }),
+    ];
+    assert.deepEqual([...commit(evidence, "call-9", { reuse: false })].sort(), ["call-9"]);
+    assert.deepEqual([...commit(evidence, "d9")].sort(), ["call-9"]);
+
+    // Handle landing at the same row position: delegationId goes undefined ->
+    // value, so a query for the delegation must rebuild and then resolve a
+    // resume that names it.
+    reset();
+    evidence = [message("u1", "user", "go"), taskRow("t1", "call-1", { toolStatus: "running" })];
+    assert.deepEqual([...commit(evidence, "d1")].sort(), []);
+    evidence = [evidence[0], task("t1", "call-1", { delegationId: "d1" })];
+    assert.deepEqual([...commit(evidence, "d1", { reuse: false })].sort(), ["call-1"]);
+    evidence = [...evidence, task("t2", "call-2", { delegationId: "d2", resume: "d1" })];
+    assert.deepEqual([...commit(evidence, "d1", { reuse: false })].sort(), ["call-1", "call-2"]);
+
+    // Envelope-only delegationId, no details: delegationIdForMessage reads the
+    // top-level field, but the resume map is built only from details, so the
+    // full build does not link the resume. Moving the same id into details at
+    // the same position (same toolStatus, same delegationIdForMessage) must
+    // still rebuild — the details-path extraction is a chain fact too.
+    reset();
+    const envelopeOnly = taskRow("t1", "call-1", {
+      toolStatus: "success",
+      toolResult: { delegationId: "d1", agent: "explorer" },
+    });
+    const resumeRow = task("t2", "call-2", { delegationId: "d2", resume: "d1" });
+    evidence = [message("u1", "user", "go"), envelopeOnly, resumeRow];
+    assert.deepEqual([...commit(evidence, "d1")].sort(), ["call-1"]);
+    const detailsShape = taskRow("t1", "call-1", {
+      toolStatus: "success",
+      toolResult: { details: { delegationId: "d1", agent: "explorer", status: "running", startedAt: 1_000 } },
+    });
+    evidence = [evidence[0], detailsShape, resumeRow];
+    assert.deepEqual([...commit(evidence, "d1", { reuse: false })].sort(), ["call-1", "call-2"]);
+  } finally {
+    await server.close();
+  }
+});
