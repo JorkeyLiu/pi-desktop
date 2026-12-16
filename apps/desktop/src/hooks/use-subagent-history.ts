@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
   findSubagentHistoryEntry,
   subagentHistoryIsFollowing,
@@ -6,6 +6,10 @@ import {
   subagentHistoryViewMessages,
   subagentLiveActivityRows,
 } from "../lib/subagent-history";
+import {
+  createSubagentChainCache,
+  type SubagentChainCache,
+} from "../lib/subagent-index-incremental";
 import { EMPTY_TRANSCRIPT } from "../lib/transcript-reading";
 import { useAppStore } from "../stores/app-store";
 
@@ -50,14 +54,23 @@ export function useSubagentHistory(sessionId: string, tabKey: string) {
     void ensureSubagentHistory({ sessionId, tabKey });
   }, [ensureSubagentHistory, sessionId, tabKey]);
 
-  const messages = useMemo(() => subagentHistoryMessages(entry, live), [entry, live]);
+  // One chain cursor for this tab's two per-frame derivations: both resolve
+  // the chain over the same entry-plus-live evidence, so the second reuses
+  // the first's membership while streamed rows keep their chain facts.
+  const chainCacheRef = useRef<SubagentChainCache | null>(null);
+  chainCacheRef.current ??= createSubagentChainCache();
+  const chainCache = chainCacheRef.current;
+  const messages = useMemo(
+    () => subagentHistoryMessages(entry, live, chainCache),
+    [entry, live, chainCache],
+  );
   // The chain's current activity, projected from the same live tail — not
   // from the entry. Rows the history window already draws are excluded, so a
   // following tail that merged them inline never shows them twice.
   const liveActivity = useMemo(() => {
     const visibleIds = new Set(messages.map((message) => message.id));
-    return subagentLiveActivityRows(entry, live, tabKey, visibleIds);
-  }, [entry, live, messages, tabKey]);
+    return subagentLiveActivityRows(entry, live, tabKey, visibleIds, chainCache);
+  }, [entry, live, messages, tabKey, chainCache]);
   // One child projection for the transcript: durable window rows plus the
   // live activity the window has not drawn. Turns and their prompts are built
   // from this list, so a live child can never be separated from its opening.

@@ -22,6 +22,10 @@ import {
   type SubagentHistoryDirection,
   type SubagentHistoryEntry,
 } from "../../lib/subagent-history";
+import {
+  createSubagentChainCache,
+  type SubagentChainCache,
+} from "../../lib/subagent-index-incremental";
 import type { AppState } from "../app-state";
 import type { StoreAccess } from "../slices/types";
 
@@ -83,6 +87,13 @@ export function createSubagentHistoryRuntime(
   /** The live array the last publication already routed, per active session. */
   let ingestedSessionId: string | null = null;
   let ingestedLive: readonly UiMessage[] | null = null;
+  /**
+   * One chain cursor per opened chain: ingest resolves membership over the
+   * entry-plus-live evidence on every publication, and a streamed frame that
+   * replaces a child row keeps its chain facts, so the previous membership
+   * is reused instead of the analysis being rebuilt per publication.
+   */
+  const chainCaches = new Map<string, SubagentChainCache>();
 
   const keyOf = (input: SubagentHistoryInput) => `${input.sessionId}\u0000${input.tabKey}`;
 
@@ -492,9 +503,15 @@ export function createSubagentHistoryRuntime(
       // activation or on a dispatch the tail no longer names; both are handled
       // below, so an unrelated publication keeps costing nothing.
       const touches = live.length > 0 && subagentHistoryTouchesLive(entry, liveIds);
+      const chainKey = keyOf({ sessionId, tabKey: entry.tabKey });
+      let chainCache = chainCaches.get(chainKey);
+      if (!chainCache) {
+        chainCache = createSubagentChainCache();
+        chainCaches.set(chainKey, chainCache);
+      }
       let next = entry;
       if (touches) {
-        const applied = applySubagentLiveRows(entry, live);
+        const applied = applySubagentLiveRows(entry, live, SUBAGENT_HISTORY_LIVE_TAIL_LIMIT, chainCache);
         if (applied) {
           touched += 1;
           next = { ...applied, touched };
@@ -509,7 +526,7 @@ export function createSubagentHistoryRuntime(
       // states a miss — so a stream of live rows cannot become a stream of reads,
       // and a dispatch the tail can no longer name is not guessed at from rows.
       if (!next.refreshing && next.pendingDurable === true && next.scoped !== true) {
-        if (activated || subagentHistoryLiveTaskState(next, live) === "settled") {
+        if (activated || subagentHistoryLiveTaskState(next, live, chainCache) === "settled") {
           convergences.push({ sessionId, tabKey: entry.tabKey });
         }
       }
@@ -542,6 +559,10 @@ export function createSubagentHistoryRuntime(
 
   /** Drop every cached delegate page of one session (session delete). */
   function releaseSession(sessionId: string) {
+    const prefix = `${sessionId}\u0000`;
+    for (const key of [...chainCaches.keys()]) {
+      if (key.startsWith(prefix)) chainCaches.delete(key);
+    }
     const buckets: SubagentHistoryBuckets = get().subagentHistory;
     if (!buckets[sessionId]) return;
     const { [sessionId]: _released, ...rest } = buckets;
