@@ -252,6 +252,28 @@ test("a revealed pane restores its own scroll position in the layout phase", () 
   assert.match(revealEffect, /lastScrollTopRef\.current = retained/);
 });
 
+test("pane paging callbacks and the history comparator keep streaming identities", async () => {
+  // Inline arrows would mint new callback identities on every pane render and
+  // defeat the transcript memo boundaries while a session streams.
+  assert.match(pane, /const loadOlder = useCallback\(/);
+  assert.match(pane, /const loadNewer = useCallback\(/);
+  assert.match(pane, /const returnToLatestStable = useCallback\(/);
+  assert.match(pane, /onLoadOlder=\{loadOlder\}/);
+  assert.match(pane, /onLoadNewer=\{loadNewer\}/);
+  assert.match(pane, /onReturnToLatest=\{returnToLatestStable\}/);
+  assert.doesNotMatch(pane, /onLoadOlder=\{\(\) =>/);
+  assert.doesNotMatch(pane, /onLoadNewer=\{\(\) =>/);
+  assert.doesNotMatch(pane, /onReturnToLatest=\{\(\) =>/);
+
+  // The history comparator fast-paths rows the projection reused by identity
+  // instead of paying for a deep comparison per mounted entry per frame.
+  const assistantTurn = await read("../src/features/chat/transcript/AssistantTurn.tsx");
+  assert.match(
+    assistantTurn,
+    /entry === next\.entries\[index\] \|\| transcriptEntryEqual\(entry, next\.entries\[index\]\)/,
+  );
+});
+
 test("a pane bounds its own first commit instead of rebuilding it", () => {
   // Progressive hydration must decide during render. Setting the gate from a
   // layout effect (`useState(true)` + `setHydrated(false)`) meant a switch
@@ -349,7 +371,9 @@ test("first-commit hydration expands without moving the transcript", () => {
 test("minimap separates resize checks from message-position measurement", () => {
   assert.match(minimap, /buildConversationMinimapMarkers\(messages\)/);
   assert.match(minimap, /const markerIdentity = useMemo/);
-  assert.match(minimap, /new ResizeObserver\(scheduleResize\)/);
+  assert.match(minimap, /new ResizeObserver\(scheduleContentSettle\)/);
+  assert.doesNotMatch(minimap, /new ResizeObserver\(scheduleResize\)/);
+  assert.match(minimap, /setTimeout\(scheduleResize, CONTENT_SETTLE_MS\)/);
   assert.match(minimap, /resizeRaf = requestAnimationFrame\(\(\) => \{/);
   assert.match(minimap, /recomputeOffsets\(\);[\s\S]*?updateOverflow\(\);/);
   assert.match(minimap, /addEventListener\("scroll", scheduleScroll/);

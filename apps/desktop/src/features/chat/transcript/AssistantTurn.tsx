@@ -231,8 +231,11 @@ export const TranscriptHistory = memo(function TranscriptHistory({
     return false;
   }
   if (previous.entries === next.entries) return true;
+  // Unchanged rows keep their object identity in the projection, so the
+  // common case is a pointer compare per entry; only a genuinely replaced
+  // entry pays for the deep comparison.
   return previous.entries.every((entry, index) =>
-    transcriptEntryEqual(entry, next.entries[index]),
+    entry === next.entries[index] || transcriptEntryEqual(entry, next.entries[index]),
   );
 });
 
