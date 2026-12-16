@@ -6,7 +6,11 @@ import {
   subagentOutcome,
   type SubagentOutcome,
 } from "../../lib/subagent-topology";
-import { aggregateChainMetricsFromMessages } from "../../lib/subagent-metrics";
+import {
+  createSubagentIndexCache,
+  incrementalSubagentTranscriptIndex,
+  type SubagentIndexCache,
+} from "../../lib/subagent-index-incremental";
 import {
   formatThroughputRate,
   throughputPerSecond,
@@ -241,8 +245,15 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
       delegationTimings.get(activeDelegationId)?.startedAt,
     [messages, activeDelegationId, delegationTimings],
   );
+  // The header totals come from the same incremental index path as the
+  // dock: `messages` is a fresh array per streamed frame, and an inert tail
+  // reuses the previous analysis instead of refolding the chain per token.
+  const metricsIndexCacheRef = useRef<SubagentIndexCache | null>(null);
+  metricsIndexCacheRef.current ??= createSubagentIndexCache();
   const chainMetrics = useMemo(
-    () => aggregateChainMetricsFromMessages(messages, activeDelegationId),
+    () =>
+      incrementalSubagentTranscriptIndex(messages, metricsIndexCacheRef.current!)
+        .metrics(activeDelegationId),
     [messages, activeDelegationId],
   );
   // One session average from the chain's canonical per-run client estimates:

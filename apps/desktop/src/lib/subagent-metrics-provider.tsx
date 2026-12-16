@@ -8,6 +8,11 @@ import {
 import type { UiMessage } from "@pi-desktop/shared";
 import { reuseReferences } from "./transcript-summary";
 import { delegationLifecycleKind, isDelegationStartTool } from "./tool-display";
+import {
+  createRelevantRowsCache,
+  relevantRowsIncremental,
+  type RelevantRowsCache,
+} from "./session-transcript-updates";
 import { subagentTranscriptIndex } from "./subagent-index";
 import type { SubagentMetrics } from "./subagent-metrics";
 
@@ -78,8 +83,15 @@ export function SubagentChainMetricsProvider({
   children: ReactNode;
 }) {
   // `messages` is replaced on every streaming update, so the projection keeps
-  // its identity while no message that can move a figure has changed.
-  const rawRelevant = useMemo(() => messages.filter(subagentMetricsMessage), [messages]);
+  // its identity while no message that can move a figure has changed. The
+  // block cursor re-filters only the block a streamed frame touched instead
+  // of scanning the whole transcript per token.
+  const relevantCacheRef = useRef<RelevantRowsCache | null>(null);
+  relevantCacheRef.current ??= createRelevantRowsCache();
+  const rawRelevant = useMemo(
+    () => relevantRowsIncremental(messages, subagentMetricsMessage, relevantCacheRef.current!),
+    [messages],
+  );
   const relevantRef = useRef<UiMessage[]>([]);
   const relevant = reuseReferences(relevantRef.current, rawRelevant);
   relevantRef.current = relevant;

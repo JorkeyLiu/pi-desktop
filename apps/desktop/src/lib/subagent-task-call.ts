@@ -27,6 +27,13 @@ export function delegateTaskTitle(call: UiMessage): string {
   if (typeof description !== "string") return "";
   return description.replace(/\s+/g, " ").trim();
 }
+/** Whether a row is a `Task` dispatch carrying the call id chains are built from. */
+export function isTaskCallRow(message: UiMessage): boolean {
+  return message.role === "tool" &&
+    isDelegationStartTool(message.toolName) &&
+    Boolean(message.toolCallId);
+}
+
 /** The agent role one `Task` call asked for: the `agent` it was dispatched with. */
 export function delegateTaskAgent(call: UiMessage): string {
   const args = call.toolArgs;

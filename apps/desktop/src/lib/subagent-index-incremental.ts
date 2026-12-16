@@ -1,8 +1,11 @@
 import type { UiMessage } from "@pi-desktop/shared";
+import { delegationIdForMessage } from "./subagent-panel";
 import {
   subagentTranscriptIndex,
   type SubagentTranscriptIndex,
 } from "./subagent-index";
+import { resumeArgOf } from "./subagent-task-call";
+import { isDelegationStartTool } from "./tool-display";
 
 /**
  * A cursor for one consumer of the subagent index.
@@ -87,4 +90,117 @@ function isInert(message: UiMessage): boolean {
     message.parentToolCallId === undefined &&
     message.toolArgs === undefined &&
     message.toolResult === undefined;
+}
+
+/**
+ * A cursor for one consumer that only asks chain-membership questions.
+ *
+ * Membership is a narrower fact than the index: it cannot see titles, usage
+ * or metrics, so a streamed child row — which the full-index cursor must
+ * rebuild for because its usage may move a fold — leaves membership
+ * untouched while its chain facts stay put. The history paths that route
+ * live rows into a delegate entry ask only this question, several times per
+ * streamed frame over freshly concatenated evidence arrays, so they share
+ * this cursor instead of rebuilding the whole analysis per question.
+ */
+export type SubagentChainCache = {
+  messages?: readonly UiMessage[];
+  delegationId?: string;
+  chain?: ReadonlySet<string>;
+};
+
+export function createSubagentChainCache(): SubagentChainCache {
+  return {};
+}
+
+/**
+ * The `Task` call ids of `delegationId`'s chain, reused from the previous
+ * evidence array while every row keeps the facts membership reads.
+ *
+ * A replaced row reuses only when ids and chain facts match the row it
+ * replaces; an appended row reuses only when it cannot seed, extend or
+ * accept a chain — it is not a `Task` call and carries no parent call, so
+ * it names no child run either. Anything else, including a shorter array,
+ * falls back to the full analysis of the new array.
+ */
+export function incrementalSubagentChainCallIds(
+  messages: readonly UiMessage[],
+  delegationId: string,
+  cache: SubagentChainCache,
+): Set<string> {
+  const previous = cache.messages;
+  if (
+    previous &&
+    cache.chain &&
+    cache.delegationId === delegationId &&
+    canReuseChain(previous, messages)
+  ) {
+    cache.messages = messages;
+    return new Set(cache.chain);
+  }
+  const chain = new Set(subagentTranscriptIndex(messages).chainCallIds(delegationId));
+  cache.messages = messages;
+  cache.delegationId = delegationId;
+  cache.chain = chain;
+  return new Set(chain);
+}
+
+function canReuseChain(
+  previous: readonly UiMessage[],
+  next: readonly UiMessage[],
+): boolean {
+  if (next.length < previous.length) return false;
+  for (let position = 0; position < previous.length; position += 1) {
+    const before = previous[position];
+    const after = next[position];
+    if (before === after) continue;
+    if (!sameChainFacts(before, after)) return false;
+  }
+  for (let position = previous.length; position < next.length; position += 1) {
+    if (!isChainInertAppend(next[position])) return false;
+  }
+  return true;
+}
+
+/**
+ * Every field chain membership reads from a row: whether it is a `Task`
+ * call, the call and parent identities, the run state acceptance judges,
+ * and the resume/delegation identities the edges are built from. Text,
+ * thinking, usage and tool output are never read by membership.
+ */
+function sameChainFacts(previous: UiMessage, next: UiMessage): boolean {
+  return previous.id === next.id &&
+    previous.role === next.role &&
+    previous.toolName === next.toolName &&
+    previous.toolCallId === next.toolCallId &&
+    previous.parentToolCallId === next.parentToolCallId &&
+    previous.toolStatus === next.toolStatus &&
+    resumeArgOf(previous) === resumeArgOf(next) &&
+    delegationIdForMessage(previous) === delegationIdForMessage(next) &&
+    detailsDelegationId(previous) === detailsDelegationId(next);
+}
+
+/**
+ * The `details.delegationId` the resume-link map is built from
+ * (`delegationChainMaps`): a different extraction than
+ * `delegationIdForMessage`, which also reads a top-level envelope field.
+ * Both must match, or a shape change between the two payload forms could
+ * reuse a chain the full analysis would resolve differently.
+ */
+function detailsDelegationId(message: UiMessage): string | undefined {
+  const result = message.toolResult;
+  const details =
+    result && typeof result === "object" && !Array.isArray(result)
+      ? (result as { details?: unknown }).details
+      : undefined;
+  const delegationId =
+    details && typeof details === "object" && !Array.isArray(details)
+      ? (details as { delegationId?: unknown }).delegationId
+      : undefined;
+  return typeof delegationId === "string" && delegationId ? delegationId : undefined;
+}
+
+function isChainInertAppend(message: UiMessage): boolean {
+  return message.parentToolCallId === undefined &&
+    !(message.role === "tool" && isDelegationStartTool(message.toolName));
 }

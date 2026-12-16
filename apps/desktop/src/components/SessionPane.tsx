@@ -35,6 +35,20 @@ export const SessionPane = memo(function SessionPane({
     (position, signal) => restoreTranscriptReading(sessionId, position, signal),
     [restoreTranscriptReading, sessionId],
   );
+  // Stable identities for the transcript's paging callbacks: inline arrows
+  // would change on every pane render and defeat the memo boundaries below.
+  const loadOlder = useCallback(
+    () => loadTranscriptPage(sessionId, "before"),
+    [loadTranscriptPage, sessionId],
+  );
+  const loadNewer = useCallback(
+    () => loadTranscriptPage(sessionId, "after"),
+    [loadTranscriptPage, sessionId],
+  );
+  const returnToLatestStable = useCallback(
+    () => returnToLatest(sessionId),
+    [returnToLatest, sessionId],
+  );
   const isRunning = useAppStore(
     (state) => state.runningSessions[sessionId] ?? false,
   );
@@ -76,15 +90,15 @@ export const SessionPane = memo(function SessionPane({
           sessionId={sessionId}
           messages={transcript.messages}
           hasMoreBefore={transcript.hasMoreBefore}
-          onLoadOlder={() => loadTranscriptPage(sessionId, "before")}
+          onLoadOlder={loadOlder}
           searchTarget={searchTarget}
           readingWindow={transcript.historical}
           onRestoreReading={restoreReading}
           hasMoreAfter={transcript.hasMoreAfter}
           loadingLater={transcript.loadingLater}
           laterFailed={transcript.laterFailed}
-          onLoadNewer={() => loadTranscriptPage(sessionId, "after")}
-          onReturnToLatest={() => returnToLatest(sessionId)}
+          onLoadNewer={loadNewer}
+          onReturnToLatest={returnToLatestStable}
           navigationLoading={transcript.loadingTarget}
           isRunning={isRunning}
           pendingPermission={transcript.historical ? undefined : pendingPermission}

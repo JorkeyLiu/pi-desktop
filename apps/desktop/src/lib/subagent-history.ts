@@ -11,6 +11,10 @@ import { delegationIdForMessage } from "./subagent-panel";
 import { isDelegationStartTool } from "./tool-display";
 import { mergePageWindow, type PageWindowPage } from "./page-window";
 import { buildSubagentTranscript, type SubagentTranscript } from "./subagent-transcript";
+import {
+  incrementalSubagentChainCallIds,
+  type SubagentChainCache,
+} from "./subagent-index-incremental";
 import type { SubagentOutcome } from "./subagent-topology";
 
 /**
@@ -302,16 +306,26 @@ function orderCanonicalRows(rows: readonly UiMessage[]): UiMessage[] {
   return sortMessagesByAnnouncementOrder(rows);
 }
 
+/** The chain over an entry's context, held rows and live tail; a streaming caller passes its cursor to reuse membership across frames. */
+function chainCallIdsForEvidence(
+  entry: SubagentHistoryEntry,
+  live: readonly UiMessage[],
+  cache?: SubagentChainCache,
+): Set<string> {
+  const evidence = [...entry.context, ...entry.messages, ...live];
+  const delegationId = entry.tabKey || entry.canonicalId;
+  return cache
+    ? incrementalSubagentChainCallIds(evidence, delegationId, cache)
+    : subagentChainCallIds(evidence, delegationId);
+}
+
 /** Every live row that belongs to the chain: its root `Task` rows and its children. */
 function ownedChainRows(
   entry: SubagentHistoryEntry,
   live: readonly UiMessage[],
+  cache?: SubagentChainCache,
 ): { context: UiMessage[]; messages: UiMessage[] } {
-  const base = [...entry.context, ...entry.messages];
-  const chain = subagentChainCallIds(
-    live.length ? [...base, ...live] : base,
-    entry.tabKey || entry.canonicalId,
-  );
+  const chain = chainCallIdsForEvidence(entry, live, cache);
   const context: UiMessage[] = [];
   const messages: UiMessage[] = [];
   if (chain.size === 0) return { context, messages };
@@ -397,12 +411,10 @@ export type SubagentLiveTaskState = "absent" | "running" | "settled";
 export function subagentHistoryLiveTaskState(
   entry: SubagentHistoryEntry,
   live: readonly UiMessage[],
+  cache?: SubagentChainCache,
 ): SubagentLiveTaskState {
   if (!live.length) return "absent";
-  const chain = subagentChainCallIds(
-    [...entry.context, ...entry.messages, ...live],
-    entry.tabKey || entry.canonicalId,
-  );
+  const chain = chainCallIdsForEvidence(entry, live, cache);
   let matched = false;
   let settled = true;
   for (const message of live) {
@@ -451,6 +463,7 @@ export function subagentHistoryLiveTaskState(
 export function subagentHistoryMessages(
   entry: SubagentHistoryEntry | undefined,
   live: readonly UiMessage[],
+  cache?: SubagentChainCache,
 ): UiMessage[] {
   if (!entry) return [...live];
   const canonical = entry.order === "announce";
@@ -462,7 +475,7 @@ export function subagentHistoryMessages(
   const durableOrder = (): UiMessage[] =>
     canonical ? orderCanonicalRows(base) : orderedRows(base);
   if (!live.length) return durableOrder();
-  const owned = ownedChainRows(entry, live);
+  const owned = ownedChainRows(entry, live, cache);
   if (!owned.context.length && !owned.messages.length) return durableOrder();
   const mergeable = windowIds
     ? owned.messages.filter((row) => windowIds.has(row.id))
@@ -529,13 +542,11 @@ export function subagentLiveActivityRows(
   live: readonly UiMessage[],
   tabKey: string,
   visibleIds: ReadonlySet<string>,
+  cache?: SubagentChainCache,
 ): UiMessage[] {
   if (!live.length) return [];
   const chain = entry
-    ? subagentChainCallIds(
-        [...entry.context, ...entry.messages, ...live],
-        entry.tabKey || entry.canonicalId,
-      )
+    ? chainCallIdsForEvidence(entry, live, cache)
     : subagentChainCallIds(live, tabKey);
   if (!chain.size) return [];
   const rows: UiMessage[] = [];
@@ -588,12 +599,13 @@ export function subagentHistoryViewMessages(
 function subagentVisibleProjection(
   entry: SubagentHistoryEntry | undefined,
   live: readonly UiMessage[],
+  cache?: SubagentChainCache,
 ): UiMessage[] {
-  const messages = subagentHistoryMessages(entry, live);
+  const messages = subagentHistoryMessages(entry, live, cache);
   const visibleIds = new Set(messages.map((row) => row.id));
   return subagentHistoryViewMessages(
     messages,
-    subagentLiveActivityRows(entry, live, entry?.tabKey ?? "", visibleIds),
+    subagentLiveActivityRows(entry, live, entry?.tabKey ?? "", visibleIds, cache),
   );
 }
 
@@ -614,8 +626,9 @@ export function subagentHistoryTranscript(
   live: readonly UiMessage[],
   delegationId: string,
   statuses?: ReadonlyMap<string, SubagentOutcome>,
+  cache?: SubagentChainCache,
 ): SubagentTranscript | null {
-  return buildSubagentTranscript(subagentVisibleProjection(entry, live), delegationId, { statuses });
+  return buildSubagentTranscript(subagentVisibleProjection(entry, live, cache), delegationId, { statuses });
 }
 
 /**
@@ -816,9 +829,10 @@ export function applySubagentLiveRows(
   entry: SubagentHistoryEntry,
   live: readonly UiMessage[],
   limit = SUBAGENT_HISTORY_LIVE_TAIL_LIMIT,
+  cache?: SubagentChainCache,
 ): SubagentHistoryEntry | undefined {
   if (!live.length) return undefined;
-  const owned = ownedChainRows(entry, live);
+  const owned = ownedChainRows(entry, live, cache);
   if (!owned.context.length && !owned.messages.length) return undefined;
   let messages = entry.messages;
   const held = new Map(messages.map((row) => [row.id, row]));

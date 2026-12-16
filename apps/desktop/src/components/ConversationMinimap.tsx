@@ -31,6 +31,10 @@ const POPOVER_SNAP = 24;
 const POPOVER_HEIGHT = 132;
 /* Hide the rail until content actually overflows one viewport. */
 const OVERFLOW_EPSILON_PX = 1;
+/* Idle time after the last content resize before offsets are re-measured. */
+const CONTENT_SETTLE_MS = 250;
+/* Longest a continuous stream may defer the re-measure before it runs anyway. */
+const CONTENT_MAX_WAIT_MS = 1000;
 const EARLIER_HISTORY_MARKER_ID = "__earlier-history__";
 
 export const ConversationMinimap = memo(function ConversationMinimap({
@@ -246,14 +250,40 @@ export const ConversationMinimap = memo(function ConversationMinimap({
         measureMagnifyCenters();
       });
     };
+    // Content resizes during streaming fire per token, but measuring every
+    // mounted row then is O(rows) DOM reads for offsets tail growth cannot
+    // move: earlier markers keep their tops, the growing row keeps its own,
+    // and a marker-identity change re-measures immediately. Defer the
+    // content-driven re-measure until the content settles — but cap the
+    // deferral, so a continuous stream still re-measures at least once a
+    // second instead of leaving offsets stale until it ends; a jump always
+    // measures fresh, so clicks stay pixel-accurate either way.
+    let contentSettleTimer: ReturnType<typeof setTimeout> | undefined;
+    let contentMaxWaitTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearContentTimers = () => {
+      if (contentSettleTimer) clearTimeout(contentSettleTimer);
+      if (contentMaxWaitTimer) clearTimeout(contentMaxWaitTimer);
+      contentSettleTimer = undefined;
+      contentMaxWaitTimer = undefined;
+    };
+    const runContentMeasure = () => {
+      clearContentTimers();
+      scheduleResize();
+    };
+    const scheduleContentSettle = () => {
+      if (contentSettleTimer) clearTimeout(contentSettleTimer);
+      contentSettleTimer = setTimeout(runContentMeasure, CONTENT_SETTLE_MS);
+      // The cap starts at the first unmeasured resize and is not restarted
+      // by later fires; running the measure clears it for the next window.
+      contentMaxWaitTimer ??= setTimeout(runContentMeasure, CONTENT_MAX_WAIT_MS);
+    };
     // Initial offset computation
     recomputeOffsets();
     el.addEventListener("scroll", scheduleScroll, { passive: true });
-    // Streamed content can change layout between marker identity changes.
     const content = el.firstElementChild;
     const ro =
       content && typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(scheduleResize)
+        ? new ResizeObserver(scheduleContentSettle)
         : null;
     if (ro && content) ro.observe(content);
     // Viewport resizes can create or remove overflow without content changes.
@@ -261,6 +291,7 @@ export const ConversationMinimap = memo(function ConversationMinimap({
     return () => {
       el.removeEventListener("scroll", scheduleScroll);
       ro?.disconnect();
+      clearContentTimers();
       cancelAnimationFrame(scrollRaf);
       cancelAnimationFrame(resizeRaf);
       window.removeEventListener("resize", scheduleResize);
