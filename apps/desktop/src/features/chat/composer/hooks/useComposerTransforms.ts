@@ -8,7 +8,7 @@ import {
 import { api } from "../../../../lib/api";
 import { draftKeyForSession } from "../../../../lib/composer-draft-cache";
 import { useAppStore } from "../../../../stores/app-store";
-import { setEditorCaret, type ComposerFileReference } from "../editor";
+import { type ComposerFileReference, setEditorCaretAndReveal } from "../editor";
 
 type DraftAccess = {
   ref: RefObject<HTMLDivElement | null>;
@@ -134,7 +134,7 @@ export function useComposerTransforms(options: {
         const element = draft.ref.current;
         if (!element) return;
         element.focus();
-        setEditorCaret(element, nextText.length);
+        setEditorCaretAndReveal(element, nextText.length);
       });
     } catch (error) {
       const currentSessionId = useAppStore.getState().activeSessionId;
@@ -167,7 +167,7 @@ export function useComposerTransforms(options: {
       const element = draft.ref.current;
       if (!element) return;
       element.focus();
-      setEditorCaret(element, sourceText.length);
+      setEditorCaretAndReveal(element, sourceText.length);
     });
   };
 

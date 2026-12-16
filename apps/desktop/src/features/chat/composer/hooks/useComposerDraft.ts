@@ -41,7 +41,9 @@ import {
   nextChipToken,
   paintEditorValue,
   readEditorValue,
+  revealEditorCaret,
   setEditorCaret,
+  setEditorCaretAndReveal,
   type ComposerFileReference,
 } from "../editor";
 import type { ComposerPrefill } from "../model";
@@ -460,6 +462,15 @@ export function useComposerDraft({
     setFileReferences(kept);
   }, [workspacePath]);
 
+  // The shared tail of both prefill effects: focus, park the caret at the
+  // draft end, and keep that line visible past the autosize ceiling.
+  const focusAtDraftEnd = () => {
+    const element = ref.current;
+    if (!element) return;
+    element.focus();
+    setEditorCaretAndReveal(element, readEditorValue(element).length);
+  };
+
   useEffect(() => {
     if (!composerPrefill || composerPrefill.sessionId !== activeSessionId) return;
     markComposerDraftEdited(draftKeyForSession(composerPrefill.sessionId));
@@ -475,12 +486,7 @@ export function useComposerDraft({
       ...prefilled.references,
     ]);
     clearComposerPrefill();
-    requestAnimationFrame(() => {
-      const element = ref.current;
-      if (!element) return;
-      element.focus();
-      setEditorCaret(element, readEditorValue(element).length);
-    });
+    requestAnimationFrame(focusAtDraftEnd);
   }, [activeSessionId, composerPrefill, clearComposerPrefill]);
 
   useEffect(() => {
@@ -488,12 +494,7 @@ export function useComposerDraft({
     markComposerDraftEdited(draftKeyRef.current);
     setValue(prefill.text);
     setFileReferences([]);
-    requestAnimationFrame(() => {
-      const element = ref.current;
-      if (!element) return;
-      element.focus();
-      setEditorCaret(element, readEditorValue(element).length);
-    });
+    requestAnimationFrame(focusAtDraftEnd);
   }, [prefill]);
 
   const applyEditorDraft = (
@@ -510,16 +511,32 @@ export function useComposerDraft({
     editorValueRef.current = null;
     // A caret placed in an unfocused editor would focus it, so a write that
     // leaves focus alone places none.
-    pendingEditorCaretRef.current = focus || document.activeElement === ref.current ? caret : null;
+    const editorFocused = document.activeElement === ref.current;
+    pendingEditorCaretRef.current = focus || editorFocused ? caret : null;
     setValue(nextText);
     setCursor(caret);
     setFileReferences(nextReferences);
-    if (!focus) return;
+    if (!focus) {
+      // The pending caret is placed by the layout paint without revealing it.
+      // When the editor already holds focus the user keeps typing at that
+      // caret, so reveal it once the paint settles — sealing the rAF to this
+      // draft key keeps a same-frame session switch's restore unrevealed.
+      // Focus itself stays where the caller left it.
+      if (editorFocused) {
+        const appliedDraftKey = draftKeyRef.current;
+        requestAnimationFrame(() => {
+          if (draftKeyRef.current !== appliedDraftKey) return;
+          const element = ref.current;
+          if (element) revealEditorCaret(element);
+        });
+      }
+      return;
+    }
     requestAnimationFrame(() => {
       const element = ref.current;
       if (!element) return;
       element.focus();
-      setEditorCaret(element, caret);
+      setEditorCaretAndReveal(element, caret);
     });
   };
 

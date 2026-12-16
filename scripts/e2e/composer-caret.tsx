@@ -13,6 +13,7 @@
  * submission would send.
  */
 import { createRoot } from "react-dom/client";
+import { useCallback, useState } from "react";
 import { flushSync } from "react-dom";
 import { createInstance, type TFunction } from "i18next";
 import { I18nextProvider } from "react-i18next";
@@ -29,6 +30,7 @@ import {
   readEditorValue,
   setEditorCaret,
 } from "../../apps/desktop/src/features/chat/composer/editor";
+import { appendQuoteToDraft, buildQuoteText } from "../../apps/desktop/src/lib/chat-quotes";
 declare global {
   var composerCaretProbe: (steps: CursorStep[]) => Promise<unknown>;
   var composerCaretPointerDone: () => void;
@@ -41,6 +43,8 @@ type CursorStep = {
   key?: string;
   label?: string;
   caret?: number;
+  /** `applyEditorDraft` focus flag for the `set` op; omitted keeps its default. */
+  focus?: boolean;
   /** Element a real pointer click is aimed at. */
   target?: "token" | "tail";
   /** Text an emulated composition commits after its preedit. */
@@ -53,15 +57,20 @@ const i18n = createInstance();
 
 let controller: ComposerDraftController;
 let draftValue = "";
+type ExternalPrefill = { sessionId: string; text: string; fileReferences: [] } | null;
+let setExternalPrefill: (next: ExternalPrefill) => void = () => {};
 
 function Fixture() {
+  const [composerPrefill, setComposerPrefillState] = useState<ExternalPrefill>(null);
+  const clearComposerPrefill = useCallback(() => setComposerPrefillState(null), []);
+  setExternalPrefill = setComposerPrefillState;
   const draft = useComposerDraft({
     variant: "docked",
     activeSessionId: "caret-session",
     workspacePath: "/caret-workspace",
     sessions: [{ id: "caret-session" }],
-    composerPrefill: null,
-    clearComposerPrefill: noop,
+    composerPrefill,
+    clearComposerPrefill,
     t,
     invalidateComposerTransforms: noop,
     inputBlocked: false,
@@ -385,7 +394,7 @@ globalThis.composerCaretProbe = async (steps: CursorStep[]) => {
     if (step.op === "set") {
       const text = step.text ?? "";
       const caret = step.caret ?? text.length;
-      flushSync(() => controller.applyEditorDraft(text, [], caret));
+      flushSync(() => controller.applyEditorDraft(text, [], caret, step.focus));
       await settle();
       continue;
     }
@@ -421,6 +430,19 @@ globalThis.composerCaretProbe = async (steps: CursorStep[]) => {
     if (step.op === "caret") {
       setEditorCaret(editor(), step.caret ?? 0);
       controller.updateCursor(editorSelectionRange(editor()).start);
+      await settle();
+      continue;
+    }
+    if (step.op === "scrollToTop") {
+      editor().scrollTop = 0;
+      await settle();
+      continue;
+    }
+    if (step.op === "quotePrefill") {
+      // The transcript quote path verbatim: build the quoted draft text and
+      // hand it to the real composerPrefill effect in useComposerDraft.
+      const text = appendQuoteToDraft(draftValue, buildQuoteText(step.text ?? ""));
+      flushSync(() => setExternalPrefill({ sessionId: "caret-session", text, fileReferences: [] }));
       await settle();
       continue;
     }

@@ -307,6 +307,52 @@ try {
     { op: "step", label: "plain Enter on the last visible line" },
     { op: "type", text: "y" },
     { op: "step", label: "typed on the line Enter added" },
+
+    // R. A quote prefill (and a multiline paste) that lands past the autosize
+    // ceiling must reveal its end caret at once, with no keystroke. The quote
+    // goes through the real composerPrefill wiring; the editor starts
+    // scrolled away from its content end.
+    { op: "set", text: "已有1\n已有2\n已有3\n已有4\n已有5\n已有6" },
+    { op: "scrollToTop" },
+    { op: "step", label: "quote seed scrolled to top" },
+    { op: "quotePrefill", text: "引用一\n引用二\n引用三\n引用四" },
+    { op: "step", label: "quote prefilled past the ceiling" },
+    { op: "set", text: "行1\n行2\n行3\n行4\n行5" },
+    { op: "scrollToTop" },
+    { op: "step", label: "paste seed scrolled to top" },
+    { op: "paste", text: "粘贴1\n粘贴2\n粘贴3\n粘贴4\n粘贴5" },
+    { op: "step", label: "multiline paste past the ceiling" },
+
+    // S. applyEditorDraft (the `set` op) parks the caret at the caller's
+    // offset with focus; past the ceiling that caret must be revealed by the
+    // application itself. The same text is applied twice because the first
+    // application reveals and scrolls — scrollToTop then separates the seed
+    // from the application under test.
+    { op: "set", text: "行1\n行2\n行3\n行4\n行5\n行6\n行7\n行8\n行9" },
+    { op: "scrollToTop" },
+    { op: "step", label: "apply seed scrolled to top" },
+    { op: "set", text: "行1\n行2\n行3\n行4\n行5\n行6\n行7\n行8\n行9" },
+    { op: "step", label: "draft applied past the ceiling" },
+
+    // T. Reveal is not only downward to the draft end: applying the same
+    // overflowing draft with the caret at 0 while scrolled to the bottom
+    // must roll the view back to the top region, caret visible, with no
+    // keystroke in between.
+    { op: "scrollToBottom" },
+    { op: "step", label: "caret-zero seed scrolled to bottom" },
+    { op: "set", text: "行1\n行2\n行3\n行4\n行5\n行6\n行7\n行8\n行9", caret: 0 },
+    { op: "step", label: "draft applied at caret zero past the ceiling" },
+
+    // U. The plugin-bridge shape: applyEditorDraft with focus=false and the
+    // caret at the draft end (draft-bridge add/removeAttachment pass exactly
+    // `text.length` with false) while the editor already holds focus. The
+    // caret is placed without taking focus; past the ceiling it must still
+    // be revealed once the paint settles.
+    { op: "set", text: "行1\n行2\n行3\n行4\n行5\n行6\n行7\n行8\n行9" },
+    { op: "scrollToTop" },
+    { op: "step", label: "apply nofocus seed scrolled to top" },
+    { op: "set", text: "行1\n行2\n行3\n行4\n行5\n行6\n行7\n行8\n行9", caret: 26, focus: false },
+    { op: "step", label: "draft applied nofocus past the ceiling" },
   ];
 
   await writeFile(
@@ -941,6 +987,119 @@ app.whenReady().then(async () => {
   const typedAfterEnterAtCeiling = step("typed on the line Enter added");
   assert.equal(typedAfterEnterAtCeiling.draft, "行1\n行2\n行3\n行4\n行5\n\n\n\nz\ny");
   assert.equal(typedAfterEnterAtCeiling.caretInView, true);
+
+  // R. Quote prefill and multiline paste park the caret at the draft end;
+  // past the autosize ceiling that caret must be scrolled into view by the
+  // insertion itself, before any keystroke.
+  const quoteSeed = step("quote seed scrolled to top");
+  assert.equal(quoteSeed.scrollTop, 0, `quote seed must start unscrolled: ${quoteSeed.scrollTop}`);
+  const quoted = step("quote prefilled past the ceiling");
+  const expectedQuote =
+    "已有1\n已有2\n已有3\n已有4\n已有5\n已有6\n\n> 引用一\n> 引用二\n> 引用三\n> 引用四\n\n";
+  assert.equal(quoted.draft, expectedQuote, `quote prefill draft: ${quoted.html}`);
+  assert.equal(quoted.caret, expectedQuote.length, `quote prefill caret: ${quoted.caret}`);
+  assert.ok(
+    quoted.scrollHeight > quoted.clientHeight,
+    `quote prefill must overflow the editor: ${JSON.stringify(quoted)}`,
+  );
+  assert.equal(
+    quoted.caretInView,
+    true,
+    `the caret after a quote prefill must be visible at once, with no keystroke: scrollTop ${quoteSeed.scrollTop} -> ${quoted.scrollTop}, caret line ${quoted.caretLineIndex}, ${JSON.stringify(quoted.caretBox)}`,
+  );
+  assert.ok(
+    quoted.scrollTop > quoteSeed.scrollTop,
+    `the quote prefill must scroll the caret into view: ${quoteSeed.scrollTop} -> ${quoted.scrollTop}`,
+  );
+  const pasteSeed = step("paste seed scrolled to top");
+  assert.equal(pasteSeed.scrollTop, 0, `paste seed must start unscrolled: ${pasteSeed.scrollTop}`);
+  const pastedMultiline = step("multiline paste past the ceiling");
+  const expectedPaste = "行1\n行2\n行3\n行4\n行5粘贴1\n粘贴2\n粘贴3\n粘贴4\n粘贴5";
+  assert.equal(pastedMultiline.draft, expectedPaste, `multiline paste draft: ${pastedMultiline.html}`);
+  assert.equal(pastedMultiline.caret, expectedPaste.length, `multiline paste caret: ${pastedMultiline.caret}`);
+  assert.ok(
+    pastedMultiline.scrollHeight > pastedMultiline.clientHeight,
+    `multiline paste must overflow the editor: ${JSON.stringify(pastedMultiline)}`,
+  );
+  assert.equal(
+    pastedMultiline.caretInView,
+    true,
+    `the caret after a multiline paste past the ceiling must be visible at once: scrollTop ${pasteSeed.scrollTop} -> ${pastedMultiline.scrollTop}, caret line ${pastedMultiline.caretLineIndex}, ${JSON.stringify(pastedMultiline.caretBox)}`,
+  );
+  assert.ok(
+    pastedMultiline.scrollTop > pasteSeed.scrollTop,
+    `the multiline paste must scroll the caret into view: ${pasteSeed.scrollTop} -> ${pastedMultiline.scrollTop}`,
+  );
+
+  // S. applyEditorDraft with focus parks the caret past the ceiling; its own
+  // application must reveal it, before any keystroke.
+  const applySeed = step("apply seed scrolled to top");
+  assert.equal(applySeed.scrollTop, 0, `apply seed must start unscrolled: ${applySeed.scrollTop}`);
+  const applied = step("draft applied past the ceiling");
+  const expectedApply = "行1\n行2\n行3\n行4\n行5\n行6\n行7\n行8\n行9";
+  assert.equal(applied.draft, expectedApply, `applied draft: ${applied.html}`);
+  assert.equal(applied.caret, expectedApply.length, `applied caret: ${applied.caret}`);
+  assert.ok(
+    applied.scrollHeight > applied.clientHeight,
+    `applied draft must overflow the editor: ${JSON.stringify(applied)}`,
+  );
+  assert.equal(
+    applied.caretInView,
+    true,
+    `the caret after applyEditorDraft past the ceiling must be visible at once: scrollTop ${applySeed.scrollTop} -> ${applied.scrollTop}, caret line ${applied.caretLineIndex}, ${JSON.stringify(applied.caretBox)}`,
+  );
+  assert.ok(
+    applied.scrollTop > applySeed.scrollTop,
+    `applyEditorDraft must scroll the caret into view: ${applySeed.scrollTop} -> ${applied.scrollTop}`,
+  );
+
+  // T. A non-end caret reveals upward too: caret 0 applied while scrolled to
+  // the bottom must roll back to the top region before any keystroke.
+  const caretZeroSeed = step("caret-zero seed scrolled to bottom");
+  assert.equal(
+    caretZeroSeed.scrollTop,
+    caretZeroSeed.scrollHeight - caretZeroSeed.clientHeight,
+    `caret-zero seed must start at the content bottom: ${JSON.stringify(caretZeroSeed)}`,
+  );
+  assert.equal(caretZeroSeed.caretInView, true, "the end caret must be visible at the bottom");
+  const appliedZero = step("draft applied at caret zero past the ceiling");
+  assert.equal(appliedZero.draft, expectedApply, `caret-zero draft: ${appliedZero.html}`);
+  assert.equal(appliedZero.caret, 0, `caret-zero caret: ${appliedZero.caret}`);
+  assert.equal(
+    appliedZero.caretInView,
+    true,
+    `the caret at 0 must be visible at once: scrollTop ${caretZeroSeed.scrollTop} -> ${appliedZero.scrollTop}, caret line ${appliedZero.caretLineIndex}, ${JSON.stringify(appliedZero.caretBox)}`,
+  );
+  assert.ok(
+    appliedZero.scrollTop < caretZeroSeed.scrollTop,
+    `applying caret 0 must scroll back up: ${caretZeroSeed.scrollTop} -> ${appliedZero.scrollTop}`,
+  );
+  assert.ok(
+    appliedZero.scrollTop <= appliedZero.lineHeight,
+    `applying caret 0 must land in the top region: scrollTop ${appliedZero.scrollTop} at lineHeight ${appliedZero.lineHeight}`,
+  );
+
+  // U. focus=false with the editor already focused (the plugin-bridge shape)
+  // places the end caret without taking focus; it must still be revealed.
+  const nofocusSeed = step("apply nofocus seed scrolled to top");
+  assert.equal(nofocusSeed.scrollTop, 0, `nofocus seed must start unscrolled: ${nofocusSeed.scrollTop}`);
+  assert.equal(
+    nofocusSeed.caretInView,
+    false,
+    `the end caret must start out of view above the ceiling: ${JSON.stringify(nofocusSeed.caretBox)}`,
+  );
+  const appliedNofocus = step("draft applied nofocus past the ceiling");
+  assert.equal(appliedNofocus.draft, expectedApply, `nofocus draft: ${appliedNofocus.html}`);
+  assert.equal(appliedNofocus.caret, expectedApply.length, `nofocus caret: ${appliedNofocus.caret}`);
+  assert.equal(
+    appliedNofocus.caretInView,
+    true,
+    `the caret after a focus=false apply must be visible at once: scrollTop ${nofocusSeed.scrollTop} -> ${appliedNofocus.scrollTop}, caret line ${appliedNofocus.caretLineIndex}, ${JSON.stringify(appliedNofocus.caretBox)}`,
+  );
+  assert.ok(
+    appliedNofocus.scrollTop > nofocusSeed.scrollTop,
+    `a focus=false apply must scroll the caret into view: ${nofocusSeed.scrollTop} -> ${appliedNofocus.scrollTop}`,
+  );
   console.log("COMPOSER_CARET_PROBE " + JSON.stringify({ ok: true, steps: result.trace.length }));
 } finally {
   await rm(temp, { recursive: true, force: true });

@@ -610,7 +610,7 @@ export function insertClipboardText(editor: HTMLElement, text: string): boolean 
   // insertion does, without changing undo.
   if (inserted) {
     completeTrailingBreaks(editor, before.slice(0, start) + normalized + before.slice(end));
-    setEditorCaret(editor, start + normalized.length);
+    setEditorCaretAndReveal(editor, start + normalized.length);
   }
   return inserted;
 }
@@ -623,6 +623,21 @@ export function insertClipboardText(editor: HTMLElement, text: string): boolean 
  */
 function lineRectAtPoint(container: Node, offset: number): DOMRect | null {
   const range = document.createRange();
+  // A point inside a text node (the usual end-of-line caret `setEditorCaret`
+  // leaves after a paste or prefill) has no child nodes to index into, so
+  // measure the character the caret sits on — the last one at a node's end.
+  if (container.nodeType === Node.TEXT_NODE) {
+    const length = (container.nodeValue ?? "").length;
+    if (length > 0) {
+      const at = Math.min(Math.max(offset, 0), length);
+      const start = at >= length ? length - 1 : at;
+      range.setStart(container, start);
+      range.setEnd(container, start + 1);
+      const rect = range.getClientRects()[0] ?? range.getBoundingClientRect();
+      if (rect.height > 0) return rect;
+    }
+    return null;
+  }
   for (const candidate of [container.childNodes[offset], container.childNodes[offset - 1]]) {
     if (!candidate) continue;
     if (candidate.nodeType === Node.TEXT_NODE) {
@@ -664,6 +679,36 @@ function revealInsertionPoint(editor: HTMLElement, container: Node, offset: numb
   else if (rect.top < viewTop) target -= viewTop - rect.top;
   target = Math.min(Math.max(target, 0), maxScroll);
   if (target !== editor.scrollTop) editor.scrollTop = target;
+}
+
+/**
+ * Keep the editor's current caret line inside its visible box, without
+ * moving the caret. Callers that park the caret programmatically past the
+ * autosize ceiling (a quote prefill, a multiline paste) reveal it at once so
+ * the user does not type blind until the next keystroke; a caret already in
+ * view leaves `scrollTop` untouched. This is deliberately not folded into
+ * `setEditorCaret`: click placement and session restore must not be forced
+ * to scroll.
+ */
+export function revealEditorCaret(editor: HTMLElement): void {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return;
+  const range = selection.getRangeAt(0);
+  if (!editor.contains(range.startContainer)) return;
+  revealInsertionPoint(editor, range.startContainer, range.startOffset);
+}
+
+/**
+ * Place the caret at a draft offset and keep its line visible: the one
+ * programmatic-placement relationship, for callers that park the caret where
+ * editing continues (a paste landing, a prefill, a transform result). Focus
+ * stays with the caller — a paste path must not be forced to focus. Deliberately
+ * not folded into `setEditorCaret`: click placement, native-selection repair,
+ * and session restore rely on the browser's own scrolling.
+ */
+export function setEditorCaretAndReveal(editor: HTMLElement, offset: number): void {
+  setEditorCaret(editor, offset);
+  revealEditorCaret(editor);
 }
 
 /**
