@@ -2855,9 +2855,9 @@ validation still needed.
   (both rebuild modes: divider after the last legacy row live, after refresh,
   across session switches and a relaunch; stamped suffix 1/2/2 served at
   effective 7/8/8; seed clears the effective range). Run record: tested
-  source = worktree `jorkey/fix/legacy-rebuild-order` at base `0e3d6a225`
-  with the uncommitted fix applied (`pnpm build:js` + `cargo build -p
-  host-core --locked`); base = `0e3d6a225`; suite =
+  source = `24c581b54` (fix `5dcc91276` merged with `jorkey/integration`
+  `f89e7bc4e`; `pnpm build:js` + `cargo build -p host-core --locked`);
+  base = `0e3d6a225`; suite =
   `e2e-legacy-rebuild-mark-real-host.mjs`; result = PASS (exit 0, both
   modes); environment = darwin-arm64, node v24.12.0, debug host binary,
   isolated temp data/profile/project dirs, no user data. The existing
