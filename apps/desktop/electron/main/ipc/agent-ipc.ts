@@ -713,6 +713,13 @@ export function registerAgentIpc({
           // Rust. The runtime must not replace it with a provider-local UUID.
           turnId: durableTurnId,
           content: modelContent,
+          // The row persisted above holds `promptContent`; the model text can
+          // differ from it (a trailing `@path` fallback, a restored
+          // auto-paste). Forward the stored text beside the model text so the
+          // runtime records the user's own words, not the expansion. Sent
+          // only on a difference — an empty stored prompt still differs from
+          // a non-empty model text and is forwarded as "".
+          ...(promptContent !== modelContent ? { visibleText: promptContent } : {}),
           ...(mcpExpansion ? { mcpServerIds: mcpExpansion.mcpServerIds, mcpToolNames: mcpExpansion.mcpToolNames } : {}),
           ...(sessionMessage ? { sessionMessage: sessionMessage.origin } : {}),
           attachments: [

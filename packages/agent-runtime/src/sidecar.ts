@@ -15,6 +15,7 @@ import {
   admitTaskFlowRebuild,
   parseContextRebuildMode,
 } from "./sidecar-rebuild-admission.js";
+import { resolveAgentPromptForwarding } from "./sidecar-prompt.js";
 import {
   DesktopAgentRuntime,
   type PluginToolDef,
@@ -157,6 +158,11 @@ type RuntimeParams = {
   subagentContinueOnText?: boolean;
   attachmentsDir?: string;
   userMessageId?: string;
+  /**
+   * The prompt text persisted for this turn when it differs from the model
+   * text in `content`. Absent for legacy callers and identical prompts.
+   */
+  visibleText?: string;
   sessionMessage?: SessionMessageOrigin;
   attachments?: RuntimePromptAttachment[];
 };
@@ -483,7 +489,8 @@ async function handle(method: string, params: any): Promise<unknown> {
     }
     case "agent.prompt": {
       const sessionId = String(params.sessionId);
-      const content = String(params.content ?? "");
+      const forwarded = resolveAgentPromptForwarding(params);
+      const content = forwarded.text;
       if (sessionId.startsWith(NATIVE_PI_SESSION_PREFIX)) {
         const service = await getNativePiService();
         return service.prompt(
@@ -511,7 +518,10 @@ async function handle(method: string, params: any): Promise<unknown> {
       const attachments = Array.isArray(params.attachments)
         ? (params.attachments as RuntimePromptAttachment[])
         : undefined;
-      const runtime = await runtimeFor(params, content);
+      // Restore matching compares against the persisted row, which holds the
+      // visible text when one was forwarded; with a user message id the
+      // match is by id and this text is not consulted.
+      const runtime = await runtimeFor(params, forwarded.restoreText);
       const userMessageId =
         typeof params.userMessageId === "string" && params.userMessageId
           ? params.userMessageId
@@ -529,6 +539,9 @@ async function handle(method: string, params: any): Promise<unknown> {
       }
       const prompt: RuntimePrompt = {
         text: content,
+        ...(forwarded.visibleText !== undefined
+          ? { visibleText: forwarded.visibleText }
+          : {}),
         mcpServerIds: parseMcpServerIds(params.mcpServerIds),
         mcpToolNames: parseMcpToolNames(params.mcpToolNames),
         attachments,

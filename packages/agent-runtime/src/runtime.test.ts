@@ -8043,6 +8043,7 @@ describe("DesktopAgentRuntime subagents", () => {
     expect(options.tools.map((entry: any) => entry.name)).toEqual([
       "Read",
       "Bash",
+      "ReadParentConversation",
     ]);
     // The remote provider advertises no reasoning, so the session level is
     // clamped rather than passed through.

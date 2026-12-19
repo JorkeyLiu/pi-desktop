@@ -291,6 +291,15 @@ import {
   type ResumeModelContext,
 } from "./subagent-resume.js";
 import { delegateNeedsWorktree, scopeDelegateTools } from "./subagent-scope.js";
+import {
+  createReadParentConversationTool,
+  READ_PARENT_CONVERSATION_TOOL_NAME,
+} from "./parent-conversation.js";
+import {
+  VisibleParentHistory,
+  visibleParentTextFromRow,
+  visibleUserTextFromPrompt,
+} from "./parent-visible-history.js";
  import {
    applyModelSteer,
    isCodedSteerError,
@@ -415,6 +424,13 @@ export type RuntimePromptAttachment = Omit<AgentPromptAttachment, "kind"> & {
 
 export type RuntimePrompt = {
   text: string;
+  /**
+   * The user's visible words for this prompt, forwarded by the caller when
+   * they differ from the model-bound `text` (e.g. a session reference was
+   * appended for the model). The delegate-visible parent history records
+   * these words; absent means `text` itself is what the user saw.
+   */
+  visibleText?: string;
   /** Explicit user selection, resolved against the host-provided tool catalog. */
   mcpServerIds?: string[];
   mcpToolNames?: string[];
@@ -1823,8 +1839,18 @@ export class DesktopAgentRuntime {
   /** Resumable chains rebuilt from the transcript and updated as Task settles. */
   private readonly delegationChains = new DelegationChainRegistry();
   /** Transcript rows used to rebuild a resumed delegate's context (ADR 0279):
-   * the seed history at launch plus every row this session's delegates emit. */
+   * the seed history at launch plus every row this session's delegates emit.
+   * Chain replay selects rows by `parentToolCallId`, so parent rows never
+   * enter a resumed delegate's seed. Live parent text is NOT recorded here:
+   * it lives in the separate append-only visible projection below, so this
+   * array's existing consumers see exactly what they saw before. */
   private readonly transcriptHistory: UiMessage[];
+  /** Visible parent user/assistant text for `ReadParentConversation`:
+   * seeded from the launch history under the shared eligibility rule, then
+   * appended only at real ingress (prompt, user steering) and at the
+   * settled-assistant publish boundary. Never compacted, never derived
+   * from model messages. */
+  private readonly visibleParentHistory: VisibleParentHistory;
   /** Row ids already in `transcriptHistory` from live delegate events, so a
    * retried stream appends once. */
   private readonly appendedDelegationRowIds = new Set<string>();
@@ -2283,6 +2309,7 @@ export class DesktopAgentRuntime {
     this.models = models;
 
     this.transcriptHistory = [...(opts.history ?? [])];
+    this.visibleParentHistory = new VisibleParentHistory(this.transcriptHistory);
     // Both sides of the session — the history read back here and the frames a
     // live run appends — are recorded by this one transcript, so an attempt
     // reads the same before and after a reload.
@@ -3004,7 +3031,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     const runner = new TrustedExtensionRunner({
       specs: this.trustedExtensionSpecs,
       bridge: this.createExtensionBridge(),
-      reservedToolNames: () => this.toolCatalog.keys(),
+      reservedToolNames: () => [
+        ...this.toolCatalog.keys(),
+        READ_PARENT_CONVERSATION_TOOL_NAME,
+      ],
     });
     this.extensionRunner = runner;
     await runner.load();
@@ -4199,6 +4229,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   private rebuildToolCatalog(): void {
     const catalog = new Map<string, AgentTool>();
     for (const tool of this.buildToolDefinitions()) {
+      // `ReadParentConversation` is runtime-owned and child-only: the name
+      // is reserved, so no plugin or extension tool may enter the parent
+      // catalog under it (a delegate's copy is created fresh at spawn).
+      if (tool.name === READ_PARENT_CONVERSATION_TOOL_NAME) continue;
       // The provider-facing schema is settled here, at the single origin of
       // every tool, so the session agent and a delegated `Task` run send the
       // same declaration (#864). Execution uses pi's parallel default; tools
@@ -4647,7 +4681,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           : [
               `No delegation model overrides are configured. ${DELEGATION_DEFAULT_MODEL_GUIDANCE} ${DELEGATION_MODEL_OPT_IN_GUIDANCE}`,
             ]),
-        "`task` is the delegate's only instruction. It cannot see this conversation, so state the goal, the paths and facts it cannot infer, and exactly what to report back. To adjust it while it is still running, call TaskSteer with its delegationId; Task(resume) refuses a running delegation and is only for settled ones.",
+        "Give the delegate a self-contained `task` with the goal, relevant facts, any necessary paths, and the expected report. It can consult the parent discussion via ReadParentConversation. Use TaskSteer to message a running delegate and Task with `resume` to continue a settled one.",
         "To run delegates concurrently, emit several Task calls in one assistant message. Task and ordinary tools in the same message start together; use later model turns when one call depends on another's result. You may keep working or talk to the user while delegates run; the runtime delivers their reports when they finish. Call TaskStop only to cancel.",
         "To continue a previous subagent, pass its `resume` id (the `delegationId` returned by Task). Saying \"reuse\" in prose is not enough. Do not pass `model` when resuming; start a new delegation to change models.",
         `Available subagents:\n${catalog}`,
@@ -4680,6 +4714,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         ),
       }),
       execute: async (toolCallId, params) => {
+        // The parent-conversation window freezes here, at Task receipt: rows
+        // appended while authorization or seeding awaits belong to a later
+        // run (a resume captures a fresh bound; TaskSteer never does).
+        const parentConversationBound = this.visibleParentHistory.bound();
         const requested = isRecord(params) ? String(params.agent ?? "") : "";
         const definition = this.subagents.find(
           (candidate) => candidate.name === normalizeSubagentName(requested),
@@ -4766,7 +4804,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         const tools = declaredToolNames
           .map((name) => this.toolCatalog.get(name))
           .filter((tool): tool is AgentTool => tool !== undefined);
-        if (tools.length === 0) {
+        if (
+          tools.length === 0 &&
+          !definition.tools?.includes(READ_PARENT_CONVERSATION_TOOL_NAME)
+        ) {
           return this.subagentToolError(
             toolCallId,
             `The ${definition.name} subagent declares no tool available in this session.`,
@@ -4983,8 +5024,20 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         ];
         let subagentRun: SubagentRun;
         try {
+          const parentConversationRows = () =>
+            this.visibleParentHistory.rowsThrough(parentConversationBound);
+          // Runtime-owned and child-only, registered at this single point
+          // before scoping: attached to every delegate run regardless of
+          // its definition's tool list. The reserved name never enters the
+          // parent catalog, so no resolved tool can already carry it.
+          const toolsForRun = [
+            ...tools,
+            withExplicitRequired(
+              createReadParentConversationTool(parentConversationRows),
+            ),
+          ];
           const scopedTools = scopeDelegateTools(
-            tools,
+            toolsForRun,
             definition,
             delegationId,
             worktreeKey,
@@ -5027,7 +5080,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             systemPrompt: composeSubagentSystemPrompt({
               definition,
               guidance: this.subagentGuidance(definition),
-              toolNames: declaredToolNames,
+              toolNames: toolsForRun.map((tool) => tool.name),
               continueOnText: this.sessionContinueOnText,
             }),
             tools: scopedTools,
@@ -5902,12 +5955,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
      return {
        name: SUBAGENT_STEER_TOOL_NAME,
        label: "Task Steer",
-       description: [
-         "Queue one follow-up message into a running subagent you started with Task, for use while it is still running.",
-         "The message reaches the child at its next turn boundary without interrupting its current tool batch; the current batch runs to its barrier first. The receipt confirms queueing only, not consumption — check the child's next progress or TaskWait to see what it did with the message.",
-         "Use it only for a delegation in this session that is still running and that you started yourself. It cannot steer a settled or stopping delegation (continue those with Task(resume)), an unknown id, or another agent's run.",
-         "Exactly one target per call: pass the `delegationId` Task returned plus the non-empty `message` to queue. There is no broadcast and no exactly-once promise beyond the runtime's duplicate queueing guard.",
-       ].join("\n\n"),
+       description:
+         "Queue a follow-up for a running subagent you started in this session. The message waits for the next turn boundary without interrupting the current tool batch. Success confirms only that the message was queued.",
        parameters: Type.Object({
          delegationId: Type.String({
            description: "delegationId returned by Task for the running subagent to steer. Exactly one target.",
@@ -6291,6 +6340,16 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   }
 
   private emit(event: AgentEventEnvelope["event"], turnId?: string, ts = Date.now()) {
+    // The single publish boundary for parent assistant text: a settled
+    // (`complete`) assistant row with no child/synthetic origin enters the
+    // visible projection exactly once, when it is published. Streaming,
+    // failed, and aborted rows never do, and child rows never pass here.
+    const candidate = event as unknown as { type?: unknown; message?: UiMessage };
+    if (candidate.type === "message_end" && candidate.message) {
+      this.visibleParentHistory.append(
+        visibleParentTextFromRow(candidate.message, "assistant"),
+      );
+    }
     this.onEvent({
       sessionId: this.sessionId,
       turnId: turnId ?? this.turnId,
@@ -9387,6 +9446,12 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     userMessageId: string | undefined,
     durableTurnId: string,
   ): Promise<{ turnId: string }> {
+    // Record the user's own visible words at the real prompt ingress,
+    // before any preflight, wrapping, or model call, and whether or not a
+    // user message id was supplied: a delegate spawned by this turn — even
+    // if this start then fails — reads exactly what the user wrote. Prompts
+    // refused before entry (disposed or busy) are never recorded.
+    this.visibleParentHistory.appendUserText(visibleUserTextFromPrompt(input));
     const selectedTools = this.selectedMcpTools(input);
     const modelInput = typeof input !== "string" && input.sessionMessage
       ? { ...input, text: formatSessionMessage(input.text, input.sessionMessage), sessionMessage: undefined }
@@ -9621,6 +9686,12 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     // A steer is real user input like any prompt: keep the `@path` its image
     // blocks replaced, so a rebuild restores the reference, not only the bytes
     // it drops.
+    // Record the steered words from the durable row the caller persisted
+    // for this steer, at this validated ingress. The row is authoritative
+    // even when blank or disqualified (e.g. a sessionMessage steer): the
+    // steer input's model text can carry `@path`/paste expansions the
+    // visible row does not, so it must never substitute for the row.
+    this.visibleParentHistory.append(visibleParentTextFromRow(message, "user"));
     this.pendingSteering.set(queued, {
       id: message.id,
       toolNames,

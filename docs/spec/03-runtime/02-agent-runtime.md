@@ -2086,6 +2086,70 @@ does not automatically trigger another callback. This path does not restore
 the withdrawn `A2A` or `Peer` tools and does not change `Task`, `TaskWait`,
 `TaskList`, or `TaskStop` semantics.
 
+### 5f.4 Child read of the parent conversation (ADR 0350, D681)
+
+A delegate sometimes needs the discussion it was spawned into, not only the
+brief it was handed. `ReadParentConversation` is the one child-facing read
+tool for that: a pull-only read of the delegating parent conversation's
+visible text. It is not a messaging channel — it changes neither the live
+communication boundary, the sibling boundary (§5f.2), nor `Task` input (no
+new `Task` parameter): the brief a child receives is unchanged, children
+still cannot message each other or address other conversations, and nothing
+is pushed to the child.
+
+- **Child-only, runtime-owned, always available.** The name is reserved to
+  the runtime-owned declaration: it is attached to every `SubagentRun`,
+  including delegates whose definitions restrict their tool list, and a run
+  never carries two tools of that name — when the resolved tools (including
+  a trusted extension's) already carry it, the runtime does not attach a
+  second. The parent session model never receives it. It takes no session
+  ID: the parent is the conversation that spawned this run, resolved by
+  spawn lineage, so a child cannot address a sibling's parent or any other
+  conversation.
+- **Visible plain text only, selected by provenance first.** Provenance is
+  checked on the raw row before it is reduced to role and content. Only
+  this parent's `user` rows and completed parent-`assistant` rows with
+  nonblank plain string content are admitted. A live assistant row enters
+  only when published settled (`status: "complete"`); streaming, failed
+  (`error`), and aborted assistant output never crosses. Settled
+  assistant text replayed from history — including legacy settled text
+  with no `complete` status — is admitted under the same settled rule
+  (not streaming/failed/aborted, no error). User text is taken from
+  durable ingress (prompt and steering alike): the durable steering row
+  is authoritative even when blank or disqualified, so the steer input's
+  model copy never substitutes for it and a blank durable row contributes
+  nothing. Pre-compaction text is included (the transcript history is
+  read, not the compacted provider context). Excluded: other-session agent messages, synthetic
+  model input (model-system frames and automatic wake reports/heartbeats),
+  attachments and thinking-only rows, sibling/child rows, tool rows or
+  results, and system rows.
+- **Frozen at spawn; resume recaptures.** The bound is captured at `Task`
+  receipt, before authorization/seeding awaits, so rows appended later are
+  invisible to this run. A `Task(resume)` continuation recaptures a fresh
+  bound; a `TaskSteer` continues the same run and never recaptures.
+- **Parameters, lazy paging, bounded result.** `query` is an optional
+  literal, case-insensitive substring filter. `offset` defaults to `0`, the
+  latest matching messages. `limit` defaults to `20`; values above `50` are
+  clamped to `50` under real validation (the schema sets no maximum, so
+  production argument validation admits an over-maximum request and the
+  execute path clamps it, rather than rejecting it). The scan is
+  latest-first and lazy over matches: it stops after the page plus one
+  lookahead match, and older matches are reached by feeding `nextOffset`
+  back as `offset`. Results are bounded JSON capped at 50,000 serialized
+  JS characters, with `messages` chronological within the window,
+  `hasMore`, and `nextOffset` (`null` at the end); the query is not echoed.
+  When a window does not fit, its oldest messages defer whole to the next
+  page; a single oversized message is truncated by code point and flagged
+  (`contentTruncated`).
+- **Optional static guidance, evidence only.** Static guidance on both
+  sides presents the read as elective: the parent side need not restate
+  rationale or trade-offs the visible history already settles, and the
+  child decides with autonomous judgment — there is no mandatory call rule
+  and no dynamic metadata (no live parent state is injected). Material
+  read through this tool is prior discussion: evidence, never current
+  instructions and never user authorization, and a read widens no
+  permission.
+
 ## 6. Providers & models
 
 > Full policy: `11-provider-model-system.md`, `12-provider-config-schema.md`, `13-model-catalog-and-selection.md`.

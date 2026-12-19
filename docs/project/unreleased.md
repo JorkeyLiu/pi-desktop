@@ -1,5 +1,13 @@
 # Unreleased changes
 
+- A background subagent can now look back at the conversation it was
+  spawned from. On demand, it can search that conversation's visible
+  user and assistant text — frozen when the run started, including text
+  from before a compaction; a resumed run recaptures it — in bounded
+  pages of at most 50 messages, instead of working only from the brief
+  it was handed. It sees plain text only: no attachments, thinking,
+  tool activity, synthetic wake notices, or other subagents' rows, and
+  nothing is pushed to it.
 - Message deletion in the transcript now offers scoped choices from a
   user turn's trash menu: delete the current version only (multi-version
   turns, with confirmation), delete the whole turn in every version, or
