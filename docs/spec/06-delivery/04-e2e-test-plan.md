@@ -22335,3 +22335,68 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   returned both checkpoints in append order with the restore active, estimate
   `7215`, no marker, and undo disabled. Renderer exceptions and fixture failures
   were empty.
+
+### E2E-transcript-stream-pipeline-baseline
+
+- **Preconditions:** Built Desktop main/renderer bundles, a host-core built from
+  the working tree, an Electron binary, isolated temporary HOME/data/profile and
+  project directories, and one loopback OpenAI-compatible SSE fixture
+  (`127.0.0.1` only, provider-free). No production instrumentation, real
+  provider, running user app, or `verify:ui:*`.
+- **Steps:**
+  1. Seed one session through host-core, launch the built Desktop on the
+     isolated tree, and install two test-side recorders via CDP evaluate: a
+     preload `agentMessage` receipt recorder (envelope `ts`, renderer wall and
+     `performance.now()` stamps, cumulative text length reconstructed from
+     `message_start` content plus appended `deltaText` frames) and a
+     `requestAnimationFrame` sampler recording the first frame each scheduled
+     token appears in the transcript DOM.
+  2. Queue an opt-in chunked stream plan on the shared taskflow fixture and
+     send one prompt per schedule: spaced (12 chunks, 50ms apart) and bursty
+     (30 chunks, bursts of 10 every 80ms). The fixture records every SSE
+     write (sequence, epoch ms, bytes).
+  3. Assert exactness only — final persisted and `message_end` content equal
+     the scheduled text, assistant lifecycle is ordered
+     (`message_start` → `message_update`* → `message_end` → terminal
+     `turn_end`/`agent_end`), cumulative lengths are non-decreasing, and
+     tokens become visible in schedule order. Latency splits are reported as
+     distributions, never asserted.
+- **Boundary semantics:** `AgentEventEnvelope.ts` is `Date.now()` at emit in
+  the originating process (agent sidecar for streamed events, main for user
+  admission), forwarded unchanged through main to the renderer; it is neither
+  a provider-write time nor a receipt time. Provider-write→`ts` and
+  `ts`→receipt are same-host wall-clock splits; receipt→visible-commit is
+  single-renderer `performance.now()`. A chunk is mapped to an envelope only
+  on an exact cumulative-length match; coalesced chunks keep that split
+  unknown. Keyboard P95 is not recorded here (the probe is the isolated
+  `scripts/e2e-renderer-responsiveness.mjs` fixture); rAF frame gaps during
+  streaming are reported instead.
+- **Acceptance criterion:** C — Conversation & stream; Quality (baseline
+  measurement harness, no latency gate).
+- **Status:** PASS; see the run record below.
+- **Tested source:** dirty worktree (only this runner, the additive harness
+  change, and this record) at HEAD
+  `fcc584ca9b0bacd3c54836c80ad17e0468d74a33`; the runner's
+  `worktreeDiffSha256` was
+  `e35fa3d3f37c8722643738de92375eeb4bec8322168de7ff6d104f9b1e5983a0` at run
+  time, before this documentation record was added.
+- **Command:** `node scripts/e2e-transcript-stream-pipeline.mjs`.
+- **Environment:** node v24.12.0, darwin-arm64; reused checked-out artifacts
+  without install (Desktop main `sha256`
+  `8ab089d10ee2311d84102e905f3736459a7d9208a769f5c65a7c6f8c502ce4c0`, renderer
+  index `sha256`
+  `505c6a5cbfa3fce664c5d2cc38090193ad17b7f80b7783a5db56fbc3ef66611f`, host
+  `sha256`
+  `33c22f619050fb53c4736b71cf20ca71099eb3b05aefe1fcd5b07dc36591d274`);
+  isolated data/profile/project roots, loopback SSE fixture.
+- **Result:** PASS. Spaced: 12 fixture chunk writes (2240 bytes), 12/12
+  chunks mapped exactly (1 `message_start` + 11 `message_update` + terminal
+  barriers); median splits provider-write→envelope `ts` 1ms,
+  `ts`→renderer receipt 17ms, receipt→DOM-visible 134.6ms (p95 255.9ms).
+  Bursty: 30 chunk writes (5336 bytes) coalesced upstream into 4
+  content-bearing receipts, so only 4/30 chunks have an exact envelope split
+  while all 30 have receipt→visible samples (median 74ms); per-chunk splits
+  for coalesced chunks are unknown by construction. No negative cross-process
+  splits occurred. Renderer exceptions and fixture failures were empty. The
+  existing `scripts/e2e-taskflow-rebuild.mjs` also PASSes against the edited
+  harness (default single-chunk path unchanged).
