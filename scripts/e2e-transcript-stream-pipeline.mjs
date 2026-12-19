@@ -36,6 +36,21 @@
 // (message_start → message_update* → message_end → terminal), and token
 // visibility order. Latencies are reported as distributions, never asserted.
 //
+// Smooth-streaming A/B (attribution, not a new metric): the bubble releases
+// text through `useSmoothText` at a ~60 chars/s base rate (adaptive only
+// above a ~30-char backlog), so the receipt→DOM-visible split in the
+// default arm is dominated by intended typewriter pacing — e.g. a 5-char
+// chunk needs ~83ms to fully appear — not by queue/store latency. Setting
+// `PI_E2E_SMOOTH_STREAMING=off` persists `smoothStreaming: false` to host
+// storage BEFORE launch and verifies it by readback after boot: a runtime
+// settings write does not reach the already-loaded renderer store (its only
+// settings-changed subscription applies theme patches), so seeded storage
+// is the authority for this arm. The configured value, the OS reduced-motion
+// match, and the resulting effective-enabled flag are recorded in the
+// RESULT. In the off arm the full-marker DOM sample time is the
+// store-commit→DOM boundary only — it is still not a paint time. Production
+// defaults are never changed: the write lands in this run's isolated data dir.
+//
 // Keyboard latency: the existing probe for input responsiveness lives in the
 // isolated fixture `scripts/e2e-renderer-responsiveness.mjs` (native input
 // events against a synthetic renderer). Reproducing it inside this hidden,
@@ -51,6 +66,7 @@
 import assert from "node:assert/strict";
 
 import { repositoryRoot } from "./e2e/boot.mjs";
+import { Host } from "./e2e/host.mjs";
 import { waitFor } from "./e2e/wait.mjs";
 import {
   captureProvenance,
@@ -179,6 +195,22 @@ async function main() {
   });
   runResult.seeded = { sessionId };
 
+  // Smooth-streaming arm (see header): opt-in via PI_E2E_SMOOTH_STREAMING=off.
+  // The off value is persisted to host storage BEFORE the app launches, via
+  // the same Host boundary seedSession uses, because the renderer store loads
+  // settings once at boot and a runtime settings write only ever patches its
+  // theme (useAppShellRuntime). The default arm writes nothing.
+  const smoothArm = process.env.PI_E2E_SMOOTH_STREAMING === "off" ? "off" : "default";
+  if (smoothArm === "off") {
+    const host = new Host(tree.hostBinary, paths.dataDir, { quiet: true });
+    await host.start();
+    try {
+      await host.call("settings.set", { smoothStreaming: false });
+    } finally {
+      await host.stop();
+    }
+  }
+
   driver = await createDesktopDriver({ tree, paths });
   await driver.launch();
   try {
@@ -191,6 +223,25 @@ async function main() {
       60_000,
       "session selected in the renderer",
     );
+
+    // Read back the configured arm through the real settings IPC after boot,
+    // so the recorded value is verified, not assumed.
+    const configuredSettings = await driver.invoke("window.piDesktop.channels.invoke.settingsGet");
+    const reducedMotion = await driver.evaluate(
+      `window.matchMedia("(prefers-reduced-motion: reduce)").matches === true`,
+    );
+    const configuredSmoothStreaming = configuredSettings?.smoothStreaming ?? null;
+    runResult.smoothStreamingArm = {
+      env: process.env.PI_E2E_SMOOTH_STREAMING ?? null,
+      arm: smoothArm,
+      configuredSmoothStreaming,
+      reducedMotion,
+      effectiveSmoothingEnabled: configuredSmoothStreaming !== false && !reducedMotion,
+      note: "Default arm: useSmoothText releases at ~60 chars/s base (adaptive above ~30-char backlog), so receipt-to-DOM-visible is dominated by intended pacing (5 chars ≈ 83ms). Off arm: full-marker DOM sample time is the store-commit-to-DOM boundary only, still not a paint time.",
+    };
+    if (smoothArm === "off") {
+      assert.equal(configuredSmoothStreaming, false, "smoothStreaming=false seeded in host storage before launch and read back after boot");
+    }
 
     for (const schedule of SCHEDULES) {
       await runSchedule(schedule, sessionId);

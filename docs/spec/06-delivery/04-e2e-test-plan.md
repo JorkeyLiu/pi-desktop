@@ -22400,3 +22400,28 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   splits occurred. Renderer exceptions and fixture failures were empty. The
   existing `scripts/e2e-taskflow-rebuild.mjs` also PASSes against the edited
   harness (default single-chunk path unchanged).
+- **Follow-up (stream pacing vs render latency):** The initial
+  receipt→DOM-visible medians above (~135ms spaced, p95 ~256ms) are dominated
+  by intended typewriter pacing, not queue latency: `useSmoothText` releases
+  text at a ~60 chars/s base rate (adaptive only above a ~30-character
+  backlog, capped frame advance), so a 5-character chunk needs ~83ms to fully
+  appear. The runner now supports an opt-in arm,
+  `PI_E2E_SMOOTH_STREAMING=off`, which persists `smoothStreaming: false` to
+  host storage before launch and verifies it by readback after boot
+  (configured value, OS `prefers-reduced-motion` match, and effective-enabled
+  flag are recorded in the RESULT). Seeded storage is the authority because
+  the renderer store loads settings once at boot and its only
+  settings-changed subscription applies theme patches — a runtime settings
+  write does not reach the loaded store's `smoothStreaming`. Matched serial
+  runs on identical source (HEAD
+  `b42afeae628a306061e3771409cba9ce22548d76`, runner diff
+  `b3d606a2b77faf543229d5f9eef26a389f1cc86e858dcdac4ed47bb86c2bff5e`):
+  spaced receipt→DOM-visible median fell 174.8ms (default) → 20.1ms (off),
+  bursty 82.3ms → 24.0ms, while provider→`ts` and `ts`→receipt medians were
+  unchanged (1ms and 17ms spaced; 1ms and 1ms bursty). The residual off-arm
+  ~20–24ms is the store-commit→DOM boundary (frame batcher plus
+  React/Markdown commit sampled via the same full-marker DOM check) — still
+  not a paint time, and the off arm must not be read as one. Default-arm
+  medians drift between runs (observed ~135–175ms spaced); the matched-pair
+  difference, not either absolute, is the attribution evidence. Both arms
+  PASS all exactness invariants.
