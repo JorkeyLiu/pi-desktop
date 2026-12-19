@@ -57,8 +57,21 @@ export type SubagentRowWindowInput = {
    * prompt stays in the bottom spacer instead.
    */
   readonly promptKeys?: ReadonlySet<string>;
+  /**
+   * A layout already built for these exact `keys` and `measuredHeights`
+   * (see `createSubagentRowLayoutCache`). When supplied, the window and the
+   * caller's spacers share this one prefix sum instead of rebuilding it;
+   * a layout whose tops cannot describe `keys` is ignored and rebuilt.
+   */
+  readonly layout?: SubagentRowLayout;
 };
 
+/** Prefix sums of row heights; `tops[i]` is row `i`'s offset in content space. */
+export type SubagentRowLayout = {
+  readonly estimate: number;
+  readonly tops: readonly number[];
+  readonly total: number;
+};
 export type SubagentRowWindow = {
   /** First mounted row, as an index into `keys`. */
   readonly start: number;
@@ -116,12 +129,62 @@ function heightOf(
 export function subagentRowLayout(
   keys: readonly string[],
   measuredHeights: ReadonlyMap<string, number>,
-): { readonly estimate: number; readonly tops: readonly number[]; readonly total: number } {
+): SubagentRowLayout {
   const estimate = estimateSubagentRowHeight(measuredHeights);
   const { tops, total } = layoutOf(keys, measuredHeights, estimate);
   return { estimate, tops, total };
 }
 
+/**
+ * One layout, rebuilt only when the ordered row identities or the measured
+ * heights actually change. Scroll offset, viewport size, focus, pin, and
+ * prompt membership select a slice from a layout; they never change one.
+ *
+ * Identity is the fast path — the pane memoizes its keys array, so a pure
+ * scroll, resize, or search focus presents the very same reference. A new
+ * array with the same ordered contents is the same loaded interval rebuilt
+ * (a re-projection), so equal contents reuse too; a prepend, a reorder, or
+ * a replacement is a different sequence and rebuilds. Measured heights are
+ * the caller's to version: bump `invalidate()` exactly where a height is
+ * written or pruned, and the next `layout()` re-estimates and re-prefixes.
+ */
+export function createSubagentRowLayoutCache(): {
+  readonly layout: (
+    keys: readonly string[],
+    measuredHeights: ReadonlyMap<string, number>,
+  ) => SubagentRowLayout;
+  readonly invalidate: () => void;
+} {
+  let cached: { readonly keys: readonly string[]; readonly layout: SubagentRowLayout } | null = null;
+  let measuredVersion = 0;
+  let builtVersion = -1;
+  return {
+    layout(keys, measuredHeights) {
+      if (
+        cached &&
+        builtVersion === measuredVersion &&
+        (cached.keys === keys || sameOrderedKeys(cached.keys, keys))
+      ) {
+        return cached.layout;
+      }
+      const layout = subagentRowLayout(keys, measuredHeights);
+      cached = { keys, layout };
+      builtVersion = measuredVersion;
+      return layout;
+    },
+    invalidate() {
+      measuredVersion += 1;
+    },
+  };
+}
+
+function sameOrderedKeys(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
+}
 /** The row band intersecting `[scrollTop, scrollTop + viewportHeight)`. */
 export function subagentRowBand(
   tops: readonly number[],
@@ -290,8 +353,11 @@ export function computeSubagentRowWindow(input: SubagentRowWindowInput): Subagen
       core: { start: 0, end: 0 },
       promptIndex: -1,
     };
-  const estimate = estimateSubagentRowHeight(input.measuredHeights);
-  const { tops, total } = layoutOf(keys, input.measuredHeights, estimate);
+  const supplied = input.layout;
+  const { tops, total } =
+    supplied && supplied.tops.length === count + 1
+      ? supplied
+      : layoutOf(keys, input.measuredHeights, estimateSubagentRowHeight(input.measuredHeights));
   const viewport = Math.max(0, input.viewportHeight);
 
   let coreStart: number;

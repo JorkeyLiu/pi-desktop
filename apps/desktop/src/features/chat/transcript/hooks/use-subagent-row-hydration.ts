@@ -6,10 +6,10 @@ import {
 import {
   clampSubagentRowWindow,
   computeSubagentRowWindow,
+  createSubagentRowLayoutCache,
   subagentPromptIndexOf,
   stepSubagentRowWindow,
   shiftSubagentRowSlice,
-  subagentRowLayout,
   SUBAGENT_ROW_WINDOW_STEP_ROWS,
   type SubagentRowWindow,
 } from "../../../../lib/subagent-row-window";
@@ -149,6 +149,14 @@ export function useSubagentRowWindow(input: {
   });
 
   const measuredRef = useRef(new Map<string, number>());
+  /**
+   * The one row layout: rebuilt only when the ordered keys or a measured
+   * height actually changes (see `createSubagentRowLayoutCache`). Pure
+   * scroll, resize, reserve, focus, and preservation selects a slice from
+   * it without rebuilding; the window computation and the published
+   * spacers read this same prefix sum in a landing.
+   */
+  const layoutCacheRef = useRef(createSubagentRowLayoutCache());
   const elementsRef = useRef(new Map<string, HTMLElement>());
   const sliceRef = useRef<Slice | null>(
     input.keys.length ? { start: state.start, end: state.end } : null,
@@ -220,6 +228,7 @@ export function useSubagentRowWindow(input: {
         const measured = measuredRef.current;
         if (measured.get(key) !== height) {
           measured.set(key, height);
+          layoutCacheRef.current.invalidate();
           changed = true;
         }
       }
@@ -309,9 +318,14 @@ export function useSubagentRowWindow(input: {
         previousKeysRef.current = keys;
         if (measured.size) {
           const live = new Set(keys);
+          let pruned = false;
           for (const key of measured.keys()) {
-            if (!live.has(key)) measured.delete(key);
+            if (!live.has(key)) {
+              measured.delete(key);
+              pruned = true;
+            }
           }
+          if (pruned) layoutCacheRef.current.invalidate();
         }
       }
 
@@ -404,6 +418,10 @@ export function useSubagentRowWindow(input: {
       if (focusIndex !== null || pinned || growRef.current.above || growRef.current.below) {
         preservedRef.current = null;
       }
+      // One layout for this landing: the computation that selects the slice
+      // and the spacers published below read the same prefix sum, rebuilt
+      // only when the ordered keys or a measured height changed.
+      const layout = layoutCacheRef.current.layout(keys, measured);
       const target: SubagentRowWindow = computeSubagentRowWindow({
         keys,
         promptKeys: current.promptKeys,
@@ -412,6 +430,7 @@ export function useSubagentRowWindow(input: {
         viewportHeight: viewport.height,
         focusIndex,
         pinnedToTail: pinned,
+        layout,
       });
 
       // The core is what this commit must mount: the computed band, the rows
@@ -495,7 +514,6 @@ export function useSubagentRowWindow(input: {
       const pending = travelling || focusOwed;
 
       sliceRef.current = next;
-      const layout = subagentRowLayout(keys, measured);
       const promptIndex = separatePrompt;
       publish({
         start: next.start,
