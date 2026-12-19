@@ -3471,7 +3471,12 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   the walk back to a turn's prompt is over row keys, and the prompt mounts as
   its own row at its real position above the slice's first child. Nothing
   creates more than one bounded step of new row elements in one commit while
-  travelling, and no gesture is exempt: the pane's first commit, a boundary
+  travelling, and successive steps are owed to following frames — the
+  window's own publishes never re-enter its reconcile for a successor step,
+  so a long travel or settle cannot nest layout updates (the one exception
+  is an external input change coalesced into the publish commit itself,
+  which reconciles once in that commit so no frame paints indices computed
+  for the previous input; a settled publish arms no successor at all) — and no gesture is exempt: the pane's first commit, a boundary
   reach at either end, a distant search hit, and a jump to latest all travel
   through the same stepped window. A reader paging upward keeps the same
   visible fragment across every step of a prepended page, and the pane does

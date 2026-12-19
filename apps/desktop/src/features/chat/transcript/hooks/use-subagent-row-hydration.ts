@@ -68,6 +68,26 @@ const EMPTY_WINDOW: SubagentRowWindowState = {
 type Slice = { readonly start: number; readonly end: number };
 
 /**
+ * The input facts a published slice was computed for, snapshotted at publish
+ * time. Only stable fields belong here: list and prompt-key identities, the
+ * scroller/reserve refs, visibility, and the focus naming. Callback fields
+ * (`isPinnedToTail`, `onReachLoadedEnd`) are recreated per render by callers
+ * and read live when a reconcile runs, so their identity must never read as an
+ * external change; the published `windowState` itself is likewise excluded,
+ * since a self-publish commit always changes it.
+ */
+type InputSignature = {
+  readonly keys: readonly string[];
+  readonly promptKeys: ReadonlySet<string>;
+  readonly scrollRef: RefObject<HTMLElement | null>;
+  readonly topReserveRef: RefObject<HTMLElement | null>;
+  readonly visible: boolean;
+  readonly focusIndex: number | null;
+  readonly focusRequestId: number;
+  readonly focusPending: boolean;
+};
+
+/**
  * The mounted slice of a delegate transcript's loaded rows (see
  * `lib/subagent-row-window` and `lib/subagent-hydration`).
  *
@@ -161,6 +181,25 @@ export function useSubagentRowWindow(input: {
   const sliceRef = useRef<Slice | null>(
     input.keys.length ? { start: state.start, end: state.end } : null,
   );
+  /** The exact window object last handed to `setState`; the publish guard. */
+  const publishedRef = useRef(state);
+  /**
+   * Set when the latest commit was published by this hook's own reconcile.
+   * The every-commit layout effect below consumes it: a commit the hook
+   * caused itself never re-enters reconcile synchronously, so a step chain
+   * (travel, or settling against freshly measured heights and the browser's
+   * scroll anchoring) advances one step per frame through `arm` instead of
+   * nesting layout updates until React stops the cascade.
+   */
+  const selfPublishRef = useRef(false);
+  /**
+   * The input signature snapshotted by `publish` for the commit above. The
+   * layout effect compares it with the committing input: an external change
+   * (new keys, focus, visibility, scroller) coalesced into a self-publish
+   * commit must reconcile synchronously once in that commit, or a frame
+   * paints slice indices computed for the previous input.
+   */
+  const selfPublishInputRef = useRef<InputSignature | null>(null);
   const previousKeysRef = useRef<readonly string[] | null>(null);
   const viewportRef = useRef({ scrollTop: 0, height: 0 });
   /**
@@ -190,16 +229,28 @@ export function useSubagentRowWindow(input: {
   /** The search request a boundary grant released; it never re-arms. */
   const releasedFocusRequestRef = useRef<number | null>(null);
   const frameRef = useRef(0);
+  /** Pending no-rAF fallback timer (see `arm`); at most one, cleared on dispose. */
+  const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const disposedRef = useRef(false);
   const reconcileRef = useRef<() => void>(() => {});
 
   const arm = useCallback(() => {
-    if (frameRef.current || disposedRef.current) return;
-    if (typeof requestAnimationFrame !== "function") return;
-    frameRef.current = requestAnimationFrame(() => {
-      frameRef.current = 0;
-      reconcileRef.current();
-    });
+    if (frameRef.current || fallbackTimerRef.current !== null || disposedRef.current) return;
+    if (typeof requestAnimationFrame === "function") {
+      frameRef.current = requestAnimationFrame(() => {
+        frameRef.current = 0;
+        reconcileRef.current();
+      });
+      return;
+    }
+    // No rAF in this host: never stall silently after a consumed
+    // self-publish. One bounded timeout paces the successor like a frame;
+    // it is the only pending schedule and is cancelled on dispose.
+    if (typeof setTimeout !== "function") return;
+    fallbackTimerRef.current = setTimeout(() => {
+      fallbackTimerRef.current = null;
+      if (!disposedRef.current) reconcileRef.current();
+    }, 16);
   }, []);
 
   const rowObserverRef = useRef<ResizeObserver | null>(null);
@@ -246,8 +297,14 @@ export function useSubagentRowWindow(input: {
     disposedRef.current = false;
     return () => {
       disposedRef.current = true;
-      if (frameRef.current) cancelAnimationFrame(frameRef.current);
+      if (frameRef.current && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(frameRef.current);
+      }
       frameRef.current = 0;
+      if (fallbackTimerRef.current !== null) {
+        clearTimeout(fallbackTimerRef.current);
+        fallbackTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -545,7 +602,8 @@ export function useSubagentRowWindow(input: {
   });
 
   const publish = (next: SubagentRowWindowState) => {
-    setState((prev) =>
+    const prev = publishedRef.current;
+    if (
       prev.start === next.start &&
       prev.end === next.end &&
       prev.startRow === next.startRow &&
@@ -558,15 +616,46 @@ export function useSubagentRowWindow(input: {
       prev.loadedLength === next.loadedLength &&
       prev.atLoadedStart === next.atLoadedStart &&
       prev.atLoadedEnd === next.atLoadedEnd
-        ? prev
-        : next,
-    );
+    ) {
+      return;
+    }
+    publishedRef.current = next;
+    // Snapshot the inputs this slice was computed from before the commit:
+    // the layout effect needs to tell a self-only commit from one an
+    // external input change coalesced into.
+    selfPublishInputRef.current = inputSignatureOf(inputRef.current);
+    selfPublishRef.current = true;
+    setState(next);
   };
 
   // New keys, a visibility change, or a focus change reconcile in the commit
   // that carries them: a replaced interval's first slice and a search jump's
-  // target land with the rows, while travelling steps stay frame-bounded.
+  // target land with the rows. A commit this hook published itself normally
+  // does not: its successor step is owed to the next frame (`arm`), never to
+  // a nested layout update, so travelling and settling chains stay
+  // frame-bounded however many steps they need. The one exception is an
+  // external input change coalesced into the self-publish commit itself
+  // (the signature snapshotted at publish no longer names the committing
+  // input): that reconciles synchronously once here, in the same commit,
+  // so no frame paints indices computed for the previous input. Consuming
+  // the flag (and signature) before that reconcile bounds it to this one
+  // nested level: any publish it makes re-arms the flag for its own commit,
+  // whose unchanged signature defers to the armed frame instead of
+  // cascading. A settled publish (`pending` false) arms nothing: travelling
+  // or focus-owed steps still arm, and measurement/scroll arrivals arm
+  // through their own observers.
   useLayoutEffect(() => {
+    if (selfPublishRef.current) {
+      const publishedFor = selfPublishInputRef.current;
+      selfPublishRef.current = false;
+      selfPublishInputRef.current = null;
+      if (!sameInputSignature(publishedFor, input)) {
+        reconcileRef.current();
+        return;
+      }
+      if (publishedRef.current.pending && input.visible) arm();
+      return;
+    }
     reconcileRef.current();
   });
   useLayoutEffect(() => {
@@ -583,6 +672,36 @@ export function useSubagentRowWindow(input: {
   }, [arm]);
 
   return { windowState: state, registerRow, growTowardTop, growTowardBottom };
+}
+
+function inputSignatureOf(input: InputSignature): InputSignature {
+  return {
+    keys: input.keys,
+    promptKeys: input.promptKeys,
+    scrollRef: input.scrollRef,
+    topReserveRef: input.topReserveRef,
+    visible: input.visible,
+    focusIndex: input.focusIndex,
+    focusRequestId: input.focusRequestId,
+    focusPending: input.focusPending,
+  };
+}
+
+function sameInputSignature(
+  a: InputSignature | null,
+  b: InputSignature,
+): boolean {
+  return (
+    a !== null &&
+    a.keys === b.keys &&
+    a.promptKeys === b.promptKeys &&
+    a.scrollRef === b.scrollRef &&
+    a.topReserveRef === b.topReserveRef &&
+    a.visible === b.visible &&
+    a.focusIndex === b.focusIndex &&
+    a.focusRequestId === b.focusRequestId &&
+    a.focusPending === b.focusPending
+  );
 }
 
 function startRowOf(

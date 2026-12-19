@@ -44,11 +44,12 @@ test("a Task card opens a real subagent tab in the work panel", () => {
     transcriptSource,
     /activeWorkPanelTabId === `subagent:\$\{panelSelectionId\}`/,
   );
-  // Nothing to read until the call reports its delegation, so an empty card
+  // Nothing to read until the call reports its delegation or child rows (a
+  // handle-less legacy run counts via its reduced rows), so an empty card
   // stays disabled rather than opening a tab with no transcript behind it.
   assert.match(
     transcriptSource,
-    /const canOpen =\s*localToolsAllowed &&\s*\(Boolean\(delegationId\) \|\| \(delegate\?\.items\.length \?\? 0\) > 0\);/,
+    /const canOpen =\s*localToolsAllowed &&\s*\(Boolean\(delegationId\) \|\| \(delegate\?\.items\.length \?\? 0\) > 0 \|\| delegate\?\.hasChildRows === true\);/,
   );
   assert.match(transcriptSource, /disabled=\{!canOpen\}/);
   assert.match(storeSource, /openSubagentTab: \(delegationId, title\) => \{/);

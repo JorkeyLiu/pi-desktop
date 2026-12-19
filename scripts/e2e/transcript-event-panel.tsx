@@ -155,7 +155,7 @@ function scopedDetail(): SessionDetail {
     updatedAt: AT,
     historyScope: { kind: "delegation", id: SEL_DELEGATION },
     messages: Array.from({ length: PAGE_ROWS }, (_, i) =>
-      msg(`child-sel-${i}`, "assistant", `Selected row ${i}: ` + "synthetic chain content. ".repeat(2), {
+      msg(`child-sel-${i}`, "assistant", `Selected row ${i}: ` + "synthetic chain content. ".repeat(i % 25 === 0 ? 30 : i % 7 === 0 ? 6 : 2), {
         parentToolCallId: SEL_CALL,
         agentName: "explorer",
       }),
@@ -297,6 +297,70 @@ async function ensureTailReadable() {
     bottomWithin: tr.bottom <= sr.bottom + 1,
   };
 }
+/**
+ * Reader wheeling up through the loaded panel in steps (the native scroll a
+ * wheel produces, dispatched as wheel+scroll pairs). Regression drive: the
+ * row-window reconcile used to re-enter itself synchronously from its own
+ * layout-effect publish, so one scroll step could nest commits until React
+ * stopped the cascade (#185) on a long page. The slice must travel upward
+ * across frames, stay bounded, and settle without a render error.
+ */
+async function driveWheelUpThroughPanel() {
+  const startOf = () => Number(listEl()?.getAttribute("data-window-start") ?? NaN);
+  const startBefore = startOf();
+  let maxMounted = mountedRows();
+  for (let step = 0; step < 48; step += 1) {
+    const s = scrollerEl();
+    if (!s) break;
+    s.scrollTop = Math.max(0, s.scrollTop - s.clientHeight * 0.9);
+    s.dispatchEvent(new WheelEvent("wheel", { deltaY: -240, bubbles: true, cancelable: true }));
+    s.dispatchEvent(new Event("scroll", { bubbles: true }));
+    await settle(2);
+    maxMounted = Math.max(maxMounted, mountedRows());
+    if (errors.length > 0 || s.scrollTop <= 0) break;
+  }
+  await settle(8);
+  maxMounted = Math.max(maxMounted, mountedRows());
+  const upwardStart = startOf();
+  // Restore the reader to the tail through the same scroll path, so later
+  // phases start from the live tail they assume. Frame-paced steps may need
+  // more than a couple of frames to land the bottom slice whole.
+  const restoreStart = performance.now();
+  while (!tailRow() && performance.now() - restoreStart < 5_000) {
+    const s = scrollerEl();
+    if (!s) break;
+    s.scrollTop = s.scrollHeight;
+    s.dispatchEvent(new Event("scroll", { bubbles: true }));
+    await settle(3);
+    maxMounted = Math.max(maxMounted, mountedRows());
+  }
+  await settle(4);
+  maxMounted = Math.max(maxMounted, mountedRows());
+  // Settled means `ready`, not merely quiescent for a few frames: wait
+  // (bounded) for the slice to finish travelling, then prove it is idle by
+  // sampling panel mutations over a further fixed frame window. Any
+  // successor step still owed after settling would mutate the panel here.
+  const hydrationStateOf = () => listEl()?.getAttribute("data-hydration-state") ?? null;
+  const readyDeadline = performance.now() + 5_000;
+  while (hydrationStateOf() !== "ready" && performance.now() < readyDeadline && errors.length === 0) {
+    await settle(1);
+    maxMounted = Math.max(maxMounted, mountedRows());
+  }
+  const hydrationStateAtSettle = hydrationStateOf();
+  const mutationsAtSettle = panelMutations;
+  await settle(8);
+  maxMounted = Math.max(maxMounted, mountedRows());
+  const hydrationState = hydrationStateOf();
+  const settleMutationsDelta = panelMutations - mutationsAtSettle;
+  if (hydrationStateAtSettle !== "ready" || hydrationState !== "ready") {
+    failures.push(`wheel-up drive did not settle ready (${hydrationStateAtSettle} -> ${hydrationState})`);
+  }
+  if (settleMutationsDelta !== 0) {
+    failures.push(`wheel-up drive panel mutated ${settleMutationsDelta} times after settling over 8 frames`);
+  }
+  return { startBefore, startAfter: upwardStart, restoredStart: startOf(), restored: !!tailRow(), maxMounted, scrollTopEnd: scrollerEl()?.scrollTop ?? null, errors: errors.length, hydrationState, settleMutationsDelta };
+}
+
 function panelGeometry() {
   const s = scrollerEl();
   return {
@@ -806,6 +870,14 @@ async function runStream(spec: (typeof STREAMS)[number]) {
     tailTextOk = tailRow()?.textContent.includes(expectToken) ?? false;
     if (!tailTextOk) failures.push(`${spec.label}: panel tail row missing ${expectToken}`);
   }
+  let wheelDrive: unknown = null;
+  if (spec.label === "open-own-steady") {
+    wheelDrive = await driveWheelUpThroughPanel();
+    const wd = wheelDrive as { startBefore: number; startAfter: number; restored: boolean; maxMounted: number };
+    if (!wd.restored) failures.push(`${spec.label}: wheel-up drive did not restore the live tail`);
+    if (!(wd.startAfter < wd.startBefore)) failures.push(`${spec.label}: wheel-up drive did not travel the window upward (${wd.startBefore} -> ${wd.startAfter})`);
+    if (wd.maxMounted > 200) failures.push(`${spec.label}: wheel-up drive mounted ${wd.maxMounted} rows, over the 200 cap`);
+  }
   return {
     label: spec.label,
     kind: spec.id === "sel-live" ? "own" : "sibling",
@@ -817,6 +889,7 @@ async function runStream(spec: (typeof STREAMS)[number]) {
     tailTextOk,
     tailReadable: spec.open ? await ensureTailReadable() : null,
     geometry: panelGeometry(),
+    wheelDrive,
     loadedRowsAttr: loadedAttr(),
     mountedRowsInProbe: mountedRows(),
     failures: failures.slice(failuresBefore),
