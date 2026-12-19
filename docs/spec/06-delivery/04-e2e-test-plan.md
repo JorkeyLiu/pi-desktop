@@ -2467,6 +2467,18 @@ validation still needed.
   `ps` CPU/RSS for only the harness-spawned Electron main and real host
   PIDs on macOS/Linux. Without the flag, behavior and artifacts are
   unchanged.
+  Opt-in large-payload baseline (same script, default off): with
+  `PI_SCOPED_LARGE_PAYLOAD=1` the harness seeds only the controlled
+  fixture from `scripts/e2e/large-payload-fixture.mjs` (100 top-level
+  rows spanning 1327 `Task` children, an 80 KiB tool payload every
+  eighth child), skips the seed full read so the first sidebar open
+  measures the cold layout, and finishes after the cold main page, the
+  `Task` panel's first page, and a warm-layout re-read in a fresh host
+  process. It implies the performance profile above; only the main
+  page's NDJSON bytes/RTT are recorded, timings are observational (no
+  latency threshold), and the returned-row counts are asserted against
+  the legacy full-span baseline (1427 rows) only. One command:
+  `PI_SCOPED_LARGE_PAYLOAD=1 PI_SCOPED_ARTIFACT_DIR=<dir> node scripts/e2e-scoped-history-real-host.mjs`.
 
 #### E2E-207g: A delegate tab pages one continuous window, ceiling-free
 

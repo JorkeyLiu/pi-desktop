@@ -56,11 +56,26 @@
  *                           two PIDs this harness spawned (Electron main and
  *                           the real host child) on macOS/Linux. Default off:
  *                           behavior and artifacts are unchanged.
+ *   PI_SCOPED_LARGE_PAYLOAD opt-in (`=1`): seed only the controlled
+ *                           large-payload fixture (see
+ *                           `scripts/e2e/large-payload-fixture.mjs`: 100
+ *                           top-level rows spanning 1327 Task children,
+ *                           an 80 KiB tool payload every eighth child),
+ *                           skip the seed full read so the first sidebar
+ *                           open measures the cold layout, then finish
+ *                           after the main page, the Task panel page, and
+ *                           a warm-layout re-read in a fresh host process.
+ *                           Implies the perf profile (main-page NDJSON
+ *                           bytes/RTT and click-to-visible spans are
+ *                           observational; no latency threshold is
+ *                           asserted). Default off: the 19-phase journey
+ *                           below is unchanged.
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-const PERF_PROFILE = process.env.PI_SCOPED_PERF_PROFILE === "1";
+const LARGE_PAYLOAD = process.env.PI_SCOPED_LARGE_PAYLOAD === "1";
+const PERF_PROFILE = process.env.PI_SCOPED_PERF_PROFILE === "1" || LARGE_PAYLOAD;
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -72,6 +87,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resolveElectronBinary } from "./e2e/boot.mjs";
 import { e2eEnv } from "./e2e/visibility.mjs";
 import { Host } from "./e2e/host.mjs";
+import {
+  LARGE_BASELINE_EXPECTED,
+  LARGE_CHILD_ROWS,
+  LARGE_DELEGATION_ID,
+  LARGE_LAST_CHILD_ID,
+  LARGE_PHYSICAL_ROWS,
+  LARGE_SESSION,
+  LARGE_TAIL_MESSAGE_ID,
+  LARGE_TASK_MESSAGE_ID,
+  LARGE_TOP_LEVEL_ROWS,
+  largePayloadMessages,
+} from "./e2e/large-payload-fixture.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const REAL_HOST =
@@ -1417,6 +1444,198 @@ function assertBriefDomStability(state, label) {
     assert.equal(state.briefDomStability[id], true, `${label} keeps the subagent brief DOM for ${id}`);
   }
 }
+
+/** Renderer errors captured before the large-payload flow stops the desktop. */
+let largeRendererErrors = null;
+
+/**
+ * Large-payload baseline flow (opt-in only): measure the cold first open
+ * of the fixture session, open its Task panel page, then re-read the
+ * same scoped main page in a fresh host process (warm on-disk layout).
+ * Records into `result.phases.largePayload` / `result.evidence.largePayload`
+ * and returns to the shared finalization below; it never writes the
+ * result artifact itself. Timings are observational (no latency assert);
+ * row counts are asserted against the legacy full-span baseline only.
+ */
+async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
+  assert(Number.isFinite(clickedAtMs), "large-payload mode records the sidebar click time");
+  const firstRead = await until(
+    () => readsFor(mainFrom, (event) => event.summary?.historyScope?.kind === "main")[0],
+    "the large-payload opening main-scoped read",
+    120_000,
+  );
+  await until(
+    () => desktop.evaluate(`Boolean(document.querySelector('[data-scroll-owner="transcript"] [data-message-id="${LARGE_TAIL_MESSAGE_ID}"]'))`),
+    "the large-payload tail row becomes visible",
+    120_000,
+  );
+  const clickToVisibleMs = Date.now() - clickedAtMs;
+  // Deterministic legacy-baseline compatibility: the tail page counts
+  // 100 top-level rows and carries every one of the 1327 span children.
+  assert.equal(firstRead.params.historyScope.kind, "main");
+  assert.equal(firstRead.params.messageLimit, MAIN_PAGE_SIZE, "opening read uses the shipped main page policy");
+  assert.equal(firstRead.params.contentLimit, 64 * 1024);
+  assert.equal(firstRead.params.messageBefore, undefined, "the opening read is the transcript tail, not a page-in");
+  assert.equal(firstRead.summary.returnedRows, LARGE_PHYSICAL_ROWS, "legacy baseline: tail page returns 100 top-level rows plus every span child");
+  assert.equal(firstRead.summary.childRows, LARGE_CHILD_ROWS, "legacy baseline: span children are the whole Task block");
+  assert.equal(firstRead.summary.returnedRows - firstRead.summary.childRows, LARGE_TOP_LEVEL_ROWS, "legacy baseline: exactly the fixture's 100 counted top-level rows");
+  assert.equal(firstRead.summary.hasMoreBefore, false, "legacy baseline: the whole transcript fits the tail page");
+  assert.equal(firstRead.summary.hasMoreAfter, false, "the opening page is the transcript tail");
+  const mainIds = await mainRowIds();
+  assert(mainIds.includes(LARGE_TAIL_MESSAGE_ID), "the newest top-level row renders");
+  assert(!mainIds.some((id) => id.startsWith("large-child-")), "no span child renders standalone in main");
+  const sessionGet = perfSessionGet(firstRead);
+  assert(sessionGet, "large-payload mode records main-page NDJSON bytes/RTT at the proxy");
+  const layoutPath = join(dataDir, "sessions", `${LARGE_SESSION}.jsonl.layout`);
+  const coldLayoutPersisted = existsSync(layoutPath);
+  const announceSeedRequestsBeforeFirstRead = hostEvents(mainFrom, "request").filter(
+    (event) => event.method === "session.announceSeed" && event.seq < firstRead.seq,
+  ).length;
+  performanceProfile.largePayloadMain = {
+    clickToVisibleMs,
+    sessionGet,
+    layout: {
+      coldLayoutPersisted,
+      note: "cold = neither the desktop host process nor the on-disk layout cache held this session before the click; the read itself persists the layout",
+    },
+  };
+  perfSampleProcesses("afterLargePayloadDisplay");
+  await desktop.screenshot("01-large-payload-main.png");
+
+  // Task card -> delegation panel page (rows only; bytes/RTT are main-only).
+  const panelFrom = mark();
+  const panelClickedAtMs = Date.now();
+  let taskClicked = false;
+  const clickDeadlineMs = Date.now() + 90_000;
+  let attempt = 0;
+  while (!taskClicked && Date.now() < clickDeadlineMs) {
+    const fraction = [0.55, 0.35, 0.7, 0.15, 0.85, 0][attempt % 6];
+    taskClicked = await desktop.evaluate(
+      `(() => {
+        const button = document.querySelector('[data-message-id="${LARGE_TASK_MESSAGE_ID}"] button.subagent-task-card');
+        if (button) { button.click(); return true; }
+        const s = document.querySelector('[data-scroll-owner="transcript"]');
+        if (s) {
+          s.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -600 }));
+          s.scrollTop = Math.round((s.scrollHeight - s.clientHeight) * ${fraction});
+          s.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+        return false;
+      })()`,
+    );
+    attempt += 1;
+    if (!taskClicked) await delay(400);
+  }
+  assert(taskClicked, "the large Task card mounts and accepts a click after scrolling the main window");
+  await until(
+    () => desktop.evaluate(`Boolean(document.querySelector('.subagent-transcript-tab'))`),
+    "the large delegation tab",
+    60_000,
+  );
+  const firstPanelRead = await until(
+    () => readsFor(panelFrom, (event) => event.summary?.historyScope?.kind === "delegation")[0],
+    "the large panel's first delegation-scoped read",
+    120_000,
+  );
+  assert.equal(firstPanelRead.params.historyScope.id, LARGE_DELEGATION_ID);
+  assert.equal(firstPanelRead.params.messageLimit, SUBAGENT_PAGE, "panel read uses the shipped subagent page policy");
+  assert.equal(firstPanelRead.params.contentLimit, 64 * 1024);
+  assert.equal(firstPanelRead.summary.historyScope.id, LARGE_DELEGATION_ID, "canonical delegation identity echoes");
+  assert.deepEqual(firstPanelRead.summary.historyContextIds, [LARGE_TASK_MESSAGE_ID], "the single Task brief answers as context");
+  assert.equal(firstPanelRead.summary.returnedRows, SUBAGENT_PAGE, "the panel tail page is bounded by the subagent page policy");
+  assert.equal(firstPanelRead.summary.childRows, firstPanelRead.summary.returnedRows, "the panel page carries only child rows");
+  assert.equal(firstPanelRead.summary.hasMoreBefore, true, "older children remain beyond the first panel page");
+  assert.equal(firstPanelRead.summary.hasMoreAfter, false, "the panel page is the chain tail");
+  await until(
+    async () => {
+      const tab = await tabState();
+      return tab.hydrationState === "ready" && tab.messageIds.includes(LARGE_LAST_CHILD_ID);
+    },
+    "the large panel's settled tail slice",
+    60_000,
+  );
+  const panelTab = await tabState();
+  assert.equal(panelTab.activeTabId, `subagent:${LARGE_DELEGATION_ID}`);
+  assert.equal(panelTab.empty, false);
+  assert.equal(panelTab.failed, false);
+  const clickToPanelVisibleMs = Date.now() - panelClickedAtMs;
+  await desktop.screenshot("02-large-payload-panel.png");
+
+  largeRendererErrors = {
+    consoleErrors: desktop.consoleErrors.slice(),
+    exceptions: desktop.exceptions.slice(),
+  };
+  result.evidence.consoleErrorsLargePayload = largeRendererErrors;
+  await stopDesktop();
+
+  // Warm-layout re-read: a fresh host process has an empty in-process
+  // layout cache, so it loads the on-disk layout the cold read persisted.
+  const warmHost = new Host(REAL_HOST, dataDir);
+  let warmMessages = [];
+  let warmRoundTripMs = null;
+  try {
+    const warmStartedAtMs = Date.now();
+    await warmHost.start();
+    const warm = await warmHost.call("session.get", {
+      id: LARGE_SESSION,
+      messageLimit: MAIN_PAGE_SIZE,
+      contentLimit: 64 * 1024,
+      historyScope: { kind: "main" },
+    }, 120_000);
+    warmRoundTripMs = Date.now() - warmStartedAtMs;
+    warmMessages = warm.session?.messages ?? [];
+  } finally {
+    await warmHost.stop().catch(() => undefined);
+  }
+  assert.equal(warmMessages.length, LARGE_PHYSICAL_ROWS, "warm-layout re-read returns the same legacy-baseline page");
+  assert.equal(warmMessages.filter((row) => row.parentToolCallId).length, LARGE_CHILD_ROWS, "warm-layout re-read carries the whole Task block");
+  const warmLayoutReread = {
+    roundTripMsIncludingHostStart: warmRoundTripMs,
+    returnedRows: warmMessages.length,
+    childRows: warmMessages.filter((row) => row.parentToolCallId).length,
+    note: "same scoped page in a fresh host process: its in-process layout cache is empty, so it loads the on-disk layout the cold read persisted - a warm-layout (disk-hit) sample, not a second cold scan",
+  };
+
+  result.phases.largePayload = {
+    read: compactEvent(firstRead),
+    domRows: mainIds.length,
+    taskRowObservedInMainDom: mainIds.includes(LARGE_TASK_MESSAGE_ID),
+    coldLayoutPersisted,
+    announceSeedRequestsBeforeFirstRead,
+    panelRead: compactEvent(firstPanelRead),
+    panelTab: {
+      activeTabId: panelTab.activeTabId,
+      messageIds: panelTab.messageIds,
+      hydrationLoaded: panelTab.hydrationLoaded,
+      hydrationMounted: panelTab.hydrationMounted,
+      empty: panelTab.empty,
+      failed: panelTab.failed,
+    },
+    warmLayoutReread,
+  };
+  result.evidence.largePayload = {
+    ...LARGE_BASELINE_EXPECTED,
+    mainPageSize: MAIN_PAGE_SIZE,
+    subagentPageSize: SUBAGENT_PAGE,
+    observed: {
+      returnedRows: firstRead.summary.returnedRows,
+      childRows: firstRead.summary.childRows,
+      topLevelRows: firstRead.summary.returnedRows - firstRead.summary.childRows,
+    },
+    transcriptBytes: result.evidence.transcriptBefore.bytes,
+    seedFullReadSkipped: true,
+    coldLayoutPersisted,
+    clickToVisibleMs,
+    sessionGet,
+    panel: {
+      clickToPanelVisibleMs,
+      returnedRows: firstPanelRead.summary.returnedRows,
+      childRows: firstPanelRead.summary.childRows,
+      note: "panel bytes/RTT are intentionally not recorded; main-page bytes/RTT only",
+    },
+    warmLayoutReread,
+  };
+}
 try {
   // ------------------------------------------------------------------ seed
   host = new Host(REAL_HOST, dataDir);
@@ -1428,33 +1647,48 @@ try {
     defaultPermissionMode: "auto",
     autoGenerateTitle: false,
   });
-  const importA = await host.call("session.import", {
-    session: summary(SESSION_A, SESSION_A_TITLE, 0),
-    messages: fixtureMessages(),
-  });
-  assert.equal(importA.imported, true, "delegate-heavy fixture imported");
-  const importB = await host.call("session.import", {
-    session: summary(SESSION_B, SESSION_B_TITLE, 10),
-    messages: [
-      message("b-user", "user", "An ordinary question."),
-      message("b-assistant", "assistant", "An ordinary answer."),
-      message("b-user-2", "user", "Another ordinary question."),
-    ],
-  });
-  assert.equal(importB.imported, true, "ordinary fixture imported");
-  const fullBefore = await host.call("session.get", { id: SESSION_A });
-  assert.equal(fullBefore.session.messageCount, TOP_LEVEL_TOTAL + CHAIN_CHILD_TOTAL);
-  result.evidence.seeded = {
-    physicalMessageCount: fullBefore.session.messageCount,
-    physicalRows: fullBefore.session.messages.length,
-    topLevelRows: fullBefore.session.messages.filter((row) => !row.parentToolCallId).length,
-    childRows: fullBefore.session.messages.filter((row) => row.parentToolCallId).length,
-    chainChildRows: CHAIN_CHILD_TOTAL,
-    topLevelBudgetRows: TOP_LEVEL_TOTAL,
-    ordinaryRows: ORDINARY_ROWS,
-  };
-  const transcriptPath = join(dataDir, "sessions", `${SESSION_A}.jsonl`);
+  const seedSessionId = LARGE_PAYLOAD ? LARGE_SESSION : SESSION_A;
+  const importA = await host.call("session.import", LARGE_PAYLOAD
+    ? { session: summary(LARGE_SESSION, "Large payload fixture", 0), messages: largePayloadMessages() }
+    : { session: summary(SESSION_A, SESSION_A_TITLE, 0), messages: fixtureMessages() }, 120_000);
+  assert.equal(importA.imported, true, LARGE_PAYLOAD ? "large-payload fixture imported" : "delegate-heavy fixture imported");
+  if (!LARGE_PAYLOAD) {
+    const importB = await host.call("session.import", {
+      session: summary(SESSION_B, SESSION_B_TITLE, 10),
+      messages: [
+        message("b-user", "user", "An ordinary question."),
+        message("b-assistant", "assistant", "An ordinary answer."),
+        message("b-user-2", "user", "Another ordinary question."),
+      ],
+    });
+    assert.equal(importB.imported, true, "ordinary fixture imported");
+  }
+  // The large-payload branch must not pay a full session.get here: the
+  // first read of the ~22 MiB transcript persists the on-disk layout, so
+  // reading at seed time would warm the very open being measured.
+  const fullBefore = LARGE_PAYLOAD ? null : await host.call("session.get", { id: SESSION_A });
+  if (!LARGE_PAYLOAD) assert.equal(fullBefore.session.messageCount, TOP_LEVEL_TOTAL + CHAIN_CHILD_TOTAL);
+  result.evidence.seeded = LARGE_PAYLOAD
+    ? {
+        physicalMessageCount: LARGE_PHYSICAL_ROWS,
+        topLevelRows: LARGE_TOP_LEVEL_ROWS,
+        childRows: LARGE_CHILD_ROWS,
+        seedFullReadSkipped: true,
+      }
+    : {
+        physicalMessageCount: fullBefore.session.messageCount,
+        physicalRows: fullBefore.session.messages.length,
+        topLevelRows: fullBefore.session.messages.filter((row) => !row.parentToolCallId).length,
+        childRows: fullBefore.session.messages.filter((row) => row.parentToolCallId).length,
+        chainChildRows: CHAIN_CHILD_TOTAL,
+        topLevelBudgetRows: TOP_LEVEL_TOTAL,
+        ordinaryRows: ORDINARY_ROWS,
+      };
+  const transcriptPath = join(dataDir, "sessions", `${seedSessionId}.jsonl`);
   assert(existsSync(transcriptPath), "seeded transcript file found");
+  if (LARGE_PAYLOAD) {
+    assert(!existsSync(`${transcriptPath}.layout`), "no persisted layout before the measured large-payload open");
+  }
   const sidecarPath = join(dataDir, "sessions", `${SESSION_A}.snapshots.jsonl`);
   const transcriptBefore = readFileSync(transcriptPath);
   result.evidence.transcriptBefore = {
@@ -1465,12 +1699,12 @@ try {
   await host.stop();
   host = null;
 
-  const fullBeforeMessages = fullBefore.session.messages;
+  const fullBeforeMessages = fullBefore?.session.messages ?? [];
 
   // ---------------------------------------------------------- first desktop
   await launchDesktop();
   result.evidence.consoleErrorsFirstBoot = desktop.consoleErrors.slice();
-  const aRow = `[data-sidebar-session-row="${SESSION_A}"]`;
+  const aRow = `[data-sidebar-session-row="${LARGE_PAYLOAD ? LARGE_SESSION : SESSION_A}"]`;
   await until(
     () => desktop.evaluate(`Boolean(document.querySelector(${JSON.stringify(aRow)}))`),
     "delegate-heavy sidebar row",
@@ -1483,6 +1717,14 @@ try {
   await desktop.evaluate(
     `document.querySelector(${JSON.stringify(aRow)}).click()`,
   );
+  if (LARGE_PAYLOAD) {
+    await runLargePayloadOpen({ mainFrom, clickedAtMs: perfMainClickedAtMs });
+  }
+  // Default 19-phase journey. Skipped in large-payload mode, which falls
+  // through to the shared evidence/finalization after this block. The
+  // block keeps its historical indentation to keep this diff reviewable.
+  let finalHydrationBatches = null;
+  if (!LARGE_PAYLOAD) {
   await until(
     () =>
       desktop.evaluate(
@@ -3227,19 +3469,24 @@ try {
   await desktop.screenshot("05-restart-settled-card.png");
   await desktop.screenshot("06-restart-settled-panel.png");
 
+  } // end default 19-phase journey
+
   // -------------------------------------------------------------- evidence
-  // Each renderer lifecycle is judged on its own samples. The first
-  // renderer's cached samples already passed the large-page
-  // bounded-first-run assertion before it stopped; the restarted renderer
-  // re-reads only one tail page, so it is asserted for a ready bounded
-  // page. No commit in either lifecycle may mount more than one batch.
-  assert(firstRendererHydration, "the first renderer's hydration samples were retained before restart");
-  const restartHydrationBatches = await assertHydrationBatches("the restarted renderer", { largePage: false });
-  const finalHydrationBatches = {
-    firstRenderer: firstRendererHydration.batches,
-    restartedRenderer: restartHydrationBatches,
-  };
-  result.phases.hydrationBatchesFinal = finalHydrationBatches;
+  // Shared finalization for both modes. The hydration-batch judgment is
+  // default-journey-only: each renderer lifecycle is judged on its own
+  // samples (the first renderer's cached samples already passed the
+  // large-page bounded-first-run assertion before it stopped; the
+  // restarted renderer re-reads only one tail page, so it is asserted
+  // for a ready bounded page).
+  if (!LARGE_PAYLOAD) {
+    assert(firstRendererHydration, "the first renderer's hydration samples were retained before restart");
+    const restartHydrationBatches = await assertHydrationBatches("the restarted renderer", { largePage: false });
+    finalHydrationBatches = {
+      firstRenderer: firstRendererHydration.batches,
+      restartedRenderer: restartHydrationBatches,
+    };
+    result.phases.hydrationBatchesFinal = finalHydrationBatches;
+  }
   const provenanceAtFinish = captureProvenance();
   result.testedSource = {
     ...provenanceAtFinish,
@@ -3261,22 +3508,28 @@ try {
       childRows: event.summary?.childRows ?? null,
       hasMoreBefore: event.summary?.hasMoreBefore ?? null,
     }));
+  const rendererErrors = LARGE_PAYLOAD
+    ? largeRendererErrors
+    : { consoleErrors: desktop.consoleErrors, exceptions: desktop.exceptions };
+  assert(rendererErrors, "renderer errors were captured before finalization");
   assert.equal(
-    desktop.consoleErrors.length + desktop.exceptions.length,
+    rendererErrors.consoleErrors.length + rendererErrors.exceptions.length,
     0,
-    `console errors/exceptions in the restarted renderer: ${JSON.stringify([
-      ...desktop.consoleErrors,
-      ...desktop.exceptions,
+    `console errors/exceptions in the ${LARGE_PAYLOAD ? "large-payload" : "restarted"} renderer: ${JSON.stringify([
+      ...rendererErrors.consoleErrors,
+      ...rendererErrors.exceptions,
     ])}`,
   );
-  assert.equal(
-    consoleErrorsBeforeSettlement.length + exceptionsBeforeSettlement.length,
-    0,
-    `console errors/exceptions before settlement: ${JSON.stringify([
-      ...consoleErrorsBeforeSettlement,
-      ...exceptionsBeforeSettlement,
-    ])}`,
-  );
+  if (!LARGE_PAYLOAD) {
+    assert.equal(
+      result.evidence.consoleErrorsBeforeSettlement.length + result.evidence.exceptionsBeforeSettlement.length,
+      0,
+      `console errors/exceptions before settlement: ${JSON.stringify([
+        ...result.evidence.consoleErrorsBeforeSettlement,
+        ...result.evidence.exceptionsBeforeSettlement,
+      ])}`,
+    );
+  }
   const logCopy = join(artifactDir, "host-rpc.jsonl");
   writeFileSync(logCopy, readFileSync(proxy.logPath));
   writeFileSync(join(artifactDir, "scoped-history-real-host.json"), JSON.stringify(result, null, 2));
@@ -3300,9 +3553,11 @@ try {
           rendererEntry: result.testedSource.rendererEntry,
           mainReads: result.allReads.filter((read) => read.historyScope?.kind === "main").length,
           delegationReads: result.allReads.filter((read) => read.historyScope?.kind === "delegation").length,
-          sidecar: result.phases.settlement.sidecar,
-          transcriptPrefixEqual: true,
-          hydrationBatches: result.phases.hydrationBatchesFinal,
+          mode: LARGE_PAYLOAD ? "large-payload" : "default",
+          sidecar: result.phases.settlement?.sidecar ?? null,
+          transcriptPrefixEqual: LARGE_PAYLOAD ? null : true,
+          hydrationBatches: finalHydrationBatches,
+          largePayload: result.evidence.largePayload ?? null,
         },
         artifacts: artifactDir,
       }),
