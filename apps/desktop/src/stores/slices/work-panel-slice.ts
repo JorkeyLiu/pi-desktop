@@ -322,11 +322,17 @@ export function createWorkPanelSlice({
   openWorkPanelTabForSession: (sessionId, tab) => {
     if (!sessionId) return;
     if (isRemoteSession(get().sessions.find((session) => session.id === sessionId)) || sessionId.startsWith("remote:")) return;
-    // The landed subagent tab's identity and resource, captured during the
+    // The pending eager read for the landed subagent tab, captured during the
     // set below so the history read can start in this same action (see after
-    // the set).
-    let landedSubagentTabId: string | null = null;
-    let landedSubagentTabKey: string | null = null;
+    // the set). The holder keeps the assignment inside the updater visible to
+    // the outer control flow.
+    const pendingRead: {
+      value: {
+        tabId: string;
+        tabKey: string;
+        context: WorkPanelContext;
+      } | null;
+    } = { value: null };
     set((state) => {
       const affectsVisibleSession =
         state.activeSessionId === sessionId &&
@@ -352,17 +358,37 @@ export function createWorkPanelSlice({
       const next = existing
         ? focusWorkPanelTabState(strip, existing.id, tab)
         : openWorkPanelTabState(strip, tab);
-      if (affectsVisibleSession && tab.kind === "subagent") {
-        const landed = next.tabs.find((candidate) => candidate.id === next.activeTabId);
-        landedSubagentTabId = landed?.kind === "subagent" ? landed.id : null;
-        landedSubagentTabKey = landed?.kind === "subagent" ? landed.resource ?? null : null;
-      }
       const fileRequest = nextFileRequest(tab) ?? context.fileRequest;
       const nextContext: WorkPanelContext = {
         tabs: next.tabs,
         activeTabId: next.activeTabId,
         fileRequest,
       };
+      if (affectsVisibleSession && tab.kind === "subagent") {
+        const landed = next.tabs.find((candidate) => candidate.id === next.activeTabId);
+        const landedTabId = landed?.kind === "subagent" ? landed.id : null;
+        const landedTabKey = landed?.kind === "subagent" ? landed.resource ?? null : null;
+        // Only a transition that mounts the landed tab's surface gets the
+        // eager read: a new tab, a switch onto the tab, or opening the closed
+        // panel. Focusing the tab that is already on screen — a chain alias
+        // or a repeated open — leaves the mounted surface untouched, so the
+        // tab's own effect remains its only reader.
+        const needsMount =
+          landedTabId !== null &&
+          landedTabKey !== null &&
+          !(
+            state.workPanelOpen &&
+            existing?.id === landedTabId &&
+            context.activeTabId === landedTabId
+          );
+        if (needsMount) {
+          pendingRead.value = {
+            tabId: landedTabId,
+            tabKey: landedTabKey,
+            context: nextContext,
+          };
+        }
+      }
       return {
         workPanelContexts: {
           ...state.workPanelContexts,
@@ -383,22 +409,30 @@ export function createWorkPanelSlice({
     // mount, chunk load, and the main pane's relayout at its new width all
     // sit between the click and that effect, and the read can fly underneath
     // them. This is the same `ensureSubagentHistory` the tab effect calls,
-    // keyed by the landed tab's own resource, so the effect joins this read
-    // in flight (or finds its finished entry) instead of issuing a second.
-    // A tab opened for a session that is not on screen keeps the mount-time
-    // read: its surface is not being shown yet. The kick is deferred one
-    // macrotask so a caller that focuses a search hit in the wake of opening
-    // (transcript navigation performs its physical read first, then ensures
-    // the focused range) starts its focused read first and this plain read
-    // joins it, never the other way around. The landed-tab recheck keeps a
-    // superseded open from reading a chain nobody is looking at.
-    if (landedSubagentTabKey && landedSubagentTabId) {
-      const tabKey = landedSubagentTabKey;
-      const tabId = landedSubagentTabId;
+    // keyed by the tab's own resource, so the effect joins this read in
+    // flight (or finds its finished entry) instead of issuing a second.
+    // Only a transition that mounts the surface asks for it: focusing a tab
+    // already on screen spends nothing. A tab opened for a session that is not
+    // on screen keeps the mount-time read: its surface is not being shown
+    // yet. The kick is deferred one macrotask so a caller that focuses a
+    // search hit in the wake of opening (transcript navigation performs its
+    // physical read first, then ensures the focused range) starts its focused
+    // read first and this plain read joins it, never the other way around.
+    // The deferred recheck drops the kick if the panel closed, the session
+    // switched or selection became pending, or the tab's retained context was
+    // replaced by any later open, close, or tab switch before this task ran.
+    const kick = pendingRead.value;
+    if (kick) {
+      const { tabId, tabKey, context } = kick;
       setTimeout(() => {
         const state = get();
+        if (!state.workPanelOpen) return;
         if (state.activeSessionId !== sessionId) return;
-        if (state.workPanelContexts[sessionId]?.activeTabId !== tabId) return;
+        if (isSessionSelectionPending(sessionId)) return;
+        if (state.workPanelContexts[sessionId] !== context) return;
+        if (context.activeTabId !== tabId) return;
+        const landed = context.tabs.find((tab) => tab.id === tabId);
+        if (landed?.kind !== "subagent" || landed.resource !== tabKey) return;
         void state.ensureSubagentHistory({ sessionId, tabKey });
       }, 0);
     }
