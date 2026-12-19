@@ -66,6 +66,7 @@ import {
   assistantContent,
   assistantReplayFields,
   nowIso,
+  rawProviderOutputTokens,
   usageFromPi,
 } from "./agent-messages.js";
 import {
@@ -426,7 +427,7 @@ export class SubagentRun {
   private fallbackReportText = "";
   private fallbackReportTruncated = false;
   private streamStartedAt?: number;
-  /** One monotonic generation-throughput sampler for the whole run: settled-only, approximate streamed output over each complete request's first-to-last content span. Parent and child share this collector, so both sessions measure the identical figure. */
+  /** One generation-throughput sampler for the whole run: settled-only, exact provider output (reasoning included) over each complete request's full invocation-to-completion span. Parent and child share this collector, so both sessions measure the identical figure. */
   private readonly throughputSampler = new GenerationThroughputSampler();
   private turns = 0;
   private toolCalls = 0;
@@ -1875,7 +1876,6 @@ export class SubagentRun {
           ? this.currentAssistant
           : undefined;
         this.streamStartedAt = Date.now();
-        this.throughputSampler.resetAttempt();
         this.toolArgsPreparation.reset();
         // A retry keeps the same row but starts a new provider attempt: the
         // previous attempt's thinking generation ends here.
@@ -1908,7 +1908,6 @@ export class SubagentRun {
       case "message_update": {
         if (!this.currentAssistant || event.message.role !== "assistant") break;
         const typed = event.assistantMessageEvent;
-        this.throughputSampler.noteEvent(typed);
         this.trackStreamedToolCalls(typed);
         const content = assistantContent((event.message as AssistantMessage).content);
         const previousText = this.currentAssistant.content;
@@ -2063,12 +2062,15 @@ export class SubagentRun {
           this.emit({ type: "message_update", message: this.currentAssistant });
           break;
         }
-        // Settle-only throughput: a completed request commits one sample
-        // estimated from the content this client actually received. Final
-        // usage never feeds it. Failed, aborted, and retried attempts never
+        // Settle-only throughput: a completed request commits one sample from
+        // the provider's full output (reasoning included, never added twice)
+        // over the same message's monotonic request span. The count is the
+        // RAW provider report, not the display-normalized `messageUsage`
+        // above: rounding/clamping must never fabricate a sample from a
+        // malformed count. Failed, aborted, and retried attempts never
         // contribute.
         if (!failed && !aborted) {
-          this.throughputSampler.commitSample();
+          this.throughputSampler.commitSample(rawProviderOutputTokens(message.usage), message.durationMs);
         }
         // The run settles here with or without a thinking_end frame:
         // still-open thinking completes at this terminal boundary.

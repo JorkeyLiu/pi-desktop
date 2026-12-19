@@ -1,9 +1,16 @@
 import { addThroughputTotals } from "@pi-desktop/shared";
-import type { GenerationThroughputTotals, UiMessage } from "@pi-desktop/shared";
+import type { GenerationThroughputTotals, MessageUsage, UiMessage } from "@pi-desktop/shared";
 import { sumOwnSessionThroughput } from "./generation-throughput";
+import {
+  foldUsageRows,
+  mergeSessionUsageSelections,
+  selectSessionUsage,
+  type SessionUsageSelection,
+} from "./session-usage";
 
 export type SessionTimingMessage = Pick<
   UiMessage,
+  | "id"
   | "role"
   | "responseDurationMs"
   | "providerWaitMs"
@@ -15,6 +22,7 @@ export type SessionTimingMessage = Pick<
   | "nestedParentToolCallId"
   | "status"
   | "throughput"
+  | "usage"
   | "createdAt"
 >;
 
@@ -48,6 +56,15 @@ export type SessionTimingTotals = {
    * Absent when no row carries a usable figure — never an invented zero.
    */
   throughput?: GenerationThroughputTotals;
+  /**
+   * The session's own cumulative provider usage over these rows: every own
+   * request folded through the shared operation-deduping aggregation, child
+   * rows excluded. Combining page totals re-unions operations, so a page
+   * replayed across history and the live window counts once.
+   */
+  usage?: MessageUsage;
+  /** Chronological session/turn selection for these rows, seam-aware. */
+  usageSelection?: SessionUsageSelection;
 };
 
 export type SessionTimingBreakdown = {
@@ -100,10 +117,20 @@ function emptySessionTimingTotals(): SessionTimingTotals {
   };
 }
 
+function selectionOf(totals: SessionTimingTotals): SessionUsageSelection | undefined {
+  if (totals.usageSelection) return totals.usageSelection;
+  if (!totals.usage) return undefined;
+  return { sessionUsage: totals.usage, startsWithBoundary: true };
+}
+
 export function combineSessionTimingTotals(
   left: SessionTimingTotals,
   right: SessionTimingTotals,
 ): SessionTimingTotals {
+  // Chronological (earlier, later): usage selections merge seam-aware, so a
+  // turn spanning the page boundary keeps both sides; session figures
+  // re-union by operation identity through the batch builder.
+  const usageSelection = mergeSessionUsageSelections(selectionOf(left), selectionOf(right));
   return {
     providerWaitMs: left.providerWaitMs + right.providerWaitMs,
     hasProviderWait: left.hasProviderWait || right.hasProviderWait,
@@ -115,6 +142,8 @@ export function combineSessionTimingTotals(
     unplacedToolDurationMs:
       left.unplacedToolDurationMs + right.unplacedToolDurationMs,
     throughput: addThroughputTotals(left.throughput, right.throughput),
+    usage: usageSelection.sessionUsage,
+    usageSelection,
   };
 }
 
@@ -187,6 +216,11 @@ export function sumSessionTiming(
   // shared implementation, so the timing totals and the inspector's
   // live-window figure can never disagree on eligibility.
   totals.throughput = sumOwnSessionThroughput(messages);
+  // Cumulative own provider usage, same fold the inspector renders: earlier
+  // pages and the live window combine through operation identity, never a
+  // per-page sum that would double-count a replayed page.
+  totals.usageSelection = selectSessionUsage(messages);
+  totals.usage = totals.usageSelection.sessionUsage;
 
   return totals;
 }
@@ -324,23 +358,30 @@ export async function loadEarlierSessionTiming(
   signal?: AbortSignal,
 ): Promise<SessionTimingTotals> {
   let before = messageBefore;
-  let totals = emptySessionTimingTotals();
+  // Pages arrive newest-first (each cursor walks backwards); collect them
+  // and fold oldest-to-newest so usage turn segments join chronologically
+  // across page seams. Additive timing fields are order-insensitive.
+  const pageTotals: SessionTimingTotals[] = [];
+  const foldPages = (): SessionTimingTotals => {
+    let totals = emptySessionTimingTotals();
+    for (let index = pageTotals.length - 1; index >= 0; index -= 1) {
+      totals = combineSessionTimingTotals(totals, pageTotals[index]);
+    }
+    return totals;
+  };
 
   while (before > 0) {
-    if (signal?.aborted) return totals;
+    if (signal?.aborted) return foldPages();
     const page = await readPage({
       messageBefore: before,
       messageLimit: SESSION_TIMING_PAGE_SIZE,
       contentLimit: SESSION_TIMING_CONTENT_LIMIT,
     });
-    if (signal?.aborted) return totals;
+    if (signal?.aborted) return foldPages();
     if (!page) throw new Error("Session timing history is unavailable");
 
-    totals = combineSessionTimingTotals(
-      totals,
-      sumSessionTiming(page.messages ?? []),
-    );
-    if (page.hasMoreBefore !== true) return totals;
+    pageTotals.push(sumSessionTiming(page.messages ?? []));
+    if (page.hasMoreBefore !== true) return foldPages();
 
     const nextBefore = page.messageStart;
     if (
@@ -354,7 +395,7 @@ export async function loadEarlierSessionTiming(
     before = nextBefore;
   }
 
-  return totals;
+  return foldPages();
 }
 
 export function calculateSessionTiming({

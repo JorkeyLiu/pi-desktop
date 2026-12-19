@@ -243,6 +243,13 @@ test("cache rate measures cached prompt tokens against the full prompt", () => {
   assert.equal(calculateCacheRate(0, 100), 100);
   assert.equal(calculateCacheRate(100, undefined), undefined);
   assert.equal(calculateCacheRate(0, 0), undefined);
+  // SDK input excludes cache reads AND writes, so writes are misses in the
+  // denominator: prompt = input + read + write.
+  assert.equal(calculateCacheRate(100, 300, 100), 60);
+  assert.equal(calculateCacheRate(0, 0, 50), 0);
+  assert.equal(calculateCacheRate(100, 300, undefined), 75);
+  assert.equal(calculateCacheRate(100, 300, -1), undefined);
+  assert.equal(calculateCacheRate(100, 300, Number.NaN), undefined);
 });
 
 test("tool usage exposes argument and result estimates", () => {

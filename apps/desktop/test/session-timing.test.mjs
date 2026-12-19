@@ -248,42 +248,39 @@ test("earlier timing pages include request, response, and tool metadata", async 
   assert.deepEqual(reads.map((read) => read.messageBefore), [2_000, 1_000]);
 });
 
-test("session timing folds own settled throughput and skips nested/failed/legacy rows", () => {
-  const preCorrection = {
+test("session timing folds own settled request throughput and skips nested/failed/legacy rows", () => {
+  const excluded = {
     role: "assistant",
     throughput: { tokens: 1234, durationMs: 5000, samples: 1, basis: "client-estimate" },
   };
   const totals = sumSessionTiming([
-    { role: "assistant", throughput: { tokens: 1000, durationMs: 20000.25, samples: 2, basis: "client-estimate", version: 3 } },
-    { role: "assistant", throughput: { tokens: 500, durationMs: 10000, samples: 1, basis: "client-estimate", version: 3 }, parentToolCallId: "task-1" },
-    { role: "assistant", throughput: { tokens: 700, durationMs: 5000, samples: 1, basis: "client-estimate", version: 3 }, status: "error" },
-    { role: "assistant", throughput: { tokens: 300, durationMs: 0, samples: 1, basis: "client-estimate", version: 3 } },
-    // Older request-based, stream-based, and unmarked totals are retained in
-    // storage but never mixed into a client-estimate rate.
-    { role: "assistant", throughput: { tokens: 8888, durationMs: 1000, samples: 1, basis: "request" } },
+    { role: "assistant", throughput: { tokens: 1000, durationMs: 20000.25, samples: 2, basis: "request" } },
+    { role: "assistant", throughput: { tokens: 500, durationMs: 10000, samples: 1, basis: "request" }, parentToolCallId: "task-1" },
+    { role: "assistant", throughput: { tokens: 700, durationMs: 5000, samples: 1, basis: "request" }, status: "error" },
+    { role: "assistant", throughput: { tokens: 300, durationMs: 0, samples: 1, basis: "request" } },
+    // Only the historical unversioned request totals fold. Every
+    // client-estimate revision, stream, unmarked, and versioned request
+    // total stays readable on its row but never joins the figure.
+    { role: "assistant", throughput: { tokens: 8888, durationMs: 1000, samples: 1, basis: "request", version: 3 } },
     { role: "assistant", throughput: { tokens: 7777, durationMs: 1000, samples: 1, basis: "stream" } },
     { role: "assistant", throughput: { tokens: 9999, durationMs: 1, samples: 1 } },
-    // A client-estimate total from before the measurement revision is
-    // likewise kept on its row but cannot join a corrected rate.
-    preCorrection,
-    // A revision 2 total measured the whole response, so its window may span
-    // blocks that never overlapped: readable on its row, never folded.
+    excluded,
     { role: "assistant", throughput: { tokens: 5555, durationMs: 500, samples: 1, basis: "client-estimate", version: 2 } },
+    { role: "assistant", throughput: { tokens: 4444, durationMs: 500, samples: 1, basis: "client-estimate", version: 3 } },
     { role: "user" },
   ]);
   // Nested child rows and failed rows never join the parent's figure, and
-  // a zero-span report is rejected by the shared validation; the fold is the
-  // one shared implementation, so this matches sumOwnSessionThroughput over
-  // the same rows.
+  // a zero-span report is rejected by the shared validation; the fold is
+  // the one shared implementation, so this matches
+  // sumOwnSessionThroughput over the same rows.
   assert.deepEqual(totals.throughput, {
     tokens: 1000,
     durationMs: 20000.25,
     samples: 2,
-    basis: "client-estimate",
-    version: 3,
+    basis: "request",
   });
-  // The pre-correction row keeps its stored figure; only the fold ignores it.
-  assert.deepEqual(preCorrection.throughput, {
+  // The excluded row keeps its stored figure; only the fold ignores it.
+  assert.deepEqual(excluded.throughput, {
     tokens: 1234,
     durationMs: 5000,
     samples: 1,

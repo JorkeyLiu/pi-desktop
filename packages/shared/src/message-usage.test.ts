@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   addThroughputTotals,
   addUsage,
-  GENERATION_THROUGHPUT_VERSION,
+  parseGenerationThroughputTotals,
   withUsageIdentity,
   type MessageUsage,
 } from "./types.js";
@@ -120,114 +120,107 @@ it("malformed prices and overflowing cost totals remain unknown", () => {
 });
 
 describe("addThroughputTotals", () => {
-  const current = { version: GENERATION_THROUGHPUT_VERSION } as const;
-  it("sums canonical client-estimate totals additively, keeping fractional spans", () => {
+  const requestTotals = (overrides: Record<string, unknown> = {}) => ({
+    tokens: 423,
+    durationMs: 10000.25,
+    samples: 1,
+    basis: "request" as const,
+    ...overrides,
+  });
+  it("sums canonical unversioned request totals additively, keeping fractional spans", () => {
     expect(
       addThroughputTotals(
-        { tokens: 423, durationMs: 10000.25, samples: 1, basis: "client-estimate", ...current },
-        { tokens: 577, durationMs: 10000.5, samples: 2, basis: "client-estimate", ...current },
+        requestTotals(),
+        requestTotals({ tokens: 577, durationMs: 10000.5, samples: 2 }),
       ),
     ).toEqual({
       tokens: 1000,
       durationMs: 20000.75,
       samples: 3,
-      basis: "client-estimate",
-      ...current,
+      basis: "request",
     });
   });
 
   it("treats a missing side as the identity and keeps real zeros", () => {
-    expect(
-      addThroughputTotals(undefined, {
-        tokens: 0,
-        durationMs: 1000,
-        samples: 1,
-        basis: "client-estimate",
-        ...current,
-      }),
-    ).toEqual({
-      tokens: 0,
-      durationMs: 1000,
-      samples: 1,
-      basis: "client-estimate",
-      ...current,
-    });
-    expect(
-      addThroughputTotals(
-        { tokens: 0, durationMs: 1000, samples: 1, basis: "client-estimate", ...current },
-        undefined,
-      ),
-    ).toEqual({
-      tokens: 0,
-      durationMs: 1000,
-      samples: 1,
-      basis: "client-estimate",
-      ...current,
-    });
+    const zero = requestTotals({ tokens: 0, durationMs: 1000 });
+    expect(addThroughputTotals(undefined, zero)).toEqual(zero);
+    expect(addThroughputTotals(zero, undefined)).toEqual(zero);
     expect(addThroughputTotals(undefined, undefined)).toBeUndefined();
   });
 
-  it("never mixes legacy request, stream, unmarked, or pre-correction totals", () => {
-    const unmarked = { tokens: 9999, durationMs: 1, samples: 1 };
-    const request = { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request" as const };
-    const stream = { tokens: 68, durationMs: 450.8, samples: 1, basis: "stream" as const };
-    // A client-estimate sample written before the corrected counting cannot
-    // be told apart from the invalid ones, so it never joins a rate either.
-    const uncorrected = { tokens: 836, durationMs: 10, samples: 10, basis: "client-estimate" as const };
-    const estimate = {
-      tokens: 50,
-      durationMs: 400,
-      samples: 1,
-      basis: "client-estimate" as const,
-      ...current,
-    };
-    // Older totals are retained where they were stored, but a rate cannot
-    // mix timing bases: only the corrected client-estimate side survives.
-    expect(addThroughputTotals(unmarked as never, estimate)).toEqual(estimate);
-    expect(addThroughputTotals(estimate, unmarked as never)).toEqual(estimate);
-    expect(addThroughputTotals(request, estimate)).toEqual(estimate);
-    expect(addThroughputTotals(estimate, request)).toEqual(estimate);
-    expect(addThroughputTotals(stream, estimate)).toEqual(estimate);
-    expect(addThroughputTotals(estimate, stream)).toEqual(estimate);
-    expect(addThroughputTotals(uncorrected, estimate)).toEqual(estimate);
-    expect(addThroughputTotals(estimate, uncorrected)).toEqual(estimate);
-    // The earlier cross-block window revision stays readable but never folds:
-    // its stored span cannot be re-measured per content block.
-    // A stored row can carry the earlier revision: it is read as data, never
-    // as a current measurement.
-    const crossBlock = { tokens: 44, durationMs: 1, samples: 1, basis: "client-estimate", version: 2 };
-    expect(addThroughputTotals(crossBlock as never, estimate)).toEqual(estimate);
-    expect(addThroughputTotals(estimate, crossBlock as never)).toEqual(estimate);
-    expect(addThroughputTotals(crossBlock as never, crossBlock as never)).toBeUndefined();
-    expect(addThroughputTotals(request, request)).toBeUndefined();
-    expect(addThroughputTotals(stream, stream)).toBeUndefined();
-    expect(addThroughputTotals(unmarked as never, unmarked as never)).toBeUndefined();
-    expect(addThroughputTotals(uncorrected, uncorrected)).toBeUndefined();
+  it("accepts only unversioned request totals and never mixes in other bases", () => {
+    const good = requestTotals({ tokens: 134, durationMs: 1350.8 });
+    const excluded = [
+      // Every client-estimate revision: unversioned, 2, and 3.
+      { tokens: 836, durationMs: 10, samples: 10, basis: "client-estimate" },
+      { tokens: 44, durationMs: 1, samples: 1, basis: "client-estimate", version: 2 },
+      { tokens: 50, durationMs: 400, samples: 1, basis: "client-estimate", version: 3 },
+      // A request total carrying any version is not the historical figure.
+      { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request", version: 1 },
+      { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request", version: 3 },
+      { tokens: 68, durationMs: 450.8, samples: 1, basis: "stream" },
+      { tokens: 9999, durationMs: 1, samples: 1 },
+    ];
+    for (const bad of excluded) {
+      const stored = { ...bad };
+      expect(addThroughputTotals(bad as never, good)).toEqual(good);
+      expect(addThroughputTotals(good, bad as never)).toEqual(good);
+      expect(addThroughputTotals(bad as never, bad as never)).toBeUndefined();
+      // Legacy rows stay readable as stored data: validation never mutates
+      // or rewrites the figure it declines to fold.
+      expect(bad).toEqual(stored);
+    }
+    // A versioned request total is dropped whole, never normalized into a
+    // current figure by stripping its version.
+    const versioned = { tokens: 9999, durationMs: 1000, samples: 1, basis: "request", version: 3 };
+    expect(addThroughputTotals(versioned as never, versioned as never)).toBeUndefined();
   });
 
   it("drops malformed totals rather than inventing a figure", () => {
-    const good = {
-      tokens: 10,
-      durationMs: 1000,
-      samples: 1,
-      basis: "client-estimate" as const,
-      ...current,
-    };
+    const good = requestTotals({ tokens: 10, durationMs: 1000 });
     for (const bad of [
-      { tokens: -1, durationMs: 1000, samples: 1, basis: "client-estimate", ...current },
-      { tokens: 10, durationMs: 0, samples: 1, basis: "client-estimate", ...current },
-      { tokens: 10, durationMs: 1000, samples: 0, basis: "client-estimate", ...current },
-      { tokens: Number.NaN, durationMs: 1000, samples: 1, basis: "client-estimate", ...current },
+      requestTotals({ tokens: -1 }),
+      requestTotals({ tokens: 10.5 }),
+      requestTotals({ tokens: Number.NaN }),
+      requestTotals({ tokens: Number.POSITIVE_INFINITY }),
+      requestTotals({ durationMs: 0 }),
+      requestTotals({ durationMs: -5 }),
+      requestTotals({ durationMs: Number.NaN }),
+      requestTotals({ samples: 0 }),
+      requestTotals({ samples: 1.5 }),
+      requestTotals({ samples: -1 }),
       { tokens: 10, durationMs: 1000, samples: 1 },
     ]) {
       expect(addThroughputTotals(good, bad as never)).toEqual(good);
       expect(addThroughputTotals(bad as never, good)).toEqual(good);
+      expect(addThroughputTotals(bad as never, bad as never)).toBeUndefined();
     }
+  });
+
+  it("parses only a well-formed unversioned request total from unknown input", () => {
+    expect(parseGenerationThroughputTotals(requestTotals())).toEqual(requestTotals());
     expect(
-      addThroughputTotals(
-        { tokens: -1, durationMs: 0, samples: 0, basis: "client-estimate", ...current },
-        { tokens: -2, durationMs: -5, samples: 0, basis: "client-estimate", ...current },
-      ),
-    ).toBeUndefined();
+      parseGenerationThroughputTotals({ ...requestTotals(), extra: "ignored" }),
+    ).toEqual(requestTotals());
+    for (const bad of [
+      undefined,
+      null,
+      42,
+      "request",
+      [],
+      { tokens: 10, durationMs: 1000, samples: 1, basis: "client-estimate", version: 3 },
+      { tokens: 10, durationMs: 1000, samples: 1, basis: "client-estimate" },
+      { tokens: 10, durationMs: 1000, samples: 1, basis: "stream" },
+      { tokens: 10, durationMs: 1000, samples: 1 },
+      { tokens: 10, durationMs: 1000, samples: 1, basis: "request", version: 3 },
+      { tokens: "10", durationMs: 1000, samples: 1, basis: "request" },
+      { tokens: 10, durationMs: 1000, samples: 1 },
+      { tokens: 10.5, durationMs: 1000, samples: 1, basis: "request" },
+      { tokens: 10, durationMs: 0, samples: 1, basis: "request" },
+      { tokens: 10, durationMs: 1000, samples: 0, basis: "request" },
+      { durationMs: 1000, samples: 1, basis: "request" },
+    ]) {
+      expect(parseGenerationThroughputTotals(bad)).toBeUndefined();
+    }
   });
 });

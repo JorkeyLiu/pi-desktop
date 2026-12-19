@@ -2599,69 +2599,44 @@ does not dispose, abort, or re-root a runtime belonging to another session.
   token and persist it as `responseOutputTokens` display metadata only.
   Aborted, failed, and in-flight turns never contribute generation-throughput
   samples: the displayed speed folds only settled complete responses, so a
-  stopped turn shows `—`, never an estimate. One sample is one attempt's
-  streamed content, measured per content block: each block of the response
-  keeps its own window from its first raw content-bearing event to its last
-  (monotonic clock), and the numerator is a local estimate of the content the
-  client received inside that same window. Content-bearing means a
-  nonempty raw `text_delta`, `thinking_delta`, or `toolcall_delta`.
-  `toolcall_start` and `toolcall_end` are notification snapshots, not
-  deliveries: they never enter the measured content, the baseline, the
-  numerator, or the clock. A start frame's nonempty arguments are kept only as
-  replay evidence, and one exact delta repeating them is suppressed once: the
-  Google adapter emits a complete function call as start(full arguments)
-  followed by a delta carrying exactly the same serialized arguments. An empty
-  start (`{}`) is ordinary initialization, not replay evidence, so a real raw
-  `{}` delta still counts, and a repeated identical raw delta afterwards is
-  ordinary content. Empty metadata or framing events never move the
-  clock; the wait before first content, tool execution, inter-request gaps,
-  user wait, and the terminal usage tail are excluded.
-  The first arrival of a block is that block's baseline: its content is outside
-  the increment. The estimate is the
-  repository's existing
-  pi-ai text estimator (3.5 characters per token, rounded up) applied once over
-  the accumulated content of a block at the end minus the same estimate over
-  the content already present at that block's first arrival; deltas
-  are never tokenized individually and added, and no block inherits another
-  block's baseline. Provider usage, output counts,
-  and reasoning fields are never read, so a missing or nonsensical final usage
-  cannot change the figure, and streamed thinking is treated exactly like
-  streamed text. Because it is a character-based estimate, the figure reflects
-  what the client received and the delivery path after first content, not the
-  model's true decode speed, and it has no tokenizer or per-provider rules. A
-  block with fewer than two arrivals, a non-positive span, or no estimated token
-  increase contributes neither tokens nor time: a block that arrived once is
-  not a window, however long the response lasted. The same rule applies to text,
-  thinking, and tool-call blocks. A response commits one sample when at least
-  one block is valid, and its duration is the union of the valid block
-  intervals, so overlapping blocks are counted once and the gaps between
-  disjoint windows are excluded. An attempt resets on `message_start` and
-  commits once at terminal
-  `message_end`; retries and silent reruns never leak tokens or time across
-  attempts. Parent turns and subagents use the same estimate and span, and an
-  aggregate is `sum(tokens) / sum(durationMs)`, never an average of
-  per-response rates
+  stopped turn shows `—`, never an estimate. One sample is one settled
+  complete provider request. Its numerator is the provider's full reported
+  output count for that same request (`usage.output`, which already includes
+  reasoning tokens as reported, so reasoning is never added a second time),
+  and its duration is that request's complete monotonic span from model
+  invocation (dispatch) to response completion, including the wait for the
+  first content. Stream chunks are never observed: a buffered response, many
+  deltas, and one delta with the same output count and request duration
+  report the same rate. Tool execution and user wait between requests belong
+  to no request span and are excluded, as are failed and aborted attempts and
+  provider retries that a successful attempt replaces. A request with a
+  missing or invalid output count or a missing or non-positive duration
+  commits no sample — no local estimate is ever substituted for a missing
+  provider count or span, and first-content timing is never used. Parent
+  turns and subagents use the same provider count and request span, and an
+  aggregate is `sum(tokens) / sum(durationMs)` over the valid successful
+  requests, never an average of per-response rates
 - generation-throughput spans are real monotonic milliseconds, so they are
   fractional. The exact figure crosses the runtime → Host boundary unchanged:
-  `meta.throughput` stores `tokens`, fractional `durationMs`, `samples`,
-  `basis: "client-estimate"`, and `version: 3` (the per-block measurement
-  revision), legacy integer payloads still load, and the consumer derives TPS
-  from the same fraction. A payload that cannot index a rate (negative,
-  non-finite, or fractional counts) is rejected at that boundary, never
-  normalized into empty stats; the value lives in the existing message
-  metadata, so no schema migration is involved
-- a stored total with `basis: "request"`, `basis: "stream"`, or without
-  `basis` came from a retired window (the complete request span, the
-  provider-output streamed window, or the original first-content window). A
-  `client-estimate` total from an older revision predates the current
-  measurement: revision 2 spanned a whole response, so its window can join
-  blocks that never overlapped, and revision 1 mixed block snapshots into its
-  span. All are kept in place
-  for backward compatibility and still deserialize, but every aggregator and
-  renderer accepts only current-revision `basis: "client-estimate"`: legacy
-  rows are never mixed with corrected samples and never recalculated, because
-  their span cannot be reconstructed from the stored fields. A response with
-  no positive streamed span commits no sample
+  `meta.throughput` stores `tokens`, fractional `durationMs`, `samples`, and
+  `basis: "request"` (unversioned: no measurement revision is carried),
+  legacy integer payloads still load, and the consumer derives TPS from the
+  same fraction. A payload that cannot index a rate (negative, non-finite, or
+  fractional counts) is rejected at that boundary, never normalized into
+  empty stats; the value lives in the existing message metadata, so no schema
+  migration is involved
+- only a valid stored `request` total joins the fold: unversioned (no
+  `version`), with finite non-negative integer `tokens` and `samples` counts
+  and a finite positive `durationMs` — including historical persisted rows
+  recorded on that basis. A versioned, malformed, or fractional-count total
+  and totals on the retired `client-estimate` bases (every revision), the
+  `stream` basis, or without a `basis` are kept in place for backward
+  compatibility and still deserialize, but every aggregator and renderer
+  treats them as absent and rejects the figure whole, never normalized: they
+  are never mixed with request-basis samples and never recalculated, because
+  their tokens and span cannot be reconstructed from the stored fields. A
+  request with a missing or invalid output count or a missing or
+  non-positive duration commits no sample
 - preserve request-to-first-response wait and streamed thinking/answer duration
   on assistant messages when available; stopped streams retain the elapsed
   streamed duration captured before cancellation

@@ -16,10 +16,7 @@ import {
   formatSessionMessage,
   type SessionMessageOrigin,
 } from "@pi-desktop/shared";
-import {
-  estimateContextTokens as estimateTranscriptTokens,
-  estimateTextTokens,
-} from "@earendil-works/pi-ai/utils/estimate";
+import { estimateContextTokens as estimateTranscriptTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { delegationSummary, type WaitResultSnapshot } from "./subagent-progress.js";
 import { buildSessionContext } from "./session-context.js";
 import { estimateContextTokens as estimateAgentContextTokens, estimateTokens } from "./pi-runtime-estimates.js";
@@ -5176,18 +5173,18 @@ describe("DesktopAgentRuntime assistant thinking events", () => {
         }),
       }),
     );
-    // The silent attempt's span never pairs with the recovered output: one
-    // sample from the recovered attempt's own streamed span.
+    // The silent attempt never commits: its re-run break returns before the
+    // terminal block. The recovered attempt samples its own full provider
+    // output over its own request span.
     expect(
       events.find(
         (event) => event.type === "message_end" && event.message?.status === "complete",
       )?.message.throughput,
     ).toEqual({
-      tokens: estimateTextTokens("provider B, because …") - estimateTextTokens("provider B, "),
+      tokens: 1,
       durationMs: 120,
       samples: 1,
-      basis: "client-estimate",
-      version: 3,
+      basis: "request",
     });
 
     nowSpy.mockRestore();
@@ -14137,8 +14134,9 @@ describe("parent generation throughput", () => {
   const piUsage = (output: number, reasoning = 0) => ({
     input: 10,
     output,
-    // Reasoning is a subset of output. It is never read: the estimate is
-    // built from the content the client actually received.
+    // Reasoning is a subset of output: the provider's full output count
+    // already includes it, so throughput uses output as-is and never adds
+    // reasoning a second time.
     reasoning,
     cacheRead: 0,
     cacheWrite: 0,
@@ -14156,15 +14154,15 @@ describe("parent generation throughput", () => {
         partial: assistant([]),
       },
     }) as never;
-  const thinkingUpdate = (text: string) =>
+  const toolcallDeltaUpdate = (delta: string, toolArguments: unknown) =>
     ({
       type: "message_update",
-      message: assistant([{ type: "thinking", thinking: text }]),
+      message: assistant([{ type: "toolCall", arguments: toolArguments }]),
       assistantMessageEvent: {
-        type: "thinking_delta",
+        type: "toolcall_delta",
         contentIndex: 0,
-        delta: text,
-        partial: assistant([]),
+        delta,
+        partial: assistant([{ type: "toolCall", arguments: toolArguments }]),
       },
     }) as never;
   const endMessage = (
@@ -14178,17 +14176,28 @@ describe("parent generation throughput", () => {
       type: "message_end",
       message: {
         ...assistant(content),
-        ...(output === undefined ? {} : { usage: piUsage(output, reasoning) }),
+        // pi adapters always carry a usage object; an unreported count is
+        // the all-zero placeholder, which neither the display usage nor the
+        // raw throughput count accepts.
+        usage: output === undefined ? piUsage(0, 0) : piUsage(output, reasoning),
         stopReason,
         ...(durationMs === undefined ? {} : { durationMs }),
       },
     }) as never;
+  const unreportedUsage = {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
   const endEvents = (onEvent: ReturnType<typeof vi.fn>) =>
     onEvent.mock.calls
       .map(([envelope]) => (envelope as any).event)
       .filter((event: any) => event.type === "message_end");
 
-  it("times first-to-last content, excluding TTFT and the done tail", async () => {
+  it("times the complete request, not first content, with full output including hidden reasoning", async () => {
     vi.useFakeTimers();
     try {
       const onEvent = vi.fn();
@@ -14197,19 +14206,20 @@ describe("parent generation throughput", () => {
       await handleAgentEvent({ type: "message_start", message: assistant([]) });
       vi.advanceTimersByTime(900);
       await handleAgentEvent(textUpdate("hello"));
-      vi.advanceTimersByTime(450);
-      await handleAgentEvent(textUpdate(" world"));
-      // The quiet tail after the last content never extends the span.
-      vi.advanceTimersByTime(5000);
-      await handleAgentEvent(endMessage([{ type: "text", text: "hello world" }], 134, 9999, "stop", 66));
+      vi.advanceTimersByTime(450.8);
+      // Reasoning 66 is already inside output 134: the sample is exactly
+      // 134 tokens (never 200, never 68), and the span is the whole request
+      // (900ms before first content + 450.8ms after), not any chunk window.
+      await handleAgentEvent(
+        endMessage([{ type: "text", text: "hello" }], 134, 1350.8, "stop", 66),
+      );
       const [ended] = endEvents(onEvent).slice(-1);
       expect(ended.message.status).toBe("complete");
       expect(ended.message.throughput).toEqual({
-        tokens: estimateTextTokens("hello world") - estimateTextTokens("hello"),
-        durationMs: 450,
+        tokens: 134,
+        durationMs: 1350.8,
         samples: 1,
-        basis: "client-estimate",
-        version: 3,
+        basis: "request",
       });
       await runtime.dispose();
     } finally {
@@ -14217,337 +14227,108 @@ describe("parent generation throughput", () => {
     }
   });
 
-  it("excludes the content already present at the first arrival", async () => {
+  it("reports the same rate for many deltas, one buffered delta, and thinking-only arrival", async () => {
     vi.useFakeTimers();
     try {
-      const onEvent = vi.fn();
-      const runtime = createRuntime({ onEvent });
-      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
-      await handleAgentEvent({ type: "message_start", message: assistant([]) });
-      await handleAgentEvent(textUpdate("a".repeat(900)));
-      vi.advanceTimersByTime(1000);
-      await handleAgentEvent(textUpdate("b".repeat(100)));
-      await handleAgentEvent(endMessage([{ type: "text", text: "a".repeat(900) + "b".repeat(100) }], 9000, 1000));
-      const [ended] = endEvents(onEvent).slice(-1);
-      // Only the content received after the first arrival is measured.
-      expect(ended.message.throughput).toEqual({
-        tokens: estimateTextTokens("a".repeat(1000)) - estimateTextTokens("a".repeat(900)),
-        durationMs: 1000,
+      const bufferedEvents = vi.fn();
+      const buffered = createRuntime({ onEvent: bufferedEvents });
+      const handleBuffered = (buffered as any).handleAgentEvent.bind(buffered);
+      await handleBuffered({ type: "message_start", message: assistant([]) });
+      await handleBuffered(textUpdate("all at once"));
+      await handleBuffered(endMessage([{ type: "text", text: "all at once" }], 134, 1350.8, "stop", 66));
+
+      const streamedEvents = vi.fn();
+      const streamed = createRuntime({ onEvent: streamedEvents });
+      const handleStreamed = (streamed as any).handleAgentEvent.bind(streamed);
+      await handleStreamed({ type: "message_start", message: assistant([]) });
+      for (const chunk of ["a", "b", "c", "d"]) {
+        vi.advanceTimersByTime(100);
+        await handleStreamed(textUpdate(chunk));
+      }
+      // Same full output and request span, with a different reported
+      // reasoning split: chunking and the split never change the figure.
+      await handleStreamed(endMessage([{ type: "text", text: "abcd" }], 134, 1350.8, "stop", 999));
+
+      const bufferedThroughput = endEvents(bufferedEvents).at(-1)!.message.throughput;
+      const streamedThroughput = endEvents(streamedEvents).at(-1)!.message.throughput;
+      expect(streamedThroughput).toEqual(bufferedThroughput);
+      expect(streamedThroughput).toEqual({
+        tokens: 134,
+        durationMs: 1350.8,
         samples: 1,
-        basis: "client-estimate",
-        version: 3,
+        basis: "request",
       });
-      await runtime.dispose();
+      await buffered.dispose();
+      await streamed.dispose();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("gives the same estimate for the same content and span regardless of delta batching", async () => {
+  it("samples a single tool-call chunk, and a complete call replayed as start/delta/end", async () => {
     vi.useFakeTimers();
     try {
-      const twoEvents = vi.fn();
-      const two = createRuntime({ onEvent: twoEvents });
-      const handleTwo = (two as any).handleAgentEvent.bind(two);
-      await handleTwo({ type: "message_start", message: assistant([]) });
-      await handleTwo(textUpdate("a".repeat(100)));
-      vi.advanceTimersByTime(300);
-      await handleTwo(textUpdate("b".repeat(50)));
-      vi.advanceTimersByTime(100);
-      await handleTwo(textUpdate("c".repeat(50)));
-      await handleTwo(endMessage([{ type: "text", text: "final" }], 20, 900));
-
-      const fourEvents = vi.fn();
-      const four = createRuntime({ onEvent: fourEvents });
-      const handleFour = (four as any).handleAgentEvent.bind(four);
-      await handleFour({ type: "message_start", message: assistant([]) });
-      await handleFour(textUpdate("a".repeat(100)));
-      vi.advanceTimersByTime(400);
-      await handleFour(textUpdate("b".repeat(50) + "c".repeat(50)));
-      await handleFour(endMessage([{ type: "text", text: "final" }], 20, 900));
-
-      const twoThroughput = endEvents(twoEvents).at(-1)!.message.throughput;
-      const fourThroughput = endEvents(fourEvents).at(-1)!.message.throughput;
-      expect(twoThroughput).toEqual(fourThroughput);
-      expect(twoThroughput.durationMs).toBe(400);
-      expect(twoThroughput.tokens).toBe(
-        estimateTextTokens("a".repeat(200)) - estimateTextTokens("a".repeat(100)),
-      );
-      await two.dispose();
-      await four.dispose();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("treats streamed thinking exactly like streamed text", async () => {
-    vi.useFakeTimers();
-    try {
-      const thinkingEvents = vi.fn();
-      const thinking = createRuntime({ onEvent: thinkingEvents });
-      const handleThinking = (thinking as any).handleAgentEvent.bind(thinking);
-      await handleThinking({ type: "message_start", message: assistant([]) });
-      await handleThinking(thinkingUpdate("why"));
-      vi.advanceTimersByTime(200);
-      await handleThinking(textUpdate("answer"));
-      await handleThinking(endMessage([{ type: "text", text: "answer" }], 134, 500, "stop", 66));
-
-      const textEvents = vi.fn();
-      const text = createRuntime({ onEvent: textEvents });
-      const handleText = (text as any).handleAgentEvent.bind(text);
-      await handleText({ type: "message_start", message: assistant([]) });
-      await handleText(textUpdate("why"));
-      vi.advanceTimersByTime(200);
-      await handleText(textUpdate("answer"));
-      await handleText(endMessage([{ type: "text", text: "answer" }], 134, 500));
-
-      expect(endEvents(thinkingEvents).at(-1)!.message.throughput).toEqual(
-        endEvents(textEvents).at(-1)!.message.throughput,
-      );
-      await thinking.dispose();
-      await text.dispose();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("never reads final usage or its reasoning field", async () => {
-    vi.useFakeTimers();
-    try {
-      const run = async (output: number, reasoning: number) => {
-        const onEvent = vi.fn();
-        const runtime = createRuntime({ onEvent });
-        const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
-        await handleAgentEvent({ type: "message_start", message: assistant([]) });
-        await handleAgentEvent(textUpdate("alpha"));
-        vi.advanceTimersByTime(300);
-        await handleAgentEvent(textUpdate(" beta"));
-        await handleAgentEvent(endMessage([{ type: "text", text: "alpha beta" }], output, 300, "stop", reasoning));
-        const throughput = endEvents(onEvent).at(-1)!.message.throughput;
-        await runtime.dispose();
-        return throughput;
-      };
-      const zero = await run(0, 0);
-      const absurd = await run(0, 99999);
-      const reported = await run(134, 66);
-      expect(zero).toEqual({
-        tokens: estimateTextTokens("alpha beta") - estimateTextTokens("alpha"),
-        durationMs: 300,
-        samples: 1,
-        basis: "client-estimate",
-        version: 3,
-      });
-      expect(absurd).toEqual(zero);
-      expect(reported).toEqual(zero);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("counts genuine tool deltas once and never the framing snapshots", async () => {
-    vi.useFakeTimers();
-    try {
-      const onEvent = vi.fn();
-      const runtime = createRuntime({ onEvent });
-      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
+      // One toolcall_delta and nothing else: one arrival was no span under
+      // chunk timing, but the full request span always exists.
+      const singleEvents = vi.fn();
+      const single = createRuntime({ onEvent: singleEvents });
+      const handleSingle = (single as any).handleAgentEvent.bind(single);
       const args = '{"path":"a"}';
-      await handleAgentEvent({ type: "message_start", message: assistant([]) });
-      await handleAgentEvent({
-        type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: '{"path":' }]),
-        assistantMessageEvent: {
-          type: "toolcall_start",
-          contentIndex: 0,
-          partial: assistant([{ type: "toolCall", arguments: '{"path":' }]),
-        },
-      });
-      vi.advanceTimersByTime(250);
-      // The first real delta is the baseline, not the start snapshot.
-      await handleAgentEvent({
-        type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: '{"path":"a"' }]),
-        assistantMessageEvent: {
-          type: "toolcall_delta",
-          contentIndex: 0,
-          delta: '"a"',
-          partial: assistant([{ type: "toolCall", arguments: '{"path":"a"' }]),
-        },
-      });
-      vi.advanceTimersByTime(120);
-      await handleAgentEvent({
-        type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: args }]),
-        assistantMessageEvent: {
-          type: "toolcall_delta",
-          contentIndex: 0,
-          delta: "}",
-          partial: assistant([{ type: "toolCall", arguments: args }]),
-        },
-      });
-      // The settled end frame repeats the same arguments: it is not a second arrival.
-      await handleAgentEvent({
-        type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: args }]),
-        assistantMessageEvent: {
-          type: "toolcall_end",
-          contentIndex: 0,
-          toolCall: { type: "toolCall", arguments: args },
-          partial: assistant([{ type: "toolCall", arguments: args }]),
-        },
-      });
-      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: args }], 12, 370));
-      expect(endEvents(onEvent).at(-1)!.message.throughput).toEqual({
-        tokens: estimateTextTokens('"a}"') - estimateTextTokens('"a"'),
-        durationMs: 120,
+      await handleSingle({ type: "message_start", message: assistant([]) });
+      await handleSingle(toolcallDeltaUpdate(args, args));
+      await handleSingle(endMessage([{ type: "toolCall", arguments: args }], 12, 500));
+      expect(endEvents(singleEvents).at(-1)!.message.throughput).toEqual({
+        tokens: 12,
+        durationMs: 500,
         samples: 1,
-        basis: "client-estimate",
-        version: 3,
+        basis: "request",
       });
-      await runtime.dispose();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+      await single.dispose();
 
-  it("commits no sample for a complete tool call replayed as start, full delta, and end", async () => {
-    vi.useFakeTimers();
-    try {
-      const onEvent = vi.fn();
-      const runtime = createRuntime({ onEvent });
-      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
       // Google emits one functionCall as start(full arguments),
-      // delta(JSON.stringify of the same arguments), then end.
-      const args = { path: "a" };
-      const json = JSON.stringify(args);
-      await handleAgentEvent({ type: "message_start", message: assistant([]) });
-      await handleAgentEvent({
+      // delta(JSON.stringify of the same arguments), then end. Chunk
+      // observers once suppressed this replay; request-basis samples it
+      // exactly once from the provider's own count.
+      const replayEvents = vi.fn();
+      const replay = createRuntime({ onEvent: replayEvents });
+      const handleReplay = (replay as any).handleAgentEvent.bind(replay);
+      const parsedArgs = { path: "a" };
+      await handleReplay({ type: "message_start", message: assistant([]) });
+      await handleReplay({
         type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: args }]),
+        message: assistant([{ type: "toolCall", arguments: parsedArgs }]),
         assistantMessageEvent: {
           type: "toolcall_start",
           contentIndex: 0,
-          partial: assistant([{ type: "toolCall", arguments: args }]),
+          partial: assistant([{ type: "toolCall", arguments: parsedArgs }]),
         },
       });
       vi.advanceTimersByTime(1);
-      await handleAgentEvent({
+      await handleReplay(toolcallDeltaUpdate(JSON.stringify(parsedArgs), parsedArgs));
+      await handleReplay({
         type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: args }]),
-        assistantMessageEvent: {
-          type: "toolcall_delta",
-          contentIndex: 0,
-          delta: json,
-          partial: assistant([{ type: "toolCall", arguments: args }]),
-        },
-      });
-      await handleAgentEvent({
-        type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: args }]),
+        message: assistant([{ type: "toolCall", arguments: parsedArgs }]),
         assistantMessageEvent: {
           type: "toolcall_end",
           contentIndex: 0,
-          toolCall: { type: "toolCall", arguments: args },
-          partial: assistant([{ type: "toolCall", arguments: args }]),
+          toolCall: { type: "toolCall", arguments: parsedArgs },
+          partial: assistant([{ type: "toolCall", arguments: parsedArgs }]),
         },
       });
-      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: args }], 12, 1));
-      expect(endEvents(onEvent).at(-1)!.message.throughput).toBeUndefined();
-      await runtime.dispose();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("measures a raw tool delta the parsed snapshot shrank away", async () => {
-    vi.useFakeTimers();
-    try {
-      const onEvent = vi.fn();
-      const runtime = createRuntime({ onEvent });
-      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
-      await handleAgentEvent({ type: "message_start", message: assistant([]) });
-      await handleAgentEvent({
-        type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: {} }]),
-        assistantMessageEvent: {
-          type: "toolcall_start",
-          contentIndex: 0,
-          partial: assistant([{ type: "toolCall", arguments: {} }]),
-        },
-      });
-      await handleAgentEvent({
-        type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: { n: -3 } }]),
-        assistantMessageEvent: {
-          type: "toolcall_delta",
-          contentIndex: 0,
-          delta: '{"n":-3}',
-          partial: assistant([{ type: "toolCall", arguments: { n: -3 } }]),
-        },
-      });
-      vi.advanceTimersByTime(100);
-      // The streaming number is not valid yet: the adapter's parsed snapshot
-      // is {} while the raw stream still grows.
-      await handleAgentEvent({
-        type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: {} }]),
-        assistantMessageEvent: {
-          type: "toolcall_delta",
-          contentIndex: 0,
-          delta: ".555",
-          partial: assistant([{ type: "toolCall", arguments: {} }]),
-        },
-      });
-      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: '{"n":-3}.555' }], 5, 100));
-      expect(endEvents(onEvent).at(-1)!.message.throughput).toEqual({
-        tokens: estimateTextTokens('{"n":-3}.555') - estimateTextTokens('{"n":-3}'),
-        durationMs: 100,
+      await handleReplay(endMessage([{ type: "toolCall", arguments: parsedArgs }], 12, 1));
+      expect(endEvents(replayEvents).at(-1)!.message.throughput).toEqual({
+        tokens: 12,
+        durationMs: 1,
         samples: 1,
-        basis: "client-estimate",
-        version: 3,
+        basis: "request",
       });
-      await runtime.dispose();
+      await replay.dispose();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("commits no sample when only the start and end snapshots carry the tool result", async () => {
-    vi.useFakeTimers();
-    try {
-      const onEvent = vi.fn();
-      const runtime = createRuntime({ onEvent });
-      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
-      const args = '{"path":"a"}';
-      await handleAgentEvent({ type: "message_start", message: assistant([]) });
-      await handleAgentEvent({
-        type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: {} }]),
-        assistantMessageEvent: {
-          type: "toolcall_start",
-          contentIndex: 0,
-          partial: assistant([{ type: "toolCall", arguments: {} }]),
-        },
-      });
-      vi.advanceTimersByTime(1);
-      await handleAgentEvent({
-        type: "message_update",
-        message: assistant([{ type: "toolCall", arguments: args }]),
-        assistantMessageEvent: {
-          type: "toolcall_end",
-          contentIndex: 0,
-          toolCall: { type: "toolCall", arguments: args },
-          partial: assistant([{ type: "toolCall", arguments: args }]),
-        },
-      });
-      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: args }], 12, 1));
-      expect(endEvents(onEvent).at(-1)!.message.throughput).toBeUndefined();
-      await runtime.dispose();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("excludes inter-request wait and drops aborted, error, and one-chunk requests", async () => {
+  it("excludes inter-request wait and drops aborted, untimed, and usage-less requests", async () => {
     vi.useFakeTimers();
     try {
       const onEvent = vi.fn();
@@ -14555,33 +14336,101 @@ describe("parent generation throughput", () => {
       const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
       await handleAgentEvent({ type: "message_start", message: assistant([]) });
       await handleAgentEvent(textUpdate("first"));
-      vi.advanceTimersByTime(700);
-      await handleAgentEvent(textUpdate(" done"));
-      await handleAgentEvent(endMessage([{ type: "text", text: "first done" }], 20, 700));
-      // Tool execution and user wait between requests belong to no span.
+      await handleAgentEvent(endMessage([{ type: "text", text: "first" }], 20, 700));
+      // Tool execution and user wait happen between requests: they belong to
+      // no request span and must never enter the figure.
       vi.advanceTimersByTime(5000);
       await handleAgentEvent({ type: "message_start", message: assistant([]) });
       await handleAgentEvent(textUpdate("cut"));
-      vi.advanceTimersByTime(100);
-      await handleAgentEvent(textUpdate(" more"));
-      await handleAgentEvent(endMessage([{ type: "text", text: "cut more" }], 900, 900, "aborted"));
+      await handleAgentEvent(endMessage([{ type: "text", text: "cut" }], 900, 900, "aborted"));
       await handleAgentEvent({ type: "message_start", message: assistant([]) });
       await handleAgentEvent(endMessage([{ type: "text", text: "untimed" }], 5, undefined));
       await handleAgentEvent({ type: "message_start", message: assistant([]) });
-      await handleAgentEvent(textUpdate("one chunk"));
-      await handleAgentEvent(endMessage([{ type: "text", text: "one chunk" }], 5, 300));
+      await handleAgentEvent({
+        type: "message_end",
+        message: {
+          ...assistant([{ type: "text", text: "unreported" }]),
+          usage: unreportedUsage,
+          stopReason: "stop",
+          durationMs: 300,
+        },
+      });
+      await handleAgentEvent({ type: "message_start", message: assistant([]) });
+      await handleAgentEvent(endMessage([{ type: "text", text: "last" }], 5, 300));
       const endings = endEvents(onEvent);
       expect(endings[0].message.throughput).toEqual({
-        tokens: estimateTextTokens("first done") - estimateTextTokens("first"),
+        tokens: 20,
         durationMs: 700,
         samples: 1,
-        basis: "client-estimate",
-        version: 3,
+        basis: "request",
       });
+      // Aborted, untimed, and usage-less attempts leave the accumulated
+      // totals untouched: the next settled row still carries its own sample.
       expect(endings[1].message.throughput).toBeUndefined();
+      // A response without a request span (legacy or deferred timing) never
+      // contributes: a guessed span would fabricate a rate.
       expect(endings[2].message.throughput).toBeUndefined();
-      // One content arrival has no span: the done tail never becomes a rate.
+      // A missing provider count is never replaced by a local estimate.
       expect(endings[3].message.throughput).toBeUndefined();
+      // A malformed raw count (fractional here) is dropped, never rounded
+      // into a sample by the display-side usage normalization.
+      await handleAgentEvent({ type: "message_start", message: assistant([]) });
+      await handleAgentEvent(endMessage([{ type: "text", text: "fractional" }], 12.5, 500));
+      const endingsWithFractional = endEvents(onEvent);
+      expect(endingsWithFractional.at(-1)!.message.throughput).toBeUndefined();
+      expect(endings[4].message.throughput).toEqual({
+        tokens: 5,
+        durationMs: 300,
+        samples: 1,
+        basis: "request",
+      });
+      await runtime.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops malformed raw provider output despite positive input, preserving genuine zero", async () => {
+    vi.useFakeTimers();
+    try {
+      const onEvent = vi.fn();
+      const runtime = createRuntime({ onEvent });
+      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
+      // usageFromPi normalizes missing/NaN/negative/fractional/infinite raw
+      // counts to a displayable 0 or rounded count. Throughput must read the
+      // RAW provider output instead: none of these may commit, even with a
+      // positive input count alongside.
+      const rawEnd = (usage: Record<string, unknown>) =>
+        ({
+          type: "message_end",
+          message: {
+            ...assistant([{ type: "text", text: "done" }]),
+            usage,
+            stopReason: "stop",
+            durationMs: 500,
+          },
+        }) as never;
+      const malformed: Array<Record<string, unknown>> = [
+        { input: 10, output: undefined, cacheRead: 0, cacheWrite: 0, totalTokens: 10 },
+        { input: 10, output: Number.NaN, cacheRead: 0, cacheWrite: 0, totalTokens: 10 },
+        { input: 10, output: -1, cacheRead: 0, cacheWrite: 0, totalTokens: 9 },
+        { input: 10, output: 12.5, cacheRead: 0, cacheWrite: 0, totalTokens: 22.5 },
+        { input: 10, output: Number.POSITIVE_INFINITY, cacheRead: 0, cacheWrite: 0, totalTokens: 10 },
+      ];
+      for (const usage of malformed) {
+        await handleAgentEvent({ type: "message_start", message: assistant([]) });
+        await handleAgentEvent(rawEnd(usage));
+        expect(endEvents(onEvent).at(-1)!.message.throughput).toBeUndefined();
+      }
+      // A genuinely reported zero over a positive request still commits.
+      await handleAgentEvent({ type: "message_start", message: assistant([]) });
+      await handleAgentEvent(rawEnd({ input: 10, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10 }));
+      expect(endEvents(onEvent).at(-1)!.message.throughput).toEqual({
+        tokens: 0,
+        durationMs: 500,
+        samples: 1,
+        basis: "request",
+      });
       await runtime.dispose();
     } finally {
       vi.useRealTimers();
@@ -14595,9 +14444,6 @@ describe("parent generation throughput", () => {
       const runtime = createRuntime({ onEvent });
       const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
       await handleAgentEvent({ type: "message_start", message: assistant([]) });
-      await handleAgentEvent(textUpdate("stale"));
-      vi.advanceTimersByTime(900);
-      await handleAgentEvent(textUpdate(" attempt"));
       await handleAgentEvent({
         type: "message_end",
         message: {
@@ -14609,112 +14455,17 @@ describe("parent generation throughput", () => {
         },
       });
       // The failed attempt is retried on the same turn: it emits no terminal
-      // row and its arrivals never pair with the recovered output.
+      // row and its span never pairs with the recovered output.
       expect(endEvents(onEvent)).toHaveLength(0);
       await handleAgentEvent({ type: "message_start", message: assistant([]) });
-      await handleAgentEvent(textUpdate("fresh"));
-      vi.advanceTimersByTime(120);
-      await handleAgentEvent(textUpdate(" answer"));
-      await handleAgentEvent(endMessage([{ type: "text", text: "fresh answer" }], 7, 120));
+      await handleAgentEvent(endMessage([{ type: "text", text: "fresh" }], 7, 120));
       const endings = endEvents(onEvent);
       expect(endings).toHaveLength(1);
       expect(endings[0].message.throughput).toEqual({
-        tokens: estimateTextTokens("fresh answer") - estimateTextTokens("fresh"),
+        tokens: 7,
         durationMs: 120,
         samples: 1,
-        basis: "client-estimate",
-        version: 3,
-      });
-      await runtime.dispose();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("never pairs parallel singleton tool blocks into a phantom window", async () => {
-    vi.useFakeTimers();
-    try {
-      const onEvent = vi.fn();
-      const runtime = createRuntime({ onEvent });
-      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
-      const toolUpdate = (event: Record<string, unknown>) =>
-        ({
-          type: "message_update",
-          message: assistant([{ type: "toolCall", arguments: {} }]),
-          assistantMessageEvent: event,
-        }) as never;
-      await handleAgentEvent({ type: "message_start", message: assistant([]) });
-      // Two tool blocks, one raw delta each, one millisecond apart: each block
-      // alone has no span, so the response has no sample.
-      for (const index of [0, 1]) {
-        await handleAgentEvent(
-          toolUpdate({ type: "toolcall_start", contentIndex: index, partial: assistant([]) }),
-        );
-        await handleAgentEvent(
-          toolUpdate({
-            type: "toolcall_delta",
-            contentIndex: index,
-            delta: `{"query":"${"x".repeat(140)}"}`,
-            partial: assistant([]),
-          }),
-        );
-        await handleAgentEvent(
-          toolUpdate({ type: "toolcall_end", contentIndex: index, toolCall: { type: "toolCall" }, partial: assistant([]) }),
-        );
-        vi.advanceTimersByTime(1);
-      }
-      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: {} }], 12, 2));
-      expect(endEvents(onEvent).at(-1)!.message.throughput).toBeUndefined();
-      await runtime.dispose();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("measures parallel tool blocks on their own windows and unions them", async () => {
-    vi.useFakeTimers();
-    try {
-      const onEvent = vi.fn();
-      const runtime = createRuntime({ onEvent });
-      const handleAgentEvent = (runtime as any).handleAgentEvent.bind(runtime);
-      const toolUpdate = (event: Record<string, unknown>) =>
-        ({
-          type: "message_update",
-          message: assistant([{ type: "toolCall", arguments: {} }]),
-          assistantMessageEvent: event,
-        }) as never;
-      await handleAgentEvent({ type: "message_start", message: assistant([]) });
-      for (const index of [0, 1]) {
-        await handleAgentEvent(
-          toolUpdate({ type: "toolcall_start", contentIndex: index, partial: assistant([]) }),
-        );
-      }
-      // block0 [0,100], block1 [50,150]: each excludes its own first delta.
-      await handleAgentEvent(
-        toolUpdate({ type: "toolcall_delta", contentIndex: 0, delta: "a".repeat(40), partial: assistant([]) }),
-      );
-      vi.advanceTimersByTime(50);
-      await handleAgentEvent(
-        toolUpdate({ type: "toolcall_delta", contentIndex: 1, delta: "c".repeat(40), partial: assistant([]) }),
-      );
-      vi.advanceTimersByTime(50);
-      await handleAgentEvent(
-        toolUpdate({ type: "toolcall_delta", contentIndex: 0, delta: "b".repeat(40), partial: assistant([]) }),
-      );
-      vi.advanceTimersByTime(50);
-      await handleAgentEvent(
-        toolUpdate({ type: "toolcall_delta", contentIndex: 1, delta: "d".repeat(40), partial: assistant([]) }),
-      );
-      await handleAgentEvent(endMessage([{ type: "toolCall", arguments: {} }], 12, 150));
-      expect(endEvents(onEvent).at(-1)!.message.throughput).toEqual({
-        tokens:
-          estimateTextTokens("a".repeat(80)) -
-          estimateTextTokens("a".repeat(40)) +
-          (estimateTextTokens("c".repeat(80)) - estimateTextTokens("c".repeat(40))),
-        durationMs: 150,
-        samples: 1,
-        basis: "client-estimate",
-        version: 3,
+        basis: "request",
       });
       await runtime.dispose();
     } finally {

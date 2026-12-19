@@ -13,7 +13,6 @@ import {
   type SubagentRunStatus,
 } from "./subagent.js";
 import type { RuntimeProviderConfig } from "./provider-binding.js";
-import { estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { classifyAgentError } from "./agent-errors.js";
 import {
   PROVIDER_RATE_LIMIT_MAX_RETRIES,
@@ -1659,18 +1658,6 @@ describe("SubagentRun delegate tool context", () => {
 });
 
 describe("generation throughput", () => {
-  let now = 0;
-  const tick = (ms: number) => {
-    now += ms;
-  };
-  beforeEach(() => {
-    now = 0;
-    vi.spyOn(Date, "now").mockImplementation(() => now);
-  });
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   const startMessage = (text = "") => ({
     role: "assistant",
     content: text ? [{ type: "text", text }] : [],
@@ -1690,16 +1677,16 @@ describe("generation throughput", () => {
     partial: assistantMessage({ content: [] }),
   });
 
-  const thinkingFrame = (delta: string) => ({
-    type: "thinking_delta",
-    contentIndex: 0,
-    delta,
-    partial: assistantMessage({ content: [] }),
-  });
-
   const toolFrame = (block: Record<string, unknown>) => ({
     type: "toolcall_start",
     contentIndex: 0,
+    partial: assistantMessage({ content: [block] }),
+  });
+
+  const toolcallDeltaFrame = (delta: string, block: Record<string, unknown>) => ({
+    type: "toolcall_delta",
+    contentIndex: 0,
+    delta,
     partial: assistantMessage({ content: [block] }),
   });
 
@@ -1720,237 +1707,152 @@ describe("generation throughput", () => {
   const usage = (output: number, reasoning = 0) => ({
     input: 10,
     output,
-    // Reasoning is a subset of output. It is never read: the estimate is
-    // built from the content the client actually received.
+    // Reasoning is a subset of output: the provider's full output count
+    // already includes it, so throughput uses output as-is and never adds
+    // reasoning a second time.
     reasoning,
     cacheRead: 0,
     cacheWrite: 0,
     totalTokens: 10 + output,
   });
 
-  const textUpdate = (run: ReturnType<typeof createRun>["run"], delta: string) =>
-    run.handleEvent({
-      type: "message_update",
-      message: updateMessage(delta),
-      assistantMessageEvent: textFrame(delta),
-    });
-
-  it("times first-to-last content and excludes TTFT and the done tail", () => {
+  it("times the complete request with full output when nothing streamed", () => {
     const { run } = createRun();
     run.handleEvent({ type: "message_start", message: startMessage() });
-    tick(900);
-    textUpdate(run, "hello");
-    tick(400);
-    textUpdate(run, " world");
-    // The done tail never extends the span.
-    tick(5000);
-    run.handleEvent({
-      type: "message_end",
-      message: endMessage(usage(134, 66), 9999),
+    // Reasoning 66 is already inside output 134: the sample is exactly 134
+    // tokens (never 200, never 68) over the full request span, even with no
+    // streamed chunk at all.
+    run.handleEvent({ type: "message_end", message: endMessage(usage(134, 66), 1350.8) });
+    expect(run.result("completed", "done")).toMatchObject({
+      throughput: { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request" },
     });
-    const expected = {
-      tokens: estimateTextTokens("hello world") - estimateTextTokens("hello"),
-      durationMs: 400,
-      samples: 1,
-      basis: "client-estimate",
-      version: 3,
-    };
-    expect(run.result("completed", "done")).toMatchObject({ throughput: expected });
-    expect(run.progress()).toMatchObject({ throughput: expected });
+    expect(run.progress()).toMatchObject({
+      throughput: { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request" },
+    });
   });
 
-  it("treats streamed thinking exactly like streamed text", () => {
-    const thinking = createRun();
-    thinking.run.handleEvent({ type: "message_start", message: startMessage() });
-    thinking.run.handleEvent({
+  it("reports the same totals for many deltas and one buffered delta", () => {
+    const buffered = createRun();
+    buffered.run.handleEvent({ type: "message_start", message: startMessage() });
+    buffered.run.handleEvent({
       type: "message_update",
-      message: updateMessage("", "why"),
-      assistantMessageEvent: thinkingFrame("why"),
+      message: updateMessage("all at once"),
+      assistantMessageEvent: textFrame("all at once"),
     });
-    tick(200);
-    textUpdate(thinking.run, "answer");
-    thinking.run.handleEvent({ type: "message_end", message: endMessage(usage(134, 66), 500) });
+    buffered.run.handleEvent({
+      type: "message_end",
+      message: endMessage(usage(134, 66), 1350.8),
+    });
 
-    now = 0;
-    const text = createRun();
-    text.run.handleEvent({ type: "message_start", message: startMessage() });
-    textUpdate(text.run, "why");
-    tick(200);
-    textUpdate(text.run, "answer");
-    text.run.handleEvent({ type: "message_end", message: endMessage(usage(134, 66), 500) });
+    const streamed = createRun();
+    streamed.run.handleEvent({ type: "message_start", message: startMessage() });
+    for (const chunk of ["a", "b", "c", "d"]) {
+      streamed.run.handleEvent({
+        type: "message_update",
+        message: updateMessage(chunk),
+        assistantMessageEvent: textFrame(chunk),
+      });
+    }
+    // Same full output and request span, different reasoning split: the
+    // split never changes the figure.
+    streamed.run.handleEvent({
+      type: "message_end",
+      message: endMessage(usage(134, 999), 1350.8),
+    });
 
-    expect(thinking.run.result("completed", "done").throughput).toEqual(
-      text.run.result("completed", "done").throughput,
+    expect(streamed.run.result("completed", "done").throughput).toEqual(
+      buffered.run.result("completed", "done").throughput,
     );
-  });
-
-  it("gives the same estimate for the same content and span regardless of delta batching", () => {
-    const two = createRun();
-    two.run.handleEvent({ type: "message_start", message: startMessage() });
-    textUpdate(two.run, "a".repeat(100));
-    tick(300);
-    textUpdate(two.run, "b".repeat(50));
-    tick(100);
-    textUpdate(two.run, "c".repeat(50));
-    two.run.handleEvent({ type: "message_end", message: endMessage(usage(20), 900) });
-
-    now = 0;
-    const four = createRun();
-    four.run.handleEvent({ type: "message_start", message: startMessage() });
-    textUpdate(four.run, "a".repeat(100));
-    tick(400);
-    textUpdate(four.run, "b".repeat(50) + "c".repeat(50));
-    four.run.handleEvent({ type: "message_end", message: endMessage(usage(20), 900) });
-
-    const twoThroughput = two.run.result("completed", "done").throughput;
-    expect(twoThroughput).toEqual(four.run.result("completed", "done").throughput);
-    expect(twoThroughput?.durationMs).toBe(400);
-    expect(twoThroughput?.tokens).toBe(
-      estimateTextTokens("a".repeat(200)) - estimateTextTokens("a".repeat(100)),
-    );
+    expect(streamed.run.result("completed", "done")).toMatchObject({
+      throughput: { tokens: 134, durationMs: 1350.8, samples: 1, basis: "request" },
+    });
   });
 
   it("accumulates settled complete requests only, with fractional spans", () => {
     const { run } = createRun();
     run.handleEvent({ type: "message_start", message: startMessage() });
-    textUpdate(run, "first");
-    tick(400);
-    textUpdate(run, " done");
     run.handleEvent({ type: "message_end", message: endMessage(usage(20), 400) });
     // An aborted request with provider output still commits nothing.
     run.handleEvent({ type: "message_start", message: startMessage() });
-    textUpdate(run, "cut");
-    tick(900);
-    textUpdate(run, " off");
     run.handleEvent({ type: "message_end", message: endMessage(usage(999), 900, "aborted") });
-    // Final usage is irrelevant: a settled request without it is still a sample.
+    // A settled request without a provider count is not a sample either: no
+    // local estimate is ever substituted.
     run.handleEvent({ type: "message_start", message: startMessage() });
-    textUpdate(run, "no usage");
-    tick(200);
-    textUpdate(run, " at all");
     run.handleEvent({ type: "message_end", message: endMessage(undefined, 200) });
     run.handleEvent({ type: "message_start", message: startMessage() });
-    textUpdate(run, "last");
-    tick(600.5);
-    textUpdate(run, " one");
     run.handleEvent({ type: "message_end", message: endMessage(usage(30), 600.5) });
     expect(run.result("completed", "done")).toMatchObject({
-      throughput: {
-        tokens:
-          estimateTextTokens("first done") -
-          estimateTextTokens("first") +
-          (estimateTextTokens("no usage at all") - estimateTextTokens("no usage")) +
-          (estimateTextTokens("last one") - estimateTextTokens("last")),
-        durationMs: 1200.5,
-        samples: 3,
-        basis: "client-estimate",
-        version: 3,
-      },
+      throughput: { tokens: 50, durationMs: 1000.5, samples: 2, basis: "request" },
     });
   });
 
-  it("drops a block whose estimate never grows", () => {
-    // Two one-character arrivals: the estimate is 1 at both ends, so the
-    // block contributes neither tokens nor time and the response has none.
+  it("keeps a real provider zero over a positive request", () => {
     const { run } = createRun();
     run.handleEvent({ type: "message_start", message: startMessage() });
-    textUpdate(run, "a");
-    tick(40);
-    textUpdate(run, "b");
     run.handleEvent({ type: "message_end", message: endMessage(usage(0), 40) });
-    expect(run.result("completed", "done").throughput).toBeUndefined();
-    expect(run.progress().throughput).toBeUndefined();
+    expect(run.result("completed", "done")).toMatchObject({
+      throughput: { tokens: 0, durationMs: 40, samples: 1, basis: "request" },
+    });
   });
 
-  it("needs a positive span: one whole tool frame alone is not a sample", () => {
+  it("drops malformed raw provider output despite positive input, preserving genuine zero", () => {
     const { run } = createRun();
+    // usageFromPi normalizes missing/NaN/negative/fractional/infinite raw
+    // counts to a displayable 0 or rounded count. Throughput must read the
+    // RAW provider output instead: none of these may commit, even with a
+    // positive input count alongside.
+    const malformed: Array<Record<string, unknown>> = [
+      { input: 10, output: undefined, cacheRead: 0, cacheWrite: 0, totalTokens: 10 },
+      { input: 10, output: Number.NaN, cacheRead: 0, cacheWrite: 0, totalTokens: 10 },
+      { input: 10, output: -1, cacheRead: 0, cacheWrite: 0, totalTokens: 9 },
+      { input: 10, output: 12.5, cacheRead: 0, cacheWrite: 0, totalTokens: 22.5 },
+      { input: 10, output: Number.POSITIVE_INFINITY, cacheRead: 0, cacheWrite: 0, totalTokens: 10 },
+    ];
+    for (const rawUsage of malformed) {
+      run.handleEvent({ type: "message_start", message: startMessage() });
+      run.handleEvent({ type: "message_end", message: endMessage(rawUsage, 500) });
+      expect(run.progress().throughput).toBeUndefined();
+    }
+    // A genuinely reported zero over a positive request still commits, and
+    // the dropped attempts left the totals untouched.
     run.handleEvent({ type: "message_start", message: startMessage() });
     run.handleEvent({
-      type: "message_update",
-      message: startMessage(),
-      assistantMessageEvent: toolFrame({
-        type: "toolCall",
-        id: "call-1",
-        name: "Read",
-        arguments: { path: "notes.md" },
-      }),
+      type: "message_end",
+      message: endMessage({ input: 10, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10 }, 40),
     });
-    tick(500);
-    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 500) });
-    expect(run.result("completed", "done").throughput).toBeUndefined();
-    expect(run.progress().throughput).toBeUndefined();
+    expect(run.result("completed", "done")).toMatchObject({
+      throughput: { tokens: 0, durationMs: 40, samples: 1, basis: "request" },
+    });
   });
 
-  it("commits no sample for a complete tool call replayed as start, full delta, and end", () => {
+  it("times a tool-call-only response over its full request span", () => {
     const { run } = createRun();
-    const args = { path: "notes.md" };
-    const json = JSON.stringify(args);
-    const block = { type: "toolCall", id: "call-1", name: "Read", arguments: args };
+    const block = {
+      type: "toolCall",
+      id: "call-1",
+      name: "Read",
+      arguments: { path: "notes.md" },
+    };
     run.handleEvent({ type: "message_start", message: startMessage() });
     run.handleEvent({
       type: "message_update",
       message: startMessage(),
       assistantMessageEvent: toolFrame(block),
     });
-    tick(1);
+    // One toolcall_delta and nothing else: one arrival was no span under
+    // chunk timing, but the full request span always exists.
     run.handleEvent({
       type: "message_update",
-      message: startMessage(),
-      assistantMessageEvent: {
-        type: "toolcall_delta",
-        contentIndex: 0,
-        delta: json,
-        partial: assistantMessage({ content: [block] }),
-      },
+      message: { role: "assistant", content: [block] },
+      assistantMessageEvent: toolcallDeltaFrame('{"path":"notes.md"}', block),
     });
-    run.handleEvent({
-      type: "message_update",
-      message: startMessage(),
-      assistantMessageEvent: {
-        type: "toolcall_end",
-        contentIndex: 0,
-        toolCall: block,
-        partial: assistantMessage({ content: [block] }),
-      },
-    });
-    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 1) });
-    expect(run.result("completed", "done").throughput).toBeUndefined();
-    expect(run.progress().throughput).toBeUndefined();
-  });
-
-  it("counts whole tool arguments once and measures later real content", () => {
-    const { run } = createRun();
-    const args = '{"path":"notes.md"}';
-    run.handleEvent({ type: "message_start", message: startMessage() });
-    run.handleEvent({
-      type: "message_update",
-      message: startMessage(),
-      assistantMessageEvent: toolFrame({
-        type: "toolCall",
-        id: "call-1",
-        name: "Read",
-        arguments: { path: "notes.md" },
-      }),
-    });
-    // The start snapshot is not a content delivery: only the first real delta
-    // after it is, so it becomes the baseline.
-    tick(500);
-    textUpdate(run, "after");
-    tick(250);
-    textUpdate(run, " the call");
-    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 750) });
+    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 500) });
     expect(run.result("completed", "done")).toMatchObject({
-      throughput: {
-        tokens: estimateTextTokens("after the call") - estimateTextTokens("after"),
-        durationMs: 250,
-        samples: 1,
-        basis: "client-estimate",
-        version: 3,
-      },
+      throughput: { tokens: 12, durationMs: 500, samples: 1, basis: "request" },
     });
   });
 
-  it("drops a settled request without streamed content", () => {
+  it("drops a settled request without a reliable request span", () => {
     const { run } = createRun();
     run.handleEvent({ type: "message_start", message: startMessage() });
     run.handleEvent({ type: "message_end", message: endMessage(usage(11), undefined) });
@@ -1962,9 +1864,6 @@ describe("generation throughput", () => {
     const { run } = createRun();
     run.retryState.status = 429;
     run.handleEvent({ type: "message_start", message: startMessage() });
-    textUpdate(run, "stale");
-    tick(900);
-    textUpdate(run, " attempt");
     run.handleEvent({
       type: "message_end",
       message: {
@@ -1978,77 +1877,12 @@ describe("generation throughput", () => {
       },
     });
     // The failed attempt is retried on the same row: nothing settles and its
-    // arrivals never pair with the recovered output.
+    // span never pairs with the recovered output.
     expect(run.progress().throughput).toBeUndefined();
     run.handleEvent({ type: "message_start", message: startMessage() });
-    textUpdate(run, "fresh");
-    tick(120);
-    textUpdate(run, " answer");
     run.handleEvent({ type: "message_end", message: endMessage(usage(7), 120) });
     expect(run.result("completed", "done")).toMatchObject({
-      throughput: {
-        tokens: estimateTextTokens("fresh answer") - estimateTextTokens("fresh"),
-        durationMs: 120,
-        samples: 1,
-        basis: "client-estimate",
-        version: 3,
-      },
+      throughput: { tokens: 7, durationMs: 120, samples: 1, basis: "request" },
     });
-  });
-
-  it("measures parallel tool blocks on their own windows", () => {
-    const { run } = createRun();
-    const frame = (event: Record<string, unknown>) =>
-      run.handleEvent({
-        type: "message_update",
-        message: startMessage(),
-        assistantMessageEvent: { partial: assistantMessage({ content: [] }), ...event },
-      });
-    run.handleEvent({ type: "message_start", message: startMessage() });
-    frame({ type: "toolcall_start", contentIndex: 0, partial: assistantMessage({ content: [] }) });
-    frame({ type: "toolcall_start", contentIndex: 1, partial: assistantMessage({ content: [] }) });
-    // block0 opens at 0; block1 opens at 50 and its first delta is its own
-    // baseline, never block0's.
-    frame({ type: "toolcall_delta", contentIndex: 0, delta: "a".repeat(40) });
-    tick(50);
-    frame({ type: "toolcall_delta", contentIndex: 1, delta: "c".repeat(40) });
-    tick(50);
-    frame({ type: "toolcall_delta", contentIndex: 0, delta: "b".repeat(40) });
-    tick(50);
-    frame({ type: "toolcall_delta", contentIndex: 1, delta: "d".repeat(40) });
-    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 150) });
-    expect(run.result("completed", "done")).toMatchObject({
-      throughput: {
-        tokens:
-          estimateTextTokens("a".repeat(80)) -
-          estimateTextTokens("a".repeat(40)) +
-          (estimateTextTokens("c".repeat(80)) - estimateTextTokens("c".repeat(40))),
-        // [0,100] ∪ [50,150] counts the overlap once.
-        durationMs: 150,
-        samples: 1,
-        basis: "client-estimate",
-        version: 3,
-      },
-    });
-  });
-
-  it("gives no sample when parallel tool blocks each arrive once", () => {
-    const { run } = createRun();
-    const frame = (event: Record<string, unknown>) =>
-      run.handleEvent({
-        type: "message_update",
-        message: startMessage(),
-        assistantMessageEvent: { partial: assistantMessage({ content: [] }), ...event },
-      });
-    run.handleEvent({ type: "message_start", message: startMessage() });
-    for (const index of [0, 1]) {
-      frame({ type: "toolcall_start", contentIndex: index, partial: assistantMessage({ content: [] }) });
-      frame({ type: "toolcall_delta", contentIndex: index, delta: `{"n":${index}}` });
-      frame({ type: "toolcall_end", contentIndex: index, partial: assistantMessage({ content: [] }) });
-      tick(1);
-    }
-    run.handleEvent({ type: "message_end", message: endMessage(usage(12), 2) });
-    expect(run.result("completed", "done").throughput).toBeUndefined();
-    expect(run.progress().throughput).toBeUndefined();
   });
 });

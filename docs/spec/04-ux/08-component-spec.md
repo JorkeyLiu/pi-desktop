@@ -1661,19 +1661,21 @@ not a working claim, is what the reader sees.
   dock instead of becoming one-line ellipses.
 - The metrics group ends with average speed, labelled `Speed` and stated in
   the exact unit `tok/s`: one session average for the selected chain, computed
-  from its canonical per-run client estimates (locally estimated received
-  content over the union of each content block's own first-to-last span) and
-  stated with no estimate
-  prefix and no tooltip. Stored totals from the retired complete-request,
-  provider-output, or first-content bases, and client-estimate totals from an
-  older measurement revision, are treated as absent, never mixed
-  into this figure.
+  from its canonical per-run totals (`basis: "request"`: the provider's full
+  reported output count — reasoning included as reported — summed over the
+  summed complete dispatch-to-response-completion durations of the valid
+  successful requests) and stated with no estimate prefix and no tooltip.
+  Only valid historical stored `request` totals — unversioned, with integer
+  token/sample counts and a finite positive duration — join the figure.
+  Versioned, malformed, or fractional-count totals and stored totals on the
+  retired client-estimate (every revision), stream, or unmarked bases are
+  treated as absent, never mixed into this figure, and never recalculated.
   Failed, aborted, and in-flight runs never contribute, and child transcript
   rows never contribute no matter what usage or stream figures they carry. A
   re-reported run segment replaces its totals rather than adding a duplicate;
-  only distinct run segments sum. A real zero estimate over a positive span is
-  a genuine `0`; a chain whose snapshots carry no totals reads `—`, never an
-  invented zero or a heuristic estimate.
+  only distinct run segments sum. A real provider zero over a positive
+  request span is a genuine `0`; a chain whose snapshots carry no totals
+  reads `—`, never an invented zero or a heuristic estimate.
 - A delegate that settles without completing explains why, because the process
   alone does not: a `Failed`, `Timed out`, or `Aborted` capsule with no reason
   is all a reader gets, and a delegate that dies before emitting a message row
@@ -2334,19 +2336,27 @@ Single message render — either user (plaintext) or assistant (markdown streami
   Codex-style context inspector lives in the composer right toolbar,
   immediately left of the model × reasoning chip, and otherwise mirrors the
   newest assistant turn that reported usage (D347). Occupancy, remaining
-  capacity, and used/window counts are that turn's newest usage-bearing
+  capacity, and used/window counts are that turn's newest usage-bearing own
   assistant message (the last model request), using
   `input + output + cacheRead + cacheWrite` (D355; `output` already carries the
-  reasoning tokens, so `reasoningTokens` is never added again). They are not
-  the sum of every model call in the visual tool-loop. After a task-flow
-  rebuild or its undo, while its persisted checkpoint estimate is newer than
-  any provider measurement, those same leading figures use the checkpoint's
-  after estimate instead. The turn total and provider
-  input/output/cache/reasoning/hit-rate values always remain the last actual
-  provider measurement and are never replaced by the estimate; when no
-  measurement exists they state that rather than a synthetic zero. The
-  inspector is hidden until usage exists or an installed checkpoint estimate
-  supplies a current figure.
+  reasoning tokens, so `reasoningTokens` is a subset and never added again).
+  They are not the sum of every model call in the visual tool-loop. After a
+  task-flow rebuild or its undo, while its persisted checkpoint estimate is
+  newer than any provider measurement, those same leading figures use the
+  checkpoint's after estimate instead. The turn total (`This turn` /
+  本轮合计） is separate: the summed usage of the latest usage-bearing own
+  parent turn. The model-usage row (`Provider usage` / 模型用量） is separate
+  again: the cumulative provider usage of the whole own main session,
+  including earlier transcript pages, folded by physical operation identity
+  (`addUsage` operation dedup) so a re-reported request counts once, and
+  excluding child-session rows. Its reasoning value is the summed subset of
+  its summed output, stated as reported and never added into any total. Its
+  cache hit rate is `sum(cacheRead) / sum(input + cacheRead + cacheWrite)`,
+  where `inputTokens` excludes both cache read and cache write. Neither the
+  turn total nor the cumulative model-usage row is ever replaced by a
+  checkpoint estimate; when no measurement exists they state that rather
+  than a synthetic zero. The inspector is hidden until usage exists or an
+  installed checkpoint estimate supplies a current figure.
   percentage and omits the redundant `Context` label; the leading figure
   (ring arc, percentage, token label, popover heading, tooltip, and
   `aria-label`) follows `settings.contextUsageDisplay` — `"remaining"`
@@ -2363,10 +2373,12 @@ Single message render — either user (plaintext) or assistant (markdown streami
   and streamed response are separate; parallel top-level tools count overlapping
   time once, and nested delegate timing is excluded. Older messages retain the
   existing response duration for the model row but cannot contribute request
-  wait. Model usage is compressed into one
-  inline summary row that retains exact last-request
-  input/output/cache/reasoning values
-  and the provider-reported cache hit rate when available. Tool usage is
+  wait. Model usage is compressed into one inline summary row carrying the
+  cumulative exact input/output/cache/reasoning values of the whole own
+  main session (earlier pages included, operation-deduped, child rows
+  excluded) and the cache hit rate `sum(cacheRead) /
+  sum(input + cacheRead + cacheWrite)` when cache-read metadata exists.
+  Tool usage is
   compressed into one aggregate row showing tool types, calls, and estimated
   tokens; per-tool rows, share bars, source badges, and the explanatory
   estimate note are intentionally omitted from the default view. Rows below
@@ -2374,17 +2386,21 @@ Single message render — either user (plaintext) or assistant (markdown streami
   spacing; the popover keeps its floating-layer edge and draws no inner
   section rules (D297). Generation speed is one session average in tokens
   per second across the whole session's settled own assistant responses —
-  the same canonical totals as subagent speed (locally estimated received
-  content over the union of each content block's own first-to-last span), never
-  the latest turn alone, and not updated while a response
-  is streaming. Its label stays ordinary (`Generation speed`); hovering the
-  label explains that it is the client's stream reception speed and that the
-  token count is estimated. Child-stream rows belong to child sessions and
-  never join the parent's figure; failed, aborted, and in-flight turns never
-  contribute. Totals stored on the retired complete-request, provider-output,
-  or first-content bases, and client-estimate totals from an older measurement
-  revision, are treated as absent, never mixed. With no usable
-  sample the value is `—`. The
+  the same canonical totals as subagent speed (`basis: "request"`: the
+  provider's full reported output count, reasoning included as reported,
+  over each complete request's dispatch-to-response-completion span, summed
+  as `sum(tokens) / sum(durationMs)`), never the latest turn alone, and not
+  updated while a response is streaming. Its label stays ordinary
+  (`Generation speed`); hovering the label explains that the figure is the
+  supplier-reported output tokens per full model request time, including the
+  wait for the first response and excluding tool execution. Child-stream
+  rows belong to child sessions and never join the parent's figure; failed,
+  aborted, and in-flight turns never contribute. Only valid historical
+  stored `request` totals — unversioned, with integer token/sample counts
+  and a finite positive duration — join the figure; versioned, malformed,
+  or fractional-count totals and totals on the retired client-estimate
+  (every revision), stream, or unmarked bases are treated as absent, never
+  mixed and never recalculated. With no usable sample the value is `—`. The
   context-window total uses the same effective model window as the agent
   sidecar: a published models.dev `limit.context` replaces a legacy 128k
   generic binding seed, while a non-default per-model Advanced value remains
