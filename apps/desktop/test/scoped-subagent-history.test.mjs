@@ -23,6 +23,7 @@ const {
   applySubagentHistoryPage,
   applySubagentLiveRows,
   createSubagentHistoryEntry,
+  setSubagentHistoryEntry,
   findSubagentHistoryEntry,
   subagentHistoryIsFollowing,
   subagentHistoryLiveTailRows,
@@ -998,7 +999,7 @@ test("a search range switches the window to the target and newer rows page forwa
   const merged = entryOf();
   assert.equal(calls.at(-1).options.messageBefore, undefined, "the latest read centers on nothing");
   assert.deepEqual(merged.pages.map((held) => held.start), [tailStart], "the tail page is the window");
-  assert.equal(merged.focus.messageId, "child-450", "the search target keeps its focus");
+  assert.equal(merged.focus, null, "the jump to latest consumes the search focus it leaves behind");
   assert.equal(merged.messageStart, tailStart);
   assert.equal(merged.messageEnd, selected.length);
   assert.equal(merged.hasMoreAfter, false, "the tail has been reached");
@@ -1011,6 +1012,109 @@ test("a search range switches the window to the target and newer rows page forwa
     view.every((id, index) => id === `child-${tailStart + index}`),
     "the view is one contiguous interval after the jump",
   );
+});
+
+test("a consumed search focus never revives on older paging or a reopen", async (t) => {
+  const sessionId = "topic-delegate-focus-lifecycle";
+  seedStore(sessionId);
+  const calls = [];
+  const selected = Array.from({ length: 4 * SUBAGENT_HISTORY_PAGE_SIZE }, (_, index) => index);
+  t.mock.method(
+    api,
+    "getSession",
+    sparseTransport({
+      calls,
+      selected,
+      window: Array.from({ length: SUBAGENT_HISTORY_PAGE_SIZE }, (_, offset) => offset),
+    }),
+  );
+  const entryOf = () =>
+    findSubagentHistoryEntry(useAppStore.getState().subagentHistory, sessionId, "d1");
+
+  await useAppStore.getState().ensureSubagentHistory({
+    sessionId,
+    tabKey: "d1",
+    messageId: "child-250",
+    query: "needle",
+    requestId: 11,
+  });
+  assert.equal(entryOf().focus?.requestId, 11);
+  // The reader leaves the search for the tail: the intent is spent here, at
+  // the request, not whenever the cached entry happens to leave the window.
+  const jumping = useAppStore.getState().loadLatestSubagentHistory({ sessionId, tabKey: "d1" });
+  assert.equal(entryOf().focus, null, "the latest request itself consumes the old search focus");
+  await jumping;
+  assert.equal(entryOf().focus, null);
+  // Paging back until the consumed target is inside the held interval again
+  // must not resurrect it, and neither must a plain reopen (no read: the
+  // entry is finalized at the tail it already holds).
+  await useAppStore.getState().loadOlderSubagentHistory({ sessionId, tabKey: "d1" });
+  await useAppStore.getState().loadOlderSubagentHistory({ sessionId, tabKey: "d1" });
+  await useAppStore.getState().loadOlderSubagentHistory({ sessionId, tabKey: "d1" });
+  assert.ok(entryOf().messages.some((row) => row.id === "child-250"), "the old target is held again");
+  assert.equal(entryOf().focus, null, "expanding the window does not revive the consumed focus");
+  const callsBeforeReopen = calls.length;
+  await useAppStore.getState().ensureSubagentHistory({ sessionId, tabKey: "d1" });
+  assert.equal(calls.length, callsBeforeReopen, "a finalized reopen spends no read");
+  assert.equal(entryOf().focus, null, "a reopen does not revive the consumed focus");
+});
+
+test("an older in-flight read never clears a newer search focus", async (t) => {
+  const sessionId = "topic-delegate-focus-race";
+  seedStore(sessionId);
+  const calls = [];
+  const gates = [];
+  const state = { durable: Array.from({ length: 3000 }, (_, index) => index) };
+  t.mock.method(api, "getSession", gatedTransport({ calls, state, gates }));
+  const entryOf = () =>
+    findSubagentHistoryEntry(useAppStore.getState().subagentHistory, sessionId, "d1");
+  await useAppStore.getState().ensureSubagentHistory({
+    sessionId,
+    tabKey: "d1",
+    messageId: "child-11",
+    query: "",
+    requestId: 3,
+  });
+  // A tail read starts and waits; the reader then searches again. The search
+  // supersedes the tail read at the epoch, and its own answer lands first.
+  const tailRead = useAppStore.getState().loadLatestSubagentHistory({ sessionId, tabKey: "d1" });
+  await gates[0].started;
+  assert.equal(entryOf().focus, null, "the tail request consumed the first search");
+  // A second search whose target the held window already has needs no read,
+  // so it publishes its intent without superseding the tail read's
+  // generation — the older answer still lands, and must not spend it.
+  useAppStore.setState((state) => ({
+    subagentHistory: setSubagentHistoryEntry(state.subagentHistory, {
+      ...entryOf(),
+      focus: { messageId: "child-11", query: "again", requestId: 4 },
+    }),
+  }));
+  assert.equal(entryOf().focus?.requestId, 4, "the newer search owns the entry");
+  gates[0].release();
+  await tailRead;
+  assert.equal(entryOf().focus?.requestId, 4, "the older tail answer cannot clear the newer search");
+});
+
+test("publishing an entry distinguishes an omitted focus from an explicit clear", () => {
+  const focused = {
+    ...createSubagentHistoryEntry("s-focus-publish", "d1", 1),
+    focus: { messageId: "child-1", query: "q", requestId: 9 },
+  };
+  const buckets = setSubagentHistoryEntry({}, focused);
+  const { focus: _omitted, ...withoutFocus } = focused;
+  const kept = setSubagentHistoryEntry(buckets, withoutFocus)["s-focus-publish"]?.["d1"];
+  assert.equal(kept.focus?.requestId, 9, "an update that does not name focus keeps the search");
+  const cleared = setSubagentHistoryEntry(buckets, {
+    ...focused,
+    focus: null,
+    consumedFocusRequestId: 9,
+  });
+  assert.equal(cleared["s-focus-publish"]?.["d1"].focus, null, "an explicit null consumes the search");
+  const stale = setSubagentHistoryEntry(cleared, {
+    ...focused,
+    focus: { messageId: "child-1", query: "q", requestId: 9 },
+  });
+  assert.equal(stale["s-focus-publish"]?.["d1"].focus?.requestId, 9, "a genuinely newer focus still publishes");
 });
 
 /*

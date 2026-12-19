@@ -871,24 +871,47 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
     let attachments = (!attachments.is_empty()).then_some(attachments);
 
     if record.role == "tool" {
-        let block = blocks
+        // The record is consumed here: move the tool_call block out instead
+        // of cloning it, then move its args/result payloads out of the
+        // block. Those payloads are the large values a bounded read must
+        // not copy a second time on their way to the UI message.
+        let mut blocks = blocks;
+        let block_index = blocks
             .iter()
-            .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_call"))
-            .cloned()
+            .position(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_call"));
+        let mut block = block_index
+            .map(|index| std::mem::replace(&mut blocks[index], Value::Null))
             .unwrap_or(Value::Null);
         let text = block
             .get("text")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_default();
+        let tool_call_id = block
+            .get("callId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let tool_status = block
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let (tool_args, tool_result) = match block.as_object_mut() {
+            Some(object) => (object.remove("args"), object.remove("result")),
+            None => (None, None),
+        };
+        let tool_completed_at = block
+            .get("completedAt")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let tool_duration_ms = block.get("durationMs").and_then(|v| v.as_i64());
         UiMessage {
             id: record.id,
             role: record.role,
             content: text,
-            command: command.clone(),
-            skill_mentions: skill_mentions.clone(),
+            command,
+            skill_mentions,
             session_message,
-            voice_origin: voice_origin.clone(),
+            voice_origin,
             attachments: None,
             steering,
             created_at: record.created_at,
@@ -902,32 +925,23 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             response_duration_ms,
             model_stream_duration_ms,
             response_output_tokens,
-            throughput: throughput.clone(),
+            throughput,
             error,
             revision_root_id,
             revision_count,
             active_revision,
             tool_name: record.tool_name,
-            tool_call_id: block
-                .get("callId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            tool_status: block
-                .get("status")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            tool_args: block.get("args").cloned(),
-            tool_result: block.get("result").cloned(),
-            tool_completed_at: block
-                .get("completedAt")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            tool_duration_ms: block.get("durationMs").and_then(|v| v.as_i64()),
+            tool_call_id,
+            tool_status,
+            tool_args,
+            tool_result,
+            tool_completed_at,
+            tool_duration_ms,
             is_error,
             parent_tool_call_id,
             nested_parent_tool_call_id,
             agent_name,
-            hosted_search: hosted_search.clone(),
+            hosted_search,
             model_system: None,
             announce_order: record.announce_order,
             canonical_coord: None,
@@ -990,7 +1004,9 @@ const DISPLAY_TRUNCATION_MARKER: &str =
     "\n\n[truncated for display; the full content remains in the transcript]";
 
 fn truncate_display_text(text: String, limit: usize) -> (String, bool) {
-    if text.chars().count() <= limit {
+    // Char count never exceeds byte length, so a string that fits by bytes
+    // fits by chars without an O(n) count over an already-capped field.
+    if text.len() <= limit || text.chars().count() <= limit {
         return (text, false);
     }
     let marker_len = DISPLAY_TRUNCATION_MARKER.chars().count();
@@ -1121,12 +1137,11 @@ fn record_to_ui_for_display(mut record: MessageRecord, limit: usize) -> UiMessag
         let (thinking, _) = truncate_display_text(thinking, limit);
         message.thinking = Some(thinking);
     }
-    if let Some(args) = message.tool_args.take() {
-        message.tool_args = Some(preview_value(args, limit));
-    }
-    if let Some(result) = message.tool_result.take() {
-        message.tool_result = Some(preview_value(result, limit));
-    }
+    // tool_args/tool_result need no second preview: cap_record_blocks_for_display
+    // already previewed each block's args/result under this same limit before
+    // record_to_ui moved them into the message, and previewing a capped value
+    // again rebuilds the identical tree. The meta error was never block-capped,
+    // so it still takes its one preview below.
     if let Some(error) = message.error.take() {
         message.error = Some(preview_value(error, limit));
     }
@@ -5861,6 +5876,9 @@ pub fn get_token_usage_history(
         }
     }))
 }
+#[cfg(test)]
+mod history_scope_perf_tests;
+
 #[cfg(test)]
 mod history_scope_tests;
 

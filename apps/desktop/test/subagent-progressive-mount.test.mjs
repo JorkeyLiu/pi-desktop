@@ -1,17 +1,18 @@
 /**
- * A delegate panel no longer puts a whole scoped page into one commit.
+ * A delegate panel bounds its DOM to a window slice of the loaded rows.
  *
- * The panel's *data* is unchanged: apply a page, project the entry's messages,
- * build the transcript, and flatten it. These cases render that projection
- * through the real component and assert the commit shape around it - the first
- * commit mounts a bounded run near the tail, the loaded rows arrive in batches,
- * and every loaded row (prompt rows included) ends up mounted in true order.
+ * The panel's *data* is unchanged: apply a page, project the entry's
+ * messages, build the transcript, and flatten it. What changed is the commit
+ * shape: the first commit mounts a bounded slice near the tail (plus the
+ * turn's prompt as its own row), and every loaded record stays reachable by
+ * travelling the window - nothing is dropped from the loaded interval, and
+ * nothing beyond the slice is mounted.
  *
- * SSR renders exactly one commit, so a long window's markup is the bounded run
- * and its rows states the batches that follow. The projection cases drive the
- * same reducer the pane drives, so the rows the markup does not show are
- * asserted through the state they land in rather than by pretending the first
- * commit is the finished list.
+ * SSR renders exactly one commit with no scroll geometry, so a long window's
+ * markup is that bounded tail slice. The projection cases drive the same
+ * pure window the pane drives, so the rows the markup does not show are
+ * asserted through the slices they land in rather than by pretending the
+ * first commit is the finished list.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -117,6 +118,7 @@ async function setup() {
     "/src/plugins/renderer-slots/use-slots.tsx",
   );
   const hydration = await vite.ssrLoadModule("/src/lib/subagent-hydration.ts");
+  const rowWindow = await vite.ssrLoadModule("/src/lib/subagent-row-window.ts");
   const {
     applySubagentHistoryPage,
     createSubagentHistoryEntry,
@@ -140,6 +142,7 @@ async function setup() {
     render,
     useAppStore,
     hydration,
+    rowWindow,
     applySubagentHistoryPage,
     createSubagentHistoryEntry,
     subagentHistoryTranscript,
@@ -176,21 +179,26 @@ function unitsOf(turns, hydration) {
 
 const idsOf = (rows) => rows.map((row) => row.messageId);
 
-/** Drive the batches with the same reducer the frame pump uses. */
-function drain(state, hydration) {
-  const steps = [state];
-  let guard = 0;
-  while (hydration.subagentHydrationPending(state)) {
-    state = hydration.reduceSubagentHydration(state, { kind: "step" });
-    steps.push(state);
-    guard += 1;
-    assert.ok(guard < 100, "the batches terminate");
-  }
-  return steps;
+const hydrationAttr = (html, name) =>
+  (html.match(new RegExp(`${name}="([^"]+)"`)) ?? [])[1] ?? null;
+
+/** Uniform-height window for a unit list at a scroll offset. */
+function windowAt(rowWindow, units, scrollTop, viewportHeight = 600) {
+  const keys = units.map((unit) => unit.key);
+  const promptKeys = new Set(units.filter((unit) => unit.kind === "prompt").map((unit) => unit.key));
+  return rowWindow.computeSubagentRowWindow({
+    keys,
+    promptKeys,
+    measuredHeights: new Map(keys.map((key) => [key, 50])),
+    scrollTop,
+    viewportHeight,
+  });
 }
 
+const NO_HEIGHTS = new Map();
+
 test("a long scoped window mounts a bounded run near the tail first", async () => {
-  const { vite, render, useAppStore, hydration } = await setup();
+  const { vite, render, useAppStore, rowWindow } = await setup();
   try {
     const entry = pageEntry({ count: 500, start: 2500 });
     seed(useAppStore, [entry]);
@@ -198,24 +206,26 @@ test("a long scoped window mounts a bounded run near the tail first", async () =
     const ids = renderedMessageIds(html);
     assert.equal(
       hydrationState(html),
-      "pending",
-      "the first commit says the loaded rows are still arriving",
+      "ready",
+      "the first commit's bounded slice is settled; unmounted loaded rows are spacers, not pending work",
     );
+    assert.equal(hydrationAttr(html, "data-hydration-loaded"), "501", "every loaded row is retained");
     assert.equal(
-      ids.length,
-      hydration.SUBAGENT_HYDRATION_FIRST_ROWS + 1,
-      `the first commit mounts a bounded run plus its opening (${ids.length} rows)`,
+      hydrationAttr(html, "data-hydration-mounted"),
+      String(rowWindow.SUBAGENT_ROW_WINDOW_FIRST_ROWS + 1),
+      "the first commit mounts the bounded tail run plus its turn's separate prompt",
     );
+    assert.equal(ids.length, rowWindow.SUBAGENT_ROW_WINDOW_FIRST_ROWS + 1);
     assert.deepEqual(
-      [ids[0], ...ids.slice(1)],
+      ids,
       [
         "call-1-row",
-        ...entry.messages.slice(-hydration.SUBAGENT_HYDRATION_FIRST_ROWS).map((row) => row.id),
+        ...entry.messages.slice(-rowWindow.SUBAGENT_ROW_WINDOW_FIRST_ROWS).map((row) => row.id),
       ],
-      "the first commit is the newest rows of the window, with this turn's prompt",
+      "the prompt mounts once at its real position, ahead of the newest rows actually drawn",
     );
     assert.ok(ids.includes(childId(2999)), "the tail row the reader opens on is drawn");
-    assert.ok(!ids.includes(childId(2500)), "the window's head waits for a batch");
+    assert.ok(!ids.includes(childId(2500)), "the window's head is spacer height, not DOM");
     assert.match(html, /Investigate the cache/, "the prompt mounts with its first visible child");
   } finally {
     await vite.close();
@@ -223,7 +233,7 @@ test("a long scoped window mounts a bounded run near the tail first", async () =
 });
 
 test("a window that fits the first batch mounts whole and says it is ready", async () => {
-  const { vite, render, useAppStore, hydration } = await setup();
+  const { vite, render, useAppStore, rowWindow } = await setup();
   try {
     const entry = pageEntry({ count: 8, start: 10, hasMoreBefore: false });
     seed(useAppStore, [entry]);
@@ -234,14 +244,14 @@ test("a window that fits the first batch mounts whole and says it is ready", asy
       ["call-1-row", ...entry.messages.map((row) => row.id)],
       "every row of a short window is in the first commit, prompt at its run head",
     );
-    assert.ok(hydration.SUBAGENT_HYDRATION_FIRST_ROWS > 8, "the short window is inside one batch");
+    assert.ok(rowWindow.SUBAGENT_ROW_WINDOW_FIRST_ROWS > 8, "the short window is inside one run");
   } finally {
     await vite.close();
   }
 });
 
-test("the batches mount every loaded row of the window in true order", async () => {
-  const { vite, render, useAppStore, hydration, subagentHistoryTranscript } = await setup();
+test("every loaded row stays reachable in true order through bounded slices", async () => {
+  const { vite, render, useAppStore, hydration, rowWindow, subagentHistoryTranscript } = await setup();
   try {
     const entry = pageEntry({ count: 500, start: 2500 });
     seed(useAppStore, [entry]);
@@ -250,29 +260,22 @@ test("the batches mount every loaded row of the window in true order", async () 
     const transcript = subagentHistoryTranscript(entry, [], "d1");
     const units = unitsOf(transcript.turns, hydration);
     assert.equal(units.length, 501, "the projection is the prompt plus every loaded row");
-    const state = hydration.initialSubagentHydration(units.length);
-    const steps = drain(state, hydration);
-    const mounted = steps.map((step) => idsOf(hydration.subagentVisibleRows(units, step)));
-    assert.deepEqual(mounted[0], firstIds, "the markup is the first commit, not the whole page");
-    for (const [index, ids] of mounted.entries()) {
-      assert.equal(ids[0], "call-1-row", `batch ${index} mounts the opening with its children`);
-      const children = ids.slice(1);
-      assert.deepEqual(
-        children,
-        entry.messages.slice(entry.messages.length - children.length).map((row) => row.id),
-        `batch ${index} is one contiguous trailing run of the window`,
-      );
-    }
     assert.deepEqual(
-      mounted.at(-1),
-      ["call-1-row", ...entry.messages.map((row) => row.id)],
-      "the finished list is every loaded row in physical order under its prompt",
+      firstIds,
+      ["call-1-row", ...entry.messages.slice(-rowWindow.SUBAGENT_ROW_WINDOW_FIRST_ROWS).map((row) => row.id)],
+      "the markup is the bounded tail slice, not the whole page",
     );
-    assert.ok(steps.length > 1, "a 500-row page costs more than one commit");
-    assert.ok(
-      steps.length <= 6,
-      `a 500-row page finishes in a handful of frames (${steps.length} commits)`,
-    );
+    for (const index of [0, 1, 250, 500]) {
+      const win = windowAt(rowWindow, units, index * 50);
+      assert.ok(index >= win.start && index < win.end, `unit ${index} is mountable`);
+      assert.ok(win.end - win.start <= rowWindow.SUBAGENT_ROW_WINDOW_MAX_ROWS, "the slice stays bounded");
+    }
+    const head = windowAt(rowWindow, units, 0);
+    assert.equal(head.start, 0, "the head slice starts at the prompt itself");
+    assert.equal(units[head.start].kind, "prompt");
+    const tail = windowAt(rowWindow, units, 500 * 50);
+    assert.equal(tail.end, units.length, "the tail slice ends at the newest row");
+    assert.equal(tail.promptIndex, 0, "a mid-turn tail owes its prompt separately, never by widening");
   } finally {
     await vite.close();
   }
@@ -287,6 +290,7 @@ test("an older page is revealed under the rows the reader already had", async ()
     applySubagentHistoryPage,
     createSubagentHistoryEntry,
     subagentHistoryTranscript,
+    rowWindow,
   } = await setup();
   try {
     let entry = pageEntry({ count: 500, start: 2500 });
@@ -337,53 +341,29 @@ test("an older page is revealed under the rows the reader already had", async ()
       "the prompt heads the projection and the older page sits behind it",
     );
 
-    // The reader's page is hydrated, so growth keeps it mounted and hides only
-    // the new head rows. Child indices map into unit indices with one prompt
-    // ahead of them; each batch then mounts rows above, never below.
-    const childState = hydration.reduceSubagentHydration(
-      { rowCount: 500, start: 0, end: 500 },
-      {
-        kind: "rows",
-        change: hydration.classifySubagentRowChange(
-          entry.messages.slice(500).map((row) => `answer-${row.id}`),
-          entry.messages.map((row) => `answer-${row.id}`),
-        ),
-      },
+    // Growth is classified by identity: the reader's slice shifts by the
+    // prepended page's width, so no row they were reading is dropped, and a
+    // target at the new head still reaches the oldest loaded row.
+    const change = hydration.classifySubagentRowChange(
+      entry.messages.slice(500).map((row) => `answer-${row.id}`),
+      entry.messages.map((row) => `answer-${row.id}`),
     );
-    assert.equal(childState.start, 500, "no row the reader was reading is dropped");
-    let state = {
-      rowCount: units.length,
-      start: childState.start + 1,
-      end: childState.end + 1,
-    };
-    const steps = drain(state, hydration);
-    const children = (ids) => ids.slice(1);
-    let previous = children(idsOf(hydration.subagentVisibleRows(units, steps[0])));
-    assert.deepEqual(
-      previous,
-      Array.from({ length: 500 }, (_, offset) => childId(2500 + offset)),
-      "the mounted run is still the page the reader had",
-    );
-    for (const step of steps.slice(1)) {
-      const ids = idsOf(hydration.subagentVisibleRows(units, step));
-      assert.equal(ids[0], "call-1-row", "the prompt is mounted with every batch");
-      const visible = children(ids);
-      assert.deepEqual(
-        visible.slice(visible.length - previous.length),
-        previous,
-        "each batch prepends rows and keeps the ones already mounted",
-      );
-      assert.ok(visible.length > previous.length, "each batch mounts more of the older page");
-      previous = visible;
-    }
-    assert.deepEqual(previous, children(idsOf(units)), "every loaded row of both pages ends up mounted");
+    assert.equal(change.kind, "growth");
+    assert.equal(change.hiddenAbove, 500, "the older page landed above the reader's rows");
+    const head = windowAt(rowWindow, units, 0);
+    assert.equal(head.start, 0);
+    assert.deepEqual(idsOf(units).slice(0, 2), ["call-1-row", childId(2000)]);
+    const mid = windowAt(rowWindow, units, 600 * 50);
+    assert.ok(mid.start <= 600 && mid.end > 600, "the reader's page stays reachable after the prepend");
+    assert.equal(mid.promptIndex, 0, "the prompt is owed separately from its real position");
+    assert.ok(mid.end - mid.start <= rowWindow.SUBAGENT_ROW_WINDOW_MAX_ROWS, "the slice stays bounded");
   } finally {
     await vite.close();
   }
 });
 
-test("a search hit is reached by bounded batches, never by one unbounded reveal", async () => {
-  const { vite, hydration } = await setup();
+test("a search hit is reached by a bounded focus window, never by one unbounded reveal", async () => {
+  const { vite, hydration, rowWindow } = await setup();
   try {
     const units = Array.from({ length: 500 }, (_, index) => ({
       kind: "answer",
@@ -392,39 +372,39 @@ test("a search hit is reached by bounded batches, never by one unbounded reveal"
     }));
     const target = childId(250);
     const index = units.findIndex((unit) => unit.messageId === target);
-    let state = hydration.initialSubagentHydration(units.length);
-    assert.equal(hydration.subagentRowMounted(state, index), false, "the hit is above the run");
-    let batches = 0;
-    while (!hydration.subagentRowMounted(state, index)) {
-      const previous = hydration.subagentVisibleCount(state);
-      state = hydration.reduceSubagentHydration(state, { kind: "step" });
-      const visible = hydration.subagentVisibleCount(state);
-      assert.ok(visible > previous, `batch ${batches + 1} mounts rows`);
+    const keys = units.map((unit) => unit.key);
+    const tail = rowWindow.computeSubagentRowWindow({
+      keys,
+      measuredHeights: NO_HEIGHTS,
+      scrollTop: 0,
+      viewportHeight: 0,
+      pinnedToTail: true,
+    });
+    assert.ok(index < tail.start || index >= tail.end, "the hit starts outside the tail slice");
+    const focus = rowWindow.computeSubagentRowWindow({
+      keys,
+      measuredHeights: new Map(keys.map((key) => [key, 50])),
+      scrollTop: 0,
+      viewportHeight: 600,
+      focusIndex: index,
+    });
+    assert.ok(index >= focus.start && index < focus.end, "the hit is inside the focus slice");
+    assert.ok(focus.end - focus.start <= rowWindow.SUBAGENT_ROW_WINDOW_MAX_ROWS, "the jump stays bounded");
+    assert.ok(focus.end - focus.start < units.length, "reaching the hit does not mount the whole page");
+    let current = { start: tail.start, end: tail.end };
+    let guard = 0;
+    while (current.start !== focus.start || current.end !== focus.end) {
+      const next = rowWindow.stepSubagentRowWindow(current, focus, focus.core);
       assert.ok(
-        visible - previous <= hydration.SUBAGENT_HYDRATION_STEP_ROWS,
-        `batch ${batches + 1} stays inside one batch (${visible - previous} rows)`,
+        rowWindow.subagentWindowStepCreates(current, next) <= rowWindow.SUBAGENT_ROW_WINDOW_STEP_ROWS,
+        "one commit creates at most one step",
       );
-      batches += 1;
-      assert.ok(batches < 10, "the hit is reached in a handful of batches");
+      current = next;
+      guard += 1;
+      assert.ok(guard < 100, "the jump converges");
     }
-    assert.equal(
-      hydration.subagentRowMounted(state, index),
-      true,
-      "the hit is inside the mounted run, so the focus effect can align it",
-    );
-    assert.ok(hydration.subagentVisibleCount(state) < units.length, "reaching the hit does not mount the whole page");
-    assert.equal(
-      "revealAll" in hydration,
-      false,
-      "there is no unbounded reveal for a focus to call",
-    );
-    const done = hydration.reduceSubagentHydration(state, { kind: "step" });
-    assert.equal(
-      hydration.subagentVisibleCount(done) - hydration.subagentVisibleCount(state) <=
-        hydration.SUBAGENT_HYDRATION_STEP_ROWS,
-      true,
-      "and the rows after it are one batch each",
-    );
+    assert.equal("revealAll" in hydration, false, "there is no unbounded reveal for a focus to call");
+    assert.equal("revealAll" in rowWindow, false);
   } finally {
     await vite.close();
   }

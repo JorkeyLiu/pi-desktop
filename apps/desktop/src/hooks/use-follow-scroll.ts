@@ -19,6 +19,8 @@ import { readScrollInputContext } from "../lib/scroll-input";
 import {
   captureVisibleFragment,
   remeasureVisibleFragment,
+  resolvePrependAnchor,
+  resolveReadingHoldFrame,
   PREPEND_ANCHOR_TOLERANCE_PX,
   type VisibleFragmentAnchor,
 } from "../lib/transcript-prepend-anchor";
@@ -91,6 +93,17 @@ export type FollowScrollOptions = {
    * keeps the plain stick-to-bottom contract for every other scroller.
    */
   readonly loadedEndIsLatest?: () => boolean;
+  /**
+   * Whether this scroller mounts only a slice of its loaded rows behind
+   * estimated spacers (the delegate pane's window). Opt-in: a windowed hold
+   * coarse-writes from the gained height while its fragment is unmounted,
+   * then stays armed on the one captured offset — applying on every mounted
+   * frame, so a frame still carrying spacer estimates above the fragment is
+   * corrected by the relayout that replaces them — until the reader's
+   * gesture, a jump/release, or the next reach's fresh capture ends it.
+   * The default `false` keeps every other consumer's contract unchanged.
+   */
+  readonly windowedHold?: boolean;
 };
 export function useFollowScroll(options: FollowScrollOptions = {}): FollowScroll {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -100,6 +113,8 @@ export function useFollowScroll(options: FollowScrollOptions = {}): FollowScroll
   const lastScrollGestureAtRef = useRef(-Infinity);
   const followFrameRef = useRef(0);
   const [showJump, setShowJump] = useState(false);
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
   /**
    * The reader's visible fragment, held across the commit an explicit
    * older-page read adds height above (ADR 0331). The dock's rows grow above a
@@ -168,19 +183,73 @@ export function useFollowScroll(options: FollowScrollOptions = {}): FollowScroll
       return false;
     }
     const anchorHeight = prependAnchorHeightRef.current;
+    const windowed = optionsRef.current.windowedHold === true;
+    const heightGained =
+      anchorHeight === null ? 0 : el.scrollHeight - anchorHeight;
     const current = remeasureVisibleFragment(el, held.messageId);
-    const gainedAbove = current
-      ? current.contentTop - held.contentTop
-      : anchorHeight === null
-        ? 0
-        : el.scrollHeight - anchorHeight;
     if (!prependAnchorSettledRef.current) {
       // The read this hold was taken for has not mounted its rows yet: no
       // intermediate commit may spend the hold, not a partial layout pass and
-      // not a height the browser is still resolving.
-      if (current) prependAnchorRef.current = { ...held, offset: current.offset };
+      // not a height the browser is still resolving. A windowed hold never
+      // re-derives its captured offset from an intermediate layout: the
+      // read's first publish can already carry spacer estimates above.
+      if (current && !windowed) {
+        prependAnchorRef.current = { ...held, offset: current.offset };
+      }
       return true;
     }
+    if (windowed) {
+      // The windowed contract, owned here alone: while the fragment is not
+      // mounted, coarse-write from the height gained above it (the slice
+      // the window just published stands in for the rest) and keep waiting
+      // on the one captured offset. Once the fragment is mounted, apply on
+      // this frame at once — waiting for the row's own measurement signal
+      // would race the frame that mounted it and, when that signal lands
+      // without moving the layout again, never re-drive this hold — and
+      // stay armed on the captured offset, re-deriving the correction from
+      // it on every later frame, so a frame still carrying spacer estimates
+      // above the fragment is corrected by the relayout that replaces them
+      // rather than baked in. The hold ends only with its other owners:
+      // the reader's gesture, a jump/release, or the next reach's fresh
+      // capture. A settled read that added nothing above releases instead
+      // of waiting for a mount that is not coming.
+      if (!current && heightGained < PREPEND_ANCHOR_TOLERANCE_PX) {
+        clearPrependAnchor();
+        return false;
+      }
+      const frame = resolveReadingHoldFrame({ held, current, settled: true });
+      if (frame.kind === "release") {
+        clearPrependAnchor();
+        return false;
+      }
+      if (frame.kind === "wait") {
+        if (!current && heightGained >= PREPEND_ANCHOR_TOLERANCE_PX) {
+          const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          const target = Math.min(
+            maxScrollTop,
+            Math.max(0, held.contentTop + heightGained - held.offset),
+          );
+          if (Math.abs(target - el.scrollTop) >= PREPEND_ANCHOR_TOLERANCE_PX) {
+            el.scrollTop = target;
+            recordScrollPosition(el.scrollTop);
+          }
+        }
+        return true;
+      }
+      if (!current) return true;
+      const resolution = resolvePrependAnchor(held, current, el);
+      if (resolution.target === null) {
+        // On the captured offset for now; a later spacer relayout may still
+        // walk the fragment off it, which the armed hold corrects then.
+        return true;
+      }
+      el.scrollTop = resolution.target;
+      recordScrollPosition(el.scrollTop);
+      return true;
+    }
+    const gainedAbove = current
+      ? current.contentTop - held.contentTop
+      : heightGained;
     clearPrependAnchor();
     if (gainedAbove < PREPEND_ANCHOR_TOLERANCE_PX) return false;
     const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
@@ -236,9 +305,19 @@ export function useFollowScroll(options: FollowScrollOptions = {}): FollowScroll
       );
       if (!isScrollGestureInput(event.type as ScrollInputType, input)) return;
       lastScrollGestureAtRef.current = performance.now();
+      // A reader gesture after a windowed hold settled is the reader taking
+      // the viewport back: the hold releases instead of snapping them to the
+      // captured offset on the next layout frame. A gesture that arms the
+      // next read captures a fresh hold afterwards, so it is unaffected.
+      if (
+        optionsRef.current.windowedHold === true &&
+        prependAnchorSettledRef.current
+      ) {
+        clearPrependAnchor();
+      }
       releaseDisclosureAnchor();
     },
-    [releaseDisclosureAnchor],
+    [clearPrependAnchor, releaseDisclosureAnchor],
   );
 
   useEffect(() => {

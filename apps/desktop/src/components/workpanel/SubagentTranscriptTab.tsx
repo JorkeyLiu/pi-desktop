@@ -20,6 +20,7 @@ import {
   isHistoryRevealPosition,
   isLaterRevealPosition,
   isReaderForwardReach,
+  isRecentScrollGesture,
   transcriptHasLayout,
 } from "../../lib/transcript-scroll";
 import {
@@ -50,12 +51,13 @@ import { WorkingIndicator } from "../../features/chat/transcript/ActivityGroup";
 import { SubagentTranscriptRows } from "../../features/chat/transcript/SubagentTranscriptRows";
 import {
   useSubagentPaneVisible,
-  useSubagentRowHydration,
+  useSubagentRowWindow,
 } from "../../features/chat/transcript/hooks/use-subagent-row-hydration";
 import {
   buildSubagentTranscriptUnits,
+  liveActivityStripUnits,
   stabilizeSubagentTranscriptUnits,
-  subagentVisibleRows,
+  type SubagentRowUnit,
   type SubagentTranscriptUnit,
 } from "../../lib/subagent-hydration";
 import { delegateModelId, delegateThinkingLevel } from "../../features/chat/transcript/model";
@@ -192,6 +194,15 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     () => transcriptUnits.map((unit) => unit.key),
     [transcriptUnits],
   );
+  const promptKeys = useMemo(
+    () =>
+      new Set(
+        transcriptUnits.filter((unit) => unit.kind === "prompt").map((unit) => unit.key),
+      ),
+    [transcriptUnits],
+  );
+  /** The fixed older-loading band above the slice; its height sits outside window coordinates. */
+  const reserveRef = useRef<HTMLDivElement | null>(null);
   // A handoff checkpoint is numbered by its place among this tab's accepted
   // checkpoints: the runtime persists no generation number, and the row must
   // not invent one. The order of the rows the reader is looking at is the only
@@ -287,6 +298,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   } = useFollowScroll({
     repinRequiresGesture: true,
     loadedEndIsLatest,
+    windowedHold: true,
   });
   /*
     Boundary paging, the main transcript's direction and its own gates:
@@ -300,55 +312,98 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     is the way back to the tail from there.
   */
   const olderInFlight = useRef(false);
+  const olderWheelScheduled = useRef(false);
+  /** readerIntentAt stamp already spent by a wheel reach; scrolls cannot re-arm on it. */
+  const olderWheelIntentSpent = useRef(-1);
+  /**
+   * The loaded messages when the older read was requested. The read is done
+   * when a later commit names a different array and no read is in flight:
+   * a page that grew the list settles the hold then, and a page that moved
+   * nothing settles it the same way, with no timer of its own.
+   */
+  const olderMessagesBefore = useRef<typeof history.messages | null>(null);
   const [olderLoading, setOlderLoading] = useState(false);
   const latestInFlight = useRef(false);
-  /** Rows mounted when the older read was requested; the hold settles on more. */
-  const olderRowsBefore = useRef(0);
   /** This pane has presented a row, so its geometry is a reading position. */
   const presented = useRef(false);
   const atOlderBoundary = useRef(false);
+  /** A boundary grow is travelling to the loaded edge; its latch is kept. */
+  const olderGrowPending = useRef(false);
+  const newerGrowPending = useRef(false);
   const atNewerBoundary = useRef(false);
   /**
-   * A hydration batch is about to add rows above the reader.
-   *
-   * The reading position is captured synchronously before that commit and
-   * applied once the rows are laid out, so every batch of a page keeps the same
-   * visible fragment instead of only the page's last commit doing it.
+   * The loaded rows are the store's contiguous interval; the DOM mounts only
+   * the window slice around the reader. A boundary reach grows that slice to
+   * the loaded rows' edge first - one bounded step per frame, each holding
+   * the reader's fragment - and only the completed travel is a page boundary
+   * that reads the host. `windowPending` is that travel in progress (or a
+   * search jump still owed), never "some loaded row is unmounted": unmounted
+   * loaded rows are the steady state, represented by the spacers.
    */
-  const batchHoldRef = useRef(false);
-  /**
-   * A top reach that found the loaded rows still mounting.
-   *
-   * The reach is not dropped, and it is not answered by mounting the page in
-   * one commit either: the batches the pane is already spending keep running,
-   * each one holding the reader's fragment, and the older page is asked for
-   * only once every loaded row is laid out. A gesture therefore changes the
-   * order of work, never the size of a commit.
-   */
-  const readAfterReveal = useRef(false);
-  /** Whether the pane has a visible box: a hidden pane schedules no batches. */
   const paneVisible = useSubagentPaneVisible(scrollRef);
-  const hydration = useSubagentRowHydration({
+  const searchFocusIndex = useMemo(() => {
+    const focus = history.focus;
+    if (!focus) return null;
+    const index = transcriptUnits.findIndex((unit) => unit.messageId === focus.messageId);
+    return index >= 0 ? index : null;
+  }, [history.focus, transcriptUnits]);
+  const {
+    windowState,
+    registerRow,
+    growTowardTop,
+    growTowardBottom,
+  } = useSubagentRowWindow({
     keys: transcriptKeys,
+    promptKeys,
+    scrollRef,
+    topReserveRef: reserveRef,
     visible: paneVisible,
-    beforeBatch: () => {
-      if (!olderInFlight.current && !readAfterReveal.current) return;
-      holdReadingPosition();
-      batchHoldRef.current = true;
-    },
+    isPinnedToTail: () => isPinned() && loadedEndIsLatest(),
+    focusIndex: searchFocusIndex,
+    focusRequestId: history.focus?.requestId ?? 0,
+    focusPending: Boolean(history.focus) && searchFocusIndex === null,
   });
-  /** The rows of the loaded transcript that are mounted right now. */
-  const visibleUnits = subagentVisibleRows(transcriptUnits, hydration);
+  const windowPending = windowState.pending;
+  const windowPendingRef = useRef(windowPending);
+  const atLoadedStartRef = useRef(windowState.atLoadedStart);
+  const atLoadedEndRef = useRef(windowState.atLoadedEnd);
   /**
-   * Whether this commit is still presenting the rows it has loaded.
-   *
-   * Derived from the rows the commit actually mounts rather than from the
-   * pump's last published state: a response and the batch that mounts it land
-   * in different commits, so the state is one commit behind the list it
-   * describes. The pane's own status attribute, the loading hold, and the
-   * deferred top read all ask this question, so they all read this answer.
+   * Length of the loaded list the published slice was computed for. The
+   * older-page hold settles only once the slice names the grown list: in
+   * the commit that carries the page the slice still describes the previous
+   * list (the window reconciles the new keys after this pane's layout
+   * effects), so settling then would measure a fragment that is not mounted
+   * yet and either lose the correction or spend it on the new head.
    */
-  const hydrationPending = visibleUnits.length < transcriptUnits.length;
+  const windowLoadedLengthRef = useRef(windowState.loadedLength);
+  windowLoadedLengthRef.current = windowState.loadedLength;
+  useLayoutEffect(() => {
+    windowPendingRef.current = windowPending;
+    atLoadedStartRef.current = windowState.atLoadedStart;
+    atLoadedEndRef.current = windowState.atLoadedEnd;
+  });
+  // The windowState of the latest commit, for gesture callbacks that fire
+  // after the travel they armed has already settled in a newer commit.
+  const windowStateRef = useRef(windowState);
+  windowStateRef.current = windowState;
+  const visibleUnits = useMemo(
+    () => transcriptUnits.slice(windowState.start, windowState.end),
+    [transcriptUnits, windowState.start, windowState.end],
+  );
+  const promptUnit =
+    windowState.promptIndex === null ? null : (transcriptUnits[windowState.promptIndex] ?? null);
+  // The pinned live-activity strip below the rows: what the chain is doing
+  // now, projected beside the history window. The strip reuses the
+  // transcript's own units (same conversion, same stable keys) and drops
+  // only the unit keys the mounted slice — or its separate prompt — already
+  // draws, so following the tail, where the same row merges inline, never
+  // shows it twice, and a slice cut between a reply's thinking and answer
+  // units keeps the undrawn half here instead of vanishing until the
+  // reader pages to it.
+  const liveActivityUnits = useMemo<readonly SubagentRowUnit[]>(
+    () => liveActivityStripUnits(transcriptUnits, history.liveActivity, visibleUnits, promptUnit),
+    [history.liveActivity, promptUnit, transcriptUnits, visibleUnits],
+  );
   // In-flight activity is part of `transcriptMessages`, so it mounts with its
   // own turn and opening instead of a second section below the transcript.
   useLayoutEffect(() => {
@@ -362,111 +417,118 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
    * can settle it.
    */
   const beginOlderRead = () => {
+    // The reach that spends this read is spent with it. The boundary effect
+    // below re-runs on commits touching its deps (the travel settling, the
+    // read landing), so a latch left armed across the landing would answer
+    // the prepended head as a fresh reach and page on with no gesture.
+    atOlderBoundary.current = false;
+    olderGrowPending.current = false;
+    olderWheelIntentSpent.current = readerIntentAt();
     olderInFlight.current = true;
     setOlderLoading(true);
-    /** Rows loaded when the read was requested; the read is the page's commit. */
-    olderRowsBefore.current = transcriptUnits.length;
+    olderMessagesBefore.current = history.messages;
     holdReadingPosition();
     history.loadOlder();
   };
   /**
-   * The deferred reach reads through this holder so the effect that flushes it
-   * never captures a stale row count from an earlier commit.
+   * The reach reads through this holder so the effect that flushes it never
+   * captures a stale row count from an earlier commit.
    */
   const beginOlderReadRef = useRef(beginOlderRead);
+  beginOlderReadRef.current = beginOlderRead;
   const requestOlder = () => {
     if (olderInFlight.current) return;
     if (!history.hasMoreBefore || history.refreshing || history.status === "loading") return;
-    // A reach at the top while the rows this pane already loaded are still
-    // arriving mounts them first. The top of a partly mounted page is not a
-    // page boundary, so asking the host for more from there would read ahead of
-    // rows the reader cannot see yet. The reach stays armed and the pane's own
-    // batches keep running - one batch per frame, never the whole page in one
-    // commit - and the boundary reads its older page once they are laid out.
-    if (hydrationPending) {
+    // Grow the mounted slice to the loaded head first. The top of a partly
+    // travelled slice is not a page boundary, so asking the host for more
+    // from there would read ahead of rows the reader cannot see yet. The
+    // completed travel reads its page from the effect below, in the same
+    // frame the slice reaches the loaded rows' first row.
+    if (!atLoadedStartRef.current) {
+      olderGrowPending.current = true;
       holdReadingPosition();
-      readAfterReveal.current = true;
+      growTowardTop();
       return;
     }
     beginOlderRead();
   };
-  /**
-   * The commit's own hydration state, for event handlers.
-   *
-   * A scroll handler runs after a commit, so it must not read the render it was
-   * closed over: a window whose rows are still mounting is not a page boundary.
-   * A latch armed by that transient clamp would page forward from a half-built
-   * window - a replaced focus window mounts its rows above the viewport and
-   * then sits at the bottom for a moment, which is not a reader reach.
-   */
-  const hydrationPendingRef = useRef(hydrationPending);
-  useLayoutEffect(() => {
-    hydrationPendingRef.current = hydrationPending;
-  });
   const requestNewer = () => {
-    if (hydrationPendingRef.current) return;
     if (history.refreshing || history.status === "loading") return;
     if (!history.hasMoreAfter || history.laterStalled) return;
+    // Mirror of the older reach: grow the mounted slice to the loaded end
+    // first. The bottom of a partly travelled slice is not a page boundary,
+    // so asking the host for more from there would read ahead of rows the
+    // reader cannot see yet. The completed travel reads its page from the
+    // effect below, in the same frame the slice reaches the loaded rows' end.
+    if (!atLoadedEndRef.current) {
+      newerGrowPending.current = true;
+      holdReadingPosition();
+      growTowardBottom();
+      return;
+    }
+    if (windowPendingRef.current) return;
+    atNewerBoundary.current = false;
+    newerGrowPending.current = false;
     history.loadNewer();
   };
-  // The read's own state finishes before the rows it asked for are drawn, so
-  // the hold settles on the commits that mount them: the page's height above
-  // the reading position is measured from the rows, not from the answer.
-  // Live rows can grow the loaded list while that same read is still pending;
-  // they are not the older-page commit and must not release its hold or label.
-  // The read finishing is a precondition, not the whole condition: a page that
-  // arrived still has to mount every row it added, and the label says so until
-  // the last batch lands.
+  // A completed upward travel to the loaded head is the older-page boundary.
   useLayoutEffect(() => {
-    if (!olderInFlight.current || history.refreshing || hydrationPending) return;
-    if (transcriptUnits.length <= olderRowsBefore.current) return;
-    olderInFlight.current = false;
-    setOlderLoading(false);
-    settleReadingPosition();
-  }, [
-    history.messages,
-    history.refreshing,
-    hydrationPending,
-    transcriptUnits.length,
-    settleReadingPosition,
-  ]);
-  // A batch adds rows above the reader without the read publishing again, so
-  // the reading position is applied once per batch: the same fragment keeps the
-  // same viewport offset across every commit of the page, not only its last.
-  useLayoutEffect(() => {
-    if (!batchHoldRef.current) return;
-    batchHoldRef.current = false;
-    settleReadingPosition();
-  }, [visibleUnits.length, settleReadingPosition]);
-  // A reach that arrived while the loaded rows were still mounting revealed
-  // them first; the older page it pointed at is read now, after those rows are
-  // laid out, so a partly mounted page is never skipped by a host read.
-  useLayoutEffect(() => {
-    beginOlderReadRef.current = beginOlderRead;
-    if (!readAfterReveal.current || hydrationPending) return;
-    readAfterReveal.current = false;
-    if (olderInFlight.current || !atOlderBoundary.current) return;
+    if (!windowState.atLoadedStart || windowPending) return;
+    if (!atOlderBoundary.current) return;
+    if (olderInFlight.current) return;
     if (!history.hasMoreBefore || history.refreshing || history.status === "loading") return;
     beginOlderReadRef.current();
   }, [
-    beginOlderRead,
-    hydrationPending,
+    windowState.atLoadedStart,
+    windowPending,
     history.hasMoreBefore,
     history.refreshing,
     history.status,
   ]);
-  // A read that moves nothing - an overlapping page, or the head - has no rows
-  // to settle on, so its own finish releases the hold and the next reach.
-  useEffect(() => {
-    if (!olderInFlight.current || history.refreshing || hydrationPending) return;
-    const timer = window.setTimeout(() => {
-      if (!olderInFlight.current || hydrationPending) return;
-      olderInFlight.current = false;
-      setOlderLoading(false);
-      settleReadingPosition();
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [history.messages, history.refreshing, hydrationPending, settleReadingPosition]);
+  // A completed downward travel to the loaded end is the newer-page boundary.
+  useLayoutEffect(() => {
+    if (!windowState.atLoadedEnd || windowPending) return;
+    if (!atNewerBoundary.current) return;
+    if (history.refreshing || history.status === "loading") return;
+    if (!history.hasMoreAfter || history.laterStalled) return;
+    atNewerBoundary.current = false;
+    newerGrowPending.current = false;
+    history.loadNewer();
+  }, [
+    windowState.atLoadedEnd,
+    windowPending,
+    history.hasMoreAfter,
+    history.laterStalled,
+    history.refreshing,
+    history.status,
+  ]);
+  // The read's own completion settles its hold, once: a commit names a new
+  // loaded array and no read is in flight any more. A page that grew the list
+  // settles the same way as one that moved nothing, so neither a timer nor a
+  // per-batch re-capture owns the ending. Settling only marks the read:
+  // the follow hook then owns the position — coarse-writing while the held
+  // fragment is unmounted and applying on its mounted frames — and later
+  // layout frames re-drive it through its own observer.
+  useLayoutEffect(() => {
+    if (!olderInFlight.current || history.refreshing) return;
+    if (history.messages === olderMessagesBefore.current) return;
+    // The slice is recomputed for the grown list by the window's own layout
+    // effect, which runs after this one: until the published slice names the
+    // grown length, the held fragment is not mounted in the new list yet, so
+    // settling now would spend the hold on a layout that cannot measure it.
+    // Returning without clearing `olderInFlight` keeps the label and the
+    // latch until the commit that publishes the grown slice re-runs this.
+    if (windowState.loadedLength < transcriptUnits.length) return;
+    if (windowLoadedLengthRef.current < transcriptUnits.length) return;
+    olderInFlight.current = false;
+    // The gesture that armed this read is spent by it: the settle's own
+    // writes move the offset through the top band while the gesture is
+    // still recent, and a scroll handler that re-arms on that stamp would
+    // page again with no reader behind it.
+    olderWheelIntentSpent.current = readerIntentAt();
+    setOlderLoading(false);
+    settleReadingPosition();
+  }, [history.messages, history.refreshing, transcriptUnits.length, windowState.loadedLength, settleReadingPosition]);
   /**
    * The one explicit return to the tail: it reads the scope's newest page and
    * scrolls to the rows that read selected, so a pressed control never lands on
@@ -479,6 +541,12 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
    */
   const requestLatest = () => {
     if (latestInFlight.current) return;
+    // A jump to the tail ends any top/bottom reach the reader made in the
+    // window being left: keeping that latch armed would let the boundary
+    // effect answer the tail window's first slice as if it were the older
+    // page the reader asked for before the jump.
+    atOlderBoundary.current = false;
+    atNewerBoundary.current = false;
     if (!history.hasMoreAfter) {
       jumpToLatest();
       return;
@@ -489,17 +557,17 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     // replaces, and the reader must not be scrolled to a stale bottom.
     olderInFlight.current = false;
     setOlderLoading(false);
-    batchHoldRef.current = false;
-    readAfterReveal.current = false;
-    hydration.stop();
     releaseFollow();
     history.loadLatest();
   };
   useLayoutEffect(() => {
     if (!latestInFlight.current || history.refreshing) return;
+    if (!windowState.atLoadedEnd) return;
     latestInFlight.current = false;
+    atOlderBoundary.current = false;
+    atNewerBoundary.current = false;
     jumpToLatest();
-  }, [history.messages, history.refreshing, jumpToLatest]);
+  }, [history.messages, history.refreshing, jumpToLatest, windowState.atLoadedEnd]);
   const handleScroll: UIEventHandler<HTMLDivElement> = (event) => {
     followScroll(event);
     const el = scrollRef.current;
@@ -507,10 +575,22 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     // pane whose box has no layout.
     if (!el || !presented.current || !transcriptHasLayout(el)) return;
     const atTop = isHistoryRevealPosition(el, isPinned());
-    if (atTop && !atOlderBoundary.current) {
+    // Arm only outside a read in flight: the landing compensation scrolls
+    // the offset while the page settles, and arming on those would let the
+    // boundary effect spend the latch on the prepended head. Disarm on a
+    // non-top offset only once no travel is pending - mounting rows above
+    // the reader moves the offset transiently during the travel itself.
+    if (
+      atTop &&
+      !atOlderBoundary.current &&
+      !olderInFlight.current &&
+      (olderGrowPending.current ||
+        (readerIntentAt() > olderWheelIntentSpent.current &&
+          isRecentScrollGesture(performance.now(), readerIntentAt())))
+    ) {
       atOlderBoundary.current = true;
       requestOlder();
-    } else if (!atTop) {
+    } else if (!atTop && !windowPendingRef.current && !olderGrowPending.current) {
       atOlderBoundary.current = false;
     }
     // The newer boundary is only a boundary once the window is built: every
@@ -532,7 +612,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
       now: performance.now(),
       lastReaderInputAt: readerIntentAt(),
       pinned: isPinned(),
-      hydrationPending: hydrationPendingRef.current,
+      hydrationPending: windowPendingRef.current,
       atRangeBottom: isLaterRevealPosition(el),
       hasMoreAfter: hasMoreAfterRef.current,
     });
@@ -543,32 +623,49 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
       atNewerBoundary.current = false;
     }
   };
+  const runWheelReach = () => {
+      olderWheelScheduled.current = false;
+      const current = scrollRef.current;
+      if (!current || olderInFlight.current || !isHistoryRevealPosition(current, isPinned())) {
+        atOlderBoundary.current = false;
+        return;
+      }
+      // The travel this gesture armed may have completed in a commit newer
+      // than the closure's: sync the loaded-edge refs from the latest
+      // window state so the read is spent here instead of waiting on a
+      // boundary effect whose deps no longer change.
+      atLoadedStartRef.current = windowStateRef.current.atLoadedStart;
+      atLoadedEndRef.current = windowStateRef.current.atLoadedEnd;
+      windowPendingRef.current = windowStateRef.current.pending;
+      if (readerIntentAt() <= olderWheelIntentSpent.current || olderInFlight.current) {
+        atOlderBoundary.current = false;
+        return;
+      }
+      olderWheelIntentSpent.current = readerIntentAt();
+      requestOlder();
+  };
   const handleWheel: WheelEventHandler<HTMLDivElement> = (event) => {
     const el = scrollRef.current;
     // The wheel's own direction only says whether this is a top reach; the
     // follow hook has already recorded the gesture itself, whichever way it
     // points, because a downward wheel is what makes the window's end a reach
     // instead of a clamp.
-    if (
-      !el ||
-      event.deltaY >= 0 ||
-      !presented.current ||
-      !transcriptHasLayout(el) ||
-      !isHistoryRevealPosition(el, isPinned())
-    ) return;
+    // The reveal check belongs to the deferred frame below, not to this
+    // one: a wheel is judged at the offset it is about to produce, and the
+    // native scroll for this gesture has not landed yet when the wheel
+    // fires. Checking the pre-gesture offset here would refuse exactly the
+    // reaches that start a few pixels outside the reveal band.
+    if (!el || event.deltaY >= 0 || !presented.current || !transcriptHasLayout(el)) return;
     // A tall Task brief can remain the visible anchor while older children
     // prepend after it. The scroller then stays at the top and emits no second
     // scroll event for another wheel reach, so the boundary latch must not
     // suppress the next explicit upward gesture. Defer the read until after
     // the wheel's native scroll so the hold captures the reader's final offset.
+    if (olderInFlight.current || atOlderBoundary.current || olderWheelScheduled.current) return;
     atOlderBoundary.current = true;
-    requestAnimationFrame(() => {
-      const current = scrollRef.current;
-      if (!current || !isHistoryRevealPosition(current, isPinned())) return;
-      requestOlder();
-    });
+    olderWheelScheduled.current = true;
+    requestAnimationFrame(runWheelReach);
   };
-
   // Several delegation tabs can be open at once, so an explicit search hit
   // is claimed only by the tab whose own conversation contains the message;
   // the other tabs stay where the reader left them.
@@ -592,8 +689,14 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   // the loaded ones do: a batch that mounts the target is the commit that can
   // align it.
   const transcriptContentVersion = useMemo(
-    () => ({ units: transcriptUnits, mounted: visibleUnits.length }),
-    [transcriptUnits, visibleUnits],
+    () => ({
+      units: transcriptUnits,
+      mounted: visibleUnits.length,
+      start: windowState.start,
+      end: windowState.end,
+      promptIndex: windowState.promptIndex,
+    }),
+    [transcriptUnits, visibleUnits, windowState],
   );
   useTranscriptSearchFocus({
     target: searchTarget,
@@ -719,20 +822,25 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
             aria-label={t("panel.subagent")}
             tabIndex={0}
           >
-            {/* The loaded rows arrive in batches; the attribute states whether
-              every row of the loaded window is mounted yet, so a reader (and
-              the rendered tests) can tell "still mounting" from "at the head". */}
+            {/* The loaded rows are retained whole; the mounted count is the
+              window slice (plus a turn's separate prompt), and the state is
+              pending only while that slice is still travelling or a search
+              jump is owed - so a reader (and the rendered tests) can tell
+              "still mounting" from "at the head". */}
             <div
               ref={contentRef}
               className="subagent-transcript-list"
-              data-hydration-state={hydrationPending ? "pending" : "ready"}
+              data-hydration-state={windowPending ? "pending" : "ready"}
               data-hydration-loaded={transcriptUnits.length}
-              data-hydration-mounted={visibleUnits.length}
+              data-hydration-mounted={visibleUnits.length + (promptUnit ? 1 : 0)}
+              data-window-start={windowState.start}
+              data-window-end={windowState.end}
             >
               {/* Boundary paging has no control of its own: reaching the top
                 reads the previous page and holds the fragment in view, exactly
                 like the main transcript. The line only states the read. */}
               <div
+                ref={reserveRef}
                 className="subagent-transcript-earlier transcript-history-loading"
                 role="status"
                 aria-live="polite"
@@ -763,11 +871,45 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
                 </div>
               ) : null}
               {transcriptResult ? (
-                <SubagentTranscriptRows
-                  units={visibleUnits}
-                  handoffOrdinals={handoffOrdinals}
-                  running={isRunning}
-                />
+                <>
+                  {promptUnit ? (
+                    <>
+                      <div
+                        className="subagent-transcript-spacer"
+                        aria-hidden="true"
+                        style={{ height: windowState.promptTopSpacer }}
+                      />
+                      <SubagentTranscriptRows
+                        units={[promptUnit]}
+                        handoffOrdinals={handoffOrdinals}
+                        running={isRunning}
+                        registerRow={registerRow}
+                      />
+                      <div
+                        className="subagent-transcript-spacer"
+                        aria-hidden="true"
+                        style={{ height: windowState.promptGapSpacer }}
+                      />
+                    </>
+                  ) : (
+                    <div
+                      className="subagent-transcript-spacer"
+                      aria-hidden="true"
+                      style={{ height: windowState.topSpacer }}
+                    />
+                  )}
+                  <SubagentTranscriptRows
+                    units={visibleUnits}
+                    handoffOrdinals={handoffOrdinals}
+                    running={isRunning}
+                    registerRow={registerRow}
+                  />
+                  <div
+                    className="subagent-transcript-spacer"
+                    aria-hidden="true"
+                    style={{ height: windowState.bottomSpacer }}
+                  />
+                </>
               ) : history.status === "empty" ? (
                 <div className="subagent-transcript-empty" role="status" data-testid="subagent-history-empty">
                   {t("panel.subagentHistoryEmpty")}
@@ -800,6 +942,24 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
             </TooltipButton>
           ) : null}
         </div>
+        {liveActivityUnits.length ? (
+          <section
+            className="subagent-transcript-live-activity"
+            aria-label={t("panel.subagentLiveActivity")}
+            data-testid="subagent-live-activity"
+          >
+            <div className="subagent-transcript-live-activity-title">
+              {t("panel.subagentLiveActivity")}
+            </div>
+            <div className="subagent-transcript-live-activity-rows">
+              <SubagentTranscriptRows
+                units={liveActivityUnits}
+                handoffOrdinals={handoffOrdinals}
+                running={isRunning}
+              />
+            </div>
+          </section>
+        ) : null}
         <footer className="subagent-transcript-footer" data-testid="subagent-panel-footer">
           <div className="subagent-transcript-footer-binding">
             <span

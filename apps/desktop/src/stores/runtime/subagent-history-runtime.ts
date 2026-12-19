@@ -267,7 +267,12 @@ export function createSubagentHistoryRuntime(
     // asked for the tail, so the older answer cannot decide the window. Any
     // other latest read waits for the read it would otherwise duplicate.
     if (!previous || (!supersede && (previous.refreshing || previous.status === "loading"))) return;
-    const { current } = openRead(input);
+    // Leaving a search range for the tail spends the search intent at the
+    // request, not at the answer: the one-time spend is stamped with the
+    // request it consumed, so a newer search published while this read is in
+    // flight survives both this pending entry and this read's own answer.
+    const consumedFocusRequestId = previous.focus?.requestId ?? -1;
+    const { current } = openRead(input, { focus: null, consumedFocusRequestId });
     try {
       const newest = await read(input.sessionId, pageOptions(previous));
       const entry = current();

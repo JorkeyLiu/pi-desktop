@@ -119,6 +119,39 @@ function isDelegationStartActivity(item: AssistantActivityItem): boolean {
   return item.kind === "tool" && isDelegationStartTool(item.message.toolName);
 }
 
+/**
+ * The delegate-run items one attributed row contributes, in order. This is
+ * the per-row rule `collectSubagentRuns` applies across the whole transcript;
+ * an incremental tail append applies the same rule to just the new rows so
+ * grouping never diverges from a full collection. Item kinds follow the row
+ * role exactly as the collector does: tool rows are tool items, attributed
+ * user rows are steering echoes, and every other attributed row contributes
+ * its thinking and/or answer.
+ */
+export function delegateRunItems(message: UiMessage): SubagentRunItem[] {
+  if (message.role === "tool") {
+    return [{ kind: "tool", message }];
+  }
+  // Child steering echoes are attributed user rows (role=user under a Task
+  // call), never delegate answers. They stay in the run so the chain keeps
+  // its steering context, but render as the user side.
+  if (message.role === "user") {
+    if (messageContentFacts(message).hasContent || message.error) {
+      return [{ kind: "steering-user", message }];
+    }
+    return [];
+  }
+  // A delegate turn can carry reasoning and text at once, and both are worth
+  // showing: the text is the only place its narration and report exist.
+  const items: SubagentRunItem[] = [];
+  const thinking = messageThinking(message);
+  if (thinking) items.push({ kind: "thinking", message });
+  if (messageContentFacts(message).hasContent || message.error) {
+    items.push({ kind: "answer", message });
+  }
+  return items;
+}
+
 /** Delegate rows grouped by the `Task` call that produced them, chains merged. */
 function collectSubagentRuns(
   messages: readonly UiMessage[],
@@ -135,28 +168,47 @@ function collectSubagentRuns(
       runs.set(key, run);
     }
     if (message.agentName && !run.agentName) run.agentName = message.agentName;
-    if (message.role === "tool") {
-      run.items.push({ kind: "tool", message });
-      continue;
-    }
-    // Child steering echoes are attributed user rows (role=user under a Task
-    // call), never delegate answers. They stay in the run so the chain keeps
-    // its steering context, but render as the user side.
-    if (message.role === "user") {
-      if (messageContentFacts(message).hasContent || message.error) {
-        run.items.push({ kind: "steering-user", message });
-      }
-      continue;
-    }
-    // A delegate turn can carry reasoning and text at once, and both are worth
-    // showing: the text is the only place its narration and report exist.
-    const thinking = messageThinking(message);
-    if (thinking) run.items.push({ kind: "thinking", message });
-    if (messageContentFacts(message).hasContent || message.error) {
-      run.items.push({ kind: "answer", message });
-    }
+    for (const item of delegateRunItems(message)) run.items.push(item);
   }
   return runs;
+}
+
+/**
+ * The `details.delegationId` a `Task` result carries — the one field
+ * `delegationChainMaps` indexes resume edges by. Exported so an incremental
+ * append can read a new row's contribution with the same extraction the full
+ * builder uses instead of duplicating the payload walk.
+ */
+export function detailsDelegationIdOf(message: UiMessage): string | undefined {
+  const result = message.toolResult;
+  const details =
+    result && typeof result === "object" && !Array.isArray(result)
+      ? (result as { details?: unknown }).details
+      : undefined;
+  const delegationId =
+    details && typeof details === "object" && !Array.isArray(details)
+      ? (details as { delegationId?: unknown }).delegationId
+      : undefined;
+  return typeof delegationId === "string" && delegationId ? delegationId : undefined;
+}
+
+/**
+ * Whether a `Task` call's delegation identity is settled for chain purposes:
+ * acceptance no longer depends on whether child rows exist. A call has
+ * settled when it carries its own delegation handle or is actively spawning:
+ * in each case `isAcceptedSubagentCall` returns the same verdict with or
+ * without children. Every other call — including a failed start
+ * (`error`/`denied`) with no handle — is unsettled here: its first child row
+ * may be the evidence that accepts it and, for a resume call, retargets the
+ * chain, so appending that child must re-run the full chain.
+ */
+export function isSettledSubagentCall(message: UiMessage): boolean {
+  if (message.role !== "tool" || !isDelegationStartTool(message.toolName)) return false;
+  const callId = message.toolCallId;
+  if (!callId) return false;
+  if (delegationIdForMessage(message) !== callId) return true;
+  if (message.toolStatus === "running" || message.toolStatus === "preparing") return true;
+  return false;
 }
 
 /**
@@ -213,16 +265,8 @@ export function delegationChainMaps(messages: readonly UiMessage[]): {
     }
     const toolCallId = message.toolCallId;
     if (!toolCallId) continue;
-    const result = message.toolResult;
-    const details =
-      result && typeof result === "object" && !Array.isArray(result)
-        ? (result as { details?: unknown }).details
-        : undefined;
-    const delegationId =
-      details && typeof details === "object" && !Array.isArray(details)
-        ? (details as { delegationId?: unknown }).delegationId
-        : undefined;
-    if (typeof delegationId === "string" && delegationId) {
+    const delegationId = detailsDelegationIdOf(message);
+    if (delegationId) {
       callByDelegationId.set(delegationId, toolCallId);
     }
     const args = message.toolArgs;
@@ -251,7 +295,7 @@ export function delegationChainMaps(messages: readonly UiMessage[]): {
 // delegation is one delegate session continued by a later Task call, so the
 // chain's rows all belong on the latest card, where they read as one
 // continuing conversation rather than a card per call.
-function chainLatestCalls(
+export function chainLatestCalls(
   messages: readonly UiMessage[],
 ): (toolCallId: string) => string {
   const { childOf } = delegationChainMaps(messages);
@@ -288,78 +332,32 @@ function chainLatestCalls(
  * and is dropped from this projection. A rebuilt checkpoint is drawn only
  * as its newest instance; every ordinary compaction keeps its row.
  */
-export function buildTranscriptEntries(
-  messages: UiMessage[],
-  compactions: readonly ContextCompactionMark[] = [],
-): {
+export type TranscriptAppender = {
+  appendMessage: (message: UiMessage) => void;
+  closeTurn: () => void;
+};
+
+/**
+ * The grouping step `buildTranscriptEntries` applies to every visible row, factored
+ * so an in-order tail append can group just the new rows over the previous entries
+ * instead of regrouping the whole history. The caller seeds the appender with the
+ * turn the previous rows left open; because appending mutates that turn (pushing
+ * parts and items, splitting trailing thinking), a caller reusing a published turn
+ * must clone it first — the builder's freshly built turn needs no clone.
+ */
+export function createTranscriptAppender(args: {
   entries: TranscriptEntry[];
-  visible: UiMessage[];
-} {
-  const runs = collectSubagentRuns(messages);
-  const visible = messages.filter(isTranscriptRow);
-  const anchored = new Map<string, ContextCompactionMark[]>();
-  const visibleIds = new Set(visible.map((message) => message.id));
-  const positionById = new Map<string, number>();
-  messages.forEach((message, index) => {
-    if (!positionById.has(message.id)) positionById.set(message.id, index);
-  });
-  const leading: ContextCompactionMark[] = [];
-  const addAnchored = (anchorId: string, mark: ContextCompactionMark) => {
-    const marks = anchored.get(anchorId);
-    if (marks) marks.push(mark);
-    else anchored.set(anchorId, [mark]);
-  };
-  // Rebuilds describe the same earlier region each time, so only the newest
-  // one is drawn; ordinary compaction rows all stay. Selection happens here,
-  // before anchoring. An anchor that is loaded but hidden has no row to
-  // follow, so its mark falls back to the nearest preceding visible row —
-  // or leads the projection when no visible row precedes it; an anchor that
-  // is not loaded at all still drops from this projection — unless it carries
-  // throughCoord, which places it by coordinate (leading when it precedes
-  // every visible row).
-  const effectiveCoord = (message: UiMessage): number | undefined => {
-    if (typeof message.canonicalCoord === "number" && Number.isFinite(message.canonicalCoord)) return message.canonicalCoord;
-    return typeof message.announceOrder === "number" && message.announceOrder > 0 ? message.announceOrder : undefined;
-  };
-  for (const mark of projectableCompactionMarks(compactions)) {
-    // Coord placement (host-stamped): place after last visible row with
-    // coord <= throughCoord; lead when all defined visible coords exceed it.
-    // Rows with undefined coord do not participate; if no visible row has a
-    // defined coord, fall through to the exact legacy anchor logic below.
-    if (typeof mark.throughCoord === "number" && Number.isFinite(mark.throughCoord)) {
-      let sawDefined = false;
-      let predecessorId: string | undefined;
-      for (const candidate of visible) {
-        const coord = effectiveCoord(candidate);
-        if (coord === undefined) continue;
-        sawDefined = true;
-        if (coord <= mark.throughCoord) predecessorId = candidate.id;
-      }
-      if (sawDefined) {
-        if (predecessorId) addAnchored(predecessorId, mark);
-        else leading.push(mark);
-        continue;
-      }
-    }
-    if (visibleIds.has(mark.throughMessageId)) {
-      addAnchored(mark.throughMessageId, mark);
-      continue;
-    }
-    const anchorIndex = positionById.get(mark.throughMessageId);
-    if (anchorIndex === undefined) continue;
-    let predecessorId: string | undefined;
-    for (let index = anchorIndex - 1; index >= 0; index -= 1) {
-      const candidate = messages[index]!;
-      if (isTranscriptRow(candidate)) {
-        predecessorId = candidate.id;
-        break;
-      }
-    }
-    if (predecessorId) addAnchored(predecessorId, mark);
-    else leading.push(mark);
-  }
-  const entries: TranscriptEntry[] = [];
-  let turn: AssistantTurnEntry | undefined;
+  turn?: AssistantTurnEntry;
+  /**
+   * The delegate run a tool row carries, when the caller collected them. The full
+   * builder passes its runs; a tail-append caller passes nothing and must first
+   * prove the appended tool row carries no delegate rows (see the projection's
+   * append path), so omitting runs here can never change grouping.
+   */
+  delegateForTool?: (message: UiMessage) => SubagentRun | undefined;
+}): TranscriptAppender {
+  const entries = args.entries;
+  let turn = args.turn;
 
   const ensureTurn = (message: UiMessage) => {
     if (turn) return turn;
@@ -421,9 +419,7 @@ export function buildTranscriptEntries(
     }
 
     if (message.role === "tool") {
-      const delegate = message.toolCallId
-        ? runs.get(message.toolCallId)
-        : undefined;
+      const delegate = args.delegateForTool?.(message);
       pushActivity({
         kind: "tool",
         message,
@@ -449,18 +445,20 @@ export function buildTranscriptEntries(
     }
   };
 
-  for (const mark of leading) entries.push({ kind: "compaction", mark });
+  return {
+    appendMessage,
+    closeTurn: () => {
+      turn = undefined;
+    },
+  };
+}
 
-  for (const message of visible) {
-    appendMessage(message);
-    const marks = anchored.get(message.id);
-    if (!marks) continue;
-    // The row is a divider, so whatever turn it lands inside ends there and the
-    // next assistant fragment opens a new one.
-    turn = undefined;
-    for (const mark of marks) entries.push({ kind: "compaction", mark });
-  }
-
+/**
+ * Stamp each activity part that precedes a prose part with that prose part's
+ * creation time, so a collapsed group can report when its work ended. Parts a
+ * later append already stamped keep the same value when restamped.
+ */
+export function stampTranscriptActivityEnds(entries: readonly TranscriptEntry[]): void {
   for (const entry of entries) {
     if (entry.kind !== "assistant-turn") continue;
     for (let index = 0; index < entry.parts.length; index += 1) {
@@ -475,6 +473,102 @@ export function buildTranscriptEntries(
       }
     }
   }
+}
+
+/** The coordinate a row carries for compaction placement: its host canonical rank, else its announcement order. */
+export function effectiveTranscriptCoord(message: UiMessage): number | undefined {
+  if (typeof message.canonicalCoord === "number" && Number.isFinite(message.canonicalCoord)) return message.canonicalCoord;
+  return typeof message.announceOrder === "number" && message.announceOrder > 0 ? message.announceOrder : undefined;
+}
+
+export function buildTranscriptEntries(
+  messages: UiMessage[],
+  compactions: readonly ContextCompactionMark[] = [],
+): {
+  entries: TranscriptEntry[];
+  visible: UiMessage[];
+} {
+  const runs = collectSubagentRuns(messages);
+  const visible = messages.filter(isTranscriptRow);
+  const anchored = new Map<string, ContextCompactionMark[]>();
+  const visibleIds = new Set(visible.map((message) => message.id));
+  const positionById = new Map<string, number>();
+  messages.forEach((message, index) => {
+    if (!positionById.has(message.id)) positionById.set(message.id, index);
+  });
+  const leading: ContextCompactionMark[] = [];
+  const addAnchored = (anchorId: string, mark: ContextCompactionMark) => {
+    const marks = anchored.get(anchorId);
+    if (marks) marks.push(mark);
+    else anchored.set(anchorId, [mark]);
+  };
+  // Rebuilds describe the same earlier region each time, so only the newest
+  // one is drawn; ordinary compaction rows all stay. Selection happens here,
+  // before anchoring. An anchor that is loaded but hidden has no row to
+  // follow, so its mark falls back to the nearest preceding visible row —
+  // or leads the projection when no visible row precedes it; an anchor that
+  // is not loaded at all still drops from this projection — unless it carries
+  // throughCoord, which places it by coordinate (leading when it precedes
+  // every visible row).
+  const effectiveCoord = effectiveTranscriptCoord;
+  for (const mark of projectableCompactionMarks(compactions)) {
+    // Coord placement (host-stamped): place after last visible row with
+    // coord <= throughCoord; lead when all defined visible coords exceed it.
+    // Rows with undefined coord do not participate; if no visible row has a
+    // defined coord, fall through to the exact legacy anchor logic below.
+    if (typeof mark.throughCoord === "number" && Number.isFinite(mark.throughCoord)) {
+      let sawDefined = false;
+      let predecessorId: string | undefined;
+      for (const candidate of visible) {
+        const coord = effectiveCoord(candidate);
+        if (coord === undefined) continue;
+        sawDefined = true;
+        if (coord <= mark.throughCoord) predecessorId = candidate.id;
+      }
+      if (sawDefined) {
+        if (predecessorId) addAnchored(predecessorId, mark);
+        else leading.push(mark);
+        continue;
+      }
+    }
+    if (visibleIds.has(mark.throughMessageId)) {
+      addAnchored(mark.throughMessageId, mark);
+      continue;
+    }
+    const anchorIndex = positionById.get(mark.throughMessageId);
+    if (anchorIndex === undefined) continue;
+    let predecessorId: string | undefined;
+    for (let index = anchorIndex - 1; index >= 0; index -= 1) {
+      const candidate = messages[index]!;
+      if (isTranscriptRow(candidate)) {
+        predecessorId = candidate.id;
+        break;
+      }
+    }
+    if (predecessorId) addAnchored(predecessorId, mark);
+    else leading.push(mark);
+  }
+  const entries: TranscriptEntry[] = [];
+  const appender = createTranscriptAppender({
+    entries,
+    delegateForTool: (message) =>
+      message.toolCallId ? runs.get(message.toolCallId) : undefined,
+  });
+  const appendMessage = appender.appendMessage;
+
+  for (const mark of leading) entries.push({ kind: "compaction", mark });
+
+  for (const message of visible) {
+    appendMessage(message);
+    const marks = anchored.get(message.id);
+    if (!marks) continue;
+    // The row is a divider, so whatever turn it lands inside ends there and the
+    // next assistant fragment opens a new one.
+    appender.closeTurn();
+    for (const mark of marks) entries.push({ kind: "compaction", mark });
+  }
+
+  stampTranscriptActivityEnds(entries);
 
   return { entries, visible };
 }

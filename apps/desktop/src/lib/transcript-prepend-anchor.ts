@@ -136,3 +136,39 @@ export function isPrependAnchorPending(input: {
 }): boolean {
   return input.gainedAbove < PREPEND_ANCHOR_TOLERANCE_PX && !input.readSettled;
 }
+
+/**
+ * One frame of a reading hold, decided from the layout already produced.
+ *
+ * A windowed surface (the delegate pane) publishes a slice whose spacers
+ * stand the rows above the fragment in with estimates, so the fragment's
+ * content top walks as those estimates trade for measurements. Such a hold
+ * therefore does not wait for one frame it can trust once and for all:
+ * while the read is unsettled it keeps the captured offset untouched, and
+ * once settled it applies on the first mounted frame and stays armed —
+ * every later frame re-derives the correction from that same captured
+ * offset, so a spacer relayout after an estimate frame is corrected by the
+ * next frame instead of being baked in. A settled read that added nothing
+ * above releases instead of waiting for a mount that is not coming. How
+ * long an applied hold stays armed is the caller's contract; this decides
+ * only the frame in front of it.
+ */
+export type ReadingHoldFrame =
+  | { readonly kind: "wait"; readonly anchor: VisibleFragmentFrame }
+  | { readonly kind: "apply" }
+  | { readonly kind: "release" };
+
+export function resolveReadingHoldFrame(input: {
+  readonly held: VisibleFragmentFrame;
+  readonly current: VisibleFragmentFrame | null;
+  readonly settled: boolean;
+}): ReadingHoldFrame {
+  // No mounted frame means no measured displacement: only a frame produced
+  // by the layout on screen now can apply or release a settled hold.
+  if (!input.current) return { kind: "wait", anchor: input.held };
+  const gainedAbove = input.current.contentTop - input.held.contentTop;
+  if (gainedAbove < PREPEND_ANCHOR_TOLERANCE_PX) {
+    return input.settled ? { kind: "release" } : { kind: "wait", anchor: input.held };
+  }
+  return { kind: "apply" };
+}

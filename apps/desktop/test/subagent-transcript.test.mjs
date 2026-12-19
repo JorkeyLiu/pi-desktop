@@ -27,6 +27,10 @@ const followScrollSource = await readFile(
 const storeSource = await readStoreSource();
 const eventsSource = await readStoreModule("slices/events-slice.ts");
 const sessionRuntimeSource = await readStoreModule("runtime/session-runtime.ts");
+const sessionTranscriptSource = await readFile(
+  new URL("../src/lib/session-transcript.ts", import.meta.url),
+  "utf8",
+);
 const messagesCss = await readFile(
   new URL("../src/styles/messages.css", import.meta.url),
   "utf8",
@@ -202,13 +206,10 @@ test("a live delegate row keeps the attribution its stream carried", () => {
 
 test("a terminal tool event repairs a row lost during renderer reload", () => {
   assert.match(sessionRuntimeSource, /const toolStartsByCallId = new Map/);
-  assert.match(eventsSource, /const existing = state\.messages\.some\(/);
-  assert.match(
-    eventsSource,
-    /messages: existing\s*\? state\.messages\.map\([\s\S]*?: insertMessageByAnnouncementOrder\(state\.messages, completed\)/,
-  );
+  assert.match(eventsSource, /messages: completeLiveToolMessage\(state\.messages, completed\)/);
+  assert.match(sessionTranscriptSource, /export function completeLiveToolMessage\(/);
   assert.match(eventsSource, /toolDurationMs: toolStart\s*\n\s*\? Math\.max/);
-  assert.match(eventsSource, /toolName: message\.toolName \?\? completed\.toolName/);
+  assert.match(sessionTranscriptSource, /toolName: message\.toolName \?\? completed\.toolName/);
 });
 
 test("inline delegate runs keep the live conversation process", () => {

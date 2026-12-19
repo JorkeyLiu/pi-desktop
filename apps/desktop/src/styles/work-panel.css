@@ -544,6 +544,20 @@ body:has(> .context-menu) .work-panel-header {
   flex-direction: column;
 }
 
+/* The mounted window's stand-ins for unmounted loaded rows: exact measured
+   heights, excluded from native anchoring so the pane's own hold owns the
+   reading position across a prepend. */
+.subagent-transcript-spacer {
+  flex: none;
+  overflow-anchor: none;
+}
+
+/* One loaded row's measuring wrapper: layout only, so the row inside keeps
+   its exact chrome while its height feeds the window's spacers. */
+.subagent-transcript-list > [data-subagent-row-key] {
+  min-width: 0;
+}
+
 /* A tab pane is narrower than the chat column, so the user plate's percentage
    cap needs a definite floor of its own; the bubble still shrink-wraps. */
 .subagent-transcript-list .message-row.user .message-col {

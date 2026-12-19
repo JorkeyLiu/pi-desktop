@@ -1,11 +1,12 @@
-import { memo } from "react";
+import { memo, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { isViewableImageAttachment, type MessageAttachment } from "@pi-desktop/shared";
 import { isThinkingActive } from "../../../lib/turn-process";
-import type {
-  SubagentPromptUnit,
-  SubagentRowUnit,
-  SubagentTranscriptUnit,
+import {
+  createSubagentRowElementCache,
+  type SubagentPromptUnit,
+  type SubagentRowUnit,
+  type SubagentTranscriptUnit,
 } from "../../../lib/subagent-hydration";
 import { useOpenChatFileRef } from "../../../hooks/use-preview-target";
 import { AssistantErrorMessage, MessageAttachmentImage, ThinkingRow } from "./shared";
@@ -183,28 +184,85 @@ export type SubagentTranscriptRowsProps = {
   handoffOrdinals: ReadonlyMap<string, number>;
   /** A live delegate turn: reasoning rows stream. */
   running: boolean;
+  /**
+   * Reports each mounted row's wrapper element by unit key, for height
+   * measurement. Optional: a caller with no window simply passes nothing.
+   */
+  registerRow?: (key: string, element: HTMLElement | null) => void;
 };
 
-/** Every mounted row of the delegate's conversation, in physical order. */
+/**
+ * Every mounted row of the delegate's conversation, in physical order.
+ *
+ * Rows render as one flat keyed list, as before — no grouping parents, so
+ * React's keyed sibling identity (and each row's local state) is preserved
+ * across prepends, appends, inserts, and deletes. What changes is only
+ * element creation: each row resolves through this instance's element cache,
+ * which hands back the identical element object for a row whose unit,
+ * handoff ordinal, and running flag are unchanged and creates a fresh
+ * element only for a changed row. A streamed tail delta therefore creates
+ * one element, not one per mounted row.
+ */
 export const SubagentTranscriptRows = memo(function SubagentTranscriptRows({
   units,
   handoffOrdinals,
   running,
+  registerRow,
 }: SubagentTranscriptRowsProps) {
+  const elementCacheRef = useRef<ReturnType<typeof createSubagentRowElementCache> | null>(null);
+  elementCacheRef.current ??= createSubagentRowElementCache();
+  const elementCache = elementCacheRef.current;
+  const elements = units.map((unit) =>
+    elementCache.resolve(
+      unit.key,
+      unit,
+      unit.kind === "prompt" ? undefined : handoffOrdinals.get(unit.messageId),
+      running,
+      () => (
+        <MeasuredRow
+          key={unit.key}
+          rowKey={unit.key}
+          registerRow={registerRow}
+        >
+          {unit.kind === "prompt" ? (
+            <SubagentPromptRow unit={unit} />
+          ) : (
+            <SubagentUnitRow
+              unit={unit}
+              ordinal={handoffOrdinals.get(unit.messageId)}
+              running={running}
+            />
+          )}
+        </MeasuredRow>
+      ),
+    ),
+  );
+  elementCache.commit();
+  return <>{elements}</>;
+});
+
+/**
+ * One measured row wrapper.
+ *
+ * The window that bounds this pane's DOM measures every mounted row off its
+ * own wrapper: a thinking row can carry no `data-message-id` anchor and a
+ * tool row nests its own, so the wrapper - keyed by the unit's stable key -
+ * is the only box that is exactly one loaded row. It carries no styling of
+ * its own; the row inside keeps its exact chrome and fragment identity.
+ */
+const MeasuredRow = memo(function MeasuredRow({
+  rowKey,
+  registerRow,
+  children,
+}: {
+  rowKey: string;
+  registerRow: SubagentTranscriptRowsProps["registerRow"];
+  children: ReactNode;
+}) {
+  const setRef = (element: HTMLElement | null) => registerRow?.(rowKey, element);
   return (
-    <>
-      {units.map((unit) =>
-        unit.kind === "prompt" ? (
-          <SubagentPromptRow key={unit.key} unit={unit} />
-        ) : (
-          <SubagentUnitRow
-            key={unit.key}
-            unit={unit}
-            ordinal={handoffOrdinals.get(unit.messageId)}
-            running={running}
-          />
-        ),
-      )}
-    </>
+    <div data-subagent-row-key={rowKey} ref={setRef}>
+      {children}
+    </div>
   );
 });

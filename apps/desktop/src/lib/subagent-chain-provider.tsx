@@ -9,11 +9,10 @@ import type { UiMessage } from "@pi-desktop/shared";
 import { reuseReadonlyMap } from "./assistant-turns";
 import { reuseReferences } from "./transcript-summary";
 import {
-  createRelevantRowsCache,
-  relevantRowsIncremental,
-  type RelevantRowsCache,
-} from "./session-transcript-updates";
-import { isTaskCallRow } from "./subagent-task-call";
+  createSubagentTaskCallCache,
+  subagentTaskCallRows,
+  type SubagentTaskCallCache,
+} from "./subagent-task-rows";
 import { subagentTranscriptIndex } from "./subagent-index";
 
 /**
@@ -59,10 +58,10 @@ export function SubagentChainKeyProvider({
   // touched instead of scanning the whole transcript per token. The map
   // itself is reused while its entries are unchanged, which keeps every
   // card's render boundary intact.
-  const relevantCacheRef = useRef<RelevantRowsCache | null>(null);
-  relevantCacheRef.current ??= createRelevantRowsCache();
+  const relevantCacheRef = useRef<SubagentTaskCallCache | null>(null);
+  relevantCacheRef.current ??= createSubagentTaskCallCache();
   const rawCalls = useMemo(
-    () => relevantRowsIncremental(messages, isTaskCallRow, relevantCacheRef.current!),
+    () => subagentTaskCallRows(messages, relevantCacheRef.current!),
     [messages],
   );
   const callsRef = useRef<UiMessage[]>([]);
