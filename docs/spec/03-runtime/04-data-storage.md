@@ -202,12 +202,37 @@ per message; `seq` is implied by line order:
 ```
 
 A message line may carry an optional positive integer `announceOrder` (ADR
-0348): the first-announcement coordinate of that row, assigned once by Electron
-main and reused by every later event derived from it. Host transcript rewrites
-and forks preserve an existing stamp; a writer that predates the field leaves
-it absent and the host never invents one. It is ordering metadata, not model
-content, and needs no SQLite schema change, transcript version bump, or
-migration. Older app versions ignore the field.
+0348): the first-announcement coordinate of that row, assigned once by the
+owning runtime process and reused by every later event derived from it. Host
+transcript rewrites and forks preserve an existing stamp; a writer that
+predates the field (or was never seeded) leaves it absent and the host's
+append fallback stamps it. It is ordering metadata, not model content, and
+needs no SQLite schema change, transcript version bump, or migration. Older
+app versions ignore the field. On a mixed line — an unstamped legacy prefix
+followed by stamped rows whose allocator was seeded from stored stamps alone
+— the stored stamps overlap the legacy physical range. The host never rewrites
+them; instead every read derives one in-memory effective coordinate per row
+by a single host walk over the physical rows: an unnumbered row is a barrier
+at `max(physical index + 1, previous effective + 1)` and resets the stamped
+run; a stamped run whose smallest stamp fails to clear the running
+coordinate is remapped as a whole: its distinct stamps, taken in
+ascending stamp order, chain to `max(stored stamp, previous effective +
+1)` (repeated stamps share one coordinate, and large stamps keep their
+magnitude), so raw stamp order and ties survive even when the run is
+physically inverted, while a run that clears the barrier keeps its stored
+stamps verbatim — so a later unnumbered row never jumps ahead of an earlier
+stamped run, and pure stamped lines (including completion-order inversions)
+keep their existing semantics. Canonical ranks, served `canonicalCoord`,
+`throughCoord` stamps, the `session.announceSeed` read, and the append
+fallback all use this one effective rule. Writers mint and store in the
+same effective currency (seed = largest effective coordinate + 1), so a
+seed → append → reopen round derives the same coordinate again and the next
+seed is that coordinate + 1 — no double remap across restarts. A compaction
+filed before the remap existed carries a raw-stamp `throughCoord`; on read
+the host reprojects a `Some` filed coordinate from its `throughMessageId`
+anchor when the line overlaps (missing anchor and `None` serve as filed),
+on full, bounded, and scoped reads alike. Pure stamped and pure legacy
+lines derive the identity and keep their existing semantics.
 Internal system-state rows use role `system`, empty visible content, and optional
 `meta.modelSystem = { version: 1, messageJson, beforeMessageId?, afterMessageId? }`.
 `messageJson` is validated JSON text of a Pi system message with sections and tool
@@ -299,12 +324,15 @@ Rules:
   compaction that produced it. A record whose `throughMessageId` anchor no
   longer exists is dropped, per record, on read and on fork.
   `throughMessageId` is the durable transcript boundary. The host stamps an
-  optional `throughCoord` at append: the through row's effective canonical
-  coordinate (stored `announceOrder` when >0, else physical message-line
-  index+1, first occurrence). It is placement metadata only — absence (legacy
-  records) means anchor placement; `throughMessageId`/`firstKeptMessageId`,
-  digest/proof and replay semantics are unchanged. A single i64 may
-  tie-collide with a legacy fallback row.
+  coordinate under the one rule above (the through row's effective
+  coordinate: its per-run remapped stamp when >0, else its barrier
+  coordinate, first occurrence), recomputes it at rewrite persistence
+  sites against the new records, and reprojects a filed `Some` coordinate
+  from the `throughMessageId` anchor on read when the line overlaps (see
+  above). It is placement metadata only — absence (legacy records) means
+  anchor placement; `throughMessageId`/`firstKeptMessageId`, digest/proof and
+  replay semantics are unchanged. A single i64 may tie-collide with an
+  equal stamped coordinate; ties break by transcript position.
   `firstKeptMessageId` and `retainedTail` reproduce the summary + applicable
   context after restart. `retainedTail` holds at most the latest user message
   for an active turn; a completed-turn checkpoint has an empty tail. The

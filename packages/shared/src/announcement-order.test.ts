@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   ANNOUNCEMENT_TURN_SEGMENT_RANGE,
   createAnnouncementAllocator,
+  insertMessageByAnnouncementOrder,
+  sortMessagesByAnnouncementOrder,
   type AnnouncementAllocator,
 } from "./announcement-order.js";
 import type { AgentEventEnvelope, UiMessage } from "./types.js";
@@ -513,5 +515,71 @@ describe("turn-segment announcement coordinates", () => {
     expect(rG2).toBe(5001);
     const rG2Tool = ao(raising, toolPrepare({ turnId: "T", toolCallId: "tool-2" }));
     expect(rG2Tool).toBe(5002);
+  });
+});
+
+describe("host-served canonical coordinates", () => {
+  it("sorts a mixed legacy/stamped window by canonicalCoord, not raw announceOrder", () => {
+    // Host-served effective coords for a legacy prefix followed by a
+    // rebuilt suffix stamped 1,2,2 (plus a later 1025-stamp row): raw
+    // stamps would pull the suffix ahead of the legacy rows.
+    const rows = [
+      message("later", "assistant", { announceOrder: 1025, canonicalCoord: 1025 }),
+      message("reply", "assistant", { announceOrder: 2, canonicalCoord: 8 }),
+      message("legacy-6", "user", { canonicalCoord: 6 }),
+      message("prompt", "user", { announceOrder: 1, canonicalCoord: 7 }),
+      message("legacy-1", "user", { canonicalCoord: 1 }),
+      message("legacy-3", "assistant", { canonicalCoord: 3 }),
+    ];
+    expect(sortMessagesByAnnouncementOrder(rows).map((row) => row.id)).toEqual([
+      "legacy-1",
+      "legacy-3",
+      "legacy-6",
+      "prompt",
+      "reply",
+      "later",
+    ]);
+  });
+
+  it("keeps tied canonicalCoords in incoming order", () => {
+    const rows = [
+      message("reply", "assistant", { announceOrder: 2, canonicalCoord: 8 }),
+      message("prompt", "user", { announceOrder: 1, canonicalCoord: 7 }),
+      message("system", "user", { announceOrder: 2, canonicalCoord: 8 }),
+    ];
+    expect(sortMessagesByAnnouncementOrder(rows).map((row) => row.id)).toEqual([
+      "prompt",
+      "reply",
+      "system",
+    ]);
+  });
+
+  it("inserts a seeded live row at the tail and a withheld row at its effective slot", () => {
+    const window = [
+      message("legacy-6", "user", { canonicalCoord: 6 }),
+      message("prompt", "user", { announceOrder: 1, canonicalCoord: 7 }),
+      message("reply", "assistant", { announceOrder: 2, canonicalCoord: 8 }),
+    ];
+    // Seeded next coordinate (effective currency): appends at the tail.
+    const seeded = message("next", "user", { announceOrder: 9 });
+    expect(insertMessageByAnnouncementOrder(window, seeded).map((row) => row.id)).toEqual([
+      "legacy-6",
+      "prompt",
+      "reply",
+      "next",
+    ]);
+    // A withheld completion carrying the prompt's effective coordinate
+    // takes the slot after it, not the tail: the scan compares effective
+    // coords (8 > 7 stops after prompt), ignoring the raw 1/2 stamps.
+    const withheld = message("withheld", "assistant", {
+      announceOrder: 7,
+      createdAt: "2026-10-10T00:00:00.000Z",
+    });
+    expect(insertMessageByAnnouncementOrder(window, withheld).map((row) => row.id)).toEqual([
+      "legacy-6",
+      "prompt",
+      "withheld",
+      "reply",
+    ]);
   });
 });

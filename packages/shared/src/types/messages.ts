@@ -191,8 +191,10 @@ export type UiMessage = {
   announceOrder?: number;
   /**
    * Host-served comparable canonical coordinate (stored announceOrder when
-   * >0, else first-occurrence physical index+1). Absent when builder has no
-   * physical index; renderer falls back to announceOrder, then anchor logic.
+   * >0 — remapped by the host's per-run effective-coord rule on a mixed
+   * legacy/stamped line — else first-occurrence physical index+1). Absent
+   * when the builder has no physical index; renderer falls back to
+   * announceOrder, then anchor logic.
    */
   canonicalCoord?: number;
   createdAt: string;

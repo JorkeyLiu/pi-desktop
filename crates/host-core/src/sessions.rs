@@ -385,9 +385,12 @@ pub struct UiMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub announce_order: Option<i64>,
     /// Comparable per-message canonical coordinate served by the host:
-    /// stored announceOrder when >0, else physical message-line index + 1
-    /// (first occurrence). Absent when no first-occurrence index is known
-    /// in this builder; renderer then falls back to announceOrder/anchor.
+    /// the shared effective-coord derivation over the physical line
+    /// (first occurrence) — identity on pure stamped/legacy lines; on a
+    /// mixed line an overlapping stamped run is remapped past the legacy
+    /// barriers in memory. Stored stamps are never rewritten.
+    /// Absent when no first-occurrence index is known in this builder;
+    /// renderer then falls back to announceOrder/anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_coord: Option<i64>,
 }
@@ -1921,7 +1924,8 @@ pub fn get_session_with_options(
                 let preimage = TranscriptPreimage::read(db, id)?;
                 let coords = first_coord_map(&preimage.records);
                 let records = preimage.live_records(db, id)?;
-                let compactions = project_compactions(&records, &preimage.compactions)?;
+                let compactions =
+                    project_compactions(&records, &preimage.records, &preimage.compactions)?;
                 (coords, records, compactions, None, None, None, None)
             }
         };
@@ -1998,23 +2002,64 @@ pub fn get_session_with_options(
     }))
 }
 
-/// Effective canonical coordinate for a record at enumeration index `idx`
-/// in a physical-order enumeration: stored announceOrder when >0, else idx+1.
-/// Callers pass the SAME first-occurrence physical enumeration used at stamp
-/// time (layout physical line index), so coords are comparable to throughCoord.
-fn effective_coord_of(announce: Option<i64>, idx: usize) -> i64 {
-    match announce {
-        Some(v) if v > 0 => v,
-        _ => idx as i64 + 1,
-    }
+/// Effective canonical coordinates for one physical-order enumeration of
+/// records: the layout's shared derivation (`effective_coords_of`) over
+/// each row's stored announceOrder (`0` when absent). Legacy rows are
+/// physical barriers; an overlapping stamped run is remapped past the
+/// running floor (ties share). Pure stamped/legacy enumerations derive
+/// the identity. Callers pass the SAME first-occurrence physical
+/// enumeration used at stamp time (layout physical line index), so
+/// coords are comparable to throughCoord.
+fn effective_coords_of_records(raw_physical: &[MessageRecord]) -> Vec<i64> {
+    let announce: Vec<i64> = raw_physical
+        .iter()
+        .map(|r| r.announce_order.filter(|v| *v > 0).unwrap_or(0))
+        .collect();
+    transcripts::layout::effective_coords_of(&announce)
 }
 fn first_coord_map(raw_physical: &[MessageRecord]) -> HashMap<String, i64> {
+    let coords = effective_coords_of_records(raw_physical);
     let mut map = HashMap::new();
     for (idx, r) in raw_physical.iter().enumerate() {
-        map.entry(r.id.clone())
-            .or_insert_with(|| effective_coord_of(r.announce_order, idx));
+        map.entry(r.id.clone()).or_insert(coords[idx]);
     }
     map
+}
+/// Reproject a served compaction's filed throughCoord into effective
+/// currency from its throughMessageId (first occurrence in
+/// `raw_physical`), for compactions filed before the stamps overlapped
+/// the legacy prefix. Only a `Some` coord with a found anchor moves;
+/// a missing anchor or a `None` coord serves exactly as filed. Filed
+/// bytes are never rewritten by a read.
+fn reproject_through_coord(coords: &HashMap<String, i64>, compaction: &mut CompactionRecord) {
+    if compaction.through_coord.is_some() {
+        if let Some(coord) = coords.get(&compaction.through_message_id) {
+            compaction.through_coord = Some(*coord);
+        }
+    }
+}
+fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [CompactionRecord]) {
+    if !compactions.iter().any(|c| c.through_coord.is_some()) {
+        return;
+    }
+    let coords = effective_coords_of_records(raw_physical);
+    let overlaps = raw_physical.iter().enumerate().any(|(idx, r)| {
+        let raw_rule = match r.announce_order {
+            Some(v) if v > 0 => v,
+            _ => idx as i64 + 1,
+        };
+        coords[idx] != raw_rule
+    });
+    if !overlaps {
+        return;
+    }
+    let mut map: HashMap<String, i64> = HashMap::new();
+    for (idx, r) in raw_physical.iter().enumerate() {
+        map.entry(r.id.clone()).or_insert(coords[idx]);
+    }
+    for compaction in compactions.iter_mut() {
+        reproject_through_coord(&map, compaction);
+    }
 }
 fn fill_canonical_coords(messages: &mut [UiMessage], map: &HashMap<String, i64>) {
     for m in messages.iter_mut() {
@@ -2366,7 +2411,7 @@ pub fn announce_seed(db: &Database, session_id: &str) -> Result<i64> {
         return Err(anyhow!("session not found"));
     }
     let layout = transcripts::layout::session_layout(db.data_dir(), session_id)?;
-    Ok(layout.max_announce().max(0) + 1)
+    Ok(layout.max_effective_coord().max(0) + 1)
 }
 
 /// Load a session through a renderer history scope. The legacy
@@ -3361,7 +3406,11 @@ fn append_record(
     let record = if record.announce_order.is_none() {
         let layout = transcripts::layout::session_layout(db.data_dir(), session_id)?;
         let mut owned = record.clone();
-        owned.announce_order = Some(layout.max_announce().max(0) + 1);
+        // Store in the writers' currency (see `announce_seed`): the next
+        // effective coordinate itself. A stamp past every derived coord
+        // is identity under the shared derivation, so this row serves
+        // exactly one past the old maximum after any reload.
+        owned.announce_order = Some(layout.max_effective_coord().max(0) + 1);
         fallback_storage = owned;
         &fallback_storage
     } else {
@@ -3667,7 +3716,8 @@ pub fn compaction_source_snapshot(
     }
     let preimage = TranscriptPreimage::read(db, session_id)?;
     let records = preimage.live_records(db, session_id)?;
-    let compactions = resolve_compactions(&records, &preimage.compactions)?;
+    let mut compactions = resolve_compactions(&records, &preimage.compactions)?;
+    reproject_compactions(&preimage.records, &mut compactions);
     let source = match records.last() {
         Some(last) => Some(transcripts::CompactionSource {
             through_message_id: last.id.clone(),
@@ -3695,12 +3745,14 @@ pub fn compaction_source_snapshot(
 /// projecting it would summarize rows the summary never saw or hide rows it
 /// did.
 /// Recompute throughCoord against a rewrite's NEW records list (which becomes
-/// the new physical order). Used only at rewrite persistence sites; reads keep
-/// filed coords. Missing anchor -> None (anchor fallback).
+/// the new physical order), in the shared effective currency. Used only at
+/// rewrite persistence sites; reads reproject instead (see
+/// `reproject_compactions`). Missing anchor -> None (anchor fallback).
 fn restamp_for_rewrite(
     records: &[MessageRecord],
     compactions: &[CompactionRecord],
 ) -> Vec<CompactionRecord> {
+    let coords = effective_coords_of_records(records);
     compactions
         .iter()
         .map(|c| {
@@ -3708,7 +3760,7 @@ fn restamp_for_rewrite(
             c.through_coord = records
                 .iter()
                 .position(|r| r.id == c.through_message_id)
-                .map(|idx| effective_coord_of(records[idx].announce_order, idx));
+                .map(|idx| coords[idx]);
             c
         })
         .collect()
@@ -3743,26 +3795,35 @@ fn resolve_compactions(
 
 /// The checkpoint chain one read may show.
 ///
-/// Legacy records are returned exactly as filed, which is what every read
-/// returned before a source existed: they carry no boundary proof, so there is
-/// nothing to check them against. A source-bearing record is shown only while
-/// `resolve_compactions` accepts it; a stale divider is omitted rather than
-/// projected, because showing it would summarize rows the summary never saw.
+/// Legacy records carry no boundary proof, so there is nothing to check
+/// them against; a source-bearing record is shown only while
+/// `resolve_compactions` accepts it (a stale divider is omitted rather
+/// than projected). Either way a filed `Some` throughCoord is
+/// reprojected into effective currency from its anchor on overlap;
+/// missing anchors and `None` serve as filed.
 fn project_compactions(
     records: &[MessageRecord],
+    raw_physical: &[MessageRecord],
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
-    if !compactions.iter().any(|record| record.source.is_some()) {
-        return Ok(compactions.to_vec());
-    }
-    let resolved = resolve_compactions(records, compactions)?;
-    Ok(compactions
-        .iter()
-        .filter(|record| {
-            record.source.is_none() || resolved.iter().any(|valid| valid.id == record.id)
-        })
-        .cloned()
-        .collect())
+    let mut projected: Vec<CompactionRecord> =
+        if !compactions.iter().any(|record| record.source.is_some()) {
+            compactions.to_vec()
+        } else {
+            let resolved = resolve_compactions(records, compactions)?;
+            compactions
+                .iter()
+                .filter(|record| {
+                    record.source.is_none() || resolved.iter().any(|valid| valid.id == record.id)
+                })
+                .cloned()
+                .collect()
+        };
+    // A record filed before its stamps overlapped the legacy prefix
+    // carries a raw-stamp coord; serve it in effective currency, anchored
+    // by throughMessageId. Missing anchor / None stay as filed.
+    reproject_compactions(raw_physical, &mut projected);
+    Ok(projected)
 }
 
 /// The same rule for a read that carries the whole chain.
@@ -3777,12 +3838,15 @@ fn projected_window_compactions(
     session_id: &str,
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
-    if !compactions.iter().any(|record| record.source.is_some()) {
+    if !compactions
+        .iter()
+        .any(|record| record.source.is_some() || record.through_coord.is_some())
+    {
         return Ok(compactions.to_vec());
     }
     let preimage = TranscriptPreimage::read(db, session_id)?;
     let records = preimage.live_records(db, session_id)?;
-    project_compactions(&records, compactions)
+    project_compactions(&records, &preimage.records, compactions)
 }
 
 /// The dividers a bounded page may show.
@@ -3809,7 +3873,10 @@ fn bounded_window_compactions(
     carried: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
     let proven = carried.iter().any(|record| record.source.is_some());
-    if !proven && !transcripts::chain_carries_source(db.data_dir(), session_id, layout)? {
+    if !proven
+        && !layout.coords_overlap()
+        && !transcripts::chain_carries_source(db.data_dir(), session_id, layout)?
+    {
         return Ok(carried.to_vec());
     }
     let Some((first_row, last_row)) = page else {
@@ -3824,18 +3891,35 @@ fn bounded_window_compactions(
     }
     let records = preimage.live_records(db, session_id)?;
     let resolved = resolve_compactions(&records, &preimage.compactions)?;
+    // `resolved` drops stale records, so a resolved position is not a chain
+    // position: map each accepted record back to its filing line (the same
+    // id + created-at match the legacy loop below uses) before its position
+    // is used as a compaction-offset index.
+    let resolved_chain: Vec<usize> = preimage
+        .compactions
+        .iter()
+        .enumerate()
+        .filter(|(_, filed)| {
+            resolved
+                .iter()
+                .any(|valid| valid.id == filed.id && valid.created_at == filed.created_at)
+        })
+        .map(|(index, _)| index)
+        .collect();
     let boundary = |id: &str| records.iter().position(|record| record.id == id);
     let (Some(first), Some(last)) = (boundary(first_row), boundary(last_row)) else {
         // The page's own rows are missing from the live projection, so no
         // boundary can be placed against them. Show only what the chain still
         // accepts, and never a divider this read cannot vouch for.
-        return Ok(carried
+        let mut fallback: Vec<CompactionRecord> = carried
             .iter()
             .filter(|record| {
                 record.source.is_none() || resolved.iter().any(|valid| valid.id == record.id)
             })
             .cloned()
-            .collect());
+            .collect();
+        reproject_compactions(&preimage.records, &mut fallback);
+        return Ok(fallback);
     };
     // The divider in force is the last accepted record whose boundary precedes
     // the page. A stale newest record is already gone from `resolved`, which is
@@ -3853,8 +3937,9 @@ fn bounded_window_compactions(
         })
         .map(|(index, _)| index)
         .collect();
-    // Filing order is line order, so a chain index is a line offset and the read
-    // below presents the dividers in the order the chain filed them.
+    // Filing order is line order, so a chain index (`resolved_chain` for the
+    // accepted records) is a line offset and the read below presents the
+    // dividers in the order the chain filed them.
     let mut lines: Vec<u64> = Vec::new();
     for record in carried.iter().filter(|record| record.source.is_none()) {
         let index = preimage
@@ -3865,9 +3950,13 @@ fn bounded_window_compactions(
         lines.push(layout.compaction_offsets[index]);
     }
     if let Some(active) = active {
-        lines.push(layout.compaction_offsets[active]);
+        lines.push(layout.compaction_offsets[resolved_chain[active]]);
     }
-    lines.extend(inside.iter().map(|index| layout.compaction_offsets[*index]));
+    lines.extend(
+        inside
+            .iter()
+            .map(|index| layout.compaction_offsets[resolved_chain[*index]]),
+    );
     lines.sort_unstable();
     lines.dedup();
     let read = transcripts::read_transcript_indices_with_layout(
@@ -3877,7 +3966,9 @@ fn bounded_window_compactions(
         &[],
         &lines,
     )?;
-    Ok(read.compactions)
+    let mut served = read.compactions;
+    reproject_compactions(&preimage.records, &mut served);
+    Ok(served)
 }
 
 /// The first and last durable row a page shows, which bound its dividers.

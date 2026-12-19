@@ -954,8 +954,10 @@ distinguish (D203).
 `compaction_end.mark` is present whenever a checkpoint was installed. It is the
 renderer's whole view of that compaction: `id`, the `throughMessageId` anchor the
 transcript row sits after, `throughCoord` (host-stamped effective canonical
-coordinate of that anchor row, absent on legacy records/old-host returns, in
-which case anchor placement applies), `generation` (how many checkpoints this session has
+coordinate of that anchor row — the same normalized coordinate the host serves
+on the row itself, so a legacy-prefix rebuild places after the last legacy row
+rather than inside the stamped suffix — absent on legacy records/old-host
+returns, in which case anchor placement applies), `generation` (how many checkpoints this session has
 installed), `summaryTokens` (the summary's estimated context cost), `summarized`
 (`false` when the window rolled over without asking the model for a summary),
 `fallback` (`"retained_tail"` when summary generation failed and the checkpoint

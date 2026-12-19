@@ -2817,6 +2817,14 @@ validation still needed.
   rank-cursor pages and record every echoed `messageStart` / `messageEnd`,
   selected row id, and Task prompt identity. 5) Repeat with a legacy read that
   omits `order` and with a transcript whose rows have no `announceOrder`.
+  6) On a transcript with a long unstamped legacy prefix, file a rebuild
+  checkpoint through the last legacy row, then issue the next prompt (its
+  stamped suffix overlaps the legacy range: prompt coordinate 1, system and
+  first assistant 2) and further turns; record the divider position and the
+  row order live (before the first response lands), after a durable refresh,
+  after a reload, across canonical limited pages in both directions, and
+  after a second checkpoint through a stamped row. 7) Restart the owning
+  process and record the seed the allocator receives before its next row.
 - **Expected**: Only a run with a child in the rendered projection draws its
   prompt once: the successful third run's prompt appears with its first visible
   child, while the two zero-child failed runs and a rejected resume draw none.
@@ -2824,17 +2832,39 @@ validation still needed.
   paging. Rank cursors produce no skipped or duplicated selected row, a change
   of `order` replaces rather than joins the window, and rank/run metadata only
   pages and orders rows, never decides a prompt. The legacy read keeps physical
-  order, cursors, and the same visible-children prompt rule.
+  order, cursors, and the same visible-children prompt rule. In step 6 the
+  rebuild divider sits immediately after the last legacy row at every stage —
+  live before the first stamped response, after refresh, after reload, and on
+  every canonical page — and the legacy prefix precedes the stamped suffix in
+  canonical order with stamped ties kept in transcript order; the second
+  checkpoint's divider sits after its stamped through row. In step 7 the seed
+  clears the whole effective range (legacy extent included), so the restarted
+  allocator's first row orders after every existing row and no stored stamp
+  changes.
 - **Status**: The canonical assertions are automated by
   `apps/desktop/test/canonical-announcement-order.test.mjs` (allocator,
   shared write-once helpers, inversion, failed-resume ranks, cross-page
-  cursors, legacy fallback) and `crates/host-core/src/sessions/announcement_order_tests.rs`
-  (canonical scoped paging, seed, write-once append). The existing
+  cursors, legacy fallback), `apps/desktop/test/assistant-turns.test.mjs`
+  (rebuild mark follows the last legacy row under host-served coordinates),
+  and `crates/host-core/src/sessions/announcement_order_tests.rs`
+  (canonical scoped paging, seed, write-once append, and the mixed
+  legacy-prefix/overlapping-stamped-suffix line: seed, ranks, served
+  coordinates, both checkpoint stamps, and a fresh append, with a companion
+  layout-level remap tests in `transcripts_layout_tests.rs`). Steps 6–7 are
+  automated end to end by `scripts/e2e-legacy-rebuild-mark-real-host.mjs`
+  (both rebuild modes: divider after the last legacy row live, after refresh,
+  across session switches and a relaunch; stamped suffix 1/2/2 served at
+  effective 7/8/8; seed clears the effective range). Run record: tested
+  source = worktree `jorkey/fix/legacy-rebuild-order` at base `0e3d6a225`
+  with the uncommitted fix applied (`pnpm build:js` + `cargo build -p
+  host-core --locked`); base = `0e3d6a225`; suite =
+  `e2e-legacy-rebuild-mark-real-host.mjs`; result = PASS (exit 0, both
+  modes); environment = darwin-arm64, node v24.12.0, debug host binary,
+  isolated temp data/profile/project dirs, no user data. The existing
   `e2e-scoped-history-real-host.mjs` and `e2e-subagent-parallel-order.mjs`
   Electron fixtures cover the unchanged physical default against the same
-  built tree; they do not send the canonical opt-in. A dedicated Electron
-  canonical fixture remains outstanding, so the full rendered scenario is
-  recorded as partially automated.
+  built tree; they do not send the canonical opt-in. The full rendered
+  scenario remains recorded as partially automated.
 
 #### E2E-207c: A main-window change never disturbs an open delegation panel
 

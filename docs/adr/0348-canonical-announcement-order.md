@@ -20,6 +20,24 @@
   child of its turn in the one rendered projection; zero-child runs draw no
   prompt. `announceOrder`, `order`, rank cursors, and `firstChildRank` still own
   row order and paging, and the rejected-resume and coordinate-space rules stand.
+- Superseded in part on 2026-12-19: the seed is no longer "durable max + 1" over
+  stored stamps alone. Item 1's seed and item 2's rank key now use one effective
+  coordinate, derived by one host walk over the physical rows: an unnumbered
+  row is a barrier at `max(physical index + 1, previous effective + 1)` and
+  resets the stamped run; a stamped run whose smallest stamp fails to clear
+  the running coordinate is remapped as a whole: its distinct stamps, taken
+  in ascending stamp order, chain to `max(stored stamp, previous effective
+  + 1)` (ties share, large stamps keep their magnitude, raw order survives
+  physical inversion), while a run that clears the barrier keeps its stored
+  stamps. This repairs a
+  mixed line whose stamped suffix was seeded before any stamp existed and
+  therefore overlaps the legacy range, without rewriting stored stamps:
+  writers mint and store in the same effective currency, so seed → append →
+  reopen derives the same coordinate and the next seed is one past it. A
+  compaction filed with a raw-stamp `throughCoord` is reprojected on read
+  from its `throughMessageId` anchor when the line overlaps. Pure stamped and
+  pure legacy lines derive the identity and are unchanged; the write-once
+  stamp, the opt-in canonical read, and the no-migration rule stand.
 
 ## Context
 

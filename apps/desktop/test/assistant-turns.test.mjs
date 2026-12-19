@@ -555,6 +555,35 @@ test("multiple coord marks on one predecessor keep their order", () => {
   );
   assert.deepEqual(entries.map((e) => e.kind), ["message", "compaction", "compaction", "message"]);
 });
+test("legacy rebuild mark follows the last legacy row, not the stamped suffix", () => {
+  const { entries } = buildTranscriptEntries(
+    [
+      message("legacy-1", "user", "Old one", { canonicalCoord: 1 }),
+      message("legacy-2", "user", "Old two", { canonicalCoord: 2 }),
+      message("legacy-3", "assistant", "Old three", { canonicalCoord: 3 }),
+      message("prompt", "user", "New prompt", { canonicalCoord: 4, announceOrder: 1 }),
+      message("reply", "assistant", "New reply", { canonicalCoord: 5, announceOrder: 2 }),
+    ],
+    [
+      {
+        id: "cp-rebuild",
+        throughMessageId: "legacy-3",
+        generation: 1,
+        summaryTokens: 1,
+        summarized: true,
+        throughCoord: 3,
+      },
+    ],
+  );
+  const kinds = entries.map((e) => e.kind);
+  const markAt = kinds.indexOf("compaction");
+  assert.equal(entries[markAt].mark.id, "cp-rebuild");
+  const entryId = (e) => e.message?.id ?? e.id;
+  const before = entries.slice(0, markAt).map(entryId);
+  const after = entries.slice(markAt + 1).map(entryId);
+  assert.deepEqual(before, ["legacy-1", "legacy-2", "legacy-3"]);
+  assert.deepEqual(after, ["prompt", "reply"]);
+});
 
 test("delegate runs compare by rows so memoized groups still update", () => {
   const rowA = message("a", "tool", "one", { toolCallId: "a" });

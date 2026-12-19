@@ -246,9 +246,11 @@ export type ContextCompactionRecord = {
   throughMessageId: string;
   /**
    * Host-stamped effective canonical coordinate of the through row (stored
-   * announceOrder when >0, else physical index+1). Optional/additive: absent
-   * on legacy records (anchor placement) and on returns from an old host.
-   * Single number; may tie-collide with a legacy fallback row.
+   * announceOrder when >0, else physical index+1; on a mixed legacy/stamped
+   * line the host's served coordinate is remapped per stamped run, so the
+   * mark places after the last legacy row). Optional/additive: absent on
+   * legacy records (anchor placement) and on returns from an old host.
+   * Single number; stamped ties break by transcript position.
    */
   throughCoord?: number;
   tokensBefore: number;

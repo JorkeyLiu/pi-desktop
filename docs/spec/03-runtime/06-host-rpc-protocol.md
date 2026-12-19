@@ -391,12 +391,18 @@ to later refresh and inference; the vendor picker does not collect them.
   `session.get` also accepts `announceOrder: true` (ADR 0348). On a bounded
   read whose transcript has at least one stored coordinate, the Host sorts the
   selected scope by zero-based canonical ranks derived from the one-based
-  `announceOrder` stamp and physical position. It pages and echoes
+  effective canonical coordinate (the host's per-run remap of the stored
+  `announceOrder` on a mixed line, or the barrier coordinate for a legacy
+  row) and physical position, so
+  a legacy prefix orders before an overlapping stamped suffix. It pages and echoes
   `messageStart` / exclusive `messageEnd` in that rank space, maps ranks back to
   physical rows for the file read, and answers with `order: "announce"`;
   `historyRuns` adds `taskRank` and `firstChildRank`. Rows carry the one-based
-  write-once `announceOrder` stamp: it is the sole canonical row key, and the
-  renderer orders canonical rows by it. The host's rank cursors and
+  write-once `announceOrder` stamp and the host-served `canonicalCoord`:
+  when the host serves a `canonicalCoord` it is the row's key in the
+  effective currency (raw stamps of different runs are not comparable),
+  and the renderer orders canonical rows by that key, falling back to the
+  raw stamp only for rows the host did not coordinate. The host's rank cursors and
   `historyRuns.taskRank` / `firstChildRank` stay paging and ordering metadata:
   they are not row sort keys, and they do not decide which Task prompts are
   drawn. A row without a stamp keeps
@@ -415,8 +421,13 @@ to later refresh and inference; the vendor picker does not collect them.
   — is what marks a legacy answer.
 - `session.announceSeed({ id })` — additive read of the next first-announcement
   coordinate for a session. It returns `{ seed }`, one greater than the largest
-  stored positive `announceOrder` (or `1` when none is stored), so a restarted
-  allocator never reuses a coordinate. A missing session fails the read.
+  effective canonical coordinate (the host's per-run remap on a mixed
+  legacy/stamped line), so a restarted allocator never reuses a
+  coordinate and never re-enters the legacy range. The seed is in effective
+  currency: writers mint and store it directly, the host re-derives the same
+  effective coordinates on every read, and a seed → append → reopen round
+  returns the same coordinate with the next seed one past it. A missing
+  session fails the read.
   Electron main calls it only when creating or opening a local session and
   tolerates an older host without the method. No protocol version bump.
 - `session.getCompactionSource` — sidecar-only read of the durable input the

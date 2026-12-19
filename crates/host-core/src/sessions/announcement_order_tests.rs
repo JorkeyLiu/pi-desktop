@@ -496,3 +496,342 @@ fn canonical_pages_never_repeat_a_span_child_when_rank_order_inverts_physical_sp
         "adjacent canonical pages must not repeat rows: {overlap:?}"
     );
 }
+#[test]
+fn legacy_prefix_precedes_overlapping_stamped_suffix_everywhere() {
+    use crate::transcripts::CompactionRecord;
+
+    fn coord_of(detail: &SessionDetail, id: &str) -> Option<i64> {
+        detail
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+            .and_then(|message| message.canonical_coord)
+    }
+
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let mut rows: Vec<UiMessage> = (1..=6)
+        .map(|n| {
+            let mut row = user(&format!("legacy-{n}"), 1);
+            row.announce_order = None;
+            row
+        })
+        .collect();
+    rows.push(message("prompt", "user", Some(1), json!({})));
+    rows.push(message("system", "system", Some(2), json!({})));
+    rows.push(message("assistant-1", "assistant", Some(2), json!({})));
+    rows.push(message(
+        "tool-1",
+        "tool",
+        Some(3),
+        json!({ "toolCallId": "tool-1" }),
+    ));
+    rows.push(message("assistant-2", "assistant", Some(1025), json!({})));
+    rows.push(message("prompt-2", "user", Some(1026), json!({})));
+    rows.push(message("assistant-3", "assistant", Some(1027), json!({})));
+    write(&db, &session, &rows);
+
+    // Seed clears the normalized range, never reuses an overlapping stamp.
+    assert_eq!(announce_seed(&db, &session.id).unwrap(), 1028);
+
+    // Canonical limited pagination walks legacy prefix then stamped suffix,
+    // ties in physical order, with no skip or repeat (reload = fresh read).
+    let mut before = None;
+    let mut pages: Vec<Vec<String>> = Vec::new();
+    loop {
+        let page = read(&db, &session.id, 4, before, true);
+        assert_eq!(page.order.as_deref(), Some("announce"));
+        pages.push(page.messages.iter().map(|m| m.id.clone()).collect());
+        if page.has_more_before != Some(true) {
+            break;
+        }
+        before = page.message_start;
+    }
+    pages.reverse();
+    let walked: Vec<String> = pages.into_iter().flatten().collect();
+    assert_eq!(
+        walked,
+        vec![
+            "legacy-1",
+            "legacy-2",
+            "legacy-3",
+            "legacy-4",
+            "legacy-5",
+            "legacy-6",
+            "prompt",
+            "system",
+            "assistant-1",
+            "tool-1",
+            "assistant-2",
+            "prompt-2",
+            "assistant-3",
+        ]
+    );
+
+    // Served canonical coords are the normalized ones: legacy identity,
+    // stamped suffix shifted by the non-overlapping legacy excess.
+    let full = get_session_with_options(&db, &session.id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(coord_of(&full, "legacy-3"), Some(3));
+    assert_eq!(coord_of(&full, "legacy-6"), Some(6));
+    assert_eq!(coord_of(&full, "prompt"), Some(7));
+    assert_eq!(coord_of(&full, "system"), Some(8));
+    assert_eq!(coord_of(&full, "assistant-1"), Some(8));
+    assert_eq!(coord_of(&full, "assistant-3"), Some(1027));
+
+    // A compaction filed at the last legacy row stamps its normalized coord;
+    // a later one at the last stamped row stamps past the whole suffix.
+    let mut at_legacy = CompactionRecord {
+        id: "cp-legacy".into(),
+        summary: "summary".into(),
+        first_kept_message_id: None,
+        through_message_id: "legacy-6".into(),
+        through_coord: None,
+        tokens_before: 1,
+        usage: None,
+        retained_tail: None,
+        source: None,
+        details: None,
+        provider_id: None,
+        model_id: None,
+        created_at: "2026-10-11T00:00:00.000Z".into(),
+    };
+    let stamped = super::append_compaction(&db, &session.id, &at_legacy).unwrap();
+    assert_eq!(stamped.through_coord, Some(6));
+    at_legacy.id = "cp-suffix".into();
+    at_legacy.through_message_id = "assistant-3".into();
+    let stamped = super::append_compaction(&db, &session.id, &at_legacy).unwrap();
+    assert_eq!(stamped.through_coord, Some(1027));
+
+    // New unstamped appends land after every normalized coord (no double
+    // offset on reopen: the seed stays normalized max + 1).
+    append_message(
+        &db,
+        &session.id,
+        &message("fresh", "user", None, json!({})),
+        None,
+    )
+    .unwrap();
+    assert_eq!(announce_seed(&db, &session.id).unwrap(), 1029);
+    let whole = read(&db, &session.id, 3, None, true);
+    assert_eq!(ids(&whole), vec!["prompt-2", "assistant-3", "fresh"]);
+}
+#[test]
+fn explicit_seed_append_reload_keeps_effective_coords() {
+    fn coord_of(detail: &SessionDetail, id: &str) -> Option<i64> {
+        detail
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+            .and_then(|message| message.canonical_coord)
+    }
+    fn reload(db: &Database, session_id: &str) {
+        transcripts::layout::invalidate(db.data_dir(), session_id);
+    }
+
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let mut rows: Vec<UiMessage> = (1..=6)
+        .map(|n| {
+            let mut row = user(&format!("legacy-{n}"), 1);
+            row.announce_order = None;
+            row
+        })
+        .collect();
+    rows.push(message("prompt", "user", Some(1), json!({})));
+    rows.push(message("system", "system", Some(2), json!({})));
+    rows.push(message("reply", "assistant", Some(2), json!({})));
+    rows.push(message("stamp-3", "assistant", Some(3), json!({})));
+    write(&db, &session, &rows);
+
+    let mut seed = announce_seed(&db, &session.id).unwrap();
+    assert_eq!(seed, 10);
+
+    for round in 1..=3 {
+        let id = format!("fresh-{round}");
+        append_message(
+            &db,
+            &session.id,
+            &message(&id, "user", Some(seed), json!({})),
+            None,
+        )
+        .unwrap();
+        reload(&db, &session.id);
+        let full = get_session_with_options(&db, &session.id, SessionReadOptions::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            coord_of(&full, &id),
+            Some(seed),
+            "round {round} served coord"
+        );
+        assert_eq!(
+            coord_of(&full, "stamp-3"),
+            Some(9),
+            "round {round} suffix stable"
+        );
+        assert_eq!(
+            coord_of(&full, "prompt"),
+            Some(7),
+            "round {round} prompt stable"
+        );
+        assert_eq!(announce_seed(&db, &session.id).unwrap(), seed + 1);
+        seed += 1;
+    }
+
+    append_message(
+        &db,
+        &session.id,
+        &message("fresh-fallback", "user", None, json!({})),
+        None,
+    )
+    .unwrap();
+    reload(&db, &session.id);
+    let full = get_session_with_options(&db, &session.id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(coord_of(&full, "fresh-fallback"), Some(seed));
+    assert_eq!(announce_seed(&db, &session.id).unwrap(), seed + 1);
+    seed += 1;
+
+    let raw = ui_to_record(&message("raw-legacy", "user", None, json!({}))).0;
+    transcripts::append_message(db.data_dir(), &session.id, &session.created_at, &raw).unwrap();
+    reload(&db, &session.id);
+    let full = get_session_with_options(&db, &session.id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    let raw_coord = coord_of(&full, "raw-legacy").unwrap();
+    assert!(
+        raw_coord >= seed,
+        "raw legacy {raw_coord} must not precede stamped rows (seed {seed})"
+    );
+    assert_eq!(coord_of(&full, "stamp-3"), Some(9));
+    assert_eq!(announce_seed(&db, &session.id).unwrap(), raw_coord + 1);
+    let tail: Vec<&str> = ids(&full).iter().rev().take(3).copied().collect();
+    assert_eq!(tail, vec!["raw-legacy", "fresh-fallback", "fresh-3"]);
+}
+#[test]
+fn filed_stamped_through_coord_reprojects_on_read_when_overlapping() {
+    use crate::transcripts::CompactionRecord;
+
+    fn filed(id: &str, through: &str, coord: Option<i64>) -> CompactionRecord {
+        CompactionRecord {
+            id: id.into(),
+            summary: "summary".into(),
+            first_kept_message_id: None,
+            through_message_id: through.into(),
+            through_coord: coord,
+            tokens_before: 1,
+            usage: None,
+            retained_tail: None,
+            source: None,
+            details: None,
+            provider_id: None,
+            model_id: None,
+            created_at: "2026-10-11T00:00:00.000Z".into(),
+        }
+    }
+    fn served(detail: &SessionDetail, id: &str) -> Option<i64> {
+        detail
+            .compactions
+            .iter()
+            .find(|record| record.id == id)
+            .and_then(|record| record.through_coord)
+    }
+
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let mut rows: Vec<UiMessage> = (1..=6)
+        .map(|n| {
+            let mut row = user(&format!("legacy-{n}"), 1);
+            row.announce_order = None;
+            row
+        })
+        .collect();
+    rows.push(message("prompt", "user", Some(1), json!({})));
+    rows.push(message("reply", "assistant", Some(2), json!({})));
+    rows.push(message("stamp-3", "assistant", Some(3), json!({})));
+    write(&db, &session, &rows);
+    for record in [
+        filed("cp-stamp3", "stamp-3", Some(3)),
+        filed("cp-prompt", "prompt", Some(1)),
+        filed("cp-ghost", "ghost", Some(3)),
+        filed("cp-none", "prompt", None),
+    ] {
+        transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &record)
+            .unwrap();
+    }
+    // A source-bearing record filed at stamp-3 (valid digest over the
+    // read-back rows): the scoped/bounded chain resolution serves it by
+    // boundary, with its coord reprojected the same way.
+    let stored = transcripts::read_transcript(db.data_dir(), &session.id).unwrap();
+    let mut sourced = filed("cp-sourced", "stamp-3", Some(3));
+    sourced.source = Some(transcripts::CompactionSource {
+        through_message_id: "stamp-3".into(),
+        prefix_digest: transcripts::prefix_digest_of(&stored).unwrap(),
+        base_checkpoint_id: Some("cp-none".into()),
+    });
+    transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &sourced)
+        .unwrap();
+
+    let full = get_session_with_options(&db, &session.id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(served(&full, "cp-stamp3"), Some(9));
+    assert_eq!(served(&full, "cp-prompt"), Some(7));
+    assert_eq!(
+        served(&full, "cp-ghost"),
+        Some(3),
+        "missing anchor keeps filed coord"
+    );
+    assert_eq!(served(&full, "cp-none"), None, "None coord stays None");
+
+    let bounded = get_session_with_options(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(served(&bounded, "cp-stamp3"), Some(9));
+
+    let scoped = read(&db, &session.id, 4, None, true);
+    assert_eq!(served(&scoped, "cp-sourced"), Some(9));
+
+    let snapshot = super::compaction_source_snapshot(&db, &session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot
+            .compactions
+            .iter()
+            .find(|record| record.id == "cp-sourced")
+            .and_then(|record| record.through_coord),
+        Some(9)
+    );
+
+    let pure = create_session(&db, None, None, None, None, None).unwrap();
+    write(
+        &db,
+        &pure,
+        &[
+            message("p1", "user", Some(1), json!({})),
+            message("p2", "assistant", Some(2), json!({})),
+        ],
+    );
+    transcripts::append_compaction(
+        db.data_dir(),
+        &pure.id,
+        &pure.created_at,
+        &filed("cp-pure", "p2", Some(2)),
+    )
+    .unwrap();
+    let full = get_session_with_options(&db, &pure.id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(served(&full, "cp-pure"), Some(2));
+}

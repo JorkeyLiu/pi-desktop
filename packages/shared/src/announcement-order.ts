@@ -8,7 +8,7 @@
  * runtime instance owns a given session at a time in a supported deployment
  * (Electron single-instance lock, pi-host admin lock / remote forwarding to a
  * single pi-host, Rust's one-running-turn index). The allocator is seeded
- * from the host transcript (`session.announceSeed`, durable max + 1) before
+ * from the host transcript (`session.announceSeed`, effective max + 1) before
  * the first write of a process, so a restart does not reuse a number.
  * Concurrent writers on one data directory (e.g. Electron + pi-host on the
  * same data dir, or two pi-host processes) are an unsupported deployment:
@@ -62,35 +62,53 @@ export function preserveAnnounceOrder(
 /**
  * The one announcement-coordinate ordering for every renderer consumer.
  *
- * The host's canonical rank sorts physical rows by
- * `(announceOrder ?? physicalPosition + 1, physicalPosition)`. In a renderer
- * window the physical position is the window-local index, so this comparator
- * is the window-local form of that key. Two documented deviations keep a
- * mixed window from being misread as a complete coordinate:
+ * The host serves each row's effective canonical coordinate
+ * (`canonicalCoord`: stored announceOrder remapped into effective currency
+ * on a mixed legacy/stamped line, else first-occurrence physical index+1).
+ * When a row carries `canonicalCoord` it is the ordering key — raw
+ * `announceOrder` values from different runs of a mixed line are not
+ * comparable, and sorting by them would undo the host's order. Rows
+ * without `canonicalCoord` (live rows, builders with no physical index)
+ * fall back to `announceOrder`, then to the window-local index, exactly
+ * as before.
  *
- * - {@link sortMessagesByAnnouncementOrder} sorts only when every row is
- *   stamped; a window with any coordinateless row keeps its incoming array
- *   order verbatim (the host's order for native/remote/legacy rows).
+ * Two documented deviations keep a mixed window from being misread as a
+ * complete coordinate:
+ *
+ * - {@link sortMessagesByAnnouncementOrder} sorts only when every row
+ *   carries a coordinate in the key above; a window with any
+ *   coordinateless row keeps its incoming array order verbatim (the
+ *   host's order for native/remote/legacy rows).
  * - {@link insertMessageByAnnouncementOrder} never moves a stamped row
- *   across a coordinateless row; coordinateless rows are barriers that keep
- *   their relative order, and a coordinateless insert appends at the tail.
+ *   across a coordinateless row; coordinateless rows are barriers that
+ *   keep their relative order, and a coordinateless insert appends at
+ *   the tail.
  *
  * On a fully stamped window both helpers reproduce the host's canonical
  * order exactly (ties keep array order), which is the case every live and
  * reloaded desktop row now takes.
  */
+/**
+ * The ordering key of one row: its host-served effective coordinate when
+ * present, else its stored announceOrder, else undefined (coordinateless).
+ * A present canonicalCoord is already in effective currency, so it is used
+ * verbatim even when the raw stamp disagrees.
+ */
+function orderKeyOf(
+  message: Pick<UiMessage, "announceOrder" | "canonicalCoord">,
+): number | undefined {
+  if (positiveOrder(message.canonicalCoord)) return message.canonicalCoord;
+  return positiveOrder(message.announceOrder) ? message.announceOrder : undefined;
+}
+
 export function compareMessagesByAnnouncementOrder(
-  left: Pick<UiMessage, "announceOrder">,
-  right: Pick<UiMessage, "announceOrder">,
+  left: Pick<UiMessage, "announceOrder" | "canonicalCoord">,
+  right: Pick<UiMessage, "announceOrder" | "canonicalCoord">,
   leftIndex: number,
   rightIndex: number,
 ): number {
-  const leftOrder = positiveOrder(left.announceOrder)
-    ? left.announceOrder
-    : leftIndex + 1;
-  const rightOrder = positiveOrder(right.announceOrder)
-    ? right.announceOrder
-    : rightIndex + 1;
+  const leftOrder = orderKeyOf(left) ?? leftIndex + 1;
+  const rightOrder = orderKeyOf(right) ?? rightIndex + 1;
   return leftOrder - rightOrder || leftIndex - rightIndex;
 }
 
@@ -99,7 +117,7 @@ export function sortMessagesByAnnouncementOrder<T extends UiMessage>(
   messages: readonly T[],
 ): T[] {
   if (messages.length < 2) return [...messages];
-  if (messages.some((message) => !positiveOrder(message.announceOrder))) {
+  if (messages.some((message) => orderKeyOf(message) === undefined)) {
     return [...messages];
   }
   return messages
@@ -114,6 +132,11 @@ export function sortMessagesByAnnouncementOrder<T extends UiMessage>(
  * stops at the first tail row that is coordinateless or carries a coordinate
  * no larger than the insert's, so arrival order survives everywhere the
  * coordinate does not speak.
+ *
+ * Keys are effective coordinates (`canonicalCoord` when the host served
+ * one, else the stored stamp), so a live seeded row lands past a remapped
+ * suffix and a withheld row takes its effective slot. The reused-seed
+ * guard below still compares raw stamps, which is where a reuse shows.
  *
  * Guard for a missed allocator seed: coordinates are unique per session, so
  * an inserted row that duplicates an existing row's coordinate while being
@@ -130,7 +153,8 @@ export function insertMessageByAnnouncementOrder<T extends UiMessage>(
   messages: readonly T[],
   message: T,
 ): T[] {
-  const order = positiveOrder(message.announceOrder) ? message.announceOrder : undefined;
+  const order = orderKeyOf(message);
+  const rawOrder = positiveOrder(message.announceOrder) ? message.announceOrder : undefined;
   if (order === undefined) return [...messages, message];
   const tail = messages.at(-1);
   if (
@@ -138,14 +162,14 @@ export function insertMessageByAnnouncementOrder<T extends UiMessage>(
     typeof tail.createdAt === "string" &&
     typeof message.createdAt === "string" &&
     message.createdAt > tail.createdAt &&
-    messages.some((row) => row.announceOrder === order)
+    messages.some((row) => row.announceOrder === rawOrder)
   ) {
     return [...messages, message];
   }
   let at = messages.length;
   while (at > 0) {
-    const previous = messages[at - 1].announceOrder;
-    if (!positiveOrder(previous) || previous <= order) break;
+    const previous = orderKeyOf(messages[at - 1]);
+    if (previous === undefined || previous <= order) break;
     at -= 1;
   }
   if (at === messages.length) return [...messages, message];

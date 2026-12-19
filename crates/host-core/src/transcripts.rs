@@ -77,11 +77,12 @@ pub struct CompactionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_kept_message_id: Option<String>,
     pub through_message_id: String,
-    /// Host-stamped effective canonical coordinate of the through row:
-    /// its stored `announceOrder` when >0, else physical message-line
-    /// index + 1 (mirroring layout canonical key). Optional/additive:
-    /// absent on legacy records, which place by anchor. Single i64; may
-    /// tie-collide with a legacy fallback row of a stamped counterpart.
+    /// Host-stamped effective canonical coordinate of the through row
+    /// (mirroring the layout canonical key, including its per-run remap
+    /// for a mixed legacy/stamped line; reprojected on read by message id
+    /// when the filed value predates the remap).
+    /// Optional/additive: absent on legacy records, which place by anchor.
+    /// Single i64; stamped ties remain possible and break by position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_coord: Option<i64>,
     pub tokens_before: i64,
