@@ -18,7 +18,9 @@
  *
  * Sequence:
  *   1. sidebar opens the delegate-heavy session -> the main read is scoped
- *      `{kind:"main"}`, bounded, and returns top-level rows only;
+ *      `{kind:"main"}` and bounded: the limit counts top-level rows, and the
+ *      answer also carries every child physically inside that counting
+ *      page's span (folded under its Task card, never standalone);
  *   2. scrolling to the head loads one older main page and ends at the head;
  *   3. the root Task card opens its own `{kind:"delegation", id}` page; the
  *      panel pages to its head while the main window is replaced and restored;
@@ -108,28 +110,45 @@ const SUBAGENT_PAGE = Number(
   )?.[1],
 );
 assert(Number.isFinite(SUBAGENT_PAGE) && SUBAGENT_PAGE > 0, "the subagent page policy is stated in the renderer source");
+const MAIN_PAGE_SIZE = Number(
+  /TRANSCRIPT_PAGE_SIZE = (\d+)/.exec(
+    readFileSync(join(root, "apps/desktop/src/lib/transcript-reading.ts"), "utf8"),
+  )?.[1],
+);
+assert(Number.isFinite(MAIN_PAGE_SIZE) && MAIN_PAGE_SIZE > 0, "the main page policy is stated in the renderer source");
 /**
  * How the loaded rows of a delegate page reach the DOM: a bounded first run,
  * then bounded batches. Both are read from the source this build ships for the
  * same reason as the page policy - the assertion states the shipped commit
  * shape, not a copied literal.
  */
-const SUBAGENT_HYDRATION_FIRST_ROWS = Number(
-  /SUBAGENT_HYDRATION_FIRST_ROWS = (\d+)/.exec(
-    readFileSync(join(root, "apps/desktop/src/lib/subagent-hydration.ts"), "utf8"),
+const SUBAGENT_ROW_WINDOW_FIRST_ROWS = Number(
+  /SUBAGENT_ROW_WINDOW_FIRST_ROWS = (\d+)/.exec(
+    readFileSync(join(root, "apps/desktop/src/lib/subagent-row-window.ts"), "utf8"),
   )?.[1],
 );
-const SUBAGENT_HYDRATION_STEP_ROWS = Number(
-  /SUBAGENT_HYDRATION_STEP_ROWS = (\d+)/.exec(
-    readFileSync(join(root, "apps/desktop/src/lib/subagent-hydration.ts"), "utf8"),
+const SUBAGENT_ROW_WINDOW_STEP_ROWS = Number(
+  /SUBAGENT_ROW_WINDOW_STEP_ROWS = (\d+)/.exec(
+    readFileSync(join(root, "apps/desktop/src/lib/subagent-row-window.ts"), "utf8"),
+  )?.[1],
+);
+const SUBAGENT_ROW_WINDOW_MAX_ROWS = Number(
+  /SUBAGENT_ROW_WINDOW_MAX_ROWS = (\d+)/.exec(
+    readFileSync(join(root, "apps/desktop/src/lib/subagent-row-window.ts"), "utf8"),
   )?.[1],
 );
 assert(
-  Number.isFinite(SUBAGENT_HYDRATION_FIRST_ROWS) && SUBAGENT_HYDRATION_FIRST_ROWS > 0,
+  Number.isFinite(SUBAGENT_ROW_WINDOW_MAX_ROWS) && SUBAGENT_ROW_WINDOW_MAX_ROWS > 0,
+  "the subagent mounted-row bound is stated in the renderer source",
+);
+/** Mounted slice bound plus a turn's separately standing prompt row. */
+const SUBAGENT_MOUNTED_BOUND = SUBAGENT_ROW_WINDOW_MAX_ROWS + 1;
+assert(
+  Number.isFinite(SUBAGENT_ROW_WINDOW_FIRST_ROWS) && SUBAGENT_ROW_WINDOW_FIRST_ROWS > 0,
   "the subagent first mount is stated in the renderer source",
 );
 assert(
-  Number.isFinite(SUBAGENT_HYDRATION_STEP_ROWS) && SUBAGENT_HYDRATION_STEP_ROWS > 0,
+  Number.isFinite(SUBAGENT_ROW_WINDOW_STEP_ROWS) && SUBAGENT_ROW_WINDOW_STEP_ROWS > 0,
   "the subagent batch size is stated in the renderer source",
 );
 /**
@@ -153,6 +172,39 @@ const CALL_3_FIRST_CHILD = CALL_3_TASK_INDEX + 1;
 /** The chain's own selected range: every child row it owns, in physical order. */
 const CHAIN_SELECTION_START = CALL_1_FIRST_CHILD;
 const CHAIN_SELECTION_END = CALL_3_FIRST_CHILD + 3;
+/**
+ * Physical indices of the fixture's top-level rows, in fixture order: the
+ * root prompt, the root Task, every ordinary row, the two resume Tasks and
+ * the TaskWait, then the tail. A bounded MAIN read counts only these rows
+ * (its `messageLimit`), but returns every child physically inside the
+ * counting page's span, so the tail page's returned set is exactly its
+ * top-level rows plus the resume runs' eight span children, and the older
+ * page's is exactly the remaining top-level rows plus the root run's
+ * children. Both expectations below are derived from this layout, not
+ * copied from a wire answer.
+ */
+const MAIN_TOP_LEVEL_INDICES = [
+  0,
+  CALL_1_TASK_INDEX,
+  ...Array.from({ length: ORDINARY_ROWS }, (_, index) => CALL_1_FIRST_CHILD + FIRST_RUN_CHILDREN + index),
+  CALL_2_TASK_INDEX,
+  CALL_2_TASK_INDEX + 1 + 5,
+  CALL_3_TASK_INDEX,
+  ...Array.from({ length: 5 }, (_, index) => CALL_3_FIRST_CHILD + 3 + index),
+];
+assert.equal(MAIN_TOP_LEVEL_INDICES.length, TOP_LEVEL_TOTAL, "the derived top-level layout covers the fixture");
+const MAIN_TAIL_PAGE_TOP = MAIN_TOP_LEVEL_INDICES.slice(-MAIN_PAGE_SIZE);
+const MAIN_TAIL_PAGE_START = MAIN_TAIL_PAGE_TOP[0];
+const MAIN_TAIL_PAGE_END = MAIN_TOP_LEVEL_INDICES.at(-1) + 1;
+const MAIN_TAIL_PAGE_CHILD_IDS = [
+  ...Array.from({ length: 5 }, (_, index) => `child-2-${index}`),
+  "child-3-a",
+  "child-3-b",
+  "child-3-c",
+];
+const MAIN_OLDER_PAGE_TOP_COUNT = TOP_LEVEL_TOTAL - MAIN_PAGE_SIZE;
+const MAIN_OLDER_PAGE_RETURNED_ROWS = MAIN_TAIL_PAGE_START;
+const MAIN_OLDER_PAGE_CHILD_ROWS = MAIN_OLDER_PAGE_RETURNED_ROWS - MAIN_OLDER_PAGE_TOP_COUNT;
 
 const timestamp = (second) =>
   new Date(Date.UTC(2026, 9, 18, 0, 0, second)).toISOString();
@@ -760,6 +812,28 @@ async function installHydrationProbe() {
       // growth. Rows the new commit kept decide both: an interval that keeps
       // none of its previous rows is a replacement, and removed is what it
       // actually dropped.
+      const readAnchor = (element) => {
+        const scroller = element.closest(".subagent-transcript-scroll");
+        if (!scroller) return { anchorId: null, anchorOffset: null };
+        // A test may pin the probe to one reading row: every later commit then
+        // reports that row's offset (null once the travelling slice has cut
+        // it), instead of whichever row the reading line crosses next.
+        const pinnedId = globalThis.__scopedProbeAnchorId ?? null;
+        const top = scroller.getBoundingClientRect().top;
+        if (pinnedId) {
+          const pinned = element.querySelector('[data-message-id="' + pinnedId + '"]');
+          return pinned
+            ? { anchorId: pinnedId, anchorOffset: pinned.getBoundingClientRect().top - top }
+            : { anchorId: pinnedId, anchorOffset: null };
+        }
+        const line = Math.min(120, scroller.clientHeight / 4);
+        for (const row of Array.from(element.querySelectorAll("[data-message-id]"))) {
+          const rect = row.getBoundingClientRect();
+          if (rect.height === 0 || rect.bottom - top <= line) continue;
+          return { anchorId: row.getAttribute("data-message-id"), anchorOffset: rect.top - top };
+        }
+        return { anchorId: null, anchorOffset: null };
+      };
       const readList = (element) => ({
         rows: element.querySelectorAll("[data-message-id]").length,
         state: element.getAttribute("data-hydration-state"),
@@ -768,6 +842,7 @@ async function installHydrationProbe() {
         ids: Array.from(element.querySelectorAll("[data-message-id]")).map((row) =>
           row.getAttribute("data-message-id"),
         ),
+        ...readAnchor(element),
       });
       const attach = (element) => {
         if (observed.has(element)) return;
@@ -815,10 +890,15 @@ async function installHydrationProbe() {
  * them stays inside one configured batch - there is no gesture, head entry,
  * wheel reach, focus, or latest read that mounts a page in one commit.
  */
-async function hydrationBatchSummary() {
+async function readHydrationCommits() {
   const commits = await desktop.evaluate(
     `globalThis.__scopedHydrationCommits ? globalThis.__scopedHydrationCommits.slice() : null`,
   );
+  const visibilityState = await desktop.evaluate("document.visibilityState");
+  return { commits, visibilityState };
+}
+
+function summarizeHydrationCommits(commits, visibilityState) {
   assert(Array.isArray(commits) && commits.length > 0, "the renderer sampled delegate hydration commits");
   const samples = commits.map((commit, index) => ({
     index,
@@ -847,10 +927,22 @@ async function hydrationBatchSummary() {
   });
   const windowFirstRunMounts = windows.map((window) => {
     const loaded = window.reduce((max, sample) => Math.max(max, sample.loaded), 0);
-    const expected = Math.min(SUBAGENT_HYDRATION_FIRST_ROWS, loaded);
+    const expected = Math.min(SUBAGENT_ROW_WINDOW_FIRST_ROWS, loaded);
     return window.find((sample) => sample.mounted === expected)?.mounted ?? -1;
   });
-  const visibilityState = await desktop.evaluate("document.visibilityState");
+  const hasBoundedFirstRun = samples.some(
+    (sample) =>
+      sample.loaded >= SUBAGENT_ROW_WINDOW_FIRST_ROWS + SUBAGENT_PAGE &&
+      sample.mounted >= SUBAGENT_ROW_WINDOW_FIRST_ROWS &&
+      sample.mounted <= SUBAGENT_MOUNTED_BOUND,
+  );
+  const hasRestartPageEvidence = samples.some(
+    (sample) =>
+      sample.state === "ready" &&
+      sample.loaded >= SUBAGENT_PAGE &&
+      sample.mounted > 0 &&
+      sample.mounted <= Math.min(sample.loaded, SUBAGENT_MOUNTED_BOUND),
+  );
   return {
     samples,
     windowStarts,
@@ -859,13 +951,19 @@ async function hydrationBatchSummary() {
     windowFirstRunMounts,
     windowsWithoutFirstRun: windowFirstRunMounts.filter((mounted) => mounted < 0).length,
     maxBatchGrowth: batches.reduce((max, sample) => Math.max(max, sample.growth), 0),
-    overStepBatches: batches.filter((sample) => sample.growth > SUBAGENT_HYDRATION_STEP_ROWS),
+    overStepBatches: batches.filter((sample) => sample.growth > SUBAGENT_ROW_WINDOW_STEP_ROWS),
     oversizedWindowStarts: windowStarts.filter(
-      (sample) => sample.mounted > SUBAGENT_HYDRATION_FIRST_ROWS,
+      (sample) => sample.loaded > 0 && sample.mounted > Math.min(sample.loaded, SUBAGENT_MOUNTED_BOUND),
     ),
+    overBoundCommits: samples.filter(
+      (sample) => sample.loaded > 0 && sample.mounted > Math.min(sample.loaded, SUBAGENT_MOUNTED_BOUND),
+    ),
+    hasBoundedFirstRun,
+    hasRestartPageEvidence,
     largestAdded: samples.reduce((max, sample) => Math.max(max, sample.added), 0),
     replacements: samples.filter((sample) => !sample.attach && sample.removed > 0).length,
     visibilityState,
+    maxLoaded: samples.reduce((max, sample) => Math.max(max, sample.loaded), 0),
   };
 }
 
@@ -875,8 +973,15 @@ async function hydrationBatchSummary() {
  * the distant focus read, and the latest read all have to land inside one batch
  * per commit, and each replaced window has to start with the bounded first run.
  */
-async function assertHydrationBatches(label) {
-  const summary = await hydrationBatchSummary();
+/**
+ * Assert the sampled commit shape for one renderer lifecycle. The large-page
+ * bounded-first-run evidence (loaded >= first rows + one page) belongs to the
+ * first renderer, which paged the whole chain; the restarted renderer only
+ * re-reads one tail page (500 + prompts), so it is asserted for a ready,
+ * bounded page instead - never by borrowing the first renderer's samples as
+ * if they were its own, and never by lowering the large-page threshold.
+ */
+function assertHydrationSummary(label, summary, { largePage = true } = {}) {
   assert.equal(
     summary.visibilityState,
     "visible",
@@ -888,28 +993,39 @@ async function assertHydrationBatches(label) {
     `${label}: no commit grows the mounted run by more than one batch`,
   );
   assert(
-    summary.maxBatchGrowth <= SUBAGENT_HYDRATION_STEP_ROWS,
-    `${label}: the largest batch commit is ${summary.maxBatchGrowth} rows (limit ${SUBAGENT_HYDRATION_STEP_ROWS})`,
+    summary.maxBatchGrowth <= SUBAGENT_ROW_WINDOW_STEP_ROWS,
+    `${label}: the largest batch commit is ${summary.maxBatchGrowth} rows (limit ${SUBAGENT_ROW_WINDOW_STEP_ROWS})`,
   );
   assert.deepEqual(
-    summary.oversizedWindowStarts.map((sample) => `${sample.mounted}@${sample.index}`),
+    summary.oversizedWindowStarts.map((sample) => `${sample.mounted}/${sample.loaded}@${sample.index}`),
     [],
-    `${label}: every window starts with the bounded first run`,
+    `${label}: every window start stays inside the DOM bound`,
+  );
+  assert.deepEqual(
+    summary.overBoundCommits.map((sample) => `${sample.mounted}/${sample.loaded}@${sample.index}`),
+    [],
+    `${label}: no commit mounts past the DOM bound however large the loaded interval`,
   );
   assert(
-    summary.largestAdded <= SUBAGENT_HYDRATION_STEP_ROWS,
+    summary.largestAdded <= SUBAGENT_ROW_WINDOW_STEP_ROWS,
     `${label}: no commit adds more than one batch of rows (largest ${summary.largestAdded})`,
   );
-  // The bounded first run is a real mount, not just a budget: each window has
-  // to present it before its later batches. A window that opened on a tiny live
-  // run reaches it on its first hydration commit instead of at attach.
-  assert.equal(
-    summary.windowsWithoutFirstRun,
-    0,
-    `${label}: every window presents the bounded first run (${summary.windowFirstRunMounts.join(
-      ",",
-    )})`,
-  );
+  if (largePage) {
+    // A replacement may land on a full bounded slice, so a start is only
+    // required to stay inside the bound; the bounded first run is still a
+    // real mount on a long window, not just a budget.
+    assert.equal(
+      summary.hasBoundedFirstRun,
+      true,
+      `${label}: a long window presents the bounded first run inside the bound (window starts ${summary.windowStartMounts.join(",")}, max loaded ${summary.maxLoaded})`,
+    );
+  } else {
+    assert.equal(
+      summary.hasRestartPageEvidence,
+      true,
+      `${label}: the restarted panel loads a ready bounded page (window starts ${summary.windowStartMounts.join(",")}, max loaded ${summary.maxLoaded})`,
+    );
+  }
   return {
     samples: summary.samples.length,
     windowStarts: summary.windowStarts.length,
@@ -920,7 +1036,38 @@ async function assertHydrationBatches(label) {
     largestAdded: summary.largestAdded,
     replacements: summary.replacements,
     visibilityState: summary.visibilityState,
+    hasBoundedFirstRun: summary.hasBoundedFirstRun,
+    hasRestartPageEvidence: summary.hasRestartPageEvidence,
+    maxLoaded: summary.maxLoaded,
   };
+}
+
+async function hydrationBatchSummary() {
+  const { commits, visibilityState } = await readHydrationCommits();
+  return summarizeHydrationCommits(commits, visibilityState);
+}
+
+async function assertHydrationBatches(label, options) {
+  return assertHydrationSummary(label, await hydrationBatchSummary(), options);
+}
+
+// Samples are renderer-local: a restarted renderer starts with an empty
+// probe global, so the first renderer's commits are cached here, in the
+// harness, before that renderer is stopped. The cache holds exactly what
+// the probe sampled - no synthesized commits - and each lifecycle keeps
+// its own summary so windows are never merged across a restart.
+let firstRendererHydration = null;
+
+async function cacheFirstRendererHydration() {
+  const { commits, visibilityState } = await readHydrationCommits();
+  const summary = summarizeHydrationCommits(commits, visibilityState);
+  const batches = assertHydrationSummary(
+    "the first renderer before restart",
+    summary,
+    { largePage: true },
+  );
+  firstRendererHydration = { commits, visibilityState, batches };
+  return firstRendererHydration;
 }
 
 async function launchDesktop() {
@@ -1144,13 +1291,18 @@ async function tabState() {
 }
 
 /**
- * Wait until the pane presents every row it has loaded.
+ * Wait until the pane's mounted window settles over its loaded rows.
  *
- * A 500-row page reaches the pane in batches: the read finishing and the page
- * being drawn are different moments, so any assertion about a page's rows,
- * order, prompts, or reading anchor waits for this. `loaded > 0` keeps the
- * commit that applies a response - which still reports the empty window it
- * drew before - from satisfying the wait.
+ * The loaded interval is retained whole, but only a bounded slice of it is
+ * in the DOM: the viewport band plus a bounded overscan, at most the row
+ * window cap plus a separately standing prompt. A 500-row page reaching the
+ * pane and that slice travelling to the reader are different moments, so
+ * any assertion about a page's visible rows, order, prompts, or reading
+ * anchor waits for this settled slice. `loaded > 0` and a non-empty bounded
+ * slice keep the commit that applies a response - which still reports the
+ * window it drew before - from satisfying the wait. What the loaded rows
+ * are (counts, cursors, identity) is asserted from the RPC answers and
+ * `hydrationLoaded` at each call site, never from DOM residency.
  */
 async function awaitHydration(label) {
   await until(
@@ -1159,10 +1311,14 @@ async function awaitHydration(label) {
       return (
         tab.hydrationState === "ready" &&
         tab.hydrationLoaded > 0 &&
-        tab.hydrationMounted === tab.hydrationLoaded
+        tab.hydrationMounted > 0 &&
+        tab.hydrationMounted <= Math.min(tab.hydrationLoaded, SUBAGENT_MOUNTED_BOUND) &&
+        tab.rowIds.length > 0 &&
+        tab.rowIds.length <= SUBAGENT_MOUNTED_BOUND &&
+        new Set(tab.rowIds).size === tab.rowIds.length
       );
     },
-    `the mounted rows of ${label}`,
+    `the settled mounted window of ${label}`,
     30_000,
   );
 }
@@ -1260,13 +1416,38 @@ try {
     "the opening main-scoped read",
   );
   assert.equal(initialMainRead.params.historyScope.kind, "main");
-  assert.equal(initialMainRead.params.messageLimit, 100);
+  assert.equal(initialMainRead.params.messageLimit, MAIN_PAGE_SIZE);
   assert.equal(initialMainRead.params.contentLimit, 64 * 1024);
   assert.equal(initialMainRead.params.messageBefore, undefined);
-  assert.equal(initialMainRead.summary.returnedRows, 100, "opening page holds 100 top-level records");
-  assert.equal(initialMainRead.summary.childRows, 0, "opening main page holds no delegate child rows");
+  // The limit counts top-level rows only; the span children ride along.
+  // Derived from the fixture layout above, these are exact: the tail
+  // page's 100 counted rows span physical [2143, 2251) and carry the
+  // eight resume-run children inside that span, in physical order.
+  assert.equal(
+    initialMainRead.summary.returnedRows,
+    MAIN_TAIL_PAGE_END - MAIN_TAIL_PAGE_START,
+    "opening page returns its 100 counted top-level rows plus every span child",
+  );
+  assert.equal(
+    initialMainRead.summary.childRows,
+    MAIN_TAIL_PAGE_CHILD_IDS.length,
+    "opening page's span children are the two resume runs' rows",
+  );
+  assert.equal(initialMainRead.summary.returnedRows - initialMainRead.summary.childRows, MAIN_PAGE_SIZE, "opening page counts exactly the bounded top-level rows");
+  assert.equal(initialMainRead.summary.messageStart, MAIN_TAIL_PAGE_START, "opening page starts at its first counted row's physical index");
+  assert.equal(initialMainRead.summary.messageEnd, MAIN_TAIL_PAGE_END, "opening page ends at the physical transcript end");
   assert.equal(initialMainRead.summary.hasMoreBefore, true, "older top-level history remains");
-  assert(initialMainRead.summary.messageEnd > initialMainRead.summary.messageStart);
+  assert.equal(initialMainRead.summary.hasMoreAfter, false, "the opening page is the transcript tail");
+  assert.deepEqual(
+    initialMainRead.summary.messageIds.filter((id) => id.startsWith("child-")),
+    MAIN_TAIL_PAGE_CHILD_IDS,
+    "opening page's span children keep physical identity and order",
+  );
+  assert.equal(
+    initialMainRead.summary.messageIdsCompacted,
+    false,
+    "the opening page's full identity list is recorded, not compacted",
+  );
   const mainIds = await mainRowIds();
   assert(!mainIds.some((id) => /^child-[123]-/.test(id)), "no delegate child renders standalone");
   assert(mainIds.includes(TASK_3), "the newest root Task card is in the main page");
@@ -1290,16 +1471,21 @@ try {
     initialMainRead.summary.messageStart,
     "older main read uses the first page's physical cursor",
   );
-  assert.equal(olderMainRead.params.messageLimit, 100);
+  assert.equal(olderMainRead.params.messageLimit, MAIN_PAGE_SIZE);
   assert.equal(olderMainRead.params.contentLimit, 64 * 1024);
-  assert.equal(olderMainRead.summary.childRows, 0, "older main page holds no delegate child rows");
+  // The older page counts the remaining top-level rows and returns every
+  // child in their physical span [0, tail start): the root run's children.
+  assert.equal(olderMainRead.summary.returnedRows, MAIN_OLDER_PAGE_RETURNED_ROWS, "older page returns every physical row before the tail page");
+  assert.equal(olderMainRead.summary.childRows, MAIN_OLDER_PAGE_CHILD_ROWS, "older page's span children are exactly the root run's children");
+  assert.equal(olderMainRead.summary.childRows, FIRST_RUN_CHILDREN, "older page carries the whole first run");
+  assert.equal(olderMainRead.summary.returnedRows - olderMainRead.summary.childRows, MAIN_OLDER_PAGE_TOP_COUNT, "older page counts exactly the remaining top-level rows");
   assert.equal(olderMainRead.summary.hasMoreBefore, false, "main paging ends at the transcript head");
+  assert.equal(olderMainRead.summary.hasMoreAfter, true, "the tail page follows the older page");
   assert.equal(olderMainRead.summary.messageStart, 0, "the older page reaches the physical head");
-  assert(
-    initialMainRead.summary.messageEnd - initialMainRead.summary.messageStart >
-      initialMainRead.summary.returnedRows,
-    "the opening page's messageStart/messageEnd stay physical distances across child rows",
-  );
+  assert.equal(olderMainRead.summary.messageEnd, MAIN_TAIL_PAGE_START, "the older page ends where the tail page begins, with no row repeated or skipped");
+  assert.equal(olderMainRead.summary.messageIds[0], "root-user", "the older page opens on the fixture's first row");
+  assert.equal(olderMainRead.summary.messageIds.at(-1), "ordinary-47", "the older page ends on the last counted row before the tail page");
+  assert.equal(olderMainRead.summary.messageIdsCompacted, true, "the older page's identity list is compacted at this size, so its edges are the recorded proof");
   const pagedMainIds = await mainRowIds();
   assert(!pagedMainIds.some((id) => /^child-[123]-/.test(id)), "older page does not leak children");
   assert(pagedMainIds.includes(TASK_1), "the oldest root Task card is mounted after paging");
@@ -1361,23 +1547,28 @@ try {
   assert(firstTab.rowIds.includes("child-3-c"), "the third chain segment renders");
   assert(firstTab.empty === false && firstTab.failed === false);
   assert(firstTab.status.length > 0, "the panel renders the chain status label");
-  // The tail page is cut inside the root run, so the root Task prompt is not
-  // drawn above children the window already holds. The two resume runs do open
-  // inside this window, and only they draw a prompt.
+  // The tail page is cut inside the root run. The loaded interval keeps all
+  // 500 children plus the three run prompts (503 units); the DOM mounts only
+  // the bounded slice at the tail, with the root run's prompt standing
+  // separately above that slice at its real position and the two resume
+  // prompts inside the slice at their own rows. Each prompt draws once.
+  assert.equal(firstTab.hydrationLoaded, SUBAGENT_PAGE + 3, "the tail page loads 500 children plus three run prompts");
+  assert(
+    firstTab.hydrationMounted > 0 && firstTab.hydrationMounted <= SUBAGENT_MOUNTED_BOUND,
+    `the tail page mounts a bounded slice (${firstTab.hydrationMounted} of ${firstTab.hydrationLoaded} loaded)`,
+  );
+  assert.equal(firstTab.rowIds.at(-1), "child-3-c", "the mounted slice ends at the chain tail it opened on");
   assert.deepEqual(
     firstTab.taskBriefIds,
-    [TASK_2, TASK_3],
-    "only runs whose first selected child is inside the window draw a prompt",
+    [TASK_1, TASK_2, TASK_3],
+    "every run with a loaded child draws its prompt exactly once",
   );
   assert.deepEqual(
     firstTab.userPromptIds,
-    [TASK_2, TASK_3],
+    [TASK_1, TASK_2, TASK_3],
     "the drawn user rows are those runs' own Task rows",
   );
-  assert(
-    !firstTab.messageIds.includes(TASK_1),
-    "the root chain prompt is not a sticky header of a partial window",
-  );
+  assert.equal(firstTab.messageIds[0], TASK_1, "the root prompt stands separately above the slice cut inside its run");
   assertBriefDomStability(firstTab, "the initial scoped panel");
   assert.equal(firstTab.loading.present, true, "older-loading furniture is mounted before it is needed");
   assert.equal(firstTab.loading.ariaHidden, "true", "idle older-loading furniture is hidden");
@@ -1520,25 +1711,25 @@ try {
   await awaitHydration("the focused window");
   const focusedPage = await _focusView();
   const focusedTab = await tabState();
-  assert.deepEqual(
-    focusedTab.userPromptIds,
-    [],
-    "a focused window cut inside a run draws no Task prompt",
+  // The focused page holds run-one children only, so exactly one run prompt
+  // (TASK_1) stands with it: drawn once, separately above the mounted slice
+  // cut inside that run, while the loaded interval keeps the whole page.
+  assert.deepEqual(focusedTab.userPromptIds, [TASK_1], "the focused window draws its run's Task prompt exactly once");
+  assert.deepEqual(focusedTab.taskBriefIds, [TASK_1], "the focused window draws its run's Task brief exactly once");
+  assert.equal(focusedTab.messageIds[0], TASK_1, "the run prompt stands separately above the slice cut inside its run");
+  assert.equal(
+    focusedTab.hydrationLoaded,
+    scopedFocusRead.summary.returnedRows + 1,
+    "the focused page loads every read row plus its one run prompt",
   );
-  assert.deepEqual(focusedTab.taskBriefIds, [], "no run opening is inside the target's page");
   const mainSearchIds = await mainRowIds();
   assert(!mainSearchIds.includes(NESTED_TARGET), "the main transcript still holds no child row");
-  // The focused read replaced the tail window with the one page it selected:
-  // one contiguous window around the target, none of the distant tail.
-  assert.equal(
-    focusedPage.rows,
-    scopedFocusRead.summary.returnedRows,
-    "the focused window is exactly the page the read selected " +
-      JSON.stringify({
-        page: focusedPage,
-        read: compactEvent(scopedFocusRead),
-        readsSinceSearch: readsFor(searchFrom, () => true).length,
-      }),
+  // The focused read replaced the tail window with the one page it selected.
+  // The loaded interval is that whole page; the DOM mounts a bounded slice
+  // of it around the target, never the distant tail beside it.
+  assert(
+    focusedPage.rows > 0 && focusedPage.rows <= SUBAGENT_ROW_WINDOW_MAX_ROWS,
+    `the focused window mounts a bounded slice of its page (${focusedPage.rows} of ${focusedTab.hydrationLoaded} loaded)`,
   );
   assert.equal(focusedPage.uniqueRows, focusedPage.rows, "the focused page repeats no row");
   assert.equal(focusedPage.focusVisible, true, "the target sits inside the focused window");
@@ -1546,6 +1737,16 @@ try {
     focusedPage.lastRow !== "child-3-c",
     "the distant tail is not kept as an island beside the target",
   );
+  const focusedFirstOrdinal = Number((/^child-1-(\d+)$/.exec(focusedPage.firstRow ?? "") ?? [])[1]);
+  const focusedLastOrdinal = Number((/^child-1-(\d+)$/.exec(focusedPage.lastRow ?? "") ?? [])[1]);
+  assert(
+    Number.isInteger(focusedFirstOrdinal) &&
+      Number.isInteger(focusedLastOrdinal) &&
+      focusedLastOrdinal - focusedFirstOrdinal + 1 === focusedPage.rows,
+    `the focused slice is one contiguous run-one interval (${focusedPage.firstRow}..${focusedPage.lastRow}, ${focusedPage.rows} rows)`,
+  );
+  assert.equal(focusedTab.rowIds.includes(NESTED_TARGET), true, "the focused slice carries the target row");
+  assert.equal(new Set(focusedTab.rowIds).size, focusedTab.rowIds.length, "the focused slice repeats no row");
   assert.equal(focusedPage.omittedMarker, false, "no omission marker stands in for the distance");
   assert.equal(focusedPage.jump, true, "a historical focused window offers the jump control");
   result.phases.searchNested = {
@@ -1606,7 +1807,12 @@ try {
     "ready",
     "the forward reach is made once every loaded row is laid out",
   );
-  const forwardRowsBefore = forwardReady.rowIds.length;
+  const forwardLoadedBefore = forwardReady.hydrationLoaded;
+  assert.equal(
+    forwardLoadedBefore,
+    scopedFocusRead.summary.returnedRows + 1,
+    "the forward reach starts from the focused page's whole loaded interval plus its run prompt",
+  );
   // The commit probe already sampled everything before this reach; the slice
   // from here belongs to the appended page alone.
   const forwardProbeFrom = await desktop.evaluate(
@@ -1632,10 +1838,27 @@ try {
       await delay(30);
       view = await forwardPointer();
       forwardRequest = forwardRequests()[0] ?? null;
-      if (forwardRequest) {
-        forwardReach = view;
-        forwardAnchorAtReach = (await tabState()).anchor;
-      }
+    }
+    // The read fires as soon as the reach is spent; the mounted slice itself
+    // still has to travel to the loaded end behind it, and the measured
+    // scroll range settles only once that travel lands. Keep wheeling onto
+    // the end (the answer is still held) until the pane sits exactly on it:
+    // that settled geometry is the reach the assertions below measure.
+    for (let attempt = 0; attempt < 40 && forwardRequest; attempt += 1) {
+      view = await forwardPointer();
+      if (view && view.geometry.distanceFromBottom === 0) break;
+      await desktop.send("Input.dispatchMouseEvent", {
+        type: "mouseWheel", x: view.x, y: view.y,
+        deltaX: 0, deltaY: 2_000, pointerType: "mouse",
+      });
+      await delay(30);
+    }
+    forwardReach = await forwardPointer();
+    forwardAnchorAtReach = (await tabState()).anchor;
+    if (forwardAnchorAtReach) {
+      await desktop.evaluate(
+        `globalThis.__scopedProbeAnchorId = ${JSON.stringify(forwardAnchorAtReach.id)}`,
+      );
     }
   } finally {
     rmSync(proxy.gatePath, { force: true });
@@ -1686,9 +1909,13 @@ try {
   );
   assert.equal(forwardSummary.hasMoreBefore, true, "the appended window still states rows older than it");
   assert.equal(forwardSummary.hasMoreAfter, true, "the appended window still states rows newer than it");
-  const forwardRows = forwardRowsBefore + forwardSummary.returnedRows;
+  // The appended page is still inside run one, so it brings no new prompt:
+  // the loaded interval grows by exactly the answer's rows.
+  assert.equal(forwardSummary.childRows, forwardSummary.returnedRows, "the forward page is all delegate child rows");
+  assert.equal(forwardSummary.returnedRows, SUBAGENT_PAGE, "the forward page is a whole bounded page inside the run");
+  const forwardLoaded = forwardLoadedBefore + forwardSummary.returnedRows;
   await until(
-    async () => (await tabState()).rowIds.length === forwardRows,
+    async () => (await tabState()).hydrationLoaded === forwardLoaded,
     "the append of the forward page",
     30_000,
   );
@@ -1712,13 +1939,16 @@ try {
       }
       break;
     }
-    if (state.hydrationLoaded >= forwardRows) break;
+    if (state.hydrationLoaded >= forwardLoaded) break;
     await delay(40);
   }
   await awaitHydration("the appended delegate page");
   const forwardTab = await tabState();
-  // The appended page reaches the pane in bounded batches, never one commit
-  // per page: this reach's own slice of the commit probe states the shape.
+  // The appended page's loaded interval is retained whole; its commits grow
+  // the loaded count by the page and travel the mounted slice in bounded
+  // steps. This reach's own slice of the commit probe states that shape:
+  // no commit in it shrinks the loaded interval, mounts past the DOM bound,
+  // or creates more than one step of new rows.
   const forwardCommits = await desktop.evaluate(
     `(globalThis.__scopedHydrationCommits ?? []).slice(${forwardProbeFrom}).map((commit) => ({
       added: commit.added,
@@ -1727,46 +1957,92 @@ try {
       state: commit.state,
       mounted: commit.mounted,
       loaded: commit.loaded,
+      anchorId: commit.anchorId,
+      anchorOffset: commit.anchorOffset,
     }))`,
   );
   const forwardGrowthCommits = forwardCommits.filter((commit) => commit.added > 0);
   assert(forwardCommits.length > 0, "the appended page was sampled as commits");
+  assert(
+    forwardCommits.every((commit) => commit.loaded >= forwardLoadedBefore),
+    `no appended commit shrinks the loaded interval (before ${forwardLoadedBefore}, samples ${forwardCommits.map((commit) => commit.loaded).join(",")})`,
+  );
   assert.equal(
-    forwardCommits.filter((commit) => commit.removed > 0 || commit.attach).length,
-    0,
-    "the appended page replaces no window",
+    forwardCommits.at(-1)?.loaded,
+    forwardLoaded,
+    "the appended commits end at exactly the loaded interval plus the appended page",
   );
   assert(
-    forwardCommits.every((commit) => commit.added <= SUBAGENT_HYDRATION_STEP_ROWS),
-    `no appended commit mounts more than one batch (${forwardCommits.map((commit) => commit.added).join(",")})`,
+    forwardCommits.every(
+      (commit) => commit.mounted > 0 && commit.mounted <= Math.min(commit.loaded, SUBAGENT_MOUNTED_BOUND),
+    ),
+    `no appended commit mounts past the DOM bound (${forwardCommits.map((commit) => commit.mounted).join(",")})`,
+  );
+  assert(
+    forwardCommits.every((commit) => commit.added <= SUBAGENT_ROW_WINDOW_STEP_ROWS),
+    `no appended commit creates more than one step of rows (${forwardCommits.map((commit) => commit.added).join(",")})`,
   );
   assert(
     forwardGrowthCommits.length >= 2,
     `the appended page mounts in more than one commit (${forwardGrowthCommits.length})`,
   );
+  // The mounted slice after the append is one contiguous run-one interval
+  // inside the retained loaded interval, and it still carries the target.
   const forwardOrdinal = Number((/^child-1-(\d+)$/.exec(forwardTab.rowIds[0] ?? "") ?? [])[1]);
   const forwardExpectedIds = Array.from(
-    { length: forwardRows },
+    { length: forwardTab.rowIds.length },
     (_, offset) => `child-1-${forwardOrdinal + offset}`,
   );
   assert.deepEqual(
     forwardTab.rowIds,
     forwardExpectedIds,
-    "the appended page joins the window as one contiguous interval and repeats no row",
+    "the mounted slice is one contiguous interval and repeats no row",
   );
-  assert.equal(
-    forwardTab.rowIds.includes(NESTED_TARGET),
-    true,
-    "the target the search focused is not dropped by the append",
+  assert(
+    forwardTab.rowIds.length > 0 && forwardTab.rowIds.length <= SUBAGENT_ROW_WINDOW_MAX_ROWS,
+    `the appended window mounts a bounded slice (${forwardTab.rowIds.length} of ${forwardLoaded} loaded)`,
+  );
+  const forwardFocusReadStart = Number(scopedFocusRead.summary.messageIds[0].split("-").at(-1));
+  assert(
+    Number.isInteger(forwardFocusReadStart) &&
+      forwardOrdinal >= forwardFocusReadStart &&
+      forwardOrdinal + forwardTab.rowIds.length - 1 <
+        forwardFocusReadStart + forwardLoadedBefore - 1 + forwardSummary.returnedRows,
+    `the mounted slice lies inside the retained loaded interval (${forwardTab.rowIds[0]}..${forwardTab.rowIds.at(-1)} of ${forwardLoaded} loaded)`,
+  );
+  // The slice travelled to the loaded end behind the reader's reach, so the
+  // focused target itself is no longer mounted; it is retained whole in the
+  // loaded interval between the focus page's first row and the appended
+  // page's last row, and the slice ends exactly on that last row.
+  const forwardTargetOrdinal = Number(NESTED_TARGET.split("-").at(-1));
+  assert(
+    forwardTargetOrdinal >= forwardFocusReadStart &&
+      forwardTargetOrdinal <
+        forwardFocusReadStart + forwardLoadedBefore - 1 + forwardSummary.returnedRows,
+    `the focused target stays inside the retained loaded interval (child-1-${forwardFocusReadStart}..child-1-${forwardFocusReadStart + forwardLoadedBefore - 2 + forwardSummary.returnedRows})`,
+  );
+  const forwardLastOrdinal = Number((/^child-1-(\d+)$/.exec(forwardTab.rowIds.at(-1) ?? "") ?? [])[1]);
+  const forwardLoadedLastOrdinal =
+    forwardFocusReadStart + forwardLoadedBefore - 2 + forwardSummary.returnedRows;
+  assert(
+    forwardOrdinal > forwardTargetOrdinal &&
+      forwardLastOrdinal > forwardTargetOrdinal &&
+      forwardLastOrdinal <= forwardLoadedLastOrdinal,
+    `the mounted slice travelled past the focused target inside the loaded interval (${forwardTab.rowIds[0]}..${forwardTab.rowIds.at(-1)}; target ${NESTED_TARGET}; loaded end child-1-${forwardLoadedLastOrdinal})`,
   );
   assert.equal(forwardTab.jump, true, "the appended window still offers the jump control");
-  assert.deepEqual(forwardTab.userPromptIds, [], "a window still inside the run draws no Task prompt");
-  assert.deepEqual(forwardTab.taskBriefIds, [], "no run head is inside the appended window");
-  assert.equal(forwardTab.hydrationState, "ready", "every loaded row of the appended window is mounted");
+  assert.deepEqual(forwardTab.userPromptIds, [TASK_1], "the appended window inside the run still draws its one Task prompt");
+  assert.deepEqual(forwardTab.taskBriefIds, [TASK_1], "the appended window inside the run still draws its one Task brief");
+  assert.equal(forwardTab.hydrationState, "ready", "the mounted slice of the appended window is settled");
   assert.equal(
-    forwardTab.hydrationMounted,
     forwardTab.hydrationLoaded,
-    "the appended window mounts every row it loaded",
+    forwardLoaded,
+    "the appended window retains every loaded row behind its bounded slice",
+  );
+  assert(
+    forwardTab.hydrationMounted > 0 &&
+      forwardTab.hydrationMounted <= Math.min(forwardLoaded, SUBAGENT_MOUNTED_BOUND),
+    `the appended window mounts a bounded slice (${forwardTab.hydrationMounted} of ${forwardLoaded} loaded)`,
   );
   assert.equal(
     forwardRequests().length,
@@ -1779,14 +2055,33 @@ try {
     `the exact-bottom reach spends exactly one forward answer (${forwardReads().length})`,
   );
   const forwardAnchorAfter = forwardTab.anchor;
+  await desktop.evaluate(`globalThis.__scopedProbeAnchorId = null`);
+  // The travelling slice may cut the reach row out of the DOM once it has
+  // passed it, so the settled anchor alone cannot state the append. The
+  // probe pinned that row once the reach settled; from that pin on, every
+  // appended commit either held it on its reach offset (while mounted) or
+  // had already passed it, so the offset never jumps while the row is drawn.
+  // Commits sampled before the pin named whichever row their own reading
+  // line crossed, so they are outside this claim.
+  const forwardPinnedCommits = forwardCommits.filter(
+    (commit) => commit.anchorId === forwardAnchorAtReach?.id,
+  );
   assert(
     forwardAnchorAtReach &&
-      forwardAnchorAfter &&
-      forwardAnchorAtReach.id === forwardAnchorAfter.id &&
-      Math.abs(forwardAnchorAfter.offset - forwardAnchorAtReach.offset) < 2,
-    `the visible fragment keeps its offset across the append (${
-      forwardAnchorAtReach ? `${forwardAnchorAtReach.id}@${forwardAnchorAtReach.offset}` : "none"
-    } -> ${forwardAnchorAfter ? `${forwardAnchorAfter.id}@${forwardAnchorAfter.offset}` : "none"})`,
+      forwardPinnedCommits.length > 0 &&
+      forwardPinnedCommits.some(
+        (commit) =>
+          commit.anchorOffset !== null &&
+          Math.abs(commit.anchorOffset - forwardAnchorAtReach.offset) < 2,
+      ) &&
+      forwardPinnedCommits.every(
+        (commit) =>
+          commit.anchorOffset === null ||
+          Math.abs(commit.anchorOffset - forwardAnchorAtReach.offset) < 2,
+      ),
+    `every pinned appended commit keeps the reach fragment on its offset while it is drawn (${forwardCommits
+      .map((commit) => `${String(commit.anchorId)}=${String(commit.anchorOffset)}`)
+      .join(",")}; reach ${forwardAnchorAtReach ? `${forwardAnchorAtReach.id}@${forwardAnchorAtReach.offset}` : "none"})`,
   );
   result.phases.searchForward = {
     from: { start: scopedFocusRead.summary.messageStart, end: focusedEnd },
@@ -1848,20 +2143,35 @@ try {
   assert.equal(latestReads[0].id, DELEGATION, "the tail read stays inside the chain");
   assert.equal(latestReads[0].messageBefore, null, "the jump reads the newest page, not a cursor");
   assert.equal(latestReads[0].messageAround, null, "the jump does not re-centre the window");
-  // The jump drew a bounded run first and hydrates the rest: the row count it
-  // selected is only readable once every loaded row is mounted.
+  // The jump drew a bounded run first and settles its slice: the loaded
+  // interval is the whole tail page the read selected (500 children plus
+  // the chain's three run prompts), behind a bounded mounted slice.
   await awaitHydration("the jumped-to tail page");
   const latestTab = await tabState();
-  assert.equal(latestTab.rowIds.length, latestReads[0].returnedRows, "the jump draws the rows it selected");
-  assert.deepEqual(
-    latestTab.taskBriefIds,
-    [TASK_2, TASK_3],
-    "the tail page re-opens only the runs whose first child it holds",
+  assert.equal(latestReads[0].returnedRows, SUBAGENT_PAGE, "the jump reads one whole tail page");
+  assert.equal(
+    latestTab.hydrationLoaded,
+    latestReads[0].returnedRows + 3,
+    "the jump loads the tail page plus the chain's three run prompts",
   );
   assert(
-    !latestTab.messageIds.includes(TASK_1),
-    "jumping back to the tail does not resurrect the root prompt",
+    latestTab.hydrationMounted > 0 &&
+      latestTab.hydrationMounted <= Math.min(latestTab.hydrationLoaded, SUBAGENT_MOUNTED_BOUND),
+    `the jumped-to tail mounts a bounded slice (${latestTab.hydrationMounted} of ${latestTab.hydrationLoaded} loaded)`,
   );
+  assert.equal(latestTab.rowIds.at(-1), "child-3-c", "the mounted slice ends at the chain tail");
+  assert.equal(new Set(latestTab.rowIds).size, latestTab.rowIds.length, "the newest slice repeats no row");
+  assert.deepEqual(
+    latestTab.taskBriefIds,
+    [TASK_1, TASK_2, TASK_3],
+    "every run with a loaded child draws its prompt exactly once",
+  );
+  assert.deepEqual(
+    latestTab.userPromptIds,
+    [TASK_1, TASK_2, TASK_3],
+    "the drawn user rows are the three runs' own Task rows",
+  );
+  assert.equal(latestTab.messageIds[0], TASK_1, "the root prompt stands separately above the slice cut inside its run");
   result.phases.searchLatest = { after: latestState, reads: latestReads };
   await desktop.screenshot("03b-search-latest.png");
 
@@ -2016,7 +2326,8 @@ try {
       } catch {
         // A reach the pane re-bottomed, or the chain's head: only the head
         // ends paging, and the first row says which one it was.
-        if ((await tabState()).rowIds[0] === "child-1-0") break;
+        const headState = await tabState();
+        if (headState.hydrationLoaded === CHAIN_CHILD_TOTAL + 3 && headState.rowIds[0] === "child-1-0") break;
         if (attempt < 2) await delay(250);
       }
     }
@@ -2028,33 +2339,31 @@ try {
     assert(next.summary.childRows === next.summary.returnedRows);
     panelRowsRead += next.summary.returnedRows;
     panelPages += 1;
-    panelMessageStart = next.summary.messageStart;
-    // The read arriving is not the merge: wait for the rows to land before the
-    // next boundary reach, or the pane still holds the page in flight.
+    // The read arriving is not the merge: wait for the loaded interval to
+    // grow by exactly this page (the interval already carries all three run
+    // prompts from the tail page) before the next boundary reach, or the
+    // pane still holds the page in flight.
+    const expectedLoaded = panelRowsRead + 3;
     await until(
-      async () => (await tabState()).rowIds.length === panelRowsRead,
+      async () => (await tabState()).hydrationLoaded === expectedLoaded,
       `the merge of delegate page ${panelPages}`,
       30_000,
     );
+    panelMessageStart = next.summary.messageStart;
     await until(
       async () => (await tabState()).loading.ariaHidden === "true",
       `the loading indicator settles after delegate page ${panelPages}`,
       30_000,
     );
-    // The page's rows, prompts, and anchor are only final once every loaded row
-    // is mounted: the merge above can still be mid-batch.
+    // The page's prompts and anchor are only final once the mounted slice
+    // has travelled to the region the reader is reading.
     await awaitHydration(`delegate page ${panelPages}`);
     const after = await tabState();
+    // By this settled phase (merge, loading label, hydration) the pane has
+    // already applied its reading hold for this page in the commit that
+    // published the grown slice, so the anchor below is the settled one.
     if (panelPages <= 5) {
       const page = panelPages - 1;
-      // Three older pages still start inside the root run and must draw no
-      // prompt; the fourth is the read that reaches its first child, which
-      // introduces that run's prompt once, above the children it already held.
-      // The scoped cursor is a physical index, so the root run's head is the
-      // physical position of its first child, not the session's row zero.
-      const reachesHead = next.summary.messageStart === CALL_1_FIRST_CHILD;
-      const expectedBriefs = reachesHead ? [TASK_1, TASK_2, TASK_3] : [TASK_2, TASK_3];
-      const expectedPromptAfter = reachesHead ? [TASK_1, ...reach.beforePrompts] : reach.beforePrompts;
       panelPagingTrace.push({
         page,
         input: reach.input,
@@ -2075,45 +2384,56 @@ try {
         loading: after.loading,
         scope: next.summary.historyScope,
         cursor: next.params.messageBefore,
+        hydrationLoaded: after.hydrationLoaded,
+        hydrationMounted: after.hydrationMounted,
       });
-      assert(reach.preCommit?.anchor && after.anchor, "a pre-commit rendered fragment anchors each older page");
+      assert(reach.preCommit?.anchor, "a pre-commit rendered fragment anchors each older page");
       assert.equal(reach.requestSeq, next.seq, "the measured boundary belongs to the held host request");
-      assert.equal(after.anchor.id, reach.preCommit.anchor.id, `page ${page} keeps the visible fragment identity`);
       assert.equal(
         reach.hydrationBefore.state,
         "ready",
         `page ${page} reveals every loaded row before it reads more history`,
       );
+      assert.equal(after.anchor?.id, reach.preCommit.anchor.id, `page ${page} keeps the visible fragment identity`);
       assert(
         Math.abs(after.anchor.offset - reach.preCommit.anchor.offset) < 2,
         `page ${page} keeps the visible fragment offset (${reach.preCommit.anchor.offset} -> ${after.anchor.offset})`,
       );
       assertBriefDomStability(after, `page ${page}`);
+      assert.equal(
+        after.hydrationLoaded,
+        expectedLoaded,
+        `page ${page} retains every read row plus the three run prompts behind its slice`,
+      );
+      assert(
+        after.hydrationMounted > 0 &&
+          after.hydrationMounted <= Math.min(expectedLoaded, SUBAGENT_MOUNTED_BOUND),
+        `page ${page} mounts a bounded slice (${after.hydrationMounted} of ${expectedLoaded} loaded)`,
+      );
+      // The reader sits at the loaded head of this page, inside run one:
+      // exactly that run's prompt stands with the slice (separately above
+      // it, or at its head on the page that reaches the chain's first row);
+      // the resume prompts stay below the travelling slice, in loaded rows.
       assert.deepEqual(
         after.taskBriefIds,
-        expectedBriefs,
-        `page ${page} draws only the runs whose first child is inside the window`,
+        [TASK_1],
+        `page ${page} draws the head run's prompt exactly once at its reading region`,
       );
       assert.deepEqual(
         after.userPromptIds,
-        expectedBriefs,
-        `page ${page} draws each prompt as that run's own user row`,
+        [TASK_1],
+        `page ${page} draws that prompt as the run's own user row`,
       );
       assert.deepEqual(
         reach.preCommit?.promptIds,
-        reach.beforePrompts,
-        `page ${page} draws no new prompt before the older page commits`,
-      );
-      assert.deepEqual(
-        after.userPromptIds,
-        expectedPromptAfter,
-        `page ${page} ${reachesHead ? "introduces the run-head prompt once" : "lands the older page without redrawing a Task prompt"}`,
+        [TASK_1],
+        `page ${page} shows only the head run's prompt at the top before the older page commits`,
       );
       assert.equal(after.loading.ariaHidden, "true", `page ${page} hides the settled loading label`);
       assert.equal(after.loading.labelVisibility, "hidden", `page ${page} removes the settled loading label visually`);
       assert.equal(after.loading.overflowAnchor, "none", `page ${page} excludes loading furniture from native anchoring`);
+    }
   }
-}
   assert.equal(
     panelPagingTrace.length,
     4,
@@ -2167,30 +2487,37 @@ try {
     "child-3-b",
     "child-3-c",
   ];
-  assert.deepEqual(loadedTab.messageIds, expectedMessageIds, "briefs and children keep true chain order");
-  assert.deepEqual(loadedTab.taskBriefIds, [TASK_1, TASK_2, TASK_3], "each Task brief appears exactly once");
+  // The loaded interval is every page read plus the three run prompts
+  // (panelRowsRead above is the RPC-side child total); the DOM mounts the
+  // bounded slice at the chain head the reader paged to.
+  assert.equal(
+    loadedTab.hydrationLoaded,
+    CHAIN_CHILD_TOTAL + 3,
+    "the retained interval keeps every child row plus the three run prompts",
+  );
+  assert(
+    loadedTab.hydrationMounted > 0 &&
+      loadedTab.hydrationMounted <= Math.min(loadedTab.hydrationLoaded, SUBAGENT_MOUNTED_BOUND),
+    `the fully paged transcript mounts a bounded slice (${loadedTab.hydrationMounted} of ${loadedTab.hydrationLoaded} loaded)`,
+  );
+  assert.deepEqual(
+    loadedTab.messageIds,
+    expectedMessageIds.slice(0, loadedTab.messageIds.length),
+    "the mounted slice is the chain head in true chain order",
+  );
+  assert.equal(loadedTab.rowIds[0], "child-1-0", "the mounted slice starts at the chain's first child row");
+  assert.deepEqual(
+    loadedTab.rowIds,
+    Array.from({ length: loadedTab.rowIds.length }, (_, index) => `child-1-${index}`),
+    "the mounted slice is the contiguous head interval and repeats no row",
+  );
+  assert.deepEqual(loadedTab.taskBriefIds, [TASK_1], "only the head run's prompt stands at the chain head slice");
+  assert.deepEqual(loadedTab.userPromptIds, [TASK_1], "the drawn user row at the head is that run's own Task row");
   assertBriefDomStability(loadedTab, "the fully paged subagent transcript");
   assert(!loadedTab.messageIds.includes("root-user"), "the root main prompt is not scoped into the delegate");
   assert(!loadedTab.messageIds.includes("ordinary-0"), "ordinary main rows are not scoped into the delegate");
   assert(!loadedTab.messageIds.includes("tail-0"), "ordinary tail rows are not scoped into the delegate");
   assert(!loadedTab.messageIds.includes(TASK_WAIT), "the parent TaskWait row is not a delegate transcript row");
-  // One contiguous interval: the head it paged to and the tail it opened on
-  // both stay in the window, because keeping the pages read is the policy.
-  assert.equal(
-    loadedTab.rowIds.length,
-    CHAIN_CHILD_TOTAL,
-    "the window keeps every page it read",
-  );
-  assert.equal(
-    loadedTab.rowIds[0],
-    "child-1-0",
-    "the retained window starts at the chain's first child row",
-  );
-  assert.equal(
-    loadedTab.rowIds.at(-1),
-    "child-3-c",
-    "the retained window still ends at the chain's tail",
-  );
   assert.equal(new Set(loadedTab.rowIds).size, loadedTab.rowIds.length, "no row repeats");
   const retainedHeadId = "child-1-0";
   result.phases.panelPaging = {
@@ -2222,7 +2549,18 @@ try {
     "the jump back to the bottom of the loaded interval",
     30_000,
   );
-  assert.deepEqual(reloadedTab.rowIds, loadedTab.rowIds, "the jump keeps the contiguous interval");
+  // The jump re-bottoms the held interval: still every loaded row plus the
+  // three prompts behind it, with the mounted slice travelling to the tail.
+  assert.equal(
+    reloadedTab.hydrationLoaded,
+    CHAIN_CHILD_TOTAL + 3,
+    "the jump keeps every loaded row plus the three run prompts",
+  );
+  assert(
+    reloadedTab.hydrationMounted > 0 &&
+      reloadedTab.hydrationMounted <= Math.min(reloadedTab.hydrationLoaded, SUBAGENT_MOUNTED_BOUND),
+    `the jump mounts a bounded slice at the tail (${reloadedTab.hydrationMounted} of ${reloadedTab.hydrationLoaded} loaded)`,
+  );
   assert.equal(
     readsFor(headFrom, (event) => event.summary?.historyScope?.kind === "delegation").length,
     0,
@@ -2230,18 +2568,44 @@ try {
   );
   assert.equal(new Set(reloadedTab.rowIds).size, reloadedTab.rowIds.length, "no row repeats");
   assert.equal(reloadedTab.rowIds.at(-1), "child-3-c", "the newest chain segment is still the last row");
+  assert.deepEqual(
+    reloadedTab.taskBriefIds,
+    [TASK_1, TASK_2, TASK_3],
+    "the tail slice draws every run prompt exactly once",
+  );
   result.phases.panelLatest = { tab: reloadedTab, reads: 0 };
   await desktop.screenshot("02b-panel-latest-recovered.png");
 
-  // The reference state for the durability phases below is that contiguous
-  // window: it reaches the scope's tail and is what the reopen and tail
-  // refresh are compared against.
+  // The reference state for the durability phases below is that loaded
+  // interval: it reaches the scope's tail and is what the reopen and tail
+  // refresh are compared against. The mounted slice may sit anywhere in
+  // it, so the signature is the loaded count plus identity, and each
+  // comparison below also proves the slice is a contiguous subsequence of
+  // the chain's child sequence with no row repeated.
+  const chainChildSequence = expectedMessageIds.filter((id) => id.startsWith("child-"));
+  assert.equal(chainChildSequence.length, CHAIN_CHILD_TOTAL, "the derived chain sequence covers every child row");
+  const assertLoadedPanel = (tab, label) => {
+    assert.equal(tab.hydrationLoaded, CHAIN_CHILD_TOTAL + 3, `${label}: every loaded row plus the three run prompts is retained`);
+    assert(
+      tab.hydrationMounted > 0 && tab.hydrationMounted <= Math.min(tab.hydrationLoaded, SUBAGENT_MOUNTED_BOUND),
+      `${label}: a bounded slice is mounted (${tab.hydrationMounted} of ${tab.hydrationLoaded} loaded)`,
+    );
+    assert.equal(new Set(tab.rowIds).size, tab.rowIds.length, `${label}: no row repeats`);
+    const sliceStart = chainChildSequence.indexOf(tab.rowIds[0] ?? "");
+    assert(sliceStart >= 0, `${label}: the mounted slice opens on a chain child row (${tab.rowIds[0] ?? "none"})`);
+    assert.deepEqual(
+      tab.rowIds,
+      chainChildSequence.slice(sliceStart, sliceStart + tab.rowIds.length),
+      `${label}: the mounted slice is one contiguous interval of the loaded chain`,
+    );
+  };
+  assertLoadedPanel(reloadedTab, "the jumped-to loaded interval");
 
   const signature = {
     activeTabId: reloadedTab.activeTabId,
     status: reloadedTab.status,
     context: reloadedTab.context,
-    rowIds: reloadedTab.rowIds,
+    hydrationLoaded: reloadedTab.hydrationLoaded,
   };
 
   // ----------------- 5. a finalized entry reopens without a panel read
@@ -2268,11 +2632,11 @@ try {
   const finalizedTab = await until(
     async () => {
       const tab = await tabState();
-      return tab.rowIds.length === CHAIN_CHILD_TOTAL ? tab : null;
+      return tab.hydrationLoaded === signature.hydrationLoaded && tab.rowIds.length > 0 ? tab : null;
     },
     "the finalized cached rows",
   );
-  assert.deepEqual(finalizedTab.rowIds, signature.rowIds, "a finalized reopen draws the cached page");
+  assertLoadedPanel(finalizedTab, "a finalized reopen draws the cached loaded interval");
   assert.equal(finalizedTab.activeTabId, signature.activeTabId);
   const finalizedReads = readsFor(
     finalizedFrom,
@@ -2291,7 +2655,7 @@ try {
   assert.equal(afterMainChange.activeTabId, signature.activeTabId);
   assert.equal(afterMainChange.status, signature.status);
   assert.equal(afterMainChange.context, signature.context);
-  assert.deepEqual(afterMainChange.rowIds, signature.rowIds);
+  assertLoadedPanel(afterMainChange, "the panel after the main window change");
   assert.equal(readsFor(stableFrom, (event) => event.summary?.historyScope?.kind === "delegation").length, 0);
   result.phases.mainWindowChange = { stable: true, reads: 0, tab: afterMainChange };
 
@@ -2307,7 +2671,7 @@ try {
   await delay(500);
   await awaitHydration("the reopened panel");
   const afterReselect = await tabState();
-  assert.deepEqual(afterReselect.rowIds, signature.rowIds, "re-selecting the session keeps the panel rows");
+  assertLoadedPanel(afterReselect, "re-selecting the session keeps the loaded panel interval");
   assert.equal(afterReselect.activeTabId, signature.activeTabId);
   assert.equal(readsFor(stableFrom, (event) => event.summary?.historyScope?.kind === "delegation").length, 0);
   result.phases.mainReselect = { tab: afterReselect };
@@ -2345,7 +2709,7 @@ try {
   await delay(500);
   await awaitHydration("the restored panel");
   const restoredTab = await tabState();
-  assert.deepEqual(restoredTab.rowIds, signature.rowIds, "session restore keeps every loaded panel row");
+  assertLoadedPanel(restoredTab, "session restore keeps every loaded panel row");
   assert.equal(restoredTab.status, signature.status);
   assert.equal(restoredTab.activeTabId, signature.activeTabId);
   // Restoring the session may re-publish its live rows, which marks the entry
@@ -2385,7 +2749,8 @@ try {
   await awaitHydration("the chain after the alias");
   const aliasTab = await tabState();
   assert.equal(aliasTab.activeTabId, beforeAlias.activeTabId, "a resumed Task identity resolves onto the open tab");
-  assert.deepEqual(aliasTab.rowIds, beforeAlias.rowIds, "the alias does not switch the panel chain");
+  assertLoadedPanel(aliasTab, "the alias keeps the loaded panel interval");
+  assert.equal(aliasTab.hydrationLoaded, beforeAlias.hydrationLoaded, "the alias does not reload the panel chain");
   assert.equal(readsFor(aliasFrom, (event) => event.summary?.historyScope?.kind === "delegation").length, 0, "an alias spends no panel read");
   result.phases.alias = { tab: aliasTab, reads: 0 };
 
@@ -2506,13 +2871,7 @@ try {
       staleRead.summary.messageEnd <= CHAIN_SELECTION_END,
     `the tail page lies inside the chain's own selected range, so every row merges over a held row (${staleRead.summary.messageStart}..${staleRead.summary.messageEnd})`,
   );
-  assert.deepEqual(staleTab.rowIds, signature.rowIds, "the refresh merges over the held page without a reset");
-  assert.equal(staleTab.rowIds.length, CHAIN_CHILD_TOTAL);
-  assert.equal(
-    staleTab.rowIds[0],
-    signature.rowIds[0],
-    "the oldest retained page survives the tail merge",
-  );
+  assertLoadedPanel(staleTab, "the refresh merges over the held interval without a reset");
   assert.equal(staleTab.rowIds.at(-1), "child-3-c");
   assert.equal(staleTab.activeTabId, signature.activeTabId);
   assert.equal(staleTab.status, signature.status);
@@ -2533,6 +2892,11 @@ try {
   result.evidence.consoleErrorsBeforeSettlement = consoleErrorsBeforeSettlement;
   result.evidence.exceptionsBeforeSettlement = exceptionsBeforeSettlement;
   await desktop.screenshot("04-before-settlement.png");
+  // The restarted renderer cannot see this renderer's probe samples, so
+  // retain them (and their large-page bounded-first-run verdict) now, while
+  // this renderer is still alive.
+  const firstRenderer = await cacheFirstRendererHydration();
+  result.phases.hydrationBatchesFirstRenderer = firstRenderer.batches;
   await stopDesktop();
 
   // --------------------------------- 10. append settlement through host RPC
@@ -2760,10 +3124,17 @@ try {
   await desktop.screenshot("06-restart-settled-panel.png");
 
   // -------------------------------------------------------------- evidence
-  // The restart panel and the chain it re-read are part of the same claim: no
-  // commit of this run may mount more than one batch, including the windows the
-  // restart replaced.
-  const finalHydrationBatches = await assertHydrationBatches("the whole measured run");
+  // Each renderer lifecycle is judged on its own samples. The first
+  // renderer's cached samples already passed the large-page
+  // bounded-first-run assertion before it stopped; the restarted renderer
+  // re-reads only one tail page, so it is asserted for a ready bounded
+  // page. No commit in either lifecycle may mount more than one batch.
+  assert(firstRendererHydration, "the first renderer's hydration samples were retained before restart");
+  const restartHydrationBatches = await assertHydrationBatches("the restarted renderer", { largePage: false });
+  const finalHydrationBatches = {
+    firstRenderer: firstRendererHydration.batches,
+    restartedRenderer: restartHydrationBatches,
+  };
   result.phases.hydrationBatchesFinal = finalHydrationBatches;
   const provenanceAtFinish = captureProvenance();
   result.testedSource = {

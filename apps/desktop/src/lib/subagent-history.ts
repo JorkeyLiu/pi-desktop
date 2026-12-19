@@ -4,12 +4,21 @@ import type {
   SessionHistoryScope,
   UiMessage,
 } from "@pi-desktop/shared";
-import { delegationHistoryScope, sortMessagesByAnnouncementOrder } from "@pi-desktop/shared";
+import {
+  delegationHistoryScope,
+  preserveAnnounceOrder,
+  sortMessagesByAnnouncementOrder,
+} from "@pi-desktop/shared";
 import { dedupeSessionMessages, orderRowsByLiveAnnouncement, upsertLiveSessionMessage } from "./session-transcript";
 import { subagentChainCallIds } from "./subagent-chain";
 import { delegationIdForMessage } from "./subagent-panel";
 import { isDelegationStartTool } from "./tool-display";
 import { mergePageWindow, type PageWindowPage } from "./page-window";
+import { preservePlanHistory } from "./plan-history";
+import {
+  getSessionMessageSnapshot,
+  registerSessionMessageReplacements,
+} from "./session-transcript-updates";
 import { buildSubagentTranscript, type SubagentTranscript } from "./subagent-transcript";
 import {
   incrementalSubagentChainCallIds,
@@ -143,6 +152,13 @@ export type SubagentHistoryEntry = {
   refreshing: boolean;
   /** Search target this entry was opened to show, if any. */
   focus: { messageId: string; query: string; requestId: number } | null;
+  /**
+   * The search request a jump to the tail spent, stamped on the entry that
+   * spend produced. It names exactly the focus the spend may clear: a stored
+   * focus with a higher request id is a newer search the spend never saw, and
+   * survives. Absent on every entry that has not spent a search.
+   */
+  consumedFocusRequestId?: number;
   /** False when the backend answered the legacy physical transcript. */
   scoped: boolean;
   /**
@@ -306,8 +322,168 @@ function orderCanonicalRows(rows: readonly UiMessage[]): UiMessage[] {
   return sortMessagesByAnnouncementOrder(rows);
 }
 
+/**
+ * The one live-replacement row transformation.
+ *
+ * Exactly the replacement branch of `upsertLiveSessionMessage`: a live frame
+ * landing on a row the view already holds keeps the held row's announcement
+ * coordinate and plan-history revision. Sharing this transform (instead of
+ * re-deriving it) is what lets the batch and patch paths below produce the
+ * row the per-row upsert path would have produced, byte for byte.
+ */
+export function preserveLiveReplacement(next: UiMessage, previous: UiMessage): UiMessage {
+  return preservePlanHistory(preserveAnnounceOrder(next, previous), previous);
+}
+
+type BatchReplacementResult = {
+  /** The patched array, or `existing` itself when nothing effectively changed. */
+  next: UiMessage[];
+  /** Incoming rows the old per-row loop would have upserted (settled-guarded rows excluded). */
+  accepted: UiMessage[];
+  /** True when every patched row kept its predecessor's announcement coordinate. */
+  announcePreserved: boolean;
+};
+
+/**
+ * Apply many live replacements to one held array in a single copy.
+ *
+ * This is the replacement-only twin of the per-row `upsertLiveSessionMessage`
+ * loop: every incoming row must already stand in `existing` (by the snapshot
+ * positions, or by a caller-supplied map for a derived ordering of the same
+ * rows), ids must be unique within the batch, and the settled-stands guard
+ * (when asked for) skips exactly the rows the sequential loop skipped. Any
+ * other shape — a new row needing its announcement slot, a duplicated id, a
+ * non-unique held array — returns `undefined` so the caller keeps the
+ * original per-row semantics untouched. The patched rows themselves are
+ * built with `preserveLiveReplacement`, the same transform the upsert loop
+ * applies, so a batched frame and a sequential frame agree row for row.
+ */
+function batchReplaceRows(
+  existing: readonly UiMessage[],
+  incoming: readonly UiMessage[],
+  options: { guardSettledDowngrade: boolean; positions?: ReadonlyMap<string, number> },
+): BatchReplacementResult | undefined {
+  const positions =
+    options.positions ??
+    ((): ReadonlyMap<string, number> | undefined => {
+      const snapshot = getSessionMessageSnapshot(existing as UiMessage[]);
+      return snapshot.unique ? snapshot.positions : undefined;
+    })();
+  if (!positions) return undefined;
+  const seen = new Set<string>();
+  const accepted: UiMessage[] = [];
+  const indices: number[] = [];
+  let next: UiMessage[] | undefined;
+  let announcePreserved = true;
+  for (const row of incoming) {
+    if (seen.has(row.id)) return undefined;
+    seen.add(row.id);
+    const index = positions.get(row.id);
+    if (index === undefined) return undefined;
+    const current = (next ?? existing)[index];
+    if (!current || current.id !== row.id) return undefined;
+    if (
+      options.guardSettledDowngrade &&
+      isSettledChildRow(current) &&
+      !isSettledChildRow(row)
+    ) {
+      continue;
+    }
+    accepted.push(row);
+    const patched = preserveLiveReplacement(row, current);
+    if (patched.announceOrder !== current.announceOrder) announcePreserved = false;
+    if (patched === current) continue;
+    next ??= existing.slice();
+    next[index] = patched;
+    indices.push(index);
+  }
+  if (!next) return { next: existing as UiMessage[], accepted, announcePreserved };
+  // A caller-supplied position map describes a derived ordering (the sorted
+  // base), whose array the snapshot registry does not own; registering it as
+  // a replacement of `existing` would misstate its positions. The plain slice
+  // is the same array the sequential upserts would have published.
+  const registered = options.positions
+    ? next
+    : registerSessionMessageReplacements(existing as UiMessage[], next, indices);
+  return { next: registered, accepted, announcePreserved };
+}
+
+/**
+ * Splice replaced rows into a drawn array copy-on-write.
+ *
+ * Each replacement lands with `preserveLiveReplacement` — the transform the
+ * sequential upserts apply — at the position the drawn row already holds,
+ * so the result is the array the per-row loop would have published for a
+ * frame that only replaces drawn rows. Rows with no replacement keep
+ * identity, and a frame that changes nothing effective returns the input
+ * array itself.
+ */
+export function replaceLiveRowsById(
+  rows: readonly UiMessage[],
+  replacements: ReadonlyMap<string, UiMessage>,
+): UiMessage[] {
+  if (!replacements.size) return rows as UiMessage[];
+  // One linear pass, deliberately not a snapshot lookup: drawn arrays are
+  // not snapshot-registered (the canonical sort and the batch both publish
+  // plain slices), and building a snapshot for one costs two property
+  // reads per row — more than this scan's one `id` read per row. The
+  // registered-snapshot positions the ingest batch reuses are already
+  // applied there (`batchReplaceRows` without a supplied map), where the
+  // held array is registered by construction.
+  let next: UiMessage[] | undefined;
+  rows.forEach((row, index) => {
+    const incoming = replacements.get(row.id);
+    if (!incoming) return;
+    const patched = preserveLiveReplacement(incoming, row);
+    if (next) next[index] = patched;
+    else if (patched !== row) {
+      next = rows.slice();
+      next[index] = patched;
+    }
+  });
+  return next ?? (rows as UiMessage[]);
+}
+
+/** First index per row id. Held bases are deduplicated, so this is a bijection there. */
+function positionsById(rows: readonly UiMessage[]): Map<string, number> {
+  const positions = new Map<string, number>();
+  rows.forEach((row, index) => {
+    if (!positions.has(row.id)) positions.set(row.id, index);
+  });
+  return positions;
+}
+
+/** Tool states that are still in flight, so a later one may still replace them. */
+const UNSETTLED_TOOL_STATUSES = new Set(["running", "preparing"]);
+
+/**
+ * Whether one live row qualifies as the chain's current activity on content
+ * alone: the predicate `subagentLiveActivityRows` applies per row, factored
+ * out so the projection patch can judge a replaced row without re-scanning
+ * the tail. Visibility against the drawn window stays the caller's check,
+ * exactly as in the full projection.
+ */
+export function isLiveActivityCandidate(
+  row: UiMessage,
+  chain: ReadonlySet<string>,
+): boolean {
+  if (row.role === "tool" && isDelegationStartTool(row.toolName)) return false;
+  if (row.role === "tool") {
+    if (!row.parentToolCallId || !chain.has(row.parentToolCallId)) return false;
+    return typeof row.toolStatus === "string" && UNSETTLED_TOOL_STATUSES.has(row.toolStatus);
+  }
+  if (row.role === "assistant") {
+    return (
+      row.status === "streaming" &&
+      !!row.parentToolCallId &&
+      chain.has(row.parentToolCallId)
+    );
+  }
+  return false;
+}
+
 /** The chain over an entry's context, held rows and live tail; a streaming caller passes its cursor to reuse membership across frames. */
-function chainCallIdsForEvidence(
+export function chainCallIdsForEvidence(
   entry: SubagentHistoryEntry,
   live: readonly UiMessage[],
   cache?: SubagentChainCache,
@@ -481,17 +657,49 @@ export function subagentHistoryMessages(
     ? owned.messages.filter((row) => windowIds.has(row.id))
     : owned.messages;
   const ownedIds = new Set([...owned.context, ...mergeable].map((row) => row.id));
-  let output = base;
+  const replacements: UiMessage[] = [];
   for (const message of live) {
-    if (!ownedIds.has(message.id)) continue;
-    output = upsertLiveSessionMessage(output, message);
+    if (ownedIds.has(message.id)) replacements.push(message);
   }
   if (canonical) {
-    // One coordinate for durable and live rows alike: the write-once stamp the
-    // desktop allocator attached to every frame. A live row that replaced a
-    // durable one kept the durable stamp (upsert preserves it), so the merged
-    // view cannot disagree with a reopen.
+    // One coordinate for durable and live rows alike: the write-once stamp
+    // the desktop allocator attached to every frame. A live row that
+    // replaced a durable one kept the durable stamp (the preserve transform
+    // below), so the merged view cannot disagree with a reopen. The
+    // authoritative sort runs once over the durable base; a batch that
+    // preserved every replaced row's coordinate keeps that order, so the
+    // second sort the sequential path needed would only reproduce it. Any
+    // other shape (a live-only row, a coordinate change) keeps the original
+    // sequential upserts onto the unsorted base plus the authoritative sort.
+    const sortedBase = orderCanonicalRows(base);
+    const batched = batchReplaceRows(sortedBase, replacements, {
+      guardSettledDowngrade: false,
+      positions: positionsById(sortedBase),
+    });
+    if (batched && batched.announcePreserved) return batched.next;
+    let output = base;
+    for (const message of live) {
+      if (!ownedIds.has(message.id)) continue;
+      output = upsertLiveSessionMessage(output, message);
+    }
     return orderCanonicalRows(output);
+  }
+  // Physical reads: one copy for the whole frame's replacements. Every row
+  // the live tail names is patched into the base at its held position with
+  // the same transform the per-row upserts apply, so the durable/live
+  // position logic below sees the same array the sequential loop produced.
+  // A shape the batch cannot prove (a live-only row needing its slot, a
+  // duplicated id, a non-unique base) keeps the sequential upserts.
+  const batched = batchReplaceRows(base, replacements, {
+    guardSettledDowngrade: false,
+    positions: positionsById(base),
+  });
+  let output = batched ? batched.next : base;
+  if (!batched) {
+    for (const message of live) {
+      if (!ownedIds.has(message.id)) continue;
+      output = upsertLiveSessionMessage(output, message);
+    }
   }
   const liveOrder = new Map<string, number>();
   for (const [index, message] of live.entries()) {
@@ -554,20 +762,9 @@ export function subagentLiveActivityRows(
   for (const message of live) {
     if (seen.has(message.id) || visibleIds.has(message.id)) continue;
     // Root dispatches identify the chain; they are briefs the history owns.
-    if (message.role === "tool" && isDelegationStartTool(message.toolName)) continue;
-    if (message.role === "tool") {
-      if (!message.parentToolCallId || !chain.has(message.parentToolCallId)) continue;
-      // An explicit unsettled state only: a row without one is a durable
-      // replay, never current activity.
-      if (typeof message.toolStatus !== "string" || !UNSETTLED_TOOL_STATUSES.has(message.toolStatus)) {
-        continue;
-      }
-    } else if (message.role === "assistant") {
-      if (message.status !== "streaming") continue;
-      if (!message.parentToolCallId || !chain.has(message.parentToolCallId)) continue;
-    } else {
-      continue;
-    }
+    // An explicit unsettled state only: a row without one is a durable
+    // replay, never current activity.
+    if (!isLiveActivityCandidate(message, chain)) continue;
     seen.add(message.id);
     rows.push(message);
   }
@@ -593,6 +790,40 @@ export function subagentHistoryViewMessages(
     ...visibleHistory,
     ...liveActivity.filter((row) => !visibleIds.has(row.id)),
   ];
+}
+
+/** The three lists one delegate tab draws from a single projection. */
+export type SubagentHistoryProjection = {
+  messages: UiMessage[];
+  liveActivity: UiMessage[];
+  transcriptMessages: UiMessage[];
+};
+
+/**
+ * Patch one tab projection for an owned content-only frame.
+ *
+ * Drawn and activity rows are spliced by id with the shared preserve
+ * transform, and the combined list is re-derived with the same view merge
+ * the full projection uses, so a patched transcript cannot disagree with a
+ * recomputed one about which rows are drawn twice. Untouched parts keep
+ * their array identity, and a frame that changes nothing effective
+ * returns the previous projection itself.
+ */
+export function patchSubagentHistoryProjection(
+  previous: SubagentHistoryProjection,
+  messageReplacements: ReadonlyMap<string, UiMessage>,
+  activityReplacements: ReadonlyMap<string, UiMessage>,
+): SubagentHistoryProjection {
+  const messages = replaceLiveRowsById(previous.messages, messageReplacements);
+  const liveActivity = replaceLiveRowsById(previous.liveActivity, activityReplacements);
+  if (messages === previous.messages && liveActivity === previous.liveActivity) {
+    return previous;
+  }
+  return {
+    messages,
+    liveActivity,
+    transcriptMessages: subagentHistoryViewMessages(messages, liveActivity),
+  };
 }
 
 /** The same visible projection, derived once from an entry and its live tail. */
@@ -710,9 +941,6 @@ function limitLiveRows(
     hasMoreAfter: true,
   };
 }
-
-/** Tool states that are still in flight, so a later one may still replace them. */
-const UNSETTLED_TOOL_STATUSES = new Set(["running", "preparing"]);
 
 /** True when a child row has already reached its terminal state. */
 function isSettledChildRow(row: UiMessage): boolean {
@@ -834,18 +1062,29 @@ export function applySubagentLiveRows(
   if (!live.length) return undefined;
   const owned = ownedChainRows(entry, live, cache);
   if (!owned.context.length && !owned.messages.length) return undefined;
-  let messages = entry.messages;
-  const held = new Map(messages.map((row) => [row.id, row]));
   // The same settled-stands rule the merge paths follow: a replay of an earlier
   // unsettled frame never downgrades a row that already reached its end, so the
-  // live array cannot hand the tab a completed call as still running.
-  const accepted: UiMessage[] = [];
-  for (const row of owned.messages) {
-    const current = held.get(row.id);
-    if (current && isSettledChildRow(current) && !isSettledChildRow(row)) continue;
-    messages = upsertLiveSessionMessage(messages, row);
-    held.set(row.id, row);
-    accepted.push(row);
+  // live array cannot hand the tab a completed call as still running. The
+  // whole frame patches held rows in one copy; a frame naming a row the
+  // entry does not hold yet (its first announcement) keeps the sequential
+  // upserts, announcement slot and all.
+  let messages = entry.messages;
+  let accepted: UiMessage[] = [];
+  const batched = batchReplaceRows(entry.messages, owned.messages, {
+    guardSettledDowngrade: true,
+  });
+  if (batched) {
+    messages = batched.next;
+    accepted = batched.accepted;
+  } else {
+    const held = new Map(messages.map((row) => [row.id, row]));
+    for (const row of owned.messages) {
+      const current = held.get(row.id);
+      if (current && isSettledChildRow(current) && !isSettledChildRow(row)) continue;
+      messages = upsertLiveSessionMessage(messages, row);
+      held.set(row.id, row);
+      accepted.push(row);
+    }
   }
   let context = entry.context;
   for (const row of owned.context) context = upsertLiveSessionMessage(context, row);
@@ -1145,6 +1384,28 @@ export function applySubagentHistoryPage(
     pendingDurable: false,
     error: undefined,
     retryDirection: undefined,
+    // A latest answer is the reader leaving a search range for the tail: the
+    // search intent that range was opened for is spent by that jump, whoever
+    // issued it. Every other direction (expanding the window a search opened,
+    // refreshing it) keeps the intent, so the target stays highlighted while
+    // the reader is still looking at its range.
+    focus:
+      direction !== "latest"
+        ? entry.focus
+        : // A stamped spend names the one search it consumed; a focus with a
+          // higher request id was published after this read was issued (a
+          // search whose target the held window already had needs no read,
+          // so no generation superseded this one) and is not this read's to
+          // spend.
+          entry.focus !== null &&
+            entry.consumedFocusRequestId !== undefined &&
+            entry.focus.requestId > entry.consumedFocusRequestId
+          ? entry.focus
+          : null,
+    consumedFocusRequestId:
+      direction === "latest"
+        ? (entry.consumedFocusRequestId ?? entry.focus?.requestId ?? -1)
+        : entry.consumedFocusRequestId,
     touched,
   };
 }
@@ -1208,8 +1469,29 @@ export function setSubagentHistoryEntry(
 ): SubagentHistoryBuckets {
   const bucket = buckets[entry.sessionId] ?? {};
   const existing = bucket[entry.tabKey];
+  // An update that never names a focus (a live routing, a refresh of rows it
+  // already holds) must not end a search that is still locating its target,
+  // so an absent focus inherits the stored one. An explicit `null` is a
+  // deliberate spend — a jump to the tail — and clears it. A null never
+  // overwrites a stored focus a newer request (higher request id) has since
+  // published: the spend belongs to the search it named, and an older answer
+  // landing late cannot erase the search that superseded it.
+  const incoming = entry.focus as SubagentHistoryEntry["focus"] | undefined;
+  const clearsStaleFocus =
+    incoming === null &&
+    existing !== undefined &&
+    existing.focus !== null &&
+    existing.focus.requestId > (entry.consumedFocusRequestId ?? -1);
   const nextEntry: SubagentHistoryEntry = existing
-    ? { ...entry, focus: entry.focus ?? existing.focus }
+    ? {
+        ...entry,
+        focus:
+          incoming === undefined
+            ? existing.focus
+            : clearsStaleFocus
+              ? existing.focus
+              : incoming,
+      }
     : entry;
   return pruneSubagentHistory(
     {

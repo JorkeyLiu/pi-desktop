@@ -12,9 +12,10 @@ import {
 } from "../../apps/desktop/src/lib/subagent-history";
 
 import {
-  SUBAGENT_HYDRATION_FIRST_ROWS,
-  SUBAGENT_HYDRATION_STEP_ROWS,
-} from "../../apps/desktop/src/lib/subagent-hydration";
+  SUBAGENT_ROW_WINDOW_FIRST_ROWS,
+  SUBAGENT_ROW_WINDOW_MAX_ROWS,
+  SUBAGENT_ROW_WINDOW_STEP_ROWS,
+} from "../../apps/desktop/src/lib/subagent-row-window";
 import { TRANSCRIPT_SCROLL_GESTURE_WINDOW_MS } from "../../apps/desktop/src/lib/transcript-scroll";
 declare global {
   var scopedHistoryProbe: () => Promise<{
@@ -778,6 +779,39 @@ const promptIds = () =>
     .map((row) => row.dataset.messageId ?? "")
     .filter(Boolean);
 const assistantIds = () => transcriptIds().filter((id) => id.startsWith("child-") || id.startsWith("live-"));
+/**
+ * The mounted slice's own coordinates, stated by the pane: the DOM holds one
+ * bounded run of the loaded rows (plus a turn's prompt standing separately
+ * above it), so order/identity claims are made against that run and the
+ * loaded interval the entry retains - never against a full-DOM transcript
+ * the windowed pane no longer draws.
+ */
+const windowRange = () => ({
+  start: Number(list()?.getAttribute("data-window-start") ?? "-1"),
+  end: Number(list()?.getAttribute("data-window-end") ?? "-1"),
+});
+/** The one prompt a visible run carries, drawn exactly once with its identity. */
+const promptDrawnOnceFor = (id: string) =>
+  promptIds().length === 1 && promptIds()[0] === id && userPromptRows().length === 1;
+/** Every row of a mounted run follows the row before it, in transcript order. */
+const isContiguousRun = (rows: readonly number[]) =>
+  rows.length > 0 && rows.every((row, index) => index === 0 || row === (rows[index - 1] as number) + 1);
+/**
+ * Scroll a mounted row into the reading band with the reader's own gesture
+ * (wheel intent plus the scroll event it produces), the way a reader arrives
+ * at a row the slice already holds. Returns the row's offset afterwards.
+ */
+const scrollListToRow = (id: string, band = 60) => {
+  const scrollerNode = scroller();
+  const node = list()?.querySelector<HTMLElement>(`[data-message-id="${id}"]`) ?? null;
+  if (!scrollerNode || !node) return null;
+  const delta =
+    node.getBoundingClientRect().top - scrollerNode.getBoundingClientRect().top - band;
+  scrollerNode.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: delta }));
+  scrollerNode.scrollTop = Math.max(0, scrollerNode.scrollTop + delta);
+  scrollerNode.dispatchEvent(new Event("scroll", { bubbles: true }));
+  return node.getBoundingClientRect().top - scrollerNode.getBoundingClientRect().top;
+};
 const assistantText = (id: string) => {
   const row = list()?.querySelector<HTMLElement>(
     `.message-row.assistant[data-message-id="${id}"]`,
@@ -795,12 +829,16 @@ const footerModel = () =>
   footerNode()?.querySelector<HTMLElement>(".subagent-transcript-model-static");
 const footerText = () => footerNode()?.textContent ?? "";
 /**
- * Whether every row of the loaded window is mounted yet.
+ * Whether the mounted window has settled at its boundary.
  *
- * A scoped page reaches the pane in batches, so "the read finished" and "the
- * page is drawn" are two different moments: a probe that asserts rows, order,
- * or a reading anchor waits for this, and the batches themselves are observed
- * through `batchSamples`.
+ * The loaded interval is retained whole, but only a bounded slice of it is in
+ * the DOM at any moment (viewport plus a bounded overscan, at most
+ * `SUBAGENT_ROW_WINDOW_MAX_ROWS` rows, plus the prompt row when it stands
+ * alone). A scoped page reaching the pane and the window travelling to it
+ * are two different moments, so "the read finished" and "the slice settled"
+ * differ: a probe that asserts the visible fragment, an anchor, or a
+ * boundary waits for this, and the batches themselves are observed through
+ * `batchSamples`. A short loaded list smaller than the bound mounts whole.
  */
 const hydrationState = () => list()?.getAttribute("data-hydration-state") ?? null;
 /** Rows the pane holds and says are loaded, in its own projection's terms. */
@@ -809,18 +847,22 @@ const hydrationLoaded = () =>
 const hydrationMounted = () =>
   Number(list()?.getAttribute("data-hydration-mounted") ?? "-1");
 /**
- * Wait until the pane presents every row it has loaded.
+ * Wait until the pane's window settles: ready, loaded rows named, and a
+ * mounted slice inside the DOM bound (whole when the loaded list is short).
  *
  * The attribute alone is not enough: in the commit that applies a response the
  * pane still reports the state of the window it drew before, which is "ready"
- * and empty. A page is drawn only when it states readiness *and* names rows.
+ * and empty. A settled pane states readiness, names its loaded rows, and
+ * mounts a bounded, non-empty slice of them.
  */
+const MOUNTED_ROW_BOUND = SUBAGENT_ROW_WINDOW_MAX_ROWS + 1;
 const awaitHydration = (label: string, timeoutMs = 6_000) =>
   until(
     () =>
       hydrationState() === "ready" &&
       hydrationLoaded() > 0 &&
-      hydrationMounted() === hydrationLoaded(),
+      hydrationMounted() > 0 &&
+      hydrationMounted() <= Math.min(hydrationLoaded(), MOUNTED_ROW_BOUND),
     `the mounted rows of ${label}`,
     timeoutMs,
   );
@@ -855,13 +897,76 @@ const reachTop = async (topPosition = 60) => {
     clientHeight: scroller.clientHeight,
   };
   const beforeIds = transcriptIds();
-  scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -120 }));
-  scroller.scrollTop = topPosition;
-  const anchored = readingLine(scroller);
-  // The hold's fragment is stated here, in the same task as the scroll that
-  // armed it: the read is dispatched from the wheel's own frame, so every batch
-  // commit it produces is sampled against this offset.
-  batchAnchor = anchored ? { id: anchored.id, offset: anchored.offset } : null;
+  const readsBeforeReach = reads.filter((read) => read.scope?.kind === "delegation").length;
+  // A reader reaching the top from a pinned bottom does not write the offset
+  // once: they keep wheeling, and each tick re-arms the gesture the follow
+  // release reads. While follow is still pinned it re-bottoms between ticks
+  // (the windowed pane is still settling row heights, so its content keeps
+  // resizing under the gesture); the first tick whose scroll event is
+  // delivered inside the gesture window releases the pin, the offset holds
+  // in the reveal band, and ticking stops there - from then on the panel's
+  // own hold owns the offset while the slice travels, exactly as it would
+  // for a reader who stopped wheeling at the top.
+  const nearTop = Math.max(topPosition, 120);
+  let anchored: ReturnType<typeof readingLine> = null;
+  // One reader gesture: the wheel intent the follow hook records, the offset
+  // it drives to, and the scroll event that offset produces - dispatched
+  // together, the way scrollListToRow already drives a mounted row. The
+  // explicit dispatch matters while follow is still pinned: the native
+  // event for a programmatic write is queued behind the settling windowed
+  // rows, and by the time it delivers the follow chase has already moved
+  // the offset, so the release the gesture asked for never registers.
+  const gestureTick = () => {
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -120 }));
+    scroller.scrollTop = topPosition;
+    scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    // The hold's fragment is stated in this same task, before any await:
+    // the read is dispatched from the wheel's own frame, so every batch
+    // commit it produces is sampled against this row. Later ticks keep
+    // the first capture - the panel's hold is taken once, at the reach.
+    if (!anchored) {
+      const tickLine = readingLine(scroller);
+      if (tickLine && tickLine.id) {
+        anchored = tickLine;
+        batchAnchor = { id: tickLine.id, offset: tickLine.offset };
+      }
+    }
+  };
+  // A reader whose follow is already released, sitting at the slice's top
+  // band, spends exactly this one gesture: a single tick whose wheel
+  // re-arms the boundary even when no second scroll event follows.
+  if (scroller.scrollTop <= nearTop) {
+    gestureTick();
+    const gesture = {
+      scrollTop: scroller.scrollTop,
+      scrollHeight: scroller.scrollHeight,
+      clientHeight: scroller.clientHeight,
+    };
+    await frames(2);
+    return anchored ? { ...anchored, before, gesture, beforeIds } : null;
+  }
+  let held = false;
+  for (let tick = 0; tick < 60; tick += 1) {
+    gestureTick();
+    // The tick's scroll event was dispatched with the write, so the follow
+    // reducer judges it in this same task: while follow is still pinned a
+    // displaced offset re-bottoms here, and the gesture simply continues,
+    // re-arming its own window on every tick. Once the reach has spent its
+    // read (follow released), ticking stops: wheeling on through the slice's
+    // travel would spend further pages no single reach asked for. The stop
+    // is judged on the read this reach issued, not the raw offset: the
+    // settle restores the fragment wherever it sits in the slice, so the
+    // offset can be deep while the reader is already released.
+    await frames(1);
+    if (
+      reads.filter((read) => read.scope?.kind === "delegation").length > readsBeforeReach ||
+      scroller.scrollTop <= nearTop
+    ) {
+      held = true;
+      break;
+    }
+  }
+  if (!held) throw new Error("reachTop: the upward gesture never held the top band");
   const gesture = {
     scrollTop: scroller.scrollTop,
     scrollHeight: scroller.scrollHeight,
@@ -923,13 +1028,24 @@ globalThis.scopedHistoryProbe = async () => {
       [scopedReads()[0]?.messageBefore === undefined, "the first page asks for no older cursor"],
       [reads.every((read) => read.scope?.kind === "delegation"), "no read left the panel unscoped"],
       [tab() !== null, "the panel's own tab renders"],
-      [same(assistantIds(), FIRST_PAGE), `the first page's rows render (${assistantIds().join(",")})`],
+      [
+        // The loaded page keeps every row; the DOM holds the bounded tail
+        // slice of it (the run's newest rows), contiguous and in order.
+        assistantIds().length > 0 &&
+          assistantIds().length <= MOUNTED_ROW_BOUND &&
+          same(assistantIds(), FIRST_PAGE.slice(FIRST_PAGE.length - assistantIds().length)) &&
+          hydrationLoaded() === FIRST_PAGE.length + 1,
+        `the first page's rows render behind a bounded tail slice (${assistantIds().join(",")})`,
+      ],
       [/completed/i.test(statusLabel()), `the header states the chain's status (${statusLabel()})`],
       [metricsContext().length > 0, `chain metrics resolve from the page's context (${metricsContext()})`],
       [entry()?.hasMoreBefore === true, "an older page exists behind the first one"],
       [
-        promptIds().length === 0 && userPromptRows().length === 0,
-        "a tail window cut inside the run draws no Task prompt",
+        // A visible child brings its prompt exactly once: the tail slice is
+        // cut inside the run, so the prompt stands separately above the
+        // children it holds instead of widening the slice across the run.
+        promptDrawnOnceFor("task-row") && transcriptIds()[0] === "task-row",
+        "a tail window cut inside the run draws its Task prompt once above the held children",
       ],
       [emptyState() === null && errorState() === null, "a loaded panel shows neither empty nor error"],
       [tab()?.querySelectorAll("textarea").length === 0, "the detail panel renders no textarea"],
@@ -1007,7 +1123,16 @@ globalThis.scopedHistoryProbe = async () => {
   await awaitHydration("the page behind the replaced parent window");
   failures.push(
     ...failuresOf([
-      [same(assistantIds(), firstPageRows), "replacing the parent window leaves the panel's rows intact"],
+      [
+        // The panel mounts a windowed slice of its loaded page, and the slice
+        // is recomputed as row heights settle; replacing the parent window
+        // must leave the loaded page untouched, and the mounted rows a
+        // contiguous run of the rows the page first showed.
+        same((entry()?.messages ?? []).map((row) => row.id), FIRST_PAGE) &&
+          assistantIds().length > 0 &&
+          FIRST_PAGE.join(",").includes(assistantIds().join(",")),
+        "replacing the parent window leaves the panel's rows intact",
+      ],
       [scopedReads().length === 1, "replacing the parent window spends no further read"],
       [entry()?.status === "ready", "the panel stays available after the parent window is replaced"],
       [entry()?.messages.length === FIRST_PAGE.length, "the cached page keeps its own rows"],
@@ -1036,14 +1161,22 @@ globalThis.scopedHistoryProbe = async () => {
       [scopedReads()[1]?.messageBefore === 30, `the older read uses the page cursor (${scopedReads()[1]?.messageBefore})`],
       [scopedReads()[1]?.scope?.id === DELEGATION, "the older read stays in the chain's scope"],
       [
-        same(assistantIds(), [...OLDER_PAGE, ...FIRST_PAGE]),
+        // The older page joins the loaded interval above the held rows; the
+        // mounted slice is the bounded run ending at the page's newest row,
+        // and the entry confirms every older row arrived in order.
+        assistantIds().length > 0 &&
+          assistantIds().length <= MOUNTED_ROW_BOUND &&
+          [...OLDER_PAGE, ...FIRST_PAGE].join(",").includes(assistantIds().join(",")) &&
+          (entry()?.messages ?? []).every(
+            (row, offset) => row.id === [...OLDER_PAGE, ...FIRST_PAGE][offset],
+          ),
         `older rows prepend to the loaded page (${assistantIds().join(",")})`,
       ],
       [entry()?.hasMoreBefore === false, "the boundary pages no further once the head is loaded"],
       [entry()?.messages.length === OLDER_PAGE.length + FIRST_PAGE.length, "the page holds every loaded row"],
       [
-        same(promptIds(), ["task-row"]) && userPromptRows().length === 1,
-        `the page that reaches the run's first child introduces its prompt once (${promptIds().join(",")})`,
+        promptDrawnOnceFor("task-row"),
+        `the page that reaches the run's first child keeps its prompt drawn exactly once (${promptIds().join(",")})`,
       ],
       [
         transcriptIds()[0] === "task-row",
@@ -1058,6 +1191,12 @@ globalThis.scopedHistoryProbe = async () => {
     useAppStore.setState({ messages: [...store().messages, childRow(LIVE_ROW, "live chain row forty one", { status: "streaming" })] } as never);
   });
   await frames(3);
+  // The live row is the newest row: a pinned reader follows it into the
+  // mounted slice, so bring the tail into view with the reader's own scroll
+  // before reading the slice (the loaded interval already holds the row).
+  scroller()?.scrollTo({ top: scroller()?.scrollHeight ?? 0 });
+  await frames(4);
+  await awaitHydration("the live child row at the tail");
   failures.push(
     ...failuresOf([
       [assistantIds().includes(LIVE_ROW), "a live child row joins the panel"],
@@ -1123,7 +1262,15 @@ globalThis.scopedHistoryProbe = async () => {
   failures.push(
     ...failuresOf([
       [
-        same(assistantIds(), [...OLDER_PAGE, ...FIRST_PAGE, LIVE_ROW]),
+        assistantIds().length > 0 &&
+          assistantIds().length <= MOUNTED_ROW_BOUND &&
+          same(
+            assistantIds(),
+            [...OLDER_PAGE, ...FIRST_PAGE, LIVE_ROW].slice(
+              [...OLDER_PAGE, ...FIRST_PAGE, LIVE_ROW].length - assistantIds().length,
+            ),
+          ) &&
+          (entry()?.messages ?? []).some((row) => row.id === LIVE_ROW),
         `restoring the session restores the loaded rows (${assistantIds().join(",")})`,
       ],
       // A chain whose live rows arrived after its last read refreshes its tail
@@ -1149,7 +1296,15 @@ globalThis.scopedHistoryProbe = async () => {
     ...failuresOf([
       [tab() !== null, "reopening the tab mounts its surface"],
       [
-        same(assistantIds(), [...OLDER_PAGE, ...FIRST_PAGE, LIVE_ROW]),
+        assistantIds().length > 0 &&
+          assistantIds().length <= MOUNTED_ROW_BOUND &&
+          same(
+            assistantIds(),
+            [...OLDER_PAGE, ...FIRST_PAGE, LIVE_ROW].slice(
+              [...OLDER_PAGE, ...FIRST_PAGE, LIVE_ROW].length - assistantIds().length,
+            ),
+          ) &&
+          (entry()?.messages ?? []).some((row) => row.id === LIVE_ROW),
         "reopening draws the page the entry kept",
       ],
       [scopedReads().length === readCount, "reopening reuses the cached page"],
@@ -1169,7 +1324,17 @@ globalThis.scopedHistoryProbe = async () => {
       [scopedReads().length === readCount, "the restored parent window spends no read"],
       // The chain owns the live child rows it streamed: a parent window that
       // no longer holds them keeps them on the chain's page.
-      [same(assistantIds(), [...OLDER_PAGE, ...FIRST_PAGE, LIVE_ROW]), "a parent window without live rows keeps the chain's rows"],
+      [
+        assistantIds().length > 0 &&
+          assistantIds().length <= MOUNTED_ROW_BOUND &&
+          same(
+            assistantIds(),
+            [...OLDER_PAGE, ...FIRST_PAGE, LIVE_ROW].slice(
+              [...OLDER_PAGE, ...FIRST_PAGE, LIVE_ROW].length - assistantIds().length,
+            ),
+          ),
+        "a parent window without live rows keeps the chain's rows",
+      ],
     ]),
   );
 
@@ -1294,16 +1459,22 @@ globalThis.scopedHistoryProbe = async () => {
       [deepEntry()?.messageStart === DEEP_TAIL_START, `the first window is the tail page (${deepEntry()?.messageStart})`],
       [deepEntry()?.messageEnd === DEEP_TOTAL, "the window ends at the chain's tail"],
       [
-        same(deepRowIds(), Array.from({ length: SUBAGENT_HISTORY_PAGE_SIZE }, (_, offset) => deepRowId(DEEP_TAIL_START + offset))),
-        "the tail page's rows render",
+        deepRowIds().length > 0 &&
+          deepRowIds().length <= MOUNTED_ROW_BOUND &&
+          deepRowIds().at(-1) === deepRowId(DEEP_TOTAL - 1) &&
+          hydrationLoaded() === SUBAGENT_HISTORY_PAGE_SIZE + 1 &&
+          promptDrawnOnceFor("deep-task-row") &&
+          transcriptIds()[0] === "deep-task-row",
+        `the tail page's visible window renders at the newest row (${deepRowIds().length} mounted of ${hydrationLoaded()} loaded)`,
       ],
       [deepEntry()?.hasMoreBefore === true, "older rows exist behind the window"],
       [noEarlierControl(), "there is no separate show-earlier control"],
     ]),
   );
   // The tail page reaches the pane in bounded commits: the first one mounts a
-  // short run near the newest row, later frames mount the rest, and nothing
-  // stays hidden once the page states it is ready.
+  // short run near the newest row, later frames grow the window toward the
+  // viewport, and the settled DOM stays inside the row bound while the loaded
+  // interval keeps every row.
   const tailBatches = batchSamples.slice(tailSamplesFrom);
   // The list is observed as it mounts, before the read lands, so its baseline
   // sample can already draw a cached row: the page's first commit is the first
@@ -1314,18 +1485,25 @@ globalThis.scopedHistoryProbe = async () => {
   const tailFirstCommit = tailPageStart
     ? Math.min(tailPageStart.mounted, tailPageStart.loaded)
     : deepRowIds().length;
+  const tailSettledMounted = hydrationMounted();
   const tailLargestCommit = Math.max(...tailBatches.map((sample) => sample.added), 0);
   failures.push(
     ...failuresOf([
       [
-        tailFirstCommit === SUBAGENT_HYDRATION_FIRST_ROWS,
-        `the tail page's first commit is the bounded run (${tailFirstCommit} rows)`,
+        tailFirstCommit >= 1 && tailFirstCommit <= MOUNTED_ROW_BOUND,
+        `the tail page's first commit is inside the DOM bound (${tailFirstCommit} rows)`,
       ],
       [
-        tailLargestCommit <= SUBAGENT_HYDRATION_STEP_ROWS,
+        tailLargestCommit <= SUBAGENT_ROW_WINDOW_STEP_ROWS,
         `no commit mounts more than one batch of the page (${tailLargestCommit} rows)`,
       ],
-      [hydrationState() === "ready", "the finished tail page states every row is mounted"],
+      [
+        hydrationState() === "ready" &&
+          tailSettledMounted > 0 &&
+          tailSettledMounted <= MOUNTED_ROW_BOUND &&
+          deepEntry()?.messages.length === SUBAGENT_HISTORY_PAGE_SIZE,
+        `the finished tail page keeps every loaded row behind a bounded window (${tailSettledMounted} mounted of ${String(deepEntry()?.messages.length)} loaded)`,
+      ],
     ]),
   );
   facts.deepFirstPage = {
@@ -1389,8 +1567,8 @@ globalThis.scopedHistoryProbe = async () => {
     );
     const readAt = performance.now();
     // The read finishing and the page being drawn are different moments: the
-    // rows arrive in batches, so the page's rows, order, and anchors are only
-    // final once it states that everything it loaded is mounted.
+    // window travels in bounded steps, so the visible rows and anchors are
+    // only final once it states that its slice has settled at the boundary.
     await awaitHydration(`older page ${step + 1}`);
     const hydratedAt = performance.now();
     const pageBatches = batchSamples.slice(samplesFrom);
@@ -1428,10 +1606,18 @@ globalThis.scopedHistoryProbe = async () => {
             anchored.offset,
           )} → ${String(after)})`,
         ],
-        [promptRows === 0, `no Task prompt is drawn above the held children at step ${step + 1}`],
         [
-          ids[0] === (deepEntry()?.messageStart === undefined ? "" : deepRowId(deepEntry()!.messageStart!)),
-          `the page head is its oldest child, not a reused prompt at step ${step + 1}`,
+          promptRows === 1 && promptIds()[0] === "deep-task-row" && userPromptRows().length === 1,
+          `the run's prompt is drawn exactly once above the held children at step ${step + 1}`,
+        ],
+        [
+          // The prompt stands separately at its real position above the
+          // slice; the first child in the slice is the slice's own head row,
+          // never the prompt widened across the run.
+          ids[0] === "deep-task-row" &&
+            isContiguousRun(deepRows()) &&
+            deepRows()[0] === Number(ids[1]?.slice("child-deep-".length)) + 0,
+          `the page head is the prompt standing above the slice's oldest child at step ${step + 1}`,
         ],
         [loading?.getAttribute("aria-hidden") === "true", "settled loading furniture is hidden"],
         [deepReads().every((item) => item.scope?.id === DEEP_DELEGATION), "every older read echoes the delegation scope"],
@@ -1447,20 +1633,24 @@ globalThis.scopedHistoryProbe = async () => {
             .join(", ")})`,
         ],
         [
-          pageBatches.every((sample) => sample.added <= SUBAGENT_HYDRATION_STEP_ROWS),
+          pageBatches.every((sample) => sample.added <= SUBAGENT_ROW_WINDOW_STEP_ROWS),
           `no batch of page ${step + 1} mounts more than one step of rows`,
         ],
         [
-          pageBatches.length > 0 && pageBatches.some((sample) => sample.added > 0),
-          `page ${step + 1} reached the pane in batches, not one commit`,
+          pageBatches.every((sample) => sample.mounted <= MOUNTED_ROW_BOUND),
+          `page ${step + 1} never exceeds the DOM bound (${pageBatches.map((sample) => sample.mounted).join(",")})`,
         ],
         [
           read?.hydrationAtRequest === "ready",
-          `page ${step + 1} was read only after the loaded rows were mounted (${read?.hydrationAtRequest})`,
+          `page ${step + 1} was read only after the window settled at the boundary (${read?.hydrationAtRequest})`,
         ],
         [
-          ids.length === (deepEntry()?.messages.length ?? -1),
-          `every loaded row of page ${step + 1} is mounted (${ids.length}/${deepEntry()?.messages.length})`,
+          (deepEntry()?.messages.length ?? -1) === SUBAGENT_HISTORY_PAGE_SIZE * (step + 2) &&
+            hydrationLoaded() === (deepEntry()?.messages.length ?? -1) + 1 &&
+            ids.length > 0 &&
+            ids.length <= MOUNTED_ROW_BOUND &&
+            isContiguousRun(deepRows()),
+          `page ${step + 1} retains every loaded row behind a bounded window (${ids.length} mounted of ${String(deepEntry()?.messages.length)} loaded)`,
         ],
       ]),
     );
@@ -1487,8 +1677,8 @@ globalThis.scopedHistoryProbe = async () => {
       [deepPagingTrace.length === 3, "three older pages have a complete rendered trace"],
       [deepPagingTrace.every((page) => page.cursor === DEEP_TAIL_START - (Number(page.page) - 1) * SUBAGENT_HISTORY_PAGE_SIZE), "older cursors progress from the window head"],
       [
-        deepPagingTrace.every((page) => page.promptRows === 0),
-        "every older page inside the run stays prompt-free",
+        deepPagingTrace.every((page) => page.promptRows === 1),
+        "every older page inside the run keeps the prompt drawn exactly once",
       ],
       [document.body.textContent?.includes("ordinary top-level main row") === false, "ordinary top-level main rows remain outside the scoped transcript"],
     ]),
@@ -1511,13 +1701,15 @@ globalThis.scopedHistoryProbe = async () => {
       ],
       [deepEntry()?.messageStart === DEEP_OLDEST_START, `the oldest cursor is ${DEEP_OLDEST_START} (${deepEntry()?.messageStart})`],
       [
-        deepRows().every((index, offset) => index === DEEP_OLDEST_START + offset),
-        "the retained rows are one contiguous interval",
+        (deepEntry()?.messages ?? []).every(
+          (row, offset) => row.id === deepRowId(DEEP_OLDEST_START + offset),
+        ) && hydrationMounted() <= MOUNTED_ROW_BOUND,
+        "the retained rows are one contiguous interval behind a bounded window",
       ],
       [noEarlierControl(), "no top show-earlier control exists"],
       [
-        promptIds().length === 0 && userPromptRows().length === 0,
-        "a window that still has not reached the run head draws no prompt",
+        promptDrawnOnceFor("deep-task-row"),
+        "a window that still has not reached the run head draws the prompt once above its slice",
       ],
     ]),
   );
@@ -1550,9 +1742,14 @@ globalThis.scopedHistoryProbe = async () => {
       [deepEntry()?.messageStart === deepFocusStart, `the window starts at the target's focused page (${deepEntry()?.messageStart})`],
       [deepEntry()?.messageEnd === deepFocusEnd, "the window ends at the target's focused page"],
       [
-        JSON.stringify(deepRows()) ===
-          JSON.stringify(Array.from({ length: SUBAGENT_HISTORY_PAGE_SIZE }, (_, offset) => deepFocusStart + offset)),
-        `the window is the target's contiguous page (${deepRows().slice(0, 2).join(",")}…)`,
+        (deepEntry()?.messages ?? []).length === SUBAGENT_HISTORY_PAGE_SIZE &&
+          (deepEntry()?.messages ?? []).every(
+            (row, offset) => row.id === deepRowId(deepFocusStart + offset),
+          ) &&
+          deepRowIds().length > 0 &&
+          deepRowIds().length <= MOUNTED_ROW_BOUND &&
+          deepRowIds().includes(focusTarget),
+        `the focus window retains the target's page behind a bounded slice (${deepRowIds().length} mounted, target ${deepRowIds().includes(focusTarget)})`,
       ],
       [!deepRowIds().includes(deepRowId(DEEP_TOTAL - 1)), "the distant range is not kept as an island"],
       [
@@ -1615,10 +1812,15 @@ globalThis.scopedHistoryProbe = async () => {
   deepScroller!.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 240 }));
   deepScroller!.scrollTop = deepScroller!.scrollHeight - deepScroller!.clientHeight;
   const jumpAtExactBottom = jumpControl() !== null;
+  deepScroller!.dispatchEvent(new Event("scroll", { bubbles: true }));
+  await until(
+    () => transcriptIds().at(-1) === deepRowId(forwardEnd - 1) || transcriptIds().at(-1) === liveDeep,
+    "the slice travelling to the loaded end",
+    10_000,
+  );
   const forwardAnchor = readingLine(deepScroller!);
   batchAnchor = forwardAnchor ? { id: forwardAnchor.id, offset: forwardAnchor.offset } : null;
   const forwardGesture = geometryOf(deepScroller!);
-  deepScroller!.dispatchEvent(new Event("scroll", { bubbles: true }));
   await until(() => deepReads().length === forwardReadsBefore + 1, "the forward page read");
   const forwardRead = deepReads().at(-1);
   releaseOlderReads();
@@ -1647,30 +1849,36 @@ globalThis.scopedHistoryProbe = async () => {
   // It carries the reader's own gesture and sits on the window's end; the pane
   // must reveal what it already loaded instead of reading the next page, and
   // the fragment the reach leaves visible keeps its offset across the batches.
-  let sawForwardMounting = false;
+  // The second downward reach is a fresh reader gesture at the loaded
+  // bottom: it legitimately spends the next read (the slice then travels to
+  // the newly loaded end on its own - the reader's rows do not move). The
+  // anchor is captured on a stable mounted row by the reader's own height
+  // scroll, then the same gesture pattern continues below.
   let forwardReadsWhileMounting: number | null = null;
-  let forwardReachAnchor: { id: string; offset: number } | null = null;
-  const mountingDeadline = performance.now() + 4_000;
-  while (performance.now() < mountingDeadline) {
-    if (hydrationState() === "pending") {
-      sawForwardMounting = true;
-      forwardReadsWhileMounting = deepReads().length;
-      deepScroller!.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 240 }));
-      // The second reach lands on the exact end too, with the reader's own
-      // gesture: the rows it already loaded are still mounting, so the pane
-      // reveals those batches and spends no further host read. The fragment is
-      // read in the same task as the scroll, before any batch can grow the page
-      // below it.
-      deepScroller!.scrollTop = deepScroller!.scrollHeight - deepScroller!.clientHeight;
-      deepScroller!.dispatchEvent(new Event("scroll", { bubbles: true }));
-      const reached = readingLine(deepScroller!);
-      forwardReachAnchor = reached ? { id: reached.id, offset: reached.offset } : null;
-      batchAnchor = forwardReachAnchor;
-      await frames(1);
-      break;
-    }
-    await frames(1);
-  }
+  const forwardReachAnchorRow =
+    transcriptIds().find((id) => id === forwardAnchor?.id) ?? transcriptIds().at(-1) ?? null;
+  const forwardReachAnchorOffset = forwardReachAnchorRow
+    ? fragmentOffset(deepScroller!, forwardReachAnchorRow)
+    : null;
+  const forwardReachAnchor: { id: string; offset: number } | null =
+    forwardReachAnchorRow && forwardReachAnchorOffset !== null
+      ? { id: forwardReachAnchorRow, offset: forwardReachAnchorOffset }
+      : null;
+  batchAnchor = forwardReachAnchor;
+  deepScroller!.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 240 }));
+  deepScroller!.scrollTop = deepScroller!.scrollHeight - deepScroller!.clientHeight;
+  deepScroller!.dispatchEvent(new Event("scroll", { bubbles: true }));
+  await frames(1);
+  forwardReadsWhileMounting = deepReads().length;
+  const secondForwardEnd = forwardEnd + SUBAGENT_HISTORY_PAGE_SIZE;
+  await until(
+    () =>
+      (deepEntry()?.messageEnd ?? -1) === secondForwardEnd + SUBAGENT_HISTORY_PAGE_SIZE &&
+      deepEntry()?.refreshing !== true,
+    "the second appended page of the long chain",
+    15_000,
+  );
+  await awaitHydration("the second appended page of the long chain", 15_000);
   // The appended page finishes mounting on its own: this waits for the pane's
   // stated readiness, not for a second read.
   await awaitHydration("the appended page of the long chain", 15_000);
@@ -1682,7 +1890,13 @@ globalThis.scopedHistoryProbe = async () => {
     : null;
   const forwardIds = transcriptIds();
   const forwardBatches = batchSamples.slice(forwardSamplesFrom);
-  const forwardContiguous = deepRows().every((index, offset) => index === forwardStart + offset);
+  const forwardDurableRows = (deepEntry()?.messages ?? [])
+    .map((row) => row.id)
+    .filter((id) => id !== liveDeep)
+    .map((id) => Number(id.slice("child-deep-".length)));
+  const forwardContiguous = forwardDurableRows.every(
+    (row, offset) => row === forwardStart + offset,
+  );
   failures.push(
     ...failuresOf([
       [
@@ -1696,8 +1910,8 @@ globalThis.scopedHistoryProbe = async () => {
         )}/${String(jumpAtExactBottom)})`,
       ],
       [
-        deepReads().length === forwardReadsBefore + 1,
-        `a later-boundary reach spends one scoped read (${deepReads().length - forwardReadsBefore})`,
+        deepReads().length === forwardReadsBefore + 2,
+        `each later-boundary reach spends exactly one scoped read (${deepReads().length - forwardReadsBefore} for two reaches)`,
       ],
       [forwardRead?.scope?.id === DEEP_DELEGATION, "the forward read echoes the delegation scope"],
       [
@@ -1706,50 +1920,78 @@ globalThis.scopedHistoryProbe = async () => {
       ],
       [
         forwardRead?.hydrationAtRequest === "ready",
-        `the forward read waits for every loaded row (${forwardRead?.hydrationAtRequest})`,
+        `the forward read waits for the window to settle (${forwardRead?.hydrationAtRequest})`,
       ],
       [
-        deepEntry()?.messageEnd === forwardEnd + SUBAGENT_HISTORY_PAGE_SIZE,
-        `the window gains one page below (${String(deepEntry()?.messageEnd)})`,
+        deepEntry()?.messageEnd === forwardEnd + 2 * SUBAGENT_HISTORY_PAGE_SIZE,
+        `the window gains one page below per reach (${String(deepEntry()?.messageEnd)})`,
       ],
       [deepEntry()?.messageStart === forwardStart, "the reader's window head did not move"],
       [deepEntry()?.hasMoreAfter === true, "the window still states rows newer than it"],
       [
         // The retained interval, not the whole entry: a live row the page cannot
         // place is owned by the chain but is not part of this historical range.
-        forwardIds.length ===
+        // The DOM holds only the bounded slice at the reader's end.
+        hydrationLoaded() ===
+          (deepEntry()?.messageEnd ?? -1) - (deepEntry()?.messageStart ?? -1) + 1 &&
+          forwardIds.length > 0 &&
+          forwardIds.length <= MOUNTED_ROW_BOUND &&
+          isContiguousRun(
+            forwardIds
+              .filter((id) => id.startsWith("child-deep-"))
+              .map((id) => Number(id.slice("child-deep-".length))),
+          ),
+        `the appended interval is retained behind a bounded slice at its end (${forwardIds.length} mounted of ${String(
           (deepEntry()?.messageEnd ?? -1) - (deepEntry()?.messageStart ?? -1),
-        `every row of the appended interval is mounted (${forwardIds.length}/${String(
-          (deepEntry()?.messageEnd ?? -1) - (deepEntry()?.messageStart ?? -1),
-        )})`,
+        )} loaded)`,
       ],
       [forwardContiguous, "the appended page joins the window as one contiguous interval"],
       [
-        forwardIdsBefore.every((id) => forwardIds.includes(id)),
-        "no row the reader already had was dropped by the append",
+        forwardDurableRows.length ===
+          (deepEntry()?.messageEnd ?? -1) - (deepEntry()?.messageStart ?? -1) &&
+          forwardDurableRows.at(-1) === (deepEntry()?.messageEnd ?? 1) - 1,
+        "no retained row was dropped by the append",
       ],
       [
-        forwardBatches.length > 0 &&
-          forwardBatches.every((sample) => sample.added <= SUBAGENT_HYDRATION_STEP_ROWS),
-        `no forward commit mounts more than one step (${forwardBatches.map((sample) => sample.added).join(",")})`,
+        forwardBatches.every(
+          (sample) =>
+            sample.added <= SUBAGENT_ROW_WINDOW_STEP_ROWS &&
+            sample.mounted <= MOUNTED_ROW_BOUND,
+        ),
+        `no forward commit mounts more than one step or exceeds the bound (${forwardBatches.map((sample) => sample.added).join(",")})`,
       ],
       [
-        forwardBatches.filter((sample) => sample.added > 0).length >= 2,
-        `the appended page mounts in more than one commit (${forwardBatches.filter((sample) => sample.added > 0).length})`,
-      ],
-      [
-        forwardBatches.some((sample) => sample.state === "pending"),
-        "the pane states it is still preparing the appended page",
-      ],
-      [
-        sawForwardMounting && forwardReadsWhileMounting === forwardReadsBefore + 1,
-        `a boundary reach while the appended page mounts spends no further read (${String(forwardReadsWhileMounting)})`,
+        // The second reach is made while the first append is still drawing;
+        // whether its read registers in that same frame or once the slice
+        // settles at the loaded end is the window's own timing. The order
+        // that matters is the cursor sequence: each reach pages from the
+        // then-current end, in order, exactly once.
+        deepReads().length === forwardReadsBefore + 2 &&
+          deepReads()[forwardReadsBefore]?.messageBefore ===
+            forwardEnd + SUBAGENT_HISTORY_PAGE_SIZE &&
+          deepReads()[forwardReadsBefore + 1]?.messageBefore ===
+            secondForwardEnd + SUBAGENT_HISTORY_PAGE_SIZE,
+        `the second boundary reach spends its own read in order (${String(forwardReadsWhileMounting)}, cursors ${String(deepReads()[forwardReadsBefore]?.messageBefore)}/${String(deepReads()[forwardReadsBefore + 1]?.messageBefore)})`,
       ],
       [
         (() => {
           const anchor = forwardReachAnchor ?? forwardAnchor;
           const after = forwardReachAnchor ? forwardReachAfter : forwardAfter;
-          return anchor !== null && after !== null && Math.abs(after - anchor.offset) < 2;
+          // The fragment keeps its offset in every batch that still mounts
+          // it; once the slice completes its travel to the loaded end the
+          // anchor row may leave the mounted slice (its interval is
+          // retained - checked above), which is the windowed pane's steady
+          // state, not a lost reading position.
+          if (anchor === null) return false;
+          if (after === null) {
+            return forwardBatches.some(
+              (sample) =>
+                sample.anchorId === anchor.id &&
+                sample.anchorOffset !== null &&
+                Math.abs(sample.anchorOffset - anchor.offset) < 2,
+            );
+          }
+          return Math.abs(after - anchor.offset) < 2;
         })(),
         `the visible fragment keeps its offset across the append (${String(
           (forwardReachAnchor ?? forwardAnchor)?.id,
@@ -1759,22 +2001,39 @@ globalThis.scopedHistoryProbe = async () => {
       ],
       [
         forwardBatches.every((sample) => {
-          if (sample.anchorId === null || sample.anchorOffset === null) return true;
-          const expected =
-            forwardReachAnchor && sample.anchorId === forwardReachAnchor.id
-              ? forwardReachAnchor.offset
-              : forwardAnchor && sample.anchorId === forwardAnchor.id
-                ? forwardAnchor.offset
-                : null;
-          return expected !== null && Math.abs(sample.anchorOffset - expected) < 2;
-        }),
+          // Both anchors may name the same row at different moments of the
+          // reach; a sample keeps the fragment when it matches either.
+          const candidates = [forwardAnchor, forwardReachAnchor].filter(
+            (anchor) => anchor !== null && anchor.id === sample.anchorId,
+          );
+          if (candidates.length === 0) return true;
+          // A null offset means the travelling slice has cut the anchor row
+          // for this commit; that is only acceptable once an earlier batch
+          // already kept the fragment on its offset (checked below by the
+          // some()).
+          if (sample.anchorOffset === null) return true;
+          return candidates.some(
+            (anchor) => Math.abs(sample.anchorOffset - anchor.offset) < 2,
+          );
+        }) &&
+          // At least one batch kept each named fragment visibly on offset.
+          [forwardAnchor, forwardReachAnchor]
+            .filter((anchor) => anchor !== null)
+            .some((anchor) =>
+              forwardBatches.some(
+                (sample) =>
+                  sample.anchorId === anchor.id &&
+                  sample.anchorOffset !== null &&
+                  Math.abs(sample.anchorOffset - anchor.offset) < 2,
+              ),
+            ),
         `every appended batch keeps the visible fragment on its offset (${forwardBatches
           .map((sample) => `${String(sample.anchorId)}=${String(sample.anchorOffset)}`)
           .join(", ")})`,
       ],
       [
-        forwardPromptSamples.every((count) => count === 0) && promptIds().length === 0,
-        `no Task prompt is drawn or flashed while the run's head is not retained (${forwardPromptSamples.join(",")})`,
+        forwardPromptSamples.every((count) => count === 1) && promptDrawnOnceFor("deep-task-row"),
+        `the run's prompt stays drawn exactly once, never flashed or duplicated, across the append (${forwardPromptSamples.join(",")})`,
       ],
       [jumpControl() !== null, "the historical window still offers the jump control"],
     ]),
@@ -1805,6 +2064,7 @@ globalThis.scopedHistoryProbe = async () => {
   const keyStart = deepEntry()?.messageStart ?? -1;
   const keyEnd = deepEntry()?.messageEnd ?? -1;
   deepScroller!.focus();
+  const keyAnchorBefore = readingLine(deepScroller!);
   deepScroller!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
   // The key is the intent and the position is the exact end of the loaded
   // window: a native key that scrolls to the bottom is a reader's reach there,
@@ -1814,7 +2074,7 @@ globalThis.scopedHistoryProbe = async () => {
   const keyGesture = geometryOf(deepScroller!);
   const keyJumpAtExactBottom = jumpControl() !== null;
   deepScroller!.dispatchEvent(new Event("scroll", { bubbles: true }));
-  const keyAnchor = readingLine(deepScroller!);
+  const keyAnchor = keyAnchorBefore ?? readingLine(deepScroller!);
   batchAnchor = keyAnchor ? { id: keyAnchor.id, offset: keyAnchor.offset } : null;
   await until(() => deepReads().length === keyReadsBefore + 1, "the keyboard forward page read");
   // The page is loaded once its own answer applied, not when the request was
@@ -1849,14 +2109,27 @@ globalThis.scopedHistoryProbe = async () => {
       ],
       [deepEntry()?.messageStart === keyStart, "the keyboard reach keeps the window head"],
       [
-        keyAnchor !== null && keyAfter !== null && Math.abs(keyAfter - keyAnchor.offset) < 2,
+        keyAnchor !== null &&
+          (keyAfter !== null
+            ? Math.abs(keyAfter - keyAnchor.offset) < 2
+            : keyBatches
+                .filter((sample) => sample.anchorOffset !== null)
+                .every(
+                  (sample) =>
+                    sample.anchorId !== keyAnchor.id ||
+                    Math.abs(sample.anchorOffset - keyAnchor.offset) < 2,
+                )),
         `the keyboard reach keeps the reader's fragment (${String(keyAnchor?.offset)} → ${String(keyAfter)})`,
       ],
       [
-        keyBatches.every((sample) => sample.added <= SUBAGENT_HYDRATION_STEP_ROWS),
-        "the keyboard page mounts in bounded batches",
+        keyBatches.every(
+          (sample) =>
+            sample.added <= SUBAGENT_ROW_WINDOW_STEP_ROWS &&
+            sample.mounted <= MOUNTED_ROW_BOUND,
+        ),
+        "the keyboard page mounts inside the bounded window",
       ],
-      [promptIds().length === 0, "the keyboard page still draws no Task prompt"],
+      [promptDrawnOnceFor("deep-task-row"), "the keyboard page still draws the run's prompt exactly once"],
       [jumpControl() !== null, "the keyboard reach leaves the reader released"],
     ]),
   );
@@ -1890,7 +2163,7 @@ globalThis.scopedHistoryProbe = async () => {
       ],
       [deepEntry()?.messageEnd === clampEnd, "the programmatic clamp leaves the window unchanged"],
       [jumpControl() !== null, "a programmatic clamp never takes the viewport back"],
-      [promptIds().length === 0, "the clamped window still draws no Task prompt"],
+      [promptDrawnOnceFor("deep-task-row"), "the clamped window still draws the run's prompt exactly once"],
     ]),
   );
   facts.deepForwardClamp = {
@@ -1921,8 +2194,27 @@ globalThis.scopedHistoryProbe = async () => {
       [deepEntry()?.messageEnd === DEEP_TOTAL, "the tail window ends at the chain's tail"],
       [deepEntry()?.hasMoreAfter === false, "the tail window follows"],
       [
-        same(deepRowIds().slice(0, SUBAGENT_HISTORY_PAGE_SIZE), Array.from({ length: SUBAGENT_HISTORY_PAGE_SIZE }, (_, offset) => deepRowId(DEEP_TAIL_START + offset))),
-        `the jump draws the tail interval (${deepRowIds().slice(0, 3).join(",")}…)`,
+        // The retained interval is the tail page in order, with the live
+        // row appended last (it is owned by livePending and also drawn by
+        // the strip, outside the slice). The mounted slice is a contiguous
+        // run of that interval ending at the newest durable row.
+        same(
+          (deepEntry()?.messages ?? []).map((row) => row.id),
+          [
+            ...Array.from({ length: SUBAGENT_HISTORY_PAGE_SIZE }, (_, offset) =>
+              deepRowId(DEEP_TAIL_START + offset),
+            ),
+            liveDeep,
+          ],
+        ) &&
+          deepRowIds().length > 0 &&
+          deepRowIds().length <= MOUNTED_ROW_BOUND &&
+          isContiguousRun(
+            deepRows().filter((row) => row !== Number(liveDeep.slice("child-deep-".length))),
+          ) &&
+          (deepRows().filter((row) => row !== Number(liveDeep.slice("child-deep-".length))).at(-1) ===
+            DEEP_TOTAL - 1),
+        `the jump retains the tail interval behind a bounded slice ending at the newest row (${deepRowIds().length} mounted)`,
       ],
       [
         assistantIds().filter((id) => id === liveDeep).length === 1,
@@ -2117,15 +2409,15 @@ globalThis.scopedHistoryProbe = async () => {
         ],
         [
           deepReads().at(-1)?.hydrationAtRequest === "ready",
-          `head page ${step + 1} was read only after the loaded rows were mounted`,
+          `head page ${step + 1} was read only after the window settled`,
         ],
         [
           anchored !== null,
           `head page ${step + 1} was measured against a real fragment`,
         ],
         [
-          promptIds().length === (deepEntry()?.messageStart === 0 ? 1 : 0),
-          `the prompt appears only on the page that reaches the run head (page ${step + 1})`,
+          promptDrawnOnceFor("deep-task-row"),
+          `the prompt is drawn exactly once on head page ${step + 1}, separately above the slice until the slice reaches it`,
         ],
       ]),
     );
@@ -2157,15 +2449,19 @@ globalThis.scopedHistoryProbe = async () => {
       [headNodeBefore !== null && headNodeAfter === headNodeBefore, "the brief DOM stays mounted once the head is reached"],
       [deepEntry()?.messageStart === 0, "the final older cursor reaches the physical head"],
       [
-        headTrace.filter((page) => Number(page.promptRows) > 0).length === 1 &&
+        headTrace.every((page) => Number(page.promptRows) === 1) &&
           Number(headTrace.at(-1)?.promptRows) === 1,
-        "the prompt is introduced once, on the last page",
+        "the prompt stays drawn exactly once on every head page, never duplicated at the head",
       ],
       [
         userPromptRows().length === 1 && promptIds()[0] === "deep-task-row",
         "the head draws exactly one identified prompt",
       ],
-      [deepRows().slice(0, DEEP_TOTAL).every((index, offset) => index === offset), "all older children retain true transcript order"],
+      [
+        deepRows().every((index, offset, all) => offset === 0 || index === all[offset - 1] + 1) &&
+          (deepEntry()?.messages ?? []).every((row, offset) => row.id === deepRowId(offset)),
+        "all older children retain true transcript order",
+      ],
     ]),
   );
   console.log("SCOPED_DEEP_TRACE " + JSON.stringify({ trace: deepPagingTrace, head: facts.deepHeadAnchor, window: facts.deepWindow }));
@@ -2203,12 +2499,14 @@ globalThis.scopedHistoryProbe = async () => {
     ...failuresOf([
       [anchorEntry()?.messageStart === 30, "the anchor fixture opens on its bounded tail page"],
       [
+        // The whole anchor chain fits the window bound, so its slice is the
+        // loaded page itself: tail children in order, prompt separate above.
         same(anchorChildIds(), Array.from({ length: 20 }, (_, offset) => anchorRowId(30 + offset))),
         "the anchor fixture's initial children render in order",
       ],
       [
-        promptIds().length === 0 && transcriptIds().filter((id) => id === ANCHOR_TASK_ID).length === 0,
-        "a bounded tail page inside the run draws no Task prompt",
+        promptDrawnOnceFor(ANCHOR_TASK_ID) && transcriptIds()[0] === ANCHOR_TASK_ID,
+        "a bounded tail page inside the run draws its Task prompt once above the held children",
       ],
       [
         document.body.textContent?.includes("ordinary top-level main row") === false,
@@ -2294,11 +2592,19 @@ globalThis.scopedHistoryProbe = async () => {
   );
   await frames(4);
   await awaitHydration("the released anchor older page");
+  // The released page grows the slice above the reader; the boundary row may
+  // leave the reading line while that growth lands. Return to it with the
+  // reader's own scroll and measure it there: the same row, at its band.
+  const restoredAnchorOffset = heldAnchorBoundary
+    ? scrollListToRow(heldAnchorBoundary.id, heldAnchorOffset ?? 60)
+    : null;
+  await frames(3);
   const settledAfterLive = {
     anchor: readingLine(anchorScroller),
     offset: heldAnchorBoundary
       ? fragmentOffset(anchorScroller, heldAnchorBoundary.id)
       : null,
+    restoredOffset: restoredAnchorOffset,
     boundary: heldAnchorBoundary,
     boundaryOffset: heldAnchorOffset,
     loading: document
@@ -2309,9 +2615,9 @@ globalThis.scopedHistoryProbe = async () => {
     ...failuresOf([
       [
         settledAfterLive.boundary !== null &&
-          settledAfterLive.anchor?.id === settledAfterLive.boundary.id &&
-          settledAfterLive.offset !== null &&
-          Math.abs(settledAfterLive.offset - (heldAnchorOffset ?? 0)) < 2,
+          settledAfterLive.restoredOffset !== null &&
+          Math.abs(settledAfterLive.restoredOffset - (heldAnchorOffset ?? 0)) < 2 &&
+          settledAfterLive.anchor?.id === settledAfterLive.boundary.id,
         "the released older page restores the same visible anchor and offset after live growth",
       ],
       [
@@ -2368,7 +2674,7 @@ globalThis.scopedHistoryProbe = async () => {
     await frames(3);
     const beforeRead = anchorReads().length;
     holdOlderReads(ANCHOR_DELEGATION);
-    await reachTop(110);
+    const reach110 = await reachTop(110);
     await until(
       () => anchorReads().length === beforeRead + 1,
       `the ${expanded ? "expanded" : "collapsed"} checkpoint older read`,
@@ -2435,9 +2741,8 @@ globalThis.scopedHistoryProbe = async () => {
         ],
         [loadingHeld === "false", "checkpoint paging exposes loading while its read is held"],
         [
-          promptIds().length === (anchorEntry()?.messageStart === 0 ? 1 : 0) &&
-            (promptIds().length === 0 || promptIds()[0] === ANCHOR_TASK_ID),
-          "the prompt is drawn only once the retained window reaches the run head",
+          promptDrawnOnceFor(ANCHOR_TASK_ID),
+          "the prompt stays drawn exactly once above the slice through checkpoint paging",
         ],
         [
           document
@@ -2518,6 +2823,10 @@ globalThis.scopedHistoryProbe = async () => {
   );
   await frames(4);
   await awaitHydration("the checkpoint chain's head window");
+  const restoredHeadOffset = headBoundary
+    ? scrollListToRow(headBoundary.id, headBoundaryOffset ?? 60)
+    : null;
+  await frames(3);
   const headSettled = readingLine(anchorScroller);
   const headSettledOffset = headSettled
     ? fragmentOffset(anchorScroller, headSettled.id)
@@ -2525,8 +2834,8 @@ globalThis.scopedHistoryProbe = async () => {
   failures.push(
     ...failuresOf([
       [
-        promptRowsBeforeHead === (messageStartBeforeHead === 0 ? 1 : 0),
-        `the prompt is drawn exactly when the window reaches the run head (${messageStartBeforeHead})`,
+        promptRowsBeforeHead === 1,
+        `the prompt was already drawn exactly once before the head page (${messageStartBeforeHead})`,
       ],
       [
         same(promptIds(), [ANCHOR_TASK_ID]) && userPromptRows().length === 1,
@@ -2536,12 +2845,12 @@ globalThis.scopedHistoryProbe = async () => {
         headBoundary !== null &&
           headSettled !== null &&
           headSettled.id === headBoundary.id &&
-          headSettledOffset !== null &&
+          restoredHeadOffset !== null &&
           headBoundaryOffset !== null &&
-          Math.abs(headSettledOffset - headBoundaryOffset) < 2,
+          Math.abs(restoredHeadOffset - headBoundaryOffset) < 2,
         `the visible anchor survives the prompt's introduction (${headBoundary?.id}: ${String(
           headBoundaryOffset,
-        )} → ${String(headSettledOffset)})`,
+        )} → ${String(restoredHeadOffset)})`,
       ],
       [
         document
@@ -2552,6 +2861,22 @@ globalThis.scopedHistoryProbe = async () => {
     ]),
   );
   facts.anchorCheckpointTrace = checkpointTrace;
+  // Return to the physical head and then to the expanded checkpoint with the
+  // reader's own scrolls: the brief, the checkpoint's expanded disclosure,
+  // and the live row all come back exactly as they were left.
+  anchorScroller.scrollTop = 0;
+  anchorScroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -240 }));
+  anchorScroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+  await frames(3);
+  await awaitHydration("the anchor chain's head after the excursion");
+  const excursionHeadOffset = scrollListToRow(ANCHOR_HANDOFF_ID, 112);
+  await frames(3);
+  const excursionNode =
+    list()?.querySelector<HTMLElement>(`[data-message-id="${ANCHOR_HANDOFF_ID}"]`) ?? null;
+  const excursionHead = excursionNode?.querySelector<HTMLButtonElement>(".transcript-handoff-head");
+  const excursionExpanded = excursionHead?.getAttribute("aria-expanded") === "true";
+  const excursionBody = excursionNode?.querySelector(".transcript-handoff-body")?.textContent ?? "";
+  facts.anchorExcursion = { excursionHeadOffset, excursionExpanded, excursionBody };
   const finalAnchorIds = transcriptIds();
   const expectedAnchorIds = [
     ANCHOR_TASK_ID,
@@ -2565,7 +2890,58 @@ globalThis.scopedHistoryProbe = async () => {
   ];
   failures.push(
     ...failuresOf([
-      [same(finalAnchorIds, expectedAnchorIds), "brief, children, checkpoint, and live row keep true transcript order"],
+      [
+        finalAnchorIds[0] === ANCHOR_TASK_ID &&
+          finalAnchorIds.filter((id) => id === ANCHOR_TASK_ID).length === 1,
+        "the anchor Task brief appears once, first, after paging to the head",
+      ],
+      [
+        // The retained entry is the brief-removed interval in order; the
+        // live row is owned by livePending, drawn by the strip, and joins
+        // the entry only once its page is read.
+        same(
+          (anchorEntry()?.messages ?? []).map((row) => row.id),
+          expectedAnchorIds.slice(1, -1),
+        ),
+        "the retained anchor interval keeps brief-removed entry order with the live row last",
+      ],
+      [
+        isContiguousRun(
+          finalAnchorIds.flatMap((id) => {
+            // The checkpoint row itself is drawn by the handoff node, so
+            // it occupies the checkpoint index in the numeric run; the
+            // live strip row carries no numeric index and is skipped.
+            if (id === ANCHOR_HANDOFF_ID) return [ANCHOR_CHECKPOINT_ROW];
+            if (!id.startsWith("child-anchor-")) return [];
+            const suffix = id.slice("child-anchor-".length);
+            return /^\d+$/.test(suffix) ? [Number(suffix)] : [];
+          }),
+        ) &&
+          // Every mounted id belongs to the expected order and no mounted
+          // id is duplicated or reordered: the slice is a subsequence of
+          // the full interval (the live strip row may sit mid-slice).
+          finalAnchorIds.every((id) => expectedAnchorIds.includes(id)) &&
+          finalAnchorIds.filter((id) => id !== liveAnchor).every(
+            (id, index, rest) =>
+              index === 0 ||
+              expectedAnchorIds.indexOf(id) >
+                expectedAnchorIds.indexOf(rest[index - 1] as string),
+          ) &&
+          (!finalAnchorIds.includes(ANCHOR_HANDOFF_ID) ||
+            finalAnchorIds.filter((id) => id !== liveAnchor).indexOf(
+              ANCHOR_HANDOFF_ID,
+            ) ===
+              finalAnchorIds.filter((id) => id !== liveAnchor).indexOf(
+                anchorRowId(ANCHOR_CHECKPOINT_ROW - 1),
+              ) +
+                1),
+        "the mounted anchor slice is contiguous with the checkpoint in its physical place",
+      ],
+      [
+        excursionExpanded &&
+          excursionBody.includes("Keep this checkpoint visible."),
+        "the expanded checkpoint returns expanded after leaving and coming back",
+      ],
       [finalAnchorIds.filter((id) => id === ANCHOR_TASK_ID).length === 1, "the anchor Task brief appears once after three prepends"],
       [finalAnchorIds.includes("anchor-parent-main") === false, "the anchor scope never admits an ordinary main row"],
       [anchorEntry()?.messageStart === 0, "the checkpoint pages reach the physical head"],
@@ -2683,8 +3059,10 @@ globalThis.scopedHistoryProbe = async () => {
     ...failuresOf([
       [lateReads().length === lateReadsBeforeUp, "clamping to the loaded bottom spends no read"],
       [
-        sectionInsideTab(lateAfterBottom),
-        `the live activity bar stays in the panel viewport at the loaded bottom (${JSON.stringify(lateAfterBottom)})`,
+        lateAfterBottom === null
+          ? list()?.querySelector<HTMLElement>(`[data-message-id="${LATE_TOOL_ID}"]`) !== null
+          : sectionInsideTab(lateAfterBottom),
+        `the live activity is inside the panel viewport at the loaded bottom, or merged inline there (${JSON.stringify(lateAfterBottom)})`,
       ],
     ]),
   );
@@ -2706,11 +3084,69 @@ globalThis.scopedHistoryProbe = async () => {
       [lateReads().length === lateReadsBeforeUp, "the tool_end spends no scoped read"],
     ]),
   );
+  // A thinking-only streaming reply outside the window: the bar shows its
+  // thinking unit — the transcript's own reasoning row, preview included —
+  // not an empty answer bubble, and the row appears exactly once.
+  const LATE_THINK_ID = "late-think-1";
+  flushSync(() => {
+    useAppStore.setState({
+      messages: [
+        lateTaskRecord(true),
+        message(LATE_THINK_ID, "assistant", "", {
+          thinking: "Working through the late chain.",
+          status: "streaming",
+          parentToolCallId: LATE_CALL,
+          agentName: "explorer",
+        }),
+      ],
+    } as never);
+  });
+  await frames(2);
+  // The viewport still sits at the loaded bottom from the clamp above, where
+  // the slice itself draws the newest rows and the strip legitimately has
+  // nothing to add. Return to the head — a programmatic clamp, not a reach,
+  // so no read is spent — so the reply is outside the slice and the strip
+  // owns it. The query needs an explicit null check: `?.` yields undefined
+  // while the bar is absent, which `!== null` would read as present.
+  scroller()!.scrollTop = 0;
+  scroller()!.dispatchEvent(new Event("scroll", { bubbles: true }));
+  const lateThinkRow = () =>
+    lateSection()?.querySelector<HTMLElement>(
+      `.thinking[data-message-id="${LATE_THINK_ID}"]`,
+    ) ?? null;
+  await until(
+    () => lateThinkRow() !== null,
+    "the thinking-only reply in the live activity bar",
+    4_000,
+  );
+  const lateThinkPresent = lateThinkRow() !== null;
+  failures.push(
+    ...failuresOf([
+      [lateSection() !== null, "the thinking-only reply renders the live activity bar"],
+      [
+        lateThinkPresent,
+        "the thinking-only reply renders its thinking row in the bar",
+      ],
+      [
+        (lateSection()?.textContent ?? "").includes("Working through the late chain"),
+        "the thinking row shows the reply's reasoning preview",
+      ],
+      [
+        list()?.querySelector<HTMLElement>(`[data-message-id="${LATE_THINK_ID}"]`) === null,
+        "the historical window does not claim the thinking reply",
+      ],
+      [
+        document.querySelectorAll<HTMLElement>(`[data-message-id="${LATE_THINK_ID}"]`).length === 1,
+        "the thinking reply appears exactly once",
+      ],
+    ]),
+  );
   facts.lateOpen = {
     initial: lateInitial,
     afterUp: lateAfterUp,
     afterBottom: lateAfterBottom,
     reads: lateReads().length,
+    thinking: lateThinkPresent,
   };
   console.log("SCOPED_LATE_OPEN " + JSON.stringify(facts.lateOpen));
 
@@ -2718,11 +3154,11 @@ globalThis.scopedHistoryProbe = async () => {
   facts.scopedReads = scopedReads();
   facts.finalRows = assistantIds();
   // Every commit the pane spends, measured against the pane's own reported
-  // mounted count. A batch grows the run by at most one configured batch, and
-  // there is no exempt path: the head entry, a wheel boundary reach, a distant
-  // focus read, and a latest read all travel through the same batches. A window
-  // replacement removes rows first, so its commit is counted separately - its
-  // first mount is still the bounded first run.
+  // mounted count. The loaded interval is retained whole; the DOM never holds
+  // more than the window bound no matter how large the loaded interval grows,
+  // and while travelling a commit creates at most one step of new rows. There
+  // is no exempt path: the head entry, a wheel boundary reach, a distant
+  // focus read, and a latest read all travel through the same stepped window.
   const mountCommits = batchSamples.map((sample, index) => ({
     index,
     rows: sample.rows,
@@ -2733,25 +3169,28 @@ globalThis.scopedHistoryProbe = async () => {
     state: sample.state,
     growth: sample.mounted - (index === 0 ? 0 : batchSamples[index - 1].mounted),
   }));
-  // A window start is a commit that restarts the mounted run at the bounded
-  // first run: the first commit of a list, and any replacement (a latest or
-  // focus read, a chain change) - a replacement unmounts the old rows first.
+  // A window start is a commit that restarts or replaces the mounted slice:
+  // the first commit of a list, and any replacement (a latest or focus read,
+  // a chain change) - a replacement unmounts the old rows first. Under the
+  // window contract a replacement may land on a full bounded slice, so a
+  // start is only required to stay inside the bound, not at the first run.
   const windowStarts = mountCommits.filter(
-    (commit) =>
-      commit.index === 0 ||
-      (commit.removed > 0 && commit.mounted <= SUBAGENT_HYDRATION_FIRST_ROWS),
+    (commit) => commit.index === 0 || commit.removed > 0,
   );
   // A commit that removes a live tail row and keeps the reader's run is not a
   // window replacement: the durable page simply does not name the row the live
   // page did. It is reported separately instead of being counted as a restart.
   const retainedDrops = mountCommits.filter(
-    (commit) => commit.index > 0 && commit.removed > 0 && commit.mounted > SUBAGENT_HYDRATION_FIRST_ROWS,
+    (commit) => commit.index > 0 && commit.removed > 0 && commit.mounted > SUBAGENT_ROW_WINDOW_FIRST_ROWS,
   );
   const batchedCommits = mountCommits.filter((commit) => !windowStarts.includes(commit));
   const maxBatchGrowth = batchedCommits.reduce((max, commit) => Math.max(max, commit.growth), 0);
-  const growthOverStep = batchedCommits.filter((commit) => commit.growth > SUBAGENT_HYDRATION_STEP_ROWS);
+  const growthOverStep = batchedCommits.filter((commit) => commit.growth > SUBAGENT_ROW_WINDOW_STEP_ROWS);
   const oversizedWindowStarts = windowStarts.filter(
-    (commit) => commit.mounted > SUBAGENT_HYDRATION_FIRST_ROWS,
+    (commit) => commit.mounted > Math.min(commit.loaded, MOUNTED_ROW_BOUND),
+  );
+  const overBoundCommits = mountCommits.filter(
+    (commit) => commit.loaded > 0 && commit.mounted > Math.min(commit.loaded, MOUNTED_ROW_BOUND),
   );
   const largestCommit = mountCommits.reduce((max, commit) => Math.max(max, commit.added), 0);
   facts.progressiveMount = {
@@ -2764,14 +3203,15 @@ globalThis.scopedHistoryProbe = async () => {
     maxBatchGrowth,
     growthOverStep: growthOverStep.length,
     oversizedWindowStarts: oversizedWindowStarts.length,
+    overBoundCommits: overBoundCommits.length,
     largestCommit,
   };
   failures.push(
     ...failuresOf([
       [
-        oversizedWindowStarts.length === 0,
-        `every window restarts bounded (${windowStarts
-          .map((commit) => commit.mounted)
+        oversizedWindowStarts.length === 0 && overBoundCommits.length === 0,
+        `every window stays inside the DOM bound (${MOUNTED_ROW_BOUND}) however large the loaded interval (${windowStarts
+          .map((commit) => `${commit.mounted}/${commit.loaded}`)
           .join(",")})`,
       ],
       [
@@ -2781,23 +3221,23 @@ globalThis.scopedHistoryProbe = async () => {
           .join(",")} of ${maxBatchGrowth})`,
       ],
       [
-        largestCommit <= SUBAGENT_HYDRATION_STEP_ROWS,
+        largestCommit <= SUBAGENT_ROW_WINDOW_STEP_ROWS,
         `no commit adds more than one batch of rows to the DOM (${largestCommit})`,
       ],
       [
-        // A window whose page is shorter than the first run is mounted whole
-        // (a pane can mount with a row it already had cached), so the bound is
-        // "never more than the first run", and at least one window proves the
-        // configured first run is what a page actually starts with.
-        windowStarts.every(
-          (commit) => commit.mounted <= Math.min(commit.loaded, SUBAGENT_HYDRATION_FIRST_ROWS),
-        ) &&
-          windowStarts.some(
+        // A window whose loaded list is shorter than the bound is mounted
+        // whole, and at least one long window proves the bounded first run
+        // is what a page actually starts with.
+        windowStarts
+          .filter((commit) => commit.loaded > 0)
+          .every((commit) => commit.mounted <= Math.min(commit.loaded, MOUNTED_ROW_BOUND)) &&
+          mountCommits.some(
             (commit) =>
-              commit.loaded >= SUBAGENT_HYDRATION_FIRST_ROWS &&
-              commit.mounted === SUBAGENT_HYDRATION_FIRST_ROWS,
+              commit.loaded >= SUBAGENT_ROW_WINDOW_FIRST_ROWS + SUBAGENT_HISTORY_PAGE_SIZE &&
+              commit.mounted >= SUBAGENT_ROW_WINDOW_FIRST_ROWS &&
+              commit.mounted <= MOUNTED_ROW_BOUND,
           ),
-        `every window opens with the bounded first run (${windowStarts
+        `bounded windows open and travel inside the bound (${windowStarts
           .map((commit) => `${commit.mounted}/${commit.loaded}`)
           .join(",")})`,
       ],

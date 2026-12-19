@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef } from "react";
 import {
+  chainCallIdsForEvidence,
   findSubagentHistoryEntry,
+  patchSubagentHistoryProjection,
   subagentHistoryIsFollowing,
   subagentHistoryMessages,
   subagentHistoryViewMessages,
@@ -10,8 +12,15 @@ import {
   createSubagentChainCache,
   type SubagentChainCache,
 } from "../lib/subagent-index-incremental";
+import {
+  createSubagentLiveGateCache,
+  resolveGatedLive,
+  selectGatedLive,
+  type SubagentLiveGateCache,
+} from "../lib/subagent-live-gate";
 import { EMPTY_TRANSCRIPT } from "../lib/transcript-reading";
 import { useAppStore } from "../stores/app-store";
+import type { UiMessage } from "@pi-desktop/shared";
 
 /**
  * One delegate tab's own history source.
@@ -32,17 +41,40 @@ import { useAppStore } from "../stores/app-store";
  * `following` is that tail state, not a scroll position: only a window that
  * reaches the tail takes live output.
  */
+type HistoryProjection = {
+  messages: ReturnType<typeof subagentHistoryMessages>;
+  liveActivity: ReturnType<typeof subagentLiveActivityRows>;
+  transcriptMessages: ReturnType<typeof subagentHistoryViewMessages>;
+};
+
 export function useSubagentHistory(sessionId: string, tabKey: string) {
   const entry = useAppStore((state) =>
     findSubagentHistoryEntry(state.subagentHistory, sessionId, tabKey),
   );
+  // The relevance gate's cursor must exist before the live selector runs:
+  // the selector keeps returning the array the cached projection was built
+  // from while streamed frames only replace unrelated assistant rows, so
+  // those frames never re-render this hook. It is created lazily here and
+  // dropped with the hook instance; no module-level state is retained.
+  const liveGateRef = useRef<SubagentLiveGateCache<HistoryProjection> | null>(null);
+  liveGateRef.current ??= createSubagentLiveGateCache<HistoryProjection>();
+  const liveGate = liveGateRef.current;
   // Only the delegate's own session may contribute live rows. A tab keeps its
   // cached page while another conversation is on screen; the store already
   // routes those rows into the entry, so this array is only the current
   // publication's tail.
-  const live = useAppStore((state) =>
-    state.activeSessionId === sessionId ? state.messages : EMPTY_TRANSCRIPT,
-  );
+  const live = useAppStore((state) => {
+    if (state.activeSessionId !== sessionId) return EMPTY_TRANSCRIPT;
+    return selectGatedLive(
+      liveGate,
+      {
+        sessionId,
+        tabKey,
+        entry: findSubagentHistoryEntry(state.subagentHistory, sessionId, tabKey),
+      },
+      state.messages,
+    );
+  });
   const ensureSubagentHistory = useAppStore((state) => state.ensureSubagentHistory);
   const loadOlderSubagentHistory = useAppStore((state) => state.loadOlderSubagentHistory);
   const loadNewerSubagentHistory = useAppStore((state) => state.loadNewerSubagentHistory);
@@ -60,23 +92,63 @@ export function useSubagentHistory(sessionId: string, tabKey: string) {
   const chainCacheRef = useRef<SubagentChainCache | null>(null);
   chainCacheRef.current ??= createSubagentChainCache();
   const chainCache = chainCacheRef.current;
-  const messages = useMemo(
-    () => subagentHistoryMessages(entry, live, chainCache),
-    [entry, live, chainCache],
-  );
-  // The chain's current activity, projected from the same live tail — not
-  // from the entry. Rows the history window already draws are excluded, so a
-  // following tail that merged them inline never shows them twice.
-  const liveActivity = useMemo(() => {
-    const visibleIds = new Set(messages.map((message) => message.id));
-    return subagentLiveActivityRows(entry, live, tabKey, visibleIds, chainCache);
-  }, [entry, live, messages, tabKey, chainCache]);
-  // One child projection for the transcript: durable window rows plus the
-  // live activity the window has not drawn. Turns and their prompts are built
-  // from this list, so a live child can never be separated from its opening.
-  const transcriptMessages = useMemo(
-    () => subagentHistoryViewMessages(messages, liveActivity),
-    [messages, liveActivity],
+  // The gate reuses the previous projection only for the narrow streaming
+  // shape it can prove irrelevant: same-length arrays whose changed rows
+  // are assistant replacements outside this chain (the main conversation's
+  // text, a sibling delegate's text). Appends, tool/`Task` changes, paging,
+  // session switches, and every other frame fall through to the full
+  // projection below.
+  const gate = liveGate;
+  const { messages, liveActivity, transcriptMessages } = useMemo(
+    () =>
+      resolveGatedLive(
+        gate,
+        { sessionId, tabKey, entry },
+        live,
+        () => {
+          // The authoritative chain for this projection, resolved once over
+          // the same entry-plus-live evidence the merge reads. The gate
+          // arms reuse only from this set — never from a chain of its own,
+          // and never when the entry is missing or the set is empty.
+          const chain = entry ? chainCallIdsForEvidence(entry, live, chainCache) : undefined;
+          const nextMessages = subagentHistoryMessages(entry, live, chainCache);
+          // The chain's current activity, projected from the same live tail —
+          // not from the entry. Rows the history window already draws are
+          // excluded, so a following tail that merged them inline never
+          // shows them twice.
+          const visibleIds = new Set(nextMessages.map((message) => message.id));
+          const nextLiveActivity = subagentLiveActivityRows(entry, live, tabKey, visibleIds, chainCache);
+          // One child projection for the transcript: durable window rows plus
+          // the live activity the window has not drawn. Turns and their
+          // prompts are built from this list, so a live child can never be
+          // separated from its opening.
+          const nextTranscriptMessages = subagentHistoryViewMessages(nextMessages, nextLiveActivity);
+          // Owned content patch seam: splice replaced rows into the
+          // previous projection with the shared preserve transform, then
+          // re-derive the combined list with the same view merge.
+          const patch = (
+            previous: HistoryProjection,
+            messageReplacements: ReadonlyMap<string, UiMessage>,
+            activityReplacements: ReadonlyMap<string, UiMessage>,
+          ): HistoryProjection =>
+            patchSubagentHistoryProjection(previous, messageReplacements, activityReplacements);
+          return {
+            output: {
+              messages: nextMessages,
+              liveActivity: nextLiveActivity,
+              transcriptMessages: nextTranscriptMessages,
+            },
+            visibleIds,
+            chain,
+            patch,
+            liveActivityIds: new Set(nextLiveActivity.map((row) => row.id)),
+          };
+        },
+      ).output,
+    // The gate key is the memo's dependency surface: it re-checks relevance
+    // on every live identity change and returns the cached objects when the
+    // frame cannot affect this chain.
+    [gate, sessionId, tabKey, entry, live, chainCache],
   );
   return {
     entry,

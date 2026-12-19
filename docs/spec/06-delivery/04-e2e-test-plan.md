@@ -2488,9 +2488,11 @@ validation still needed.
   that it draws no root Task prompt; page upward until the window reaches
   `child-1-0` and assert the root prompt appears once, as that run's own user
   row, with the visible anchor holding.
-  9) Wait for the pane's `data-hydration-state` to be `ready` with
-  `data-hydration-mounted` equal to `data-hydration-loaded` before asserting any
-  page's rows, order, prompt set, or reading anchor, and record the mounted-row
+  9) Wait for the pane's `data-hydration-state` to be `ready` — the window
+  settled at its boundary, with `data-hydration-mounted` inside the DOM bound
+  (whole only when the loaded list is shorter than the bound) — before asserting any
+  page's visible rows, prompt set, or reading anchor; retained-row and order
+  claims are asserted on the entry's loaded interval, and record the mounted-row
   growth of every commit plus the hydration state the pane was in when each
   Sample those commits from the pane's own commit report: a `MutationObserver`
   on `.subagent-transcript-list` filtered to writes of
@@ -2500,12 +2502,14 @@ validation still needed.
   shape for every product-controlled batch of the run — the panel's first
   mount, each wheel boundary page, the head entry, the distant focus read, and
   the latest read: every window presents the bounded run (32 rows, or the whole
-  page when it is smaller) before its later batches — a window that opened on
-  the tiny live run already on screen reaches it on the first hydration commit
-  rather than at attach, and a replaced window opens on it directly — every
-  later commit grows the mounted run by at most one batch (128 rows), no commit
-  adds more than one batch of rows, and a commit that removed rows is reported
-  as a window replacement instead of being folded into a batch. 11) In the
+  list when it is smaller) and the DOM never exceeds the window bound (128
+  rows, plus a separately mounted prompt) however large the loaded interval —
+  a window that opened on the tiny live run already on screen reaches the
+  bounded run on the first hydration commit rather than at attach, and a
+  replaced window opens inside the bound directly — while travelling, no
+  commit creates more than one step (128 rows) of new row elements, and a
+  commit that removed rows is reported as a window replacement instead of
+  being folded into a step. 11) In the
   historical window whose answer still names a newer page, make a real wheel
   reach onto the exact loaded bottom (`scrollHeight - clientHeight`), hold the
   forward answer, capture the boundary fragment and the jump control
@@ -2531,10 +2535,9 @@ validation still needed.
   32-row first run and grows no commit past 128 rows, counted per commit from
   the pane's own mounted report; the real-host 2104-row chain opens on the tiny
   live run and presents its 32-row run on the first hydration commit. The
-  forward (`after`) append is measured too: the wheel reach appends one page in
-  four commits of 128/128/128/116 with one visible fragment holding its offset
-  across all four, and the native `End` reach appends the next page the same
-  way.
+  forward (`after`) append is measured too, from the exact loaded bottom,
+  with the visible fragment holding its offset and the native `End` reach
+  appending the next page the same way.
 - **Expected**: Every read asks for the cursor the answer itself stated —
   `messageStart` for an older page, `messageEnd` plus one page for a forward
   page — and no read is triggered by a control: reaching the visible top or
@@ -2590,44 +2593,52 @@ validation still needed.
   — even when a boundary read is still outstanding, which it supersedes rather
   than waiting for — and then scrolls to the bottom of that fresh window, so it
   While a historical window is open, rows outside it are not drawn as adjacent
-  in the history list; an in-flight child of the chain joins the same turn list
-  as the durable window (not a second live-activity section), deduplicated by
-  message id so a following tail never doubles it. Its prompt is mounted in
-  the same commit as that child; once the row settles outside the window, both
-  child and prompt leave together;
+  in the history list; the chain's in-flight rows render in the pinned
+  live-activity strip below the rows (04-ux/08), reusing the transcript's own
+  units and excluded by stable unit key, so a following tail never doubles a
+  row and a slice cut between a reply's thinking and answer units keeps the
+  undrawn half in the strip. Its prompt is mounted in the same commit as that
+  child; once the row settles outside the window, both child and prompt leave
+  together;
   a reopen that no live row touched
   costs no read, and a live-touched one costs exactly one newest-page read that
   extends the window when that page is adjacent and replaces it when it is not.
-  A loaded page reaches the DOM progressively, and the probe states that
-  explicitly instead of assuming a synchronous full list: the first commit mounts
-  a bounded run near the newest loaded row (32 rows), later commits mount the
-  remaining loaded rows in batches (at most 128 each), every loaded row is
-  mounted once the pane reports `ready`, and no row, prompt, disclosure, or
-  selection capability is dropped on the way — there is no row budget, spacer,
-  height estimate, or offscreen unmount. No commit grows the mounted run by more
-  than one batch and no gesture is exempt: a top reach that finds the loaded
-  rows still mounting keeps the older-loading state up and continues the same
-  bounded batches instead of mounting the page in one commit, and it asks the
-  host for more only once every loaded row is laid out, which keeps every older
-  request's pre-dispatch state at `data-hydration-state` `ready` with
-  `mounted === loaded`. A search target is reached by the same bounded batches
-  and aligned on the commit that mounts it, never by an unbounded mount; a
-  latest read or a superseding window replaces the queued batches of the range
-  it displaced. A pane with no visible box — its own layout collapsed, or the
-  window hidden — spends no further commit and keeps its state `pending`, and
-  its batches resume from that same state when the pane or the window becomes
-  visible. Across a prepended page's batches the held fragment keeps its offset,
-  and the final flattened `.subagent-transcript-list` row set matches the fully
-  mounted window.
-  A forward read that appends newer rows below the mounted run is bounded the
-  same way, mirrored: the appended page does not extend the run below the
-  reader in one commit — the rows the reader can see keep their place, the
-  appended rows join the run in batches of at most 128, and a second reach
-  found while they are still mounting reveals them instead of reading again.
-  Follow, the jump control, and latest semantics still require the drawn bottom
-  to equal the loaded bottom, so those are reached only once the appended page
-  has finished mounting (`data-hydration-state` `ready`), not by drawing it
-  synchronously.
+  A loaded page reaches the DOM through a bounded window, and the probe states
+  that explicitly instead of assuming a mounted list: the first commit mounts
+  a bounded run near the newest loaded row (32 rows), the steady-state DOM
+  holds only the viewport slice plus its overscan (128 rows at most, plus a
+  turn's prompt mounted separately at its real position) with measured
+  spacers for the retained rows outside it, and every loaded row stays
+  retained in the entry and reachable by travelling the window — no row,
+  prompt, or disclosure choice is dropped on the way (disclosures live in
+  the tab's provider keyed by message id, so an expanded row that leaves the
+  slice comes back expanded). While travelling, no commit creates more than
+  one step (128 rows) of new row elements and no gesture is exempt: a top
+  reach that finds the slice still travelling keeps the older-loading state
+  up and continues the same bounded travel instead of mounting the page in
+  one commit, and it asks the host for more only once the slice has settled
+  at the loaded rows' first row, which keeps every older request's
+  pre-dispatch state at `data-hydration-state` `ready` with the window
+  settled at that edge. A reader's own boundary reach ends the active search
+  focus for that window in the same commit (a fresh search request re-arms
+  it), so paging upward from a searched window follows the reader's scroll.
+  A search target is reached by the same bounded travel and aligned on the
+  commit that mounts it, never by an unbounded mount; a latest read or a
+  superseding window drops the travel of the range it displaced. A pane with
+  no visible box — its own layout collapsed, or the window hidden — spends
+  no further step and keeps its state `pending`, and its travel resumes from
+  that same state when the pane or the window becomes visible. Across a
+  prepended page's steps the held fragment keeps its offset, the DOM slice
+  stays inside the bound, and the retained interval matches the entry's
+  loaded rows in true order.
+  A forward read that appends newer rows below the slice is bounded the same
+  way, mirrored: the appended page does not extend the slice below the reader
+  in one commit — the rows the reader can see keep their place, the slice
+  grows to the loaded rows' end in steps of at most 128 new rows, and a
+  second reach found while it is still travelling reveals them instead of
+  reading again. Follow, the jump control, and latest semantics still require
+  the slice to reach the loaded bottom, so those complete only once the
+  window has settled there (`data-hydration-state` `ready`).
 - **Specs linked**: `04-ux/08-component-spec.md` (§5.7 delegate history
   window), `03-runtime/06-host-rpc-protocol.md`,
   `03-runtime/01-ipc-protocol.md` (`historyRuns`), ADR 0335, ADR 0341

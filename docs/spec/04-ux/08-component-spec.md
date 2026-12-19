@@ -3419,49 +3419,53 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   instead of one read per hundred rows. The live tail keeps its separate
   smaller cap and the per-row content limit is unchanged; the policy changes
   the request cadence, not which rows a reader can reach.
-- A 500-row page does not reach the DOM as one block: the first commit mounts a
-  bounded run near the newest row it loaded, later frames mount the rest of the
-  rows already loaded in bounded batches above that run, and the pane states
-  that state through `data-hydration-state` (`pending` until every loaded row is
-  mounted, then `ready`) with the loaded and mounted row counts beside it. Every
-  loaded row is eventually mounted — this is not a virtualizer: there is no row
-  budget, no height estimate, no spacer, and no offscreen unmount, so selection,
-  find, search, and a loaded row's own disclosure behave exactly as they did when
-  the list mounted synchronously. Nothing grows the mounted run by more than one
-  batch in one commit, and no gesture is exempt: the pane's first commit, a top
-  reach at its older boundary, and the alignment of a distant search hit all
-  travel through the same bounded batches, so reading upward cannot turn a page
-  into one heavy commit. A reader paging upward keeps the same visible
-  fragment across every batch of a prepended page, and the pane does not ask the
-  host for another page while rows it already loaded are still mounting: a top
-  reach found there keeps the older-loading state up, continues the bounded
-  batches, and issues its older read only once every loaded row is laid out. A
-  later page appended below a historical window is the same rule mirrored: the
-  rows the reader can see keep their place, the appended rows mount in bounded
-  batches below that run, and a reach at the bottom boundary while they are
-  still mounting reveals them before the pane reads again. The older-loading
-  state stays up until its page is both read and mounted. A search
-  hit is aligned on the commit that mounts the row it names while those batches
-  continue, and a latest read or a window replacement cancels the batches that
-  belonged to the window it replaced instead of mounting rows into a range that
-  is no longer there. A pane with no visible box — its own layout collapsed, or
-  the window it sits in hidden — keeps the rows it has already mounted and
-  schedules no further batch, and its state stays `pending`; the batches resume
-  from that same state, one batch per frame, when the pane or the window becomes
-  visible again.
-- Measured commit shape, on the shipped source: a 3500-row synthetic chain
-  presents a 32-row bounded first run and never grows the mounted run by more
-  than 128 rows in one commit (largest added 128, zero batches over the limit),
-  with every commit counted from the mounted count the pane itself reports; a
-  2104-row real-host chain opens from the tiny live run that was already on
-  screen and presents its 32-row bounded run on the first hydration commit,
-  again with no commit beyond 128. The forward (`after`) append is measured as
-  well, from the exact loaded bottom rather than a band above it: a wheel reach
-  that carries the pane onto `scrollHeight - clientHeight` appends one page in
-  four commits of 128/128/128/116 with the fragment at the reading line kept at
-  77.796875 px in every batch, and the same reach issued as a native `End` key
-  press appends the next page the same way, holding `child-deep-992` at
-  78.109375 px per batch.
+- A 500-row page does not reach the DOM as one block, and the loaded interval
+  is never mounted whole: the pane keeps every loaded row and its cursors, but
+  mounts only a bounded slice of them — the rows intersecting the viewport
+  plus a bounded overscan (at most 128 rows, plus a turn's prompt standing
+  separately where it belongs), with exact measured spacers standing in for
+  the loaded rows outside the slice. Heights are measured off the mounted
+  row wrappers and keyed by each row's stable identity, so they survive
+  paging in both directions and a prepend shifts indices, never identities.
+  The pane states this through `data-hydration-state` (`pending` only while
+  the slice is still travelling to its target or a search jump is owed, then
+  `ready`) with the loaded and mounted row counts beside it. Selection and
+  find therefore see the mounted slice; disclosures do not, because their
+  choices live in the tab's disclosure provider keyed by message id, outside
+  the row components — a row expanded when it leaves the slice comes back
+  expanded. A very long turn is never mounted whole to reach its opening:
+  the walk back to a turn's prompt is over row keys, and the prompt mounts as
+  its own row at its real position above the slice's first child. Nothing
+  creates more than one bounded step of new row elements in one commit while
+  travelling, and no gesture is exempt: the pane's first commit, a boundary
+  reach at either end, a distant search hit, and a jump to latest all travel
+  through the same stepped window. A reader paging upward keeps the same
+  visible fragment across every step of a prepended page, and the pane does
+  not ask the host for another page while its slice is still travelling: a
+  top reach found there keeps the older-loading state up, continues the
+  travel to the loaded rows' first row, and issues its older read only once
+  the slice has settled at that edge. A later page appended below a
+  historical window is the same rule mirrored: the rows the reader can see
+  keep their place, and a reach at the bottom boundary grows the slice to
+  the loaded rows' end before the pane reads again. A reader's own boundary
+  reach ends the active search focus for that window in the same commit (a
+  fresh search request re-arms it), so older paging from a searched window
+  is driven by where the reader is scrolling. The older-loading state stays
+  up until its page is both read and the slice has settled. A search hit is
+  aligned on the commit that mounts the row it names while the travel
+  continues, and a latest read or a window replacement drops the travel that
+  belonged to the interval it replaced instead of mounting rows into a range
+  that is no longer there. A pane with no visible box — its own layout
+  collapsed, or the window it sits in hidden — keeps the rows it has already
+  mounted and schedules no further step, and its state stays `pending`; the
+  travel resumes from that same state, one step per frame, when the pane or
+  the window becomes visible again.
+- Measured commit shape, on the shipped source: the first commit mounts a
+  bounded run (32 rows near the newest loaded row, or the whole list when it
+  is shorter than the bound), and the steady-state DOM stays inside the bound
+  however large the loaded interval grows — a 500-row page and a 3500-row
+  chain alike present a viewport slice of tens of rows, with the loaded
+  counts and cursors retained whole behind the spacers.
 - Matched A/B on the same 1009-row synthetic chain (Electron renderer plus local
   host, one warmup and three measured runs per variant), comparing this commit
   shape with mounting the whole loaded page synchronously: first content 418 ms
@@ -3491,7 +3495,7 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   clear. The older-loading indicator's box is always mounted and anchor-excluded,
   so its visible label changes do not introduce an uncorrected layout jump.
 - A delegate forward read belongs to the reader: its forward boundary holds
-  only while every loaded row is mounted and the reader reached it with their
+  only while the window has settled at the loaded rows' end and the reader reached it with their
   own scroll intent — a wheel or trackpad, a touch, a scrollbar drag, or a
   native scrolling key. This pane grows rows above a released reader, the
   browser compensates by moving the offset down, and the last compensation

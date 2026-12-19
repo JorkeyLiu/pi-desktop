@@ -170,9 +170,10 @@ test("the tab owns one scroll surface and pins to the latest output", () => {
   // range as the tail while later rows remain.
   assert.match(
     tabSource,
-    /useFollowScroll\(\{\s*repinRequiresGesture: true,\s*loadedEndIsLatest,?\s*\}\)/,
+    /useFollowScroll\(\{\s*repinRequiresGesture: true,\s*loadedEndIsLatest,\s*windowedHold: true,?\s*\}\)/,
   );
   assert.match(tabSource, /const loadedEndIsLatest = useCallback\(\(\) => !hasMoreAfterRef\.current/);
+  assert.doesNotMatch(tabSource, /fragmentMeasured|isRowMeasured/);
   // A reader reach at the loaded end continues the window when later rows
   // remain, which is the fact the boundary reads.
   assert.match(tabSource, /hasMoreAfter: hasMoreAfterRef\.current,/);
@@ -186,6 +187,26 @@ test("the tab owns one scroll surface and pins to the latest output", () => {
   assert.match(tabSource, /aria-live="polite"/);
   assert.match(tabSource, /tabIndex=\{0\}/);
   assert.match(tabSource, /useTranscriptSearchFocus\(\{/);
+});
+
+test("an older page's reading hold settles only once the read completes and the slice names the grown list", () => {
+  // The window recomputes the slice for the prepended keys in its own layout
+  // effect, after this pane's settle effect: settling in the commit that
+  // carries the page would measure a fragment the stale slice has not mounted
+  // in the new list (run13: reach child-1-1601 drifted to the new head).
+  // Completion is the loaded array the read itself published (a page that
+  // moved nothing settles the same way), and the follow hook — not a
+  // per-batch re-capture or a timer in this pane — owns convergence after it.
+  assert.match(tabSource, /history\.messages === olderMessagesBefore\.current/);
+  assert.match(tabSource, /windowState\.loadedLength < transcriptUnits\.length/);
+  assert.match(tabSource, /windowLoadedLengthRef\.current < transcriptUnits\.length/);
+  assert.match(tabSource, /transcriptUnits\.length, windowState\.loadedLength, settleReadingPosition/);
+  // Settling spends the arming gesture with the read: the settle writes
+  // move the offset through the top band inside the gesture window, and
+  // re-arming on that stamp would page again without a reader (the
+  // reopened anchor tail paged straight to the head).
+  assert.match(tabSource, /olderInFlight\.current = false;[\s\S]*?olderWheelIntentSpent\.current = readerIntentAt\(\);[\s\S]*?settleReadingPosition\(\);/);
+  assert.doesNotMatch(tabSource, /batchHoldRef|beforePublish|olderSettlingUntil/);
 });
 
 test("the jump control anchors to the transcript viewport, not the footer", () => {
@@ -205,10 +226,14 @@ test("the jump control anchors to the transcript viewport, not the footer", () =
     tabSource,
     /<div className="subagent-transcript-viewport">\s*<div\s+data-scroll-owner="follow"/,
   );
-  // Live activity is part of the same transcript turn list: no independent
-  // live-activity section renders beside the rows.
-  assert.doesNotMatch(tabSource, /liveActivityUnits/);
-  assert.doesNotMatch(tabSource, /subagent-transcript-live-activity/);
+  // The one remaining live-activity surface is the pinned strip below the
+  // viewport: it mounts only the in-flight rows the current slice has not
+  // drawn, so a following tail never shows the same row twice. Its runtime
+  // behaviour (rendered while running outside the window, retired on
+  // tool_end) is covered by scripts/e2e/scoped-subagent-history.tsx, not
+  // re-asserted structurally here.
+  assert.match(tabSource, /data-testid="subagent-live-activity"/);
+  assert.match(tabSource, /units=\{liveActivityUnits\}/);
 });
 
 test("the compact footer needs no read-only copy, per locale", () => {

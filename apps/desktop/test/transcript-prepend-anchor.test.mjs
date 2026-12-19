@@ -5,8 +5,9 @@ import test from "node:test";
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const {
   isPrependAnchorPending,
-  PREPEND_ANCHOR_TOLERANCE_PX,
   resolvePrependAnchor,
+  resolveReadingHoldFrame,
+  PREPEND_ANCHOR_TOLERANCE_PX,
 } = await import("../src/lib/transcript-prepend-anchor.ts");
 
 /*
@@ -121,4 +122,84 @@ test("a hold whose height already landed is applied, never kept", () => {
     isPrependAnchorPending({ gainedAbove: 120, readSettled: true }),
     false,
   );
+
+/*
+  The delegate pane's windowed hold: the coarse write lands the reader near
+  the slice the window just published, but that slice stands the rows above
+  the fragment in with spacer estimates. The phase decision must therefore
+  apply on the first mounted frame and stay armed on the captured offset —
+  every later frame re-derives the correction from it, so a relayout that
+  trades an estimate for a measurement corrects the drift instead of
+  baking it in; never re-derive the captured offset from an intermediate
+  layout.
+*/
+test("a windowed hold applies on its first mounted frame, estimate or not", () => {
+  const held = { offset: 118.765625, contentTop: 118.765625 };
+  const estimated = { offset: 132.1875, contentTop: 21126.1875 };
+  const frame = resolveReadingHoldFrame({ held, current: estimated, settled: true });
+  assert.equal(frame.kind, "apply", "waiting for a measurement signal races the frame that mounted the fragment");
+  assert.equal(frame.anchor, undefined, "applying never re-derives the captured offset");
+  const converged = { offset: 118.765625, contentTop: 21126.1875 };
+  // Once the correction landed the fragment on its captured offset, the
+  // same frame resolves to no further write.
+  assert.equal(
+    resolvePrependAnchor(held, converged, scroller({ scrollTop: 21007.421875, scrollHeight: 42448, clientHeight: 670 })).target,
+    null,
+  );
+});
+
+test("a windowed hold whose read settled with nothing above releases instead of waiting", () => {
+  const held = { offset: 40, contentTop: 1_000 };
+  const frame = resolveReadingHoldFrame({ held, current: held, settled: true });
+  assert.equal(frame.kind, "release");
+});
+
+test("a shared (non-windowed) hold applies its first measured frame as before", () => {
+  const held = { offset: 0, contentTop: 0 };
+  const frame = resolveReadingHoldFrame({
+    held, current: { offset: 9_330, contentTop: 9_330 }, settled: true,
+  });
+  assert.equal(frame.kind, "apply");
+});
+
+test("a windowed hold with no mounted frame waits on the captured offset", () => {
+  const held = { offset: 118.765625, contentTop: 118.765625 };
+  const frame = resolveReadingHoldFrame({
+    held, current: null, settled: true,
+  });
+  assert.equal(frame.kind, "wait");
+  assert.equal(frame.anchor.offset, 118.765625);
+});
+test("a spacer relayout after convergence is corrected from the same captured offset", () => {
+  const held = { offset: 118.765625, contentTop: 118.765625 };
+  const converged = { offset: 118.765625, contentTop: 21126.1875 };
+  // A later publish trades a spacer estimate above the fragment for a
+  // measurement and walks its content top by the estimate error.
+  const relayout = { offset: 132.1875, contentTop: 21139.609375 };
+  assert.equal(
+    resolveReadingHoldFrame({
+      held, current: relayout, settled: true,
+    }).kind,
+    "apply",
+  );
+  const resolution = resolvePrependAnchor(
+    held,
+    relayout,
+    scroller({ scrollTop: 21007.421875, scrollHeight: 42461.421875, clientHeight: 670 }),
+  );
+  assert.equal(
+    resolution.target,
+    relayout.contentTop - held.offset,
+    "the correction is recomputed from the captured offset, never from the drifted one",
+  );
+  assert.equal(
+    resolvePrependAnchor(
+      held,
+      converged,
+      scroller({ scrollTop: 21007.421875, scrollHeight: 42448, clientHeight: 670 }),
+    ).target,
+    null,
+    "a frame already on the captured offset needs no correction",
+  );
+});
 });
