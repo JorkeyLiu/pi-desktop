@@ -36,6 +36,29 @@
   animation: none;
 }
 
+/*
+  A dock that replaced its pending placeholder already holds the open's final
+  width: the placeholder reserved the column before the panel chunk arrived.
+  Replaying the width motion over it would widen the chat column back to the
+  full shell and make the transcript lay out at both widths. Keep the slide
+  and fade, at the width that is already reserved. Declared before the exit
+  rule below so `work-panel-out` still owns the exit.
+*/
+.work-panel.is-enter-settled {
+  animation-name: work-panel-in-settled;
+}
+
+@keyframes work-panel-in-settled {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
 .work-panel.is-exit-pending,
 .work-panel.is-exiting {
   pointer-events: none;

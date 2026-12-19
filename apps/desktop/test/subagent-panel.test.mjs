@@ -170,7 +170,7 @@ test("the tab owns one scroll surface and pins to the latest output", () => {
   // range as the tail while later rows remain.
   assert.match(
     tabSource,
-    /useFollowScroll\(\{\s*repinRequiresGesture: true,\s*loadedEndIsLatest,\s*windowedHold: true,?\s*\}\)/,
+    /useFollowScroll\(\{\s*repinRequiresGesture: true,\s*loadedEndIsLatest,\s*windowedHold: true,[\s\S]*?pinAfterPaint: true,\s*\}\)/,
   );
   assert.match(tabSource, /const loadedEndIsLatest = useCallback\(\(\) => !hasMoreAfterRef\.current/);
   assert.doesNotMatch(tabSource, /fragmentMeasured|isRowMeasured/);

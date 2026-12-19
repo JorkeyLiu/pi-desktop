@@ -181,6 +181,7 @@ function LocalWorkPanel({
   sidebarWidth = 0,
   onAutoCollapseSidebar,
   maximized = false,
+  enterSettled = false,
   onToggleMaximize,
 }: {
   /**
@@ -203,6 +204,14 @@ function LocalWorkPanel({
   onAutoCollapseSidebar?: () => void;
   /** Preview mode: the panel takes MainChat's width as well. */
   maximized?: boolean;
+  /**
+   * The dock's placeholder already holds this open's final width, so the
+   * paused column is not allowed to sweep open over it again: replaying the
+   * width motion would widen the chat column back and lay the whole
+   * transcript out twice (wide, then narrow). The entrance keeps its slide
+   * and fade, at the width the placeholder reserved.
+   */
+  enterSettled?: boolean;
   /** Toggles the preview mode from the panel header. */
   onToggleMaximize?: () => void;
 }) {
@@ -397,10 +406,20 @@ function LocalWorkPanel({
     if (revealedTabIdRef.current === activeTabId) return;
     revealedTabIdRef.current = activeTabId;
     userScrolledTabStripRef.current = false;
-    revealTabInStrip(activeTabId);
     revealTabFrames(activeTabId);
+  }, [activeTabId, revealTabFrames]);
+
+  // The reveal and overflow reads measure the strip's layout. In the layout
+  // phase they would force a synchronous relayout of the whole page — the
+  // main transcript beside the opening panel included — before first paint.
+  // Passive effects run after that paint, when the layout they read is
+  // already clean; the bounded reveal frames above still track the width
+  // animation afterwards.
+  useEffect(() => {
+    if (!activeTabId || revealedTabIdRef.current !== activeTabId) return;
+    revealTabInStrip(activeTabId);
     syncTabOverflow();
-  }, [activeTabId, revealTabFrames, syncTabOverflow]);
+  }, [activeTabId, revealTabInStrip, syncTabOverflow]);
 
   useEffect(
     () => () => {
@@ -416,14 +435,23 @@ function LocalWorkPanel({
   // scroll. A viewport that grows open (the dock's mount animation, a resize)
   // can also strand the selected tab, so the reveal is re-applied when layout
   // changes — never after the user scrolled the row themselves.
+  const reconcileTabStrip = useCallback(() => {
+    syncTabOverflow();
+    if (!activeTabId || userScrolledTabStripRef.current) return;
+    if (revealedTabIdRef.current !== activeTabId) return;
+    revealTabInStrip(activeTabId);
+  }, [activeTabId, revealTabInStrip, syncTabOverflow]);
+
+  // The first reconcile waits for a passive effect for the same reason as
+  // the reveal above: its strip measurements must not force a relayout in
+  // the layout phase. ResizeObserver and resize callbacks below run after
+  // the browser has laid out, so their reads stay clean.
+  useEffect(() => {
+    reconcileTabStrip();
+  }, [reconcileTabStrip]);
+
   useLayoutEffect(() => {
-    const reconcile = () => {
-      syncTabOverflow();
-      if (!activeTabId || userScrolledTabStripRef.current) return;
-      if (revealedTabIdRef.current !== activeTabId) return;
-      revealTabInStrip(activeTabId);
-    };
-    reconcile();
+    const reconcile = reconcileTabStrip;
     const strip = tabStripRef.current;
     if (!strip) return;
     const observer =
@@ -447,7 +475,7 @@ function LocalWorkPanel({
       observer?.disconnect();
       window.removeEventListener("resize", reconcile);
     };
-  }, [activeTabId, revealTabInStrip, syncTabOverflow, tabSignature]);
+  }, [reconcileTabStrip, tabSignature]);
 
   const finishTabReorder = useCallback(() => {
     const state = tabReorderState.current;
@@ -977,6 +1005,7 @@ function LocalWorkPanel({
     <aside
       className={cx(
         "work-panel",
+        enterSettled && "is-enter-settled",
         maximized && "is-maximized",
         exiting && !exitAnimationReady && "is-exit-pending",
         exitAnimationReady && "is-exiting",

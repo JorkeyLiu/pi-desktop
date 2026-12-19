@@ -104,6 +104,19 @@ export type FollowScrollOptions = {
    * The default `false` keeps every other consumer's contract unchanged.
    */
   readonly windowedHold?: boolean;
+  /**
+   * Whether the mount pin may wait for the first paint. The default pins in
+   * the layout phase so no surface ever paints away from its tail. A surface
+   * whose first paint is an empty/loading state and whose mount lands inside
+   * a commit that also opens surrounding chrome opts in instead: reading
+   * `scrollHeight` in the layout phase forces a synchronous relayout of the
+   * whole page — the main transcript beside the opening panel included —
+   * before first paint and before any passive effect (the history read) can
+   * run. The pin state is still set synchronously; only the scroll lands
+   * after paint, when the layout it reads is already clean, and the resize
+   * observer owns every pin after that.
+   */
+  readonly pinAfterPaint?: boolean;
 };
 export function useFollowScroll(options: FollowScrollOptions = {}): FollowScroll {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -343,8 +356,14 @@ export function useFollowScroll(options: FollowScrollOptions = {}): FollowScroll
     cancelFollowScroll();
     pinnedRef.current = true;
     setShowJump(false);
-    scrollToBottom();
+    // Opt-in surfaces pin after paint instead (see `pinAfterPaint`): the
+    // layout-phase scroll would force a page relayout before first paint.
+    if (optionsRef.current.pinAfterPaint !== true) scrollToBottom();
   }, [cancelFollowScroll, clearPrependAnchor, releaseDisclosureAnchor, scrollToBottom]);
+
+  useEffect(() => {
+    if (optionsRef.current.pinAfterPaint === true) scrollToBottom();
+  }, [scrollToBottom]);
 
   const scheduleFollowScroll = useCallback(() => {
     // A queued follow frame must not move the title the reader just toggled:

@@ -251,6 +251,40 @@ test("work panel uses the fixed-window internal dock", () => {
   );
 });
 
+test("a panel that replaces the dock placeholder keeps the reserved width", () => {
+  // The placeholder already holds this open's final width. The panel that
+  // replaces it must not sweep the column open from zero again: that would
+  // widen the chat column back to the full shell and lay the whole transcript
+  // out once wide and once narrow before the panel's first rows can show.
+  assert.match(
+    appSource,
+    /<aside\s+ref=\{markWorkPanelPlaceholder\}\s+className="work-panel work-panel-pending"[\s\S]*?<WorkPanel\s+enterSettled=\{workPanelPlaceholderShown\}/,
+  );
+  assert.match(
+    appSource,
+    /const \[workPanelPlaceholderShown, setWorkPanelPlaceholderShown\] = useState\(false\)/,
+  );
+  assert.match(appSource, /if \(!presentedWorkPanelOpen && !workPanelExiting\) setWorkPanelPlaceholderShown\(false\)/);
+  assert.match(panelSource, /enterSettled && "is-enter-settled"/);
+  assert.match(
+    globalStyles,
+    /\.work-panel\.is-enter-settled\s*\{\s*animation-name:\s*work-panel-in-settled;/,
+  );
+  const settledFrames =
+    globalStyles.match(/@keyframes work-panel-in-settled \{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(settledFrames, "the settled entrance names its own keyframes");
+  assert.match(settledFrames, /translateX\(8px\)/);
+  assert.doesNotMatch(
+    settledFrames,
+    /width|flex-basis/,
+    "the settled entrance keeps the reserved width instead of moving the chat column",
+  );
+  assert.ok(
+    globalStyles.indexOf(".work-panel.is-exiting") > globalStyles.indexOf(".work-panel.is-enter-settled"),
+    "the exit motion is declared after the settled entrance and keeps owning the exit",
+  );
+});
+
 test("work panel header exposes a scrollable tab strip and direct new-page action", () => {
   const headerIndex = panelSource.indexOf('className="work-panel-header"');
   const stripIndex = panelSource.indexOf('className="work-panel-tab-strip no-drag"');
