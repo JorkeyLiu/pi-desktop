@@ -72,18 +72,35 @@ export type SubagentHistoryActions = {
   retrySubagentHistory: (input: SubagentHistoryInput) => Promise<void>;
 };
 
+/** Sizes of the runtime's per-chain side maps after a retirement pass. */
+export type SubagentHistorySideStateSizes = { chainCaches: number; generations: number };
+
+export type SubagentHistoryRuntimeHooks = {
+  /**
+   * Test seam: observe side-state sizes after each retirement pass, so a
+   * regression test can prove evicted chains retain nothing without the
+   * runtime growing a public debug surface. Production passes no hook.
+   */
+  onSideStateRetired?: (sizes: SubagentHistorySideStateSizes) => void;
+};
+
 export function createSubagentHistoryRuntime(
   { get, set }: StoreAccess,
   read: SubagentHistoryRead = (id, options) => api.getSession(id, options),
+  hooks: SubagentHistoryRuntimeHooks = {},
 ) {
   let touched = 0;
   const inflight = new Map<string, Promise<void>>();
   /**
    * The read generation per chain. A newer read supersedes an older one, and a
    * live publication never does: routing a live row in between request and
-   * answer must not throw the durable answer away.
+   * answer must not throw the durable answer away. Numbers come from one
+   * monotonic counter, never a per-key reset: once a chain's generation
+   * retires with its entry, the next read of the same key must not reuse the
+   * number a still-pending superseded answer carries.
    */
   const generations = new Map<string, number>();
+  let nextGeneration = 0;
   /** The live array the last publication already routed, per active session. */
   let ingestedSessionId: string | null = null;
   let ingestedLive: readonly UiMessage[] | null = null;
@@ -97,11 +114,62 @@ export function createSubagentHistoryRuntime(
 
   const keyOf = (input: SubagentHistoryInput) => `${input.sessionId}\u0000${input.tabKey}`;
 
+  // The buckets are immutable by convention, so the live-key set for one
+  // buckets object is built once and reused across the frequent retirement
+  // passes ingest and publish make over the same publication.
+  let retiredForBuckets: SubagentHistoryBuckets | null = null;
+  let retiredLiveKeys: Set<string> | null = null;
+  function liveKeysOf(buckets: SubagentHistoryBuckets): Set<string> {
+    if (buckets === retiredForBuckets && retiredLiveKeys) return retiredLiveKeys;
+    const live = new Set<string>();
+    for (const [sessionId, bucket] of Object.entries(buckets)) {
+      for (const [storedKey, entry] of Object.entries(bucket)) {
+        live.add(keyOf({ sessionId, tabKey: storedKey }));
+        live.add(keyOf({ sessionId, tabKey: entry.tabKey }));
+        if (entry.canonicalId) live.add(keyOf({ sessionId, tabKey: entry.canonicalId }));
+        for (const alias of entry.aliases) live.add(keyOf({ sessionId, tabKey: alias }));
+      }
+    }
+    retiredForBuckets = buckets;
+    retiredLiveKeys = live;
+    return live;
+  }
+
+  /**
+   * Retire the side state of every chain whose entry is no longer published.
+   *
+   * The entry buckets are the owner: publication prunes them to the global
+   * cap, and external changes (session deletion, a released bucket) remove
+   * entries the same way, so both side maps must contract to the identities
+   * the surviving entries answer to — stored key, canonical id, and every
+   * recorded alias. A chain cursor is used only synchronously by ingest,
+   * so it retires as soon as its entry is gone. A generation retires only
+   * when no read for its key is in flight: while one is, its answer could
+   * still commit, and the settle path in `startRead` re-runs this pass to
+   * retire it then. Numbers are never reused (see `beginRead`), so even a
+   * retired-then-reopened key cannot collide with a superseded answer.
+   */
+  function retireAbsentSideState(buckets: SubagentHistoryBuckets = get().subagentHistory) {
+    const live = liveKeysOf(buckets);
+    for (const key of [...chainCaches.keys()]) {
+      if (!live.has(key)) chainCaches.delete(key);
+    }
+    for (const key of [...generations.keys()]) {
+      if (!live.has(key) && !inflight.has(key)) generations.delete(key);
+    }
+    hooks.onSideStateRetired?.({
+      chainCaches: chainCaches.size,
+      generations: generations.size,
+    });
+  }
+
   /** Publish one entry and return it as stored (its touch order included). */
   function publish(entry: SubagentHistoryEntry): SubagentHistoryEntry {
     touched += 1;
     const nextEntry: SubagentHistoryEntry = { ...entry, touched };
     set({ subagentHistory: setSubagentHistoryEntry(get().subagentHistory, nextEntry) });
+    // Publication is where the cap evicts: whatever it dropped retires here.
+    retireAbsentSideState();
     return nextEntry;
   }
 
@@ -137,9 +205,9 @@ export function createSubagentHistoryRuntime(
   }
 
   function beginRead(key: string): number {
-    const generation = (generations.get(key) ?? 0) + 1;
-    generations.set(key, generation);
-    return generation;
+    nextGeneration += 1;
+    generations.set(key, nextGeneration);
+    return nextGeneration;
   }
 
   /** Whether this entry holds live rows but has never had a durable page. */
@@ -409,7 +477,12 @@ export function createSubagentHistoryRuntime(
   function startRead(input: SubagentHistoryInput, task: () => Promise<void>) {
     const key = keyOf(input);
     const request = task().finally(() => {
-      if (inflight.get(key) === request) inflight.delete(key);
+      if (inflight.get(key) === request) {
+        inflight.delete(key);
+        // The last in-flight read for this key just settled: a generation
+        // kept alive only for it can retire now if its entry is gone.
+        retireAbsentSideState();
+      }
     });
     inflight.set(key, request);
     return request;
@@ -487,6 +560,12 @@ export function createSubagentHistoryRuntime(
    * before any chain resolution.
    */
   function ingest(state: AppState) {
+    // Entries can also leave the buckets outside publication — session
+    // deletion removes a whole bucket in the project slice, a released view
+    // clears them — and ingest is re-offered every publication, so it is the
+    // boundary that observes those removals even when the live array itself
+    // is unchanged and there is nothing to route.
+    retireAbsentSideState(state.subagentHistory);
     const sessionId = state.activeSessionId;
     const live = state.messages;
     if (!sessionId) return;
@@ -554,6 +633,10 @@ export function createSubagentHistoryRuntime(
       }
     }
     if (buckets) set({ subagentHistory: buckets });
+    // Routing publishes through the same cap publication does: entries the
+    // accumulated buckets dropped retire their side state here too, not
+    // only on the next read.
+    retireAbsentSideState();
     if (convergences.length) {
       queueMicrotask(() => {
         for (const input of convergences) void actions.ensureSubagentHistory(input);
@@ -561,23 +644,10 @@ export function createSubagentHistoryRuntime(
     }
   }
 
-
-  /** Drop every cached delegate page of one session (session delete). */
-  function releaseSession(sessionId: string) {
-    const prefix = `${sessionId}\u0000`;
-    for (const key of [...chainCaches.keys()]) {
-      if (key.startsWith(prefix)) chainCaches.delete(key);
-    }
-    const buckets: SubagentHistoryBuckets = get().subagentHistory;
-    if (!buckets[sessionId]) return;
-    const { [sessionId]: _released, ...rest } = buckets;
-    set({ subagentHistory: rest });
-  }
-
   /** The entry for one chain of one session, without a tab identity alias. */
   function entryForSessionChain(state: AppState, sessionId: string, tabKey: string) {
     return findSubagentHistoryEntry(state.subagentHistory, sessionId, tabKey);
   }
 
-  return { actions, ingest, releaseSession, entryForSessionChain };
+  return { actions, ingest, entryForSessionChain };
 }
