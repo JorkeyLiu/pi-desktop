@@ -174,6 +174,7 @@ import {
   normalizeNetworkProxy,
   normalizeNetworkPolicy,
   normalizeSessionHistoryScope,
+  projectChildPayloadsForRead,
   resolveFontScale,
   normalizeChatContentMaxWidth,
   validateNetworkPolicy,
@@ -427,11 +428,19 @@ export function normalizeSessionHistoryReadOptions(
   options: SessionHistoryReadOptions,
 ): SessionHistoryReadOptions {
   const scope = normalizeSessionHistoryScope(options.historyScope);
-  const { historyScope: _rawScope, announceOrder: _rawAnnounce, ...rest } = options;
+  const {
+    historyScope: _rawScope,
+    announceOrder: _rawAnnounce,
+    projectChildPayloads: _rawProjectChildPayloads,
+    ...rest
+  } = options;
   return {
     ...rest,
     ...(options.announceOrder === true ? { announceOrder: true } : {}),
     ...(scope ? { historyScope: scope } : {}),
+    ...(projectChildPayloadsForRead({ ...options, historyScope: scope })
+      ? { projectChildPayloads: true as const }
+      : {}),
   };
 }
 

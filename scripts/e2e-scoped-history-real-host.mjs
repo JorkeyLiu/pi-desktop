@@ -64,7 +64,22 @@
  *                           skip the seed full read so the first sidebar
  *                           open measures the cold layout, then finish
  *                           after the main page, the Task panel page, and
- *                           a warm-layout re-read in a fresh host process.
+ *                           post-measurement controls in fresh host
+ *                           processes. The live renderer normally sends
+ *                           the candidate bounded-latest-main request
+ *                           (`projectChildPayloads: true`): the opening
+ *                           read must carry it, keep the legacy row
+ *                           counts/cursors, and fail if a flag-absent
+ *                           legacy re-read happened during first open.
+ *                           Legacy controls (flag absent, through the
+ *                           same proxy so NDJSON bytes match) run only
+ *                           after the cold measurement: a warm-layout
+ *                           pair on the seeded data directory and a
+ *                           cold-layout read on a freshly seeded
+ *                           temporary data directory. The deterministic
+ *                           bulk assertion compares the live candidate
+ *                           read's serialized child bytes against the
+ *                           cold legacy control (>= 95% removed).
  *                           Implies the perf profile (main-page NDJSON
  *                           bytes/RTT and click-to-visible spans are
  *                           observational; no latency threshold is
@@ -90,12 +105,16 @@ import { Host } from "./e2e/host.mjs";
 import {
   LARGE_BASELINE_EXPECTED,
   LARGE_CHILD_ROWS,
+  LARGE_CHILD_TEXT_BYTES,
   LARGE_DELEGATION_ID,
   LARGE_LAST_CHILD_ID,
+  LARGE_LAST_TOOL_CHILD_ID,
   LARGE_PHYSICAL_ROWS,
+  LARGE_PROJECTED_EXPECTED,
   LARGE_SESSION,
   LARGE_TAIL_MESSAGE_ID,
   LARGE_TASK_MESSAGE_ID,
+  LARGE_THINKING_CHILDREN,
   LARGE_TOP_LEVEL_ROWS,
   largePayloadMessages,
 } from "./e2e/large-payload-fixture.mjs";
@@ -389,6 +408,7 @@ function writeHostProxy(tempRoot) {
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { createHash } from "node:crypto";
 
 const real = ${JSON.stringify(REAL_HOST)};
 const log = ${JSON.stringify(logPath)};
@@ -425,6 +445,12 @@ function summarize(method, params, result) {
   const messages = Array.isArray(session.messages) ? session.messages : [];
   const ids = messages.map((message) => message.id);
   const compactIds = ids.length <= 130 ? ids : [...ids.slice(0, 45), "..." + (ids.length - 90) + "...", ...ids.slice(-45)];
+  const childMessages = messages.filter((message) => message.parentToolCallId);
+  const serializedBytes = (message) => Buffer.byteLength(JSON.stringify(message), "utf8");
+  const projectedMessages = childMessages.filter((message) => message.childPayloadSummary);
+  const markerWellFormed = (message) =>
+    typeof message.childPayloadSummary.hasContent === "boolean" &&
+    typeof message.childPayloadSummary.hasThinking === "boolean";
   const taskRows = messages
     .filter((message) => message.role === "tool" && message.toolName === "Task")
     .map((message) => {
@@ -452,6 +478,17 @@ function summarize(method, params, result) {
     navigationParentId: session.navigationParent && session.navigationParent.id,
     returnedRows: messages.length,
     childRows: messages.filter((message) => message.parentToolCallId).length,
+    childOrderDigest: createHash("sha256").update(childMessages.map((message) => message.id).join("\\n")).digest("hex"),
+    projectedChildRows: projectedMessages.length,
+    unprojectedChildRows: childMessages.length - projectedMessages.length,
+    markedWithContent: projectedMessages.filter((message) => message.childPayloadSummary.hasContent === true).length,
+    markedWithThinking: projectedMessages.filter((message) => message.childPayloadSummary.hasThinking === true).length,
+    markedMalformed: projectedMessages.filter((message) => !markerWellFormed(message)).length,
+    markerOnTopLevelRows: messages.filter((message) => !message.parentToolCallId && message.childPayloadSummary).length,
+    serializedMessageBytes: messages.reduce((sum, message) => sum + serializedBytes(message), 0),
+    serializedChildBytes: childMessages.reduce((sum, message) => sum + serializedBytes(message), 0),
+    serializedProjectedChildBytes: projectedMessages.reduce((sum, message) => sum + serializedBytes(message), 0),
+    maxProjectedChildBytes: projectedMessages.reduce((max, message) => Math.max(max, serializedBytes(message)), 0),
     messageIds: compactIds,
     messageIdsCompacted: compactIds.length !== ids.length,
     historyContextIds: (session.historyContext ?? []).map((message) => message.id),
@@ -855,6 +892,10 @@ function perfSessionGet(event) {
   return {
     seq: event.seq,
     historyScopeKind: event.params?.historyScope?.kind ?? null,
+    projectChildPayloads: event.params?.projectChildPayloads ?? null,
+    serializedChildBytes: event.summary?.serializedChildBytes ?? null,
+    serializedProjectedChildBytes: event.summary?.serializedProjectedChildBytes ?? null,
+    projectedChildRows: event.summary?.projectedChildRows ?? null,
     requestBytes: event.perf.requestBytes,
     responseBytes: event.perf.responseBytes,
     roundTripMs: event.perf.roundTripMs,
@@ -1449,13 +1490,17 @@ function assertBriefDomStability(state, label) {
 let largeRendererErrors = null;
 
 /**
- * Large-payload baseline flow (opt-in only): measure the cold first open
- * of the fixture session, open its Task panel page, then re-read the
- * same scoped main page in a fresh host process (warm on-disk layout).
+ * Large-payload flow (opt-in only): measure the cold first open of the
+ * fixture session with the candidate projected main read, open its Task
+ * panel page, then run same-fixture legacy/candidate controls in fresh
+ * host processes through the same proxy (warm pair on the seeded data
+ * directory, cold legacy on a fresh temporary directory). Controls run
+ * only after the cold measurement, so they cannot contaminate it.
  * Records into `result.phases.largePayload` / `result.evidence.largePayload`
  * and returns to the shared finalization below; it never writes the
  * result artifact itself. Timings are observational (no latency assert);
- * row counts are asserted against the legacy full-span baseline only.
+ * row counts, cursors, child order, and the >=95% child-bulk removal
+ * versus the cold legacy control are asserted deterministically.
  */
 async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
   assert(Number.isFinite(clickedAtMs), "large-payload mode records the sidebar click time");
@@ -1470,22 +1515,47 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
     120_000,
   );
   const clickToVisibleMs = Date.now() - clickedAtMs;
-  // Deterministic legacy-baseline compatibility: the tail page counts
-  // 100 top-level rows and carries every one of the 1327 span children.
+  // Candidate compatibility: the live renderer normally sends the
+  // bounded-latest-main projection opt-in. Counts, cursors, and child
+  // order are exactly the legacy page's; child bulk arrives as markers.
+  const expectedChildDigest = createHash("sha256")
+    .update(Array.from({ length: LARGE_CHILD_ROWS }, (_, index) => `large-child-${index}`).join("\n"))
+    .digest("hex");
   assert.equal(firstRead.params.historyScope.kind, "main");
+  assert.equal(firstRead.params.projectChildPayloads, true, "live bounded-latest-main read sends projectChildPayloads:true (candidate request)");
+  assert.notEqual(firstRead.params.announceOrder, true, "announce reads never project");
   assert.equal(firstRead.params.messageLimit, MAIN_PAGE_SIZE, "opening read uses the shipped main page policy");
   assert.equal(firstRead.params.contentLimit, 64 * 1024);
   assert.equal(firstRead.params.messageBefore, undefined, "the opening read is the transcript tail, not a page-in");
-  assert.equal(firstRead.summary.returnedRows, LARGE_PHYSICAL_ROWS, "legacy baseline: tail page returns 100 top-level rows plus every span child");
-  assert.equal(firstRead.summary.childRows, LARGE_CHILD_ROWS, "legacy baseline: span children are the whole Task block");
-  assert.equal(firstRead.summary.returnedRows - firstRead.summary.childRows, LARGE_TOP_LEVEL_ROWS, "legacy baseline: exactly the fixture's 100 counted top-level rows");
-  assert.equal(firstRead.summary.hasMoreBefore, false, "legacy baseline: the whole transcript fits the tail page");
+  assert.equal(firstRead.params.messageAround, undefined, "the opening read is latest, not an around read");
+  assert.equal(firstRead.summary.returnedRows, LARGE_PHYSICAL_ROWS, "candidate keeps the legacy page: 100 top-level rows plus every span child");
+  assert.equal(firstRead.summary.childRows, LARGE_CHILD_ROWS, "candidate keeps every span child row");
+  assert.equal(firstRead.summary.returnedRows - firstRead.summary.childRows, LARGE_TOP_LEVEL_ROWS, "candidate keeps exactly the fixture's 100 counted top-level rows");
+  assert.equal(firstRead.summary.messageCount, LARGE_PHYSICAL_ROWS, "candidate keeps the physical message count");
+  assert.equal(firstRead.summary.messageStart, 0, "candidate keeps the legacy physical start cursor");
+  assert.equal(firstRead.summary.messageEnd, LARGE_PHYSICAL_ROWS, "candidate keeps the legacy physical end cursor");
+  assert.equal(firstRead.summary.hasMoreBefore, false, "candidate keeps the legacy hasMoreBefore cursor");
   assert.equal(firstRead.summary.hasMoreAfter, false, "the opening page is the transcript tail");
+  assert.equal(firstRead.summary.childOrderDigest, expectedChildDigest, "candidate keeps child count and order");
+  assert.equal(firstRead.summary.projectedChildRows, LARGE_PROJECTED_EXPECTED.projectedChildRows, "every span child arrives projected");
+  assert.equal(firstRead.summary.unprojectedChildRows, 0, "no span child is silently left unprojected");
+  assert.equal(firstRead.summary.markedWithContent, LARGE_PROJECTED_EXPECTED.markedWithContent, "every marked child reports its content");
+  assert.equal(firstRead.summary.markedWithThinking, LARGE_PROJECTED_EXPECTED.markedWithThinking, "only the fixture's thinking children report thinking");
+  assert.equal(firstRead.summary.markedMalformed, 0, "every marker is {hasContent:boolean, hasThinking:boolean}");
+  assert.equal(firstRead.summary.markerOnTopLevelRows, 0, "top-level rows are preserved unprojected");
   const mainIds = await mainRowIds();
   assert(mainIds.includes(LARGE_TAIL_MESSAGE_ID), "the newest top-level row renders");
   assert(!mainIds.some((id) => id.startsWith("large-child-")), "no span child renders standalone in main");
   const sessionGet = perfSessionGet(firstRead);
   assert(sessionGet, "large-payload mode records main-page NDJSON bytes/RTT at the proxy");
+  // No unnecessary legacy re-read during first open: exactly one
+  // session.get (the flagged candidate read) precedes its answer.
+  const firstOpenGets = hostEvents(mainFrom, "request").filter(
+    (event) => event.method === "session.get" && event.seq <= firstRead.seq,
+  );
+  assert.equal(firstOpenGets.length, 1, "first open performs exactly one session.get before displaying");
+  assert.equal(firstOpenGets[0].seq, firstRead.seq, "the single first-open session.get is the candidate read");
+  assert.equal(firstOpenGets[0].params.projectChildPayloads, true, "no flag-absent legacy re-read during first open");
   const layoutPath = join(dataDir, "sessions", `${LARGE_SESSION}.jsonl.layout`);
   const coldLayoutPersisted = existsSync(layoutPath);
   const announceSeedRequestsBeforeFirstRead = hostEvents(mainFrom, "request").filter(
@@ -1546,6 +1616,9 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
   assert.equal(firstPanelRead.summary.childRows, firstPanelRead.summary.returnedRows, "the panel page carries only child rows");
   assert.equal(firstPanelRead.summary.hasMoreBefore, true, "older children remain beyond the first panel page");
   assert.equal(firstPanelRead.summary.hasMoreAfter, false, "the panel page is the chain tail");
+  assert.notEqual(firstPanelRead.params.projectChildPayloads, true, "delegation reads never send the projection opt-in");
+  assert.equal(firstPanelRead.summary.projectedChildRows, 0, "delegation page carries no projected markers or empty stubs");
+  assert.equal(firstPanelRead.summary.markerOnTopLevelRows, 0, "delegation page carries no marker on any row");
   await until(
     async () => {
       const tab = await tabState();
@@ -1558,6 +1631,11 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
   assert.equal(panelTab.activeTabId, `subagent:${LARGE_DELEGATION_ID}`);
   assert.equal(panelTab.empty, false);
   assert.equal(panelTab.failed, false);
+  await until(
+    () => desktop.evaluate(`(() => { const text = document.querySelector('.subagent-transcript-tab')?.textContent ?? ''; return text.includes('child 1326') && text.includes('c'.repeat(200)); })()`),
+    "the large panel renders the original last-child text",
+    60_000,
+  );
   const clickToPanelVisibleMs = Date.now() - panelClickedAtMs;
   await desktop.screenshot("02-large-payload-panel.png");
 
@@ -1568,32 +1646,223 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
   result.evidence.consoleErrorsLargePayload = largeRendererErrors;
   await stopDesktop();
 
-  // Warm-layout re-read: a fresh host process has an empty in-process
-  // layout cache, so it loads the on-disk layout the cold read persisted.
-  const warmHost = new Host(REAL_HOST, dataDir);
-  let warmMessages = [];
-  let warmRoundTripMs = null;
-  try {
-    const warmStartedAtMs = Date.now();
-    await warmHost.start();
-    const warm = await warmHost.call("session.get", {
-      id: LARGE_SESSION,
-      messageLimit: MAIN_PAGE_SIZE,
-      contentLimit: 64 * 1024,
-      historyScope: { kind: "main" },
-    }, 120_000);
-    warmRoundTripMs = Date.now() - warmStartedAtMs;
-    warmMessages = warm.session?.messages ?? [];
-  } finally {
-    await warmHost.stop().catch(() => undefined);
+  // Post-measurement controls (never during the cold first open): fresh
+  // host processes through the same proxy, so NDJSON bytes and the
+  // summarized aggregates match the live read's measurement exactly.
+  // Warm pair = seeded dataDir (layout persisted by the cold read);
+  // cold legacy = freshly seeded temp dataDir with no persisted layout.
+  const fixtureById = new Map(largePayloadMessages().map((row) => [row.id, row]));
+  const cursorShape = (summary) => ({
+    returnedRows: summary.returnedRows,
+    childRows: summary.childRows,
+    messageCount: summary.messageCount,
+    messageStart: summary.messageStart,
+    messageEnd: summary.messageEnd,
+    hasMoreBefore: summary.hasMoreBefore,
+    hasMoreAfter: summary.hasMoreAfter,
+    childOrderDigest: summary.childOrderDigest,
+  });
+  async function proxySessionGet(controlDataDir, params, label) {
+    const controlHost = new Host(proxy.path, controlDataDir);
+    const fromSeq = mark();
+    try {
+      await controlHost.start();
+      const controlResult = await controlHost.call("session.get", params, 120_000);
+      const event = await until(
+        () => readsFor(fromSeq, (candidate) => candidate.params?.id === params.id)[0],
+        label,
+        30_000,
+      );
+      return { event, messages: controlResult.session?.messages ?? [] };
+    } finally {
+      await controlHost.stop().catch(() => undefined);
+    }
   }
-  assert.equal(warmMessages.length, LARGE_PHYSICAL_ROWS, "warm-layout re-read returns the same legacy-baseline page");
-  assert.equal(warmMessages.filter((row) => row.parentToolCallId).length, LARGE_CHILD_ROWS, "warm-layout re-read carries the whole Task block");
-  const warmLayoutReread = {
-    roundTripMsIncludingHostStart: warmRoundTripMs,
-    returnedRows: warmMessages.length,
-    childRows: warmMessages.filter((row) => row.parentToolCallId).length,
-    note: "same scoped page in a fresh host process: its in-process layout cache is empty, so it loads the on-disk layout the cold read persisted - a warm-layout (disk-hit) sample, not a second cold scan",
+  const liveMainParams = {
+    id: LARGE_SESSION,
+    messageLimit: MAIN_PAGE_SIZE,
+    contentLimit: 64 * 1024,
+    historyScope: { kind: "main" },
+  };
+  const warmLegacy = await proxySessionGet(dataDir, liveMainParams, "the warm legacy main control read");
+  assert.deepEqual(cursorShape(warmLegacy.event.summary), cursorShape(firstRead.summary), "warm legacy control keeps the live candidate page's rows, cursors, and child order");
+  assert.equal(warmLegacy.event.summary.projectedChildRows, 0, "flag-absent warm control is never projected (legacy handling)");
+  assert.equal(warmLegacy.messages.some((row) => row.childPayloadSummary), false, "warm legacy control carries no marker on any row");
+  assert.equal(
+    warmLegacy.messages.find((row) => row.id === LARGE_LAST_CHILD_ID)?.content,
+    fixtureById.get(LARGE_LAST_CHILD_ID).content,
+    "warm legacy control carries the original child text verbatim",
+  );
+  const warmCandidate = await proxySessionGet(
+    dataDir,
+    { ...liveMainParams, projectChildPayloads: true },
+    "the warm candidate main control read",
+  );
+  assert.deepEqual(cursorShape(warmCandidate.event.summary), cursorShape(warmLegacy.event.summary), "warm candidate control keeps the warm legacy page's rows, cursors, and child order");
+  assert.equal(warmCandidate.event.summary.projectedChildRows, LARGE_CHILD_ROWS, "warm candidate control projects every span child");
+  assert.equal(warmCandidate.event.summary.markedWithContent, LARGE_CHILD_ROWS, "warm candidate markers report content for every child");
+  assert.equal(warmCandidate.event.summary.markedWithThinking, LARGE_THINKING_CHILDREN, "warm candidate markers report thinking only for the fixture's thinking children");
+  assert.equal(warmCandidate.event.summary.markedMalformed, 0, "warm candidate markers are well-formed");
+  assert.equal(warmCandidate.event.summary.markerOnTopLevelRows, 0, "warm candidate leaves top-level rows unmarked");
+  const legacyById = new Map(warmLegacy.messages.map((row) => [row.id, row]));
+  let semanticViolations = 0;
+  let notSmallerViolations = 0;
+  for (const row of warmCandidate.messages.filter((candidate) => candidate.parentToolCallId)) {
+    const legacy = legacyById.get(row.id);
+    if (
+      !legacy ||
+      row.role !== legacy.role ||
+      row.parentToolCallId !== legacy.parentToolCallId ||
+      row.agentName !== legacy.agentName ||
+      row.toolName !== legacy.toolName ||
+      row.toolCallId !== legacy.toolCallId ||
+      row.toolStatus !== legacy.toolStatus
+    ) {
+      semanticViolations += 1;
+    }
+    if (
+      !legacy ||
+      Buffer.byteLength(JSON.stringify(row), "utf8") >= Buffer.byteLength(JSON.stringify(legacy), "utf8")
+    ) {
+      notSmallerViolations += 1;
+    }
+  }
+  assert.equal(semanticViolations, 0, "projected children keep their semantic facts (role, ownership, agent, tool identity)");
+  assert.equal(notSmallerViolations, 0, "every projected child row is actually smaller than its legacy original");
+  const candidateTaskRow = warmCandidate.messages.find((row) => row.id === LARGE_TASK_MESSAGE_ID);
+  const legacyTaskRow = legacyById.get(LARGE_TASK_MESSAGE_ID);
+  assert.equal(candidateTaskRow?.childPayloadSummary, undefined, "the top-level Task row is preserved unprojected");
+  assert.deepEqual(candidateTaskRow?.toolResult, legacyTaskRow?.toolResult, "top-level Task card facts (delegation handle, status, usage figures) survive projection verbatim");
+  // Bounded delegation control: the panel contract. Its `contentLimit`
+  // is a per-field display cap, so the 80 KiB tool detail legitimately
+  // arrives as a 64 KiB-total preview: the exact fixture prefix of
+  // 65536 - 69 chars plus the host's display-truncation marker (see the
+  // assertion below) — assert prefix/length
+  // (as booleans/lengths, never dumping tens of KB on failure), no
+  // marker, and row identity. The uncapped control below then proves
+  // the original detail is preserved exactly when no cap is requested.
+  const delegationControl = await proxySessionGet(
+    dataDir,
+    {
+      id: LARGE_SESSION,
+      messageLimit: SUBAGENT_PAGE,
+      contentLimit: 64 * 1024,
+      historyScope: { kind: "delegation", id: LARGE_DELEGATION_ID },
+    },
+    "the direct bounded delegation control read",
+  );
+  assert.equal(delegationControl.event.summary.projectedChildRows, 0, "delegation control read never projects");
+  assert.equal(delegationControl.messages.some((row) => row.childPayloadSummary), false, "delegation control carries no marker or empty stub on any row");
+  assert.deepEqual(delegationControl.event.summary.historyContextIds, [LARGE_TASK_MESSAGE_ID], "delegation control keeps the Task brief as context");
+  assert.equal(
+    delegationControl.messages.find((row) => row.id === LARGE_LAST_CHILD_ID)?.content,
+    fixtureById.get(LARGE_LAST_CHILD_ID).content,
+    "the independent delegation surface carries the original child text exactly",
+  );
+  const fixtureLastTool = fixtureById.get(LARGE_LAST_TOOL_CHILD_ID);
+  const fixtureToolText = fixtureLastTool.toolResult.content;
+  const boundedToolRow = delegationControl.messages.find((row) => row.id === LARGE_LAST_TOOL_CHILD_ID);
+  const boundedToolText = boundedToolRow?.toolResult?.content ?? "";
+  assert.equal(boundedToolRow?.id, LARGE_LAST_TOOL_CHILD_ID, "bounded delegation preview keeps the tool row identity");
+  assert.equal(boundedToolRow?.parentToolCallId, fixtureLastTool.parentToolCallId, "bounded delegation preview keeps the tool row ownership");
+  assert.equal(boundedToolRow?.toolName, fixtureLastTool.toolName, "bounded delegation preview keeps the tool name");
+  assert.equal(boundedToolRow?.toolCallId, fixtureLastTool.toolCallId, "bounded delegation preview keeps the tool call identity");
+  assert.equal(boundedToolRow?.childPayloadSummary, undefined, "bounded delegation preview carries no marker");
+  // Host display-cap shape (sessions.rs `truncate_display_text`): total
+  // stays at the limit — head of `limit - marker.length` chars plus the
+  // marker itself. ASCII fixture, so chars equal bytes here.
+  const displayTruncationMarker =
+    "\n\n[truncated for display; the full content remains in the transcript]";
+  const expectedBoundedToolText =
+    fixtureToolText.slice(0, 64 * 1024 - displayTruncationMarker.length) + displayTruncationMarker;
+  assert.equal(
+    boundedToolText.length,
+    64 * 1024,
+    "bounded delegation preview totals the 64 KiB contentLimit including the truncation marker (length=" + boundedToolText.length + ")",
+  );
+  assert.equal(
+    boundedToolText === expectedBoundedToolText,
+    true,
+    "bounded delegation preview is the exact fixture prefix (65536-69=" + (64 * 1024 - displayTruncationMarker.length) + " chars) plus the display-truncation marker (length=" + boundedToolText.length + ")",
+  );
+  // Uncapped delegation control: same scope/page/fixture through the
+  // same helper, but no `contentLimit`, so no display cap applies.
+  const delegationFullControl = await proxySessionGet(
+    dataDir,
+    {
+      id: LARGE_SESSION,
+      messageLimit: SUBAGENT_PAGE,
+      historyScope: { kind: "delegation", id: LARGE_DELEGATION_ID },
+    },
+    "the direct uncapped delegation control read",
+  );
+  assert.deepEqual(
+    delegationFullControl.messages.map((row) => row.id),
+    delegationControl.messages.map((row) => row.id),
+    "uncapped delegation control returns the same page rows as the bounded control",
+  );
+  assert.equal(delegationFullControl.event.summary.projectedChildRows, 0, "uncapped delegation control never projects");
+  assert.equal(delegationFullControl.messages.some((row) => row.childPayloadSummary), false, "uncapped delegation control carries no marker or empty stub on any row");
+  const fullToolRow = delegationFullControl.messages.find((row) => row.id === LARGE_LAST_TOOL_CHILD_ID);
+  const fullToolText = fullToolRow?.toolResult?.content ?? "";
+  assert.equal(fullToolRow?.id, LARGE_LAST_TOOL_CHILD_ID, "uncapped delegation control keeps the tool row identity");
+  assert.equal(fullToolRow?.toolCallId, fixtureLastTool.toolCallId, "uncapped delegation control keeps the tool call identity");
+  assert.equal(fullToolRow?.childPayloadSummary, undefined, "uncapped delegation control carries no marker");
+  assert.equal(
+    fullToolText.length,
+    fixtureToolText.length,
+    "uncapped delegation control returns the full 80 KiB tool detail length (length=" + fullToolText.length + ")",
+  );
+  assert.equal(
+    fullToolText === fixtureToolText,
+    true,
+    "uncapped delegation control preserves the original 80 KiB tool detail exactly (length=" + fullToolText.length + ")",
+  );
+  const coldLegacyDataDir = join(tempRoot, "legacy-cold-data");
+  mkdirSync(coldLegacyDataDir, { recursive: true });
+  const coldSeedHost = new Host(REAL_HOST, coldLegacyDataDir);
+  try {
+    await coldSeedHost.start();
+    await coldSeedHost.call("workspace.set", { path: workspace });
+    const coldImport = await coldSeedHost.call(
+      "session.import",
+      { session: summary(LARGE_SESSION, "Large payload fixture", 0), messages: largePayloadMessages() },
+      120_000,
+    );
+    assert.equal(coldImport.imported, true, "cold legacy control fixture imported");
+  } finally {
+    await coldSeedHost.stop().catch(() => undefined);
+  }
+  assert(
+    !existsSync(join(coldLegacyDataDir, "sessions", LARGE_SESSION + ".jsonl.layout")),
+    "cold legacy control starts with no persisted layout",
+  );
+  const coldLegacy = await proxySessionGet(coldLegacyDataDir, liveMainParams, "the cold legacy main control read");
+  assert.deepEqual(cursorShape(coldLegacy.event.summary), cursorShape(firstRead.summary), "cold legacy control keeps the live candidate page's rows, cursors, and child order");
+  assert.equal(coldLegacy.event.summary.projectedChildRows, 0, "flag-absent cold control is never projected (legacy handling)");
+  assert.equal(coldLegacy.messages.some((row) => row.childPayloadSummary), false, "cold legacy control carries no marker on any row");
+  const bulkRemovalRatioVsColdLegacy =
+    1 - firstRead.summary.serializedChildBytes / coldLegacy.event.summary.serializedChildBytes;
+  assert(
+    bulkRemovalRatioVsColdLegacy >= LARGE_PROJECTED_EXPECTED.minBulkRemovalRatio,
+    "candidate removes >=95% of serialized child bulk versus the same-fixture cold legacy control (ratio=" +
+      bulkRemovalRatioVsColdLegacy.toFixed(4) +
+      ")",
+  );
+  assert(
+    firstRead.summary.maxProjectedChildBytes < LARGE_CHILD_TEXT_BYTES,
+    "every live projected child row is smaller than the smallest original child payload",
+  );
+  const bulkComparison = {
+    candidateChildBytes: firstRead.summary.serializedChildBytes,
+    coldLegacyChildBytes: coldLegacy.event.summary.serializedChildBytes,
+    warmLegacyChildBytes: warmLegacy.event.summary.serializedChildBytes,
+    warmCandidateChildBytes: warmCandidate.event.summary.serializedChildBytes,
+    bulkRemovalRatioVsColdLegacy,
+    liveResponseBytes: sessionGet.responseBytes,
+    coldLegacyResponseBytes: coldLegacy.event.perf?.responseBytes ?? null,
+    source:
+      "same-run controls through the harness proxy after the cold live measurement: warm legacy/candidate pair on the seeded data directory, delegation control on the seeded data directory, cold legacy on a freshly seeded temporary data directory with no persisted layout; absent flag = legacy handling, literal true = candidate projection",
   };
 
   result.phases.largePayload = {
@@ -1611,10 +1880,16 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
       empty: panelTab.empty,
       failed: panelTab.failed,
     },
-    warmLayoutReread,
+    legacyColdRead: compactEvent(coldLegacy.event),
+    legacyWarmRead: compactEvent(warmLegacy.event),
+    candidateWarmRead: compactEvent(warmCandidate.event),
+    delegationControlRead: compactEvent(delegationControl.event),
+    delegationFullControlRead: compactEvent(delegationFullControl.event),
+    bulkComparison,
   };
   result.evidence.largePayload = {
-    ...LARGE_BASELINE_EXPECTED,
+    projected: LARGE_PROJECTED_EXPECTED,
+    legacyBaseline: LARGE_BASELINE_EXPECTED,
     mainPageSize: MAIN_PAGE_SIZE,
     subagentPageSize: SUBAGENT_PAGE,
     observed: {
@@ -1633,7 +1908,7 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
       childRows: firstPanelRead.summary.childRows,
       note: "panel bytes/RTT are intentionally not recorded; main-page bytes/RTT only",
     },
-    warmLayoutReread,
+    bulkComparison,
   };
 }
 try {

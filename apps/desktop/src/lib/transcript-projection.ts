@@ -3,6 +3,7 @@ import {
   buildTranscriptEntries,
   createTranscriptAppender,
   delegateRunItems,
+  delegateRowHasRunFacts,
   chainLatestCalls,
   effectiveTranscriptCoord,
   isSettledSubagentCall,
@@ -576,6 +577,7 @@ function appendEntries(
         run.items.push(runItem);
       }
       if (row.agentName && !run.agentName) run.agentName = row.agentName;
+      if (!run.hasChildRows && delegateRowHasRunFacts(row)) run.hasChildRows = true;
     }
   }
 

@@ -1,4 +1,8 @@
-import { normalizeSessionHistoryScope, type SessionHistoryScope } from "@pi-desktop/shared";
+import {
+  normalizeSessionHistoryScope,
+  projectChildPayloadsForRead,
+  type SessionHistoryScope,
+} from "@pi-desktop/shared";
 
 /** Which transport answers a `session.get` read. */
 export type SessionHistoryBackend = "host" | "native" | "remote";
@@ -29,4 +33,28 @@ export function historyScopeForwarding(
 ): { historyScope?: SessionHistoryScope } {
   const resolved = historyScopeForBackend(scope, backend);
   return resolved ? { historyScope: resolved } : {};
+}
+
+/**
+ * The reduced-child-payload opt-in a backend read may carry.
+ *
+ * Only the local host reduces child payloads, and only for a bounded latest
+ * main read (see `projectChildPayloadsForRead`). Native and remote answers
+ * keep the full projection, so the field is dropped here exactly like the
+ * scope: an extra opt-in on any other transport or read shape is ineffective
+ * rather than silently changing what that answer means.
+ */
+export function projectChildPayloadsForwarding(
+  request: {
+    projectChildPayloads?: unknown;
+    historyScope?: unknown;
+    messageLimit?: unknown;
+    messageBefore?: unknown;
+    messageAround?: unknown;
+    announceOrder?: unknown;
+  },
+  backend: SessionHistoryBackend,
+): { projectChildPayloads?: true } {
+  if (backend !== "host") return {};
+  return projectChildPayloadsForRead(request) ? { projectChildPayloads: true } : {};
 }

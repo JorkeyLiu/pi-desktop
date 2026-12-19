@@ -580,6 +580,25 @@ fn rpc_err(code: i64, message: impl Into<String>, error_code: &str) -> JsonRpcEr
     }
 }
 
+/// A row carrying `childPayloadSummary` is a redacted display projection
+/// of a bounded MAIN `session.get` page, not transcript truth: saving it
+/// back would overwrite the real child payloads with their withheld
+/// shape. Every RPC writer that accepts a `UiMessage` (or an array of
+/// them) rejects marked rows before anything is persisted.
+fn reject_child_payload_marked(messages: &[UiMessage]) -> Result<(), JsonRpcError> {
+    if messages
+        .iter()
+        .any(|message| message.child_payload_summary.is_some())
+    {
+        return Err(rpc_err(
+            1002,
+            "messages carrying childPayloadSummary are redacted display projections and cannot be saved",
+            "INVALID_PARAMS",
+        ));
+    }
+    Ok(())
+}
+
 /// The response for one handled request, given the handler's own outcome and
 /// the outcome of committing deferred checkpoint writes.
 ///
@@ -2993,6 +3012,20 @@ async fn handle_request(
                 .get("announceOrder")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            // Opt-in child-payload projection, parsed like `announceOrder`:
+            // only boolean `true` counts, and only on the bounded MAIN
+            // latest page (a message limit, no before/around cursor, no
+            // announcement order). Every other combination is ineffective
+            // and keeps the existing response shape exactly.
+            let project_child_payloads = params
+                .get("projectChildPayloads")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && matches!(history_scope, Some(transcripts::scope::HistoryScope::Main))
+                && message_limit.is_some()
+                && message_before.is_none()
+                && message_around.is_none()
+                && !announce_order;
             let st = state.lock().await;
             let read_options = sessions::SessionReadOptions {
                 message_around,
@@ -3001,11 +3034,16 @@ async fn handle_request(
                 content_limit,
                 announce_order,
             };
-            let session = match history_scope {
+            let mut session = match history_scope {
                 Some(scope) => sessions::get_session_scoped(&st.db, id, read_options, scope),
                 None => sessions::get_session_with_options(&st.db, id, read_options),
             }
             .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            if project_child_payloads {
+                if let Some(detail) = session.as_mut() {
+                    sessions::redact_child_payloads(&mut detail.messages);
+                }
+            }
             let session = remote_tools::decorate_session(
                 &st.db,
                 serde_json::to_value(session)
@@ -3147,6 +3185,7 @@ async fn handle_request(
                 .get("turnId")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            reject_child_payload_marked(std::slice::from_ref(&message))?;
             let st = state.lock().await;
             sessions::append_message(&st.db, session_id, &message, turn_id.as_deref())
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
@@ -3168,6 +3207,7 @@ async fn handle_request(
                 .get("turnId")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            reject_child_payload_marked(std::slice::from_ref(&message))?;
             let st = state.lock().await;
             let saved =
                 sessions::save_inflight_message(&st.db, session_id, turn_id.as_deref(), &message)
@@ -3212,6 +3252,7 @@ async fn handle_request(
                     .ok_or_else(|| rpc_err(1002, "messages required", "INVALID_PARAMS"))?,
             )
             .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?;
+            reject_child_payload_marked(&messages)?;
             let st = state.lock().await;
             sessions::replace_messages(&st.db, session_id, &messages)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
@@ -3292,6 +3333,7 @@ async fn handle_request(
                     .ok_or_else(|| rpc_err(1002, "messages required", "INVALID_PARAMS"))?,
             )
             .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?;
+            reject_child_payload_marked(&messages)?;
             let make_active = params
                 .get("makeActive")
                 .and_then(|v| v.as_bool())
@@ -3358,6 +3400,7 @@ async fn handle_request(
             let prefix: Vec<UiMessage> =
                 serde_json::from_value(params.get("prefix").cloned().unwrap_or_else(|| json!([])))
                     .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?;
+            reject_child_payload_marked(&prefix)?;
             let st = state.lock().await;
             let messages = sessions::activate_message_revision(
                 &st.db,
@@ -3395,6 +3438,7 @@ async fn handle_request(
                     .ok_or_else(|| rpc_err(1002, "messages required", "INVALID_PARAMS"))?,
             )
             .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?;
+            reject_child_payload_marked(&messages)?;
             let st = state.lock().await;
             let imported = sessions::import_session(&st.db, &summary, &messages)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
@@ -10167,6 +10211,296 @@ mod tests {
             assert_eq!(rejected.data.unwrap()["errorCode"], "INVALID_PARAMS");
             assert_eq!(rejected.message, message);
         }
+    }
+
+    /// `projectChildPayloads: true` on the bounded MAIN latest page
+    /// withholds direct Task-child payloads and marks those rows with
+    /// `childPayloadSummary`; every other request shape (and absent or
+    /// `false`) keeps the exact legacy bytes. Ids, order, cursors,
+    /// top-level rows, the Task row, and compactions are identical, and
+    /// the RPC writers refuse to save marked rows back.
+    #[tokio::test]
+    async fn session_get_project_child_payloads_only_on_bounded_main_latest_page() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let session = sessions::create_session(
+            &app_state.db,
+            Some("Projected".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ui = |value: Value| -> sessions::UiMessage { serde_json::from_value(value).unwrap() };
+        let ts = |index: usize| format!("2026-10-11T00:{:02}:{:02}.000Z", index / 60, index % 60);
+        let mut rows = vec![
+            ui(json!({
+                "id": "root-user", "role": "user", "content": format!("root {}", "r".repeat(3000)),
+                "createdAt": ts(0)
+            })),
+            ui(json!({
+                "id": "task-msg", "role": "tool", "content": "",
+                "createdAt": ts(1), "toolName": "Task", "toolCallId": "call-1",
+                "toolResult": {"details": {
+                    "delegationId": "delegation-1", "status": "completed",
+                    "result": "task report"
+                }}
+            })),
+        ];
+        for index in 0..24 {
+            rows.push(ui(json!({
+                "id": format!("child-{index}"), "role": "assistant",
+                "content": format!("child {index} {}", "c".repeat(6000)),
+                "thinking": "t".repeat(3000),
+                "createdAt": ts(2 + index), "parentToolCallId": "call-1",
+                "agentName": "worker",
+            })));
+        }
+        for index in 0..6 {
+            rows.push(ui(json!({
+                "id": format!("tool-child-{index}"), "role": "tool",
+                "content": "read ok", "createdAt": ts(30 + index),
+                "parentToolCallId": "call-1", "agentName": "worker",
+                "toolName": "Read", "toolCallId": format!("read-call-{index}"),
+                "toolArgs": {"path": format!("src/file-{index}.rs")},
+                "toolResult": {"content": "r".repeat(9000)},
+                "toolStatus": "success",
+            })));
+        }
+        rows.push(ui(json!({
+            "id": "tail-user", "role": "user", "content": "tail",
+            "createdAt": ts(40)
+        })));
+        for message in &rows {
+            sessions::append_message(&app_state.db, &session.id, message, None).unwrap();
+        }
+        sessions::append_compaction(
+            &app_state.db,
+            &session.id,
+            &crate::transcripts::CompactionRecord {
+                id: "compact-1".into(),
+                summary: "s".repeat(500),
+                first_kept_message_id: None,
+                through_message_id: "child-3".into(),
+                through_coord: None,
+                tokens_before: 123,
+                usage: None,
+                retained_tail: None,
+                source: None,
+                details: None,
+                provider_id: None,
+                model_id: None,
+                created_at: ts(41),
+            },
+        )
+        .unwrap();
+        let state = Arc::new(Mutex::new(app_state));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let get = |params: Value| {
+            let state = state.clone();
+            let tx = tx.clone();
+            async move {
+                handle_request(state, "session.get", params, tx)
+                    .await
+                    .unwrap()
+            }
+        };
+        let latest = json!({
+            "id": session.id,
+            "messageLimit": 100,
+            "contentLimit": 64 * 1024,
+            "historyScope": {"kind": "main"},
+        });
+        let baseline = get(latest.clone()).await;
+        let baseline_bytes = serde_json::to_vec(&baseline).unwrap();
+        let mut flagged_params = latest.clone();
+        flagged_params["projectChildPayloads"] = json!(true);
+        let flagged = get(flagged_params).await;
+        let flagged_bytes = serde_json::to_vec(&flagged).unwrap();
+
+        assert!(
+            flagged_bytes.len() + 100_000 < baseline_bytes.len(),
+            "opt-in page is materially smaller ({} vs {})",
+            flagged_bytes.len(),
+            baseline_bytes.len()
+        );
+        let baseline_session = &baseline["session"];
+        let flagged_session = &flagged["session"];
+        for key in [
+            "messageStart",
+            "messageEnd",
+            "hasMoreBefore",
+            "hasMoreAfter",
+            "historyScope",
+        ] {
+            assert_eq!(
+                flagged_session[key], baseline_session[key],
+                "cursor {key} preserved"
+            );
+        }
+        assert_eq!(
+            flagged_session["compactions"], baseline_session["compactions"],
+            "compactions are untouched"
+        );
+        assert!(
+            !baseline_session["compactions"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "the seeded compaction rides both pages"
+        );
+        let baseline_rows = baseline_session["messages"].as_array().unwrap();
+        let flagged_rows = flagged_session["messages"].as_array().unwrap();
+        assert_eq!(flagged_rows.len(), baseline_rows.len(), "same row count");
+        let row_ids = |rows: &Vec<Value>| -> Vec<String> {
+            rows.iter()
+                .map(|row| row["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            row_ids(flagged_rows),
+            row_ids(baseline_rows),
+            "same ids in order"
+        );
+        let flagged_row = |id: &str| {
+            flagged_rows
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap_or_else(|| panic!("{id} returned"))
+        };
+        // Top-level rows and the Task row are byte-identical, unmarked.
+        for id in ["root-user", "task-msg", "tail-user"] {
+            let before = baseline_rows.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(flagged_row(id), before, "{id} unchanged");
+        }
+        let child = flagged_row("child-0");
+        assert_eq!(child["content"], json!(""));
+        assert!(
+            child.get("thinking").is_none(),
+            "thinking withheld: {child}"
+        );
+        assert_eq!(
+            child["childPayloadSummary"],
+            json!({"hasContent": true, "hasThinking": true})
+        );
+        assert_eq!(child["agentName"], json!("worker"));
+        assert_eq!(child["parentToolCallId"], json!("call-1"));
+        assert_eq!(
+            child["createdAt"],
+            baseline_rows
+                .iter()
+                .find(|row| row["id"] == "child-0")
+                .unwrap()["createdAt"]
+        );
+        let tool_child = flagged_row("tool-child-0");
+        assert_eq!(tool_child["content"], json!(""));
+        assert!(tool_child.get("toolArgs").is_none());
+        assert!(tool_child.get("toolResult").is_none());
+        assert_eq!(
+            tool_child["childPayloadSummary"],
+            json!({"hasContent": true, "hasThinking": false})
+        );
+        assert_eq!(tool_child["toolName"], json!("Read"));
+        assert_eq!(tool_child["toolCallId"], json!("read-call-0"));
+        assert_eq!(tool_child["toolStatus"], json!("success"));
+        // Absent on the legacy page: no row carries the marker.
+        assert!(
+            !serde_json::to_string(&baseline)
+                .unwrap()
+                .contains("childPayloadSummary"),
+            "legacy page has no markers"
+        );
+
+        // Every other combination is ineffective: flagged and unflagged
+        // answers are byte-identical.
+        let ineffective: Vec<(&str, Value)> = vec![
+            (
+                "delegation scope",
+                json!({"id": session.id, "messageLimit": 10,
+                       "historyScope": {"kind": "delegation", "id": "delegation-1"}}),
+            ),
+            (
+                "legacy physical",
+                json!({"id": session.id, "messageLimit": 10}),
+            ),
+            (
+                "main older page",
+                json!({"id": session.id, "messageLimit": 3, "messageBefore": 2,
+                       "historyScope": {"kind": "main"}}),
+            ),
+            (
+                "main announcement order",
+                json!({"id": session.id, "messageLimit": 10, "announceOrder": true,
+                       "historyScope": {"kind": "main"}}),
+            ),
+            (
+                "main around",
+                json!({"id": session.id, "messageLimit": 10, "messageAround": "child-3",
+                       "historyScope": {"kind": "main"}}),
+            ),
+            (
+                "main unbounded",
+                json!({"id": session.id, "historyScope": {"kind": "main"}}),
+            ),
+        ];
+        for (label, params) in &ineffective {
+            let unflagged = get(params.clone()).await;
+            let mut with_flag = params.clone();
+            with_flag["projectChildPayloads"] = json!(true);
+            let flagged = get(with_flag).await;
+            assert_eq!(
+                serde_json::to_vec(&flagged).unwrap(),
+                serde_json::to_vec(&unflagged).unwrap(),
+                "{label} is unaffected by the opt-in"
+            );
+        }
+        for (label, flag) in [("false", json!(false)), ("string", json!("true"))] {
+            let mut params = latest.clone();
+            params["projectChildPayloads"] = flag;
+            let response = get(params).await;
+            assert_eq!(
+                serde_json::to_vec(&response).unwrap(),
+                baseline_bytes,
+                "{label} flag keeps the legacy shape"
+            );
+        }
+
+        // Marked rows cannot be saved back through the array writers:
+        // the redacted projection must never overwrite the transcript.
+        let marked_messages = flagged["session"]["messages"].clone();
+        for (method, params) in [
+            (
+                "session.replaceMessages",
+                json!({"sessionId": session.id, "messages": marked_messages.clone()}),
+            ),
+            (
+                "session.saveRevision",
+                json!({"sessionId": session.id, "rootUserId": "root-user",
+                       "messages": marked_messages.clone()}),
+            ),
+            (
+                "session.appendMessage",
+                json!({"sessionId": session.id,
+                       "message": marked_messages[2].clone()}),
+            ),
+        ] {
+            let rejected = handle_request(state.clone(), method, params, tx.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                rejected.data.unwrap()["errorCode"],
+                json!("INVALID_PARAMS"),
+                "{method} rejects marked rows"
+            );
+        }
+        let after = get(latest.clone()).await;
+        assert_eq!(
+            serde_json::to_vec(&after).unwrap(),
+            baseline_bytes,
+            "rejected saves left the transcript untouched"
+        );
     }
 
     #[tokio::test]

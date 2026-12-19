@@ -1,3 +1,4 @@
+import { isProjectedChildMessage } from "@pi-desktop/shared";
 import type { UiMessage } from "@pi-desktop/shared";
 import {
   isLiveActivityCandidate,
@@ -322,6 +323,10 @@ function tryPatch<T>(
     const after = live[position]!;
     if (!before || !after) return undefined;
     if (!sameChainFacts(before, after)) return undefined;
+    // A reduced child row is display-only in the main window; a patch must
+    // never splice one into the delegate projection (nor trust a frame
+    // that transitions out of one). Recompute instead.
+    if (isProjectedChildMessage(after) || isProjectedChildMessage(before)) return undefined;
     // A drawn row's coordinate is its position in the canonical order; a
     // change there is a reorder the shared sorter must judge, not a patch.
     const drawn = visibleIds.has(after.id);

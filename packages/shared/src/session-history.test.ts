@@ -5,6 +5,7 @@ import {
   delegationHistoryScope,
   MAIN_HISTORY_SCOPE,
   normalizeSessionHistoryScope,
+  projectChildPayloadsForRead,
   sameHistoryScope,
 } from "./session-history.js";
 
@@ -88,4 +89,48 @@ test("a scoped detail carries its echoed scope and optional chain context", () =
   // The legacy shape still compiles: no scope, no context, unchanged fields.
   const legacy: SessionDetail = { ...detail, historyScope: undefined, historyContext: undefined };
   assert.equal(legacy.historyScope, undefined);
+});
+
+test("child-payload projection is eligible only on a bounded latest main read", () => {
+  const eligible = {
+    projectChildPayloads: true,
+    historyScope: MAIN_HISTORY_SCOPE,
+    messageLimit: 100,
+  };
+  assert.equal(projectChildPayloadsForRead(eligible), true);
+  // The scope may arrive unnormalized; normalization is part of the rule.
+  assert.equal(projectChildPayloadsForRead({ ...eligible, historyScope: { kind: "main" } }), true);
+});
+
+test("child-payload projection is ineligible on every other read shape", () => {
+  const eligible = {
+    projectChildPayloads: true,
+    historyScope: MAIN_HISTORY_SCOPE,
+    messageLimit: 100,
+  };
+  const ineligible: Record<string, unknown>[] = [
+    { ...eligible, projectChildPayloads: undefined },
+    { ...eligible, projectChildPayloads: false },
+    { ...eligible, projectChildPayloads: "true" },
+    { ...eligible, historyScope: undefined },
+    { ...eligible, historyScope: delegationHistoryScope("d1") },
+    { ...eligible, historyScope: { kind: "unknown" } },
+    { ...eligible, messageLimit: undefined },
+    { ...eligible, messageLimit: 0 },
+    { ...eligible, messageLimit: -5 },
+    { ...eligible, messageLimit: 1.5 },
+    { ...eligible, messageLimit: "100" },
+    { ...eligible, messageBefore: 0 },
+    { ...eligible, messageBefore: 40 },
+    { ...eligible, messageAround: "msg-1" },
+    { ...eligible, announceOrder: true },
+  ];
+  for (const options of ineligible) {
+    assert.equal(projectChildPayloadsForRead(options), undefined, JSON.stringify(options));
+  }
+  // Absent cursor fields (the normalized wire shape) stay eligible.
+  assert.equal(
+    projectChildPayloadsForRead({ ...eligible, messageBefore: undefined, messageAround: "", announceOrder: false }),
+    true,
+  );
 });

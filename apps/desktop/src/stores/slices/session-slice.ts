@@ -5,7 +5,7 @@ import type {
   SessionSummary,
   UiMessage,
 } from "@pi-desktop/shared";
-import { BUILTIN_PRIMARY_AGENT_ID, MAIN_HISTORY_SCOPE } from "@pi-desktop/shared";
+import { BUILTIN_PRIMARY_AGENT_ID, isProjectedChildMessage, MAIN_HISTORY_SCOPE } from "@pi-desktop/shared";
 import {
   EMPTY_SESSION_WINDOW,
   sessionIsReusableEmpty,
@@ -137,6 +137,23 @@ function replacePendingQueue<T>(
   }
   if (queues[sessionId] === queue) return queues;
   return { ...queues, [sessionId]: queue };
+}
+
+/**
+ * Whether a cold selection/prefetch read of this session may opt into
+ * reduced delegate-child payloads: an actual local-engine session that is
+ * not running when the read is issued. The runtime clamp re-checks both at
+ * request time; this is the caller's intent.
+ */
+function coldReadProjectChildPayloads(
+  state: Pick<AppState, "sessions" | "runningSessions">,
+  id: string,
+): true | undefined {
+  if (state.runningSessions[id] === true) return undefined;
+  if (id.startsWith("native-pi:") || id.startsWith("remote:")) return undefined;
+  const summary = state.sessions.find((session) => session.id === id);
+  if (summary && (isRemoteSession(summary) || summary.source === "pi-native")) return undefined;
+  return true;
 }
 
 export function createSessionSlice({
@@ -422,6 +439,7 @@ export function createSessionSlice({
         // conversation's own rows. A backend without scoped history ignores
         // the field and answers the legacy transcript unchanged.
         historyScope: MAIN_HISTORY_SCOPE,
+        ...(coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
       });
     },
 
@@ -566,6 +584,7 @@ export function createSessionSlice({
           messageLimit: 100,
           contentLimit: 64 * 1024,
           historyScope: MAIN_HISTORY_SCOPE,
+          ...(coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
         });
         let detail: Awaited<typeof detailPromise> | undefined;
         const retainedMessages =
@@ -663,6 +682,7 @@ export function createSessionSlice({
             messageLimit: 100,
             contentLimit: 64 * 1024,
             historyScope: MAIN_HISTORY_SCOPE,
+            ...(coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
           });
           if (!runtime.navigationIntentIsCurrent(intent)) return;
           if (reread.session && sessionReadLooksEmpty(reread.session)) {
@@ -690,6 +710,9 @@ export function createSessionSlice({
               messageStart: detail.session.messageStart ?? 0,
               hasMoreBefore: detail.session.hasMoreBefore === true,
               contentLimited: true,
+              ...((detail.session.messages ?? []).some(isProjectedChildMessage)
+                ? { childPayloadProjected: true }
+                : {}),
               ...(detail.session.historyScope
                 ? { scope: detail.session.historyScope }
                 : {}),
@@ -713,6 +736,8 @@ export function createSessionSlice({
             ? mergeLiveSessionMessages(detail.session.messages ?? [], liveMessages)
             : detail.session.messages ?? []
           : liveMessages ?? [];
+        let committedMessages = selectedMessages;
+        let committedWindow = historyWindow;
         if (detail.session) {
           if (isRemoteSession(detail.session)) {
           const { messages: _messages, ...summary } = detail.session;
@@ -720,9 +745,14 @@ export function createSessionSlice({
             safeSessionSummary(summary), ...state.sessions.filter((session) => session.id !== id),
           ], state.sessionMeta, state.sessions) }));
           }
-          runtime.cacheSessionTranscript(id, selectedMessages, historyWindow);
+          // The cache boundary preserves full rows over reduced copies; the
+          // selection commits that normalized array (and its corrected
+          // window marker), never the pre-preservation read, so reopening
+          // an idle session cannot downgrade its renderer/retained rows.
+          committedMessages = runtime.cacheSessionTranscript(id, selectedMessages, historyWindow);
+          committedWindow = runtime.sessionHistoryCache.get(id) ?? historyWindow;
         }
-        commitSelection(selectedMessages, false, historyWindow, "final");
+        commitSelection(committedMessages, false, committedWindow, "final");
         if (
           currentState.runningSessions[id] !== true &&
           durableCoversLiveSessionMessages(detail.session?.messages ?? [], liveMessages)
@@ -741,7 +771,7 @@ export function createSessionSlice({
         ) {
           const pin = pinnedSessionModelBinding({
             session: selected,
-            messages: selectedMessages,
+            messages: committedMessages,
             settings: get().settings,
             providers: get().providers,
             recentModels: get().recentModels,

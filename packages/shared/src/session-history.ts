@@ -49,3 +49,40 @@ export function sameHistoryScope(
   if (left.kind === "main" || right.kind === "main") return left.kind === right.kind;
   return left.id === right.id;
 }
+
+/**
+ * The one eligibility rule for the reduced-child-payload opt-in, shared by
+ * the renderer API surface, the runtime clamp, and Electron IPC forwarding.
+ *
+ * Only a bounded latest main read may carry it: the literal `true`, a `main`
+ * scope, a positive integer `messageLimit`, and none of `messageBefore`,
+ * `messageAround`, or `announceOrder`. Every other shape resolves to
+ * `undefined` (full projection): older/newer pages, search targets, canonical
+ * reads, delegation reads, and unbounded reads must never receive reduced
+ * rows, and transports without the reduction (remote/native) drop the field
+ * before the request leaves the main process regardless.
+ */
+export function projectChildPayloadsForRead(options: {
+  projectChildPayloads?: unknown;
+  historyScope?: unknown;
+  messageLimit?: unknown;
+  messageBefore?: unknown;
+  messageAround?: unknown;
+  announceOrder?: unknown;
+}): true | undefined {
+  if (options.projectChildPayloads !== true) return undefined;
+  if (normalizeSessionHistoryScope(options.historyScope)?.kind !== "main") return undefined;
+  if (
+    typeof options.messageLimit !== "number" ||
+    !Number.isInteger(options.messageLimit) ||
+    options.messageLimit <= 0
+  ) return undefined;
+  if (options.messageBefore !== undefined && options.messageBefore !== null) return undefined;
+  if (
+    options.messageAround !== undefined &&
+    options.messageAround !== null &&
+    options.messageAround !== ""
+  ) return undefined;
+  if (options.announceOrder === true) return undefined;
+  return true;
+}

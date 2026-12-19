@@ -371,7 +371,8 @@ export function createTranscriptSlice({
       if (state.isRunning) return;
       const sessionId = state.activeSessionId;
       if (!sessionId) return;
-      if (state.sessionHistory[sessionId]?.hasMoreBefore) {
+      const windowFlags = state.sessionHistory[sessionId];
+      if (windowFlags?.hasMoreBefore || windowFlags?.contentLimited || windowFlags?.childPayloadProjected) {
         const fullMessages = await runtime.loadFullSessionMessages(sessionId);
         if (!fullMessages || get().activeSessionId !== sessionId) return;
         set((current) =>

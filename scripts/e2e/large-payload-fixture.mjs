@@ -11,6 +11,12 @@
  * whole Task block and returns 100 + 1327 rows under the legacy
  * full-span baseline. ASCII only, so string length equals bytes.
  *
+ * Every sixteenth text child also carries a 1 KiB `thinking` field, so a
+ * projected candidate read must report `hasThinking: true` for exactly
+ * those children and `false` for every other child (`hasContent: true`
+ * for all of them: text rows carry text, tool rows carry `read ok` and
+ * an 80 KiB tool result).
+ *
  * This module only builds the synthetic rows; seeding, timing, and
  * assertions live in the harness script.
  */
@@ -34,6 +40,15 @@ export const LARGE_TOOL_EVERY = 8;
 export const LARGE_TOOL_TEXT_BYTES = 80 * 1024;
 export const LARGE_CHILD_TEXT_BYTES = 8 * 1024;
 export const LARGE_TOP_TEXT_BYTES = 4 * 1024;
+/** Largest child index on the tool cadence (`index % 8 === 7`): 1319. */
+const LARGE_LAST_TOOL_CHILD_INDEX =
+  LARGE_CHILD_ROWS - 1 - ((LARGE_CHILD_ROWS - 1 - (LARGE_TOOL_EVERY - 1)) % LARGE_TOOL_EVERY);
+export const LARGE_LAST_TOOL_CHILD_ID = `large-child-${LARGE_LAST_TOOL_CHILD_INDEX}`;
+export const LARGE_THINKING_EVERY = 16;
+export const LARGE_THINKING_BYTES = 1024;
+/** Text children at indices 0, 16, ... (never tool rows: 0 mod 16 is 0 mod 8). */
+export const LARGE_THINKING_CHILDREN =
+  Math.floor((LARGE_CHILD_ROWS - 1) / LARGE_THINKING_EVERY) + 1;
 
 /**
  * Deterministic legacy-baseline expectation. A future projection mode
@@ -45,6 +60,25 @@ export const LARGE_BASELINE_EXPECTED = {
   topLevelRows: LARGE_TOP_LEVEL_ROWS,
   childRows: LARGE_CHILD_ROWS,
   returnedRows: LARGE_PHYSICAL_ROWS,
+};
+
+/**
+ * Candidate projection expectation for the same fixture: a bounded
+ * latest `main` read with `projectChildPayloads: true` keeps every row,
+ * cursor, and child id/order, but each child row arrives as a small
+ * `childPayloadSummary` marker instead of its bulk payload. The harness
+ * asserts at least 95% of the serialized child bulk is removed versus
+ * the legacy (flag-absent) read of this same fixture.
+ */
+export const LARGE_PROJECTED_EXPECTED = {
+  mode: "candidate-projected-main",
+  topLevelRows: LARGE_TOP_LEVEL_ROWS,
+  childRows: LARGE_CHILD_ROWS,
+  returnedRows: LARGE_PHYSICAL_ROWS,
+  projectedChildRows: LARGE_CHILD_ROWS,
+  markedWithContent: LARGE_CHILD_ROWS,
+  markedWithThinking: LARGE_THINKING_CHILDREN,
+  minBulkRemovalRatio: 0.95,
 };
 
 const CHILD_TEXT = "c".repeat(LARGE_CHILD_TEXT_BYTES);
@@ -109,6 +143,9 @@ export function largePayloadMessages() {
         fixtureMessage(id, "assistant", `child ${index} ${CHILD_TEXT}`, {
           parentToolCallId: LARGE_CALL_ID,
           agentName: "explorer",
+          ...(index % LARGE_THINKING_EVERY === 0
+            ? { thinking: `thinking ${index} ${"h".repeat(LARGE_THINKING_BYTES)}` }
+            : {}),
         }),
       );
     }

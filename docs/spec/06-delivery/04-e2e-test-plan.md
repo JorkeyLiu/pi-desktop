@@ -2467,17 +2467,42 @@ validation still needed.
   `ps` CPU/RSS for only the harness-spawned Electron main and real host
   PIDs on macOS/Linux. Without the flag, behavior and artifacts are
   unchanged.
-  Opt-in large-payload baseline (same script, default off): with
+  Opt-in large-payload candidate mode (same script, default off): with
   `PI_SCOPED_LARGE_PAYLOAD=1` the harness seeds only the controlled
   fixture from `scripts/e2e/large-payload-fixture.mjs` (100 top-level
   rows spanning 1327 `Task` children, an 80 KiB tool payload every
-  eighth child), skips the seed full read so the first sidebar open
-  measures the cold layout, and finishes after the cold main page, the
-  `Task` panel's first page, and a warm-layout re-read in a fresh host
-  process. It implies the performance profile above; only the main
-  page's NDJSON bytes/RTT are recorded, timings are observational (no
-  latency threshold), and the returned-row counts are asserted against
-  the legacy full-span baseline (1427 rows) only. One command:
+  eighth child, a 1 KiB `thinking` field on every sixteenth text
+  child), skips the seed full read so the first sidebar open measures
+  the cold layout, and finishes after the cold main page, the `Task`
+  panel's first page, and post-measurement controls. It implies the
+  performance profile above; only the main page's NDJSON bytes/RTT are
+  recorded and timings are observational (no latency threshold). The
+  live renderer normally sends the candidate bounded-latest-main
+  request (`projectChildPayloads: true`, ADR 0335 §11): the harness
+  asserts that flag on the single first-open `session.get` (no
+  flag-absent legacy re-read during first open), unchanged row
+  counts/cursors/child order versus the legacy page, well-formed
+  `childPayloadSummary` markers with the fixture's content/thinking
+  counts, and no marker on any top-level row. Legacy comparison
+  controls run only after the cold measurement, through the same
+  proxy in fresh host processes: a warm-layout legacy/candidate pair
+  on the seeded data directory and a cold-layout legacy read on a
+  freshly seeded temporary data directory with no persisted layout
+  (source recorded in the result JSON). The deterministic bulk
+  assertion requires >=95% of serialized child bytes removed versus
+  the same-fixture cold legacy control, every projected child smaller
+  than its legacy original, and the top-level `Task` row's card facts
+  verbatim. The delegation panel page carries no marker or empty
+  stub and renders the original last-child text. Direct delegation
+  controls on the same fixture/page distinguish the display cap from
+  preservation: the bounded panel read (`contentLimit` 64 KiB) returns
+  the 80 KiB tool detail as a 64 KiB-total preview — the exact fixture
+  prefix of 65536-69 chars plus the host display-truncation marker
+  (asserted by length/prefix equality, row identity, and no marker), while an
+  uncapped delegation read (no `contentLimit`) returns the original
+  80 KiB tool detail exactly. The default (flag-off) 19-phase journey is
+  unchanged and remains the representative legacy-card/usage coverage.
+  One command:
   `PI_SCOPED_LARGE_PAYLOAD=1 PI_SCOPED_ARTIFACT_DIR=<dir> node scripts/e2e-scoped-history-real-host.mjs`.
 
 #### E2E-207g: A delegate tab pages one continuous window, ceiling-free

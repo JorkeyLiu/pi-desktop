@@ -555,3 +555,120 @@ test("behavior: live-ingested and cold-opened (Rust span-page shape) windows pro
     { kind: "tool", id: "child-5" },
   ]);
 });
+
+const taggedChildRow = (index, parentToolCallId = "task-3") => ({
+  ...childRow(index, parentToolCallId),
+  content: "",
+  childPayloadSummary: { hasContent: true, hasThinking: false },
+});
+
+const spanPage = (id, messages) =>
+  mainPage(id, messages, {
+    messageStart: 0,
+    messageEnd: 5000,
+    hasMoreBefore: false,
+    historyScope: MAIN_HISTORY_SCOPE,
+  });
+
+test("reopening an idle session on a reduced read never downgrades its committed rows", async (t) => {
+  const id = "topic-reopen-projected";
+  const otherId = "topic-reopen-other";
+  seedStore(id);
+  useAppStore.setState({
+    sessions: [
+      ...useAppStore.getState().sessions,
+      { id: otherId, title: "Other", mode: "agent", providerId: "p", modelId: "m", messageCount: 1 },
+    ],
+  });
+  const fullPage = [userRow(1), taskRow(3), childRow(4, "task-3"), childRow(5, "task-3"), assistantRow(6)];
+  const projectedPage = [
+    userRow(1),
+    taskRow(3),
+    taggedChildRow(4),
+    taggedChildRow(5),
+    assistantRow(6),
+  ];
+  let page = fullPage;
+  const calls = [];
+  t.mock.method(api, "getSession", async (sessionId, options) => {
+    calls.push({ id: sessionId, options });
+    if (sessionId === otherId) return spanPage(otherId, [assistantRow(50)]);
+    return spanPage(id, page);
+  });
+
+  await useAppStore.getState().selectSession(id);
+  let state = useAppStore.getState();
+  assert.equal(
+    state.messages.find((m) => m.id === "child-4")?.content,
+    "read file-4",
+    "the first open commits the full child rows",
+  );
+
+  await useAppStore.getState().selectSession(otherId);
+  page = projectedPage;
+  await useAppStore.getState().selectSession(id);
+  state = useAppStore.getState();
+
+  const reopenCalls = calls.filter((c) => c.id === id);
+  assert.equal(
+    reopenCalls.at(-1)?.options.projectChildPayloads,
+    true,
+    "the reopen is a cold bounded main read carrying the opt-in",
+  );
+  for (const childId of ["child-4", "child-5"]) {
+    const committed = state.messages.find((m) => m.id === childId);
+    assert.equal(committed?.content, `read file-${childId.slice(6)}`, `${childId} stays full in the renderer`);
+    assert.equal(committed?.childPayloadSummary, undefined, `${childId} carries no reduced tag`);
+    assert.equal(
+      state.retainedTranscripts[id]?.find((m) => m.id === childId)?.content,
+      committed.content,
+      `${childId} stays full in the retained rows`,
+    );
+  }
+  assert.equal(
+    state.sessionHistory[id]?.childPayloadProjected,
+    undefined,
+    "the committed window marker describes the committed (full) rows",
+  );
+});
+
+test("a mixed reopen restores known full children and keeps the marker for genuinely reduced ones", async (t) => {
+  const id = "topic-reopen-mixed";
+  const otherId = "topic-reopen-mixed-other";
+  seedStore(id);
+  useAppStore.setState({
+    sessions: [
+      ...useAppStore.getState().sessions,
+      { id: otherId, title: "Other", mode: "agent", providerId: "p", modelId: "m", messageCount: 1 },
+    ],
+  });
+  let page = [userRow(1), taskRow(3), childRow(4, "task-3"), assistantRow(6)];
+  t.mock.method(api, "getSession", async (sessionId) => {
+    if (sessionId === otherId) return spanPage(otherId, [assistantRow(50)]);
+    return spanPage(id, page);
+  });
+
+  await useAppStore.getState().selectSession(id);
+  await useAppStore.getState().selectSession(otherId);
+  // child-4 is known-full in the cache; child-9 arrives reduced with no
+  // full counterpart anywhere.
+  page = [userRow(1), taskRow(3), taggedChildRow(4), taggedChildRow(9), assistantRow(6)];
+  await useAppStore.getState().selectSession(id);
+  const state = useAppStore.getState();
+
+  const known = state.messages.find((m) => m.id === "child-4");
+  assert.equal(known?.content, "read file-4", "the known child is restored to its full row");
+  assert.equal(known?.childPayloadSummary, undefined);
+  const reducedRow = state.messages.find((m) => m.id === "child-9");
+  assert.deepEqual(reducedRow?.childPayloadSummary, { hasContent: true, hasThinking: false });
+  assert.equal(
+    state.retainedTranscripts[id]?.find((m) => m.id === "child-4")?.content,
+    "read file-4",
+    "retained rows match the committed selection",
+  );
+  assert.equal(
+    state.sessionHistory[id]?.childPayloadProjected,
+    true,
+    "the marker stays set while a genuinely reduced row is committed",
+  );
+});

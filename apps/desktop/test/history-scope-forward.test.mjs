@@ -11,9 +11,8 @@ import { register } from "node:module";
 import test from "node:test";
 
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
-const { historyScopeForBackend, historyScopeForwarding } = await import(
-  "../electron/main/ipc/history-scope-forward.ts"
-);
+const { historyScopeForBackend, historyScopeForwarding, projectChildPayloadsForwarding } =
+  await import("../electron/main/ipc/history-scope-forward.ts");
 
 test("the local host receives the validated scope", () => {
   assert.deepEqual(historyScopeForBackend({ kind: "main" }, "host"), { kind: "main" });
@@ -43,5 +42,41 @@ test("an absent or malformed scope stays a legacy read", () => {
   for (const value of [undefined, null, {}, { kind: "delegation" }, { kind: "delegation", id: "   " }, "main", 7]) {
     assert.equal(historyScopeForBackend(value, "host"), undefined);
     assert.deepEqual(historyScopeForwarding(value, "host"), {});
+  }
+});
+
+test("the local host receives the child-payload opt-in only on an eligible main read", () => {
+  const eligible = {
+    projectChildPayloads: true,
+    historyScope: { kind: "main" },
+    messageLimit: 100,
+  };
+  assert.deepEqual(projectChildPayloadsForwarding(eligible, "host"), {
+    projectChildPayloads: true,
+  });
+  const dropped = [
+    { ...eligible, projectChildPayloads: undefined },
+    { ...eligible, projectChildPayloads: "true" },
+    { ...eligible, historyScope: { kind: "delegation", id: "d1" } },
+    { ...eligible, historyScope: undefined },
+    { ...eligible, messageLimit: undefined },
+    { ...eligible, messageLimit: 0 },
+    { ...eligible, messageBefore: 0 },
+    { ...eligible, messageAround: "msg-1" },
+    { ...eligible, announceOrder: true },
+  ];
+  for (const request of dropped) {
+    assert.deepEqual(projectChildPayloadsForwarding(request, "host"), {}, JSON.stringify(request));
+  }
+});
+
+test("native and remote reads drop the child-payload opt-in explicitly", () => {
+  const eligible = {
+    projectChildPayloads: true,
+    historyScope: { kind: "main" },
+    messageLimit: 100,
+  };
+  for (const backend of ["native", "remote"]) {
+    assert.deepEqual(projectChildPayloadsForwarding(eligible, backend), {}, `${backend} forwards nothing`);
   }
 });

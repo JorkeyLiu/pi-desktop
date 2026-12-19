@@ -136,7 +136,34 @@ export type ToolTokenUsage = {
   totalTokens: number;
   estimated: true;
 };
+/**
+ * Shape facts kept when a delegate child row's payload is reduced for a
+ * bounded main-transcript read. `hasContent`/`hasThinking` report whether the
+ * full row carried answer text / reasoning; the text itself is not sent.
+ * Absent means the row is a full (legacy or unreduced) projection.
+ */
+export type ChildPayloadSummary = {
+  hasContent: boolean;
+  hasThinking: boolean;
+};
 
+/**
+ * Whether a row arrived as a reduced child payload (display-only shape facts,
+ * no usable content). Such rows must never be admitted to a standalone
+ * delegate history, a persisted rewrite, or an agent-facing read.
+ */
+export function isProjectedChildMessage(
+  message: Pick<UiMessage, "childPayloadSummary">,
+): boolean {
+  const summary = message.childPayloadSummary;
+  return (
+    summary !== undefined &&
+    summary !== null &&
+    typeof summary === "object" &&
+    typeof summary.hasContent === "boolean" &&
+    typeof summary.hasThinking === "boolean"
+  );
+}
 export type UiMessage = {
   id: string;
   role: UiMessageRole;
@@ -263,6 +290,15 @@ export type UiMessage = {
   nestedParentToolCallId?: string;
   /** Definition name of the subagent that produced this row. */
   agentName?: string;
+  /**
+   * Present only when this delegate child row's payload was reduced for a
+   * bounded main read opted into with `projectChildPayloads`: the row keeps
+   * its structural and narrow semantic facts plus this shape summary, and
+   * carries no usable content/thinking text. Display-only — never a source
+   * for standalone history, persisted writes, or agent context. Absent on
+   * every full/legacy projection.
+   */
+  childPayloadSummary?: ChildPayloadSummary;
   /**
    * Provider-hosted web search activity for this assistant turn, extracted
    * from the vendor stream by the pi-ai adapters. Present only when the

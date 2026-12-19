@@ -10,6 +10,8 @@ import {
   preparingToolMessage,
   sortMessagesByAnnouncementOrder,
   toolPreparationScope,
+  isProjectedChildMessage,
+  projectChildPayloadsForRead,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
 import { createNavigationIntentController } from "../../lib/navigation-intent";
@@ -21,6 +23,7 @@ import {
   durableCoversLiveSessionMessages,
   mergeLiveSessionMessages,
   projectMessageEnd,
+  preserveFullChildRows,
   removeLiveSessionMessage,
   tagProjectedMessageAnnouncement,
   upsertLiveSessionMessage,
@@ -86,7 +89,7 @@ export type SessionRuntime = {
     id: string,
     messages: UiMessage[],
     window?: SessionHistoryWindow,
-  ) => void;
+  ) => UiMessage[];
   syncTranscriptProjection: (state: AppState, previous: AppState) => void;
   loadSessionDetail: (
     id: string,
@@ -95,6 +98,8 @@ export type SessionRuntime = {
       messageLimit?: number;
       contentLimit?: number;
       historyScope?: SessionHistoryScope;
+      announceOrder?: boolean;
+      projectChildPayloads?: true;
     },
   ) => ReturnType<typeof api.getSession>;
   loadFullSessionMessages: (id: string, cache?: boolean) => Promise<UiMessage[] | null>;
@@ -212,11 +217,28 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
     id: string,
     messages: UiMessage[],
     window?: SessionHistoryWindow,
-  ): void {
-    const normalized = dedupeSessionMessages(messages);
+  ): UiMessage[] {
+    // A stale reduced row never shadows the full copy this cache already
+    // holds for the same id (see preserveFullChildRows). The normalized
+    // array is returned so callers commit exactly what was cached.
+    const normalized = dedupeSessionMessages(
+      preserveFullChildRows(sessionTranscriptCache.get(id), messages),
+    );
     sessionTranscriptCache.delete(id);
     sessionTranscriptCache.set(id, normalized);
-    if (window) sessionHistoryCache.set(id, window);
+    if (window) {
+      // The stored marker describes the array actually cached: preservation
+      // may have replaced every reduced row with its full counterpart (or
+      // left a mixed array whose reduced rows have no full counterpart).
+      if (normalized.some(isProjectedChildMessage)) {
+        sessionHistoryCache.set(id, { ...window, childPayloadProjected: true });
+      } else if (window.childPayloadProjected) {
+        const { childPayloadProjected: _staleProjected, ...rest } = window;
+        sessionHistoryCache.set(id, rest);
+      } else {
+        sessionHistoryCache.set(id, window);
+      }
+    }
     while (sessionTranscriptCache.size > SESSION_TRANSCRIPT_CACHE_LIMIT) {
       const oldestId = sessionTranscriptCache.keys().next().value;
       if (typeof oldestId !== "string") break;
@@ -224,6 +246,7 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       sessionHistoryCache.delete(oldestId);
       liveSessionTranscripts.delete(oldestId);
     }
+    return normalized;
   }
 
   function loadSessionDetail(
@@ -233,11 +256,38 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       messageLimit?: number;
       contentLimit?: number;
       historyScope?: SessionHistoryScope;
+      announceOrder?: boolean;
+      projectChildPayloads?: true;
     },
   ) {
-    const active = sessionDetailLoads.get(id);
+    // The reduced-child opt-in is clamped here, at the one runtime boundary:
+    // only an actual local-engine session that is not running at request
+    // time, on an eligible bounded latest main read, may carry it. A session
+    // that starts running between a caller's check and this read loses the
+    // opt-in instead of receiving reduced rows under live output.
+    const stateAtRequest = get();
+    const summary = stateAtRequest.sessions.find((session) => session.id === id);
+    const localEngine =
+      !id.startsWith("native-pi:") &&
+      !id.startsWith("remote:") &&
+      summary?.source !== "remote" &&
+      summary?.source !== "pi-native";
+    const { projectChildPayloads: _rawProjectChildPayloads, ...baseOptions } = options ?? {};
+    const projectChildPayloads: true | undefined =
+      localEngine &&
+      stateAtRequest.runningSessions[id] !== true &&
+      projectChildPayloadsForRead(options ?? {}) === true
+        ? true
+        : undefined;
+    const effectiveOptions = projectChildPayloads
+      ? { ...baseOptions, projectChildPayloads: true as const }
+      : baseOptions;
+    // In-flight identity includes the projection shape: a full read and a
+    // reduced read for the same session must never join each other's promise.
+    const loadKey = `${id}|${projectChildPayloads ? "projected" : "full"}`;
+    const active = sessionDetailLoads.get(loadKey);
     if (active && options?.messageBefore === undefined) return active;
-    const request = api.getSession(id, options).then(async (detail) => {
+    const request = api.getSession(id, effectiveOptions).then(async (detail) => {
       if (options?.messageBefore === undefined && detail.session) {
         detail = await readWindowWithRenderableRow(id, detail, options ?? {});
       }
@@ -263,6 +313,9 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
             messageStart: detail.session.messageStart ?? 0,
             hasMoreBefore: detail.session.hasMoreBefore === true,
             contentLimited: options?.contentLimit !== undefined,
+            ...(messages.some(isProjectedChildMessage)
+              ? { childPayloadProjected: true }
+              : {}),
             ...(detail.session.historyScope
               ? { scope: detail.session.historyScope }
               : {}),
@@ -271,13 +324,13 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       }
       return detail;
     });
-    if (options?.messageBefore === undefined) sessionDetailLoads.set(id, request);
+    if (options?.messageBefore === undefined) sessionDetailLoads.set(loadKey, request);
     const clear = () => {
       if (
         options?.messageBefore === undefined &&
-        sessionDetailLoads.get(id) === request
+        sessionDetailLoads.get(loadKey) === request
       ) {
-        sessionDetailLoads.delete(id);
+        sessionDetailLoads.delete(loadKey);
       }
     };
     void request.then(clear, clear);

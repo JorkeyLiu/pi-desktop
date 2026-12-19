@@ -33,7 +33,7 @@ import { readSessionCollaboration } from "../services/session-collaboration";
 import { searchSessionsAcrossSources } from "../services/session-search";
 import type { IpcRegistrar } from "./types";
 import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts.js";
-import { historyScopeForwarding } from "./history-scope-forward";
+import { historyScopeForwarding, projectChildPayloadsForwarding } from "./history-scope-forward";
 
 type RuntimeSession = {
   id?: string;
@@ -344,6 +344,8 @@ export function registerSessionIpc({
             historyScope?: unknown;
             /** Canonical presentation order; only meaningful with a scope. */
             announceOrder?: unknown;
+            /** Reduced child payloads; only a bounded latest main read forwards it. */
+            projectChildPayloads?: unknown;
           },
     ) => {
       if (!host) throw new Error("host unavailable");
@@ -358,6 +360,7 @@ export function registerSessionIpc({
         const {
           historyScope: _nativeScope,
           announceOrder: _nativeAnnounceOrder,
+          projectChildPayloads: _nativeProjectChildPayloads,
           ...nativeRequest
         } = request;
         return sidecar.call("native.session.get", { id, ...nativeRequest });
@@ -408,6 +411,14 @@ export function registerSessionIpc({
             ? { contentLimit: request.contentLimit }
             : {}),
           ...historyScope,
+          ...projectChildPayloadsForwarding({
+            projectChildPayloads: request.projectChildPayloads,
+            historyScope: historyScope.historyScope,
+            messageLimit: request.messageLimit,
+            messageBefore: request.messageBefore,
+            messageAround: request.messageAround,
+            announceOrder: request.announceOrder,
+          }, "host"),
           ...(request.announceOrder === true && historyScope.historyScope
             ? { announceOrder: true }
             : {}),
