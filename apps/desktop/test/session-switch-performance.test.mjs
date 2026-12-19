@@ -60,13 +60,22 @@ test("session reads use a bounded tail and load older pages on demand", () => {
   // older pages rather than the surface requesting them for whichever session
   // happens to be active.
   assert.match(pane, /hasMoreBefore=\{transcript\.hasMoreBefore\}/);
-  assert.match(pane, /onLoadOlder=\{\(\) => loadTranscriptPage\(sessionId, "before"\)\}/);
+  // The pane memoizes its paging callbacks (stable identities for the
+  // transcript's memo boundaries) and wires the memoized older-page callback
+  // as onLoadOlder — the same per-pane loadTranscriptPage(sessionId, "before").
+  assert.match(pane, /const loadOlder = useCallback\(\s*\(\) => loadTranscriptPage\(sessionId, "before"\),/);
+  assert.match(pane, /onLoadOlder=\{loadOlder\}/);
 });
 
 test("session reads are coalesced, bounded, and never globally serialized", () => {
   assert.match(store, /const SESSION_TRANSCRIPT_CACHE_LIMIT = 20/);
   assert.match(store, /const sessionDetailLoads = new Map/);
-  assert.match(store, /const active = sessionDetailLoads\.get\(id\)/);
+  // Coalescing key is the session id plus the read's projection shape, so a
+  // full read and a reduced read never join each other's in-flight promise;
+  // an in-flight tail read for the same key is returned as-is.
+  assert.match(store, /const loadKey = `\$\{id\}\|\$\{projectChildPayloads \? "projected" : "full"\}`;/);
+  assert.match(store, /const active = sessionDetailLoads\.get\(loadKey\);/);
+  assert.match(store, /if \(active && options\?\.messageBefore === undefined\) return active;/);
   assert.match(sessionSlice, /const detailPromise = runtime\.loadSessionDetail\(id, \{/);
   assert.doesNotMatch(store, /sessionSelectionQueue/);
 });
@@ -77,12 +86,15 @@ test("only the latest navigation may commit a loaded transcript", () => {
   )?.[0] ?? "";
   assert.match(selection, /set\(\{ selectingSessionId: id, page: "chat" \}\)/);
   assert.match(selection, /navigationIntentIsCurrent\(intent\)/);
-  assert.match(
-    selection,
-    /commitSelection\(selectedMessages, false, historyWindow, "final"\)/,
-  );
+  // The final commit carries the live-merged substitution: committedMessages/
+  // committedWindow start as the detail's selectedMessages/historyWindow and
+  // are replaced by the cache authority's merged rows when a live cache
+  // exists, so the "final" commit is still the one non-revalidating commit of
+  // the loaded transcript.
+  assert.match(selection, /let committedMessages = selectedMessages;/);
+  assert.match(selection, /commitSelection\(committedMessages, false, committedWindow, "final"\)/);
   assert.ok(
-    selection.indexOf("const detailPromise = runtime.loadSessionDetail(id)") <
+    selection.indexOf("const detailPromise = runtime.loadSessionDetail(id, {") <
       selection.indexOf("await runtime.queueWorkspaceAlignment"),
   );
   // A warm switch must be revealed before any await, otherwise a session that is
@@ -178,7 +190,10 @@ test("a hidden pane does no reading work off screen", () => {
 test("reopening a running session never lets durable detail erase its live tail", () => {
   assert.match(store, /const liveSessionTranscripts = new Set/);
   assert.match(store, /cacheBackgroundTranscriptEvent\(envelope\)/);
-  assert.match(store, /const runningAtSelection = stateAtStart\.runningSessions\[id\] === true/);
+  // `let`: selection refreshes it after the reload run-state restore, so a
+  // session the sidecar never stopped reopens as running (see
+  // session-reload-running-status.test.mjs).
+  assert.match(store, /let runningAtSelection = stateAtStart\.runningSessions\[id\] === true/);
   assert.match(store, /mergeLiveSessionMessages\(detail\.session\.messages \?\? \[\], liveMessages\)/);
   // The detail reader itself must preserve a live cache: otherwise its promise
   // can erase the partial row before selectSession reaches its final commit.

@@ -595,6 +595,14 @@ test("reopening an idle session on a reduced read never downgrades its committed
     if (sessionId === otherId) return spanPage(otherId, [assistantRow(50)]);
     return spanPage(id, page);
   });
+  // Selection restores an unknown run state from agent.getStatus before the
+  // detail read; this fixture is the idle case, so answer idle explicitly
+  // (the reduced opt-in below requires a known idle state) and restore the
+  // real method in cleanup.
+  const getStatusMock = t.mock.method(api, "getStatus", async (sessionId) => ({
+    status: { sessionId, isRunning: false, pendingToolConfirmations: 0 },
+  }));
+  t.after(() => getStatusMock.mock.restore());
 
   await useAppStore.getState().selectSession(id);
   let state = useAppStore.getState();

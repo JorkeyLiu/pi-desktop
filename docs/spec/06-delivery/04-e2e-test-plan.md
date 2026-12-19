@@ -2505,6 +2505,40 @@ validation still needed.
   One command:
   `PI_SCOPED_LARGE_PAYLOAD=1 PI_SCOPED_ARTIFACT_DIR=<dir> node scripts/e2e-scoped-history-real-host.mjs`.
 
+Reload run-state restore (same cold-open surface): start a turn with a
+running delegate in the real-host fixture, reload the renderer without
+stopping the sidecar turn, and reopen the session before any further live
+event. The parent turn must read live immediately (composer stop affordance
+and running child cards stay running, never reconstructed as aborted), the
+restored `agent.getStatus` activity must show, and the first-open
+`session.get` must NOT carry `projectChildPayloads: true` — the committed
+window carries full child rows and no `childPayloadProjected` marker, so
+live child detail arriving afterward is never displaced by reduced rows.
+The restore read is bounded: selection waits at most 250 ms for it, then
+opens with the safe full read and lets a still-valid late reply restore
+only the run state. Controls: a genuinely idle session reopened the same
+way still sends the reduced cold read and stays idle; a terminal event
+delivered while the status read is in flight stays terminal; a newer live
+status event (idle or running) defeats the stale reply in both directions;
+a rejected status read still opens the session with the full read and is
+logged with session/code/message only (no error details); a `remote:`-hosted
+session restores through the backend router's `agentGetStatus` route; and
+a hover prefetch spends no status read and its projected cache is never
+previewed under a restored running session — the real selection reads full
+rows. Deterministic renderer coverage, run from the repository root:
+`node --test apps/desktop/test/session-reload-running-status.test.mjs`
+(store-level, mocked status/detail reads, including the stale-reply races,
+the budget/late-reply case with fake timers, the remote restore, the
+hover-prefetch preview guard, the empty-window reread/recovery guards, and
+the known-state no-roundtrip case; the bare-string `agentGetStatus`
+backend-router route itself is covered in
+`apps/desktop/test/remote-backend.test.mjs`).
+Real-host/rendered final validation for this paragraph, from the repository
+root: `node scripts/e2e-scoped-history-real-host.mjs` (default journey plus the
+`PI_SCOPED_LARGE_PAYLOAD=1` candidate above) against the built tree, with
+the reload step driven through the harness's own fresh-window open; the
+perf profile's `agent.getStatus` elapsed records the restore roundtrip.
+
 #### E2E-207g: A delegate tab pages one continuous window, ceiling-free
 
 - **Preconditions**: Delegate chains long enough to page several times at the

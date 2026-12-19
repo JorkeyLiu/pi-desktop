@@ -689,6 +689,37 @@ type AgentStatus = {
 };
 ```
 
+`agent/getStatus` is a pure read: it reports the existing runtime's
+`isRunning`/`currentTurnId`/`activity`, or idle when no runtime exists, and
+never creates one. The renderer uses it to restore a selected session's run
+state after a renderer reload, when its in-memory run map starts empty and
+the next live event may be arbitrarily far away. Selection awaits the
+answer only while the run state is unknown — a state this renderer already
+learned from the live stream costs no roundtrip — and awaits it *before*
+issuing the opening detail read, so the cold-read `projectChildPayloads`
+opt-in (ADR 0335 §11) additionally requires a *known* idle run state: a
+restored running session reads full child rows and never carries a
+`childPayloadProjected` window, a genuinely idle session keeps the reduced
+read, and a still-unknown state (status budget spent or read failed) takes
+the safe full read. The wait is bounded (250 ms UI budget, timer cleaned
+up on settle): selection proceeds at the budget rather than stalling on a
+slow or wedged read, and a still-valid reply arriving afterward restores
+only the run state over the already-full rows. A reply that arrives after
+a terminal or start event moved the session's run state, after the
+session was deleted, or after a newer overlapping restore is stale and
+applies nothing. A newer live status event always supplies the run flag
+itself — a live idle status defeats a stale running reply and vice versa —
+and its activity object is never overwritten by the reply. A failed read
+is non-destructive: selection lands the full read and the failure is
+logged with session/code/message only, never error details. Hover
+prefetch never spends this read; it keeps the cheap projected read while
+the run state is unknown, and selection upgrades from there (a projected
+hover cache is not previewed under a restored running session). Remote
+sessions take the same renderer call: the main-process backend router
+routes `remote:`-prefixed ids to the registered remote backend, whose
+`agentGetStatus` case answers from the remote host's own `session/get`
+status — the local idle answer is never read for a remote session.
+
 ### 5.6 Turn queue (D375 / D386)
 
 The Host owns the per-session prompt queue; the renderer mirrors it. A

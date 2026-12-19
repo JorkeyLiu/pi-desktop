@@ -8,7 +8,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 register(pathToFileURL(join(here, "helpers/ts-import-hooks.mjs")));
 
 const { IPC } = await import("@pi-desktop/shared");
-const { makeRemoteApprovalRequestId, makeRemoteSessionId } = await import(
+const { createBackendRouter, makeRemoteApprovalRequestId, makeRemoteSessionId } = await import(
   "../electron/main/remote/backend-router.ts"
 );
 const { racpSessionToSummary, snapshotToSessionDetail } = await import(
@@ -384,6 +384,22 @@ test("agentGetStatus lifts session status into the local shape", async () => {
   assert.equal(status.isRunning, false);
   assert.equal(status.pendingToolConfirmations, 1);
   assert.equal(status.planningState, undefined);
+});
+
+test("backend router routes a bare-string agentGetStatus arg for a remote session", async () => {
+  // api.getStatus passes the session id as a bare string argument (not
+  // { sessionId }); the router must still resolve the remote backend.
+  const session = makeRacpSession({ status: "running", activeTurnId: "turn-x" });
+  const { backend, client } = makeBackend({ "session/get": () => ({ session }) });
+  const router = createBackendRouter();
+  router.registerBackend(REMOTE_SESSION_ID, backend);
+  const routed = await router.route(IPC.invoke.agentGetStatus, [REMOTE_SESSION_ID]);
+  assert.equal(routed.remote, true, "the string-arg call routes remote, not local");
+  assert.equal(routed.value.status.sessionId, REMOTE_SESSION_ID);
+  assert.equal(routed.value.status.isRunning, true);
+  assert.equal(routed.value.status.currentTurnId, "turn-x");
+  assert.equal(client.calls[0].method, "session/get");
+  assert.equal(client.calls[0].params.sessionId, HOST_SESSION_ID, "the host sees its own bare session id");
 });
 
 test("sessionGet returns SessionDetail built from the snapshot", async () => {

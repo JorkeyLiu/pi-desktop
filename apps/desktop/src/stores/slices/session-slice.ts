@@ -182,6 +182,113 @@ export function createSessionSlice({
    | "abortSession"
  > {
   const pendingInteractiveRestoreGenerations = new Map<string, number>();
+  const runningStatusRestoreGenerations = new Map<string, number>();
+  /**
+   * How long selection waits for the status answer before issuing its
+   * detail read anyway. Local sidecar reads land in milliseconds; the
+   * budget only bounds a wedged or slow (remote) read so opening a
+   * conversation never stalls on it. A reply arriving after the budget is
+   * still applied when it remains valid — by then the detail read has
+   * taken the safe full shape (see the selection detail gate), so only the
+   * run state itself is restored late.
+   */
+  const RUNNING_STATUS_RESTORE_BUDGET_MS = 250;
+
+  /**
+   * Restore one selected session's run state from the read-only
+   * `agent.getStatus` answer. A fresh renderer starts with an empty
+   * `runningSessions`, so a turn the runtime never stopped reads as ended
+   * (and its running children reconstruct as aborted) until the next live
+   * event. The read creates nothing: locally it reads the existing runtime
+   * or answers idle, and for a remote session the backend router serves it
+   * from the remote host's own session status. Selection awaits the answer
+   * (bounded, above) before issuing the opening detail read so the
+   * cold-read clamp sees the true run state; only the unknown case pays
+   * the roundtrip — a run state this renderer already learned from the
+   * live stream is authoritative and costs nothing. Hover prefetch never
+   * spends this read; it keeps the cheap projected read and selection
+   * upgrades from there.
+   *
+   * Live truth always wins over the reply: a terminal/start event that
+   * moved `runningSessions[id]` in flight makes the reply stale (applies
+   * nothing), and a newer live status event supplies the run flag itself —
+   * a live idle status defeats a stale running reply and vice versa — while
+   * its activity object is never overwritten. A session deleted in flight
+   * is not resurrected, an older overlapping restore never overwrites a
+   * newer one, and a failed read leaves selection exactly as it was while
+   * reporting the failure (session, code, message — never error details).
+   */
+  async function restoreRunningStatus(id: string): Promise<void> {
+    const before = get();
+    if (before.runningSessions[id] !== undefined) return;
+    const existedAtDispatch = before.sessions.some((session) => session.id === id);
+    const generation = (runningStatusRestoreGenerations.get(id) ?? 0) + 1;
+    runningStatusRestoreGenerations.set(id, generation);
+    const runningAtDispatch = before.runningSessions[id];
+    const statusAtDispatch = before.agentStatuses[id];
+    let applied = false;
+    const applyReply = (
+      status: Awaited<ReturnType<typeof api.getStatus>>["status"],
+    ): void => {
+      if (applied) return;
+      applied = true;
+      if (!status || typeof status.isRunning !== "boolean") return;
+      if (status.sessionId && status.sessionId !== id) return;
+      if (runningStatusRestoreGenerations.get(id) !== generation) return;
+      const current = get();
+      if (
+        existedAtDispatch &&
+        !current.sessions.some((session) => session.id === id)
+      ) {
+        return;
+      }
+      if (current.runningSessions[id] !== runningAtDispatch) return;
+      const liveStatus = current.agentStatuses[id];
+      const liveStatusChanged = liveStatus !== statusAtDispatch;
+      const effectiveRunning =
+        liveStatusChanged &&
+        liveStatus &&
+        typeof liveStatus.isRunning === "boolean"
+          ? liveStatus.isRunning
+          : status.isRunning;
+      if (effectiveRunning) runtime.liveSessionTranscripts.add(id);
+      set((state) => ({
+        runningSessions: { ...state.runningSessions, [id]: effectiveRunning },
+        ...(liveStatusChanged
+          ? {}
+          : {
+              agentStatuses: status.isRunning
+                ? { ...state.agentStatuses, [id]: status }
+                : withoutRecordKey(state.agentStatuses, id),
+            }),
+        ...(state.activeSessionId === id ? { isRunning: effectiveRunning } : {}),
+      }));
+    };
+    const reportFailure = (error: unknown): void => {
+      const code = (error as { code?: unknown } | null)?.code;
+      console.error("[session-open] running status restore failed; selection kept", {
+        sessionId: id,
+        code: typeof code === "string" ? code : undefined,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    };
+    let reply: Promise<void>;
+    try {
+      reply = api.getStatus(id).then(({ status }) => applyReply(status), reportFailure);
+    } catch (error) {
+      reportFailure(error);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const budget = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, RUNNING_STATUS_RESTORE_BUDGET_MS);
+      });
+      await Promise.race([reply, budget]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
 
   /**
    * One session-list reconciliation for the whole store.
@@ -447,7 +554,7 @@ export function createSessionSlice({
       const intent = opts?.navigationIntent ?? runtime.beginNavigationIntent();
       const selection = runtime.beginSessionSelection(id, intent);
       const stateAtStart = get();
-      const runningAtSelection = stateAtStart.runningSessions[id] === true;
+      let runningAtSelection = stateAtStart.runningSessions[id] === true;
       if (runningAtSelection) runtime.liveSessionTranscripts.add(id);
       if (stateAtStart.activeSessionId) {
         runtime.cacheSessionTranscript(
@@ -577,19 +684,47 @@ export function createSessionSlice({
       try {
         if (!runtime.navigationIntentIsCurrent(intent)) return;
         const summary = get().sessions.find((session) => session.id === id);
+        // Fresh-renderer run restore, awaited before the detail read is
+        // issued: when the run state is still unknown the cold-read clamp
+        // below would otherwise opt a still-running session into reduced
+        // child rows. Known state resolves without a roundtrip.
+        await restoreRunningStatus(id);
+        if (!runtime.navigationIntentIsCurrent(intent)) return;
+        runningAtSelection = get().runningSessions[id] === true;
+        if (runningAtSelection) runtime.liveSessionTranscripts.add(id);
+        // Rechecked at each preview/recovery commit below: run state can
+        // become known after this snapshot (late status reply, live event
+        // during a detail read), and a projected cache must never be
+        // committed under a session running at commit time.
+        const projectedPreviewBlocked = (messages: UiMessage[]): boolean =>
+          (runningAtSelection || get().runningSessions[id] === true) &&
+          messages.some(isProjectedChildMessage);
         // Opening a conversation reads its own main scope: the session's
         // top-level records only, so a long delegation chain cannot consume
-        // the page budget the reader is browsing.
+        // the page budget the reader is browsing. The reduced-child opt-in
+        // additionally requires a *known* idle run state: still-unknown
+        // (status budget spent or read failed) takes the safe full read, and
+        // a late status reply then restores only the run flag over
+        // already-full rows. Hover prefetch keeps the cheaper unknown-state
+        // convention; selection upgrades it here.
+        const knownIdleForColdRead = get().runningSessions[id] === false;
         const detailPromise = runtime.loadSessionDetail(id, {
           messageLimit: 100,
           contentLimit: 64 * 1024,
           historyScope: MAIN_HISTORY_SCOPE,
-          ...(coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
+          ...(knownIdleForColdRead && coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
         });
         let detail: Awaited<typeof detailPromise> | undefined;
         const retainedMessages =
           runtime.sessionTranscriptCache.get(id) ?? get().retainedTranscripts[id];
-        if (retainedMessages && get().activeSessionId !== id && summary) {
+        if (
+          retainedMessages &&
+          get().activeSessionId !== id &&
+          summary &&
+          // A hover-prefetch projected cache must not preview under a
+          // restored running session; the full detail commit follows.
+          !projectedPreviewBlocked(retainedMessages)
+        ) {
           // Race (known, accepted): this retained preview commits before
           // detailPromise resolves, so a prompt arriving in that short
           // window is not yet gated by the sessionGet seed. A dense
@@ -619,6 +754,9 @@ export function createSessionSlice({
           if (settled) return;
           const cachedMessages = runtime.sessionTranscriptCache.get(id);
           if (!cachedMessages || !runtime.navigationIntentIsCurrent(intent)) return;
+          // A hover-prefetch projected cache is not a preview for a running
+          // session either; the full detail commit replaces it.
+          if (projectedPreviewBlocked(cachedMessages)) return;
           runtime.cacheSessionTranscript(
             id,
             cachedMessages,
@@ -678,18 +816,27 @@ export function createSessionSlice({
           // once more, and if the transcript still reads empty keep whatever
           // the user already has and say so, instead of committing nothing and
           // leaving a blank pane behind.
+          // Rechecked at reread time, like the opening read: run state may
+          // have stayed unknown (budget spent / read failed, late reply not
+          // yet landed) or become running during the first detail read, and
+          // either way the reread must not opt into projected rows. Only a
+          // session known idle now keeps the cold-read optimization.
+          const knownIdleForReread = get().runningSessions[id] === false;
           const reread = await runtime.loadSessionDetail(id, {
             messageLimit: 100,
             contentLimit: 64 * 1024,
             historyScope: MAIN_HISTORY_SCOPE,
-            ...(coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
+            ...(knownIdleForReread && coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
           });
           if (!runtime.navigationIntentIsCurrent(intent)) return;
           if (reread.session && sessionReadLooksEmpty(reread.session)) {
             const retained =
               runtime.sessionTranscriptCache.get(id) ??
               get().retainedTranscripts[id];
-            if (retained && retained.length > 0) {
+            // Same running/projected guard as the preview commits: a
+            // projected cache is never the recovered commit under a running
+            // session (blocked here falls through to the unreadable toast).
+            if (retained && retained.length > 0 && !projectedPreviewBlocked(retained)) {
               // Distinct label from the post-alignment "cachedAgain" repeat:
               // this is the empty-window recovery commit, and the timing
               // line must be able to tell the two apart.
