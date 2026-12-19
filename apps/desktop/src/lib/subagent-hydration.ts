@@ -192,12 +192,72 @@ export function liveActivityStripUnits(
  * is new even though a hydration batch grows only the mounted run. Reusing the
  * units of unchanged rows lets the memoized row components bail out, which is
  * what keeps a batch commit proportional to the batch instead of to the page.
+ *
+ * The common rebuild keeps the loaded rows in the same order with the same
+ * keys at the same positions, so reuse is decided positionally first, without
+ * indexing the previous list by key. That positional reading is only valid
+ * when the previous keys are distinct: the keyed pass this replaces resolves
+ * a duplicated key to its last previous unit, so a repeated key in either
+ * list silently takes that winner, and positional matching would read a
+ * different unit at the earlier duplicate. Distinctness is therefore checked
+ * before the positional result is kept, over the previous keys plus any
+ * appended tail key that repeats one of them; on any repeat, or on any
+ * positional key mismatch (a prepend, an insertion, a reorder, a deletion
+ * that shifts rows), the keyed pass runs exactly as before.
  */
 export function stabilizeSubagentTranscriptUnits(
   previous: readonly SubagentTranscriptUnit[] | null,
   next: readonly SubagentTranscriptUnit[],
 ): readonly SubagentTranscriptUnit[] {
   if (!previous?.length) return next;
+  const overlap = Math.min(previous.length, next.length);
+  let stable: SubagentTranscriptUnit[] | null = null;
+  for (let index = 0; index < overlap; index += 1) {
+    const before = previous[index];
+    const unit = next[index];
+    if (unit.key !== before.key) return stabilizeByKey(previous, next);
+    let reuse: SubagentTranscriptUnit | null = null;
+    if (before.kind === "prompt") {
+      if (
+        unit.kind === "prompt" &&
+        before.task === unit.task &&
+        before.attachments === unit.attachments
+      ) {
+        reuse = before;
+      }
+    } else if (unit.kind !== "prompt" && before.message === unit.message) {
+      reuse = before;
+    }
+    if (reuse) {
+      if (!stable) {
+        stable = next.slice(0, index);
+        stable.length = next.length;
+      }
+      stable[index] = reuse;
+    } else if (stable) {
+      stable[index] = unit;
+    }
+  }
+  // The positional reading assumed distinct previous keys and no appended
+  // row repeating one; a duplicate in either place resolves through the
+  // keyed pass instead.
+  const seen = new Set<string>();
+  for (const unit of previous) {
+    if (seen.has(unit.key)) return stabilizeByKey(previous, next);
+    seen.add(unit.key);
+  }
+  for (let index = overlap; index < next.length; index += 1) {
+    if (seen.has(next[index].key)) return stabilizeByKey(previous, next);
+    if (stable) stable[index] = next[index];
+  }
+  return stable ?? next;
+}
+
+/** The key-indexed reuse pass: every next unit is resolved by its stable key. */
+function stabilizeByKey(
+  previous: readonly SubagentTranscriptUnit[],
+  next: readonly SubagentTranscriptUnit[],
+): readonly SubagentTranscriptUnit[] {
   const reusable = new Map<string, SubagentTranscriptUnit>();
   for (const unit of previous) reusable.set(unit.key, unit);
   let changed = false;
