@@ -23,7 +23,8 @@
  * Per-scenario frame/CDP numbers are reported for comparison, never gated.
  *
  * Keyboard phase (after the 5 scenarios, panel open): for idle /
- * own-stream / sibling-stream / tool-intensive, the probe arms one sample
+ * own-stream / sibling-stream / tool-intensive / interleaved-during-input,
+ * the probe arms one sample
  * per char and asks (console line) for one real key; this launcher
  * dispatches it with `wc.sendInputEvent` (keyDown+char+keyUp) and stamps
  * wall time in the main process. The page stamps keydown-capture, first
@@ -36,7 +37,13 @@
  * type, plus existing CDP Performance metrics for the renderer
  * (JS heap used is the renderer heap, not RSS). None of these numbers is
  * gated; only sample counts, ordering, typed-text equality, tool-event
- * application, and sibling isolation are asserted.
+ * application, and sibling isolation are asserted. The interleaved phase
+ * additionally asserts (correctness only, no timing thresholds) that both
+ * live rows applied their tokens, sent tool pairs are balanced and
+ * materialized, no extra scoped read occurred, samples are ordered, and at
+ * least some own/sibling/tool sends are evidenced inside the measured
+ * keydown -> next-frame window across the phase; actual commit counts and
+ * latencies are reported observationally.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -220,7 +227,7 @@ app.whenReady().then(async () => {
     }
     const timeOrigin = await wc.executeJavaScript("performance.timeOrigin");
     const keyboardPhases = [];
-    for (const phaseName of ["idle", "own-stream", "sibling-stream", "tool-intensive"]) {
+    for (const phaseName of ["idle", "own-stream", "sibling-stream", "tool-intensive", "interleaved-during-input"]) {
       const before = await perfGet();
       const metricsBefore = appMetricsByType();
       const result = await wc.executeJavaScript("globalThis.transcriptEventPanelProbe.runKeyboardPhase(" + JSON.stringify(phaseName) + ")");
@@ -296,7 +303,7 @@ app.whenReady().then(async () => {
   }
   // Keyboard phases: deterministic correctness only; times are reported.
   result.keyboard = {};
-  const expectedPhases = ["idle", "own-stream", "sibling-stream", "tool-intensive"];
+  const expectedPhases = ["idle", "own-stream", "sibling-stream", "tool-intensive", "interleaved-during-input"];
   for (const phaseName of expectedPhases) {
     const phase = (result.keyboardPhases ?? []).find((p) => p.phase === phaseName);
     if (!phase) { failures.push(`keyboard/${phaseName}: phase missing`); continue; }
@@ -319,6 +326,36 @@ app.whenReady().then(async () => {
     if (phaseName === "sibling-stream" && phase.backgroundSent !== 60) failures.push(`keyboard/sibling-stream: backgroundSent=${phase.backgroundSent}, expected 60`);
     if (phaseName === "sibling-stream" && !(phase.panelMutationsDelta === 0 && phase.readsDelta === 0)) failures.push(`keyboard/sibling-stream: sibling touched panel (mutations=${phase.panelMutationsDelta}, reads=${phase.readsDelta})`);
     if (phaseName === "tool-intensive" && !(phase.toolStarts === 20 && phase.toolEnds === 20)) failures.push(`keyboard/tool-intensive: toolStarts=${phase.toolStarts} toolEnds=${phase.toolEnds}, expected 20/20`);
+    if (phaseName === "interleaved-during-input") {
+      // Correctness only: no latency/commit thresholds. The probe already
+      // records failures for missing tokens/unbalanced pairs/applied-count
+      // mismatch/extra reads; here the launcher re-asserts the contract from
+      // the reported fields so a probe-side gap cannot pass silently.
+      if (!phase.ownLiveHasInterleaved) failures.push(`keyboard/interleaved-during-input: selected live row lacks interleaved token`);
+      if (!phase.siblingLiveHasInterleaved) failures.push(`keyboard/interleaved-during-input: sibling live row lacks interleaved token`);
+      if (!phase.tailHasOwnInterleaved) failures.push(`keyboard/interleaved-during-input: panel tail row lacks interleaved token`);
+      if (!(phase.interleavedOwnSent > 0 && phase.interleavedSiblingSent > 0 && phase.interleavedToolPairsSent > 0)) {
+        failures.push(`keyboard/interleaved-during-input: scheduler sent nothing (own=${phase.interleavedOwnSent} sibling=${phase.interleavedSiblingSent} toolPairs=${phase.interleavedToolPairsSent})`);
+      }
+      if (!(phase.toolStarts === phase.toolEnds && phase.toolStarts === phase.interleavedToolPairsSent)) {
+        failures.push(`keyboard/interleaved-during-input: tool pairs unbalanced (starts=${phase.toolStarts} ends=${phase.toolEnds} pairsSent=${phase.interleavedToolPairsSent})`);
+      }
+      if (phase.interleavedToolAppliedCount !== phase.interleavedToolPairsSent) {
+        failures.push(`keyboard/interleaved-during-input: applied tool messages ${phase.interleavedToolAppliedCount} != sent pairs ${phase.interleavedToolPairsSent}`);
+      }
+      if (phase.readsDelta !== 0) failures.push(`keyboard/interleaved-during-input: extra scoped reads=${phase.readsDelta}`);
+      // Evidence that interleaving actually occurred inside the measured
+      // window: at least some sends of each kind across the phase (20 keys)
+      // fell between keydown capture and the following frame. Per-key and
+      // keydown->visible splits are reported, not gated per key.
+      const between = phase.interleavedBetweenKeydownAndNextFrame ?? {};
+      if (!(between.own >= 1 && between.sibling >= 1 && between.toolPairs >= 1)) {
+        failures.push(`keyboard/interleaved-during-input: no evidenced sends inside measured window (own=${between.own} sibling=${between.sibling} toolPairs=${between.toolPairs})`);
+      }
+      for (const s of samples) {
+        if (!s.interleaved) failures.push(`keyboard/interleaved-during-input seq=${s.seq}: missing interleaved evidence`);
+      }
+    }
     result.keyboard[phaseName] = {
       issuedToVisible: percentileStats(samples.map((s) => s.issuedToVisibleMs)),
       keydownToVisible: phase.keydownToVisible ?? percentileStats([]),
@@ -328,6 +365,17 @@ app.whenReady().then(async () => {
       toolEnds: phase.toolEnds,
       panelMutationsDelta: phase.panelMutationsDelta,
       readsDelta: phase.readsDelta,
+      // Observational (interleaved phase; null elsewhere): actual store
+      // commit count and scheduler send/evidence counts. Never gated on
+      // magnitude beyond the >0 / inside-window evidence asserted above.
+      commitsDelta: phase.commitsDelta ?? null,
+      interleavedOwnSent: phase.interleavedOwnSent ?? null,
+      interleavedSiblingSent: phase.interleavedSiblingSent ?? null,
+      interleavedToolPairsSent: phase.interleavedToolPairsSent ?? null,
+      interleavedToolAppliedCount: phase.interleavedToolAppliedCount ?? null,
+      interleavedBetweenKeydownAndVisible: phase.interleavedBetweenKeydownAndVisible ?? null,
+      interleavedBetweenKeydownAndNextFrame: phase.interleavedBetweenKeydownAndNextFrame ?? null,
+      toolAttribution: phase.toolAttribution ?? null,
       cdpTaskDurationS: phase.cdp?.taskDurationS ?? null,
       rendererHeapDeltaBytes: phase.cdp?.jsHeapDeltaBytes ?? null,
       appMetricsByTypeAfter: phase.appMetricsAfter ?? null,
@@ -345,6 +393,9 @@ app.whenReady().then(async () => {
     keyboardAllPhasesPresent: expectedPhases.every((name) => (result.keyboardPhases ?? []).some((p) => p.phase === name)),
     keyboardTypedTextExact: expectedPhases.every((name) => { const p = (result.keyboardPhases ?? []).find((x) => x.phase === name); return !!p && p.finalDraft === p.chars; }),
     toolEventsApplied: (result.keyboardPhases ?? []).find((p) => p.phase === "tool-intensive")?.toolStarts === 20 && (result.keyboardPhases ?? []).find((p) => p.phase === "tool-intensive")?.toolEnds === 20,
+    interleavedBothLiveApplied: (() => { const p = (result.keyboardPhases ?? []).find((x) => x.phase === "interleaved-during-input"); return !!p && p.ownLiveHasInterleaved === true && p.siblingLiveHasInterleaved === true && p.tailHasOwnInterleaved === true; })(),
+    interleavedToolsBalancedApplied: (() => { const p = (result.keyboardPhases ?? []).find((x) => x.phase === "interleaved-during-input"); return !!p && p.toolStarts > 0 && p.toolStarts === p.toolEnds && p.toolStarts === p.interleavedToolPairsSent && p.interleavedToolAppliedCount === p.interleavedToolPairsSent; })(),
+    interleavedInsideMeasuredWindow: (() => { const p = (result.keyboardPhases ?? []).find((x) => x.phase === "interleaved-during-input"); const b = p?.interleavedBetweenKeydownAndNextFrame ?? {}; return !!p && b.own >= 1 && b.sibling >= 1 && b.toolPairs >= 1 && p.readsDelta === 0; })(),
   };
   result.ok = code === 0 && failures.length === 0;
   result.failures = failures;

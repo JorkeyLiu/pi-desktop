@@ -54,6 +54,7 @@ distinct characters per condition through real Chromium keys
 | `own-stream` | 3 deltas to the selected agent (`sel-live`, 60 total) |
 | `sibling-stream` | 3 deltas to the sibling agent (`sib-live`, 60 total) |
 | `tool-intensive` | one real `tool_start`/`tool_end` pair (`Read`, 20 pairs) |
+| `interleaved-during-input` | bounded per-key scheduler: one own delta + one sibling delta + one tool pair per actual frame during the measured window (see below) |
 
 Per key the JSON records three clocks, never conflated: main-process issue
 wall time (`issuedAtMs`, stamped just before `sendInputEvent`), page
@@ -71,6 +72,36 @@ present and ordered (`keydown ≤ visible < nextFrame`, issued→visible ≥ 0),
 final editor draft exactly equals the typed characters, own-stream text
 reached the selected live row, sibling-stream made zero panel mutations and
 zero scoped reads, and tool-intensive applied exactly 20 starts + 20 ends.
+
+### Interleaved-during-input phase
+
+Unlike the other background phases (applied before each key), this phase
+starts a bounded scheduler *after* the launcher is asked to dispatch the
+key: one `sel-live` delta, one `sib-live` delta, and one
+`tool_start`/`tool_end` pair per actual frame, timestamped on the page
+clock. The scheduler stops on cancellation (observed at the top of its
+loop), once the next frame after visible has landed, or at a hard cap
+(120 steps / 2000 ms per key) — there is no unbounded wait, and the
+existing 5000 ms per-key visible wait is unchanged. Per sample the JSON
+reports each send kind's total and how many fell between keydown and
+visible and between keydown and the next frame; the phase aggregates
+(`interleavedBetweenKeydownAndVisible`,
+`interleavedBetweenKeydownAndNextFrame`) are the evidence that
+interleaving occurred inside the measured window, and the launcher asserts
+at least one send of each kind inside keydown→nextFrame across the phase.
+
+Attribution limit: the deltas belong to the two preseeded agents
+(`sel-live`/`sib-live`), but `sendToolPair` envelopes carry no
+agent/session linkage, so the pairs are reported as interleaved
+main-transcript tool events beside the two active agents — never faked as
+attributed to either agent (`toolAttribution` in the JSON).
+
+Hard assertions for this phase are correctness only, with no timing or
+commit-count thresholds: exact final draft, both live rows (and the panel
+tail row) carry their interleaved tokens, sent tool pairs are balanced and
+every pair materialized in the store, zero extra scoped reads, and ordered
+samples. Actual `commitsDelta`, send counts, and all latencies are reported
+observationally.
 
 Process/CPU/memory, per phase in the JSON: existing CDP `Performance`
 metrics for the renderer (Task/Script/Layout/RecalcStyle durations;
