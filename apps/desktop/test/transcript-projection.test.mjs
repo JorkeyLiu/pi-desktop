@@ -219,3 +219,496 @@ test("a saturated minimap preview ignores later huge fragments but keeps user bo
   assert.equal(reads, 0);
   assert.deepEqual(markers.map(({ id }) => id), ["u", "first", "u2", "a2"]);
 });
+
+test("in-order tail appends do not reread historical message ids", () => {
+  let reads = 0;
+  const kinds = ["user", "assistant", "tool", "assistant", "assistant"];
+  let messages = Array.from({ length: 2_000 }, (_, index) => {
+    const kind = index % 5;
+    const role = kinds[kind];
+    const text =
+      kind === 3 ? "" :
+      kind === 0 ? `User prompt ${index}.` :
+      kind === 2 ? `Tool result ${index}.` :
+      `Synthetic historical content ${index}.`;
+    const row = message(`m-${index}`, role, text, {
+      ...(role === "assistant" && kind !== 3 ? { usage } : {}),
+      ...(role === "assistant" ? { thinking: `Reasoning ${index}.` } : {}),
+      ...(role === "tool" ? { toolName: "Read", toolCallId: `call-${index}` } : {}),
+    });
+    Object.defineProperty(row, "id", {
+      enumerable: true,
+      get() { reads++; return `m-${index}`; },
+    });
+    return row;
+  });
+  const before = getTranscriptProjection(messages);
+  const beforeTurnParts = before.entries.at(-1).parts.length;
+  reads = 0;
+  messages = upsertLiveSessionMessage(messages, message("live-1", "assistant", "Live answer", { thinking: "Live plan", status: "streaming" }));
+  const afterAnswer = getTranscriptProjection(messages);
+  messages = upsertLiveSessionMessage(messages, message("live-tool", "tool", "", { toolName: "Bash", toolCallId: "live-call", toolStatus: "running" }));
+  getTranscriptProjection(messages);
+  messages = upsertLiveSessionMessage(messages, message("live-user", "user", "Steering"));
+  const afterUser = getTranscriptProjection(messages);
+  assert.ok(reads < 50, `tail appends read ${reads} historical ids, expected only the seeded tail turn`);
+  // Every entry before the seeded last turn keeps its identity, and the
+  // previously published snapshot is not mutated by the append.
+  assert.ok(before.entries.slice(0, -1).every((entry, index) => afterAnswer.entries[index] === entry));
+  assert.equal(before.entries.at(-1).parts.length, beforeTurnParts);
+  assert.ok(afterUser.entries.slice(0, -2).every((entry, index) => afterAnswer.entries[index] === entry));
+  assertProjection(messages);
+});
+
+test("tail appends match full grouping across tricky transitions without mutating snapshots", () => {
+  let messages = [
+    message("u1", "user", "Work"),
+    message("a1", "assistant", "Narration", { thinking: "Plan" }),
+    message("t1", "tool", "result", { toolName: "Read", toolCallId: "c1" }),
+    message("a2", "assistant", "", { thinking: "More plan" }),
+  ];
+  assertProjection(messages);
+  const steps = [
+    // Content after trailing thinking: the thought splits off as preamble.
+    message("a3", "assistant", "Answer", { thinking: "Wrap up" }),
+    // Thinking-only append stays an activity item in the same turn.
+    message("a4", "assistant", "", { thinking: "Next thought" }),
+    // A tool right after thinking joins the activity group.
+    message("t2", "tool", "", { toolName: "Bash", toolCallId: "c2", toolStatus: "running" }),
+    // A user row breaks the turn.
+    message("u2", "user", "Steering"),
+    message("a5", "assistant", "After steering"),
+    // Hidden rows append without creating entries or breaking the turn.
+    message("sys", "system", "", { modelSystem: { version: 1, beforeMessageId: "a5", messageJson: "{}" } }),
+    message("a6", "assistant", ""),
+    message("a7", "assistant", "Still the same turn"),
+  ];
+  for (const step of steps) {
+    const before = getTranscriptProjection(messages);
+    const beforeJson = JSON.stringify(before.entries);
+    const beforeEntryCount = before.entries.length;
+    messages = upsertLiveSessionMessage(messages, step);
+    const after = assertProjection(messages);
+    assert.equal(JSON.stringify(before.entries), beforeJson, `snapshot mutated by appending ${step.id}`);
+    if (step.role === "user") {
+      assert.ok(before.entries.every((entry, index) => after.entries[index] === entry));
+      assert.equal(after.entries.length, beforeEntryCount + 1);
+    }
+  }
+});
+
+test("appending the row a compaction anchors to falls back to full grouping", () => {
+  let messages = [message("u1", "user", "Work"), message("a1", "assistant", "One")];
+  assertProjection(messages);
+  const compactions = [{ id: "c1", throughMessageId: "a2", generation: 1, summaryTokens: 10, summarized: true }];
+  messages = upsertLiveSessionMessage(messages, message("a2", "assistant", "Two"));
+  const afterAnchor = assertProjection(messages, compactions);
+  assert.equal(afterAnchor.entries.at(-1).kind, "compaction");
+  // The turn ends at the divider: the next assistant opens a fresh turn.
+  messages = upsertLiveSessionMessage(messages, message("a3", "assistant", "Three"));
+  const afterNext = assertProjection(messages, compactions);
+  assert.equal(afterNext.entries.at(-1).kind, "assistant-turn");
+  assert.equal(afterNext.entries.at(-1).id, "a3");
+});
+
+test("appending Task calls and delegate rows after delegate history matches full grouping", () => {
+  let messages = [
+    message("u1", "user", "Work"),
+    message("t1", "tool", "running", { toolName: "Task", toolCallId: "call-1", toolArgs: {}, toolStatus: "running" }),
+    message("child-1", "assistant", "Child report", { parentToolCallId: "call-1", agentName: "worker" }),
+  ];
+  assertProjection(messages);
+  messages = upsertLiveSessionMessage(messages, message("t2", "tool", "", { toolName: "Task", toolCallId: "call-2", toolArgs: {}, toolStatus: "running" }));
+  assertProjection(messages);
+  messages = upsertLiveSessionMessage(messages, message("child-2", "assistant", "Second report", { parentToolCallId: "call-2", agentName: "worker" }));
+  const projected = assertProjection(messages);
+  const turn = projected.entries.find((entry) => entry.kind === "assistant-turn");
+  const items = turn.parts.flatMap((part) => part.kind === "activity" ? part.items : []);
+  const delegateItems = items.filter((item) => item.kind === "tool" && item.delegate?.items.some((child) => child.message.id === "child-2"));
+  assert.equal(delegateItems.length, 1);
+});
+
+test("appending a tool whose call id already parents delegate rows matches full grouping", () => {
+  let messages = [
+    message("u1", "user", "Work"),
+    message("orphan", "assistant", "Orphan report", { parentToolCallId: "shared-call", agentName: "worker" }),
+  ];
+  assertProjection(messages);
+  messages = upsertLiveSessionMessage(messages, message("t1", "tool", "result", { toolName: "Read", toolCallId: "shared-call" }));
+  const projected = assertProjection(messages);
+  const turn = projected.entries.find((entry) => entry.kind === "assistant-turn");
+  const items = turn.parts.flatMap((part) => part.kind === "activity" ? part.items : []);
+  assert.ok(items.some((item) => item.kind === "tool" && item.delegate?.items.some((child) => child.message.id === "orphan")));
+});
+
+test("skipped generations and deferred reads stay correct across tail appends", () => {
+  const base = [message("u1", "user", "Work"), message("a1", "assistant", "One")];
+  assertProjection(base);
+  const intermediate = upsertLiveSessionMessage(base, message("a2", "assistant", "Two"));
+  const final = upsertLiveSessionMessage(intermediate, message("a3", "assistant", "Three"));
+  // Project the newest generation first, skipping the intermediate render.
+  const projectedFinal = assertProjection(final);
+  const projectedIntermediate = assertProjection(intermediate);
+  assert.equal(getTranscriptProjection(final), projectedFinal);
+  assert.equal(getTranscriptProjection(intermediate), projectedIntermediate);
+  assertProjection(base);
+});
+
+const coordMark = (id, throughCoord, extra = {}) => ({
+  id, throughMessageId: "gone", generation: 1, summaryTokens: 1, summarized: true, throughCoord, ...extra,
+});
+const coordMessage = (id, role, content, coord, extra = {}) =>
+  message(id, role, content, { canonicalCoord: coord, ...extra });
+
+test("throughCoord marks behind tail appends keep placement without rereading history", () => {
+  let reads = 0;
+  const kinds = ["user", "assistant", "tool", "assistant", "assistant"];
+  let messages = Array.from({ length: 2_000 }, (_, index) => {
+    const kind = index % 5;
+    const role = kinds[kind];
+    const row = coordMessage(`m-${index}`, role, kind === 3 ? "" : `Content ${index}.`, index + 1, {
+      ...(role === "assistant" && kind !== 3 ? { usage } : {}),
+      ...(role === "assistant" ? { thinking: `Reasoning ${index}.` } : {}),
+      ...(role === "tool" ? { toolName: "Read", toolCallId: `call-${index}` } : {}),
+    });
+    Object.defineProperty(row, "id", {
+      enumerable: true,
+      get() { reads++; return `m-${index}`; },
+    });
+    return row;
+  });
+  // Eight leading marks (precede every defined coord) and one within-history mark
+  // anchored by coord on a fragment inside a turn, plus an ordinary anchored mark.
+  const compactions = [
+    ...Array.from({ length: 8 }, (_, index) => coordMark(`cp-lead-${index}`, 0)),
+    coordMark("cp-within", 502),
+    { id: "cp-ordinary", throughMessageId: "m-9", generation: 1, summaryTokens: 1, summarized: true },
+  ];
+  const before = getTranscriptProjection(messages, compactions);
+  assert.deepEqual(
+    before.entries.slice(0, 8).map((entry) => entry.kind),
+    Array(8).fill("compaction"),
+  );
+  const beforeJson = JSON.stringify(before.entries);
+  const compactionEntries = before.entries.filter((entry) => entry.kind === "compaction");
+  reads = 0;
+  messages = upsertLiveSessionMessage(messages, coordMessage("live-1", "assistant", "Live answer", 2_001, { thinking: "Live plan", status: "streaming" }));
+  const afterAnswer = getTranscriptProjection(messages, compactions);
+  messages = upsertLiveSessionMessage(messages, coordMessage("live-tool", "tool", "", 2_002, { toolName: "Bash", toolCallId: "live-call", toolStatus: "running" }));
+  getTranscriptProjection(messages, compactions);
+  messages = upsertLiveSessionMessage(messages, coordMessage("live-user", "user", "Steering", 2_003));
+  const afterUser = getTranscriptProjection(messages, compactions);
+  assert.ok(reads < 80, `coord-mark tail appends read ${reads} historical ids`);
+  assert.equal(JSON.stringify(before.entries), beforeJson, "published snapshot mutated");
+  // Divider identity and position are untouched by the appends.
+  assert.ok(afterUser.entries.filter((entry) => entry.kind === "compaction").every((entry, index) => entry === compactionEntries[index]));
+  assert.ok(before.entries.slice(0, -1).every((entry, index) => afterAnswer.entries[index] === entry));
+  assert.equal(afterUser.entries.length, before.entries.length + 1);
+  assert.ok(before.entries.slice(0, -1).every((entry, index) => afterUser.entries[index] === entry));
+  assert.equal(afterUser.entries.at(-1).message.id, "live-user");
+  assertProjection(messages, compactions);
+});
+
+test("throughCoord marks at or beyond the append boundary fall back to full grouping", () => {
+  const cases = [
+    {
+      name: "mark exactly at the appended row coord",
+      history: [coordMessage("u", "user", "Work", 1), coordMessage("a1", "assistant", "One", 2)],
+      compactions: [coordMark("cp", 5)],
+      appended: coordMessage("a2", "assistant", "Two", 5),
+    },
+    {
+      name: "mark beyond every appended coord",
+      history: [coordMessage("u", "user", "Work", 1), coordMessage("a1", "assistant", "One", 2)],
+      compactions: [coordMark("cp", 99)],
+      appended: coordMessage("a2", "assistant", "Two", 3),
+    },
+    {
+      name: "unordered historical coords, appended row becomes the predecessor",
+      history: [
+        coordMessage("u", "user", "Work", 1),
+        coordMessage("a1", "assistant", "One", 10),
+        coordMessage("a2", "assistant", "Two", 3),
+        coordMessage("u2", "user", "Next", 12),
+      ],
+      compactions: [coordMark("cp", 5)],
+      appended: coordMessage("a3", "assistant", "Three", 4),
+    },
+    {
+      name: "no defined historical coords, appended row defines the first",
+      history: [message("u", "user", "Work"), message("a1", "assistant", "One")],
+      compactions: [coordMark("cp", 5)],
+      appended: coordMessage("a2", "assistant", "Two", 3),
+    },
+    {
+      name: "mark with no defined coords anywhere stays legacy-anchored and dropped",
+      history: [message("u", "user", "Work"), message("a1", "assistant", "One")],
+      compactions: [coordMark("cp", 5)],
+      appended: message("a2", "assistant", "Two"),
+    },
+  ];
+  for (const { name, history, compactions, appended } of cases) {
+    let messages = history;
+    getTranscriptProjection(messages, compactions);
+    const before = getTranscriptProjection(messages, compactions);
+    const beforeJson = JSON.stringify(before.entries);
+    messages = upsertLiveSessionMessage(messages, appended);
+    assertProjection(messages, compactions);
+    assert.equal(JSON.stringify(before.entries), beforeJson, `${name}: snapshot mutated`);
+  }
+});
+
+test("throughCoord mark at the last visible row keeps the trailing divider placement on append", () => {
+  const compactions = [coordMark("cp-tail", 2)];
+  let messages = [coordMessage("u", "user", "Work", 1), coordMessage("a1", "assistant", "One", 2)];
+  const before = assertProjection(messages, compactions);
+  assert.equal(before.entries.at(-1).kind, "compaction");
+  messages = upsertLiveSessionMessage(messages, coordMessage("a2", "assistant", "Two", 3));
+  const after = assertProjection(messages, compactions);
+  assert.equal(after.entries.at(-1).kind, "assistant-turn");
+  assert.equal(after.entries.at(-1).id, "a2");
+  assert.equal(after.entries.at(-2).kind, "compaction");
+});
+
+test("appending an orphan delegate row changes no visible grouping until its call arrives", () => {
+  let reads = 0;
+  const child = coordMessage("child-1", "assistant", "Child report", 3, {
+    parentToolCallId: "never-announced", agentName: "worker",
+  });
+  Object.defineProperty(child, "id", { enumerable: true, get() { reads++; return "child-1"; } });
+  let messages = [coordMessage("u", "user", "Work", 1), coordMessage("a1", "assistant", "One", 2)];
+  const before = getTranscriptProjection(messages);
+  reads = 0;
+  messages = upsertLiveSessionMessage(messages, child);
+  const afterChild = getTranscriptProjection(messages);
+  assert.equal(afterChild, before, "orphan delegate row must not change the projection");
+  assertProjection(messages);
+  // When the call itself arrives, the earlier child row joins its card.
+  messages = upsertLiveSessionMessage(messages, coordMessage("t1", "tool", "", 4, {
+    toolName: "Task", toolCallId: "never-announced", toolArgs: {}, toolStatus: "running",
+  }));
+  const projected = assertProjection(messages);
+  const turn = projected.entries.find((entry) => entry.kind === "assistant-turn");
+  const items = turn.parts.flatMap((part) => part.kind === "activity" ? part.items : []);
+  assert.ok(items.some((item) => item.kind === "tool" && item.delegate?.items.some((row) => row.message.id === "child-1")));
+});
+
+test("appending delegate rows of announced calls falls back to full grouping", () => {
+  const cases = [
+    {
+      name: "second child of a running Task",
+      history: [
+        message("u", "user", "Work"),
+        message("t1", "tool", "", { toolName: "Task", toolCallId: "call-1", toolArgs: {}, toolStatus: "running" }),
+        message("child-1", "assistant", "First", { parentToolCallId: "call-1", agentName: "worker" }),
+      ],
+      appended: message("child-2", "assistant", "Second", { parentToolCallId: "call-1", agentName: "worker" }),
+    },
+    {
+      name: "first child of a historical plain tool call",
+      history: [
+        message("u", "user", "Work"),
+        message("r1", "tool", "result", { toolName: "Read", toolCallId: "call-r" }),
+      ],
+      appended: message("child-1", "assistant", "Report", { parentToolCallId: "call-r", agentName: "worker" }),
+    },
+    {
+      name: "child and its plain call appended in one batch",
+      history: [message("u", "user", "Work"), message("a1", "assistant", "One")],
+      appended: [
+        message("child-1", "assistant", "Report", { parentToolCallId: "call-x", agentName: "worker" }),
+        message("t1", "tool", "result", { toolName: "Read", toolCallId: "call-x" }),
+      ],
+    },
+  ];
+  for (const { name, history, appended } of cases) {
+    getTranscriptProjection(history);
+    const rows = Array.isArray(appended) ? [...history, ...appended] : upsertLiveSessionMessage(history, appended);
+    const projected = assertProjection(rows);
+    const turn = projected.entries.find((entry) => entry.kind === "assistant-turn");
+    const items = turn.parts.flatMap((part) => part.kind === "activity" ? part.items : []);
+    assert.ok(
+      items.some((item) => item.kind === "tool" && item.delegate?.items.some((child) => child.message.content === "Report" || child.message.id === "child-2")),
+      `${name}: delegate rows did not attach`,
+    );
+  }
+});
+
+test("appending delegate rows of a stable announced call stays incremental and bounded", () => {
+  let reads = 0;
+  const kinds = ["user", "assistant", "tool", "assistant", "assistant"];
+  let messages = Array.from({ length: 2_000 }, (_, index) => {
+    const kind = index % 5;
+    const role = kinds[kind];
+    const row = message(`m-${index}`, role, kind === 3 ? "" : `Content ${index}.`, {
+      ...(role === "assistant" && kind !== 3 ? { usage } : {}),
+      ...(role === "assistant" ? { thinking: `Reasoning ${index}.` } : {}),
+      ...(role === "tool" ? { toolName: "Read", toolCallId: `call-${index}` } : {}),
+    });
+    Object.defineProperty(row, "id", { enumerable: true, get() { reads++; return `m-${index}`; } });
+    Object.defineProperty(row, "content", { enumerable: true, get() { reads++; return `Content ${index}.`; } });
+    return row;
+  });
+  // Stable announced Task call at the tail with one historical child.
+  const task = message("task-call", "tool", "", { toolName: "Task", toolCallId: "task-1", toolArgs: {}, toolStatus: "running" });
+  const firstChild = message("child-1", "assistant", "First report", { parentToolCallId: "task-1", agentName: "worker" });
+  messages.push(task, firstChild);
+  const before = getTranscriptProjection(messages);
+  const beforeEntries = before.entries;
+  const beforeJson = JSON.stringify(before.entries);
+  reads = 0;
+  // Append second delegate assistant row (thinking+answer in one message).
+  messages = upsertLiveSessionMessage(messages, message("child-2", "assistant", "Second report", { parentToolCallId: "task-1", agentName: "worker", thinking: "Child plan" }));
+  const after = getTranscriptProjection(messages);
+  assert.ok(reads < 80, `delegate append read ${reads} historical fields`);
+  assert.equal(JSON.stringify(before.entries), beforeJson, "published snapshot mutated by delegate append");
+  // Untouched prefix entries keep identity; only the task's turn may change.
+  const taskEntryIndex = beforeEntries.findIndex((e) => e.kind === "assistant-turn" && e.parts.some((p) => p.kind === "activity" && p.items.some((i) => i.kind === "tool" && i.message.id === "task-call")));
+  assert.ok(taskEntryIndex >= 0);
+  assert.ok(beforeEntries.slice(0, taskEntryIndex).every((entry, i) => after.entries[i] === entry), "untouched prefix identity lost");
+  assert.equal(after.entries.length, beforeEntries.length, "delegate append must not add entries");
+  const turn = after.entries[taskEntryIndex];
+  assert.equal(turn.kind, "assistant-turn");
+  const toolItem = turn.parts.flatMap((p) => p.kind === "activity" ? p.items : []).find((i) => i.kind === "tool" && i.message.id === "task-call");
+  assert.deepEqual(toolItem.delegate.items.map((i) => [i.kind, i.message.id]), [
+    ["answer", "child-1"], ["thinking", "child-2"], ["answer", "child-2"],
+  ]);
+  assertProjection(messages);
+  // Subsequent delegate user (steering) and tool rows also stay incremental.
+  reads = 0;
+  messages = upsertLiveSessionMessage(messages, message("child-user", "user", "Steer", { parentToolCallId: "task-1", agentName: "worker" }));
+  const afterUser = getTranscriptProjection(messages);
+  assert.ok(reads < 80, `delegate user append read ${reads}`);
+  messages = upsertLiveSessionMessage(messages, message("child-tool", "tool", "", { parentToolCallId: "task-1", toolName: "Read", toolCallId: "child-tool-call", agentName: "worker" }));
+  const afterTool = getTranscriptProjection(messages);
+  assert.ok(reads < 160, `delegate tool append read ${reads} (cumulative)`);
+  assertProjection(messages);
+  const items2 = afterTool.entries[taskEntryIndex].parts.flatMap((p) => p.kind === "activity" ? p.items : []).find((i) => i.kind === "tool" && i.message.id === "task-call").delegate.items;
+  assert.deepEqual(items2.map((i) => i.kind), ["answer", "thinking", "answer", "steering-user", "tool"]);
+});
+
+test("appending delegate rows across compaction, resume and rejection edges matches full grouping", () => {
+  // compaction anchored before the task: appends after it stay incremental-safe or fall back correctly
+  let messages = [
+    message("u1", "user", "Work"),
+    message("a1", "assistant", "One"),
+    message("t1", "tool", "", { toolName: "Task", toolCallId: "call-1", toolArgs: {}, toolStatus: "running", toolResult: { details: { delegationId: "dlg-1" } } }),
+    message("child-1", "assistant", "First", { parentToolCallId: "call-1", agentName: "worker" }),
+  ];
+  const compactions = [{ id: "cp1", throughMessageId: "a1", generation: 1, summaryTokens: 1, summarized: true }];
+  assertProjection(messages, compactions);
+  messages = upsertLiveSessionMessage(messages, message("child-2", "assistant", "Second", { parentToolCallId: "call-1", agentName: "worker" }));
+  assertProjection(messages, compactions);
+  // latest resume call: rows land on the latest card
+  messages = upsertLiveSessionMessage(messages, message("t2", "tool", "", { toolName: "Task", toolCallId: "call-2", toolArgs: { resume: "dlg-1" }, toolStatus: "running", toolResult: { details: { delegationId: "dlg-2" } } }));
+  assertProjection(messages, compactions);
+  messages = upsertLiveSessionMessage(messages, message("child-3", "assistant", "Resumed", { parentToolCallId: "call-2", agentName: "worker" }));
+  assertProjection(messages, compactions);
+  messages = upsertLiveSessionMessage(messages, message("child-4", "assistant", "Resumed via old call id", { parentToolCallId: "call-1", agentName: "worker" }));
+  const projected = assertProjection(messages, compactions);
+  const toolItems = projected.entries.flatMap((e) => e.kind === "assistant-turn" ? e.parts.flatMap((p) => p.kind === "activity" ? p.items : []) : []).filter((i) => i.kind === "tool");
+  const latest = toolItems.find((i) => i.message.id === "t2");
+  assert.ok(latest?.delegate?.items.some((i) => i.message.id === "child-4"), "old-call child must route to latest card");
+  // rejected resume attempt (error status, no handle, no children yet) must NOT steal chain:
+  // appending its first child must re-evaluate acceptance (first-evidence change) and match full.
+  messages = upsertLiveSessionMessage(messages, message("t-rej", "tool", "", { toolName: "Task", toolCallId: "call-rej", toolArgs: { resume: "dlg-2" }, toolStatus: "error" }));
+  assertProjection(messages, compactions);
+  messages = upsertLiveSessionMessage(messages, message("child-rej", "assistant", "Now accepted", { parentToolCallId: "call-rej", agentName: "worker" }));
+  assertProjection(messages, compactions);
+  // unassociated orphan then its call: fallback must attach correctly
+  messages = upsertLiveSessionMessage(messages, message("orphan", "assistant", "Orphan", { parentToolCallId: "call-late", agentName: "worker" }));
+  assertProjection(messages, compactions);
+  messages = upsertLiveSessionMessage(messages, message("t-late", "tool", "", { toolName: "Task", toolCallId: "call-late", toolArgs: {}, toolStatus: "running" }));
+  assertProjection(messages, compactions);
+  // duplicate append (same id again) must match full
+  messages = [...messages, { ...messages[messages.length - 1], content: "Duplicate tail" }];
+  assertProjection(messages, compactions);
+});
+
+test("scenario B: running resume Task settled to error by completeLiveToolMessage falls back, then prior-call child stays on prior card", async () => {
+  const { completeLiveToolMessage } = await import("../src/lib/session-transcript.ts");
+  const args = { resume: "dlg-1" };
+  let messages = [
+    message("u1", "user", "Work"),
+    message("t1", "tool", "", { toolName: "Task", toolCallId: "call-1", toolArgs: {}, toolStatus: "success", toolResult: { details: { delegationId: "dlg-1" } } }),
+    message("c1", "assistant", "First", { parentToolCallId: "call-1", agentName: "worker" }),
+    message("call-2", "tool", "", { toolName: "Task", toolCallId: "call-2", toolArgs: args, toolStatus: "running" }),
+  ];
+  assertProjection(messages);
+  // Real completion path: same physical row routed by toolCallId; toolResult
+  // stays undefined and toolArgs keeps its reference, only toolStatus flips
+  // running -> error, which rejects the resume edge in the authoritative chain.
+  messages = completeLiveToolMessage(messages, message("call-2", "tool", "", {
+    toolName: "Task", toolCallId: "call-2", toolArgs: args, toolStatus: "error", toolResult: undefined,
+  }));
+  const settled = assertProjection(messages);
+  const settledItems = settled.entries.flatMap((e) => e.kind === "assistant-turn" ? e.parts.flatMap((part) => part.kind === "activity" ? part.items : []) : []);
+  const priorCard = settledItems.find((i) => i.kind === "tool" && i.message.id === "t1");
+  const failedCard = settledItems.find((i) => i.kind === "tool" && i.message.id === "call-2");
+  assert.deepEqual(priorCard?.delegate?.items.map((i) => i.message.id), ["c1"]);
+  assert.equal(failedCard?.delegate, undefined);
+  // A later child naming the prior call must stay on the prior card, not the failed resume.
+  messages = upsertLiveSessionMessage(messages, message("c2", "assistant", "Via prior", { parentToolCallId: "call-1", agentName: "worker" }));
+  const projected = assertProjection(messages);
+  const items = projected.entries.flatMap((e) => e.kind === "assistant-turn" ? e.parts.flatMap((part) => part.kind === "activity" ? part.items : []) : []);
+  assert.deepEqual(items.find((i) => i.kind === "tool" && i.message.id === "t1")?.delegate?.items.map((i) => i.message.id), ["c1", "c2"]);
+  assert.equal(items.find((i) => i.kind === "tool" && i.message.id === "call-2")?.delegate, undefined);
+});
+
+test("mixed batch and tool-end replacement after delegate appends match full grouping", async () => {
+  const { completeLiveToolMessage } = await import("../src/lib/session-transcript.ts");
+  let messages = [
+    message("u1", "user", "Work"),
+    message("t1", "tool", "", { toolName: "Task", toolCallId: "call-1", toolArgs: {}, toolStatus: "running" }),
+    message("child-1", "assistant", "First", { parentToolCallId: "call-1", agentName: "worker" }),
+  ];
+  assertProjection(messages);
+  // batch append: Task + its child + plain tool + parent answer in one new array
+  const batch = [
+    ...messages,
+    message("t2", "tool", "", { toolName: "Task", toolCallId: "call-2", toolArgs: {}, toolStatus: "running" }),
+    message("child-2", "assistant", "Second task child", { parentToolCallId: "call-2", agentName: "worker" }),
+    message("child-1b", "assistant", "More on first", { parentToolCallId: "call-1", agentName: "worker" }),
+    message("parent-1", "assistant", "Parent narration"),
+    message("plain", "tool", "done", { toolName: "Read", toolCallId: "read-1" }),
+  ];
+  assertProjection(batch);
+  // tool-end: settle the running Task in place (replacement path)
+  messages = completeLiveToolMessage(batch, { ...batch[1], toolStatus: "success", content: "done", toolResult: { details: { delegationId: "dlg-x" } } });
+  assertProjection(messages);
+  // then append another child of the settled call
+  messages = upsertLiveSessionMessage(messages, message("child-3", "assistant", "After settle", { parentToolCallId: "call-1", agentName: "worker" }));
+  assertProjection(messages);
+});
+
+test("delegate appends interleaved with replacement and out-of-order delivery match full grouping", () => {
+  let messages = [
+    message("u1", "user", "Work"),
+    message("t1", "tool", "", { toolName: "Task", toolCallId: "call-1", toolArgs: {}, toolStatus: "running" }),
+    message("child-1", "assistant", "First", { parentToolCallId: "call-1", agentName: "worker" }),
+    message("child-2", "assistant", "Second", { parentToolCallId: "call-1", agentName: "worker" }),
+  ];
+  assertProjection(messages);
+  // live append of a third child (incremental path)
+  messages = upsertLiveSessionMessage(messages, message("child-3", "assistant", "Third", { parentToolCallId: "call-1", agentName: "worker" }));
+  assertProjection(messages);
+  // in-place replacement of an early delegate row (replacement path over incrementally built state)
+  messages = upsertLiveSessionMessage(messages, { ...messages[2], content: "First updated", thinking: "Revised" });
+  assertProjection(messages);
+  // then another live append must still route correctly over replaced state
+  messages = upsertLiveSessionMessage(messages, message("child-4", "tool", "", { parentToolCallId: "call-1", toolName: "Read", toolCallId: "ct-4", agentName: "worker" }));
+  assertProjection(messages);
+  // out-of-order: a coord-stamped row inserted before the tail via a fresh array
+  const late = message("child-0", "assistant", "Late arrival", { parentToolCallId: "call-1", agentName: "worker", canonicalCoord: 1 });
+  const reordered = [messages[0], late, ...messages.slice(1)];
+  assertProjection(reordered);
+  // batch of two delegate rows appended at once
+  const batched = [...messages,
+    message("child-5", "assistant", "Batch A", { parentToolCallId: "call-1", agentName: "worker" }),
+    message("child-6", "user", "Batch steer", { parentToolCallId: "call-1", agentName: "worker" }),
+  ];
+  assertProjection(batched);
+  // duplicate-id append must match full grouping (non-unique source falls back)
+  const dup = [...batched, { ...batched[3], content: "Duplicate child" }];
+  assertProjection(dup);
+});

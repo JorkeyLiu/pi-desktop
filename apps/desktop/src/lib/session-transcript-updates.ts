@@ -195,6 +195,65 @@ export function relevantRowsIncremental(
   return result;
 }
 
+/**
+ * Register one row inserted at a known position without rereading the
+ * surrounding rows: the owner and every block before the insertion point keep
+ * their identity, blocks from the insertion point onward are rebuilt from the
+ * new array, and positions at or after the insertion point shift by one.
+ * Anything the known-edit shape cannot prove (duplicate ids, a second copy of
+ * the inserted id, a length that is not exactly one more) falls back to a
+ * rewrite registration, which keeps the owner and rebuilds the index.
+ */
+export function registerSessionMessageInsert(
+  previous: UiMessage[],
+  next: UiMessage[],
+  index: number,
+): UiMessage[] {
+  const { snapshot, toolPositions } = getTrackedMessages(previous);
+  const inserted = next[index];
+  if (
+    !snapshot.unique || next.length !== previous.length + 1 ||
+    !inserted || snapshot.positions.has(inserted.id) ||
+    next.some((message, position) => position !== index && message.id === inserted.id)
+  ) return registerSessionMessageRewrite(previous, next);
+
+  const positions = new Map<string, number>();
+  for (const [id, position] of snapshot.positions) {
+    positions.set(id, position >= index ? position + 1 : position);
+  }
+  positions.set(inserted.id, index);
+
+  const nextToolPositions = new Map<string, readonly number[]>();
+  for (const [toolCallId, indices] of toolPositions) {
+    const shifted = indices.map((position) => (position >= index ? position + 1 : position));
+    let merged = shifted;
+    if (toolCallId === inserted.toolCallId) {
+      merged = [...shifted, index].sort((a, b) => a - b);
+    }
+    nextToolPositions.set(toolCallId, Object.freeze(merged));
+  }
+  if (inserted.toolCallId !== undefined && !nextToolPositions.has(inserted.toolCallId)) {
+    nextToolPositions.set(inserted.toolCallId, Object.freeze([index]));
+  }
+
+  const firstBlock = Math.floor(index / SESSION_MESSAGE_BLOCK_SIZE);
+  const blocks = snapshot.blocks.slice(0, firstBlock);
+  for (let start = firstBlock * SESSION_MESSAGE_BLOCK_SIZE; start < next.length; start += SESSION_MESSAGE_BLOCK_SIZE) {
+    blocks.push(Object.freeze(next.slice(start, start + SESSION_MESSAGE_BLOCK_SIZE)));
+  }
+  snapshots.set(next, {
+    snapshot: Object.freeze({
+      owner: snapshot.owner,
+      generation: snapshot.generation + 1,
+      positions,
+      unique: true,
+      blocks: Object.freeze(blocks),
+    }),
+    toolPositions: nextToolPositions,
+  });
+  return next;
+}
+
 /** Register a single append without rereading historical message identities. */
 export function registerSessionMessageAppend(previous: UiMessage[], next: UiMessage[]): UiMessage[] {
   const { snapshot, toolPositions } = getTrackedMessages(previous);

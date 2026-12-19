@@ -11,8 +11,11 @@ import {
 } from "@pi-desktop/shared";
 import {
   getSessionMessageSnapshot,
+  getSessionToolMessagePositions,
   registerSessionMessageAppend,
+  registerSessionMessageInsert,
   registerSessionMessageReplacement,
+  registerSessionMessageReplacements,
   registerSessionMessageRewrite,
 } from "./session-transcript-updates";
 
@@ -310,6 +313,52 @@ export function applyPreparingTool(
     existing,
   );
   return registerSessionMessageReplacement(normalized, next, index);
+}
+
+/**
+ * Settle every live row for one call in place, or insert the completion where
+ * its announcement coordinate belongs when no row stands for it yet.
+ *
+ * The foreground `tool_end` projection and the background cache projection
+ * differ in exactly one respect: the foreground settles *every* physical row
+ * whose `toolCallId` names the call — duplicates and non-tool rows included,
+ * each merged with its own fields — while the background path settles only the
+ * first running match through `upsertLiveSessionMessage`. Both publish through
+ * the registered update paths, so the settled array keeps the tracked owner
+ * and its blocks instead of starting a new snapshot. A completion whose id is
+ * already present under a different call id appends as a duplicate row, like
+ * the positional splice it replaces.
+ */
+export function completeLiveToolMessage(
+  messages: UiMessage[],
+  completed: UiMessage,
+): UiMessage[] {
+  const indices = getSessionToolMessagePositions(messages, completed.toolCallId ?? "");
+  if (indices.length > 0) {
+    const next = messages.slice();
+    for (const index of indices) {
+      const message = messages[index];
+      next[index] = preserveAnnounceOrder(
+        {
+          ...message,
+          ...completed,
+          toolName: message.toolName ?? completed.toolName,
+          toolArgs: message.toolArgs ?? completed.toolArgs,
+          createdAt: message.createdAt || completed.createdAt,
+        },
+        message,
+      );
+    }
+    return registerSessionMessageReplacements(messages, next, indices);
+  }
+  // A completion with no live row takes its coordinate slot, not the tail:
+  // its tool_start coordinate predates any steering boundary that arrived
+  // while it was withheld.
+  const inserted = insertMessageByAnnouncementOrder(messages, completed);
+  if (inserted[inserted.length - 1] === completed) {
+    return registerSessionMessageAppend(messages, inserted);
+  }
+  return registerSessionMessageInsert(messages, inserted, inserted.indexOf(completed));
 }
 
 /**

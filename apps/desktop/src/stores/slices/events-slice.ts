@@ -4,6 +4,7 @@ import {
   applyPreparingTool,
   beginLiveToolExecution,
   clearLivePreparedTools,
+  completeLiveToolMessage,
   dedupeSessionMessages,
   projectMessageEnd,
   projectMessageRevisionUpdated,
@@ -25,9 +26,7 @@ import type {
 } from "@pi-desktop/shared";
 import {
   applyMessageUpdate,
-  insertMessageByAnnouncementOrder,
   mergeAgentEventEnvelopes,
-  preserveAnnounceOrder,
   preparingToolMessage,
   toolPreparationScope,
 } from "@pi-desktop/shared";
@@ -751,9 +750,6 @@ export function createEventsSlice({
             const toolStart = runtime.getToolStart(event.toolCallId);
             runtime.removeToolStart(event.toolCallId);
             const completedAt = new Date(envelope.ts).toISOString();
-            const existing = state.messages.some(
-              (message) => message.toolCallId === event.toolCallId,
-            );
             const completed = {
               id: event.toolCallId,
               role: "tool" as const,
@@ -783,27 +779,7 @@ export function createEventsSlice({
                 ? { announceOrder: envelope.announceOrder }
                 : {}),
             } satisfies UiMessage;
-            return {
-              messages: existing
-                ? state.messages.map((message) =>
-                    message.toolCallId === event.toolCallId
-                      ? preserveAnnounceOrder(
-                          {
-                            ...message,
-                            ...completed,
-                            toolName: message.toolName ?? completed.toolName,
-                            toolArgs: message.toolArgs ?? completed.toolArgs,
-                            createdAt: message.createdAt || completed.createdAt,
-                          },
-                          message,
-                        )
-                      : message,
-                  )
-                // A completion with no live row takes its coordinate slot,
-                // not the tail: its tool_start coordinate predates any
-                // steering boundary that arrived while it was withheld.
-                : insertMessageByAnnouncementOrder(state.messages, completed),
-            };
+            return { messages: completeLiveToolMessage(state.messages, completed) };
           });
           break;
         case "tool_permission_request":

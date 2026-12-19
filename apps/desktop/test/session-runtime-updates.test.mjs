@@ -5,7 +5,8 @@ import test from "node:test";
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const { createSessionRuntime } = await import("../src/stores/runtime/session-runtime.ts");
 const { createEventsSlice } = await import("../src/stores/slices/events-slice.ts");
-const { getSessionMessageSnapshot } = await import("../src/lib/session-transcript-updates.ts");
+const { getSessionMessageSnapshot, getSessionToolMessagePositions } =
+  await import("../src/lib/session-transcript-updates.ts");
 const { getTranscriptProjection } = await import("../src/lib/transcript-projection.ts");
 
 const message = (id, overrides = {}) => ({
@@ -25,6 +26,8 @@ function harness(messages, background = []) {
     retainedTranscripts: { active: messages, background },
     runningSessions: { active: true, background: true },
     sessionHistory: {},
+    pendingPermissions: {},
+    pendingAsks: {},
   };
   const access = {
     get: () => state,
@@ -338,4 +341,178 @@ test("background tool partials stay cache-only and update the first running matc
   assert.equal(updated.at(-3), background.at(-3));
   assert.equal(h.get().retainedTranscripts, retained);
   assert.equal(h.writes(), 0);
+}));
+
+const toolEnd = (sessionId, toolCallId) => ({
+  sessionId, ts: 5,
+  event: { type: "tool_end", toolCallId, result: "done", isError: false },
+});
+const toolStart = (sessionId, toolCallId, toolName = "Bash") => ({
+  sessionId, ts: 1,
+  event: { type: "tool_start", toolCallId, toolName, args: { command: "ls" } },
+});
+
+test("warm foreground tool completion keeps the tracked owner without rereading historical ids", () => withFrames(() => {
+  let historicalReads = 0;
+  const rows = Array.from({ length: 10_000 }, (_, index) => ({
+    ...message(`old-${index}`),
+    get id() { historicalReads++; return `old-${index}`; },
+  }));
+  rows.push(message("live-call", {
+    role: "tool", toolCallId: "live-call", toolName: "Bash",
+    toolArgs: { command: "ls" }, toolStatus: "running", status: "streaming", content: "",
+  }));
+  const h = harness(rows);
+  const source = getSessionMessageSnapshot(rows);
+  const before = getTranscriptProjection(rows);
+  historicalReads = 0;
+  h.get().handleAgentEvent(toolStart("active", "live-call"));
+  // tool_start records by id onto all calls already warm; only tool_end may
+  // read the live row. Reset again so this assertion covers tool_end alone.
+  historicalReads = 0;
+  h.get().handleAgentEvent(toolEnd("active", "live-call"));
+  assert.equal(historicalReads, 0, `tool completion reread ${historicalReads} historical ids`);
+  const completed = h.get().messages.at(-1);
+  assert.equal(completed.toolStatus, "success");
+  assert.equal(completed.status, "complete");
+  assert.equal(completed.content, "done");
+  assert.equal(completed.toolName, "Bash");
+  assert.deepEqual(completed.toolArgs, { command: "ls" });
+  const after = getSessionMessageSnapshot(h.get().messages);
+  assert.equal(after.owner, source.owner, "the completed array keeps the tracked owner");
+  assert.equal(after.positions, source.positions);
+  assert.deepEqual(getSessionToolMessagePositions(h.get().messages, "live-call"), [10_000]);
+  const nonTailBlocksKept = after.blocks.slice(0, -1).every((block, index) => block === source.blocks[index]);
+  assert.ok(nonTailBlocksKept, "untouched blocks are reused");
+  const projected = getTranscriptProjection(h.get().messages);
+  assert.equal(projected.entries.length, before.entries.length);
+  const reused = projected.entries.filter((entry, index) => entry === before.entries[index]).length;
+  assert.equal(
+    reused, before.entries.length - 1,
+    "only the entry holding the completed call is rebuilt; every other entry keeps its identity",
+  );
+  assert.equal(projected.visible.at(-1), completed);
+  assert.equal(rows.at(-1).toolStatus, "running", "the published source array is not mutated");
+}));
+
+test("foreground tool completion preserves every matching physical row, its coordinate and merged fields", () => withFrames(() => {
+  const rows = [
+    message("duplicate", {
+      role: "tool", toolCallId: "call", toolName: "Bash",
+      toolArgs: { command: "first" }, toolStatus: "running", status: "streaming",
+      content: "", announceOrder: 3,
+    }),
+    message("other", { role: "tool", toolCallId: "different", toolStatus: "running", content: "" }),
+    message("duplicate", {
+      role: "tool", toolCallId: "call", toolName: "Bash",
+      toolArgs: { command: "last" }, toolStatus: "running", status: "streaming",
+      content: "", announceOrder: 8,
+    }),
+    message("unusual", {
+      role: "assistant", toolCallId: "call", toolStatus: "running", content: "",
+    }),
+  ];
+  const h = harness(rows);
+  const source = getSessionMessageSnapshot(rows);
+  h.get().handleAgentEvent({
+    sessionId: "active", ts: 9, announceOrder: 99,
+    event: { type: "tool_end", toolCallId: "call", result: { stdout: "out" }, isError: false },
+  });
+  const messages = h.get().messages;
+  assert.equal(messages.length, rows.length, "completion never dedupes physical rows");
+  assert.equal(getSessionMessageSnapshot(messages).owner, source.owner);
+  assert.equal(getSessionMessageSnapshot(messages).unique, false, "duplicate ids stay duplicate");
+  for (const index of [0, 2, 3]) {
+    assert.notEqual(messages[index], rows[index]);
+    assert.equal(messages[index].toolStatus, "success");
+    assert.equal(messages[index].status, "complete");
+    assert.deepEqual(messages[index].toolResult, { stdout: "out" });
+    assert.equal(messages[index].content, JSON.stringify({ stdout: "out" }, null, 2));
+  }
+  assert.equal(messages[0].announceOrder, 3, "each row keeps its own write-once coordinate");
+  assert.equal(messages[2].announceOrder, 8);
+  assert.deepEqual(
+    [messages[0].toolArgs, messages[2].toolArgs],
+    [{ command: "first" }, { command: "last" }],
+    "each row keeps its own arguments",
+  );
+  assert.equal(messages[1], rows[1]);
+  assert.deepEqual(getSessionToolMessagePositions(messages, "call"), [0, 2, 3]);
+}));
+
+test("a foreground completion without tool_start merges from the row and still publishes tracked", () => withFrames(() => {
+  const running = message("call-1", {
+    role: "tool", toolCallId: "call-1", toolName: "Read",
+    toolArgs: { path: "a.ts" }, toolStatus: "running", status: "streaming", content: "partial",
+  });
+  const rows = [message("intro"), running, message("tail")];
+  const h = harness(rows);
+  const source = getSessionMessageSnapshot(rows);
+  h.get().handleAgentEvent({
+    sessionId: "active", ts: 7,
+    event: { type: "tool_end", toolCallId: "call-1", result: "contents", isError: true },
+  });
+  const completed = h.get().messages[1];
+  assert.equal(completed.toolName, "Read");
+  assert.deepEqual(completed.toolArgs, { path: "a.ts" });
+  assert.equal(completed.toolStatus, "error");
+  assert.equal(completed.isError, true);
+  assert.equal(completed.content, "contents");
+  assert.equal(completed.createdAt, running.createdAt, "the row keeps its start time");
+  assert.equal(completed.toolDurationMs, 0);
+  assert.equal(getSessionMessageSnapshot(h.get().messages).owner, source.owner);
+  assert.equal(h.runtime.getToolStart("call-1"), undefined);
+}));
+
+test("a foreground completion with no live row appends at the tail and tracks the append", () => withFrames(() => {
+  const rows = [message("first", { announceOrder: 1 }), message("second", { announceOrder: 2 })];
+  const h = harness(rows);
+  const source = getSessionMessageSnapshot(rows);
+  h.get().handleAgentEvent({
+    sessionId: "active", ts: 3,
+    event: { type: "tool_end", toolCallId: "late-call", result: "ok", isError: false },
+  });
+  assert.deepEqual(h.get().messages.map((row) => row.id), ["first", "second", "late-call"]);
+  const completed = h.get().messages.at(-1);
+  assert.equal(completed.role, "tool");
+  assert.equal(completed.toolCallId, "late-call");
+  assert.equal(completed.toolStatus, "success");
+  assert.equal(completed.toolDurationMs, 0);
+  const after = getSessionMessageSnapshot(h.get().messages);
+  assert.equal(after.owner, source.owner);
+  assert.equal(after.positions.get("late-call"), 2);
+  assert.deepEqual(getSessionToolMessagePositions(h.get().messages, "late-call"), [2]);
+}));
+
+test("a withheld foreground completion inserts by coordinate and reindexes the shifted tail", () => withFrames(() => {
+  const h = harness([
+    message("first-user", { role: "user", content: "work", announceOrder: 1 }),
+    message("intro", { content: "waiting", announceOrder: 2 }),
+  ]);
+  h.get().handleAgentEvent(announceEnvelope("active", {
+    type: "message_end",
+    message: message("steer", { role: "user", content: "steer", status: "complete" }),
+  }, 20));
+  h.set({ pendingPermissions: {}, pendingAsks: {} });
+  const source = getSessionMessageSnapshot(h.get().messages);
+  h.get().handleAgentEvent({
+    sessionId: "active", ts: 2, announceOrder: 5,
+    event: { type: "tool_end", toolCallId: "wait-call", result: "interrupted", isError: true },
+  });
+  assert.deepEqual(
+    h.get().messages.map((entry) => entry.id),
+    ["first-user", "intro", "wait-call", "steer"],
+    "the completion keeps its coordinate slot ahead of the steering boundary",
+  );
+  assert.equal(h.get().messages[2].announceOrder, 5);
+  const after = getSessionMessageSnapshot(h.get().messages);
+  assert.equal(after.owner, source.owner, "the inserted array keeps the tracked owner");
+  assert.equal(after.positions.get("wait-call"), 2);
+  assert.equal(after.positions.get("steer"), 3, "the shifted row is reindexed");
+  assert.deepEqual(getSessionToolMessagePositions(h.get().messages, "wait-call"), [2]);
+  const projected = getTranscriptProjection(h.get().messages);
+  assert.ok(
+    projected.visible.some((row) => row.id === "wait-call"),
+    "the inserted completion is visible in the projection",
+  );
 }));
