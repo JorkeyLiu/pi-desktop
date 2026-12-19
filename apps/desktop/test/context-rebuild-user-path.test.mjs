@@ -941,6 +941,80 @@ const probe = {
     check(ringValue() === "98%", "an aged-out boundary must let the measurement lead, saw " + ringValue());
     return { ring: ringValue(), estimate: inspectorRoot().getAttribute("data-estimate") };
   },
+  // The provider row is the whole main session's fold (child rows excluded),
+  // labelled as such, and the turn KPI is the latest usage-bearing turn.
+  async sessionUsageScope() {
+    const usageA2 = { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 3000, cacheWriteTokens: 100, reasoningTokens: 50, totalTokens: 4350, operationId: "op-a", aggregation: "operation", costStatus: "reported" };
+    const usageB2 = { inputTokens: 500, outputTokens: 100, cacheReadTokens: 2000, totalTokens: 2600, operationId: "op-b", aggregation: "operation" };
+    const usageTurn = { inputTokens: 9000, outputTokens: 900, cacheReadTokens: 9000, totalTokens: 18900, costStatus: "estimated", aggregation: "aggregate", operations: [{ inputTokens: 4000, outputTokens: 400, cacheReadTokens: 4000, totalTokens: 8400, operationId: "op-c", costStatus: "estimated" }, { inputTokens: 5000, outputTokens: 500, cacheReadTokens: 5000, totalTokens: 10500, operationId: "op-d", costStatus: "estimated" }] };
+    const withUsage = (id, role, content, u, extra) => Object.assign(message(id, role, content), { usage: u }, extra || {});
+    useAppStore.setState({
+      activeSessionId: "s1",
+      sessions: [session("s1")],
+      sessionHistory: { s1: { messageStart: 0, hasMoreBefore: false } },
+      sessionCompactions: {}, pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
+      messages: [
+        message("u1", "user", "first"),
+        withUsage("a1", "assistant", "a1", usageA2),
+        withUsage("c1", "assistant", "child", { inputTokens: 999000, outputTokens: 999, totalTokens: 999999 }, { parentToolCallId: "task-1" }),
+        withUsage("a2", "assistant", "a2", usageB2),
+        message("u2", "user", "second"),
+        withUsage("a3", "assistant", "a3", usageTurn),
+      ],
+    });
+    mountInspector(usageTurn);
+    await settle();
+    const values = providerValues();
+    check(values, "provider values missing");
+    check(values.getAttribute("data-usage-scope") === "session",
+      "the provider row must be marked session-complete, saw " + values.getAttribute("data-usage-scope"));
+    const row = values.closest(".context-inspector-summary-row");
+    check(row && row.querySelector("strong").textContent === i18n.t("chat.usageProviderUsageScope"),
+      "the provider row must state its session scope: " + (row ? row.textContent : "missing"));
+    check(values.textContent.indexOf(formatCompactTokenCount(10500)) >= 0,
+      "cumulative session input must show: " + values.textContent);
+    check(values.textContent.indexOf(formatCompactTokenCount(14000)) >= 0,
+      "cumulative session cache read must show: " + values.textContent);
+    check(values.textContent.indexOf("57%") >= 0,
+      "cache hit rate must be reads over input+reads+writes: " + values.textContent);
+    check(values.textContent.indexOf(formatCompactTokenCount(999000)) < 0,
+      "child usage must never appear in the session row: " + values.textContent);
+    const turnKpi = document.querySelectorAll(".context-inspector-kpis strong")[0];
+    check(turnKpi && turnKpi.textContent === formatCompactTokenCount(18900),
+      "the turn total must be the latest turn occupancy, saw " + (turnKpi ? turnKpi.textContent : "missing"));
+    const turnTotalText = turnKpi.textContent;
+    // Partial scope: earlier history exists but its page fails to load. The
+    // row must say so visibly (localized partial label) and keep showing
+    // only the live-window fold — never the session-complete label.
+    const originalInvoke = window.piDesktop.invoke;
+    window.piDesktop.invoke = function (channel, payload) {
+      if (channel === IPC.invoke.sessionGet) {
+        return Promise.resolve({ ok: true, data: { session: null } });
+      }
+      return originalInvoke.call(window.piDesktop, channel, payload);
+    };
+    useAppStore.setState({
+      sessionHistory: { s1: { messageStart: 2, hasMoreBefore: true } },
+    });
+    mountInspector(usageTurn);
+    for (let attempt = 0; attempt < 4; attempt += 1) { await settle(); }
+    const partialValues = providerValues();
+    check(partialValues, "provider values missing in partial scope");
+    check(partialValues.getAttribute("data-usage-scope") === "partial",
+      "a failed history page must mark the row partial, saw " + partialValues.getAttribute("data-usage-scope"));
+    const partialRow = partialValues.closest(".context-inspector-summary-row");
+    check(partialRow && partialRow.querySelector("strong").textContent === i18n.t("chat.usageProviderUsagePartial"),
+      "the partial row label must be the localized partial scope: " + (partialRow ? partialRow.textContent : "missing"));
+    check(partialValues.textContent.indexOf(formatCompactTokenCount(10500)) >= 0,
+      "the partial row still shows the live-window fold: " + partialValues.textContent);
+    window.piDesktop.invoke = originalInvoke;
+    useAppStore.setState({
+      sessionHistory: { s1: { messageStart: 0, hasMoreBefore: false } },
+    });
+    mountInspector(usageTurn);
+    await settle();
+    return { scope: values.getAttribute("data-usage-scope"), label: row.querySelector("strong").textContent, provider: values.textContent, turnTotal: turnTotalText, partialLabel: partialRow.querySelector("strong").textContent, partialScope: partialValues.getAttribute("data-usage-scope") };
+  },
   // Two panel states behind the "compact visibility" screenshots: an ordinary
   // compaction succeeds and the rebuild line is gone, then a failed compaction
   // leaves the line and its undo exactly where they were.
@@ -1571,6 +1645,7 @@ app.whenReady().then(async () => {
     results.fallback = await run("window.probe.estimateFallback()");
     await capture(win, "estimate-fallback");
     results.superseded = await run("window.probe.newerProviderUsageSupersedes()");
+    results.sessionUsage = await run("window.probe.sessionUsageScope()");
     await capture(win, "estimate-superseded");
     results.keyboard = await run("window.probe.keyboardSetup()");
     win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Tab" });

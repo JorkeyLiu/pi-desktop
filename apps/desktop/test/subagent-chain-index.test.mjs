@@ -319,14 +319,14 @@ test("a lifecycle roster row reports for a segment that reported nothing itself"
   assert.equal(api.metrics.aggregateChainMetricsFromMessages(later, "d1").turns, 12);
 });
 
-test("throughput sums distinct run segments from canonical client-estimate totals, never child rows", () => {
+test("throughput sums distinct run segments from canonical request totals, never child rows", () => {
   const { aggregateChainMetricsFromMessages } = api.metrics;
-  const { throughputPerSecond, formatThroughputRate } = api.generation;
+  const { throughputPerSecond, formatThroughputRate, parseThroughputTotals } = api.generation;
   const messages = [
     user("u1"),
     taskCall("t1", "call-1", {
       delegationId: "d1",
-      metrics: { throughput: { tokens: 423, durationMs: 10000.25, samples: 1, basis: "client-estimate", version: 3 } },
+      metrics: { throughput: { tokens: 423, durationMs: 10000.25, samples: 1, basis: "request" } },
     }),
     // Hostile legacy rows: usage and stream time that the removed page-based
     // calculation would have sampled. The canonical fold ignores them.
@@ -337,33 +337,32 @@ test("throughput sums distinct run segments from canonical client-estimate total
     taskCall("t2", "call-2", {
       delegationId: "d2",
       resume: "d1",
-      metrics: { throughput: { tokens: 577, durationMs: 10000, samples: 2, basis: "client-estimate", version: 3 } },
+      metrics: { throughput: { tokens: 577, durationMs: 10000, samples: 2, basis: "request" } },
     }),
-    // Older request- and stream-based totals stay readable but never join a
-    // client-estimate rate.
     taskCall("t3", "call-3", {
       delegationId: "d3",
       resume: "d2",
-      metrics: { throughput: { tokens: 8888, durationMs: 1000, samples: 1, basis: "request" } },
+      metrics: { throughput: { tokens: 8888, durationMs: 1000, samples: 1, basis: "request", version: 3 } },
     }),
     taskCall("t4", "call-4", {
       delegationId: "d4",
       resume: "d3",
       metrics: { throughput: { tokens: 7777, durationMs: 1000, samples: 1, basis: "stream" } },
     }),
-    // A client-estimate total from before the measurement revision stays on
-    // its snapshot but never joins a corrected rate.
     taskCall("t5", "call-5", {
       delegationId: "d5",
       resume: "d4",
       metrics: { throughput: { tokens: 4321, durationMs: 2000, samples: 1, basis: "client-estimate" } },
     }),
-    // Revision 2 measured a whole response, so its windows can span blocks that
-    // never overlapped. It stays readable on its snapshot but never folds.
     taskCall("t6", "call-6", {
       delegationId: "d6",
       resume: "d5",
       metrics: { throughput: { tokens: 5555, durationMs: 500, samples: 1, basis: "client-estimate", version: 2 } },
+    }),
+    taskCall("t7", "call-7", {
+      delegationId: "d7",
+      resume: "d6",
+      metrics: { throughput: { tokens: 6666, durationMs: 500, samples: 1, basis: "client-estimate", version: 3 } },
     }),
   ];
   const folded = aggregateChainMetricsFromMessages(messages, "d1");
@@ -371,17 +370,31 @@ test("throughput sums distinct run segments from canonical client-estimate total
     tokens: 1000,
     durationMs: 20000.25,
     samples: 3,
-    basis: "client-estimate",
-    version: 3,
+    basis: "request",
   });
   assert.equal(throughputPerSecond(folded.throughput), 1000 / 20.00025);
   assert.equal(formatThroughputRate(50, "en"), "50");
-  // A roster re-report of d1 is the same run segment, not a new one: the
-  // snapshot's totals stand and the chain total does not double.
+  assert.deepEqual(
+    parseThroughputTotals({ tokens: 10, durationMs: 1000.5, samples: 1, basis: "request" }),
+    { tokens: 10, durationMs: 1000.5, samples: 1, basis: "request" },
+  );
+  for (const bad of [
+    { tokens: 10, durationMs: 1000, samples: 1, basis: "client-estimate", version: 3 },
+    { tokens: 10, durationMs: 1000, samples: 1, basis: "client-estimate" },
+    { tokens: 10, durationMs: 1000, samples: 1, basis: "request", version: 2 },
+    { tokens: 10, durationMs: 1000, samples: 1, basis: "stream" },
+    { tokens: 10, durationMs: 1000, samples: 1 },
+    { tokens: 10.5, durationMs: 1000, samples: 1, basis: "request" },
+    { tokens: 10, durationMs: 1000, samples: 1.5, basis: "request" },
+    null,
+    "request",
+  ]) {
+    assert.equal(parseThroughputTotals(bad), undefined, JSON.stringify(bad));
+  }
   const rereported = [
     ...messages,
     lifecycleRow("w1", "TaskList", [
-      { delegationId: "d1", status: "completed", throughput: { tokens: 9999, durationMs: 1000, samples: 9, basis: "client-estimate", version: 3 } },
+      { delegationId: "d1", status: "completed", throughput: { tokens: 9999, durationMs: 1000, samples: 9, basis: "request" } },
     ]),
   ];
   assert.deepEqual(
@@ -390,19 +403,41 @@ test("throughput sums distinct run segments from canonical client-estimate total
       tokens: 1000,
       durationMs: 20000.25,
       samples: 3,
-      basis: "client-estimate",
-      version: 3,
+      basis: "request",
     },
   );
-  // A chain whose snapshots carry no totals has no figure at all to read
-  // throughput from: the fold is null, never a zeroed totals object.
-  const legacy = aggregateChainMetricsFromMessages(
-    [user("u1"), taskCall("t1", "call-1", { delegationId: "d9", metrics: {} })],
+  const rosterOnly = aggregateChainMetricsFromMessages(
+    [
+      user("u1"),
+      taskCall("t1", "call-1", { delegationId: "d8", metrics: {} }),
+      lifecycleRow("w1", "TaskWait", [
+        { delegationId: "d8", status: "completed", throughput: { tokens: 250, durationMs: 5000, samples: 1, basis: "request" } },
+      ]),
+    ],
+    "d8",
+  );
+  assert.deepEqual(rosterOnly.throughput, {
+    tokens: 250,
+    durationMs: 5000,
+    samples: 1,
+    basis: "request",
+  });
+  const rosterEstimate = aggregateChainMetricsFromMessages(
+    [
+      user("u1"),
+      taskCall("t1", "call-1", { delegationId: "d9", metrics: {} }),
+      lifecycleRow("w1", "TaskWait", [
+        { delegationId: "d9", status: "completed", throughput: { tokens: 250, durationMs: 5000, samples: 1, basis: "client-estimate", version: 3 } },
+      ]),
+    ],
     "d9",
   );
+  assert.equal(rosterEstimate?.throughput, undefined);
+  const legacy = aggregateChainMetricsFromMessages(
+    [user("u1"), taskCall("t1", "call-1", { delegationId: "d10", metrics: {} })],
+    "d10",
+  );
   assert.equal(legacy, null);
-  // The one rate function: missing, empty and timeless figures are absent, a
-  // real provider zero over a positive span is a genuine zero.
   assert.equal(throughputPerSecond(undefined), null);
   assert.equal(throughputPerSecond({ tokens: 10, durationMs: 1000, samples: 0 }), null);
   assert.equal(throughputPerSecond({ tokens: 10, durationMs: 0, samples: 1 }), null);
@@ -410,65 +445,55 @@ test("throughput sums distinct run segments from canonical client-estimate total
   assert.equal(throughputPerSecond({ tokens: 423, durationMs: 10000, samples: 1 }), 42.3);
 });
 
-test("a session sums every own client-estimated response, never the latest turn alone", () => {
+test("a session sums every own request response, never the latest turn alone", () => {
   const { sumOwnSessionThroughput, throughputPerSecond } = api.generation;
   const own = (id, throughput, extra = {}) => ({
     id, role: "assistant", content: "done", createdAt: AT, status: "complete", throughput, ...extra,
   });
-  const preCorrection = own("p1", { tokens: 4321, durationMs: 2000, samples: 1, basis: "client-estimate" });
-  // Two settled turns add; the figure is the whole session, not the newest row.
+  const excluded = own("p1", { tokens: 4321, durationMs: 2000, samples: 1, basis: "client-estimate" });
   const both = [
     user("u1"),
-    own("a1", { tokens: 423, durationMs: 10000.25, samples: 1, basis: "client-estimate", version: 3 }),
-    own("a2", { tokens: 577, durationMs: 10000, samples: 2, basis: "client-estimate", version: 3 }),
+    own("a1", { tokens: 423, durationMs: 10000.25, samples: 1, basis: "request" }),
+    own("a2", { tokens: 577, durationMs: 10000, samples: 2, basis: "request" }),
   ];
   const folded = sumOwnSessionThroughput(both);
   assert.deepEqual(folded, {
     tokens: 1000,
     durationMs: 20000.25,
     samples: 3,
-    basis: "client-estimate",
-    version: 3,
+    basis: "request",
   });
   assert.equal(throughputPerSecond(folded), 1000 / 20.00025);
-  // Child streams belong to child sessions: own rows exclude parent, nested,
-  // tool, error, and aborted rows, while a real provider zero stays a sample.
-  // Older request-based, stream-based, and unmarked rows stay readable but never fold in.
   const mixed = [
     ...both,
-    own("c1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "client-estimate", version: 3 }, { parentToolCallId: "call-1" }),
-    own("c2", { tokens: 9999, durationMs: 1000, samples: 1, basis: "client-estimate", version: 3 }, { nestedParentToolCallId: "call-9" }),
-    own("e1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "client-estimate", version: 3 }, { status: "error" }),
-    own("x1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "client-estimate", version: 3 }, { status: "aborted" }),
+    own("c1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "request" }, { parentToolCallId: "call-1" }),
+    own("c2", { tokens: 9999, durationMs: 1000, samples: 1, basis: "request" }, { nestedParentToolCallId: "call-9" }),
+    own("e1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "request" }, { status: "error" }),
+    own("x1", { tokens: 9999, durationMs: 1000, samples: 1, basis: "request" }, { status: "aborted" }),
     { id: "t1", role: "tool", content: "", createdAt: AT, toolName: "Task", toolCallId: "call-1", toolStatus: "success", toolResult: { details: {} } },
-    own("z1", { tokens: 0, durationMs: 1000, samples: 1, basis: "client-estimate", version: 3 }),
-    // A pre-correction client-estimate row stays on its message but cannot
-    // join a corrected rate.
-    preCorrection,
-    own("r1", { tokens: 8888, durationMs: 1000, samples: 1, basis: "request" }),
+    own("z1", { tokens: 0, durationMs: 1000, samples: 1, basis: "request" }),
+    excluded,
+    own("r1", { tokens: 8888, durationMs: 1000, samples: 1, basis: "request", version: 3 }),
     own("s1", { tokens: 7777, durationMs: 1000, samples: 1, basis: "stream" }),
     own("l1", { tokens: 7777, durationMs: 1, samples: 1 }),
-    // Revision 2's response-wide window cannot be told apart from a cross-block
-    // one, so a stored v2 total never folds into a current rate.
     own("v2", { tokens: 5555, durationMs: 500, samples: 1, basis: "client-estimate", version: 2 }),
+    own("v3", { tokens: 5555, durationMs: 500, samples: 1, basis: "client-estimate", version: 3 }),
   ];
   assert.deepEqual(sumOwnSessionThroughput(mixed), {
     tokens: 1000,
     durationMs: 21000.25,
     samples: 4,
-    basis: "client-estimate",
-    version: 3,
+    basis: "request",
   });
-  assert.deepEqual(preCorrection.throughput, {
+  assert.deepEqual(excluded.throughput, {
     tokens: 4321,
     durationMs: 2000,
     samples: 1,
     basis: "client-estimate",
   });
-  // Legacy rows without samples, malformed totals, and an empty session stay absent.
   assert.equal(sumOwnSessionThroughput([user("u1"), own("a9", undefined)]), undefined);
   assert.equal(
-    sumOwnSessionThroughput([own("a9", { tokens: 5, durationMs: 0, samples: 1, basis: "client-estimate" })]),
+    sumOwnSessionThroughput([own("a9", { tokens: 5, durationMs: 0, samples: 1, basis: "request" })]),
     undefined,
   );
   assert.equal(sumOwnSessionThroughput([]), undefined);

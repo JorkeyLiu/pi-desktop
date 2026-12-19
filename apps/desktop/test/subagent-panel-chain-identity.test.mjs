@@ -582,9 +582,11 @@ test("a conversation's chains never resolve from another conversation's rows", a
 });
 
 // The child header states one figure per slot in the reader's language. The
-// speed slot is the client's local estimate, so it says `Speed` and prints the
-// exact unit `tok/s`; it carries no estimate marker or tooltip of its own.
-test("the child speed metric reads Speed in tok/s from the client estimate", async () => {
+// speed slot is the provider's reported output over each full model request;
+// it says `Speed` and prints the exact unit `tok/s`; it carries no tooltip
+// of its own. Only the historical unversioned request totals render here:
+// client-estimate totals of every revision stay absent.
+test("the child speed metric reads Speed in tok/s from the request totals", async () => {
   const { vite, render, paint, useAppStore } = await setup();
   try {
     const dispatched = taskRow({
@@ -592,7 +594,7 @@ test("the child speed metric reads Speed in tok/s from the client estimate", asy
       delegationId: "d1",
       status: "completed",
       extra: {
-        throughput: { tokens: 1000, durationMs: 20000.25, samples: 3, basis: "client-estimate", version: 3 },
+        throughput: { tokens: 1000, durationMs: 20000.25, samples: 3, basis: "request" },
       },
     });
     seed(useAppStore, [dispatched], { tabs: [openChainTab()] });
@@ -604,8 +606,25 @@ test("the child speed metric reads Speed in tok/s from the client estimate", asy
     assert.ok(metric, "the speed slot must render");
     assert.match(metric, />Speed</);
     assert.match(metric, />50 tok\/s</);
-    assert.doesNotMatch(metric, /est\.|estimated|\(est/i, "no estimate marker on the child speed");
     assert.doesNotMatch(metric, /title=/, "the speed slot carries no tooltip of its own");
+    const estimated = taskRow({
+      id: "call-task-1",
+      delegationId: "d1",
+      status: "completed",
+      extra: {
+        throughput: { tokens: 1000, durationMs: 20000.25, samples: 3, basis: "client-estimate", version: 3 },
+      },
+    });
+    seed(useAppStore, [estimated], { tabs: [openChainTab()] });
+    paint(useAppStore);
+    const estimatedHtml = render("d1");
+    const estimatedMetric = estimatedHtml.match(
+      /<span[^>]*data-testid="subagent-metrics-throughput"[\s\S]*?<\/span>\s*<\/span>/,
+    )?.[0];
+    assert.ok(estimatedMetric, "the speed slot must still render");
+    assert.match(estimatedMetric, />Speed</);
+    assert.doesNotMatch(estimatedMetric, /tok\/s/, "client-estimate totals never render a rate");
+    assert.match(estimatedMetric, />—</);
   } finally {
     await vite.close();
   }

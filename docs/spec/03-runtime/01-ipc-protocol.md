@@ -1525,9 +1525,26 @@ transcript but are excluded from restored model context.
 
 The context inspector consumes additive usage and timing signals. `MessageUsage`
 is the provider-reported assistant usage and `responseDurationMs` is the
-elapsed request duration used to display output tokens per second. Completed
-responses use pi-ai 1.1.0's monotonic `AssistantMessage.durationMs`; when
-that value is unavailable, the sidecar stopwatch remains the fallback.
+elapsed request duration. Generation-speed throughput crosses the same
+boundary as canonical totals: provider-reported output tokens (reasoning
+included as reported, never added twice) over the complete monotonic
+dispatch-to-response-completion request duration, carried unversioned as
+`basis: "request"` — only a valid unversioned total (integer token/sample
+counts, finite positive duration) joins a rate; a missing or invalid count
+or duration commits no sample, and the stopped-turn `responseOutputTokens`
+display estimate never enters a throughput sample. Completed responses use
+the pinned pi-ai SDK's monotonic `AssistantMessage.durationMs` for the
+request span; when that value is unavailable no throughput sample is
+recorded, while the sidecar stopwatch remains the fallback for
+`responseDurationMs` on stopped and older streams. The inspector's
+model-usage row carries the cumulative own-session provider usage (earlier
+pages included, folded by physical operation identity so a re-reported
+request counts once, child rows excluded), its reasoning value is the
+summed subset of summed output, and its cache hit rate is
+`sum(cacheRead) / sum(input + cacheRead + cacheWrite)` with `inputTokens`
+excluding both cache portions; the turn total is the latest usage-bearing
+parent turn's summed usage, while occupancy remains the latest request or
+the rebuilt checkpoint estimate.
 `providerWaitMs` measures from the model request start to the first response
 event, including transport and provider-side first-response wait;
 `modelStreamDurationMs` measures streamed thinking and answer content after

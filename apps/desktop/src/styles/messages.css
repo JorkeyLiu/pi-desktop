@@ -1429,9 +1429,10 @@
 }
 
 .context-inspector-summary-row > strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
   color: var(--ds-text-muted);
   font-size: var(--text-2xs);
-  font-weight: var(--font-weight-normal);
   white-space: nowrap;
 }
 

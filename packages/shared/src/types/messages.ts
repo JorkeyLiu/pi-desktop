@@ -54,57 +54,49 @@ export type UsageOperation = Omit<MessageUsage, "operations" | "aggregation"> & 
   operationId: string;
 };
 /**
- * Timing basis of a generation-throughput total. `client-estimate` measures
- * the content this client actually received (first-to-last content arrival)
- * against a local token estimate, and is the only basis a rate may use.
- * `stream`, `request`, and an absent basis are legacy timings retained so
- * stored rows stay readable; they are never mixed into a client-estimate rate.
+ * Timing basis of a generation-throughput total. `request` is the historical
+ * full-request timing: the supplier-reported output token count over the
+ * complete model-request span, from invocation to response completion,
+ * including the wait for the first response. It is the only basis a rate may
+ * use. `stream`, `client-estimate`, and an absent basis are legacy timings
+ * retained so stored rows stay readable; they never join a request rate.
+ * Client-estimate totals are excluded in every revision, versioned or not.
  */
 export type GenerationThroughputBasis = "request" | "stream" | "client-estimate";
 
 /**
- * Measurement revision of a client-estimate sample. `3` measures one window
- * per content block: a block's own first arrival is its baseline, and the
- * response duration is the union of the valid blocks' windows, so a
- * cross-block pair of singleton arrivals can no longer form a phantom window.
- *
- * Revision `2` counted only content deltas but still measured one
- * first-to-last window across the whole response, so a first delta in one
- * block contributed to the increment of another. Revision 1 (unversioned)
- * predates the tool-call snapshot correction. Both older revisions are
- * indistinguishable from their invalid samples by their stored fields, so
- * they stay stored and readable but are never folded into a rate. Absent
- * means a pre-correction row.
- */
-export const GENERATION_THROUGHPUT_VERSION = 3;
-export type GenerationThroughputVersion = typeof GENERATION_THROUGHPUT_VERSION;
-
-/**
  * Canonical per-run generation throughput totals for one delegate run segment.
  *
- * Settled-only client-observed estimates: `tokens` sums local estimates of
- * the generated content received after each content block's own first
- * arrival, `durationMs` sums each request's union of valid block windows
- * (overlaps once, gaps never), and `samples` counts the committed requests.
- * Provider usage never feeds these figures. Failed, aborted, in-flight, and
- * requests without a valid block window never contribute.
- * `basis: "client-estimate"` discriminates this timing from legacy `stream`,
- * `request`, and unmarked samples, which are retained but never mixed into a
- * rate. `version` discriminates the current per-block counting from earlier
- * client-estimate revisions. Absent means the run reported no usable figure,
+ * Settled-only supplier-reported figures: `tokens` sums the provider's own
+ * output counts from completed requests (reasoning included, a real provider
+ * zero included), `durationMs` sums each complete request's full
+ * invocation-to-completion span (including the wait for the first response;
+ * tool execution and user wait between requests belong to no request span),
+ * and `samples` counts the committed requests. Failed, aborted, in-flight,
+ * and usage-less requests never contribute.
+ *
+ * Only `basis: "request"` totals with no `version` are the historical
+ * figure this type folds and displays. Totals on any other basis — stream,
+ * unmarked, or client-estimate in any revision — and versioned totals stay
+ * stored and readable wherever they were written, but they are never mixed
+ * into a request rate. Absent means the run reported no usable figure,
  * never an invented zero.
  */
 export type GenerationThroughputTotals = {
   tokens: number;
   durationMs: number;
   samples: number;
-  /** Present only on client-estimate samples; legacy rows keep their own. */
+  /** Present on totals that name a timing basis; absent on unmarked legacy rows. Only `request` joins a rate. */
   basis?: GenerationThroughputBasis;
-  /** Present only on corrected samples; pre-correction rows keep none. */
-  version?: GenerationThroughputVersion;
+  /**
+   * Legacy measurement revision, present only on stored rows written by
+   * earlier samplers. The request figure is unversioned: a total carrying
+   * any version is retained as data but never folded or displayed.
+   */
+  version?: number;
 };
 
-export { addThroughputTotals, addUsage, withUsageIdentity } from "../message-usage.js";
+export { addThroughputTotals, addUsage, parseGenerationThroughputTotals, withUsageIdentity } from "../message-usage.js";
 
 export type MessageAttachment = {
   kind: "image" | "file" | "session";
@@ -214,8 +206,9 @@ export type UiMessage = {
   responseOutputTokens?: number;
   /**
    * Settled-only generation throughput sample for one completed assistant
-   * turn: exact provider output over the first-nonempty-generated-content to
-   * settled-end span. Parent rows carry one sample each; the session average
+   * turn: supplier-reported output over the complete model-request span,
+   * from invocation to response completion, including the wait for the
+   * first response. Parent rows carry one sample each; the session average
    * folds them. Absent on legacy rows, failed/aborted turns, and turns with
    * no usable figure — never an invented zero.
    */

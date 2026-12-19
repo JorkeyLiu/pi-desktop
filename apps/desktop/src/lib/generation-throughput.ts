@@ -1,4 +1,4 @@
-import { addThroughputTotals, GENERATION_THROUGHPUT_VERSION } from "@pi-desktop/shared";
+import { addThroughputTotals, parseGenerationThroughputTotals } from "@pi-desktop/shared";
 import type { GenerationThroughputTotals, UiMessage } from "@pi-desktop/shared";
 
 /**
@@ -11,50 +11,24 @@ import type { GenerationThroughputTotals, UiMessage } from "@pi-desktop/shared";
  * for the same figures.
  */
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function asNonNegativeInt(value: unknown): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
-  return Math.floor(value);
-}
-
-function asNonNegativeFinite(value: unknown): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
-  return value;
-}
-
 /**
- * Canonical per-run throughput totals from one report. Every component is
- * validated: a real zero estimate survives, while a missing, non-finite, or
- * negative component disqualifies the whole figure — a partial total is not
- * a measurement. Only `basis: "client-estimate"` samples of the current
- * measurement revision are accepted: legacy stream, request, unmarked, and
- * pre-correction totals are retained in storage but stay absent here, because
- * they cannot be mixed into a corrected client-observed rate.
+ * Canonical per-run throughput totals from one report, under the one shared
+ * validation rule (`parseGenerationThroughputTotals` in `@pi-desktop/shared`):
+ * only the historical unversioned `basis: "request"` figure is accepted — a
+ * real provider zero survives, while a missing, non-finite, negative, or
+ * fractional-count component, a non-positive span, and every other basis
+ * (`stream`, `client-estimate` in any revision, unmarked) disqualify the
+ * whole figure; legacy totals stay readable in storage but absent here.
  */
 export function parseThroughputTotals(value: unknown): GenerationThroughputTotals | undefined {
-  const record = asRecord(value);
-  if (!record) return undefined;
-  if (record.basis !== "client-estimate") return undefined;
-  if (record.version !== GENERATION_THROUGHPUT_VERSION) return undefined;
-  const tokens = asNonNegativeInt(record.tokens);
-  const durationMs = asNonNegativeFinite(record.durationMs);
-  const samples = asNonNegativeInt(record.samples);
-  if (tokens === undefined || durationMs === undefined || samples === undefined) {
-    return undefined;
-  }
-  return { tokens, durationMs, samples, basis: "client-estimate", version: GENERATION_THROUGHPUT_VERSION };
+  return parseGenerationThroughputTotals(value);
 }
 
 /**
- * The one average TPS of canonical totals: the local content estimate over the
- * summed client-observed content spans. `null` when there is no usable figure
- * — estimate and never an invented zero. A zero estimate over a positive span
- * is a genuine `0`, not an absence.
+ * The one average TPS of canonical totals: supplier-reported output tokens
+ * over the summed full model-request spans. `null` when there is no usable
+ * figure — absent, never an invented zero. A real provider zero over a
+ * positive span is a genuine `0`, not an absence.
  */
 export function throughputPerSecond(
   totals: GenerationThroughputTotals | undefined | null,

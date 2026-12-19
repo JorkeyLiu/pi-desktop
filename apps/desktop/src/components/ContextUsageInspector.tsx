@@ -48,7 +48,7 @@ const CONTEXT_RING_RADIUS = 9;
 const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
 // A checkpoint estimate is not a provider measurement. It never enters the
 // provider breakdown, turn total, or cache statistics below; those keep the
-// last real usage report even while the leading figures use the estimate.
+// session's own measured usage even while the leading figures use the estimate.
 function hasProviderTokenUsage(usage: MessageUsage): boolean {
   return contextOccupancyTokens(usage) > 0 || usage.cost !== undefined;
 }
@@ -189,17 +189,31 @@ export function ContextUsageInspector({
     resolveContextUsageDisplay(state.settings?.contextUsageDisplay),
   );
   const display = contextUsageView(leadingContext, usageDisplay);
-  // Occupancy, turn total, and provider cache/input/output are the last
-  // model request. Summing every tool-loop call inflates cache read past
-  // the window (OpenCode last-message accounting).
-  const turnTotal = contextOccupancyTokens(usage);
+  // Occupancy stays the last model request (the ring's leading figure). The
+  // turn total is the latest measured main turn across all its requests, and
+  // the provider row below is the whole session's cumulative own usage —
+  // earlier paged history plus the live window, operation-deduped, child
+  // rows excluded — never the last request alone. While earlier history is
+  // still loading the fold covers only the live window and is marked
+  // incomplete rather than masquerading as the session. When the window
+  // carries no own usage at all (an estimate-only session), the last
+  // measured request remains the figure, exactly as before.
+  const providerUsage = sessionTiming.usage ?? usage;
+  // Complete means the fold itself is whole: a loading/failed history page
+  // keeps the visible localized partial scope even when the last measured
+  // request still supplies the figures via the fallback above.
+  const usageSessionComplete = sessionTiming.usageComplete && sessionTiming.usage !== undefined;
+  const turnTotal = sessionTiming.latestTurnUsage
+    ? contextOccupancyTokens(sessionTiming.latestTurnUsage)
+    : contextOccupancyTokens(usage);
   // One session average: the whole session's settled own responses, not the
   // latest turn alone. Failed, aborted, and in-flight turns never contribute;
   // `—` when the session reported no usable figure.
   const throughput = throughputPerSecond(sessionTiming.throughput);
   const cacheRate = calculateCacheRate(
-    usage.inputTokens,
-    usage.cacheReadTokens,
+    providerUsage.inputTokens,
+    providerUsage.cacheReadTokens,
+    providerUsage.cacheWriteTokens,
   );
   const formatTimingValue = (durationMs?: number, percent?: number) => {
     if (sessionTiming.historyStatus === "loading") return "…";
@@ -504,22 +518,23 @@ export function ContextUsageInspector({
       ) : null}
       <div className="context-inspector-summary">
         <div className="context-inspector-summary-row">
-          <strong>{t("chat.usageProviderUsage")}</strong>
+          <strong>{usageSessionComplete ? t("chat.usageProviderUsageScope") : t("chat.usageProviderUsagePartial")}</strong>
           <span
             className="context-inspector-summary-values"
             data-provider-measured={providerUsageMeasured ? "true" : "false"}
+            data-usage-scope={usageSessionComplete ? "session" : "partial"}
           >
             {providerUsageMeasured ? (
               <>
                 <span>
-                  {t("chat.usageInput")} {formatCompactTokenCount(usage.inputTokens)}
+                  {t("chat.usageInput")} {formatCompactTokenCount(providerUsage.inputTokens)}
                 </span>
                 <span>
-                  {t("chat.usageOutput")} {formatCompactTokenCount(usage.outputTokens)}
+                  {t("chat.usageOutput")} {formatCompactTokenCount(providerUsage.outputTokens)}
                 </span>
-                {usage.cacheReadTokens !== undefined ? (
+                {providerUsage.cacheReadTokens !== undefined ? (
                   <span>
-                    {t("chat.usageCacheRead")} {formatCompactTokenCount(usage.cacheReadTokens)}
+                    {t("chat.usageCacheRead")} {formatCompactTokenCount(providerUsage.cacheReadTokens)}
                   </span>
                 ) : null}
                 {cacheRate !== undefined ? (
@@ -527,14 +542,14 @@ export function ContextUsageInspector({
                     {t("chat.usageCacheRate")} {cacheRate}%
                   </span>
                 ) : null}
-                {usage.cacheWriteTokens !== undefined ? (
+                {providerUsage.cacheWriteTokens !== undefined ? (
                   <span>
-                    {t("chat.usageCacheWrite")} {formatCompactTokenCount(usage.cacheWriteTokens)}
+                    {t("chat.usageCacheWrite")} {formatCompactTokenCount(providerUsage.cacheWriteTokens)}
                   </span>
                 ) : null}
-                {usage.reasoningTokens !== undefined ? (
+                {providerUsage.reasoningTokens !== undefined ? (
                   <span>
-                    {t("chat.usageReasoning")} {formatCompactTokenCount(usage.reasoningTokens)}
+                    {t("chat.usageReasoning")} {formatCompactTokenCount(providerUsage.reasoningTokens)}
                   </span>
                 ) : null}
               </>

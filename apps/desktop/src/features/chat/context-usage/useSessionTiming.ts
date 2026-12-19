@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type {
   AgentActivity,
+  MessageUsage,
   SessionSummary,
   UiMessage,
 } from "@pi-desktop/shared";
@@ -16,6 +17,7 @@ import {
 import { addThroughputTotals, type GenerationThroughputTotals } from "@pi-desktop/shared";
 import type { SessionHistoryWindow } from "../../../stores/app-state";
 import { sumOwnSessionThroughput } from "../../../lib/generation-throughput";
+import { mergeSessionUsageSelections, selectSessionUsage } from "../../../lib/session-usage";
 
 type HistoryLoadState = {
   key: string;
@@ -36,6 +38,22 @@ export type SessionTimingView = {
   historyStatus: "loading" | "ready" | "error";
   /** The session's own settled generation throughput, whole session not latest turn. */
   throughput?: GenerationThroughputTotals;
+  /**
+   * The current main session's cumulative own provider usage: earlier paged
+   * history plus the live window, operation-deduped, child rows excluded.
+   * While history is still loading (or failed) this is the live window only
+   * and `usageComplete` is false — a partial fold must never pass as the
+   * whole session.
+   */
+  usage?: MessageUsage;
+  /** True only when every earlier page has loaded: the fold is the session. */
+  usageComplete: boolean;
+  /**
+   * The latest usage-bearing main turn's usage across all its requests
+   * (live window; the projection's turn boundary). Absent when no own turn
+   * in the window measured usage.
+   */
+  latestTurnUsage?: MessageUsage;
 };
 
 export function useSessionTiming({
@@ -157,6 +175,22 @@ export function useSessionTiming({
   const throughput = enabled
     ? addThroughputTotals(earlierTotals?.throughput, sumOwnSessionThroughput(messages))
     : undefined;
+  // Cumulative own provider usage, same windowing as throughput: earlier
+  // pages plus the live window re-union by operation identity, so a row
+  // replayed across both counts once. Keyed to the same history load as
+  // `earlierTotals`, so a session switch or a still-loading page can never
+  // lend this session another session's figure, and the completeness flag
+  // says plainly when the fold covers only the live window.
+  const usageComplete = enabled && historyStatus === "ready";
+  // One selection pass over the live window, merged seam-aware with the
+  // earlier pages' selection: a turn spanning the history boundary keeps
+  // both sides, and the merged session figure re-unions operations.
+  const liveUsage = enabled ? selectSessionUsage(messages) : undefined;
+  const mergedUsage = enabled
+    ? mergeSessionUsageSelections(earlierTotals?.usageSelection, liveUsage)
+    : undefined;
+  const usage = mergedUsage?.sessionUsage;
+  const latestTurnUsage = mergedUsage?.latestTurnUsage;
 
-  return { timing, breakdown, historyStatus, throughput };
+  return { timing, breakdown, historyStatus, throughput, usage, usageComplete, latestTurnUsage };
 }

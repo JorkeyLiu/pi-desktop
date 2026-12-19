@@ -199,9 +199,9 @@ pub struct MessageAttachment {
 }
 
 /// Settled-only generation throughput sample for one completed assistant
-/// turn: a local estimate of the generated content the client received over
-/// the monotonic first-to-last content-arrival span, with the committed
-/// sample count (always 1 on a parent row). Provider usage never feeds it.
+/// turn: the provider-reported output token count (reasoning included as
+/// reported) over the complete monotonic dispatch-to-response-completion
+/// request span, with the committed sample count (always 1 on a parent row).
 /// Absent on legacy rows, failed/aborted turns, and turns with no usable
 /// figure — never an invented zero.
 ///
@@ -212,13 +212,12 @@ pub struct MessageAttachment {
 /// the type, so every write path that parses a message inherits the same
 /// finite, non-negative rule and a bad payload never silently loses its stats.
 ///
-/// `basis` discriminates the client-observed timing from older samples: new
-/// samples carry `Some("client-estimate")`, while stored `stream`, `request`,
-/// and unmarked payloads are retained unchanged but never mixed into a
-/// client-estimate rate. `version` discriminates the corrected content-arrival
-/// counting from the earlier client-estimate revision: pre-correction rows
-/// keep no version and stay readable, but consumers never fold them into a
-/// corrected rate.
+/// `basis` discriminates the timing: current samples carry `Some("request")`
+/// unversioned, and only a valid historical request total (no `version`,
+/// integer counts, finite positive duration) joins a rate. Stored `stream`,
+/// `client-estimate` (every revision), unmarked, and versioned payloads are
+/// retained unchanged but never mixed into a request rate; consumers reject
+/// a non-qualifying figure whole rather than normalizing it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThroughputTotals {
@@ -234,7 +233,8 @@ pub struct ThroughputTotals {
         deserialize_with = "deserialize_throughput_basis"
     )]
     pub basis: Option<String>,
-    /// Measurement revision of a client-estimate sample; absent before it.
+    /// Legacy measurement revision on stored rows; the request figure is
+    /// unversioned, so any versioned total never joins a rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
 }
@@ -267,9 +267,9 @@ where
     }
     Ok(value)
 }
-/// The timing basis is a closed discriminator: absent, `request`, and
-/// `stream` are legacy samples (retained, never folded), and
-/// `client-estimate` is what the client-observed contract produces.
+/// The timing basis is a closed discriminator: `request` is the current
+/// unversioned figure, and `stream`, `client-estimate`, and absent are
+/// legacy samples (retained, never folded into a request rate).
 fn deserialize_throughput_basis<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -9020,8 +9020,8 @@ mod tests {
 
     /// Rows written before the fractional and discriminator contracts stored
     /// whole milliseconds and no basis: they still load unchanged, and the
-    /// earlier stream and request discriminators remain readable too, while
-    /// the current client-estimate one is accepted.
+    /// earlier stream, request, and client-estimate discriminators remain
+    /// readable too (only a valid request total folds into a rate).
     #[test]
     fn legacy_integer_and_request_throughput_payloads_still_load() {
         let totals: ThroughputTotals =

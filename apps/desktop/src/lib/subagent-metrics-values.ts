@@ -45,10 +45,11 @@ export type SubagentMetrics = {
   /** Cumulative billed spend, ledger-deduped by operation identity. */
   usage?: MessageUsage;
   /**
-   * Canonical per-run generation throughput totals, folded per run segment
-   * (latest snapshot per delegation) and summed over a chain. Absent means
-   * the chain reported no usable figure: failed, aborted, in-flight, and
-   * usage-less turns never contribute, and legacy payloads carry no totals.
+   * Canonical per-run generation throughput totals (unversioned
+   * `basis: "request"` only), folded per run segment (latest snapshot per
+   * delegation) and summed over a chain. Absent means the chain reported no
+   * usable figure: failed, aborted, in-flight, and usage-less turns never
+   * contribute, and totals on any other basis or revision never join.
    * Callers render `—`, never an invented zero or a heuristic estimate.
    */
   throughput?: GenerationThroughputTotals;

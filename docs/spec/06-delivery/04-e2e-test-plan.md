@@ -6996,9 +6996,10 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   are excluded, and one inline provider-usage summary plus one aggregate
   tool-usage summary remain. There is no doubled heading rule or inner section
   hairline. For a transcript with more than one loaded page, wait for earlier
-  timing metadata to finish loading and confirm the cumulative values include
-  it. 5) Scroll the transcript and resize the window while the
-  panel is open. Toggle and resize the sidebar and work panel while the panel
+  timing and usage metadata to finish loading and confirm the cumulative
+  timing and model-usage values include it, while occupancy and the turn
+  total still describe only the latest request and latest parent turn. 5)
+  Scroll the transcript and resize the window while the panel is open.
   remains open. 6) Move the pointer away from the panel, then dismiss it by
   clicking the trigger again, clicking outside it, and pressing Escape from
   the keyboard. 7) Open the work panel on a browser-preview artifact, open the
@@ -7024,14 +7025,23 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   only while the inspector is open. Provider
   values remain exact, tool values remain visibly approximate through the `~`
   aggregate total, and no per-tool list, source badge, progress bar, or
-  explanatory estimate paragraph is rendered. Occupancy, turn total, and
-  provider cache/input/output/reasoning/hit-rate are the last usage-bearing
-  assistant message, not the summed tool-loop, so cache read stays on the
-  same scale as the context window. The cache hit rate is omitted
-  when cache-read metadata is absent rather than inferred. A published 1m-class
-  limit (for example `gpt-5.6-luna` at 1,050,000 tokens) is shown instead of
-  128k, the same effective window is used by the agent runtime, and a non-default
-  Advanced override remains honored. Generation rate remains a completed-turn
+  explanatory estimate paragraph is rendered. Occupancy (and the ring and
+  used/window counts) is the last usage-bearing own assistant message — the
+  latest request, or the rebuilt checkpoint estimate while it governs — not
+  the summed tool-loop, so occupancy stays on the context-window scale. The
+  turn total （本轮合计） is the summed usage of the latest usage-bearing own
+  parent turn. The model-usage row （模型用量） is the cumulative provider
+  usage of the whole own main session, including earlier transcript pages,
+  folded by physical operation identity so a re-reported request counts
+  once, with child-session rows excluded; its reasoning value is the summed
+  subset of its summed output and is never added into a total. Its cache hit
+  rate is `sum(cacheRead) / sum(input + cacheRead + cacheWrite)`, where
+  `inputTokens` excludes both cache read and cache write, and the rate is
+  omitted when no cache-read metadata exists rather than inferred. A
+  published 1m-class limit (for example `gpt-5.6-luna` at 1,050,000 tokens) is
+  shown instead of 128k, the same effective window is used by the agent
+  runtime, and a non-default Advanced override remains honored. Generation
+  rate remains a completed-turn
   value and does not update during streaming; Retry
   re-sends the nearest preceding user prompt and is disabled while a turn is
   running; the portaled panel stays inside the conversation pane so the work
@@ -11873,35 +11883,30 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     aborted turns never commit a sample. When provider output usage is
     unavailable, the persisted display estimate of visible output stays
     labelled approximate as before.
-  - Completed-response speed is the client's local estimate over each content
-    block's own first-to-last content span: the existing pi-ai text estimate of
-    the accumulated streamed text, thinking, or tool arguments of that block,
-    minus the same estimate at that block's first content arrival (monotonic).
-    No block inherits another block's baseline. The wait for first
-    content, hidden reasoning that never streamed, tool execution,
-    inter-request gaps, and the terminal usage tail are excluded; streamed
-    thinking and tool arguments count exactly like text. Tool start and end
-    frames are notification snapshots, never content arrivals: they never enter
-    the content, baseline, numerator, or clock. The raw tool delta is measured;
-    a start frame's nonempty arguments are kept only to suppress the one exact
-    Google replay delta that repeats them (an empty `{}` start is ordinary
-    initialization, so a real raw `{}` delta counts, and repeated identical raw
-    deltas count normally). A block with a single arrival, a non-positive span,
-    or no estimated token increase contributes neither tokens nor time, so a
-    response of single-arrival blocks yields no sample; a response with at
-    least one valid block commits one sample whose duration is the union of the
-    valid block intervals (overlaps counted once, gaps between disjoint windows
-    excluded). Final usage is never read, so a missing or nonsensical
-    usage cannot change the figure. Persisted samples carry
-    `basis: "client-estimate"` and `version: 3`; totals stored with
-    `basis: "request"`, `basis: "stream"`, without a basis (retired windows),
-    or a `client-estimate` total from an older revision (revision 2 spanned a
-    whole response, so its window can join blocks that never overlapped, and
-    revision 1 mixed block snapshots in) are retained and still deserialize but
-    are shown as absent, never mixed or recalculated. The estimate uses no
-    tokenizer and no per-provider rules, so it reflects received content and
-    delivery after the first content rather than true model decode speed.
-    Stopped partial responses retain the sidecar duration fallback.
+  - Completed-response speed is the provider's full reported output count
+    (reasoning included as reported, never added twice) over that same
+    request's complete monotonic dispatch-to-response-completion duration,
+    including the wait for the first content. Stream chunks are never
+    observed, so a buffered response, many deltas, and a single-arrival or
+    tool-call-only response with the same output count and request duration
+    report the same rate. Tool execution, inter-request gaps, and user wait
+    belong to no request span and are excluded; failed, aborted, and
+    in-flight attempts and provider retries replaced by a successful attempt
+    never contribute. A request with a missing or invalid output count or a
+    missing or non-positive duration commits no sample: no local estimate is
+    substituted for a missing provider count or span, and first-content
+    timing is never used. One settled complete request commits one sample as
+    summed tokens over summed valid request durations (never an average of
+    per-response rates). Persisted samples carry unversioned
+    `basis: "request"` (no measurement revision); only valid historical
+    stored `request` totals — unversioned, integer token/sample counts,
+    finite positive duration — join the fold, while versioned, malformed, or
+    fractional-count totals and totals on the retired client-estimate bases
+    (every revision), the `stream` basis, or without a basis are retained and
+    still deserialize but are shown as absent, never mixed or recalculated.
+    Stopped partial responses retain the sidecar duration fallback and, when
+    provider output usage is unavailable, the visibly approximate persisted
+    display estimate — neither enters a throughput sample.
 - **Specs linked**: `03-runtime/01-ipc-protocol.md`,
   `03-runtime/02-agent-runtime.md` §5b/§9,
   `04-ux/07-ui-design-system.md` §8.2–8.3,
@@ -15170,17 +15175,21 @@ This test plan spec is accepted when:
   `0 turns · 0 calls` and `—` Speed; the
   child's model and reasoning level sit on the
   footer's static model chip. The throughput figure is the selected chain's one
-  session average from its canonical per-run totals — client-estimated
-  streamed content over summed first-to-last content-arrival spans, shown in
-  `tok/s` and stated with no estimate prefix, no tooltip, and no sample-count
-  helper. Totals stored on the retired complete-request, provider-stream, or
-  unmarked bases are treated as absent, never mixed.
-  contribute, usage-less
-  turns never contribute, and child
-  transcript rows never contribute; a re-reported run segment replaces its
-  totals rather than doubling them, and only distinct run segments sum. A real
-  provider zero over a positive span reads `0`; the figure reads `—` when no
-  snapshot in the chain carries totals.
+  session average from its canonical per-run totals (`basis: "request"`: the
+  provider's full reported output count, reasoning included as reported, over
+  the summed complete dispatch-to-response-completion durations of the valid
+  successful requests), shown in `tok/s` and stated with no estimate prefix,
+  no tooltip, and no sample-count helper. Only valid historical stored
+  `request` totals — unversioned, with integer token/sample counts and a
+  finite positive duration — join the figure; versioned, malformed, or
+  fractional-count totals and totals on the retired client-estimate (every
+  revision), stream, or unmarked bases are treated as absent, never mixed.
+  Failed, aborted, and in-flight runs never contribute, usage-less turns
+  never contribute, and child transcript rows never contribute; a
+  re-reported run segment replaces its totals rather than doubling them, and
+  only distinct run segments sum. A real provider zero over a positive
+  request span reads `0`; the figure reads `—` when no snapshot in the chain
+  carries totals.
   The card is a single button that activates this tab — there is no second click
   on the card that closes it, no caret and no `aria-expanded` on the card — and
   the tab is closed only through its own close control.

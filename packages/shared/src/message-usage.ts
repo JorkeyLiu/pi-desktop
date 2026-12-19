@@ -1,4 +1,3 @@
-import { GENERATION_THROUGHPUT_VERSION } from "./types/messages.js";
 import type { MessageUsage, MessageUsageCost, GenerationThroughputTotals, UsageOperation, UsageProvenance } from "./types/messages.js";
 
 const tokenKeys = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "totalTokens"] as const;
@@ -96,45 +95,52 @@ export function addUsage(total: MessageUsage | undefined, next: MessageUsage | u
   };
 }
 /**
+ * The one validation rule for a request-basis generation throughput total.
+ * Accepts only the historical unversioned figure: `basis: "request"` with no
+ * `version`, a finite non-negative integer `tokens`, a finite positive
+ * (possibly fractional) `durationMs`, and a finite positive integer
+ * `samples`. Any other basis — `stream`, `client-estimate` in every revision,
+ * unmarked — and any versioned total is rejected whole (never normalized).
+ * Extra fields are stripped; the canonical result never carries a version.
+ */
+export function parseGenerationThroughputTotals(value: unknown): GenerationThroughputTotals | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { tokens, durationMs, samples, basis, version } = value as Record<string, unknown>;
+  if (basis !== "request") return undefined;
+  if (version !== undefined) return undefined;
+  if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0 || !Number.isInteger(tokens)) return undefined;
+  // A committed request always spans a positive dispatch-to-end duration;
+  // a zero span carries no rate and is not a summable figure.
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || !(durationMs > 0)) return undefined;
+  if (typeof samples !== "number" || !Number.isFinite(samples) || samples <= 0 || !Number.isInteger(samples)) return undefined;
+  return { tokens, durationMs, samples, basis: "request" };
+}
+/**
  * Additive fold of canonical per-run generation throughput totals over one
  * session or one chain. A missing side is the identity (absent stays absent
- * unless a side carries a validated figure); a real zero estimate survives.
- * Malformed totals — negative, non-finite, or zero-sample — are dropped
- * rather than inventing a figure: partial totals are not a measurement.
+ * unless a side carries a validated figure); a real provider zero survives.
+ * Malformed totals — negative, non-finite, fractional-count, or zero-sample —
+ * are dropped rather than inventing a figure: partial totals are not a
+ * measurement.
  *
- * Only corrected `basis: "client-estimate"` samples join the fold. Legacy
- * `stream`, `request`, and unmarked totals, and pre-correction samples without
- * the current measurement revision, are retained wherever they were stored,
- * but they are never mixed into a corrected rate: without a trustworthy
- * client-observed span the figure is simply absent.
+ * Only unversioned `basis: "request"` samples join the fold. Legacy totals on
+ * any other basis — `stream`, `client-estimate`, unmarked — and versioned
+ * totals, are retained wherever they were stored, but they are never mixed
+ * into a full-request rate: without a reliable request span the figure is
+ * simply absent.
  */
 export function addThroughputTotals(
   total: GenerationThroughputTotals | undefined,
   next: GenerationThroughputTotals | undefined,
 ): GenerationThroughputTotals | undefined {
-  const left = validThroughputTotals(total);
-  const right = validThroughputTotals(next);
+  const left = parseGenerationThroughputTotals(total);
+  const right = parseGenerationThroughputTotals(next);
   if (!left) return right;
   if (!right) return left;
   return {
     tokens: left.tokens + right.tokens,
     durationMs: left.durationMs + right.durationMs,
     samples: left.samples + right.samples,
-    basis: "client-estimate",
-    version: GENERATION_THROUGHPUT_VERSION,
+    basis: "request",
   };
-}
-function validThroughputTotals(
-  value: GenerationThroughputTotals | undefined,
-): GenerationThroughputTotals | undefined {
-  if (!value) return undefined;
-  const { tokens, durationMs, samples, basis, version } = value;
-  if (basis !== "client-estimate") return undefined;
-  if (version !== GENERATION_THROUGHPUT_VERSION) return undefined;
-  if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return undefined;
-  // A committed sample always spans a positive first-to-last content window;
-  // a zero span carries no rate and is not a summable figure.
-  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || !(durationMs > 0)) return undefined;
-  if (typeof samples !== "number" || !Number.isFinite(samples) || samples <= 0) return undefined;
-  return { tokens, durationMs, samples, basis: "client-estimate", version: GENERATION_THROUGHPUT_VERSION };
 }

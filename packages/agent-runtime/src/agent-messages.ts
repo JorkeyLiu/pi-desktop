@@ -55,6 +55,50 @@ export function toJsonObject(value: unknown): Record<string, JsonValue> {
 /** Pi requires numeric costs, including when replaying history with no price. */
 export type AccountedPiUsage = Usage & { desktopUsage?: MessageUsage };
 
+/**
+ * The provider's raw reported output count, for generation throughput only.
+ *
+ * Throughput is an exact measurement, so it must never consume the
+ * display-side normalization above: `usageFromPi` rounds and clamps
+ * (missing, NaN, negative, fractional, and infinite raw counts become a
+ * rounded nonnegative integer), which would silently turn a malformed
+ * count into a fabricated rate. Only a nonnegative integer the provider
+ * actually reported qualifies — including a genuine zero over a positive
+ * request. The all-zero placeholder (no tokens anywhere) is an unreported
+ * count, not a reported zero, and never qualifies.
+ */
+export function rawProviderOutputTokens(
+  usage: Usage | undefined | null,
+): number | undefined {
+  if (!usage) return undefined;
+  const retained = (usage as AccountedPiUsage).desktopUsage;
+  if (retained) {
+    return rawProviderOutputTokens({
+      input: retained.inputTokens,
+      output: retained.outputTokens,
+      cacheRead: retained.cacheReadTokens ?? 0,
+      cacheWrite: retained.cacheWriteTokens ?? 0,
+      totalTokens: retained.totalTokens,
+      cost: retained.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    } as Usage);
+  }
+  const output = usage.output;
+  if (
+    typeof output !== "number" ||
+    !Number.isInteger(output) ||
+    output < 0
+  ) {
+    return undefined;
+  }
+  const anyToken =
+    (usage.input ?? 0) > 0 ||
+    output > 0 ||
+    (usage.cacheRead ?? 0) > 0 ||
+    (usage.cacheWrite ?? 0) > 0 ||
+    (usage.totalTokens ?? 0) > 0;
+  return anyToken ? output : undefined;
+}
+
 export function usageFromPi(
   usage: Usage | undefined | null,
   provenance: UsageProvenance = {},
