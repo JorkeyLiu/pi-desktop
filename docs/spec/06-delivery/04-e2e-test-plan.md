@@ -2457,6 +2457,17 @@ validation still needed.
   paging reached the transcript head. The `2d5f6f893` numbers above stay as the
   record of the earlier event, not as the current tested source.
 
+  Opt-in performance profile (same script, default off): with
+  `PI_SCOPED_PERF_PROFILE=1` the result JSON additionally carries
+  `performanceProfile` — click-to-display spans and `session.get`
+  round-trip bytes/duration (measured at the harness NDJSON proxy, not
+  inside host-core) for the initial main page and the subagent panel's
+  first on-demand page, `agent.getStatus` elapsed (the only existing
+  read-only runtime-status call; there is no `getRuntime` surface), and
+  `ps` CPU/RSS for only the harness-spawned Electron main and real host
+  PIDs on macOS/Linux. Without the flag, behavior and artifacts are
+  unchanged.
+
 #### E2E-207g: A delegate tab pages one continuous window, ceiling-free
 
 - **Preconditions**: Delegate chains long enough to page several times at the

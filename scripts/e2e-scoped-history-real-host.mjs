@@ -44,10 +44,23 @@
  *   PI_SCOPED_ARTIFACT_DIR  directory for screenshots, host log, and result JSON.
  *   PI_SCOPED_BASE_REF      comparison ref for the recorded base (defaults to
  *                           the integration branch, then origin/main).
+ *   PI_SCOPED_PERF_PROFILE  opt-in (`=1`): additionally measure, in the result
+ *                           JSON under `performanceProfile`, the initial main
+ *                           page's click-to-display span and its `session.get`
+ *                           proxy round-trip (request/response NDJSON bytes
+ *                           and duration, measured at the harness proxy, not
+ *                           inside host-core), the subagent panel's first-page
+ *                           equivalents, `agent.getStatus` elapsed (the only
+ *                           existing runtime-status read; there is no
+ *                           `getRuntime` surface), and `ps` CPU/RSS for the
+ *                           two PIDs this harness spawned (Electron main and
+ *                           the real host child) on macOS/Linux. Default off:
+ *                           behavior and artifacts are unchanged.
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+const PERF_PROFILE = process.env.PI_SCOPED_PERF_PROFILE === "1";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -347,12 +360,14 @@ function writeHostProxy(tempRoot) {
     path,
     `#!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const real = ${JSON.stringify(REAL_HOST)};
 const log = ${JSON.stringify(logPath)};
 const gate = ${JSON.stringify(gatePath)};
+const perf = ${JSON.stringify(PERF_PROFILE)};
+const hostPidPath = ${JSON.stringify(join(tempRoot, "host-child.pid"))};
 // The log outlives one host process: a restart spawns this proxy again, so the
 // request counter must continue from what the file already holds. Evidence
 // ranges taken before a restart then still address the later reads.
@@ -422,7 +437,7 @@ function onRequest(line) {
   let wire;
   try { wire = JSON.parse(line); } catch { return; }
   if (wire.id === undefined || wire.id === null) return;
-  const event = { seq: ++seq, method: wire.method, params: wire.params };
+  const event = { seq: ++seq, method: wire.method, params: wire.params, ...(perf ? { perfRequestedAtMs: Date.now(), perfRequestBytes: Buffer.byteLength(line, "utf8") } : {}) };
   pending.set(String(wire.id), event);
   logEvent({ kind: "request", ...event });
   const shouldHold = wire.method === "session.get" &&
@@ -446,10 +461,12 @@ function onResponse(line) {
     method: request.method,
     params: request.params,
     ...(wire.error ? { error: wire.error } : { summary: summarize(request.method, request.params, wire.result) }),
+    ...(perf && request.perfRequestedAtMs !== undefined ? { perf: { requestBytes: request.perfRequestBytes, responseBytes: Buffer.byteLength(line, "utf8"), roundTripMs: Date.now() - request.perfRequestedAtMs } } : {}),
   });
 }
 
 const child = spawn(real, [], { stdio: ["pipe", "pipe", "pipe"], env: process.env });
+if (perf && child.pid) { try { writeFileSync(hostPidPath, String(child.pid)); } catch {} }
 const releaseHeld = setInterval(() => {
   if (existsSync(gate) || held.length === 0) return;
   for (const line of held.splice(0)) child.stdin.write(line + "\\n");
@@ -491,7 +508,7 @@ for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
 `,
   );
   chmodSync(path, 0o755);
-  return { path, logPath, gatePath };
+  return { path, logPath, gatePath, hostPidPath: join(tempRoot, "host-child.pid") };
 }
 
 function freePort() {
@@ -715,6 +732,22 @@ for (const path of [dataDir, profileDir, homeDir, workspace]) mkdirSync(path, { 
 writeFileSync(join(workspace, "README.md"), "synthetic workspace for scoped history E2E\n");
 const proxy = writeHostProxy(tempRoot);
 
+const performanceProfile = {
+  enabled: PERF_PROFILE,
+  notes: PERF_PROFILE
+    ? [
+        "session.get duration/bytes are measured at the harness NDJSON proxy round-trip, not inside host-core.",
+        "Initial display spans are click-to-first-contentful-row in the Electron renderer (poll-detected, ms resolution).",
+        "ps samples cover only the two PIDs this harness spawned (Electron main, real host child); unavailable on Windows.",
+        "No getRuntime surface exists; agent.getStatus is the existing read-only runtime-status call and cannot distinguish a materialized runtime from its default idle answer.",
+      ]
+    : [],
+  initialMain: null,
+  firstDelegationPage: null,
+  agentGetStatus: null,
+  processes: {},
+};
+
 const provenanceAtStart = captureProvenance();
 const result = {
   testedSource: {
@@ -731,6 +764,7 @@ const result = {
   },
   phases: {},
   evidence: {},
+  ...(PERF_PROFILE ? { performanceProfile } : {}),
 };
 
 let desktop = null;
@@ -787,6 +821,51 @@ function readsFor(fromSeq, predicate = () => true) {
   return hostEvents(fromSeq).filter(
     (event) => event.method === "session.get" && predicate(event),
   );
+}
+
+function perfSessionGet(event) {
+  if (!PERF_PROFILE || !event?.perf) return null;
+  return {
+    seq: event.seq,
+    historyScopeKind: event.params?.historyScope?.kind ?? null,
+    requestBytes: event.perf.requestBytes,
+    responseBytes: event.perf.responseBytes,
+    roundTripMs: event.perf.roundTripMs,
+    returnedRows: event.summary?.returnedRows ?? null,
+    childRows: event.summary?.childRows ?? null,
+  };
+}
+
+/** CPU/RSS for one harness-spawned PID only; never enumerates other processes. */
+function perfProcessSample(pid) {
+  if (!PERF_PROFILE || !Number.isInteger(pid) || process.platform === "win32") return null;
+  try {
+    const out = execFileSync("ps", ["-o", "%cpu=,rss=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    const [cpuPercent, rssKb] = out.split(/\s+/).map(Number);
+    if (!Number.isFinite(cpuPercent) || !Number.isFinite(rssKb)) return null;
+    return { pid, cpuPercent, rssBytes: rssKb * 1024 };
+  } catch {
+    return null;
+  }
+}
+
+/** Real host PID: the proxy writes its own child's PID (perf mode only). */
+function perfHostPid() {
+  if (!PERF_PROFILE) return null;
+  try {
+    const pid = Number(readFileSync(proxy.hostPidPath, "utf8").trim());
+    return Number.isInteger(pid) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function perfSampleProcesses(label) {
+  if (!PERF_PROFILE) return;
+  performanceProfile.processes[label] = {
+    electronMain: perfProcessSample(desktopChild?.pid),
+    rustHost: perfProcessSample(perfHostPid()),
+  };
 }
 
 /**
@@ -1400,6 +1479,7 @@ try {
 
   // ------------------------------------------------- 1. sidebar -> main scope
   const mainFrom = mark();
+  const perfMainClickedAtMs = PERF_PROFILE ? Date.now() : null;
   await desktop.evaluate(
     `document.querySelector(${JSON.stringify(aRow)}).click()`,
   );
@@ -1452,6 +1532,13 @@ try {
   assert(!mainIds.some((id) => /^child-[123]-/.test(id)), "no delegate child renders standalone");
   assert(mainIds.includes(TASK_3), "the newest root Task card is in the main page");
   assert(!mainIds.includes(TASK_1), "the root Task card is outside the newest page budget");
+  if (PERF_PROFILE) {
+    performanceProfile.initialMain = {
+      clickToDisplayMs: Date.now() - perfMainClickedAtMs,
+      sessionGet: perfSessionGet(initialMainRead),
+    };
+    perfSampleProcesses("afterInitialMainDisplay");
+  }
   result.phases.sidebarMain = {
     read: compactEvent(initialMainRead),
     domRows: mainIds.length,
@@ -1499,6 +1586,7 @@ try {
 
   // --------------------------------------------- 3. root Task opens panel
   const panelFrom = mark();
+  const perfPanelClickedAtMs = PERF_PROFILE ? Date.now() : null;
   await desktop.evaluate(
     `document.querySelector('[data-message-id="${TASK_1}"] button.subagent-task-card').click()`,
   );
@@ -1574,6 +1662,22 @@ try {
   assert.equal(firstTab.loading.ariaHidden, "true", "idle older-loading furniture is hidden");
   assert(!firstTab.messageIds.includes("root-user"), "the ordinary root prompt stays outside the local scope");
   assert(!firstTab.messageIds.includes("ordinary-0"), "ordinary main rows stay outside the local scope");
+  if (PERF_PROFILE) {
+    performanceProfile.firstDelegationPage = {
+      clickToDisplayMs: Date.now() - perfPanelClickedAtMs,
+      sessionGet: perfSessionGet(firstPanelRead),
+    };
+    perfSampleProcesses("afterFirstDelegationPage");
+    const statusStartedAtMs = Date.now();
+    const statusResult = await desktop.evaluate(
+      `window.piDesktop.invoke(window.piDesktop.channels.invoke.agentGetStatus, ${JSON.stringify(SESSION_A)})`,
+    );
+    performanceProfile.agentGetStatus = {
+      elapsedMs: Date.now() - statusStartedAtMs,
+      isRunning: statusResult?.data?.status?.isRunning ?? null,
+      pendingToolConfirmations: statusResult?.data?.status?.pendingToolConfirmations ?? null,
+    };
+  }
   result.phases.panelOpen = { read: compactEvent(firstPanelRead), tab: firstTab };
 
   // ----------------- 3b. search a nested child -> its owning tab, from a partial window
