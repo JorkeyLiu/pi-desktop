@@ -6940,12 +6940,17 @@ window; opening a normal panel afterward must still work.
     boundary (hidden child and same-turn steering rows inside the turn); an
     old host without `session.deleteMessagesScoped` answering the unknown
     method with no fallback, and the outbox/agent staying intact on failure.
-- **Tested source (rendered journey)**: dirty worktree head
-  `628163ad70f9ba8cd8dcfe8955c39bfdd728d268`, base
-  `e98d83a05f7ed048a1d54611e169dca450b59579` (`origin/main`), 29 worktree
-  status entries, code diff `sha256
-  a61d108243f75a29ccb2c762b8e07a63726533784f94df590be1d3cae6416e4a`
-  (this documentation record was written after that run).
+- **Tested source (rendered journey)**: clean committed head
+  `c859619a89c6d092839b2342d7a2cc047570b008` (`feat(chat): add scoped
+  transcript deletion`), base
+  `e98d83a05f7ed048a1d54611e169dca450b59579` (`origin/main`), 0 worktree
+  status entries, worktree diff `sha256`
+  `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`
+  (empty — the tree is clean at that head; this documentation record was
+  written after the pre-commit run it re-records, whose dirty-tree code
+  diff was `sha256`
+  `a61d108243f75a29ccb2c762b8e07a63726533784f94df590be1d3cae6416e4a`, head
+  `628163ad70f9ba8cd8dcfe8955c39bfdd728d268`).
 - **E2E suites / Result (rendered journey)**:
   `E2E-CHAT-delete-turn-rendered-user-path` PASS (exit 0); all phases
   passed, revision phase `deleted-current-version-2/2`.
