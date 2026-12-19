@@ -181,6 +181,7 @@ function LocalWorkPanel({
   sidebarWidth = 0,
   onAutoCollapseSidebar,
   maximized = false,
+  enterSettled = false,
   onToggleMaximize,
 }: {
   /**
@@ -203,6 +204,14 @@ function LocalWorkPanel({
   onAutoCollapseSidebar?: () => void;
   /** Preview mode: the panel takes MainChat's width as well. */
   maximized?: boolean;
+  /**
+   * The dock's placeholder already holds this open's final width, so the
+   * paused column is not allowed to sweep open over it again: replaying the
+   * width motion would widen the chat column back and lay the whole
+   * transcript out twice (wide, then narrow). The entrance keeps its slide
+   * and fade, at the width the placeholder reserved.
+   */
+  enterSettled?: boolean;
   /** Toggles the preview mode from the panel header. */
   onToggleMaximize?: () => void;
 }) {
@@ -996,6 +1005,7 @@ function LocalWorkPanel({
     <aside
       className={cx(
         "work-panel",
+        enterSettled && "is-enter-settled",
         maximized && "is-maximized",
         exiting && !exitAnimationReady && "is-exit-pending",
         exitAnimationReady && "is-exiting",

@@ -1,4 +1,4 @@
-import { type CSSProperties, lazy, type ReactNode, Suspense, useCallback, useEffect } from "react";
+import { type CSSProperties, lazy, type ReactNode, Suspense, useCallback, useEffect, useState } from "react";
 import { BrowserPagesManager, BrowserPagesToolbarButton } from "../../components/BrowserPagesManager";
 import { ConversationTopbar } from "../../components/ConversationTopbar";
 import { ExtensionPromptHost } from "../../components/ExtensionPromptDialog";
@@ -111,6 +111,21 @@ export function AppShell() {
     requestedPanelWidth: workPanelWidth,
     maximized: workPanelMaximized,
   }).panelWidth;
+
+  // The dock's placeholder is the first frame of an open whose panel chunk is
+  // not loaded yet. It already takes the dock's final width, so the real panel
+  // that replaces it must not replay the width-sweeping entrance: the chat
+  // column is already at its narrow width, and replaying the motion would lay
+  // the whole transcript out at the wide width and at the narrow one again. A
+  // panel mounted without a placeholder (chunk already loaded) keeps the full
+  // entrance motion.
+  const [workPanelPlaceholderShown, setWorkPanelPlaceholderShown] = useState(false);
+  const markWorkPanelPlaceholder = useCallback((node: HTMLElement | null) => {
+    if (node) setWorkPanelPlaceholderShown(true);
+  }, []);
+  useEffect(() => {
+    if (!presentedWorkPanelOpen && !workPanelExiting) setWorkPanelPlaceholderShown(false);
+  }, [presentedWorkPanelOpen, workPanelExiting]);
 
   // A boot that never reaches the shell gets a surface it can act on instead of
   // a window that only knows how to wait (issue #831). Rendered as a direct child
@@ -265,6 +280,7 @@ export function AppShell() {
               <Suspense
                 fallback={
                   <aside
+                    ref={markWorkPanelPlaceholder}
                     className="work-panel work-panel-pending"
                     role="status"
                     aria-label={t("app.loadingView")}
@@ -279,6 +295,7 @@ export function AppShell() {
                 }
               >
                 <WorkPanel
+                  enterSettled={workPanelPlaceholderShown}
                   panelBlocked={searchOpen}
                   exiting={workPanelExiting}
                   onExitAnimationEnd={() =>
