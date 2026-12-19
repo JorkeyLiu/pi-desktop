@@ -8,6 +8,7 @@ import {
   preserveAnnounceOrder,
   tagMessageAnnounceOrder,
   toolPreparationMatches,
+  isProjectedChildMessage,
 } from "@pi-desktop/shared";
 import {
   getSessionMessageSnapshot,
@@ -458,6 +459,37 @@ export function removeLiveSessionMessage(
 }
 
 /**
+ * Keep a full row over a reduced copy of itself when a cache boundary would
+ * otherwise replace it wholesale. A reduced child row (`childPayloadSummary`)
+ * is display-only shape; the untagged row the cache already holds for the
+ * same id is strictly more usable, so a stale projected read can never
+ * shadow it. Rows with no full counterpart pass through unchanged, and an
+ * incoming array with no tagged rows keeps its identity.
+ */
+export function preserveFullChildRows(
+  existing: readonly UiMessage[] | undefined,
+  incoming: UiMessage[],
+): UiMessage[] {
+  if (!existing?.length || !incoming.some(isProjectedChildMessage)) return incoming;
+  const fullById = new Map<string, UiMessage>();
+  for (const message of existing) {
+    if (!isProjectedChildMessage(message)) fullById.set(message.id, message);
+  }
+  if (!fullById.size) return incoming;
+  let next: UiMessage[] | undefined;
+  for (const [index, message] of incoming.entries()) {
+    const full = isProjectedChildMessage(message) ? fullById.get(message.id) : undefined;
+    if (!full) {
+      next?.push(message);
+      continue;
+    }
+    next ??= incoming.slice(0, index);
+    next.push(full);
+  }
+  return next ?? incoming;
+}
+
+/**
  * Treat a durable session read as a lower-water mark while live rows exist.
  *
  * Streaming assistant/tool rows are not persisted until their terminal event,
@@ -565,7 +597,13 @@ export function mergeLiveSessionMessages(
     const liveIndex = liveIndexById.get(durableMessage.id);
     const live =
       liveIndex === undefined ? undefined : liveNormalized[liveIndex];
-    push(preservePlanHistory(live && isInFlightMessage(live) ? live : durableMessage, live));
+    // A reduced child row never overwrites its full counterpart, whichever
+    // side of the merge supplied the full copy: the tagged row is shape-only.
+    const preferLive =
+      live !== undefined &&
+      !isProjectedChildMessage(live) &&
+      (isInFlightMessage(live) || isProjectedChildMessage(durableMessage));
+    push(preservePlanHistory(preferLive ? live : durableMessage, live));
     // Live-only rows between two durable ids belong in the overlap. Trailing
     // rows after the last shared id wait until the durable page is complete
     // so a not-yet-cached user echo stays ahead of the streaming tail.
@@ -621,6 +659,12 @@ export function durableCoversLiveSessionMessages(
   liveMessages: UiMessage[] | undefined,
 ): boolean {
   if (!liveMessages || liveMessages.length === 0) return true;
-  const durableIds = new Set(durableMessages.map((message) => message.id));
-  return liveMessages.every((message) => durableIds.has(message.id));
+  const durableById = new Map(durableMessages.map((message) => [message.id, message]));
+  // A reduced durable row does not cover a full live row of the same id: the
+  // page holds only its shape, so live provenance (and its full copy) stays.
+  return liveMessages.every((message) => {
+    const durable = durableById.get(message.id);
+    return durable !== undefined &&
+      !(isProjectedChildMessage(durable) && !isProjectedChildMessage(message));
+  });
 }

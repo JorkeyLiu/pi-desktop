@@ -21,6 +21,9 @@ const { createSubagentLiveGateCache, resolveGatedLive, selectGatedLive } = await
 const { chainCallIdsForEvidence, replaceLiveRowsById, subagentHistoryMessages } = await import(
   "../src/lib/subagent-history.ts",
 );
+const { getSessionMessageSnapshot, registerSessionMessageReplacements } = await import(
+  "../src/lib/session-transcript-updates.ts",
+);
 
 const stamp = (index) => new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString();
 
@@ -391,4 +394,191 @@ test("owned hot projection: the current row's content-only stream patches in pla
     readsDuringSecondFrame < 20000,
     `a content-only owned frame must not re-sort history (rows read: ${readsDuringSecondFrame})`,
   );
+});
+
+/**
+ * Registered-snapshot block identity: a frame registered through the real
+ * session-transcript-updates path shares unchanged 64-row blocks with its
+ * predecessor, so the gate must visit only the changed block's rows — while
+ * every verdict (reuse, patch, recompute) stays exactly the row-wise one.
+ * Row visits are counted at the array boundary: each indexed read the gate
+ * makes on either array is one visit. Registration is fixture setup and
+ * happens before counting starts.
+ */
+function countedRows(rows, visits) {
+  return new Proxy(rows, {
+    get(target, prop, receiver) {
+      if (typeof prop === "string" && /^(0|[1-9]\d*)$/.test(prop)) visits.count += 1;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+}
+
+function bigLive() {
+  const rows = [taskRow("sel-task-row", "call-sel", "d-sel")];
+  for (let index = 0; index < 3500; index += 1) {
+    rows.push(assistant(`main-${index}`, `row ${index}`, { status: "complete" }));
+  }
+  rows.push(assistant("sel-live", "own streaming start", { parentToolCallId: "call-sel" }));
+  return rows;
+}
+
+// One gate primed on `base`; the compute stands in with the real projection
+// helpers for the patch path and a plain marker result otherwise.
+function primedBig(base, { withPatch = false } = {}) {
+  const cache = createSubagentLiveGateCache();
+  const key = { sessionId: "s1", tabKey: "d-sel", entry };
+  let calls = 0;
+  const computeFor = (rows) => () => {
+    calls += 1;
+    const result = {
+      output: { rows },
+      visibleIds: new Set(["sel-live"]),
+      chain: authoritativeChain(entry, rows),
+    };
+    if (withPatch) {
+      result.patch = (previous, messageReplacements, activityReplacements) => ({
+        rows: replaceLiveRowsById(previous.rows, messageReplacements),
+        activity: replaceLiveRowsById(previous.rows, activityReplacements),
+      });
+      result.liveActivityIds = new Set();
+    }
+    return result;
+  };
+  const first = resolveGatedLive(cache, key, base, computeFor(base));
+  assert.equal(calls, 1, "priming computes once");
+  return { cache, key, first, calls: () => calls, computeFor };
+}
+
+// Register the real way a streamed frame is published: a slice with the
+// replacement applied, registered at the replaced indices. The counting
+// proxy wraps the slice before registration because snapshot identity is
+// keyed on the array object itself — wrapping after would register a
+// different object than the gate looks up. Registration reads count as
+// setup and are reset before the frame reaches the gate.
+function registeredFrame(base, replacements, visits) {
+  const next = base.slice();
+  for (const index of replacements.keys()) next[index] = replacements.get(index);
+  const counted = countedRows(next, visits);
+  const registered = registerSessionMessageReplacements(base, counted, [...replacements.keys()]);
+  visits.count = 0;
+  return registered;
+}
+
+test("snapshot blocks: an irrelevant frame on 3500 rows reuses visiting only one block", () => {
+  const base = bigLive();
+  getSessionMessageSnapshot(base);
+  const gate = primedBig(base);
+  const visits = { count: 0 };
+  const frame = registeredFrame(base, new Map([
+    [2000, assistant("main-1999", "main row 1999 plus token", { status: "complete" })],
+  ]), visits);
+  const out = resolveGatedLive(
+    gate.cache, gate.key, frame, gate.computeFor(frame),
+  );
+  const counted = visits.count;
+  assert.equal(out, gate.first, "irrelevant registered delta still reuses");
+  assert.equal(gate.calls(), 1, "no recompute happened");
+  assert.ok(counted < 200, `one 64-row block visited, not 3500 rows (visits: ${counted})`);
+});
+
+test("snapshot blocks: an owned frame on 3500 rows patches visiting only one block", () => {
+  const base = bigLive();
+  getSessionMessageSnapshot(base);
+  const gate = primedBig(base, { withPatch: true });
+  const ownIndex = base.length - 1;
+  const visits = { count: 0 };
+  const frame = registeredFrame(base, new Map([
+    [ownIndex, assistant("sel-live", "own streaming plus token", { parentToolCallId: "call-sel" })],
+  ]), visits);
+  const out = resolveGatedLive(
+    gate.cache, gate.key, frame, gate.computeFor(frame),
+  );
+  const counted = visits.count;
+  assert.notEqual(out, gate.first, "owned frame publishes a patched projection");
+  assert.equal(gate.calls(), 1, "patch, not recompute");
+  assert.equal(out.output.rows[ownIndex].content, "own streaming plus token", "patch lands");
+  assert.deepEqual(
+    out.output.rows.map((row) => row.id),
+    frame.map((row) => row.id),
+    "patched rows keep the live array's ids and order",
+  );
+  assert.ok(counted < 400, `patch stays bounded (visits: ${counted})`);
+});
+
+test("snapshot blocks: an unregistered clone falls back to the row-wise verdict", () => {
+  const base = bigLive();
+  getSessionMessageSnapshot(base);
+  const gate = primedBig(base);
+  // Same rows, same one irrelevant replacement, but a plain slice nobody
+  // registered: peek finds nothing, so the gate reads rows itself.
+  const frame = base.slice();
+  frame[2000] = assistant("main-1999", "main row 1999 plus token", { status: "complete" });
+  const visits = { count: 0 };
+  const out = resolveGatedLive(
+    gate.cache, gate.key, countedRows(frame, visits), gate.computeFor(frame),
+  );
+  const counted = visits.count;
+  assert.equal(out, gate.first, "row-wise path still reuses");
+  assert.ok(counted >= 3500, `fallback reads the rows (visits: ${counted})`);
+});
+
+test("snapshot blocks: owner mismatch takes the row-wise path, never block trust", () => {
+  const base = bigLive();
+  getSessionMessageSnapshot(base);
+  const gate = primedBig(base);
+  // A different registered owner (a fresh getSessionMessageSnapshot on an
+  // unrelated array) carrying an owned replacement: blocks must not be
+  // trusted across owners, and the row-wise verdict is recompute.
+  const plain = base.slice();
+  const ownIndex = base.length - 1;
+  plain[ownIndex] = assistant("sel-live", "own streaming plus token", { parentToolCallId: "call-sel" });
+  const visits = { count: 0 };
+  const foreign = countedRows(plain, visits);
+  getSessionMessageSnapshot(foreign);
+  visits.count = 0;
+  const out = resolveGatedLive(
+    gate.cache, gate.key, foreign, gate.computeFor(foreign),
+  );
+  const counted = visits.count;
+  assert.notEqual(out, gate.first, "owner mismatch recomputes through the row-wise path");
+  assert.ok(counted >= 3500, `owner mismatch reads the rows (visits: ${counted})`);
+});
+
+test("snapshot blocks: duplicate ids in a registered pair still refuse the patch", () => {
+  const base = bigLive();
+  getSessionMessageSnapshot(base);
+  const gate = primedBig(base, { withPatch: true });
+  // Registering a rewrite that duplicates an id: the snapshot's unique flag
+  // is false and its index no longer covers every row, so neither proof may
+  // stand in for the duplicate check.
+  const dup = base.slice();
+  dup[10] = assistant("main-0", "duplicate id row", { status: "complete" });
+  const registered = registerSessionMessageReplacements(base, dup, [10]);
+  assert.equal(getSessionMessageSnapshot(registered).unique, false, "fixture pair is non-unique");
+  const out = resolveGatedLive(gate.cache, gate.key, registered, gate.computeFor(registered));
+  assert.equal(gate.calls(), 2, "duplicate-id frame recomputes instead of patching");
+  assert.notEqual(out, gate.first);
+});
+
+test("snapshot blocks: a branch from the pre-patch baseline still patches (no stale blocks)", () => {
+  const base = bigLive();
+  getSessionMessageSnapshot(base);
+  const gate = primedBig(base, { withPatch: true });
+  const ownIndex = base.length - 1;
+  const ownFrame = (content) => registeredFrame(base, new Map([
+    [ownIndex, assistant("sel-live", content, { parentToolCallId: "call-sel" })],
+  ]), { count: 0 });
+  const patched = resolveGatedLive(gate.cache, gate.key, ownFrame("own v2"), gate.computeFor(base));
+  assert.equal(patched.output.rows[ownIndex].content, "own v2", "owned frame patches");
+  assert.equal(gate.calls(), 1, "patch, not recompute");
+  // Branch from the original baseline: the owned row reverts to v1 there,
+  // so against the advanced baseline it is a drawn replacement the patch
+  // must carry. Stale baseline blocks would skip that block entirely.
+  const branched = registeredFrame(base, new Map([
+    [2000, assistant("main-1999", "branched main token", { status: "complete" })],
+  ]), { count: 0 });
+  const out = resolveGatedLive(gate.cache, gate.key, branched, gate.computeFor(branched));
+  assert.equal(gate.calls(), 1, "branch patches without recompute");
+  assert.equal(out.output.rows[ownIndex].content, "own streaming start", "reverted row lands via patch");
 });

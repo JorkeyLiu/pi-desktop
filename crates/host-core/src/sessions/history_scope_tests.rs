@@ -1933,3 +1933,447 @@ fn a_wide_span_main_page_returns_every_span_child_in_order() {
     assert_eq!(actual.len(), 450, "100 counted rows + 350 span children");
     assert_eq!(actual, expected, "wide span returns complete and in order");
 }
+
+/// The opt-in child payload projection: only direct children of an
+/// unambiguous returned top-level Task delegation row lose their display
+/// payloads, and only the payload fields. Facts the renderer still needs
+/// (ids, parents, timestamps, agent name, usage, errors, tool flags)
+/// survive byte-identical; every guarded shape keeps the full row.
+#[test]
+fn redact_child_payloads_only_direct_children_of_unambiguous_task_rows() {
+    let mut messages = vec![
+        user_message("top-user", "root prompt", &timestamp(0)),
+        task_message(
+            "task-1-msg",
+            "call-1",
+            "delegation-1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        // Ordinary assistant child: content + thinking redacted, the
+        // surrounding facts (agent, usage incl. its accounting identity,
+        // error, timestamps, parent) untouched.
+        ui(json!({
+            "id": "child-assistant", "role": "assistant",
+            "content": "child answer", "thinking": "child reasoning",
+            "createdAt": timestamp(2), "parentToolCallId": "call-1",
+            "agentName": "worker",
+            "usage": {"inputTokens": 11, "outputTokens": 7, "totalTokens": 18,
+                      "operationId": "op-1"},
+            "error": {"message": "boom"},
+        })),
+        // Whitespace-only payloads still redact, with false facts.
+        ui(json!({
+            "id": "child-whitespace", "role": "assistant",
+            "content": "  ", "thinking": " \n ",
+            "createdAt": timestamp(3), "parentToolCallId": "call-1",
+        })),
+        // Ordinary tool child: args/result/text withheld, flags kept.
+        ui(json!({
+            "id": "child-tool", "role": "tool", "content": "read ok",
+            "createdAt": timestamp(4), "parentToolCallId": "call-1",
+            "toolName": "Read", "toolCallId": "child-call-1",
+            "toolArgs": {"path": "src/main.rs"},
+            "toolResult": {"content": "file body"},
+            "toolStatus": "success", "isError": true,
+            "toolDurationMs": 42,
+            "toolCompletedAt": "2026-10-11T00:00:04.000Z",
+        })),
+        // No payload to withhold: no marker.
+        ui(json!({
+            "id": "child-empty", "role": "assistant", "content": "",
+            "createdAt": timestamp(5), "parentToolCallId": "call-1",
+        })),
+        // Unknown role: untouched.
+        ui(json!({
+            "id": "child-user", "role": "user", "content": "steering",
+            "createdAt": timestamp(6), "parentToolCallId": "call-1",
+        })),
+        // Nested-parent shape: untouched.
+        ui(json!({
+            "id": "child-nested", "role": "assistant", "content": "deep",
+            "createdAt": timestamp(7), "parentToolCallId": "call-1",
+            "nestedParentToolCallId": "call-nested",
+        })),
+        // Still streaming: untouched.
+        ui(json!({
+            "id": "child-streaming", "role": "assistant", "content": "partial",
+            "createdAt": timestamp(8), "parentToolCallId": "call-1",
+            "status": "streaming",
+        })),
+        // Attachment payload beyond text: untouched.
+        ui(json!({
+            "id": "child-attachment", "role": "assistant", "content": "with file",
+            "createdAt": timestamp(9), "parentToolCallId": "call-1",
+            "attachments": [{"kind": "image", "name": "a.png", "ref": "pasted/a.png"}],
+        })),
+        // A nested Task child is structural, and so is its own child
+        // (whose parent is not a top-level row).
+        task_message(
+            "nested-task-msg",
+            "call-nested",
+            "delegation-nested",
+            "running",
+            &timestamp(10),
+            None,
+            Some("call-1"),
+        ),
+        child_message(
+            "nested-child",
+            "nested child",
+            &timestamp(11),
+            "call-nested",
+        ),
+        // An ordinary tool child that owns a returned row is
+        // independently relevant and keeps its payload.
+        ui(json!({
+            "id": "child-owner", "role": "tool", "content": "owner",
+            "createdAt": timestamp(12), "parentToolCallId": "call-1",
+            "toolName": "Read", "toolCallId": "owner-call",
+            "toolResult": {"content": "owner body"},
+        })),
+        ui(json!({
+            "id": "owner-child", "role": "assistant", "content": "inline",
+            "createdAt": timestamp(13), "parentToolCallId": "owner-call",
+        })),
+        // A Task row without a delegation identity starts no qualified
+        // run, so its children keep their payloads.
+        ui(json!({
+            "id": "task-plain-msg", "role": "tool", "content": "",
+            "createdAt": timestamp(14),
+            "toolName": "Task", "toolCallId": "call-plain",
+            "toolResult": {"details": {"status": "running"}},
+        })),
+        child_message("plain-child", "plain child", &timestamp(15), "call-plain"),
+        // Two top-level Task rows sharing one call id are ambiguous.
+        task_message(
+            "task-dup-a",
+            "call-dup",
+            "delegation-dup-a",
+            "completed",
+            &timestamp(16),
+            None,
+            None,
+        ),
+        task_message(
+            "task-dup-b",
+            "call-dup",
+            "delegation-dup-b",
+            "completed",
+            &timestamp(17),
+            None,
+            None,
+        ),
+        child_message("dup-child", "dup child", &timestamp(18), "call-dup"),
+        // Aliased delegation-start children with NO descendants on the
+        // page: the renderer's bare-name rule recognises `functions.Task`
+        // and bare `subagent` as starts, and their result details carry
+        // the nested delegation identity — both stay fully intact.
+        ui(json!({
+            "id": "child-alias-task", "role": "tool", "content": "running",
+            "createdAt": timestamp(20), "parentToolCallId": "call-1",
+            "toolName": "functions.Task", "toolCallId": "call-alias",
+            "toolResult": {"details": {
+                "delegationId": "delegation-alias", "status": "running",
+                "result": "nested report"
+            }},
+        })),
+        ui(json!({
+            "id": "child-alias-subagent", "role": "tool", "content": "running",
+            "createdAt": timestamp(21), "parentToolCallId": "call-1",
+            "toolName": "subagent", "toolCallId": "call-subalias",
+            "toolResult": {"details": {
+                "delegationId": "delegation-subalias", "status": "running"
+            }},
+        })),
+        // Ordinary-looking tool name, but its result carries a structured
+        // delegation identity: structural, kept whole.
+        ui(json!({
+            "id": "child-structured", "role": "tool", "content": "delegated",
+            "createdAt": timestamp(22), "parentToolCallId": "call-1",
+            "toolName": "Read", "toolCallId": "call-structured",
+            "toolResult": {"details": {"delegationId": "delegation-structured"},
+                           "content": "body"},
+        })),
+        // A merely namespaced ordinary tool still redacts: only the bare
+        // task/subagent names and structured identities are preserved.
+        ui(json!({
+            "id": "child-ns-read", "role": "tool", "content": "read ok",
+            "createdAt": timestamp(23), "parentToolCallId": "call-1",
+            "toolName": "functions.Read", "toolCallId": "call-ns-read",
+            "toolArgs": {"path": "src/lib.rs"},
+            "toolResult": {"content": "file body"},
+        })),
+        user_message("tail-user", "tail", &timestamp(19)),
+    ];
+    let ids_before: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+    let task_before = serde_json::to_value(&messages[1]).unwrap();
+    let usage_before = messages[2].usage.clone();
+    let error_before = messages[2].error.clone();
+
+    redact_child_payloads(&mut messages);
+
+    let ids_after: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+    assert_eq!(ids_after, ids_before, "row order and count are preserved");
+    let by_id = |id: &str| messages.iter().find(|m| m.id == id).unwrap();
+
+    let assistant = by_id("child-assistant");
+    assert_eq!(assistant.content, "");
+    assert_eq!(assistant.thinking, None);
+    assert_eq!(
+        assistant.child_payload_summary,
+        Some(ChildPayloadSummary {
+            has_content: true,
+            has_thinking: true,
+        })
+    );
+    assert_eq!(assistant.agent_name.as_deref(), Some("worker"));
+    assert_eq!(
+        serde_json::to_value(&assistant.usage).unwrap(),
+        serde_json::to_value(&usage_before).unwrap()
+    );
+    assert_eq!(
+        assistant.usage.as_ref().unwrap().accounting["operationId"],
+        json!("op-1"),
+        "usage operation identities survive redaction"
+    );
+    assert_eq!(assistant.error, error_before);
+    assert_eq!(assistant.parent_tool_call_id.as_deref(), Some("call-1"));
+    assert_eq!(assistant.created_at, timestamp(2));
+
+    let whitespace = by_id("child-whitespace");
+    assert_eq!(whitespace.content, "");
+    assert_eq!(
+        whitespace.child_payload_summary,
+        Some(ChildPayloadSummary {
+            has_content: false,
+            has_thinking: false,
+        })
+    );
+
+    let tool = by_id("child-tool");
+    assert_eq!(tool.content, "");
+    assert_eq!(tool.tool_args, None);
+    assert_eq!(tool.tool_result, None);
+    assert_eq!(
+        tool.child_payload_summary,
+        Some(ChildPayloadSummary {
+            has_content: true,
+            has_thinking: false,
+        })
+    );
+    assert_eq!(tool.tool_name.as_deref(), Some("Read"));
+    assert_eq!(tool.tool_call_id.as_deref(), Some("child-call-1"));
+    assert_eq!(tool.tool_status.as_deref(), Some("success"));
+    assert_eq!(tool.is_error, Some(true));
+    assert_eq!(tool.tool_duration_ms, Some(42));
+    assert_eq!(
+        tool.tool_completed_at.as_deref(),
+        Some("2026-10-11T00:00:04.000Z")
+    );
+
+    for untouched in [
+        "top-user",
+        "task-1-msg",
+        "child-empty",
+        "child-user",
+        "child-nested",
+        "child-streaming",
+        "child-attachment",
+        "nested-task-msg",
+        "nested-child",
+        "child-owner",
+        "owner-child",
+        "task-plain-msg",
+        "plain-child",
+        "task-dup-a",
+        "task-dup-b",
+        "dup-child",
+        "child-alias-task",
+        "child-alias-subagent",
+        "child-structured",
+        "tail-user",
+    ] {
+        assert!(
+            by_id(untouched).child_payload_summary.is_none(),
+            "{untouched} keeps the full legacy shape"
+        );
+    }
+    assert_eq!(by_id("child-user").content, "steering");
+    assert_eq!(by_id("child-owner").content, "owner");
+    assert_eq!(
+        by_id("child-owner").tool_result,
+        Some(json!({"content": "owner body"}))
+    );
+    assert_eq!(by_id("dup-child").content, "dup child");
+    // Aliased starts keep their nested delegation details byte-for-byte.
+    let alias = by_id("child-alias-task");
+    assert_eq!(alias.content, "running");
+    assert_eq!(
+        alias.tool_result,
+        Some(json!({"details": {
+            "delegationId": "delegation-alias", "status": "running",
+            "result": "nested report"
+        }}))
+    );
+    assert_eq!(
+        alias.tool_result.as_ref().unwrap()["details"]["delegationId"],
+        json!("delegation-alias")
+    );
+    let bare_subagent = by_id("child-alias-subagent");
+    assert_eq!(bare_subagent.content, "running");
+    assert_eq!(
+        bare_subagent.tool_result.as_ref().unwrap()["details"]["delegationId"],
+        json!("delegation-subalias")
+    );
+    let structured = by_id("child-structured");
+    assert_eq!(structured.content, "delegated");
+    assert_eq!(
+        structured.tool_result,
+        Some(json!({"details": {"delegationId": "delegation-structured"},
+                     "content": "body"}))
+    );
+    // Namespacing alone does not preserve an ordinary tool.
+    let ns_read = by_id("child-ns-read");
+    assert_eq!(ns_read.content, "");
+    assert_eq!(ns_read.tool_args, None);
+    assert_eq!(ns_read.tool_result, None);
+    assert_eq!(
+        ns_read.child_payload_summary,
+        Some(ChildPayloadSummary {
+            has_content: true,
+            has_thinking: false,
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(by_id("task-1-msg")).unwrap(),
+        task_before,
+        "the Task row itself is byte-identical"
+    );
+}
+
+/// The marker is additive wire shape only: an unmarked row serializes
+/// exactly as the legacy shape (no `childPayloadSummary` key), and a
+/// marked row carries precisely `{hasContent, hasThinking}`.
+#[test]
+fn child_payload_summary_wire_shape_is_additive_only() {
+    let plain = user_message("plain", "hello", &timestamp(0));
+    let wire = serde_json::to_string(&plain).unwrap();
+    assert!(
+        !wire.contains("childPayloadSummary"),
+        "legacy rows carry no marker: {wire}"
+    );
+    // Legacy input without the field still parses, and an explicit
+    // summary parses back for the writer-side rejection guard.
+    let parsed: UiMessage = serde_json::from_value(json!({
+        "id": "legacy", "role": "assistant", "content": "x",
+        "createdAt": timestamp(1),
+    }))
+    .unwrap();
+    assert_eq!(parsed.child_payload_summary, None);
+
+    let mut messages = vec![
+        task_message(
+            "task-msg",
+            "call-1",
+            "delegation-1",
+            "completed",
+            &timestamp(2),
+            None,
+            None,
+        ),
+        ui(json!({
+            "id": "child", "role": "assistant", "content": "body",
+            "thinking": "thought", "createdAt": timestamp(3),
+            "parentToolCallId": "call-1",
+        })),
+    ];
+    redact_child_payloads(&mut messages);
+    let wire = serde_json::to_value(&messages[1]).unwrap();
+    assert_eq!(
+        wire["childPayloadSummary"],
+        json!({"hasContent": true, "hasThinking": true})
+    );
+    assert_eq!(wire["content"], json!(""));
+    assert!(wire.get("thinking").is_none());
+    let task_wire = serde_json::to_value(&messages[0]).unwrap();
+    assert!(task_wire.get("childPayloadSummary").is_none());
+}
+
+/// Redaction runs on the messages a scoped MAIN read already served, so
+/// the page facts around the children (cursors, scope, compaction) are
+/// the read's own, untouched by the projection.
+#[test]
+fn redacting_a_scoped_main_page_preserves_its_facts() {
+    let (db, session_id) = scoped_fixture();
+    let mut page = get_session_scoped(
+        &db,
+        &session_id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            content_limit: Some(64 * 1024),
+            ..options()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    let (start, end, before, after) = (
+        page.message_start,
+        page.message_end,
+        page.has_more_before,
+        page.has_more_after,
+    );
+    let ids_before: Vec<String> = ids(&page).into_iter().map(str::to_owned).collect();
+    let bytes_before = serde_json::to_vec(&page).unwrap().len();
+    // The fixture's children are small, so compare fact-by-fact rather
+    // than by size here; the large-page byte win is the RPC test's.
+    redact_child_payloads(&mut page.messages);
+    assert_eq!(
+        ids(&page)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+        ids_before
+    );
+    assert_eq!(
+        (
+            page.message_start,
+            page.message_end,
+            page.has_more_before,
+            page.has_more_after
+        ),
+        (start, end, before, after)
+    );
+    assert_eq!(page.history_scope, Some(HistoryScope::Main));
+    assert!(page.compactions.is_empty());
+    let _ = bytes_before;
+    let child = page
+        .messages
+        .iter()
+        .find(|m| m.id == "child-1-0")
+        .expect("span child returned");
+    assert_eq!(child.content, "");
+    assert_eq!(
+        child.child_payload_summary,
+        Some(ChildPayloadSummary {
+            has_content: true,
+            has_thinking: false,
+        })
+    );
+    let nested_task = page
+        .messages
+        .iter()
+        .find(|m| m.id == NESTED_TASK)
+        .expect("nested task returned in span");
+    assert!(nested_task.child_payload_summary.is_none());
+    let nested_child = page
+        .messages
+        .iter()
+        .find(|m| m.id == NESTED_CHILD)
+        .expect("nested child returned in span");
+    assert!(nested_child.child_payload_summary.is_none());
+    assert_eq!(nested_child.content, "nested child");
+}

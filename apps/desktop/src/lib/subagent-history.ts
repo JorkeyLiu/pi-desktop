@@ -6,6 +6,7 @@ import type {
 } from "@pi-desktop/shared";
 import {
   delegationHistoryScope,
+  isProjectedChildMessage,
   preserveAnnounceOrder,
   sortMessagesByAnnouncementOrder,
 } from "@pi-desktop/shared";
@@ -467,6 +468,9 @@ export function isLiveActivityCandidate(
   row: UiMessage,
   chain: ReadonlySet<string>,
 ): boolean {
+  // Reduced child rows are display facts for the main transcript only; they
+  // never qualify as live delegate activity.
+  if (isProjectedChildMessage(row)) return false;
   if (row.role === "tool" && isDelegationStartTool(row.toolName)) return false;
   if (row.role === "tool") {
     if (!row.parentToolCallId || !chain.has(row.parentToolCallId)) return false;
@@ -513,7 +517,10 @@ function ownedChainRows(
       continue;
     }
     const parent = message.parentToolCallId;
-    if (parent && chain.has(parent)) messages.push(message);
+    // Tagged rows are reduced children of a proven Task parent in the main
+    // window. They are display-only: admitting one into the panel entry
+    // would let a summary stand in for the delegate's own history.
+    if (parent && chain.has(parent) && !isProjectedChildMessage(message)) messages.push(message);
   }
   return { context, messages };
 }
@@ -641,7 +648,13 @@ export function subagentHistoryMessages(
   live: readonly UiMessage[],
   cache?: SubagentChainCache,
 ): UiMessage[] {
-  if (!entry) return [...live];
+  if (!entry) {
+    // No entry yet: the live tail is the panel's only source, so reduced
+    // children must not stand in for the delegate's history here either.
+    return live.some(isProjectedChildMessage)
+      ? live.filter((row) => !isProjectedChildMessage(row))
+      : [...live];
+  }
   const canonical = entry.order === "announce";
   const windowIds = subagentHistoryWindowIds(entry);
   const visible = windowIds

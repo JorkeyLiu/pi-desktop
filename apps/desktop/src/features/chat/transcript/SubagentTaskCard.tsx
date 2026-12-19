@@ -185,10 +185,11 @@ export function SubagentTaskCard({
   const panelOpen =
     activeWorkPanelTabId === `subagent:${panelSelectionId}` ||
     (chainKey !== undefined && chainKey === openChainKey);
-  // There is nothing to read until the call reports the delegation it started.
+  // Nothing to read until the call reports its delegation, or a handle-less
+  // legacy run left child rows behind (reduced rows count via shape facts).
   const canOpen =
     localToolsAllowed &&
-    (Boolean(delegationId) || (delegate?.items.length ?? 0) > 0);
+    (Boolean(delegationId) || (delegate?.items.length ?? 0) > 0 || delegate?.hasChildRows === true);
   const openPanel = useCallback(() => {
     if (!canOpen) return;
     onUserInteraction?.();

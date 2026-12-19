@@ -75,6 +75,15 @@ export async function startModelFixture({ answer }) {
   let holdNext = false;
   let releaseHeldStream = null;
   const failures = [];
+  // Opt-in chunked streaming (additive; runners that never queue a plan keep
+  // the single-chunk behaviour above exactly). Each queued plan is consumed
+  // by one chat request, in FIFO order: `{ text, delayMs }` pieces written
+  // as separate SSE deltas, `delayMs` waited before that piece. Every SSE
+  // body written to a chat response is recorded in `writes` for runners
+  // that need the provider-side boundary of a stream pipeline measurement.
+  const streamPlans = [];
+  const writes = [];
+  let writeSequence = 0;
   const server = createServer(async (req, res) => {
     try {
       if (req.method === "GET" && req.url.endsWith("/models")) {
@@ -90,9 +99,31 @@ export async function startModelFixture({ answer }) {
       holdNext = false;
       res.writeHead(200, { "content-type": "text/event-stream" });
       const base = { id: `taskflow-${requests.length}`, object: "chat.completion.chunk", created: 1, model: payload.model };
-      const emit = (delta, finish = null) =>
-        res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
-      emit({ role: "assistant", content: answer });
+      const requestIndex = requests.length - 1;
+      let chunkIndex = 0;
+      const emit = (delta, finish = null) => {
+        const body = `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+        const record = {
+          seq: ++writeSequence,
+          at: Date.now(),
+          bytes: Buffer.byteLength(body),
+          requestIndex,
+          chunkIndex: finish === null ? chunkIndex++ : null,
+          kind: finish === null ? "chunk" : "finish",
+        };
+        writes.push(record);
+        res.write(body);
+        return record;
+      };
+      const plan = streamPlans.shift() ?? null;
+      if (plan) {
+        for (const [index, piece] of plan.entries()) {
+          if (piece.delayMs) await delay(piece.delayMs);
+          emit(index === 0 ? { role: "assistant", content: piece.text } : { content: piece.text });
+        }
+      } else {
+        emit({ role: "assistant", content: answer });
+      }
       if (hold) {
         await new Promise((release) => {
           releaseHeldStream = release;
@@ -111,9 +142,18 @@ export async function startModelFixture({ answer }) {
     server,
     requests,
     failures,
+    writes,
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
     holdNext() {
       holdNext = true;
+    },
+    /**
+     * Opt-in: the next chat request streams `plan` (`[{ text, delayMs }]`)
+     * as separate SSE deltas instead of the single default chunk. Plans are
+     * consumed FIFO; runners that queue none keep the default behaviour.
+     */
+    queueStream(plan) {
+      streamPlans.push(plan.map((piece) => ({ text: String(piece.text), delayMs: piece.delayMs ?? 0 })));
     },
     /** Resolves when the held stream is open; returns the release function. */
     async heldRelease() {

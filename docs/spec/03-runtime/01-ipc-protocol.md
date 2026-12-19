@@ -1199,6 +1199,8 @@ announceOrder?: number;
  // Rows produced inside a subagent (D201, ADR 0062); absent on the session's own
  parentToolCallId?: string;   // `Task` call that spawned the delegate
  agentName?: string;          // delegate definition name
+/** Wire-only marker replacing a projected child row's bulk payload (ADR 0335 §11); absent on every unprojected row. */
+childPayloadSummary?: { hasContent: boolean; hasThinking: boolean };
  // status/tool fields omitted here
 };
 
@@ -1321,7 +1323,7 @@ Minimal interface:
   the newest page so a long branch does not cross the boundary twice; the child
   is still stored in full and older pages come from `session/get` windows.
   Callers that send no bound keep the legacy whole-transcript answer.
-- `session/get({ id, messageBefore?, messageAround?, messageLimit?, contentLimit?, historyScope?, announceOrder? }) -> SessionDetail` — without
+- `session/get({ id, messageBefore?, messageAround?, messageLimit?, contentLimit?, historyScope?, announceOrder?, projectChildPayloads? }) -> SessionDetail` — without
   read-window options returns the complete UI projection; with them returns a
   bounded newest/older page plus `messageStart` and `hasMoreBefore`. The
   content limit applies only to display values and never changes the lossless
@@ -1379,6 +1381,32 @@ Minimal interface:
   Absence of `order` is the legacy physical contract, unchanged for unbounded,
   main, and old-session reads. Only the literal `true` is normalized; remote
   and native reads do not send this option.
+  `projectChildPayloads: true` is the renderer's opt-in for a bounded
+  *latest* `main` display read only (ADR 0335 §11). Only the literal
+  `true` is normalized; absence — or any other value — is the legacy read
+  exactly as above. The host projects only when every condition holds:
+  local host, `historyScope: { kind: "main" }`, a positive `messageLimit`,
+  and no `messageBefore`, no `messageAround`, and no `announceOrder`. A
+  `before` page, an `around` read, an announce-ordered read, a
+  `delegation` read, and every unscoped/full read never project. Remote
+  and native backends do not send this option. In a projected answer each
+  selected child row keeps its position, count, and semantic facts (id,
+  role, ownership, agent/tool identity and status) while its bulk payload
+  is replaced on the wire by `childPayloadSummary: { hasContent,
+  hasThinking }` on `UiMessage` — booleans stating whether the persisted
+  row carries content/thinking. Top-level rows (including the owning
+  `Task` rows), nested `Task`-family rows, and row forms the host does
+  not project are returned unprojected and unmarked. Projection is
+  wire/display shaping only: persisted rows, physical coordinates and
+  cursors (`messageStart`/`messageEnd`/`hasMoreBefore`/`hasMoreAfter`),
+  and model context are unchanged. A projected child never renders
+  standalone in the main transcript — it stays folded under its `Task`
+  card — and the delegation panel keeps reading the unprojected rows
+  independently. Rollback is additive in both directions: an older host
+  that does not know the field answers the legacy page (the renderer
+  tolerates unmarked children), and an older renderer that never sends
+  it keeps today's exact answers from a new host. No protocol version
+  bump.
   A delegation-scoped read first waits for a session fence: the appends this
   session already had queued are written before the host read, and the drain
   stops once that snapshot is written, so an unrelated conversation's queue or a

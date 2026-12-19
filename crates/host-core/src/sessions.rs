@@ -393,6 +393,27 @@ pub struct UiMessage {
     /// renderer then falls back to announceOrder/anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_coord: Option<i64>,
+    /// Set only on a child row whose display payloads were redacted for an
+    /// opted-in bounded MAIN `session.get` read (see
+    /// `redact_child_payloads`). Absent means the full, legacy shape.
+    /// This is a wire projection marker, never persisted transcript
+    /// truth: `ui_to_record` ignores it, and the RPC writers that accept
+    /// a `UiMessage` reject marked rows instead of saving the redacted
+    /// shape over the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_payload_summary: Option<ChildPayloadSummary>,
+}
+
+/// Presence facts for a redacted child row, captured from the row's
+/// `record_to_ui` text/thinking before those display fields were cleared:
+/// the same trimmed non-empty eligibility the renderer uses for content
+/// and thinking. A row carrying this summary had its payloads withheld;
+/// a row without it is the full, legacy shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildPayloadSummary {
+    pub has_content: bool,
+    pub has_thinking: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -945,6 +966,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             model_system: None,
             announce_order: record.announce_order,
             canonical_coord: None,
+            child_payload_summary: None,
         }
     } else {
         let content = blocks
@@ -996,6 +1018,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             model_system,
             announce_order: record.announce_order,
             canonical_coord: None,
+            child_payload_summary: None,
         }
     }
 }
@@ -1146,6 +1169,207 @@ fn record_to_ui_for_display(mut record: MessageRecord, limit: usize) -> UiMessag
         message.error = Some(preview_value(error, limit));
     }
     message
+}
+
+/// Withhold the display payloads of the direct children of returned
+/// top-level Task delegations, in place, for an opted-in bounded MAIN
+/// `session.get` latest page.
+///
+/// This runs on messages `record_to_ui`/`record_to_ui_for_display` already
+/// produced, just before wire serialization, so the summary booleans use
+/// exactly the text/thinking those conversions expose. Only the payload
+/// fields (`content`, `thinking` and its signature/redacted companions,
+/// `tool_args`, `tool_result`) are cleared, and only on rows that carried
+/// a payload to clear; each such row gains a `child_payload_summary`
+/// recording the trimmed presence facts. Everything else — ids, order,
+/// count, roles, parents, timestamps, agent name, usage (including the
+/// operation identities it carries), errors, and tool flags — is left
+/// byte-identical, and rows outside the narrow eligibility below keep
+/// the full legacy shape with no marker:
+///
+/// * the parent must be a returned top-level `Task` row (no parent of
+///   its own) carrying an unambiguous tool-call identity — a non-empty
+///   `toolCallId` borne by exactly one such row — and a real delegation
+///   identity (`toolResult.details.delegationId`, the same pair the
+///   snapshot overlay keys Task rows by);
+/// * the child must be a direct child (`parentToolCallId` equal to that
+///   call, no `nestedParentToolCallId`) in an ordinary shape: an
+///   `assistant` text/thinking row with no tool payload of its own, or an
+///   ordinary named `tool` row. Unknown roles, nested or
+///   lifecycle-structural rows, rows carrying attachment/command/origin/
+///   system payloads beyond text/thinking, and still-streaming rows are
+///   never redacted. A child tool that is itself a delegation start —
+///   under the renderer's bare-name rule (`functions.Task`, `subagent`)
+///   or by carrying a structured `delegationId` in its result — is
+///   structural even when none of its descendants are on the page, so
+///   its identity details are preserved; the top-level parent above
+///   stays exact-name `Task` only, for generic-inline safety;
+/// * a child tool row that itself owns returned rows (some row names its
+///   call as parent) or whose call id is duplicated in the page is left
+///   intact: it is independently relevant, not just payload.
+///
+/// Whether a tool name is a delegation start under the renderer's
+/// bare-name rule: last dot segment, lowercased, non-alphanumerics
+/// stripped, equal to `task` or `subagent` (so `functions.Task` and a
+/// bare `subagent` both count). Used only to *preserve* aliased child
+/// rows; parent qualification stays strict exact-name `Task`.
+fn is_delegation_start_tool_name(tool_name: &str) -> bool {
+    let bare = tool_name.rsplit('.').next().unwrap_or("");
+    let normalized: String = bare
+        .chars()
+        .filter(|char| char.is_ascii_alphanumeric())
+        .map(|char| char.to_ascii_lowercase())
+        .collect();
+    matches!(normalized.as_str(), "task" | "subagent")
+}
+
+/// The structured delegation identity a tool result carries, when it
+/// carries a non-empty one (`toolResult.details.delegationId` — the
+/// same field the snapshot overlay keys Task rows by).
+fn structured_delegation_id(message: &UiMessage) -> Option<&str> {
+    message
+        .tool_result
+        .as_ref()?
+        .get("details")?
+        .get("delegationId")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+}
+
+pub(crate) fn redact_child_payloads(messages: &mut [UiMessage]) {
+    // Unambiguous delegation-start calls: one returned top-level Task row
+    // per call id, with a delegation id in its result details.
+    let mut task_rows_by_call: HashMap<String, usize> = HashMap::new();
+    for message in messages.iter() {
+        if message.parent_tool_call_id.is_some()
+            || message.nested_parent_tool_call_id.is_some()
+            || message.role != "tool"
+            || message.tool_name.as_deref() != Some("Task")
+        {
+            continue;
+        }
+        let Some(call_id) = message
+            .tool_call_id
+            .as_deref()
+            .filter(|call_id| !call_id.trim().is_empty())
+        else {
+            continue;
+        };
+        if structured_delegation_id(message).is_some() {
+            *task_rows_by_call.entry(call_id.to_string()).or_insert(0) += 1;
+        }
+    }
+    let qualified_calls: std::collections::HashSet<String> = task_rows_by_call
+        .into_iter()
+        .filter_map(|(call_id, rows)| (rows == 1).then_some(call_id))
+        .collect();
+    if qualified_calls.is_empty() {
+        return;
+    }
+    // A child that owns returned rows, or shares its call id with another
+    // returned row, is structural/dubious rather than plain payload.
+    let referenced_parents: std::collections::HashSet<String> = messages
+        .iter()
+        .filter_map(|message| message.parent_tool_call_id.clone())
+        .collect();
+    let mut tool_call_rows: HashMap<String, usize> = HashMap::new();
+    for message in messages.iter() {
+        if let Some(call_id) = message
+            .tool_call_id
+            .as_deref()
+            .filter(|call_id| !call_id.trim().is_empty())
+        {
+            *tool_call_rows.entry(call_id.to_string()).or_insert(0) += 1;
+        }
+    }
+    let duplicated_calls: std::collections::HashSet<String> = tool_call_rows
+        .into_iter()
+        .filter_map(|(call_id, rows)| (rows > 1).then_some(call_id))
+        .collect();
+
+    for message in messages.iter_mut() {
+        if message.child_payload_summary.is_some() || message.nested_parent_tool_call_id.is_some() {
+            continue;
+        }
+        let Some(parent_call_id) = message.parent_tool_call_id.as_deref() else {
+            continue;
+        };
+        if !qualified_calls.contains(parent_call_id) {
+            continue;
+        }
+        // Shapes beyond plain text/thinking or an ordinary tool payload
+        // keep their full form: redacting only the text fields would
+        // silently change what those rows mean.
+        if message.attachments.is_some()
+            || message.command.is_some()
+            || message.skill_mentions.is_some()
+            || message.session_message.is_some()
+            || message.voice_origin.is_some()
+            || message.steering.is_some()
+            || message.hosted_search.is_some()
+            || message.model_system.is_some()
+            || message.status.as_deref() == Some("streaming")
+        {
+            continue;
+        }
+        match message.role.as_str() {
+            "assistant" => {
+                if message.tool_call_id.is_some()
+                    || message.tool_args.is_some()
+                    || message.tool_result.is_some()
+                {
+                    continue;
+                }
+            }
+            "tool" => {
+                let Some(tool_name) = message
+                    .tool_name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                else {
+                    continue;
+                };
+                // An aliased delegation-start child (`functions.Task`,
+                // bare `subagent`) or any tool result carrying a
+                // structured delegation identity is structural: keep
+                // its details even when no descendant is on this page.
+                if is_delegation_start_tool_name(tool_name)
+                    || structured_delegation_id(message).is_some()
+                {
+                    continue;
+                }
+                if let Some(call_id) = message.tool_call_id.as_deref() {
+                    if referenced_parents.contains(call_id) || duplicated_calls.contains(call_id) {
+                        continue;
+                    }
+                }
+            }
+            _ => continue,
+        }
+        let carries_payload = !message.content.is_empty()
+            || message.thinking.is_some()
+            || message.thinking_signature.is_some()
+            || message.thinking_redacted.is_some()
+            || message.tool_args.is_some()
+            || message.tool_result.is_some();
+        if !carries_payload {
+            continue;
+        }
+        let summary = ChildPayloadSummary {
+            has_content: !message.content.trim().is_empty(),
+            has_thinking: message
+                .thinking
+                .as_deref()
+                .is_some_and(|thinking| !thinking.trim().is_empty()),
+        };
+        message.content.clear();
+        message.thinking = None;
+        message.thinking_signature = None;
+        message.thinking_redacted = None;
+        message.tool_args = None;
+        message.tool_result = None;
+        message.child_payload_summary = Some(summary);
+    }
 }
 
 pub(crate) fn dedupe_records(records: Vec<MessageRecord>) -> Vec<MessageRecord> {
@@ -5943,6 +6167,7 @@ mod tests {
             session_message: None,
             announce_order: None,
             canonical_coord: None,
+            child_payload_summary: None,
         }
     }
 
@@ -8034,6 +8259,7 @@ mod tests {
             session_message: None,
             announce_order: None,
             canonical_coord: None,
+            child_payload_summary: None,
         };
         append_message(&db, &session.id, &tool, None).unwrap();
         // Host recovery may replay the Electron persistence outbox; a message
@@ -8889,6 +9115,7 @@ mod tests {
             session_message: None,
             announce_order: None,
             canonical_coord: None,
+            child_payload_summary: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
 
@@ -9165,6 +9392,7 @@ mod tests {
             session_message: None,
             announce_order: None,
             canonical_coord: None,
+            child_payload_summary: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
 

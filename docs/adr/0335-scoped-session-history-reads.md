@@ -10,6 +10,13 @@
   `order: "announce"` and rank cursors. Every caller that omits the option, and
   every transcript without announcement coordinates, keeps the physical
   scope, cursor, and contiguity contract below.
+- Amendment (2026-12, bounded latest main child projection): a local
+  bounded latest `main` display read may opt into
+  `projectChildPayloads: true`, replacing each selected child's bulk
+  payload on the wire with a `childPayloadSummary` marker (§11). Every
+  other read — `before`, `around`, announce-ordered, `delegation`, and
+  unscoped/full — never projects, and absence keeps the legacy answer
+  exactly.
 - Date: 2026-11-14
 - Deciders: PI-Desktop core
 - Related: [ADR 0062](0062-bounded-subagents-behind-a-task-tool.md) ·
@@ -315,6 +322,32 @@ physical cursor is derived from row counts for those backends, because a cursor
 that was never stated cannot be computed; the interval they can address is the
 one their answers describe, and the panel states no range it cannot page.
 
+### 11. A bounded latest `main` read may project child payloads
+
+A `main` page's budget counts top-level records (§2), but its span may carry
+an arbitrarily large delegation block whose rows the main transcript never
+renders standalone. For that one surface, the local renderer may send
+`projectChildPayloads: true` on a bounded latest `main` display read
+(`messageLimit` positive, no `messageBefore`, no `messageAround`, no
+`announceOrder`). Only then does the host replace each selected child's bulk
+payload on the wire with `childPayloadSummary: { hasContent, hasThinking }`,
+booleans derived from the persisted row. The child keeps its count, order,
+and semantic facts (id, role, ownership, agent/tool identity and status);
+top-level rows — including the owning `Task` rows — nested `Task`-family
+rows, and forms the host does not project stay unprojected and unmarked.
+`before` pages, `around` reads, announce-ordered reads, `delegation`
+reads, and unscoped/full reads never project, so search focus and the
+panel always see originals. Absence (or any non-`true` value) is the legacy
+answer byte-for-byte in contract terms; the flag on an ineligible read is
+ignored. Projection shapes one wire answer only: nothing at rest changes,
+physical coordinates and cursors are identical, and model context,
+mutation, and fork callers never receive it. In the normal UI a projected
+child is indistinguishable from today — folded under its `Task` card,
+never a standalone main row — while the panel reads independently.
+Rollback is additive both ways (older host ignores the unknown field and
+answers legacy; older renderer never sends it), so no protocol version
+bump and no migration are involved.
+
 ## Consequences
 
 - A restarted session still lists the delegations it ran and can re-read their
@@ -361,6 +394,11 @@ one their answers describe, and the panel states no range it cannot page.
 - Two read shapes now exist. Callers that need the whole unfiltered transcript
   (mutation, fork, model context, full-history rehydrate) keep the unscoped
   path, and the scopes describe surfaces, not storage.
+- A bounded latest `main` page no longer has to carry a whole delegation
+  block's payload merely to fold it under its card: projected children
+  arrive as markers with identical counts, order, cursors, and semantic
+  facts (§11), while every other surface keeps reading originals and
+  rollback in either direction keeps today's answers.
 
 ## Alternatives considered
 

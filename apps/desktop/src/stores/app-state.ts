@@ -99,6 +99,12 @@ export type SessionHistoryWindow = {
   scope?: SessionHistoryScope;
   /** A display-capped tail is not canonical action input, even in a short chat. */
   contentLimited?: boolean;
+  /**
+   * True when this window's delegate child rows arrived reduced
+   * (`childPayloadSummary` tagged, display-only). Canonical actions must
+   * re-read the full transcript before using any row here as input.
+   */
+  childPayloadProjected?: boolean;
 };
 
 export type NavigationOptions = {

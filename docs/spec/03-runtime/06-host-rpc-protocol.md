@@ -419,6 +419,27 @@ to later refresh and inference; the vendor picker does not collect them.
   silently filtered one. An unscoped reference client that keeps its legacy
   behavior must not receive the field at all, so absence — not an empty echo
   — is what marks a legacy answer.
+
+  `session.get` also accepts `projectChildPayloads: true` (ADR 0335 §11), the
+  local display opt-in that lets a bounded latest `main` answer replace each
+  selected child row's bulk payload with a wire-only
+  `childPayloadSummary: { hasContent, hasThinking }` marker. The Host projects
+  only when all of these hold: `historyScope` is `{ kind: "main" }`,
+  `messageLimit` is positive, and the request carries no `messageBefore`, no
+  `messageAround`, and no `announceOrder`. Every other read — a `before`
+  page, an `around` read, an announce-ordered read, a `delegation` read, and
+  every unscoped/full read — never projects; on an ineligible read the flag
+  is ignored and the legacy projection is returned. Only the literal `true`
+  opts in: absence or any other value keeps the exact legacy answer, which
+  is also what an older renderer that never sends the field receives from
+  this Host, and what this Host answers to a newer renderer when the field
+  is absent. A projected child keeps its position, count, and semantic facts
+  (id, role, `parentToolCallId`, agent/tool identity and status); the
+  booleans state whether the persisted row carries content/thinking.
+  Top-level rows, nested `Task`-family rows, and row forms the Host does not
+  project are returned unprojected and unmarked. Projection shapes only
+  this answer: persisted rows, physical coordinates and cursors, and model
+  context are unchanged, and no protocol version bump is involved.
 - `session.announceSeed({ id })` — additive read of the next first-announcement
   coordinate for a session. It returns `{ seed }`, one greater than the largest
   effective canonical coordinate (the host's per-run remap on a mixed

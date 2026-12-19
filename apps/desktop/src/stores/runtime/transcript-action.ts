@@ -12,7 +12,10 @@ export async function prepareTranscriptAction(
   const id = state.activeSessionId;
   if (signal?.aborted || !id || state.isRunning) return null;
   const history = state.sessionHistory[id];
-  if (!history?.hasMoreBefore && !history?.contentLimited &&
+  // A reduced-child window is display-only for its child rows: canonical
+  // action input must come from the full read even when the target row is
+  // already on screen.
+  if (!history?.hasMoreBefore && !history?.contentLimited && !history?.childPayloadProjected &&
     state.messages.some((message) => message.id === messageId)) return state;
   let messages;
   try {

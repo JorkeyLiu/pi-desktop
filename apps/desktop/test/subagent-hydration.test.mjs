@@ -480,3 +480,112 @@ test("stabilization reuses unchanged row units and replaces changed ones", () =>
   assert.notEqual(mixed[1], stabilized[1], "a message that changed gets a fresh unit");
   assert.equal(mixed[2], stabilized[2], "a message that did not change keeps its unit");
 });
+
+test("stabilization follows a shifted or shortened rebuild by key", () => {
+  const shared = message("child-1", "answer one");
+  const row = (msg, kind = "answer") => ({ kind, message: msg });
+  const turnsOf = (rows) => [
+    { callId: "call-1", messageId: "call-1", task: "first run", showPrompt: true, rows },
+  ];
+  const first = buildSubagentTranscriptUnits(turnsOf([row(shared), row(message("child-2", "two"))]));
+
+  // A prepended older page shifts every retained row one slot down; the
+  // retained rows still resolve to their previous units, by key.
+  const older = message("child-0", "older");
+  const grown = buildSubagentTranscriptUnits(
+    turnsOf([row(older), row(shared), row(message("child-2", "two"))]),
+  );
+  const afterGrowth = stabilizeSubagentTranscriptUnits(first, grown);
+  assert.equal(afterGrowth[0], first[0], "the prompt unit is reused in place");
+  assert.equal(afterGrowth[1], grown[1], "the prepended row keeps its fresh unit");
+  assert.equal(afterGrowth[2], first[1], "the shifted row reuses its previous unit");
+  assert.deepEqual(
+    afterGrowth.map((unit) => unit.key),
+    grown.map((unit) => unit.key),
+    "the output order is the rebuilt order",
+  );
+
+  // A row that leaves the rebuild does not disturb its neighbours' reuse.
+  const shortened = buildSubagentTranscriptUnits(turnsOf([row(shared)]));
+  const afterShrink = stabilizeSubagentTranscriptUnits(first, shortened);
+  assert.equal(afterShrink[1], first[1], "the surviving row reuses its previous unit");
+  assert.equal(afterShrink.length, 2, "the dropped row stays dropped");
+
+  // A thinking row that appears and empties across a rebuilt message shifts
+  // positions; the answer beside it still resolves by key, never by slot.
+  const withThinking = buildSubagentTranscriptUnits(
+    turnsOf([row(shared, "thinking"), row(shared)]),
+  );
+  const afterThinking = stabilizeSubagentTranscriptUnits(afterShrink, withThinking);
+  assert.equal(afterThinking[0], afterShrink[0], "the prompt unit survives the split");
+  assert.equal(afterThinking[1], withThinking[1], "the new thinking row is a fresh unit");
+  assert.equal(afterThinking[2], afterShrink[1], "the answer reuses its previous unit by key");
+});
+
+test("stabilization keeps the keyed winner for a duplicated key", () => {
+  const winner = message("child-1", "winner text");
+  const loser = message("child-1", "loser text");
+  const row = (msg) => ({ kind: "answer", message: msg });
+  const turnsOf = (rows) => [
+    { callId: "call-1", messageId: "call-1", task: "first run", showPrompt: false, rows },
+  ];
+  // Two units share one key (a repeated message id); the keyed reading
+  // resolves the key to the LAST previous unit, and stabilization must keep
+  // exactly that winner rather than the unit sitting in the same slot.
+  const first = buildSubagentTranscriptUnits(turnsOf([row(loser), row(winner)]));
+  const rebuilt = buildSubagentTranscriptUnits(turnsOf([row(winner), row(winner)]));
+  const stabilized = stabilizeSubagentTranscriptUnits(first, rebuilt);
+  assert.equal(stabilized[0], first[1], "the duplicated key resolves to the last previous unit");
+  assert.equal(stabilized[1], first[1]);
+
+  // A duplicate appended behind a stable prefix follows the same rule.
+  const stable = buildSubagentTranscriptUnits(turnsOf([row(winner)]));
+  const duplicated = buildSubagentTranscriptUnits(turnsOf([row(winner), row(winner)]));
+  const afterAppend = stabilizeSubagentTranscriptUnits(stable, duplicated);
+  assert.equal(afterAppend[0], stable[0]);
+  assert.equal(afterAppend[1], stable[0], "the appended duplicate resolves to the same winner");
+});
+
+test("stabilization reuses the whole stable prefix when only the tail changes", () => {
+  const rows = ids(3500, 0, "child").map((id) => ({
+    kind: "answer",
+    message: message(id, id),
+  }));
+  const turnsOf = (list) => [
+    { callId: "call-1", messageId: "call-1", task: "first run", showPrompt: true, rows: list },
+  ];
+  const first = buildSubagentTranscriptUnits(turnsOf(rows));
+  const edited = [...rows];
+  edited[edited.length - 1] = {
+    kind: "answer",
+    message: message(rows[rows.length - 1].message.id, "restated tail"),
+  };
+  const next = buildSubagentTranscriptUnits(turnsOf(edited));
+  const stabilized = stabilizeSubagentTranscriptUnits(first, next);
+  assert.notEqual(stabilized, next, "a reused prefix produces the stabilized list");
+  for (let index = 0; index < first.length - 1; index += 1) {
+    assert.equal(stabilized[index], first[index], `row ${index} reuses its previous unit`);
+  }
+  assert.equal(stabilized[stabilized.length - 1], next[next.length - 1], "the restated tail is fresh");
+
+  // When every row reuses, the output is a fresh list of the previous units;
+  // when no row reuses at all, the rebuilt list itself is handed back.
+  const rebuilt = buildSubagentTranscriptUnits(turnsOf(rows));
+  const restabilized = stabilizeSubagentTranscriptUnits(first, rebuilt);
+  assert.notEqual(restabilized, rebuilt);
+  assert.equal(restabilized[0], first[0], "every row is the previous unit object");
+  const freshRows = rows.map((row) => ({
+    kind: "answer",
+    message: message(row.message.id, "restated"),
+  }));
+  const freshTurns = [
+    { callId: "call-1", messageId: "call-1", task: "first run", showPrompt: false, rows: freshRows },
+  ];
+  const bareFirst = buildSubagentTranscriptUnits([{ ...turnsOf(rows)[0], showPrompt: false }]);
+  const fresh = buildSubagentTranscriptUnits(freshTurns);
+  assert.equal(
+    stabilizeSubagentTranscriptUnits(bareFirst, fresh),
+    fresh,
+    "with no row reused, the rebuilt list itself comes back",
+  );
+});

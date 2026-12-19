@@ -12,8 +12,24 @@
  * the full scoped page, while the rows actually mounted inside
  * `.subagent-transcript-list` must stay under a fixed cap (asserted by the
  * launcher) at both page sizes, the current tail must stay readable, and a
- * sibling stream must not touch the panel. Timings/CDP are reported by the
- * launcher for comparison only.
+ * sibling stream must not touch the panel. Timings/CDP are reported by the launcher for comparison only.
+ *
+ * Keyboard extension (same fixture, panel open): the real
+ * `useComposerDraft` + `ComposerInput` pair (as in `composer-caret.tsx`) is
+ * mounted in a fixed host below the shell. The launcher issues real
+ * Chromium keys (`webContents.sendInputEvent`) one at a time under five
+ * background conditions — idle, own (selected) stream, sibling stream,
+ * tool-intensive (real `tool_start`/`tool_end` envelopes), and
+ * interleaved-during-input (a bounded per-key scheduler that keeps sending
+ * own + sibling deltas and main-transcript tool pairs on successive actual
+ * frames across the measured keydown -> visible -> next-frame window; the
+ * tool pairs carry no agent linkage, so they are reported as interleaved
+ * main-transcript tool events beside the two active agents, never as
+ * attributed to either agent) — and this probe
+ * stamps, on the page clock: keydown capture -> first rAF where the typed
+ * text is visible in the editor -> the following rAF. Percentiles are
+ * reported, never gated; sample counts, final draft text, tool-event
+ * application, and sibling panel isolation are deterministic assertions.
  */
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
@@ -26,15 +42,23 @@ import { SubagentDock } from "../../apps/desktop/src/components/SubagentDock";
 import { WorkPanel } from "../../apps/desktop/src/components/workpanel/WorkPanel";
 import { api } from "../../apps/desktop/src/lib/api";
 import { useAppStore } from "../../apps/desktop/src/stores/app-store";
+import { useComposerDraft, type ComposerDraftController } from "../../apps/desktop/src/features/chat/composer/hooks/useComposerDraft";
+import { ComposerInput } from "../../apps/desktop/src/features/chat/composer/ComposerInput";
+import { readEditorValue } from "../../apps/desktop/src/features/chat/composer/editor";
 import { AT, AT_MS } from "./transcript-event-fixture";
 
 declare const __PAGE_ROWS__: number;
 declare global {
   var transcriptEventPanelProbe: {
     runScenario: (index: number) => Promise<unknown>;
+    runKeyboardPhase: (phase: string) => Promise<unknown>;
+    keyboardSample: (seq: number) => { visibleAt: number | null; nextFrameAt: number | null; draftAtVisible: string | null };
     teardown: () => Promise<unknown>;
   };
 }
+/** Launcher -> page: real-key requests arrive as console lines (caret-probe pattern). */
+const KEY_PHASE_PREFIX = "PI_PANEL_KEYPHASE:";
+const KEY_DONE_PREFIX = "PI_PANEL_KEYDONE:";
 
 const SESSION = "panel-perf";
 const SEL_CALL = "call-sel";
@@ -67,6 +91,25 @@ function frameSummary(latencies: number[], gaps: number[]) {
     maxMs: round2(sorted.at(-1) ?? 0),
     gapMaxMs: round2(gaps.reduce((m, g) => Math.max(m, g), 0)),
     gapsOver50ms: gaps.filter((g) => g > 50).length,
+  };
+}
+/**
+ * Nearest-rank percentiles (no interpolation): p50/p95/p99 of `values`,
+ * plus count/min/max/mean. Empty input reports count 0 and nulls — the
+ * launcher treats a missing sample as a correctness failure, not a 0 ms.
+ */
+function percentileStats(values: number[]) {
+  if (values.length === 0) return { count: 0, p50Ms: null, p95Ms: null, p99Ms: null, minMs: null, maxMs: null, meanMs: null };
+  const sorted = [...values].sort((a, b) => a - b);
+  const at = (f: number) => round2(sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(f * sorted.length) - 1))] ?? 0);
+  return {
+    count: sorted.length,
+    p50Ms: at(0.5),
+    p95Ms: at(0.95),
+    p99Ms: at(0.99),
+    minMs: round2(sorted[0]!),
+    maxMs: round2(sorted.at(-1) ?? 0),
+    meanMs: round2(sorted.reduce((s, v) => s + v, 0) / sorted.length),
   };
 }
 
@@ -154,6 +197,54 @@ mainPane.append(mainHost);
 const panelSlot = document.createElement("div");
 panelSlot.style.cssText = "display:flex;flex-direction:row;align-items:stretch;min-height:0;min-width:0;height:100%";
 shell.append(mainPane, panelSlot);
+// Real ComposerInput host (keyboard phase): fixed strip below the 900px
+// shell so the shell/panel geometry above is untouched. Hidden overflow is
+// fine — visibility here means "typed text is in the editor DOM".
+const composerHost = document.createElement("div");
+composerHost.style.cssText = "position:fixed;left:0;bottom:0;width:900px;height:120px;overflow:hidden;background:#181818;z-index:10";
+document.body.append(composerHost);
+let composerRoot: Root | null = null;
+let composerController: ComposerDraftController | null = null;
+const noop = () => {};
+const probeT = ((key: string) => key) as never;
+function ComposerSurface() {
+  const draft = useComposerDraft({
+    variant: "docked",
+    activeSessionId: SESSION,
+    workspacePath: "/panel-perf-workspace",
+    sessions: [{ id: SESSION }],
+    composerPrefill: null,
+    clearComposerPrefill: noop,
+    t: probeT,
+    invalidateComposerTransforms: noop,
+    inputBlocked: false,
+  });
+  composerController = draft;
+  return (
+    <ComposerInput
+      inputRef={draft.ref}
+      value={draft.value}
+      placeholderText=""
+      placeholderKey="panel-perf"
+      inputBlocked={false}
+      pasting={false}
+      enterToSend={false}
+      runActive={false}
+      onPaste={noop}
+      onSubmit={noop}
+      onInsertNewline={() => draft.insertNewlineInEditor()}
+      onHistoryNavigate={() => false}
+      onInput={(source, caret) => draft.handleInput(source, caret)}
+      onActivateReference={noop}
+      onCompositionStart={() => draft.setComposing(true)}
+      onCompositionEnd={() => draft.setComposing(false)}
+      onSettledInput={() => draft.setComposing(false)}
+      onFocus={noop}
+      onBlur={noop}
+    />
+  );
+}
+const composerEditorEl = () => composerHost.querySelector<HTMLElement>(".composer-input");
 
 function Surface() {
   const sessionId = useAppStore((state) => state.activeSessionId);
@@ -230,6 +321,305 @@ const sendDelta = (id: string, parent: string, text: string) =>
     message: { id, role: "assistant", content: "", createdAt: AT, status: "streaming", parentToolCallId: parent },
   });
 
+
+// ---------- keyboard latency samples (page clock) ----------
+// The launcher stamps `issuedAt` (its own clock) when it calls
+// sendInputEvent, then asks for this probe's sample by seq. On the page
+// clock we record: keydown-capture time (keydownSeenAt, closest page-side
+// proxy for "the key reached the page"), the first rAF callback time at
+// which the expected editor text is present (visibleAt), and the next rAF
+// after that (nextFrameAt). The launcher reports all three origins so the
+// issued->visible number is never silently just page-side.
+type KeySample = {
+  seq: number;
+  phase: string;
+  char: string;
+  expectedText: string;
+  issuedAtMainMs: number | null;
+  keydownSeenAt: number | null;
+  visibleAt: number | null;
+  nextFrameAt: number | null;
+  draftAtVisible: string | null;
+  editorFocused: boolean | null;
+  /** Interleaved-phase evidence for this key (counts only; see runKeyboardPhase). */
+  interleaved?: {
+    ownSent: number;
+    siblingSent: number;
+    toolPairsSent: number;
+    ownBetweenKeydownAndVisible: number;
+    siblingBetweenKeydownAndVisible: number;
+    toolPairsBetweenKeydownAndVisible: number;
+    ownBetweenKeydownAndNextFrame: number;
+    siblingBetweenKeydownAndNextFrame: number;
+    toolPairsBetweenKeydownAndNextFrame: number;
+  };
+};
+const keySamples = new Map<number, KeySample>();
+const pendingKeySamples: KeySample[] = [];
+document.addEventListener(
+  "keydown",
+  (event) => {
+    const sample = pendingKeySamples.shift();
+    if (!sample) return;
+    sample.keydownSeenAt = event.timeStamp;
+    const editor = composerEditorEl();
+    sample.editorFocused = editor ? document.activeElement === editor || editor.contains(document.activeElement) : false;
+    // rAF callback arg is the frame's start time, which can precede a
+    // keydown delivered mid-frame; stamp with the callback execution time
+    // (performance.now()) so visible >= keydown is a real invariant.
+    const poll = () => {
+      const now = performance.now();
+      const el = composerEditorEl();
+      const text = el ? readEditorValue(el) : "";
+      if (text.includes(sample.expectedText)) {
+        sample.visibleAt = now;
+        sample.draftAtVisible = text;
+        requestAnimationFrame(() => { sample.nextFrameAt = performance.now(); });
+        return;
+      }
+      if (now - (sample.keydownSeenAt ?? now) < 5_000) requestAnimationFrame(poll);
+    };
+    requestAnimationFrame(poll);
+  },
+  true,
+);
+/** Register the next expected keystroke before the launcher dispatches it. */
+function armKeySample(sample: KeySample) {
+  keySamples.set(sample.seq, sample);
+  pendingKeySamples.push(sample);
+}
+/**
+ * Deterministic background for a keyboard phase; returns applied counts.
+ * The envelopes carry no agent/session linkage: they land on the main
+ * transcript. `suffix` lets the interleaved phase mint a unique call id per
+ * scheduler step for the same key without changing the default call sites.
+ */
+function sendToolPair(seq: number, suffix = "") {
+  const callId = `panel-tool-${seq}${suffix}`;
+  send({ type: "tool_start", toolCallId: callId, toolName: "Read", args: { path: `fixture-${seq}${suffix}.txt` } });
+  send({ type: "tool_end", toolCallId: callId, result: { content: `fixture ${seq}${suffix}` } });
+  return { toolStarts: 1, toolEnds: 1, callId };
+}
+type KeyPhase = "idle" | "own-stream" | "sibling-stream" | "tool-intensive" | "interleaved-during-input";
+const KEY_PHASE_CHARS: Record<KeyPhase, string> = {
+  idle: "abcdefghijklmnopqrst",
+  "own-stream": "ABCDEFGHIJabcdefghij",
+  "sibling-stream": "KLMNOPQRSTklmnopqrst",
+  "tool-intensive": "uvwxyzUVWXYZ01234567",
+  "interleaved-during-input": "1234567890ABCDEFGHIJ",
+};
+/** Bounded per-key scheduler caps for the interleaved phase (no unbounded wait). */
+const INTERLEAVE_MAX_STEPS_PER_KEY = 120;
+const INTERLEAVE_MAX_MS_PER_KEY = 2_000;
+let keySeq = 0;
+async function runKeyboardPhase(phase: string) {
+  const kind = phase as KeyPhase;
+  if (!KEY_PHASE_CHARS[kind]) throw new Error(`unknown keyboard phase: ${phase}`);
+  await ensureConfig(true);
+  const chars = KEY_PHASE_CHARS[kind];
+  const failuresBefore = failures.length;
+  const commitsBefore = messageCommits;
+  const mutationsBefore = panelMutations;
+  const readsBefore = reads.length;
+  const editor = composerEditorEl();
+  if (!editor) throw new Error("composer editor not mounted for keyboard phase");
+  editor.focus();
+  await settle(2);
+  // Clear any prior draft deterministically so expected text is exact.
+  flushSync(() => composerController?.applyEditorDraft("", [], 0, true));
+  await settle(2);
+  const samples: KeySample[] = [];
+  let toolStarts = 0;
+  let toolEnds = 0;
+  let backgroundSent = 0;
+  // Interleaved-phase counters/evidence (own + sibling are the two active
+  // agents; tool pairs are main-transcript events with no agent linkage).
+  const interleaved = kind === "interleaved-during-input";
+  let interleavedOwnSent = 0;
+  let interleavedSiblingSent = 0;
+  let interleavedToolPairsSent = 0;
+  let lastOwnToken: string | null = null;
+  let lastSiblingToken: string | null = null;
+  const interleavedToolCallIds: string[] = [];
+  for (const ch of chars) {
+    // Background load is applied BEFORE the key is armed/dispatched, so the
+    // keyboard sample measures rendering under that load, not send time.
+    if (kind === "own-stream") {
+      for (let w = 0; w < 3; w += 1, backgroundSent += 1) sendDelta("sel-live", SEL_CALL, ` kbown${backgroundSent}`);
+    } else if (kind === "sibling-stream") {
+      for (let w = 0; w < 3; w += 1, backgroundSent += 1) sendDelta("sib-live", SIB_CALL, ` kbsib${backgroundSent}`);
+    } else if (kind === "tool-intensive") {
+      const pair = sendToolPair(keySeq);
+      toolStarts += pair.toolStarts;
+      toolEnds += pair.toolEnds;
+      backgroundSent += 1;
+    }
+    const seq = keySeq++;
+    // Expected visible text is the single typed char: unique per phase
+    // (chars are distinct within a phase), and the draft is cleared first.
+    const sample: KeySample = {
+      seq, phase: kind, char: ch, expectedText: ch,
+      issuedAtMainMs: null, keydownSeenAt: null, visibleAt: null, nextFrameAt: null,
+      draftAtVisible: null, editorFocused: null,
+    };
+    samples.push(sample);
+    armKeySample(sample);
+    // Ask the launcher (via console) to dispatch ONE real key now.
+    console.log(KEY_PHASE_PREFIX + JSON.stringify({ phase: kind, seq, char: ch }));
+    // Interleaved phase: a bounded scheduler keeps sending one own delta, one
+    // sibling delta, and one main-transcript tool pair per actual frame while
+    // this key's measured window is open. It starts AFTER the dispatch request
+    // (background is not pre-sent for this phase) and stops on cancellation,
+    // on the next frame after visible, or at the step/time caps — never an
+    // unbounded wait. Sends are timestamped on the page clock so evidence can
+    // be classified against keydown/visible/nextFrame after the key settles.
+    let cancelInterleave = false;
+    const interleaveLog: Array<{ kind: "own" | "sibling" | "tool"; at: number }> = [];
+    if (interleaved) {
+      void (async () => {
+        const schedStart = performance.now();
+        let step = 0;
+        while (
+          !cancelInterleave &&
+          step < INTERLEAVE_MAX_STEPS_PER_KEY &&
+          performance.now() - schedStart < INTERLEAVE_MAX_MS_PER_KEY
+        ) {
+          const ownToken = `mixown${interleavedOwnSent}`;
+          interleaveLog.push({ kind: "own", at: performance.now() });
+          sendDelta("sel-live", SEL_CALL, ` ${ownToken}`);
+          interleavedOwnSent += 1;
+          backgroundSent += 1;
+          lastOwnToken = ownToken;
+          const siblingToken = `mixsib${interleavedSiblingSent}`;
+          interleaveLog.push({ kind: "sibling", at: performance.now() });
+          sendDelta("sib-live", SIB_CALL, ` ${siblingToken}`);
+          interleavedSiblingSent += 1;
+          backgroundSent += 1;
+          lastSiblingToken = siblingToken;
+          interleaveLog.push({ kind: "tool", at: performance.now() });
+          const pair = sendToolPair(seq, `-s${step}`);
+          toolStarts += pair.toolStarts;
+          toolEnds += pair.toolEnds;
+          interleavedToolPairsSent += 1;
+          backgroundSent += 1;
+          interleavedToolCallIds.push(pair.callId);
+          step += 1;
+          await frame();
+          if (sample.nextFrameAt != null) break;
+        }
+      })();
+    }
+    // Date.now is frozen by the fixture; the wait clock is performance.now.
+    const waitStart = performance.now();
+    while (sample.visibleAt == null && performance.now() - waitStart < 5_000) await frame();
+    if (sample.visibleAt != null) await Promise.resolve();
+    // Give nextFrameAt a chance to land (one more frame). For the interleaved
+    // phase the scheduler keeps stepping through these frames, so sends land
+    // between visible and the next frame as well as before it.
+    await settle(2);
+    if (interleaved) {
+      // Cancellation is observed at the top of the scheduler loop after its
+      // current frame; settle(2) lets that frame fire deterministically. No
+      // send can occur after the flag is set except a batch already inside
+      // the iteration that observed it false, which completes before awaiting.
+      cancelInterleave = true;
+      await settle(2);
+      const betweenVisible = (entry: (typeof interleaveLog)[number]) =>
+        sample.keydownSeenAt != null && entry.at >= sample.keydownSeenAt && (sample.visibleAt == null || entry.at <= sample.visibleAt);
+      const betweenNext = (entry: (typeof interleaveLog)[number]) =>
+        sample.keydownSeenAt != null && entry.at >= sample.keydownSeenAt && (sample.nextFrameAt == null || entry.at <= sample.nextFrameAt);
+      const count = (list: typeof interleaveLog, pred: (e: (typeof interleaveLog)[number]) => boolean, entryKind: "own" | "sibling" | "tool") =>
+        list.filter((e) => e.kind === entryKind && pred(e)).length;
+      sample.interleaved = {
+        ownSent: count(interleaveLog, () => true, "own"),
+        siblingSent: count(interleaveLog, () => true, "sibling"),
+        toolPairsSent: count(interleaveLog, () => true, "tool"),
+        ownBetweenKeydownAndVisible: count(interleaveLog, betweenVisible, "own"),
+        siblingBetweenKeydownAndVisible: count(interleaveLog, betweenVisible, "sibling"),
+        toolPairsBetweenKeydownAndVisible: count(interleaveLog, betweenVisible, "tool"),
+        ownBetweenKeydownAndNextFrame: count(interleaveLog, betweenNext, "own"),
+        siblingBetweenKeydownAndNextFrame: count(interleaveLog, betweenNext, "sibling"),
+        toolPairsBetweenKeydownAndNextFrame: count(interleaveLog, betweenNext, "tool"),
+      };
+    }
+  }
+  const storedSelf = useAppStore.getState().messages.find((m) => m.id === "sel-live");
+  const toolApplied = kind !== "tool-intensive" || toolStarts === 0 || [...useAppStore.getState().messages].some((m) => String(m.id).startsWith("panel-tool-"));
+  if (!toolApplied) failures.push(`${kind}: tool_start/tool_end events were not applied to the store`);
+  // Interleaved correctness (timing/commit counts stay observational): both
+  // live rows carry their interleaved tokens, every sent tool pair is
+  // balanced and materialized in the store, and no extra scoped read occurs.
+  const storedSibling = useAppStore.getState().messages.find((m) => m.id === "sib-live");
+  const interleavedToolAppliedCount = interleaved
+    ? useAppStore.getState().messages.filter((m) => interleavedToolCallIds.includes(String(m.id))).length
+    : null;
+  const ownLiveHasInterleaved = interleaved && lastOwnToken != null ? Boolean(storedSelf?.content.includes(lastOwnToken)) : null;
+  const siblingLiveHasInterleaved = interleaved && lastSiblingToken != null ? Boolean(storedSibling?.content.includes(lastSiblingToken)) : null;
+  const tailHasOwnInterleaved = interleaved && lastOwnToken != null ? Boolean(tailRow()?.textContent.includes(lastOwnToken)) : null;
+  const interleavedBetweenNextFrame = interleaved
+    ? {
+        own: samples.reduce((s, x) => s + (x.interleaved?.ownBetweenKeydownAndNextFrame ?? 0), 0),
+        sibling: samples.reduce((s, x) => s + (x.interleaved?.siblingBetweenKeydownAndNextFrame ?? 0), 0),
+        toolPairs: samples.reduce((s, x) => s + (x.interleaved?.toolPairsBetweenKeydownAndNextFrame ?? 0), 0),
+      }
+    : null;
+  const interleavedBetweenVisible = interleaved
+    ? {
+        own: samples.reduce((s, x) => s + (x.interleaved?.ownBetweenKeydownAndVisible ?? 0), 0),
+        sibling: samples.reduce((s, x) => s + (x.interleaved?.siblingBetweenKeydownAndVisible ?? 0), 0),
+        toolPairs: samples.reduce((s, x) => s + (x.interleaved?.toolPairsBetweenKeydownAndVisible ?? 0), 0),
+      }
+    : null;
+  if (interleaved) {
+    if (!ownLiveHasInterleaved) failures.push(`${kind}: selected live row lacks interleaved token ${lastOwnToken}`);
+    if (!siblingLiveHasInterleaved) failures.push(`${kind}: sibling live row lacks interleaved token ${lastSiblingToken}`);
+    if (!tailHasOwnInterleaved) failures.push(`${kind}: panel tail row lacks interleaved token ${lastOwnToken}`);
+    if (!(interleavedOwnSent > 0 && interleavedSiblingSent > 0 && interleavedToolPairsSent > 0)) {
+      failures.push(`${kind}: scheduler sent nothing (own=${interleavedOwnSent} sibling=${interleavedSiblingSent} toolPairs=${interleavedToolPairsSent})`);
+    }
+    if (!(toolStarts === toolEnds && toolStarts === interleavedToolPairsSent)) {
+      failures.push(`${kind}: tool pairs unbalanced (starts=${toolStarts} ends=${toolEnds} pairsSent=${interleavedToolPairsSent})`);
+    }
+    if (interleavedToolAppliedCount !== interleavedToolPairsSent) {
+      failures.push(`${kind}: applied tool messages ${interleavedToolAppliedCount} != sent pairs ${interleavedToolPairsSent}`);
+    }
+    if (reads.length !== readsBefore) failures.push(`${kind}: interleaved stream caused extra scoped reads (${reads.length - readsBefore})`);
+  }
+  return {
+    phase: kind,
+    chars,
+    samples: samples.map((s) => ({ ...s })),
+    backgroundSent,
+    toolStarts,
+    toolEnds,
+    commitsDelta: messageCommits - commitsBefore,
+    panelMutationsDelta: panelMutations - mutationsBefore,
+    readsDelta: reads.length - readsBefore,
+    panelOpen: panelOpenNow === true,
+    finalDraft: readEditorValue(composerEditorEl()!),
+    finalDraftMatchesChars: readEditorValue(composerEditorEl()!) === chars,
+    keydownToVisible: percentileStats(samples.filter((s) => s.keydownSeenAt != null && s.visibleAt != null).map((s) => s.visibleAt! - s.keydownSeenAt!)),
+    visibleToNextFrame: percentileStats(samples.filter((s) => s.visibleAt != null && s.nextFrameAt != null).map((s) => s.nextFrameAt! - s.visibleAt!)),
+    selfLiveHasBackground: kind === "own-stream" ? Boolean(storedSelf?.content.includes("kbown")) : null,
+    // Interleaved-phase evidence (null for other phases). `commitsDelta`
+    // above and all timings remain observational, never gated.
+    interleavedOwnSent: interleaved ? interleavedOwnSent : null,
+    interleavedSiblingSent: interleaved ? interleavedSiblingSent : null,
+    interleavedToolPairsSent: interleaved ? interleavedToolPairsSent : null,
+    interleavedToolAppliedCount,
+    interleavedToolCallIds: interleaved ? interleavedToolCallIds : null,
+    interleavedBetweenKeydownAndVisible: interleavedBetweenVisible,
+    interleavedBetweenKeydownAndNextFrame: interleavedBetweenNextFrame,
+    ownLiveHasInterleaved,
+    siblingLiveHasInterleaved,
+    tailHasOwnInterleaved,
+    toolAttribution: interleaved
+      ? "main-transcript tool_start/tool_end events interleaved beside the two active agents; sendToolPair carries no agent/session linkage, so the pairs are not attributed to either agent"
+      : null,
+    failures: failures.slice(failuresBefore),
+    errors: errors.map(String),
+  };
+}
 // ---------- lifecycle ----------
 let mainRoot: Root | null = null;
 let panelRoot: Root | null = null;
@@ -328,6 +718,10 @@ async function ensureConfig(open: boolean) {
         ),
     );
     await settle(4);
+    composerRoot = createRoot(composerHost, { onUncaughtError: (e) => errors.push(e) });
+    flushSync(() => composerRoot!.render(<I18nextProvider i18n={i18n}><ComposerSurface /></I18nextProvider>));
+    await settle(3);
+    if (!composerEditorEl()) failures.push("composer editor not mounted after seed");
     seeded = true;
     if (!document.querySelector(".subagent-dock")) failures.push("dock not mounted after seed");
   }
@@ -432,8 +826,16 @@ async function runStream(spec: (typeof STREAMS)[number]) {
 
 globalThis.transcriptEventPanelProbe = {
   runScenario: (index: number) => runStream(STREAMS[index]!),
+  runKeyboardPhase: (phase: string) => runKeyboardPhase(phase),
+  keyboardSample: (seq: number) => {
+    const s = keySamples.get(seq);
+    return s ? { visibleAt: s.visibleAt, nextFrameAt: s.nextFrameAt, draftAtVisible: s.draftAtVisible } : { visibleAt: null, nextFrameAt: null, draftAtVisible: null };
+  },
   teardown: async () => {
     if (panelRoot) flushSync(() => panelRoot!.unmount());
+    if (composerRoot) flushSync(() => composerRoot!.unmount());
+    composerRoot = null;
+    composerHost.replaceChildren();
     panelRoot = null;
     if (mainRoot) flushSync(() => mainRoot!.unmount());
     mainRoot = null;

@@ -40,6 +40,16 @@ export type SessionHistoryReadOptions = {
   announceOrder?: boolean;
   /** Absent leaves the legacy full/physical read unchanged. */
   historyScope?: SessionHistoryScope;
+  /**
+   * Ask the local host to reduce the payloads of delegate child rows that a
+   * bounded latest main page returns inside its span: each reduced row keeps
+   * its structural/narrow facts and a `childPayloadSummary` shape tag, and
+   * carries no usable content. Only the literal `true` on a bounded latest
+   * main read (no `messageBefore`/`messageAround`/`announceOrder`) is
+   * forwarded by the local host path; every other transport or shape drops
+   * it and keeps the full projection. See `projectChildPayloadsForRead`.
+   */
+  projectChildPayloads?: true;
 };
 
 /**

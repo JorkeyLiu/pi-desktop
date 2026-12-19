@@ -62,6 +62,19 @@ export function getSessionMessageSnapshot(messages: UiMessage[]): SessionMessage
   return getTrackedMessages(messages).snapshot;
 }
 
+/**
+ * The already-registered snapshot for `messages`, if one exists. Never
+ * builds one: registration scans the whole array, so a consumer that only
+ * wants to reuse block identity must not pay that for an array nobody
+ * registered. `undefined` means "no trusted block identity" — callers
+ * fall back to reading the rows themselves.
+ */
+export function peekSessionMessageSnapshot(
+  messages: readonly UiMessage[],
+): SessionMessageSnapshot | undefined {
+  return snapshots.get(messages as UiMessage[])?.snapshot;
+}
+
 /** Includes every matching physical row; callers filter the current tool status. */
 export function getSessionToolMessagePositions(messages: UiMessage[], toolCallId: string): readonly number[] {
   return getTrackedMessages(messages).toolPositions.get(toolCallId) ?? EMPTY_TOOL_POSITIONS;

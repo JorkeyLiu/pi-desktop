@@ -23,11 +23,11 @@ const {
   SUBAGENT_ROW_WINDOW_MAX_ROWS,
   SUBAGENT_ROW_WINDOW_STEP_ROWS,
   computeSubagentRowWindow,
+  createSubagentRowLayoutCache,
   estimateSubagentRowHeight,
   stepSubagentRowWindow,
   shiftSubagentRowSlice,
 } = await import("../src/lib/subagent-row-window.ts");
-
 const keysOf = (count, prefix = "row") =>
   Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
 const measuredOf = (entries) => new Map(Object.entries(entries));
@@ -259,4 +259,76 @@ test("a prepended page shifts the mounted slice by identity, keeping the reading
   assert.equal(shiftSubagentRowSlice(previous, keysOf(501, "other"), { start: 0, end: 30 }), null);
   assert.equal(shiftSubagentRowSlice([], next, { start: 0, end: 0 }), null);
   assert.equal(shiftSubagentRowSlice(previous, next, { start: 5, end: 5 }), null);
+});
+
+test("one cached layout serves scroll, resize, and focus landings unchanged", () => {
+  const keys = keysOf(500);
+  const measuredHeights = measuredOf({ "row-10": 40, "row-11": 60, "row-12": 1000 });
+  const cache = createSubagentRowLayoutCache();
+  const layout = cache.layout(keys, measuredHeights);
+  // A pure scroll, a resize, and a search focus present the same ordered
+  // keys and the same measurements: the pane must not rebuild the prefix
+  // (the layout object is the observable proof), and the window computed
+  // from it must equal the window computed without sharing.
+  for (const input of [
+    { scrollTop: 0, viewportHeight: 640 },
+    { scrollTop: 50 * 250, viewportHeight: 640 },
+    { scrollTop: 50 * 250, viewportHeight: 900 },
+    { scrollTop: 0, viewportHeight: 640, focusIndex: 400 },
+    { scrollTop: 0, viewportHeight: 640, pinnedToTail: true },
+  ]) {
+    assert.equal(cache.layout(keys, measuredHeights), layout, "the same layout object is reused");
+    const shared = computeSubagentRowWindow({ keys, measuredHeights, ...input, layout });
+    const unshared = computeSubagentRowWindow({ keys, measuredHeights, ...input });
+    assert.deepEqual(shared, unshared, "sharing the layout changes no window arithmetic");
+    assert.equal(
+      shared.topSpacer + shared.bottomSpacer + (layout.tops[shared.end] - layout.tops[shared.start]),
+      shared.total,
+      "spacers from the shared layout account for every pixel",
+    );
+  }
+  // A rebuilt array with the same ordered contents is the same interval.
+  assert.equal(cache.layout([...keys], measuredHeights), layout, "equal ordered keys reuse");
+});
+
+test("a measured change or prune rebuilds the layout; reorder and prepend invalidate it", () => {
+  const keys = keysOf(100);
+  const measuredHeights = measuredOf({ "row-10": 40, "row-11": 60, "row-12": 1000 });
+  const cache = createSubagentRowLayoutCache();
+  const first = cache.layout(keys, measuredHeights);
+  assert.equal(first.estimate, 60);
+  // A row is measured for the first time: the caller invalidates, the next
+  // landing re-estimates (median of 40/60/1000/20 is 50) and re-prefixes.
+  measuredHeights.set("row-13", 20);
+  cache.invalidate();
+  const second = cache.layout(keys, measuredHeights);
+  assert.notEqual(second, first, "a measured change rebuilds");
+  assert.equal(second.estimate, 50, "the estimate follows the new median");
+  // The tall row leaves the loaded interval and is pruned: re-estimation
+  // must not keep reading its height into every unmeasured row.
+  measuredHeights.delete("row-12");
+  cache.invalidate();
+  const third = cache.layout(keys, measuredHeights);
+  assert.equal(third.estimate, 40, "a pruned tall row no longer skews the estimate");
+  assert.equal(third.total, 40 + 60 + 20 + 97 * 40, "the total follows the pruned measurement");
+  // Reorder and prepend are different ordered identities: never reuse.
+  const reordered = [...keys];
+  [reordered[10], reordered[11]] = [reordered[11], reordered[10]];
+  assert.notEqual(cache.layout(reordered, measuredHeights), third, "a reorder rebuilds");
+  const prepended = [...keysOf(5, "new"), ...keys];
+  const shiftedLayout = cache.layout(prepended, measuredHeights);
+  assert.notEqual(shiftedLayout, third, "a prepend rebuilds");
+  const win = computeSubagentRowWindow({
+    keys: prepended,
+    measuredHeights,
+    scrollTop: 0,
+    viewportHeight: 640,
+    layout: shiftedLayout,
+  });
+  assert.equal(win.topSpacer, shiftedLayout.tops[win.start], "the top spacer is the shared prefix");
+  assert.equal(
+    win.bottomSpacer,
+    shiftedLayout.total - shiftedLayout.tops[win.end],
+    "the bottom spacer is the shared remainder",
+  );
 });

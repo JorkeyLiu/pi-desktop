@@ -4,7 +4,7 @@ import type {
   MessageUsage,
   UiMessage,
 } from "@pi-desktop/shared";
-import { addUsage, hostedSearchRounds } from "@pi-desktop/shared";
+import { addUsage, hostedSearchRounds, isProjectedChildMessage } from "@pi-desktop/shared";
 import { isDelegationStartTool } from "./tool-display";
 import { isUserOriginTaskMarker } from "./subagent-actions";
 import { delegationIdForMessage } from "./subagent-panel";
@@ -45,6 +45,14 @@ export type SubagentRun = {
   /** Definition name, when the runtime attributed the rows to one. */
   agentName?: string;
   items: SubagentRunItem[];
+  /**
+   * Whether any attributed row carried run facts (content, thinking, error,
+   * or a tool row). For full rows this mirrors `items.length > 0`; for a
+   * reduced child row it is the only signal that the delegate produced
+   * anything, since no summary-only item is ever pushed. Callers gate the
+   * Task card's open affordance for handle-less legacy runs on this.
+   */
+  hasChildRows?: boolean;
 };
 
 export type AssistantTurnPart =
@@ -152,6 +160,22 @@ export function delegateRunItems(message: UiMessage): SubagentRunItem[] {
   return items;
 }
 
+/**
+ * Whether one attributed row carries facts that make it a run row: exactly
+ * the rows `delegateRunItems` turns into items under full facts. A reduced
+ * child row carries no usable content, so its summary facts answer instead
+ * (tool rows already produce an item above and need no summary reading).
+ * This is the one rule both the full collector and the incremental append
+ * stamp `SubagentRun.hasChildRows` from; no summary-only item is created.
+ */
+export function delegateRowHasRunFacts(message: UiMessage): boolean {
+  if (delegateRunItems(message).length > 0) return true;
+  if (!isProjectedChildMessage(message)) return false;
+  const summary = message.childPayloadSummary!;
+  if (message.role === "user") return summary.hasContent || Boolean(message.error);
+  return summary.hasContent || summary.hasThinking || Boolean(message.error);
+}
+
 /** Delegate rows grouped by the `Task` call that produced them, chains merged. */
 function collectSubagentRuns(
   messages: readonly UiMessage[],
@@ -169,6 +193,7 @@ function collectSubagentRuns(
     }
     if (message.agentName && !run.agentName) run.agentName = message.agentName;
     for (const item of delegateRunItems(message)) run.items.push(item);
+    if (!run.hasChildRows && delegateRowHasRunFacts(message)) run.hasChildRows = true;
   }
   return runs;
 }
@@ -588,6 +613,7 @@ export function subagentRunsEqual(
   if (!previous || !next) return false;
   if (
     previous.agentName !== next.agentName ||
+    previous.hasChildRows !== next.hasChildRows ||
     previous.items.length !== next.items.length
   ) {
     return false;
@@ -631,6 +657,7 @@ function reuseActivityItem(
     });
     const delegate =
       previous.delegate.agentName === next.delegate.agentName &&
+      previous.delegate.hasChildRows === next.delegate.hasChildRows &&
       previous.delegate.items.length === items.length &&
       items.every((item, index) => item === previous.delegate!.items[index])
         ? previous.delegate

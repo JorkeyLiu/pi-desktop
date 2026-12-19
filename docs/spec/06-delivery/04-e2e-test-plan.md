@@ -2457,6 +2457,54 @@ validation still needed.
   paging reached the transcript head. The `2d5f6f893` numbers above stay as the
   record of the earlier event, not as the current tested source.
 
+  Opt-in performance profile (same script, default off): with
+  `PI_SCOPED_PERF_PROFILE=1` the result JSON additionally carries
+  `performanceProfile` — click-to-display spans and `session.get`
+  round-trip bytes/duration (measured at the harness NDJSON proxy, not
+  inside host-core) for the initial main page and the subagent panel's
+  first on-demand page, `agent.getStatus` elapsed (the only existing
+  read-only runtime-status call; there is no `getRuntime` surface), and
+  `ps` CPU/RSS for only the harness-spawned Electron main and real host
+  PIDs on macOS/Linux. Without the flag, behavior and artifacts are
+  unchanged.
+  Opt-in large-payload candidate mode (same script, default off): with
+  `PI_SCOPED_LARGE_PAYLOAD=1` the harness seeds only the controlled
+  fixture from `scripts/e2e/large-payload-fixture.mjs` (100 top-level
+  rows spanning 1327 `Task` children, an 80 KiB tool payload every
+  eighth child, a 1 KiB `thinking` field on every sixteenth text
+  child), skips the seed full read so the first sidebar open measures
+  the cold layout, and finishes after the cold main page, the `Task`
+  panel's first page, and post-measurement controls. It implies the
+  performance profile above; only the main page's NDJSON bytes/RTT are
+  recorded and timings are observational (no latency threshold). The
+  live renderer normally sends the candidate bounded-latest-main
+  request (`projectChildPayloads: true`, ADR 0335 §11): the harness
+  asserts that flag on the single first-open `session.get` (no
+  flag-absent legacy re-read during first open), unchanged row
+  counts/cursors/child order versus the legacy page, well-formed
+  `childPayloadSummary` markers with the fixture's content/thinking
+  counts, and no marker on any top-level row. Legacy comparison
+  controls run only after the cold measurement, through the same
+  proxy in fresh host processes: a warm-layout legacy/candidate pair
+  on the seeded data directory and a cold-layout legacy read on a
+  freshly seeded temporary data directory with no persisted layout
+  (source recorded in the result JSON). The deterministic bulk
+  assertion requires >=95% of serialized child bytes removed versus
+  the same-fixture cold legacy control, every projected child smaller
+  than its legacy original, and the top-level `Task` row's card facts
+  verbatim. The delegation panel page carries no marker or empty
+  stub and renders the original last-child text. Direct delegation
+  controls on the same fixture/page distinguish the display cap from
+  preservation: the bounded panel read (`contentLimit` 64 KiB) returns
+  the 80 KiB tool detail as a 64 KiB-total preview — the exact fixture
+  prefix of 65536-69 chars plus the host display-truncation marker
+  (asserted by length/prefix equality, row identity, and no marker), while an
+  uncapped delegation read (no `contentLimit`) returns the original
+  80 KiB tool detail exactly. The default (flag-off) 19-phase journey is
+  unchanged and remains the representative legacy-card/usage coverage.
+  One command:
+  `PI_SCOPED_LARGE_PAYLOAD=1 PI_SCOPED_ARTIFACT_DIR=<dir> node scripts/e2e-scoped-history-real-host.mjs`.
+
 #### E2E-207g: A delegate tab pages one continuous window, ceiling-free
 
 - **Preconditions**: Delegate chains long enough to page several times at the
@@ -22287,3 +22335,93 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   returned both checkpoints in append order with the restore active, estimate
   `7215`, no marker, and undo disabled. Renderer exceptions and fixture failures
   were empty.
+
+### E2E-transcript-stream-pipeline-baseline
+
+- **Preconditions:** Built Desktop main/renderer bundles, a host-core built from
+  the working tree, an Electron binary, isolated temporary HOME/data/profile and
+  project directories, and one loopback OpenAI-compatible SSE fixture
+  (`127.0.0.1` only, provider-free). No production instrumentation, real
+  provider, running user app, or `verify:ui:*`.
+- **Steps:**
+  1. Seed one session through host-core, launch the built Desktop on the
+     isolated tree, and install two test-side recorders via CDP evaluate: a
+     preload `agentMessage` receipt recorder (envelope `ts`, renderer wall and
+     `performance.now()` stamps, cumulative text length reconstructed from
+     `message_start` content plus appended `deltaText` frames) and a
+     `requestAnimationFrame` sampler recording the first frame each scheduled
+     token appears in the transcript DOM.
+  2. Queue an opt-in chunked stream plan on the shared taskflow fixture and
+     send one prompt per schedule: spaced (12 chunks, 50ms apart) and bursty
+     (30 chunks, bursts of 10 every 80ms). The fixture records every SSE
+     write (sequence, epoch ms, bytes).
+  3. Assert exactness only — final persisted and `message_end` content equal
+     the scheduled text, assistant lifecycle is ordered
+     (`message_start` → `message_update`* → `message_end` → terminal
+     `turn_end`/`agent_end`), cumulative lengths are non-decreasing, and
+     tokens become visible in schedule order. Latency splits are reported as
+     distributions, never asserted.
+- **Boundary semantics:** `AgentEventEnvelope.ts` is `Date.now()` at emit in
+  the originating process (agent sidecar for streamed events, main for user
+  admission), forwarded unchanged through main to the renderer; it is neither
+  a provider-write time nor a receipt time. Provider-write→`ts` and
+  `ts`→receipt are same-host wall-clock splits; receipt→visible-commit is
+  single-renderer `performance.now()`. A chunk is mapped to an envelope only
+  on an exact cumulative-length match; coalesced chunks keep that split
+  unknown. Keyboard P95 is not recorded here (the probe is the isolated
+  `scripts/e2e-renderer-responsiveness.mjs` fixture); rAF frame gaps during
+  streaming are reported instead.
+- **Acceptance criterion:** C — Conversation & stream; Quality (baseline
+  measurement harness, no latency gate).
+- **Status:** PASS; see the run record below.
+- **Tested source:** dirty worktree (only this runner, the additive harness
+  change, and this record) at HEAD
+  `fcc584ca9b0bacd3c54836c80ad17e0468d74a33`; the runner's
+  `worktreeDiffSha256` was
+  `e35fa3d3f37c8722643738de92375eeb4bec8322168de7ff6d104f9b1e5983a0` at run
+  time, before this documentation record was added.
+- **Command:** `node scripts/e2e-transcript-stream-pipeline.mjs`.
+- **Environment:** node v24.12.0, darwin-arm64; reused checked-out artifacts
+  without install (Desktop main `sha256`
+  `8ab089d10ee2311d84102e905f3736459a7d9208a769f5c65a7c6f8c502ce4c0`, renderer
+  index `sha256`
+  `505c6a5cbfa3fce664c5d2cc38090193ad17b7f80b7783a5db56fbc3ef66611f`, host
+  `sha256`
+  `33c22f619050fb53c4736b71cf20ca71099eb3b05aefe1fcd5b07dc36591d274`);
+  isolated data/profile/project roots, loopback SSE fixture.
+- **Result:** PASS. Spaced: 12 fixture chunk writes (2240 bytes), 12/12
+  chunks mapped exactly (1 `message_start` + 11 `message_update` + terminal
+  barriers); median splits provider-write→envelope `ts` 1ms,
+  `ts`→renderer receipt 17ms, receipt→DOM-visible 134.6ms (p95 255.9ms).
+  Bursty: 30 chunk writes (5336 bytes) coalesced upstream into 4
+  content-bearing receipts, so only 4/30 chunks have an exact envelope split
+  while all 30 have receipt→visible samples (median 74ms); per-chunk splits
+  for coalesced chunks are unknown by construction. No negative cross-process
+  splits occurred. Renderer exceptions and fixture failures were empty. The
+  existing `scripts/e2e-taskflow-rebuild.mjs` also PASSes against the edited
+  harness (default single-chunk path unchanged).
+- **Follow-up (stream pacing vs render latency):** The initial
+  receipt→DOM-visible medians above (~135ms spaced, p95 ~256ms) are dominated
+  by intended typewriter pacing, not queue latency: `useSmoothText` releases
+  text at a ~60 chars/s base rate (adaptive only above a ~30-character
+  backlog, capped frame advance), so a 5-character chunk needs ~83ms to fully
+  appear. The runner now supports an opt-in arm,
+  `PI_E2E_SMOOTH_STREAMING=off`, which persists `smoothStreaming: false` to
+  host storage before launch and verifies it by readback after boot
+  (configured value, OS `prefers-reduced-motion` match, and effective-enabled
+  flag are recorded in the RESULT). Seeded storage is the authority because
+  the renderer store loads settings once at boot and its only
+  settings-changed subscription applies theme patches — a runtime settings
+  write does not reach the loaded store's `smoothStreaming`. Matched serial
+  runs on identical source (HEAD
+  `b42afeae628a306061e3771409cba9ce22548d76`, runner diff
+  `b3d606a2b77faf543229d5f9eef26a389f1cc86e858dcdac4ed47bb86c2bff5e`):
+  spaced receipt→DOM-visible median fell 174.8ms (default) → 20.1ms (off),
+  bursty 82.3ms → 24.0ms, while provider→`ts` and `ts`→receipt medians were
+  unchanged (1ms and 17ms spaced; 1ms and 1ms bursty). The residual off-arm
+  ~20–24ms is the store-commit→DOM boundary (frame batcher plus
+  React/Markdown commit sampled via the same full-marker DOM check) — still
+  not a paint time, and the off arm must not be read as one. Default-arm
+  medians drift between runs (observed ~135–175ms spaced); the matched-pair
+  difference, not either absolute, is the attribution evidence. Both arms
+  PASS all exactness invariants.

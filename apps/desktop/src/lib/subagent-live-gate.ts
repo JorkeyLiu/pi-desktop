@@ -1,9 +1,15 @@
+import { isProjectedChildMessage } from "@pi-desktop/shared";
 import type { UiMessage } from "@pi-desktop/shared";
 import {
   isLiveActivityCandidate,
   type SubagentHistoryEntry,
 } from "./subagent-history";
 import { sameChainFacts } from "./subagent-chain-facts";
+import {
+  peekSessionMessageSnapshot,
+  SESSION_MESSAGE_BLOCK_SIZE,
+  type SessionMessageSnapshot,
+} from "./session-transcript-updates";
 
 /**
  * The live-tail relevance gate for one delegate tab's history hook.
@@ -100,6 +106,15 @@ export type SubagentLiveGateCache<T = unknown> = {
    * live ingest republishes the entry with the identical pages array.
    */
   pages?: SubagentHistoryEntry["pages"];
+  /**
+   * Registered-snapshot identity of `previous`, captured when it was set:
+   * the owner plus its 64-row blocks. A newer array under the same owner
+   * whose unchanged blocks keep identity proves those rows untouched
+   * without reading them. Absent when `previous` was never registered —
+   * the row-wise diff is then the only proof, never a built snapshot.
+   */
+  snapshotOwner?: object;
+  snapshotBlocks?: SessionMessageSnapshot["blocks"];
   /** Row ids the cached projection drew (its `messages` output). */
   visibleIds?: ReadonlySet<string>;
   result?: SubagentLiveGateResult<T>;
@@ -128,6 +143,7 @@ export function resolveGatedLive<T>(
       // output still references the rows it was computed from, which is
       // correct when the changed rows were proven outside the projection.
       cache.previous = live;
+      rememberSnapshot(cache, live);
       return cache.result!;
     }
     const patched = tryPatch(cache, key, live);
@@ -143,8 +159,9 @@ export function resolveGatedLive<T>(
   cache.published = live;
   // No reuse is armed without a known, non-empty authoritative chain.
   cache.chain = result.chain?.size ? result.chain : undefined;
-  cache.visibleIds = result.visibleIds;
   cache.pages = key.entry?.pages;
+  cache.visibleIds = result.visibleIds;
+  rememberSnapshot(cache, live);
   cache.result = result;
   return result;
 }
@@ -176,6 +193,7 @@ export function selectGatedLive<T>(
       // frames with the same projection.
       const published = cache.published!;
       cache.previous = live;
+      rememberSnapshot(cache, live);
       return published;
     }
   } catch {
@@ -210,10 +228,9 @@ function canReuse<T>(
   const previous = cache.previous;
   if (live === previous) return true;
   if (live.length !== previous.length) return false;
-  for (let position = 0; position < previous.length; position += 1) {
+  for (const position of changedPositions(cache, previous, live)) {
     const before = previous[position]!;
     const after = live[position]!;
-    if (before === after) continue;
     if (!isIrrelevantAssistantReplacement(before, after, cache.chain, cache.visibleIds)) {
       return false;
     }
@@ -285,8 +302,14 @@ function tryPatch<T>(
   const previous = cache.previous;
   if (live === previous) return undefined;
   if (live.length !== previous.length) return undefined;
-  // Duplicate ids in either array make position-based identity unsafe.
-  if (!uniqueIds(previous) || !uniqueIds(live)) {
+  // Duplicate ids in either array make position-based identity unsafe. A
+  // trusted snapshot pair proves this for both arrays at once: same owner,
+  // same length, and an index covering every row.
+  const snapshotPair = trustedSnapshotPair(cache, previous, live);
+  if (
+    !(snapshotPair?.previousUnique && snapshotPair.nextUnique) &&
+    (!uniqueIds(previous) || !uniqueIds(live))
+  ) {
     return undefined;
   }
   const chain = cached.chain;
@@ -295,12 +318,15 @@ function tryPatch<T>(
   const messageReplacements = new Map<string, UiMessage>();
   const activityReplacements = new Map<string, UiMessage>();
   let changed = false;
-  for (let position = 0; position < previous.length; position += 1) {
+  for (const position of changedPositions(cache, previous, live, snapshotPair)) {
     const before = previous[position]!;
     const after = live[position]!;
-    if (before === after) continue;
     if (!before || !after) return undefined;
     if (!sameChainFacts(before, after)) return undefined;
+    // A reduced child row is display-only in the main window; a patch must
+    // never splice one into the delegate projection (nor trust a frame
+    // that transitions out of one). Recompute instead.
+    if (isProjectedChildMessage(after) || isProjectedChildMessage(before)) return undefined;
     // A drawn row's coordinate is its position in the canonical order; a
     // change there is a reorder the shared sorter must judge, not a patch.
     const drawn = visibleIds.has(after.id);
@@ -331,6 +357,7 @@ function tryPatch<T>(
   cache.published = live;
   cache.entry = key.entry;
   cache.pages = key.entry.pages;
+  rememberSnapshot(cache, live);
   cache.result = result;
   return result;
 }
@@ -345,4 +372,108 @@ function uniqueIds(rows: readonly UiMessage[]): boolean {
     seen.add(row.id);
   }
   return true;
+}
+
+/** Capture the registered snapshot identity of the array just made the baseline. */
+function rememberSnapshot<T>(
+  cache: SubagentLiveGateCache<T>,
+  live: readonly UiMessage[],
+): void {
+  const snapshot = peekSessionMessageSnapshot(live);
+  cache.snapshotOwner = snapshot?.owner;
+  cache.snapshotBlocks = snapshot?.blocks;
+}
+
+type SnapshotPair = {
+  nextBlocks: SessionMessageSnapshot["blocks"];
+  previousUnique: boolean;
+  nextUnique: boolean;
+};
+
+/**
+ * The trusted registered-snapshot pair for one frame diff, or undefined when
+ * either side cannot be trusted: the baseline was never registered, the new
+ * array was never registered, the owners differ, or the block partition does
+ * not index the arrays' lengths. `peek` never builds a snapshot, so an
+ * unregistered array costs nothing here and takes the row-wise path.
+ *
+ * Uniqueness is proven from the index, not the `unique` flag alone: the
+ * flag says the index was built over every row without a repeat, and a
+ * positions map covering the whole length is that proof made countable.
+ * A replacements registration inherits the flag and the index from its
+ * predecessor, which is sound only because it verifies each replacement
+ * keeps its id at its index — the positions-size check re-verifies the
+ * consequence here instead of trusting the inheritance.
+ */
+function trustedSnapshotPair<T>(
+  cache: SubagentLiveGateCache<T>,
+  previous: readonly UiMessage[],
+  live: readonly UiMessage[],
+): SnapshotPair | undefined {
+  const previousBlocks = cache.snapshotBlocks;
+  if (!cache.snapshotOwner || !previousBlocks) return undefined;
+  const next = peekSessionMessageSnapshot(live);
+  if (!next || next.owner !== cache.snapshotOwner) return undefined;
+  if (next.blocks.length !== previousBlocks.length) return undefined;
+  if (!snapshotIndexesRows(previousBlocks, previous.length)) return undefined;
+  if (!snapshotIndexesRows(next.blocks, live.length)) return undefined;
+  return {
+    nextBlocks: next.blocks,
+    previousUnique: snapshotProvesUnique(peekSessionMessageSnapshot(previous), previous.length),
+    nextUnique: snapshotProvesUnique(next, live.length),
+  };
+}
+
+function snapshotIndexesRows(
+  blocks: SessionMessageSnapshot["blocks"],
+  length: number,
+): boolean {
+  if (blocks.length !== Math.ceil(length / SESSION_MESSAGE_BLOCK_SIZE)) return false;
+  for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+    const expected = Math.min(
+      SESSION_MESSAGE_BLOCK_SIZE,
+      length - blockIndex * SESSION_MESSAGE_BLOCK_SIZE,
+    );
+    if (blocks[blockIndex]!.length !== expected) return false;
+  }
+  return true;
+}
+
+function snapshotProvesUnique(
+  snapshot: SessionMessageSnapshot | undefined,
+  length: number,
+): boolean {
+  return Boolean(snapshot?.unique && snapshot.positions.size === length);
+}
+
+/**
+ * Positions where `live` differs from `previous`, in order. With a trusted
+ * snapshot pair, a block whose identity is unchanged between the baseline
+ * snapshot and the new snapshot holds the very same row objects at the very
+ * same positions, so those rows are never read; only changed blocks are
+ * compared row by row against the arrays themselves. Without a trusted pair
+ * this is exactly the row-wise diff the gate always made.
+ */
+function* changedPositions<T>(
+  cache: SubagentLiveGateCache<T>,
+  previous: readonly UiMessage[],
+  live: readonly UiMessage[],
+  pair?: SnapshotPair,
+): Generator<number> {
+  const trusted = pair ?? trustedSnapshotPair(cache, previous, live);
+  if (!trusted) {
+    for (let position = 0; position < previous.length; position += 1) {
+      if (previous[position] !== live[position]) yield position;
+    }
+    return;
+  }
+  const previousBlocks = cache.snapshotBlocks!;
+  for (let blockIndex = 0; blockIndex < trusted.nextBlocks.length; blockIndex += 1) {
+    if (previousBlocks[blockIndex] === trusted.nextBlocks[blockIndex]) continue;
+    const start = blockIndex * SESSION_MESSAGE_BLOCK_SIZE;
+    const end = Math.min(start + SESSION_MESSAGE_BLOCK_SIZE, previous.length);
+    for (let position = start; position < end; position += 1) {
+      if (previous[position] !== live[position]) yield position;
+    }
+  }
 }
