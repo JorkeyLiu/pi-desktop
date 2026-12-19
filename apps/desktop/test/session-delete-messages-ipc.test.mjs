@@ -211,3 +211,100 @@ test("a remote session cannot invoke the local deletion channel", () => {
     }),
   );
 });
+
+test("scope after maps to the scoped host method and is forwarded exactly", async () => {
+  const calls = [];
+  const h = harness(async (method, input) => {
+    calls.push({ method, input });
+    return { ...deleted };
+  });
+  await h.handle({ sessionId: "session-1", messageId: "u2", scope: "after" });
+  assert.deepEqual(calls, [
+    { method: "session.deleteMessagesScoped", input: { sessionId: "session-1", messageId: "u2", scope: "after" } },
+  ]);
+  assert.deepEqual(h.events, [
+    "fence:session-1",
+    "host:session.deleteMessagesScoped",
+    "drop:session-1",
+    "clearProject:session-1",
+    "clearVendor:session-1",
+    "sidecar:agent.disposeSession",
+  ]);
+});
+
+test("scope revision forwards expectedRevision", async () => {
+  const calls = [];
+  const h = harness(async (method, input) => {
+    calls.push({ method, input });
+    return { ...deleted };
+  });
+  await h.handle({ sessionId: "session-1", messageId: "u2", scope: "revision", expectedRevision: 2 });
+  assert.deepEqual(calls, [
+    {
+      method: "session.deleteMessagesScoped",
+      input: { sessionId: "session-1", messageId: "u2", scope: "revision", expectedRevision: 2 },
+    },
+  ]);
+});
+
+test("invalid scope and revision combinations are rejected before the fence or host delete", async () => {
+  const invalid = [
+    { sessionId: "session-1", messageId: "u2", scope: "everything" },
+    { sessionId: "session-1", messageId: "u2", scope: null },
+    { sessionId: "session-1", messageId: "u2", scope: "revision" },
+    { sessionId: "session-1", messageId: "u2", scope: "revision", expectedRevision: 0 },
+    { sessionId: "session-1", messageId: "u2", scope: "revision", expectedRevision: 1.5 },
+    { sessionId: "session-1", messageId: "u2", scope: "revision", expectedRevision: "2" },
+    { sessionId: "session-1", messageId: "u2", scope: "turn", expectedRevision: 2 },
+    { sessionId: "session-1", messageId: "u2", scope: "after", expectedRevision: 2 },
+    { sessionId: "session-1", messageId: "u2", expectedRevision: 2 },
+    { sessionId: "", messageId: "u2", scope: "after" },
+    { sessionId: "session-1", messageId: " ", scope: "after" },
+    { sessionId: 42, messageId: "u2", scope: "after" },
+  ];
+  for (const input of invalid) {
+    const h = harness(async () => assert.fail("an invalid payload must not reach the host"));
+    await assert.rejects(
+      () => h.handle(input),
+      (error) => error.errorCode === ErrorCodes.INVALID_ARGUMENT,
+    );
+    assert.deepEqual(h.events, [], `no fence or host call for ${JSON.stringify(input)}`);
+  }
+});
+
+test("an explicit turn scope also maps to the scoped host method", async () => {
+  const calls = [];
+  const h = harness(async (method, input) => {
+    calls.push({ method, input });
+    return { ...deleted };
+  });
+  await h.handle({ sessionId: "session-1", messageId: "u2", scope: "turn" });
+  assert.deepEqual(calls, [
+    { method: "session.deleteMessagesScoped", input: { sessionId: "session-1", messageId: "u2", scope: "turn" } },
+  ]);
+});
+
+test("a host without the scoped method rejects the call without dropping the outbox or agent", async () => {
+  const h = harness(async (method) => {
+    assert.equal(method, "session.deleteMessagesScoped");
+    throw Object.assign(new Error(`method not found: ${method}`), {
+      errorCode: "METHOD_NOT_FOUND",
+    });
+  });
+  for (const input of [
+    { sessionId: "session-1", messageId: "u2", scope: "turn" },
+    { sessionId: "session-1", messageId: "u2", scope: "after" },
+    { sessionId: "session-1", messageId: "u2", scope: "revision", expectedRevision: 2 },
+  ]) {
+    await assert.rejects(() => h.handle(input), { message: /method not found/ });
+  }
+  assert.deepEqual(h.events, [
+    "fence:session-1",
+    "host:session.deleteMessagesScoped",
+    "fence:session-1",
+    "host:session.deleteMessagesScoped",
+    "fence:session-1",
+    "host:session.deleteMessagesScoped",
+  ]);
+  assert.equal(h.sidecarCalls.length, 0);
+});

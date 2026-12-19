@@ -552,20 +552,65 @@ to later refresh and inference; the vendor picker does not collect them.
   is the pager stamp for the upcoming user prompt, or null when the discarded
   tail has no user root. No transcript snapshot is in the request or the
   result. Additive on protocol v11 (ADR 0216)
-- `session.deleteMessages` — host-owned bounded delete of one message from
-  the canonical transcript: `{ sessionId, messageId }` and nothing else. A
-  user target removes that row and every following row up to (but not
-  including) the next user row; any other role removes only itself. Under the
-  state lock it reads the transcript itself, refuses the selected range as a
-  whole with `PERMISSION_DENIED` when any of its rows carries a collaboration
-  `session_message` binding, and rewrites the kept rows through the same
+- `session.deleteMessages` — the unchanged ids-only legacy delete from the
+  canonical transcript: `{ sessionId, messageId }` and nothing else. A
+  user target removes its turn through the row before the next
+  independent top-level user; hidden child and nested user rows and
+  same-turn steering user rows do not cut the turn short, and any other
+  role removes only itself. Under the state lock it reads the transcript
+  itself, refuses the selected range as a whole with `PERMISSION_DENIED`
+  when any of its rows carries a collaboration `session_message`
+  binding, and rewrites the kept rows through the same atomic path as
+  `session.replaceMessages` (temp-file rename + one index transaction,
+  D119), storing any regenerate family the cut drops. Returns
+  `{ ok, sessionId, deletedIds, keptCount, lastSeq }`. No transcript
+  snapshot crosses the process boundary in either direction, so a large
+  transcript cannot hit the NDJSON line limit or the 130 s client
+  deadline. An unknown session or message id is `NOT_FOUND`, a blank id
+  is `INVALID_PARAMS`-class. Additive on protocol v11 (D673; desktop IPC
+  routes an omitted scope here)
+- `session.deleteMessagesScoped` — the scoped delete for an explicit
+  desktop scope: `{ sessionId, messageId, scope, expectedRevision? }`.
+  `scope` is required and must be `"turn"`, `"after"`, or `"revision"`;
+  missing or unknown values are `INVALID_PARAMS`-class and never fall
+  back to the legacy selection. The response is unchanged:
+  `{ ok, sessionId, deletedIds, keptCount, lastSeq }`, and no transcript
+  snapshot crosses the process boundary in either direction.
+  - `"turn"` — the target's whole turn, selected by owning turn rather
+    than by proximity to the next user row: the live rows of that turn
+    and every stored regenerate variant of it are dropped, so no variant
+    of the turn can be paged back. Later independent turns are kept. A
+    hidden child steering row inside the turn does not cut the selection
+    short.
+  - `"after"` — the anchor turn (the turn owning `messageId`) is kept
+    whole and every row after it is removed, through the end of the
+    transcript. The suffix includes later independent turns and any
+    different-turn orphan tail that physically follows the anchor turn.
+  - `"revision"` — one variant of the target root user message's
+    regenerate family. `expectedRevision` (number) is required, must be
+    a positive integer, and must name the variant the caller means to
+    remove; a missing or invalid value is `INVALID_PARAMS`-class, a
+    non-revision request carrying it is refused the same way, and a
+    mismatch is refused with `CONFLICT`, changing nothing. Only that
+    variant's branch — the root's current-version tail, including rows
+    that belong only to that branch's suffix — is dropped; the root row
+    and the remaining variants survive.
+  Scoped anchors must be independent top-level user messages; child,
+  nested, steering, or non-user anchors are `INVALID_PARAMS`-class.
+  Under the state lock the host reads the transcript itself and, for
+  every scope, refuses the whole operation with `PERMISSION_DENIED` —
+  changing nothing — when any row the scope would drop (archived variant
+  rows included) carries a collaboration `session_message` binding; a
+  discard that would drop a row owned by a running turn is refused with
+  `CONFLICT`, also changing nothing. The rewrite itself uses the same
   atomic path as `session.replaceMessages` (temp-file rename + one index
-  transaction, D119), storing any regenerate family the cut drops. Returns
-  `{ ok, sessionId, deletedIds, keptCount, lastSeq }`. No transcript snapshot
-  crosses the process boundary in either direction, so a large transcript
-  cannot hit the NDJSON line limit or the 130 s client deadline. An unknown
-  session or message id is `NOT_FOUND`, a blank id is `INVALID_PARAMS`-class.
-  Additive on protocol v11 (D673)
+  transaction, D119), storing any regenerate family a cut drops outside
+  the `"turn"` / `"revision"` drops above, and preserving only a
+  checkpoint whose boundary remains. An unknown session or message id is
+  `NOT_FOUND`, a blank id is `INVALID_PARAMS`-class. A host that does
+  not implement this method answers the unknown method with `-32601`
+  before any mutation, so an explicit scope from a newer desktop never
+  silently applies the legacy range. Additive on protocol v11 (ADR 0349)
 
 - `session.saveRevision` — archive a regenerate branch under
   `(sessionId, rootUserId)`. With `revisionIndex`, refresh that existing

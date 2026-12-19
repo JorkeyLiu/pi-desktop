@@ -2261,7 +2261,25 @@ Single message render — either user (plaintext) or assistant (markdown streami
 - Hover actions: quiet icon-only action chips under the bubble — Copy on idle
   assistant turns; Fork and Regenerate on completed assistant turns; Edit and
   Delete on user turns. A streaming assistant turn omits its Copy action until
-  the response settles. Assistant rows expose neither Delete nor Edit. Chips
+  the response settles. Assistant rows expose no Edit and no single-row
+  Delete; their bottom toolbar instead carries Delete after this turn (below).
+  The user-turn Delete chip opens a small trash menu rather than deleting
+  immediately, with three localized items (ADR 0349):
+  - Delete current version only — shown only when the turn has multiple
+    versions (`revisionCount > 1`). Asks for confirmation, then removes
+    only the current version's branch, including that branch's suffix, via
+    the `"revision"` scope with the active revision as `expectedRevision`.
+    On success the pager switches to the adjacent previous version, or to
+    the next version when there is no previous one.
+  - Delete this turn — removes the whole turn in every version via the
+    `"turn"` scope, so no version remains reachable from the UI. Later
+    independent turns stay.
+  - Delete after this turn — asks for confirmation, then removes
+    everything after this turn via the `"after"` scope while keeping this
+    turn itself. The same item and confirmation sit on the assistant
+    bottom toolbar, anchored on that assistant turn.
+  A protected collaboration row in the selected range refuses the delete
+  whole and leaves the transcript unchanged. Chips
   render the glyph
   alone: the label is carried by `aria-label` plus a themed hover/focus
   tooltip 8px above the chip (compact raised shadow, not the composer glow),

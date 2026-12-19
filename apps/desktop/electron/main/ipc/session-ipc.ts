@@ -15,6 +15,7 @@ import {
   type PrimaryAgentId,
   type SessionThinkingLevel,
   type SessionDeleteMessagesResult,
+  type SessionDeleteMessagesScope,
   type SessionDeleteTailFromResult,
 } from "@pi-desktop/shared";
 import {
@@ -67,6 +68,64 @@ function forkResponseBound(value: unknown, name: string): number | undefined {
     });
   }
   return value;
+}
+
+function invalidMessageDelete(reason: string): Error {
+  return Object.assign(new Error(reason), {
+    errorCode: ErrorCodes.INVALID_ARGUMENT,
+  });
+}
+
+/**
+ * Strict shape for `session.deleteMessages`. Absent scope is the only legacy
+ * spelling; a present scope must be one of the three ranges, and
+ * `expectedRevision` (a positive integer) is required for `revision` and
+ * rejected everywhere else so a stale guard can never be silently ignored.
+ */
+function parseSessionDeleteMessagesInput(input: unknown): {
+  sessionId: string;
+  messageId: string;
+  scope?: SessionDeleteMessagesScope;
+  expectedRevision?: number;
+} {
+  const record = input && typeof input === "object"
+    ? input as Record<string, unknown>
+    : {};
+  const sessionId = record.sessionId;
+  if (typeof sessionId !== "string" || !sessionId.trim()) {
+    throw invalidMessageDelete("sessionId required");
+  }
+  const messageId = record.messageId;
+  if (typeof messageId !== "string" || !messageId.trim()) {
+    throw invalidMessageDelete("messageId required");
+  }
+  const scope = record.scope;
+  if (
+    scope !== undefined &&
+    scope !== "turn" &&
+    scope !== "after" &&
+    scope !== "revision"
+  ) {
+    throw invalidMessageDelete("scope must be 'turn', 'after', or 'revision'");
+  }
+  const expectedRevision = record.expectedRevision;
+  if (scope === "revision") {
+    if (
+      typeof expectedRevision !== "number" ||
+      !Number.isSafeInteger(expectedRevision) ||
+      expectedRevision < 1
+    ) {
+      throw invalidMessageDelete("expectedRevision must be a positive integer");
+    }
+  } else if (expectedRevision !== undefined) {
+    throw invalidMessageDelete("expectedRevision applies only to revision deletions");
+  }
+  return {
+    sessionId,
+    messageId,
+    ...(scope !== undefined ? { scope: scope as SessionDeleteMessagesScope } : {}),
+    ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+  };
 }
 
 function importSelectionKey(value: unknown): string | null {
@@ -584,12 +643,10 @@ export function registerSessionIpc({
   );
   handle(
     IPC.invoke.sessionDeleteMessages,
-    async (input: { sessionId: string; messageId: string }) => {
+    async (input: unknown) => {
       if (!host) throw new Error("host unavailable");
-      const sessionId = String(input?.sessionId || "");
-      const messageId = String(input?.messageId || "");
-      if (!sessionId) throw new Error("sessionId required");
-      if (!messageId) throw new Error("messageId required");
+      const { sessionId, messageId, scope, expectedRevision } =
+        parseSessionDeleteMessagesInput(input);
       rejectNativeMutation(sessionId, "message deletion");
       // Land this session's pending appends before the host reads its canonical
       // transcript. The fence is session-scoped: an unrelated conversation's
@@ -607,9 +664,21 @@ export function registerSessionIpc({
           data: { pending: fence.remaining, failed: fence.failed, paused: fence.paused },
         });
       }
+      // An explicit scope never touches the legacy method: an older host
+      // that has no scoped deletion answers the unknown method with a
+      // protocol error instead of silently applying the legacy turn cut.
       const result = await host.call<SessionDeleteMessagesResult>(
-        "session.deleteMessages",
-        { sessionId, messageId },
+        scope === undefined
+          ? "session.deleteMessages"
+          : "session.deleteMessagesScoped",
+        scope === undefined
+          ? { sessionId, messageId }
+          : {
+              sessionId,
+              messageId,
+              scope,
+              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            },
       );
       await persistenceOutbox.dropSession(sessionId);
       // Drop the live pi-agent so the next prompt reseeds from the authoritative

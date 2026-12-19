@@ -2,8 +2,10 @@ import {
   memo,
   useMemo,
   useEffect,
+  useId,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
@@ -25,7 +27,7 @@ import {
   IconPencil,
   IconTrash,
 } from "../../../components/icons";
-import { TooltipButton } from "../../../components/ui";
+import { Button, OverlayBackdrop, TooltipButton } from "../../../components/ui";
 import { ActionSlotSide } from "./ActionBarSlots";
 import { UserMessageEditor } from "./UserMessageEditor";
 import { slotMessage } from "../../../plugins/renderer-slots/slot-message";
@@ -72,6 +74,270 @@ function SkillInvocationText({ message }: { message: UiMessage }) {
   return <>{parts}</>;
 }
 
+type MessageDeleteConfirmScope = "revision" | "after";
+
+/*
+ * The delete affordance for one top-level user turn, shared by the user
+ * row's trash and the assistant toolbar's trash. The user row opens a menu
+ * naming the three scopes; the assistant row carries only the
+ * everything-after scope, so its trash opens that confirmation directly.
+ * Every scope names the owning user message by id — never a neighbouring
+ * row — and the revision scope also names the version that is active.
+ */
+export function MessageDeleteMenu({
+  message,
+  disabled = false,
+  variant = "menu",
+}: {
+  /** The owning top-level user message every scope acts on. */
+  message: Pick<UiMessage, "id" | "revisionCount" | "activeRevision">;
+  disabled?: boolean;
+  variant?: "menu" | "after";
+}) {
+  const { t } = useTranslation();
+  const deleteMessage = useAppStore((s) => s.deleteMessage);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmScope, setConfirmScope] = useState<MessageDeleteConfirmScope | null>(null);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+  const rawId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const menuId = `message-delete-menu-${rawId}`;
+  const confirmTitleId = `message-delete-confirm-title-${rawId}`;
+  const confirmBodyId = `message-delete-confirm-body-${rawId}`;
+  // The user row's trash names the scoped menu; the assistant toolbar's
+  // trash names the one action it performs.
+  const deleteLabel =
+    variant === "after" ? t("chat.deleteAfterThisTurn") : t("chat.deleteMessage");
+  const multipleVersions = (message.revisionCount ?? 0) > 1;
+  const activeRevision = message.activeRevision ?? message.revisionCount ?? 1;
+
+  const restoreTriggerFocus = () => {
+    if (triggerRef.current?.isConnected) triggerRef.current.focus();
+  };
+
+  useEffect(() => {
+    if (!menuOpen || typeof window === "undefined") return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
+      setMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setMenuOpen(false);
+      restoreTriggerFocus();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    const frame =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() =>
+            menuRef.current
+              ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+              ?.focus(),
+          )
+        : undefined;
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      if (frame !== undefined && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(frame);
+      }
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!confirmScope || typeof window === "undefined") return;
+    cancelRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || busyRef.current) return;
+      event.preventDefault();
+      setConfirmScope(null);
+      restoreTriggerFocus();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [confirmScope]);
+
+  const runDelete = async (scope: "turn" | MessageDeleteConfirmScope) => {
+    if (busyRef.current || disabled) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      if (scope === "revision") {
+        await deleteMessage(message.id, "revision", activeRevision);
+      } else if (scope === "after") {
+        await deleteMessage(message.id, "after");
+      } else {
+        // The store's omitted scope is the whole turn: every version of
+        // this turn, with later independent turns kept.
+        await deleteMessage(message.id);
+      }
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+      setConfirmScope(null);
+    }
+  };
+
+  const cancelConfirm = () => {
+    if (busyRef.current) return;
+    setConfirmScope(null);
+    restoreTriggerFocus();
+  };
+
+  const onTriggerClick = () => {
+    if (variant === "after") {
+      setConfirmScope("after");
+      return;
+    }
+    setMenuOpen((open) => !open);
+  };
+
+  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const items = Array.from(
+      event.currentTarget.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled)',
+      ),
+    );
+    if (!items.length) return;
+    event.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? items.length - 1
+          : (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+    items[next]?.focus();
+  };
+
+  return (
+    <span className="message-delete-menu">
+      <TooltipButton
+        ref={triggerRef}
+        type="button"
+        className="copy-btn icon danger"
+        tooltip={deleteLabel}
+        ariaLabel={deleteLabel}
+        disabled={disabled || busy}
+        aria-haspopup={variant === "after" ? "dialog" : "menu"}
+        aria-expanded={variant === "menu" ? menuOpen : undefined}
+        aria-controls={variant === "menu" && menuOpen ? menuId : undefined}
+        onClick={onTriggerClick}
+      >
+        <IconTrash size={13} />
+      </TooltipButton>
+      {variant === "menu" && menuOpen ? (
+        <div
+          ref={menuRef}
+          id={menuId}
+          role="menu"
+          aria-label={deleteLabel}
+          className="context-menu is-open message-delete-menu-popover"
+          onKeyDown={onMenuKeyDown}
+        >
+          {multipleVersions ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item danger"
+              disabled={disabled}
+              onClick={() => {
+                setMenuOpen(false);
+                setConfirmScope("revision");
+              }}
+            >
+              <span className="context-menu-label">{t("chat.deleteCurrentVersion")}</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            role="menuitem"
+            className="context-menu-item danger"
+            disabled={disabled}
+            onClick={() => {
+              setMenuOpen(false);
+              void runDelete("turn");
+            }}
+          >
+            <span className="context-menu-label">{t("chat.deleteThisTurn")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="context-menu-item danger"
+            disabled={disabled}
+            onClick={() => {
+              setMenuOpen(false);
+              setConfirmScope("after");
+            }}
+          >
+            <span className="context-menu-label">{t("chat.deleteAfterThisTurn")}</span>
+          </button>
+        </div>
+      ) : null}
+      {confirmScope ? (
+        <OverlayBackdrop
+          className="overlay message-delete-confirm-overlay"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) cancelConfirm();
+          }}
+        >
+          <div
+            className="dialog message-delete-confirm"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby={confirmTitleId}
+            aria-describedby={confirmBodyId}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 id={confirmTitleId} className="message-delete-confirm-title">
+              {confirmScope === "revision"
+                ? t("chat.deleteCurrentVersionConfirmTitle")
+                : t("chat.deleteAfterThisTurnConfirmTitle")}
+            </h2>
+            <p id={confirmBodyId} className="message-delete-confirm-body">
+              {confirmScope === "revision"
+                ? t("chat.deleteCurrentVersionConfirmBody")
+                : t("chat.deleteAfterThisTurnConfirmBody")}
+            </p>
+            <div className="message-delete-confirm-actions">
+              <Button
+                ref={cancelRef}
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                onClick={cancelConfirm}
+              >
+                {t("chat.cancelDelete")}
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                className="message-delete-confirm-submit"
+                disabled={busy}
+                onClick={() => void runDelete(confirmScope)}
+              >
+                {t("chat.confirmDelete")}
+              </Button>
+            </div>
+          </div>
+        </OverlayBackdrop>
+      ) : null}
+    </span>
+  );
+}
+
 export const MessageRow = memo(function MessageRow({
   message,
   isRunning,
@@ -84,7 +350,6 @@ export const MessageRow = memo(function MessageRow({
   const prepareUserMessageEdit = useAppStore((s) => s.prepareUserMessageEdit);
   const editUserMessage = useAppStore((s) => s.editUserMessage);
   const activateMessageRevision = useAppStore((s) => s.activateMessageRevision);
-  const deleteMessage = useAppStore((s) => s.deleteMessage);
   const paneSessionId = useSlotSessionId();
   // A transcript row reads three capabilities, not the session row. The
   // selector returns a boolean, so a list publication that did not change this
@@ -114,7 +379,6 @@ export const MessageRow = memo(function MessageRow({
   const [retryingEdit, setRetryingEdit] = useState(false);
   const copyLabel = t("chat.copy");
   const editLabel = t("chat.editMessage");
-  const deleteLabel = t("chat.deleteMessage");
   // Runtime chunks are already progressive. Rendering that source directly
   // avoids a second per-frame state loop while Markdown memoizes stable blocks.
   const displayed = message.content || "";
@@ -382,15 +646,7 @@ export const MessageRow = memo(function MessageRow({
               </TooltipButton>
             ) : null}
             {editableUserMessage ? (
-              <TooltipButton
-                className="copy-btn icon danger"
-                tooltip={deleteLabel}
-                ariaLabel={deleteLabel}
-                disabled={isRunning}
-                onClick={() => void deleteMessage(message.id)}
-              >
-                <IconTrash size={13} />
-              </TooltipButton>
+              <MessageDeleteMenu message={message} disabled={isRunning} />
             ) : null}
             <ActionSlotSide slot="userAction" side="right" message={slotUser} />
           </div>

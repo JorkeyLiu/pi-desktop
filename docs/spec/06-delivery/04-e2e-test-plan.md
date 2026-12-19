@@ -6851,15 +6851,16 @@ window; opening a normal panel afterward must still work.
   transcript; the deletion survived a host restart.
 - **Specs linked**: `03-runtime/04-data-storage.md` §5,
   `03-runtime/06-host-rpc-protocol.md`, `03-runtime/01-ipc-protocol.md` §7,
-  ADR 0060, D673
+  ADR 0060, ADR 0349, D673, D680
 - **Acceptance**: C (chat stream), F (persistence), Quality
 - **Milestone**: M6+
 - **Status**: Host boundary PASS on the built host binary (record below);
   desktop behavior covered by
   `apps/desktop/test/delete-message-preserves-transcript.test.mjs` and
   `apps/desktop/test/session-delete-messages-ipc.test.mjs`. The rendered
-  Electron journey is **NOT RUN**: `verify:ui:*` requires an explicit request
-  in the task, and no dedicated Electron deletion script exists yet.
+  Electron journey PASSes through the dedicated runner
+  `node scripts/e2e-transcript-delete.mjs` (recorded under the ADR 0349
+  scoped-delivery block below); `verify:ui:*` was not used.
 - **Tested source**: dirty worktree on `jorkey/fix/delete-messages-by-id`,
   base `ba2d62673c7646765accc5c5c186d833fd4917f7`; code diff over
   `apps/`, `crates/`, and `packages/` `sha256
@@ -6872,6 +6873,93 @@ window; opening a normal panel afterward must still work.
   926cbf689a71f2f012091bf12324cb2aff7b70a9356de16c0150c498365f3674`),
   isolated temporary data directory, no Desktop window, no provider, no
   network call.
+- **Scoped deletes and final delete contract (ADR 0349) — rendered journey
+  PASS, remaining cases NOT RUN**: the legacy-default behavior above stays
+  the regression baseline only for the earlier legacy host-boundary
+  transcript. Explicit scopes route to the new host
+  `session.deleteMessagesScoped` (scope required), while an omitted scope
+  stays on the unchanged ids-only `session.deleteMessages`; an old host
+  without the scoped method must answer the unknown method without
+  touching data and the failed call keeps the outbox and agent. The
+  corrected legacy boundary (hidden child and same-turn steering rows
+  staying inside the turn, non-user still single) is not covered by the
+  earlier PASS either. The journeys for the new scopes are:
+  1) `"revision"`: on a multi-version turn, Delete current version only is
+     offered (single-version turns do not offer it), confirmation is
+     required, and confirming removes only the current branch including
+     its suffix; the root prompt and the remaining versions survive and
+     the pager lands on the adjacent previous version, or the next when
+     there is no previous. A missing `expectedRevision` is refused as
+     `INVALID_PARAMS`-class and a stale one as `CONFLICT`, both with no
+     change. 2) `"turn"`: deleting the middle turn removes every version
+     of it from the UI and after reload, while the turns before and after
+     it stay; a hidden child steering row inside the turn does not cut
+     the selection short, so the assistant tail after it is gone too.
+     3) `"after"`: from the user trash menu and from the assistant bottom
+     toolbar, confirmation keeps the anchor turn whole and removes
+     everything after it, including a different-turn orphan tail that
+     physically follows the anchor turn. 4) Guard: for every scope, a
+     protected collaboration `session_message` anywhere in the selected
+     range (archived variant rows included) refuses the whole delete with
+     `PERMISSION_DENIED` and leaves the transcript unchanged. The
+     response shape is the same `{ ok, sessionId, deletedIds, keptCount,
+     lastSeq }` for every scope.
+- **Rendered Electron journey — PASS**: `node scripts/e2e-transcript-delete.mjs`
+  under `PI_TRANSCRIPT_DELETE_REQUIRE_MENU=1 PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1`
+  drove one built Desktop (hidden window), its real preload IPC, the built
+  Rust host-core transcript store and one loopback OpenAI-compatible fixture
+  on isolated temporary data/profile/project/HOME trees; no `verify:ui:*`,
+  no user instance/profile, no real provider or network endpoint. Evidence:
+  - session A (hidden child steering): the rendered trash chip opened the
+    menu, `Delete this turn` deleted with no confirmation dialog, and the
+    whole turn left both renderer and canonical transcript — user row, Task
+    row, hidden child assistant row, child steering user row, child
+    assistant row after it, top-level steering user row, final reply. The
+    first and later turns survived, and the post-delete prompt's provider
+    request carried the survivors with none of the seven deleted markers.
+  - session B (two-version family seeded through `session.saveRevision`,
+    pager rendered `2 / 2`): the menu offered `Delete current version only`,
+    the confirmation dialog appeared (cancel kept the row, the reopened
+    dialog confirmed), version 2 and its suffix (the later turn) left the
+    renderer and the canonical active transcript, the root row stayed with
+    version 1 active and `revisionCount` 1, and both held across relaunch.
+  - session C: the menu offered `Delete everything after this turn`, the
+    confirmation dialog appeared (cancel kept the transcript, the reopened
+    dialog confirmed), the anchor question and its reply stayed, and every
+    later row including the orphan assistant tail left renderer and
+    canonical transcript; stable across relaunch.
+  - Remaining cases not covered by this run (owned by unit / IPC / host
+    suites, not claimed as E2E-verified here): `"revision"` with no previous
+    version landing on the next version; a missing `expectedRevision`
+    (`INVALID_PARAMS`-class) and a stale one (`CONFLICT`), both with no
+    change; single-version turns not offering the revision item (implicit
+    in the menu match, not asserted); the `"after"` entry point from the
+    assistant bottom toolbar; `PERMISSION_DENIED` for a protected
+    collaboration `session_message` anywhere in a scope's range; identical
+    response shape across scopes; the corrected legacy omitted-scope
+    boundary (hidden child and same-turn steering rows inside the turn); an
+    old host without `session.deleteMessagesScoped` answering the unknown
+    method with no fallback, and the outbox/agent staying intact on failure.
+- **Tested source (rendered journey)**: dirty worktree head
+  `628163ad70f9ba8cd8dcfe8955c39bfdd728d268`, base
+  `e98d83a05f7ed048a1d54611e169dca450b59579` (`origin/main`), 29 worktree
+  status entries, code diff `sha256
+  a61d108243f75a29ccb2c762b8e07a63726533784f94df590be1d3cae6416e4a`
+  (this documentation record was written after that run).
+- **E2E suites / Result (rendered journey)**:
+  `E2E-CHAT-delete-turn-rendered-user-path` PASS (exit 0); all phases
+  passed, revision phase `deleted-current-version-2/2`.
+- **Environment (rendered journey)**: node v24.12.0, darwin-arm64, debug
+  `target/debug/pi-desktop-host-core` built from this worktree (`sha256
+  048c5952ff53fb1760eb868c769bcf797f0fc18cb53a9666117dfbfd234c09f0`),
+  worktree Desktop JS build (`out/main/index.js` `sha256
+  50c9ca6aa98dd63799fc762e75ed4d9392318cd99e90b9a9bc8fc04ef88d02f4`,
+  `out/renderer/index.html` `sha256
+  08fffb6734c18328abce1e0a0973bd7a9b8a127b49d767f86576611d58f65964`),
+  Electron 43.6.0 binary referenced from the source checkout's existing pnpm
+  store through `PI_ELECTRON_BINARY` (this worktree's own pnpm store copy
+  carries no downloaded Electron dist), isolated temporary
+  data/profile/project directories, loopback fixture only.
 
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages

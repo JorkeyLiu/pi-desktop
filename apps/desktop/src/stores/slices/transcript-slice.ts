@@ -423,17 +423,146 @@ export function createTranscriptSlice({
       }
     },
 
-    deleteMessage: async (messageId) => {
+    deleteMessage: async (messageId, scope, expectedRevision) => {
       if (!canEdit()) return;
-      const sessionId = get().activeSessionId;
-      if (!sessionId || get().isRunning) return;
-      // The visible window is enough for the optimistic range preview. The
-      // authoritative selection happens in host-core, which already owns the
-      // full transcript; no uncapped read or transcript upload is needed.
+      const startState = get();
+      const sessionId = startState.activeSessionId;
+      if (!sessionId || startState.isRunning || startState.runningSessions?.[sessionId]) return;
+      if (typeof messageId !== "string" || !messageId.trim()) return;
+      if (
+        scope !== undefined &&
+        scope !== "turn" &&
+        scope !== "after" &&
+        scope !== "revision"
+      ) {
+        return;
+      }
+      // Only an omitted scope is the legacy turn delete. An explicit scope is
+      // never rewritten to the legacy behavior on the way out.
+      if (scope === "revision") {
+        if (
+          typeof expectedRevision !== "number" ||
+          !Number.isSafeInteger(expectedRevision) ||
+          expectedRevision < 1
+        ) {
+          return;
+        }
+      } else if (expectedRevision !== undefined) {
+        return;
+      }
       const state = get();
       const index = state.messages.findIndex((message) => message.id === messageId);
       if (index < 0) return;
       const target = state.messages[index];
+      if (scope === "revision") {
+        // Revision deletion anchors on a top-level user row. A row whose known
+        // current revision differs is stale and must not reach the host; a row
+        // with no revision fields yet is left for the host's own check.
+        if (
+          target.role !== "user" ||
+          target.parentToolCallId ||
+          target.nestedParentToolCallId
+        ) {
+          return;
+        }
+        const currentRevision = target.activeRevision ?? target.revisionCount;
+        if (currentRevision !== undefined && currentRevision !== expectedRevision) return;
+      }
+      const previous = state.messages;
+      const previousWindow = state.sessionHistory[sessionId];
+      // Once the store or another event publishes newer rows for this session,
+      // the rows captured here are stale. Never let a reply, its reload, or its
+      // failure overwrite that newer state — or another session's.
+      const isCurrentFor = (expected: UiMessage[]) => (current: AppState) => {
+        const retained = current.retainedTranscripts?.[sessionId];
+        return retained === undefined
+          ? current.activeSessionId === sessionId && current.messages === expected
+          : retained === expected;
+      };
+      const reportFailure = (error: unknown, rollbackTo?: UiMessage[], isCurrent?: (current: AppState) => boolean) => {
+        if (rollbackTo && isCurrent?.(get())) {
+          runtime.cacheSessionTranscript(sessionId, rollbackTo, previousWindow);
+        }
+        set((current) => ({
+          messages:
+            rollbackTo && isCurrent?.(current) && current.activeSessionId === sessionId
+              ? rollbackTo
+              : current.messages,
+          error: error instanceof Error ? error.message : String(error),
+          errorCode: (error as { code?: string })?.code ?? null,
+        }));
+      };
+      // Explicit scopes are reconciled from the authoritative transcript after
+      // the host operation, never from a locally guessed role range: a partial
+      // window cannot know the full cut, and survivors' revision fields are the
+      // host's to restamp. The fallback filters only host-returned deleted ids
+      // when that reload cannot be read back.
+      const reloadAuthoritative = async (
+        isCurrent: (current: AppState) => boolean,
+        deletedIds: string[],
+      ) => {
+        let authoritative: UiMessage[] | null = null;
+        try {
+          authoritative = await runtime.loadFullSessionMessages(sessionId, false);
+        } catch {
+          authoritative = null;
+        }
+        if (!isCurrent(get())) return;
+        if (authoritative) {
+          runtime.cacheSessionTranscript(sessionId, authoritative, FULL_TRANSCRIPT_WINDOW);
+          set((current) => ({
+            messages:
+              current.activeSessionId === sessionId ? authoritative : current.messages,
+            sessionHistory:
+              current.activeSessionId === sessionId
+                ? { ...current.sessionHistory, [sessionId]: FULL_TRANSCRIPT_WINDOW }
+                : current.sessionHistory,
+            error: null,
+            errorCode: null,
+            errorRetriable: null,
+          }));
+          return;
+        }
+        const deleted = new Set(deletedIds);
+        const filtered = previous.filter((message) => !deleted.has(message.id));
+        runtime.cacheSessionTranscript(sessionId, filtered, previousWindow);
+        set((current) => ({
+          messages:
+            current.activeSessionId === sessionId && isCurrent(current)
+              ? filtered
+              : current.messages,
+          error: null,
+          errorCode: null,
+          errorRetriable: null,
+        }));
+      };
+
+      if (scope !== undefined) {
+        // No preview for an explicit scope: which rows it owns (stored
+        // variants, hidden child steering rows, an orphan tail) is the host's
+        // selection, and guessing from roles here could show a cut the host
+        // never makes. Nothing changes locally until the authoritative reload.
+        const baselineIsCurrent = isCurrentFor(previous);
+        try {
+          const result = await api.deleteSessionMessages(
+            sessionId,
+            messageId,
+            scope,
+            expectedRevision,
+          );
+          if (!baselineIsCurrent(get())) return;
+          await reloadAuthoritative(baselineIsCurrent, result.deletedIds);
+        } catch (error) {
+          reportFailure(error);
+        }
+        return;
+      }
+
+      // Legacy omitted scope: the visible window is enough for the optimistic
+      // turn preview, which the authoritative deleted ids correct when the
+      // host replies. The authoritative selection happens in host-core, which
+      // already owns the full transcript; no uncapped read or transcript
+      // upload is needed.
       let end = index + 1;
       if (target.role === "user") {
         while (
@@ -443,8 +572,6 @@ export function createTranscriptSlice({
           end += 1;
         }
       }
-      const previous = state.messages;
-      const previousWindow = state.sessionHistory[sessionId];
       const next = [...previous.slice(0, index), ...previous.slice(end)];
       runtime.cacheSessionTranscript(sessionId, next, previousWindow);
       set((current) => ({
@@ -452,36 +579,26 @@ export function createTranscriptSlice({
         error: null,
         errorCode: null,
       }));
-      // Once the store or another event publishes newer rows for this session,
-      // the optimistic cache entry is stale. Never let the reply or its failure
-      // roll back that newer state.
-      const optimisticIsCurrent = (current: AppState) => {
-        const retained = current.retainedTranscripts?.[sessionId];
-        return retained === undefined
-          ? current.activeSessionId === sessionId && current.messages === next
-          : retained === next;
-      };
+      const optimisticIsCurrent = isCurrentFor(next);
       try {
-        const result = await api.deleteSessionMessages(sessionId, messageId);
+        const result = await api.deleteSessionMessages(
+          sessionId,
+          messageId,
+          scope,
+          expectedRevision,
+        );
         if (!optimisticIsCurrent(get())) return;
         const deleted = new Set(result.deletedIds);
-        runtime.cacheSessionTranscript(
-          sessionId,
-          previous.filter((message) => !deleted.has(message.id)),
-          previousWindow,
-        );
-      } catch (error) {
-        if (optimisticIsCurrent(get())) {
-          runtime.cacheSessionTranscript(sessionId, previous, previousWindow);
-        }
+        const corrected = previous.filter((message) => !deleted.has(message.id));
+        runtime.cacheSessionTranscript(sessionId, corrected, previousWindow);
         set((current) => ({
           messages:
             current.activeSessionId === sessionId && optimisticIsCurrent(current)
-              ? previous
+              ? corrected
               : current.messages,
-          error: error instanceof Error ? error.message : String(error),
-          errorCode: (error as { code?: string })?.code ?? null,
         }));
+      } catch (error) {
+        reportFailure(error, previous, optimisticIsCurrent);
       }
     },
 

@@ -370,8 +370,8 @@ test("stopping a turn undoes an unanswered prompt or settles the partial reply",
 
 test("delete remains on user turns and is removed from assistant toolbar", async () => {
   const storeSource = await readStoreSource();
-  assert.match(storeSource, /deleteMessage:\s*async \(messageId\)/);
-  assert.match(storeSource, /api\.deleteSessionMessages\(sessionId,\s*messageId\)/);
+  assert.match(storeSource, /deleteMessage:\s*async \(messageId,\s*scope,\s*expectedRevision\)/);
+  assert.match(storeSource, /api\.deleteSessionMessages\(\s*sessionId,\s*messageId,\s*scope,\s*expectedRevision,\s*\)/);
   assert.doesNotMatch(storeSource, /replaceSessionMessages\(sessionId,\s*next\)/);
   assert.match(transcriptSource, /deleteMessage\(message\.id\)/);
   assert.match(transcriptSource, /chat\.deleteMessage/);

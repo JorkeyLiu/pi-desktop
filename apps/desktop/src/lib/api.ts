@@ -17,6 +17,7 @@ import type {
   UiMessage,
   MessageRevisionSummary,
   SessionDeleteMessagesResult,
+  SessionDeleteMessagesScope,
   SessionDeleteTailFromResult,
   AgentPromptRequest,
   AgentPromptResponse,
@@ -1071,10 +1072,19 @@ export const api = {
       sessionId,
       anchorMessageId,
     }),
-  deleteSessionMessages: (sessionId: string, messageId: string) =>
+  deleteSessionMessages: (
+    sessionId: string,
+    messageId: string,
+    scope?: SessionDeleteMessagesScope,
+    expectedRevision?: number,
+  ) =>
     invoke<SessionDeleteMessagesResult>(IPC.invoke.sessionDeleteMessages, {
       sessionId,
       messageId,
+      // Absent scope stays absent on the wire: only an explicit scope may ask
+      // the host for non-legacy deletion behavior.
+      ...(scope !== undefined ? { scope } : {}),
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
     }),
   saveSessionRevision: (input: {
     sessionId: string;

@@ -4440,21 +4440,65 @@ pub struct DeleteMessagesResult {
 
 /// Delete one message or one whole user turn from the canonical transcript.
 ///
-/// A user target removes that row and every following row until (but not
-/// including) the next user row; any other role removes only itself. The
-/// renderer sends only the target id: reading, selection and rewrite all stay
-/// inside host-core, and the response carries only the removed ids.
+/// Legacy ids-only selection: any non-user target removes only itself; a user
+/// target removes its corrected turn range (through the next independent main
+/// user, excluding hidden child and same-turn steering rows).
 pub fn delete_messages(
     db: &Database,
     session_id: &str,
     message_id: &str,
 ) -> Result<DeleteMessagesResult> {
+    delete_messages_scoped(db, session_id, message_id, None, None)
+}
+
+/// Delete a bounded range selected from the canonical transcript.
+///
+/// `scope` is required by the scoped RPC (`turn`, `after`, `revision`);
+/// `None` is the legacy ids-only selection. `expectedRevision` is required for
+/// `revision` and must match the current variant. Every scoped discard refuses
+/// protected collaboration rows and rows owned by a running turn before any
+/// mutation, and the rewrite stays host-owned.
+pub fn delete_messages_scoped(
+    db: &Database,
+    session_id: &str,
+    message_id: &str,
+    scope: Option<&str>,
+    expected_revision: Option<i64>,
+) -> Result<DeleteMessagesResult> {
     let message_id = message_id.trim();
     if message_id.is_empty() {
         return Err(anyhow!("INVALID_PARAMS: messageId required"));
     }
-    // One parsed preimage serves the selection, the provenance check and the
-    // rewrite; the session itself is confirmed by its indexed summary row.
+    let scope = match scope {
+        None => None,
+        Some(raw) => match raw.trim() {
+            "turn" => Some("turn"),
+            "after" => Some("after"),
+            "revision" => Some("revision"),
+            other => {
+                return Err(anyhow!("INVALID_PARAMS: unsupported delete scope: {other}"));
+            }
+        },
+    };
+    if scope == Some("revision") {
+        match expected_revision {
+            Some(value) if value >= 1 => {}
+            Some(_) => {
+                return Err(anyhow!(
+                    "INVALID_PARAMS: expectedRevision must be a positive integer"
+                ));
+            }
+            None => {
+                return Err(anyhow!(
+                    "INVALID_PARAMS: expectedRevision required for revision deletions"
+                ));
+            }
+        }
+    } else if expected_revision.is_some() {
+        return Err(anyhow!(
+            "INVALID_PARAMS: expectedRevision applies only to revision deletions"
+        ));
+    }
     if session_summary(db, session_id)?.is_none() {
         return Err(anyhow!("NOT_FOUND: session not found"));
     }
@@ -4464,21 +4508,184 @@ pub fn delete_messages(
         .iter()
         .position(|message| message.id == message_id)
         .ok_or_else(|| anyhow!("NOT_FOUND: messageId is not in this session"))?;
-    let target = &messages[index];
-    let end = if target.role == "user" {
-        let mut end = index + 1;
-        while end < messages.len() && messages[end].role != "user" {
-            end += 1;
+    let ownership = reliable_turn_ownership(db, session_id)?;
+    let Some(scope) = scope else {
+        // Legacy ids-only path: any other role removes only itself; a user
+        // target removes its corrected turn range.
+        let target = &messages[index];
+        let end = if target.role == "user" {
+            turn_range_end(&messages, index, &ownership)
+        } else {
+            index + 1
+        };
+        let discarded = &messages[index..end];
+        if discarded
+            .iter()
+            .any(|message| message.session_message.is_some())
+        {
+            return Err(anyhow!(
+                "PERMISSION_DENIED: session messages cannot be deleted"
+            ));
         }
-        end
-    } else {
-        index + 1
+        let kept: Vec<UiMessage> = messages[..index]
+            .iter()
+            .chain(messages[end..].iter())
+            .cloned()
+            .collect();
+        rewrite_transcript_from(db, session_id, &preimage, &kept, &[])?;
+        return Ok(DeleteMessagesResult {
+            ok: true,
+            session_id: session_id.to_string(),
+            deleted_ids: discarded.iter().map(|message| message.id.clone()).collect(),
+            kept_count: kept.len() as i64,
+            last_seq: kept.len() as i64,
+        });
     };
-    let deleted_ids: Vec<String> = messages[index..end]
-        .iter()
-        .map(|message| message.id.clone())
-        .collect();
-    if messages[index..end]
+    let target = &messages[index];
+    if target.role != "user" {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a user message"
+        ));
+    }
+    if target.parent_tool_call_id.is_some() || target.nested_parent_tool_call_id.is_some() {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a top-level user message"
+        ));
+    }
+    if target.steering == Some(true) {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference an independent user message"
+        ));
+    }
+    if target.session_message.is_some() {
+        return Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        ));
+    }
+    match scope {
+        "turn" => {
+            let end = turn_range_end(&messages, index, &ownership);
+            let discarded = &messages[index..end];
+            guard_scoped_discard(db, session_id, &ownership, discarded)?;
+            let kept: Vec<UiMessage> = messages[..index]
+                .iter()
+                .chain(messages[end..].iter())
+                .cloned()
+                .collect();
+            rewrite_transcript_from(db, session_id, &preimage, &kept, &[])?;
+            let kept_count = kept.len() as i64;
+            Ok(DeleteMessagesResult {
+                ok: true,
+                session_id: session_id.to_string(),
+                deleted_ids: discarded.iter().map(|message| message.id.clone()).collect(),
+                kept_count,
+                last_seq: kept_count,
+            })
+        }
+        "after" => {
+            let turn_end = turn_range_end(&messages, index, &ownership);
+            let discarded = &messages[turn_end..];
+            guard_scoped_discard(db, session_id, &ownership, discarded)?;
+            if discarded.is_empty() {
+                let kept_count = messages.len() as i64;
+                return Ok(DeleteMessagesResult {
+                    ok: true,
+                    session_id: session_id.to_string(),
+                    deleted_ids: Vec::new(),
+                    kept_count,
+                    last_seq: kept_count,
+                });
+            }
+            let kept = messages[..turn_end].to_vec();
+            rewrite_transcript_from(db, session_id, &preimage, &kept, &[])?;
+            let kept_count = kept.len() as i64;
+            Ok(DeleteMessagesResult {
+                ok: true,
+                session_id: session_id.to_string(),
+                deleted_ids: discarded.iter().map(|message| message.id.clone()).collect(),
+                kept_count,
+                last_seq: kept_count,
+            })
+        }
+        "revision" => delete_revision_variant(
+            db,
+            session_id,
+            &preimage,
+            &messages,
+            index,
+            expected_revision.expect("validated above"),
+            &ownership,
+        ),
+        other => Err(anyhow!("INVALID_PARAMS: unsupported delete scope: {other}")),
+    }
+}
+
+/// Reliable message -> owning turn map for this session. Rows with no valid
+/// turns join are absent so callers fall back to positional selection.
+fn reliable_turn_ownership(db: &Database, session_id: &str) -> Result<HashMap<String, String>> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.id, m.turn_id
+         FROM messages m
+         JOIN turns t ON t.id = m.turn_id AND t.session_id = m.session_id
+         WHERE m.session_id = ?1 AND m.turn_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut ownership = HashMap::new();
+    for row in rows {
+        let (id, turn_id) = row?;
+        ownership.insert(id, turn_id);
+    }
+    Ok(ownership)
+}
+
+/// Bound the turn range from its anchor through the row before the next
+/// independent main user. Hidden child/nested user rows never cut the range,
+/// and a steering user row stays inside only when reliable ownership proves
+/// it shares the anchor turn (or ownership is absent and the steering row is
+/// not an independent prompt).
+fn turn_range_end(
+    messages: &[UiMessage],
+    anchor_index: usize,
+    ownership: &HashMap<String, String>,
+) -> usize {
+    let anchor_owner = ownership.get(&messages[anchor_index].id);
+    let mut end = anchor_index + 1;
+    while end < messages.len() {
+        let message = &messages[end];
+        if message.role == "user" {
+            let hidden_child = message.parent_tool_call_id.is_some()
+                || message.nested_parent_tool_call_id.is_some();
+            if !hidden_child {
+                let same_turn = match (anchor_owner, ownership.get(&message.id)) {
+                    (Some(anchor), Some(row)) => Some(anchor == row),
+                    _ => None,
+                };
+                let boundary = match same_turn {
+                    Some(same) => !same,
+                    None => message.steering != Some(true),
+                };
+                if boundary {
+                    break;
+                }
+            }
+        }
+        end += 1;
+    }
+    end
+}
+
+/// Refuse a scoped discard before any mutation when it would drop a protected
+/// collaboration row or a row owned by a running turn.
+fn guard_scoped_discard(
+    db: &Database,
+    session_id: &str,
+    ownership: &HashMap<String, String>,
+    discarded: &[UiMessage],
+) -> Result<()> {
+    if discarded
         .iter()
         .any(|message| message.session_message.is_some())
     {
@@ -4486,19 +4693,24 @@ pub fn delete_messages(
             "PERMISSION_DENIED: session messages cannot be deleted"
         ));
     }
-    let kept: Vec<UiMessage> = messages[..index]
-        .iter()
-        .chain(messages[end..].iter())
-        .cloned()
-        .collect();
-    rewrite_transcript_from(db, session_id, &preimage, &kept, &[])?;
-    Ok(DeleteMessagesResult {
-        ok: true,
-        session_id: session_id.to_string(),
-        kept_count: kept.len() as i64,
-        last_seq: kept.len() as i64,
-        deleted_ids,
-    })
+    let conn = db.conn();
+    let mut stmt =
+        conn.prepare_cached("SELECT id FROM turns WHERE session_id = ?1 AND status = 'running'")?;
+    let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+    let mut running = std::collections::HashSet::new();
+    for row in rows {
+        running.insert(row?);
+    }
+    if discarded.iter().any(|message| {
+        ownership
+            .get(&message.id)
+            .is_some_and(|turn_id| running.contains(turn_id))
+    }) {
+        return Err(anyhow!(
+            "CONFLICT: cannot delete messages owned by a running turn"
+        ));
+    }
+    Ok(())
 }
 
 /// Host-owned result of a physical tail cut; no transcript payload crosses IPC.
@@ -5318,6 +5530,360 @@ pub fn save_active_branch_revision(
     }))
 }
 
+/// One `message_revisions` index row, with its raw DB creation stamp.
+#[derive(Debug, Clone)]
+struct RevisionFamilyRow {
+    revision_index: i64,
+    is_active: bool,
+    message_count: i64,
+    created_at: i64,
+}
+
+fn revision_family_rows(
+    db: &Database,
+    session_id: &str,
+    root_user_id: &str,
+) -> Result<Vec<RevisionFamilyRow>> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare_cached(
+        "SELECT revision_index, is_active, message_count, created_at
+         FROM message_revisions
+         WHERE session_id = ?1 AND root_user_id = ?2
+         ORDER BY revision_index ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id, root_user_id], |row| {
+        Ok(RevisionFamilyRow {
+            revision_index: row.get(0)?,
+            is_active: row.get::<_, i64>(1)? != 0,
+            message_count: row.get(2)?,
+            created_at: row.get(3)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Remove the current regenerate variant of a top-level user root: discard the
+/// live suffix, renumber the surviving stored variants contiguously, and make
+/// the adjacent previous variant (else next) active. When no variant remains
+/// the family disappears with the live branch. Removed variants are never
+/// re-appended or resolvable afterwards.
+fn delete_revision_variant(
+    db: &Database,
+    session_id: &str,
+    preimage: &TranscriptPreimage,
+    messages: &[UiMessage],
+    anchor_index: usize,
+    expected_revision: i64,
+    ownership: &HashMap<String, String>,
+) -> Result<DeleteMessagesResult> {
+    let anchor = &messages[anchor_index];
+    let root_user_id = anchor
+        .revision_root_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(anchor.id.as_str())
+        .to_string();
+    let family_rows = revision_family_rows(db, session_id, &root_user_id)?;
+    if family_rows.is_empty() {
+        return Err(anyhow!(
+            "CONFLICT: message has no regenerate revision family"
+        ));
+    }
+    let stamped = anchor.active_revision.unwrap_or(0);
+    let db_active: Vec<i64> = family_rows
+        .iter()
+        .filter(|row| row.is_active)
+        .map(|row| row.revision_index)
+        .collect();
+    let current = if stamped > 0 && family_rows.iter().any(|row| row.revision_index == stamped) {
+        stamped
+    } else if family_rows.len() == 1 {
+        family_rows[0].revision_index
+    } else if db_active.len() == 1 {
+        db_active[0]
+    } else {
+        return Err(anyhow!(
+            "CONFLICT: current revision cannot be resolved for this message"
+        ));
+    };
+    if current != expected_revision {
+        return Err(anyhow!(
+            "CONFLICT: expectedRevision {expected_revision} does not match current revision {current}"
+        ));
+    }
+    let discarded = &messages[anchor_index..];
+    guard_scoped_discard(db, session_id, ownership, discarded)?;
+    let deleted_ids: Vec<String> = discarded.iter().map(|message| message.id.clone()).collect();
+    // Load every surviving variant payload before any mutation. A missing or
+    // still-live survivor refuses the deletion instead of silently dropping it.
+    let mut survivors: Vec<(RevisionFamilyRow, RevisionRecord)> = Vec::new();
+    for row in &family_rows {
+        if row.revision_index == current {
+            continue;
+        }
+        let payload = transcripts::read_revision(
+            db.data_dir(),
+            session_id,
+            &root_user_id,
+            row.revision_index,
+        )?
+        .ok_or_else(|| {
+            anyhow!(
+                "CONFLICT: revision {}/{} payload is missing",
+                root_user_id,
+                row.revision_index
+            )
+        })?;
+        match payload {
+            transcripts::RevisionPayload::Stored(record) => {
+                if record.messages.is_empty() {
+                    return Err(anyhow!(
+                        "CONFLICT: revision {}/{} payload is empty",
+                        root_user_id,
+                        row.revision_index
+                    ));
+                }
+                survivors.push((row.clone(), record));
+            }
+            transcripts::RevisionPayload::Live(record) => {
+                return Err(anyhow!(
+                    "CONFLICT: revision {}/{} is still live and cannot be retained",
+                    record.root_user_id,
+                    record.revision_index
+                ));
+            }
+        }
+    }
+    survivors.sort_by_key(|(row, _)| row.revision_index);
+    if survivors.is_empty() {
+        let mut combined = messages[..anchor_index].to_vec();
+        commit_revision_transcript(
+            db,
+            session_id,
+            preimage,
+            messages,
+            &mut combined,
+            &HashMap::new(),
+            &root_user_id,
+            None,
+            Some(&[]),
+            std::slice::from_ref(&root_user_id),
+        )?;
+        let kept_count = combined.len() as i64;
+        return Ok(DeleteMessagesResult {
+            ok: true,
+            session_id: session_id.to_string(),
+            deleted_ids,
+            kept_count,
+            last_seq: kept_count,
+        });
+    }
+    // Previous adjacent variant wins; the next adjacent variant is used when
+    // no earlier one exists.
+    let target_old = survivors
+        .iter()
+        .filter(|(row, _)| row.revision_index < current)
+        .map(|(row, _)| row.revision_index)
+        .max()
+        .or_else(|| {
+            survivors
+                .iter()
+                .filter(|(row, _)| row.revision_index > current)
+                .map(|(row, _)| row.revision_index)
+                .min()
+        })
+        .ok_or_else(|| anyhow!("CONFLICT: no adjacent revision to activate"))?;
+    let total = survivors.len() as i64;
+    let mut new_rows = Vec::with_capacity(survivors.len());
+    let mut target_new = 0i64;
+    for (offset, (old_row, record)) in survivors.iter().enumerate() {
+        let new_index = offset as i64 + 1;
+        if old_row.revision_index == target_old {
+            target_new = new_index;
+        }
+        new_rows.push(RevisionFamilyRow {
+            revision_index: new_index,
+            is_active: old_row.revision_index == target_old,
+            message_count: record.messages.len() as i64,
+            created_at: old_row.created_at,
+        });
+    }
+    // Append the surviving variants under their contiguous new indices after
+    // validation and before switching; the append-only reader takes the newest
+    // line for each key, so deleted indices are never reintroduced.
+    for ((_, record), new_row) in survivors.iter().zip(new_rows.iter()) {
+        transcripts::append_revision(
+            db.data_dir(),
+            session_id,
+            &RevisionRecord {
+                root_user_id: root_user_id.clone(),
+                revision_index: new_row.revision_index,
+                created_at: record.created_at.clone(),
+                messages: record.messages.clone(),
+                turns: record.turns.clone(),
+            },
+        )?;
+    }
+    let target_record = survivors
+        .iter()
+        .find(|(row, _)| row.revision_index == target_old)
+        .map(|(_, record)| record)
+        .ok_or_else(|| anyhow!("CONFLICT: adjacent revision payload missing"))?;
+    let archived_turns = target_record.turns.clone();
+    let branch: Vec<UiMessage> = target_record
+        .messages
+        .iter()
+        .cloned()
+        .map(record_to_ui)
+        .collect();
+    let prefix = &messages[..anchor_index];
+    let mut combined = Vec::with_capacity(prefix.len() + branch.len());
+    combined.extend_from_slice(prefix);
+    combined.extend(branch);
+    let root_pos = combined
+        .iter()
+        .position(|message| message.id == root_user_id)
+        .or_else(|| {
+            combined
+                .iter()
+                .skip(prefix.len())
+                .position(|message| message.role == "user")
+                .map(|rel| prefix.len() + rel)
+        });
+    if let Some(pos) = root_pos {
+        if let Some(root) = combined.get_mut(pos) {
+            root.revision_root_id = Some(root_user_id.clone());
+            root.revision_count = Some(total);
+            root.active_revision = Some(target_new);
+        }
+    }
+    commit_revision_transcript(
+        db,
+        session_id,
+        preimage,
+        messages,
+        &mut combined,
+        &archived_turns,
+        &root_user_id,
+        Some(target_new),
+        Some(&new_rows),
+        std::slice::from_ref(&root_user_id),
+    )?;
+    let kept_count = combined.len() as i64;
+    Ok(DeleteMessagesResult {
+        ok: true,
+        session_id: session_id.to_string(),
+        deleted_ids,
+        kept_count,
+        last_seq: kept_count,
+    })
+}
+
+/// Shared transcript + index commit for revision activation and deletion.
+/// `family_rows` replaces the whole family index (used when deleting and
+/// renumbering); otherwise `revision_index` flips the active flag in place.
+#[allow(clippy::too_many_arguments)]
+fn commit_revision_transcript(
+    db: &Database,
+    session_id: &str,
+    preimage: &TranscriptPreimage,
+    live: &[UiMessage],
+    combined: &mut [UiMessage],
+    archived_turns: &HashMap<String, String>,
+    root_user_id: &str,
+    revision_index: Option<i64>,
+    family_rows: Option<&[RevisionFamilyRow]>,
+    already_stored: &[String],
+) -> Result<()> {
+    let session_created = session_created_at(db, session_id)?;
+    let (records, texts) = records_and_texts(combined);
+    let compactions = restamp_for_rewrite(
+        &records,
+        &resolve_compactions(&records, &preimage.compactions)?,
+    );
+    archive_dropped_live_branches(db, session_id, live, combined, already_stored)?;
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        session_id,
+        &session_created,
+        &records,
+        &compactions,
+    )?;
+    let conn = db.conn();
+    let mut owning_turns: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, turn_id FROM messages
+             WHERE session_id = ?1 AND turn_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, turn_id) = row?;
+            owning_turns.insert(id, turn_id);
+        }
+    }
+    for (id, turn_id) in archived_turns {
+        owning_turns
+            .entry(id.clone())
+            .or_insert_with(|| turn_id.clone());
+    }
+    let tx = conn.unchecked_transaction()?;
+    if let Some(rows) = family_rows {
+        tx.prepare_cached(
+            "DELETE FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2",
+        )?
+        .execute(params![session_id, root_user_id])?;
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO message_revisions (
+                id, session_id, root_user_id, revision_index, is_active, message_count, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for row in rows {
+            insert.execute(params![
+                Uuid::new_v4().to_string(),
+                session_id,
+                root_user_id,
+                row.revision_index,
+                if row.is_active { 1 } else { 0 },
+                row.message_count,
+                row.created_at
+            ])?;
+        }
+    } else if let Some(index) = revision_index {
+        tx.prepare_cached(
+            "UPDATE message_revisions
+             SET is_active = CASE WHEN revision_index = ?3 THEN 1 ELSE 0 END
+             WHERE session_id = ?1 AND root_user_id = ?2",
+        )?
+        .execute(params![session_id, root_user_id, index])?;
+    }
+    tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
+        .execute(params![session_id])?;
+    for (seq, record) in records.iter().enumerate() {
+        insert_index_row(
+            &tx,
+            session_id,
+            seq as i64,
+            owning_turns.get(&record.id).map(String::as_str),
+            record,
+            texts[seq].as_deref(),
+        )?;
+    }
+    tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
+        .execute(params![records.len() as i64, now_ms(), session_id])?;
+    tx.commit()?;
+    let coords = first_coord_map(&records);
+    fill_canonical_coords(combined, &coords);
+    Ok(())
+}
+
 /// Activate a stored revision: replace the live transcript with prefix + branch.
 /// `prefix` is every message before the root user turn, as the renderer sees
 /// it; the durable transcript wins over it whenever the family is found there.
@@ -6111,6 +6677,8 @@ mod update_performance_tests;
 
 #[cfg(test)]
 mod announcement_order_tests;
+#[cfg(test)]
+mod delete_scope_tests;
 #[cfg(test)]
 mod fork_tests;
 

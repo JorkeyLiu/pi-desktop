@@ -1164,6 +1164,48 @@
   color: var(--ds-error);
 }
 
+/* The delete scopes hang from the trash that opened them: the shared
+   context-menu surface, re-anchored above its trigger instead of fixed to a
+   pointer point. */
+.message-delete-menu {
+  position: relative;
+  display: inline-flex;
+}
+
+.message-delete-menu-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  inset-inline-end: 0;
+  top: auto;
+  left: auto;
+  z-index: 70;
+}
+
+.message-delete-confirm-title {
+  margin: 0 0 8px;
+  color: var(--ds-text-primary);
+  font-size: var(--text-md);
+  line-height: var(--leading-compact);
+}
+
+.message-delete-confirm-body {
+  margin: 0;
+  color: var(--ds-text-secondary);
+  font-size: var(--text-sm-plus);
+  line-height: var(--leading-relaxed, 1.5);
+}
+
+.message-delete-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.message-delete-confirm-submit {
+  color: var(--ds-error);
+}
+
 /* Message toolbars stay glyphs-only: the label rides in a hover/focus tooltip
    so a row of actions reads as icons instead of a sentence of chips. */
 .copy-btn.icon {

@@ -3281,6 +3281,16 @@ async fn handle_request(
                 .get("messageId")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| rpc_err(1002, "messageId required", "INVALID_PARAMS"))?;
+            // The legacy method is ids-only. A caller that needs a scope uses
+            // session.deleteMessagesScoped, so an older host answers it with
+            // the unknown-method error instead of applying the legacy cut.
+            if params.get("scope").is_some() || params.get("expectedRevision").is_some() {
+                return Err(rpc_err(
+                    1002,
+                    "session.deleteMessages accepts only sessionId and messageId",
+                    "INVALID_PARAMS",
+                ));
+            }
             let st = state.lock().await;
             // Reuse the shared session error mapper: it emits NOT_FOUND,
             // INVALID_PARAMS and PERMISSION_DENIED dynamically (1007 / 1002 /
@@ -3288,6 +3298,47 @@ async fn handle_request(
             // adding a literal code the registry test would flag.
             let deleted = sessions::delete_messages(&st.db, session_id, message_id)
                 .map_err(session_collaboration_rpc_err)?;
+            serde_json::to_value(deleted).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+        }
+        "session.deleteMessagesScoped" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
+            let message_id = params
+                .get("messageId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "messageId required", "INVALID_PARAMS"))?;
+            let scope = params
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "scope required", "INVALID_PARAMS"))?;
+            if !matches!(scope, "turn" | "after" | "revision") {
+                return Err(rpc_err(
+                    1002,
+                    format!("unsupported delete scope: {scope}"),
+                    "INVALID_PARAMS",
+                ));
+            }
+            let expected_revision = match params.get("expectedRevision") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(value.as_i64().ok_or_else(|| {
+                    rpc_err(
+                        1002,
+                        "expectedRevision must be a positive integer",
+                        "INVALID_PARAMS",
+                    )
+                })?),
+            };
+            let st = state.lock().await;
+            let deleted = sessions::delete_messages_scoped(
+                &st.db,
+                session_id,
+                message_id,
+                Some(scope),
+                expected_revision,
+            )
+            .map_err(session_collaboration_rpc_err)?;
             serde_json::to_value(deleted).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
         }
         "session.truncateFrom" => {
@@ -9997,6 +10048,424 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(missing.data.unwrap()["errorCode"], "NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn delete_messages_scoped_rpc_validates_scope_and_keeps_legacy_ids_only() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let session = sessions::create_session(
+            &app_state.db,
+            Some("Scoped".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let message = |id: &str, role: &str, ts: &str| {
+            let mut row: sessions::UiMessage = serde_json::from_value(json!({
+                "id": id,
+                "role": role,
+                "content": id,
+                "createdAt": ts
+            }))
+            .unwrap();
+            row.role = role.into();
+            row
+        };
+        for row in [
+            message("u1", "user", "2025-05-01T00:00:00Z"),
+            message("a1", "assistant", "2025-05-01T00:00:01Z"),
+            message("u2", "user", "2025-05-01T00:00:02Z"),
+            message("a2", "assistant", "2025-05-01T00:00:03Z"),
+        ] {
+            sessions::append_message(&app_state.db, &session.id, &row, None).unwrap();
+        }
+        let state = Arc::new(Mutex::new(app_state));
+        let call = |method: &'static str, params: Value| {
+            let state = state.clone();
+            async move { handle_request(state, method, params, mpsc::unbounded_channel().0).await }
+        };
+
+        let legacy_scoped = call(
+            "session.deleteMessages",
+            json!({ "sessionId": session.id, "messageId": "u1", "scope": "turn" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(legacy_scoped.data.unwrap()["errorCode"], "INVALID_PARAMS");
+        let legacy_guard = call(
+            "session.deleteMessages",
+            json!({ "sessionId": session.id, "messageId": "u1", "expectedRevision": 1 }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(legacy_guard.data.unwrap()["errorCode"], "INVALID_PARAMS");
+
+        for params in [
+            json!({ "sessionId": session.id, "messageId": "u2" }),
+            json!({ "sessionId": session.id, "messageId": "u2", "scope": "tail" }),
+            json!({ "sessionId": session.id, "messageId": "u2", "scope": 3 }),
+            json!({ "sessionId": session.id, "messageId": "u2", "scope": "revision" }),
+            json!({ "sessionId": session.id, "messageId": "u2", "scope": "revision", "expectedRevision": 0 }),
+            json!({ "sessionId": session.id, "messageId": "u2", "scope": "revision", "expectedRevision": "1" }),
+            json!({ "sessionId": session.id, "messageId": "u2", "scope": "turn", "expectedRevision": 1 }),
+        ] {
+            let error = call("session.deleteMessagesScoped", params)
+                .await
+                .unwrap_err();
+            assert_eq!(error.data.unwrap()["errorCode"], "INVALID_PARAMS");
+        }
+
+        let missing = call(
+            "session.deleteMessagesScoped",
+            json!({ "sessionId": session.id, "messageId": "gone", "scope": "turn" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.data.unwrap()["errorCode"], "NOT_FOUND");
+        let missing_session = call(
+            "session.deleteMessagesScoped",
+            json!({ "sessionId": "missing-session", "messageId": "u2", "scope": "turn" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_session.data.unwrap()["errorCode"], "NOT_FOUND");
+
+        let detail = call(
+            "session.get",
+            json!({ "id": session.id, "messageLimit": 10 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail["session"]["messages"].as_array().unwrap().len(), 4);
+
+        let deleted = call(
+            "session.deleteMessagesScoped",
+            json!({ "sessionId": session.id, "messageId": "u2", "scope": "turn" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted["ok"], json!(true));
+        assert_eq!(deleted["deletedIds"], json!(["u2", "a2"]));
+        assert_eq!(deleted["keptCount"], json!(2));
+        assert_eq!(deleted["lastSeq"], json!(2));
+        assert!(deleted.get("messages").is_none());
+        let detail = call(
+            "session.get",
+            json!({ "id": session.id, "messageLimit": 10 }),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = detail["session"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["u1", "a1"]);
+    }
+
+    #[tokio::test]
+    async fn delete_messages_scoped_rpc_after_drops_stranded_steering_turn_tail() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let session = sessions::create_session(
+            &app_state.db,
+            Some("After".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let message = |id: &str, role: &str, ts: &str| {
+            let mut row: sessions::UiMessage = serde_json::from_value(json!({
+                "id": id,
+                "role": role,
+                "content": id,
+                "createdAt": ts
+            }))
+            .unwrap();
+            row.role = role.into();
+            row
+        };
+        let retained = sessions::begin_turn(&app_state.db, &session.id, None, None).unwrap();
+        for row in [
+            message("u1", "user", "2025-05-01T00:00:00Z"),
+            message("a1", "assistant", "2025-05-01T00:00:01Z"),
+            message("u2", "user", "2025-05-01T00:00:02Z"),
+            message("a2", "assistant", "2025-05-01T00:00:03Z"),
+        ] {
+            sessions::append_message(&app_state.db, &session.id, &row, Some(&retained)).unwrap();
+        }
+        sessions::end_turn(&app_state.db, &retained, "completed", None, None, false).unwrap();
+        let aborted = sessions::begin_turn(&app_state.db, &session.id, None, None).unwrap();
+        for (id, ts) in [
+            ("steer-1", "2025-05-01T00:00:04Z"),
+            ("steer-2", "2025-05-01T00:00:05Z"),
+            ("steer-3", "2025-05-01T00:00:06Z"),
+        ] {
+            let mut row = message(id, "user", ts);
+            row.steering = Some(true);
+            sessions::append_message(&app_state.db, &session.id, &row, Some(&aborted)).unwrap();
+        }
+        sessions::append_message(
+            &app_state.db,
+            &session.id,
+            &message("a-next", "assistant", "2025-05-01T00:00:07Z"),
+            Some(&aborted),
+        )
+        .unwrap();
+        sessions::end_turn(
+            &app_state.db,
+            &aborted,
+            "aborted",
+            Some("TURN_ABORTED"),
+            None,
+            false,
+        )
+        .unwrap();
+        let state = Arc::new(Mutex::new(app_state));
+        let deleted = handle_request(
+            state.clone(),
+            "session.deleteMessagesScoped",
+            json!({ "sessionId": session.id, "messageId": "u2", "scope": "after" }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            deleted["deletedIds"],
+            json!(["steer-1", "steer-2", "steer-3", "a-next"])
+        );
+        assert_eq!(deleted["keptCount"], json!(4));
+        let detail = handle_request(
+            state,
+            "session.get",
+            json!({ "id": session.id, "messageLimit": 10 }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = detail["session"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["u1", "a1", "u2", "a2"]);
+    }
+
+    #[tokio::test]
+    async fn delete_messages_scoped_rpc_revision_and_protected_guard() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let session = sessions::create_session(
+            &app_state.db,
+            Some("Revision".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let message = |id: &str, role: &str, ts: &str| {
+            let mut row: sessions::UiMessage = serde_json::from_value(json!({
+                "id": id,
+                "role": role,
+                "content": id,
+                "createdAt": ts
+            }))
+            .unwrap();
+            row.role = role.into();
+            row
+        };
+        let branch = |answer_id: &str, answer: &str| {
+            let mut root = message("u1", "user", "2025-05-01T00:00:01Z");
+            root.content = "redo it".into();
+            root.revision_root_id = Some("u1".into());
+            let mut reply = message(answer_id, "assistant", "2025-05-01T00:00:01Z");
+            reply.content = answer.into();
+            vec![root, reply]
+        };
+        sessions::append_message(
+            &app_state.db,
+            &session.id,
+            &message("u0", "user", "2025-05-01T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        let branch1 = branch("a1", "first");
+        let branch2 = branch("a2", "second");
+        sessions::save_message_revision(&app_state.db, &session.id, "u1", &branch1, false).unwrap();
+        sessions::save_message_revision(&app_state.db, &session.id, "u1", &branch2, true).unwrap();
+        let mut live_root = branch2[0].clone();
+        live_root.revision_count = Some(2);
+        live_root.active_revision = Some(2);
+        sessions::append_message(&app_state.db, &session.id, &live_root, None).unwrap();
+        sessions::append_message(&app_state.db, &session.id, &branch2[1], None).unwrap();
+        let state = Arc::new(Mutex::new(app_state));
+
+        let stale = handle_request(
+            state.clone(),
+            "session.deleteMessagesScoped",
+            json!({
+                "sessionId": session.id,
+                "messageId": "u1",
+                "scope": "revision",
+                "expectedRevision": 1
+            }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale.data.unwrap()["errorCode"], "CONFLICT");
+        let unchanged = handle_request(
+            state.clone(),
+            "session.get",
+            json!({ "id": session.id, "messageLimit": 10 }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unchanged["session"]["messages"].as_array().unwrap().len(),
+            3
+        );
+
+        let deleted = handle_request(
+            state.clone(),
+            "session.deleteMessagesScoped",
+            json!({
+                "sessionId": session.id,
+                "messageId": "u1",
+                "scope": "revision",
+                "expectedRevision": 2
+            }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted["deletedIds"], json!(["u1", "a2"]));
+        let restored = handle_request(
+            state.clone(),
+            "session.get",
+            json!({ "id": session.id, "messageLimit": 10 }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        let rows = restored["session"]["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["id"], json!("u1"));
+        assert_eq!(rows[1]["activeRevision"], json!(1));
+        assert_eq!(rows[2]["content"], json!("first"));
+
+        let protected_session = sessions::create_session(
+            &state.lock().await.db,
+            Some("Protected".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let source = sessions::create_session(
+            &state.lock().await.db,
+            Some("Source".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (protected_turn, delegated) = {
+            let st = state.lock().await;
+            let sent = crate::session_collaboration::handle(
+                &st.db,
+                "session.collaboration.send",
+                &json!({
+                    "sourceSessionId": source.id,
+                    "sessionId": protected_session.id,
+                    "pluginId": "pi.session-orchestrator",
+                    "content": "Review the change",
+                    "idempotencyKey": "scoped-rpc-delete-guard-1",
+                }),
+            )
+            .unwrap();
+            let delivery_id = sent["message"]["id"].as_str().unwrap().to_string();
+            let delivery_content = sent["message"]["content"].as_str().unwrap().to_string();
+            sessions::append_message(
+                &st.db,
+                &protected_session.id,
+                &message("protected-u0", "user", "2025-05-01T00:00:00Z"),
+                None,
+            )
+            .unwrap();
+            let turn = crate::session_collaboration::begin_turn(
+                &st.db,
+                &protected_session.id,
+                &delivery_id,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut delegated = message("protected-agent-1", "user", "2025-05-01T00:00:01Z");
+            delegated.content = delivery_content;
+            delegated.session_message = Some(
+                crate::session_collaboration::prepare_append(
+                    &st.db,
+                    &protected_session.id,
+                    &delegated,
+                    Some(&turn),
+                )
+                .unwrap()
+                .session_message
+                .unwrap(),
+            );
+            sessions::append_message(&st.db, &protected_session.id, &delegated, Some(&turn))
+                .unwrap();
+            (turn, delegated)
+        };
+        let _ = (&protected_turn, &delegated);
+        let denied = handle_request(
+            state.clone(),
+            "session.deleteMessagesScoped",
+            json!({
+                "sessionId": protected_session.id,
+                "messageId": "protected-u0",
+                "scope": "after"
+            }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap_err();
+        let denied_message = denied.message.clone();
+        assert_eq!(
+            denied.data.unwrap()["errorCode"],
+            "PERMISSION_DENIED",
+            "{denied_message}"
+        );
+        let kept = handle_request(
+            state,
+            "session.get",
+            json!({ "id": protected_session.id, "messageLimit": 10 }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = kept["session"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["protected-u0", "protected-agent-1"]);
     }
     #[tokio::test]
     async fn truncate_from_rpc_cuts_without_shipping_the_kept_prefix() {

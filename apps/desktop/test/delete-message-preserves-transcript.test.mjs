@@ -42,6 +42,8 @@ function harness({
   messages = transcript,
   sessions = [{ id: "s1", title: "One" }, { id: "s2", title: "Two" }],
   history = { s1: { ...window } },
+  isRunning = false,
+  fullMessages = null,
 } = {}) {
   const cache = new Map();
   const windows = new Map(Object.entries(history));
@@ -49,16 +51,21 @@ function harness({
     activeSessionId,
     sessions,
     messages,
-    retainedTranscripts: Object.fromEntries(cache),
+    retainedTranscripts: activeSessionId ? { [activeSessionId]: messages } : {},
     sessionHistory: { ...history },
-    isRunning: false,
+    isRunning,
     error: null,
     errorCode: null,
   };
+  const fullLoads = [];
   const runtime = {
     cacheSessionTranscript: (id, rows, nextWindow) => {
       cache.set(id, rows);
       if (nextWindow) windows.set(id, nextWindow);
+    },
+    loadFullSessionMessages: async (id, cache = true) => {
+      fullLoads.push({ id, cache });
+      return fullMessages;
     },
   };
   const publish = (id, rows, nextWindow = state.sessionHistory[id]) => {
@@ -80,6 +87,7 @@ function harness({
     }
   };
   return {
+    fullLoads,
     get: () => state,
     set,
     runtime,
@@ -132,7 +140,7 @@ test("a user deletion removes exactly its visible turn and keeps the following c
   const stub = stubDelete(async () => deletedTurn);
   try {
     await h.slice().deleteMessage("u2");
-    assert.deepEqual(stub.calls, [["s1", "u2"]], "only the session and message ids cross the API");
+    assert.deepEqual(stub.calls, [["s1", "u2", undefined, undefined]], "only the session and message ids cross the API");
     assert.deepEqual(ids(h.get().messages), ["u1", "a1", "u3", "a3"]);
     assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1", "u3", "a3"]);
     assert.deepEqual(h.windows.get("s1"), window, "the visible window is preserved");
@@ -296,12 +304,278 @@ test("the renderer sends only messageId and never reads or rewrites a full trans
   try {
     await h.slice().deleteMessage("u2");
     assert.equal(stub.calls.length, 1);
-    assert.equal(stub.calls[0].length, 2);
     assert.equal(stub.calls[0][0], "s1");
     assert.equal(stub.calls[0][1], "u2");
+    assert.equal(stub.calls[0][2], undefined, "no scope is invented for a legacy delete");
+    assert.equal(stub.calls[0][3], undefined);
   } finally {
     api.getSession = originalGet;
     api.replaceSessionMessages = originalReplace;
+    stub.restore();
+  }
+});
+
+const revised = [
+  { ...user("u1") },
+  { ...assistant("a1") },
+  { ...user("u2"), revisionRootId: "u2", revisionCount: 2, activeRevision: 2 },
+  { ...tool("t2") },
+  { ...assistant("a2") },
+  { ...user("u3") },
+  { ...assistant("a3") },
+];
+
+test("scope after never previews a role-guessed cut, then reloads the authoritative transcript", async () => {
+  const authoritative = [user("u1"), assistant("a1")];
+  const h = harness({ fullMessages: authoritative });
+  let resolveDelete;
+  const stub = stubDelete(
+    () => new Promise((resolve) => { resolveDelete = resolve; }),
+  );
+  try {
+    const pending = h.slice().deleteMessage("u2", "after");
+    assert.deepEqual(ids(h.get().messages), ids(transcript), "no local range is guessed while the host decides");
+    resolveDelete({
+      ok: true, sessionId: "s1",
+      deletedIds: ["u2", "t2", "a2", "u3", "a3"], keptCount: 2, lastSeq: 2,
+    });
+    await pending;
+    assert.deepEqual(stub.calls, [["s1", "u2", "after", undefined]]);
+    assert.deepEqual(h.fullLoads, [{ id: "s1", cache: false }], "reload happens after the host operation");
+    assert.deepEqual(ids(h.get().messages), ["u1", "a1"]);
+    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1"]);
+    assert.deepEqual(h.windows.get("s1"), { messageStart: 0, hasMoreBefore: false });
+    assert.deepEqual(h.get().sessionHistory.s1, { messageStart: 0, hasMoreBefore: false });
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a failed after deletion leaves local rows untouched and reports the host error", async () => {
+  const h = harness({ fullMessages: [user("u1")] });
+  let rejectDelete;
+  const stub = stubDelete(
+    () => new Promise((_resolve, reject) => { rejectDelete = reject; }),
+  );
+  try {
+    const pending = h.slice().deleteMessage("u2", "after");
+    assert.deepEqual(ids(h.get().messages), ids(transcript));
+    rejectDelete(Object.assign(new Error("denied"), { code: "PERMISSION_DENIED" }));
+    await pending;
+    assert.deepEqual(ids(h.get().messages), ids(transcript));
+    assert.equal(h.cache.get("s1"), undefined, "no optimistic rows were cached before the failure");
+    assert.deepEqual(h.fullLoads, []);
+    assert.equal(h.get().errorCode, "PERMISSION_DENIED");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("explicit turn never previews a role-guessed cut and reloads authoritative results", async () => {
+  const authoritative = [user("u1"), assistant("a1"), user("u3"), assistant("a3")];
+  const h = harness({ fullMessages: authoritative });
+  let resolveDelete;
+  const stub = stubDelete(
+    () => new Promise((resolve) => { resolveDelete = resolve; }),
+  );
+  try {
+    const pending = h.slice().deleteMessage("u2", "turn");
+    assert.deepEqual(ids(h.get().messages), ids(transcript), "no role-range guess for an explicit turn");
+    resolveDelete({
+      ok: true, sessionId: "s1",
+      deletedIds: ["u2", "t2", "a2"], keptCount: 4, lastSeq: 4,
+    });
+    await pending;
+    assert.deepEqual(stub.calls, [["s1", "u2", "turn", undefined]]);
+    assert.deepEqual(h.fullLoads, [{ id: "s1", cache: false }]);
+    assert.deepEqual(ids(h.get().messages), ["u1", "a1", "u3", "a3"]);
+    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1", "u3", "a3"]);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a failed explicit turn deletion changes nothing locally beyond the error", async () => {
+  const h = harness({ fullMessages: [user("u1")] });
+  const stub = stubDelete(async () => {
+    throw Object.assign(new Error("method not found: session.deleteMessagesScoped"), {
+      code: "METHOD_NOT_FOUND",
+    });
+  });
+  try {
+    await h.slice().deleteMessage("u2", "turn");
+    assert.deepEqual(ids(h.get().messages), ids(transcript));
+    assert.deepEqual(h.fullLoads, []);
+    assert.equal(h.get().errorCode, "METHOD_NOT_FOUND");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a legacy preview is corrected by the host's authoritative deleted ids", async () => {
+  const h = harness();
+  const stub = stubDelete(async () => ({
+    ok: true, sessionId: "s1",
+    deletedIds: ["u2", "t2", "a2", "a3"], keptCount: 3, lastSeq: 3,
+  }));
+  try {
+    await h.slice().deleteMessage("u2");
+    // The role-range preview kept u3/a3; the host's ids drop a3 as well, so
+    // the visible rows and the cache both take the corrected cut.
+    assert.deepEqual(ids(h.get().messages), ["u1", "a1", "u3"]);
+    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1", "u3"]);
+    assert.deepEqual(h.windows.get("s1"), window);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("scope revision waits for the host, then reloads versions from the authoritative transcript", async () => {
+  const authoritative = [
+    user("u1"), assistant("a1"),
+    { ...user("u3"), revisionCount: 1, activeRevision: 1 },
+    assistant("a3"),
+  ];
+  const h = harness({ messages: revised, fullMessages: authoritative });
+  let resolveDelete;
+  const stub = stubDelete(
+    () => new Promise((resolve) => { resolveDelete = resolve; }),
+  );
+  try {
+    const pending = h.slice().deleteMessage("u2", "revision", 2);
+    assert.deepEqual(ids(h.get().messages), ids(revised), "no role-range guess is previewed for a revision");
+    resolveDelete({
+      ok: true, sessionId: "s1",
+      deletedIds: ["u2", "t2", "a2"], keptCount: 4, lastSeq: 4,
+    });
+    await pending;
+    assert.deepEqual(stub.calls, [["s1", "u2", "revision", 2]]);
+    assert.deepEqual(h.fullLoads, [{ id: "s1", cache: false }]);
+    assert.deepEqual(ids(h.get().messages), ["u1", "a1", "u3", "a3"]);
+    assert.equal(h.get().messages[2].revisionCount, 1, "survivor version fields come from the reload");
+    assert.deepEqual(h.windows.get("s1"), { messageStart: 0, hasMoreBefore: false });
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a failed revision deletion changes nothing locally beyond the error", async () => {
+  const h = harness({ messages: revised, fullMessages: [user("u1")] });
+  const stub = stubDelete(async () => {
+    throw Object.assign(new Error("stale revision"), { code: "CONFLICT" });
+  });
+  try {
+    await h.slice().deleteMessage("u2", "revision", 2);
+    assert.deepEqual(ids(h.get().messages), ids(revised));
+    assert.deepEqual(h.fullLoads, []);
+    assert.equal(h.get().errorCode, "CONFLICT");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("revision deletes require a current top-level user anchor and expectedRevision", async () => {
+  const cases = [
+    ["u2", "revision", undefined],
+    ["u2", "revision", 1],
+    ["u2", "revision", 0],
+    ["u2", "revision", 2.5],
+    ["a2", "revision", 2],
+    ["u2", "turn", 2],
+    ["u2", "after", 2],
+    ["u2", "everything", undefined],
+    ["", "after", undefined],
+  ];
+  for (const args of cases) {
+    const h = harness({ messages: revised });
+    const stub = stubDelete(async () => {
+      assert.fail(`invalid delete must not call the API: ${JSON.stringify(args)}`);
+    });
+    try {
+      await h.slice().deleteMessage(...args);
+      assert.equal(stub.calls.length, 0, JSON.stringify(args));
+      assert.deepEqual(ids(h.get().messages), ids(revised));
+    } finally {
+      stub.restore();
+    }
+  }
+});
+
+test("a running session never reaches a scoped deletion", async () => {
+  const h = harness({ isRunning: true });
+  const stub = stubDelete(async () => assert.fail("running deletion must not call the API"));
+  try {
+    await h.slice().deleteMessage("u2", "after");
+    await h.slice().deleteMessage("u2", "turn");
+    assert.equal(stub.calls.length, 0);
+    assert.deepEqual(ids(h.get().messages), ids(transcript));
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a revision reply landing after newer rows for the same session does not reload over them", async () => {
+  const h = harness({ messages: revised, fullMessages: [user("u1")] });
+  let resolveDelete;
+  const stub = stubDelete(
+    () => new Promise((resolve) => { resolveDelete = resolve; }),
+  );
+  try {
+    const pending = h.slice().deleteMessage("u2", "revision", 2);
+    const newer = [...revised, user("u4"), assistant("a4")];
+    h.publish("s1", newer);
+    resolveDelete({
+      ok: true, sessionId: "s1",
+      deletedIds: ["u2", "t2", "a2"], keptCount: 4, lastSeq: 4,
+    });
+    await pending;
+    assert.deepEqual(ids(h.get().messages), ids(newer));
+    assert.deepEqual(h.fullLoads, [], "a superseded reply does not even reload");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a revision completion for a session left mid-flight caches for that session only", async () => {
+  const authoritative = [user("u1"), assistant("a1"), user("u3"), assistant("a3")];
+  const h = harness({ messages: revised, fullMessages: authoritative });
+  let resolveDelete;
+  const stub = stubDelete(
+    () => new Promise((resolve) => { resolveDelete = resolve; }),
+  );
+  try {
+    const pending = h.slice().deleteMessage("u2", "revision", 2);
+    h.switchTo("s2", [user("s2-u1"), assistant("s2-a1")]);
+    resolveDelete({
+      ok: true, sessionId: "s1",
+      deletedIds: ["u2", "t2", "a2"], keptCount: 4, lastSeq: 4,
+    });
+    await pending;
+    assert.deepEqual(ids(h.get().messages), ["s2-u1", "s2-a1"]);
+    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1", "u3", "a3"]);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("scope after completion for a session left mid-flight caches the reload only for that session", async () => {
+  const authoritative = [user("u1"), assistant("a1")];
+  const h = harness({ fullMessages: authoritative });
+  let resolveDelete;
+  const stub = stubDelete(
+    () => new Promise((resolve) => { resolveDelete = resolve; }),
+  );
+  try {
+    const pending = h.slice().deleteMessage("u2", "after");
+    h.switchTo("s2", [user("s2-u1"), assistant("s2-a1")]);
+    resolveDelete({
+      ok: true, sessionId: "s1",
+      deletedIds: ["u2", "t2", "a2", "u3", "a3"], keptCount: 2, lastSeq: 2,
+    });
+    await pending;
+    assert.deepEqual(ids(h.get().messages), ["s2-u1", "s2-a1"]);
+    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1"]);
+  } finally {
     stub.restore();
   }
 });

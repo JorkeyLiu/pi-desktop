@@ -1422,17 +1422,40 @@ Minimal interface:
   `session/get` and must never enter the renderer's live transcript cache.
   Both channels are explicitly included in the preload IPC allowlist.
 - `session/delete`
-- `session/deleteMessages({ sessionId, messageId }) -> SessionDeleteMessagesResult`
-  forwards to the host method of the same name and returns
-  `{ ok, sessionId, deletedIds, keptCount, lastSeq }`. The renderer ships only
-  the target id; the host reads the canonical transcript, selects the range,
-  and rewrites it itself. A user target removes that turn through the row
-  before the next user turn, any other role removes only itself, and a range
-  carrying a protected collaboration `session_message` is refused with
-  `PERMISSION_DENIED`. Electron main flushes that session's persistence
-  outbox before the host call and drops the session agent only after the host
-  succeeds; a failed call keeps the outbox and the agent. The channel is
-  local-only, so `guardRemoteInvocation` rejects a `remote:` session id with
+- `session/deleteMessages({ sessionId, messageId, scope?, expectedRevision? }) -> SessionDeleteMessagesResult`
+  keeps one desktop IPC channel with an optional `scope` (ADR 0349) and
+  returns the same `{ ok, sessionId, deletedIds, keptCount, lastSeq }` for
+  every scope. The renderer ships only the target id plus the optional scope
+  fields. Electron main validates the shape strictly before the fence or
+  host call (a present scope must be one of the three ranges,
+  `expectedRevision` is a positive integer required for `"revision"` and
+  rejected on every other request, and malformed input is
+  `INVALID_ARGUMENT` with no fence or host call), then routes by presence of
+  scope: with `scope` omitted it calls the unchanged ids-only host
+  `session.deleteMessages` with only `{ sessionId, messageId }`; with an
+  explicit scope it calls the new host `session.deleteMessagesScoped` with
+  `{ sessionId, messageId, scope, expectedRevision? }`, which requires a
+  valid `scope`. The host reads the canonical transcript, selects the
+  range, and rewrites it itself. The legacy ids-only selection bounds a user
+  target through the row before the next independent top-level user —
+  hidden child and nested user rows and same-turn steering user rows no
+  longer cut the turn short — and any other role removes only itself.
+  `"turn"` drops the target's whole turn and all of its stored variants
+  while keeping later independent turns; `"after"` keeps the anchor turn
+  whole and drops every following row, including a different-turn orphan
+  tail; `"revision"` drops only the named variant's branch and requires
+  `expectedRevision` to match it (missing is `INVALID_PARAMS`-class,
+  mismatch is `CONFLICT`, nothing changes). Every scope refuses the whole
+  operation with `PERMISSION_DENIED` when any row it would drop carries a
+  protected collaboration `session_message`, and a scoped discard of a
+  running turn's row is `CONFLICT`. A host without
+  `session.deleteMessagesScoped` answers the unknown method with a
+  protocol error without touching data, and Electron main reports that
+  failure without a fallback to the legacy range. Electron main flushes
+  that session's persistence outbox before the host call and drops the
+  session agent only after the host succeeds; a failed call keeps the
+  outbox and the agent. The channel is local-only, so
+  `guardRemoteInvocation` rejects a `remote:` session id with
   `CAPABILITY_UNAVAILABLE`. No transcript snapshot crosses IPC in either
   direction.
 - `session/deleteTailFrom({ sessionId, anchorMessageId }) -> SessionDeleteTailFromResult`

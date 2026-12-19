@@ -431,6 +431,26 @@ export type MessageRevisionSummary = {
   createdAt: string;
   messageCount: number;
 };
+/**
+ * The scoped deletion ranges the scoped host delete accepts. The optional
+ * `scope` of `SessionDeleteMessagesInput` is what may be absent: without it
+ * the IPC channel routes to the ids-only legacy host delete (a user target
+ * through the row before the next independent top-level user — hidden child
+ * and same-turn steering rows stay inside the turn — any other role only
+ * itself). An explicit scope is never defaulted: a range main or the host
+ * cannot implement fails the call instead of falling back to the legacy one.
+ */
+export type SessionDeleteMessagesScope = "turn" | "after" | "revision";
+
+/** Host-owned bounded message deletion; `expectedRevision` guards `revision`. */
+export type SessionDeleteMessagesInput = {
+  sessionId: string;
+  messageId: string;
+  scope?: SessionDeleteMessagesScope;
+  /** Current 1-based revision of the anchor; required for `revision` only. */
+  expectedRevision?: number;
+};
+
 /** Host-owned result of a bounded message deletion; no transcript payload. */
 export type SessionDeleteMessagesResult = {
   ok: boolean;
