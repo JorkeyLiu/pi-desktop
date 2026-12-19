@@ -21,6 +21,11 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { PROTOCOL_VERSION } from "../packages/shared/dist/protocol.js";
+import { createServer } from "node:http";
+import {
+  autoResumeReadParentModelFixture,
+  readParentConversationModelFixture,
+} from "./e2e/read-parent-conversation-model.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, "..");
@@ -428,6 +433,244 @@ try {
     `${legacy.diagnostics.length} diagnostic(s): ${legacy.diagnostics.join(" / ") || "none"}`,
   );
   rmSync(legacyDir, { recursive: true, force: true });
+
+  // ReadParentConversation (ADR 0350, E2E-SUBAGENT-child-reads-parent-conversation):
+  // the core runtime-direct path. A Task child under a restricted tools list
+  // calls the child-only read with no arguments and retrieves the parent's
+  // current user message, which exists nowhere else in the child's context;
+  // the parent brief never mentions the parent conversation or the marker.
+  // Mirrors scripts/e2e-subagent-parent-error.mjs: a real DesktopAgentRuntime
+  // against a loopback SSE mock provider only. Requires the built
+  // agent-runtime dist. Steer/resume/paging variants stay with the planned
+  // scenario in 04-e2e-test-plan.md.
+  {
+    const { DesktopAgentRuntime } = await import(
+      join(root, "packages", "agent-runtime", "dist", "runtime.js")
+    );
+    const parentMarker = "READPARENT-CURRENT-USER-MARKER-42";
+    const parentPrompt = `Project notes review (${parentMarker}): ask explorer for a one-line summary of the project notes and report it back.`;
+    const model = readParentConversationModelFixture({ marker: parentMarker });
+    const server = createServer(model.handler);
+    await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+    const fixtureBaseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+    const fixtureProvider = (modelId) => ({
+      id: "fixture", name: "Fixture", modelId, baseUrl: fixtureBaseUrl,
+      apiKey: "", authKind: "none", apiStyle: "openai-chat", supportsReasoning: false,
+      supportedThinkingLevels: ["off"],
+    });
+    const hostCalls = [];
+    let runtime;
+    try {
+      runtime = new DesktopAgentRuntime({
+        sessionId: "readparent-e2e-session",
+        mode: "agent",
+        provider: fixtureProvider("parent"),
+        thinkingLevel: "off",
+        projectPath: projectA,
+        commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
+        subagents: [{
+          name: "explorer",
+          description: "Summarize the project notes",
+          prompt: "Summarize the project notes you can access in one line.",
+          tools: ["Read"],
+          source: "user",
+          model: { providerId: "fixture", modelId: "worker" },
+        }],
+        subagentProviders: { "fixture/worker": fixtureProvider("worker") },
+        host: {
+          onNotification: () => () => {},
+          call: async (method, params = {}) => {
+            hostCalls.push({ method, params });
+            if (method === "project.instructions.resolve") return { entries: [] };
+            if (method === "tools.execute") return { ok: true, content: "fixture" };
+            return {};
+          },
+        },
+        onEvent: () => {},
+      });
+      await Promise.race([
+        runtime.prompt(parentPrompt),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("ReadParentConversation E2E prompt timed out")), 30_000)),
+      ]);
+    } finally {
+      await runtime?.dispose();
+      server.closeAllConnections?.();
+      await new Promise((resolveClose) => server.close(resolveClose));
+    }
+    const s = model.state;
+    const payload = s.readParentResult;
+    const shapeOk = !!payload && Array.isArray(payload.messages)
+      && payload.messages.every((m) => typeof m.role === "string" && typeof m.content === "string")
+      && typeof payload.hasMore === "boolean" && "nextOffset" in payload;
+    check("mock provider reached both parent and child models",
+      s.requests.some((r) => r.model === "parent") && s.requests.some((r) => r.model === "worker"),
+      s.requests.map((r) => r.model).join(" -> "));
+    check("parent session does not receive ReadParentConversation",
+      !s.parentToolNames.includes("ReadParentConversation"), s.parentToolNames.join(","));
+    check("child receives ReadParentConversation under a restricted tools list",
+      s.childToolNamesEver.includes("ReadParentConversation"), s.childToolNamesEver.join(","));
+    check("parent gave no explicit parent-reading instruction",
+      !!s.parentTaskArgs && !JSON.stringify(s.parentTaskArgs).includes(parentMarker)
+        && !/parent|conversation|ReadParent/i.test(JSON.stringify(s.parentTaskArgs)),
+      JSON.stringify(s.parentTaskArgs));
+    check("child calls ReadParentConversation once (scripted by the fixture)",
+      s.readParentCalls === 1, `${s.readParentCalls} call(s)`);
+    check("marker was not visible to the child before the tool call",
+      s.childSawMarkerBeforeTool === false);
+    check("tool result is JSON {messages:[{role,content}], hasMore, nextOffset}",
+      shapeOk, (s.readParentResultRaw ?? "").slice(0, 200));
+    check("tool result carries the actual current user marker",
+      !!payload?.messages?.some((m) => m.role === "user" && m.content.includes(parentMarker)),
+      JSON.stringify(payload?.messages?.map((m) => m.role)));
+    check("child report carries the marker retrieved through the tool",
+      (s.childFinalText ?? "").includes(parentMarker), s.childFinalText ?? "");
+    check("Task started the child in the background and returned its delegation id",
+      !!s.delegationId && !!s.taskResultText, `${s.delegationId ?? "none"}: ${(s.taskResultText ?? "").slice(0, 120)}`);
+    check("parent converged through TaskWait on that delegation",
+      s.taskWaitCalls === 1, JSON.stringify(s.taskWaitArgs));
+    check("actual completion channel (TaskWait result) carries the child report marker",
+      (s.taskWaitResultText ?? "").includes(parentMarker), (s.taskWaitResultText ?? "").slice(0, 200));
+    check("injected completion message, when present, also carries the marker",
+      !s.parentCompletionText || s.parentCompletionText.includes(parentMarker),
+      (s.parentCompletionText ?? "").slice(0, 200));
+    check("tool did not execute through the host tools.execute boundary",
+      !hostCalls.some((c) => c.method === "tools.execute" && c.params?.toolName === "ReadParentConversation"),
+      hostCalls.map((c) => c.method).join(","));
+    check("mock provider recorded no fixture errors", s.errors.length === 0, s.errors.join(" | "));
+  }
+
+  // Auto-resume variant (confirmed bug): delegate A finishes, the parent must
+  // auto-wake through the automatic resume prompt (NOT TaskWait), then start
+  // child B. B's ReadParentConversation window must contain the true user
+  // marker and NO synthetic A-report / resume / heartbeat row. Deterministic
+  // loopback model only; this asserts observed protocol traffic and real
+  // tool results, not LLM judgment.
+  {
+    const { DesktopAgentRuntime } = await import(
+      join(root, "packages", "agent-runtime", "dist", "runtime.js")
+    );
+    const userMarker2 = "READPARENT-AUTORESUME-TRUE-USER-MARKER-77";
+    const aMarker = "DELEGATE-A-UNIQUE-REPORT-MARKER-88";
+    const parentPrompt2 = `Project notes review (${userMarker2}): ask explorer for a one-line summary of the project notes and report it back.`;
+    const model2 = autoResumeReadParentModelFixture({ userMarker: userMarker2, delegateAMarker: aMarker });
+    const server2 = createServer(model2.handler);
+    await new Promise((r) => server2.listen(0, "127.0.0.1", r));
+    const baseUrl2 = `http://127.0.0.1:${server2.address().port}/v1`;
+    const prov2 = (modelId) => ({
+      id: "fixture", name: "Fixture", modelId, baseUrl: baseUrl2,
+      apiKey: "", authKind: "none", apiStyle: "openai-chat", supportsReasoning: false,
+      supportedThinkingLevels: ["off"],
+    });
+    const hostCalls2 = [];
+    let runtime2;
+    try {
+      runtime2 = new DesktopAgentRuntime({
+        sessionId: "readparent-autoresume-e2e-session",
+        mode: "agent",
+        provider: prov2("parent"),
+        thinkingLevel: "off",
+        projectPath: projectA,
+        commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
+        subagents: [{
+          name: "explorer",
+          description: "Summarize the project notes",
+          prompt: "Summarize the project notes you can access in one line.",
+          tools: ["Read"],
+          source: "user",
+          model: { providerId: "fixture", modelId: "worker" },
+        }],
+        subagentProviders: { "fixture/worker": prov2("worker") },
+        host: {
+          onNotification: () => () => {},
+          call: async (method, params = {}) => {
+            hostCalls2.push({ method, params });
+            if (method === "project.instructions.resolve") return { entries: [] };
+            if (method === "tools.execute") return { ok: true, content: "fixture" };
+            return {};
+          },
+        },
+        onEvent: () => {},
+      });
+      await Promise.race([
+        runtime2.prompt(parentPrompt2),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("auto-resume ReadParentConversation E2E prompt timed out")), 30_000)),
+      ]);
+    } finally {
+      await runtime2?.dispose();
+      server2.closeAllConnections?.();
+      await new Promise((r) => server2.close(r));
+    }
+    const s2 = model2.state;
+    const bPayloads = s2.bCalls.map((c) => c.payload);
+    const bText = s2.bCalls.map((c) => c.raw).join("\n");
+    const schemaProps = s2.readParentSchema?.properties ? Object.keys(s2.readParentSchema.properties).sort() : [];
+    check("auto-resume: mock provider reached parent and both children",
+      s2.requests.some((r) => r.model === "parent") && s2.requests.filter((r) => r.model === "worker").length >= 2,
+      s2.requests.map((r) => r.model).join(" -> "));
+    check("auto-resume actually happened via automatic resume user message carrying A's report",
+      !!s2.autoResume?.asUserMessage && !!s2.autoResume?.carriesAMarker,
+      s2.autoResume?.text ?? "none");
+    check("auto-resume fired after a plain-text parent turn with no prior TaskWait",
+      s2.parentEndedTurnWithoutTaskWait === true && s2.taskWaitCallsBeforeAutoResume === 0,
+      `endedWithoutTaskWait=${s2.parentEndedTurnWithoutTaskWait} taskWaitBefore=${s2.taskWaitCallsBeforeAutoResume}`);
+    check("auto-resume: A and B briefs carry no markers or parent-reading instruction",
+      !!s2.parentTaskArgsA && !!s2.parentTaskArgsB
+        && ![s2.parentTaskArgsA, s2.parentTaskArgsB].some((a) => JSON.stringify(a).includes(userMarker2) || JSON.stringify(a).includes(aMarker) || /parent|conversation|ReadParent/i.test(JSON.stringify(a))),
+      JSON.stringify([s2.parentTaskArgsA, s2.parentTaskArgsB]));
+    check("auto-resume: child A reported its unique marker without calling ReadParentConversation",
+      (s2.childAFinalText ?? "").includes(aMarker) && s2.childAReadParentCalls === 0,
+      `${s2.childAFinalText ?? ""} aToolResults=${s2.childAReadParentCalls}`);
+    check("auto-resume: tool schema has no id/path parameter (query/offset/limit only)",
+      JSON.stringify(schemaProps) === JSON.stringify(["limit", "offset", "query"])
+        && s2.readParentSchema?.additionalProperties === false
+        && !schemaProps.some((k) => /id|path|session/i.test(k)),
+      schemaProps.join(",") || "schema not captured");
+    check("auto-resume: B saw neither marker before its first tool call",
+      s2.bCalls.length >= 4
+        && s2.childBSawUserMarkerBeforeTool === false && s2.childBSawAMarkerBeforeTool === false,
+      `user=${s2.childBSawUserMarkerBeforeTool} a=${s2.childBSawAMarkerBeforeTool}`);
+    check("auto-resume: case-insensitive query (lowercase) returns the true user marker",
+      s2.bCalls[0]?.args?.query === userMarker2.toLowerCase()
+        && !!bPayloads[0]?.messages?.some((m) => m.role === "user" && m.content.includes(userMarker2)),
+      (s2.bCalls[0]?.raw ?? "").slice(0, 200));
+    check("auto-resume: limit 51 returns effective limit 50 through the tool loop",
+      s2.bCalls[1]?.args?.limit === 51 && bPayloads[1]?.limit === 50,
+      (s2.bCalls[1]?.raw ?? "").slice(0, 200));
+    const pagedChronological = [...(bPayloads[3]?.messages ?? []), ...(bPayloads[2]?.messages ?? [])];
+    const trueUserMarkIdx = pagedChronological.findIndex(
+      (m) => m.role === "user" && m.content.includes(userMarker2),
+    );
+    const waitingMarkIdx = pagedChronological.findIndex(
+      (m) => m.content.includes("PARENT_WAITING_FOR_A"),
+    );
+    check("auto-resume: paging via nextOffset reaches the true user marker, marks in chronological order",
+      bPayloads[2]?.returned === 1 && bPayloads[3]?.returned === 1 && bPayloads[2]?.hasMore === true
+        && typeof bPayloads[2]?.nextOffset === "number"
+        && s2.bCalls[3]?.args?.offset === bPayloads[2].nextOffset
+        && bPayloads[3]?.hasMore === false
+        && trueUserMarkIdx >= 0 && waitingMarkIdx > trueUserMarkIdx,
+      `userMark=${trueUserMarkIdx} waitingMark=${waitingMarkIdx} contents=${JSON.stringify(pagedChronological.map((m) => m.content.slice(0, 40)))}`);
+    check("auto-resume: B window contains NO synthetic A report, resume prompt, or heartbeat text",
+      s2.bCalls.length >= 4 && !bText.includes(aMarker)
+        && !bText.includes("The following subagents have finished")
+        && !bText.includes("Subagent progress update")
+        && !bText.includes("DELEGATE_A_REPORT"),
+      bText.slice(0, 300));
+    check("auto-resume: child B report carries the marker retrieved through the tool",
+      s2.bCalls.length >= 4 && (s2.childBFinalText ?? "").includes(userMarker2), s2.childBFinalText ?? "");
+    check("auto-resume: parent converged on B through TaskWait (scenario-1 channel reused)",
+      s2.taskWaitCalls === 1 && JSON.stringify(s2.taskWaitArgs?.delegationIds) === JSON.stringify([s2.delegationIds[1]])
+        && (s2.taskWaitResultText ?? "").includes(userMarker2),
+      `${JSON.stringify(s2.taskWaitArgs)} ids=${s2.delegationIds.join(",")}`);
+    check("auto-resume: parent session does not receive ReadParentConversation",
+      !s2.parentToolNames.includes("ReadParentConversation") && s2.childToolNamesEver.includes("ReadParentConversation"),
+      `parent=${s2.parentToolNames.join(",")} child=${s2.childToolNamesEver.join(",")}`);
+    check("auto-resume: tool did not execute through the host tools.execute boundary",
+      hostCalls2.length > 0
+        && !hostCalls2.some((c) => c.method === "tools.execute" && c.params?.toolName === "ReadParentConversation"),
+      hostCalls2.map((c) => c.method).join(","));
+    check("auto-resume: mock provider recorded no fixture errors", s2.errors.length === 0, s2.errors.join(" | "));
+  }
 } catch (error) {
   check("the run completed", false, String(error));
 } finally {

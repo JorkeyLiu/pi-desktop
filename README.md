@@ -296,6 +296,10 @@ Delegate independent work to background agents:
 
 Each Subagent gets its own context and reports the result back to the parent agent.
 
+A subagent can also look back at the conversation it was spawned from: on
+demand it can search the parent conversation's visible text in bounded pages,
+instead of working only from the brief it was handed.
+
 ### Session Orchestrator
 
 For longer-lived work, delegate to full Worker Sessions.

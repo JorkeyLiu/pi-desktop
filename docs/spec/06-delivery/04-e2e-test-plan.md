@@ -48,6 +48,53 @@
   compaction, and terminal Task snapshots through the real React rendering.
   The headless command does not replace the rendered Electron check above.
 
+### E2E-SUBAGENT-child-reads-parent-conversation
+
+- **Preconditions:** Built `agent-runtime` dist and a loopback deterministic
+  mock model (`scripts/e2e/read-parent-conversation-model.mjs`); the real
+  `DesktopAgentRuntime`, host, and `Task` delegation run, with only the model
+  service replaced — no real provider, account, or Electron UI. The marker a
+  child must surface exists only in the parent's current user message, and
+  the parent's `Task` briefs are neutral: they carry no marker and no
+  parent-reading instruction.
+- **Steps:** 1) Core path: the parent spawns a child under a restricted
+  `tools` list and converges through `TaskWait`; the child calls
+  `ReadParentConversation` with no arguments and reports the marker it found
+  only in the returned user message. 2) Auto-wake variant: child A settles
+  after the parent turn ended without `TaskWait`, the runtime auto-wakes the
+  parent with its automatic resume prompt, and the parent spawns child B.
+  B calls the read with a lowercase `query`, then `limit: 51`, then pages
+  with `offset`/`nextOffset` at `limit: 1`. 3) Assert throughout that the
+  parent session's tool list never carries the tool and the captured child
+  schema declares exactly `query`/`offset`/`limit` with
+  `additionalProperties: false`.
+- **Expected:** The restricted-definition child can read, and B retrieves
+  the true user marker through the tool (case-insensitive `query`); a
+  `limit` of 51 returns an effective limit of 50; paging reaches older
+  matches in chronological order and ends with `hasMore: false` /
+  `nextOffset: null`. Isolation: B's window contains no A marker and no
+  synthetic A-report, resume-prompt, or heartbeat text, even though the real
+  automatic A wake carried A's report to the parent; A never calls the
+  read; neither brief mentions the parent conversation. The tool executes
+  in the child runtime, never through the host `tools.execute` boundary.
+- **Coverage:** The live-script mapping is the `ReadParentConversation`
+  blocks in `scripts/e2e-subagents.mjs` (`pnpm test:e2e:subagents`, headless
+  real runtime + host over the deterministic mock): core call path, the
+  real automatic A report wake followed by task B isolation, schema,
+  clamp, query, and pagination. Steer, resume recapture, and
+  pre-compaction reading are covered by the runtime tests, not by this
+  live script: `packages/agent-runtime/src/parent-conversation.test.ts`
+  (schema shape, clamp through production validation, lazy latest-first
+  scan, 50,000-character cap with deferral, oversized-message truncation
+  flag, provenance exclusions) and
+  `packages/agent-runtime/src/parent-conversation-runtime.test.ts`
+  (restricted-definition attachment, spawn freeze, steer keeps the bound,
+  resume recaptures, sibling isolation, pre-compaction history, live
+  current-turn capture, same-name tool not doubled).
+- **Status:** Scripted and mapped as above. The mock is deterministic, so
+  this proves tool call paths only — no real-model judgment is claimed —
+  and no post-fix green run is claimed here.
+
 ### E2E-STORAGE-custom-location-and-maintenance
 
 - **Preconditions:** Working checkout, shared
