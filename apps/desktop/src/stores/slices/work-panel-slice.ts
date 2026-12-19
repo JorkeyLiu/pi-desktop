@@ -322,6 +322,11 @@ export function createWorkPanelSlice({
   openWorkPanelTabForSession: (sessionId, tab) => {
     if (!sessionId) return;
     if (isRemoteSession(get().sessions.find((session) => session.id === sessionId)) || sessionId.startsWith("remote:")) return;
+    // The landed subagent tab's identity and resource, captured during the
+    // set below so the history read can start in this same action (see after
+    // the set).
+    let landedSubagentTabId: string | null = null;
+    let landedSubagentTabKey: string | null = null;
     set((state) => {
       const affectsVisibleSession =
         state.activeSessionId === sessionId &&
@@ -347,6 +352,11 @@ export function createWorkPanelSlice({
       const next = existing
         ? focusWorkPanelTabState(strip, existing.id, tab)
         : openWorkPanelTabState(strip, tab);
+      if (affectsVisibleSession && tab.kind === "subagent") {
+        const landed = next.tabs.find((candidate) => candidate.id === next.activeTabId);
+        landedSubagentTabId = landed?.kind === "subagent" ? landed.id : null;
+        landedSubagentTabKey = landed?.kind === "subagent" ? landed.resource ?? null : null;
+      }
       const fileRequest = nextFileRequest(tab) ?? context.fileRequest;
       const nextContext: WorkPanelContext = {
         tabs: next.tabs,
@@ -368,6 +378,30 @@ export function createWorkPanelSlice({
           : {}),
       };
     });
+    // Start the landed tab's canonical history read now, in the click's own
+    // action, instead of waiting for the newly mounted tab's effect: panel
+    // mount, chunk load, and the main pane's relayout at its new width all
+    // sit between the click and that effect, and the read can fly underneath
+    // them. This is the same `ensureSubagentHistory` the tab effect calls,
+    // keyed by the landed tab's own resource, so the effect joins this read
+    // in flight (or finds its finished entry) instead of issuing a second.
+    // A tab opened for a session that is not on screen keeps the mount-time
+    // read: its surface is not being shown yet. The kick is deferred one
+    // macrotask so a caller that focuses a search hit in the wake of opening
+    // (transcript navigation performs its physical read first, then ensures
+    // the focused range) starts its focused read first and this plain read
+    // joins it, never the other way around. The landed-tab recheck keeps a
+    // superseded open from reading a chain nobody is looking at.
+    if (landedSubagentTabKey && landedSubagentTabId) {
+      const tabKey = landedSubagentTabKey;
+      const tabId = landedSubagentTabId;
+      setTimeout(() => {
+        const state = get();
+        if (state.activeSessionId !== sessionId) return;
+        if (state.workPanelContexts[sessionId]?.activeTabId !== tabId) return;
+        void state.ensureSubagentHistory({ sessionId, tabKey });
+      }, 0);
+    }
   },
   openBrowserPreviewTabForSession: (sessionId, location) => {
     if (!sessionId) return;

@@ -299,6 +299,12 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     repinRequiresGesture: true,
     loadedEndIsLatest,
     windowedHold: true,
+    // This pane mounts inside the commit that opens the work panel, and its
+    // first paint is the loading state: pinning in the layout phase would
+    // force a synchronous relayout of the whole page (the main transcript
+    // beside the panel included) before that paint and before the history
+    // read's passive effect can run. See `pinAfterPaint` in the follow hook.
+    pinAfterPaint: true,
   });
   /*
     Boundary paging, the main transcript's direction and its own gates:
@@ -713,7 +719,11 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     },
   });
 
-  useLayoutEffect(() => {
+  // Passive, like the follow hook's mount pin: this jump reads the scroller's
+  // height, and in the layout phase that read forces a synchronous relayout
+  // of the whole page before first paint. After paint the layout is clean;
+  // a search target clearing mid-session still lands one frame later.
+  useEffect(() => {
     if (!searchTarget) jumpToLatest();
   }, [jumpToLatest, searchTarget]);
 

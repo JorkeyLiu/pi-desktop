@@ -409,7 +409,11 @@ export function createSubagentHistoryRuntime(
       publish({ ...current, focus });
       return;
     }
-    if (current?.status === "loading" && !firstDurablePageOwed(current)) return;
+    // A focused ensure is not satisfied by a plain read already in flight: it
+    // supersedes that read (see the action below), so its generation bump in
+    // `openRead` orphans the plain answer and this read proceeds. The target
+    // already held by the window returned above; anything else must read.
+    if (current?.status === "loading" && !focus && !firstDurablePageOwed(current)) return;
     if (current && current.status !== "error" && current.finalized) {
       // Nothing happened to this chain since its last durable read, so a
       // reopened tab costs nothing and main-window browsing never triggers a
@@ -503,7 +507,13 @@ export function createSubagentHistoryRuntime(
   }
 
   const actions: SubagentHistoryActions = {
-    ensureSubagentHistory: (input) => run(input, () => ensure(input)),
+    // A focused ensure supersedes a plain read in flight for the same chain
+    // instead of joining it: joining would hand back the tail page and drop
+    // the search target this read exists to land on. The plain read's answer
+    // is orphaned by the focused read's generation. A plain ensure still
+    // joins whatever is in flight, focused or not.
+    ensureSubagentHistory: (input) =>
+      input.messageId ? startRead(input, () => ensure(input)) : run(input, () => ensure(input)),
     loadOlderSubagentHistory: (input) => run(input, () => older(input)),
     loadNewerSubagentHistory: (input) => run(input, () => newer(input)),
     // The explicit jump to the tail supersedes any read still in flight: it
