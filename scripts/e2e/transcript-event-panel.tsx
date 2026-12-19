@@ -12,8 +12,18 @@
  * the full scoped page, while the rows actually mounted inside
  * `.subagent-transcript-list` must stay under a fixed cap (asserted by the
  * launcher) at both page sizes, the current tail must stay readable, and a
- * sibling stream must not touch the panel. Timings/CDP are reported by the
- * launcher for comparison only.
+ * sibling stream must not touch the panel. Timings/CDP are reported by the launcher for comparison only.
+ *
+ * Keyboard extension (same fixture, panel open): the real
+ * `useComposerDraft` + `ComposerInput` pair (as in `composer-caret.tsx`) is
+ * mounted in a fixed host below the shell. The launcher issues real
+ * Chromium keys (`webContents.sendInputEvent`) one at a time under four
+ * background conditions — idle, own (selected) stream, sibling stream, and
+ * tool-intensive (real `tool_start`/`tool_end` envelopes) — and this probe
+ * stamps, on the page clock: keydown capture -> first rAF where the typed
+ * text is visible in the editor -> the following rAF. Percentiles are
+ * reported, never gated; sample counts, final draft text, tool-event
+ * application, and sibling panel isolation are deterministic assertions.
  */
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
@@ -26,15 +36,23 @@ import { SubagentDock } from "../../apps/desktop/src/components/SubagentDock";
 import { WorkPanel } from "../../apps/desktop/src/components/workpanel/WorkPanel";
 import { api } from "../../apps/desktop/src/lib/api";
 import { useAppStore } from "../../apps/desktop/src/stores/app-store";
+import { useComposerDraft, type ComposerDraftController } from "../../apps/desktop/src/features/chat/composer/hooks/useComposerDraft";
+import { ComposerInput } from "../../apps/desktop/src/features/chat/composer/ComposerInput";
+import { readEditorValue } from "../../apps/desktop/src/features/chat/composer/editor";
 import { AT, AT_MS } from "./transcript-event-fixture";
 
 declare const __PAGE_ROWS__: number;
 declare global {
   var transcriptEventPanelProbe: {
     runScenario: (index: number) => Promise<unknown>;
+    runKeyboardPhase: (phase: string) => Promise<unknown>;
+    keyboardSample: (seq: number) => { visibleAt: number | null; nextFrameAt: number | null; draftAtVisible: string | null };
     teardown: () => Promise<unknown>;
   };
 }
+/** Launcher -> page: real-key requests arrive as console lines (caret-probe pattern). */
+const KEY_PHASE_PREFIX = "PI_PANEL_KEYPHASE:";
+const KEY_DONE_PREFIX = "PI_PANEL_KEYDONE:";
 
 const SESSION = "panel-perf";
 const SEL_CALL = "call-sel";
@@ -67,6 +85,25 @@ function frameSummary(latencies: number[], gaps: number[]) {
     maxMs: round2(sorted.at(-1) ?? 0),
     gapMaxMs: round2(gaps.reduce((m, g) => Math.max(m, g), 0)),
     gapsOver50ms: gaps.filter((g) => g > 50).length,
+  };
+}
+/**
+ * Nearest-rank percentiles (no interpolation): p50/p95/p99 of `values`,
+ * plus count/min/max/mean. Empty input reports count 0 and nulls — the
+ * launcher treats a missing sample as a correctness failure, not a 0 ms.
+ */
+function percentileStats(values: number[]) {
+  if (values.length === 0) return { count: 0, p50Ms: null, p95Ms: null, p99Ms: null, minMs: null, maxMs: null, meanMs: null };
+  const sorted = [...values].sort((a, b) => a - b);
+  const at = (f: number) => round2(sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(f * sorted.length) - 1))] ?? 0);
+  return {
+    count: sorted.length,
+    p50Ms: at(0.5),
+    p95Ms: at(0.95),
+    p99Ms: at(0.99),
+    minMs: round2(sorted[0]!),
+    maxMs: round2(sorted.at(-1) ?? 0),
+    meanMs: round2(sorted.reduce((s, v) => s + v, 0) / sorted.length),
   };
 }
 
@@ -154,6 +191,54 @@ mainPane.append(mainHost);
 const panelSlot = document.createElement("div");
 panelSlot.style.cssText = "display:flex;flex-direction:row;align-items:stretch;min-height:0;min-width:0;height:100%";
 shell.append(mainPane, panelSlot);
+// Real ComposerInput host (keyboard phase): fixed strip below the 900px
+// shell so the shell/panel geometry above is untouched. Hidden overflow is
+// fine — visibility here means "typed text is in the editor DOM".
+const composerHost = document.createElement("div");
+composerHost.style.cssText = "position:fixed;left:0;bottom:0;width:900px;height:120px;overflow:hidden;background:#181818;z-index:10";
+document.body.append(composerHost);
+let composerRoot: Root | null = null;
+let composerController: ComposerDraftController | null = null;
+const noop = () => {};
+const probeT = ((key: string) => key) as never;
+function ComposerSurface() {
+  const draft = useComposerDraft({
+    variant: "docked",
+    activeSessionId: SESSION,
+    workspacePath: "/panel-perf-workspace",
+    sessions: [{ id: SESSION }],
+    composerPrefill: null,
+    clearComposerPrefill: noop,
+    t: probeT,
+    invalidateComposerTransforms: noop,
+    inputBlocked: false,
+  });
+  composerController = draft;
+  return (
+    <ComposerInput
+      inputRef={draft.ref}
+      value={draft.value}
+      placeholderText=""
+      placeholderKey="panel-perf"
+      inputBlocked={false}
+      pasting={false}
+      enterToSend={false}
+      runActive={false}
+      onPaste={noop}
+      onSubmit={noop}
+      onInsertNewline={() => draft.insertNewlineInEditor()}
+      onHistoryNavigate={() => false}
+      onInput={(source, caret) => draft.handleInput(source, caret)}
+      onActivateReference={noop}
+      onCompositionStart={() => draft.setComposing(true)}
+      onCompositionEnd={() => draft.setComposing(false)}
+      onSettledInput={() => draft.setComposing(false)}
+      onFocus={noop}
+      onBlur={noop}
+    />
+  );
+}
+const composerEditorEl = () => composerHost.querySelector<HTMLElement>(".composer-input");
 
 function Surface() {
   const sessionId = useAppStore((state) => state.activeSessionId);
@@ -230,6 +315,151 @@ const sendDelta = (id: string, parent: string, text: string) =>
     message: { id, role: "assistant", content: "", createdAt: AT, status: "streaming", parentToolCallId: parent },
   });
 
+
+// ---------- keyboard latency samples (page clock) ----------
+// The launcher stamps `issuedAt` (its own clock) when it calls
+// sendInputEvent, then asks for this probe's sample by seq. On the page
+// clock we record: keydown-capture time (keydownSeenAt, closest page-side
+// proxy for "the key reached the page"), the first rAF callback time at
+// which the expected editor text is present (visibleAt), and the next rAF
+// after that (nextFrameAt). The launcher reports all three origins so the
+// issued->visible number is never silently just page-side.
+type KeySample = {
+  seq: number;
+  phase: string;
+  char: string;
+  expectedText: string;
+  issuedAtMainMs: number | null;
+  keydownSeenAt: number | null;
+  visibleAt: number | null;
+  nextFrameAt: number | null;
+  draftAtVisible: string | null;
+  editorFocused: boolean | null;
+};
+const keySamples = new Map<number, KeySample>();
+const pendingKeySamples: KeySample[] = [];
+document.addEventListener(
+  "keydown",
+  (event) => {
+    const sample = pendingKeySamples.shift();
+    if (!sample) return;
+    sample.keydownSeenAt = event.timeStamp;
+    const editor = composerEditorEl();
+    sample.editorFocused = editor ? document.activeElement === editor || editor.contains(document.activeElement) : false;
+    // rAF callback arg is the frame's start time, which can precede a
+    // keydown delivered mid-frame; stamp with the callback execution time
+    // (performance.now()) so visible >= keydown is a real invariant.
+    const poll = () => {
+      const now = performance.now();
+      const el = composerEditorEl();
+      const text = el ? readEditorValue(el) : "";
+      if (text.includes(sample.expectedText)) {
+        sample.visibleAt = now;
+        sample.draftAtVisible = text;
+        requestAnimationFrame(() => { sample.nextFrameAt = performance.now(); });
+        return;
+      }
+      if (now - (sample.keydownSeenAt ?? now) < 5_000) requestAnimationFrame(poll);
+    };
+    requestAnimationFrame(poll);
+  },
+  true,
+);
+/** Register the next expected keystroke before the launcher dispatches it. */
+function armKeySample(sample: KeySample) {
+  keySamples.set(sample.seq, sample);
+  pendingKeySamples.push(sample);
+}
+/** Deterministic background for a keyboard phase; returns applied counts. */
+function sendToolPair(seq: number) {
+  const callId = `panel-tool-${seq}`;
+  send({ type: "tool_start", toolCallId: callId, toolName: "Read", args: { path: `fixture-${seq}.txt` } });
+  send({ type: "tool_end", toolCallId: callId, result: { content: `fixture ${seq}` } });
+  return { toolStarts: 1, toolEnds: 1 };
+}
+type KeyPhase = "idle" | "own-stream" | "sibling-stream" | "tool-intensive";
+const KEY_PHASE_CHARS: Record<KeyPhase, string> = {
+  idle: "abcdefghijklmnopqrst",
+  "own-stream": "ABCDEFGHIJabcdefghij",
+  "sibling-stream": "KLMNOPQRSTklmnopqrst",
+  "tool-intensive": "uvwxyzUVWXYZ01234567",
+};
+let keySeq = 0;
+async function runKeyboardPhase(phase: string) {
+  const kind = phase as KeyPhase;
+  if (!KEY_PHASE_CHARS[kind]) throw new Error(`unknown keyboard phase: ${phase}`);
+  await ensureConfig(true);
+  const chars = KEY_PHASE_CHARS[kind];
+  const failuresBefore = failures.length;
+  const commitsBefore = messageCommits;
+  const mutationsBefore = panelMutations;
+  const readsBefore = reads.length;
+  const editor = composerEditorEl();
+  if (!editor) throw new Error("composer editor not mounted for keyboard phase");
+  editor.focus();
+  await settle(2);
+  // Clear any prior draft deterministically so expected text is exact.
+  flushSync(() => composerController?.applyEditorDraft("", [], 0, true));
+  await settle(2);
+  const samples: KeySample[] = [];
+  let toolStarts = 0;
+  let toolEnds = 0;
+  let backgroundSent = 0;
+  for (const ch of chars) {
+    // Background load is applied BEFORE the key is armed/dispatched, so the
+    // keyboard sample measures rendering under that load, not send time.
+    if (kind === "own-stream") {
+      for (let w = 0; w < 3; w += 1, backgroundSent += 1) sendDelta("sel-live", SEL_CALL, ` kbown${backgroundSent}`);
+    } else if (kind === "sibling-stream") {
+      for (let w = 0; w < 3; w += 1, backgroundSent += 1) sendDelta("sib-live", SIB_CALL, ` kbsib${backgroundSent}`);
+    } else if (kind === "tool-intensive") {
+      const pair = sendToolPair(keySeq);
+      toolStarts += pair.toolStarts;
+      toolEnds += pair.toolEnds;
+      backgroundSent += 1;
+    }
+    const seq = keySeq++;
+    // Expected visible text is the single typed char: unique per phase
+    // (chars are distinct within a phase), and the draft is cleared first.
+    const sample: KeySample = {
+      seq, phase: kind, char: ch, expectedText: ch,
+      issuedAtMainMs: null, keydownSeenAt: null, visibleAt: null, nextFrameAt: null,
+      draftAtVisible: null, editorFocused: null,
+    };
+    samples.push(sample);
+    armKeySample(sample);
+    // Ask the launcher (via console) to dispatch ONE real key now.
+    console.log(KEY_PHASE_PREFIX + JSON.stringify({ phase: kind, seq, char: ch }));
+    // Date.now is frozen by the fixture; the wait clock is performance.now.
+    const waitStart = performance.now();
+    while (sample.visibleAt == null && performance.now() - waitStart < 5_000) await frame();
+    if (sample.visibleAt != null) await Promise.resolve();
+    // Give nextFrameAt a chance to land (one more frame).
+    await settle(2);
+  }
+  const storedSelf = useAppStore.getState().messages.find((m) => m.id === "sel-live");
+  const toolApplied = kind !== "tool-intensive" || toolStarts === 0 || [...useAppStore.getState().messages].some((m) => String(m.id).startsWith("panel-tool-"));
+  if (!toolApplied) failures.push(`${kind}: tool_start/tool_end events were not applied to the store`);
+  return {
+    phase: kind,
+    chars,
+    samples: samples.map((s) => ({ ...s })),
+    backgroundSent,
+    toolStarts,
+    toolEnds,
+    commitsDelta: messageCommits - commitsBefore,
+    panelMutationsDelta: panelMutations - mutationsBefore,
+    readsDelta: reads.length - readsBefore,
+    panelOpen: panelOpenNow === true,
+    finalDraft: readEditorValue(composerEditorEl()!),
+    finalDraftMatchesChars: readEditorValue(composerEditorEl()!) === chars,
+    keydownToVisible: percentileStats(samples.filter((s) => s.keydownSeenAt != null && s.visibleAt != null).map((s) => s.visibleAt! - s.keydownSeenAt!)),
+    visibleToNextFrame: percentileStats(samples.filter((s) => s.visibleAt != null && s.nextFrameAt != null).map((s) => s.nextFrameAt! - s.visibleAt!)),
+    selfLiveHasBackground: kind === "own-stream" ? Boolean(storedSelf?.content.includes("kbown")) : null,
+    failures: failures.slice(failuresBefore),
+    errors: errors.map(String),
+  };
+}
 // ---------- lifecycle ----------
 let mainRoot: Root | null = null;
 let panelRoot: Root | null = null;
@@ -328,6 +558,10 @@ async function ensureConfig(open: boolean) {
         ),
     );
     await settle(4);
+    composerRoot = createRoot(composerHost, { onUncaughtError: (e) => errors.push(e) });
+    flushSync(() => composerRoot!.render(<I18nextProvider i18n={i18n}><ComposerSurface /></I18nextProvider>));
+    await settle(3);
+    if (!composerEditorEl()) failures.push("composer editor not mounted after seed");
     seeded = true;
     if (!document.querySelector(".subagent-dock")) failures.push("dock not mounted after seed");
   }
@@ -432,8 +666,16 @@ async function runStream(spec: (typeof STREAMS)[number]) {
 
 globalThis.transcriptEventPanelProbe = {
   runScenario: (index: number) => runStream(STREAMS[index]!),
+  runKeyboardPhase: (phase: string) => runKeyboardPhase(phase),
+  keyboardSample: (seq: number) => {
+    const s = keySamples.get(seq);
+    return s ? { visibleAt: s.visibleAt, nextFrameAt: s.nextFrameAt, draftAtVisible: s.draftAtVisible } : { visibleAt: null, nextFrameAt: null, draftAtVisible: null };
+  },
   teardown: async () => {
     if (panelRoot) flushSync(() => panelRoot!.unmount());
+    if (composerRoot) flushSync(() => composerRoot!.unmount());
+    composerRoot = null;
+    composerHost.replaceChildren();
     panelRoot = null;
     if (mainRoot) flushSync(() => mainRoot!.unmount());
     mainRoot = null;

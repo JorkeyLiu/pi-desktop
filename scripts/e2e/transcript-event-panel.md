@@ -41,6 +41,52 @@ attributes, and the probe does not wait for all loaded rows to mount. Frame
 latencies and CDP Task/Script/Layout/heap/nodes per scenario are reported
 in the JSON for comparison; they are never gated.
 
+## Keyboard latency phase (same run, panel open)
+
+After the five scenarios, the probe mounts the real `useComposerDraft` +
+`ComposerInput` pair (the `composer-caret.tsx` pattern) and types 20
+distinct characters per condition through real Chromium keys
+(`webContents.sendInputEvent`: keyDown+char+keyUp, one key at a time):
+
+| Phase | Background applied before each key |
+| --- | --- |
+| `idle` | none |
+| `own-stream` | 3 deltas to the selected agent (`sel-live`, 60 total) |
+| `sibling-stream` | 3 deltas to the sibling agent (`sib-live`, 60 total) |
+| `tool-intensive` | one real `tool_start`/`tool_end` pair (`Read`, 20 pairs) |
+
+Per key the JSON records three clocks, never conflated: main-process issue
+wall time (`issuedAtMs`, stamped just before `sendInputEvent`), page
+keydown-capture time (`keydownSeenAt`), first rAF-callback execution time
+at which the typed character is present in the editor (`visibleAt`, stamped
+with `performance.now()` inside the callback — the rAF argument is the
+frame-start time and can precede a mid-frame keydown), and the following
+rAF (`nextFrameAt`). `issuedToVisibleMs` converts page time to wall time via
+`performance.timeOrigin` on the same machine. Reported per phase (nearest-rank,
+no interpolation): `issuedToVisible`, `keydownToVisible`, and
+`visibleToNextFrame` P50/P95/P99. Times are **reported, never gated**.
+
+Deterministic assertions instead: 20/20 samples per phase with all stamps
+present and ordered (`keydown ≤ visible < nextFrame`, issued→visible ≥ 0),
+final editor draft exactly equals the typed characters, own-stream text
+reached the selected live row, sibling-stream made zero panel mutations and
+zero scoped reads, and tool-intensive applied exactly 20 starts + 20 ends.
+
+Process/CPU/memory, per phase in the JSON: existing CDP `Performance`
+metrics for the renderer (Task/Script/Layout/RecalcStyle durations;
+`JSHeapUsedSize` is the renderer JS heap, **not** RSS) plus Electron
+`app.getAppMetrics()` grouped by process type (Browser/Renderer/Utility/…):
+Electron-reported CPU percent (mean/max over sampled instances) and
+reported memory KiB / working-set KiB summed per type, before and after.
+These are instantaneous OS/Electron samples, not interval-accurate CPU
+accounting.
+
+Scope limits: synthetic events only, in-process store, hidden window. Still
+missing (needs a real host/agent): IPC/host round-trip time, real
+provider-stream cadence, cross-process scheduling under a real agent
+runtime, and production `Composer` shell (menus, attachments, streaming
+stop button) rather than the real `ComposerInput` + draft hook used here.
+
 ## Comparing a change
 
 Run both page sizes before and after. A red `mountedRowsBoundedFixedCap`
