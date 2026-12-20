@@ -3064,7 +3064,7 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
 
 #### E2E-207i: Context-causal order — pre-delivery output stays above the steering row, post-delivery below it
 
-- **Preconditions**: ADR 0351 build (`pnpm build:js` + host binary); one main
+- **Preconditions**: ADR 0352 build (`pnpm build:js` + host binary); one main
   session driven by a real agent loop against a loopback model stub whose
   turns can be gated; one child run under `Task` with `TaskSteer` available;
   a legacy transcript fixture (unstamped user + replies), and a structured

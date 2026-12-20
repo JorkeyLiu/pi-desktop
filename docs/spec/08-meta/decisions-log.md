@@ -8535,7 +8535,7 @@ row content. The rest of this record stands.)*
   `apps/desktop/test/subagent-hydration.test.mjs`,
   `apps/desktop/test/subagent-tab-scoped-history.test.mjs`.
 
-## 2026-12-20 — Context-causal ordering (ADR 0351)
+## 2026-12-20 — Context-causal ordering (ADR 0352)
 
 - Each generation's rows now anchor at the input it actually consumed.
   The runtime advances its consumed-input pointer only at a real user
@@ -8559,7 +8559,7 @@ row content. The rest of this record stands.)*
   bounded row-coordinate cache. An identity with no row throws at stamp
   time on seeded sessions — no ghost fallback. Pre-anchor history is
   never re-attributed.
-- Evidence: ADR 0351, `packages/shared/src/announcement-order.ts`,
+- Evidence: ADR 0352, `packages/shared/src/announcement-order.ts`,
   `packages/agent-runtime/src/context-input-tracker.ts`,
   `packages/host-runtime/src/turn-events.ts`,
   `apps/desktop/test/canonical-announcement-order.test.mjs`,

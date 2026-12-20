@@ -1612,7 +1612,7 @@ not a working claim, is what the reader sees.
   `03-runtime/06-host-rpc-protocol.md`); they are never downscaled into a UI
   visibility gate, so a rank outside the window says nothing about whether a
   live child of that turn is on screen.
-- When a scoped answer echoes `order: "announce"` (ADR 0348, ADR 0351), that
+- When a scoped answer echoes `order: "announce"` (ADR 0348, ADR 0352), that
   rule uses the structured tuple space: rows sort by
   `canonicalPosition` `(contextAnchor ?? announceOrder,
   contextAnchor ? announceOrder : 0)` — a generation's rows anchor at the

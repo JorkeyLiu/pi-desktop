@@ -1403,7 +1403,7 @@ Minimal interface:
   `messageStart` / `messageEnd` are zero-based rank cursors, `historyRuns`
   adds `taskRank` / `firstChildRank`, and rows carry one-based
   `announceOrder`. Canonical rows carry the host-served structured
-  `canonicalPosition` tuple (ADR 0351): `(contextAnchor ?? announceOrder,
+  `canonicalPosition` tuple (ADR 0352): `(contextAnchor ?? announceOrder,
   contextAnchor ? announceOrder : 0)` for stamped rows,
   `(effectiveCoord, 0)` for legacy rows. The renderer orders canonical
   rows by that tuple — identical for live rows, which derive it from

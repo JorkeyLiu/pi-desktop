@@ -398,7 +398,7 @@ to later refresh and inference; the vendor picker does not collect them.
   `messageStart` / exclusive `messageEnd` in that rank space, maps ranks back to
   physical rows for the file read, and answers with `order: "announce"`;
   `historyRuns` adds `taskRank` and `firstChildRank`. Rows carry the one-based
-  write-once `announceOrder` stamp, an optional `contextAnchor` (ADR 0351:
+  write-once `announceOrder` stamp, an optional `contextAnchor` (ADR 0352:
   the stamp of the input the row's generation consumed, frozen by the
   runtime at request preparation), the host-served structured
   `canonicalPosition` `(contextAnchor ?? announceOrder,

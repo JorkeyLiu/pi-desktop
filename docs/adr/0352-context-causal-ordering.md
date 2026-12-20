@@ -1,4 +1,4 @@
-# ADR 0351: Context-causal ordering — rows belong to the input that was actually consumed
+# ADR 0352: Context-causal ordering — rows belong to the input that was actually consumed
 
 - Status: Accepted for implementation
 - Date: 2026-12-20

@@ -234,7 +234,7 @@ anchor when the line overlaps (missing anchor and `None` serve as filed),
 on full, bounded, and scoped reads alike. Pure stamped and pure legacy
 lines derive the identity and keep their existing semantics.
 A generation's rows may also carry an optional positive integer
-`contextAnchor` (ADR 0351): the stamp of the input that generation
+`contextAnchor` (ADR 0352): the stamp of the input that generation
 actually consumed — for a child generation, the stamp of the parent
 `Task` row (`tool:<parentToolCallId>`). It is set only from the runtime's
 request-preparation freeze (`contextInputId` on the envelope), never
@@ -258,7 +258,7 @@ rows decide raw vs frontier; live echoes/replays register their raw
 stamp immediately and are never downgraded by a later partial restore.
 A stamp failure settles the owning turn as an observable error and stops
 that exact turn's execution by identity; the failed frame is never
-emitted or persisted as if saved (ADR 0351 §10).
+emitted or persisted as if saved (ADR 0352 §10).
 Internal system-state rows use role `system`, empty visible content, and optional
 `meta.modelSystem = { version: 1, messageJson, beforeMessageId?, afterMessageId? }`.
 `messageJson` is validated JSON text of a Pi system message with sections and tool
