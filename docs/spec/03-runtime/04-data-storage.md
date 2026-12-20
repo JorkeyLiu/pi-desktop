@@ -233,6 +233,32 @@ the host reprojects a `Some` filed coordinate from its `throughMessageId`
 anchor when the line overlaps (missing anchor and `None` serve as filed),
 on full, bounded, and scoped reads alike. Pure stamped and pure legacy
 lines derive the identity and keep their existing semantics.
+A generation's rows may also carry an optional positive integer
+`contextAnchor` (ADR 0351): the stamp of the input that generation
+actually consumed — for a child generation, the stamp of the parent
+`Task` row (`tool:<parentToolCallId>`). It is set only from the runtime's
+request-preparation freeze (`contextInputId` on the envelope), never
+inferred at stamp time; user/input rows carry none. Internally the host
+derives the served structured `canonicalPosition`
+(`(contextAnchor ?? announceOrder, contextAnchor ? announceOrder : 0)`,
+lexicographic, physical index as tiebreak) while the legacy scalar
+`canonicalCoord` keeps its effective-coordinate meaning above for older
+clients; the scalar never overrides a served tuple. History written
+before `contextAnchor` existed is never re-attributed: restart recovery
+registers only inputs that exist in history (structured evidence →
+raw stamp; legacy evidence → the seed frontier `seed − 1`;
+effective-only rows register at their effective coordinate), and an
+identity with no row stays unresolvable and errors at stamp time rather
+than falling back to a frontier. Era evidence is judged over the union
+of a fetched page and already-known allocator state, never one partial
+page alone: an evidence-free page registers the input provisional
+(history-compatibility only — not a runtime pending state), which never
+binds a generation and forces one around-window lookup whose successor
+rows decide raw vs frontier; live echoes/replays register their raw
+stamp immediately and are never downgraded by a later partial restore.
+A stamp failure settles the owning turn as an observable error and stops
+that exact turn's execution by identity; the failed frame is never
+emitted or persisted as if saved (ADR 0351 §10).
 Internal system-state rows use role `system`, empty visible content, and optional
 `meta.modelSystem = { version: 1, messageJson, beforeMessageId?, afterMessageId? }`.
 `messageJson` is validated JSON text of a Pi system message with sections and tool

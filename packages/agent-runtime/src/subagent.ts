@@ -58,6 +58,12 @@ import {
   type UiMessage,
 } from "@pi-desktop/shared";
 import { classifyAgentError } from "./agent-errors.js";
+import {
+  ContextInputTracker,
+  generationContextInputId,
+  messageContextInputId,
+  toolContextInputId,
+} from "./context-input-tracker.js";
 import { createToolArgsPreparation } from "./tool-args-preparation.js";
 import { createThinkingPhaseTracker } from "./thinking-phase.js";
 import { readLocalRequestErrorDetails } from "./local-request-errors.js";
@@ -502,6 +508,15 @@ export class SubagentRun {
    */
   private readonly steeringLedger: SubagentSteeringEntry[] = [];
   /**
+   * Causal-ownership watermark for this run alone: seeded with the initial
+   * Task input's anchor (`tool:<parentToolCallId>`, the emitted parent Task
+   * row), advanced only when this loop delivers a steer message. Frozen at
+   * each `prepareRequest`; never shared with the parent or siblings.
+   */
+  private readonly contextInputTracker: ContextInputTracker;
+  /** Steer message object -> its `message:<rowId>` anchor identity. */
+  private readonly pendingSteerAnchors = new Map<UserMessage, string>();
+  /**
    * Id of the last persisted transcript row this run emitted.
    *
    * This is the run-side half of a handoff boundary cursor: the runtime turns
@@ -547,6 +562,9 @@ export class SubagentRun {
 
   constructor(opts: SubagentRunOptions) {
     this.opts = opts;
+    this.contextInputTracker = new ContextInputTracker(
+      toolContextInputId(opts.parentToolCallId),
+    );
     this.provider = opts.provider;
     this.thinkingLevel = opts.thinkingLevel;
     this.selfHandoff = normalizeSubagentSelfHandoffSettings(opts.selfHandoff);
@@ -581,6 +599,11 @@ export class SubagentRun {
       // See `withTransientRequests` for why these requests travel here
       // rather than through the boundary's returned context.
       transformContext: async (messages) => this.withTransientRequests(messages),
+      // Freeze this request's causal anchor from inputs this loop has
+      // actually delivered, before the request is sent.
+      prepareRequest: () => {
+        this.contextInputTracker.freezeForRequest();
+      },
       // The same turn-boundary context protection the session has (ADR 0299):
       // re-estimate at each boundary, compact before the next request, degrade
       // before failing. The budget derives from this run's resolved model.
@@ -792,6 +815,13 @@ export class SubagentRun {
     // identical sentence sent twice stays two distinct directions; its row id
     // is the persisted identity a durable checkpoint records.
     this.steeringLedger.push(rowId ? { message, rowId } : { message });
+    // Acceptance registers the steer anchor; consumption advances only when
+    // the loop delivers this message object, never at acceptance.
+    if (rowId) {
+      const anchorId = messageContextInputId(rowId);
+      this.pendingSteerAnchors.set(message, anchorId);
+      this.contextInputTracker.registerAccepted(anchorId);
+    }
   }
 
   /**
@@ -1795,6 +1825,7 @@ export class SubagentRun {
     } else if (event.type === "tool_end" && event.toolCallId) {
       this.lastPersistedRowId = event.toolCallId;
     }
+    const contextInputId = generationContextInputId(event, this.contextInputTracker);
     this.opts.onEvent({
       sessionId: this.opts.sessionId,
       turnId: this.opts.turnId,
@@ -1802,6 +1833,7 @@ export class SubagentRun {
       event,
       parentToolCallId: this.opts.parentToolCallId,
       agentName: this.opts.definition.name,
+      ...(contextInputId ? { contextInputId } : {}),
     });
   }
 
@@ -1991,6 +2023,16 @@ export class SubagentRun {
           // ride `transformContext` only and never reach this handler, so
           // they cannot close it.
           this.breakReportInterval();
+          // Consumption boundary for a steer this loop delivered. The
+          // initial Task message is not in this map — its anchor is the
+          // seeded `tool:<parentToolCallId>` — so it never advances here.
+          const anchorId = this.pendingSteerAnchors.get(
+            event.message as UserMessage,
+          );
+          if (anchorId) {
+            this.pendingSteerAnchors.delete(event.message as UserMessage);
+            this.contextInputTracker.recordConsumed(anchorId);
+          }
           break;
         }
         const message = event.message as AssistantMessage;

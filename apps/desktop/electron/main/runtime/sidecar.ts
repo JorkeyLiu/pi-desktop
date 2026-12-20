@@ -1,4 +1,4 @@
-import { IPC, announcementAllocator, tagMessageAnnounceOrder, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
+import { IPC, announcementAllocator, ensureAnnouncementInputHydrated, tagMessageAnnounceOrder, type AgentEventEnvelope, type AnnouncementHydrateRow, type UiMessage } from "@pi-desktop/shared";
 import {
   findSubagentProviderSource,
   modelConfigWithBinding,
@@ -149,11 +149,66 @@ export function createSidecarRuntime({
    * whole sequence synchronous; only an async hook (the prompt path's
    * durable append) defers the emit behind its promise.
    */
-  const announceAndEmit = async (
+  /** Per-session serial chain for envelopes deferred behind a by-id input
+   * hydration lookup, so first-announcement order stays arrival order. */
+  const inputHydrationChains = new Map<string, Promise<unknown>>();
+
+  const announceAndEmitNow = async (
     envelope: AgentEventEnvelope,
     options?: AnnounceAndEmitOptions,
   ): Promise<AgentEventEnvelope> => {
-    let announced = announcementAllocator.attach(envelope);
+    // On-demand input hydration: a frozen identity this process never
+    // registered (restart, or the row fell out of the row cache) is looked
+    // up by id in the host transcript BEFORE attach, never fabricated.
+    const frozenInputId = envelope.contextInputId;
+    if (
+      frozenInputId &&
+      announcementAllocator.isSeeded(envelope.sessionId) &&
+      !announcementAllocator.hasInput(envelope.sessionId, frozenInputId)
+    ) {
+      const host = runtimeState.host;
+      if (host) {
+        try {
+          await ensureAnnouncementInputHydrated(announcementAllocator, envelope.sessionId, frozenInputId, async (rowId) => {
+            const detail = await host.call<{ session?: { messages?: AnnouncementHydrateRow[] } | null }>("session.get", {
+              id: envelope.sessionId,
+              messageAround: rowId,
+              messageLimit: 20,
+            });
+            return { messages: detail?.session?.messages ?? [] };
+          });
+        } catch (error) {
+          logger.app("runtime", "error", "announcement input hydration lookup failed; attach decides", {
+            sessionId: envelope.sessionId,
+            data: { contextInputId: frozenInputId, error: error instanceof Error ? error.message : String(error) },
+          });
+        }
+      }
+    }
+    // `attach` throws when the envelope's frozen `contextInputId` names an
+    // identity this process never stamped. On a seeded session that is a
+    // producer contract violation, not a degradable condition: frame order
+    // is seed → input echo stamp → generation freeze, so it propagates to
+    // the caller instead of being masked by an anchorless envelope. The
+    // one sanctioned degrade is the legacy unseeded entry (seed call
+    // failed): log it and continue with the original unstamped envelope
+    // (host-core's append fallback assigns a durable stamp; the causal
+    // anchor is absent, never fabricated) so the turn itself still runs.
+    let announced: AgentEventEnvelope;
+    try {
+      announced = announcementAllocator.attach(envelope);
+    } catch (error) {
+      if (announcementAllocator.isSeeded(envelope.sessionId)) throw error;
+      logger.app("runtime", "error", "announcement allocator: unseeded session, envelope unstamped", {
+        sessionId: envelope.sessionId,
+        event: envelope.event.type,
+        data: {
+          contextInputId: envelope.contextInputId ?? null,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+      announced = envelope;
+    }
     if (options?.stampEventMessage) {
       const event = announced.event;
       if (
@@ -181,6 +236,95 @@ export function createSidecarRuntime({
     emitAgentEvent(announced);
     options?.afterEmit?.(announced);
     return announced;
+  };
+  /**
+   * Serializing wrapper: an envelope whose frozen input needs a by-id
+   * hydration lookup defers behind the session chain, and every later
+   * envelope of that session queues behind it — first-announcement order
+   * stays arrival order. Already-registered identities run synchronously.
+   */
+  const announceAndEmit = (
+    envelope: AgentEventEnvelope,
+    options?: AnnounceAndEmitOptions,
+  ): Promise<AgentEventEnvelope> => {
+    const frozenInputId = envelope.contextInputId;
+    const previous = inputHydrationChains.get(envelope.sessionId);
+    const needsHydration =
+      frozenInputId &&
+      announcementAllocator.isSeeded(envelope.sessionId) &&
+      !announcementAllocator.hasInput(envelope.sessionId, frozenInputId) &&
+      runtimeState.host;
+    if (!previous && !needsHydration) return announceAndEmitNow(envelope, options);
+    const run = (previous ?? Promise.resolve()).catch(() => undefined).then(() => announceAndEmitNow(envelope, options));
+    const tracked = run.finally(() => {
+      if (inputHydrationChains.get(envelope.sessionId) === tracked) {
+        inputHydrationChains.delete(envelope.sessionId);
+      }
+    });
+    inputHydrationChains.set(envelope.sessionId, tracked);
+    return tracked;
+  };
+  /** Turns already settled by `failAnnounce`: only the first fault claims it. */
+  const protocolFaultTurns = new Set<string>();
+  /**
+   * Natural error boundary for the fire-and-forget sidecar event path: an
+   * envelope whose frozen input cannot be stamped fails BEFORE emit and
+   * persist (attach throws first), so nothing was claimed saved. Settle
+   * the turn as an observable error through the existing finalizer, stop
+   * that exact turn's sidecar execution by identity, and fan out an
+   * `error` envelope — never a silent drop. Nothing is awaited here: the
+   * stopped run's terminal frames re-enter `announceAndEmit` on the same
+   * per-session chain, so awaiting settlement would deadlock. The
+   * `agent.abort` call is identity-checked in the sidecar and
+   * `finishTurn` refuses a turn that no longer owns the session, so a
+   * faulted child frame can never stop the parent's newer turn.
+   */
+  const failAnnounce = (envelope: AgentEventEnvelope, error: unknown): void => {
+    const message = error instanceof Error ? error.message : String(error);
+    const turnId = envelope.turnId ?? activeTurns.get(envelope.sessionId);
+    const faultKey = turnId ? `${envelope.sessionId}:${turnId}` : undefined;
+    logger.app("runtime", "error", "announcement stamping failed; turn settled as error, frame not persisted", {
+      sessionId: envelope.sessionId,
+      ...(turnId ? { turnId } : {}),
+      event: envelope.event.type,
+      data: {
+        contextInputId: envelope.contextInputId ?? null,
+        parentToolCallId: envelope.parentToolCallId ?? null,
+        error: message,
+      },
+    });
+    if (!turnId || !faultKey || protocolFaultTurns.has(faultKey)) return;
+    if (isStaleTerminalEvent(envelope)) return;
+    protocolFaultTurns.add(faultKey);
+    void finishTurn(envelope.sessionId, "error", "ANNOUNCEMENT_PROTOCOL", { turnId }).catch(
+      (finishError: unknown) => {
+        logger.app("runtime", "warn", "protocol-fault turn finalization failed", {
+          sessionId: envelope.sessionId,
+          data: finishError instanceof Error ? finishError.message : String(finishError),
+        });
+      },
+    );
+    const sidecar = runtimeState.sidecar;
+    if (sidecar) {
+      void sidecar.call("agent.abort", { sessionId: envelope.sessionId, turnId }).catch((abortError: unknown) => {
+        logger.app("runtime", "warn", "protocol-fault turn was not stopped in the agent sidecar", {
+          sessionId: envelope.sessionId,
+          data: abortError instanceof Error ? abortError.message : String(abortError),
+        });
+      });
+    }
+    emitAgentEvent({
+      sessionId: envelope.sessionId,
+      turnId,
+      ts: envelope.ts,
+      ...(envelope.parentToolCallId ? { parentToolCallId: envelope.parentToolCallId } : {}),
+      ...(envelope.nestedParentToolCallId ? { nestedParentToolCallId: envelope.nestedParentToolCallId } : {}),
+      ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
+      event: {
+        type: "error",
+        error: { code: "ANNOUNCEMENT_PROTOCOL", message, retriable: false, traceId: "" },
+      },
+    });
   };
   const activeToolCalls = new Map<
     string,
@@ -319,7 +463,7 @@ export function createSidecarRuntime({
             } satisfies AgentEventEnvelope);
           }
         },
-      });
+      }).catch((error: unknown) => failAnnounce(envelope, error));
     }
     if (method === "agent.diagnostic") {
       const diagnostic = params as {

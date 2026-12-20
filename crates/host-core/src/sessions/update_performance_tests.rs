@@ -30,6 +30,7 @@ fn without_canonical_coord(messages: &[UiMessage]) -> serde_json::Value {
         for row in rows {
             if let Some(obj) = row.as_object_mut() {
                 obj.remove("canonicalCoord");
+                obj.remove("canonicalPosition");
             }
         }
     }
@@ -83,7 +84,9 @@ fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
         model_system: None,
         session_message: None,
         announce_order: None,
+        context_anchor: None,
         canonical_coord: None,
+        canonical_position: None,
         child_payload_summary: None,
     }
 }

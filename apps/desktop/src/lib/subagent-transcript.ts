@@ -1,4 +1,4 @@
-import type { MessageAttachment, UiMessage } from "@pi-desktop/shared";
+import { positionOf, type MessageAttachment, type UiMessage } from "@pi-desktop/shared";
 import { isAcceptedSubagentCall, messageThinking, type SubagentRunItem } from "./assistant-turns";
 import { subagentOutcome, type SubagentOutcome } from "./subagent-topology";
 import { isUserOriginTaskMarker } from "./subagent-actions";
@@ -197,9 +197,49 @@ export function buildSubagentTranscript(
     turns.push(turn);
   }
 
+  // Turn order follows the single input-position reconciliation: a turn's
+  // prompt/input position is its source Task row AS AN INPUT — the row's
+  // own raw stamp (legacy rows: their effective position) — never the Task
+  // row's parent-generation position. A resume Task still frozen on the
+  // parent's original input carries parent key (1,20) while its child
+  // input identity is `tool:<resumeId>` at raw 20; borrowing (1,20) would
+  // sort the resume prompt above the previous run's output (3,4). The
+  // accepted child echo position, when present, is the same fact: every
+  // child row of the turn is anchored at the Task row's own stamp, so
+  // reconciling the call row as an input and ordering turns by it (only
+  // when every turn carries a position in this key) keeps one comparator.
+  const turnInputPosition = (turn: SubagentTranscriptTurn) => {
+    const call = calls.find((candidate) => candidate.toolCallId === turn.callId);
+    if (!call) return undefined;
+    // Input reconciliation: own stamp/effective coordinate as (pos, 0).
+    // The served canonicalPosition/contextAnchor pair is the row's
+    // PARENT-generation position and must not be borrowed here.
+    if (typeof call.announceOrder === "number" && call.announceOrder > 0) {
+      return { anchor: call.announceOrder, local: 0 };
+    }
+    if (typeof call.canonicalCoord === "number" && call.canonicalCoord > 0) {
+      return { anchor: call.canonicalCoord, local: 0 };
+    }
+    // No raw/effective fact: fall back to the shared position derivation
+    // only if it does not borrow a generation anchor — `positionOf`
+    // without an anchor pair is exactly the own-position fact.
+    const derived = positionOf(call);
+    return derived && !call.contextAnchor && !call.canonicalPosition ? derived : undefined;
+  };
+  const positions = turns.map(turnInputPosition);
+  const orderedTurns =
+    turns.length < 2 || positions.some((pos) => pos === undefined)
+      ? turns
+      : turns
+          .map((turn, index) => ({ turn, index, pos: positions[index]! }))
+          .sort(
+            (a, b) =>
+              a.pos.anchor - b.pos.anchor || a.pos.local - b.pos.local || a.index - b.index,
+          )
+          .map(({ turn }) => turn);
   return {
     ...(agentName ? { agentName } : {}),
-    turns,
+    turns: orderedTurns,
   };
 }
 /**

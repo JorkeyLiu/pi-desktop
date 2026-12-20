@@ -17,6 +17,7 @@ import {
   type SessionDeleteMessagesResult,
   type SessionDeleteMessagesScope,
   type SessionDeleteTailFromResult,
+  type AnnouncementHydrateRow,
 } from "@pi-desktop/shared";
 import {
   convertSession,
@@ -206,7 +207,10 @@ export function registerSessionIpc({
     });
   };
 
-  const seedAnnouncementAllocator = async (sessionId: string): Promise<void> => {
+  const seedAnnouncementAllocator = async (
+    sessionId: string,
+    rows?: readonly AnnouncementHydrateRow[],
+  ): Promise<void> => {
     if (!host || !sessionId) return;
     try {
       const result = await host.call<{ seed?: unknown }>("session.announceSeed", { id: sessionId });
@@ -224,6 +228,19 @@ export function registerSessionIpc({
         sessionId,
         data: String(error),
       });
+    }
+    // Eager best-effort restore from rows this very read already fetched —
+    // never an extra fetch on the open path. Inputs outside this page stay
+    // unregistered until the envelope that needs them hydrates by id.
+    if (rows?.length && announcementAllocator.isSeeded(sessionId)) {
+      try {
+        announcementAllocator.hydrate(sessionId, rows);
+      } catch (error) {
+        logger.app("session", "warn", "announcement hydrate from fetched page failed", {
+          sessionId,
+          data: String(error),
+        });
+      }
     }
   };
 
@@ -291,7 +308,7 @@ export function registerSessionIpc({
     );
     logger.app("session", "info", "session created", { sessionId: res.session?.id });
     if (!res.session) return res;
-    if (res.session.id) await seedAnnouncementAllocator(res.session.id);
+    if (res.session.id) await seedAnnouncementAllocator(res.session.id, (res.session as { messages?: AnnouncementHydrateRow[] }).messages);
     const { providers, defaults } = await capabilityPromise;
     return { ...res, session: enrichSession(res.session, providers, defaults) };
   });
@@ -380,7 +397,7 @@ export function registerSessionIpc({
       // The fork copies the source transcript's coordinates, so the child
       // session seeds from the same durable max before any live row stamps.
       if ((result.session as { id?: string }).id) {
-        await seedAnnouncementAllocator((result.session as { id?: string }).id!);
+        await seedAnnouncementAllocator((result.session as { id?: string }).id!, (result.session as { messages?: AnnouncementHydrateRow[] }).messages);
       }
       return {
         ...result,
@@ -494,7 +511,7 @@ export function registerSessionIpc({
       // defense in sparse/paged windows: the insert guard cannot fire
       // there when the reused coordinate's original row is outside the
       // window, so only a correct seed prevents the misplacement.
-      if (result.session) await seedAnnouncementAllocator(id);
+      if (result.session) await seedAnnouncementAllocator(id, (result.session as { messages?: AnnouncementHydrateRow[] }).messages);
       return result.session
         ? { ...result, session: enrichSession(result.session, providers, defaults) }
         : result;
@@ -531,7 +548,7 @@ export function registerSessionIpc({
         errorCode: ErrorCodes.NOT_FOUND,
       });
     }
-    await seedAnnouncementAllocator(sessionId);
+    await seedAnnouncementAllocator(sessionId, (result.session as { messages?: AnnouncementHydrateRow[] }).messages);
     return { ...result, session: enrichSession(result.session, providers, defaults) };
   });
   handle(IPC.invoke.sessionDelete, async (id: string) => {

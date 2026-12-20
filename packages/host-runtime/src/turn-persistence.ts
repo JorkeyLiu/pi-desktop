@@ -19,6 +19,12 @@ export type MessageAppend = {
   message?: UiMessage;
   usage?: MessageUsage;
   turnId?: string;
+  /**
+   * Frozen consumed-input identity (`message:<id>` / `tool:<parentToolCallId>`)
+   * carried by the envelope that produced this row. The allocator resolves it
+   * to that input's raw stamp and binds it as the row's `contextAnchor`.
+   */
+  contextInputId?: string;
 };
 
 type HostAvailability = HostRpc & { isAvailable?(): boolean };
@@ -89,13 +95,35 @@ export class TurnPersistence {
     // Stamp at enqueue: call order is first-announcement order in this
     // domain, and a retried write must carry the same coordinate.
     if (entry.message && !entry.usage) {
-      // The append's turnId (when the caller resolved one) puts the row in
-      // that turn's reserved segment; steering user rows stay exempt inside
-      // the allocator, and appends without a turnId keep the global mint.
-      entry = {
-        ...entry,
-        message: this.allocator.stampMessage(entry.sessionId, entry.message, entry.turnId),
-      };
+      // An unresolvable `contextInputId` throws inside the allocator. On a
+      // seeded session that is a protocol failure, not a degradable
+      // condition: the frame order is seed (startTurn) → tool_start
+      // pre-bind → child first frame, so a seeded miss means the producer
+      // violated the freeze contract. It propagates to the pipeline's
+      // caller instead of being masked by an anchorless durable row. The
+      // one sanctioned degrade is the legacy unseeded entry (seed call
+      // failed in startTurn): there the row passes unstamped and
+      // host-core's append fallback assigns its position — logged once
+      // per row so the gap stays attributable.
+      let stamped: UiMessage;
+      try {
+        stamped = this.allocator.stampMessage(
+          entry.sessionId,
+          entry.message,
+          entry.contextInputId,
+        );
+      } catch (error) {
+        if (this.allocator.isSeeded(entry.sessionId)) throw error;
+        this.deps.log("error", "announcement allocator: unseeded session, row appended unstamped", {
+          sessionId: entry.sessionId,
+          messageId: entry.message.id,
+          role: entry.message.role,
+          contextInputId: entry.contextInputId ?? null,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        stamped = entry.message;
+      }
+      entry = { ...entry, message: stamped };
     }
     this.pendingCount += 1;
     const previous = this.chains.get(entry.sessionId) ?? Promise.resolve();

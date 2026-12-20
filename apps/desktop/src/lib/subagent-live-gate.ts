@@ -330,7 +330,11 @@ function tryPatch<T>(
     // A drawn row's coordinate is its position in the canonical order; a
     // change there is a reorder the shared sorter must judge, not a patch.
     const drawn = visibleIds.has(after.id);
-    if (drawn && before.announceOrder !== after.announceOrder) return undefined;
+    if (
+      drawn &&
+      (before.announceOrder !== after.announceOrder || before.contextAnchor !== after.contextAnchor)
+    )
+      return undefined;
     changed = true;
     if (drawn) messageReplacements.set(after.id, after);
     if (activityIds.has(after.id)) activityReplacements.set(after.id, after);

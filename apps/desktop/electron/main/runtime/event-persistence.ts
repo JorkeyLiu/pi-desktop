@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { usageForEvent, ownsUsageTurn, applyMessageUpdate, tagMessageAnnounceOrder, tagMessageToolLineage, toolCallLineage, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
+import { announcementAllocator } from "./announcement-order";
 import type { FinishTurn } from "./plans";
 import type { RuntimeState } from "./context";
 import type { InflightCheckpointer } from "@pi-desktop/host-runtime";
@@ -113,6 +114,7 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
       turnId: envelope.turnId ?? turnId,
       ...toolCallLineage(envelope),
       announceOrder: envelope.announceOrder,
+      contextAnchor: envelope.contextAnchor,
     });
   }
   if (event.type === "error") {
@@ -257,9 +259,13 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
       // one the live projection stamps, so a reopen sorts it identically.
       // The preceding assistant snapshot keeps its own frame's coordinate:
       // this envelope belongs to the user row, never to the reserved reply.
+      // The preceding snapshot is an unstamped object; stamp it by its own
+      // identity (bound at its message_start attach) so it reuses its own
+      // coordinate and anchor — the user envelope's freeze must not leak
+      // onto the reserved reply.
       const stamped = message === event.message
         ? tagMessageAnnounceOrder(message, envelope)
-        : message;
+        : announcementAllocator.stampMessage(envelope.sessionId, message);
       void persistenceOutbox.enqueue({
         key: `message:${envelope.sessionId}:${message.id}`,
         sessionId: envelope.sessionId, message: stamped, turnId: envelope.turnId ?? turnId,
@@ -363,7 +369,11 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
         status: "complete",
         ...toolCallLineage(started ?? {}, envelope),
       },
-      { ...envelope, announceOrder: envelope.announceOrder ?? started?.announceOrder },
+      {
+        ...envelope,
+        announceOrder: envelope.announceOrder ?? started?.announceOrder,
+        contextAnchor: envelope.contextAnchor ?? started?.contextAnchor,
+      },
     );
     void persistenceOutbox
       .enqueue(

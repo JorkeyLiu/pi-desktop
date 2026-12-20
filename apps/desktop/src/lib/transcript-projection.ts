@@ -23,6 +23,7 @@ import {
   SESSION_MESSAGE_BLOCK_SIZE,
 } from "./session-transcript-updates";
 import { isDelegationStartTool } from "./tool-display";
+import { positionOf } from "@pi-desktop/shared";
 import { messageContentFacts } from "./transcript-summary";
 
 export type TranscriptProjection = {
@@ -394,6 +395,31 @@ function appendEntries(
     for (const row of visibleAppended) {
       const coord = effectiveTranscriptCoord(row);
       if (coord !== undefined && coord <= minThroughCoord) return undefined;
+    }
+  }
+  // Tuple-placed marks get the same guard on the causal tuple: an appended
+  // row at or before the earliest `throughPosition` could become the
+  // mark's predecessor, so the incremental placement no longer holds.
+  for (const mark of state.compactions) {
+    const through = mark.throughPosition;
+    if (
+      !through ||
+      !Number.isSafeInteger(through.anchor) ||
+      through.anchor <= 0 ||
+      !Number.isSafeInteger(through.local) ||
+      through.local < 0
+    ) {
+      continue;
+    }
+    for (const row of visibleAppended) {
+      const position = positionOf(row);
+      if (position === undefined) continue;
+      if (
+        position.anchor < through.anchor ||
+        (position.anchor === through.anchor && position.local <= through.local)
+      ) {
+        return undefined;
+      }
     }
   }
   // Facts about announced calls are read from the state the full builder

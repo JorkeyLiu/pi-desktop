@@ -5,6 +5,11 @@ import {
   RECOVERABLE_MUTATION_ERROR_CODES, mutationFailureKey, isPatchCommand,
   mutationTerminationAdvice, mutationTerminationMessage,
 } from "./mutation-recovery.js";
+import {
+  ContextInputTracker,
+  generationContextInputId,
+  messageContextInputId,
+} from "./context-input-tracker.js";
 import { resolveMcpToolSelection } from "./mcp-tool-selection.js";
 import { TOOL_ACTIVATION_SECTION, toolDeclarationPolicy, toolActivationSection, restoredToolActivation, syncToolActivation, type ToolDeclarationPolicy } from "./fixed-tool-declarations.js";
 import { SystemTranscriptJournal } from "./system-transcript-journal.js";
@@ -2117,6 +2122,13 @@ export class DesktopAgentRuntime {
     { id: string; toolNames: string[]; imageReferences?: readonly string[] }
   >();
   /**
+   * Accepted-input consumption watermark for envelope causal ownership.
+   * Registration happens where user input is accepted (prompt/steer);
+   * consumption is recorded only when the pi loop delivers the message;
+   * the anchor freezes at each `prepareRequest`.
+   */
+  private readonly contextInputTracker = new ContextInputTracker();
+  /**
    * Model binding a steer carried into the running turn. Applied once at the
    * next provider-request boundary (`prepareRequest`): the in-flight request
    * keeps its original binding, and the latest steer before the boundary wins.
@@ -2314,6 +2326,15 @@ export class DesktopAgentRuntime {
     // live run appends — are recorded by this one transcript, so an attempt
     // reads the same before and after a reload.
     this.transcript.restore(this.transcriptHistory);
+    // Recovery seed: every persistent user row already in the model context
+    // is registered and consumed under its own stamped identity, in context
+    // order, so the last one is this runtime's recovered anchor. Internal
+    // prompts with no stamped row register nothing and keep that anchor.
+    for (const entry of this.transcript.entries()) {
+      if (entry.type === "message" && entry.message.role === "user") {
+        this.contextInputTracker.seedConsumed(messageContextInputId(entry.id));
+      }
+    }
     this.activeCompaction = opts.compaction;
     // The chain is the shared lifecycle's only input: `compactions` carries
     // every durable checkpoint (remote/sidecar parity), and a single
@@ -2691,6 +2712,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   private async prepareRequestUpdate(
     context: AgentContext,
   ): Promise<AgentLoopTurnUpdate> {
+    // Freeze this request's causal anchor from the consumed-input set before
+    // anything else at the boundary: an input accepted while a request is in
+    // flight is not consumed yet and must not claim this generation.
+    this.contextInputTracker.freezeForRequest();
     // Adopt the binding first: the projection this boundary installs replays
     // reasoning for the model the request is about to be sent to, and the
     // steer text below is carried by the same request.
@@ -6339,7 +6364,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     };
   }
 
-  private emit(event: AgentEventEnvelope["event"], turnId?: string, ts = Date.now()) {
+  private emit(
+    event: AgentEventEnvelope["event"],
+    turnId?: string,
+    ts = Date.now(),
+    // `null` forces no anchor (accepted-user echoes); `undefined` derives the
+    // anchor from the frozen generation for generation-attributable events.
+    contextInputIdOverride?: string | null,
+  ) {
     // The single publish boundary for parent assistant text: a settled
     // (`complete`) assistant row with no child/synthetic origin enters the
     // visible projection exactly once, when it is published. Streaming,
@@ -6350,11 +6382,16 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         visibleParentTextFromRow(candidate.message, "assistant"),
       );
     }
+    const contextInputId =
+      contextInputIdOverride !== undefined
+        ? contextInputIdOverride ?? undefined
+        : generationContextInputId(event, this.contextInputTracker);
     this.onEvent({
       sessionId: this.sessionId,
       turnId: turnId ?? this.turnId,
       ts,
       event,
+      ...(contextInputId ? { contextInputId } : {}),
     });
   }
 
@@ -8752,6 +8789,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         if (event.message.role === "user") {
           const steering = this.pendingSteering.get(event.message);
           const id = steering?.id ?? this.pendingUserMessageId ?? randomUUID();
+          // Consumption boundary: the loop delivered this user message into
+          // the model context. Only a registered identity counts — an
+          // unregistered one is an internal runtime prompt (delegation
+          // resume/heartbeat) with no stamped row, so it never anchors.
+          this.contextInputTracker.recordConsumed(messageContextInputId(id));
           if (steering) {
             if (steering.toolNames.length) {
               this.activateDeferredTools(steering.toolNames);
@@ -9472,7 +9514,13 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     }
     this.refreshResumablePrompt();
     this.pathInstructionClaims.clear();
-    this.pendingUserMessageId = userMessageId;
+    // Mint the row identity at acceptance when the caller supplied none, so
+    // the registered anchor and the transcript row share one stable id
+    // instead of diverging between acceptance and delivery.
+    this.pendingUserMessageId = userMessageId ?? randomUUID();
+    this.contextInputTracker.registerAccepted(
+      messageContextInputId(this.pendingUserMessageId),
+    );
     // The prompt's attachments become image blocks in the message the agent
     // appends; keep the `@path` each of them replaced for a later rebuild.
     this.pendingUserImageReferences =
@@ -9697,21 +9745,37 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       toolNames,
       imageReferences: imageBlockReferences(input),
     });
+    // Acceptance registers the steer; consumption is recorded only when the
+    // loop delivers it, never at this echo.
+    this.contextInputTracker.registerAccepted(messageContextInputId(message.id));
     this.agent.steer(queued);
     this.steeringWaitAbort?.abort();
     // Main persists this echo through the same outbox as assistant messages.
-    this.emit({ type: "message_start", message });
-    this.emit({
-      type: "message_end", message,
-      ...(this.currentAssistant?.status === "streaming"
-        ? { precedingAssistant: { ...this.currentAssistant } } : {}),
-    });
+    // The echo is acceptance only: it carries no generation anchor and does
+    // not advance consumption.
+    this.emit({ type: "message_start", message }, undefined, undefined, null);
+    this.emit(
+      {
+        type: "message_end", message,
+        ...(this.currentAssistant?.status === "streaming"
+          ? { precedingAssistant: { ...this.currentAssistant } } : {}),
+      },
+      undefined,
+      undefined,
+      null,
+    );
     return { accepted: true, turnId: this.turnId! };
   }
 
   private retainPendingSteering(): void {
     this.agent.clearSteeringQueue();
     for (const [message, pending] of this.pendingSteering) {
+      // Retention is this input's admission into the model context: the
+      // loop will never deliver it (its run is ending), so record
+      // consumption here, in acceptance order, before the map clears. The
+      // tracker watermark only moves forward, so an older retained steer
+      // can never pull the anchor back behind a newer consumed input.
+      this.contextInputTracker.recordConsumed(messageContextInputId(pending.id));
       if (!this.agent.state.messages.includes(message)) this.setAgentMessages([...this.agent.state.messages, message]);
       this.transcript.appendMessage(pending.id, message, pending.imageReferences);
     }

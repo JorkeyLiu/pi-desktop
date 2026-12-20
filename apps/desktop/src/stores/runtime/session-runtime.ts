@@ -457,6 +457,9 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
           ...(typeof envelope.announceOrder === "number" && envelope.announceOrder > 0
             ? { announceOrder: envelope.announceOrder }
             : {}),
+          ...(typeof envelope.contextAnchor === "number" && envelope.contextAnchor > 0
+            ? { contextAnchor: envelope.contextAnchor }
+            : {}),
           ...(envelope.parentToolCallId
             ? { parentToolCallId: envelope.parentToolCallId }
             : {}),
@@ -505,6 +508,9 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
           isError: event.isError,
           ...(typeof envelope.announceOrder === "number" && envelope.announceOrder > 0
             ? { announceOrder: envelope.announceOrder }
+            : {}),
+          ...(typeof envelope.contextAnchor === "number" && envelope.contextAnchor > 0
+            ? { contextAnchor: envelope.contextAnchor }
             : {}),
         };
         const existing = current.find(

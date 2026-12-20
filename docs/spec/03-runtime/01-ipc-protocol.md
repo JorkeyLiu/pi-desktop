@@ -1402,8 +1402,15 @@ Minimal interface:
   positive `messageLimit` answers with `order: "announce"`. In that space
   `messageStart` / `messageEnd` are zero-based rank cursors, `historyRuns`
   adds `taskRank` / `firstChildRank`, and rows carry one-based
-  `announceOrder`. That write-once stamp is the sole canonical row key: the
-  renderer orders canonical rows by it and never derives another rank. The
+  `announceOrder`. Canonical rows carry the host-served structured
+  `canonicalPosition` tuple (ADR 0351): `(contextAnchor ?? announceOrder,
+  contextAnchor ? announceOrder : 0)` for stamped rows,
+  `(effectiveCoord, 0)` for legacy rows. The renderer orders canonical
+  rows by that tuple — identical for live rows, which derive it from
+  `contextAnchor`/`announceOrder` — and never derives another rank. The
+  write-once stamp inside the tuple remains the local order component
+  and the seed currency; `canonicalCoord` is retained only as the legacy
+  scalar for older clients and never overrides `canonicalPosition`. The
   host's rank cursors and `historyRuns.taskRank` / `firstChildRank` still
   govern paging and Task prompt visibility; they are not row sort keys. A row
   without a stamp keeps the host array order, which is the explicit

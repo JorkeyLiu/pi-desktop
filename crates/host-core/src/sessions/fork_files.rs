@@ -395,6 +395,7 @@ mod tests {
             meta: None,
             created_at: "2026-09-21T00:00:00Z".into(),
             announce_order: None,
+            context_anchor: None,
         }
     }
 

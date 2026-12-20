@@ -4,7 +4,12 @@ import type {
   MessageUsage,
   UiMessage,
 } from "@pi-desktop/shared";
-import { addUsage, hostedSearchRounds, isProjectedChildMessage } from "@pi-desktop/shared";
+import {
+  addUsage,
+  hostedSearchRounds,
+  isProjectedChildMessage,
+  positionOf,
+} from "@pi-desktop/shared";
 import { isDelegationStartTool } from "./tool-display";
 import { isUserOriginTaskMarker } from "./subagent-actions";
 import { delegationIdForMessage } from "./subagent-panel";
@@ -541,6 +546,39 @@ export function buildTranscriptEntries(
     // coord <= throughCoord; lead when all defined visible coords exceed it.
     // Rows with undefined coord do not participate; if no visible row has a
     // defined coord, fall through to the exact legacy anchor logic below.
+    // Tuple placement (current hosts): `throughPosition` is the host's
+    // authoritative projection of the through row's causal tuple, read
+    // at projection time from `throughMessageId`. Place after the last
+    // visible row whose tuple compares <= it; rows without a position do
+    // not participate, and when no visible row has one we fall through
+    // to the legacy scalar/anchor logic below.
+    const throughPosition = mark.throughPosition;
+    if (
+      throughPosition &&
+      Number.isSafeInteger(throughPosition.anchor) &&
+      throughPosition.anchor > 0 &&
+      Number.isSafeInteger(throughPosition.local) &&
+      throughPosition.local >= 0
+    ) {
+      let sawPosition = false;
+      let tuplePredecessorId: string | undefined;
+      for (const candidate of visible) {
+        const position = positionOf(candidate);
+        if (position === undefined) continue;
+        sawPosition = true;
+        if (
+          position.anchor < throughPosition.anchor ||
+          (position.anchor === throughPosition.anchor && position.local <= throughPosition.local)
+        ) {
+          tuplePredecessorId = candidate.id;
+        }
+      }
+      if (sawPosition) {
+        if (tuplePredecessorId) addAnchored(tuplePredecessorId, mark);
+        else leading.push(mark);
+        continue;
+      }
+    }
     if (typeof mark.throughCoord === "number" && Number.isFinite(mark.throughCoord)) {
       let sawDefined = false;
       let predecessorId: string | undefined;

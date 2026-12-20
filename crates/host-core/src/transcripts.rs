@@ -65,6 +65,45 @@ pub struct MessageRecord {
     /// back to the physical position for those.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub announce_order: Option<i64>,
+    /// Causal anchor of a generated row: the raw stamp of the consumed
+    /// input its generation answered. Durable and write-once like
+    /// `announce_order`. Absent on user input rows (their own stamp is
+    /// the anchor) and on all legacy rows; historical attribution of
+    /// legacy rows is never guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_anchor: Option<i64>,
+}
+
+/// Structured transcript position: consumed-input anchor + row's own raw
+/// stamp (`local`), compared lexicographically with physical order as the
+/// final tie-break. The single ordering key every host read serves; the
+/// scalar `canonicalCoord`/`throughCoord` remain legacy projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanonicalPosition {
+    pub anchor: i64,
+    pub local: i64,
+}
+
+/// The one tuple derivation shared by every host read: an anchored row
+/// sorts at `(contextAnchor, announceOrder)`, an unanchored stamped or
+/// legacy row at `(effectiveCoord, 0)` where `effectiveCoord` is the
+/// floored CoordWalk scalar. Anchors are raw stamps and are never floored
+/// or clamped against physical order.
+pub fn canonical_position_of(
+    announce_order: Option<i64>,
+    context_anchor: Option<i64>,
+    effective_coord: i64,
+) -> CanonicalPosition {
+    match (context_anchor, announce_order) {
+        (Some(anchor), Some(local)) if anchor > 0 && local > 0 => {
+            CanonicalPosition { anchor, local }
+        }
+        _ => CanonicalPosition {
+            anchor: effective_coord,
+            local: 0,
+        },
+    }
 }
 
 /// Durable model-context checkpoint. The visible message transcript remains
@@ -85,6 +124,12 @@ pub struct CompactionRecord {
     /// Single i64; stamped ties remain possible and break by position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_coord: Option<i64>,
+    /// Structured position of the through row, projected at read from
+    /// `through_message_id` (the authoritative anchor); `through_coord`
+    /// above stays as the legacy scalar projection. Absent on records
+    /// whose anchor row is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_position: Option<CanonicalPosition>,
     pub tokens_before: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
@@ -1421,21 +1466,17 @@ fn swap_into_place(tmp: &Path, path: &Path) -> Result<()> {
 /// 21 MB, measured against the always-rewrite splice on the same fixture.
 pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord) -> Result<bool> {
     let path = transcript_path(data_dir, session_id)?;
-    // First-announcement coordinates are write-once: a stored positive value
-    // wins over the incoming record even when that record carries a different
-    // positive value (a stale replay). A copy without a coordinate inherits the
-    // stored one; the clone is paid only when the incoming value must change.
+    // First-announcement coordinates are write-once, each half of the
+    // (announceOrder, contextAnchor) pair independently: a stored positive
+    // value wins over the incoming record even when that record carries a
+    // different positive value (a stale replay). A copy missing a half
+    // inherits the stored one; the clone is paid only when a half changes.
     let last_line = read_last_line(&path)?;
-    let stored_coord = last_line
+    let (stored_coord, stored_anchor) = last_line
         .as_deref()
-        .and_then(|line| line_announce_order(line, &record.id));
-    let inherited = stored_coord
-        .filter(|coord| record.announce_order != Some(*coord))
-        .map(|coord| {
-            let mut candidate = record.clone();
-            candidate.announce_order = Some(coord);
-            candidate
-        });
+        .and_then(|line| line_stamp_pair(line, &record.id))
+        .unwrap_or((None, None));
+    let inherited = preserve_stored_stamp(record, stored_coord, stored_anchor);
     let effective = inherited.as_ref().unwrap_or(record);
     let replacement = tagged("message", effective)?;
     // Fast path. A message is decided by the *last* occurrence of its id, so
@@ -1467,31 +1508,34 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
         let mut writer = BufWriter::new(file);
         for line in raw.lines() {
             let trimmed = line.trim();
-            let mut stored_coord: Option<i64> = None;
+            let mut stored_pair: (Option<i64>, Option<i64>) = (None, None);
             let is_target = !trimmed.is_empty()
                 && serde_json::from_str::<Value>(trimmed).is_ok_and(|value| {
                     let hit = value.get("type").and_then(Value::as_str) == Some("message")
                         && value.get("id").and_then(Value::as_str) == Some(record.id.as_str());
                     if hit {
-                        stored_coord = value
-                            .get("announceOrder")
-                            .and_then(Value::as_i64)
-                            .filter(|coord| *coord > 0);
+                        stored_pair = (
+                            value
+                                .get("announceOrder")
+                                .and_then(Value::as_i64)
+                                .filter(|coord| *coord > 0),
+                            value
+                                .get("contextAnchor")
+                                .and_then(Value::as_i64)
+                                .filter(|coord| *coord > 0),
+                        );
                     }
                     hit
                 });
             if is_target {
                 carries_target = true;
-                // Every copy of a retried id carries the stored coordinate,
-                // not whichever value that copy happened to be written with.
-                let line_replacement: String = match stored_coord {
-                    Some(coord) if effective.announce_order != Some(coord) => {
-                        let mut merged = record.clone();
-                        merged.announce_order = Some(coord);
-                        tagged("message", &merged)?
-                    }
-                    _ => replacement.clone(),
-                };
+                // Every copy of a retried id carries its own stored stamp
+                // pair, not whichever value that copy was written with.
+                let line_replacement: String =
+                    match preserve_stored_stamp(record, stored_pair.0, stored_pair.1) {
+                        Some(merged) => tagged("message", &merged)?,
+                        None => replacement.clone(),
+                    };
                 if line != line_replacement {
                     // A retried append can leave the same id on two lines; keep-last
                     // dedupe means every copy has to carry the new metadata.
@@ -1522,10 +1566,9 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
     snapshots::forget(data_dir, session_id, record)?;
     Ok(true)
 }
-
-/// The announcement coordinate stored on one transcript line, when the line
-/// is the `id` message and carries one.
-fn line_announce_order(line: &str, id: &str) -> Option<i64> {
+/// The stamp pair stored on one transcript line, when the line is the `id`
+/// message: `(announceOrder, contextAnchor)`, each positive-filtered.
+fn line_stamp_pair(line: &str, id: &str) -> Option<(Option<i64>, Option<i64>)> {
     let value: Value = serde_json::from_str(line.trim()).ok()?;
     if value.get("type").and_then(Value::as_str) != Some("message") {
         return None;
@@ -1533,10 +1576,39 @@ fn line_announce_order(line: &str, id: &str) -> Option<i64> {
     if value.get("id").and_then(Value::as_str) != Some(id) {
         return None;
     }
-    value
-        .get("announceOrder")
-        .and_then(Value::as_i64)
-        .filter(|coord| *coord > 0)
+    Some((
+        value
+            .get("announceOrder")
+            .and_then(Value::as_i64)
+            .filter(|coord| *coord > 0),
+        value
+            .get("contextAnchor")
+            .and_then(Value::as_i64)
+            .filter(|coord| *coord > 0),
+    ))
+}
+
+/// Write-once merge of the stored stamp pair into `record`: each stored
+/// positive half wins independently over the incoming value (or fills it
+/// when absent). `None` when neither half differs from the record's own.
+fn preserve_stored_stamp(
+    record: &MessageRecord,
+    announce_order: Option<i64>,
+    context_anchor: Option<i64>,
+) -> Option<MessageRecord> {
+    let announce_differs = announce_order.is_some_and(|coord| record.announce_order != Some(coord));
+    let anchor_differs = context_anchor.is_some_and(|anchor| record.context_anchor != Some(anchor));
+    if !announce_differs && !anchor_differs {
+        return None;
+    }
+    let mut candidate = record.clone();
+    if announce_differs {
+        candidate.announce_order = announce_order;
+    }
+    if anchor_differs {
+        candidate.context_anchor = context_anchor;
+    }
+    Some(candidate)
 }
 
 /// The file's last line, if it can be read on its own. `None` means the file is
@@ -1887,6 +1959,7 @@ mod tests {
             meta: None,
             created_at: "2026-07-26T00:00:00.000Z".into(),
             announce_order: None,
+            context_anchor: None,
         }
     }
 
@@ -1897,6 +1970,7 @@ mod tests {
             first_kept_message_id: Some("m1".into()),
             through_message_id: "m2".into(),
             through_coord: None,
+            through_position: None,
             tokens_before: 42_000,
             usage: Some(json!({ "input": 100, "output": 20 })),
             retained_tail: Some(json!([{ "role": "user", "content": "again", "timestamp": 1 }])),
@@ -2635,6 +2709,7 @@ mod tests {
             meta: None,
             created_at: "2026-07-26T00:00:00.000Z".into(),
             announce_order: None,
+            context_anchor: None,
         }
     }
 

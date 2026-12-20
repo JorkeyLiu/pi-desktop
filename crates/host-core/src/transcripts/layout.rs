@@ -20,12 +20,12 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{sniff_line_kind, swap_into_place, transcript_path};
+use super::{sniff_line_kind, swap_into_place, transcript_path, CanonicalPosition};
 
 const LAYOUT_CACHE_MIN_LEN: u64 = 2 * 1024 * 1024;
 const LAYOUT_CACHE_MAX_LAG: u64 = 4 * 1024 * 1024;
 const LAYOUT_CACHE_MAGIC: &str = "PI-DESKTOP-TRANSCRIPT-LAYOUT";
-const LAYOUT_CACHE_VERSION: &str = "4";
+const LAYOUT_CACHE_VERSION: &str = "5";
 /// Ownership token for a message whose `parentToolCallId` is absent.
 const TOP_LEVEL_OWNERSHIP: u32 = u32::MAX;
 
@@ -112,6 +112,10 @@ pub struct TranscriptLayout {
     /// to the physical position for those rows. Parallel to
     /// `message_offsets`. Stored values are never rewritten.
     pub(crate) message_announce: Vec<i64>,
+    /// Per message-line causal anchor (`contextAnchor`): raw stamp of the
+    /// consumed input the row's generation answered; `0` when absent.
+    /// Parallel to `message_offsets`.
+    pub(crate) message_anchor: Vec<i64>,
     /// Effective canonical coordinate per physical row, derived from
     /// `message_announce` by `derive_effective_coords` on scan/load and
     /// extended on tail appends (`extend_effective_coords`). Parallel to
@@ -348,6 +352,24 @@ impl TranscriptLayout {
     pub(crate) fn announce_order(&self, index: usize) -> i64 {
         self.message_announce.get(index).copied().unwrap_or(0)
     }
+    /// Causal anchor stored on a physical row (`0` = absent).
+    pub(crate) fn context_anchor(&self, index: usize) -> i64 {
+        self.message_anchor.get(index).copied().unwrap_or(0)
+    }
+
+    /// Structured canonical position of physical row `index`: the one
+    /// tuple every canonical read ranks by. An anchored row sorts at
+    /// `(contextAnchor, announceOrder)`; an unanchored stamped or legacy
+    /// row at `(effectiveCoord, 0)` from the floored CoordWalk scalar.
+    /// Hand-built layouts without a derived vec fall back to the raw rule
+    /// inside `effective_coord`.
+    pub(crate) fn canonical_position(&self, index: usize) -> CanonicalPosition {
+        super::canonical_position_of(
+            (self.announce_order(index) > 0).then(|| self.announce_order(index)),
+            (self.context_anchor(index) > 0).then(|| self.context_anchor(index)),
+            self.effective_coord(index),
+        )
+    }
     /// The one effective-coordinate derivation, shared by the layout and
     /// the sessions read paths (`effective_coords_of`): walk physical rows
     /// in order (see `CoordWalk::step`). Pure stamped and pure legacy
@@ -392,13 +414,13 @@ impl TranscriptLayout {
         self.max_effective = self.effective_coords.iter().copied().max().unwrap_or(0);
     }
     /// Global canonical rank of every physical row: rows sorted by
-    /// `(effectiveCoord, physicalPosition)` (see `effective_coord`). Rows
-    /// without a coordinate (legacy records) keep physical order among
-    /// themselves. `ranks[i]` is the canonical position of physical row `i`.
+    /// `(canonicalPosition, physicalPosition)` (see `canonical_position`).
+    /// Legacy rows keep physical order among themselves. `ranks[i]` is the
+    /// canonical position of physical row `i`.
     pub(crate) fn canonical_ranks(&self) -> Vec<usize> {
         let total = self.message_offsets.len();
         let mut order: Vec<usize> = (0..total).collect();
-        order.sort_by_key(|&index| (self.effective_coord(index), index));
+        order.sort_by_key(|&index| (self.canonical_position(index), index));
         let mut ranks = vec![0usize; total];
         for (rank, index) in order.into_iter().enumerate() {
             ranks[index] = rank;
@@ -423,7 +445,6 @@ impl TranscriptLayout {
         }
     }
 
-    /// Largest stored announcement coordinate (`0` when none carry one).
     /// Largest stored announcement coordinate (`0` when none carry one).
     pub(crate) fn max_announce(&self) -> i64 {
         self.message_announce.iter().copied().max().unwrap_or(0)
@@ -683,6 +704,7 @@ fn scan_current_file(data_dir: &Path, session_id: &str) -> Result<TranscriptLayo
 struct MessageProbe {
     parent_call_id: Option<String>,
     announce_order: Option<i64>,
+    context_anchor: Option<i64>,
     task: Option<ProbedTask>,
 }
 
@@ -829,6 +851,8 @@ fn probe_message(line: &str) -> MessageProbe {
         parent_call_id,
         announce_order: probe_top_level_number(line, "\"announceOrder\":")
             .filter(|order| *order > 0),
+        context_anchor: probe_top_level_number(line, "\"contextAnchor\":")
+            .filter(|anchor| *anchor > 0),
         task,
     }
 }
@@ -872,6 +896,9 @@ fn scan_layout(path: &Path, mut layout: TranscriptLayout) -> Result<TranscriptLa
                 layout
                     .message_announce
                     .push(probe.announce_order.unwrap_or(0));
+                layout
+                    .message_anchor
+                    .push(probe.context_anchor.unwrap_or(0));
                 if let Some(task) = probe.task {
                     if let Some(call_id) = task.call_id {
                         layout.task_calls.push(TaskCallIndex {
@@ -1024,6 +1051,28 @@ fn load_layout_cache(
             return Ok(None);
         }
     }
+    let mut anchor_head = cache_next!(lines).split_ascii_whitespace();
+    if anchor_head.next() != Some("anchor") {
+        return Ok(None);
+    }
+    let Some(declared_anchor) = anchor_head.next().and_then(|n| n.parse::<usize>().ok()) else {
+        return Ok(None);
+    };
+    if declared_anchor != message_count {
+        return Ok(None);
+    }
+    let mut message_anchor = Vec::with_capacity(message_count);
+    while message_anchor.len() < message_count {
+        for token in cache_next!(lines).split_ascii_whitespace() {
+            let Some(anchor) = token.parse::<i64>().ok() else {
+                return Ok(None);
+            };
+            message_anchor.push(anchor);
+        }
+        if message_anchor.len() > message_count {
+            return Ok(None);
+        }
+    }
     let mut pool_head = cache_next!(lines).split_ascii_whitespace();
     if pool_head.next() != Some("pool") {
         return Ok(None);
@@ -1115,6 +1164,7 @@ fn load_layout_cache(
         identity: cached_identity,
         message_parent,
         message_announce,
+        message_anchor,
         parent_call_ids,
         effective_coords: Vec::new(),
         max_effective: 0,
@@ -1154,6 +1204,7 @@ fn offsets_are_valid(layout: &TranscriptLayout) -> bool {
             .any(|pair| pair[0] >= pair[1])
         || layout.message_parent.len() != layout.message_offsets.len()
         || layout.message_announce.len() != layout.message_offsets.len()
+        || layout.message_anchor.len() != layout.message_offsets.len()
     {
         return false;
     }
@@ -1268,6 +1319,10 @@ fn layout_cache_digest(layout: &TranscriptLayout) -> String {
     for order in &layout.message_announce {
         digest.update(order.to_le_bytes());
     }
+    digest.update((layout.message_anchor.len() as u64).to_le_bytes());
+    for anchor in &layout.message_anchor {
+        digest.update(anchor.to_le_bytes());
+    }
     digest.update((layout.parent_call_ids.len() as u64).to_le_bytes());
     for call_id in &layout.parent_call_ids {
         hash_text(&mut digest, call_id);
@@ -1349,6 +1404,17 @@ fn store_layout_cache(data_dir: &Path, session_id: &str, layout: &TranscriptLayo
         }
         if !layout.message_announce.is_empty() && !layout.message_announce.len().is_multiple_of(16)
         {
+            writeln!(writer)?;
+        }
+        writeln!(writer, "anchor {}", layout.message_anchor.len())?;
+        for (index, anchor) in layout.message_anchor.iter().enumerate() {
+            if index % 16 == 15 {
+                writeln!(writer, "{anchor}")?;
+            } else {
+                write!(writer, "{anchor} ")?;
+            }
+        }
+        if !layout.message_anchor.is_empty() && !layout.message_anchor.len().is_multiple_of(16) {
             writeln!(writer)?;
         }
         writeln!(writer, "pool {}", layout.parent_call_ids.len())?;

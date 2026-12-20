@@ -39,6 +39,17 @@
   pure legacy lines derive the identity and are unchanged; the write-once
   stamp, the opt-in canonical read, and the no-migration rule stand.
 
+- Superseded in part on 2026-12-20 by [ADR 0351](0351-context-causal-ordering.md):
+  new output carries a structured tuple position anchored at the consumed
+  input (`contextAnchor` + `announceOrder`), frozen by the runtime at
+  request preparation — not a scalar position inferred from announcement
+  frames. The 1024-wide turn segments, pending-delivery roll, and
+  per-party comparator branches that briefly sat on top of this ADR's
+  stamp were removed with it; they are recorded as rejected alternatives
+  in ADR 0351, not as part of this decision. Everything else above
+  stands: the write-once stamp, the seed raise, the explicit canonical
+  opt-in, the effective-coordinate derivation, and the no-migration rule.
+
 ## Context
 
 The live transcript already preserves the first-announcement order of parallel

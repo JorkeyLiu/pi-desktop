@@ -10754,6 +10754,7 @@ mod tests {
                 first_kept_message_id: None,
                 through_message_id: "child-3".into(),
                 through_coord: None,
+                through_position: None,
                 tokens_before: 123,
                 usage: None,
                 retained_tail: None,

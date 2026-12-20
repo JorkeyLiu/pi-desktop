@@ -476,6 +476,9 @@ pub(crate) fn accept(
     if candidate.announce_order.is_none() {
         candidate.announce_order = incoming.announce_order;
     }
+    if candidate.context_anchor.is_none() {
+        candidate.context_anchor = incoming.context_anchor;
+    }
     let Some(block) = candidate
         .blocks
         .as_array_mut()

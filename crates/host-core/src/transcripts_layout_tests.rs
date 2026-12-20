@@ -18,6 +18,7 @@ fn message(id: &str, text: &str) -> MessageRecord {
         meta: None,
         created_at: CREATED_AT.into(),
         announce_order: None,
+        context_anchor: None,
     }
 }
 
@@ -42,6 +43,7 @@ fn task_message(status: &str, result: &str) -> MessageRecord {
         meta: None,
         created_at: CREATED_AT.into(),
         announce_order: None,
+        context_anchor: None,
     }
 }
 
@@ -423,6 +425,7 @@ fn an_older_layout_cache_version_is_ignored_and_rebuilt() {
             meta: Some(json!({ "parentToolCallId": "task-150" })),
             created_at: CREATED_AT.into(),
             announce_order: None,
+            context_anchor: None,
         },
     ];
     seed_cache(dir.path(), &messages);
@@ -467,6 +470,7 @@ fn checkpoint(id: &str, through: &str) -> CompactionRecord {
         first_kept_message_id: None,
         through_message_id: through.into(),
         through_coord: None,
+        through_position: None,
         tokens_before: 42_000,
         usage: Some(json!({ "input": 100, "output": 20 })),
         retained_tail: None,
@@ -620,7 +624,8 @@ fn layout_probe_reads_only_the_top_level_announce_order() {
         }],
         "createdAt": CREATED_AT,
         "announceOrder": 2,
-        "meta": { "result": { "meta": { "announceOrder": 99 } } }
+        "contextAnchor": 5,
+        "meta": { "result": { "meta": { "announceOrder": 99, "contextAnchor": 88 } } }
     });
     fs::write(&path, format!("{{\"type\":\"session\"}}\n{line}\n")).unwrap();
 
@@ -628,6 +633,7 @@ fn layout_probe_reads_only_the_top_level_announce_order() {
         refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
     assert_eq!(layout.message_count(), 1);
     assert_eq!(layout.announce_order(0), 2);
+    assert_eq!(layout.context_anchor(0), 5);
     assert_eq!(layout.max_announce(), 2);
     assert_eq!(layout.canonical_ranks(), vec![0]);
 }
@@ -851,4 +857,36 @@ fn large_stamp_before_small_stamp_stays_ahead_after_legacy() {
     assert_eq!(layout.effective_coord(8), 1026);
     assert_eq!(layout.max_effective_coord(), 1026);
     assert_eq!(layout.announce_order(8), 1026);
+}
+
+#[test]
+fn anchored_rows_rank_by_tuple_not_physical_or_announce_alone() {
+    let stamped = |id: &str, order: i64, anchor: Option<i64>| {
+        let mut r = message(id, id);
+        r.announce_order = Some(order);
+        r.context_anchor = anchor;
+        r
+    };
+    let dir = tempdir().unwrap();
+    seed_cache(
+        dir.path(),
+        &[
+            stamped("root", 1, None),
+            stamped("gen-late", 9, Some(1)),
+            stamped("steer", 3, None),
+            stamped("gen-early", 5, Some(1)),
+        ],
+    );
+    let layout =
+        refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
+    assert_eq!(layout.canonical_ranks(), vec![0, 2, 3, 1]);
+    assert_eq!(
+        layout.canonical_position(1),
+        crate::transcripts::CanonicalPosition {
+            anchor: 1,
+            local: 9
+        }
+    );
+    assert_eq!(layout.effective_coord(1), 9);
+    assert_eq!(layout.max_effective_coord(), 9);
 }

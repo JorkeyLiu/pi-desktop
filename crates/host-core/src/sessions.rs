@@ -8,7 +8,9 @@ use crate::db::{ms_to_ts, now_ms, ts_to_ms, Database};
 use crate::notifications::{self, Notification};
 use std::collections::HashMap;
 
-use crate::transcripts::{self, CompactionRecord, MessageRecord, RevisionRecord};
+use crate::transcripts::{
+    self, CanonicalPosition, CompactionRecord, MessageRecord, RevisionRecord,
+};
 
 mod fork_files;
 mod model_system;
@@ -384,6 +386,11 @@ pub struct UiMessage {
     /// write-once, per-session monotonic. Absent on legacy rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub announce_order: Option<i64>,
+    /// Causal anchor (transcript `contextAnchor`): raw announce stamp of
+    /// the consumed input this row's generation answered; write-once.
+    /// Absent on legacy and unanchored rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_anchor: Option<i64>,
     /// Comparable per-message canonical coordinate served by the host:
     /// the shared effective-coord derivation over the physical line
     /// (first occurrence) — identity on pure stamped/legacy lines; on a
@@ -393,6 +400,13 @@ pub struct UiMessage {
     /// renderer then falls back to announceOrder/anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_coord: Option<i64>,
+    /// Structured canonical position served by the host — the single
+    /// tuple authority every canonical read ranks by. `canonicalCoord`
+    /// above is its legacy scalar projection (the anchor component),
+    /// retained for old clients. Host-served only: `ui_to_record`
+    /// never persists it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_position: Option<CanonicalPosition>,
     /// Set only on a child row whose display payloads were redacted for an
     /// opted-in bounded MAIN `session.get` read (see
     /// `redact_child_payloads`). Absent means the full, legacy shape.
@@ -736,6 +750,7 @@ pub(crate) fn ui_to_record(message: &UiMessage) -> (MessageRecord, Option<String
             meta,
             created_at: message.created_at.clone(),
             announce_order: message.announce_order,
+            context_anchor: message.context_anchor,
         },
         text,
     )
@@ -966,6 +981,8 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             model_system: None,
             announce_order: record.announce_order,
             canonical_coord: None,
+            context_anchor: record.context_anchor,
+            canonical_position: None,
             child_payload_summary: None,
         }
     } else {
@@ -1018,6 +1035,8 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             model_system,
             announce_order: record.announce_order,
             canonical_coord: None,
+            context_anchor: record.context_anchor,
+            canonical_position: None,
             child_payload_summary: None,
         }
     }
@@ -1601,6 +1620,7 @@ fn clone_compaction_for_fork(
     // names the source enumeration, not the fork's. Drop it (anchor remap
     // is the fallback) rather than carry a stale value verbatim.
     compaction.through_coord = None;
+    compaction.through_position = None;
     compaction.id = Uuid::new_v4().to_string();
     if let Some(tail) = compaction.retained_tail.as_mut() {
         remap_value_strings(tail, tool_call_ids);
@@ -2121,13 +2141,16 @@ pub fn get_session_with_options(
                 // Coords are first-occurrence-in-served-set: for a duplicated id
                 // whose first occurrence lies outside this window the served
                 // coord may differ from the global stamp (accepted residual).
-                let mut coords: HashMap<String, i64> = HashMap::new();
+                let mut coords: HashMap<String, (CanonicalPosition, i64)> = HashMap::new();
                 for (offset, record) in read.messages.iter().enumerate() {
                     // layout announce is authoritative for the physical row; record carries same stamp
                     let physical = start + offset;
-                    coords
-                        .entry(record.id.clone())
-                        .or_insert_with(|| layout.effective_coord(physical));
+                    coords.entry(record.id.clone()).or_insert_with(|| {
+                        (
+                            layout.canonical_position(physical),
+                            layout.effective_coord(physical),
+                        )
+                    });
                 }
                 let mut records = dedupe_records(read.messages);
                 transcripts::snapshots::overlay(db.data_dir(), id, &mut records)?;
@@ -2161,7 +2184,7 @@ pub fn get_session_with_options(
                 // both project it identically, so neither can drift from the
                 // other's definition of a live record.
                 let preimage = TranscriptPreimage::read(db, id)?;
-                let coords = first_coord_map(&preimage.records);
+                let coords = first_position_map(&preimage.records);
                 let records = preimage.live_records(db, id)?;
                 let compactions =
                     project_compactions(&records, &preimage.records, &preimage.compactions)?;
@@ -2191,7 +2214,7 @@ pub fn get_session_with_options(
             .collect(),
         None => records.into_iter().map(record_to_ui).collect(),
     };
-    fill_canonical_coords(&mut messages, &coords);
+    fill_canonical_positions(&mut messages, &coords);
     let parent_call_id = options.message_around.as_deref().and_then(|target| {
         messages
             .iter()
@@ -2256,11 +2279,24 @@ fn effective_coords_of_records(raw_physical: &[MessageRecord]) -> Vec<i64> {
         .collect();
     transcripts::layout::effective_coords_of(&announce)
 }
-fn first_coord_map(raw_physical: &[MessageRecord]) -> HashMap<String, i64> {
+/// First-occurrence canonical positions for one physical enumeration:
+/// the single tuple key `(anchor, local)` per row id. An anchored row
+/// uses its raw `(contextAnchor, announceOrder)`; an unanchored row uses
+/// `(effectiveCoord, 0)`. Anchors are never floored against physical order.
+fn first_position_map(raw_physical: &[MessageRecord]) -> HashMap<String, (CanonicalPosition, i64)> {
     let coords = effective_coords_of_records(raw_physical);
     let mut map = HashMap::new();
     for (idx, r) in raw_physical.iter().enumerate() {
-        map.entry(r.id.clone()).or_insert(coords[idx]);
+        map.entry(r.id.clone()).or_insert_with(|| {
+            (
+                transcripts::canonical_position_of(
+                    r.announce_order.filter(|v| *v > 0),
+                    r.context_anchor.filter(|v| *v > 0),
+                    coords[idx],
+                ),
+                coords[idx],
+            )
+        });
     }
     map
 }
@@ -2278,7 +2314,7 @@ fn reproject_through_coord(coords: &HashMap<String, i64>, compaction: &mut Compa
     }
 }
 fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [CompactionRecord]) {
-    if !compactions.iter().any(|c| c.through_coord.is_some()) {
+    if compactions.is_empty() {
         return;
     }
     let coords = effective_coords_of_records(raw_physical);
@@ -2289,21 +2325,39 @@ fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [Comp
         };
         coords[idx] != raw_rule
     });
-    if !overlaps {
-        return;
-    }
-    let mut map: HashMap<String, i64> = HashMap::new();
+    let mut coord_map: HashMap<String, i64> = HashMap::new();
+    let mut position_map: HashMap<String, CanonicalPosition> = HashMap::new();
     for (idx, r) in raw_physical.iter().enumerate() {
-        map.entry(r.id.clone()).or_insert(coords[idx]);
+        coord_map.entry(r.id.clone()).or_insert(coords[idx]);
+        position_map.entry(r.id.clone()).or_insert_with(|| {
+            transcripts::canonical_position_of(
+                r.announce_order.filter(|v| *v > 0),
+                r.context_anchor.filter(|v| *v > 0),
+                coords[idx],
+            )
+        });
     }
     for compaction in compactions.iter_mut() {
-        reproject_through_coord(&map, compaction);
+        // throughPosition is authoritative by id: project whenever the
+        // anchor row is known, overwriting any filed value.
+        if let Some(position) = position_map.get(&compaction.through_message_id) {
+            compaction.through_position = Some(*position);
+        }
+        if overlaps {
+            reproject_through_coord(&coord_map, compaction);
+        }
     }
 }
-fn fill_canonical_coords(messages: &mut [UiMessage], map: &HashMap<String, i64>) {
+fn fill_canonical_positions(
+    messages: &mut [UiMessage],
+    map: &HashMap<String, (CanonicalPosition, i64)>,
+) {
     for m in messages.iter_mut() {
-        if let Some(c) = map.get(&m.id) {
-            m.canonical_coord = Some(*c);
+        if let Some((position, coord)) = map.get(&m.id) {
+            m.canonical_position = Some(*position);
+            // Legacy scalar compatibility: the original effective coord,
+            // never the tuple anchor (seed/old-client currency is separate).
+            m.canonical_coord = Some(*coord);
         }
     }
 }
@@ -2333,7 +2387,7 @@ fn records_to_messages(
 }
 
 struct ScopedReadParts {
-    coords: HashMap<String, i64>,
+    coords: HashMap<String, (CanonicalPosition, i64)>,
     records: Vec<MessageRecord>,
     context: Vec<MessageRecord>,
     runs: Vec<HistoryRun>,
@@ -2571,11 +2625,14 @@ fn scoped_read_parts(
     };
     // Coords are first-occurrence-in-served-set (see bounded builder note):
     // may differ from the global stamp for duplicated ids outside the page.
-    let mut coords: HashMap<String, i64> = HashMap::new();
+    let mut coords: HashMap<String, (CanonicalPosition, i64)> = HashMap::new();
     for (record, &physical) in read.messages.iter().zip(read_indices.iter()) {
-        coords
-            .entry(record.id.clone())
-            .or_insert_with(|| layout.effective_coord(physical));
+        coords.entry(record.id.clone()).or_insert_with(|| {
+            (
+                layout.canonical_position(physical),
+                layout.effective_coord(physical),
+            )
+        });
     }
     let records = if canonical {
         dedupe_and_order_canonical(&ranks, read.messages, &read_indices)
@@ -2610,6 +2667,14 @@ fn scoped_read_parts(
         .messages
     };
     transcripts::snapshots::overlay(db.data_dir(), id, &mut context)?;
+    for (record, &physical) in context.iter().zip(context_indices.iter()) {
+        coords.entry(record.id.clone()).or_insert_with(|| {
+            (
+                layout.canonical_position(physical),
+                layout.effective_coord(physical),
+            )
+        });
+    }
     let runs = context
         .iter()
         .zip(context_indices.iter())
@@ -2672,8 +2737,9 @@ pub fn get_session_scoped(
         return Ok(None);
     };
     let mut messages = records_to_messages(parts.records, &options);
-    fill_canonical_coords(&mut messages, &parts.coords);
-    let history_context = records_to_messages(parts.context, &options);
+    fill_canonical_positions(&mut messages, &parts.coords);
+    let mut history_context = records_to_messages(parts.context, &options);
+    fill_canonical_positions(&mut history_context, &parts.coords);
     let navigation_parent = match parts.navigation_call {
         Some(call_id) => {
             let record = transcripts::layout::with_layout_recovery(db.data_dir(), id, |layout| {
@@ -2962,7 +3028,7 @@ pub fn fork_session_through_with_window(
         .filter(|limit| *limit > 0 && *limit < total)
         .map(|limit| total - limit);
     let bounded = window.message_limit.is_some_and(|limit| limit > 0);
-    let fork_coords = first_coord_map(&records);
+    let fork_coords = first_position_map(&records);
     let mut messages: Vec<UiMessage> = records
         .iter()
         .skip(page_start.unwrap_or(0))
@@ -2972,7 +3038,7 @@ pub fn fork_session_through_with_window(
             None => record_to_ui(record),
         })
         .collect();
-    fill_canonical_coords(&mut messages, &fork_coords);
+    fill_canonical_positions(&mut messages, &fork_coords);
     let page_start = page_start.map(|start| start as i64);
     Ok(ForkSessionResult::Created(Box::new(SessionDetail {
         summary,
@@ -3853,7 +3919,7 @@ pub fn append_compaction(
     // under (plus the throughCoord stamp below).
     // Stamp authority: host computes through row effective coord from layout
     // (first physical occurrence, matching live dedupe slot) at append.
-    let stamp = |record: &CompactionRecord| -> Option<i64> {
+    let stamp = |record: &CompactionRecord| -> Option<(i64, CanonicalPosition)> {
         let layout = transcripts::layout::session_layout(db.data_dir(), session_id).ok()?;
         let pos = transcripts::find_first_message_position(
             db.data_dir(),
@@ -3863,7 +3929,7 @@ pub fn append_compaction(
         )
         .ok()
         .flatten()?;
-        Some(layout.effective_coord(pos))
+        Some((layout.effective_coord(pos), layout.canonical_position(pos)))
     };
     if compaction.source.is_some() {
         let preimage = TranscriptPreimage::read(db, session_id)?;
@@ -3880,7 +3946,9 @@ pub fn append_compaction(
     }
     let mut stamped = compaction.clone();
     // Never trust a caller-supplied coord; recompute (single i64, ties possible).
-    stamped.through_coord = stamp(compaction);
+    let (coord, position) = stamp(compaction).unzip();
+    stamped.through_coord = coord;
+    stamped.through_position = position;
     transcripts::append_compaction(db.data_dir(), session_id, &session_created, &stamped)
 }
 
@@ -3965,9 +4033,9 @@ pub fn compaction_source_snapshot(
         }),
         None => None,
     };
-    let coords = first_coord_map(&preimage.records);
+    let coords = first_position_map(&preimage.records);
     let mut snap_messages: Vec<UiMessage> = records.into_iter().map(record_to_ui).collect();
-    fill_canonical_coords(&mut snap_messages, &coords);
+    fill_canonical_positions(&mut snap_messages, &coords);
     Ok(Some(CompactionSourceSnapshot {
         messages: snap_messages,
         compactions,
@@ -3996,10 +4064,15 @@ fn restamp_for_rewrite(
         .iter()
         .map(|c| {
             let mut c = c.clone();
-            c.through_coord = records
-                .iter()
-                .position(|r| r.id == c.through_message_id)
-                .map(|idx| coords[idx]);
+            let at = records.iter().position(|r| r.id == c.through_message_id);
+            c.through_coord = at.map(|idx| coords[idx]);
+            c.through_position = at.map(|idx| {
+                transcripts::canonical_position_of(
+                    records[idx].announce_order.filter(|v| *v > 0),
+                    records[idx].context_anchor.filter(|v| *v > 0),
+                    coords[idx],
+                )
+            });
             c
         })
         .collect()
@@ -4077,10 +4150,11 @@ fn projected_window_compactions(
     session_id: &str,
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
-    if !compactions
-        .iter()
-        .any(|record| record.source.is_some() || record.through_coord.is_some())
-    {
+    if !compactions.iter().any(|record| {
+        record.source.is_some()
+            || record.through_coord.is_some()
+            || record.through_position.is_some()
+    }) {
         return Ok(compactions.to_vec());
     }
     let preimage = TranscriptPreimage::read(db, session_id)?;
@@ -4116,7 +4190,20 @@ fn bounded_window_compactions(
         && !layout.coords_overlap()
         && !transcripts::chain_carries_source(db.data_dir(), session_id, layout)?
     {
-        return Ok(carried.to_vec());
+        // Even on the layout-fast path, throughPosition is served by id
+        // from the layout's canonical positions (filed values never win).
+        let mut served = carried.to_vec();
+        for record in served.iter_mut() {
+            if let Some(pos) = transcripts::find_first_message_position(
+                db.data_dir(),
+                session_id,
+                layout,
+                &record.through_message_id,
+            )? {
+                record.through_position = Some(layout.canonical_position(pos));
+            }
+        }
+        return Ok(served);
     }
     let Some((first_row, last_row)) = page else {
         return Ok(Vec::new());
@@ -5879,8 +5966,8 @@ fn commit_revision_transcript(
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![records.len() as i64, now_ms(), session_id])?;
     tx.commit()?;
-    let coords = first_coord_map(&records);
-    fill_canonical_coords(combined, &coords);
+    let coords = first_position_map(&records);
+    fill_canonical_positions(combined, &coords);
     Ok(())
 }
 
@@ -6050,8 +6137,8 @@ pub fn activate_message_revision(
     tx.commit()?;
     // Serve canonicalCoord on the switch return exactly like main builders:
     // same first-occurrence enumeration over the records just written.
-    let coords = first_coord_map(&records);
-    fill_canonical_coords(&mut combined, &coords);
+    let coords = first_position_map(&records);
+    fill_canonical_positions(&mut combined, &coords);
     Ok(combined)
 }
 
@@ -6734,7 +6821,9 @@ mod tests {
             model_system: None,
             session_message: None,
             announce_order: None,
+            context_anchor: None,
             canonical_coord: None,
+            canonical_position: None,
             child_payload_summary: None,
         }
     }
@@ -6839,6 +6928,7 @@ mod tests {
             first_kept_message_id: Some(first.into()),
             through_message_id: through.into(),
             through_coord: None,
+            through_position: None,
             tokens_before: 120_000,
             usage: None,
             retained_tail: Some(json!([{
@@ -7094,6 +7184,7 @@ mod tests {
                 meta: None,
                 created_at: "2026-07-28T00:00:00Z".into(),
                 announce_order: None,
+                context_anchor: None,
             };
             transcripts::append_message(db.data_dir(), &session.id, &created, &record).unwrap();
         }
@@ -8826,7 +8917,9 @@ mod tests {
             model_system: None,
             session_message: None,
             announce_order: None,
+            context_anchor: None,
             canonical_coord: None,
+            canonical_position: None,
             child_payload_summary: None,
         };
         append_message(&db, &session.id, &tool, None).unwrap();
@@ -9682,7 +9775,9 @@ mod tests {
             model_system: None,
             session_message: None,
             announce_order: None,
+            context_anchor: None,
             canonical_coord: None,
+            canonical_position: None,
             child_payload_summary: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
@@ -9959,7 +10054,9 @@ mod tests {
             })),
             session_message: None,
             announce_order: None,
+            context_anchor: None,
             canonical_coord: None,
+            canonical_position: None,
             child_payload_summary: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
@@ -12624,6 +12721,7 @@ mod tests {
             meta: None,
             created_at: "2026-10-18T00:00:00.000Z".into(),
             announce_order: None,
+            context_anchor: None,
         };
 
         let message = record_to_ui_for_display(record, 64 * 1024);

@@ -122,6 +122,9 @@ export class RuntimeService implements RuntimePort {
   /** One allocator per process, shared by the user row here and every row
    * TurnPersistence stamps for this process's turns. */
   private readonly allocator: AnnouncementAllocator = createAnnouncementAllocator();
+  // (Historical identities hydrate on demand in the turn pipeline; no
+  // once-per-process set here — an evicted-but-not-rehydrated split from the
+  // allocator's row cache must stay impossible.)
   private readonly events: TurnEventPipeline;
   private readonly detachers: Array<() => void> = [];
   private readonly now: () => number;
@@ -136,6 +139,7 @@ export class RuntimeService implements RuntimePort {
         isStaleTerminalEvent: (envelope) => this.isStaleTerminalEvent(envelope),
         finishTurn: (sessionId, status, errorCode, finishOptions) =>
           this.finishTurn(sessionId, status, errorCode, finishOptions),
+        stopTurnExecution: (sessionId, turnId) => this.stopTurnExecution(sessionId, turnId),
       },
       emit: (envelope) => this.emit(envelope),
       log: options.log,
@@ -311,6 +315,12 @@ export class RuntimeService implements RuntimePort {
    * coordinate so host-core's append-time max+1 fallback orders them
    * durably, instead of this process minting small reused numbers that
    * write-once would preserve.
+   *
+   * Historical input identities are NOT bulk-hydrated here: a whole-history
+   * page walk on turn start would re-read the transcript this process just
+   * resolved. Instead the turn pipeline hydrates a single consumed input
+   * by id on demand (`ensureAnnouncementInputHydrated`) when an envelope
+   * names an identity this process has not registered.
    */
   private async seedAnnouncementAllocator(sessionId: string): Promise<void> {
     const host = this.options.getHost();
@@ -457,6 +467,28 @@ export class RuntimeService implements RuntimePort {
     // current reply/tool batch completes and finishes it as a completed turn.
     const result = await sidecar.call<{ requested?: boolean }>("agent.stop", { sessionId });
     return { requested: result?.requested ?? false };
+  }
+
+  /**
+   * Fire-and-forget stop of one turn's sidecar execution by identity, used
+   * by the event pipeline's protocol-failure boundary after it has already
+   * claimed the turn's error finalization. Identity-checked against the
+   * active turn here (and again in the sidecar), so it can never stop a
+   * newer turn; the stopped run's terminal frames join the claimed
+   * finalization instead of re-settling. Never awaited by the caller: the
+   * terminal frames arrive on the pipeline chain that is calling this.
+   */
+  stopTurnExecution(sessionId: string, turnId: string): void {
+    if (this.activeTurns.get(sessionId) !== turnId) return;
+    const sidecar = this.options.getSidecar();
+    if (!sidecar) return;
+    void sidecar.call("agent.abort", { sessionId, turnId }).catch((error: unknown) => {
+      this.options.log("warn", "protocol-fault turn was not stopped in the agent sidecar", {
+        sessionId,
+        turnId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   async abort(sessionId: string, turnId?: string): Promise<void> {

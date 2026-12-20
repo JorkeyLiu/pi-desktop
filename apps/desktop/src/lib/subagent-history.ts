@@ -392,7 +392,8 @@ function batchReplaceRows(
     }
     accepted.push(row);
     const patched = preserveLiveReplacement(row, current);
-    if (patched.announceOrder !== current.announceOrder) announcePreserved = false;
+    if (patched.announceOrder !== current.announceOrder || patched.contextAnchor !== current.contextAnchor)
+      announcePreserved = false;
     if (patched === current) continue;
     next ??= existing.slice();
     next[index] = patched;

@@ -177,3 +177,19 @@ test("a forked session is seeded from the fork's copied history before it answer
     `resume in the fork stamps above the copied max, got ${resumed.announceOrder}`,
   );
 });
+
+test("sessionOpen performs no transcript fetch beyond the read that serves it", async () => {
+  const { handlers, calls } = harness();
+  const open = handlers.get(IPC.invoke.sessionOpen);
+  assert.equal(typeof open, "function");
+  await open("s1");
+  assert.deepEqual(
+    calls.map((entry) => entry.method),
+    ["session.get", "session.announceSeed"],
+    "open seeds from the durable max without any hydration fetch",
+  );
+  const reads = calls.filter((entry) => entry.method === "session.get");
+  assert.equal(reads.length, 1, "exactly one transcript read serves the open");
+  assert.equal(reads[0].input.messageAround, undefined, "no by-id hydration lookup on the open path");
+  assert.equal(reads[0].input.messageBefore, undefined, "no whole-history paging on the open path");
+});

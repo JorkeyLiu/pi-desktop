@@ -432,6 +432,21 @@ export type AgentEventEnvelope = {
    * process. Every frame derived from the same logical row reuses it.
    */
   announceOrder?: number;
+  /**
+   * Identity of the user input frozen for the generation this envelope
+   * belongs to, in the allocator's identity format: `message:<id>` for a
+   * user row, `tool:<parentToolCallId>` for a child's first generation.
+   * Resolved by the allocator to that input's own raw stamp (its anchor).
+   * Absent on legacy producers and on input-echo envelopes.
+   */
+  contextInputId?: string;
+  /**
+   * The consumed input's own raw stamp, resolved by the announcement
+   * allocator from `contextInputId` (its `contextAnchor` on derived rows).
+   * Filled by the allocator at attach; a producer never sets it directly.
+   * Absent on user-input echoes and on legacy envelopes.
+   */
+  contextAnchor?: number;
 };
 
 /**

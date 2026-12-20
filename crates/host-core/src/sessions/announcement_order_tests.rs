@@ -588,6 +588,7 @@ fn legacy_prefix_precedes_overlapping_stamped_suffix_everywhere() {
         first_kept_message_id: None,
         through_message_id: "legacy-6".into(),
         through_coord: None,
+        through_position: None,
         tokens_before: 1,
         usage: None,
         retained_tail: None,
@@ -722,6 +723,7 @@ fn filed_stamped_through_coord_reprojects_on_read_when_overlapping() {
             first_kept_message_id: None,
             through_message_id: through.into(),
             through_coord: coord,
+            through_position: None,
             tokens_before: 1,
             usage: None,
             retained_tail: None,
@@ -834,4 +836,317 @@ fn filed_stamped_through_coord_reprojects_on_read_when_overlapping() {
         .unwrap()
         .unwrap();
     assert_eq!(served(&full, "cp-pure"), Some(2));
+}
+
+fn anchored(id: &str, role: &str, order: i64, anchor: i64) -> UiMessage {
+    message(id, role, Some(order), json!({ "contextAnchor": anchor }))
+}
+fn pos_of(detail: &SessionDetail, id: &str) -> Option<crate::transcripts::CanonicalPosition> {
+    detail
+        .messages
+        .iter()
+        .find(|m| m.id == id)
+        .and_then(|m| m.canonical_position)
+}
+fn coord_of(detail: &SessionDetail, id: &str) -> Option<i64> {
+    detail
+        .messages
+        .iter()
+        .find(|m| m.id == id)
+        .and_then(|m| m.canonical_coord)
+}
+
+#[test]
+fn anchored_tuple_orders_out_of_physical_order_and_serves_position() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    // Physical: root(1), gen-late(9,a1), steer(3), gen-early(5,a1).
+    // Tuple order: root(1,0), gen-early(1,5), gen-late(1,9), steer(3,0).
+    write(
+        &db,
+        &session,
+        &[
+            user("root", 1),
+            anchored("gen-late", "assistant", 9, 1),
+            user("steer", 3),
+            anchored("gen-early", "assistant", 5, 1),
+        ],
+    );
+    let detail = read(&db, &session.id, 10, None, true);
+    assert_eq!(ids(&detail), vec!["root", "gen-early", "gen-late", "steer"]);
+    assert_eq!(
+        pos_of(&detail, "gen-late"),
+        Some(crate::transcripts::CanonicalPosition {
+            anchor: 1,
+            local: 9
+        })
+    );
+    assert_eq!(
+        pos_of(&detail, "root"),
+        Some(crate::transcripts::CanonicalPosition {
+            anchor: 1,
+            local: 0
+        })
+    );
+    // Legacy scalar stays the effective coord (announce-derived), never the anchor.
+    assert_eq!(coord_of(&detail, "gen-late"), Some(9));
+    assert_eq!(coord_of(&detail, "steer"), Some(3));
+    // Reload after layout invalidation keeps tuple order and positions.
+    transcripts::layout::invalidate(db.data_dir(), &session.id);
+    let again = read(&db, &session.id, 10, None, true);
+    assert_eq!(ids(&again), vec!["root", "gen-early", "gen-late", "steer"]);
+}
+
+#[test]
+fn same_raw_stamp_tie_breaks_by_physical() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    write(
+        &db,
+        &session,
+        &[
+            user("root", 1),
+            anchored("first", "assistant", 2, 1),
+            anchored("second", "assistant", 2, 1),
+        ],
+    );
+    let detail = read(&db, &session.id, 10, None, true);
+    assert_eq!(ids(&detail), vec!["root", "first", "second"]);
+}
+
+#[test]
+fn legacy_frontier_new_anchored_output_sorts_after_legacy_row() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    // Legacy U10/a11/tool12 (no stamps except physical), then continuation
+    // output anchored at 12 with announce 13, then user 14. The anchored row
+    // is (12,13): after legacy-12 (12,0), before user-14 (14,0).
+    let mut rows: Vec<UiMessage> = (1..=12)
+        .map(|n| {
+            let mut r = user(&format!("legacy-{n}"), 1);
+            r.announce_order = None;
+            r
+        })
+        .collect();
+    rows.push(anchored("new-out", "assistant", 13, 12));
+    rows.push(user("later", 14));
+    write(&db, &session, &rows);
+    let detail = read(&db, &session.id, 20, None, true);
+    let order = ids(&detail);
+    let at = |id: &str| order.iter().position(|x| *x == id).unwrap();
+    assert!(at("legacy-12") < at("new-out"), "{order:?}");
+    assert!(at("new-out") < at("later"), "{order:?}");
+    assert_eq!(
+        pos_of(&detail, "new-out"),
+        Some(crate::transcripts::CanonicalPosition {
+            anchor: 12,
+            local: 13
+        })
+    );
+    assert_eq!(
+        pos_of(&detail, "legacy-12"),
+        Some(crate::transcripts::CanonicalPosition {
+            anchor: 12,
+            local: 0
+        })
+    );
+}
+
+#[test]
+fn main_span_and_delegation_page_carry_anchored_children_in_tuple_order() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    // task stamp 2; children anchored at 2 with announces 4 then 3 physically.
+    write(
+        &db,
+        &session,
+        &[
+            user("root", 1),
+            task("task", 2, "call-1", "completed", None),
+            message(
+                "child-a",
+                "assistant",
+                Some(4),
+                json!({ "parentToolCallId": "call-1", "contextAnchor": 2 }),
+            ),
+            message(
+                "child-b",
+                "assistant",
+                Some(3),
+                json!({ "parentToolCallId": "call-1", "contextAnchor": 2 }),
+            ),
+            user("tail", 5),
+        ],
+    );
+    let main = read(&db, &session.id, 2, None, true);
+    assert_eq!(ids(&main), vec!["task", "child-b", "child-a", "tail"]);
+    assert_eq!(
+        pos_of(&main, "child-b"),
+        Some(crate::transcripts::CanonicalPosition {
+            anchor: 2,
+            local: 3
+        })
+    );
+    let delegation = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(10),
+            announce_order: true,
+            ..Default::default()
+        },
+        HistoryScope::Delegation {
+            id: "delegation-call-1".into(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ids(&delegation), vec!["child-b", "child-a"]);
+}
+
+#[test]
+fn context_anchor_is_write_once_per_half() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    append_message(&db, &session.id, &anchored("b", "assistant", 3, 1), None).unwrap();
+    let path = transcript_path(db.data_dir(), &session.id).unwrap();
+    let last = || {
+        serde_json::from_str::<Value>(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    // Stale replay with different positive announce+anchor: both stored win.
+    let stale = ui_to_record(&anchored("b", "assistant", 99, 7)).0;
+    assert!(transcripts::update_message(db.data_dir(), &session.id, &stale).unwrap());
+    assert_eq!(last()["announceOrder"], 3);
+    assert_eq!(last()["contextAnchor"], 1);
+    // Replay missing anchor but with own announce: anchor inherited, announce stored wins.
+    let mut missing = ui_to_record(&user("b", 42)).0;
+    missing.context_anchor = None;
+    transcripts::update_message(db.data_dir(), &session.id, &missing).unwrap();
+    assert_eq!(last()["announceOrder"], 3);
+    assert_eq!(last()["contextAnchor"], 1);
+}
+
+#[test]
+fn compaction_through_position_projects_by_id_and_coord_stays_effective() {
+    use crate::transcripts::CompactionRecord;
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    write(
+        &db,
+        &session,
+        &[
+            user("root", 1),
+            anchored("gen", "assistant", 9, 1),
+            user("tail", 10),
+        ],
+    );
+    let record = CompactionRecord {
+        id: "cp1".into(),
+        summary: "s".into(),
+        first_kept_message_id: None,
+        through_message_id: "gen".into(),
+        through_coord: Some(999),
+        through_position: Some(crate::transcripts::CanonicalPosition {
+            anchor: 77,
+            local: 77,
+        }),
+        tokens_before: 1,
+        usage: None,
+        retained_tail: None,
+        source: None,
+        details: None,
+        provider_id: None,
+        model_id: None,
+        created_at: "2026-10-11T00:00:00.000Z".into(),
+    };
+    let stamped = super::append_compaction(&db, &session.id, &record).unwrap();
+    assert_eq!(stamped.through_coord, Some(9));
+    assert_eq!(
+        stamped.through_position,
+        Some(crate::transcripts::CanonicalPosition {
+            anchor: 1,
+            local: 9
+        })
+    );
+    // Filed bogus through_position is overwritten on read by id projection.
+    let mut bogus = record.clone();
+    bogus.id = "cp-bogus".into();
+    transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &bogus)
+        .unwrap();
+    let detail = get_session_with_options(&db, &session.id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    let served = detail
+        .compactions
+        .iter()
+        .find(|c| c.id == "cp-bogus")
+        .unwrap();
+    assert_eq!(
+        served.through_position,
+        Some(crate::transcripts::CanonicalPosition {
+            anchor: 1,
+            local: 9
+        })
+    );
+    // Unknown anchor: no fabricated position.
+    let mut ghost = record.clone();
+    ghost.id = "cp-ghost".into();
+    ghost.through_message_id = "ghost".into();
+    ghost.through_position = None;
+    transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &ghost)
+        .unwrap();
+    let detail = get_session_with_options(&db, &session.id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    let served = detail
+        .compactions
+        .iter()
+        .find(|c| c.id == "cp-ghost")
+        .unwrap();
+    assert!(served.through_position.is_none());
+}
+
+#[test]
+fn fork_preserves_anchor_and_reprojects_position_on_child_read() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    write(
+        &db,
+        &session,
+        &[
+            user("root", 1),
+            anchored("gen", "assistant", 9, 1),
+            user("tail", 10),
+        ],
+    );
+    let super_result = super::fork_session_through(&db, &session.id, None, None).unwrap();
+    let child_id = match &super_result {
+        super::ForkSessionResult::Created(detail) => detail.summary.id.clone(),
+        _ => panic!("expected created fork"),
+    };
+    let _ = super_result;
+    let detail = get_session_with_options(&db, &child_id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(ids(&detail).len(), 3);
+    let gen = detail
+        .messages
+        .iter()
+        .find(|m| m.context_anchor == Some(1))
+        .expect("anchored row survives fork");
+    assert_eq!(
+        gen.canonical_position,
+        Some(crate::transcripts::CanonicalPosition {
+            anchor: 1,
+            local: 9
+        })
+    );
+    assert_eq!(gen.canonical_coord, Some(9));
 }

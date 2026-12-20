@@ -14,8 +14,25 @@
  * same data dir, or two pi-host processes) are an unsupported deployment:
  * there is no cross-process lock, and coordinate collisions there are the
  * deployment's responsibility, not the allocator's.
+ *
+ * Context-causal ordering: the raw stamp (`announceOrder`) is one dense,
+ * session-global, first-frame-monotonic counter minted by the allocator
+ * below — every row identity gets exactly one stamp, reused by all its later
+ * frames. A generated row additionally carries `contextAnchor`: the raw
+ * stamp of the user input its generation had consumed when the request was
+ * frozen (resolved by the allocator from the runtime-supplied
+ * `contextInputId`; see `attach`). User input rows carry no `contextAnchor`
+ * — their own stamp is their anchor. The display position of a row is the
+ * tuple `(contextAnchor ?? announceOrder, contextAnchor ? announceOrder : 0)`
+ * compared lexicographically, so a generation's rows sort immediately after
+ * the input they answered, regardless of how many rows other parties mint in
+ * between. Party (`parentToolCallId`) scopes only runtime attribution; it
+ * never branches the comparator. Legacy rows (no causal fields) sort by
+ * their host-served effective coordinate as `(effective, 0)`; their
+ * historical attribution is never guessed.
  */
 
+import type { CanonicalPosition } from "./types/messages.js";
 import type { AgentEventEnvelope, UiMessage } from "./types.js";
 
 function positiveOrder(value: unknown): value is number {
@@ -35,48 +52,103 @@ export function announceOrderFromEnvelope(
 /** Stamp the coordinate carried by one event onto a row derived from it. */
 export function tagMessageAnnounceOrder(
   message: UiMessage,
-  envelope: Pick<AgentEventEnvelope, "announceOrder">,
+  envelope: Pick<AgentEventEnvelope, "announceOrder" | "contextAnchor">,
 ): UiMessage {
   const order = announceOrderFromEnvelope(envelope);
-  if (order === undefined || positiveOrder(message.announceOrder)) {
+  // User input rows are their own anchor: never tag an anchor onto one.
+  const anchor =
+    message.role !== "user" && positiveOrder(envelope.contextAnchor)
+      ? envelope.contextAnchor
+      : undefined;
+  const nextOrder =
+    order !== undefined && !positiveOrder(message.announceOrder) ? order : message.announceOrder;
+  const nextAnchor =
+    anchor !== undefined && !positiveOrder(message.contextAnchor)
+      ? anchor
+      : message.contextAnchor;
+  if (nextOrder === message.announceOrder && nextAnchor === message.contextAnchor) {
     return message;
   }
-  return { ...message, announceOrder: order };
+  return { ...message, announceOrder: nextOrder, contextAnchor: nextAnchor };
 }
 
 /**
- * Keep an existing coordinate when a later event carries no coordinate — or a
- * conflicting one. The stored stamp is write-once, so a replay that arrives
- * with a different positive value must not overwrite the row's position.
+ * Keep an existing coordinate pair when a later event carries no coordinate —
+ * or a conflicting one. The stored stamps are write-once, so a replay that
+ * arrives with a different positive value must not overwrite the row's
+ * position. Each half of the pair is preserved independently.
  */
 export function preserveAnnounceOrder(
   next: UiMessage,
-  previous: Pick<UiMessage, "announceOrder"> | undefined,
+  previous: Pick<UiMessage, "announceOrder" | "contextAnchor"> | undefined,
 ): UiMessage {
-  if (!positiveOrder(previous?.announceOrder) || next.announceOrder === previous.announceOrder) {
-    return next;
+  let result = next;
+  if (
+    positiveOrder(previous?.announceOrder) &&
+    result.announceOrder !== previous.announceOrder
+  ) {
+    result = { ...result, announceOrder: previous.announceOrder };
   }
-  return { ...next, announceOrder: previous.announceOrder };
+  if (
+    positiveOrder(previous?.contextAnchor) &&
+    result.contextAnchor !== previous.contextAnchor
+  ) {
+    result = { ...result, contextAnchor: previous.contextAnchor };
+  }
+  return result;
+}
+
+/**
+ * The structured position of one row: `(contextAnchor ?? announceOrder,
+ * contextAnchor ? announceOrder : 0)`, gated on positive stamps. A
+ * host-served `canonicalPosition` (present on every row of a canonical host
+ * read) wins verbatim; otherwise the tuple derives from the row's own
+ * `contextAnchor`/`announceOrder`. Rows with only the legacy scalar
+ * `canonicalCoord` (older host reads) map to `(canonicalCoord, 0)`. Returns
+ * undefined for coordinateless rows.
+ */
+export function positionOf(
+  message: Pick<
+    UiMessage,
+    "announceOrder" | "canonicalCoord" | "canonicalPosition" | "contextAnchor"
+  >,
+): CanonicalPosition | undefined {
+  const served = message.canonicalPosition;
+  if (
+    served &&
+    positiveOrder(served.anchor) &&
+    typeof served.local === "number" &&
+    Number.isSafeInteger(served.local) &&
+    served.local >= 0
+  ) {
+    return { anchor: served.anchor, local: served.local };
+  }
+  if (positiveOrder(message.contextAnchor) && positiveOrder(message.announceOrder)) {
+    return { anchor: message.contextAnchor, local: message.announceOrder };
+  }
+  if (positiveOrder(message.canonicalCoord)) {
+    return { anchor: message.canonicalCoord, local: 0 };
+  }
+  if (positiveOrder(message.announceOrder)) {
+    return { anchor: message.announceOrder, local: 0 };
+  }
+  return undefined;
 }
 
 /**
  * The one announcement-coordinate ordering for every renderer consumer.
  *
- * The host serves each row's effective canonical coordinate
- * (`canonicalCoord`: stored announceOrder remapped into effective currency
- * on a mixed legacy/stamped line, else first-occurrence physical index+1).
- * When a row carries `canonicalCoord` it is the ordering key — raw
- * `announceOrder` values from different runs of a mixed line are not
- * comparable, and sorting by them would undo the host's order. Rows
- * without `canonicalCoord` (live rows, builders with no physical index)
- * fall back to `announceOrder`, then to the window-local index, exactly
- * as before.
+ * The host serves each row's structured position (`canonicalPosition`:
+ * `(contextAnchor ?? announceOrder, contextAnchor ? announceOrder : 0)` for
+ * stamped rows, `(effectiveCoord, 0)` for legacy rows), so live rows,
+ * host-read rows, and reloads all compare on the same tuple. Rows without a
+ * served position derive it from the stamps they carry.
  *
  * Two documented deviations keep a mixed window from being misread as a
  * complete coordinate:
  *
  * - {@link sortMessagesByAnnouncementOrder} sorts only when every row
- *   carries a coordinate in the key above; a window with any
+ *   carries a position in the key above; a window with any
  *   coordinateless row keeps its incoming array order verbatim (the
  *   host's order for native/remote/legacy rows).
  * - {@link insertMessageByAnnouncementOrder} never moves a stamped row
@@ -88,28 +160,29 @@ export function preserveAnnounceOrder(
  * order exactly (ties keep array order), which is the case every live and
  * reloaded desktop row now takes.
  */
-/**
- * The ordering key of one row: its host-served effective coordinate when
- * present, else its stored announceOrder, else undefined (coordinateless).
- * A present canonicalCoord is already in effective currency, so it is used
- * verbatim even when the raw stamp disagrees.
- */
-function orderKeyOf(
-  message: Pick<UiMessage, "announceOrder" | "canonicalCoord">,
-): number | undefined {
-  if (positiveOrder(message.canonicalCoord)) return message.canonicalCoord;
-  return positiveOrder(message.announceOrder) ? message.announceOrder : undefined;
-}
-
 export function compareMessagesByAnnouncementOrder(
-  left: Pick<UiMessage, "announceOrder" | "canonicalCoord">,
-  right: Pick<UiMessage, "announceOrder" | "canonicalCoord">,
+  left: Pick<
+    UiMessage,
+    "announceOrder" | "canonicalCoord" | "canonicalPosition" | "contextAnchor"
+  >,
+  right: Pick<
+    UiMessage,
+    "announceOrder" | "canonicalCoord" | "canonicalPosition" | "contextAnchor"
+  >,
   leftIndex: number,
   rightIndex: number,
 ): number {
-  const leftOrder = orderKeyOf(left) ?? leftIndex + 1;
-  const rightOrder = orderKeyOf(right) ?? rightIndex + 1;
-  return leftOrder - rightOrder || leftIndex - rightIndex;
+  const leftPosition = positionOf(left) ?? { anchor: leftIndex + 1, local: 0 };
+  const rightPosition = positionOf(right) ?? { anchor: rightIndex + 1, local: 0 };
+  return (
+    leftPosition.anchor - rightPosition.anchor ||
+    leftPosition.local - rightPosition.local ||
+    leftIndex - rightIndex
+  );
+}
+
+function comparePositions(left: CanonicalPosition, right: CanonicalPosition): number {
+  return left.anchor - right.anchor || left.local - right.local;
 }
 
 /** Order a window by the shared coordinate; a mixed window is kept verbatim. */
@@ -117,7 +190,7 @@ export function sortMessagesByAnnouncementOrder<T extends UiMessage>(
   messages: readonly T[],
 ): T[] {
   if (messages.length < 2) return [...messages];
-  if (messages.some((message) => orderKeyOf(message) === undefined)) {
+  if (messages.some((message) => positionOf(message) === undefined)) {
     return [...messages];
   }
   return messages
@@ -129,12 +202,13 @@ export function sortMessagesByAnnouncementOrder<T extends UiMessage>(
 
 /**
  * Insert one row by its coordinate into an already ordered array. Scanning
- * stops at the first tail row that is coordinateless or carries a coordinate
+ * stops at the first tail row that is coordinateless or carries a position
  * no larger than the insert's, so arrival order survives everywhere the
  * coordinate does not speak.
  *
- * Keys are effective coordinates (`canonicalCoord` when the host served
- * one, else the stored stamp), so a live seeded row lands past a remapped
+ * Positions are structured tuples (`canonicalPosition` when the host served
+ * one, else derived from `contextAnchor`/`announceOrder`, else the legacy
+ * scalar `canonicalCoord`), so a live seeded row lands past a remapped
  * suffix and a withheld row takes its effective slot. The reused-seed
  * guard below still compares raw stamps, which is where a reuse shows.
  *
@@ -153,9 +227,9 @@ export function insertMessageByAnnouncementOrder<T extends UiMessage>(
   messages: readonly T[],
   message: T,
 ): T[] {
-  const order = orderKeyOf(message);
+  const position = positionOf(message);
   const rawOrder = positiveOrder(message.announceOrder) ? message.announceOrder : undefined;
-  if (order === undefined) return [...messages, message];
+  if (position === undefined) return [...messages, message];
   const tail = messages.at(-1);
   if (
     tail &&
@@ -168,8 +242,8 @@ export function insertMessageByAnnouncementOrder<T extends UiMessage>(
   }
   let at = messages.length;
   while (at > 0) {
-    const previous = orderKeyOf(messages[at - 1]);
-    if (previous === undefined || previous <= order) break;
+    const previous = positionOf(messages[at - 1]);
+    if (previous === undefined || comparePositions(previous, position) <= 0) break;
     at -= 1;
   }
   if (at === messages.length) return [...messages, message];
@@ -182,89 +256,50 @@ export function insertMessageByAnnouncementOrder<T extends UiMessage>(
  * Per-session stable allocator for first-announcement coordinates.
  *
  * The owning runtime process (Electron main, or the headless host-runtime)
- * stamps a live session's rows: the first frame that announces a row receives
- * the next coordinate, and every later frame derived from that same row
- * reuses it. Coordinates are seeded from the host transcript when a session
- * is created or opened so a restart does not reuse a number. The identity
- * map itself is process-local: it is not restored across a process restart.
- * An in-flight replay that carries a durable coordinate binds that
- * coordinate to the row identity, replacing any provisional number this
+ * stamps a live session's rows: the first frame that announces a row
+ * receives the next coordinate from one dense global counter, and every
+ * later frame derived from that same row reuses it. Coordinates are seeded
+ * from the host transcript when a session is created or opened so a restart
+ * does not reuse a number. The identity map itself is process-local: it is
+ * not restored across a process restart. An in-flight replay that carries a
+ * durable coordinate binds that coordinate (and any causal anchor it
+ * carries) to the row identity, replacing any provisional number this
  * process assigned before the replay arrived. A replay without a coordinate
  * cannot recover an old identity and is allocated a fresh coordinate after
  * the seed.
  *
+ * Causal anchoring: a generation envelope carries `contextInputId` — the
+ * identity (`message:<userMessageId>` for ordinary/steering input,
+ * `tool:<parentToolCallId>` for a child's first generation, pointing at the
+ * parent Task row's own stamp) of the input frozen for that generation. The
+ * allocator resolves it against its identity map to that input's raw stamp
+ * and binds the resolution as the row's `contextAnchor`. Resolution is
+ * exact-once and write-once: repeated frames of one identity reuse the
+ * stored stamp and anchor; an identity first stamped without an anchor
+ * backfills it once when a later frame resolves one. An unresolvable
+ * `contextInputId` throws — the new protocol has no fallback attribution,
+ * and fabricating an anchor would silently misorder durable history.
+ *
  * This is the single implementation; processes instantiate it (one allocator
  * per process, keyed internally by session id) rather than keeping their own.
  * See the single-writer invariant at the top of this module.
- *
- * Turn-atomic minting: coordinates order rows by turn/context sequence, not
- * by first-frame arrival. When a row identity first appears on an envelope
- * carrying a `turnId`, the allocator reserves one contiguous segment for
- * that (session, turnId) — `base = next`, `next += RANGE` — and mints the
- * turn's rows from inside it (`base`, `base + 1`, ...). A segment is one
- * context generation of a durable turn, not the whole durable turn: the
- * desktop runtime keeps one turnId for an entire prompt run, across the
- * several assistant generations that run inside it, and steering delivered
- * at a turn boundary starts a new generation under that same turnId. A
- * steering user row sent while that turn is generating is exempt from the
- * segment: it mints from the global counter, which the reservation has
- * already pushed past the turn's whole segment, so the steering row sorts
- * after every row of the generation that was running when it was sent
- * (including tool rows whose first frame arrives after the steering row
- * was sent). When the first assistant generation after that delivery
- * starts (a `message_start` for a previously unseen assistant identity)
- * while the turn's steering-pending flag is set, the segment rolls: the
- * old segment is retired and a fresh one is reserved at the global tail —
- * past every steering coordinate minted meanwhile — and the flag clears.
- * Rows already stamped keep their coordinates (write-once), and later
- * frames of pre-delivery rows still reuse them. Ordinary prompt rows
- * minted without a turnId stay on the global counter and land between the
- * previous turn's segment and the next one. Overflow (a generation
- * announcing more rows than the range) reserves a continuation segment at
- * the global tail; see `segmentFor` for the degraded ordering that accepts.
  */
 const MAX_TRACKED_ROWS_PER_SESSION = 4096;
 
-/**
- * Coordinates reserved per (session, turnId) on the turn's first frame.
- *
- * Sizing: one model turn announces its assistant message(s) plus one row
- * per tool call — normally a handful, dozens in extreme parallel fan-out —
- * so 1024 leaves more than an order of magnitude of headroom while keeping
- * overflow (and its degraded ordering) a tool-heavy-turn residual.
- *
- * The unused tail of most segments is harmless: coordinates are only ever
- * compared relatively (renderer sort/insert, host canonical rank), never
- * used as dense array positions, and `seed(max + 1)` still holds because
- * the seed raises `next` past every stored stamp, gaps included. Numeric
- * inflation is bounded at 1024 per turn; exhausting the safe-integer range
- * would take ~8.8e12 turns.
- */
-export const ANNOUNCEMENT_TURN_SEGMENT_RANGE = 1024;
-
-/**
- * Turn segments tracked per session. Segments are not deleted when a turn
- * ends, so eviction is not about concurrent turns: a segment is evicted
- * once at least this many segment reservations (new turns or overflow
- * continuations) have happened since its turn last announced a frame (a
- * new-row mint or a later frame of a known row refreshes it). An evicted
- * turn that later announces a new row reserves a fresh segment at the
- * global tail, so that row can sort past a steering coordinate minted in
- * between — the same degradation class as segment overflow.
- */
-const MAX_TRACKED_TURN_SEGMENTS_PER_SESSION = 64;
-
-type TurnSegment = {
-  /** Next coordinate to mint inside this segment. */
-  cursor: number;
-  /** Exclusive segment end (`base + ANNOUNCEMENT_TURN_SEGMENT_RANGE`). */
-  end: number;
-};
-
 type StoredCoordinate = {
   order: number;
+  /** Raw stamp of the consumed input this row's generation answered. */
+  anchor?: number;
   /** True when the value came from a durable replay, not a local allocation. */
   durable: boolean;
+  /**
+   * True when `order` is a host effective coordinate (`canonicalCoord`)
+   * restored by `hydrate` for a row that carries no raw announcement
+   * stamp. Such a binding proves the identity exists and where it sits
+   * effectively, but it is not the row's raw stamp: a replay or a fresh
+   * announcement of that identity must not reuse it as a raw order.
+   */
+  effectiveOnly?: boolean;
 };
 
 type SessionAllocator = {
@@ -272,34 +307,46 @@ type SessionAllocator = {
   /** True only after `seed` accepted a positive value for this session. */
   seeded: boolean;
   coordinates: Map<string, StoredCoordinate>;
-  /** Reserved turn segments by turnId, in first-frame (then use) order. */
-  turnSegments: Map<string, TurnSegment>;
   /**
-   * Turns whose segment must roll at the next generation start of the
-   * steered party, keyed `${turnId}\0${party}` where party is the envelope's
-   * `parentToolCallId` (or nested equivalent) — "" for the main session.
-   * Child rows are attributed to the spawning parent turn, so the segment
-   * key alone cannot tell a child's delivery from the parent's own next
-   * generation; the party scope keeps each party's roll for its own first
-   * post-delivery generation. Set when a steering row for that party is
-   * first stamped; cleared by the roll itself, by a raising seed retiring
-   * the turn's segment (see `seed`), and never by a no-op seed.
+   * Long-lived input anchors: identity → {source, resolved}. Two distinct
+   * facts: `source` is the input row's own raw stamp (its announcement
+   * order, reused when the row itself is re-announced after the short-lived
+   * row cache evicts it), `resolved` is the context anchor a generation
+   * that consumed this input binds (equal to `source` for live and
+   * structured inputs; the seed frontier for an explicitly registered
+   * legacy input — see `hydrate`). Unlike `coordinates` (the LRU row
+   * cache, capped at `MAX_TRACKED_ROWS_PER_SESSION`) this registry is
+   * never evicted, so a consumed input stays resolvable for the rest of
+   * the session's in-process life however many rows follow it. Bounded
+   * by the number of distinct consumed inputs, not generated rows.
+   * `provisional` marks a frontier registration made from a page with no
+   * era evidence either way (e.g. an open page holding only the input
+   * row): it resolves, but `hasInput` reports false so the stamp
+   * pipelines fetch the around-window once, where neighboring rows
+   * confirm legacy (→ frontier, provisional cleared) or structured
+   * (→ raw stamp) before the first generation binds.
    */
-  steeringPending: Set<string>;
+  anchors: Map<string, { source: number; resolved: number; provisional?: boolean }>;
   /**
-   * Assistant identities already observed at a generation start, so a
-   * repeated `message_start` for one generation cannot roll twice. The
-   * stamped-coordinate map is the primary record on the `attach` path; this
-   * bounded set is what the `noteAssistantGenerationStart` path (whose rows
-   * are stamped later, at append) dedupes against.
+   * Seed frontier (`announceSeed - 1`): the maximum effective coordinate
+   * the host reported when this process seeded the session. It is the
+   * resolved anchor only for inputs explicitly registered by `hydrate`
+   * from rows that actually exist in history (see `hydrate`); it never
+   * resolves an identity that was not registered.
    */
-  notedGenerationStarts: Set<string>;
+  seedFrontier: number;
 };
 
 export type AnnouncementAllocator = {
   /** Raise the next coordinate to at least `nextOrder`; never rewind. */
   seed(sessionId: string, nextOrder: number): void;
-  /** Return a copy of `envelope` carrying its stable coordinate. */
+  /**
+   * Return a copy of `envelope` carrying its stable coordinate. When the
+   * envelope carries a `contextInputId`, the copy also carries the resolved
+   * `contextAnchor` (except on user-input echoes, which never receive one).
+   * Throws when `contextInputId` names an identity this allocator has not
+   * stamped — see the module doc.
+   */
   attach<T extends AgentEventEnvelope>(envelope: T): T;
   /**
    * Stamp one already-built message row (the headless host-runtime's
@@ -308,50 +355,71 @@ export type AnnouncementAllocator = {
    * on its tool call id, any other row on its message id. A row that already
    * carries a positive coordinate is treated as a durable replay.
    *
-   * Gate: for a session that was never seeded successfully, a row without
-   * an existing positive coordinate is returned unstamped. Stamping one from
-   * an unseeded counter (starting at 1) would write a small reused number
-   * that host-core's write-once rule then preserves and its max+1 fallback
-   * no longer sees — a durable misorder. Leaving the coordinate absent lets
-   * host-core assign max+1 at append time, which is correctly ordered.
-   * `attach` has no such gate: Electron's envelope path keeps its existing
-   * semantics.
+   * `contextInputId`, when given, is resolved exactly as on the envelope
+   * path and binds the row's `contextAnchor` (never on a user row). An
+   * unresolvable id throws.
    *
-   * When `turnId` is given, a new row of that turn mints from the turn's
-   * reserved segment instead of the global counter — except a steering user
-   * row (`role: "user"`, `steering: true`), which always mints globally so
-   * it sorts after the generation it steered. Stamping a steering row also
-   * marks that (turn, party) steering-pending; the segment rolls at the
-   * party's next assistant generation start (observed via `attach` on the
-   * envelope path, or `noteAssistantGenerationStart` where rows are only
-   * stamped at append). Omitting `turnId` keeps the global mint, which is
-   * the ordinary prompt-row position.
+   * Gate: for a session that was never seeded successfully, a row without
+   * an existing positive coordinate is returned unstamped (unless it is
+   * already known to the identity map, or carries an unresolvable
+   * `contextInputId`, which throws). Stamping one from an unseeded counter
+   * (starting at 1) would write a small reused number that host-core's
+   * write-once rule then preserves and its max+1 fallback no longer sees —
+   * a durable misorder. Leaving the coordinate absent lets host-core assign
+   * max+1 at append time, which is correctly ordered. `attach` has no such
+   * gate: Electron's envelope path keeps its existing semantics.
    */
-  stampMessage(sessionId: string, message: UiMessage, turnId?: string): UiMessage;
-  /**
-   * Observe an assistant generation start (a `message_start` frame for a
-   * new assistant identity) without stamping a row. This is the same single
-   * trigger `attach` runs internally for such frames; it exists for the
-   * headless host-runtime, whose persistence exit stamps rows only at
-   * append (`stampMessage` at message_end) and therefore cannot see the
-   * start frame through the stamping path — its event pipeline sees every
-   * envelope and reports the start here instead. Semantics are identical
-   * to the `attach` trigger: pending + previously unseen identity rolls
-   * the turn's segment (retire + reserve at the global tail) and clears
-   * the flag; anything else is a no-op. `party` is the envelope's
-   * `parentToolCallId` (or nested equivalent), "" for the main session.
-   * `identity` is the row identity the caller observed (`message:<id>`);
-   * omit it only when the caller cannot name the generation, accepting
-   * that a repeated start frame for the same generation may roll again.
-   */
-  noteAssistantGenerationStart(
-    sessionId: string,
-    turnId: string,
-    identity?: string,
-    party?: string,
-  ): void;
+  stampMessage(sessionId: string, message: UiMessage, contextInputId?: string): UiMessage;
   /** Exposed for focused tests and diagnostics only. */
   peek(sessionId: string, identity: string): number | undefined;
+  /**
+   * Whether `seed` ever accepted a positive value for this session. The
+   * unseeded state is the sanctioned legacy entry (rows pass through
+   * unstamped and host-core's append fallback orders them); callers that
+   * catch a resolution failure use this to tell that entry apart from a
+   * protocol failure on a seeded session, which must surface, not degrade.
+   */
+  isSeeded(sessionId: string): boolean;
+  /**
+   * Whether `contextInputId` currently resolves (long-lived anchor
+   * registry or row cache). Callers use this to decide whether a
+   * host lookup by id is needed before stamping; a false result on a
+   * seeded session is a miss the lookup may cure, after which the
+   * stamp still throws if the identity remains unknown.
+   */
+  hasInput(sessionId: string, contextInputId: string): boolean;
+  /**
+   * Restore durable identity mappings for a session after a process
+   * restart, from rows previously served by the host. A bare `seed` only
+   * raises the mint counter; it does not rebuild these mappings, so the
+   * first generation after a restart that resumes an already-consumed
+   * input (e.g. an internal continuation with no new user row) would name
+   * a `contextInputId` this process never stamped. Eager hydration from
+   * rows already in hand is best-effort; any input it misses is fetched
+   * by id on demand (`ensureAnnouncementInputHydrated`) before the first
+   * stamp that needs it, so no whole-history walk is required up front.
+   *
+   * Registration is per input and explicit: only user/tool rows that
+   * actually exist in the hydrated rows register. An input with evidence
+   * of structured attribution (a `contextAnchor` on the row itself, or
+   * another row anchored at this input's raw stamp) resolves to its raw
+   * stamp. A legacy input with no such evidence — every legacy row's
+   * effective position is already fixed, so anchoring new output at its
+   * raw stamp would sort above its own historical replies — resolves to
+   * the seed frontier recorded by `seed`. A row with no raw stamp but a
+   * host effective coordinate still registers its identity as
+   * effective-only. Identity coordinates themselves always keep their
+   * raw stamp; the resolved anchor is a separate fact. An identity that
+   * was never registered stays unresolvable and throws — legacy history
+   * is not a blanket authorization for unknown ids.
+   */
+  hydrate(
+    sessionId: string,
+    rows: readonly Pick<
+      UiMessage,
+      "id" | "role" | "toolCallId" | "announceOrder" | "contextAnchor" | "canonicalCoord"
+    >[],
+  ): void;
 };
 
 function envelopeRowIdentity(envelope: AgentEventEnvelope): string | undefined {
@@ -375,19 +443,8 @@ function envelopeRowIdentity(envelope: AgentEventEnvelope): string | undefined {
   return undefined;
 }
 
-/** A steering user row: accepted input to a running turn, not part of it. */
-function isSteeringUserMessage(message: UiMessage | undefined): boolean {
-  return message?.role === "user" && message.steering === true;
-}
-
-/**
- * Whether an envelope announces a steering user row (synthetic steer frames
- * are message_start/end carrying the user message). Detection reads only the
- * message's role/steering fields — never tool names or text — and covers the
- * child side too: a delegate's steering row carries `steering: true` on its
- * message alongside the envelope's `parentToolCallId`.
- */
-function envelopeIsSteeringUser(envelope: AgentEventEnvelope): boolean {
+/** Whether an envelope announces a user input row (its own stamp is its anchor). */
+function envelopeIsUserEcho(envelope: AgentEventEnvelope): boolean {
   const event = envelope.event;
   if (
     event.type === "message_start" ||
@@ -395,32 +452,9 @@ function envelopeIsSteeringUser(envelope: AgentEventEnvelope): boolean {
     event.type === "message_end" ||
     event.type === "user_message_persisted"
   ) {
-    return isSteeringUserMessage(event.message);
+    return event.message?.role === "user";
   }
   return false;
-}
-
-/** Trimmed non-empty turn id, or undefined when the frame carries none. */
-function segmentTurnId(turnId: string | undefined): string | undefined {
-  const trimmed = typeof turnId === "string" ? turnId.trim() : "";
-  return trimmed ? trimmed : undefined;
-}
-
-/**
- * The party a frame belongs to for steering-pending scoping: the parent
- * tool call that owns a delegate's rows (its nested equivalent for deeper
- * delegates), or "" for the main session. Child rows carry the spawning
- * parent turn as their turnId, so this is what separates a child's
- * delivery from the parent's own next generation under one segment.
- */
-function partyKeyOf(parentToolCallId: unknown, nestedParentToolCallId: unknown): string {
-  const parent = typeof parentToolCallId === "string" ? parentToolCallId.trim() : "";
-  if (parent) return parent;
-  return typeof nestedParentToolCallId === "string" ? nestedParentToolCallId.trim() : "";
-}
-
-function pendingKey(turnId: string, party: string): string {
-  return `${turnId}\u0000${party}`;
 }
 
 /** The identity key `stampMessage` allocates under; mirrors `attach`. */
@@ -440,22 +474,16 @@ export function createAnnouncementAllocator(
         next: 1,
         seeded: false,
         coordinates: new Map(),
-        turnSegments: new Map(),
-        steeringPending: new Set(),
-        notedGenerationStarts: new Set(),
+        anchors: new Map(),
+        seedFrontier: 0,
       };
       sessions.set(sessionId, state);
     }
     return state;
   };
-  const remember = (
-    state: SessionAllocator,
-    identity: string,
-    order: number,
-    durable: boolean,
-  ) => {
+  const remember = (state: SessionAllocator, identity: string, coordinate: StoredCoordinate) => {
     state.coordinates.delete(identity);
-    state.coordinates.set(identity, { order, durable });
+    state.coordinates.set(identity, coordinate);
     while (state.coordinates.size > maxTrackedRows) {
       const oldest = state.coordinates.keys().next().value;
       if (oldest === undefined) break;
@@ -463,256 +491,429 @@ export function createAnnouncementAllocator(
     }
   };
   /**
-   * The live segment for one turn, reserving it at the global tail on the
-   * turn's first mint. Segments are allocated in first-frame order, so
-   * interleaved main/child turns get disjoint segments that never interfere.
-   *
-   * Overflow semantics: a turn announcing more rows than the range reserves
-   * a continuation segment at the then-current global tail. Coordinates in
-   * the continuation can therefore sort after a steering row minted from
-   * the global counter in between — the tail tool rows of an extremely
-   * tool-heavy turn may land in the next turn's region. That residual is
-   * accepted: it needs more than ANNOUNCEMENT_TURN_SEGMENT_RANGE rows in
-   * one turn before the steering row, and no smaller-range trade-off
-   * removes it without unbounded reservation.
-   *
-   * The map is bounded: an evicted turn that announces a new row later
-   * simply reserves a fresh segment at the tail (the same degradation).
-   * Eviction eligibility is counted in reservations since the turn last
-   * announced any frame — see MAX_TRACKED_TURN_SEGMENTS_PER_SESSION.
+   * Register (or upgrade a provisional registration of) an identity's own
+   * raw stamp as its anchor. A non-provisional legacy-frontier resolution
+   * is never overwritten: `source` tracks the raw stamp fact while
+   * `resolved` keeps the frontier fact.
    */
-  const segmentFor = (state: SessionAllocator, turnId: string): TurnSegment => {
-    const existing = state.turnSegments.get(turnId);
-    if (existing && existing.cursor < existing.end) {
-      // Refresh use order so eviction drops the longest-idle segment.
-      state.turnSegments.delete(turnId);
-      state.turnSegments.set(turnId, existing);
-      return existing;
+  const registerRawAnchor = (state: SessionAllocator, identity: string, raw: number) => {
+    const existing = state.anchors.get(identity);
+    if (!existing || existing.provisional) {
+      state.anchors.set(identity, { source: raw, resolved: raw });
+    } else if (existing.source !== raw) {
+      state.anchors.set(identity, { source: raw, resolved: existing.resolved });
     }
-    if (existing) state.turnSegments.delete(turnId);
-    const base = state.next;
-    state.next += ANNOUNCEMENT_TURN_SEGMENT_RANGE;
-    const segment: TurnSegment = { cursor: base, end: base + ANNOUNCEMENT_TURN_SEGMENT_RANGE };
-    state.turnSegments.set(turnId, segment);
-    while (state.turnSegments.size > MAX_TRACKED_TURN_SEGMENTS_PER_SESSION) {
-      const oldest = state.turnSegments.keys().next().value;
-      if (oldest === undefined) break;
-      state.turnSegments.delete(oldest);
-    }
-    return segment;
   };
   /**
-   * The single segment-roll trigger: an assistant generation start for a
-   * previously unseen identity, observed while its (turn, party) is
-   * steering-pending. Both entry surfaces funnel here — `attach` calls it
-   * for `message_start`/assistant envelopes before minting, and
-   * `noteAssistantGenerationStart` calls it for callers (the headless
-   * pipeline) that see the start frame but stamp rows only at append — so
-   * the precondition and the roll are defined exactly once.
-   *
-   * The roll retires the turn's live segment and eagerly reserves a fresh
-   * one at the global tail via `segmentFor`. Eager reservation matters on
-   * the append path: a steering row stamped during the new generation must
-   * mint globally past the whole fresh segment, and rows of the new
-   * generation stamped later (at append) must land inside it. On the
-   * `attach` path the same reservation precedes the mint in the same call.
-   * A generation start for an already-observed identity (a later frame or a
-   * replay of a pre-delivery row) never rolls: established rows keep their
-   * segment and coordinate.
-   * Residual (shared segment): a roll retires the whole turn segment, so another party's not-yet-stamped first frame under the same turnId lands in the fresh segment (narrow window when parties are steered in succession).
-   * Residual (retry): a failure retry reusing an old identity via `message_update` never rolls; the pending flag is consumed only at the next brand-new generation.
+   * Resolve a frozen-input identity to the anchor a consuming generation
+   * binds. The new protocol has exactly one attribution fact and this
+   * allocator is where it becomes a number, so an unknown identity is a
+   * protocol failure, not a missing optional: throw with the offending id
+   * and session. There is no frontier fallback for an identity that was
+   * never registered — legacy history grants resolution only to inputs
+   * `hydrate` explicitly registered from rows that exist, and only once
+   * the hydrated evidence decides the era (a provisional registration
+   * from an evidence-free page must be confirmed by an around-window
+   * fetch before it may bind). Resolution reads the long-lived anchor
+   * registry first (never evicted); a live row-cache hit registers
+   * `{source: raw, resolved: raw}` so the identity stays resolvable
+   * after the row cache evicts it. An effective-only coordinate with no
+   * registered anchor never resolves to the frontier here: the frontier
+   * is a restart-recovery fact recorded by `hydrate`, not a live guess.
    */
-  const observeAssistantGenerationStart = (
-    state: SessionAllocator,
-    turnId: string,
-    party: string,
-    identity: string | undefined,
-  ): void => {
-    if (identity !== undefined) {
-      const alreadyObserved =
-        state.coordinates.has(identity) || state.notedGenerationStarts.has(identity);
-      if (alreadyObserved) return;
-      state.notedGenerationStarts.add(identity);
-      while (state.notedGenerationStarts.size > maxTrackedRows) {
-        const oldest = state.notedGenerationStarts.values().next().value;
-        if (oldest === undefined) break;
-        state.notedGenerationStarts.delete(oldest);
+  const resolveAnchor = (state: SessionAllocator, sessionId: string, contextInputId: string): number => {
+    const registered = state.anchors.get(contextInputId);
+    if (registered !== undefined) {
+      if (registered.provisional) {
+        throw new Error(
+          `announcement allocator: unconfirmed provisional contextInputId "${contextInputId}" for session "${sessionId}": hydrated page carried no era evidence; fetch the around-window before binding`,
+        );
       }
+      if (registered.resolved <= 0) {
+        throw new Error(
+          `announcement allocator: unresolvable contextInputId "${contextInputId}" for session "${sessionId}": registered anchor has no positive resolution`,
+        );
+      }
+      return registered.resolved;
     }
-    if (!state.steeringPending.delete(pendingKey(turnId, party))) return;
-    state.turnSegments.delete(turnId);
-    segmentFor(state, turnId);
+    const coordinate = state.coordinates.get(contextInputId);
+    if (!coordinate) {
+      throw new Error(
+        `announcement allocator: unresolvable contextInputId "${contextInputId}" for session "${sessionId}": no stamp minted for that input identity`,
+      );
+    }
+    if (coordinate.effectiveOnly) {
+      throw new Error(
+        `announcement allocator: unresolvable contextInputId "${contextInputId}" for session "${sessionId}": effective-only identity has no registered legacy anchor`,
+      );
+    }
+    const resolved = coordinate.order;
+    if (resolved <= 0) {
+      throw new Error(
+        `announcement allocator: unresolvable contextInputId "${contextInputId}" for session "${sessionId}": effective-only identity before any seed frontier was recorded`,
+      );
+    }
+    state.anchors.set(contextInputId, { source: coordinate.order, resolved });
+    return resolved;
   };
-  /** Resolve the coordinate for one row identity. `incoming` is a durable
-   * replay value when positive. `turnId` is the row's turn segment key when
-   * the caller resolved one (undefined = global mint: no turnId, or a
-   * steering user row exempt from its turn's segment). Returns the
-   * coordinate to carry. */
+  /** Resolve the coordinate for one row identity. `incomingOrder` /
+   * `incomingAnchor` are durable-replay values when positive. Returns the
+   * coordinate to carry; `keepIncoming` reports that the incoming order is
+   * already the stored durable one. */
   const coordinateFor = (
     state: SessionAllocator,
     identity: string,
-    incoming: unknown,
-    turnId?: string,
-  ): { order: number; keepIncoming: boolean } => {
+    incomingOrder: unknown,
+    incomingAnchor?: number,
+  ): { order: number; anchor?: number; keepIncoming: boolean } => {
     const existing = state.coordinates.get(identity);
-    if (positiveOrder(incoming)) {
-      // A durable replay wins over a provisional number this process handed
-      // out before the replay arrived; once a row is known to be durable its
-      // first coordinate stays write-once.
-      if (existing?.durable) return { order: existing.order, keepIncoming: false };
-      state.next = Math.max(state.next, incoming + 1);
-      if (turnId) {
-        // Keep the segment cursor from reissuing this durable value to a
-        // later new row of the same turn.
-        const segment = state.turnSegments.get(turnId);
-        if (segment && incoming >= segment.cursor && incoming < segment.end) {
-          segment.cursor = incoming + 1;
-        }
+    if (positiveOrder(incomingOrder)) {
+      if (existing?.durable && !existing.effectiveOnly) {
+        return { order: existing.order, anchor: existing.anchor, keepIncoming: false };
       }
-      remember(state, identity, incoming, true);
-      return { order: incoming, keepIncoming: true };
+      state.next = Math.max(state.next, incomingOrder + 1);
+      const anchor = incomingAnchor ?? existing?.anchor;
+      remember(state, identity, { order: incomingOrder, anchor, durable: true });
+      registerRawAnchor(state, identity, incomingOrder);
+      return { order: incomingOrder, anchor, keepIncoming: true };
     }
     if (existing !== undefined) {
-      if (turnId) {
-        // A later frame of a known row is turn activity: refresh the
-        // segment's eviction recency without reserving anything new.
-        const segment = state.turnSegments.get(turnId);
-        if (segment) {
-          state.turnSegments.delete(turnId);
-          state.turnSegments.set(turnId, segment);
-        }
+      const anchor = existing.anchor ?? incomingAnchor;
+      if (anchor !== existing.anchor) {
+        remember(state, identity, {
+          order: existing.order,
+          anchor,
+          durable: existing.durable,
+          effectiveOnly: existing.effectiveOnly,
+        });
       }
-      return { order: existing.order, keepIncoming: false };
+      return { order: existing.order, anchor, keepIncoming: false };
     }
-    let order: number;
-    if (turnId) {
-      order = segmentFor(state, turnId).cursor++;
-    } else {
-      order = state.next++;
+    const registered = state.anchors.get(identity);
+    if (registered !== undefined) {
+      remember(state, identity, { order: registered.source, anchor: incomingAnchor, durable: false });
+      return { order: registered.source, anchor: incomingAnchor, keepIncoming: false };
     }
-    remember(state, identity, order, false);
-    return { order, keepIncoming: false };
+    const order = state.next++;
+    remember(state, identity, { order, anchor: incomingAnchor, durable: false });
+    registerRawAnchor(state, identity, order);
+    return { order, anchor: incomingAnchor, keepIncoming: false };
+  };
+  const incomingAnchorFor = (
+    state: SessionAllocator,
+    sessionId: string,
+    contextInputId: string | undefined,
+    carriedAnchor: unknown,
+    isUserEcho: boolean,
+  ): number | undefined => {
+    let resolved: number | undefined;
+    if (typeof contextInputId === "string" && contextInputId.trim()) {
+      resolved = resolveAnchor(state, sessionId, contextInputId);
+    } else if (positiveOrder(carriedAnchor)) {
+      resolved = carriedAnchor;
+    }
+    return isUserEcho ? undefined : resolved;
   };
   return {
     seed(sessionId, nextOrder) {
       if (!positiveOrder(nextOrder)) return;
       const state = stateFor(sessionId);
       state.seeded = true;
-      if (nextOrder <= state.next) {
-        // No-op seed: the durable max lags coordinates this process already
-        // minted (single-writer normal state). Callers seed on paths with
-        // no active-turn guard — every sessionGet host read in Electron
-        // main, and host-runtime startTurn before its active-turn check —
-        // so this fires mid-generation. Clearing segments here would push
-        // the active turn's later rows past an already-minted steering
-        // coordinate and break turn-atomic ordering. Keep every segment —
-        // and every steering-pending flag with it, so the roll still fires
-        // at the party's next generation start.
-        // (The boundary nextOrder === state.next raises nothing and is a
-        // no-op by the same rule.)
-        return;
-      }
-      state.next = nextOrder;
-      // Raising seed (restart/reopen ahead of this process): retire the
-      // segments lying entirely behind the new floor — their turns' new
-      // rows reserve a fresh segment at the seeded counter instead of
-      // resuming a stale cursor below durable coordinates. A segment
-      // extending past the seed value is kept (defensive: under the
-      // allocator invariant next >= every segment end, so a raising seed
-      // exceeds all ends and this retains nothing; if that invariant ever
-      // changes, a covering segment keeps its turn-atomic guarantee).
-      // Established row coordinates are kept either way (write-once).
-      for (const [turnId, segment] of state.turnSegments) {
-        if (segment.end <= nextOrder) state.turnSegments.delete(turnId);
-      }
-      // Pending-roll flags retire with their turn's segment: the fresh
-      // segment the turn reserves at the seeded counter already sorts past
-      // every steering coordinate minted before the seed (a raising seed
-      // exceeds the old counter, hence every minted coordinate), so no
-      // second reservation is owed at the next generation start. A flag
-      // whose segment survives the seed (end past the new floor) is kept.
-      for (const key of [...state.steeringPending]) {
-        const turnId = key.slice(0, key.indexOf("\u0000"));
-        if (!state.turnSegments.has(turnId)) state.steeringPending.delete(key);
-      }
+      if (nextOrder > state.next) state.next = nextOrder;
+      // Established row coordinates and anchors are kept either way
+      // (write-once); a raising seed only moves the mint floor.
+      if (nextOrder - 1 > state.seedFrontier) state.seedFrontier = nextOrder - 1;
     },
     attach(envelope) {
       const identity = envelopeRowIdentity(envelope);
       if (!identity) return envelope;
       const state = stateFor(envelope.sessionId);
-      // Steering user rows (main or child) are exempt from the turn segment
-      // even when they carry the running turn's id: the global mint lands
-      // past the whole reservation. Rows without a turnId mint globally.
-      const steering = envelopeIsSteeringUser(envelope);
-      const turnId = steering ? undefined : segmentTurnId(envelope.turnId);
-      const party = partyKeyOf(envelope.parentToolCallId, envelope.nestedParentToolCallId);
-      // The roll trigger, envelope path: a fresh assistant `message_start`
-      // is a new generation of its party. It runs before minting so this
-      // row lands in the rolled segment; a known identity never rolls.
+      const userEcho = envelopeIsUserEcho(envelope);
+      const incomingAnchor = incomingAnchorFor(
+        state,
+        envelope.sessionId,
+        envelope.contextInputId,
+        envelope.contextAnchor,
+        userEcho,
+      );
+      const { order, anchor, keepIncoming } = coordinateFor(
+        state,
+        identity,
+        envelope.announceOrder,
+        incomingAnchor,
+      );
+      const nextAnnounceOrder = keepIncoming ? envelope.announceOrder : order;
+      const nextContextAnchor = userEcho ? undefined : anchor;
       if (
-        !steering &&
-        turnId &&
-        envelope.event.type === "message_start" &&
-        envelope.event.message?.role === "assistant"
+        nextAnnounceOrder === envelope.announceOrder &&
+        nextContextAnchor === envelope.contextAnchor
       ) {
-        observeAssistantGenerationStart(state, turnId, party, identity);
+        return envelope;
       }
-      const firstSight = !state.coordinates.has(identity);
-      const { order, keepIncoming } = coordinateFor(state, identity, envelope.announceOrder, turnId);
-      // First stamp of a steering row arms the roll for its (turn, party).
-      // The exemption above discards the segment key for the mint itself;
-      // the pending flag is keyed by the turn the envelope carried, before
-      // that exemption. Later frames of the same steering row (already in
-      // the identity map) must not re-arm after the roll consumed it.
-      if (firstSight && steering) {
-        const steeringTurnId = segmentTurnId(envelope.turnId);
-        if (steeringTurnId) state.steeringPending.add(pendingKey(steeringTurnId, party));
-      }
-      return keepIncoming ? envelope : { ...envelope, announceOrder: order };
+      return { ...envelope, announceOrder: nextAnnounceOrder, contextAnchor: nextContextAnchor };
     },
-    stampMessage(sessionId, message, turnId) {
+    stampMessage(sessionId, message, contextInputId) {
       const identity = announcementMessageKey(message);
       if (!identity) return message;
       const state = stateFor(sessionId);
-      // Unseeded gate (see the type doc): never mint a coordinate from a
-      // counter that was not seeded from the durable max.
-      if (!state.seeded && !positiveOrder(message.announceOrder)) return message;
-      const steering = isSteeringUserMessage(message);
-      const rowTurnId = steering ? undefined : segmentTurnId(turnId);
-      const firstSight = !state.coordinates.has(identity);
-      const { order, keepIncoming } = coordinateFor(state, identity, message.announceOrder, rowTurnId);
-      // Same pending arming as the envelope path: first stamp of a steering
-      // row marks its (turn, party) pending. This path cannot observe
-      // generation starts (rows arrive completed), so it never rolls here;
-      // the roll is observed via `noteAssistantGenerationStart`.
-      if (firstSight && steering) {
-        const steeringTurnId = segmentTurnId(turnId);
-        if (steeringTurnId) {
-          state.steeringPending.add(
-            pendingKey(
-              steeringTurnId,
-              partyKeyOf(message.parentToolCallId, message.nestedParentToolCallId),
-            ),
-          );
-        }
-      }
-      return keepIncoming ? message : { ...message, announceOrder: order };
-    },
-    noteAssistantGenerationStart(sessionId, turnId, identity, party) {
-      const key = segmentTurnId(turnId);
-      if (!key) return;
-      const state = stateFor(sessionId);
-      observeAssistantGenerationStart(
+      const userRow = message.role === "user";
+      const incomingAnchor = incomingAnchorFor(
         state,
-        key,
-        typeof party === "string" ? party.trim() : "",
-        identity,
+        sessionId,
+        contextInputId,
+        message.contextAnchor,
+        userRow,
       );
+      // Unseeded gate (see the type doc): never mint a coordinate from a
+      // counter that was not seeded from the durable max. A row already
+      // known to the identity map (bound earlier this process) still stamps
+      // from its stored coordinate.
+      if (!state.seeded && !positiveOrder(message.announceOrder)) {
+        const existing = state.coordinates.get(identity);
+        if (!existing && !state.anchors.has(identity)) return message;
+      }
+      const { order, anchor, keepIncoming } = coordinateFor(
+        state,
+        identity,
+        message.announceOrder,
+        incomingAnchor,
+      );
+      const nextAnnounceOrder = keepIncoming ? message.announceOrder : order;
+      const nextContextAnchor = userRow ? undefined : anchor;
+      if (
+        nextAnnounceOrder === message.announceOrder &&
+        nextContextAnchor === message.contextAnchor
+      ) {
+        return message;
+      }
+      return { ...message, announceOrder: nextAnnounceOrder, contextAnchor: nextContextAnchor };
     },
     peek(sessionId, identity) {
       return sessions.get(sessionId)?.coordinates.get(identity)?.order;
     },
+    isSeeded(sessionId) {
+      return sessions.get(sessionId)?.seeded ?? false;
+    },
+    hasInput(sessionId, contextInputId) {
+      const state = sessions.get(sessionId);
+      if (!state) return false;
+      const registered = state.anchors.get(contextInputId);
+      if (registered) return !registered.provisional;
+      const coordinate = state.coordinates.get(contextInputId);
+      return coordinate !== undefined && !coordinate.effectiveOnly;
+    },
+    hydrate(sessionId, rows) {
+      if (!rows.length) return;
+      const state = stateFor(sessionId);
+      // Era evidence is judged over the union of this page and what the
+      // allocator already knows, never over a single fetched page alone:
+      // a partial page (an open page, a 1-row window) that happens not to
+      // contain an input's anchored reply must not misclassify a live
+      // structured input as legacy (that misclassification minted the
+      // frontier anchor 10 for a steer echo stamped 8 in the window E2E).
+      //
+      // Evidence, per input identity I with raw stamp R (or effective
+      // coordinate E when it has no raw stamp):
+      //  - structured: I's own row carries a contextAnchor, or some row
+      //    (in this page, or already registered) is anchored at R, or the
+      //    allocator already holds I at raw resolution. Resolves to R.
+      //  - legacy: the comparable row set contains successor rows of I
+      //    (raw/effective position after I) and none of them anchors at
+      //    R, and no row in the set anchors anywhere (an anchorless
+      //    successor sequence is the legacy era's shape; a set that
+      //    contains ANY contextAnchor is a structured-era set, so an
+      //    unanchored input in it is merely not-yet-replied-to, not
+      //    legacy). Resolves to the seed frontier.
+      //  - provisional: neither — the page holds I but no successor (and
+      //    no known successor) that decides the era. Registers
+      //    resolved=frontier with provisional=true: `hasInput` reports
+      //    false so the stamp pipelines fetch the around-window once,
+      //    where the successor rows confirm legacy (provisional cleared,
+      //    frontier kept) or structured (upgraded to R). A provisional
+      //    registration never binds a generation (`resolveAnchor` throws).
+      // Effective-only inputs (no raw stamp) register their identity
+      // explicitly from the rows that exist; with successor evidence
+      // they resolve at the frontier, without it they are provisional.
+      const pageAnchoredStamps = new Set<number>();
+      let pageHasAnyAnchor = false;
+      for (const row of rows) {
+        if (positiveOrder(row.contextAnchor)) {
+          pageHasAnyAnchor = true;
+          pageAnchoredStamps.add(row.contextAnchor);
+        }
+      }
+      const knownAnchoredStamps = new Set<number>();
+      let knownHasAnyAnchor = pageHasAnyAnchor;
+      for (const reg of state.anchors.values()) {
+        if (reg.resolved > 0) knownAnchoredStamps.add(reg.resolved);
+        if (!reg.provisional && reg.resolved !== reg.source) knownHasAnyAnchor = true;
+      }
+      for (const coord of state.coordinates.values()) {
+        if (positiveOrder(coord.anchor)) {
+          knownHasAnyAnchor = true;
+          knownAnchoredStamps.add(coord.anchor);
+        }
+      }
+      const hasAnyAnchor = pageHasAnyAnchor || knownHasAnyAnchor;
+      const anchoredStamps = new Set([...pageAnchoredStamps, ...knownAnchoredStamps]);
+      // Position of every known row, for successor evidence.
+      const positionOfRow = (
+        row: Pick<UiMessage, "announceOrder" | "canonicalCoord" | "contextAnchor">,
+      ): number | undefined =>
+        positiveOrder(row.announceOrder)
+          ? row.announceOrder
+          : positiveOrder(row.canonicalCoord)
+            ? row.canonicalCoord
+            : undefined;
+      const knownPositions: number[] = [];
+      for (const coord of state.coordinates.values()) knownPositions.push(coord.order);
+      for (const reg of state.anchors.values()) knownPositions.push(reg.source);
+      for (const row of rows) {
+        const pos = positionOfRow(row);
+        if (pos !== undefined) knownPositions.push(pos);
+      }
+      for (const row of rows) {
+        const identity =
+          row.role === "tool" && row.toolCallId
+            ? `tool:${row.toolCallId}`
+            : row.id
+              ? `message:${row.id}`
+              : undefined;
+        if (!identity) continue;
+        const raw = positiveOrder(row.announceOrder) ? row.announceOrder : undefined;
+        const effective = positiveOrder(row.canonicalCoord) ? row.canonicalCoord : undefined;
+        if (raw === undefined && effective === undefined) continue;
+        const source = raw ?? effective!;
+        const rowPos = positionOfRow(row) ?? source;
+        // Coordinate restore never downgrades a raw durable/live binding.
+        const existingCoord = state.coordinates.get(identity);
+        const existingRaw =
+          existingCoord && !existingCoord.effectiveOnly ? existingCoord.order : undefined;
+        if (raw === undefined && existingRaw !== undefined) {
+          // effective-only restore over a known raw stamp: keep raw fact.
+        } else if (
+          !(existingCoord?.durable && !existingCoord.effectiveOnly && raw !== undefined && existingCoord.order !== raw)
+        ) {
+          remember(state, identity, {
+            order: source,
+            anchor: positiveOrder(row.contextAnchor) ? row.contextAnchor : existingCoord?.anchor,
+            durable: true,
+            effectiveOnly: raw === undefined,
+          });
+        }
+        if (row.role !== "user" && row.role !== "tool") continue;
+        const existingAnchor = state.anchors.get(identity);
+        // Non-provisional registrations are never downgraded; a live raw
+        // registration (resolved == source == raw) is already decisive.
+        if (existingAnchor && !existingAnchor.provisional) {
+          if (raw !== undefined && existingAnchor.source !== raw) {
+            state.anchors.set(identity, { source: raw, resolved: existingAnchor.resolved });
+          }
+          continue;
+        }
+        if (raw !== undefined && positiveOrder(row.contextAnchor)) {
+          // The input row itself is a generated (tool) row carrying its
+          // own anchor: its era is structured; its own stamp is its anchor.
+          state.anchors.set(identity, { source: raw, resolved: raw });
+          continue;
+        }
+        if (raw !== undefined && anchoredStamps.has(raw)) {
+          state.anchors.set(identity, { source: raw, resolved: raw });
+          continue;
+        }
+        // Whole comparable set is anchorless legacy-era evidence when it
+        // contains a generation row at all: every input in it resolves at
+        // the frontier (its replies occupy fixed effective slots).
+        if (
+          !hasAnyAnchor &&
+          rows.some((r) => r.role !== "user" && r.role !== "system")
+        ) {
+          state.anchors.set(identity, { source, resolved: state.seedFrontier });
+          continue;
+        }
+        // First generation successor (assistant/tool) in the comparable
+        // page set, by position. An anchorless first generation successor
+        // is legacy-era evidence for THIS input (its reply exists and was
+        // written without attribution) even in a mixed-history session;
+        // an anchored successor aimed at another input proves the
+        // structured era, so this input's own reply is simply not in the
+        // page — provisional, never a frontier guess.
+        let firstGenSuccessor: (typeof rows)[number] | undefined;
+        let firstGenPos = Number.POSITIVE_INFINITY;
+        for (const cand of rows) {
+          if (cand.role === "user" || cand.role === "system") continue;
+          const candPos = positionOfRow(cand);
+          if (candPos === undefined || candPos <= rowPos || candPos >= firstGenPos) continue;
+          firstGenPos = candPos;
+          firstGenSuccessor = cand;
+        }
+        if (firstGenSuccessor && !positiveOrder(firstGenSuccessor.contextAnchor)) {
+          state.anchors.set(identity, { source, resolved: state.seedFrontier });
+          continue;
+        }
+        if (firstGenSuccessor) {
+          // Structured-era successor anchored elsewhere: provisional
+          // until an around-window shows this input's anchored reply.
+          state.anchors.set(identity, {
+            source: raw ?? source,
+            resolved: state.seedFrontier,
+            provisional: true,
+          });
+          continue;
+        }
+        // No successor evidence either way: provisional only.
+        state.anchors.set(identity, {
+          source: raw ?? source,
+          resolved: state.seedFrontier,
+          provisional: true,
+        });
+      }
+    },
   };
+}
+
+export type AnnouncementHydrateRow = Pick<
+  UiMessage,
+  "id" | "role" | "toolCallId" | "announceOrder" | "contextAnchor" | "canonicalCoord"
+>;
+
+/**
+ * Page shape a caller needs when it looks one history row up by id:
+ * the around-window `session.get` answer narrowed to the fields
+ * `hydrate` consumes.
+ */
+export type AnnouncementLookupPage = {
+  messages?: readonly AnnouncementHydrateRow[];
+};
+
+/**
+ * Resolve one consumed-input identity on demand: when the allocator
+ * cannot resolve `contextInputId`, read the bounded host window around
+ * the row with that id (`session.get` with `messageAround`) and
+ * `hydrate` from it, so only the one input the generation actually
+ * consumed is fetched — never a whole-history scan on the open path.
+ * Returns true when the identity resolves afterwards. A lookup error
+ * propagates to the caller; an identity that still does not resolve is
+ * left for the stamp itself to throw on.
+ */
+export async function ensureAnnouncementInputHydrated(
+  allocator: AnnouncementAllocator,
+  sessionId: string,
+  contextInputId: string,
+  readAround: (messageId: string) => Promise<AnnouncementLookupPage>,
+): Promise<boolean> {
+  if (allocator.hasInput(sessionId, contextInputId)) return true;
+  const prefix = "message:";
+  const toolPrefix = "tool:";
+  const rowId = contextInputId.startsWith(prefix)
+    ? contextInputId.slice(prefix.length)
+    : contextInputId.startsWith(toolPrefix)
+      ? contextInputId.slice(toolPrefix.length)
+      : undefined;
+  if (!rowId) return false;
+  const page = await readAround(rowId);
+  allocator.hydrate(sessionId, page.messages ?? []);
+  return allocator.hasInput(sessionId, contextInputId);
 }
 
 /** One allocator per process, shared by all sidecars and sessions. */

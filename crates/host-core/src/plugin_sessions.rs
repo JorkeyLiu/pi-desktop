@@ -268,6 +268,8 @@ fn parse_message(
         session_message: None,
         announce_order: None,
         canonical_coord: None,
+        context_anchor: None,
+        canonical_position: None,
         child_payload_summary: None,
     })
 }

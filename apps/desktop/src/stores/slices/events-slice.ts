@@ -737,6 +737,9 @@ export function createEventsSlice({
               ...(typeof envelope.announceOrder === "number" && envelope.announceOrder > 0
                 ? { announceOrder: envelope.announceOrder }
                 : {}),
+              ...(typeof envelope.contextAnchor === "number" && envelope.contextAnchor > 0
+                ? { contextAnchor: envelope.contextAnchor }
+                : {}),
               ...(envelope.parentToolCallId
                 ? { parentToolCallId: envelope.parentToolCallId }
                 : {}),
@@ -777,6 +780,9 @@ export function createEventsSlice({
               isError: event.isError,
               ...(typeof envelope.announceOrder === "number" && envelope.announceOrder > 0
                 ? { announceOrder: envelope.announceOrder }
+                : {}),
+              ...(typeof envelope.contextAnchor === "number" && envelope.contextAnchor > 0
+                ? { contextAnchor: envelope.contextAnchor }
                 : {}),
             } satisfies UiMessage;
             return { messages: completeLiveToolMessage(state.messages, completed) };

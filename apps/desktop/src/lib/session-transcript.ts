@@ -134,7 +134,7 @@ export function projectMessageEnd(
  */
 export function tagProjectedMessageAnnouncement(
   message: UiMessage,
-  envelope: Pick<AgentEventEnvelope, "announceOrder">,
+  envelope: Pick<AgentEventEnvelope, "announceOrder" | "contextAnchor">,
 ): UiMessage {
   return tagMessageAnnounceOrder(message, envelope);
 }

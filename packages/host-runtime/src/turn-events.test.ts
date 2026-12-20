@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { createAnnouncementAllocator, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
+import {
+  createAnnouncementAllocator,
+  sortMessagesByAnnouncementOrder,
+  type AgentEventEnvelope,
+  type UiMessage,
+} from "@pi-desktop/shared";
 import { TurnEventPipeline } from "./turn-events.js";
 
 for (const delegate of [false, true]) {
@@ -184,8 +189,8 @@ describe("detached execution-turn persistence", () => {
   });
 });
 
-describe("steering delivery segment roll in the headless pipeline", () => {
-  it("stamps the post-delivery generation after the steering row under the same turnId", async () => {
+describe("context-causal anchoring in the headless pipeline", () => {
+  it("anchors the post-steering generation to the steering row, not to append order", async () => {
     const written: Array<{ message: UiMessage; turnId: string }> = [];
     const allocator = createAnnouncementAllocator();
     allocator.seed("s", 100);
@@ -214,17 +219,35 @@ describe("steering delivery segment roll in the headless pipeline", () => {
       createdAt: "2026-09-30T00:00:00.000Z",
       status: "complete",
     });
-    const frame = (event: AgentEventEnvelope["event"], ts: number) =>
-      pipeline.handle({ sessionId: "s", turnId: "turn-1", ts, event });
+    const frame = (
+      event: AgentEventEnvelope["event"],
+      ts: number,
+      contextInputId?: string,
+    ) =>
+      pipeline.handle({
+        sessionId: "s",
+        turnId: "turn-1",
+        ts,
+        ...(contextInputId ? { contextInputId } : {}),
+        event,
+      });
 
-    // Real agent-loop frame order under one durable turnId: G1 starts, the
-    // steering echo arrives mid-generation (message_start + message_end
-    // carrying the preceding streaming assistant), G1's tool completes, the
-    // turn boundary drains the steering, and G2 starts. The pipeline only
-    // stamps at append (message_end / tool_end), so the message_start frames
-    // are its observation of generation starts.
-    frame({ type: "message_start", message: assistant("a1") }, 1_000);
-    frame({ type: "message_update", message: assistant("a1") }, 1_100);
+    // Real agent-loop frame order: the initial input, G1 starts (frozen on
+    // the initial input), the steering echo arrives mid-generation carrying
+    // the preceding streaming assistant, G1's tool completes, the turn
+    // boundary drains the steering, and G2 starts frozen on the steering
+    // input. Append order is u1, a1, steering, G1 tool, G2, its tool — but
+    // the causal tuples must read u1, a1, G1 tool, steering, G2, G2 tool.
+    const prompt: UiMessage = {
+      id: "u1",
+      role: "user",
+      content: "Build it.",
+      createdAt: "2026-09-30T00:00:00.000Z",
+      status: "complete",
+    };
+    frame({ type: "message_end", message: prompt }, 900);
+    frame({ type: "message_start", message: assistant("a1") }, 1_000, "message:u1");
+    frame({ type: "message_update", message: assistant("a1") }, 1_100, "message:u1");
     const steer: UiMessage = {
       id: "steer-1",
       role: "user",
@@ -234,24 +257,215 @@ describe("steering delivery segment roll in the headless pipeline", () => {
       steering: true,
     };
     frame({ type: "message_start", message: steer }, 1_200);
-    frame({ type: "message_end", message: steer, precedingAssistant: assistant("a1") }, 1_200);
-    frame({ type: "tool_start", toolCallId: "tool-1", toolName: "Read", args: {} }, 1_300);
-    frame({ type: "tool_end", toolCallId: "tool-1", result: "contents" }, 1_400);
-    frame({ type: "message_start", message: assistant("a2") }, 1_500);
-    frame({ type: "message_end", message: assistant("a2") }, 1_600);
-    frame({ type: "tool_start", toolCallId: "tool-2", toolName: "Read", args: {} }, 1_700);
-    frame({ type: "tool_end", toolCallId: "tool-2", result: "more" }, 1_800);
+    frame(
+      { type: "message_end", message: steer, precedingAssistant: assistant("a1") },
+      1_200,
+      "message:u1",
+    );
+    frame({ type: "tool_start", toolCallId: "tool-1", toolName: "Read", args: {} }, 1_300, "message:u1");
+    frame({ type: "tool_end", toolCallId: "tool-1", result: "contents" }, 1_400, "message:u1");
+    frame({ type: "message_start", message: assistant("a2") }, 1_500, "message:steer-1");
+    frame({ type: "message_end", message: assistant("a2") }, 1_600, "message:steer-1");
+    frame({ type: "tool_start", toolCallId: "tool-2", toolName: "Read", args: {} }, 1_700, "message:steer-1");
+    frame({ type: "tool_end", toolCallId: "tool-2", result: "more" }, 1_800, "message:steer-1");
     await pipeline.dispose();
 
-    const orderOf = (id: string) =>
-      written.find((row) => row.message.id === id)?.message.announceOrder;
-    // Append order is a1 (reserved for steering), steering, G1 tool, G2, its
-    // tool — but coordinates must read a1 < G1 tool < steering < G2 < G2 tool.
-    expect(written.map((row) => row.message.id)).toEqual(["a1", "steer-1", "tool-1", "a2", "tool-2"]);
-    expect(orderOf("a1")).toBe(100);
-    expect(orderOf("tool-1")).toBe(101);
-    expect(orderOf("steer-1")).toBe(100 + 1024);
-    expect(orderOf("a2")).toBe(100 + 1024 + 1);
-    expect(orderOf("tool-2")).toBe(100 + 1024 + 2);
+    const rowOf = (id: string) => written.find((row) => row.message.id === id)?.message;
+    expect(written.map((row) => row.message.id)).toEqual([
+      "u1",
+      "a1",
+      "steer-1",
+      "tool-1",
+      "a2",
+      "tool-2",
+    ]);
+    // Dense global stamps in first-append order (tool rows pre-bound at
+    // tool_start, so tool_end reuses the same stamp).
+    expect(rowOf("u1")?.announceOrder).toBe(100);
+    expect(rowOf("a1")?.announceOrder).toBe(101);
+    expect(rowOf("steer-1")?.announceOrder).toBe(102);
+    expect(rowOf("tool-1")?.announceOrder).toBe(103);
+    expect(rowOf("a2")?.announceOrder).toBe(104);
+    expect(rowOf("tool-2")?.announceOrder).toBe(105);
+    // Anchors name the consumed input's own stamp; user rows carry none.
+    expect(rowOf("u1")?.contextAnchor).toBeUndefined();
+    expect(rowOf("a1")?.contextAnchor).toBe(100);
+    expect(rowOf("steer-1")?.contextAnchor).toBeUndefined();
+    expect(rowOf("tool-1")?.contextAnchor).toBe(100);
+    expect(rowOf("a2")?.contextAnchor).toBe(102);
+    expect(rowOf("tool-2")?.contextAnchor).toBe(102);
+    // The shared tuple orders the whole window causally.
+    const ordered = sortMessagesByAnnouncementOrder(written.map((row) => row.message));
+    expect(ordered.map((row) => row.id)).toEqual(["u1", "a1", "tool-1", "steer-1", "a2", "tool-2"]);
+  });
+
+  it("hydrates a restarted consumed input by id before stamping, once", async () => {
+    const written: Array<{ message: UiMessage; turnId: string }> = [];
+    const lookups: Array<Record<string, unknown>> = [];
+    const allocator = createAnnouncementAllocator();
+    allocator.seed("s", 13);
+    const pipeline = new TurnEventPipeline({
+      getHost: () => ({
+        async call<T>(method: string, params: unknown): Promise<T> {
+          if (method === "session.appendMessage") {
+            written.push(params as { message: UiMessage; turnId: string });
+            return {} as T;
+          }
+          if (method === "session.get") {
+            lookups.push(params as Record<string, unknown>);
+            return {
+              session: {
+                messages: [
+                  {
+                    id: "u-old",
+                    role: "user",
+                    content: "old",
+                    createdAt: "2026-09-30T00:00:00.000Z",
+                    status: "complete",
+                    announceOrder: 10,
+                  },
+                  {
+                    id: "a-old",
+                    role: "assistant",
+                    content: "old answer",
+                    createdAt: "2026-09-30T00:00:00.000Z",
+                    status: "complete",
+                    announceOrder: 11,
+                    contextAnchor: 10,
+                  },
+                ],
+              },
+            } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ownership: {
+        activeTurnId: () => "turn-1",
+        isStaleTerminalEvent: () => false,
+        finishTurn: async () => undefined,
+      },
+      emit: () => undefined,
+      log: () => undefined,
+      allocator,
+    });
+    const assistant = (id: string): UiMessage => ({
+      id,
+      role: "assistant",
+      content: id,
+      createdAt: "2026-09-30T00:00:00.000Z",
+      status: "complete",
+    });
+    // Restarted process, resumed on the already-consumed historical input:
+    // the envelope names `message:u-old`, never stamped by this process.
+    pipeline.handle({
+      sessionId: "s",
+      turnId: "turn-1",
+      ts: 1_000,
+      contextInputId: "message:u-old",
+      event: { type: "message_start", message: assistant("a2") },
+    });
+    pipeline.handle({
+      sessionId: "s",
+      turnId: "turn-1",
+      ts: 1_100,
+      contextInputId: "message:u-old",
+      event: { type: "message_end", message: assistant("a2") },
+    });
+    await pipeline.dispose();
+
+    // Exactly one by-id lookup; the second envelope found it registered.
+    expect(lookups).toEqual([{ id: "s", messageAround: "u-old", messageLimit: 20 }]);
+    const a2 = written.find((row) => row.message.id === "a2")?.message;
+    expect(a2?.announceOrder).toBe(13);
+    expect(a2?.contextAnchor).toBe(10);
+    // Hydration never rewrites history rows.
+    expect(written.map((row) => row.message.id)).toEqual(["a2"]);
+  });
+});
+
+describe("announcement protocol failure closure", () => {
+  it("settles the turn as an observable error, does not persist or emit the failed frame, and keeps later frames flowing", async () => {
+    const written: UiMessage[] = [];
+    const emitted: AgentEventEnvelope[] = [];
+    const finished: Array<{ sessionId: string; status: string; errorCode?: string; turnId: string }> = [];
+    const stopped: Array<{ sessionId: string; turnId: string }> = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const allocator = createAnnouncementAllocator();
+      allocator.seed("s", 100);
+      const pipeline = new TurnEventPipeline({
+        getHost: () => ({
+          async call<T>(method: string, params: unknown): Promise<T> {
+            if (method === "session.appendMessage") {
+              written.push((params as { message: UiMessage }).message);
+            }
+            if (method === "session.get") {
+              // Around-window that does not contain the frozen identity.
+              return { session: { messages: [] } } as T;
+            }
+            return {} as T;
+          },
+        }),
+        ownership: {
+          activeTurnId: () => "turn-1",
+          isStaleTerminalEvent: () => false,
+          finishTurn: async (sessionId, status, errorCode, options) => {
+            finished.push({ sessionId, status, errorCode, turnId: options.turnId });
+          },
+          stopTurnExecution: (sessionId, turnId) => { stopped.push({ sessionId, turnId }); },
+        },
+        emit: (event) => emitted.push(event),
+        log: () => undefined,
+        allocator,
+      });
+      const assistant = (id: string): UiMessage => ({
+        id, role: "assistant", content: id,
+        createdAt: "2026-09-30T00:00:00.000Z", status: "complete",
+      });
+      const prompt: UiMessage = {
+        id: "u1", role: "user", content: "hi",
+        createdAt: "2026-09-30T00:00:00.000Z", status: "complete",
+      };
+      pipeline.handle({ sessionId: "s", turnId: "turn-1", ts: 900, event: { type: "message_end", message: prompt } });
+      // Frozen identity that host lookup cannot cure: protocol failure.
+      pipeline.handle({
+        sessionId: "s", turnId: "turn-1", ts: 1_000, contextInputId: "message:ghost",
+        event: { type: "message_start", message: assistant("a-ghost") },
+      });
+      pipeline.handle({
+        sessionId: "s", turnId: "turn-1", ts: 1_100, contextInputId: "message:ghost",
+        event: { type: "message_end", message: assistant("a-ghost") },
+      });
+      // A later valid frame on the same session still persists normally.
+      pipeline.handle({
+        sessionId: "s", turnId: "turn-1", ts: 1_200, contextInputId: "message:u1",
+        event: { type: "message_end", message: assistant("a-ok") },
+      });
+      await pipeline.dispose();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(unhandled).toEqual([]);
+      // The failed frame was never claimed saved, nor emitted as a row.
+      expect(written.map((row) => row.id)).toEqual(["u1", "a-ok"]);
+      expect(emitted.some((e) => e.event.type === "message_start")).toBe(false);
+      // Explicit observable failure: turn settled as error + error envelope.
+      expect(finished.some((f) => f.status === "error" && f.errorCode === "ANNOUNCEMENT_PROTOCOL")).toBe(true);
+      // The failed turn's sidecar execution is stopped by identity — the
+      // release alone would let it keep running behind the settlement.
+      expect(stopped).toEqual([{ sessionId: "s", turnId: "turn-1" }]);
+      const errorEvent = emitted.find((e) => e.event.type === "error");
+      expect(errorEvent).toBeDefined();
+      if (errorEvent?.event.type === "error") {
+        expect(errorEvent.event.error.code).toBe("ANNOUNCEMENT_PROTOCOL");
+        expect(errorEvent.event.error.message).toMatch(/message:ghost/);
+      }
+      // The surviving valid row is anchored correctly.
+      expect(written.find((row) => row.id === "a-ok")?.contextAnchor).toBe(100);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

@@ -3,7 +3,7 @@ import type { RemoteWorkspace } from "./workspace.js";
 import type { Mode, PrimaryAgentId } from "./common.js";
 import type { SessionThinkingLevel, ThinkingLevel } from "./models.js";
 import type { PermissionMode } from "./permissions.js";
-import type { UiMessage } from "./messages.js";
+import type { CanonicalPosition, UiMessage } from "./messages.js";
 import type { PlanHistoryEntry } from "./plans.js";
 import type { SessionWorktreeSummary } from "./worktree.js";
 /**
@@ -263,6 +263,8 @@ export type ContextCompactionRecord = {
    * Single number; stamped ties break by transcript position.
    */
   throughCoord?: number;
+  /** Structured position of the through row, projected at read from `throughMessageId`; absent when the anchor row is unknown. */
+  throughPosition?: CanonicalPosition;
   tokensBefore: number;
   usage?: unknown;
   retainedTail?: unknown[];
@@ -390,6 +392,8 @@ export type ContextCompactionMark = ContextCompactionStatus & {
   throughMessageId: string;
   /** Host-stamped coordinate of throughMessageId; absent = anchor rule. */
   throughCoord?: number;
+  /** Structured position of the through row; absent = scalar/anchor rule. */
+  throughPosition?: CanonicalPosition;
   /** False when the window rolled over without asking for a summary. */
   summarized: boolean;
   /** Checkpoint family; absent on records written before it was stamped. */

@@ -8533,3 +8533,33 @@ row content. The rest of this record stands.)*
   `apps/desktop/test/canonical-announcement-order.test.mjs`,
   `apps/desktop/test/subagent-hydration.test.mjs`,
   `apps/desktop/test/subagent-tab-scoped-history.test.mjs`.
+
+## 2026-12-20 — Context-causal ordering (ADR 0351)
+
+- Each generation's rows now anchor at the input it actually consumed.
+  The runtime advances its consumed-input pointer only at a real user
+  `message_end` and freezes `contextInputId` at request preparation;
+  tools inherit the freeze. Anchor identity is the allocator's existing
+  string: `message:<UiMessage.id>` for user/steering inputs and
+  `tool:<parentToolCallId>` for a child's initial input (the parent
+  `Task` row itself — no invented prompt row).
+- Row position is the tuple `(contextAnchor ?? announceOrder,
+  contextAnchor ? announceOrder : 0)` under one party-blind comparator;
+  the host serves the same tuple as `canonicalPosition`.
+  `canonicalCoord` remains the legacy effective scalar for older
+  clients and maps to `(canonicalCoord, 0)`; it never overrides a
+  served tuple. The 1024-wide turn segments, allocator pending-delivery
+  roll, and per-party comparator branches that sat on ADR 0348 were
+  removed with their tests rewritten to tuple semantics.
+- Recovery registers only inputs that exist in history, per input:
+  structured evidence resolves to the raw stamp, legacy evidence to the
+  seed frontier, effective-only rows at their effective coordinate. The
+  anchor registry (`{source, resolved}`) is never evicted, unlike the
+  bounded row-coordinate cache. An identity with no row throws at stamp
+  time on seeded sessions — no ghost fallback. Pre-anchor history is
+  never re-attributed.
+- Evidence: ADR 0351, `packages/shared/src/announcement-order.ts`,
+  `packages/agent-runtime/src/context-input-tracker.ts`,
+  `packages/host-runtime/src/turn-events.ts`,
+  `apps/desktop/test/canonical-announcement-order.test.mjs`,
+  E2E-207i (`06-delivery/04-e2e-test-plan.md`).

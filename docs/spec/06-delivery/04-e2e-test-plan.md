@@ -3035,6 +3035,74 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   built tree; they do not send the canonical opt-in. The full rendered
   scenario remains recorded as partially automated.
 
+#### E2E-207i: Context-causal order — pre-delivery output stays above the steering row, post-delivery below it
+
+- **Preconditions**: ADR 0351 build (`pnpm build:js` + host binary); one main
+  session driven by a real agent loop against a loopback model stub whose
+  turns can be gated; one child run under `Task` with `TaskSteer` available;
+  a legacy transcript fixture (unstamped user + replies), and a structured
+  transcript fixture (rows carrying `announceOrder` + `contextAnchor`).
+- **Steps**: 1) Send a first prompt; while G1 is mid-generation (gated before
+  its tool result), steer with a second message; release G1's late tool
+  result, then let the turn boundary deliver the steering and G2 run. Record
+  row order live, after durable refresh, after reload, and across a page
+  boundary. 2) Repeat the same shape for a child run steered via `TaskSteer`
+  while its parent generation also starts; record the child page order.
+  3) Restart the owning process with no new user row (internal continuation
+  on the legacy fixture, then on the structured fixture) and record where
+  the first new rows land. 4) Drive >coordinate-cache-capacity rows after a
+  consumed input (many tool/assistant rows), then one more generation on the
+  same input; record its anchor. 5) Open a long session and confirm session
+  open issues no transcript fetch beyond the read that served it.
+- **Expected**: Order reads first input, G1 (including its late tool row),
+  steering row, G2 — identical live, after refresh/reload, and across pages,
+  in main and child alike; the child's G1 anchors at the parent `Task` row.
+  On the legacy fixture the resumed output lands after the legacy tail
+  (frontier), never above its historical replies; on the structured fixture
+  it anchors at the consumed input's raw stamp. Step 4's generation still
+  anchors at the same consumed input after cache eviction. No stored stamp
+  or anchor changes during any restart or reload. A generation naming an
+  input identity with no row fails loudly at stamp time instead of silently
+  misplacing output.
+- **Status**: Partially automated. Runtime freeze/inheritance, recovery,
+  and source-lifetime behavior are covered by
+  `packages/agent-runtime/src/context-causal-loop.test.ts`,
+  `context-causal-recovery.test.ts`, and
+  `context-causal-allocator.test.ts`; allocator hydration/eviction/frontier
+  by `packages/shared/src/announcement-order.test.ts`; per-input on-demand
+  hydration by `packages/host-runtime/src/turn-events.test.ts`; projection
+  and paging by `apps/desktop/test/canonical-announcement-order.test.mjs`.
+  The full Electron + host + sidecar scenario runs via
+  `scripts/e2e-context-causal-order.mjs`; its run record is appended here by
+  the E2E owner after the window run, with tested source, base, result, and
+  environment. Legacy rebuild-marker coverage stays with E2E-207h.
+  Run record (E2E owner `ce639…`): tested source = worktree
+  `jorkey/refactor/context-causal-order` at HEAD `44f09be6e` plus the
+  uncommitted change set (dirty tree hash
+  `6ace326aa1e37c65ffd587862f0bc7c3b51cc04303cd5491eead7a57065b201f`);
+  base = `44f09be6e`; suite = `node scripts/e2e-context-causal-order.mjs`;
+  result = PASS (exit 0, complete child final + quit/relaunch): main reads
+  `userA < task < steerMain < replySteer`; child reads
+  `prompt < reply0 < steerA < replyA < steerB < replyFinal`; child request 2
+  contains steerA and not steerB; replyA `announceOrder=15` with
+  `contextAnchor=8` (steerA echo's own raw stamp; the earlier frontier-10
+  misbinding is closed); host-served `canonicalPosition` is byte-identical
+  before/after restart; the child prompt and stop control are retained before
+  the first response. Environment = darwin-arm64, Node 24.12, temp
+  HOME/profile/data/project dirs, loopback SSE model stub, root Electron
+  binary via `PI_ELECTRON_BINARY` (no user instance). Production artifact
+  fingerprints (sha256): runtime.js `94998ed2…ec219`, tracker
+  `ac856afc…9aa4`, shared `969b27a3…a3e2`, host-runtime `5f40a071…b6ee`,
+  main `06ca0e74…4908`, renderer `indexf804da89…c88df4d7`. Companion suites
+  against the same change base `44f09be6e`: `e2e-legacy-rebuild-mark-real-host`
+  PASS (both modes, exit 0; its harness base is `origin/main`
+  `e98d83a05f7ed048a1d54611e169dca450b59579`, recorded separately and not
+  conflated with the change base) and `e2e-scoped-history-real-host` PASS
+  (exit 0, `defects=[]`, 19 phases, sourceSha
+  `25d56f5b6af82fad…`/base `44f09be6e`, 6 screenshots in scratch
+  `artifacts/scoped-history-real-host`). No snapshot causal API exists and
+  native focus/paint timing is not claimed verified.
+
 #### E2E-207c: A main-window change never disturbs an open delegation panel
 
 - **Preconditions**: A session holding one chain of at least two runs with

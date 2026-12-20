@@ -80,6 +80,7 @@ fn text_record(
         meta: (!meta.is_empty()).then_some(Value::Object(meta)),
         created_at: ts(index),
         announce_order: Some(index as i64 + 1),
+        context_anchor: None,
     }
 }
 
@@ -105,6 +106,7 @@ fn task_record() -> MessageRecord {
         meta: None,
         created_at: ts(PRE_TASK_TOP),
         announce_order: Some(PRE_TASK_TOP as i64 + 1),
+        context_anchor: None,
     }
 }
 
@@ -130,6 +132,7 @@ fn tool_child_record(index: usize, physical: usize) -> MessageRecord {
         meta: Some(Value::Object(meta)),
         created_at: ts(physical),
         announce_order: Some(physical as i64 + 1),
+        context_anchor: None,
     }
 }
 
@@ -532,6 +535,7 @@ fn tool_record(id: &str, blocks: Value, meta: Option<Value>) -> MessageRecord {
         meta,
         created_at: "2026-10-11T00:00:00Z".into(),
         announce_order: None,
+        context_anchor: None,
     }
 }
 
@@ -632,6 +636,7 @@ fn display_preview_removal_matches_double_preview_reference() {
                 meta: None,
                 created_at: "2026-10-11T00:00:00Z".into(),
                 announce_order: None,
+                context_anchor: None,
             },
             "assistant multi-block with tool_call",
         ),
@@ -665,6 +670,7 @@ fn display_preview_removal_matches_double_preview_reference() {
                 meta: None,
                 created_at: "2026-10-11T00:00:00Z".into(),
                 announce_order: None,
+                context_anchor: None,
             },
             "user unicode text",
         ),

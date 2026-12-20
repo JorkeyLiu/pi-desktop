@@ -7,6 +7,8 @@ import {
   type AnnouncementAllocator,
   type MessageUsage,
   type UiMessage,
+  ensureAnnouncementInputHydrated,
+  type AnnouncementHydrateRow,
 } from "@pi-desktop/shared";
 
 import { InflightCheckpointer } from "./inflight-checkpoint.js";
@@ -42,6 +44,17 @@ export type TurnOwnership = {
     errorCode: string | undefined,
     options: { turnId: string },
   ): Promise<void>;
+  /**
+   * Stop the sidecar execution of one turn by identity, without awaiting
+   * its terminal event. `finishTurn` alone only releases ownership; the
+   * run in the sidecar would keep executing (and its later frames would
+   * join the already-claimed finalization). The implementation must be
+   * fire-and-forget: the stopped run's own terminal frames arrive on this
+   * same pipeline chain, so awaiting them here would deadlock. Identity
+   * is enforced by the implementation (active-turn check / sidecar's own
+   * check), so a newer turn is never stopped.
+   */
+  stopTurnExecution?(sessionId: string, turnId: string): void;
 };
 
 export type TurnEventPipelineOptions = {
@@ -69,6 +82,14 @@ export class TurnEventPipeline {
   private readonly steeringReplies = new Set<string>();
   private readonly inflightSnapshots = new Map<string, UiMessage>();
   private readonly activeTurnUsages = new Map<string, MessageUsage>();
+  /** Per-session serial chain for on-demand input hydration: a lookup
+   * for one envelope completes before the next envelope of the same
+   * session stamps, preserving first-announcement order. */
+  private readonly inputHydrationChains = new Map<string, Promise<void>>();
+  /** Turns already settled by `failFrame`: only the first fault of a turn
+   * claims the finalization and emits the observable error; later frames
+   * of the same dead turn join it silently (logging only). */
+  private readonly protocolFaultTurns = new Set<string>();
   private readonly persistence: TurnPersistence;
   private readonly checkpointer: InflightCheckpointer;
   private readonly now: () => number;
@@ -148,15 +169,150 @@ export class TurnEventPipeline {
   }
 
   async dispose(): Promise<void> {
+    await Promise.allSettled([...this.inputHydrationChains.values()]);
     await this.checkpointer.flushAll();
     this.checkpointer.dispose();
     await this.persistence.flush();
     this.persistence.dispose();
   }
 
+  /**
+   * On-demand input hydration: when an envelope freezes a consumed input
+   * this process has not registered (restart, or the row fell out of the
+   * allocator's row cache), look that one identity up by id in the host
+   * transcript and hydrate it BEFORE any stamp of this envelope. The
+   * lookup runs on a per-session serial chain, so envelopes of one
+   * session keep first-announcement order; a still-unresolvable identity
+   * reaches the stamp untouched and throws there (seeded) — the lookup
+   * never fabricates an anchor and never catches a protocol failure.
+   * Already-resolved identities stay on the synchronous path.
+   */
+  private ensureInput(envelope: AgentEventEnvelope): Promise<void> | undefined {
+    const contextInputId = envelope.contextInputId;
+    const allocator = this.persistence.announcementAllocator;
+    const previous = this.inputHydrationChains.get(envelope.sessionId);
+    if (!contextInputId?.trim()) {
+      // Identity-less envelopes need no lookup, but must not overtake a
+      // deferred predecessor on this session's chain: queue behind it so
+      // first-announcement order stays the arrival order.
+      if (!previous) return undefined;
+      const queued = previous.then(() => this.handleNow(envelope));
+      const trackedQueued = queued
+        .catch((error: unknown) => {
+          this.failFrame(envelope, error);
+        })
+        .finally(() => {
+          if (this.inputHydrationChains.get(envelope.sessionId) === trackedQueued) {
+            this.inputHydrationChains.delete(envelope.sessionId);
+          }
+        });
+      this.inputHydrationChains.set(envelope.sessionId, trackedQueued);
+      return trackedQueued;
+    }
+    if (!previous && allocator.hasInput(envelope.sessionId, contextInputId)) return undefined;
+    const run = (previous ?? Promise.resolve())
+      .then(async () => {
+        if (allocator.hasInput(envelope.sessionId, contextInputId)) return;
+        const host = this.options.getHost();
+        if (!host) return;
+        await ensureAnnouncementInputHydrated(allocator, envelope.sessionId, contextInputId, async (rowId) => {
+          const detail = await host.call<{ session?: { messages?: AnnouncementHydrateRow[] } | null }>(
+            "session.get",
+            { id: envelope.sessionId, messageAround: rowId, messageLimit: 20 },
+          );
+          return { messages: detail?.session?.messages ?? [] };
+        });
+      })
+      .then(() => this.handleNow(envelope));
+    const tracked = run
+      .catch((error: unknown) => {
+        this.failFrame(envelope, error);
+      })
+      .finally(() => {
+        if (this.inputHydrationChains.get(envelope.sessionId) === tracked) {
+          this.inputHydrationChains.delete(envelope.sessionId);
+        }
+      });
+    this.inputHydrationChains.set(envelope.sessionId, tracked);
+    return tracked;
+  }
+
   /** One event from the sidecar: fan it out, then apply its persistence effects. */
   handle(envelope: AgentEventEnvelope): void {
+    if (this.ensureInput(envelope)) return;
+    try {
+      this.handleNow(envelope);
+    } catch (error) {
+      this.failFrame(envelope, error);
+    }
+  }
+
+  /**
+   * Controllable failure for one envelope that cannot be stamped: the
+   * frame is NOT emitted as if saved and NOT persisted anchorless. The
+   * turn it belongs to is settled as an observable error through the
+   * existing ownership finalizer, an `error` envelope is fanned out, and
+   * the session chain continues with later envelopes unpolluted. This is
+   * the pipeline's existing error boundary — logging alone (the previous
+   * catch) silently dropped the frame while the turn ran on misordered.
+   */
+  private failFrame(envelope: AgentEventEnvelope, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    this.options.log("error", "announcement stamping failed; turn settled as error, frame not persisted", {
+      sessionId: envelope.sessionId,
+      contextInputId: envelope.contextInputId ?? null,
+      event: envelope.event.type,
+      error: message,
+    });
+    const turnId = envelope.turnId ?? this.options.ownership.activeTurnId(envelope.sessionId);
+    const faultKey = turnId ? `${envelope.sessionId}:${turnId}` : undefined;
+    if (faultKey && this.protocolFaultTurns.has(faultKey)) return;
+    if (faultKey) this.protocolFaultTurns.add(faultKey);
+    if (turnId && !this.options.ownership.isStaleTerminalEvent(envelope)) {
+      this.options
+        .ownership.finishTurn(envelope.sessionId, "error", "ANNOUNCEMENT_PROTOCOL", { turnId })
+        .catch((finishError: unknown) => {
+          this.options.log("warn", "turn finalization failed", {
+            sessionId: envelope.sessionId,
+            error: finishError instanceof Error ? finishError.message : String(finishError),
+          });
+        });
+      // Ownership release does not stop the sidecar run: ask it to stop
+      // this exact turn (identity-checked there), fire-and-forget — the
+      // run's terminal frames re-enter this pipeline and join the
+      // finalization claimed above, so awaiting them here would deadlock.
+      this.options.ownership.stopTurnExecution?.(envelope.sessionId, turnId);
+      this.options.emit({
+        sessionId: envelope.sessionId,
+        turnId,
+        ts: envelope.ts,
+        ...(envelope.parentToolCallId ? { parentToolCallId: envelope.parentToolCallId } : {}),
+        ...(envelope.nestedParentToolCallId ? { nestedParentToolCallId: envelope.nestedParentToolCallId } : {}),
+        ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
+        event: {
+          type: "error",
+          error: { code: "ANNOUNCEMENT_PROTOCOL", message, retriable: false, traceId: "" },
+        },
+      });
+    }
+  }
+
+  private handleNow(envelope: AgentEventEnvelope): void {
     const event = envelope.event;
+    // A generation frame whose frozen input still does not resolve after
+    // the hydration lookup must fail BEFORE any emit/persist side effect:
+    // emitting it unstamped (the old order) is the silent misorder this
+    // protocol exists to prevent. User-echo frames never bind a
+    // generation anchor, so they are exempt. `failFrame` (the caller)
+    // settles the turn with an observable error instead.
+    if (envelope.contextInputId?.trim() && !envelopeIsUserEchoFrame(envelope)) {
+      const allocator = this.persistence.announcementAllocator;
+      if (!allocator.hasInput(envelope.sessionId, envelope.contextInputId)) {
+        throw new Error(
+          `announcement allocator: unresolvable contextInputId "${envelope.contextInputId}" for session "${envelope.sessionId}": no stamp minted for that input identity`,
+        );
+      }
+    }
     if (event.type === "tool_start") {
       this.activeToolCalls.set(toolKey(envelope.sessionId, event.toolCallId), {
         sessionId: envelope.sessionId,
@@ -170,6 +326,27 @@ export class TurnEventPipeline {
         ...(envelope.nestedParentToolCallId ? { nestedParentToolCallId: envelope.nestedParentToolCallId } : {}),
         ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
       });
+      // Pre-bind the Task row's identity (`tool:<id>`) at tool_start: a
+      // child's first generation names this row as its `contextInputId`
+      // while the Task is still executing, but the row itself is only
+      // appended at tool_end. Stamping a synthetic row here binds the
+      // identity to its raw stamp before any child envelope can arrive.
+      // No catch: on a seeded session an unresolvable freeze here is a
+      // producer contract violation and must surface to the caller, never
+      // degrade into an anchorless row (the legacy unseeded entry inside
+      // `stampMessage` itself already returns the row unstamped).
+      this.persistence.announcementAllocator.stampMessage(
+        envelope.sessionId,
+        {
+          id: event.toolCallId,
+          role: "tool",
+          content: "",
+          createdAt: new Date(envelope.ts).toISOString(),
+          toolCallId: event.toolCallId,
+          status: "streaming",
+        },
+        envelope.contextInputId,
+      );
     }
     // A terminal event for a turn that no longer owns its session must not
     // clear the current turn's state. Persistence is a separate pass, so the
@@ -204,27 +381,21 @@ export class TurnEventPipeline {
         });
     switch (event.type) {
       case "message_start": {
-        if (event.message.role === "assistant") {
-          // Report the generation start to the shared allocator trigger:
-          // rows here are stamped only at append (message_end), so this
-          // frame is the pipeline's sole observation of a new generation.
-          // A child frame without its own envelope turn must not fall back
-          // to the active parent turn — that would roll the parent party's
-          // segment for a child start.
-          const generationTurnId =
-            envelope.turnId ??
-            (!envelope.parentToolCallId && !envelope.nestedParentToolCallId ? turnId : undefined);
-          if (generationTurnId) {
-            this.persistence.announcementAllocator.noteAssistantGenerationStart(
-              sessionId,
-              generationTurnId,
-              event.message.id ? `message:${event.message.id}` : undefined,
-              envelope.parentToolCallId ?? envelope.nestedParentToolCallId ?? "",
-            );
-          }
-        }
         if (event.message.role === "assistant" && !envelope.parentToolCallId) {
           this.inflightSnapshots.set(sessionId, event.message);
+        }
+        // Bind the assistant identity at its first frame (mirrors the
+        // Electron attach pass): a later steering echo carries the live
+        // reply as an unstamped `precedingAssistant` object, and only this
+        // binding lets its persistence append reuse the row's own anchor
+        // instead of the user envelope's. The returned stamp is discarded;
+        // the identity↔coordinate binding is the effect.
+        if (event.message.role === "assistant") {
+          this.persistence.announcementAllocator.stampMessage(
+            sessionId,
+            event.message,
+            envelope.contextInputId,
+          );
         }
         return;
       }
@@ -293,6 +464,7 @@ export class TurnEventPipeline {
           // A late tool_end belongs to the turn that started the tool, even if
           // another prompt has already opened a newer turn for this session.
           turnId: started?.turnId ?? envelope.turnId ?? turnId,
+          contextInputId: envelope.contextInputId,
         });
         return message;
       }
@@ -325,10 +497,19 @@ export class TurnEventPipeline {
       // before persisting it, then the user row.
       const preceding = precedingAssistant?.role === "assistant" ? precedingAssistant : undefined;
       if (preceding) this.steeringReplies.add(preceding.id);
-      for (const row of [preceding, message]) {
-        if (!row) continue;
-        void this.persistence.append({ sessionId, message: row, turnId: envelope.turnId ?? turnId });
+          // (no contextInputId: the user envelope's freeze is null/the
+          // steer's own; the preceding reply reuses the anchor bound at
+          // its message_start above)
+      if (preceding) {
+        void this.persistence.append({
+          sessionId,
+          message: preceding,
+          turnId: envelope.turnId ?? turnId,
+        });
       }
+      // The user row is its own anchor: no `contextInputId` is forwarded,
+      // so the allocator mints its plain stamp and binds no anchor.
+      void this.persistence.append({ sessionId, message, turnId: envelope.turnId ?? turnId });
       return;
     }
     if (message.role === "assistant") {
@@ -350,6 +531,7 @@ export class TurnEventPipeline {
         sessionId,
         message: subagentTagged(message, envelope),
         turnId: envelope.turnId ?? turnId,
+        contextInputId: envelope.contextInputId,
       });
       return;
     }
@@ -358,6 +540,7 @@ export class TurnEventPipeline {
         sessionId,
         message: subagentTagged(message, envelope),
         turnId: envelope.turnId ?? turnId,
+        contextInputId: envelope.contextInputId,
       });
     }
     return;
@@ -382,4 +565,18 @@ function subagentTagged(message: UiMessage, envelope: AgentEventEnvelope): UiMes
     nestedParentToolCallId: envelope.nestedParentToolCallId,
     ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
   };
+}
+
+/** Whether an envelope announces a user input row (never generation-anchored). */
+function envelopeIsUserEchoFrame(envelope: AgentEventEnvelope): boolean {
+  const event = envelope.event;
+  if (
+    event.type === "message_start" ||
+    event.type === "message_update" ||
+    event.type === "message_end" ||
+    event.type === "user_message_persisted"
+  ) {
+    return event.message?.role === "user";
+  }
+  return false;
 }

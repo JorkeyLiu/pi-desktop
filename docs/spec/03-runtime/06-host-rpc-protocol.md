@@ -398,11 +398,16 @@ to later refresh and inference; the vendor picker does not collect them.
   `messageStart` / exclusive `messageEnd` in that rank space, maps ranks back to
   physical rows for the file read, and answers with `order: "announce"`;
   `historyRuns` adds `taskRank` and `firstChildRank`. Rows carry the one-based
-  write-once `announceOrder` stamp and the host-served `canonicalCoord`:
-  when the host serves a `canonicalCoord` it is the row's key in the
-  effective currency (raw stamps of different runs are not comparable),
-  and the renderer orders canonical rows by that key, falling back to the
-  raw stamp only for rows the host did not coordinate. The host's rank cursors and
+  write-once `announceOrder` stamp, an optional `contextAnchor` (ADR 0351:
+  the stamp of the input the row's generation consumed, frozen by the
+  runtime at request preparation), the host-served structured
+  `canonicalPosition` `(contextAnchor ?? announceOrder,
+  contextAnchor ? announceOrder : 0)` on every row of a canonical answer,
+  and the legacy scalar `canonicalCoord`. The renderer orders canonical
+  rows by `canonicalPosition`; a row with only `canonicalCoord` maps to
+  `(canonicalCoord, 0)`, and the scalar never overrides a served tuple.
+  There is no per-party ordering branch: main and child rows compare on
+  the same tuple in live, host-read, and reloaded windows alike. The host's rank cursors and
   `historyRuns.taskRank` / `firstChildRank` stay paging and ordering metadata:
   they are not row sort keys, and they do not decide which Task prompts are
   drawn. A row without a stamp keeps

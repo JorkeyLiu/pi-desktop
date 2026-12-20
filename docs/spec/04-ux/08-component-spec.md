@@ -1612,12 +1612,17 @@ not a working claim, is what the reader sees.
   `03-runtime/06-host-rpc-protocol.md`); they are never downscaled into a UI
   visibility gate, so a rank outside the window says nothing about whether a
   live child of that turn is on screen.
-- When a scoped answer echoes `order: "announce"` (ADR 0348), that rule uses
-  the canonical coordinate space: child rows sort by their one-based
-  `announceOrder`, falling back to the host's physical-position rank
-  `(announceOrder ?? physicalPosition + 1, physicalPosition)` so unstamped rows
-  interleave by position instead of being hoisted after every stamped row; the
-  host's durable rank outranks an inverted live tail. `firstChildRank` and
+- When a scoped answer echoes `order: "announce"` (ADR 0348, ADR 0351), that
+  rule uses the structured tuple space: rows sort by
+  `canonicalPosition` `(contextAnchor ?? announceOrder,
+  contextAnchor ? announceOrder : 0)` — a generation's rows anchor at the
+  input it consumed (a child generation at its parent `Task` row's stamp),
+  so pre-delivery output stays above a steering row that was announced
+  mid-generation while post-delivery output falls below it. Live rows
+  derive the same tuple from their own `contextAnchor`/`announceOrder`;
+  a coordinateless row is a barrier that keeps host array order. There is
+  no per-party ordering rule, and the host's durable tuple outranks an
+  inverted live tail. `firstChildRank` and
   `taskRank` order and page rows only; they do not decide whether a prompt is
   drawn. Rank and physical cursors are never joined: a change
   of `order` replaces the retained window. A rejected `Task(resume)` still

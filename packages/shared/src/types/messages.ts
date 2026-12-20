@@ -164,6 +164,9 @@ export function isProjectedChildMessage(
     typeof summary.hasThinking === "boolean"
   );
 }
+/** Structured transcript position: consumed-input anchor + generation-local stamp. */
+export type CanonicalPosition = { anchor: number; local: number };
+
 export type UiMessage = {
   id: string;
   role: UiMessageRole;
@@ -209,11 +212,29 @@ export type UiMessage = {
    */
   announceOrder?: number;
   /**
+   * Causal anchor of a generated row: the `announceOrder` raw stamp of the
+   * consumed user input its generation answered (for a child generation, the
+   * stamp of the `tool:<parentToolCallId>` Task row). Present only on rows a
+   * generation produced; absent on user input rows (their own stamp is the
+   * anchor) and on all legacy rows, whose historical attribution is never
+   * guessed. Write-once like `announceOrder`.
+   */
+  contextAnchor?: number;
+  /**
+   * Host-served structured position of this row: `(anchor, local)` where
+   * anchor is `contextAnchor ?? announceOrder` for stamped rows, or the
+   * legacy effective coordinate for rows without a stamp, and local is the
+   * row's own stamp (0 for legacy/user rows). Served on every row of a
+   * canonical host read; absent on live rows, which derive the same tuple
+   * from `contextAnchor`/`announceOrder`. Display ordering only — never
+   * persisted back.
+   */
+  canonicalPosition?: CanonicalPosition;
+  /**
    * Host-served comparable canonical coordinate (stored announceOrder when
    * >0 — remapped by the host's per-run effective-coord rule on a mixed
-   * legacy/stamped line — else first-occurrence physical index+1). Absent
-   * when the builder has no physical index; renderer falls back to
-   * announceOrder, then anchor logic.
+   * legacy/stamped line — else first-occurrence physical index+1). Kept for
+   * older clients only; new ordering reads `canonicalPosition`.
    */
   canonicalCoord?: number;
   createdAt: string;

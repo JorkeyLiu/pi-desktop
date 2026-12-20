@@ -150,12 +150,13 @@ test("shared stamping helpers keep a positive coordinate write-once", () => {
   assert.equal(untagged.announceOrder, 4);
 });
 
-const child = (id, order, parent = "task-1", createdAt = stamp((order ?? 0) * 10)) => ({
+const child = (id, order, parent = "task-1", createdAt = stamp((order ?? 0) * 10), contextAnchor) => ({
   id,
   role: "assistant",
   content: id,
   parentToolCallId: parent,
   ...(order === undefined ? {} : { announceOrder: order }),
+  ...(contextAnchor === undefined ? {} : { contextAnchor }),
   createdAt,
   status: "complete",
 });
@@ -173,7 +174,8 @@ const task = (callId, order, createdAt = stamp((order ?? 0) * 10)) => ({
   status: "complete",
 });
 
-const toolChild = (id, order, parent = "task-1", createdAt = stamp((order ?? 0) * 10 + 5)) => ({
+
+const toolChild = (id, order, parent = "task-1", createdAt = stamp((order ?? 0) * 10 + 5), contextAnchor) => ({
   id,
   role: "tool",
   toolName: "Read",
@@ -181,6 +183,7 @@ const toolChild = (id, order, parent = "task-1", createdAt = stamp((order ?? 0) 
   parentToolCallId: parent,
   content: id,
   ...(order === undefined ? {} : { announceOrder: order }),
+  ...(contextAnchor === undefined ? {} : { contextAnchor }),
   createdAt,
   toolStatus: "completed",
 });
@@ -987,45 +990,52 @@ test("turn-segment coordinates keep a late-announced tool row in its turn, befor
   // minting the tool row still carries a coordinate inside its turn's
   // segment — before the steering row — instead of landing in the next turn.
   const allocator = createAnnouncementAllocator();
-  const messageAo = (turnId, message) =>
-    allocator.attach({
+  const attachFull = (turnId, message, contextInputId) => {
+    const envelope = allocator.attach({
       sessionId: "s",
       ...(turnId ? { turnId } : {}),
       ts: 1000,
+      ...(contextInputId ? { contextInputId } : {}),
       event: { type: "message_start", message },
-    }).announceOrder;
-  const promptAo = messageAo(undefined, {
+    });
+    return { ao: envelope.announceOrder, anchor: envelope.contextAnchor };
+  };
+  const prompt = attachFull(undefined, {
     id: "first-user", role: "user", content: "first-user", createdAt: stamp(10),
   });
-  const introAo = messageAo("turn-a", {
+  const intro = attachFull("turn-a", {
     id: "intro", role: "assistant", content: "intro", createdAt: stamp(20),
-  });
-  const steerAo = messageAo("turn-a", {
+  }, "message:first-user");
+  const steer = attachFull("turn-a", {
     id: "steer", role: "user", content: "steer", steering: true, createdAt: stamp(30),
   });
-  const waitAo = allocator.attach({
+  const waitEnv = allocator.attach({
     sessionId: "s",
     turnId: "turn-a",
     ts: 1000,
+    contextInputId: "message:first-user",
     event: { type: "tool_prepare", toolCallId: "wait-call", toolName: "TaskWait" },
-  }).announceOrder;
-  const replyAo = messageAo("turn-b", {
-    id: "reply", role: "assistant", content: "reply", createdAt: stamp(40),
   });
-  assert.ok(waitAo < steerAo, "the late tool row mints before the steering row");
-  assert.ok(steerAo < replyAo, "the next turn's segment starts after the steering row");
-  assert.ok(introAo < waitAo, "the tool row stays inside its own turn");
+  const reply = attachFull("turn-b", {
+    id: "reply", role: "assistant", content: "reply", createdAt: stamp(40),
+  }, "message:steer");
+  const promptAo = prompt.ao, steerAo = steer.ao;
+  assert.ok(waitEnv.announceOrder > steerAo, "dense mint: the late tool row stamps after the steering row");
+  assert.equal(intro.anchor, promptAo, "G1 generation freezes on the first input");
+  assert.equal(waitEnv.contextAnchor, promptAo, "the late tool row binds the pre-delivery generation anchor");
+  assert.ok(waitEnv.contextAnchor < steerAo, "tuple (anchor, order) keeps the late tool row above the steering row");
+  assert.equal(reply.anchor, steerAo, "the next generation freezes on the steering input");
 
   const row = (id, role, order, createdAt, extra = {}) => ({
     id, role, content: id, createdAt, announceOrder: order, ...extra,
   });
   let messages = [];
   messages = upsertLiveSessionMessage(messages, row("first-user", "user", promptAo, stamp(10)));
-  messages = upsertLiveSessionMessage(messages, row("intro", "assistant", introAo, stamp(20)));
+  messages = upsertLiveSessionMessage(messages, row("intro", "assistant", intro.ao, stamp(20), { contextAnchor: intro.anchor }));
   // The steering row reaches the live transcript before the tool row, whose
   // first frame (and physical arrival) is later still.
   messages = upsertLiveSessionMessage(messages, row("steer", "user", steerAo, stamp(30), { steering: true }));
-  messages = upsertLiveSessionMessage(messages, row("wait", "tool", waitAo, stamp(900), {
+  messages = upsertLiveSessionMessage(messages, row("wait", "tool", waitEnv.announceOrder, stamp(900), { contextAnchor: waitEnv.contextAnchor,
     content: "",
     toolName: "TaskWait",
     toolCallId: "wait-call",
@@ -1042,7 +1052,7 @@ test("turn-segment coordinates keep a late-announced tool row in its turn, befor
       },
     },
   }));
-  messages = upsertLiveSessionMessage(messages, row("reply", "assistant", replyAo, stamp(40)));
+  messages = upsertLiveSessionMessage(messages, row("reply", "assistant", reply.ao, stamp(40), { contextAnchor: reply.anchor }));
   assert.deepEqual(
     messages.map((entry) => entry.id),
     ["first-user", "intro", "wait", "steer", "reply"],
@@ -1087,73 +1097,76 @@ test("same-turn post-steering generation sorts below the steering row, pre-deliv
   // generation G2 starts under the SAME turnId. Every frame goes through the
   // real allocator's attach, exactly as Electron main's announceAndEmit does.
   const allocator = createAnnouncementAllocator();
-  const attach = (event, turnId) =>
+  const attach = (event, turnId, contextInputId) =>
     allocator.attach({
       sessionId: "s",
       ...(turnId ? { turnId } : {}),
       ts: 1000,
+      ...(contextInputId ? { contextInputId } : {}),
       event,
-    }).announceOrder;
+    });
   const ts = (ms) => stamp(ms);
 
   // Ordinary prompt row (no turnId: global mint).
   const promptAo = attach({
     type: "message_start",
     message: { id: "first-user", role: "user", content: "first-user", createdAt: ts(10) },
-  });
-  // G1: assistant generation starts under turn-a.
-  const introAo = attach({
+  }).announceOrder;
+  // G1 generation freezes on the first input.
+  const introEnv = attach({
     type: "message_start",
     message: { id: "intro", role: "assistant", content: "intro", createdAt: ts(20) },
-  }, "turn-a");
+  }, "turn-a", "message:first-user");
   attach({
     type: "message_update",
     message: { id: "intro", role: "assistant", content: "intro…", createdAt: ts(20) },
-  }, "turn-a");
-  // Steering echo frames (message_start then message_end carrying the
-  // preceding streaming assistant), stamped while G1 is still generating.
+  }, "turn-a", "message:first-user");
+  // Steering echo frames, stamped while G1 is still generating. The echo
+  // itself carries no generation freeze.
   const steerMessage = {
     id: "steer", role: "user", content: "steer", steering: true, createdAt: ts(30),
   };
-  const steerAo = attach({ type: "message_start", message: steerMessage }, "turn-a");
+  const steerAo = attach({ type: "message_start", message: steerMessage }, "turn-a").announceOrder;
   attach({
     type: "message_end",
     message: steerMessage,
     precedingAssistant: { id: "intro", role: "assistant", content: "intro…", createdAt: ts(20) },
   }, "turn-a");
-  // G1's tool row announces only now — its first frame is after the steering
-  // stamp but it belongs to the pre-delivery generation.
-  const waitAo = attach(
+  // G1's tool row announces only now — after the steering stamp, still
+  // frozen on the pre-delivery input, so its tuple sorts above the steer.
+  const waitEnv = attach(
     { type: "tool_prepare", toolCallId: "wait-call", toolName: "TaskWait" },
     "turn-a",
+    "message:first-user",
   );
-  attach({ type: "tool_start", toolCallId: "wait-call", toolName: "TaskWait", args: {} }, "turn-a");
-  attach({ type: "tool_end", toolCallId: "wait-call", result: "done" }, "turn-a");
-  // Turn boundary: pi-agent-core drains the steering into the context; the
-  // runtime ignores the drained user frame. No allocator frame occurs here.
-  // G2: a fresh assistant generation under the same durable turnId.
-  const replyAo = attach({
+  attach({ type: "tool_start", toolCallId: "wait-call", toolName: "TaskWait", args: {} }, "turn-a", "message:first-user");
+  attach({ type: "tool_end", toolCallId: "wait-call", result: "done" }, "turn-a", "message:first-user");
+  // G2 generation freezes on the delivered steering input.
+  const replyEnv = attach({
     type: "message_start",
     message: { id: "reply", role: "assistant", content: "reply", createdAt: ts(40) },
-  }, "turn-a");
+  }, "turn-a", "message:steer");
   attach({
     type: "message_update",
     message: { id: "reply", role: "assistant", content: "reply…", createdAt: ts(40) },
-  }, "turn-a");
-  const todoAo = attach(
+  }, "turn-a", "message:steer");
+  const todoEnv = attach(
     { type: "tool_prepare", toolCallId: "todo-call", toolName: "TodoWrite" },
     "turn-a",
+    "message:steer",
   );
-  attach({ type: "tool_end", toolCallId: "todo-call", result: "done" }, "turn-a");
+  attach({ type: "tool_end", toolCallId: "todo-call", result: "done" }, "turn-a", "message:steer");
   attach({
     type: "message_end",
     message: { id: "reply", role: "assistant", content: "reply", createdAt: ts(40) },
-  }, "turn-a");
+  }, "turn-a", "message:steer");
 
-  assert.ok(waitAo < steerAo, "the pre-delivery tool row mints before the steering row");
-  assert.ok(steerAo < replyAo, "the post-delivery generation mints after the steering row");
-  assert.ok(replyAo < todoAo, "the new generation's tool row follows its assistant row");
-  assert.ok(introAo < waitAo, "the tool row stays inside the pre-delivery generation");
+  assert.equal(introEnv.contextAnchor, promptAo);
+  assert.equal(waitEnv.contextAnchor, promptAo, "pre-delivery tool binds G1's frozen input");
+  assert.ok(waitEnv.announceOrder > steerAo, "dense mint stamps the late tool after the steering row");
+  assert.equal(replyEnv.contextAnchor, steerAo, "post-delivery generation freezes on the steering input");
+  assert.equal(todoEnv.contextAnchor, steerAo);
+  assert.ok(replyEnv.announceOrder < todoEnv.announceOrder);
 
   const row = (id, role, order, createdAt, extra = {}) => ({
     id, role, content: id, createdAt, announceOrder: order, ...extra,
@@ -1162,9 +1175,10 @@ test("same-turn post-steering generation sorts below the steering row, pre-deliv
   // before the late G1 tool row, and G2 rows land last.
   let messages = [];
   messages = upsertLiveSessionMessage(messages, row("first-user", "user", promptAo, ts(10)));
-  messages = upsertLiveSessionMessage(messages, row("intro", "assistant", introAo, ts(20)));
+  messages = upsertLiveSessionMessage(messages, row("intro", "assistant", introEnv.announceOrder, ts(20), { contextAnchor: introEnv.contextAnchor }));
   messages = upsertLiveSessionMessage(messages, row("steer", "user", steerAo, ts(30), { steering: true }));
-  messages = upsertLiveSessionMessage(messages, row("wait", "tool", waitAo, ts(900), {
+  messages = upsertLiveSessionMessage(messages, row("wait", "tool", waitEnv.announceOrder, ts(900), {
+    contextAnchor: waitEnv.contextAnchor,
     content: "",
     toolName: "TaskWait",
     toolCallId: "wait-call",
@@ -1178,8 +1192,9 @@ test("same-turn post-steering generation sorts below the steering row, pre-deliv
       },
     },
   }));
-  messages = upsertLiveSessionMessage(messages, row("reply", "assistant", replyAo, ts(40)));
-  messages = upsertLiveSessionMessage(messages, row("todo", "tool", todoAo, ts(50), {
+  messages = upsertLiveSessionMessage(messages, row("reply", "assistant", replyEnv.announceOrder, ts(40), { contextAnchor: replyEnv.contextAnchor }));
+  messages = upsertLiveSessionMessage(messages, row("todo", "tool", todoEnv.announceOrder, ts(50), {
+    contextAnchor: todoEnv.contextAnchor,
     toolName: "TodoWrite",
     toolCallId: "todo-call",
     toolStatus: "success",
@@ -1223,19 +1238,24 @@ test("child steering rolls only the child segment: the steer block leaves the su
       ts: 1000,
       ...extra,
       event,
-    }).announceOrder;
-  const childStart = (id) => attach(
+    });
+  // The parent Task row registers the child's initial-input identity
+  // (`tool:task-1`); child G1 freezes on it directly (no invented prompt row).
+  const taskAo = attach({ type: "tool_prepare", toolCallId: "task-1", toolName: "Task" }).announceOrder;
+  const childCtx = "tool:task-1";
+  const childStart = (id, contextInputId) => attach(
     { type: "message_start", message: { id, role: "assistant", content: id, createdAt: stamp(20), parentToolCallId: "task-1" } },
-    { parentToolCallId: "task-1" },
+    { parentToolCallId: "task-1", contextInputId },
   );
 
-  const g1Ao = childStart("g1");
-  const g1ToolAo = attach(
+  const g1Env = childStart("g1", childCtx);
+  const g1Ao = g1Env.announceOrder, g1Anchor = g1Env.contextAnchor;
+  const g1ToolEnv = attach(
     { type: "tool_prepare", toolCallId: "g1-tool-call", toolName: "Read" },
-    { parentToolCallId: "task-1" },
+    { parentToolCallId: "task-1", contextInputId: childCtx },
   );
-  // Child steer echo (TaskSteer delivery): user row, steering, attributed to
-  // the child party under the parent turn.
+  const g1ToolAo = g1ToolEnv.announceOrder;
+  // Child steer echo (TaskSteer delivery): user row, no generation freeze.
   const steerMessage = {
     id: "child-steer", role: "user", content: "child-steer", steering: true,
     parentToolCallId: "task-1", createdAt: stamp(30),
@@ -1243,33 +1263,41 @@ test("child steering rolls only the child segment: the steer block leaves the su
   const steerAo = attach(
     { type: "message_start", message: steerMessage },
     { parentToolCallId: "task-1" },
-  );
+  ).announceOrder;
   const steerEndAo = attach(
     { type: "message_end", message: steerMessage },
     { parentToolCallId: "task-1" },
-  );
+  ).announceOrder;
   assert.equal(steerEndAo, steerAo, "the echo's later frame reuses the steering stamp");
-  // The parent's own next generation starts before the child delivers: it is
-  // not the steered party, so it must not roll (or consume) the child's
-  // pending segment — it mints inside the current segment.
-  const mainNextAo = attach({
+  // The parent's own next generation starts meanwhile: party never enters
+  // the comparison — it simply carries no child anchor.
+  const mainNextEnv = attach({
     type: "message_start",
     message: { id: "main-next", role: "assistant", content: "main-next", createdAt: stamp(35) },
   });
-  assert.ok(mainNextAo < steerAo, "a parent generation does not roll the child's pending segment");
-  // The child's pre-delivery generation still announces a late tool row.
-  const g1LateAo = attach(
+  assert.equal(mainNextEnv.contextAnchor, undefined, "parent generation is not anchored to the child input");
+  // The child's pre-delivery generation still announces a late tool row,
+  // frozen on the same Task input: tuple keeps it above the steer row.
+  const g1LateEnv = attach(
     { type: "tool_prepare", toolCallId: "g1-late-call", toolName: "Read" },
-    { parentToolCallId: "task-1" },
+    { parentToolCallId: "task-1", contextInputId: childCtx },
   );
-  assert.ok(g1LateAo < steerAo, "the child's pre-delivery tool row stays above the steer row");
-  // Delivery at the child's next turn boundary: its fresh generation rolls.
-  const g2Ao = childStart("g2");
-  const g2ToolAo = attach(
+  const g1LateAo = g1LateEnv.announceOrder;
+  assert.equal(g1Anchor, taskAo, "child G1 anchors at the parent Task row's own stamp");
+  assert.equal(g1ToolEnv.contextAnchor, taskAo);
+  assert.equal(g1LateEnv.contextAnchor, taskAo, "late pre-delivery tool stays frozen on the Task input");
+  assert.ok(g1LateAo > steerAo, "dense mint stamps the late tool after the steer row");
+  // Delivery: the child's fresh generation freezes on the steering input.
+  const g2Env = childStart("g2", "message:child-steer");
+  const g2Ao = g2Env.announceOrder, g2Anchor = g2Env.contextAnchor;
+  const g2ToolEnv = attach(
     { type: "tool_prepare", toolCallId: "g2-tool-call", toolName: "Read" },
-    { parentToolCallId: "task-1" },
+    { parentToolCallId: "task-1", contextInputId: "message:child-steer" },
   );
-  assert.ok(g1Ao < g1ToolAo && g1ToolAo < steerAo, "G1 rows and their stamp precede the steer row");
+  const g2ToolAo = g2ToolEnv.announceOrder;
+  assert.equal(g2Anchor, steerAo, "post-delivery child generation anchors at the steer row");
+  assert.equal(g2ToolEnv.contextAnchor, steerAo);
+  assert.ok(g1Ao < g1ToolAo && g1ToolAo < steerAo, "G1 rows stamp before the steer row");
   assert.ok(steerAo < g2Ao && g2Ao < g2ToolAo, "post-delivery child rows stamp after the steer row");
 
   // Subagent-page projection from a scrambled live array: the steer block
@@ -1281,7 +1309,7 @@ test("child steering rolls only the child segment: the steer block leaves the su
   const entry = applySubagentHistoryPage(
     createSubagentHistoryEntry("s", "d1", 1),
     detailPage(
-      [child("g1", g1Ao, "task-1", stamp(20)), toolChild("g1-tool", g1ToolAo, "task-1", stamp(25))],
+      [child("g1", g1Ao, "task-1", stamp(20), g1Anchor), toolChild("g1-tool", g1ToolAo, "task-1", stamp(25), g1Anchor)],
       {
         order: "announce",
         messageStart: 1,
@@ -1294,16 +1322,77 @@ test("child steering rolls only the child segment: the steer block leaves the su
     2,
   );
   const live = [
-    child("g2", g2Ao, "task-1", stamp(40)),
-    toolChild("g2-tool", g2ToolAo, "task-1", stamp(45)),
+    child("g2", g2Ao, "task-1", stamp(40), g2Anchor),
+    toolChild("g2-tool", g2ToolAo, "task-1", stamp(45), g2Anchor),
     user("child-steer", steerAo),
-    toolChild("g1-late", g1LateAo, "task-1", stamp(900)),
-    child("g1", g1Ao, "task-1", stamp(20)),
-    toolChild("g1-tool", g1ToolAo, "task-1", stamp(25)),
+    toolChild("g1-late", g1LateAo, "task-1", stamp(900), g1Anchor),
+    child("g1", g1Ao, "task-1", stamp(20), g1Anchor),
+    toolChild("g1-tool", g1ToolAo, "task-1", stamp(25), g1Anchor),
   ];
   assert.deepEqual(
     subagentHistoryMessages(entry, live).map((row) => row.id),
     ["task-1-row", "g1", "g1-tool", "g1-late", "child-steer", "g2", "g2-tool"],
     "the steer block projects between the child's G1 and G2 rows",
+  );
+});
+
+test("resume prompt position comes from the resume Task row's own stamp, never the parent generation anchor", () => {
+  // Parent sequence: input1 raw1; initial Task raw3 (parent key (1,3));
+  // child reply raw4 anchored at the initial Task (3,4). Later the parent
+  // resumes under the SAME input1: resume Task raw20 (parent key (1,20)).
+  // Borrowing the parent generation position (1,20) for the derived child
+  // prompt would sort it above the old child output (3,4). The child
+  // input's own position is the resume Task row itself: (20,0) — so a
+  // zero-child resume prompt sits at the BOTTOM, after the old output.
+  const initialTask = { ...task("task-1", 3), contextAnchor: 1 };
+  const resumeTask = {
+    ...task("task-2", 20),
+    contextAnchor: 1,
+    toolArgs: { task: "Resume brief", resume: "task-1" },
+    toolResult: { details: { delegationId: "d1", status: "running" } },
+    toolStatus: "running",
+  };
+  const oldChild = child("ca1", 4, "task-1", stamp(40), 3);
+  const entry = {
+    ...createSubagentHistoryEntry("s", "d1", 1),
+    order: "announce",
+    scoped: true,
+    pages: [{ start: 0, end: 3, ids: ["ca1"] }],
+    hasMoreAfter: false,
+    context: [initialTask, resumeTask],
+    messages: [oldChild],
+  };
+  // Deliberately inverted arrival: the resume source row is presented
+  // before the old child in the context list. In the PARENT scope the
+  // resume row's (1,20) key is correct; the child tab must reconcile it
+  // as a child input (20,0) instead of borrowing that parent key.
+  const transcript = subagentHistoryTranscript(entry, [], "d1");
+  assert.deepEqual(
+    transcript?.turns.map((turn) => ({ callId: turn.callId, rows: turn.rows.map((r) => r.message.id) })),
+    [
+      { callId: "task-1", rows: ["ca1"] },
+      { callId: "task-2", rows: [] },
+    ],
+    "the zero-child running resume turn is last, not above the old output",
+  );
+  const promptOrder = transcript?.turns.filter((t) => t.showPrompt).map((t) => t.callId) ?? [];
+  assert.deepEqual(promptOrder, ["task-1", "task-2"], "running resume prompt draws at the bottom");
+
+  // Stopped variant: same source rows, resume settled/stopped with no child
+  // rows — it must still not jump above the old output (task text check via
+  // turns: a stopped zero-child turn contributes nothing, and crucially the
+  // visible order of the surviving rows is unchanged).
+  const stoppedEntry = {
+    ...entry,
+    context: [
+      initialTask,
+      { ...resumeTask, toolStatus: "success", toolResult: { details: { delegationId: "d1", status: "completed" } } },
+    ],
+  };
+  const stoppedTranscript = subagentHistoryTranscript(stoppedEntry, [], "d1");
+  assert.deepEqual(
+    stoppedTranscript?.turns.map((turn) => turn.callId),
+    ["task-1"],
+    "stopped zero-child resume draws no prompt turn and cannot jump above old output",
   );
 });
