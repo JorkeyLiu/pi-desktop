@@ -3129,6 +3129,29 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   `25d56f5b6af82fad…`/base `44f09be6e`, 6 screenshots in scratch
   `artifacts/scoped-history-real-host`). No snapshot causal API exists and
   native focus/paint timing is not claimed verified.
+  Final merged-source record: all three suites were rerun from a clean
+  rebuild of the merged tree at commit
+  `042b91b9463408808f1cd14630bfcef1ee9e937b` (tree
+  `1df6726d3d1d51d68c5072bd6c7e3ea31a1c200d`); `pnpm build:js` exit 0.
+  Tested source = that commit; base = `44f09be6e` (legacy harness base
+  `origin/main` `e98d83a0…` recorded separately above). Results, all PASS
+  (exit 0): `e2e-context-causal-order` — complete child final + quit/relaunch;
+  child `prompt < reply0 < steerA < replyA < steerB < replyFinal` with replyA
+  position `(8, 15)`; main `Task < steerMain < replySteer`; prompt/stop
+  retained before the first response; host `canonicalPosition` identical
+  before/after restart. `e2e-legacy-rebuild-mark-real-host` exit 0.
+  `e2e-scoped-history-real-host` 19 phases `ok:true`, `defects=[]`,
+  sourceSha `7a75c982e819d94d…`, no untracked diff, screenshots in scratch
+  `artifacts/scoped-history-real-host`. Environment: macOS arm64, Node
+  24.12, hidden Electron with own temp HOME/data/profile/project dirs and a
+  loopback SSE model stub; no real provider, no user instance, no
+  `verify:ui:*`, no installation. Artifact fingerprints (sha256): runtime
+  `94998ed2…ec219`, tracker `ac856afc…9aa4`, shared `969b27a3…a3e2`,
+  host-runtime `5f40a071…b6ee` (Rust diff `a6ef3a5a0..042b91b94` is empty),
+  main `1dafaa6d…182f86`, renderer `a16bb78d…25c` (full hashes in the
+  recorded run output; logs are not committed). Native focus/paint timing
+  is not claimed verified. This record commit is docs-only: no production
+  change follows the tested source `042b91b94`.
 
 #### E2E-207c: A main-window change never disturbs an open delegation panel
 
