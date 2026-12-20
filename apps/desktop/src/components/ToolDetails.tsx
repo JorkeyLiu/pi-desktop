@@ -51,12 +51,22 @@ const BLOCK_LABEL_KEYS: Record<ToolBlock["role"], string> = {
   input: "chat.toolInput",
 };
 
-function blockCopyText(block: ToolBlock): string {
+function blockCopyText(
+  block: ToolBlock,
+  t: (key: string) => string,
+): string {
   switch (block.kind) {
     case "asktool":
       return block.questions
         .map(({ question, answers }) => `${question}：${answers?.join("、") ?? ""}`)
         .join("\n---\n");
+    case "parentMessages":
+      return block.messages
+        .map(
+          (message) =>
+            `${message.role === "user" ? t("chat.toolParentUser") : t("chat.toolParentAssistant")}: ${message.content}`,
+        )
+        .join("\n\n");
     case "code":
       return block.text;
     case "diff":
@@ -91,7 +101,9 @@ function blockCopyText(block: ToolBlock): string {
       // Nothing matched, so there are no bytes to hand back.
       return "";
     case "note":
-      return block.code ? `${block.code}: ${block.text}` : block.text;
+      return block.code
+        ? `${block.code}: ${block.text}`
+        : block.text || (block.labelKey ? t(block.labelKey) : "");
   }
 }
 
@@ -325,9 +337,51 @@ function EmptyResult({
         {t(
           block.scope === "files"
             ? "chat.toolEmptyFiles"
-            : "chat.toolEmptyMatches",
+            : block.scope === "parentMessages"
+              ? "chat.toolParentEmpty"
+              : "chat.toolEmptyMatches",
         )}
       </span>
+    </div>
+  );
+}
+
+/**
+ * The parent messages one `ReadParentConversation` page returned, in the
+ * producer's order. Each message is plain text under its own role label —
+ * never Markdown or HTML — so a parent's markup, links, or directives stay
+ * inert data on the page. Paging and content truncation are stated as the
+ * two distinct facts they are; the producer's combined `truncated` flag is
+ * never read as either.
+ */
+function ParentMessages({
+  block,
+}: {
+  block: Extract<ToolBlock, { kind: "parentMessages" }>;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="tool-parent-messages">
+      <div className="tool-parent-message-list" data-scroll-owner={SCROLL_OWNER_CHAINED}>
+        {block.messages.map((message, index) => (
+          <div className="tool-parent-message" key={`${message.role}-${index}`}>
+            <span className="tool-parent-role">
+              {t(
+                message.role === "user"
+                  ? "chat.toolParentUser"
+                  : "chat.toolParentAssistant",
+              )}
+            </span>
+            <pre className="tool-parent-content">{message.content}</pre>
+          </div>
+        ))}
+      </div>
+      {block.hasMore ? (
+        <div className="tool-parent-notice">{t("chat.toolParentHasMore")}</div>
+      ) : null}
+      {block.contentTruncated ? (
+        <div className="tool-parent-notice">{t("chat.toolParentContentTruncated")}</div>
+      ) : null}
     </div>
   );
 }
@@ -354,6 +408,33 @@ function DiffBlock({ block }: { block: Extract<ToolBlock, { kind: "diff" }> }) {
       </div>
       <DiffDisplayLimit budget={budget} />
       <MoreNote hidden={block.hidden} />
+    </div>
+  );
+}
+
+/**
+ * A note's sentence. A note that carries only a `labelKey` (the parent read's
+ * omitted-raw and unparsed-envelope notices) states that localized sentence
+ * as its text; a note with its own text keeps printing it verbatim.
+ */
+function ToolNote({
+  block,
+}: {
+  block: Extract<ToolBlock, { kind: "note" }>;
+}) {
+  const { t } = useTranslation();
+  const text =
+    block.text || (block.labelKey ? t(block.labelKey) : "");
+  return (
+    <div className={cx("tool-note", block.role === "error" && "is-error")}>
+      {block.role === "error" ? (
+        <IconCircleAlert size={13} />
+      ) : (
+        <IconInfo size={13} />
+      )}
+      <span className="tool-note-text">
+        {block.code ? `${text} (${block.code})` : text}
+      </span>
     </div>
   );
 }
@@ -424,6 +505,8 @@ function BlockBody({
       return <ToolChecklist block={block} />;
     case "document":
       return <ToolDocumentCard block={block} />;
+    case "parentMessages":
+      return <ParentMessages block={block} />;
     case "raw":
       return <ToolRawPayload block={block} />;
     case "image":
@@ -431,18 +514,7 @@ function BlockBody({
     case "empty":
       return <EmptyResult block={block} />;
     case "note":
-      return (
-        <div className={cx("tool-note", block.role === "error" && "is-error")}>
-          {block.role === "error" ? (
-            <IconCircleAlert size={13} />
-          ) : (
-            <IconInfo size={13} />
-          )}
-          <span className="tool-note-text">
-            {block.code ? `${block.text} (${block.code})` : block.text}
-          </span>
-        </div>
-      );
+      return <ToolNote block={block} />;
   }
 }
 
@@ -517,8 +589,9 @@ export function ToolDetailBlocks({
               // channel name for screen readers instead of a heading the
               // terminal would have had to repeat next to its own.
               <span className="sr-only">{label}</span>
-            ) : block.kind === "empty" ? null : (
-              <BlockHead label={label} copy={blockCopyText(block)} />
+            ) : block.kind === "empty" ||
+              (block.kind === "note" && block.labelKey && !block.text) ? null : (
+              <BlockHead label={label} copy={blockCopyText(block, t)} />
             )}
             <BlockBody block={block} streaming={streaming} plain={plain} />
           </section>
@@ -538,6 +611,7 @@ const CHIP_LABEL_KEYS: Record<ToolChip["role"], string> = {
   scratch: "chat.toolChipScratch",
   external: "chat.toolChipExternal",
   lines: "chat.toolChipLines",
+  parentMessages: "chat.toolChipParentMessages",
   size: "chat.toolChipSize",
 };
 

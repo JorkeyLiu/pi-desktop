@@ -2932,6 +2932,132 @@ minute, minutes plus seconds below one hour, and hours plus minutes (and
 seconds when non-zero) from one hour onward. Zero-value units are omitted, so
 `90m` is rendered as `1h 30m`.
 
+### 9.1a Tool presentation acceptance
+
+A tool is not delivered when it can be called. Its user-visible experience —
+what the reader sees, when, and what happens next — is part of the tool's
+design, chosen before implementation, not a renderer added after the schema
+and backend are done. The per-tool rows in §9.3 record those choices; this
+section states the rules they were chosen under and does not restate them.
+It is normative, not mechanical: the type system forces a new `ToolAction`
+through every exhaustive `Record`, but reusing the generic `use` action (or
+silently inheriting a surface) compiles, so a reviewer checks that a new
+tool carries its surface decision here — a §9.3 row, a domain component, or
+an explicit generic fallback — rather than trusting the build.
+
+- **Start from the user's task, then pick a surface.** Before any structure:
+  what is the reader trying to do, and what result, action, state, or next
+  step do they need to see? When should it be visible and how does it
+  update? What does the reader *not* need shown? Only then choose the
+  surface: a tool row with expandable blocks, a domain document/code/diff
+  view, a domain state projection, or the explicit generic fallback. The
+  shape the tool returns is not the shape of the screen — a mechanical field
+  table or JSON dump is never the default delivery.
+- **The surface follows the need; no surface is mandatory.** A tool whose
+  call is the experience gets an ordinary row (this section's tool-row
+  rules below). A tool whose point is durable state gets a projection of
+  that state instead of a call record. `TodoWrite` is the standing example:
+  the reader needs the plan — completed, current, and pending items with an
+  overall progress ratio — not the `todos[]` schema, so the checklist
+  renders the host-committed snapshot as a progress line and state rows,
+  and the structured data serves state sync only. No tool is forced to add
+  an expandable row, `Raw`, `Input`, a dedicated icon, or a `ToolBlock` kind
+  to justify its existence, and no existing tool's data protocol changes to
+  satisfy a visual preference.
+- **Floor vs. recipes.** Two different things must not be conflated. The
+  floor is universal: fidelity to the declared authoritative source,
+  accurate state and error reporting, permissions and safety, inert
+  rendering of source text, accessibility and i18n, consistency with the
+  shared surface the reader is already in, and honest evidence (below).
+  The recipes are defaults, not a ceiling: the `Read`/`Grep`/`Skill`
+  pattern — a plain tool row whose body is the result itself, ordinary
+  `ToolBlock` kinds, shared icons. They are the starting point for a new
+  tool row, and no more. When the user's task proves a recipe insufficient,
+  extend with a domain component, layout, or interaction; reuse needs no
+  quota of cases to justify itself, and neither does a justified extension.
+  Shared primitives (`components/ui.tsx`, per `apps/desktop/src/AGENTS.md`)
+  remain mandatory for generic controls; a domain component for domain
+  state complements them and is not a rival primitive.
+- **Declare the contract from the experience side.** The producer contract
+  states, for the chosen surface: its audience, which half of the envelope
+  is authoritative (`content` text or structured `details`), and how the
+  visible state derives from it. `details`-first is the common case, not a
+  rule: text-first contracts (`Skill`'s document, the
+  `ReadParentConversation` page) carry their body only in `content`, and
+  counter-only `details` beside them must never displace or impersonate that
+  body. A count states what it counts — messages returned on this page are
+  not a match total — and nothing repeats what the surface already states.
+  Dynamic, plugin, MCP, and unknown tools take the explicit generic
+  fallback unless a surface is deliberately chosen for them.
+- **Tool-row surface rules (only when that surface is chosen).** Identity is
+  matched on the exact bare name with its namespace boundary stated
+  (`functions.` stripped, a plugin source prefix never promoted to a
+  built-in), never by suffix resemblance, and localized in both catalogs.
+  The glyph comes through `ToolActionIcon`/`data-icon` and must fit the
+  action semantically — an existing Lucide glyph may be shared, but a
+  recognized built-in the reader must tell apart gets an explicit mapping
+  instead of silently inheriting the generic wrench. Hint and chips are
+  read from the declared source, never invented from argument echoes. A
+  successful body is the result itself: no unconditional `Raw` disclosure
+  and no `Input` fields beneath it (`Read`/`Grep`/`Skill` pattern); `Input`
+  shows only an argument the reader needs that the surface does not already
+  express, and `Raw` remains the existing collapsed diagnostic for unknown
+  payloads — no second "calling details" container is invented. Main and
+  child sessions render through the same pipeline; a tool that exists only
+  in child sessions still gets its full row there.
+- **Faithful, inert, complete — on whichever surface.** Preserve the
+  producer's order and roles; render source text as plain text or through
+  an existing safe renderer, never as executable HTML or Markdown.
+  Structured bodies are shape-validated before they earn trusted rendering
+  (roles, counts against lists, flag types). A malformed or partial result
+  degrades to the generic rendering with its returned text kept verbatim as
+  unparsed diagnosis where that aids debugging — never fabricated roles or
+  counts, and never the same bytes twice. Every applicable outcome has a
+  defined behavior: normal, empty, error, malformed, oversized, plus
+  pagination, truncation, partial, cancelled, and pending where the
+  contract has them. `hasMore` (more pages exist) is never worded as
+  content truncation, and a combined producer flag earns no generic chip
+  until its semantics are proven. The key error sentence stays visible and
+  is never replaced by counters or codes. Text beyond the producer's own
+  bound is withheld with a visible note rather than silently dropped, while
+  a legal result within that bound renders in full — a generic bound must
+  not eat it. The parent read's role-labeled conversation body is this
+  section applied, not a template: not every tool's body is structured
+  fields.
+- **Evidence follows the surface.** Acceptance uses the test levels in root
+  `AGENTS.md` §12 and recording per §16 there — always the representative
+  user path through the *chosen* surface. The click-through requirement
+  (`ToolRow` head click → `aria-expanded` → body) applies only to the
+  tool-row branch. A domain projection instead proves a real call or update
+  producing its visible state, including completed and failed states; a
+  todo checklist is never forced to prove itself through a tool-row probe.
+  Isolated SSR or block-only rendering proves a body, not an interaction,
+  and must not be reported as one.
+
+The mapping points (kept as a list, not a table, so it stays a pointer
+rather than a second catalog):
+
+- Producer contract (name, arguments, chosen surface, `content`/`details`
+  semantics): the runtime tool definition, e.g.
+  `packages/agent-runtime/src/parent-conversation.ts`.
+- Display action, identity, summary (tool-row surface):
+  `apps/desktop/src/lib/tool-display.ts`.
+- Icon, action and running verbs (tool-row surface):
+  `apps/desktop/src/features/chat/transcript/shared.tsx` (`ToolActionIcon`),
+  `apps/desktop/src/components/icons.tsx`, the `packages/i18n` catalogs.
+- Presentation (blocks, chips, projection state): the tool's mapping in
+  `apps/desktop/src/lib/tool-presentation.ts`.
+- Tool-row rendering, copy affordance, row head:
+  `apps/desktop/src/components/ToolDetails.tsx`,
+  `apps/desktop/src/features/chat/transcript/ToolRow.tsx`.
+- Domain projections: the domain component and the block/state that feeds
+  it, e.g. `apps/desktop/src/components/tool/ToolChecklist.tsx` fed by the
+  `todos` block.
+- Per-tool record and scenario coverage: §9.3 below;
+  `docs/spec/06-delivery/04-e2e-test-plan.md`.
+
+When a path moves, update its line here and nowhere else.
+
 ### 9.2 Anatomy
 ```text
 [sparkle] Processed for 12s  3 tools                 [›]
@@ -3005,6 +3131,17 @@ seconds when non-zero) from one hour onward. Zero-value units are omitted, so
   `data-tool-name`. An unknown tool with no summarizable argument falls back to
   its display name as its hint, so the head would print that name twice: the row
   drops that repeat rather than broadening the hint rules.
+  `ReadParentConversation` follows the same identity rule; it is its own
+  action (`parentRead`, exact bare name only — never the file-read action),
+  so its row glyph is the quoted-message icon (`MessageSquareQuote`, named
+  `data-icon="parentRead"`) shared by main and child sessions alike, instead
+  of the generic wrench; a merely similar plugin tool keeps the generic
+  glyph. Its hint is the
+  `query` keyword it filtered by (no hint without one); its chip states how
+  many messages the returned page carried, read from the validated payload
+  itself — never a match total, and never from the counter-only `details`
+  alone. The producer's combined `truncated` flag earns no generic chip on
+  this row.
 - The primary argument is a clamped single-line hint. Natural-language
   descriptions use the UI sans face at the header size; structured commands and
   paths remain monospace.
@@ -3068,9 +3205,11 @@ seconds when non-zero) from one hour onward. Zero-value units are omitted, so
 ### 9.3 Expanded blocks
 
 The expanded body is a list of labeled blocks, never a JSON dump (D192). The
-pi-ai result envelope carries the structured payload in `details` and repeats it
-as text for the model; only the structured half is rendered, so no byte appears
-twice — with one exception: on a failure the text blocks state the reason, and
+pi-ai result envelope carries a structured payload in `details` and repeats the
+result as text for the model. Which half is authoritative is decided per tool by its
+producer contract (§9.1a): most tools render from `details` and never repeat the
+text; text-first tools (a `Skill` document, the parent-conversation page) render
+their body from `content` — either way no byte appears twice. One exception: on a failure the text blocks state the reason, and
 `details` records only the verdict (a refusal's explanation beside
 `accepted: false`), so that sentence is the reason a reader expands the row for.
 When the record is nothing but that verdict, the sentence is the whole body: the
@@ -3099,6 +3238,7 @@ the record it came with.
 | any failure | `Error` — message plus code, listed first. A failure explains itself with the envelope's own sentence when `details` does not restate it; a text block that merely re-serializes `details` is never printed as a reason. The record it came with is listed beside its `Raw` disclosure — except when that record is only the refusal verdict the sentence already states (an all-false `accepted`/`success`/`ok`, nothing else): then the sentence is the whole body, and no verdict field or payload is drawn. A failed `SubagentHandoff` always keeps just that sentence, even when its record carries further diagnostics: for that built-in alone no field, reason code or payload is ever drawn. A failure that recorded no result states the `code` and `message` the row carries, or — recording neither — one localized sentence saying no reason was reported: it never opens on an empty body |
 | Browser plugin (`plugin_pi_browser_Browser` only) | the curated per-action result: `navigate` title/address fields, `snapshot` page tree, `screenshot` captured image, `click`/`fill` target, `evaluate`/`cdp` returned value (`null`/`false`/`0`/`""` preserved), `console` entries — beside one closed `Raw` disclosure of the untouched payload on success (skipped past the size bound). A failed or denied call prints only its `Error` note: never input, state, result, raw or images, even when the record echoes arguments |
 | TaskSteer | exactly one `Output` block with the sent guidance text — no target field, no receipt, no status, no raw. A failed or denied call prints only its `Error` note |
+| ReadParentConversation | `Parent messages` only — the returned page's messages in the producer's order, each under its role label (`User` / `Main agent`) as plain text (never Markdown or HTML, so parent text cannot become markup); "More earlier matching messages are available" (`hasMore`) and "Message content was truncated" (`contentTruncated`) are separate notices and are never merged. Like `Read`, `Grep`, and `Skill`, a valid page draws no `Raw` disclosure and no `Input` fields: the messages themselves are the result, and nothing restates them at lower fidelity. An empty page states `No parent messages matched` and nothing else. A failed call shows only the envelope's own error sentence (or the row's failure note) — no error code, fields, `Raw`, or `Input` stacked beside it; the original sentence stays visible. A backgrounded envelope that fails strict validation (counter-only `details` without the message payload, an unknown role, non-string content, a count that disagrees with the list, a non-boolean flag) degrades to the ordinary generic rendering — never a fabricated role or count — with its returned text kept verbatim as unparsed diagnostic text under a heading saying it could not be read as a page, shown once and never as a trusted conversation; beyond this tool's own 50,000-character bound (the producer's cap) that degraded text is withheld with a visible note rather than disappearing, while a legal page's messages always render in full |
 | TaskWait/List/Stop roster | one table per roster group the runtime returned: `Subagents` for `delegations`, then `Stopped`, `Stop requested — still running` and `Already finished` as the runtime's own `stopped` / `stopPending` / `settled` groups. Each group keeps its heading so a worker whose cancellation was only requested never reads as stopped |
 | Task counters | `Stats` — the delegate's turns, tool calls and usage, after its brief and report |
 | unmapped payload | scalar entries as label/value fields; long or multi-line strings as their own labeled block; nested objects as JSON, all of it beside one explicit `Raw` disclosure of the untouched payload. The disclosure names itself in its own summary, so no second `Details` heading is drawn above it |

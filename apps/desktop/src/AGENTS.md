@@ -5,6 +5,11 @@ on conflict the rules here win.
 
 ---
 
+Every tool's presentation — tool-row surface or domain surface — follows
+the single tool presentation standard in
+[`docs/spec/04-ux/08-component-spec.md` §9](../../../docs/spec/04-ux/08-component-spec.md):
+read §9.1a before adding or changing a tool's presentation.
+
 ## Shared UI primitives are mandatory
 
 Every renderer component must use the shared primitives from

@@ -122,7 +122,7 @@ test("run summaries use prose typography except structured commands and paths", 
 test("the expanded run body remains plain output with its existing height cap", () => {
   assert.match(transcript, /<ToolDetailBlocks blocks=\{blocks\} plain=\{runHead\} streaming=\{status === "running"\} \/>/);
   assert.match(detailsFlat, /plain \? \( \/\/[\s\S]*?<span className="sr-only">\{label\}<\/span>/);
-  assert.match(detailsFlat, /<BlockHead label=\{label\} copy=\{blockCopyText\(block\)\} \/>/);
+  assert.match(detailsFlat, /<BlockHead label=\{label\} copy=\{blockCopyText\(block, t\)\} \/>/);
   assert.match(styles, /\.tool-block\.is-plain \.tool-row-content \{[^}]*border: 0;[^}]*background: transparent;[^}]*padding: 0;/);
   assert.match(styles, /\.tool-row-content \{\s*max-height: 260px/);
 });

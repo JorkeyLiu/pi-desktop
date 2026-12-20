@@ -91,9 +91,38 @@
   (restricted-definition attachment, spawn freeze, steer keeps the bound,
   resume recaptures, sibling isolation, pre-compaction history, live
   current-turn capture, same-name tool not doubled).
+  The dedicated row presentation is covered deterministically at the
+  component layer by `apps/desktop/test/read-parent-conversation-presentation.test.mjs`:
+  the real `ToolRow` head (localized identity, dedicated
+  `data-icon="parentRead"` quoted-message glyph — never the generic wrench
+  or the file-read glyph, and never on a merely similar plugin tool —
+  `query` hint, returned-count chip) and the expanded `ToolDetailBlocks` body (role-labeled plain-text
+  messages in return order as the only block — no `Raw`, no `Input` —
+  `hasMore` vs `contentTruncated` notices, the empty state alone, a legal
+  page above the generic raw bound rendered in full) rendered through the
+  real React tree, plus the single-sentence error body, details-only, and
+  malformed-envelope degradations (verbatim unparsed text, never fake
+  roles; an anomalously oversized envelope withheld with a visible note). That SSR/component test is **not** an
+  Electron E2E run. The click path itself — real `ToolRow` head click,
+  `aria-expanded` flip, body appearing through the row's own disclosure
+  state with no `Raw`/`Input` block, in Chinese — is covered by
+  `apps/desktop/test/read-parent-conversation-interaction.test.mjs`, which
+  mounts the production row in a headless Electron renderer following the
+  `context-menu-runtime.test.mjs` fixture pattern (still not a full
+  application run).
 - **Status:** Scripted and mapped as above. The mock is deterministic, so
   this proves tool call paths only — no real-model judgment is claimed —
-  and no post-fix green run is claimed here.
+  and no post-fix green run is claimed here. Presentation: the component
+  test above is green against the presentation change, and the desktop
+  typecheck, i18n/shared package tests, style-token check, and the
+  electron-vite build pass. Rendered Electron evidence: `pnpm
+  test:e2e:transcript` was run against this change and against a clean
+  `f36ca7e0d` baseline (isolated profile, the main checkout's Electron
+  binary referenced via `PI_ELECTRON_BINARY`); both runs report the same
+  eight pre-existing `statusLifecycle` failures and pass every other
+  section, and the post-fix rerun on the final source reproduces that
+  identical result — no new failure is attributable to this change. No
+  `verify:ui:*` run was performed.
 
 ### E2E-STORAGE-custom-location-and-maintenance
 

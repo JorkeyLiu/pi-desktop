@@ -36,6 +36,14 @@ crates/host-core (tool execution + permissions)
 - IPC translation
 
 ### 3.3 Host Tool Bridge (Rust)
+
+Every tool executed through this bridge — built-in, plugin, MCP, or
+runtime-owned — is not delivered until it has an appropriate presentation
+meeting [`08-component-spec.md` §9.1a](../04-ux/08-component-spec.md), which
+asks the producer contract to declare the tool's name, arguments, chosen
+surface, and which half of the result envelope (`content` text or structured
+`details`) is authoritative.
+
 - receives tool call requests
 - applies permission policy
 - executes builtin/plugin tools

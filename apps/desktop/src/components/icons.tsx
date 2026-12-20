@@ -57,6 +57,7 @@ import {
   Minus,
   MessageSquare,
   MessageSquarePlus,
+  MessageSquareQuote,
   Monitor,
   Moon,
   MoreHorizontal,
@@ -163,6 +164,8 @@ export const IconRefresh = icon(RefreshCcw);
 export const IconChat = icon(MessageSquare);
 /** Session creation affordance. Keep it distinct from generic add actions. */
 export const IconNewSession = icon(MessageSquarePlus);
+/** Quoted parent message: the parent-conversation read's row glyph. */
+export const IconMessageSquareQuote = icon(MessageSquareQuote);
 export const IconFolder = icon(Folder);
 export const IconFolderOpen = icon(FolderOpen);
 export const IconNewProject = icon(FolderPlus);

@@ -47,6 +47,7 @@ import {
   IconGlobe,
   IconImage,
   IconListChecks,
+  IconMessageSquareQuote,
   IconPencil,
   IconRefresh,
   IconSearch,
@@ -319,6 +320,7 @@ export const TOOL_ACTION_KEYS: Record<ToolAction, string> = {
   browser: "chat.toolOpenedPreview",
   image: "chat.toolGeneratedImages",
   schedule: "chat.toolScheduledTask",
+  parentRead: "chat.toolReadParentConversation",
 };
 
 /**
@@ -382,6 +384,7 @@ export const TOOL_RUNNING_KEYS: Record<ToolAction, string> = {
   browser: "chat.toolOpeningPreview",
   image: "chat.toolGeneratingImages",
   schedule: "chat.toolSchedulingTask",
+  parentRead: "chat.toolReadingParentConversation",
 };
 
 export function ToolActionIcon({ action }: { action: ToolAction }) {
@@ -422,6 +425,8 @@ export function ToolActionIcon({ action }: { action: ToolAction }) {
       return <IconImage {...props} />;
     case "schedule":
       return <IconClock {...props} />;
+    case "parentRead":
+      return <IconMessageSquareQuote {...props} />;
     default:
       return <IconWrench {...props} />;
   }

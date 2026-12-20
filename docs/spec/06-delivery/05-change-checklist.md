@@ -81,6 +81,12 @@ Before starting implementation, answer these questions:
 - [ ] Is local validation necessary for this change's risk and regression
   scope? If so, what is the smallest targeted check set?
 - [ ] Which milestone deliverable does this relate to? (M1–M6, or none)
+- [ ] If the change adds or alters a tool (name, arguments, or result
+  contract): the chosen surface (tool row, domain projection, or explicit
+  generic fallback), the authoritative `content`/`details` source, and the
+  §9.3 record-or-fallback decision are recorded per
+  [08-component-spec.md §9.1a](../04-ux/08-component-spec.md) before
+  implementation — "the tool can be called" is not delivery.
 
 Reference the [spec update matrix](03-ai-development-workflow.md#3-spec-update-matrix) to determine required doc updates.
 

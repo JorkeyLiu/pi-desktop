@@ -9,6 +9,7 @@ import {
   getToolSummaryKey,
   isAskToolName,
   isSubagentHandoffTool,
+  isReadParentConversationTool,
   isTaskSteerTool,
   type ToolAction,
 } from "./tool-display";
@@ -70,6 +71,8 @@ export type ToolChip =
   | { role: "exit" | "matches" | "files" | "replacements"; count: number }
   /** AskTool progress: answered out of every question asked; a skip is not answered. */
   | { role: "answered"; answered: number; total: number }
+  /** Parent-read page size: messages this page returned, never a match total. */
+  | { role: "parentMessages"; count: number }
   | { role: "truncated" | "scratch" | "external" }
   | { role: "lines"; text: string }
   | { role: "size"; text: string };
@@ -193,8 +196,17 @@ export type ToolBlock =
        /** Bytes the block's copy control hands back (path or label, never pixels). */
        copy: string;
      })
-  | (BlockBase & { kind: "empty"; scope: "files" | "matches" })
-  | (BlockBase & { kind: "note"; text: string; code?: string });
+  | (BlockBase & {
+      kind: "parentMessages";
+      messages: { role: "user" | "assistant"; content: string }[];
+      hasMore: boolean;
+      contentTruncated: boolean;
+    })
+  | (BlockBase & {
+      kind: "empty";
+      scope: "files" | "matches" | "parentMessages";
+    })
+  | (BlockBase & { kind: "note"; labelKey?: string; text: string; code?: string });
 
 export type ToolPresentationOptions = {
   /** Drop the argument the collapsed row already shows as its summary. */
@@ -588,7 +600,9 @@ function filesBlock(paths: string[], label?: string): ToolBlock | null {
  * layer names the scope in the session language — so the payload's `count` and
  * `truncated` metadata never have to stand in for a body.
  */
-function emptyBlock(scope: "files" | "matches"): ToolBlock {
+function emptyBlock(
+  scope: "files" | "matches" | "parentMessages",
+): ToolBlock {
   return { kind: "empty", role: "notice", scope };
 }
 
@@ -839,6 +853,18 @@ function scheduledTaskRows(
 /** The untouched payload is offered, not printed: bound what that can cost. */
 const MAX_RAW_CHARS = 20_000;
 
+/**
+ * The parent read's own envelope bound. The producer caps one page's JSON at
+ * 50,000 characters (`READ_PARENT_CONVERSATION_MAX_RESULT_CHARS`), so a page
+ * at or under this bound is within the producer's own contract, while
+ * anything beyond it is anomalous: the strict page does not qualify, and the
+ * degraded remainder withholds the oversized text with a visible note
+ * instead of printing an unbounded payload or vanishing silently. This one
+ * bound serves both branches of this tool only; other tools keep the
+ * generic raw bound above.
+ */
+const MAX_PARENT_RAW_CHARS = 50_000;
+
 /** A string list is a path list only when its entries look like paths. */
 function looksLikePath(value: string): boolean {
   return (
@@ -922,6 +948,155 @@ function safeJson(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+/**
+ * The messages a `ReadParentConversation` page returned, read strictly from
+ * the envelope's content text. `toolResultPayload` prefers `details`, which
+ * for this tool holds only five counters, so — like a delegate report — the
+ * real payload has to come from the text blocks. A page qualifies only when
+ * every field the reader is asked to trust is present and self-consistent:
+ * the message list, its size, and the two paging flags. Anything else
+ * (broken JSON, a counter describing no list, a role the producer never
+ * emits, non-string content) returns `null` and the row degrades to the
+ * ordinary fields/raw/error presentation rather than inventing a
+ * conversation. A failed call never qualifies, whatever its text says.
+ */
+type ParentConversationPage = {
+  messages: { role: "user" | "assistant"; content: string }[];
+  hasMore: boolean;
+  contentTruncated: boolean;
+};
+
+function parentConversationPage(
+  message: ToolPresentationMessage,
+): ParentConversationPage | null {
+  if (!isReadParentConversationTool(message.toolName)) return null;
+  if (resultFailed(message)) return null;
+  const text = envelopeTextOf(message);
+  if (text === null) return null;
+  if (text.length > MAX_PARENT_RAW_CHARS) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const body = asRecord(parsed);
+  if (!body || !Array.isArray(body.messages)) return null;
+  const returned = numberAt(body, "returned");
+  if (
+    returned === null ||
+    !Number.isSafeInteger(returned) ||
+    returned < 0 ||
+    returned !== body.messages.length
+  ) {
+    return null;
+  }
+  if (typeof body.hasMore !== "boolean" || typeof body.contentTruncated !== "boolean") {
+    return null;
+  }
+  const offset = numberAt(body, "offset");
+  const limit = numberAt(body, "limit");
+  if (
+    offset === null ||
+    limit === null ||
+    !Number.isSafeInteger(offset) ||
+    !Number.isSafeInteger(limit) ||
+    offset < 0 ||
+    limit < 0
+  ) {
+    return null;
+  }
+  const messages: ParentConversationPage["messages"] = [];
+  for (const entry of body.messages) {
+    const record = asRecord(entry);
+    if (!record) return null;
+    if (record.role !== "user" && record.role !== "assistant") return null;
+    if (typeof record.content !== "string") return null;
+    messages.push({ role: record.role, content: record.content });
+  }
+  return {
+    messages,
+    hasMore: body.hasMore,
+    contentTruncated: body.contentTruncated,
+  };
+}
+
+/**
+ * The diagnosable remainder of a parent read whose envelope is not a strictly
+ * valid page: the returned text exactly as sent, under a heading that says it
+ * could not be read as a page. It stays plain text - no role is inferred from
+ * it, so a profiled, truncated, or forged payload can be inspected without
+ * being dressed up as a conversation. Past the same bound the text is
+ * withheld with the visible omitted note instead of vanishing.
+ */
+function parentEnvelopeRemainder(
+  message: ToolPresentationMessage,
+): ToolBlock[] {
+  if (!isReadParentConversationTool(message.toolName)) return [];
+  if (resultFailed(message)) return [];
+  const text = envelopeTextOf(message);
+  if (text === null || text.trim() === "") return [];
+  const head: ToolBlock[] = [
+    {
+      kind: "note",
+      role: "notice",
+      labelKey: "chat.toolParentUnparsed",
+      text: "",
+    },
+  ];
+  if (text.length > MAX_PARENT_RAW_CHARS) {
+    return [
+      ...head,
+      {
+        kind: "note",
+        role: "notice",
+        labelKey: "chat.toolParentRawOmitted",
+        text: "",
+      },
+    ];
+  }
+  return [
+    ...head,
+    {
+      kind: "code",
+      role: "details",
+      labelKey: "chat.toolParentUnparsed",
+      text,
+      lang: "",
+      highlight: false,
+    },
+  ];
+}
+
+/**
+ * A valid parent-read page as its own body, on the same terms as the other
+ * content tools (Read, Grep, Skill): the messages in return order under
+ * their role labels - or the empty-match sentence alone - with the paging
+ * and content-truncation facts stated inside the block. No raw disclosure
+ * and no input fields follow it: the head already carries the query and
+ * the returned count, and re-printing the payload would only restate the
+ * conversation at lower fidelity. `hasMore` and `contentTruncated` stay
+ * distinct facts here - the producer's combined `truncated` is never
+ * read as either.
+ */
+function parentConversationBlocks(
+  page: ParentConversationPage,
+): ToolBlock[] {
+  if (page.messages.length === 0) {
+    return [emptyBlock("parentMessages")];
+  }
+  return [
+    {
+      kind: "parentMessages",
+      role: "content",
+      labelKey: "chat.toolParentMessagesTitle",
+      messages: page.messages,
+      hasMore: page.hasMore,
+      contentTruncated: page.contentTruncated,
+    },
+  ];
 }
 
 function askToolResultBlock(
@@ -1020,8 +1195,16 @@ export function runOutcome(
 /** Cheap outcome badges for the collapsed row: no stringify, property reads. */
 export function toolResultChips(message: ToolPresentationMessage): ToolChip[] {
   const details = asRecord(toolResultPayload(message));
-  if (!details) return [];
+  // A parent read states only the size of the page it actually returned,
+  // read from the same strict payload its body renders. `details` alone
+  // never earns a chip, and the combined `truncated` flag never becomes a
+  // generic truncation badge for this tool.
+  if (isReadParentConversationTool(message.toolName)) {
+    const page = parentConversationPage(message);
+    return page ? [{ role: "parentMessages", count: page.messages.length }] : [];
+  }
   const action = getToolAction(message.toolName);
+  if (!details) return [];
   const chips: ToolChip[] = [];
   // An asktool history row states how far its questions were answered without
   // the reader expanding it. The card's own reading of the result decides the
@@ -1543,11 +1726,51 @@ export function buildToolPresentation(
     if (receipt) return receipt;
   }
 
+  // A parent read renders its page when the payload strictly qualifies —
+  // messages in order, never counters posed as a conversation. Anything
+  // else (a refusal, a details-only projection, malformed JSON) keeps the
+  // ordinary error/fields/raw mapping below, and only the exact built-in
+  // takes this path.
+  const parentPage = parentConversationPage(message);
+  if (parentPage) return parentConversationBlocks(parentPage);
+  if (isReadParentConversationTool(message.toolName) && resultFailed(message)) {
+    // A failed parent read is one error sentence, like Skill's failed call:
+    // the envelope's own explanation when it carries one, else the recorded
+    // error, else the renderer's no-detail sentence. The counter/record
+    // fields and the raw payload are not printed beside it - they restate
+    // the refusal instead of explaining it.
+    const details = asRecord(toolResultPayload(message));
+    const reason =
+      stringAt(details, "error") ??
+      envelopeFailureText(message, details) ??
+      stringAt(asRecord(message.error), "message") ??
+      options.failureNote?.(
+        message.toolStatus === "denied" ? "denied" : "failed",
+      );
+    return reason
+      ? [
+          {
+            kind: "note",
+            role: "error",
+            text: reason,
+          },
+        ]
+      : [];
+  }
+
   const action = getToolAction(message.toolName);
   const args = asRecord(message.toolArgs);
   const payload = toolResultPayload(message);
   const blocks = resultBlocks(action, message, args, payload, options);
-  if (!args) return blocks;
+  // A parent read whose envelope was not a strictly valid page still owes
+  // the reader its returned text verbatim, so the failure can be diagnosed
+  // from the row instead of reducing to the counter-only details. This is
+  // scoped to this tool's own degraded path; every other tool keeps the
+  // generic mapping above untouched.
+  const remainder = parentEnvelopeRemainder(message);
+  const withRemainder =
+    remainder.length > 0 ? [...blocks, ...remainder] : blocks;
+  if (!args) return withRemainder;
 
   // Arguments are worth showing when the result blocks did not already carry
   // them (Read content, Bash command) and for opaque tools whose arguments are
@@ -1582,13 +1805,13 @@ export function buildToolPresentation(
       action === "use" ||
       action === "fork" ||
       action === "fetch");
-  if (!wantArgs) return blocks;
+  if (!wantArgs) return withRemainder;
   const summaryKey = options.hideSummaryArg
     ? getToolSummaryKey(message.toolName, args)
     : null;
   const remaining = Object.fromEntries(
     Object.entries(args).filter(([key]) => key !== summaryKey),
   );
-  if (Object.keys(remaining).length === 0) return blocks;
-  return [...blocks, ...recordBlocks(remaining, "input")];
+  if (Object.keys(remaining).length === 0) return withRemainder;
+  return [...withRemainder, ...recordBlocks(remaining, "input")];
 }

@@ -17,7 +17,10 @@ export type ToolAction =
   | "context"
   | "browser"
   | "image"
-  | "schedule";
+  | "schedule"
+  /* The child-facing parent-conversation read: its own action, never `read`,
+     so file-read presentation (path hints, the read block) can never claim it. */
+  | "parentRead";
 
 const SUMMARY_KEYS: Record<ToolAction, string[]> = {
   read: ["path", "file_path", "filePath"],
@@ -42,6 +45,9 @@ const SUMMARY_KEYS: Record<ToolAction, string[]> = {
   // The mode comes from the tool name (`EnterPlanMode`), not from an argument.
   mode: [],
   context: [],
+  // The parent read's hint is the keyword it filtered by (see the exact-name
+  // summary rule below); listed here so the action is complete.
+  parentRead: ["query"],
   // `BrowserPreview` takes the file it previews.
   browser: ["path", "url"],
   // The prompt lives inside `items[0]`, so it is read explicitly below.
@@ -136,6 +142,15 @@ export function isSubagentHandoffTool(toolName?: string): boolean {
 export function isSubagentTerminateTool(toolName?: string): boolean {
   return bareToolName(toolName) === "subagentterminate";
 }
+/**
+ * The child-facing parent-conversation read, matched on the exact bare name
+ * for the same reason as the self-handoff built-in: a provider namespace
+ * (`functions.ReadParentConversation`) still reaches its own row, while a
+ * plugin tool whose name merely ends in the word keeps the generic row.
+ */
+export function isReadParentConversationTool(toolName?: string): boolean {
+  return bareToolName(toolName) === "readparentconversation";
+}
 
 /** The tool that STARTS a subagent (ADR 0062). The lifecycle tools of ADR 0089
  * (TaskWait/TaskList/TaskStop) drive an existing delegation and are not
@@ -217,6 +232,7 @@ const EXACT_TOOL_ACTIONS: Record<string, ToolAction> = {
   scheduledtaskcreate: "schedule",
   scheduledtaskupdate: "schedule",
   scheduledtaskdelete: "schedule",
+  readparentconversation: "parentRead",
 };
 
 const ACTION_ALIASES: Partial<Record<ToolAction, readonly string[]>> = {
@@ -308,7 +324,8 @@ export type ToolIdentityKey =
   | "chat.toolIdentitySchedule"
   | "chat.toolIdentityAskTool"
   | "chat.toolIdentitySubagentHandoff"
-  | "chat.toolIdentitySubagentTerminate";
+  | "chat.toolIdentitySubagentTerminate"
+  | "chat.toolIdentityReadParentConversation";
 
 const TOOL_IDENTITY_KEYS: Record<ToolAction, ToolIdentityKey | null> = {
   read: "chat.toolIdentityRead",
@@ -329,6 +346,7 @@ const TOOL_IDENTITY_KEYS: Record<ToolAction, ToolIdentityKey | null> = {
   browser: "chat.toolIdentityBrowser",
   image: "chat.toolIdentityImage",
   schedule: "chat.toolIdentitySchedule",
+  parentRead: "chat.toolIdentityReadParentConversation",
 };
 
 /** Stable localized identity for recognized built-ins; unknown tools stay named by their provider. */
@@ -355,6 +373,12 @@ export function getToolIdentityKey(toolName?: string): ToolIdentityKey | null {
   // the session language instead of the formatted protocol identifier.
   if (isSubagentTerminateTool(toolName)) {
     return "chat.toolIdentitySubagentTerminate";
+  }
+  // The parent-conversation read likewise has no action of its own, so `use`
+  // would name it from its protocol identifier; its exact-name identity keeps
+  // the head in the session language.
+  if (isReadParentConversationTool(toolName)) {
+    return "chat.toolIdentityReadParentConversation";
   }
   // The shipped Browser plugin is an exact built-in for its displayed
   // identity only: its action stays `fetch` (globe icon, suffix behavior),
@@ -490,6 +514,16 @@ export function toolSummarySpec(
     return { key: "description", text, path: false };
   }
 
+  // The parent read's only honest hint is the keyword it filtered by, read
+  // from its own argument; without one the row keeps its identity and
+  // states no hint, and a numeric offset/limit never poses as the summary.
+  if (isReadParentConversationTool(toolName)) {
+    const query = record?.query;
+    if (typeof query !== "string") return none;
+    const text = compact(query);
+    if (!text) return none;
+    return { key: "query", text, path: false };
+  }
   if (action === "todo" || action === "context") return none;
   if (action === "mode") return { key: null, text: toolModeName(toolName), path: false };
   if (action === "image") {

@@ -62,6 +62,8 @@ test("built-in identities are stable, localized action names and unknown tools r
     ["ScheduledTaskCreate", "chat.toolIdentitySchedule"],
     ["SubagentHandoff", "chat.toolIdentitySubagentHandoff"],
     ["functions.SubagentHandoff", "chat.toolIdentitySubagentHandoff"],
+    ["ReadParentConversation", "chat.toolIdentityReadParentConversation"],
+    ["functions.ReadParentConversation", "chat.toolIdentityReadParentConversation"],
   ]) {
     assert.equal(getToolIdentityKey(name), key, name);
   }
@@ -72,6 +74,7 @@ test("built-in identities are stable, localized action names and unknown tools r
     "plugin_subagent_handoff",
     "plugin_tasksteer",
     "mcp__weather__tasksteer",
+    "plugin_team_ReadParentConversation",
     "some_custom_read_file",
     "mcp__weather__forecast",
     "mcp__weather__read_file",
@@ -81,6 +84,12 @@ test("built-in identities are stable, localized action names and unknown tools r
   // The self-handoff keeps its protocol name as a name: it is a built-in only
   // for its displayed identity, not an action with its own card.
   assert.equal(getToolAction("SubagentHandoff"), "use");
+  // The parent read is its own action (quoted-message icon), never `read`:
+  // file-read presentation must not claim it, and an exact-name match keeps
+  // a merely similar plugin tool on the generic wrench.
+  assert.equal(getToolAction("ReadParentConversation"), "parentRead");
+  assert.equal(getToolAction("functions.ReadParentConversation"), "parentRead");
+  assert.equal(getToolAction("plugin_team_ReadParentConversation"), "use");
   assert.equal(getToolDisplayName("SubagentHandoff"), "Subagent Handoff");
   // Action/icon classification keeps its existing suffix behavior; identity
   // localization deliberately requires an exact built-in alias.
