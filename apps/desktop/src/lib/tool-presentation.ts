@@ -1,6 +1,9 @@
 import {
+  LEGACY_PARENT_CONVERSATION_MAX_RESULT_CHARS,
   normalizeAskToolOption,
+  PARENT_CONVERSATION_RESULT_MAX_BYTES,
   type AskToolOption,
+  type ParentConversationFragment,
   type UiMessage,
 } from "@pi-desktop/shared";
 import {
@@ -192,14 +195,19 @@ export type ToolBlock =
        /** Data-URL source for the captured page shot. */
        src: string;
        /** Human-readable shot label (saved path or capture description). */
-       alt: string;
-       /** Bytes the block's copy control hands back (path or label, never pixels). */
-       copy: string;
-     })
+      alt: string;
+      /** Bytes the block's copy control hands back (path or label, never pixels). */
+      copy: string;
+    })
   | (BlockBase & {
       kind: "parentMessages";
-      messages: { role: "user" | "assistant"; content: string }[];
+      messages: {
+        role: "user" | "assistant";
+        content: string;
+        fragment?: ParentConversationFragment;
+      }[];
       hasMore: boolean;
+      hasMoreOlder: boolean;
       contentTruncated: boolean;
     })
   | (BlockBase & {
@@ -854,16 +862,57 @@ function scheduledTaskRows(
 const MAX_RAW_CHARS = 20_000;
 
 /**
- * The parent read's own envelope bound. The producer caps one page's JSON at
- * 50,000 characters (`READ_PARENT_CONVERSATION_MAX_RESULT_CHARS`), so a page
- * at or under this bound is within the producer's own contract, while
- * anything beyond it is anomalous: the strict page does not qualify, and the
- * degraded remainder withholds the oversized text with a visible note
- * instead of printing an unbounded payload or vanishing silently. This one
- * bound serves both branches of this tool only; other tools keep the
- * generic raw bound above.
+ * Exact UTF-8 byte length of a string, counted without materializing an
+ * encoded copy. Lone surrogates count as the replacement character's 3
+ * bytes, matching `TextEncoder`, so an anomalous payload cannot sneak
+ * past the v2 byte budget through unpaired halves.
  */
-const MAX_PARENT_RAW_CHARS = 50_000;
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > PARENT_CONVERSATION_RESULT_MAX_BYTES) return bytes;
+  }
+  return bytes;
+}
+
+/**
+ * Whether `text` may be shown verbatim as the degraded remainder of a
+ * parent read, under the bound of the contract the envelope itself
+ * declares: a v2 envelope under the shared byte budget, anything else
+ * under the legacy character cap (so legal CJK v1 history, whose UTF-8
+ * bytes exceed the v2 budget, stays diagnosable). Beyond its bound the
+ * text is withheld with a visible note.
+ */
+function parentTextWithinBound(text: string): boolean {
+  // The bound follows the envelope's own declared contract when it can be
+  // read; unparseable or version-less text falls under the legacy cap, so
+  // a merely long ASCII legacy envelope is still withheld as before.
+  try {
+    const parsed = asRecord(JSON.parse(text));
+    if (parsed?.formatVersion === 2) {
+      return utf8ByteLength(text) <= PARENT_CONVERSATION_RESULT_MAX_BYTES;
+    }
+  } catch {
+    // Not JSON: the legacy character bound below decides.
+  }
+  return text.length <= LEGACY_PARENT_CONVERSATION_MAX_RESULT_CHARS;
+}
 
 /** A string list is a path list only when its entries look like paths. */
 function looksLikePath(value: string): boolean {
@@ -963,10 +1012,26 @@ function safeJson(value: unknown): string {
  * conversation. A failed call never qualifies, whatever its text says.
  */
 type ParentConversationPage = {
-  messages: { role: "user" | "assistant"; content: string }[];
+  messages: {
+    role: "user" | "assistant";
+    content: string;
+    fragment?: ParentConversationFragment;
+  }[];
   hasMore: boolean;
+  /**
+   * Whether `hasMore` reaches older matching messages rather than only
+   * the tail of the message this page fragmented. A historical page has
+   * no fragment, so its `hasMore` always means older messages; a v2
+   * fragment page that ends mid-message means only the continuation.
+   */
+  hasMoreOlder: boolean;
   contentTruncated: boolean;
 };
+
+function safeIntegerAt(record: Record<string, unknown> | null, key: string): number | null {
+  const value = numberAt(record, key);
+  return value !== null && Number.isSafeInteger(value) ? value : null;
+}
 
 function parentConversationPage(
   message: ToolPresentationMessage,
@@ -975,7 +1040,6 @@ function parentConversationPage(
   if (resultFailed(message)) return null;
   const text = envelopeTextOf(message);
   if (text === null) return null;
-  if (text.length > MAX_PARENT_RAW_CHARS) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -984,43 +1048,115 @@ function parentConversationPage(
   }
   const body = asRecord(parsed);
   if (!body || !Array.isArray(body.messages)) return null;
-  const returned = numberAt(body, "returned");
-  if (
-    returned === null ||
-    !Number.isSafeInteger(returned) ||
-    returned < 0 ||
-    returned !== body.messages.length
-  ) {
+  // The size bound follows the declared contract, checked before any
+  // field is trusted: v2 whole payloads fit the shared UTF-8 byte budget,
+  // historical payloads without a version fit the legacy JS-char cap, and
+  // any other version is never a trusted page.
+  const version = body.formatVersion;
+  const isV2 = version === 2;
+  if (version !== undefined && !isV2) return null;
+  if (isV2) {
+    if (utf8ByteLength(text) > PARENT_CONVERSATION_RESULT_MAX_BYTES) return null;
+  } else if (text.length > LEGACY_PARENT_CONVERSATION_MAX_RESULT_CHARS) {
+    return null;
+  }
+  const returned = safeIntegerAt(body, "returned");
+  if (returned === null || returned < 0 || returned !== body.messages.length) {
     return null;
   }
   if (typeof body.hasMore !== "boolean" || typeof body.contentTruncated !== "boolean") {
     return null;
   }
-  const offset = numberAt(body, "offset");
-  const limit = numberAt(body, "limit");
-  if (
-    offset === null ||
-    limit === null ||
-    !Number.isSafeInteger(offset) ||
-    !Number.isSafeInteger(limit) ||
-    offset < 0 ||
-    limit < 0
-  ) {
-    return null;
-  }
+  const offset = safeIntegerAt(body, "offset");
+  const limit = safeIntegerAt(body, "limit");
+  if (offset === null || limit === null || offset < 0 || limit < 0) return null;
   const messages: ParentConversationPage["messages"] = [];
   for (const entry of body.messages) {
     const record = asRecord(entry);
     if (!record) return null;
     if (record.role !== "user" && record.role !== "assistant") return null;
     if (typeof record.content !== "string") return null;
-    messages.push({ role: record.role, content: record.content });
+    if (record.fragment === undefined) {
+      messages.push({ role: record.role, content: record.content });
+      continue;
+    }
+    // A fragment is a v2-only shape: present, code-point safe, and its
+    // UTF-16 span exactly covers the content that came with it.
+    if (!isV2) return null;
+    const fragment = asRecord(record.fragment);
+    if (!fragment) return null;
+    const start = safeIntegerAt(fragment, "start");
+    const end = safeIntegerAt(fragment, "end");
+    const total = safeIntegerAt(fragment, "total");
+    if (
+      start === null ||
+      end === null ||
+      total === null ||
+      start < 0 ||
+      end < start ||
+      end > total ||
+      end - start !== record.content.length ||
+      // The returned slice itself must not begin with a lone low
+      // surrogate or end with a lone high surrogate: either would mean
+      // the producer cut through a code point.
+      (record.content.length > 0 &&
+        (isLowSurrogate(record.content.charCodeAt(0)) ||
+          isHighSurrogate(record.content.charCodeAt(record.content.length - 1))))
+    ) {
+      return null;
+    }
+    messages.push({
+      role: record.role,
+      content: record.content,
+      fragment: { start, end, total },
+    });
   }
+  if (isV2) {
+    if (
+      body.truncated !== false ||
+      body.contentTruncated !== false ||
+      typeof body.note !== "string" ||
+      !(
+        body.nextOffset === null ||
+        (Number.isSafeInteger(body.nextOffset) &&
+          typeof body.nextOffset === "number" &&
+          body.nextOffset >= 0)
+      )
+    ) {
+      return null;
+    }
+    const hasCursor = typeof body.nextCursor === "string" && body.nextCursor.length > 0;
+    if (body.hasMore !== hasCursor) return null;
+    if (body.nextCursor !== null && !hasCursor) return null;
+    const fragmented = messages.filter((entry) => entry.fragment !== undefined);
+    if (fragmented.length > 0 && messages.length !== 1) return null;
+    const fragment = fragmented[0]?.fragment;
+    if (fragment) {
+      if (fragment.end < fragment.total && body.nextOffset !== null) return null;
+      if (fragment.end === fragment.total && body.hasMore && body.nextOffset !== offset + 1) {
+        return null;
+      }
+    } else if (body.hasMore && body.nextOffset !== offset + returned) {
+      return null;
+    }
+  }
+  const only = messages[0];
+  const fragmentUnfinished =
+    messages.length === 1 && only?.fragment !== undefined && only.fragment.end < only.fragment.total;
   return {
     messages,
     hasMore: body.hasMore,
+    hasMoreOlder: fragmentUnfinished ? false : body.hasMore,
     contentTruncated: body.contentTruncated,
   };
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 /**
@@ -1046,7 +1182,7 @@ function parentEnvelopeRemainder(
       text: "",
     },
   ];
-  if (text.length > MAX_PARENT_RAW_CHARS) {
+  if (!parentTextWithinBound(text)) {
     return [
       ...head,
       {
@@ -1094,6 +1230,7 @@ function parentConversationBlocks(
       labelKey: "chat.toolParentMessagesTitle",
       messages: page.messages,
       hasMore: page.hasMore,
+      hasMoreOlder: page.hasMoreOlder,
       contentTruncated: page.contentTruncated,
     },
   ];

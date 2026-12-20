@@ -1,5 +1,7 @@
 # 16. Tool Result Limits & Truncation
 
+**Scope / Read when:** adding or changing a tool's return value, budget unit and counting, or pagination / truncation / spill behavior. The producer of the tool enforces its class budget — runtime-owned tools in the agent runtime, host-core builtins in host-core — not host-core for every tool. The per-class rules below are the sole definition; this header adds no numbers. UI preview/truncation is a presentation concern ([08-component-spec §9.1a](../04-ux/08-component-spec.md#91a-tool-presentation-acceptance)), not the model-result budget defined here.
+
 ## 1. Goal
 
 Keep agent context healthy and UI responsive by bounding tool outputs without silent data corruption.
@@ -37,6 +39,17 @@ copy could never be fuller than the excerpt it exists to back.
 | Bash timeout | 60s default; 1–21,600s override | kill process tree + error |
 | `Edit.ops` payload | 256 KB, 200 ops | `INVALID_ARGUMENT`; further Edit caps in [18](18-line-anchored-edit-contract.md) §12 |
 
+One further bounded class exists outside the table: the delegate-only
+`ReadParentConversation` result (formatVersion 2, ADR 0351) is capped at
+128 KiB of UTF-8 bytes for the whole serialized JSON payload, matching
+the `BUDGET_SEARCH` byte class as a per-tool-class budget — there is no
+global cap and other tools are unaffected. Unlike the lossy classes
+above, this result never discards content: oversized windows defer their
+oldest messages whole, and a single oversized message continues as
+sequential code-point-safe fragments reached through an opaque
+`nextCursor`, so the full text is recoverable page by page and
+`truncated`/`contentTruncated` stay `false`.
+
 A clipped line is not a displayed line. `Read` excludes every line it cut at
 `MAX_LINE_CHARS` from the provenance set the `Edit` contract validates against
 ([18-line-anchored-edit-contract](18-line-anchored-edit-contract.md) §4.3), so a
@@ -44,7 +57,7 @@ minified or generated line must be narrowed into view before it can be edited.
 Clipping therefore bounds context *and* blocks blind edits on the part that was
 cut, instead of only the first.
 
-Limits are host-enforced. Tool descriptions in `builtin_tool_defs()` carry the
+Limits for host-owned tools are host-enforced. Tool descriptions in `builtin_tool_defs()` carry the
 numbers and the scoping parameters verbatim: a tool that looks incapable of the
 scoped thing gets routed around through Bash, and hand-rolled shell pipelines
 are what exhausted context in the first place.

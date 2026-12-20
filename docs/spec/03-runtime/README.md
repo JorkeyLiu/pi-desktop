@@ -17,7 +17,7 @@
 | [13-model-catalog-and-selection.md](13-model-catalog-and-selection.md) | Model catalog, picker, selection |
 | [14-secrets-storage.md](14-secrets-storage.md) | Secrets storage & redaction |
 | [15-workspace-ignore-rules.md](15-workspace-ignore-rules.md) | Workspace ignore & denylist |
-| [16-tool-result-limits.md](16-tool-result-limits.md) | Tool result size limits |
+| [16-tool-result-limits.md](16-tool-result-limits.md) | Read when a tool result's size, budget, truncation, or continuation/spill changes |
 | [17-asktool-questions.md](17-asktool-questions.md) | Interactive multi-question tool |
 | [18-line-anchored-edit-contract.md](18-line-anchored-edit-contract.md) | Line-anchored Edit contract |
 | [19-remote-agent-control-protocol.md](19-remote-agent-control-protocol.md) | Remote Agent Control Protocol |

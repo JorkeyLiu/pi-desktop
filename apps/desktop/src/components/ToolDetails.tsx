@@ -352,7 +352,11 @@ function EmptyResult({
  * never Markdown or HTML — so a parent's markup, links, or directives stay
  * inert data on the page. Paging and content truncation are stated as the
  * two distinct facts they are; the producer's combined `truncated` flag is
- * never read as either.
+ * never read as either. A v2 fragment page carries one in-page notice
+ * saying where the slice sits in its message (first / continuing / final
+ * part) — metadata, never part of the copied text — and the
+ * earlier-messages notice appears only once the fragment is finished, so
+ * a mid-message `hasMore` is never misread as older messages.
  */
 function ParentMessages({
   block,
@@ -363,20 +367,39 @@ function ParentMessages({
   return (
     <div className="tool-parent-messages">
       <div className="tool-parent-message-list" data-scroll-owner={SCROLL_OWNER_CHAINED}>
-        {block.messages.map((message, index) => (
-          <div className="tool-parent-message" key={`${message.role}-${index}`}>
-            <span className="tool-parent-role">
-              {t(
-                message.role === "user"
-                  ? "chat.toolParentUser"
-                  : "chat.toolParentAssistant",
-              )}
-            </span>
-            <pre className="tool-parent-content">{message.content}</pre>
-          </div>
-        ))}
+        {block.messages.map((message, index) => {
+          // A v2 fragment page: state plainly where this slice sits in its
+          // message. Nothing here is a control — continuation belongs to
+          // the next tool call, not to this row.
+          const fragment = message.fragment;
+          const fragmentKey =
+            fragment === undefined
+              ? null
+              : fragment.start > 0
+                ? fragment.end < fragment.total
+                  ? "chat.toolParentFragmentMiddle"
+                  : "chat.toolParentFragmentLast"
+                : fragment.end < fragment.total
+                  ? "chat.toolParentFragmentFirst"
+                  : "chat.toolParentFragmentWhole";
+          return (
+            <div className="tool-parent-message" key={`${message.role}-${index}`}>
+              <span className="tool-parent-role">
+                {t(
+                  message.role === "user"
+                    ? "chat.toolParentUser"
+                    : "chat.toolParentAssistant",
+                )}
+              </span>
+              <pre className="tool-parent-content">{message.content}</pre>
+              {fragmentKey ? (
+                <div className="tool-parent-notice">{t(fragmentKey)}</div>
+              ) : null}
+            </div>
+          );
+        })}
       </div>
-      {block.hasMore ? (
+      {block.hasMoreOlder ? (
         <div className="tool-parent-notice">{t("chat.toolParentHasMore")}</div>
       ) : null}
       {block.contentTruncated ? (

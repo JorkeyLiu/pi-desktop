@@ -109,7 +109,7 @@ Every non-interactive workspace execution tool must have:
 1. JSON schema / typebox parameter definition
 2. timeout
 3. workspace path validation
-4. output truncation policy
+4. output truncation policy — confirm the tool class, budget unit, and how the model continues (narrow / paginate / cursor / spill) against the canonical [16-tool-result-limits.md](16-tool-result-limits.md) before implementing; the detailed limits live there, not here
 5. trace id
 6. structured results
 

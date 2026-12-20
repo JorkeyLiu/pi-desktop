@@ -64,15 +64,29 @@
   after the parent turn ended without `TaskWait`, the runtime auto-wakes the
   parent with its automatic resume prompt, and the parent spawns child B.
   B calls the read with a lowercase `query`, then `limit: 51`, then pages
-  with `offset`/`nextOffset` at `limit: 1`. 3) Assert throughout that the
-  parent session's tool list never carries the tool and the captured child
-  schema declares exactly `query`/`offset`/`limit` with
-  `additionalProperties: false`.
+  with `offset`/`nextOffset` at `limit: 1`. 3) Oversized-message variant
+  (ADR 0351): the parent's user message exceeds the 128 KiB UTF-8 payload
+  budget with its marker in the tail, so the child's first read returns a
+  single `fragment` (`formatVersion: 2`, `nextOffset: null`,
+  `truncated: false`) and the child continues with `nextCursor` (same
+  `query`, no `offset`) across fragment pages until the reassembled text
+  contains the tail marker verbatim, with no truncation marker inserted.
+  4) Assert throughout that the parent session's tool list never carries
+  the tool and the captured child schema declares exactly
+  `query`/`offset`/`cursor`/`limit` with `additionalProperties: false`;
+  the tool executes in the child runtime, never through the host
+  `tools.execute` boundary.
 - **Expected:** The restricted-definition child can read, and B retrieves
   the true user marker through the tool (case-insensitive `query`); a
   `limit` of 51 returns an effective limit of 50; paging reaches older
   matches in chronological order and ends with `hasMore: false` /
-  `nextOffset: null`. Isolation: B's window contains no A marker and no
+  `nextOffset: null` / `nextCursor: null`. In the oversized variant every
+  page's serialized UTF-8 length is at most 131,072 bytes, fragment pages
+  carry exactly one message with `end - start === content.length` and
+  `total` equal to the original length, `nextOffset` stays `null` until
+  the message ends, fragments concatenate to the original byte-for-byte
+  (tail marker included, no `[truncated]` marker), and `truncated` /
+  `contentTruncated` are `false` on every page. Isolation: B's window contains no A marker and no
   synthetic A-report, resume-prompt, or heartbeat text, even though the real
   automatic A wake carried A's report to the parent; A never calls the
   read; neither brief mentions the parent conversation. The tool executes
@@ -81,16 +95,20 @@
   blocks in `scripts/e2e-subagents.mjs` (`pnpm test:e2e:subagents`, headless
   real runtime + host over the deterministic mock): core call path, the
   real automatic A report wake followed by task B isolation, schema,
-  clamp, query, and pagination. Steer, resume recapture, and
-  pre-compaction reading are covered by the runtime tests, not by this
-  live script: `packages/agent-runtime/src/parent-conversation.test.ts`
-  (schema shape, clamp through production validation, lazy latest-first
-  scan, 50,000-character cap with deferral, oversized-message truncation
-  flag, provenance exclusions) and
+  clamp, query, pagination, and the oversized-message cursor/fragment
+  continuation. Steer-continuation of a cursor against the frozen
+  snapshot, resume-scope cursor rejection, and pre-compaction reading are
+  covered by the runtime tests, not by this live script:
+  `packages/agent-runtime/src/parent-conversation.test.ts`
+  (schema shape incl. `cursor`, clamp through production validation,
+  lazy latest-first scan, exact 128 KiB UTF-8 budget with deferral,
+  fragment reassembly across ASCII/CJK/emoji/escaped content, cursor
+  scope/query/malformation rejection) and
   `packages/agent-runtime/src/parent-conversation-runtime.test.ts`
-  (restricted-definition attachment, spawn freeze, steer keeps the bound,
-  resume recaptures, sibling isolation, pre-compaction history, live
-  current-turn capture, same-name tool not doubled).
+  (restricted-definition attachment, spawn freeze, steer keeps the bound
+  and its cursors, resume recaptures and rejects old cursors, sibling
+  isolation, pre-compaction history, live current-turn capture,
+  same-name tool not doubled).
   The dedicated row presentation is covered deterministically at the
   component layer by `apps/desktop/test/read-parent-conversation-presentation.test.mjs`:
   the real `ToolRow` head (localized identity, dedicated
@@ -109,7 +127,16 @@
   `apps/desktop/test/read-parent-conversation-interaction.test.mjs`, which
   mounts the production row in a headless Electron renderer following the
   `context-menu-runtime.test.mjs` fixture pattern (still not a full
-  application run).
+  application run). Renderer v2 evidence (continuation): the presentation
+  test also proves a 100k ASCII v2 page accepted over the legacy char cap,
+  an over-byte-budget CJK v2 page rejected, legal legacy CJK history over
+  128 KiB still accepted, first/middle/last fragment notices with no false
+  older-messages or loss claim (and both notices once a finished fragment
+  has older messages behind it), whitespace-only fragments kept, invalid
+  version/fragment/cursor metadata degraded, and plain-text markup safety;
+  the Electron interaction test clicks the real head into a v2 first
+  fragment and copies the exact segment through the block's own copy
+  control (no `Raw`, no `Input`).
 - **Status:** Scripted and mapped as above. The mock is deterministic, so
   this proves tool call paths only — no real-model judgment is claimed —
   and no post-fix green run is claimed here. Presentation: the component
