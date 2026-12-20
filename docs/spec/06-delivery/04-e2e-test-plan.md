@@ -7377,6 +7377,18 @@ window; opening a normal panel afterward must still work.
   regex, minimap `ResizeObserver` regex), verified identical on the
   untouched base in this worktree and left unrepaired. Host-core was not
   rebuilt or retested: this change touches no `crates/` code.
+- **Integrated-source confirmation (direction correction)**: the fix was
+  committed as `9f2a53ce8` and merged into `jorkey/integration`
+  (`28bda15b9`, detached merge tree over `7869cd718`); production source
+  in the merged tree is diff-identical to the validated candidate
+  (`git diff 9f2a53ce8 HEAD -- apps/ scripts/` empty, and
+  `AnchoredMenu.tsx` diff vs the base is empty), so the full E2E PASS
+  recorded above applies to the integrated source unchanged. Gates rerun
+  in the merged tree: `pnpm build:js`, desktop `typecheck`, full
+  `pnpm lint`, and the three core delete suites (45/45) all PASS;
+  renderer `index.html` rebuilt there (`sha256`
+  `cd4e5c10cb3cc787e7dafa04549a6cdd482380b5798eca61329310966ff76004`). This bullet is the only later change and is
+  docs-only.
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and
