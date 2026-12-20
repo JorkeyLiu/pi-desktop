@@ -105,6 +105,43 @@ export async function transcriptStatusProbe() {
   };
   const noStatus = (label: string) =>
     check(!host.querySelector(".transcript-runtime-status > *"), label);
+  // Settled assistant actions are asserted by accessible name, not by an
+  // anonymous button count. These fixture scenarios are in the editable +
+  // anchored case: the fixture session is not registered in the store, so
+  // sessionAllows defaults canEditMessages to true, and every settled turn
+  // here is preceded by a top-level user message (the delete-after anchor).
+  // In that case the toolbar is exactly Copy, Fork, Regenerate (chat.retry),
+  // and Delete-after. Delete-after alone follows the running gate
+  // (disabled while isRunning), so callers state that expectation explicitly.
+  // Anchorless and read-only gating of the
+  // same actions is covered by transcript-delete-menu.test.mjs.
+  const settledActionsAvailable = (
+    turn: Element | null,
+    deleteAfterDisabled = false,
+  ) => {
+    if (!turn) return false;
+    const expected = [
+      i18n.t("chat.copy"),
+      i18n.t("chat.forkResponse"),
+      i18n.t("chat.retry"),
+      i18n.t("chat.deleteAfterThisTurn"),
+    ];
+    const buttons = [
+      ...turn.querySelectorAll<HTMLButtonElement>(".message-actions button"),
+    ];
+    const labels = buttons.map((button) => button.getAttribute("aria-label"));
+    const deleteAfter = i18n.t("chat.deleteAfterThisTurn");
+    return (
+      buttons.length === expected.length &&
+      expected.every((label) => labels.includes(label)) &&
+      buttons.every(
+        (button) =>
+          button.getAttribute("aria-label") === deleteAfter
+            ? button.disabled === deleteAfterDisabled
+            : !button.disabled,
+      )
+    );
+  };
   // The later boundary is permanent furniture between the tail and the runtime
   // status lane (ADR 0331), so geometry contracts measure past its reserved row
   // instead of folding that row into the gap they assert.
@@ -246,10 +283,14 @@ export async function transcriptStatusProbe() {
         '.assistant-turn:has([data-message-id="older-answer"])',
       );
       check(
-        olderTurn &&
-          getComputedStyle(olderTurn).paddingBottom === "14px" &&
-          olderTurn.querySelectorAll(".message-actions button").length === 3,
-        `${mode}: completed history retains its spacing and actions`,
+        olderTurn && getComputedStyle(olderTurn).paddingBottom === "14px",
+        `${mode}: completed history retains its spacing`,
+      );
+      // The trailing answer is still streaming (isRunning), so Delete-after
+      // is present but disabled; the other three actions stay enabled.
+      check(
+        settledActionsAvailable(olderTurn, true),
+        `${mode}: completed history retains Copy, Fork, Regenerate, and Delete-after`,
       );
       await render({ messages: [user, answer], readingWindow: true });
       const readingTurn = host.querySelector(".assistant-turn");
@@ -304,10 +345,8 @@ export async function transcriptStatusProbe() {
           `${mode}: ${status} restores the normal message spacing`,
         );
         check(
-          host.querySelectorAll(
-            ".message-row.assistant .message-actions button",
-          ).length === 3,
-          `${mode}: settled non-error content retains copy, branch, and retry`,
+          settledActionsAvailable(settledTurn),
+          `${mode}: ${status} settled content without error payload retains Copy, Fork, Regenerate, and Delete-after`,
         );
       }
       await render({

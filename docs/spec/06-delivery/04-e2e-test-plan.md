@@ -9015,8 +9015,9 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   status only. Existing content and permission actions remain available.
   Active and assistant-error turns mount no empty action toolbar. A partial
   answer has 24 CSS px between its fragment box and the status label
-  at the default font scale; settled non-error content retains Copy, Fork,
-  and Regenerate. Check detailed and compact modes. History reading and
+  at the default font scale; settled content without an error payload
+  retains Copy, Fork, Regenerate, and Delete-after in the editable,
+  user-anchored case. Check detailed and compact modes. History reading and
   permission cards retain normal message padding. Ending a turn keeps pinned
   follow at the bottom while restoring the normal toolbar height. A scrolled-up reader keeps the exact text position
   and scroll offset.
