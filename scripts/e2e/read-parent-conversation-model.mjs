@@ -368,3 +368,135 @@ export function autoResumeReadParentModelFixture({ userMarker, delegateAMarker }
   };
   return { handler, state };
 }
+
+// Oversized-message continuation variant (ADR 0351): the parent's current
+// user message alone exceeds the 128 KiB UTF-8 payload budget, with the
+// marker in its tail. The child must:
+//  - call 1: {query: marker.toLowerCase()} -> one fragment page
+//    (formatVersion 2, nextOffset null, truncated false, nextCursor set);
+//  - calls 2..n: {query: <same>, cursor: <previous nextCursor>} (no offset)
+//    until hasMore is false.
+// The fixture reassembles fragments and only reports the marker when the
+// joined text contains it contiguously with no truncation marker.
+export function oversizedContinuationModelFixture({ marker }) {
+  assert.ok(marker, "fixture needs the parent user marker");
+  const state = {
+    errors: [], requests: [], parentToolNames: [], childToolNamesEver: [],
+    parentTaskArgs: null, taskResultText: null, delegationId: null,
+    taskWaitCalls: 0, taskWaitArgs: null, taskWaitResultText: null,
+    readParentCalls: [], childFinalText: null,
+    childSawMarkerBeforeTool: false,
+    fragmentPages: [],
+  };
+  const pendingById = new Map();
+  const harvestedIds = new Set();
+  const searchedTools = new Set();
+  let parentStage = 0;
+  const toolText = (m) =>
+    typeof m.content === "string" ? m.content : (m.content ?? []).map((i) => i.text ?? "").join("");
+  const handler = async (req, res) => {
+    try {
+      if (req.method === "GET" && req.url?.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "parent", object: "model" }, { id: "worker", object: "model" }] }));
+        return;
+      }
+      let body = "";
+      for await (const part of req) body += part;
+      const request = JSON.parse(body);
+      const isChild = request.model === "worker";
+      const toolNames = (request.tools ?? []).map((t) => t.function?.name).filter(Boolean);
+      state.requests.push({ model: request.model, toolNames });
+      if (!isChild && state.parentToolNames.length === 0) state.parentToolNames = toolNames;
+      if (isChild) {
+        for (const n of toolNames) if (!state.childToolNamesEver.includes(n)) state.childToolNamesEver.push(n);
+      }
+      for (const item of request.messages) {
+        if (item.role !== "tool" || !item.tool_call_id) continue;
+        const pend = pendingById.get(item.tool_call_id);
+        if (!pend || harvestedIds.has(item.tool_call_id)) continue;
+        harvestedIds.add(item.tool_call_id);
+        pendingById.delete(item.tool_call_id);
+        const text = toolText(item);
+        if (pend.name === "Task") {
+          state.taskResultText = text;
+          const m = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+          if (m) state.delegationId = m[0];
+        }
+        if (pend.name === "TaskWait") state.taskWaitResultText = text;
+        if (pend.name === "ReadParentConversation") {
+          let payload = null;
+          try { payload = JSON.parse(text); } catch { state.errors.push(`oversized ReadParentConversation result not JSON: ${text.slice(0, 200)}`); }
+          state.readParentCalls.push({ args: pend.args, raw: text, payload });
+          if (payload) state.fragmentPages.push(payload);
+        }
+      }
+      const base = { id: `oversized-fixture-${state.requests.length}`, object: "chat.completion.chunk", created: 1, model: request.model };
+      const emit = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+      const emitToolCall = (id, name, args) => { pendingById.set(id, { name, args }); emit({ role: "assistant", tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] }); emit({}, "tool_calls"); };
+      const emitText = (text) => { emit({ role: "assistant", content: text }); emit({}, "stop"); };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      if (!isChild) {
+        if (parentStage === 0) {
+          parentStage = 1;
+          state.parentTaskArgs = { agent: "explorer", task: "Summarize the project notes in one line." };
+          emitToolCall("task-call-oversized", "Task", state.parentTaskArgs);
+        } else if (parentStage === 1) {
+          if (!toolNames.includes("TaskWait")) {
+            if (toolNames.includes("ToolSearch") && !searchedTools.has("TaskWait")) {
+              searchedTools.add("TaskWait");
+              emitToolCall("taskwait-search-oversized", "ToolSearch", { query: "TaskWait" });
+            } else { state.errors.push(`TaskWait not offered to parent; tools=${toolNames.join(",")}`); parentStage = 2; emitText("PARENT_DONE_NO_TASKWAIT"); }
+          } else {
+            parentStage = 2;
+            state.taskWaitCalls += 1;
+            state.taskWaitArgs = state.delegationId ? { delegationIds: [state.delegationId] } : {};
+            emitToolCall("taskwait-call-oversized", "TaskWait", state.taskWaitArgs);
+          }
+        } else {
+          emitText((state.taskWaitResultText ?? "").includes(marker) ? "PARENT_DONE" : "PARENT_DONE_NO_MARKER");
+        }
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      // child
+      const calls = state.readParentCalls;
+      if (calls.length === 0 && JSON.stringify(request.messages).includes(marker)) {
+        state.childSawMarkerBeforeTool = true;
+      }
+      const last = calls[calls.length - 1]?.payload;
+      if (last && last.hasMore === false) {
+        // Reassemble: contiguous fragments, one role, no truncation marker.
+        const messages = state.fragmentPages.flatMap((pg) => pg.messages ?? []);
+        const joined = messages.map((m) => m.content).join("");
+        const contiguous = messages.every((m, i) =>
+          m.fragment && m.fragment.end - m.fragment.start === m.content.length
+          && (i === 0 ? m.fragment.start === 0 : m.fragment.start === messages[i - 1].fragment.end));
+        const found = contiguous && joined.includes(marker) && !joined.includes("[truncated]");
+        state.childFinalText = found ? `CHILD_REPORT ${marker}` : "CHILD_REPORT_MARKER_NOT_FOUND";
+        emitText(state.childFinalText);
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      if (!toolNames.includes("ReadParentConversation")) {
+        if (toolNames.includes("ToolSearch") && !searchedTools.has("ReadParentConversation")) {
+          searchedTools.add("ReadParentConversation");
+          emitToolCall("rpc-search-oversized", "ToolSearch", { query: "ReadParentConversation" });
+        } else { state.errors.push(`ReadParentConversation not offered to child; tools=${toolNames.join(",")}`); emitText("CHILD_TOOL_NOT_OFFERED"); }
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      const query = marker.toLowerCase();
+      const args = !last
+        ? { query }
+        : { query, cursor: last.nextCursor };
+      emitToolCall(`rpc-oversized-${calls.length + 1}`, "ReadParentConversation", args);
+      res.end("data: [DONE]\n\n");
+    } catch (error) {
+      state.errors.push(String(error));
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    }
+  };
+  return { handler, state };
+}

@@ -69,6 +69,8 @@ docs/spec/
 6.`03-runtime/11-provider-model-system.md`
 7.`07-plugins/01-plugin-system.md`
 
+工具工作按任务触发，不是普遍前置必读：新增工具或更改工具结果、预算、分页、截断或 spill 时，经 [03-tools-and-permissions.md §3](/zh-CN/spec/03-runtime/03-tools-and-permissions) 指向规范性的 [16-tool-result-limits.md](/zh-CN/spec/03-runtime/16-tool-result-limits)（限额）；工具的用户可见设计遵循 [08-component-spec.md §9.1a](/zh-CN/spec/04-ux/08-component-spec)。
+
 ### 插件作者
 1. [`../plugin-development.md`](/zh-CN/plugin-development)
 2.`07-plugins/01-plugin-system.md`

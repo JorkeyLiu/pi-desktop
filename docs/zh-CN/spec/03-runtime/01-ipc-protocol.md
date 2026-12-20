@@ -224,16 +224,6 @@ type AgentSteerRequest = {
 id、顺序和所属回合。图像字节不进入持久消息。这是新增的桌面通道和事件字段，
 不改变 RACP、主机 RPC 版本或存储架构。见 ADR active-turn-steering。
 
-### 5.1b 子级的引导与停止由模型驱动
-
-桌面不再提供直接引导、续跑或停止单个子智能体的通道。子级对话只由父级模型在
-agent runtime 内部自己的调用驱动：`Task` 启动它，`TaskSteer` 向正在运行的子级
-排队后续输入，`Task(resume)` 继续已结算的链，`TaskStop` 取消它。运行时保留
-`TaskStop` 背后的取消内核（`stopSubagents`），它停止目标子级记录本身。
-
-父级控制仍留在此表面：`agent/stop`（在下一个回合边界优雅停止）与 `agent/abort`
-（中止回合，并级联到它启动的子级）。
-
 ### 5.2 在下一个回合边界停止
 
 ```ts
@@ -256,6 +246,23 @@ type AgentStopResponse = {
 渲染器按会话持有可移除的、仅存于内存的排队提示词列表。它只在排队项的
 **立即发送** 操作时调用该渠道，并在终止事件之后通过常规的 `agent/prompt`
 流程释放该项。
+
+### 5.2b 子级控制由模型拥有，但有一个紧急停止
+
+```ts
+type AgentStopSubagentsRequest = {
+ sessionId: string;
+ delegationIds: string[]; // exactly one id
+};
+
+type AgentStopSubagentsResponse = {
+ pending: string[];
+};
+```
+
+`pi-desktop/agent/stop-subagents` 停止恰好一个正在运行的子智能体；该通道是显示在子级任务卡、其转录标签页页脚（原输入框停止位置，链上最新 id）以及其停靠行上的紧急停止手柄。它是唯一的用户直达子级控制种类——不存在直接引导或续跑单个子智能体的桌面通道，也没有停止全部的形式：省略、空或多 id 列表在主进程与 sidecar 中都被拒绝，原生 Pi 会话在分发前被拒绝，远程会话既被渲染器的仅本地守卫拒绝，也被主进程本身拒绝，后者要求在分发前其自身主机中存在本地持久化的会话：`native-pi:` id 按前缀被拒绝，`remote:` id 按前缀被拒绝，来自另一主机的会话没有可解析的本地行，未知 id 因此失败关闭。其背后的运行时内核（`stopSubagents`，与 `TaskStop` 共用）只停止仍在运行的记录。其余所有子级控制仍由 agent runtime 内的模型拥有：`Task` 启动它，`TaskSteer` 向运行中的子级排队后续输入，`Task(resume)` 继续已结算的链，`TaskStop` 取消它。
+
+父级控制仍留在此表面：`agent/stop`（在下一个回合边界优雅停止）与 `agent/abort`（中止回合，并级联到它启动的子级）。
 
 ### 5.3 abort
 
@@ -303,16 +310,23 @@ type AgentCompactResponse = { accepted: boolean };
 ### 5.4a rebuildContext
 
 ```ts
-type AgentRebuildContextRequest = { sessionId: string };
+type ContextRebuildMode = "task_flow" | "message_flow";
+type AgentRebuildContextRequest = {
+ sessionId: string;
+ mode?: ContextRebuildMode;
+};
 type AgentRebuildContextResponse = { accepted: boolean };
 ```
 
-`pi-desktop/agent/rebuildContext` 为单个会话请求一次手动任务流上下文重建
-（**D671**、ADR 0344、运行时 §5.1a）。它沿用 §5.4 的错误信封与相同的
-provider/会话配置前提；sidecar 处理器是 `agent.rebuildContext`。投影从最近一次实际
-压缩检查点及其边界之后的原始转录行开始；没有实际压缩时从完整原始转录开始。更早的
-`task_flow` / `context_restore` 记录不是来源，因此压缩后的重建绝不复活该边界之前的
-原始行。
+`pi-desktop/agent/rebuildContext` 为单个会话请求一次手动上下文重建
+（**D671**、**D678**、ADR 0344、运行时 §5.1a）。可选的 `mode` 选择投影：
+字段缺省时为 `"task_flow"`，或 `"message_flow"`；任何其他值以 `INVALID_ARGUMENT`
+拒绝，而不是按默认值处理。两种模式都追加同一个 `strategy: "task_flow"` 检查点
+家族，并把所选投影记录在可选的 `details.rebuildMode` 与 `mark.rebuildMode` 中。
+它沿用 §5.4 的错误信封与相同的 provider/会话配置前提；sidecar 处理器是
+`agent.rebuildContext`。投影从最近一次实际压缩检查点加上其边界之后的原始转录行开始；
+没有实际压缩时从完整原始转录开始。更早的 `task_flow` / `context_restore` 记录不是
+来源，因此压缩后的重建绝不复活该边界之前的原始行。
 
 活动回合在这里不是拒绝条件。请求会被接受（`accepted: true`），重建排队到下一个安全
 回合边界——运行中的助手回合与其工具结果落定之后、下一次提供商请求之前——因此不会在
@@ -323,7 +337,8 @@ provider/会话配置前提；sidecar 处理器是 `agent.rebuildContext`。投�
 `compaction_start` / `compaction_end` 事件对报告（运行时 §5.1a）。它完全不需要包含
 提供商调用的预算：`agent.compact` 要花一次模型请求，而该调用只确认排队，因此沿用普通
 传输超时。不确定的超时只核对新落地的 task-flow 检查点——宿主重读会话，仅当出现它此前
-未见过的 `strategy: "task_flow"` 检查点时才报告成功。处理器自己报告的拒绝（如
+未见过的、且请求模式相符的 `strategy: "task_flow"` 检查点时才报告成功（其 `rebuildMode`
+与请求匹配，缺省值读作 `task_flow`）。处理器自己报告的拒绝（如
 `CAPABILITY_UNAVAILABLE` 或无法启动的
 会话）绝不这样核对。
 
@@ -2099,6 +2114,37 @@ returns `{ ok: true }` and forwards to host `providers.reorder`. The sandboxed
 preload permits this channel through the shared IPC registry. Invalid placement
 or missing providers returns `INVALID_PARAMS`; configuration and defaults are
 unchanged. See [provider configuration](12-provider-config-schema.md).
+
+## 原生 Pi 会话路由（ADR 0254）
+
+`pi-desktop/session/list` 同时返回桌面会话与原生会话的摘要。每个摘要都可携带
+`source: "desktop" | "pi-native"`、能力标志和稳定的 `readOnlyReason`；客户端把缺省的来源
+归一化为 `desktop` 以保持向后兼容。`session/get`、`session/open`、`session/fork`、
+`agent/prompt`、`agent/stop` 与 `agent/abort` 把不透明的 `native-pi:` id 路由到 Node
+sidecar。原生文件路径绝不进入渲染器载荷。
+
+原生的重命名/删除/移动/版本/配置/scratch/Plan/Goal/队列/协作操作返回明确的
+不支持或无效参数错误。原生 id 的 `session/fork` 为一个新子 JSONL 返回
+`{ session: SessionDetail }`，绝不改变父会话；不是活动分支上消息的锚点 id 是
+`INVALID_ARGUMENT`。该 fork 响应携带子会话完整的投影转录（`messageStart: 0`、
+`hasMoreBefore: false`），达到完整 fork 等价，与通用详情分页无关。Fork 复用
+同一来源所有权的状态 list/detail 报告：拥有的空闲运行时保留其租约，而存活/远程/
+畸形的外部租约以 `NATIVE_PI_SESSION_BUSY` 拒绝，已变更的自有来源以
+`NATIVE_PI_SESSION_CHANGED` 拒绝。意外的文件系统失败以不暴露路径的
+`NATIVE_PI_FORK_IO_ERROR` 上报。原生续跑拒绝码包括 `NATIVE_PI_SESSION_BUSY`、
+`NATIVE_PI_SESSION_CHANGED`、`NATIVE_PI_PROVIDER_UNAVAILABLE` 与
+`NATIVE_PI_PROJECT_UNTRUSTED`，以及格式/换行/cwd 专属码。
+
+原生 compact 与队列 push/list 在触及桌面主机/队列之前以 `NATIVE_PI_UNSUPPORTED`
+拒绝。队列 remove/prioritize 继续接受不透明的主机 `turnId`，而不是会话 id：原生路径
+从不创建主机队列项。以后若要支持原生队列需要显式的来源/会话契约；回合 id 前缀
+不是来源认证。
+
+原生事件包括携带 `optimisticMessageId` 与投影得到的持久 `message` 的
+`user_message_persisted`。渲染器在普通完成刷新之前，在实时/缓存/保留状态中替换该提交
+标识。同文本提交保持相互独立；SDK 条目 id 绝不被改写。桌面事件语义不变。
+原生终态完成跟随 SDK 落定，而不是中间重试/压缩循环的结束。原生 abort 绝不调用
+`replaceSessionMessages`，并在 abort 返回后重新加载持久详情。
 
 ## 15. 云配置同步
 

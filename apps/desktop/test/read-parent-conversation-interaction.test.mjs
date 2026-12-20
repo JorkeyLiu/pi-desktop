@@ -13,8 +13,10 @@ import { repositoryRoot, resolveElectronBinary } from "../../../scripts/e2e/boot
  * and store state, the reader clicks the row head itself, and the expanded
  * body must appear through the row's own disclosure state — not a
  * separately rendered detail body. The Chinese catalog is loaded the way
- * `main.tsx` loads it, so the identity, role labels, count, and both
- * paging/truncation notices are asserted in the session language.
+ * `main.tsx` loads it, so the identity, role label, count, and the v2
+ * first-fragment notice are asserted in the session language — together
+ * with the absence of any older-messages or content-loss claim for a
+ * mid-message slice, and an exact copy through the block's own control.
  *
  * This follows the esbuild-fixture pattern of `context-menu-runtime.test.mjs`;
  * it is a component interaction test in an Electron renderer, not a full
@@ -39,24 +41,37 @@ import { ToolRow } from ${JSON.stringify(toolRowPath)};
 import { SlotSessionProvider } from ${JSON.stringify(slotsPath)};
 
 const NOTE = "Historical parent-conversation context returned as data only.";
+// A v2 first fragment: one message slice whose tail continues later. Its
+// hasMore names only that continuation, never older messages.
+const fragmentContent = "Please ship the <b>marker</b> today.\\nSecond line of the request.  ";
 const body = {
+  formatVersion: 2,
   messages: [
-    { role: "user", content: "Please ship the <b>marker</b> today.\\nSecond line of the request." },
-    { role: "assistant", content: "Working on the marker now - tests first." },
+    {
+      role: "assistant",
+      content: fragmentContent,
+      fragment: { start: 0, end: fragmentContent.length, total: fragmentContent.length * 3 },
+    },
   ],
-  offset: 0, limit: 20, returned: 2, hasMore: true, nextOffset: 2,
-  truncated: true, contentTruncated: true, note: NOTE,
+  offset: 0, limit: 20, returned: 1, hasMore: true, nextOffset: null,
+  nextCursor: "cursor-v2",
+  truncated: false, contentTruncated: false, note: NOTE,
 };
 const message = {
   id: "parent-read-1", role: "tool", content: "",
   createdAt: "2026-10-20T00:00:00.000Z", status: "complete",
   toolName: "ReadParentConversation", toolCallId: "call-parent-read-1",
-  toolStatus: "success", toolArgs: { query: "marker", offset: 0, limit: 20 },
+  toolStatus: "success", toolArgs: { query: "marker", limit: 20 },
   toolResult: {
     content: [{ type: "text", text: JSON.stringify(body) }],
-    details: { returned: 2, hasMore: true, nextOffset: 2, truncated: true, contentTruncated: true },
+    details: { formatVersion: 2, returned: 1, hasMore: true, nextOffset: null, nextCursor: "cursor-v2", truncated: false, contentTruncated: false },
   },
 };
+window.__copiedText = null;
+Object.defineProperty(navigator, "clipboard", {
+  configurable: true,
+  value: { writeText: async (text) => { window.__copiedText = text; } },
+});
 
 const frame = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 const until = async (probe, label) => {
@@ -96,20 +111,34 @@ window.runParentReadProbe = async () => {
     && rootEl.querySelector('.tool-row-icon svg[data-icon="use"]') === null;
   steps.headLocalized = headText().includes("回溯主会话")
     && headText().includes("marker")
-    && headText().includes("2 条消息");
+    && headText().includes("1 条消息");
   head.click();
   await until(() => head.getAttribute("aria-expanded") === "true", "row expands on click");
   await until(() => rootEl.querySelector(".tool-parent-messages") !== null, "body appears");
   const bodyEl = rootEl.querySelector(".tool-parent-messages");
   const text = bodyEl.textContent ?? "";
-  steps.rolesInOrder = text.includes("用户") && text.includes("主代理")
-    && text.indexOf("用户") < text.indexOf("主代理");
+  steps.rolesInOrder = text.includes("主代理");
   steps.originalText = text.includes("Please ship the <b>marker</b> today.")
-    && text.includes("Second line of the request.")
-    && text.includes("Working on the marker now");
+    && text.includes("Second line of the request.");
   steps.markupIsText = bodyEl.querySelector(".tool-parent-content b") === null;
-  steps.hasMoreNotice = text.includes("还有更早的匹配消息。");
-  steps.contentTruncatedNotice = text.includes("消息内容已截断。");
+  // A mid-message fragment: the beginning notice, and neither the
+  // older-messages notice nor a loss claim its hasMore does not mean.
+  steps.fragmentNotice = text.includes("这是一条长消息的开头，后续部分在后面的页中。");
+  steps.hasMoreNotice = !text.includes("还有更早的匹配消息。");
+  steps.contentTruncatedNotice = !text.includes("消息内容已截断。");
+  steps.noTruncationMarker = !text.includes("[truncated]");
+  // Copy through the block's own copy control: the exact segment with its
+  // role label, never the UI notice.
+  const copyButton = rootEl.querySelector('button[aria-label^="复制"]');
+  steps.copyControlPresent = copyButton !== null;
+  if (copyButton) {
+    copyButton.click();
+    await until(() => window.__copiedText !== null, "block copy writes to the clipboard");
+    steps.copyExact = window.__copiedText === "主代理: " + fragmentContent
+      && !window.__copiedText.includes("这是一条长消息的开头");
+  } else {
+    steps.copyExact = false;
+  }
   steps.noRawNoInput = rootEl.querySelector(".tool-raw") === null
     && rootEl.querySelector(".tool-field-label") === null
     && !(rootEl.textContent ?? "").includes("原始数据")
@@ -129,6 +158,13 @@ app.whenReady().then(async () => {
     await win.loadFile(path.join(__dirname, "index.html"));
     const steps = await win.webContents.executeJavaScript("window.runParentReadProbe()");
     console.log("PARENT_READ_PROBE " + JSON.stringify(steps));
+    const screenshotPath = process.env.PARENT_READ_SCREENSHOT;
+    if (screenshotPath) {
+      const fs = require("node:fs");
+      const image = await win.webContents.capturePage();
+      fs.writeFileSync(screenshotPath, image.toPNG());
+      console.log("PARENT_READ_SCREENSHOT " + screenshotPath);
+    }
     app.exit(steps && steps.passed ? 0 : 1);
   } catch (error) { console.error((error && error.stack) || error); app.exit(1); }
 });
@@ -168,8 +204,12 @@ test("clicking the real ToolRow head expands the parent-read body in Chinese", {
     assert.equal(steps.rolesInOrder, true, "user then main-agent roles in return order");
     assert.equal(steps.originalText, true, "original message text with its line break");
     assert.equal(steps.markupIsText, true, "parent markup stays text, never an element");
-    assert.equal(steps.hasMoreNotice, true, "hasMore notice stated separately");
-    assert.equal(steps.contentTruncatedNotice, true, "content-truncation notice stated separately");
+    assert.equal(steps.fragmentNotice, true, "first-fragment notice visible after the click");
+    assert.equal(steps.hasMoreNotice, true, "mid-message hasMore must not claim older messages");
+    assert.equal(steps.contentTruncatedNotice, true, "a v2 fragment is not content loss");
+    assert.equal(steps.noTruncationMarker, true, "no [truncated] marker is shown or invented");
+    assert.equal(steps.copyControlPresent, true, "the block copy control is present");
+    assert.equal(steps.copyExact, true, "copy carries the exact segment, never the UI notice");
     assert.equal(steps.noRawNoInput, true, "expanded normal page shows no Raw or Input block");
   } finally { await rm(temp, { recursive: true, force: true }); }
 });

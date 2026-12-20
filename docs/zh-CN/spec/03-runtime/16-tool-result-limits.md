@@ -3,6 +3,8 @@
 > **翻译说明：** 本页是与 [英文源规格](/spec/03-runtime/16-tool-result-limits) 一一对应的机器辅助翻译。代码、协议字段和标识符保持原文；如翻译与英文源事实有歧义，以英文版本为准。
 
 
+**适用范围 / 阅读时机：** 新增或更改工具返回值、预算单位与计数、或分页/截断/spill 行为时。工具的 producer 负责执行其类别预算——runtime 拥有的工具在 agent runtime，host-core 内置工具在 host-core——并非所有工具都由 host-core 独占。下文按类别的规则是唯一定义，本头不新增数值。UI 预览/截断是呈现层关注（[08-component-spec §9.1a](/zh-CN/spec/04-ux/08-component-spec)），不是本文定义的模型结果预算。
+
 ## 1. Goal
 
 通过限制工具输出来保持代理上下文健康和 UI 响应，而不会造成静默数据损坏。

@@ -40,6 +40,56 @@ function payload(overrides = {}) {
   };
 }
 
+function v2Payload(overrides = {}) {
+  const content = "x".repeat(100) + "\n\n  tail <b>marker</b>  ";
+  return {
+    formatVersion: 2,
+    messages: [
+      {
+        role: "assistant",
+        content,
+        fragment: { start: 0, end: content.length, total: content.length * 3 },
+      },
+    ],
+    offset: 0,
+    limit: 20,
+    returned: 1,
+    hasMore: true,
+    nextOffset: null,
+    nextCursor: "cursor-v2",
+    truncated: false,
+    contentTruncated: false,
+    note: NOTE,
+    ...overrides,
+  };
+}
+
+function v2Message(body, args = { query: "marker", cursor: undefined }) {
+  return {
+    id: "parent-read-v2",
+    role: "tool",
+    content: "",
+    createdAt: "2026-10-20T00:00:00.000Z",
+    status: "complete",
+    toolName: "ReadParentConversation",
+    toolCallId: "call-parent-read-v2",
+    toolStatus: "success",
+    toolArgs: args,
+    toolResult: {
+      content: [{ type: "text", text: JSON.stringify(body) }],
+      details: {
+        formatVersion: 2,
+        returned: body.returned,
+        hasMore: body.hasMore,
+        nextOffset: body.nextOffset,
+        nextCursor: body.nextCursor,
+        truncated: false,
+        contentTruncated: false,
+      },
+    },
+  };
+}
+
 function successMessage(overrides = {}, args = { query: "marker", offset: 0, limit: 20 }) {
   const body = payload(overrides);
   return {
@@ -394,6 +444,10 @@ test("the catalogs carry every parent-read string in both languages", async () =
       "toolParentMessagesTitle",
       "toolParentHasMore",
       "toolParentContentTruncated",
+      "toolParentFragmentFirst",
+      "toolParentFragmentMiddle",
+      "toolParentFragmentLast",
+      "toolParentFragmentWhole",
       "toolParentEmpty",
       "toolParentRawOmitted",
       "toolReadParentConversation",
@@ -409,4 +463,211 @@ test("the catalogs carry every parent-read string in both languages", async () =
   assert.equal(catalogs["zh-CN"].chat.toolIdentityReadParentConversation, "回溯主会话");
   assert.equal(catalogs["zh-CN"].chat.toolParentUser, "用户");
   assert.equal(catalogs["zh-CN"].chat.toolParentAssistant, "主代理");
+});
+
+test("v2 first fragment: beginning notice, no false older-messages or truncation claim", async (t) => {
+  const ssr = await slotSsr(t);
+  const { buildToolPresentation, toolResultChips } = await ssr.load("/src/lib/tool-presentation.ts");
+  const { ToolDetailBlocks } = await ssr.load("/src/components/ToolDetails.tsx");
+  const body = v2Payload();
+  const message = v2Message(body);
+  assert.deepEqual(toolResultChips(message), [{ role: "parentMessages", count: 1 }]);
+  const blocks = buildToolPresentation(message, { hideSummaryArg: true });
+  assert.deepEqual(blocks.map((b) => b.kind), ["parentMessages"]);
+  assert.equal(blocks[0].hasMore, true);
+  assert.equal(blocks[0].hasMoreOlder, false);
+  assert.equal(blocks[0].contentTruncated, false);
+  assert.deepEqual(blocks[0].messages[0].fragment, body.messages[0].fragment);
+  const html = ssr.render(createElement(ToolDetailBlocks, { blocks }));
+  assert.match(html, /beginning of a long message/);
+  assert.doesNotMatch(html, /More earlier matching messages|Message content was truncated|tool-raw/);
+  assert.match(html, /&lt;b&gt;marker&lt;\/b&gt;/);
+  assert.doesNotMatch(html, /<b>marker<\/b>/);
+  // Whitespace and newlines inside the fragment are the message itself.
+  assert.match(html, /tail/);
+});
+
+test("v2 middle and last fragments read as continuations, not new messages", async (t) => {
+  const ssr = await slotSsr(t);
+  const { buildToolPresentation } = await ssr.load("/src/lib/tool-presentation.ts");
+  const { ToolDetailBlocks } = await ssr.load("/src/components/ToolDetails.tsx");
+  const render = (body) => ssr.render(createElement(ToolDetailBlocks, { blocks: buildToolPresentation(v2Message(body), { hideSummaryArg: true }) }));
+
+  const middleContent = "  \n\n   ";
+  const middle = v2Payload({
+    offset: 3,
+    messages: [{ role: "user", content: middleContent, fragment: { start: 100, end: 100 + middleContent.length, total: 300 } }],
+  });
+  const middleBlocks = buildToolPresentation(v2Message(middle), { hideSummaryArg: true });
+  // A whitespace-only fragment is a legal slice, never an empty message.
+  assert.equal(middleBlocks[0].messages[0].content, middleContent);
+  assert.equal(middleBlocks[0].hasMoreOlder, false);
+  const middleHtml = render(middle);
+  assert.match(middleHtml, /continuation of the message above/);
+  assert.doesNotMatch(middleHtml, /More earlier matching messages|beginning of a long message/);
+
+  const lastContent = "final segment";
+  const last = v2Payload({
+    offset: 3,
+    hasMore: false,
+    nextCursor: null,
+    messages: [{ role: "user", content: lastContent, fragment: { start: 287, end: 300, total: 300 } }],
+  });
+  const lastHtml = render(last);
+  assert.match(lastHtml, /final part of the message above/);
+  assert.doesNotMatch(lastHtml, /More earlier matching messages|Message content was truncated/);
+
+  // Finished fragment with older messages remaining: both facts, separately.
+  const finished = v2Payload({
+    offset: 3,
+    hasMore: true,
+    nextOffset: 4,
+    messages: [{ role: "user", content: lastContent, fragment: { start: 287, end: 300, total: 300 } }],
+  });
+  const finishedBlocks = buildToolPresentation(v2Message(finished), { hideSummaryArg: true });
+  assert.equal(finishedBlocks[0].hasMoreOlder, true);
+  const finishedHtml = render(finished);
+  assert.match(finishedHtml, /final part of the message above/);
+  assert.match(finishedHtml, /More earlier matching messages are available/);
+});
+
+test("v2 byte budget: 100k ASCII accepted, over-budget CJK rejected, legacy CJK over 128KiB accepted", async (t) => {
+  const ssr = await slotSsr(t);
+  const { buildToolPresentation, toolResultChips } = await ssr.load("/src/lib/tool-presentation.ts");
+  const enc = new TextEncoder();
+  const bytesOf = (m) => enc.encode(m.toolResult.content[0].text).length;
+
+  // 100k ASCII: over the legacy 50k char cap, under the v2 byte budget.
+  const ascii = "a".repeat(100_000);
+  const asciiBody = v2Payload({
+    messages: [{ role: "assistant", content: ascii, fragment: { start: 0, end: ascii.length, total: ascii.length * 2 } }],
+  });
+  const asciiMessage = v2Message(asciiBody);
+  assert.ok(asciiMessage.toolResult.content[0].text.length > 50_000);
+  assert.ok(bytesOf(asciiMessage) <= 131_072);
+  const asciiBlocks = buildToolPresentation(asciiMessage, { hideSummaryArg: true });
+  assert.deepEqual(asciiBlocks.map((b) => b.kind), ["parentMessages"]);
+  assert.equal(asciiBlocks[0].messages[0].content, ascii);
+
+  // CJK v2: JS length under the legacy cap but UTF-8 bytes over budget.
+  const cjk = "中".repeat(50_000);
+  const cjkBody = v2Payload({
+    messages: [{ role: "assistant", content: cjk, fragment: { start: 0, end: cjk.length, total: cjk.length * 2 } }],
+  });
+  const cjkMessage = v2Message(cjkBody);
+  assert.ok(cjkMessage.toolResult.content[0].text.length <= 50_000 + 1000);
+  assert.ok(bytesOf(cjkMessage) > 131_072);
+  assert.deepEqual(toolResultChips(cjkMessage), []);
+  const cjkBlocks = buildToolPresentation(cjkMessage, { hideSummaryArg: true });
+  assert.equal(cjkBlocks.some((b) => b.kind === "parentMessages"), false);
+  const cjkHtml = ssr.render(createElement((await ssr.load("/src/components/ToolDetails.tsx")).ToolDetailBlocks, { blocks: cjkBlocks }));
+  assert.match(cjkHtml, /could not be read as a parent-conversation page|too large to show here/);
+  assert.doesNotMatch(cjkHtml, /tool-parent-messages/);
+
+  // Legacy v1 CJK: UTF-8 bytes over 128KiB but JS length within 50k.
+  const legacyBody = payload({
+    messages: [{ role: "assistant", content: "中".repeat(45_000) }],
+    returned: 1,
+  });
+  const legacyMessage = successMessage();
+  legacyMessage.toolResult = {
+    content: [{ type: "text", text: JSON.stringify(legacyBody) }],
+    details: { returned: 1, hasMore: false, nextOffset: null, truncated: false, contentTruncated: false },
+  };
+  assert.ok(bytesOf(legacyMessage) > 131_072);
+  assert.ok(legacyMessage.toolResult.content[0].text.length <= 50_000);
+  const legacyBlocks = buildToolPresentation(legacyMessage, { hideSummaryArg: true });
+  assert.deepEqual(legacyBlocks.map((b) => b.kind), ["parentMessages"]);
+  assert.equal(legacyBlocks[0].messages[0].content.length, 45_000);
+
+  // Legacy anomalies beyond both bounds still withhold text (existing behavior).
+  const hugeLegacy = successMessage({ messages: [{ role: "assistant", content: "y".repeat(60_000) }], returned: 1 });
+  const hugeBlocks = buildToolPresentation(hugeLegacy, { hideSummaryArg: true });
+  assert.equal(JSON.stringify(hugeBlocks).includes("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"), false);
+});
+
+test("invalid v2 metadata or unknown versions never pose as a trusted page", async (t) => {
+  const ssr = await slotSsr(t);
+  const { buildToolPresentation, toolResultChips } = await ssr.load("/src/lib/tool-presentation.ts");
+  const { ToolDetailBlocks } = await ssr.load("/src/components/ToolDetails.tsx");
+  const content = "segment";
+  const goodFragment = { start: 0, end: content.length, total: content.length * 2 };
+  const cases = [
+    v2Payload({ formatVersion: 3 }),
+    v2Payload({ formatVersion: "2" }),
+    v2Payload({ truncated: true }),
+    v2Payload({ contentTruncated: true }),
+    v2Payload({ nextCursor: null }),
+    v2Payload({ nextCursor: "" }),
+    v2Payload({ hasMore: false, nextCursor: "cursor-v2", nextOffset: 1 }),
+    v2Payload({ nextOffset: 1 }),
+    v2Payload({ note: 42 }),
+    v2Payload({ messages: [{ role: "assistant", content, fragment: { start: 0, end: 3, total: 14 } }] }),
+    v2Payload({ messages: [{ role: "assistant", content, fragment: { start: 0, end: content.length, total: 3 } }] }),
+    v2Payload({ messages: [{ role: "assistant", content, fragment: { start: -1, end: 6, total: 14 } }] }),
+    v2Payload({ messages: [{ role: "assistant", content, fragment: { start: 0, end: content.length } }] }),
+    v2Payload({ messages: [{ role: "assistant", content: "\uDC00" , fragment: { start: 7, end: 8, total: 14 } }] }),
+    v2Payload({
+      messages: [
+        { role: "assistant", content, fragment: goodFragment },
+        { role: "user", content: "other" },
+      ],
+      returned: 2,
+    }),
+    // A fragment on a version-less (legacy) envelope is not a v2 shape.
+    { ...payload({ messages: [{ role: "assistant", content, fragment: goodFragment }], returned: 1 }) },
+  ];
+  for (const body of cases) {
+    const message = v2Message(body);
+    if (body.formatVersion === undefined) {
+      message.toolResult.details = { returned: 1, hasMore: true, nextOffset: null, truncated: false, contentTruncated: false };
+    }
+    assert.deepEqual(toolResultChips(message), [], JSON.stringify(body).slice(0, 200));
+    const blocks = buildToolPresentation(message, { hideSummaryArg: true });
+    assert.equal(blocks.some((b) => b.kind === "parentMessages"), false, JSON.stringify(body).slice(0, 200));
+    const html = ssr.render(createElement(ToolDetailBlocks, { blocks }));
+    assert.doesNotMatch(html, /tool-parent-messages/);
+    assert.match(html, /could not be read as a parent-conversation page/);
+  }
+});
+
+test("v2 complete-message pages keep the existing notices and carry no fragment notice", async (t) => {
+  const ssr = await slotSsr(t);
+  const { buildToolPresentation } = await ssr.load("/src/lib/tool-presentation.ts");
+  const { ToolDetailBlocks } = await ssr.load("/src/components/ToolDetails.tsx");
+  const body = v2Payload({
+    messages: [
+      { role: "user", content: "Please ship the marker today." },
+      { role: "assistant", content: "Working on it." },
+    ],
+    returned: 2,
+    hasMore: true,
+    nextOffset: 2,
+  });
+  const blocks = buildToolPresentation(v2Message(body), { hideSummaryArg: true });
+  assert.equal(blocks[0].hasMore, true);
+  assert.equal(blocks[0].hasMoreOlder, true);
+  assert.equal(blocks[0].messages.some((m) => m.fragment !== undefined), false);
+  const html = ssr.render(createElement(ToolDetailBlocks, { blocks }));
+  assert.match(html, /More earlier matching messages are available/);
+  assert.doesNotMatch(html, /beginning of a long message|continuation of the message|final part of the message|shown in full|Message content was truncated/);
+});
+
+test("copy text for a fragment page is the exact segment, without UI notices", async (t) => {
+  const ssr = await slotSsr(t);
+  const { buildToolPresentation } = await ssr.load("/src/lib/tool-presentation.ts");
+  const { ToolDetailBlocks } = await ssr.load("/src/components/ToolDetails.tsx");
+  // The copy affordance is rendered with the block's copy text by BlockHead;
+  // assert through the rendered head's data by re-deriving from the block the
+  // same mapping ToolDetails uses: role label + exact content only.
+  const body = v2Payload();
+  const blocks = buildToolPresentation(v2Message(body), { hideSummaryArg: true });
+  const html = ssr.render(createElement(ToolDetailBlocks, { blocks }));
+  // The notice is visible UI, and must not be part of the message <pre>.
+  assert.match(html, /beginning of a long message/);
+  assert.match(html, /tool-parent-content[^>]*>([^<]*)</);
+  const pre = /tool-parent-content[^>]*>([\s\S]*?)<\/pre>/.exec(html);
+  assert.ok(pre);
+  assert.equal(pre[1].replace(/&lt;/g, "<").replace(/&gt;/g, ">"), body.messages[0].content);
+  assert.doesNotMatch(pre[1], /beginning of a long message/);
 });

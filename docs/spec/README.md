@@ -69,6 +69,13 @@ docs/spec/
 8. `03-runtime/11-provider-model-system.md`
 9. `07-plugins/01-plugin-system.md`
 
+Tool work is task-triggered, not a general prerequisite: when adding a tool or
+changing a tool result, budget, pagination, truncation, or spill, follow
+[03-tools-and-permissions.md §3](03-runtime/03-tools-and-permissions.md#3-common-tool-constraints)
+to [16-tool-result-limits.md](03-runtime/16-tool-result-limits.md) (canonical
+limits); for the tool's user-visible design, follow
+[08-component-spec.md §9.1a](04-ux/08-component-spec.md#91a-tool-presentation-acceptance).
+
 ### Plugin authors
 1. [`../plugin-development.md`](../plugin-development.md)
 2. `07-plugins/01-plugin-system.md`

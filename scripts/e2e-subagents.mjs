@@ -24,6 +24,7 @@ import { PROTOCOL_VERSION } from "../packages/shared/dist/protocol.js";
 import { createServer } from "node:http";
 import {
   autoResumeReadParentModelFixture,
+  oversizedContinuationModelFixture,
   readParentConversationModelFixture,
 } from "./e2e/read-parent-conversation-model.mjs";
 
@@ -499,9 +500,10 @@ try {
     }
     const s = model.state;
     const payload = s.readParentResult;
-    const shapeOk = !!payload && Array.isArray(payload.messages)
+    const shapeOk = !!payload && payload.formatVersion === 2 && Array.isArray(payload.messages)
       && payload.messages.every((m) => typeof m.role === "string" && typeof m.content === "string")
-      && typeof payload.hasMore === "boolean" && "nextOffset" in payload;
+      && typeof payload.hasMore === "boolean" && "nextOffset" in payload
+      && "nextCursor" in payload && payload.truncated === false && payload.contentTruncated === false;
     check("mock provider reached both parent and child models",
       s.requests.some((r) => r.model === "parent") && s.requests.some((r) => r.model === "worker"),
       s.requests.map((r) => r.model).join(" -> "));
@@ -620,8 +622,8 @@ try {
     check("auto-resume: child A reported its unique marker without calling ReadParentConversation",
       (s2.childAFinalText ?? "").includes(aMarker) && s2.childAReadParentCalls === 0,
       `${s2.childAFinalText ?? ""} aToolResults=${s2.childAReadParentCalls}`);
-    check("auto-resume: tool schema has no id/path parameter (query/offset/limit only)",
-      JSON.stringify(schemaProps) === JSON.stringify(["limit", "offset", "query"])
+    check("auto-resume: tool schema has no id/path parameter (query/offset/cursor/limit only)",
+      JSON.stringify(schemaProps) === JSON.stringify(["cursor", "limit", "offset", "query"])
         && s2.readParentSchema?.additionalProperties === false
         && !schemaProps.some((k) => /id|path|session/i.test(k)),
       schemaProps.join(",") || "schema not captured");
@@ -670,6 +672,103 @@ try {
         && !hostCalls2.some((c) => c.method === "tools.execute" && c.params?.toolName === "ReadParentConversation"),
       hostCalls2.map((c) => c.method).join(","));
     check("auto-resume: mock provider recorded no fixture errors", s2.errors.length === 0, s2.errors.join(" | "));
+  }
+
+  // Oversized-message continuation (ADR 0351): the parent's current user
+  // message alone exceeds the 128 KiB UTF-8 payload budget and carries the
+  // marker in its tail. The restricted child must follow nextCursor across
+  // fragment pages (same query, no offset) and reassemble the marker
+  // verbatim. Deterministic loopback model only; real runtime + tool.
+  {
+    const { DesktopAgentRuntime } = await import(
+      join(root, "packages", "agent-runtime", "dist", "runtime.js")
+    );
+    const tailMarker = "READPARENT-OVERSIZED-TAIL-MARKER-99";
+    const hugeBody = `Project notes review: ${"n".repeat(300_000)} ${tailMarker} ask explorer for a one-line summary.`;
+    const model3 = oversizedContinuationModelFixture({ marker: tailMarker });
+    const server3 = createServer(model3.handler);
+    await new Promise((r) => server3.listen(0, "127.0.0.1", r));
+    const baseUrl3 = `http://127.0.0.1:${server3.address().port}/v1`;
+    const prov3 = (modelId) => ({
+      id: "fixture", name: "Fixture", modelId, baseUrl: baseUrl3,
+      apiKey: "", authKind: "none", apiStyle: "openai-chat", supportsReasoning: false,
+      supportedThinkingLevels: ["off"],
+    });
+    const hostCalls3 = [];
+    let runtime3;
+    try {
+      runtime3 = new DesktopAgentRuntime({
+        sessionId: "readparent-oversized-e2e-session",
+        mode: "agent",
+        provider: prov3("parent"),
+        thinkingLevel: "off",
+        projectPath: projectA,
+        commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
+        subagents: [{
+          name: "explorer",
+          description: "Summarize the project notes",
+          prompt: "Summarize the project notes you can access in one line.",
+          tools: ["Read"],
+          source: "user",
+          model: { providerId: "fixture", modelId: "worker" },
+        }],
+        subagentProviders: { "fixture/worker": prov3("worker") },
+        host: {
+          onNotification: () => () => {},
+          call: async (method, params = {}) => {
+            hostCalls3.push({ method, params });
+            if (method === "project.instructions.resolve") return { entries: [] };
+            if (method === "tools.execute") return { ok: true, content: "fixture" };
+            return {};
+          },
+        },
+        onEvent: () => {},
+      });
+      await Promise.race([
+        runtime3.prompt(hugeBody),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("oversized ReadParentConversation E2E prompt timed out")), 60_000)),
+      ]);
+    } finally {
+      await runtime3?.dispose();
+      server3.closeAllConnections?.();
+      await new Promise((r) => server3.close(r));
+    }
+    const s3 = model3.state;
+    const pages = s3.fragmentPages;
+    const calls = s3.readParentCalls;
+    const byteCap = 128 * 1024;
+    const allWithinCap = calls.every((c) => Buffer.byteLength(c.raw, "utf8") <= byteCap);
+    const fragmentsOk = pages.every((pg) => pg.formatVersion === 2 && pg.messages.length === 1
+      && pg.messages[0].fragment
+      && pg.messages[0].fragment.end - pg.messages[0].fragment.start === pg.messages[0].content.length
+      && pg.truncated === false && pg.contentTruncated === false
+      && !pg.messages[0].content.includes("[truncated]"));
+    const cursorWalkOk = calls.length >= 2
+      && calls[0].args.query === tailMarker.toLowerCase() && !("cursor" in calls[0].args) && !("offset" in calls[0].args)
+      && calls.slice(1).every((c, i) => c.args.query === tailMarker.toLowerCase()
+        && c.args.cursor === pages[i].nextCursor && typeof c.args.cursor === "string"
+        && !("offset" in c.args));
+    const midPagesOffsetNull = pages.slice(0, -1).every((pg) => pg.nextOffset === null && pg.hasMore === true && typeof pg.nextCursor === "string");
+    const reassembled = pages.flatMap((pg) => pg.messages ?? []).map((m) => m.content).join("");
+    check("oversized: child followed nextCursor across fragment pages (same query, no offset)",
+      cursorWalkOk && s3.childSawMarkerBeforeTool === false,
+      `calls=${calls.length} args=${JSON.stringify(calls.map((c) => Object.keys(c.args)))}`);
+    check("oversized: every page is formatVersion 2, single-fragment, within the 128 KiB UTF-8 cap",
+      pages.length >= 2 && fragmentsOk && allWithinCap,
+      `pages=${pages.length} bytes=${calls.map((c) => Buffer.byteLength(c.raw, "utf8")).join(",")}`);
+    check("oversized: mid-message pages keep nextOffset null with nextCursor set; final page ends clean",
+      midPagesOffsetNull && pages[pages.length - 1].hasMore === false
+        && pages[pages.length - 1].nextCursor === null && pages[pages.length - 1].nextOffset === null,
+      JSON.stringify(pages.map((pg) => [pg.hasMore, pg.nextOffset, pg.nextCursor === null])));
+    check("oversized: fragments reassemble to the tail marker verbatim with no truncation marker",
+      reassembled.includes(tailMarker) && !reassembled.includes("[truncated]")
+        && (s3.childFinalText ?? "").includes(tailMarker),
+      `joinedLen=${reassembled.length} final=${s3.childFinalText ?? "none"}`);
+    check("oversized: parent converged through TaskWait and tool never crossed host tools.execute",
+      s3.taskWaitCalls === 1 && (s3.taskWaitResultText ?? "").includes(tailMarker)
+        && !hostCalls3.some((c) => c.method === "tools.execute" && c.params?.toolName === "ReadParentConversation"),
+      `taskWait=${s3.taskWaitCalls}`);
+    check("oversized: mock provider recorded no fixture errors", s3.errors.length === 0, s3.errors.join(" | "));
   }
 } catch (error) {
   check("the run completed", false, String(error));

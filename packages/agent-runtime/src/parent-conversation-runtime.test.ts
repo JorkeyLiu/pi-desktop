@@ -207,9 +207,15 @@ async function readParent(
   const result = await tool.execute("read-1", params, undefined);
   const text = (result.content[0] as { text: string }).text;
   return JSON.parse(text) as {
-    messages: Array<{ role: string; content: string }>;
+    formatVersion?: number;
+    messages: Array<{
+      role: string;
+      content: string;
+      fragment?: { start: number; end: number; total: number };
+    }>;
     hasMore: boolean;
     nextOffset: number | null;
+    nextCursor?: string | null;
   };
 }
 
@@ -458,6 +464,123 @@ describe("ReadParentConversation runtime integration", () => {
       expect(contents).toContain("later assistant reply");
       expect(contents).not.toContain("sibling delegate secret");
       expect(contents).not.toContain("child finding that must not cross");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("continues a fragment cursor after TaskSteer against the same frozen snapshot", async () => {
+    const huge = `brief-anchor-${"s".repeat(300_000)}-STEER_TAIL`;
+    const runtime = createRuntime({
+      history: [userRow("u1", "original ask"), assistantRow("a1", huge)],
+    });
+    resetRuns();
+    subagentRuns.deferred = true;
+    const internal = runtime as any;
+    try {
+      const started = await startDelegate(runtime, "task-steer-cursor", {
+        agent: "explorer",
+        task: "First.",
+      });
+      const delegationId = (started.details as any).delegationId as string;
+      const call = subagentRuns.calls[0];
+      const tool = parentToolOf(call);
+
+      const first = await readParent(tool, { query: "steer_tail" });
+      expect(first.formatVersion).toBe(2);
+      expect(first.messages).toHaveLength(1);
+      expect(first.messages[0]!.fragment).toBeDefined();
+      expect(first.nextCursor).toBeTruthy();
+
+      // The parent moves on and the run is steered: the snapshot must not
+      // refresh, so the pre-steer cursor keeps continuing the same body.
+      emitRow(runtime, assistantRow("a-later", "later reply after spawn"));
+      await promptViaStub(runtime, "later correction after spawn", "u-later", "turn-later");
+      const steer = runtimeTool(runtime, "TaskSteer");
+      await steer.execute("steer-1", { delegationId, message: "Keep going." });
+      expect(subagentRuns.steered).toEqual(["Keep going."]);
+
+      const pieces = [first.messages[0]!.content];
+      let page: any = first;
+      let guard = 0;
+      while (page.hasMore && guard < 20) {
+        page = await readParent(tool, { query: "steer_tail", cursor: page.nextCursor });
+        expect(page.messages).toHaveLength(1);
+        pieces.push(page.messages[0]!.content);
+        guard += 1;
+      }
+      expect(guard).toBeLessThan(20);
+      expect(pieces.join("")).toBe(huge);
+      // Nothing appended after the spawn boundary leaked into the run.
+      expect(pieces.join("")).not.toContain("later correction after spawn");
+
+      subagentRuns.resolveRun?.({
+        agentName: "explorer",
+        status: "completed",
+        report: "done",
+        turns: 1,
+        toolCalls: 0,
+      });
+      await vi.waitFor(() => {
+        expect(internal.delegations.get(delegationId)?.status).not.toBe("running");
+      });
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("rejects a pre-resume cursor in the resumed run while offset paging still works", async () => {
+    const runtime = createRuntime({
+      history: [
+        userRow("u1", "first ask"),
+        {
+          id: "row-task-1",
+          role: "tool",
+          content: "",
+          createdAt: "2026-08-06T00:00:00.000Z",
+          toolCallId: "task-1",
+          toolName: "Task",
+          toolArgs: { agent: "explorer", task: "Explore." },
+          toolResult: {
+            details: { delegationId: "del-1", agent: "explorer", status: "completed" },
+          },
+          toolStatus: "success",
+        },
+        assistantRow("a1", "first answer"),
+      ],
+    });
+    resetRuns();
+    try {
+      const firstRun = await startDelegate(runtime, "task-1", {
+        agent: "explorer",
+        task: "Explore.",
+      });
+      expect((firstRun.details as any).error).toBeUndefined();
+      const oldTool = parentToolOf(subagentRuns.calls[0]);
+      const oldPage = await readParent(oldTool, { limit: 1 });
+      expect(oldPage.hasMore).toBe(true);
+      expect(oldPage.nextCursor).toBeTruthy();
+
+      const resumed = await startDelegate(runtime, "task-2", {
+        agent: "explorer",
+        task: "Continue.",
+        resume: "del-1",
+      });
+      expect((resumed.details as any).error).toBeUndefined();
+      const newTool = parentToolOf(subagentRuns.calls[1]);
+      expect(newTool).not.toBe(oldTool);
+
+      // The old run's cursor is refused by the recaptured snapshot scope.
+      const rejected = await newTool.execute("read-old-cursor", {
+        cursor: oldPage.nextCursor,
+        limit: 1,
+      });
+      expect(rejected.isError).toBe(true);
+      expect((rejected.content[0] as { text: string }).text).toContain("different run scope");
+
+      // Direct offset paging still locates rows in the fresh snapshot.
+      const page = await readParent(newTool, { offset: 1, limit: 1 });
+      expect(page.messages).toEqual([{ role: "user", content: "first ask" }]);
     } finally {
       await runtime.dispose();
     }

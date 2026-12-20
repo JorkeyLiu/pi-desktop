@@ -2094,7 +2094,7 @@ does not automatically trigger another callback. This path does not restore
 the withdrawn `A2A` or `Peer` tools and does not change `Task`, `TaskWait`,
 `TaskList`, or `TaskStop` semantics.
 
-### 5f.4 Child read of the parent conversation (ADR 0350, D681)
+### 5f.4 Child read of the parent conversation (ADR 0350, D681; result contract amended by ADR 0351, D682)
 
 A delegate sometimes needs the discussion it was spawned into, not only the
 brief it was handed. `ReadParentConversation` is the one child-facing read
@@ -2135,20 +2135,40 @@ is pushed to the child.
   receipt, before authorization/seeding awaits, so rows appended later are
   invisible to this run. A `Task(resume)` continuation recaptures a fresh
   bound; a `TaskSteer` continues the same run and never recaptures.
-- **Parameters, lazy paging, bounded result.** `query` is an optional
-  literal, case-insensitive substring filter. `offset` defaults to `0`, the
-  latest matching messages. `limit` defaults to `20`; values above `50` are
+- **Parameters, lazy paging, bounded result (formatVersion 2, ADR 0351).**
+  `query` is an optional literal, case-insensitive substring filter,
+  never trimmed and never echoed. `offset` defaults to `0`, the latest
+  matching messages. `limit` defaults to `20`; values above `50` are
   clamped to `50` under real validation (the schema sets no maximum, so
   production argument validation admits an over-maximum request and the
   execute path clamps it, rather than rejecting it). The scan is
   latest-first and lazy over matches: it stops after the page plus one
-  lookahead match, and older matches are reached by feeding `nextOffset`
-  back as `offset`. Results are bounded JSON capped at 50,000 serialized
-  JS characters, with `messages` chronological within the window,
-  `hasMore`, and `nextOffset` (`null` at the end); the query is not echoed.
-  When a window does not fit, its oldest messages defer whole to the next
-  page; a single oversized message is truncated by code point and flagged
-  (`contentTruncated`).
+  lookahead match. Results are bounded JSON (`formatVersion: 2`) capped
+  at 131,072 UTF-8 bytes of the whole serialized payload — metadata,
+  JSON escaping, and any continuation cursor included — with `messages`
+  chronological within the window, `hasMore`, `nextOffset`, and
+  `nextCursor`; the query is not echoed. When a window does not fit, its
+  oldest messages defer whole to the next page. A single message that
+  alone exceeds the budget is never truncated: the page carries exactly
+  one code-point-safe `fragment` (`start`/`end`/`total` in UTF-16 indices
+  of the original content) and continues through `nextCursor` until the
+  message ends, then older messages follow; fragment pages never mix
+  messages. `truncated` and `contentTruncated` are always `false` in v2
+  because no content is discarded — continuation replaces loss.
+  `nextCursor` is an opaque, stateless, versioned token binding the tool
+  instance's run scope, the normalized query (by digest, never echoed),
+  and the page position (message offset + content offset). It is mutually
+  exclusive with an explicit `offset`; `limit` may change between pages,
+  and repeating a cursor reproduces its page. `nextOffset` keeps its
+  message-boundary meaning and is `null` while a fragment continues (it
+  must never suggest skipping unread body); prefer `nextCursor` for
+  continuation. A cursor from another run scope — including the scope
+  before a `Task(resume)` recapture — is rejected with a diagnosable
+  error, while direct `offset` paging keeps working against the fresh
+  snapshot. `TaskSteer` never recaptures, so its run's cursors keep
+  continuing the frozen snapshot. Matching is always against the full
+  original message, so a query hit in the tail of an oversized message is
+  reachable through the fragment sequence.
 - **Optional static guidance, evidence only.** Static guidance on both
   sides presents the read as elective: the parent side need not restate
   rationale or trade-offs the visible history already settles, and the

@@ -7,6 +7,11 @@
   E2E-SUBAGENT-child-reads-parent-conversation
 - Extends: D681; ADR 0062 (bounded subagents), ADR 0165 (no sibling or
   parent-to-parent channel), ADR 0337 (`TaskSteer`)
+- Superseded in part by ADR 0351 (D682): the result-budget clauses of
+  decision 4 (50,000 serialized JS characters; single oversized message
+  truncated and flagged `contentTruncated`) are replaced by the v2
+  128 KiB UTF-8 byte budget with lossless fragment/cursor continuation.
+  Ownership, provenance, freeze, and guidance decisions are unchanged.
 
 ## Context
 

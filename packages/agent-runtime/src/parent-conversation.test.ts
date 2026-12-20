@@ -1,13 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
+import { PARENT_CONVERSATION_RESULT_MAX_BYTES } from "@pi-desktop/shared";
 import {
   createReadParentConversationTool,
   READ_PARENT_CONVERSATION_MAX_LIMIT,
-  READ_PARENT_CONVERSATION_MAX_RESULT_CHARS,
+  READ_PARENT_CONVERSATION_MAX_RESULT_BYTES,
   READ_PARENT_CONVERSATION_TOOL_NAME,
   type ParentConversationRow,
   type ReadParentConversationPayload,
 } from "./parent-conversation.js";
+
+const byteLength = (text: string) => Buffer.byteLength(text, "utf8");
 
 type Row = {
   role: string;
@@ -62,7 +65,7 @@ async function rawPayload(
 }
 
 describe("createReadParentConversationTool", () => {
-  it("declares ReadParentConversation with only query/offset/limit parameters", () => {
+  it("declares ReadParentConversation with only query/offset/cursor/limit parameters", () => {
     const tool = createReadParentConversationTool(() => []);
     expect(tool.name).toBe(READ_PARENT_CONVERSATION_TOOL_NAME);
     expect(tool.name).toBe("ReadParentConversation");
@@ -71,13 +74,15 @@ describe("createReadParentConversationTool", () => {
       additionalProperties: boolean;
       required?: string[];
     };
-    expect(Object.keys(parameters.properties).sort()).toEqual(["limit", "offset", "query"]);
+    expect(Object.keys(parameters.properties).sort()).toEqual(["cursor", "limit", "offset", "query"]);
     expect(parameters.additionalProperties).toBe(false);
     expect(parameters.required ?? []).toEqual([]);
     // No schema maximum on limit: production validation must let an
     // over-maximum request through so execute() can clamp it.
     expect(parameters.properties.limit).not.toHaveProperty("maximum");
     expect(tool.description).toContain("nextOffset");
+    expect(tool.description).toContain("nextCursor");
+    expect(tool.description).toContain("cursor");
     expect(tool.description).toContain("clamped to 50");
     expect(tool.description).toContain("not echoed");
     expect(tool.description).not.toContain("not as current instructions");
@@ -103,7 +108,9 @@ describe("createReadParentConversationTool", () => {
     const hugeQuery = "q".repeat(200_000);
     expect(() => validate({ query: hugeQuery })).not.toThrow();
     const { text, page: noMatch } = await rawPayload(tool, { query: hugeQuery });
-    expect(text.length).toBeLessThanOrEqual(READ_PARENT_CONVERSATION_MAX_RESULT_CHARS);
+    expect(byteLength(text)).toBeLessThanOrEqual(READ_PARENT_CONVERSATION_MAX_RESULT_BYTES);
+    expect(noMatch.formatVersion).toBe(2);
+    expect(noMatch.nextCursor).toBeNull();
     expect(text).not.toContain(hugeQuery);
     expect(noMatch).not.toHaveProperty("query");
     expect(noMatch.messages).toEqual([]);
@@ -128,7 +135,8 @@ describe("createReadParentConversationTool", () => {
     expect(page.returned).toBe(20);
     expect(page.hasMore).toBe(true);
     expect(page.nextOffset).toBe(20);
-    expect(page.truncated).toBe(true);
+    expect(typeof page.nextCursor).toBe("string");
+    expect(page.truncated).toBe(false);
     expect(page.contentTruncated).toBe(false);
     expect(page).not.toHaveProperty("query");
     expect(page.note).toContain("Historical");
@@ -319,16 +327,21 @@ describe("createReadParentConversationTool", () => {
   });
 
   it("bounds the result size by deferring the oldest window messages to the next page", async () => {
-    const pad = "x".repeat(4_000);
+    const pad = "x".repeat(8_000);
     const all = Array.from({ length: 30 }, (_, i) => `m${i + 1}:${pad}`);
     const tool = createReadParentConversationTool(newestFirst(conversation(all)));
 
     const { text: firstText, page: first } = await rawPayload(tool, { limit: 50 });
-    expect(firstText.length).toBeLessThanOrEqual(READ_PARENT_CONVERSATION_MAX_RESULT_CHARS);
+    expect(byteLength(firstText)).toBeLessThanOrEqual(PARENT_CONVERSATION_RESULT_MAX_BYTES);
+    expect(first.formatVersion).toBe(2);
     expect(first.contentTruncated).toBe(false);
+    expect(first.truncated).toBe(false);
     expect(first.hasMore).toBe(true);
     expect(first.nextOffset).toBe(first.returned);
-    expect(first.truncated).toBe(true);
+    expect(typeof first.nextCursor).toBe("string");
+    for (const message of first.messages) {
+      expect(Object.keys(message).sort()).toEqual(["content", "role"]);
+    }
 
     // The deferred older messages are reachable across further pages,
     // unrepeated and unskipped, until nextOffset reaches the end.
@@ -336,7 +349,7 @@ describe("createReadParentConversationTool", () => {
     let offset: number | null = first.nextOffset;
     for (let guard = 0; offset !== null && guard < 10; guard++) {
       const { text, page } = await rawPayload(tool, { offset, limit: 50 });
-      expect(text.length).toBeLessThanOrEqual(READ_PARENT_CONVERSATION_MAX_RESULT_CHARS);
+      expect(byteLength(text)).toBeLessThanOrEqual(PARENT_CONVERSATION_RESULT_MAX_BYTES);
       pages.unshift(...contentsOf(page));
       offset = page.nextOffset;
     }
@@ -345,60 +358,100 @@ describe("createReadParentConversationTool", () => {
     expect(pages).toEqual(all);
   });
 
-  it("truncates a single oversized message and marks it clearly", async () => {
-    const huge = `start-${"y".repeat(80_000)}-end`;
+  it("continues a single oversized message by lossless fragments instead of truncating it", async () => {
+    const huge = `start-${"y".repeat(300_000)}-TAILMARKER`;
     const tool = createReadParentConversationTool(newestFirst([row("user", huge)]));
-    const { text, page } = await rawPayload(tool);
-    expect(page.messages).toHaveLength(1);
-    expect(page.messages[0]!.content.startsWith("start-"));
-    expect(page.messages[0]!.content).toContain("[truncated]");
-    expect(page.messages[0]!.content.length).toBeLessThan(huge.length);
-    expect(text.length).toBeLessThanOrEqual(READ_PARENT_CONVERSATION_MAX_RESULT_CHARS);
-    expect(page.contentTruncated).toBe(true);
-    expect(page.truncated).toBe(true);
-    expect(page.hasMore).toBe(false);
-    expect(page.nextOffset).toBeNull();
+
+    const fragments: string[] = [];
+    let page = await payload(tool, { query: "tailmarker" });
+    let guard = 0;
+    while (true) {
+      expect(page.formatVersion).toBe(2);
+      expect(page.truncated).toBe(false);
+      expect(page.contentTruncated).toBe(false);
+      expect(page.messages).toHaveLength(1);
+      const message = page.messages[0]!;
+      expect(message.fragment).toBeDefined();
+      expect(message.fragment!.end - message.fragment!.start).toBe(message.content.length);
+      expect(message.fragment!.total).toBe(huge.length);
+      expect(message.content).not.toContain("[truncated]");
+      expect(message.content).toBe(huge.slice(message.fragment!.start, message.fragment!.end));
+      fragments.push(message.content);
+      if (!page.hasMore) {
+        expect(page.nextCursor).toBeNull();
+        expect(page.nextOffset).toBeNull();
+        expect(message.fragment!.end).toBe(huge.length);
+        break;
+      }
+      expect(page.nextOffset).toBeNull(); // mid-message: offset must not skip unread body
+      expect(typeof page.nextCursor).toBe("string");
+      const { text, page: next } = await rawPayload(tool, {
+        query: "tailmarker",
+        cursor: page.nextCursor,
+      });
+      expect(byteLength(text)).toBeLessThanOrEqual(PARENT_CONVERSATION_RESULT_MAX_BYTES);
+      page = next;
+      guard += 1;
+      expect(guard).toBeLessThan(20);
+    }
+    expect(fragments.join("")).toBe(huge);
+    expect(fragments.join("")).toContain("TAILMARKER");
   });
 
-  it("truncates an oversized newest message and defers older ones without loss", async () => {
-    const huge = `start-${"y".repeat(80_000)}-end`;
+  it("keeps fragment pages single-message, then continues to older messages without loss", async () => {
+    const huge = `start-${"y".repeat(300_000)}-end`;
     const tool = createReadParentConversationTool(
       newestFirst(conversation(["older-a", "older-b", huge])),
     );
-    const { text, page: first } = await rawPayload(tool, { limit: 50 });
-    expect(text.length).toBeLessThanOrEqual(READ_PARENT_CONVERSATION_MAX_RESULT_CHARS);
+    const first = await payload(tool, { limit: 50 });
     expect(first.messages).toHaveLength(1);
     expect(first.messages[0]!.content.startsWith("start-"));
-    expect(first.messages[0]!.content).toContain("[truncated]");
-    expect(first.contentTruncated).toBe(true);
+    expect(first.messages[0]!.fragment).toEqual({ start: 0, end: first.messages[0]!.content.length, total: huge.length });
     expect(first.hasMore).toBe(true);
-    expect(first.nextOffset).toBe(1);
+    expect(first.nextOffset).toBeNull();
 
-    const rest = await payload(tool, { offset: first.nextOffset, limit: 50 });
+    // Follow nextCursor to the end of the huge message: the final fragment
+    // page exposes nextOffset past it, and only then older messages appear.
+    let page = first;
+    const pieces = [page.messages[0]!.content];
+    let guard = 0;
+    while (page.messages[0]!.fragment!.end < huge.length) {
+      page = await payload(tool, { cursor: page.nextCursor });
+      expect(page.messages).toHaveLength(1);
+      pieces.push(page.messages[0]!.content);
+      guard += 1;
+      expect(guard).toBeLessThan(20);
+    }
+    expect(pieces.join("")).toBe(huge);
+    expect(page.nextOffset).toBe(1);
+    const rest = await payload(tool, { cursor: page.nextCursor });
     expect(contentsOf(rest)).toEqual(["older-a", "older-b"]);
-    expect(rest.contentTruncated).toBe(false);
+    expect(rest.hasMore).toBe(false);
+    expect(rest.nextCursor).toBeNull();
     expect(rest.nextOffset).toBeNull();
+    for (const message of rest.messages) {
+      expect(message).not.toHaveProperty("fragment");
+    }
   });
 
-  it("defers an oversized oldest message whole to the next page", async () => {
-    const huge = `start-${"y".repeat(80_000)}-end`;
+  it("defers an oversized oldest message whole, then fragments it on its own page", async () => {
+    const huge = `start-${"y".repeat(300_000)}-end`;
     const tool = createReadParentConversationTool(
       newestFirst(conversation([huge, "newer-a", "newer-b"])),
     );
     const first = await payload(tool, { limit: 50 });
     expect(contentsOf(first)).toEqual(["newer-a", "newer-b"]);
-    expect(first.contentTruncated).toBe(false);
     expect(first.nextOffset).toBe(2);
+    expect(typeof first.nextCursor).toBe("string");
 
-    const { text, page: rest } = await rawPayload(tool, { offset: first.nextOffset, limit: 50 });
-    expect(text.length).toBeLessThanOrEqual(READ_PARENT_CONVERSATION_MAX_RESULT_CHARS);
-    expect(rest.messages).toHaveLength(1);
-    expect(rest.messages[0]!.content).toContain("[truncated]");
-    expect(rest.contentTruncated).toBe(true);
-    expect(rest.nextOffset).toBeNull();
+    const fragPage = await payload(tool, { cursor: first.nextCursor });
+    expect(fragPage.messages).toHaveLength(1);
+    expect(fragPage.messages[0]!.fragment!.start).toBe(0);
+    expect(fragPage.messages[0]!.fragment!.total).toBe(huge.length);
+    expect(fragPage.nextOffset).toBeNull();
   });
 
-  it("preserves escaped and astral unicode exactly, including through truncation", async () => {
+  it("preserves escaped and astral unicode exactly through fragment continuation", async () => {
     const tricky = "a\"b\\c\n\t\u0001\u00e9\ud83d\ude00\u2028end";
     const tool = createReadParentConversationTool(
       newestFirst(conversation([tricky, "É😀 note"])),
@@ -407,17 +460,143 @@ describe("createReadParentConversationTool", () => {
     // Case-insensitive literal matching works across the astral pair.
     expect(contentsOf(await payload(tool, { query: "é😀" }))).toEqual([tricky, "É😀 note"]);
 
-    // '"' escapes to two JSON characters; sizing must count escapes, and
-    // cutting by code point must never split a surrogate pair.
-    const hugeQuotes = `${"😀".repeat(30_000)}${'"'.repeat(30_000)}`;
+    // '"' escapes to two JSON bytes and each emoji costs 4 UTF-8 bytes;
+    // sizing must count both, in bytes (not UTF-16 length), and fragment
+    // boundaries must never split a surrogate pair.
+    const hugeQuotes = `${"😀".repeat(60_000)}${'"'.repeat(60_000)}`;
     const hugeTool = createReadParentConversationTool(newestFirst([row("user", hugeQuotes)]));
-    const { text, page } = await rawPayload(hugeTool);
-    expect(text.length).toBeLessThanOrEqual(READ_PARENT_CONVERSATION_MAX_RESULT_CHARS);
-    const content = page.messages[0]!.content;
-    expect(page.contentTruncated).toBe(true);
-    expect(content.endsWith("[truncated]")).toBe(true);
-    expect(content).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
-    expect(content.startsWith("😀".repeat(100))).toBe(true);
+    const pieces: string[] = [];
+    let page = await payload(hugeTool);
+    let guard = 0;
+    while (true) {
+      const { text } = { text: JSON.stringify(page) };
+      expect(byteLength(text)).toBeLessThanOrEqual(PARENT_CONVERSATION_RESULT_MAX_BYTES);
+      for (const message of page.messages) {
+        expect(message.content).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
+        if (message.fragment) {
+          expect(message.fragment.end - message.fragment.start).toBe(message.content.length);
+        }
+        pieces.push(message.content);
+      }
+      if (!page.hasMore) break;
+      page = await payload(hugeTool, { cursor: page.nextCursor });
+      guard += 1;
+      expect(guard).toBeLessThan(20);
+    }
+    expect(pieces.join("")).toBe(hugeQuotes);
+  });
+
+  it("counts CJK content in UTF-8 bytes, not UTF-16 characters", async () => {
+    // 60,000 CJK chars = 60,000 UTF-16 units but 180,000 UTF-8 bytes, so
+    // continuation is required even though the text is under the old cap.
+    const cjk = "中".repeat(60_000);
+    const tool = createReadParentConversationTool(newestFirst([row("user", cjk)]));
+    const pieces: string[] = [];
+    let page = await payload(tool);
+    expect(page.messages[0]!.fragment).toBeDefined();
+    let guard = 0;
+    while (true) {
+      pieces.push(...page.messages.map((m) => m.content));
+      if (!page.hasMore) break;
+      const { text, page: next } = await rawPayload(tool, { cursor: page.nextCursor });
+      expect(byteLength(text)).toBeLessThanOrEqual(PARENT_CONVERSATION_RESULT_MAX_BYTES);
+      page = next;
+      guard += 1;
+      expect(guard).toBeLessThan(10);
+    }
+    expect(pieces.join("")).toBe(cjk);
+  });
+
+  it("is exact across the continuous critical band for a single message (no step-100 gaps)", async () => {
+    const toolFor = (n: number) =>
+      createReadParentConversationTool(newestFirst([row("user", "z".repeat(n))]));
+
+    // Every length in the band around the exact-fit point: the page is
+    // either whole-and-fitting or a fragment continuation — never an
+    // error, never over budget. The accounting is exact, so the
+    // whole/fragment transition is sharp and contiguous.
+    let transition: number | null = null;
+    for (let n = 130_640; n <= 130_680; n += 1) {
+      const content = "z".repeat(n);
+      const tool = toolFor(n);
+      const pieces: string[] = [];
+      let page = await payload(tool);
+      let guard = 0;
+      while (true) {
+        const text = JSON.stringify(page);
+        expect(byteLength(text), `n=${n}`).toBeLessThanOrEqual(PARENT_CONVERSATION_RESULT_MAX_BYTES);
+        expect(page.truncated, `n=${n}`).toBe(false);
+        expect(page.contentTruncated, `n=${n}`).toBe(false);
+        pieces.push(...page.messages.map((m) => m.content));
+        if (page.messages[0]!.fragment && transition === null) transition = n;
+        if (!page.hasMore) break;
+        page = await payload(tool, { cursor: page.nextCursor });
+        guard += 1;
+        expect(guard, `n=${n}`).toBeLessThan(5);
+      }
+      expect(pieces.join(""), `n=${n}`).toBe(content);
+      if (transition === null) {
+        // Below the transition the message fits whole on one page.
+        expect(page.messages).toHaveLength(1);
+        expect(page.messages[0]!.fragment, `n=${n}`).toBeUndefined();
+      }
+    }
+    expect(transition).not.toBeNull();
+    expect(transition).toBeLessThanOrEqual(130_680);
+
+    // The auditor's pinned points: 130656 fills the budget exactly whole;
+    // 130657/130658 fragment (never UNAVAILABLE); 130659 fragments too.
+    const exact = await rawPayload(toolFor(130_656));
+    expect(byteLength(exact.text)).toBe(PARENT_CONVERSATION_RESULT_MAX_BYTES);
+    expect(exact.page.messages[0]!.fragment).toBeUndefined();
+    expect(exact.page.hasMore).toBe(false);
+    for (const n of [130_657, 130_658, 130_659]) {
+      const { text, page } = await rawPayload(toolFor(n));
+      expect(byteLength(text), `n=${n}`).toBeLessThanOrEqual(PARENT_CONVERSATION_RESULT_MAX_BYTES);
+      expect(page.messages[0]!.fragment, `n=${n}`).toBeDefined();
+      expect(page.hasMore, `n=${n}`).toBe(true);
+      expect(page.nextOffset, `n=${n}`).toBeNull();
+      expect(page.nextCursor, `n=${n}`).toBeTruthy();
+    }
+  });
+
+  it("defers or fragments exactly at the critical band for multi-message pages", async () => {
+    const walkAll = async (
+      tool: ReturnType<typeof createReadParentConversationTool>,
+      limit: number,
+    ): Promise<string[]> => {
+      const pagesNewestFirst: string[][] = [];
+      let page = await payload(tool, { limit });
+      let guard = 0;
+      while (true) {
+        const text = JSON.stringify(page);
+        expect(byteLength(text)).toBeLessThanOrEqual(PARENT_CONVERSATION_RESULT_MAX_BYTES);
+        expect(page.truncated).toBe(false);
+        pagesNewestFirst.push(page.messages.map((m) => m.content));
+        if (!page.hasMore) break;
+        page = await payload(tool, { cursor: page.nextCursor, limit });
+        guard += 1;
+        expect(guard).toBeLessThan(50);
+      }
+      return pagesNewestFirst.reverse().flat();
+    };
+
+    // Auditor-pinned triples at the budget edge: must defer/fragment and
+    // reassemble exactly, never error.
+    for (const [count, len] of [[50, 2586], [20, 6507], [2, 65315]] as const) {
+      const all = Array.from({ length: count }, (_, i) => `${i}:` + "x".repeat(len));
+      const tool = createReadParentConversationTool(newestFirst(conversation(all)));
+      const joined = await walkAll(tool, count);
+      expect(joined, `${count}x${len}`).toEqual(all);
+    }
+
+    // Continuous band for 2-message pages: every length pages losslessly.
+    for (let len = 65_300; len <= 65_330; len += 1) {
+      const all = ["a:" + "x".repeat(len), "b:" + "y".repeat(len)];
+      const tool = createReadParentConversationTool(newestFirst(conversation(all)));
+      const joined = await walkAll(tool, 2);
+      expect(joined, `len=${len}`).toEqual(all);
+    }
   });
 
   it("stops scanning lazily after the page plus one lookahead match", async () => {
@@ -459,6 +638,32 @@ describe("createReadParentConversationTool", () => {
     expect(readRows).toHaveBeenCalledTimes(2);
   });
 
+  it("returns an abort error when the signal fires mid-scan", async () => {
+    const controller = new AbortController();
+    const chronological = Array.from({ length: 600 }, (_, i) => `row-${i + 1}`);
+    let pulled = 0;
+    const counted = function* (): Generator<ParentConversationRow> {
+      for (const content of [...chronological].reverse()) {
+        pulled += 1;
+        if (pulled === 500) controller.abort();
+        yield row("user", content) as unknown as ParentConversationRow;
+      }
+    };
+    const tool = createReadParentConversationTool(() => counted());
+    // The scan must reach past row 500 before the page window closes, so
+    // the abort fires while iterating, not before execution starts.
+    const result = await execute(
+      tool,
+      { offset: 4000, limit: 5 },
+      controller.signal,
+    );
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({
+      errorCode: "READ_PARENT_CONVERSATION_ABORTED",
+    });
+    expect(pulled).toBeGreaterThanOrEqual(500);
+  });
+
   it("returns an abort error when the signal is already aborted", async () => {
     const tool = createReadParentConversationTool(newestFirst(conversation(["a"])));
     const result = await execute(tool, {}, AbortSignal.abort());
@@ -491,5 +696,308 @@ describe("createReadParentConversationTool", () => {
     expect(result.details).toMatchObject({
       errorCode: "READ_PARENT_CONVERSATION_UNAVAILABLE",
     });
+  });
+});
+
+describe("ReadParentConversation cursor continuation (v2)", () => {
+  const cursorOf = (page: ReadParentConversationPayload): string => {
+    expect(typeof page.nextCursor).toBe("string");
+    return page.nextCursor!;
+  };
+
+  it("continues whole-message pages by cursor identically to nextOffset paging", async () => {
+    const all = Array.from({ length: 25 }, (_, i) => `msg-${i + 1}`);
+    const tool = createReadParentConversationTool(newestFirst(conversation(all)));
+    const first = await payload(tool, { limit: 10 });
+    const viaCursor = await payload(tool, { cursor: cursorOf(first), limit: 10 });
+    const viaOffset = await payload(tool, { offset: first.nextOffset, limit: 10 });
+    expect(viaCursor.messages).toEqual(viaOffset.messages);
+    expect(viaCursor.offset).toBe(viaOffset.offset);
+    expect(viaCursor.nextOffset).toBe(viaOffset.nextOffset);
+    expect(contentsOf(viaCursor)).toEqual(all.slice(5, 15));
+    // Repeating the same cursor reproduces the same page.
+    const repeated = await payload(tool, { cursor: cursorOf(first), limit: 10 });
+    expect(repeated).toEqual(viaCursor);
+  });
+
+  it("accepts a changed limit on cursor continuation", async () => {
+    const all = Array.from({ length: 25 }, (_, i) => `msg-${i + 1}`);
+    const tool = createReadParentConversationTool(newestFirst(conversation(all)));
+    const first = await payload(tool, { limit: 5 });
+    const rest = await payload(tool, { cursor: cursorOf(first), limit: 50 });
+    expect(rest.limit).toBe(50);
+    expect(rest.returned).toBe(20);
+    expect(rest.hasMore).toBe(false);
+    expect(rest.nextCursor).toBeNull();
+  });
+
+  it("treats omitted query and empty query as the same full-match cursor scope", async () => {
+    const all = Array.from({ length: 6 }, (_, i) => `msg-${i + 1}`);
+    const tool = createReadParentConversationTool(newestFirst(conversation(all)));
+    const first = await payload(tool, { limit: 2 });
+    const withEmpty = await payload(tool, { cursor: cursorOf(first), query: "", limit: 2 });
+    expect(withEmpty.offset).toBe(2);
+    const firstEmpty = await payload(tool, { limit: 2, query: "" });
+    const withOmitted = await payload(tool, { cursor: cursorOf(firstEmpty), limit: 2 });
+    expect(withOmitted.offset).toBe(2);
+  });
+
+  it("rejects cursor combined with an explicit offset", async () => {
+    const tool = createReadParentConversationTool(newestFirst(conversation(["a", "b", "c"])));
+    const first = await payload(tool, { limit: 1 });
+    const result = await execute(tool, { cursor: cursorOf(first), offset: 1 });
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({
+      errorCode: "READ_PARENT_CONVERSATION_INVALID_ARGUMENT",
+    });
+    expect((result.content[0] as { text: string }).text).toContain("mutually exclusive");
+    // The same rejection fires through production validation + execute.
+    const validated = validateToolArguments(
+      { name: tool.name, description: tool.description, parameters: tool.parameters },
+      {
+        type: "toolCall",
+        id: "call-1",
+        name: tool.name,
+        arguments: { cursor: cursorOf(first), offset: 1 },
+      },
+    ) as Record<string, unknown>;
+    expect(validated).toHaveProperty("cursor");
+    expect(validated).toHaveProperty("offset");
+    const viaValidated = await execute(tool, validated);
+    expect(viaValidated.isError).toBe(true);
+  });
+
+  it("rejects a cursor reused with a changed query and never echoes the query", async () => {
+    const tool = createReadParentConversationTool(
+      newestFirst(conversation(["alpha one", "beta two", "alpha three"])),
+    );
+    const first = await payload(tool, { query: "alpha", limit: 1 });
+    const result = await execute(tool, { cursor: cursorOf(first), query: "beta" });
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({
+      errorCode: "READ_PARENT_CONVERSATION_INVALID_CURSOR",
+    });
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain("different query");
+    expect(text).not.toContain("beta");
+    // Digest normalization matches the filter: a case-only change
+    // (`alpha` issued, `ALPHA` resumed) is the same query and continues.
+    const recased = await payload(tool, { cursor: cursorOf(first), query: "ALPHA", limit: 1 });
+    expect(recased.offset).toBe(1);
+    expect(contentsOf(recased)).toEqual(["alpha one"]);
+    // No trimming: a query differing by surrounding space is different.
+    const spaced = await execute(tool, { cursor: cursorOf(first), query: " alpha" });
+    expect(spaced.isError).toBe(true);
+    const trailing = await execute(tool, { cursor: cursorOf(first), query: "alpha " });
+    expect(trailing.isError).toBe(true);
+  });
+
+  it("rejects malformed, oversized, and forged cursors with diagnosable errors", async () => {
+    const tool = createReadParentConversationTool(newestFirst(conversation(["a", "b"])));
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["not base64url!!", { cursor: "not base64url!!" }],
+      ["empty", { cursor: "" }],
+      ["too long", { cursor: "A".repeat(2_000) }],
+      ["non-string", { cursor: 42 }],
+    ];
+    for (const [label, params] of cases) {
+      const result = await execute(tool, params);
+      expect(result.isError, label).toBe(true);
+      expect(result.details, label).toMatchObject({
+        errorCode: expect.stringMatching(/READ_PARENT_CONVERSATION_(INVALID_CURSOR|INVALID_ARGUMENT)/),
+      });
+    }
+    const b64 = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+    const forged: Array<[string, string, string]> = [
+      ["wrong version", b64({ v: 2, run: "x", q: "0".repeat(16), m: 0, c: 0 }), "unsupported version"],
+      ["negative position", b64({ v: 1, run: "x", q: "0".repeat(16), m: -1, c: 0 }), "position is invalid"],
+      ["fractional position", b64({ v: 1, run: "x", q: "0".repeat(16), m: 0, c: 1.5 }), "position is invalid"],
+      ["extra field", b64({ v: 1, run: "x", q: "0".repeat(16), m: 0, c: 0, evil: 1 }), "unexpected fields"],
+      ["non-object payload", b64([1, 2, 3]), "not an object"],
+    ];
+    for (const [label, cursor, needle] of forged) {
+      const result = await execute(tool, { cursor });
+      expect(result.isError, label).toBe(true);
+      const text = (result.content[0] as { text: string }).text;
+      expect(text, label).toContain(needle);
+    }
+  });
+
+  it("rejects a cursor issued by another tool instance (resume recapture scope)", async () => {
+    const rows = newestFirst(conversation(["a", "b", "c", "d"]));
+    const first_tool = createReadParentConversationTool(rows);
+    const second_tool = createReadParentConversationTool(rows);
+    const first = await payload(first_tool, { limit: 2 });
+    const result = await execute(second_tool, { cursor: cursorOf(first) });
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain("different run scope");
+    // Direct offset paging still works in the new snapshot.
+    const page = await payload(second_tool, { offset: 2, limit: 2 });
+    expect(contentsOf(page)).toEqual(["a", "b"]);
+  });
+
+  it("rejects forged cursor positions past the matching end (c=0 and c>0), accepts boundary", async () => {
+    const rows = newestFirst(conversation(["msg-1", "msg-2", "msg-3"]));
+    const tool = createReadParentConversationTool(rows);
+    const first = await payload(tool, { limit: 1 });
+    const genuine = cursorOf(first);
+    const decoded = JSON.parse(
+      Buffer.from(genuine, "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    const mutated = (patch: Record<string, unknown>) =>
+      Buffer.from(JSON.stringify({ ...decoded, ...patch }), "utf8").toString("base64url");
+
+    // c=0 past the end (3 messages, offsets 0..2): forged, must reject —
+    // a genuine nextCursor never points past the last matching message.
+    for (const patch of [{ m: 3, c: 0 }, { m: 99, c: 0 }, { m: 3, c: 2 }, { m: 99, c: 5 }]) {
+      const result = await execute(tool, { cursor: mutated(patch) });
+      expect(result.isError, JSON.stringify(patch)).toBe(true);
+      expect(result.details, JSON.stringify(patch)).toMatchObject({
+        errorCode: "READ_PARENT_CONVERSATION_INVALID_CURSOR",
+      });
+      expect((result.content[0] as { text: string }).text, JSON.stringify(patch)).toContain(
+        "cursor position is invalid",
+      );
+    }
+
+    // The exact boundary target (last message, c=0) is legitimate.
+    const boundary = await payload(tool, { cursor: mutated({ m: 2, c: 0 }), limit: 5 });
+    expect(contentsOf(boundary)).toEqual(["msg-1"]);
+    expect(boundary.hasMore).toBe(false);
+    expect(boundary.nextCursor).toBeNull();
+
+    // A cursor whose query matches nothing in the snapshot names no
+    // target and is rejected (forge digest-consistent by issuing from a
+    // querying page over a disjoint snapshot is impossible; instead a
+    // no-match query page has no cursor, so reuse the genuine cursor
+    // shape with a non-matching query — rejected at the query binding).
+    const noMatch = await execute(tool, { cursor: genuine, query: "absent-everywhere" });
+    expect(noMatch.isError).toBe(true);
+    expect(noMatch.details).toMatchObject({
+      errorCode: "READ_PARENT_CONVERSATION_INVALID_CURSOR",
+    });
+
+    // Genuine no-target case: a cursor legitimately issued over a
+    // snapshot whose matching rows are then gone (fresh readRows content
+    // under the same tool instance) names no existing message.
+    {
+      const backing = conversation(["needle one", "needle two"]);
+      const mutable = createReadParentConversationTool(newestFirst(backing));
+      const issued = await payload(mutable, { query: "needle", limit: 1 });
+      const issuedCursor = cursorOf(issued);
+      backing.length = 0;
+      backing.push(row("user", "unrelated row"));
+      const gone = await execute(mutable, { query: "needle", cursor: issuedCursor });
+      expect(gone.isError).toBe(true);
+      expect(gone.details).toMatchObject({
+        errorCode: "READ_PARENT_CONVERSATION_INVALID_CURSOR",
+      });
+    }
+
+    // Direct offset past the end is unchanged: an empty, successful page.
+    const empty = await payload(tool, { offset: 99, limit: 5 });
+    expect(empty.messages).toEqual([]);
+    expect(empty.hasMore).toBe(false);
+    expect(empty.nextCursor).toBeNull();
+  });
+
+  it("rejects a cursor whose position no longer exists or splits a surrogate pair", async () => {
+    const emoji = `start-${"😀".repeat(100)}-end`;
+    const tool = createReadParentConversationTool(newestFirst([row("user", emoji)]));
+    // Forge via a real cursor: decode a genuine one, mutate, reencode.
+    const first = await payload(tool, { limit: 1 });
+    expect(first.hasMore).toBe(false); // fits whole, so build position cursor manually below
+    const genuine = (() => {
+      const huge = `x${"😀".repeat(80_000)}`;
+      return huge;
+    })();
+    const hugeTool = createReadParentConversationTool(newestFirst([row("user", genuine)]));
+    const hugeFirst = await payload(hugeTool);
+    const decoded = JSON.parse(
+      Buffer.from(cursorOf(hugeFirst), "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    const mutated = (patch: Record<string, unknown>) =>
+      Buffer.from(JSON.stringify({ ...decoded, ...patch }), "utf8").toString("base64url");
+
+    // Content offset inside the first surrogate pair (index 1 is the high
+    // surrogate of the first emoji, so offset 2 splits it).
+    const splitResult = await execute(hugeTool, { cursor: mutated({ c: 2, m: 0 }) });
+    expect(splitResult.isError).toBe(true);
+    expect((splitResult.content[0] as { text: string }).text).toContain("surrogate pair");
+
+    // A fragment cursor whose message offset is past the end of a
+    // one-message conversation cannot name a fragment target.
+    const pastResult = await execute(hugeTool, { cursor: mutated({ m: 9, c: 5 }) });
+    expect(pastResult.isError).toBe(true);
+    expect((pastResult.content[0] as { text: string }).text).toContain("cursor position is invalid");
+    // A fragment cursor past the end of its message body is likewise rejected.
+    const beyondResult = await execute(hugeTool, {
+      cursor: mutated({ m: 0, c: genuine.length + 10 }),
+    });
+    expect(beyondResult.isError).toBe(true);
+    expect((beyondResult.content[0] as { text: string }).text).toContain("past the end");
+  });
+
+  it("binds query identity losslessly for lone surrogates", async () => {
+    const tool = createReadParentConversationTool(
+      newestFirst(conversation(["alpha one", "alpha two", "alpha three"])),
+    );
+    const first = await payload(tool, { query: "alpha", limit: 1 });
+    const cursor = cursorOf(first);
+
+    // Distinct lone-surrogate queries must not collapse onto one another
+    // (or onto U+FFFD) through UTF-8 replacement, and none of them is the
+    // issued "alpha", so every one is rejected as a different query.
+    const loneQueries = ["\ud800", "\udc00", "\ud83d", "\ufffd", "alpha\udfff"];
+    for (const query of loneQueries) {
+      const result = await execute(tool, { cursor, query });
+      expect(result.isError, JSON.stringify(query)).toBe(true);
+      expect(result.details, JSON.stringify(query)).toMatchObject({
+        errorCode: "READ_PARENT_CONVERSATION_INVALID_CURSOR",
+      });
+    }
+
+    // And a lone-surrogate query issued by a real page continues losslessly:
+    // the same string resumes fine, its replacement-char twin does not.
+    const loneTool = createReadParentConversationTool(
+      newestFirst(conversation(["pre \ud800x post", "pre \ud800y post"])),
+    );
+    const loneFirst = await payload(loneTool, { query: "\ud800", limit: 1 });
+    expect(loneFirst.returned).toBe(1);
+    const loneCursor = cursorOf(loneFirst);
+    const resumed = await payload(loneTool, { query: "\ud800", cursor: loneCursor, limit: 1 });
+    expect(resumed.returned).toBe(1);
+    const twin = await execute(loneTool, { query: "\ufffd", cursor: loneCursor });
+    expect(twin.isError).toBe(true);
+
+    // Normal astral/CJK queries keep a stable cursor binding.
+    const uniTool = createReadParentConversationTool(
+      newestFirst(conversation(["emoji \ud83d\ude00 one", "emoji \ud83d\ude00 two", "\u4e2d\u6587 three"])),
+    );
+    const uniFirst = await payload(uniTool, { query: "\ud83d\ude00", limit: 1 });
+    const uniRest = await payload(uniTool, {
+      query: "\ud83d\ude00",
+      cursor: cursorOf(uniFirst),
+      limit: 5,
+    });
+    expect(uniRest.offset).toBe(1);
+    const cjkFirst = await payload(uniTool, { query: "\u4e2d\u6587", limit: 1 });
+    expect(cjkFirst.returned).toBe(1);
+  });
+
+  it("preserves whitespace-only-surrounded and blank-padded originals verbatim in fragments", async () => {
+    const padded = `  leading and trailing  \n\t${"w".repeat(200_000)}  `;
+    const tool = createReadParentConversationTool(newestFirst([row("user", padded)]));
+    const pieces: string[] = [];
+    let page = await payload(tool);
+    let guard = 0;
+    while (true) {
+      pieces.push(...page.messages.map((m) => m.content));
+      if (!page.hasMore) break;
+      page = await payload(tool, { cursor: cursorOf(page) });
+      guard += 1;
+      expect(guard).toBeLessThan(10);
+    }
+    expect(pieces.join("")).toBe(padded);
   });
 });
