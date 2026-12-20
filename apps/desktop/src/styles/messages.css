@@ -1164,20 +1164,21 @@
   color: var(--ds-error);
 }
 
-/* The delete scopes hang from the trash that opened them: the shared
-   context-menu surface, re-anchored above its trigger instead of fixed to a
-   pointer point. */
+/* The delete scopes hang from the trash that opened them. The surface is
+   the shared `AnchoredMenu`: portaled to <body> as a viewport-fixed layer,
+   measured and clamped by that primitive, so the transcript row's paint
+   containment (`contain: layout style paint`) can never clip it to a
+   one-line strip. This rule only lifts it above pane stacking; placement
+   (`top`/`left`) is inline, set by the primitive after measuring. */
 .message-delete-menu {
-  position: relative;
+  display: inline-flex;
+}
+
+.message-delete-menu-anchor {
   display: inline-flex;
 }
 
 .message-delete-menu-popover {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  inset-inline-end: 0;
-  top: auto;
-  left: auto;
   z-index: 70;
 }
 

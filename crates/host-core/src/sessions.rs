@@ -4446,6 +4446,22 @@ fn rewrite_transcript_from(
     messages: &[UiMessage],
     already_stored: &[String],
 ) -> Result<()> {
+    rewrite_transcript_from_retiring(db, session_id, preimage, messages, already_stored, &[])
+}
+
+/// Bounded scoped rewrite: like [`rewrite_transcript_from`], plus the
+/// `retired_roots` families lose their `message_revisions` index rows inside
+/// the rewrite's own backfill transaction, so the transcript reseat and the
+/// retirement commit — or roll back — together. Only the scoped turn/after
+/// delete passes roots here; every other caller keeps the plain rewrite.
+fn rewrite_transcript_from_retiring(
+    db: &Database,
+    session_id: &str,
+    preimage: &TranscriptPreimage,
+    messages: &[UiMessage],
+    already_stored: &[String],
+    retired_roots: &[String],
+) -> Result<()> {
     // The guard writes from the OLD transcript, which is the preimage read
     // before this rewrite replaces it — and it only runs when a family is
     // actually dropped, so a rewrite that drops nothing pays no extra projection.
@@ -4453,15 +4469,16 @@ fn rewrite_transcript_from(
         let before = preimage.messages(db, session_id)?;
         archive_dropped_live_branches(db, session_id, &before, messages, already_stored)?;
     }
-    rewrite_transcript_body(db, session_id, preimage, messages)
+    rewrite_transcript_body_retiring(db, session_id, preimage, messages, retired_roots)
 }
 
 /// The rewrite itself, with no regard for the revisions the caller drops.
-fn rewrite_transcript_body(
+fn rewrite_transcript_body_retiring(
     db: &Database,
     session_id: &str,
     preimage: &TranscriptPreimage,
     messages: &[UiMessage],
+    retired_roots: &[String],
 ) -> Result<()> {
     let session_created = session_created_at(db, session_id)?;
     crate::session_collaboration::validate_replacement(messages, &preimage.records)?;
@@ -4508,6 +4525,14 @@ fn rewrite_transcript_body(
             record,
             texts[seq].as_deref(),
         )?;
+    }
+    if !retired_roots.is_empty() {
+        let mut retire = tx.prepare_cached(
+            "DELETE FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2",
+        )?;
+        for root in retired_roots {
+            retire.execute(params![session_id, root])?;
+        }
     }
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![records.len() as i64, now_ms(), session_id])?;
@@ -4659,7 +4684,9 @@ pub fn delete_messages_scoped(
                 .chain(messages[end..].iter())
                 .cloned()
                 .collect();
-            rewrite_transcript_from(db, session_id, &preimage, &kept, &[])?;
+            let retired = retired_family_roots(db, session_id, &kept, discarded)?;
+            guard_retired_families(db, session_id, &retired)?;
+            rewrite_transcript_from_retiring(db, session_id, &preimage, &kept, &[], &retired)?;
             let kept_count = kept.len() as i64;
             Ok(DeleteMessagesResult {
                 ok: true,
@@ -4684,7 +4711,9 @@ pub fn delete_messages_scoped(
                 });
             }
             let kept = messages[..turn_end].to_vec();
-            rewrite_transcript_from(db, session_id, &preimage, &kept, &[])?;
+            let retired = retired_family_roots(db, session_id, &kept, discarded)?;
+            guard_retired_families(db, session_id, &retired)?;
+            rewrite_transcript_from_retiring(db, session_id, &preimage, &kept, &[], &retired)?;
             let kept_count = kept.len() as i64;
             Ok(DeleteMessagesResult {
                 ok: true,
@@ -4796,6 +4825,127 @@ fn guard_scoped_discard(
         return Err(anyhow!(
             "CONFLICT: cannot delete messages owned by a running turn"
         ));
+    }
+    Ok(())
+}
+
+/// The stable regenerate family key of one live row: its stamped revision
+/// root when present, otherwise its own id for a user row.
+fn stable_family_root(message: &UiMessage) -> Option<String> {
+    let hidden = message.parent_tool_call_id.is_some()
+        || message.nested_parent_tool_call_id.is_some()
+        || message.steering == Some(true);
+    if hidden {
+        return None;
+    }
+    let stamped = message
+        .revision_root_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|root| !root.is_empty());
+    match stamped {
+        Some(root) => Some(root.to_string()),
+        None if message.role == "user" && !message.id.trim().is_empty() => Some(message.id.clone()),
+        None => None,
+    }
+}
+
+/// Families whose live root the discard removes and whose stored variants
+/// must therefore be retired with it. A root that survives anywhere in
+/// `kept` keeps its family. Roots are the discarded rows' stable keys;
+/// hidden rows have no family of their own and never add one.
+fn retired_family_roots(
+    db: &Database,
+    session_id: &str,
+    kept: &[UiMessage],
+    discarded: &[UiMessage],
+) -> Result<Vec<String>> {
+    let mut candidates: Vec<String> = Vec::new();
+    for message in discarded {
+        if let Some(root) = stable_family_root(message) {
+            if !candidates.contains(&root) {
+                candidates.push(root);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = db.conn();
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM message_revisions
+         WHERE session_id = ?1 AND root_user_id = ?2)",
+    )?;
+    let mut retired = Vec::new();
+    for root in candidates {
+        let indexed: bool = stmt.query_row(params![session_id, root], |row| row.get(0))?;
+        if !indexed {
+            continue;
+        }
+        if kept
+            .iter()
+            .any(|message| stable_family_root(message).as_deref() == Some(root.as_str()))
+        {
+            continue;
+        }
+        retired.push(root);
+    }
+    Ok(retired)
+}
+
+/// Refuse a whole-family retirement when any stored variant of a retired
+/// family carries a protected row, or a variant's archived turn ownership
+/// names a running turn. Live payloads are checked against the rows the
+/// caller is discarding (already guarded), so only stored payloads are read.
+fn guard_retired_families(db: &Database, session_id: &str, retired: &[String]) -> Result<()> {
+    if retired.is_empty() {
+        return Ok(());
+    }
+    let conn = db.conn();
+    let mut running_stmt =
+        conn.prepare_cached("SELECT id FROM turns WHERE session_id = ?1 AND status = 'running'")?;
+    let mut running = std::collections::HashSet::new();
+    {
+        let rows = running_stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            running.insert(row?);
+        }
+    }
+    for root in retired {
+        for revision in revision_family_rows(db, session_id, root)? {
+            let payload = transcripts::read_revision(
+                db.data_dir(),
+                session_id,
+                root,
+                revision.revision_index,
+            )?;
+            let Some(payload) = payload else {
+                continue;
+            };
+            match payload {
+                transcripts::RevisionPayload::Stored(record) => {
+                    let protected = record
+                        .messages
+                        .iter()
+                        .any(|row| record_to_ui(row.clone()).session_message.is_some());
+                    if protected {
+                        return Err(anyhow!(
+                            "PERMISSION_DENIED: session messages cannot be deleted"
+                        ));
+                    }
+                    if record
+                        .turns
+                        .values()
+                        .any(|turn_id| running.contains(turn_id))
+                    {
+                        return Err(anyhow!(
+                            "CONFLICT: cannot delete messages owned by a running turn"
+                        ));
+                    }
+                }
+                transcripts::RevisionPayload::Live(_) => {}
+            }
+        }
     }
     Ok(())
 }

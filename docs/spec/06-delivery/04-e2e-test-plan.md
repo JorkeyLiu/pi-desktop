@@ -7194,6 +7194,94 @@ window; opening a normal panel afterward must still work.
   carries no downloaded Electron dist), isolated temporary
   data/profile/project directories, loopback fixture only.
 
+- **Correction to the rendered-journey PASS above (delete-menu clipping
+  regression)**: that PASS cannot prove the delete menu was presentable.
+  The old runner treated any `rect > 0` as visible and activated controls
+  with programmatic `HTMLElement.click()`, which fires even on a clipped,
+  covered, or off-viewport element. In the shipped UI the menu rendered
+  inline inside a `contain: layout style paint` transcript row. The
+  popover's own rule (`messages.css`, imported at `globals.css:18`) set
+  `position: absolute` with `top: auto; left: auto`, but the equally
+  specific `.context-menu` rule in `ui-kit.css` (imported later, at
+  `globals.css:20`) won the cascade for `position`/`top`/`left`, pinning
+  it `position: fixed; top: 0; left: 0` while the popover's `bottom`
+  survived. Layout containment made the row the containing block for
+  that fixed box and paint containment clipped it to an ~12px strip (measured
+  220.48x12 on the baseline; every item's center missed
+  `elementFromPoint`). The confirmation dialog had the same defect: its
+  Cancel button's center hit the underlying assistant row, not the
+  button. The menu now mounts through the shared `AnchoredMenu` portal
+  (body-level, measured, viewport-clamped) and the confirmation through
+  `portalOverlay`; the user trash passes the explicit `"turn"` scope
+  (the omitted scope remains the legacy archive-preserving delete for
+  its other callers), and rows the host would refuse as scoped anchors
+  (child, nested-only, or steering user rows) no longer render the trash.
+  A scoped `"turn"` / `"after"` cut now also retires the regenerate
+  families it drops in the same index transaction as the reseat, so a
+  dropped variant cannot be paged back; the legacy path keeps archiving.
+- **Rendered geometry journey — PASS (real input only)**: the rewritten
+  `node scripts/e2e-transcript-delete.mjs` loads the production build and
+  stylesheet and drives Chromium input (`Input.dispatchMouseEvent` /
+  `dispatchKeyEvent` / wheel ticks; no DOM `.click()` on any verified
+  control). It asserts for every menu opening: body-level fixed surface,
+  viewport-contained, item height not collapsed, and
+  `elementFromPoint` at each item's center landing on the item itself.
+  Coverage in this run: explicit `"turn"` (no confirmation), `"revision"`
+  and `"after"` (confirmation cancel by real press keeps the transcript,
+  reopening and confirming deletes), the assistant bottom-toolbar entry
+  (confirmation directly, no menu, cancel keeps the row), canonical
+  transcript + relaunch survival for sessions A/B/C, the post-delete
+  prompt's model context carrying none of the deleted markers, and a
+  40-turn long session D (top/middle/bottom openings via the real
+  wheel-driven scroll-to-top paging path, 2-item and 3-item menu shapes,
+  ArrowDown/ArrowUp wrap, Home/End, real Enter activation of the after
+  item cancelled by a real press, Escape restoring focus to the trigger,
+  outside-press close, scroll-away close, and a 560x720 narrow viewport).
+  The identical runner against the pre-fix sources failed at the first
+  menu opening (12px height, `bodyLevel: false`, both items
+  center-missed), recorded before the fix was restored.
+- **Tested source (geometry journey)**: dirty worktree
+  `/Users/jorkeyliu/workspace/repos/pi-desktop/.worktrees/transcript-delete-menu`
+  on `jorkey/fix/transcript-delete-menu`, head
+  `224d020fab3e3dc9d21dd0c9c0b07af6ec142cc0`, status entries 10 at run
+  start, worktree diff `sha256`
+  `006f816a4255372c3683fb223eaa34e034ff32ea28cfb6a2967b3d64071d2fc6`
+  (this documentation record was written after the run; only docs
+  changed afterward). Host files integrated unchanged:
+  `crates/host-core/src/sessions.rs` `sha256`
+  `9d4f5d60de0eb6e15859feb23547641992c05847c05cdeb784dcc9a27d590a62`,
+  `crates/host-core/src/sessions/delete_scope_tests.rs` `sha256`
+  `d8dea95e136d0210b4447b4a77cdba1f015ccca05b34a5a9b713bdeb00621160`.
+- **E2E suites / Result (geometry journey)**:
+  `E2E-CHAT-delete-turn-rendered-user-path` PASS (exit 0) under
+  `PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1`; all phases passed including
+  `menuGeometry` (6 measured openings, keyboard, assistant entry) and
+  `afterRelaunch`. Screenshots are retained in the session scratch
+  evidence directory (`delete-menu-evidence-final/`: top, middle, bottom,
+  multi-version, narrow, keyboard-reopen, assistant-confirm).
+- **Environment (geometry journey)**: node v24.12.0, darwin-arm64, debug
+  `pi-desktop-host-core` built from this worktree with
+  `cargo build -p host-core --locked` (`sha256`
+  `1d90df99a5bf5c78dc1a17c089fa692e75200020185081005086d1d4feb5ecf2`),
+  renderer `index.html` `sha256`
+  `69a3279db758599e41ac3cd89dfde3148eddaef8eecd59127c45f476cd767a46`,
+  Electron 43.6.0 via `PI_ELECTRON_BINARY` from the source checkout,
+  isolated temporary data/profile/project trees, loopback fixture only,
+  no `verify:ui:*`, no user instance or real history. Companion checks
+  this run: `pnpm build:js` PASS, desktop `typecheck` PASS, desktop lint
+  (style tokens) PASS, related suites 73/75 PASS (the 2 failures in
+  `transcript-style.test.mjs` — a `withdrawn` source regex and a minimap
+  `ResizeObserver` regex — fail identically on the untouched baseline
+  and are pre-existing, unrelated to this change); host fmt/33 related
+  tests/1179 full tests/clippy were verified in the source host tree
+  before integration (hashes above).
+- **Remaining NOT RUN / limits**: the transcript-file rewrite and the
+  index transaction remain sequential steps (pre-existing); only family
+  retirement shares the reseat transaction — no claim of whole-operation
+  file+DB atomicity. Not covered by this E2E (owned by host/unit suites,
+  unchanged): revision landing on the next version when no previous
+  exists, stale/missing `expectedRevision` refusals, protected
+  `session_message` scope refusal, and old-host unknown-method behavior.
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and

@@ -373,7 +373,7 @@ test("delete remains on user turns and is removed from assistant toolbar", async
   assert.match(storeSource, /deleteMessage:\s*async \(messageId,\s*scope,\s*expectedRevision\)/);
   assert.match(storeSource, /api\.deleteSessionMessages\(\s*sessionId,\s*messageId,\s*scope,\s*expectedRevision,\s*\)/);
   assert.doesNotMatch(storeSource, /replaceSessionMessages\(sessionId,\s*next\)/);
-  assert.match(transcriptSource, /deleteMessage\(message\.id\)/);
+  assert.match(transcriptSource, /deleteMessage\(message\.id, "turn"\)/);
   assert.match(transcriptSource, /chat\.deleteMessage/);
   assert.match(
     transcriptSource,

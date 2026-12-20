@@ -27,7 +27,8 @@ import {
   IconPencil,
   IconTrash,
 } from "../../../components/icons";
-import { Button, OverlayBackdrop, TooltipButton } from "../../../components/ui";
+import { Button, OverlayBackdrop, portalOverlay, TooltipButton } from "../../../components/ui";
+import { AnchoredMenu } from "../../../components/settings/AnchoredMenu";
 import { ActionSlotSide } from "./ActionBarSlots";
 import { UserMessageEditor } from "./UserMessageEditor";
 import { slotMessage } from "../../../plugins/renderer-slots/slot-message";
@@ -76,6 +77,26 @@ function SkillInvocationText({ message }: { message: UiMessage }) {
 
 type MessageDeleteConfirmScope = "revision" | "after";
 
+/**
+ * Whether a user row may carry the scoped-delete trash at all: the same
+ * independent-top-level definition the host enforces for every scoped
+ * anchor (`session.deleteMessagesScoped` refuses a child, nested, other-
+ * session, or steering user id). `MessageRow` is reachable for rows the
+ * transcript stream still shows — a steering input folded into a running
+ * turn (only `parentToolCallId` is excluded from the stream) and a row
+ * carrying only `nestedParentToolCallId` — so the gate lives here, on the
+ * affordance, and leaves edit and grouping untouched.
+ */
+export function isDeletableUserMessage(message: UiMessage): boolean {
+  return (
+    message.role === "user" &&
+    !message.sessionMessage &&
+    !message.parentToolCallId &&
+    !message.nestedParentToolCallId &&
+    message.steering !== true
+  );
+}
+
 /*
  * The delete affordance for one top-level user turn, shared by the user
  * row's trash and the assistant toolbar's trash. The user row opens a menu
@@ -101,7 +122,6 @@ export function MessageDeleteMenu({
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
   const cancelRef = useRef<HTMLButtonElement | null>(null);
   const rawId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const menuId = `message-delete-menu-${rawId}`;
@@ -118,38 +138,6 @@ export function MessageDeleteMenu({
     if (triggerRef.current?.isConnected) triggerRef.current.focus();
   };
 
-  useEffect(() => {
-    if (!menuOpen || typeof window === "undefined") return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (!target) return;
-      if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
-      setMenuOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      setMenuOpen(false);
-      restoreTriggerFocus();
-    };
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    const frame =
-      typeof requestAnimationFrame === "function"
-        ? requestAnimationFrame(() =>
-            menuRef.current
-              ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
-              ?.focus(),
-          )
-        : undefined;
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-      if (frame !== undefined && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(frame);
-      }
-    };
-  }, [menuOpen]);
 
   useEffect(() => {
     if (!confirmScope || typeof window === "undefined") return;
@@ -174,9 +162,11 @@ export function MessageDeleteMenu({
       } else if (scope === "after") {
         await deleteMessage(message.id, "after");
       } else {
-        // The store's omitted scope is the whole turn: every version of
-        // this turn, with later independent turns kept.
-        await deleteMessage(message.id);
+        // Explicit "turn": every version of this turn, later independent
+        // turns kept. The omitted scope stays the legacy delete for its
+        // other callers; this menu must never fall back to it, because the
+        // legacy path intentionally retains archived variants.
+        await deleteMessage(message.id, "turn");
       }
     } finally {
       busyRef.current = false;
@@ -220,70 +210,81 @@ export function MessageDeleteMenu({
 
   return (
     <span className="message-delete-menu">
-      <TooltipButton
-        ref={triggerRef}
-        type="button"
-        className="copy-btn icon danger"
-        tooltip={deleteLabel}
-        ariaLabel={deleteLabel}
-        disabled={disabled || busy}
-        aria-haspopup={variant === "after" ? "dialog" : "menu"}
-        aria-expanded={variant === "menu" ? menuOpen : undefined}
-        aria-controls={variant === "menu" && menuOpen ? menuId : undefined}
-        onClick={onTriggerClick}
+      <AnchoredMenu
+        open={variant === "menu" && menuOpen}
+        onClose={() => setMenuOpen(false)}
+        className="message-delete-menu-anchor"
+        menuClassName="context-menu message-delete-menu-popover"
+        menuId={menuId}
+        label={deleteLabel}
+        role="menu"
+        align="end"
+        side="top"
+        initialFocus="selected"
+        onMenuKeyDown={onMenuKeyDown}
+        trigger={(ref) => (
+          <TooltipButton
+            ref={(node) => {
+              triggerRef.current = node;
+              ref.current = node;
+            }}
+            type="button"
+            className="copy-btn icon danger"
+            tooltip={deleteLabel}
+            ariaLabel={deleteLabel}
+            disabled={disabled || busy}
+            aria-haspopup={variant === "after" ? "dialog" : "menu"}
+            aria-expanded={variant === "menu" ? menuOpen : undefined}
+            aria-controls={variant === "menu" && menuOpen ? menuId : undefined}
+            onClick={onTriggerClick}
+          >
+            <IconTrash size={13} />
+          </TooltipButton>
+        )}
       >
-        <IconTrash size={13} />
-      </TooltipButton>
-      {variant === "menu" && menuOpen ? (
-        <div
-          ref={menuRef}
-          id={menuId}
-          role="menu"
-          aria-label={deleteLabel}
-          className="context-menu is-open message-delete-menu-popover"
-          onKeyDown={onMenuKeyDown}
+        {multipleVersions ? (
+          <button
+            type="button"
+            role="menuitem"
+            className="context-menu-item danger"
+            disabled={disabled}
+            onClick={() => {
+              setMenuOpen(false);
+              setConfirmScope("revision");
+            }}
+          >
+            <span className="context-menu-label">{t("chat.deleteCurrentVersion")}</span>
+          </button>
+        ) : null}
+        <button
+          type="button"
+          role="menuitem"
+          className="context-menu-item danger"
+          disabled={disabled}
+          onClick={() => {
+            setMenuOpen(false);
+            void runDelete("turn");
+          }}
         >
-          {multipleVersions ? (
-            <button
-              type="button"
-              role="menuitem"
-              className="context-menu-item danger"
-              disabled={disabled}
-              onClick={() => {
-                setMenuOpen(false);
-                setConfirmScope("revision");
-              }}
-            >
-              <span className="context-menu-label">{t("chat.deleteCurrentVersion")}</span>
-            </button>
-          ) : null}
-          <button
-            type="button"
-            role="menuitem"
-            className="context-menu-item danger"
-            disabled={disabled}
-            onClick={() => {
-              setMenuOpen(false);
-              void runDelete("turn");
-            }}
-          >
-            <span className="context-menu-label">{t("chat.deleteThisTurn")}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="context-menu-item danger"
-            disabled={disabled}
-            onClick={() => {
-              setMenuOpen(false);
-              setConfirmScope("after");
-            }}
-          >
-            <span className="context-menu-label">{t("chat.deleteAfterThisTurn")}</span>
-          </button>
-        </div>
-      ) : null}
-      {confirmScope ? (
+          <span className="context-menu-label">{t("chat.deleteThisTurn")}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="context-menu-item danger"
+          disabled={disabled}
+          onClick={() => {
+            setMenuOpen(false);
+            setConfirmScope("after");
+          }}
+        >
+          <span className="context-menu-label">{t("chat.deleteAfterThisTurn")}</span>
+        </button>
+      </AnchoredMenu>
+      {/* The row's paint containment would clip this fixed confirmation
+          overlay (and leave rows painted above its buttons), so it mounts
+          on the shared portal overlay host like other modal dialogs. */}
+      {confirmScope ? portalOverlay(
         <OverlayBackdrop
           className="overlay message-delete-confirm-overlay"
           role="presentation"
@@ -332,7 +333,7 @@ export function MessageDeleteMenu({
               </Button>
             </div>
           </div>
-        </OverlayBackdrop>
+        </OverlayBackdrop>,
       ) : null}
     </span>
   );
@@ -364,6 +365,11 @@ export const MessageRow = memo(function MessageRow({
   const isUser = message.role === "user";
   const isSessionMessage = Boolean(message.sessionMessage);
   const editableUserMessage = isUser && !isSessionMessage && canEditMessages;
+  // The trash is narrower than edit: it only exists for the independent
+  // user rows the host accepts as a scoped-delete anchor (see
+  // `isDeletableUserMessage`). A steering or nested-parent row keeps its
+  // edit affordance and grouping, but never a delete the host would refuse.
+  const deletableUserMessage = editableUserMessage && isDeletableUserMessage(message);
   const localWorkspaceRoot = useAppStore((s) => resolveCurrentProjectPath(s));
   const workspaceRoot = canUseLocalTools ? localWorkspaceRoot : undefined;
   const openFileRef = useOpenChatFileRef();
@@ -645,7 +651,7 @@ export const MessageRow = memo(function MessageRow({
                 <IconPencil size={13} />
               </TooltipButton>
             ) : null}
-            {editableUserMessage ? (
+            {deletableUserMessage ? (
               <MessageDeleteMenu message={message} disabled={isRunning} />
             ) : null}
             <ActionSlotSide slot="userAction" side="right" message={slotUser} />
