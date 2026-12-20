@@ -7282,6 +7282,23 @@ window; opening a normal panel afterward must still work.
   unchanged): revision landing on the next version when no previous
   exists, stale/missing `expectedRevision` refusals, protected
   `session_message` scope refusal, and old-host unknown-method behavior.
+- **Integrated-source confirmation**: after merging the fix into
+  `jorkey/integration` (`40dc7e87c`, which carried the causal-order
+  commits over the same base), the identical real-input runner was
+  rerun PASS (exit 0) on the merged tree (merge commit `47f5418a7`;
+  this record is the only later change and is docs-only). Companion
+  checks on the merged tree: `pnpm build:js`, desktop `typecheck`,
+  and full `pnpm lint` PASS; core delete suites 45/45 PASS (the two
+  pre-existing `transcript-style.test.mjs` failures unchanged);
+  `cargo fmt --check` PASS; host-core full suite 1187 passed /
+  6 ignored; host binary `sha256`
+  `018216553142311af5a6e7bef4c98c330db5ffed4acd9977016fb8e8640ce4c7`;
+  renderer `index.html` `sha256`
+  `d23573189869f02b62e765238075488fbb8daf7811b092761b7a9a3068c90ba1`;
+  node v24.12.0, darwin-arm64, Electron 43.6.0 via `PI_ELECTRON_BINARY`,
+  isolated temporary profiles, loopback fixture only. Screenshots and
+  logs retained in the session scratch evidence directory
+  (`delete-menu-evidence-integrated/`).
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and
