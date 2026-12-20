@@ -49,7 +49,13 @@
 //      must pass `readMenuGeometry`: body-level fixed surface, measured
 //      open, every item inside the viewport and hit-testable at its center
 //      (`elementFromPoint`), which is what catches the 184x12 clipped-strip
-//      regression a rect>0 check passed.
+//      regression a rect>0 check passed. Direction is asserted too, against
+//      the trigger rect read in the same probe: the caller passes no side,
+//      so the shared AnchoredMenu default opens the menu BELOW its trigger
+//      (top = trigger bottom + GAP), right-aligned to the trigger, flipping
+//      above only when below-space runs out. The user chose that default
+//      over the shipped caller-forced `side="top"`; a menu that ignores the
+//      composer dock is accepted (window-viewport containment only).
 //   4. Menu geometry/lifecycle phase (session D, 40 long turns): the same
 //      menu is opened from the top, middle, and bottom of a long
 //      transcript, at a narrow viewport, from both the user-row trash
@@ -318,7 +324,7 @@ async function readMenuGeometry(driver) {
       || document.querySelector('[role="menu"].message-delete-menu-popover');
     if (!menu) return { present: false };
     const styleOf = (el) => getComputedStyle(el);
-    const rectOf = (el) => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height, right: r.right, bottom: r.bottom }; };
+    const rectOf = (el) => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, top: r.top, left: r.left, width: r.width, height: r.height, right: r.right, bottom: r.bottom }; };
     const hitOk = (el) => {
       const r = el.getBoundingClientRect();
       const cx = r.left + r.width / 2;
@@ -340,7 +346,14 @@ async function readMenuGeometry(driver) {
       };
     });
     const menuStyle = styleOf(menu);
-    const anchor = document.querySelector(".message-delete-menu-anchor");
+    // The trigger of THIS open menu, named by aria-controls (set only
+    // while open) — a bare ".message-delete-menu-anchor" query would
+    // return the first row's closed trigger, which may sit far outside
+    // the viewport and make the direction assertion meaningless.
+    const triggerBtn =
+      (menu.id ? document.querySelector('button[aria-controls="' + CSS.escape(menu.id) + '"]') : null) ||
+      document.querySelector('.message-delete-menu-anchor button[aria-expanded="true"]');
+    const dock = document.querySelector(".composer-dock-docked") || document.querySelector(".composer-dock");
     return {
       present: true,
       isOpen: menu.classList.contains("is-open"),
@@ -348,15 +361,33 @@ async function readMenuGeometry(driver) {
       position: menuStyle.position,
       viewport: { width: window.innerWidth, height: window.innerHeight },
       rect: rectOf(menu),
-      anchorRect: anchor ? rectOf(anchor.querySelector("button") || anchor) : null,
+      anchorRect: triggerBtn ? rectOf(triggerBtn) : null,
+      composerRect: dock ? rectOf(dock) : null,
       activeLabel: (document.activeElement?.textContent || "").trim().slice(0, 80),
       items,
     };
   })()`);
 }
 
-/** Fail unless every rendered menu item is fully presentable (see above). */
-function assertMenuGeometry(geometry, label, { expectedCount = null } = {}) {
+/**
+ * Fail unless every rendered menu item is fully presentable (see above)
+ * and the surface sits on the expected side of its trigger.
+ *
+ * `expectedSide` is `"bottom"` (the user-chosen caller default: menu top
+ * = trigger bottom + GAP) or `"top"` (the shared primitive's flip when
+ * below-space runs out: menu bottom = trigger top - GAP). Omitting it
+ * derives the expected side from the trigger/menu geometry itself — the
+ * menu must sit flush on exactly one side at GAP (AnchoredMenu GAP=6,
+ * asserted within ±3px to absorb the entrance scale completing), and its
+ * right edge must align with the trigger's right edge (`align="end"`,
+ * ±2px; the primitive clamps left into the viewport margin, so a menu
+ * whose aligned left would breach the margin is exempt from exact
+ * right-edge equality but must still be viewport-contained). Containment
+ * is the window viewport only: a below-side menu may overlap the composer
+ * dock — that is the accepted, user-chosen default, recorded in the
+ * evidence via `composerOverlap` rather than asserted against placement.
+ */
+function assertMenuGeometry(geometry, label, { expectedCount = null, expectedSide = null } = {}) {
   assert.ok(geometry?.present, `${label}: delete menu did not render (geometry ${JSON.stringify(geometry)})`);
   assert.equal(geometry.isOpen, true, `${label}: delete menu surface is not measured/open`);
   assert.equal(geometry.bodyLevel, true, `${label}: delete menu is not a body-level portal layer: ${JSON.stringify(geometry)}`);
@@ -372,6 +403,58 @@ function assertMenuGeometry(geometry, label, { expectedCount = null } = {}) {
     assert.equal(item.hitAtCenter, true, `${label}: menu item ${JSON.stringify(item.label)} is clipped/covered at its center (elementFromPoint miss): ${JSON.stringify(item.rect)}`);
     assert.ok(item.rect.height >= 24, `${label}: menu item ${JSON.stringify(item.label)} height collapsed (${item.rect.height}px)`);
   }
+  // --- Direction, gap and alignment against the trigger (see docblock).
+  const trigger = geometry.anchorRect;
+  assert.ok(trigger, `${label}: delete menu trigger rect unreadable (geometry ${JSON.stringify(geometry)})`);
+  assert.ok(trigger.bottom > 0 && trigger.top < geometry.viewport.height, `${label}: trigger outside the viewport, direction meaningless: ${JSON.stringify(trigger)}`);
+  const menu = geometry.rect;
+  // The menu surface itself — not only its items — stays in the window
+  // viewport (the items check above covers each item; this pins the
+  // surface edges).
+  assert.ok(
+    menu.top >= 0 && menu.left >= 0 && menu.right <= geometry.viewport.width && menu.bottom <= geometry.viewport.height,
+    `${label}: menu surface escapes the viewport: ${JSON.stringify(menu)} in ${JSON.stringify(geometry.viewport)}`,
+  );
+  const GAP = 6; // AnchoredMenu GAP (components/settings/AnchoredMenu.tsx).
+  const belowGap = menu.top - trigger.bottom; // flush-below: ≈ GAP.
+  const aboveGap = trigger.top - menu.bottom; // flush-above: ≈ GAP.
+  const flushBelow = Math.abs(belowGap - GAP) <= 3;
+  const flushAbove = Math.abs(aboveGap - GAP) <= 3;
+  const side = flushBelow && !flushAbove ? "bottom" : flushAbove && !flushBelow ? "top" : null;
+  if (expectedSide !== null) {
+    assert.equal(
+      side,
+      expectedSide,
+      `${label}: menu must open ${expectedSide === "bottom" ? "below" : "above"} its trigger (top = trigger bottom + ${GAP}px gap, or menu bottom = trigger top - gap); ` +
+        `got belowGap=${belowGap.toFixed(1)}px aboveGap=${aboveGap.toFixed(1)}px menu=${JSON.stringify(menu)} trigger=${JSON.stringify(trigger)} viewport=${JSON.stringify(geometry.viewport)}`,
+    );
+  } else {
+    assert.ok(
+      side !== null,
+      `${label}: menu is not flush with its trigger on either side (belowGap=${belowGap.toFixed(1)}px aboveGap=${aboveGap.toFixed(1)}px, expected ≈${GAP}px); ` +
+        `menu=${JSON.stringify(menu)} trigger=${JSON.stringify(trigger)} viewport=${JSON.stringify(geometry.viewport)}`,
+    );
+  }
+  geometry.side = side;
+  geometry.gapPx = side === "bottom" ? belowGap : aboveGap;
+  // align="end": the menu's right edge tracks the trigger's right edge,
+  // unless the primitive's viewport-margin clamp moved it (aligned left
+  // would breach the 8px margin) — then containment above is the contract.
+  const rightDelta = menu.right - trigger.right;
+  const alignedLeft = trigger.right - menu.width;
+  const clampedByMargin = alignedLeft < 8 || alignedLeft > Math.max(8, geometry.viewport.width - menu.width - 8);
+  if (!clampedByMargin) {
+    assert.ok(Math.abs(rightDelta) <= 2, `${label}: menu right edge must align with the trigger right edge (align="end"); delta=${rightDelta.toFixed(1)}px menu=${JSON.stringify(menu)} trigger=${JSON.stringify(trigger)}`);
+  }
+  geometry.rightEdgeDeltaPx = rightDelta;
+  // Recorded, never asserted: how far a below-side menu reaches into the
+  // composer dock region. The user accepted a menu that may cover the
+  // composer's top; only the window viewport bounds it.
+  const composer = geometry.composerRect;
+  geometry.composerOverlapPx =
+    composer && menu.bottom > composer.top && menu.top < composer.bottom
+      ? Math.min(menu.bottom, composer.bottom) - Math.max(menu.top, composer.top)
+      : 0;
   return geometry;
 }
 
@@ -390,7 +473,7 @@ async function saveScreenshot(driver, name) {
  * browser mouse event — never a programmatic `.click()`, which would fire
  * even on a clipped, invisible, or covered button. Returns what was hit.
  */
-async function clickRenderedDelete(driver, messageId, label) {
+async function clickRenderedDelete(driver, messageId, label, { skipScroll = false } = {}) {
   await waitFor(() => rowRendered(driver, messageId), 30_000, `${label}: target row rendered`);
   const probe = () => driver.evaluate(`(() => {
     const labelOf = (b) => [b.getAttribute("aria-label"), b.title, b.textContent].filter(Boolean).join(" ").trim();
@@ -430,7 +513,7 @@ async function clickRenderedDelete(driver, messageId, label) {
     }
     // Position, never click, programmatically: bring the row into the
     // viewport once, then hover it so the hover-only action bar reveals.
-    if (!scrolled && last.rowCenter) {
+    if (!skipScroll && !scrolled && last.rowCenter) {
       scrolled = true;
       await driver.evaluate(`document.querySelector(${JSON.stringify(`[data-message-id="${messageId}"]`)})?.scrollIntoView({ block: "center" })`);
       await new Promise((resolve) => setTimeout(resolve, 300));
@@ -455,7 +538,7 @@ async function clickRenderedDelete(driver, messageId, label) {
  * browser mouse event. A missing or clipped menu fails the run — there is
  * no immediate-chip fallback.
  */
-async function clickRenderedMenuItem(driver, scope, label, { expectedCount = null } = {}) {
+async function clickRenderedMenuItem(driver, scope, label, { expectedCount = null, expectedSide = "bottom" } = {}) {
   const pattern = MENU_LABELS[scope];
   const deadline = Date.now() + 12_000;
   let lastGeometry = null;
@@ -465,7 +548,7 @@ async function clickRenderedMenuItem(driver, scope, label, { expectedCount = nul
     lastGeometry = geometry;
     if (geometry?.present) {
       try {
-        assertMenuGeometry(geometry, label, { expectedCount });
+        assertMenuGeometry(geometry, label, { expectedCount, expectedSide });
         const item = geometry.items.find((entry) => pattern.test(entry.label) && !entry.disabled && entry.hitAtCenter);
         if (item) {
           await driver.realClick(item.center.x, item.center.y);
@@ -579,13 +662,13 @@ async function clickConfirmation(driver, kind, label) {
  * legacy immediate-chip fallback. `expectRowGone` is false for the
  * revision scope, where the root row stays and shows the adjacent version.
  */
-async function performRenderedDelete(driver, messageId, { label, menuItem, confirmation = "optional", cancelProbe = false, expectRowGone = true, expectedMenuCount = null }) {
+async function performRenderedDelete(driver, messageId, { label, menuItem, confirmation = "optional", cancelProbe = false, expectRowGone = true, expectedMenuCount = null, expectedSide = "bottom" }) {
   assert.ok(menuItem, `${label}: performRenderedDelete requires a menu scope`);
   const evidence = { messageId, menuItem, confirmationExpected: confirmation, cancelProbe };
   evidence.deleteButton = (await clickRenderedDelete(driver, messageId, label)).label;
 
-  evidence.menuGeometry = await waitForMenuGeometry(driver, label, { expectedCount: expectedMenuCount });
-  evidence.menuItemClicked = await clickRenderedMenuItem(driver, menuItem, label, { expectedCount: expectedMenuCount });
+  evidence.menuGeometry = await waitForMenuGeometry(driver, label, { expectedCount: expectedMenuCount, expectedSide });
+  evidence.menuItemClicked = await clickRenderedMenuItem(driver, menuItem, label, { expectedCount: expectedMenuCount, expectedSide });
 
   const dialog = await waitForConfirmation(driver, confirmation === "required" ? 15_000 : 4_000);
   if (!dialog) {
@@ -601,7 +684,7 @@ async function performRenderedDelete(driver, messageId, { label, menuItem, confi
       evidence.cancelPreservedTurn = true;
       // Reopen through the same rendered path: chip, menu item, dialog.
       await clickRenderedDelete(driver, messageId, `${label} (confirmed attempt)`);
-      evidence.menuItemClickedOnConfirmAttempt = await clickRenderedMenuItem(driver, menuItem, `${label} (confirmed attempt)`, { expectedCount: expectedMenuCount });
+      evidence.menuItemClickedOnConfirmAttempt = await clickRenderedMenuItem(driver, menuItem, `${label} (confirmed attempt)`, { expectedCount: expectedMenuCount, expectedSide });
       evidence.dialogOnConfirmAttempt = await waitForConfirmation(driver, 15_000);
       assert.ok(evidence.dialogOnConfirmAttempt, `${label}: confirmation dialog reappears on the confirmed attempt`);
     }
@@ -616,7 +699,7 @@ async function performRenderedDelete(driver, messageId, { label, menuItem, confi
 }
 
 /** Wait until the open menu passes the geometry contract; fail with evidence. */
-async function waitForMenuGeometry(driver, label, { expectedCount = null, timeoutMs = 12_000 } = {}) {
+async function waitForMenuGeometry(driver, label, { expectedCount = null, expectedSide = null, timeoutMs = 12_000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   let lastError = null;
@@ -625,7 +708,7 @@ async function waitForMenuGeometry(driver, label, { expectedCount = null, timeou
     last = geometry;
     if (geometry?.present) {
       try {
-        return assertMenuGeometry(geometry, label, { expectedCount });
+        return assertMenuGeometry(geometry, label, { expectedCount, expectedSide });
       } catch (error) {
         lastError = error;
       }
@@ -715,12 +798,104 @@ async function runMenuGeometryPhase(driver) {
     }
     assert.fail(`${label}: row ${messageId} never settled in the viewport (last center ${JSON.stringify(lastCenter)})`);
   };
-  const openAndMeasure = async (messageId, label, expectedCount) => {
-    await scrollRowTo(messageId, label);
+  // `place` positions the trigger inside the window viewport before the
+  // real-input opening, so direction is asserted where it bites:
+  // "center" (default, mid-viewport row), "tail" (latest row settled at
+  // the transcript end, just above the composer dock — the menu still
+  // opens below and may overlap the dock, which is the accepted default —
+  // and a real item click there proves it stays usable), and "toparea"
+  // (trigger placed in the band that fits below at tall height but not
+  // at short height; the caller then shrinks the CDP viewport and
+  // dispatches a synthetic resize — see the flip probe). scrollIntoView
+  // only positions; every activation is a real CDP press.
+  const openAndMeasure = async (messageId, label, expectedCount, { expectedSide = "bottom", place = "center" } = {}) => {
+    if (place === "tail") {
+      await ensureMounted(messageId, label);
+      // Settle at the transcript end (real wheel to the bottom), then
+      // nudge with real wheel input until the row's trigger bottom sits
+      // above the composer dock top: the last row fully opaque above the
+      // dock reserve, NOT centered. scrollRowTo would re-center it into
+      // mid-viewport and hide the dock-overlap case this placement proves.
+      const ensureAtTail = async () => {
+        const deadline = Date.now() + 30_000;
+        let state = null;
+        while (Date.now() < deadline) {
+          state = await driver.evaluate(`(() => {
+            const row = document.querySelector(${JSON.stringify(`[data-message-id="${messageId}"]`)});
+            const scroller = document.querySelector('[data-scroll-owner="transcript"]');
+            const dock = document.querySelector(".composer-dock-docked") || document.querySelector(".composer-dock");
+            if (!row || !scroller) return null;
+            const r = row.getBoundingClientRect();
+            const sr = scroller.getBoundingClientRect();
+            const dr = dock?.getBoundingClientRect();
+            const trigger = row.querySelector('.message-delete-menu-anchor button');
+            const tr = trigger?.getBoundingClientRect();
+            return {
+              rowBottom: r.bottom,
+              triggerBottom: tr ? tr.bottom : null,
+              dockTop: dr ? dr.top : null,
+              scrollerCx: sr.left + sr.width / 2, scrollerCy: sr.top + sr.height / 2,
+              scrollTop: scroller.scrollTop, scrollHeight: scroller.scrollHeight, clientHeight: scroller.clientHeight,
+            };
+          })()`);
+          if (!state) break;
+          const atEnd = Math.abs(state.scrollTop + state.clientHeight - state.scrollHeight) <= 4;
+          const triggerAboveDock = state.triggerBottom !== null && state.dockTop !== null && state.triggerBottom <= state.dockTop;
+          if (atEnd && triggerAboveDock) return state;
+          // Real wheel toward the end (down = positive delta); also lifts
+          // the veil/follow anchoring that can undo a programmatic scroll.
+          await driver.realWheel(state.scrollerCx, state.scrollerCy, 1200);
+          await new Promise((resolve) => setTimeout(resolve, 350));
+        }
+        return state;
+      };
+      const tail = await ensureAtTail();
+      assert.ok(tail?.triggerBottom !== null && tail?.dockTop !== null && tail.triggerBottom <= tail.dockTop + 2, `${label}: latest row never settled at the tail with its trigger above the composer dock (last state ${JSON.stringify(tail)})`);
+      evidence.tailPlacement = tail;
+    } else if (place === "toparea") {
+      await ensureMounted(messageId, label);
+      // Position the trigger in the lower-middle band of the (tall)
+      // viewport by real wheel nudges (open-below fits at 800px tall),
+      // then let the caller shrink the CDP viewport and dispatch a
+      // synthetic resize so the open surface re-measures and flips
+      // above. Placing the trigger low directly in a short window is
+      // impossible to click through — the composer dock covers the lower
+      // viewport there.
+      const placeTop = async () => {
+        const deadline = Date.now() + 30_000;
+        let state = null;
+        while (Date.now() < deadline) {
+          state = await driver.evaluate(`(() => {
+            const row = document.querySelector(${JSON.stringify(`[data-message-id="${messageId}"]`)});
+            const scroller = document.querySelector('[data-scroll-owner="transcript"]');
+            if (!row || !scroller) return null;
+            const anchor = row.querySelector(".message-delete-menu-anchor button");
+            const tr = anchor?.getBoundingClientRect() ?? row.getBoundingClientRect();
+            const sr = scroller.getBoundingClientRect();
+            return {
+              triggerTop: tr.top, triggerBottom: tr.bottom,
+              scrollerCx: sr.left + sr.width / 2, scrollerCy: sr.top + sr.height / 2,
+              innerHeight: window.innerHeight,
+            };
+          })()`);
+          if (!state) break;
+          if (Math.abs(state.triggerTop - 218) <= 12) return state;
+          const delta = Math.max(-1200, Math.min(1200, state.triggerTop - 218));
+          await driver.realWheel(state.scrollerCx, state.scrollerCy, delta);
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+        return state;
+      };
+      const placedTop = await placeTop();
+      assert.ok(placedTop && Math.abs(placedTop.triggerTop - 218) <= 20, `${label}: trigger never placed near the viewport top for the resize-flip probe (last state ${JSON.stringify(placedTop)})`);
+      evidence.topPlacement = placedTop;
+    } else {
+      await scrollRowTo(messageId, label);
+    }
     await clickRenderedDelete(driver, messageId, label);
-    const geometry = await waitForMenuGeometry(driver, label, { expectedCount });
+    const geometry = await waitForMenuGeometry(driver, label, { expectedCount, expectedSide });
     const shot = await saveScreenshot(driver, `${label.replace(/[^a-z0-9]+/gi, "-")}.png`);
-    evidence.openings.push({ label, expectedCount, screenshot: shot, geometry });
+    evidence.openings.push({ label, expectedCount, expectedSide, place, screenshot: shot, geometry });
     return geometry;
   };
   const menuPresent = async () => (await readMenuGeometry(driver).catch(() => ({ present: false }))).present === true;
@@ -783,8 +958,8 @@ async function runMenuGeometryPhase(driver) {
   evidence.keyboard.escapeFocus = focusAfterEscape;
   assert.ok(DELETE_LABEL.test(focusAfterEscape) || /delete/i.test(focusAfterEscape), `geometry: Escape restores focus to the delete trigger, got ${JSON.stringify(focusAfterEscape)}`);
 
-  // --- Middle opening + outside-press close. ---
-  await openAndMeasure("del-d-u20", "geometry middle", 2);
+  // --- Middle opening (explicit below-side direction) + outside-press close. ---
+  await openAndMeasure("del-d-u20", "geometry middle", 2, { expectedSide: "bottom" });
   const outside = await driver.evaluate(`(() => {
     const menu = document.querySelector(".message-delete-menu-popover");
     const scroller = document.querySelector('[data-scroll-owner="transcript"]');
@@ -796,9 +971,25 @@ async function runMenuGeometryPhase(driver) {
   await waitFor(async () => !(await menuPresent()), 10_000, "geometry: outside press closes the menu");
   evidence.outsidePressClose = true;
 
-  // --- Bottom opening + scroll: the anchored surface follows its trigger
-  // while the trigger stays in view, and is gone once it scrolls away. ---
-  await openAndMeasure("del-d-u40", "geometry bottom", 2);
+  // --- Tail opening: latest row settled at the transcript end, trigger
+  // just above the composer dock. The user-chosen default still opens
+  // BELOW the trigger (the menu may overlap the composer's top; only the
+  // window viewport bounds it), and a real CDP press on a menu item there
+  // proves the overlapped menu stays clickable. The after item is used
+  // because its confirmation cancel keeps this disposable fixture intact
+  // for the scroll probe below. Then: scroll probe — the anchored
+  // surface follows its trigger while in view, or closes when it leaves. ---
+  const tailGeometry = await openAndMeasure("del-d-u40", "geometry tail below-side", 2, { expectedSide: "bottom", place: "tail" });
+  evidence.tail = { side: tailGeometry.side, gapPx: tailGeometry.gapPx, composerOverlapPx: tailGeometry.composerOverlapPx, placement: evidence.tailPlacement };
+  evidence.tail.itemClicked = await clickRenderedMenuItem(driver, "after", "geometry tail below-side item click", { expectedCount: 2, expectedSide: "bottom" });
+  const tailDialog = await waitForConfirmation(driver, 15_000);
+  assert.ok(tailDialog, "geometry tail: the after item opens its confirmation from the below-side menu");
+  evidence.tail.cancelClicked = await clickConfirmation(driver, "cancel", "geometry tail below-side");
+  await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "geometry tail: confirmation cancelled");
+  assert.equal(await rowRendered(driver, "del-d-u40"), true, "geometry tail: cancelling deletes nothing");
+  assert.equal(await menuPresent(), false, "geometry tail: menu closed after the item activation");
+  // Reopen at the tail for the scroll probe (same placement, no delete).
+  await openAndMeasure("del-d-u40", "geometry bottom", 2, { expectedSide: "bottom", place: "tail" });
   const beforeScroll = await readMenuGeometry(driver);
   await driver.evaluate(`(() => {
     const scroller = document.querySelector('[data-scroll-owner="transcript"]');
@@ -807,7 +998,7 @@ async function runMenuGeometryPhase(driver) {
   await new Promise((resolve) => setTimeout(resolve, 500));
   const afterScroll = await readMenuGeometry(driver).catch(() => ({ present: false }));
   if (afterScroll.present) {
-    assertMenuGeometry(afterScroll, "geometry after scroll");
+    assertMenuGeometry(afterScroll, "geometry after scroll", { expectedSide: "bottom" });
     const dy = Math.abs(afterScroll.rect.y - beforeScroll.rect.y);
     assert.ok(dy > 40, `geometry: menu must follow a scrolled trigger (moved ${dy}px) or close`);
     evidence.scroll = { behavior: "followed-trigger", dy };
@@ -817,18 +1008,82 @@ async function runMenuGeometryPhase(driver) {
   if (await menuPresent()) await driver.realKey("Escape");
   await waitFor(async () => !(await menuPresent()), 10_000, "geometry: menu closed after scroll probe");
 
-  // --- Multi-version shape (3 items) on the same long page. ---
-  await openAndMeasure("del-d-u10", "geometry multi-version", 3);
+  // --- Multi-version shape (3 items) on the same long page, below-side. ---
+  await openAndMeasure("del-d-u10", "geometry multi-version", 3, { expectedSide: "bottom" });
   await driver.realKey("Escape");
   await waitFor(async () => !(await menuPresent()), 10_000, "geometry: Escape closes the multi-version menu");
 
-  // --- Narrow viewport: menu still fully presentable and clickable. ---
+  // --- Narrow viewports: (a) 720x720 still opens below its trigger;
+  // (b) a short 1200x320 window reached by shrinking with the menu open,
+  // the menu at the placed-low trigger, flips the shared primitive
+  // ABOVE the trigger (flush gap, top edge inside the viewport, right
+  // edge aligned) — the flip is a primitive contract, the caller's
+  // default stays below. Both prove a real menu item stays clickable;
+  // the after item's confirmation cancel keeps the fixture intact. ---
+  await driver.setViewport(720, 720);
+  try {
+    const narrow720 = await openAndMeasure("del-d-u20", "geometry narrow 720", 2, { expectedSide: "bottom" });
+    assert.ok(narrow720.rect.right <= 720 && narrow720.rect.bottom <= 720, "geometry narrow 720: menu escapes the narrow viewport");
+    evidence.narrow720 = { side: narrow720.side, gapPx: narrow720.gapPx, rightEdgeDeltaPx: narrow720.rightEdgeDeltaPx };
+    evidence.narrow720.itemClicked = await clickRenderedMenuItem(driver, "after", "geometry narrow 720 item click", { expectedCount: 2, expectedSide: "bottom" });
+    const narrow720Dialog = await waitForConfirmation(driver, 15_000);
+    assert.ok(narrow720Dialog, "geometry narrow 720: the after item opens its confirmation");
+    await clickConfirmation(driver, "cancel", "geometry narrow 720");
+    await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "geometry narrow 720: confirmation cancelled");
+  } finally {
+    await driver.setViewport(null, null);
+  }
+
+  // Narrow-click at 560 wide (below-side, confirmation cancel by a real
+  // press), then the flip probe. Placing a trigger low enough to force
+  // the flip directly in a short window is not clickable at all there —
+  // the composer dock covers the whole lower viewport (measured at
+  // heights 180/320: the hit lands on the composer toolbar). So the flip
+  // Test-tooling limit, stated plainly: CDP device-metric overrides
+  // change the viewport box without firing a window `resize` event, and
+  // this harness does not resize the real OS window, so a real
+  // drag-resize is NOT exercised here. The flip is therefore verified by
+  // opening below in a tall window, shrinking the CDP viewport to
+  // 1200x320, and dispatching a synthetic resize from the test side to
+  // drive the primitive's existing window-resize listener — the
+  // placement/flip math under the new size plus that listener is what
+  // the assertions below prove. (Flipped items stay real-clickable.)
   await driver.setViewport(560, 720);
   try {
-    const narrow = await openAndMeasure("del-d-u20", "geometry narrow", 2);
-    assert.ok(narrow.rect.right <= 560 && narrow.rect.bottom <= 720, "geometry narrow: menu escapes the narrow viewport");
-    await driver.realKey("Escape");
-    await waitFor(async () => !(await menuPresent()), 10_000, "geometry narrow: Escape closes");
+    const narrow560 = await openAndMeasure("del-d-u20", "geometry narrow 560", 2, { expectedSide: "bottom" });
+    assert.ok(narrow560.rect.right <= 560 && narrow560.rect.bottom <= 720, "geometry narrow 560: menu escapes the narrow viewport");
+    evidence.narrow560 = { side: narrow560.side, gapPx: narrow560.gapPx, rightEdgeDeltaPx: narrow560.rightEdgeDeltaPx };
+    evidence.narrow560.itemClicked = await clickRenderedMenuItem(driver, "after", "geometry narrow 560 item click", { expectedCount: 2, expectedSide: "bottom" });
+    const narrow560Dialog = await waitForConfirmation(driver, 15_000);
+    assert.ok(narrow560Dialog, "geometry narrow 560: the after item opens its confirmation");
+    await clickConfirmation(driver, "cancel", "geometry narrow 560");
+    await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "geometry narrow 560: confirmation cancelled");
+  } finally {
+    await driver.setViewport(null, null);
+  }
+
+  const flipOpened = await openAndMeasure("del-d-u20", "geometry flip opened below", 2, { expectedSide: "bottom", place: "toparea" });
+  evidence.flipOpenedBelow = { side: flipOpened.side, gapPx: flipOpened.gapPx, triggerTop: flipOpened.anchorRect?.top };
+  await driver.setViewport(1200, 320);
+  // Bridge the tooling limit above: the CDP override resized the
+  // viewport box silently, so dispatch the resize the OS would have
+  // delivered, letting the primitive's own window listener re-measure.
+  // Test-side only; no production code simulates anything.
+  evidence.flipResizeDispatched = await driver.evaluate(`(() => {
+    window.dispatchEvent(new Event("resize"));
+    return { innerWidth: window.innerWidth, innerHeight: window.innerHeight };
+  })()`);
+  try {
+    const flipped = await waitForMenuGeometry(driver, "geometry short flip", { expectedCount: 2, expectedSide: "top" });
+    const flipShot = await saveScreenshot(driver, "geometry-short-flip.png");
+    assert.ok(flipped.rect.top >= 0 && flipped.rect.right <= 1200 && flipped.rect.bottom <= 320, "geometry short flip: menu escapes the short viewport");
+    evidence.flip = { side: flipped.side, gapPx: flipped.gapPx, rightEdgeDeltaPx: flipped.rightEdgeDeltaPx, placement: evidence.topPlacement, screenshot: flipShot };
+    evidence.flip.itemClicked = await clickRenderedMenuItem(driver, "after", "geometry short flip item click", { expectedCount: 2, expectedSide: "top" });
+    const flipDialog = await waitForConfirmation(driver, 15_000);
+    assert.ok(flipDialog, "geometry short flip: the after item opens its confirmation from the flipped menu");
+    await clickConfirmation(driver, "cancel", "geometry short flip");
+    await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "geometry short flip: confirmation cancelled");
+    assert.equal(await rowRendered(driver, "del-d-u20"), true, "geometry short flip: cancelling deletes nothing");
   } finally {
     await driver.setViewport(null, null);
   }

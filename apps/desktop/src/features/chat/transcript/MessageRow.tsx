@@ -219,7 +219,6 @@ export function MessageDeleteMenu({
         label={deleteLabel}
         role="menu"
         align="end"
-        side="top"
         initialFocus="selected"
         onMenuKeyDown={onMenuKeyDown}
         trigger={(ref) => (

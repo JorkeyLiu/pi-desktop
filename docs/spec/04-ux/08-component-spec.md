@@ -2269,7 +2269,13 @@ Single message render — either user (plaintext) or assistant (markdown streami
   the response settles. Assistant rows expose no Edit and no single-row
   Delete; their bottom toolbar instead carries Delete after this turn (below).
   The user-turn Delete chip opens a small trash menu rather than deleting
-  immediately, with three localized items (ADR 0349):
+  immediately, with three localized items (ADR 0349). The menu opens
+  below its trigger and right-aligned to it (`align="end"` on the shared
+  `AnchoredMenu` default side; the caller passes no side): when
+  below-space cannot fit the menu inside the window viewport, the shared
+  primitive flips it above the trigger instead. The window viewport is
+  the only bound — a below-side menu may overlap the top of the composer
+  dock rather than avoiding it, and stays clickable there.
   - Delete current version only — shown only when the turn has multiple
     versions (`revisionCount > 1`). Asks for confirmation, then removes
     only the current version's branch, including that branch's suffix, via
