@@ -375,3 +375,266 @@ fn legacy_delete_fixes_turn_boundary_for_child_and_steering_users() {
     assert_eq!(result.last_seq, 2);
     assert_eq!(ids(&db, &session.id), vec!["u2", "a2"]);
 }
+
+fn seed_two_version_family(
+    db: &Database,
+    session_id: &str,
+    root: &str,
+    first_reply: &str,
+    second_reply: &str,
+    ts: &str,
+) {
+    let branch1 = branch(root, first_reply, "first", ts);
+    let branch2 = branch(root, second_reply, "second", ts);
+    save_message_revision(db, session_id, root, &branch1, false).unwrap();
+    save_message_revision(db, session_id, root, &branch2, true).unwrap();
+    let mut live_root = branch2[0].clone();
+    live_root.revision_count = Some(2);
+    live_root.active_revision = Some(2);
+    append_message(db, session_id, &live_root, None).unwrap();
+    append_message(db, session_id, &branch2[1], None).unwrap();
+}
+
+#[test]
+fn turn_scope_retires_the_deleted_turns_variants_and_keeps_the_retained_family() {
+    let dir = std::env::temp_dir().join(format!("pi-desktop-delete-scope-turn-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("test.sqlite");
+    let db = Database::open(&db_path).unwrap();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    seed_two_version_family(&db, &session.id, "u0", "r0a", "r0b", "2026-01-01T00:00:00Z");
+    seed_two_version_family(
+        &db,
+        &session.id,
+        "u1",
+        "a1first",
+        "a1second",
+        "2026-01-01T00:00:02Z",
+    );
+    append_message(
+        &db,
+        &session.id,
+        &msg("u2", "user", "2026-01-01T00:00:04Z"),
+        None,
+    )
+    .unwrap();
+    append_message(
+        &db,
+        &session.id,
+        &msg("a9", "assistant", "2026-01-01T00:00:05Z"),
+        None,
+    )
+    .unwrap();
+    let result = delete_messages_scoped(&db, &session.id, "u1", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u1", "a1second"]);
+    assert_eq!(ids(&db, &session.id), vec!["u0", "r0b", "u2", "a9"]);
+    assert!(list_message_revisions(&db, &session.id, "u1")
+        .unwrap()
+        .is_empty());
+    assert!(activate_message_revision(&db, &session.id, "u1", 1, &[]).is_err());
+    assert!(activate_message_revision(&db, &session.id, "u1", 2, &[]).is_err());
+    let restored = activate_message_revision(&db, &session.id, "u0", 1, &[]).unwrap();
+    assert_eq!(restored[1].content, "first");
+    assert_eq!(ids(&db, &session.id), vec!["u0", "r0a"]);
+    let restored = activate_message_revision(&db, &session.id, "u0", 2, &[]).unwrap();
+    assert_eq!(restored[1].content, "second");
+    assert_eq!(ids(&db, &session.id), vec!["u0", "r0b", "u2", "a9"]);
+    drop(db);
+    let reopened = Database::open(&db_path).unwrap();
+    assert!(list_message_revisions(&reopened, &session.id, "u1")
+        .unwrap()
+        .is_empty());
+    assert!(activate_message_revision(&reopened, &session.id, "u1", 1, &[]).is_err());
+    assert_eq!(ids(&reopened, &session.id), vec!["u0", "r0b", "u2", "a9"]);
+    let detail = get_session(&reopened, &session.id).unwrap().unwrap();
+    assert_eq!(detail.messages[1].content, "second");
+}
+
+#[test]
+fn after_scope_retires_every_later_turns_variants_and_keeps_the_anchor_family() {
+    let dir =
+        std::env::temp_dir().join(format!("pi-desktop-delete-scope-after-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("test.sqlite");
+    let db = Database::open(&db_path).unwrap();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    seed_two_version_family(&db, &session.id, "u0", "r0a", "r0b", "2026-01-01T00:00:00Z");
+    seed_two_version_family(
+        &db,
+        &session.id,
+        "u1",
+        "a1first",
+        "a1second",
+        "2026-01-01T00:00:02Z",
+    );
+    append_message(
+        &db,
+        &session.id,
+        &msg("u2", "user", "2026-01-01T00:00:04Z"),
+        None,
+    )
+    .unwrap();
+    append_message(
+        &db,
+        &session.id,
+        &msg("a9", "assistant", "2026-01-01T00:00:05Z"),
+        None,
+    )
+    .unwrap();
+    let result = delete_messages_scoped(&db, &session.id, "u0", Some("after"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u1", "a1second", "u2", "a9"]);
+    assert_eq!(ids(&db, &session.id), vec!["u0", "r0b"]);
+    assert!(list_message_revisions(&db, &session.id, "u1")
+        .unwrap()
+        .is_empty());
+    assert!(activate_message_revision(&db, &session.id, "u1", 1, &[]).is_err());
+    assert!(activate_message_revision(&db, &session.id, "u1", 2, &[]).is_err());
+    let restored = activate_message_revision(&db, &session.id, "u0", 1, &[]).unwrap();
+    assert_eq!(restored[1].content, "first");
+    assert!(activate_message_revision(&db, &session.id, "u0", 2, &[]).is_ok());
+    assert_eq!(ids(&db, &session.id), vec!["u0", "r0b"]);
+    drop(db);
+    let reopened = Database::open(&db_path).unwrap();
+    assert!(list_message_revisions(&reopened, &session.id, "u1")
+        .unwrap()
+        .is_empty());
+    assert!(activate_message_revision(&reopened, &session.id, "u1", 1, &[]).is_err());
+    assert_eq!(ids(&reopened, &session.id), vec!["u0", "r0b"]);
+}
+
+#[test]
+fn turn_scope_refuses_when_a_stored_variant_carries_a_protected_row() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let mut protected_branch = branch("u1", "a1", "first", "2026-01-01T00:00:00Z");
+    protected_branch[1].session_message = Some(json!({ "senderId": "agent-1" }));
+    save_message_revision(&db, &session.id, "u1", &protected_branch, false).unwrap();
+    let branch2 = branch("u1", "a1second", "second", "2026-01-01T00:00:00Z");
+    save_message_revision(&db, &session.id, "u1", &branch2, true).unwrap();
+    let mut live_root = branch2[0].clone();
+    live_root.revision_count = Some(2);
+    live_root.active_revision = Some(2);
+    append_message(&db, &session.id, &live_root, None).unwrap();
+    append_message(&db, &session.id, &branch2[1], None).unwrap();
+    let error = delete_messages_scoped(&db, &session.id, "u1", Some("turn"), None).unwrap_err();
+    assert!(error.to_string().contains("PERMISSION_DENIED"), "{error}");
+    assert_eq!(ids(&db, &session.id), vec!["u1", "a1second"]);
+    assert_eq!(
+        list_message_revisions(&db, &session.id, "u1")
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn legacy_turn_delete_keeps_stored_variants() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    seed_two_version_family(
+        &db,
+        &session.id,
+        "u1",
+        "a1first",
+        "a1second",
+        "2026-01-01T00:00:00Z",
+    );
+    append_message(
+        &db,
+        &session.id,
+        &msg("u2", "user", "2026-01-01T00:00:02Z"),
+        None,
+    )
+    .unwrap();
+    append_message(
+        &db,
+        &session.id,
+        &msg("a9", "assistant", "2026-01-01T00:00:03Z"),
+        None,
+    )
+    .unwrap();
+    let result = delete_messages(&db, &session.id, "u1").unwrap();
+    assert_eq!(result.deleted_ids, vec!["u1", "a1second"]);
+    assert_eq!(ids(&db, &session.id), vec!["u2", "a9"]);
+    assert_eq!(
+        list_message_revisions(&db, &session.id, "u1")
+            .unwrap()
+            .len(),
+        2
+    );
+    let restored = activate_message_revision(&db, &session.id, "u1", 1, &[]).unwrap();
+    assert_eq!(restored[1].content, "first");
+}
+
+#[test]
+fn legacy_non_user_delete_keeps_the_family_that_contains_it() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    seed_two_version_family(
+        &db,
+        &session.id,
+        "u1",
+        "a1first",
+        "a1second",
+        "2026-01-01T00:00:00Z",
+    );
+    let result = delete_messages(&db, &session.id, "a1second").unwrap();
+    assert_eq!(result.deleted_ids, vec!["a1second"]);
+    assert_eq!(ids(&db, &session.id), vec!["u1"]);
+    assert_eq!(
+        list_message_revisions(&db, &session.id, "u1")
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn turn_scope_retirement_rolls_back_with_the_rewrite_transaction() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    seed_two_version_family(&db, &session.id, "u0", "r0a", "r0b", "2026-01-01T00:00:00Z");
+    seed_two_version_family(
+        &db,
+        &session.id,
+        "u1",
+        "a1first",
+        "a1second",
+        "2026-01-01T00:00:02Z",
+    );
+    // Fault injection on the rewrite transaction's last statement: the
+    // retirement DELETE runs earlier in the same transaction, so aborting
+    // the final UPDATE must roll the retirement back with everything else.
+    db.conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_rewrite_commit BEFORE UPDATE ON sessions
+             BEGIN SELECT RAISE(ABORT, 'injected rewrite failure'); END;",
+        )
+        .unwrap();
+    let error = delete_messages_scoped(&db, &session.id, "u1", Some("turn"), None).unwrap_err();
+    assert!(
+        error.to_string().contains("injected rewrite failure"),
+        "{error}"
+    );
+    db.conn()
+        .execute_batch("DROP TRIGGER fail_rewrite_commit;")
+        .unwrap();
+    // Rolled back together: the deleted turn's family is still indexed and
+    // the retained family is untouched.
+    assert_eq!(
+        list_message_revisions(&db, &session.id, "u1")
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        list_message_revisions(&db, &session.id, "u0")
+            .unwrap()
+            .len(),
+        2
+    );
+    // The rewrite already replaced the transcript file before its index
+    // transaction (the pre-existing write order this change does not alter),
+    // so the user-visible proof is the index state: retirement rolled back
+    // with the reseat instead of committing on its own after the rewrite.
+}

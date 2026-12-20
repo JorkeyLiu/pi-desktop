@@ -604,9 +604,15 @@ to later refresh and inference; the vendor picker does not collect them.
   discard that would drop a row owned by a running turn is refused with
   `CONFLICT`, also changing nothing. The rewrite itself uses the same
   atomic path as `session.replaceMessages` (temp-file rename + one index
-  transaction, D119), storing any regenerate family a cut drops outside
-  the `"turn"` / `"revision"` drops above, and preserving only a
-  checkpoint whose boundary remains. An unknown session or message id is
+  transaction, D119), and preserving only a
+  checkpoint whose boundary remains. A regenerate family dropped by a
+  `"turn"` or `"after"` cut is retired in the same index transaction that
+  reseats the kept messages: its `message_revisions` rows are deleted
+  with the reseat, so no dropped variant can be paged back afterward.
+  (The transcript file rewrite and the index transaction are separate
+  steps, as before; only the retirement itself shares the reseat
+  transaction.) The legacy ids-only delete keeps its archive protocol
+  unchanged: families it drops stay stored. An unknown session or message id is
   `NOT_FOUND`, a blank id is `INVALID_PARAMS`-class. A host that does
   not implement this method answers the unknown method with `-32601`
   before any mutation, so an explicit scope from a newer desktop never

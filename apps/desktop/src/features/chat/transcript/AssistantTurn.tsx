@@ -150,8 +150,10 @@ export function transcriptEntryEqual(
  * the entry mounted immediately before it (compaction dividers aside): a
  * turn that opens the loaded window has no visible owner, a turn following
  * a system fragment or another turn is not anchored to an earlier prompt,
- * and a child or protected collaboration user row never counts. Anything
- * short of that direct ownership returns `undefined` rather than guessing.
+ * and a child, nested-parent, steering, or protected collaboration user
+ * row never counts — the same independent-top-level definition the host
+ * enforces for a scoped-delete anchor. Anything short of that direct
+ * ownership returns `undefined` rather than guessing.
  */
 export function deleteAfterAnchorBefore(
   entries: readonly TranscriptEntry[],
@@ -162,7 +164,13 @@ export function deleteAfterAnchorBefore(
     if (entry.kind === "compaction") continue;
     if (entry.kind !== "message") return undefined;
     const { message } = entry;
-    if (message.role !== "user" || message.parentToolCallId || message.sessionMessage) {
+    if (
+      message.role !== "user" ||
+      message.parentToolCallId ||
+      message.nestedParentToolCallId ||
+      message.steering === true ||
+      message.sessionMessage
+    ) {
       return undefined;
     }
     return message;

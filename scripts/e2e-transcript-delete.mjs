@@ -41,10 +41,26 @@
 //          and the adjacent previous version becomes the active version.
 //      Confirmation-required scopes must show the dialog; a missing dialog
 //      fails the run. Set `PI_TRANSCRIPT_DELETE_REQUIRE_CONFIRMATION=1` to
-//      also fail the no-confirmation "turn" scope, and
-//      `PI_TRANSCRIPT_DELETE_REQUIRE_MENU=1` to fail a build whose trash
-//      chip still deletes immediately without opening the menu.
-//   4. Revision phase (best-effort, recorded either way): session B's
+//      also fail the no-confirmation "turn" scope. The menu is always
+//      required: every key interaction below is a real CDP mouse/key press
+//      (the same Chromium input path `webContents.sendInputEvent` feeds),
+//      never a programmatic `.click()`, and a missing or clipped menu fails
+//      outright — there is no immediate-chip fallback. Every menu opening
+//      must pass `readMenuGeometry`: body-level fixed surface, measured
+//      open, every item inside the viewport and hit-testable at its center
+//      (`elementFromPoint`), which is what catches the 184x12 clipped-strip
+//      regression a rect>0 check passed.
+//   4. Menu geometry/lifecycle phase (session D, 40 long turns): the same
+//      menu is opened from the top, middle, and bottom of a long
+//      transcript, at a narrow viewport, from both the user-row trash
+//      (2 items single-version, 3 items multi-version) and the assistant
+//      bottom-toolbar trash (confirmation directly, no menu). Arrow/Home/
+//      End navigation and focus, Escape close with focus restore, outside
+//      press close, and scroll handling (the anchored surface follows its
+//      trigger or closes when it leaves the viewport) are driven with real
+//      keys/presses; screenshots and geometry land in the evidence dir
+//      (`PI_TRANSCRIPT_DELETE_EVIDENCE_DIR`).
+//   5. Revision phase (best-effort, recorded either way): session B's
 //      target turn is seeded as a real two-version revision family — live
 //      root stamped 2 of 2, archived branches 1 and 2 through the host
 //      `session.saveRevision` RPC, pager `2 / 2`. If that seeding verifies
@@ -83,6 +99,8 @@
 // keeps the temp root. One `RESULT {...}` JSON line carries the tested
 // source, base, build/host identity, and per-phase evidence.
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { repositoryRoot } from "./e2e/boot.mjs";
 import { Host } from "./e2e/host.mjs";
@@ -104,7 +122,6 @@ const SCENARIO = "E2E-CHAT-delete-turn-rendered-user-path";
 const ROOT = repositoryRoot();
 const KEEP = process.env.PI_TRANSCRIPT_DELETE_KEEP === "1";
 const REQUIRE_CONFIRMATION = process.env.PI_TRANSCRIPT_DELETE_REQUIRE_CONFIRMATION === "1";
-const REQUIRE_MENU = process.env.PI_TRANSCRIPT_DELETE_REQUIRE_MENU === "1";
 const REQUIRE_REVISION = process.env.PI_TRANSCRIPT_DELETE_REQUIRE_REVISION === "1";
 const PATHS = createTaskflowWorkspace("pi-transcript-delete", KEEP);
 
@@ -214,6 +231,23 @@ const sessionCRows = [
   row("del-c-a3", "assistant", M.afterLaterAssistant, { createdAt: new Date(1_760_000_006_000).toISOString() }),
   row("del-c-a-orphan", "assistant", M.afterOrphan, { createdAt: new Date(1_760_000_007_000).toISOString() }),
 ];
+
+// Session D: 40 long turns for the menu geometry/lifecycle phase. Turn 10
+// carries a two-version stamp (menu shape only; no revision family is built
+// and nothing is deleted from this session).
+const LONG_TEXT = " Long-form filler sentence to make this turn tall enough to scroll. ".repeat(6);
+const sessionDRows = Array.from({ length: 40 }, (_, index) => {
+  const n = String(index + 1).padStart(2, "0");
+  const at = (offset) => new Date(1_760_000_001_000 + offset).toISOString();
+  const userExtra = n === "10"
+    ? { revisionRootId: "del-d-u10", revisionCount: 2, activeRevision: 2 }
+    : {};
+  return [
+    row(`del-d-u${n}`, "user", `DEL-D-USER-${n}:${LONG_TEXT}`, { createdAt: at(index * 2), ...userExtra }),
+    row(`del-d-a${n}`, "assistant", `DEL-D-ASSISTANT-${n}:${LONG_TEXT}`, { createdAt: at(index * 2 + 1) }),
+  ];
+}).flat();
+
 const DELETED_C_IDS = ["del-c-u3", "del-c-a3", "del-c-a-orphan"];
 const DELETED_C_MARKERS = [M.afterLaterUser, M.afterLaterAssistant, M.afterOrphan];
 
@@ -271,59 +305,180 @@ async function waitForMarker(driver, marker, present, label) {
 }
 
 /**
- * Click the rendered Delete action inside one message row. Matched by
- * aria-label/title/text first, then by the row's danger action button, so a
- * label restyle does not silently no-op. Returns what was clicked.
+ * Geometry of the open delete menu, measured in the rendered page with the
+ * production stylesheet loaded. A menu item only counts as presentable when
+ * its center is inside the viewport, the item and its text are not clipped
+ * (hit test at the center lands on the item or a descendant), and the
+ * surface is the body-level fixed layer `AnchoredMenu` renders — never a
+ * rect>0 guess, which is exactly what let the 184x12 clipped strip pass.
  */
-async function clickRenderedDelete(driver, messageId, label) {
-  await waitFor(() => rowRendered(driver, messageId), 30_000, `${label}: target row rendered`);
-  const info = await driver.evaluate(`(() => {
-    const row = document.querySelector(${JSON.stringify(`[data-message-id="${messageId}"]`)});
-    if (!row) return { found: false, reason: "row missing" };
-    row.scrollIntoView?.();
-    const buttons = Array.from(row.querySelectorAll("button"));
-    const labelOf = (b) => [b.getAttribute("aria-label"), b.title, b.textContent].filter(Boolean).join(" ").trim();
-    const enabled = buttons.filter((b) => !b.disabled);
-    const match =
-      enabled.find((b) => ${DELETE_LABEL}.test(labelOf(b))) ||
-      enabled.find((b) => b.classList.contains("danger")) ||
-      enabled.find((b) => /trash|delete/i.test(b.className + " " + b.innerHTML));
-    if (!match) return { found: false, reason: "no delete action", buttons: buttons.map(labelOf) };
-    match.click();
-    return { found: true, label: labelOf(match) };
+async function readMenuGeometry(driver) {
+  return driver.evaluate(`(() => {
+    const menu = document.querySelector(".message-delete-menu-popover.is-open")
+      || document.querySelector('[role="menu"].message-delete-menu-popover');
+    if (!menu) return { present: false };
+    const styleOf = (el) => getComputedStyle(el);
+    const rectOf = (el) => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height, right: r.right, bottom: r.bottom }; };
+    const hitOk = (el) => {
+      const r = el.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const hit = document.elementFromPoint(cx, cy);
+      return Boolean(hit && (hit === el || el.contains(hit)));
+    };
+    const items = Array.from(menu.querySelectorAll('[role="menuitem"]')).map((el) => {
+      const r = el.getBoundingClientRect();
+      const s = styleOf(el);
+      return {
+        label: (el.textContent || "").trim(),
+        rect: rectOf(el),
+        disabled: el.disabled === true,
+        visible: r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden" && Number(s.opacity) > 0,
+        inViewport: r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight,
+        hitAtCenter: hitOk(el),
+        center: { x: r.left + r.width / 2, y: r.top + r.height / 2 },
+      };
+    });
+    const menuStyle = styleOf(menu);
+    const anchor = document.querySelector(".message-delete-menu-anchor");
+    return {
+      present: true,
+      isOpen: menu.classList.contains("is-open"),
+      bodyLevel: menu.parentElement === document.body,
+      position: menuStyle.position,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      rect: rectOf(menu),
+      anchorRect: anchor ? rectOf(anchor.querySelector("button") || anchor) : null,
+      activeLabel: (document.activeElement?.textContent || "").trim().slice(0, 80),
+      items,
+    };
   })()`);
-  assert.equal(info.found, true, `${label}: rendered Delete action on ${messageId} (got ${JSON.stringify(info)})`);
-  return info;
+}
+
+/** Fail unless every rendered menu item is fully presentable (see above). */
+function assertMenuGeometry(geometry, label, { expectedCount = null } = {}) {
+  assert.ok(geometry?.present, `${label}: delete menu did not render (geometry ${JSON.stringify(geometry)})`);
+  assert.equal(geometry.isOpen, true, `${label}: delete menu surface is not measured/open`);
+  assert.equal(geometry.bodyLevel, true, `${label}: delete menu is not a body-level portal layer: ${JSON.stringify(geometry)}`);
+  assert.equal(geometry.position, "fixed", `${label}: delete menu must be viewport-fixed, got position=${geometry.position}`);
+  assert.ok(geometry.rect.width >= 150, `${label}: delete menu width collapsed (${geometry.rect.width}px)`);
+  assert.ok(geometry.rect.height >= 60, `${label}: delete menu height collapsed to a strip (${geometry.rect.height}px)`);
+  if (expectedCount !== null) {
+    assert.equal(geometry.items.length, expectedCount, `${label}: expected ${expectedCount} menu items, got ${geometry.items.length}: ${JSON.stringify(geometry.items.map((i) => i.label))}`);
+  }
+  for (const item of geometry.items) {
+    assert.equal(item.visible, true, `${label}: menu item ${JSON.stringify(item.label)} is not visible`);
+    assert.equal(item.inViewport, true, `${label}: menu item ${JSON.stringify(item.label)} escapes the viewport: ${JSON.stringify(item.rect)} in ${JSON.stringify(geometry.viewport)}`);
+    assert.equal(item.hitAtCenter, true, `${label}: menu item ${JSON.stringify(item.label)} is clipped/covered at its center (elementFromPoint miss): ${JSON.stringify(item.rect)}`);
+    assert.ok(item.rect.height >= 24, `${label}: menu item ${JSON.stringify(item.label)} height collapsed (${item.rect.height}px)`);
+  }
+  return geometry;
+}
+
+async function saveScreenshot(driver, name) {
+  const dir = process.env.PI_TRANSCRIPT_DELETE_EVIDENCE_DIR || join(PATHS.tempRoot, "evidence");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, name);
+  writeFileSync(path, await driver.captureScreenshot());
+  return path;
 }
 
 /**
- * Click one scoped-deletion menu item by its rendered label. Polls briefly
- * because the menu mounts on the click that opens it. Returns the clicked
- * label, or null when no matching item rendered within the window.
+ * Real-input click on the rendered Delete action inside one message row.
+ * The trigger center is measured, the pointer moves there (which also
+ * reveals the hover-only action bar), and the press is dispatched as a
+ * browser mouse event — never a programmatic `.click()`, which would fire
+ * even on a clipped, invisible, or covered button. Returns what was hit.
  */
-async function clickRenderedMenuItem(driver, scope, label) {
+async function clickRenderedDelete(driver, messageId, label) {
+  await waitFor(() => rowRendered(driver, messageId), 30_000, `${label}: target row rendered`);
+  const probe = () => driver.evaluate(`(() => {
+    const labelOf = (b) => [b.getAttribute("aria-label"), b.title, b.textContent].filter(Boolean).join(" ").trim();
+    const centerOf = (el) => { const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }; };
+    const row = document.querySelector(${JSON.stringify(`[data-message-id="${messageId}"]`)});
+    // Row-anchored only: a missing or covered trigger on THIS row is a
+    // failure. Never fall back to another row's button in the document.
+    let candidate = null;
+    if (row) {
+      const buttons = Array.from(row.querySelectorAll("button")).filter((b) => !b.disabled);
+      const match =
+        buttons.find((b) => /delete message|删除消息/i.test(labelOf(b))) ||
+        buttons.find((b) => ${DELETE_LABEL}.test(labelOf(b))) ||
+        buttons.find((b) => b.classList.contains("danger") && /trash|delete/i.test(b.className + " " + b.innerHTML));
+      if (match) {
+        const c = centerOf(match);
+        if (c.width > 0 && c.height > 0) {
+          const inViewport = c.x >= 0 && c.y >= 0 && c.x <= window.innerWidth && c.y <= window.innerHeight;
+          const hit = inViewport ? document.elementFromPoint(c.x, c.y) : null;
+          const diag = { label: labelOf(match), center: c, inViewport, hit: hit ? (hit.getAttribute("aria-label") || hit.className || hit.tagName) : null };
+          if (hit && (hit === match || match.contains(hit))) return { found: true, ...diag };
+          candidate = diag;
+        }
+      }
+    }
+    const rowCenter = row ? centerOf(row) : null;
+    return { found: false, candidate, rowCenter };
+  })()`);
+  const deadline = Date.now() + 20_000;
+  let last = null;
+  let scrolled = false;
+  while (Date.now() < deadline) {
+    last = await probe();
+    if (last.found) {
+      await driver.realClick(last.center.x, last.center.y);
+      return { label: last.label, at: last.center };
+    }
+    // Position, never click, programmatically: bring the row into the
+    // viewport once, then hover it so the hover-only action bar reveals.
+    if (!scrolled && last.rowCenter) {
+      scrolled = true;
+      await driver.evaluate(`document.querySelector(${JSON.stringify(`[data-message-id="${messageId}"]`)})?.scrollIntoView({ block: "center" })`);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      continue;
+    }
+    if (last.rowCenter) {
+      const c = last.rowCenter;
+      if (c.x >= 0 && c.y >= 0 && c.x <= 2000 && c.y <= 2000) await driver.moveMouse(c.x, c.y).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+  await saveScreenshot(driver, `delete-trigger-miss-${messageId}.png`).catch(() => {});
+  assert.fail(`${label}: rendered Delete trigger on ${messageId} never became measurable and hit-testable at its center (last probe ${JSON.stringify(last)})`);
+}
+
+/**
+ * Real-input click on one scoped-deletion menu item. The item must first
+ * pass the full geometry contract (viewport-contained, unclipped,
+ * hit-testable at its center); the press then lands on that center as a
+ * browser mouse event. A missing or clipped menu fails the run — there is
+ * no immediate-chip fallback.
+ */
+async function clickRenderedMenuItem(driver, scope, label, { expectedCount = null } = {}) {
   const pattern = MENU_LABELS[scope];
   const deadline = Date.now() + 12_000;
+  let lastGeometry = null;
+  let lastError = null;
   while (Date.now() < deadline) {
-    const clicked = await driver.evaluate(`(() => {
-      const visible = (el) => {
-        const r = el.getBoundingClientRect();
-        const s = getComputedStyle(el);
-        return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-      };
-      const labelOf = (b) => [b.getAttribute("aria-label"), b.title, b.textContent].filter(Boolean).join(" ").trim();
-      const inMenu = Array.from(document.querySelectorAll(
-        '[role="menuitem"], [role="menu"] button, .message-delete-menu-popover button, .context-menu button',
-      )).filter((b) => visible(b) && !b.disabled);
-      const match = inMenu.find((b) => ${pattern}.test(labelOf(b)));
-      if (!match) return null;
-      match.click();
-      return labelOf(match);
-    })()`);
-    if (clicked) return clicked;
+    const geometry = await readMenuGeometry(driver).catch((error) => { lastError = error; return null; });
+    lastGeometry = geometry;
+    if (geometry?.present) {
+      try {
+        assertMenuGeometry(geometry, label, { expectedCount });
+        const item = geometry.items.find((entry) => pattern.test(entry.label) && !entry.disabled && entry.hitAtCenter);
+        if (item) {
+          await driver.realClick(item.center.x, item.center.y);
+          return item.label;
+        }
+        lastError = new Error(`no enabled item matching ${pattern} in ${JSON.stringify(geometry.items.map((i) => i.label))}`);
+      } catch (error) {
+        lastError = error;
+      }
+    }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  return null;
+  assert.fail(`${label}: delete menu item for scope "${scope}" never became presentable and real-clickable (${lastError?.message ?? "no menu"}; last geometry ${JSON.stringify(lastGeometry)})`);
 }
 
 /** Poll for the confirmation dialog; null when none appears in time. */
@@ -353,10 +508,6 @@ async function readConfirmation(driver) {
       '[role="dialog"], [role="alertdialog"], dialog, [class*="modal" i], [class*="dialog" i], [class*="confirm" i]',
     )).filter(visible);
     for (const scope of containers) {
-      // Buttons are scoped to the dialog container itself: the landed
-      // confirmation alertdialog renders inside the owning message row, so
-      // excluding row descendants would hide its buttons. Outside a dialog
-      // container nothing is ever read, which is the actual binding.
       const buttons = Array.from(scope.querySelectorAll("button")).filter(
         (b) => visible(b) && !b.disabled,
       );
@@ -374,9 +525,9 @@ async function readConfirmation(driver) {
   })()`);
 }
 
-/** Click the dialog's confirm or cancel button, re-querying it fresh. */
+/** Real-input click on the dialog's confirm or cancel button. */
 async function clickConfirmation(driver, kind, label) {
-  const clicked = await driver.evaluate(`(() => {
+  const probe = () => driver.evaluate(`(() => {
     const visible = (el) => {
       const r = el.getBoundingClientRect();
       const s = getComputedStyle(el);
@@ -386,50 +537,55 @@ async function clickConfirmation(driver, kind, label) {
     const containers = Array.from(document.querySelectorAll(
       '[role="dialog"], [role="alertdialog"], dialog, [class*="modal" i], [class*="dialog" i], [class*="confirm" i]',
     )).filter(visible);
+    let candidate = null;
     for (const scope of containers) {
       const buttons = Array.from(scope.querySelectorAll("button")).filter(
         (b) => visible(b) && !b.disabled,
       );
       const pick =
         ${kind === "confirm" ? `buttons.find((b) => ${CONFIRM_LABEL}.test(labelOf(b)))` : `buttons.find((b) => ${CANCEL_LABEL}.test(labelOf(b))) || buttons.find((b) => !${CONFIRM_LABEL}.test(labelOf(b)))`};
-      if (pick) { pick.click(); return labelOf(pick); }
+      if (!pick) continue;
+      const r = pick.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const hit = document.elementFromPoint(cx, cy);
+      const diag = { label: labelOf(pick), center: { x: cx, y: cy }, rect: { x: r.x, y: r.y, width: r.width, height: r.height }, hit: hit ? (hit.getAttribute("aria-label") || hit.className || hit.tagName) : null };
+      if (hit && (hit === pick || pick.contains(hit))) return { found: true, ...diag };
+      candidate = candidate ?? diag;
     }
-    return null;
+    return { found: false, candidate };
   })()`);
-  assert.ok(clicked, `${label}: confirmation ${kind} button clickable`);
-  return clicked;
+  const deadline = Date.now() + 15_000;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await probe();
+    if (last.found) {
+      await driver.realClick(last.center.x, last.center.y);
+      return last.label;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  await saveScreenshot(driver, `confirmation-${kind}-miss.png`).catch(() => {});
+  assert.fail(`${label}: confirmation ${kind} button never became hit-testable at its center (last probe ${JSON.stringify(last)})`);
 }
 
 /**
- * The full rendered deletion for one scope: click the row's trash, pick the
- * scope's menu item, then handle the scope's confirmation contract —
- * "revision" and "after" must show the dialog (cancelling it keeps the
- * transcript untouched when `cancelProbe` is set); "turn" deletes without
- * one in the landed UI. A build whose trash chip still deletes immediately
- * (no menu) is recorded as legacy evidence for the turn scope only, and
- * fails under `PI_TRANSCRIPT_DELETE_REQUIRE_MENU=1`. `expectRowGone` is
- * false for the revision scope, where the root row stays and shows the
- * adjacent version instead.
+ * The full rendered deletion for one scope: real-click the row's trash,
+ * real-click the scope's menu item (geometry-verified first), then handle
+ * the scope's confirmation contract with real clicks — "revision" and
+ * "after" must show the dialog (cancelling it keeps the transcript
+ * untouched when `cancelProbe` is set); "turn" deletes without one in the
+ * landed UI. A missing/clipped menu or dialog fails the run; there is no
+ * legacy immediate-chip fallback. `expectRowGone` is false for the
+ * revision scope, where the root row stays and shows the adjacent version.
  */
-async function performRenderedDelete(driver, messageId, { label, menuItem = null, confirmation = "optional", cancelProbe = false, expectRowGone = true }) {
+async function performRenderedDelete(driver, messageId, { label, menuItem, confirmation = "optional", cancelProbe = false, expectRowGone = true, expectedMenuCount = null }) {
+  assert.ok(menuItem, `${label}: performRenderedDelete requires a menu scope`);
   const evidence = { messageId, menuItem, confirmationExpected: confirmation, cancelProbe };
   evidence.deleteButton = (await clickRenderedDelete(driver, messageId, label)).label;
 
-  if (menuItem) {
-    evidence.menuItemClicked = await clickRenderedMenuItem(driver, menuItem, label);
-    if (!evidence.menuItemClicked) {
-      evidence.menuAbsent = true;
-      assert.ok(!REQUIRE_MENU, `${label}: delete menu item for scope "${menuItem}" did not render (PI_TRANSCRIPT_DELETE_REQUIRE_MENU=1)`);
-      // Legacy immediate-delete chip: the row is already gone. Only the
-      // turn scope can be honoured that way; anything else is a failure.
-      if (menuItem === "turn" && !(await rowRendered(driver, messageId))) {
-        evidence.confirmation = "legacy-immediate-chip";
-        await waitFor(async () => !(await rowRendered(driver, messageId)), 30_000, `${label}: deleted row leaves the rendered transcript`);
-        return evidence;
-      }
-      assert.fail(`${label}: delete menu item for scope "${menuItem}" did not render and the row was not deleted`);
-    }
-  }
+  evidence.menuGeometry = await waitForMenuGeometry(driver, label, { expectedCount: expectedMenuCount });
+  evidence.menuItemClicked = await clickRenderedMenuItem(driver, menuItem, label, { expectedCount: expectedMenuCount });
 
   const dialog = await waitForConfirmation(driver, confirmation === "required" ? 15_000 : 4_000);
   if (!dialog) {
@@ -445,10 +601,7 @@ async function performRenderedDelete(driver, messageId, { label, menuItem = null
       evidence.cancelPreservedTurn = true;
       // Reopen through the same rendered path: chip, menu item, dialog.
       await clickRenderedDelete(driver, messageId, `${label} (confirmed attempt)`);
-      if (menuItem) {
-        evidence.menuItemClickedOnConfirmAttempt = await clickRenderedMenuItem(driver, menuItem, `${label} (confirmed attempt)`);
-        assert.ok(evidence.menuItemClickedOnConfirmAttempt, `${label}: delete menu item re-rendered on the confirmed attempt`);
-      }
+      evidence.menuItemClickedOnConfirmAttempt = await clickRenderedMenuItem(driver, menuItem, `${label} (confirmed attempt)`, { expectedCount: expectedMenuCount });
       evidence.dialogOnConfirmAttempt = await waitForConfirmation(driver, 15_000);
       assert.ok(evidence.dialogOnConfirmAttempt, `${label}: confirmation dialog reappears on the confirmed attempt`);
     }
@@ -459,6 +612,266 @@ async function performRenderedDelete(driver, messageId, { label, menuItem = null
   if (expectRowGone) {
     await waitFor(async () => !(await rowRendered(driver, messageId)), 30_000, `${label}: deleted row leaves the rendered transcript`);
   }
+  return evidence;
+}
+
+/** Wait until the open menu passes the geometry contract; fail with evidence. */
+async function waitForMenuGeometry(driver, label, { expectedCount = null, timeoutMs = 12_000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    const geometry = await readMenuGeometry(driver).catch((error) => { lastError = error; return null; });
+    last = geometry;
+    if (geometry?.present) {
+      try {
+        return assertMenuGeometry(geometry, label, { expectedCount });
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  assert.fail(`${label}: delete menu never became presentable (${lastError?.message ?? "no menu"}; last geometry ${JSON.stringify(last)})`);
+}
+
+/**
+ * Menu geometry/lifecycle on the long synthetic session D: real-input
+ * opening at top/middle/bottom scroll positions and a narrow viewport,
+ * keyboard navigation and focus, Escape/outside-press close, scroll
+ * handling, the two-entry-point rule (user trash menu vs assistant
+ * bottom-toolbar confirmation), and the 2-item vs 3-item menu shapes.
+ * Screenshots land in the evidence dir named by the returned paths.
+ */
+async function runMenuGeometryPhase(driver) {
+  const evidence = { openings: [], keyboard: {}, assistantEntry: {} };
+  // A long session opens on its latest window; rows above it mount only
+  // through the real scroll-to-top path (grow the window, then fetch older
+  // pages). Drive that path until the target row is in the DOM — the
+  // latest window not mounting the first row is normal product behavior,
+  // not a failure to wait on.
+  const ensureMounted = async (messageId, label) => {
+    const deadline = Date.now() + 90_000;
+    let lastState = null;
+    while (Date.now() < deadline) {
+      if (await rowRendered(driver, messageId)) return;
+      // Real wheel input over the transcript drives the production
+      // scroll-to-top path (window growth, then older-page fetches). A
+      // programmatic scrollTo does not reliably reach that path.
+      const viewport = await driver.evaluate(`(() => {
+        const scroller = document.querySelector('[data-scroll-owner="transcript"]');
+        if (!scroller) return null;
+        const r = scroller.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, scrollTop: scroller.scrollTop, scrollHeight: scroller.scrollHeight, clientHeight: scroller.clientHeight };
+      })()`);
+      lastState = viewport;
+      if (viewport) {
+        for (let tick = 0; tick < 12; tick += 1) {
+          await driver.realWheel(viewport.x, viewport.y, -1200);
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 700));
+    }
+    await saveScreenshot(driver, `ensure-mounted-miss-${messageId}.png`).catch(() => {});
+    assert.fail(`${label}: row ${messageId} never mounted through the scroll-to-top path (last scroller state ${JSON.stringify(lastState)})`);
+  };
+  const scrollRowTo = async (messageId, label) => {
+    await ensureMounted(messageId, label);
+    // One positioning pass can be undone by follow/prepend anchoring while
+    // the window settles; re-apply until the row center is in the viewport.
+    const deadline = Date.now() + 15_000;
+    let lastCenter = null;
+    while (Date.now() < deadline) {
+      const measure = await driver.evaluate(`(() => {
+        const row = document.querySelector(${JSON.stringify(`[data-message-id="${messageId}"]`)});
+        const scroller = document.querySelector('[data-scroll-owner="transcript"]');
+        if (!row) return null;
+        const r = row.getBoundingClientRect();
+        const sr = scroller?.getBoundingClientRect();
+        return {
+          rowY: r.top + r.height / 2,
+          scrollerCx: sr ? sr.left + sr.width / 2 : window.innerWidth / 2,
+          scrollerCy: sr ? sr.top + sr.height / 2 : window.innerHeight / 2,
+          viewportCenterY: window.innerHeight / 2,
+        };
+      })()`);
+      lastCenter = measure;
+      if (measure) {
+        // Real wheel input: a programmatic scrollTop assignment is undone
+        // by the transcript's follow anchoring in this pane state.
+        const delta = Math.max(-4000, Math.min(4000, measure.rowY - measure.viewportCenterY));
+        await driver.realWheel(measure.scrollerCx, measure.scrollerCy, delta);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const settled = await driver.evaluate(`(() => {
+        const row = document.querySelector(${JSON.stringify(`[data-message-id="${messageId}"]`)});
+        if (!row) return null;
+        const r = row.getBoundingClientRect();
+        return { y: r.top + r.height / 2, inViewport: r.top + r.height / 2 >= 0 && r.top + r.height / 2 <= window.innerHeight };
+      })()`);
+      if (settled?.inViewport) return;
+      lastCenter = settled;
+    }
+    assert.fail(`${label}: row ${messageId} never settled in the viewport (last center ${JSON.stringify(lastCenter)})`);
+  };
+  const openAndMeasure = async (messageId, label, expectedCount) => {
+    await scrollRowTo(messageId, label);
+    await clickRenderedDelete(driver, messageId, label);
+    const geometry = await waitForMenuGeometry(driver, label, { expectedCount });
+    const shot = await saveScreenshot(driver, `${label.replace(/[^a-z0-9]+/gi, "-")}.png`);
+    evidence.openings.push({ label, expectedCount, screenshot: shot, geometry });
+    return geometry;
+  };
+  const menuPresent = async () => (await readMenuGeometry(driver).catch(() => ({ present: false }))).present === true;
+
+  // --- Openings: top (single-version, 2 items), middle, bottom. ---
+  await openAndMeasure("del-d-u01", "geometry top single-version", 2);
+
+  // Keyboard: opening focuses the first item (the turn item here);
+  // arrows wrap in both directions; Home/End jump.
+  await waitFor(async () => {
+    const g = await readMenuGeometry(driver);
+    return MENU_LABELS.turn.test(g.activeLabel || "");
+  }, 10_000, "geometry: opening focuses the first item");
+  await driver.realKey("ArrowDown");
+  await waitFor(async () => {
+    const g = await readMenuGeometry(driver);
+    return MENU_LABELS.after.test(g.activeLabel || "");
+  }, 10_000, "geometry: ArrowDown moves focus to the after item");
+  await driver.realKey("ArrowDown");
+  await waitFor(async () => {
+    const g = await readMenuGeometry(driver);
+    return MENU_LABELS.turn.test(g.activeLabel || "");
+  }, 10_000, "geometry: ArrowDown wraps to the first item");
+  await driver.realKey("ArrowUp");
+  await waitFor(async () => {
+    const g = await readMenuGeometry(driver);
+    return MENU_LABELS.after.test(g.activeLabel || "");
+  }, 10_000, "geometry: ArrowUp wraps to the last item");
+  await driver.realKey("Home");
+  await waitFor(async () => {
+    const g = await readMenuGeometry(driver);
+    return MENU_LABELS.turn.test(g.activeLabel || "");
+  }, 10_000, "geometry: Home focuses the first item");
+  await driver.realKey("End");
+  await waitFor(async () => {
+    const g = await readMenuGeometry(driver);
+    return MENU_LABELS.after.test(g.activeLabel || "");
+  }, 10_000, "geometry: End focuses the last item");
+  evidence.keyboard.navigation = "arrow-wrap-home-end-pass";
+
+  // Real Enter activation on the focused after item: the native button
+  // click opens the after confirmation; cancelling it by real mouse press
+  // keeps this disposable long-session fixture untouched for later steps.
+  await driver.realKey("Enter");
+  const enterDialog = await waitForConfirmation(driver, 15_000);
+  assert.ok(enterDialog, "geometry: Enter on the after item opens its confirmation");
+  assert.equal(await menuPresent(), false, "geometry: Enter activation closes the menu before confirming");
+  evidence.keyboard.enterCancelClicked = await clickConfirmation(driver, "cancel", "geometry Enter activation");
+  await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "geometry: Enter confirmation cancelled");
+  assert.equal(await rowRendered(driver, "del-d-u01"), true, "geometry: cancelling the Enter-opened confirmation deletes nothing");
+  evidence.keyboard.enterActivation = "after-confirm-cancel-by-real-click";
+  await openAndMeasure("del-d-u01", "geometry keyboard escape reopen", 2);
+  // Escape closes and returns focus to the trash trigger.
+  await driver.realKey("Escape");
+  await waitFor(async () => !(await menuPresent()), 10_000, "geometry: Escape closes the menu");
+  const focusAfterEscape = await driver.evaluate(`(() => {
+    const el = document.activeElement;
+    return (el?.getAttribute?.("aria-label") || el?.textContent || "").trim().slice(0, 80);
+  })()`);
+  evidence.keyboard.escapeFocus = focusAfterEscape;
+  assert.ok(DELETE_LABEL.test(focusAfterEscape) || /delete/i.test(focusAfterEscape), `geometry: Escape restores focus to the delete trigger, got ${JSON.stringify(focusAfterEscape)}`);
+
+  // --- Middle opening + outside-press close. ---
+  await openAndMeasure("del-d-u20", "geometry middle", 2);
+  const outside = await driver.evaluate(`(() => {
+    const menu = document.querySelector(".message-delete-menu-popover");
+    const scroller = document.querySelector('[data-scroll-owner="transcript"]');
+    const scope = scroller || document.body;
+    const r = scope.getBoundingClientRect();
+    return { x: Math.max(8, r.left + 16), y: Math.max(8, r.top + 16) };
+  })()`);
+  await driver.realClick(outside.x, outside.y);
+  await waitFor(async () => !(await menuPresent()), 10_000, "geometry: outside press closes the menu");
+  evidence.outsidePressClose = true;
+
+  // --- Bottom opening + scroll: the anchored surface follows its trigger
+  // while the trigger stays in view, and is gone once it scrolls away. ---
+  await openAndMeasure("del-d-u40", "geometry bottom", 2);
+  const beforeScroll = await readMenuGeometry(driver);
+  await driver.evaluate(`(() => {
+    const scroller = document.querySelector('[data-scroll-owner="transcript"]');
+    if (scroller) scroller.scrollTop = Math.max(0, scroller.scrollTop - 600);
+  })()`);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const afterScroll = await readMenuGeometry(driver).catch(() => ({ present: false }));
+  if (afterScroll.present) {
+    assertMenuGeometry(afterScroll, "geometry after scroll");
+    const dy = Math.abs(afterScroll.rect.y - beforeScroll.rect.y);
+    assert.ok(dy > 40, `geometry: menu must follow a scrolled trigger (moved ${dy}px) or close`);
+    evidence.scroll = { behavior: "followed-trigger", dy };
+  } else {
+    evidence.scroll = { behavior: "closed-on-scroll-away" };
+  }
+  if (await menuPresent()) await driver.realKey("Escape");
+  await waitFor(async () => !(await menuPresent()), 10_000, "geometry: menu closed after scroll probe");
+
+  // --- Multi-version shape (3 items) on the same long page. ---
+  await openAndMeasure("del-d-u10", "geometry multi-version", 3);
+  await driver.realKey("Escape");
+  await waitFor(async () => !(await menuPresent()), 10_000, "geometry: Escape closes the multi-version menu");
+
+  // --- Narrow viewport: menu still fully presentable and clickable. ---
+  await driver.setViewport(560, 720);
+  try {
+    const narrow = await openAndMeasure("del-d-u20", "geometry narrow", 2);
+    assert.ok(narrow.rect.right <= 560 && narrow.rect.bottom <= 720, "geometry narrow: menu escapes the narrow viewport");
+    await driver.realKey("Escape");
+    await waitFor(async () => !(await menuPresent()), 10_000, "geometry narrow: Escape closes");
+  } finally {
+    await driver.setViewport(null, null);
+  }
+
+  // --- Assistant bottom-toolbar entry: confirmation directly, no menu. ---
+  await scrollRowTo("del-d-a20", "geometry assistant entry");
+  // The assistant toolbar is hover-revealed; move over the row first.
+  const assistantRowCenter = await driver.evaluate(`(() => {
+    const row = document.querySelector('[data-message-id="del-d-a20"]');
+    if (!row) return null;
+    const r = row.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  if (assistantRowCenter) await driver.moveMouse(assistantRowCenter.x, assistantRowCenter.y);
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const assistantTarget = await driver.evaluate(`(() => {
+    const row = document.querySelector('[data-message-id="del-d-a20"]');
+    // The bottom toolbar lives in the turn container, not inside the
+    // message-id row element; scope to this turn only.
+    const scope = row?.closest(".assistant-turn") ?? row;
+    const labelOf = (b) => [b.getAttribute("aria-label"), b.title, b.textContent].filter(Boolean).join(" ").trim();
+    const buttons = Array.from(scope?.querySelectorAll("button") ?? []);
+    const match = buttons.find((b) => !b.disabled && /delete everything after/i.test(labelOf(b)));
+    if (!match) return { found: false, labels: buttons.map(labelOf).slice(0, 12) };
+    const r = match.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const hit = document.elementFromPoint(cx, cy);
+    if (!hit || !(hit === match || match.contains(hit))) return { found: false, label: labelOf(match), hit: hit ? (hit.getAttribute("aria-label") || hit.className || hit.tagName) : null, center: { x: cx, y: cy } };
+    return { found: true, label: labelOf(match), center: { x: cx, y: cy } };
+  })()`);
+  assert.equal(assistantTarget.found, true, `geometry: assistant bottom toolbar carries a hit-testable delete-after action (${JSON.stringify(assistantTarget)})`);
+  await driver.realClick(assistantTarget.center.x, assistantTarget.center.y);
+  const dialog = await waitForConfirmation(driver, 15_000);
+  assert.ok(dialog, "geometry: assistant trash opens the after confirmation directly");
+  assert.equal(await menuPresent(), false, "geometry: assistant trash must not open a menu");
+  evidence.assistantEntry = { button: assistantTarget.label, dialog: dialog.confirmLabel, noMenu: true };
+  evidence.assistantScreenshot = await saveScreenshot(driver, "geometry-assistant-confirm.png");
+  const cancelled = await clickConfirmation(driver, "cancel", "geometry assistant entry");
+  evidence.assistantEntry.cancelClicked = cancelled;
+  await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "geometry: assistant confirmation cancelled");
+  assert.equal(await rowRendered(driver, "del-d-u20"), true, "geometry: cancelling the assistant confirmation deletes nothing");
+
   return evidence;
 }
 
@@ -564,6 +977,7 @@ let driver = null;
 let sessionA = null;
 let sessionB = null;
 let sessionC = null;
+let sessionD = null;
 
 async function main() {
   tree = requireRunnableTree(ROOT);
@@ -592,6 +1006,14 @@ async function main() {
     title: "Transcript delete after-turn fixture",
     rows: sessionCRows,
   });
+  sessionD = await seedSession({
+    hostBinary: tree.hostBinary,
+    dataDir: PATHS.dataDir,
+    projectDir: PATHS.projectDir,
+    modelBaseUrl: fixture.baseUrl,
+    title: "Transcript delete menu geometry fixture",
+    rows: sessionDRows,
+  });
   // Build session B's real revision family before launch; feasibility is
   // verified canonically and recorded. An infeasible seed skips only the
   // revision delete phase (unless revision was required).
@@ -604,7 +1026,7 @@ async function main() {
     runResult.phases.revisionSeed.feasible || !REQUIRE_REVISION,
     `revision family seeding infeasible: ${JSON.stringify(runResult.phases.revisionSeed)} (PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1)`,
   );
-  runResult.seeded = { a: sessionA.sessionId, b: sessionB.sessionId, c: sessionC.sessionId };
+  runResult.seeded = { a: sessionA.sessionId, b: sessionB.sessionId, c: sessionC.sessionId, d: sessionD.sessionId };
 
   // ---------------------------------------------------------- launch 1: delete
   driver = await createDesktopDriver({ tree, paths: PATHS, windowKey: "TRANSCRIPTDELETE" });
@@ -629,6 +1051,7 @@ async function main() {
     runResult.phases.deleteA = await performRenderedDelete(driver, "del-a-u2", {
       label: "delete middle turn (hidden child steering)",
       menuItem: "turn",
+      expectedMenuCount: 2,
       confirmation: "optional",
       cancelProbe: false,
     });
@@ -668,6 +1091,7 @@ async function main() {
       runResult.phases.deleteB = await performRenderedDelete(driver, "del-b-u2", {
         label: "delete current version (2/2)",
         menuItem: "revision",
+        expectedMenuCount: 3,
         confirmation: "required",
         cancelProbe: true,
         expectRowGone: false,
@@ -697,6 +1121,7 @@ async function main() {
     runResult.phases.deleteC = await performRenderedDelete(driver, "del-c-u2", {
       label: "delete everything after anchor turn",
       menuItem: "after",
+      expectedMenuCount: 2,
       confirmation: "required",
       cancelProbe: true,
       expectRowGone: false,
@@ -707,6 +1132,17 @@ async function main() {
       await waitForMarker(driver, marker, false, `session C: after-anchor marker gone from render ${JSON.stringify(marker.slice(0, 40))}`);
     }
     assert.equal(await rowRendered(driver, "del-c-a-orphan"), false, "session C: orphan tail row leaves the rendered transcript");
+
+    // Menu geometry/lifecycle on the long session D (same launch): real
+    // openings at top/middle/bottom, narrow viewport, keyboard, Escape,
+    // outside press, scroll, both entry points. Nothing is deleted here.
+    await openSession(driver, sessionD.sessionId, "session D (menu geometry)");
+    // A long session opens on its latest window: only the tail rows mount
+    // up front. Earlier rows mount through the scroll-to-top path inside
+    // the geometry phase, so wait only for the mounted tail here.
+    await waitFor(() => rowRendered(driver, "del-d-u40"), 30_000, "session D: latest long turn mounted");
+    await waitForMarker(driver, "DEL-D-ASSISTANT-40:", true, "session D: last long turn rendered");
+    runResult.phases.menuGeometry = await runMenuGeometryPhase(driver);
   } finally {
     await driver.stop();
   }

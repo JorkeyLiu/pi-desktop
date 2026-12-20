@@ -36,6 +36,8 @@ export type AnchoredMenuProps = {
   children: ReactNode;
   /** Class for the portaled surface; `is-open` is appended once measured. */
   menuClassName: string;
+  /** DOM id for the portaled surface, so a trigger can name it via `aria-controls`. */
+  menuId?: string;
   label: string;
   role?: "listbox" | "menu" | "dialog";
   /** Extra class for the row-level wrapper that owns the trigger. */
@@ -67,6 +69,7 @@ export function AnchoredMenu({
   anchorRef,
   children,
   menuClassName,
+  menuId,
   label,
   role = "listbox",
   className,
@@ -238,6 +241,7 @@ export function AnchoredMenu({
         portalToBody(
           <div
             ref={menuRef}
+            id={menuId}
             className={`${menuClassName}${position ? " is-open" : ""}`}
             role={role}
             aria-label={label}

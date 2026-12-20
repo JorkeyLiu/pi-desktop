@@ -582,6 +582,75 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
   }
 
+  /**
+   * Real browser input through CDP (`Input.dispatchMouseEvent` /
+   * `dispatchKeyEvent`), the same Chromium input path
+   * `webContents.sendInputEvent` feeds. Coordinates are CSS pixels in the
+   * renderer viewport, exactly what `getBoundingClientRect` reports, so a
+   * caller clicks where an element actually is — a clipped or off-viewport
+   * target receives no press on itself, unlike a programmatic `.click()`.
+   */
+  async function dispatchInput(method, params) {
+    const send = cdp.current?.send;
+    if (!send) throw new Error("desktop is not running");
+    await send(method, params);
+  }
+
+  /** Hover move without a press (reveals hover-only affordances). */
+  async function moveMouse(x, y) {
+    await dispatchInput("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  }
+
+  /** Real wheel ticks at a viewport point (drives production scroll/paging). */
+  async function realWheel(x, y, deltaY) {
+    await dispatchInput("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await dispatchInput("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY });
+  }
+
+  async function realClick(x, y) {
+    await dispatchInput("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await dispatchInput("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    await dispatchInput("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+  }
+
+  const KEY_CODES = {
+    Escape: { code: "Escape", windowsVirtualKeyCode: 27, keyCode: 27 },
+    ArrowDown: { code: "ArrowDown", windowsVirtualKeyCode: 40, keyCode: 40 },
+    ArrowUp: { code: "ArrowUp", windowsVirtualKeyCode: 38, keyCode: 38 },
+    Home: { code: "Home", windowsVirtualKeyCode: 36, keyCode: 36 },
+    End: { code: "End", windowsVirtualKeyCode: 35, keyCode: 35 },
+    Enter: { code: "Enter", windowsVirtualKeyCode: 13, keyCode: 13 },
+    Tab: { code: "Tab", windowsVirtualKeyCode: 9, keyCode: 9 },
+  };
+
+  async function realKey(key) {
+    const preset = KEY_CODES[key];
+    if (!preset) throw new Error(`realKey: unsupported key ${JSON.stringify(key)}`);
+    // Enter must carry the text/native code or Chromium will not run the
+    // native button activation a real Enter press produces.
+    const down = key === "Enter" ? { ...preset, nativeVirtualKeyCode: 13, text: "\r" } : preset;
+    await dispatchInput("Input.dispatchKeyEvent", { type: "keyDown", key, ...down });
+    await dispatchInput("Input.dispatchKeyEvent", { type: "keyUp", key, ...preset });
+  }
+  async function setViewport(width, height) {
+    if (width == null || height == null) {
+      await dispatchInput("Emulation.clearDeviceMetricsOverride", {});
+      return;
+    }
+    await dispatchInput("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+  }
+
+  /** PNG screenshot of the renderer viewport via CDP; returns raw bytes. */
+  async function captureScreenshot() {
+    const { data } = await cdp.current.send("Page.captureScreenshot", { format: "png" });
+    return Buffer.from(data, "base64");
+  }
+
   async function typeInComposer(text) {
     await focusComposer();
     const send = cdp.current?.send;
@@ -736,6 +805,13 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     compactionEvents,
     runSlashCommand,
     sendPrompt,
+    // Real-input path (CDP Input events, not DOM dispatch).
+    moveMouse,
+    realWheel,
+    realClick,
+    realKey,
+    setViewport,
+    captureScreenshot,
     agentStatus,
     waitForIdle,
     // Hidden-window evidence and the context-inspector user path.

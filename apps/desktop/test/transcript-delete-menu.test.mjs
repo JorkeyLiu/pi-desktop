@@ -5,7 +5,12 @@
  *  1. Interaction: `MessageDeleteMenu` is driven through its real handlers
  *     (trigger click, menuitem clicks, confirm clicks, Escape) on a small
  *     hooks harness that records every `deleteMessage` call the store mock
- *     receives, with the exact scope arguments.
+ *     receives, with the exact scope arguments. The open/close, focus,
+ *     Escape, outside-press, and reposition lifecycle is the shared
+ *     `AnchoredMenu` primitive's; the rendered geometry contract (body-level
+ *     fixed surface, viewport-contained, hit-testable items, real mouse
+ *     input) is proven by `scripts/e2e-transcript-delete.mjs`, which is the
+ *     only layer that can see the production cascade.
  *  2. Gates on the rendered user row: the trash renders only for an editable
  *     top-level user message, disabled while running, never for a protected
  *     session message.
@@ -87,9 +92,29 @@ const messageRowFile = new URL("../src/features/chat/transcript/MessageRow.tsx",
 /*    objects, so real click/key handlers run without a DOM.          */
 /* ------------------------------------------------------------------ */
 
+
 const TriggerStub = function TooltipButton() {};
 const ButtonStub = function Button() {};
 const BackdropStub = function OverlayBackdrop() {};
+// The shared anchored-menu primitive stands in for its real self here: the
+// harness proves MessageDeleteMenu's own wiring (open state, scope items,
+// confirm flow) through the same props the primitive receives, while the
+// primitive's measured/portal behavior is covered by its own suites and by
+// the rendered Electron geometry phase. It renders the trigger plus, while
+// open, the menu children so item handlers stay reachable.
+const AnchoredMenuStub = function AnchoredMenu(props) {
+  const { open, trigger, children } = props ?? {};
+  return {
+    type: "__anchored-menu__",
+    props: {
+      ...props,
+      open,
+      trigger: typeof trigger === "function" ? trigger({ current: null }) : trigger,
+      // The real primitive mounts the portaled surface only while open.
+      children: open ? children : undefined,
+    },
+  };
+};
 const NullStub = () => null;
 
 function createHooksHarness() {
@@ -133,6 +158,9 @@ function createHooksHarness() {
       cursor++;
       return fn;
     },
+    useLayoutEffect(fn, deps) {
+      pendingEffects.push({ index: cursor++, fn, deps });
+    },
     useEffect(fn, deps) {
       pendingEffects.push({ index: cursor++, fn, deps });
     },
@@ -162,8 +190,12 @@ const childElements = (node, out = []) => {
   if (Array.isArray(node)) {
     for (const child of node) childElements(child, out);
   } else if (node && typeof node === "object" && "type" in node) {
-    out.push(node);
-    childElements(node.props?.children, out);
+    // The harness never invokes component types on its own; expand the
+    // anchored-menu stub so its trigger render-prop output is reachable.
+    const expanded = node.type === AnchoredMenuStub ? AnchoredMenuStub(node.props) : node;
+    out.push(expanded);
+    childElements(expanded.props?.children, out);
+    if (expanded.type === "__anchored-menu__") childElements(expanded.props?.trigger, out);
   }
   return out;
 };
@@ -234,7 +266,9 @@ function mountDeleteMenu(tContext, props, { calls }) {
       TooltipButton: TriggerStub,
       Button: ButtonStub,
       OverlayBackdrop: BackdropStub,
+      portalOverlay: (node) => node,
     },
+    "../../../components/settings/AnchoredMenu": { AnchoredMenu: AnchoredMenuStub },
     "./shared": sharedStub,
     "./TranscriptMenu": { useTranscriptMenu: () => () => {} },
     "./ActionBarSlots": { ActionSlotSide: NullStub },
@@ -267,6 +301,8 @@ function mountDeleteMenu(tContext, props, { calls }) {
     findAll(tree, (el) => el.type === "button" && el.props?.role === "menuitem");
   const dialogOf = (tree) =>
     findAll(tree, (el) => el.type === "div" && el.props?.role === "alertdialog")[0];
+  const anchoredMenuOf = (tree) => findAll(tree, (el) => el.type === "__anchored-menu__")[0];
+  const closeMenu = (tree) => anchoredMenuOf(tree).props.open && anchoredMenuOf(tree).props.onClose?.();
   const dialogButtonOf = (tree, label) =>
     findAll(tree, (el) => el.type === ButtonStub && textOf(el) === label)[0];
   const click = (element) => element.props.onClick({ preventDefault: () => {}, stopPropagation: () => {} });
@@ -276,7 +312,7 @@ function mountDeleteMenu(tContext, props, { calls }) {
     }
   };
 
-  return { render, triggerOf, menuItemsOf, dialogOf, dialogButtonOf, click, pressEscape, listeners };
+  return { render, triggerOf, menuItemsOf, dialogOf, dialogButtonOf, click, pressEscape, listeners, anchoredMenuOf, closeMenu };
 }
 
 const multiVersionUser = { id: "u1", revisionCount: 3, activeRevision: 2 };
@@ -295,6 +331,13 @@ test("the user trash opens the scoped menu and the current-version scope confirm
 
   ui.click(trigger);
   tree = ui.render();
+  const anchored = ui.anchoredMenuOf(tree);
+  assert.ok(anchored, "the delete menu renders through the shared AnchoredMenu primitive");
+  assert.equal(anchored.props.open, true, "the anchored menu is open");
+  assert.equal(anchored.props.role, "menu");
+  assert.equal(anchored.props.align, "end", "the menu right-aligns to its trash trigger");
+  assert.equal(anchored.props.side, "top", "the menu opens above its trigger");
+  assert.equal(anchored.props.menuClassName, "context-menu message-delete-menu-popover");
   assert.equal(ui.triggerOf(tree).props["aria-expanded"], true);
   assert.deepEqual(
     ui.menuItemsOf(tree).map(textOf),
@@ -345,7 +388,7 @@ test("without multiple versions there is no current-version item, and deleting t
   await flush();
   tree = ui.render();
   assert.equal(ui.dialogOf(tree), undefined, "the turn scope deletes immediately");
-  assert.deepEqual(calls, [["u2"]], "the omitted scope is the whole turn (all versions, later turns kept)");
+  assert.deepEqual(calls, [["u2", "turn"]], "the menu passes the explicit turn scope (all versions, later turns kept)");
 });
 
 test("the after scope from the user menu confirms that the selected question and reply stay", async (t) => {
@@ -367,30 +410,35 @@ test("the after scope from the user menu confirms that the selected question and
   assert.deepEqual(calls, [["u3", "after"]]);
 });
 
-test("Escape closes the open menu without deleting, and arrow keys move between items", async (t) => {
+test("arrow keys move between items on the anchored surface, and its close prop dismisses without deleting", async (t) => {
   const calls = [];
   const ui = mountDeleteMenu(t, { message: multiVersionUser }, { calls });
 
   let tree = ui.render();
   ui.click(ui.triggerOf(tree));
   tree = ui.render();
-  const menu = childElements(tree).find((el) => el.props?.role === "menu");
-  assert.ok(menu, "the menu surface is mounted");
+  const anchored = ui.anchoredMenuOf(tree);
+  assert.ok(anchored, "the menu surface is mounted through AnchoredMenu");
+  assert.equal(anchored.props.open, true);
 
   const focused = [];
   const fakeItem = () => ({ focus: () => focused.push(true) });
   const items = [fakeItem(), fakeItem(), fakeItem()];
   globalThis.document.activeElement = items[0];
-  menu.props.onKeyDown({
+  anchored.props.onMenuKeyDown({
     key: "ArrowDown",
     preventDefault: () => {},
     currentTarget: { querySelectorAll: () => items },
   });
   assert.equal(focused.length, 1, "ArrowDown moves focus to the next item");
 
-  ui.pressEscape();
+  // Escape, outside press, and scroll repositioning belong to the shared
+  // AnchoredMenu primitive (proven rendered by the Electron geometry
+  // phase); here its close request must simply close this menu.
+  ui.closeMenu(tree);
   tree = ui.render();
-  assert.equal(ui.menuItemsOf(tree).length, 0, "Escape closes the menu");
+  assert.equal(ui.anchoredMenuOf(tree).props.open, false, "the primitive's close request closes the menu");
+  assert.equal(ui.menuItemsOf(tree).length, 0, "items unmount with the closed anchored surface, as in the real primitive");
   assert.deepEqual(calls, []);
 });
 
@@ -474,6 +522,10 @@ const { MessageRow } = load(messageRowFile, {
     TooltipButton: StaticTooltipButton,
     Button: NullStub,
     OverlayBackdrop: NullStub,
+    portalOverlay: (node) => node,
+  },
+  "../../../components/settings/AnchoredMenu": {
+    AnchoredMenu: ({ trigger }) => trigger({ current: null }),
   },
   "./shared": {
     CopyButton: ({ label }) => React.createElement("button", { "aria-label": label }),
@@ -530,6 +582,19 @@ test("the trash is disabled while the session is running", () => {
   const trigger = html.match(/<button[^>]*aria-label="Delete message"[^>]*>/)?.[0];
   assert.ok(trigger, html);
   assert.match(trigger, /disabled=""/);
+});
+
+test("a steering or nested-parent user row keeps edit but never renders the trash the host would refuse", () => {
+  allowEdit = true;
+  for (const [label, extra] of [
+    ["steering", { steering: true }],
+    ["nested-parent", { nestedParentToolCallId: "call-parent" }],
+    ["child", { parentToolCallId: "call-parent" }],
+  ]) {
+    const html = renderRow({ ...rowUser, ...extra });
+    assert.doesNotMatch(html, /aria-label="Delete message"/, `a ${label} user row must not offer scoped delete (host anchor rule)`);
+    assert.match(html, /aria-label="Edit and resend"/, `a ${label} user row keeps its edit affordance`);
+  }
 });
 
 test("a protected session message never renders the trash, and a read-only session renders none either", () => {
