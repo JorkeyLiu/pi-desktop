@@ -7299,6 +7299,84 @@ window; opening a normal panel afterward must still work.
   isolated temporary profiles, loopback fixture only. Screenshots and
   logs retained in the session scratch evidence directory
   (`delete-menu-evidence-integrated/`).
+- **Delete-menu direction correction — rendered journey PASS**: the two
+  geometry PASS records above assert containment, size and
+  `elementFromPoint` only; neither measured the menu's position relative
+  to its trigger, so neither could see that the caller forced
+  `side="top"`. The user chose the primitive default instead: the menu
+  opens below its trigger (right-aligned, `align="end"`), flipping above
+  only when below-space runs out inside the window viewport — the
+  composer dock is not avoided. `assertMenuGeometry` now takes the
+  opening trigger's rect (the button naming the menu via
+  `aria-controls`) and asserts side, flush gap (AnchoredMenu `GAP=6px`,
+  ±3px) and right-edge alignment; composer overlap is recorded, not
+  asserted. Old code under the strengthened runner FAILs at the first
+  opening on direction alone (`belowGap=-106.0px aboveGap=5.8px`: flush
+  above, expected below), and the updated component suite fails on the
+  passed `side="top"` prop. Coverage added on session D: explicit
+  below-side at top/middle/multi-version openings, the latest row
+  settled at the transcript tail with its trigger above the composer
+  dock (below-side, real item click + confirmation cancel), 720px and
+  560px narrow windows with real item clicks (720px opening overlaps the
+  dock region by 17.5px and stays clickable; the 560px right-edge delta
+  is the primitive's viewport-margin clamp, containment holds), and the
+  flip: the menu opened below its trigger in a tall window, the CDP
+  viewport was then shrunk to 1200x320, and the surface re-measured above
+  its trigger (gap 5.75px, right-edge delta +0.48px, real item click).
+  Placing a trigger low enough to force the flip directly in a short
+  window is not clickable there (measured at heights 180/320 the hit
+  lands on the composer toolbar), which is why the flip is induced by
+  the shrink. Tooling limit, stated plainly: CDP device-metric overrides
+  change the viewport box without firing a window `resize` event, and
+  this harness does not resize the real OS window, so a real OS
+  drag-resize is NOT exercised by this E2E. The test bridges the gap on
+  the test side only — after shrinking the CDP viewport it dispatches a
+  synthetic `resize` event to drive the primitive's existing
+  window-resize listener; no production code simulates anything, and
+  `AnchoredMenu.tsx` is byte-identical to the integration base. The flip
+  claim is therefore: synthetic resize + the existing listener +
+  placement math at the new size. All other openings: belowGap exactly
+  6.0px, right-edge delta +0.48px.
+- **Tested source (direction correction)**: dirty worktree
+  `/Users/jorkeyliu/workspace/repos/pi-desktop/.worktrees/delete-menu-direction`
+  on `jorkey/fix/delete-menu-direction`, head
+  `7869cd7181c1282d099190d752d4eeaa6ac12160` (base `origin/jorkey/integration`;
+  the runner's own recorded code base is its long-standing
+  `e98d83a05f7ed048a1d54611e169dca450b59579`), 5 status entries at run
+  start, worktree diff `sha256`
+  `5d551aa943e6f7f4e0562235e456f4996e5197e6bbefde9e9e24b3ad94f9811b`
+  (code+test diff at run time; this documentation record and the
+  component-spec sentence were written after the run).
+- **E2E suites / Result (direction correction)**:
+  `E2E-CHAT-delete-turn-rendered-user-path` PASS (exit 0) under
+  `PI_TRANSCRIPT_DELETE_REQUIRE_MENU=1 PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1`;
+  all phases passed including the strengthened `menuGeometry` (9 measured
+  openings: top, keyboard-reopen, middle, tail below-side, bottom,
+  multi-version 3-item, narrow 720, narrow 560, flip opened-below +
+  flipped-above) and `afterRelaunch`. Screenshots retained in the session
+  scratch evidence directory (`delete-menu-direction-f1/`: top, middle,
+  tail-below-side, bottom, multi-version, narrow-720, narrow-560,
+  flip-opened-below, short-flip, keyboard-reopen, assistant-confirm).
+- **Environment (direction correction)**: node v24.12.0, darwin-arm64,
+  host binary referenced from the source checkout's release build of the
+  same base (`sha256`
+  `0eea7090ff0b3953e9e041786d6b850bce856cd13af36a8ba7293aabf4e7502a`
+  as recorded by the runner; `crates/` untouched by this change), renderer `index.html` `sha256`
+  `cd4e5c10cb3cc787e7dafa04549a6cdd482380b5798eca61329310966ff76004`,
+  Electron 43.6.0 via
+  `PI_ELECTRON_BINARY`, isolated temporary data/profile/project trees,
+  loopback fixture only, no `verify:ui:*`, no user instance or real
+  history. Companion checks this run: `pnpm build:js` PASS, desktop
+  `typecheck` PASS, full `pnpm lint` PASS; core delete suites
+  (`transcript-delete-menu`, `delete-message-preserves-transcript`,
+  `session-delete-messages-ipc`) 45/45 PASS; `AnchoredMenu` consumer
+  suites (theme/language pickers, fixed dropdown surfaces, project
+  archive, service chooser, home project switcher, default-model picker,
+  subagent models, plugins page style) 96/98 PASS — the 2 failures are
+  the pre-existing `transcript-style.test.mjs` baseline (`withdrawn`
+  regex, minimap `ResizeObserver` regex), verified identical on the
+  untouched base in this worktree and left unrepaired. Host-core was not
+  rebuilt or retested: this change touches no `crates/` code.
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and

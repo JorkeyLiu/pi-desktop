@@ -336,7 +336,12 @@ test("the user trash opens the scoped menu and the current-version scope confirm
   assert.equal(anchored.props.open, true, "the anchored menu is open");
   assert.equal(anchored.props.role, "menu");
   assert.equal(anchored.props.align, "end", "the menu right-aligns to its trash trigger");
-  assert.equal(anchored.props.side, "top", "the menu opens above its trigger");
+  // Direction contract (user-chosen default): the caller passes NO side,
+  // so the shared AnchoredMenu default ("bottom") opens the menu below
+  // the trigger and flips above only when below-space runs out. A
+  // caller-forced side="top" here was the shipped defect this pins
+  // against; the rendered geometry is proven by the Electron phase.
+  assert.equal(anchored.props.side, undefined, "the menu takes the primitive's default side (below the trigger), never a caller-forced top");
   assert.equal(anchored.props.menuClassName, "context-menu message-delete-menu-popover");
   assert.equal(ui.triggerOf(tree).props["aria-expanded"], true);
   assert.deepEqual(
