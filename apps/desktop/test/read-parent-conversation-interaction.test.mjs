@@ -61,7 +61,7 @@ const message = {
   id: "parent-read-1", role: "tool", content: "",
   createdAt: "2026-10-20T00:00:00.000Z", status: "complete",
   toolName: "ReadParentConversation", toolCallId: "call-parent-read-1",
-  toolStatus: "success", toolArgs: { query: "marker", limit: 20 },
+  toolStatus: "success", toolArgs: { query: ["marker", "ship"], limit: 20 },
   toolResult: {
     content: [{ type: "text", text: JSON.stringify(body) }],
     details: { formatVersion: 2, returned: 1, hasMore: true, nextOffset: null, nextCursor: "cursor-v2", truncated: false, contentTruncated: false },
@@ -110,7 +110,7 @@ window.runParentReadProbe = async () => {
   steps.dedicatedIcon = rootEl.querySelector('.tool-row-icon svg[data-icon="parentRead"]') !== null
     && rootEl.querySelector('.tool-row-icon svg[data-icon="use"]') === null;
   steps.headLocalized = headText().includes("回溯主会话")
-    && headText().includes("marker")
+    && headText().includes("marker, ship")
     && headText().includes("1 条消息");
   head.click();
   await until(() => head.getAttribute("aria-expanded") === "true", "row expands on click");

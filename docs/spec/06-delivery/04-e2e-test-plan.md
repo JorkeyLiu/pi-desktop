@@ -71,7 +71,12 @@
   `truncated: false`) and the child continues with `nextCursor` (same
   `query`, no `offset`) across fragment pages until the reassembled text
   contains the tail marker verbatim, with no truncation marker inserted.
-  4) Assert throughout that the parent session's tool list never carries
+  4) Multi-keyword variant: the parent's oversized user message carries two
+  keywords, so the child's first read submits both as a `query` array and
+  continues fragments with the same canonical set reordered, recased, and
+  duplicated (no `offset`); the doubly-matching long message reassembles
+  byte-for-byte exactly once.
+  5) Assert throughout that the parent session's tool list never carries
   the tool and the captured child schema declares exactly
   `query`/`offset`/`cursor`/`limit` with `additionalProperties: false`;
   the tool executes in the child runtime, never through the host
@@ -95,12 +100,13 @@
   blocks in `scripts/e2e-subagents.mjs` (`pnpm test:e2e:subagents`, headless
   real runtime + host over the deterministic mock): core call path, the
   real automatic A report wake followed by task B isolation, schema,
-  clamp, query, pagination, and the oversized-message cursor/fragment
-  continuation. Steer-continuation of a cursor against the frozen
+  clamp, query, pagination, the oversized-message cursor/fragment
+  continuation, and the multi-keyword batch continuation. Steer-continuation of a cursor against the frozen
   snapshot, resume-scope cursor rejection, and pre-compaction reading are
   covered by the runtime tests, not by this live script:
   `packages/agent-runtime/src/parent-conversation.test.ts`
-  (schema shape incl. `cursor`, clamp through production validation,
+  (schema shape incl. `cursor`, clamp and query limits through production
+  validation, multi-keyword OR matching with canonical cursor identity,
   lazy latest-first scan, exact 128 KiB UTF-8 budget with deferral,
   fragment reassembly across ASCII/CJK/emoji/escaped content, cursor
   scope/query/malformation rejection) and

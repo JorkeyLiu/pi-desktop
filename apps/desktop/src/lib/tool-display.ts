@@ -518,9 +518,9 @@ export function toolSummarySpec(
   // from its own argument; without one the row keeps its identity and
   // states no hint, and a numeric offset/limit never poses as the summary.
   if (isReadParentConversationTool(toolName)) {
-    const query = record?.query;
-    if (typeof query !== "string") return none;
-    const text = compact(query);
+    // `summaryText` renders a keyword batch as its comma-joined keywords,
+    // so a multi-keyword read heads with every keyword it searched.
+    const text = compact(summaryText(record?.query));
     if (!text) return none;
     return { key: "query", text, path: false };
   }
