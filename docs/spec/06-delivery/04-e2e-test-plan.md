@@ -7479,7 +7479,7 @@ window; opening a normal panel afterward must still work.
 - **Host-authoritative delete-scope query (2026 candidate, base
   `b41514e33fba64809026f8e2a24e1c69c187cb0a`, branch
   `jorkey/fix/transcript-delete-query`, renderer `index.html` `sha256`
-  `f6d498745f60c748c6b40d9d6c5c9f952885ccf141ec6c3f3fabebb1619621e2`,
+  `8316036ca147cecebae0c44e62cf14bb6607f078b65999db355e08cd665569e0`,
   host `sha256`
   `5903479e959f857e5187d87c76b4ff9f342b1895ebeffb9cfa278d53e045e50c`)**:
   Delete-scope availability moved to the host: a read-only
@@ -7496,7 +7496,7 @@ window; opening a normal panel afterward must still work.
   (transcript-delete-menu, session-delete-messages-ipc,
   delete-message-preserves-transcript, transcript-summary,
   transcript-live-parallel-order, transcript-announcement-order,
-  session-transcript, session-transcript-updates) 111/111 PASS;
+  session-transcript, session-transcript-updates) 114/114 PASS;
   interaction-performance + transcript-style 48/50 (the 2 failures are the
   pre-existing transcript-style baseline — minimap ResizeObserver regex
   and stop-turn regex — untouched, not fixed here); cargo
@@ -7514,6 +7514,16 @@ window; opening a normal panel afterward must still work.
   real two-version families via `session.saveRevision` (like session B):
   a pager stamp alone is not a canonical family and correctly yields the
   turn scope only.
+  A follow-up correction closes the in-flight race: activating another
+  revision (same root id, replacement row set) while a scope query is
+  pending discards that answer at both the store (`messages` identity
+  snapshot, the same rule `prepareTranscriptAction`/`deleteMessage` use)
+  and the menu component (anchor-object replacement aborts the query and
+  closes obsolete menu/confirmation state); the next click re-queries.
+  Deferred-promise regressions cover both entries, and the full
+  `scripts/e2e-transcript-delete.mjs` reran exit 0 PASS on that final
+  executable source (renderer `index.html` `sha256` above; host
+  unchanged).
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and

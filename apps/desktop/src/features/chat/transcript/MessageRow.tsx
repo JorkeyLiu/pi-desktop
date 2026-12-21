@@ -147,12 +147,21 @@ export function MessageDeleteMenu({
   const queryingRef = useRef(false);
   const querySeqRef = useRef(0);
   const queryAbortRef = useRef<AbortController | null>(null);
+  // The anchor is a store-owned row object: revision activation (or any
+  // transcript replacement) publishes a new object under the same id.
+  // That replacement invalidates everything derived from the old row -
+  // an in-flight query, an open menu, a pending confirmation, and the
+  // host revision they captured - so a fresh click re-queries the host.
   useEffect(() => {
+    querySeqRef.current += 1;
+    queryAbortRef.current?.abort();
+    queryingRef.current = false;
+    setQuerying(false);
     setItems([]);
     setHostActiveRevision(undefined);
     setMenuOpen(false);
     setConfirmScope(null);
-  }, [message.id]);
+  }, [message]);
   useEffect(
     () => () => {
       querySeqRef.current += 1;

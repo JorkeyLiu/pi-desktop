@@ -598,6 +598,43 @@ test("a host answer arriving after disposal (session switch) opens nothing", asy
   assert.deepEqual(calls, []);
 });
 
+test("activating another revision while the scope query is in flight discards the stale answer; a fresh click queries the new state", async (t) => {
+  const calls = [];
+  const optionCalls = [];
+  let resolveOptions;
+  let first = true;
+  const props = { message: { id: "u9", revisionCount: 2, activeRevision: 2 } };
+  const ui = mountDeleteMenu(t, props, {
+    calls, optionCalls,
+    deleteOptions: () => {
+      if (first) {
+        first = false;
+        return new Promise((resolve) => { resolveOptions = resolve; });
+      }
+      return { ...hostOptions(["turn"]), messageId: "u9" };
+    },
+  });
+  let tree = ui.render();
+  ui.click(ui.triggerOf(tree));
+  assert.equal(optionCalls.length, 1, "the click starts one host query");
+  // Revision activation: same root id, replacement anchor object.
+  props.message = { id: "u9", revisionCount: 2, activeRevision: 1 };
+  tree = ui.render();
+  resolveOptions({ ...hostOptions(["revision", "turn"], { revisionCount: 2, activeRevision: 2 }), messageId: "u9" });
+  await settle();
+  tree = ui.render();
+  assert.equal(ui.anchoredMenuOf(tree).props.open, false, "stale scopes must not open the menu");
+  assert.equal(ui.dialogOf(tree), undefined, "stale scopes must not open a confirmation");
+  assert.deepEqual(calls, [], "nothing is deleted from a stale answer");
+  // A fresh click queries the current state and acts on the new answer.
+  ui.click(ui.triggerOf(tree));
+  await settle();
+  tree = ui.render();
+  assert.equal(optionCalls.length, 2, "the fresh click re-queries");
+  assert.ok(ui.dialogOf(tree), "the current single-scope answer confirms directly");
+  assert.deepEqual(calls, [], "still nothing deleted before confirmation");
+});
+
 test("a disabled (running) delete affordance does not query or delete", async (t) => {
   const calls = [];
   const optionCalls = [];

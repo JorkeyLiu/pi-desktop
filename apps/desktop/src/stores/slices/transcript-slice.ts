@@ -431,9 +431,15 @@ export function createTranscriptSlice({
       const sessionId = startState.activeSessionId;
       if (!sessionId || startState.isRunning || startState.runningSessions?.[sessionId]) return null;
       if (typeof messageId !== "string" || !messageId.trim()) return null;
+      // Same snapshot rule prepareTranscriptAction and deleteMessage use:
+      // once newer rows are published for this session, an answer to the
+      // pre-change query is stale. Revision activation keeps the root id
+      // but replaces the row set, so the messages identity - not the id -
+      // is what must still match when the host answers.
+      const messagesAtStart = startState.messages;
       const isStale = () => {
         const current = get();
-        return signal?.aborted === true || current.activeSessionId !== sessionId;
+        return signal?.aborted === true || current.activeSessionId !== sessionId || current.messages !== messagesAtStart;
       };
       let raw: unknown;
       try {
