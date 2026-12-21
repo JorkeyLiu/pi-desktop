@@ -2164,10 +2164,29 @@ is pushed to the child.
   model input (model-system frames and automatic wake reports/heartbeats),
   attachments and thinking-only rows, sibling/child rows, tool rows or
   results, and system rows.
+- **Direct replies only, maintained incrementally.** Provenance decides
+  whether a row may enter at all; the shared turn-response rule then
+  decides whether it is the parent's reply. An assistant candidate is held
+  when its text settles and publishes only at a provable turn end — the
+  public turn end for the root, the delegating run's settlement for a
+  nested parent, the next real user entry, or a system boundary — never at
+  a tool-call boundary alone. Tool, thinking, or hosted-search activity
+  after the text retires it as intermediate progress. Failed, aborted, and
+  streaming rows feed the selector with blocked text: they retire a prior
+  candidate and are themselves never published (the transcript rule keeps
+  error records for rebuilds; this read still excludes them). The same
+  selector form serves the live root turn, a delegating run's captured
+  activity, the launch seed, and restart recovery, so consult, nested
+  spawn, and recovery agree by construction. It is carried
+  incrementally — constant selector state per event, one linear seed or
+  recovery pass, no re-projection at query time — and a query scans only
+  the published projection.
 - **Frozen at spawn; resume recaptures.** The bound is captured at `Task`
-  receipt, before authorization/seeding awaits, so rows appended later are
-  invisible to this run. A `Task(resume)` continuation recaptures a fresh
-  bound; a `TaskSteer` continues the same run and never recaptures.
+  receipt — for a nested spawn, the delegating caller's bound at that same
+  receipt point — before authorization/seeding awaits, so rows appended
+  later are invisible to this run. A `Task(resume)` continuation
+  recaptures a fresh bound; a `TaskSteer` continues the same run and never
+  recaptures.
 - **Parameters, lazy paging, bounded result (formatVersion 2, ADR 0351).**
   `query` is an optional literal, case-insensitive substring filter over
   message content: either one keyword string, or an array of up to 16

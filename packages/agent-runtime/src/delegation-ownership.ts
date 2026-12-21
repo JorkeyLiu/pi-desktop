@@ -11,6 +11,10 @@ import type { SettledDelegationInput } from "./delegation-recovery.js";
 import { mergeDelegationViews } from "./delegation-recovery.js";
 import type { DelegationRecord } from "./runtime.js";
 import { taskMessageSnapshot } from "./delegation-message.js";
+import {
+  VisibleParentHistory,
+  delegatingAssistantTextFromRow,
+} from "./parent-visible-history.js";
 import { SUBAGENT_TOOL_NAME } from "./subagent.js";
 import { listDelegationRecords, stopSubagentRecords } from "./subagent-control.js";
 
@@ -91,20 +95,25 @@ export function captureDelegatingActivity(
     publishDelegationSettlement: (child: DelegationRecord) => void;
   },
 ): void {
-  if (record.visibleEntries && envelope.event.type === "message_end") {
+  if (record.visibleHistory && envelope.event.type === "message_end") {
     const message = envelope.event.message;
     // The root projection disqualifies delegate-attributed rows by design;
-    // a delegating run's own settled assistant text is extracted directly.
-    if (
-      message?.role === "assistant" &&
-      typeof message.content === "string" &&
-      message.content.trim() !== "" &&
-      message.status !== "streaming" &&
-      message.status !== "error" &&
-      !message.isError
-    ) {
-      record.visibleEntries.push({ role: "assistant", content: message.content });
+    // a delegating run's own settled assistant text is extracted directly
+    // and held as a pending candidate until the run settles or later
+    // activity retires it as progress.
+    if (message?.role === "assistant") {
+      record.visibleHistory.appendAssistantRow(
+        message,
+        delegatingAssistantTextFromRow(message),
+      );
     }
+  } else if (
+    record.visibleHistory &&
+    (envelope.event.type === "tool_start" ||
+      envelope.event.type === "tool_end" ||
+      envelope.event.type === "tool_prepare")
+  ) {
+    record.visibleHistory.noteActivity();
   }
   if (envelope.event.type === "tool_end" && envelope.event.toolCallId) {
     const tracked = deps.delegateToolCalls.get(envelope.event.toolCallId);
@@ -376,20 +385,28 @@ export function recoveredDelegatingVisibleEntries(
   transcript: readonly UiMessage[],
   parentChain: Pick<DelegationChain, "toolCallIds" | "agentName">,
 ): Array<{ role: "user" | "assistant"; content: string }> {
-  const entries: Array<{ role: "user" | "assistant"; content: string }> = [];
+  // One linear pass through the same incremental selector the live paths
+  // maintain: intermediate assistant text followed by tool rows is
+  // progress and never enters; only a trailing direct reply per turn and
+  // real steering entries survive. Built once per spawn authority
+  // resolution and frozen by the caller — never rebuilt per query.
+  const history = new VisibleParentHistory();
   const opening = originalTaskFromTranscript(transcript, parentChain);
-  if (opening) entries.push({ role: "user", content: opening });
+  if (opening) history.appendUserText(opening);
   for (const row of selectChainRows(transcript, parentChain)) {
     if (row.role === "assistant") {
-      if (row.content.trim() && row.status !== "error" && !row.isError && !row.error) {
-        entries.push({ role: "assistant", content: row.content });
-      }
+      history.appendAssistantRow(row, delegatingAssistantTextFromRow(row));
     } else if (row.role === "user" && row.steering === true) {
       const text = row.content.trim();
-      if (text && text !== opening) entries.push({ role: "user", content: row.content });
+      if (text && text !== opening) history.appendUserText(row.content);
+    } else if (row.role === "tool") {
+      history.noteActivity();
+    } else if (row.role === "system") {
+      history.settleTurn();
     }
   }
-  return entries;
+  history.settleTurn();
+  return history.snapshot();
 }
 
 /**
@@ -419,11 +436,11 @@ export function acceptDelegationReceipts(
  */
 export function directParentConversationRows(
   logicalParentRecord: DelegationRecord | undefined,
+  bound: number | undefined,
   fallback: () => Iterable<{ role: "user" | "assistant"; content: string }>,
 ): Iterable<{ role: "user" | "assistant"; content: string }> {
-  return logicalParentRecord?.visibleEntries?.length
-    ? [...logicalParentRecord.visibleEntries].reverse()
-    : fallback();
+  const history = logicalParentRecord?.visibleHistory;
+  return history && bound !== undefined ? history.rowsThrough(bound) : fallback();
 }
 
 /**

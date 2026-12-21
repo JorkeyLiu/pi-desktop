@@ -351,6 +351,16 @@ describe("createReadParentConversationTool", () => {
     expect(contentsOf(duplicated)).toEqual(["Alpha first", "beta second and ALPHA both"]);
   });
 
+  it("matches later keywords case-insensitively against uppercase content (OR regression)", async () => {
+    const tool = createReadParentConversationTool(
+      newestFirst(conversation(["SHOUTED NEEDLE here", "quiet unrelated"])),
+    );
+    expect(contentsOf(await payload(tool, { query: ["absent-a", "needle", "absent-b"] }))).toEqual([
+      "SHOUTED NEEDLE here",
+    ]);
+    expect(contentsOf(await payload(tool, { query: ["absent-a", "absent-b"] }))).toEqual([]);
+  });
+
   it("keeps spaces literal inside a keyword batch (never trimmed)", async () => {
     const tool = createReadParentConversationTool(
       newestFirst(conversation(["has space", "nospace", "x alpha y", "alpha"])),

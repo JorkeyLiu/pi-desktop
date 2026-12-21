@@ -230,9 +230,7 @@ export function parseChildInputAttachments(value: unknown): MessageAttachment[] 
      if (isCodedSteerError(error)) return host.subagentToolError(toolCallId, error.message);
      throw error;
    }
-   if (target.visibleEntries) {
-    target.visibleEntries.push({ role: "user", content: validated.validated.text });
-  }
+  target.visibleHistory?.appendUserText(validated.validated.text);
   return modelSteerReceipt(validated.delegationId, validated.validated);
  }
 
@@ -320,9 +318,7 @@ request: AgentSteerSubagentRequest,
   }
   target.steeredMessageIds.add(messageId);
   (target.userInterventions ??= []).push({ messageId, text: content, at: Date.now(), kind: "steer" });
-  if (target.visibleEntries) {
-    target.visibleEntries.push({ role: "user", content });
-  }
+  target.visibleHistory?.appendUserText(content);
   return {
     accepted: true,
     delegationId,
@@ -499,9 +495,7 @@ request: AgentContinueSubagentRequest,
   }
   host.appliedContinueMessageIds.set(scopedMessageKey, newDelegationId);
   (record.userInterventions ??= []).push({ messageId, text: content, at: Date.now(), kind: "continue" });
-  if (record.visibleEntries) {
-    record.visibleEntries.push({ role: "user", content });
-  }
+  record.visibleHistory?.appendUserText(content);
   const response: AgentContinueSubagentResponse = {
     accepted: true,
     delegationId: newDelegationId,

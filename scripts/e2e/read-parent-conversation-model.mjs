@@ -349,11 +349,13 @@ export function autoResumeReadParentModelFixture({ userMarker, delegateAMarker }
         return;
       }
       const page1 = state.bCalls[2]?.payload;
+      const page2 = state.bCalls[3]?.payload;
       const steps = [
         { query: userMarker.toLowerCase() },
         { limit: 51 },
         { offset: 0, limit: 1 },
         { offset: typeof page1?.nextOffset === "number" ? page1.nextOffset : 1, limit: 1 },
+        { offset: typeof page2?.nextOffset === "number" ? page2.nextOffset : 2, limit: 1 },
       ];
       const args = steps[Math.min(bStep, steps.length - 1)];
       bStep += 1;

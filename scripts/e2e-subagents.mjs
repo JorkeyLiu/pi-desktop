@@ -578,6 +578,14 @@ try {
         provider: prov2("parent"),
         thinkingLevel: "off",
         projectPath: projectA,
+        // A completed prior turn whose assistant reply is explicitly settled,
+        // so B's window has a settled direct reply to page back to. The
+        // parent's later waiting text stays an unpublished candidate of the
+        // still-open real user turn and must not appear.
+        history: [
+          { id: "prior-u", role: "user", content: "Earlier question about the project notes.", createdAt: "2026-08-06T00:00:00.000Z", status: "complete" },
+          { id: "prior-a", role: "assistant", content: "PARENT_PRIOR_SETTLED_REPLY earlier summary delivered.", createdAt: "2026-08-06T00:00:01.000Z", status: "complete" },
+        ],
         commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
         subagents: [{
           name: "explorer",
@@ -644,20 +652,30 @@ try {
     check("auto-resume: limit 51 returns effective limit 50 through the tool loop",
       s2.bCalls[1]?.args?.limit === 51 && bPayloads[1]?.limit === 50,
       (s2.bCalls[1]?.raw ?? "").slice(0, 200));
-    const pagedChronological = [...(bPayloads[3]?.messages ?? []), ...(bPayloads[2]?.messages ?? [])];
+    const pagedChronological = [
+      ...(bPayloads[4]?.messages ?? []),
+      ...(bPayloads[3]?.messages ?? []),
+      ...(bPayloads[2]?.messages ?? []),
+    ];
+    const priorReplyIdx = pagedChronological.findIndex(
+      (m) => m.content.includes("PARENT_PRIOR_SETTLED_REPLY"),
+    );
     const trueUserMarkIdx = pagedChronological.findIndex(
       (m) => m.role === "user" && m.content.includes(userMarker2),
     );
     const waitingMarkIdx = pagedChronological.findIndex(
       (m) => m.content.includes("PARENT_WAITING_FOR_A"),
     );
-    check("auto-resume: paging via nextOffset reaches the true user marker, marks in chronological order",
-      bPayloads[2]?.returned === 1 && bPayloads[3]?.returned === 1 && bPayloads[2]?.hasMore === true
-        && typeof bPayloads[2]?.nextOffset === "number"
+    check("auto-resume: paging via nextOffset reaches the true user marker, settled prior reply precedes it, unsettled waiting text absent",
+      bPayloads[2]?.returned === 1 && bPayloads[3]?.returned === 1 && bPayloads[4]?.returned === 1
+        && bPayloads[2]?.hasMore === true && bPayloads[3]?.hasMore === true
+        && typeof bPayloads[2]?.nextOffset === "number" && typeof bPayloads[3]?.nextOffset === "number"
         && s2.bCalls[3]?.args?.offset === bPayloads[2].nextOffset
-        && bPayloads[3]?.hasMore === false
-        && trueUserMarkIdx >= 0 && waitingMarkIdx > trueUserMarkIdx,
-      `userMark=${trueUserMarkIdx} waitingMark=${waitingMarkIdx} contents=${JSON.stringify(pagedChronological.map((m) => m.content.slice(0, 40)))}`);
+        && s2.bCalls[4]?.args?.offset === bPayloads[3].nextOffset
+        && bPayloads[4]?.hasMore === false
+        && priorReplyIdx >= 0 && trueUserMarkIdx > priorReplyIdx
+        && waitingMarkIdx === -1,
+      `priorReply=${priorReplyIdx} userMark=${trueUserMarkIdx} waitingMark=${waitingMarkIdx} contents=${JSON.stringify(pagedChronological.map((m) => m.content.slice(0, 40)))}`);
     check("auto-resume: B window contains NO synthetic A report, resume prompt, or heartbeat text",
       s2.bCalls.length >= 4 && !bText.includes(aMarker)
         && !bText.includes("The following subagents have finished")

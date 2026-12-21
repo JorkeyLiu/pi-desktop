@@ -244,6 +244,16 @@ function emitRow(runtime: DesktopAgentRuntime, message: UiMessage) {
   (runtime as any).emit({ type: "message_end", message });
 }
 
+/** End the public turn through the emit boundary, publishing any direct reply. */
+function emitAgentEnd(runtime: DesktopAgentRuntime) {
+  (runtime as any).emit({ type: "agent_end", messageIds: [] });
+}
+
+/** Record one tool activity boundary through the emit funnel. */
+function emitTool(runtime: DesktopAgentRuntime, type: "tool_start" | "tool_end") {
+  (runtime as any).emit({ type, toolCallId: "call-1", toolName: "Read" });
+}
+
 /** Put the runtime into the state a live turn presents to steering. */
 function makeSteerable(runtime: DesktopAgentRuntime, turnId = "active-turn") {
   const internal = runtime as any;
@@ -338,6 +348,10 @@ function historyFixture(): UiMessage[] {
       ...userRow("u-child-echo", "child echo must not cross"),
       parentToolCallId: "task-0",
     },
+    // A recovered direct reply after the failed attempts above: the one
+    // assistant row in this fixture that is a turn's trailing reply. The
+    // earlier a1 text is followed by a tool row, so it is progress.
+    assistantRow("a-final", "The parser fix is ready."),
   ];
 }
 
@@ -376,14 +390,18 @@ describe("ReadParentConversation runtime integration", () => {
       expect(page).toMatchObject({ hasMore: false, nextOffset: null });
       expect(page.messages).toEqual([
         { role: "user", content: " please fix the parser, original ask" },
-        { role: "assistant", content: "I will fix the parser in src/parser.ts." },
         { role: "user", content: "actually fix the tokenizer instead" },
+        { role: "assistant", content: "The parser fix is ready." },
       ]);
+      // The a1 text was progress (a tool row follows it): never a reply.
+      expect(page.messages.map((m) => m.content)).not.toContain(
+        "I will fix the parser in src/parser.ts.",
+      );
 
       const first = await readParent(parentToolOf(call), { limit: 2 });
       expect(first.messages.map((m) => m.content)).toEqual([
-        "I will fix the parser in src/parser.ts.",
         "actually fix the tokenizer instead",
+        "The parser fix is ready.",
       ]);
       expect(first).toMatchObject({ hasMore: true, nextOffset: 2 });
       const older = await readParent(parentToolOf(call), { offset: 2 });
@@ -800,6 +818,10 @@ describe("ReadParentConversation runtime integration", () => {
     resetRuns();
     try {
       emitRow(runtime, { ...assistantRow("a-live", "live assistant words") });
+      // The live row is one turn's direct reply; the public turn end
+      // publishes it. The failed/unsettled/child rows below form later
+      // activity and never cross.
+      emitAgentEnd(runtime);
       emitRow(runtime, { ...assistantRow("a-aborted", "aborted words"), status: "aborted" });
       emitRow(runtime, { ...assistantRow("a-error", "error words"), status: "error" });
       emitRow(runtime, { ...assistantRow("a-streaming", "streaming words"), status: "streaming" });
@@ -818,6 +840,172 @@ describe("ReadParentConversation runtime integration", () => {
       expect((runtime as any).transcriptHistory.map((row: UiMessage) => row.id)).toEqual(["u1"]);
     } finally {
       await runtime.dispose();
+    }
+  });
+
+  it("holds intermediate text as progress and publishes only the direct reply", async () => {
+    const runtime = createRuntime({
+      history: [userRow("u1", "fix the parser please")],
+    });
+    resetRuns();
+    try {
+      emitRow(runtime, assistantRow("a-progress", "I will check the parser PROGRESS_ONLY"));
+      emitTool(runtime, "tool_start");
+      await startDelegate(runtime, "task-1", { agent: "explorer", task: "Work." });
+      const during = subagentRuns.calls[0];
+      // Frozen at Task receipt: neither the in-flight progress text nor the
+      // not-yet-produced final reply is visible to this run.
+      expect(await readContents(during)).toEqual(["fix the parser please"]);
+
+      emitTool(runtime, "tool_end");
+      emitRow(runtime, assistantRow("a-final", "Parser fixed FINAL_ONLY"));
+      // Still unpublished until the turn provably ends.
+      expect(await readContents(during)).toEqual(["fix the parser please"]);
+      emitAgentEnd(runtime);
+
+      await startDelegate(runtime, "task-2", { agent: "explorer", task: "Again." });
+      const after = subagentRuns.calls[1];
+      expect(await readContents(after)).toEqual([
+        "fix the parser please",
+        "Parser fixed FINAL_ONLY",
+      ]);
+      const queried = await readParent(parentToolOf(after), { query: "PROGRESS_ONLY" });
+      expect(queried.messages).toEqual([]);
+      const queriedFinal = await readParent(parentToolOf(after), { query: "FINAL_ONLY" });
+      expect(queriedFinal.messages).toEqual([
+        { role: "assistant", content: "Parser fixed FINAL_ONLY" },
+      ]);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("publishes nothing for a tools-only turn, and only the recovered reply after a failure", async () => {
+    const runtime = createRuntime({
+      history: [userRow("u1", "do the thing")],
+    });
+    resetRuns();
+    try {
+      emitRow(runtime, assistantRow("a-progress", "Working on it PROGRESS_ONLY"));
+      emitTool(runtime, "tool_start");
+      emitTool(runtime, "tool_end");
+      emitRow(runtime, assistantRow("a-empty", ""));
+      emitAgentEnd(runtime);
+      await startDelegate(runtime, "task-1", { agent: "explorer", task: "Work." });
+      expect(await readContents(subagentRuns.calls[0])).toEqual(["do the thing"]);
+
+      emitRow(runtime, {
+        ...assistantRow("a-error", "failed attempt ERROR_ONLY"),
+        status: "error",
+        error: { message: "boom" } as UiMessage["error"],
+        isError: true,
+      });
+      emitRow(runtime, assistantRow("a-recovered", "recovered reply RECOVERED_ONLY"));
+      emitAgentEnd(runtime);
+      await startDelegate(runtime, "task-2", { agent: "explorer", task: "Again." });
+      const contents = await readContents(subagentRuns.calls[1]);
+      expect(contents).toEqual(["do the thing", "recovered reply RECOVERED_ONLY"]);
+      expect(contents).not.toContain("failed attempt ERROR_ONLY");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("keeps real steering in order without letting unsettled progress cross it", async () => {
+    const runtime = createRuntime({
+      history: [userRow("u1", "original ask")],
+    });
+    resetRuns();
+    try {
+      makeSteerable(runtime);
+      emitRow(runtime, assistantRow("a-progress", "Checking PROGRESS_ONLY"));
+      emitTool(runtime, "tool_start");
+      runtime.steer(
+        { text: "steer correction" },
+        "active-turn",
+        { ...userRow("steer-1", "steer correction"), steering: true },
+      );
+      emitTool(runtime, "tool_end");
+      emitRow(runtime, assistantRow("a-final", "done after steer FINAL_ONLY"));
+      emitAgentEnd(runtime);
+      await startDelegate(runtime, "task-1", { agent: "explorer", task: "Work." });
+      expect(await readContents(subagentRuns.calls[0])).toEqual([
+        "original ask",
+        "steer correction",
+        "done after steer FINAL_ONLY",
+      ]);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+  it("never publishes waiting text from a turn kept open for delegates; live and seeded recovery agree", async () => {
+    const runtime = createRuntime({
+      history: [userRow("u1", "delegate the work")],
+    });
+    resetRuns();
+    try {
+      // The parent launches a delegate, then ends its technical turn with a
+      // plain waiting text. The public agent_end is suppressed so the real
+      // user turn stays open for the automatic resume: the waiting text is
+      // still only a pending candidate of that same turn, never a direct
+      // reply, so it must not publish here.
+      emitTool(runtime, "tool_start");
+      emitTool(runtime, "tool_end");
+      emitRow(runtime, assistantRow("a-waiting", "Waiting for the worker WAITING_ONLY"));
+      const internal = runtime as any;
+      internal.keepTurnOpenForDelegates = () => true;
+      await internal.handleAgentEvent({ type: "agent_end", messages: [] });
+
+      // A spawn in the still-open turn snapshots before publication: the
+      // waiting text is absent, not merely unpublished-later.
+      await startDelegate(runtime, "task-1", { agent: "explorer", task: "Work." });
+      expect(await readContents(subagentRuns.calls[0])).toEqual(["delegate the work"]);
+
+      // The automatic-resume generation continues the same real user turn:
+      // tool activity, then the turn's actual direct reply.
+      emitTool(runtime, "tool_start");
+      emitTool(runtime, "tool_end");
+      emitRow(runtime, assistantRow("a-final", "Worker finished FINAL_ONLY"));
+      emitAgentEnd(runtime);
+
+      await startDelegate(runtime, "task-2", { agent: "explorer", task: "Again." });
+      const after = subagentRuns.calls[1];
+      expect(await readContents(after)).toEqual([
+        "delegate the work",
+        "Worker finished FINAL_ONLY",
+      ]);
+      const queried = await readParent(parentToolOf(after), { query: "WAITING_ONLY" });
+      expect(queried.messages).toEqual([]);
+    } finally {
+      await runtime.dispose();
+    }
+
+    // Recovery/seed equivalence: the same transcript seeded at launch folds
+    // the waiting text away exactly as the live path did.
+    const seeded = createRuntime({
+      history: [
+        userRow("u1", "delegate the work"),
+        assistantRow("a-waiting", "Waiting for the worker WAITING_ONLY"),
+        {
+          id: "tool-1",
+          role: "tool",
+          content: "delegate report",
+          createdAt: "2026-08-06T00:00:03.000Z",
+          toolCallId: "task-1",
+          toolName: "Task",
+        },
+        assistantRow("a-final", "Worker finished FINAL_ONLY"),
+      ],
+    });
+    resetRuns();
+    try {
+      await startDelegate(seeded, "task-1", { agent: "explorer", task: "Work." });
+      expect(await readContents(subagentRuns.calls[0])).toEqual([
+        "delegate the work",
+        "Worker finished FINAL_ONLY",
+      ]);
+    } finally {
+      await seeded.dispose();
     }
   });
 

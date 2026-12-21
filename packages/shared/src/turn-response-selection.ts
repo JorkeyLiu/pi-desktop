@@ -38,20 +38,59 @@ export type TurnPartShape = {
  * answer keeps the user's message and the work's real outcome, never text
  * invented to stand in for a reply.
  */
+/**
+ * Incremental form of the same rule: parts are pushed as a turn unfolds and
+ * the current selection is read at any point, in constant state per part.
+ *
+ * The candidate is the trailing message part while it carries content; any
+ * later activity (or a trailing message without content) retires it, which
+ * is exactly how intermediate progress text stops being a reply. Error
+ * message indexes accumulate for the whole turn. `reset()` starts a new turn.
+ *
+ * `selectTurnResponseIndexes` is this selector folded over a finished turn,
+ * so batch and incremental readers can never disagree.
+ */
+export class TurnResponseSelector {
+  private length = 0;
+  private candidate = -1;
+  private readonly errors: number[] = [];
+
+  push(part: TurnPartShape): void {
+    const index = this.length;
+    this.length += 1;
+    if (part.kind !== "message") {
+      this.candidate = -1;
+      return;
+    }
+    if (part.hasError === true) this.errors.push(index);
+    this.candidate = part.hasContent === true ? index : -1;
+  }
+
+  /** Index of the trailing content message, or -1 when the turn has none. */
+  candidateIndex(): number {
+    return this.candidate;
+  }
+
+  /** Indexes of the parts that are direct responses so far, in turn order. */
+  selectedIndexes(): number[] {
+    if (this.candidate < 0 || this.errors.at(-1) === this.candidate) {
+      return [...this.errors];
+    }
+    return [...this.errors, this.candidate];
+  }
+
+  /** Forget the current turn; the next pushed part starts a fresh one. */
+  reset(): void {
+    this.length = 0;
+    this.candidate = -1;
+    this.errors.length = 0;
+  }
+}
+
 export function selectTurnResponseIndexes(
   parts: readonly TurnPartShape[],
 ): number[] {
-  const answerIndex =
-    parts.length > 0 &&
-    parts[parts.length - 1]!.kind === "message" &&
-    parts[parts.length - 1]!.hasContent === true
-      ? parts.length - 1
-      : -1;
-  const selected: number[] = [];
-  for (let index = 0; index < parts.length; index += 1) {
-    const part = parts[index]!;
-    if (part.kind !== "message") continue;
-    if (index === answerIndex || part.hasError === true) selected.push(index);
-  }
-  return selected;
+  const selector = new TurnResponseSelector();
+  for (const part of parts) selector.push(part);
+  return selector.selectedIndexes();
 }

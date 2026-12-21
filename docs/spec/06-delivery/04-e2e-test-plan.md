@@ -81,6 +81,12 @@
   `query`/`offset`/`cursor`/`limit` with `additionalProperties: false`;
   the tool executes in the child runtime, never through the host
   `tools.execute` boundary.
+  6) Direct-reply filtering (runtime tests, not this live script): the
+  parent's intermediate progress text followed by tool activity never
+  enters any child's window — with or without a keyword `query` — while
+  the turn's trailing direct reply does; a nested spawn freezes its
+  delegating parent's window at `Task` receipt, and restart recovery
+  rebuilds the same projection in one pass.
 - **Expected:** The restricted-definition child can read, and B retrieves
   the true user marker through the tool (case-insensitive `query`); a
   `limit` of 51 returns an effective limit of 50; paging reaches older

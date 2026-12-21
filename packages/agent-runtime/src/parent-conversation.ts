@@ -580,13 +580,15 @@ export function createReadParentConversationTool(
           if (!message) continue;
           // OR over the canonical keywords; a message is visited (and
           // emitted) at most once however many keywords it matches.
-          if (
-            !normalizedQuery.matchesAll &&
-            !normalizedQuery.keywords.some((keyword) =>
-              message.content.toLowerCase().includes(keyword),
-            )
-          ) {
-            continue;
+          if (!normalizedQuery.matchesAll) {
+            // Lowercase the content once per searched message; the canonical
+            // keywords are already normalized. No caching across messages.
+            const loweredContent = message.content.toLowerCase();
+            if (
+              !normalizedQuery.keywords.some((keyword) => loweredContent.includes(keyword))
+            ) {
+              continue;
+            }
           }
           matchedIndex += 1;
           if (matchedIndex < startMessageOffset) continue;

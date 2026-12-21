@@ -360,6 +360,7 @@ import {
 } from "./parent-conversation.js";
 import {
   VisibleParentHistory,
+  parentRowHasDisqualifier,
   visibleParentTextFromRow,
   visibleUserTextFromPrompt,
 } from "./parent-visible-history.js";
@@ -825,10 +826,11 @@ export type DelegationRecord = {
   deliveredToParent?: boolean;
   childReportClaimed?: boolean; // in-flight implicit-consumption claim (ADR 0353)
   /**
-   * Visible user/assistant text of a delegating run, for its children's
+   * Visible user/assistant text of a delegating run, held as the same
+   * incremental direct-reply projection the root uses, for its children's
    * direct-parent `ReadParentConversation` (ADR 0353).
    */
-  visibleEntries?: Array<{ role: "user" | "assistant"; content: string }>;
+  visibleHistory?: VisibleParentHistory;
 };
 
 
@@ -4858,6 +4860,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         const userSpawn = spawnCaller.userSpawn;
         const callerOwnerId = spawnCaller.callerOwnerId;
         const callerRecord = spawnCaller.callerRecord;
+        // A nested spawn freezes the caller's visible window at this same
+        // receipt point, exactly like the root bound above; reads during
+        // authorization/seeding awaits must not widen it.
+        const callerVisibleBound = callerRecord?.visibleHistory?.bound();
         const requested = isRecord(params) ? String(params.agent ?? "") : "";
         const definition = this.subagents.find(
           (candidate) => candidate.name === normalizeSubagentName(requested),
@@ -5213,7 +5219,13 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             ? { permissionScope: effectivePermissionScope }
             : {}),
           ...(definition.canDelegate
-            ? { visibleEntries: task ? [{ role: "user" as const, content: task }] : [] }
+            ? {
+                visibleHistory: (() => {
+                  const history = new VisibleParentHistory();
+                  history.appendUserText(task || undefined);
+                  return history;
+                })(),
+              }
             : {}),
           delegateSessionId: chain.delegateSessionId,
           ...(worktreeKey ? { worktreeKey } : {}),
@@ -5235,7 +5247,28 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           // Direct parent only (ADR 0353): a nested leaf reads its owning
           // delegating subagent's visible text, frozen at this spawn — the
           // logical parent for a user resume, the caller otherwise.
-          const parentConversationRows = () => directParentConversationRows(logicalParentRecord, () => parentVisibleEntries?.length ? [...parentVisibleEntries].reverse() : (resumedChain?.parentChainId || callerRecord ? [] : this.visibleParentHistory.rowsThrough(parentConversationBound)));
+          // Frozen at Task receipt like the root window: the receipt caller
+          // reads its receipt bound; a logical parent that is not the
+          // receipt caller (user resume) freezes at closure creation here.
+          // Recovered rows are reversed once, here — never per query.
+          const logicalParentBound = logicalParentRecord?.visibleHistory
+            ? logicalParentRecord === callerRecord && callerVisibleBound !== undefined
+              ? callerVisibleBound
+              : logicalParentRecord.visibleHistory.bound()
+            : undefined;
+          const recoveredParentRows = parentVisibleEntries?.length
+            ? [...parentVisibleEntries].reverse()
+            : undefined;
+          const parentConversationRows = () =>
+            directParentConversationRows(
+              logicalParentRecord,
+              logicalParentBound,
+              () =>
+                recoveredParentRows ??
+                (resumedChain?.parentChainId || callerRecord
+                  ? []
+                  : this.visibleParentHistory.rowsThrough(parentConversationBound)),
+            );
           // Runtime-owned and child-only, registered at this single point
           // before scoping: attached to every delegate run regardless of
           // its definition's tool list. The reserved name never enters the
@@ -5463,6 +5496,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     record: DelegationRecord,
     result: SubagentRunResult,
   ): void {
+    // The delegating run's forwarded events carry no public turn end, so
+    // its settlement is the provable terminus that publishes a still-
+    // trailing direct-reply candidate to its children's history.
+    record.visibleHistory?.settleTurn();
     settleDelegationRecord(record, result, {
       sessionId: this.sessionId,
       addTurnUsage: (usage) => {
@@ -6370,14 +6407,32 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     contextInputIdOverride?: string | null,
   ) {
     // The single publish boundary for parent assistant text: a settled
-    // (`complete`) assistant row with no child/synthetic origin enters the
-    // visible projection exactly once, when it is published. Streaming,
-    // failed, and aborted rows never do, and child rows never pass here.
+    // (`complete`) assistant row becomes the turn's pending direct-reply
+    // candidate, but publishes only at the public `agent_end` that proves
+    // the turn finished — never at `message_end` or `turn_end` alone, since
+    // intermediate text followed by tool activity is progress. Tool events
+    // retire the candidate; streaming, failed, and aborted rows feed the
+    // selector with blocked text so they retire it without publishing.
+    // Eligibility is decided on the row itself (settled, no child/synthetic
+    // origin), independently of which part the selector picks.
     const candidate = event as unknown as { type?: unknown; message?: UiMessage };
-    if (candidate.type === "message_end" && candidate.message) {
-      this.visibleParentHistory.append(
+    if (
+      candidate.type === "message_end" &&
+      candidate.message?.role === "assistant" &&
+      !parentRowHasDisqualifier(candidate.message)
+    ) {
+      this.visibleParentHistory.appendAssistantRow(
+        candidate.message,
         visibleParentTextFromRow(candidate.message, "assistant"),
       );
+    } else if (
+      candidate.type === "tool_start" ||
+      candidate.type === "tool_end" ||
+      candidate.type === "tool_prepare"
+    ) {
+      this.visibleParentHistory.noteActivity();
+    } else if (candidate.type === "agent_end") {
+      this.visibleParentHistory.settleTurn();
     }
     const contextInputId =
       contextInputIdOverride !== undefined
