@@ -81,27 +81,6 @@ type MessageDeleteScope = "revision" | "turn" | "after";
 type MessageDeleteConfirmScope = MessageDeleteScope;
 
 /**
- * The authoritative scope items for one user turn's trash. The
- * current-version scope exists only when the turn has multiple versions;
- * the whole-turn scope always exists; the everything-after scope exists
- * only when a later message exists. With a single item there is nothing
- * to choose between, so the trigger must not open a menu at all — it goes
- * straight to that item's confirmation. Callers pass `hasAfter` from the
- * rendered entry sequence (whether any entry follows this turn), never a
- * guess from the visible window.
- */
-export function messageDeleteItemScopes(
-  message: Pick<UiMessage, "revisionCount">,
-  hasAfter: boolean,
-): MessageDeleteScope[] {
-  const scopes: MessageDeleteScope[] = [];
-  if ((message.revisionCount ?? 0) > 1) scopes.push("revision");
-  scopes.push("turn");
-  if (hasAfter) scopes.push("after");
-  return scopes;
-}
-
-/**
  * Whether a user row may carry the scoped-delete trash at all: the same
  * independent-top-level definition the host enforces for every scoped
  * anchor (`session.deleteMessagesScoped` refuses a child, nested, other-
@@ -123,40 +102,28 @@ export function isDeletableUserMessage(message: UiMessage): boolean {
 
 /*
  * The delete affordance for one top-level user turn, shared by the user
- * row's trash and the assistant toolbar's trash. The user row's scopes are
- * derived once (`messageDeleteItemScopes`): the current-version scope only
- * when the turn has multiple versions, the whole-turn scope always, and
- * the everything-after scope only when a later independent turn exists.
- * items array drives both the menu rendering and the trigger behavior:
- * with more than one item the trash opens the menu; with exactly one item
- * there is nothing to choose, so the trash opens that scope's confirmation
- * directly and no menu is rendered. The assistant row carries only the
- * everything-after scope, so its trash likewise opens that confirmation
- * directly. Every scope names the owning user message by id — never a
- * neighbouring row — and the revision scope also names the version that
- * is active.
+ * row's trash and the assistant toolbar's trash. Scope availability is
+ * host-authoritative: clicking the trash queries the host for this anchor's
+ * scopes (the same anchor rule and turn boundary scoped deletion uses) and
+ * only then acts — one scope opens that scope's confirmation directly, more
+ * than one opens the anchored menu, and a failed query opens nothing. The
+ * assistant variant offers only the everything-after scope, and only when
+ * the host says one exists. The revision scope names the host-resolved
+ * active revision; the renderer never derives it from the row.
  */
 export function MessageDeleteMenu({
   message,
   disabled = false,
   variant = "menu",
-  hasAfter = false,
 }: {
   /** The owning top-level user message every scope acts on. */
-  message: Pick<UiMessage, "id" | "revisionCount" | "activeRevision">;
+  message: Pick<UiMessage, "id">;
   disabled?: boolean;
   variant?: "menu" | "after";
-  /**
-   * Whether any later message exists after this turn (menu variant only).
-   * Drives the everything-after item, and therefore whether the trash has
-   * anything to choose between. Defaults to false (no later entry): a
-   * caller that cannot prove a later message exists must not offer the
-   * after scope.
-   */
-  hasAfter?: boolean;
 }) {
   const { t } = useTranslation();
   const deleteMessage = useAppStore((s) => s.deleteMessage);
+  const loadDeleteMessageOptions = useAppStore((s) => s.loadDeleteMessageOptions);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmScope, setConfirmScope] = useState<MessageDeleteConfirmScope | null>(null);
   const [busy, setBusy] = useState(false);
@@ -171,12 +138,37 @@ export function MessageDeleteMenu({
   // trash names the one action it performs.
   const deleteLabel =
     variant === "after" ? t("chat.deleteAfterThisTurn") : t("chat.deleteMessage");
-  const activeRevision = message.activeRevision ?? message.revisionCount ?? 1;
-  // One authoritative items array drives the menu rendering, the trigger
-  // behavior, and the trigger's aria: more than one item opens the menu,
-  // exactly one item goes straight to that scope's confirmation.
-  const items = messageDeleteItemScopes(message, hasAfter);
-  const singleItem = items.length === 1 ? items[0] : undefined;
+  // Host-returned scopes for the currently open menu, and the host-resolved
+  // active revision a revision-scoped confirmation must name. Both are set
+  // only by a fresh query on trigger click; rendering never queries.
+  const [items, setItems] = useState<MessageDeleteScope[]>([]);
+  const [hostActiveRevision, setHostActiveRevision] = useState<number | undefined>(undefined);
+  const [querying, setQuerying] = useState(false);
+  const queryingRef = useRef(false);
+  const querySeqRef = useRef(0);
+  const queryAbortRef = useRef<AbortController | null>(null);
+  // The anchor is a store-owned row object: revision activation (or any
+  // transcript replacement) publishes a new object under the same id.
+  // That replacement invalidates everything derived from the old row -
+  // an in-flight query, an open menu, a pending confirmation, and the
+  // host revision they captured - so a fresh click re-queries the host.
+  useEffect(() => {
+    querySeqRef.current += 1;
+    queryAbortRef.current?.abort();
+    queryingRef.current = false;
+    setQuerying(false);
+    setItems([]);
+    setHostActiveRevision(undefined);
+    setMenuOpen(false);
+    setConfirmScope(null);
+  }, [message]);
+  useEffect(
+    () => () => {
+      querySeqRef.current += 1;
+      queryAbortRef.current?.abort();
+    },
+    [],
+  );
 
   const restoreTriggerFocus = () => {
     if (triggerRef.current?.isConnected) triggerRef.current.focus();
@@ -202,7 +194,10 @@ export function MessageDeleteMenu({
     setBusy(true);
     try {
       if (scope === "revision") {
-        await deleteMessage(message.id, "revision", activeRevision);
+        // Only the host-resolved active revision may be named; without a
+        // fresh authoritative answer there is nothing safe to send.
+        if (hostActiveRevision === undefined) return;
+        await deleteMessage(message.id, "revision", hostActiveRevision);
       } else if (scope === "after") {
         await deleteMessage(message.id, "after");
       } else {
@@ -226,17 +221,43 @@ export function MessageDeleteMenu({
   };
 
   const onTriggerClick = () => {
-    if (variant === "after") {
-      setConfirmScope("after");
+    if (disabled || busyRef.current || queryingRef.current || confirmScope) return;
+    if (variant === "menu" && menuOpen) {
+      setMenuOpen(false);
       return;
     }
-    // Exactly one scope: nothing to choose, so the trash goes straight
-    // to that scope's confirmation and no menu is rendered.
-    if (singleItem) {
-      setConfirmScope(singleItem);
-      return;
-    }
-    setMenuOpen((open) => !open);
+    const seq = (querySeqRef.current += 1);
+    queryAbortRef.current?.abort();
+    const controller = new AbortController();
+    queryAbortRef.current = controller;
+    queryingRef.current = true;
+    setQuerying(true);
+    void (async () => {
+      try {
+        const options = await loadDeleteMessageOptions(message.id, controller.signal);
+        if (seq !== querySeqRef.current || controller.signal.aborted) return;
+        if (!options) return;
+        setHostActiveRevision(options.activeRevision);
+        if (variant === "after") {
+          if (options.scopes.includes("after")) setConfirmScope("after");
+          return;
+        }
+        setItems(options.scopes);
+        if (options.scopes.length === 1) {
+          setConfirmScope(options.scopes[0]);
+        } else {
+          setMenuOpen(true);
+        }
+      } catch {
+        // The store reports query failures; no menu or confirmation opens
+        // on a failed lookup, and no scope is guessed locally.
+      } finally {
+        if (seq === querySeqRef.current) {
+          queryingRef.current = false;
+          setQuerying(false);
+        }
+      }
+    })();
   };
 
   const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -260,24 +281,6 @@ export function MessageDeleteMenu({
 
   return (
     <span className="message-delete-menu">
-      {variant === "menu" && singleItem ? (
-        // One scope only: no menu to choose from. The trash is a plain
-        // button that opens that scope's confirmation directly.
-        <TooltipButton
-          ref={(node) => {
-            triggerRef.current = node;
-          }}
-          type="button"
-          className="copy-btn icon danger"
-          tooltip={deleteLabel}
-          ariaLabel={deleteLabel}
-          disabled={disabled || busy}
-          aria-haspopup="dialog"
-          onClick={onTriggerClick}
-        >
-          <IconTrash size={13} />
-        </TooltipButton>
-      ) : (
       <AnchoredMenu
         open={variant === "menu" && menuOpen}
         onClose={() => setMenuOpen(false)}
@@ -299,7 +302,7 @@ export function MessageDeleteMenu({
             className="copy-btn icon danger"
             tooltip={deleteLabel}
             ariaLabel={deleteLabel}
-            disabled={disabled || busy}
+            disabled={disabled || busy || querying}
             aria-haspopup={variant === "after" ? "dialog" : "menu"}
             aria-expanded={variant === "menu" ? menuOpen : undefined}
             aria-controls={variant === "menu" && menuOpen ? menuId : undefined}
@@ -331,7 +334,6 @@ export function MessageDeleteMenu({
           </button>
         ))}
       </AnchoredMenu>
-      )}
       {/* The row's paint containment would clip this fixed confirmation
           overlay (and leave rows painted above its buttons), so it mounts
           on the shared portal overlay host like other modal dialogs. */}
@@ -397,16 +399,9 @@ export function MessageDeleteMenu({
 export const MessageRow = memo(function MessageRow({
   message,
   isRunning,
-  hasAfter = false,
 }: {
   message: UiMessage;
   isRunning: boolean;
-  /**
-   * Whether any later entry exists after this row in the rendered
-   * transcript. Forwarded to the delete trash's everything-after scope;
-   * the transcript passes it from the entry sequence, never a guess.
-   */
-  hasAfter?: boolean;
 }) {
   const { t } = useTranslation();
   const openSelectedTextMenu = useTranscriptMenu();
@@ -714,7 +709,7 @@ export const MessageRow = memo(function MessageRow({
               </TooltipButton>
             ) : null}
             {deletableUserMessage ? (
-              <MessageDeleteMenu message={message} disabled={isRunning} hasAfter={hasAfter} />
+              <MessageDeleteMenu message={message} disabled={isRunning} />
             ) : null}
             <ActionSlotSide slot="userAction" side="right" message={slotUser} />
           </div>

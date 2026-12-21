@@ -24,6 +24,7 @@ import type {
   ProviderPublic,
   ReviewFileRollbackResult,
   ReviewRollbackResult,
+  SessionDeleteMessageOptionsResult,
   SessionHistoryScope,
   SessionSummary,
   SessionThinkingLevel,
@@ -360,6 +361,10 @@ export type AppState = {
     scope?: "turn" | "after" | "revision",
     expectedRevision?: number,
   ) => Promise<void>;
+  loadDeleteMessageOptions: (
+    messageId: string,
+    signal?: AbortSignal,
+  ) => Promise<SessionDeleteMessageOptionsResult | null>;
   rollbackWorkspaceChange: (
     messageId: string,
     snapshotId: string,

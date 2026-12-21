@@ -579,3 +579,65 @@ test("scope after completion for a session left mid-flight caches the reload onl
     stub.restore();
   }
 });
+
+function stubOptions(handler) {
+  const original = api.deleteSessionMessageOptions;
+  const calls = [];
+  api.deleteSessionMessageOptions = (...args) => {
+    calls.push(args);
+    return handler(...args);
+  };
+  return {
+    calls,
+    restore: () => {
+      api.deleteSessionMessageOptions = original;
+    },
+  };
+}
+
+test("a delete-options answer landing after the row set changed is discarded, then a fresh query answers for the new rows", async () => {
+  const h = harness({ messages: revised });
+  let next;
+  const stub = stubOptions(() => next);
+  try {
+    let resolveOptions;
+    next = new Promise((resolve) => { resolveOptions = resolve; });
+    const pending = h.slice().loadDeleteMessageOptions("u2");
+    // Revision activation keeps the root id but publishes a new row set
+    // with the anchor at a different active revision.
+    const activated = revised.map((row) => (row.id === "u2" ? { ...row, activeRevision: 1 } : row));
+    h.publish("s1", activated);
+    resolveOptions({
+      ok: true, sessionId: "s1", messageId: "u2",
+      scopes: ["revision", "turn"], revisionCount: 2, activeRevision: 2,
+    });
+    assert.equal(await pending, null, "the pre-activation answer must not resolve for the new rows");
+    assert.equal(h.get().error, null, "a discarded answer reports no error");
+    assert.equal(h.get().errorCode, null);
+    next = Promise.resolve({
+      ok: true, sessionId: "s1", messageId: "u2",
+      scopes: ["turn"], revisionCount: 1, activeRevision: 1,
+    });
+    const fresh = await h.slice().loadDeleteMessageOptions("u2");
+    assert.deepEqual(fresh?.scopes, ["turn"], "a fresh query answers against the current rows");
+    assert.equal(stub.calls.length, 2);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a delete-options failure landing after the row set changed stays silent", async () => {
+  const h = harness({ messages: revised });
+  let rejectOptions;
+  const stub = stubOptions(() => new Promise((_resolve, reject) => { rejectOptions = reject; }));
+  try {
+    const pending = h.slice().loadDeleteMessageOptions("u2");
+    h.publish("s1", [...revised, user("u4"), assistant("a4")]);
+    rejectOptions(Object.assign(new Error("method not found"), { code: "METHOD_NOT_FOUND" }));
+    assert.equal(await pending, null);
+    assert.equal(h.get().error, null, "a failure for superseded rows must not surface over the new transcript");
+    assert.equal(h.get().errorCode, null);
+  } finally {
+    stub.restore();
+  }
+});

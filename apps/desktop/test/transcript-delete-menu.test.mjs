@@ -183,7 +183,7 @@ function createHooksHarness() {
     pendingEffects = [];
   }
 
-  return { api, runEffects, beginRender: () => { cursor = 0; pendingEffects = []; } };
+  return { api, runEffects, unmount: () => { for (const slot of effectSlots) slot?.cleanup?.(); }, beginRender: () => { cursor = 0; pendingEffects = []; } };
 }
 
 const childElements = (node, out = []) => {
@@ -208,7 +208,7 @@ const textOf = (node) => {
 };
 
 /** Mounts MessageDeleteMenu with recording hooks and a fake window. */
-function mountDeleteMenu(tContext, props, { calls }) {
+function mountDeleteMenu(tContext, props, { calls, optionCalls = [], deleteOptions = null }) {
   const harness = createHooksHarness();
   const listeners = new Map();
   const fakeWindow = {
@@ -230,6 +230,10 @@ function mountDeleteMenu(tContext, props, { calls }) {
   const store = {
     deleteMessage: async (...args) => {
       calls.push(args);
+    },
+    loadDeleteMessageOptions: async (messageId, signal) => {
+      optionCalls.push([messageId]);
+      return typeof deleteOptions === "function" ? deleteOptions(messageId, signal) : deleteOptions;
     },
   };
   const sharedStub = {
@@ -312,52 +316,56 @@ function mountDeleteMenu(tContext, props, { calls }) {
     }
   };
 
-  return { render, triggerOf, menuItemsOf, dialogOf, dialogButtonOf, click, pressEscape, listeners, anchoredMenuOf, closeMenu };
+  return { render, triggerOf, menuItemsOf, dialogOf, dialogButtonOf, click, pressEscape, listeners, anchoredMenuOf, closeMenu, unmount: () => harness.unmount(), optionCalls };
 }
 
-const multiVersionUser = { id: "u1", revisionCount: 3, activeRevision: 2 };
+const multiVersionUser = { id: "u1", revisionCount: 99, activeRevision: 99 };
+const settle = async () => { await flush(); await flush(); await flush(); };
+const hostOptions = (scopes, extra = {}) => ({
+  ok: true,
+  sessionId: "local-session",
+  messageId: "u1",
+  scopes,
+  revisionCount: extra.revisionCount ?? 1,
+  activeRevision: extra.activeRevision ?? 1,
+});
 
-test("the user trash opens the scoped menu and the current-version scope confirms before deleting", async (t) => {
+test("the user trash queries the host on click, then opens the scoped menu; revision uses the host-resolved active revision", async (t) => {
   const calls = [];
-  const ui = mountDeleteMenu(t, { message: multiVersionUser, hasAfter: true }, { calls });
+  const optionCalls = [];
+  const ui = mountDeleteMenu(t, { message: multiVersionUser }, {
+    calls, optionCalls,
+    deleteOptions: hostOptions(["revision", "turn", "after"], { revisionCount: 3, activeRevision: 2 }),
+  });
 
   let tree = ui.render();
   const trigger = ui.triggerOf(tree);
   assert.equal(trigger.props.ariaLabel, chat.deleteMessage);
   assert.equal(trigger.props["aria-haspopup"], "menu");
   assert.equal(trigger.props["aria-expanded"], false);
+  assert.deepEqual(optionCalls, [], "rendering never queries the host");
   assert.equal(ui.menuItemsOf(tree).length, 0, "the menu starts closed");
   assert.equal(ui.dialogOf(tree), undefined);
 
   ui.click(trigger);
+  await settle();
   tree = ui.render();
+  assert.deepEqual(optionCalls, [["u1"]], "one host query per trigger click");
   const anchored = ui.anchoredMenuOf(tree);
-  assert.ok(anchored, "the delete menu renders through the shared AnchoredMenu primitive");
   assert.equal(anchored.props.open, true, "the anchored menu is open");
   assert.equal(anchored.props.role, "menu");
   assert.equal(anchored.props.align, "end", "the menu right-aligns to its trash trigger");
-  // Direction contract (user-chosen default): the caller passes NO side,
-  // so the shared AnchoredMenu default ("bottom") opens the menu below
-  // the trigger and flips above only when below-space runs out. A
-  // caller-forced side="top" here was the shipped defect this pins
-  // against; the rendered geometry is proven by the Electron phase.
   assert.equal(anchored.props.side, undefined, "the menu takes the primitive's default side (below the trigger), never a caller-forced top");
   assert.equal(anchored.props.menuClassName, "context-menu message-delete-menu-popover");
   assert.equal(ui.triggerOf(tree).props["aria-expanded"], true);
-  assert.deepEqual(
-    ui.menuItemsOf(tree).map(textOf),
-    [chat.deleteCurrentVersion, chat.deleteThisTurn, chat.deleteAfterThisTurn],
-    "multiple versions offer the current-version scope first",
-  );
+  assert.deepEqual(ui.menuItemsOf(tree).map(textOf), [chat.deleteCurrentVersion, chat.deleteThisTurn, chat.deleteAfterThisTurn]);
 
   ui.click(ui.menuItemsOf(tree)[0]);
   tree = ui.render();
   const dialog = ui.dialogOf(tree);
   assert.ok(dialog, "the revision scope asks for confirmation");
   assert.equal(dialog.props["aria-modal"], "true");
-  const dialogText = textOf(dialog);
-  assert.match(dialogText, /Delete this version\?/);
-  assert.match(dialogText, /adjacent version becomes active/);
+  assert.match(textOf(dialog), /Delete this version\?/);
   assert.deepEqual(calls, [], "nothing is deleted before confirmation");
 
   ui.click(ui.dialogButtonOf(tree, chat.cancelDelete));
@@ -365,114 +373,128 @@ test("the user trash opens the scoped menu and the current-version scope confirm
   assert.equal(ui.dialogOf(tree), undefined, "cancel closes the confirmation");
   assert.deepEqual(calls, []);
 
+  // A repeat click after cancel re-queries the host rather than reusing the
+  // previous answer (the transcript may have changed since).
   ui.click(ui.triggerOf(tree));
+  await settle();
   tree = ui.render();
+  assert.equal(optionCalls.length, 2, "the repeat click queries again");
   ui.click(ui.menuItemsOf(tree)[0]);
   tree = ui.render();
   ui.click(ui.dialogButtonOf(tree, chat.confirmDelete));
-  await flush();
+  await settle();
   tree = ui.render();
   assert.equal(ui.dialogOf(tree), undefined, "the confirmation closes after deleting");
-  assert.deepEqual(calls, [["u1", "revision", 2]], "the owning user id and active revision are passed");
+  assert.deepEqual(calls, [["u1", "revision", 2]], "the host-resolved active revision is named, never the row's");
 });
 
-test("without multiple versions but with later messages there is no current-version item, and the turn scope confirms from the menu", async (t) => {
+test("host scopes [turn, after] open a two-item menu and the turn scope confirms from it", async (t) => {
   const calls = [];
-  const ui = mountDeleteMenu(t, { message: { id: "u2", revisionCount: 1, activeRevision: 1 }, hasAfter: true }, { calls });
-
+  const ui = mountDeleteMenu(t, { message: { id: "u2" } }, {
+    calls,
+    deleteOptions: { ...hostOptions(["turn", "after"]), messageId: "u2" },
+  });
   let tree = ui.render();
-  const trigger = ui.triggerOf(tree);
-  assert.equal(trigger.props["aria-haspopup"], "menu", "two scopes keep the menu trigger semantics");
-  assert.equal(trigger.props["aria-expanded"], false);
-  ui.click(trigger);
+  ui.click(ui.triggerOf(tree));
+  await settle();
   tree = ui.render();
-  assert.deepEqual(
-    ui.menuItemsOf(tree).map(textOf),
-    [chat.deleteThisTurn, chat.deleteAfterThisTurn],
-    "a single version never offers a version-only delete",
-  );
-
+  assert.deepEqual(ui.menuItemsOf(tree).map(textOf), [chat.deleteThisTurn, chat.deleteAfterThisTurn]);
   ui.click(ui.menuItemsOf(tree)[0]);
   tree = ui.render();
-  const dialog = ui.dialogOf(tree);
-  assert.ok(dialog, "the turn scope asks for confirmation before deleting");
-  assert.match(textOf(dialog), /Delete this turn\\?/);
-  assert.match(textOf(dialog), /Later turns stay/);
-  assert.deepEqual(calls, [], "nothing is deleted before confirmation");
+  assert.ok(ui.dialogOf(tree), "the turn scope asks for confirmation before deleting");
+  assert.deepEqual(calls, []);
   ui.click(ui.dialogButtonOf(tree, chat.confirmDelete));
-  await flush();
-  assert.deepEqual(calls, [["u2", "turn"]], "the menu passes the explicit turn scope (all versions, later turns kept)");
+  await settle();
+  assert.deepEqual(calls, [["u2", "turn"]], "the menu passes the explicit turn scope, never the legacy omitted scope");
 });
 
-test("a single-version turn with nothing after it has one scope: the trash opens its confirmation directly, with no menu", async (t) => {
+test("host scopes [turn] only (single visible turn, long same-turn trace): no menu, direct confirmation", async (t) => {
   const calls = [];
-  const ui = mountDeleteMenu(t, { message: { id: "u2", revisionCount: 1, activeRevision: 1 } }, { calls });
-
+  const optionCalls = [];
+  const ui = mountDeleteMenu(t, { message: { id: "u2" } }, {
+    calls, optionCalls,
+    deleteOptions: { ...hostOptions(["turn"]), messageId: "u2" },
+  });
   let tree = ui.render();
-  const trigger = ui.triggerOf(tree);
-  assert.equal(trigger.props.ariaLabel, chat.deleteMessage);
-  assert.equal(trigger.props["aria-haspopup"], "dialog", "single-item mode is a plain button opening a dialog, not a menu trigger");
-  assert.equal(trigger.props["aria-expanded"], undefined, "no menu semantics in single-item mode");
-  assert.equal(trigger.props["aria-controls"], undefined);
-  assert.equal(ui.anchoredMenuOf(tree), undefined, "no anchored menu is rendered for one scope");
-  assert.equal(ui.menuItemsOf(tree).length, 0);
-  assert.equal(ui.dialogOf(tree), undefined);
-
-  ui.click(trigger);
+  ui.click(ui.triggerOf(tree));
+  await settle();
   tree = ui.render();
-  assert.equal(ui.anchoredMenuOf(tree), undefined, "clicking the trash still renders no menu");
+  assert.equal(ui.anchoredMenuOf(tree).props.open, false, "one host scope never opens a menu");
   assert.equal(ui.menuItemsOf(tree).length, 0);
   const dialog = ui.dialogOf(tree);
-  assert.ok(dialog, "the single turn scope opens its confirmation directly");
-  assert.match(textOf(dialog), /Delete this turn\\?/);
-  assert.match(textOf(dialog), /every version of this turn will be deleted/);
+  assert.ok(dialog, "the single host scope opens its confirmation directly");
+  assert.match(textOf(dialog), /Delete this turn\?/);
   assert.deepEqual(calls, [], "nothing is deleted before confirmation");
-
   ui.click(ui.dialogButtonOf(tree, chat.cancelDelete));
   tree = ui.render();
   assert.equal(ui.dialogOf(tree), undefined, "cancel closes the confirmation");
-  assert.deepEqual(calls, [], "cancel deletes nothing");
-
+  assert.deepEqual(calls, []);
   ui.click(ui.triggerOf(tree));
+  await settle();
   tree = ui.render();
+  assert.equal(optionCalls.length, 2, "the confirmed attempt re-queries");
   assert.ok(ui.dialogOf(tree), "the confirmation reopens on the confirmed attempt");
   ui.click(ui.dialogButtonOf(tree, chat.confirmDelete));
-  await flush();
+  await settle();
+  assert.deepEqual(calls, [["u2", "turn"]]);
+});
+
+test("a repeat click re-reads host scopes: [turn, after] becoming [turn] goes straight to confirmation", async (t) => {
+  const calls = [];
+  let query = 0;
+  const ui = mountDeleteMenu(t, { message: { id: "u4" } }, {
+    calls,
+    deleteOptions: () => ({ ...hostOptions(query++ === 0 ? ["turn", "after"] : ["turn"]), messageId: "u4" }),
+  });
+  let tree = ui.render();
+  ui.click(ui.triggerOf(tree));
+  await settle();
   tree = ui.render();
-  assert.equal(ui.dialogOf(tree), undefined, "the confirmation closes after deleting");
-  assert.deepEqual(calls, [["u2", "turn"]], "the direct path passes the explicit turn scope, never the legacy omitted scope");
+  assert.equal(ui.menuItemsOf(tree).length, 2, "first answer offers the choice");
+  ui.click(ui.triggerOf(tree));
+  tree = ui.render();
+  assert.equal(ui.anchoredMenuOf(tree).props.open, false, "trigger click while open closes the menu");
+  ui.click(ui.triggerOf(tree));
+  await settle();
+  tree = ui.render();
+  assert.ok(ui.dialogOf(tree), "the refreshed single-scope answer confirms directly, with no stale menu");
+  ui.click(ui.dialogButtonOf(tree, chat.confirmDelete));
+  await settle();
+  assert.deepEqual(calls, [["u4", "turn"]]);
 });
 
 test("the after scope from the user menu confirms that the selected question and reply stay", async (t) => {
   const calls = [];
-  const ui = mountDeleteMenu(t, { message: { id: "u3" }, hasAfter: true }, { calls });
-
+  const ui = mountDeleteMenu(t, { message: { id: "u3" } }, {
+    calls,
+    deleteOptions: { ...hostOptions(["turn", "after"]), messageId: "u3" },
+  });
   let tree = ui.render();
   ui.click(ui.triggerOf(tree));
+  await settle();
   tree = ui.render();
   ui.click(ui.menuItemsOf(tree)[1]);
   tree = ui.render();
-  const dialog = ui.dialogOf(tree);
-  assert.ok(dialog, "the after scope asks for confirmation");
-  assert.match(textOf(dialog), /This question and its reply stay/);
+  assert.ok(ui.dialogOf(tree), "the after scope asks for confirmation");
+  assert.match(textOf(ui.dialogOf(tree)), /This question and its reply stay/);
   assert.deepEqual(calls, []);
-
   ui.click(ui.dialogButtonOf(tree, chat.confirmDelete));
-  await flush();
+  await settle();
   assert.deepEqual(calls, [["u3", "after"]]);
 });
 
 test("arrow keys move between items on the anchored surface, and its close prop dismisses without deleting", async (t) => {
   const calls = [];
-  const ui = mountDeleteMenu(t, { message: multiVersionUser, hasAfter: true }, { calls });
-
+  const ui = mountDeleteMenu(t, { message: multiVersionUser }, {
+    calls,
+    deleteOptions: hostOptions(["revision", "turn", "after"], { revisionCount: 3, activeRevision: 2 }),
+  });
   let tree = ui.render();
   ui.click(ui.triggerOf(tree));
+  await settle();
   tree = ui.render();
   const anchored = ui.anchoredMenuOf(tree);
-  assert.ok(anchored, "the menu surface is mounted through AnchoredMenu");
   assert.equal(anchored.props.open, true);
-
   const focused = [];
   const fakeItem = () => ({ focus: () => focused.push(true) });
   const items = [fakeItem(), fakeItem(), fakeItem()];
@@ -483,55 +505,172 @@ test("arrow keys move between items on the anchored surface, and its close prop 
     currentTarget: { querySelectorAll: () => items },
   });
   assert.equal(focused.length, 1, "ArrowDown moves focus to the next item");
-
-  // Escape, outside press, and scroll repositioning belong to the shared
-  // AnchoredMenu primitive (proven rendered by the Electron geometry
-  // phase); here its close request must simply close this menu.
   ui.closeMenu(tree);
   tree = ui.render();
   assert.equal(ui.anchoredMenuOf(tree).props.open, false, "the primitive's close request closes the menu");
-  assert.equal(ui.menuItemsOf(tree).length, 0, "items unmount with the closed anchored surface, as in the real primitive");
+  assert.equal(ui.menuItemsOf(tree).length, 0);
   assert.deepEqual(calls, []);
 });
 
-test("the assistant variant skips the menu and confirms the after scope for its owning user", async (t) => {
-  const calls = [];
-  const ui = mountDeleteMenu(
-    t,
-    { message: { id: "u9", revisionCount: 2, activeRevision: 1 }, variant: "after" },
-    { calls },
-  );
-
-  let tree = ui.render();
-  const trigger = ui.triggerOf(tree);
+test("the assistant variant confirms after only when the host offers it; absent after opens nothing", async (t) => {
+  const withCalls = [];
+  const withUi = mountDeleteMenu(t, { message: { id: "u9" }, variant: "after" }, {
+    calls: withCalls,
+    deleteOptions: { ...hostOptions(["turn", "after"]), messageId: "u9" },
+  });
+  let tree = withUi.render();
+  const trigger = withUi.triggerOf(tree);
   assert.equal(trigger.props.ariaLabel, chat.deleteAfterThisTurn);
   assert.equal(trigger.props["aria-haspopup"], "dialog");
+  withUi.click(trigger);
+  await settle();
+  tree = withUi.render();
+  assert.equal(withUi.menuItemsOf(tree).length, 0, "no menu opens on the assistant variant");
+  assert.ok(withUi.dialogOf(tree), "the after confirmation opens directly");
+  withUi.click(withUi.dialogButtonOf(tree, chat.confirmDelete));
+  await settle();
+  assert.deepEqual(withCalls, [["u9", "after"]]);
 
-  ui.click(trigger);
-  tree = ui.render();
-  assert.equal(ui.menuItemsOf(tree).length, 0, "no menu opens on the assistant variant");
-  assert.ok(ui.dialogOf(tree), "the after confirmation opens directly");
-  assert.match(textOf(ui.dialogOf(tree)), /This question and its reply stay/);
-
-  ui.click(ui.dialogButtonOf(tree, chat.confirmDelete));
-  await flush();
-  assert.deepEqual(calls, [["u9", "after"]], "the scope names the owning top-level user, not the assistant row");
+  const withoutCalls = [];
+  const withoutUi = mountDeleteMenu(t, { message: { id: "u9" }, variant: "after" }, {
+    calls: withoutCalls,
+    deleteOptions: { ...hostOptions(["turn"]), messageId: "u9" },
+  });
+  tree = withoutUi.render();
+  withoutUi.click(withoutUi.triggerOf(tree));
+  await settle();
+  tree = withoutUi.render();
+  assert.equal(withoutUi.dialogOf(tree), undefined, "absent after cannot open a bogus confirmation");
+  assert.deepEqual(withoutCalls, []);
 });
 
-test("a disabled (running) delete affordance cannot delete through the menu", async (t) => {
+test("a failed host query (older host) opens no menu and deletes nothing", async (t) => {
   const calls = [];
-  const ui = mountDeleteMenu(t, { message: multiVersionUser, disabled: true }, { calls });
+  const ui = mountDeleteMenu(t, { message: { id: "u5" } }, {
+    calls,
+    deleteOptions: () => { throw Object.assign(new Error("method not found: session.deleteMessageOptions"), { code: "METHOD_NOT_FOUND" }); },
+  });
+  let tree = ui.render();
+  ui.click(ui.triggerOf(tree));
+  await settle();
+  tree = ui.render();
+  assert.equal(ui.anchoredMenuOf(tree).props.open, false, "no menu on query failure");
+  assert.equal(ui.menuItemsOf(tree).length, 0);
+  assert.equal(ui.dialogOf(tree), undefined, "no confirmation on query failure");
+  assert.deepEqual(calls, []);
+  assert.equal(ui.triggerOf(tree).props.disabled, false, "the trigger is usable again after the failure settles");
+});
 
+test("duplicate clicks while the host query is in flight query once", async (t) => {
+  const calls = [];
+  const optionCalls = [];
+  let resolveOptions;
+  const ui = mountDeleteMenu(t, { message: { id: "u6" } }, {
+    calls, optionCalls,
+    deleteOptions: () => new Promise((resolve) => { resolveOptions = resolve; }),
+  });
+  let tree = ui.render();
+  ui.click(ui.triggerOf(tree));
+  ui.click(ui.triggerOf(tree));
+  ui.click(ui.triggerOf(tree));
+  assert.equal(optionCalls.length, 1, "in-flight duplicate clicks do not re-query");
+  resolveOptions({ ...hostOptions(["turn"]), messageId: "u6" });
+  await settle();
+  tree = ui.render();
+  assert.ok(ui.dialogOf(tree), "the single settled answer still confirms directly");
+});
+
+test("a host answer arriving after disposal (session switch) opens nothing", async (t) => {
+  const calls = [];
+  let resolveOptions;
+  const ui = mountDeleteMenu(t, { message: { id: "u7" } }, {
+    calls,
+    deleteOptions: () => new Promise((resolve) => { resolveOptions = resolve; }),
+  });
+  let tree = ui.render();
+  ui.click(ui.triggerOf(tree));
+  ui.unmount();
+  resolveOptions({ ...hostOptions(["turn", "after"]), messageId: "u7" });
+  await settle();
+  tree = ui.render();
+  assert.equal(ui.anchoredMenuOf(tree).props.open, false, "a stale answer cannot open the menu");
+  assert.equal(ui.dialogOf(tree), undefined);
+  assert.deepEqual(calls, []);
+});
+
+test("activating another revision while the scope query is in flight discards the stale answer; a fresh click queries the new state", async (t) => {
+  const calls = [];
+  const optionCalls = [];
+  let resolveOptions;
+  let first = true;
+  const props = { message: { id: "u9", revisionCount: 2, activeRevision: 2 } };
+  const ui = mountDeleteMenu(t, props, {
+    calls, optionCalls,
+    deleteOptions: () => {
+      if (first) {
+        first = false;
+        return new Promise((resolve) => { resolveOptions = resolve; });
+      }
+      return { ...hostOptions(["turn"]), messageId: "u9" };
+    },
+  });
+  let tree = ui.render();
+  ui.click(ui.triggerOf(tree));
+  assert.equal(optionCalls.length, 1, "the click starts one host query");
+  // Revision activation: same root id, replacement anchor object.
+  props.message = { id: "u9", revisionCount: 2, activeRevision: 1 };
+  tree = ui.render();
+  resolveOptions({ ...hostOptions(["revision", "turn"], { revisionCount: 2, activeRevision: 2 }), messageId: "u9" });
+  await settle();
+  tree = ui.render();
+  assert.equal(ui.anchoredMenuOf(tree).props.open, false, "stale scopes must not open the menu");
+  assert.equal(ui.dialogOf(tree), undefined, "stale scopes must not open a confirmation");
+  assert.deepEqual(calls, [], "nothing is deleted from a stale answer");
+  // A fresh click queries the current state and acts on the new answer.
+  ui.click(ui.triggerOf(tree));
+  await settle();
+  tree = ui.render();
+  assert.equal(optionCalls.length, 2, "the fresh click re-queries");
+  assert.ok(ui.dialogOf(tree), "the current single-scope answer confirms directly");
+  assert.deepEqual(calls, [], "still nothing deleted before confirmation");
+});
+
+test("a disabled (running) delete affordance does not query or delete", async (t) => {
+  const calls = [];
+  const optionCalls = [];
+  const ui = mountDeleteMenu(t, { message: { id: "u8" }, disabled: true }, {
+    calls, optionCalls,
+    deleteOptions: { ...hostOptions(["turn", "after"]), messageId: "u8" },
+  });
   let tree = ui.render();
   assert.equal(ui.triggerOf(tree).props.disabled, true);
-  // A real disabled button never fires click; force the menu open through the
-  // handler to prove the items and the delete call are gated regardless.
   ui.click(ui.triggerOf(tree));
+  await settle();
   tree = ui.render();
-  assert.ok(ui.menuItemsOf(tree).every((item) => item.props.disabled === true));
-  ui.click(ui.menuItemsOf(tree)[1]);
-  await flush();
-  assert.deepEqual(calls, [], "the turn scope is gated while running");
+  assert.deepEqual(optionCalls, [], "no query while running");
+  assert.equal(ui.dialogOf(tree), undefined);
+  assert.deepEqual(calls, []);
+});
+
+test("parseDeleteMessageOptions rejects malformed host answers instead of guessing", () => {
+  const { parseDeleteMessageOptions } = load(new URL("../src/lib/delete-message-options.ts", import.meta.url), {
+    "@pi-desktop/shared": {},
+  });
+  const base = { ok: true, sessionId: "s1", messageId: "u1", scopes: ["turn"], revisionCount: 1, activeRevision: 1 };
+  assert.deepEqual(parseDeleteMessageOptions(base, "s1", "u1"), base);
+  assert.deepEqual(
+    parseDeleteMessageOptions({ ...base, scopes: ["after", "turn"], revisionCount: 2, activeRevision: 2 }, "s1", "u1")?.scopes,
+    ["turn", "after"],
+    "scopes normalize to canonical order",
+  );
+  assert.equal(parseDeleteMessageOptions({ ...base, sessionId: "s2" }, "s1", "u1"), null, "foreign session");
+  assert.equal(parseDeleteMessageOptions({ ...base, messageId: "u2" }, "s1", "u1"), null, "foreign message");
+  assert.equal(parseDeleteMessageOptions({ ...base, scopes: ["everything"] }, "s1", "u1"), null, "unknown scope");
+  assert.equal(parseDeleteMessageOptions({ ...base, scopes: ["turn", "turn"] }, "s1", "u1"), null, "repeated scope");
+  assert.equal(parseDeleteMessageOptions({ ...base, scopes: ["after"] }, "s1", "u1"), null, "missing always-present turn");
+  assert.equal(parseDeleteMessageOptions({ ...base, scopes: ["revision", "turn"], revisionCount: 1, activeRevision: 1 }, "s1", "u1"), null, "revision without multiple versions");
+  assert.equal(parseDeleteMessageOptions({ ...base, scopes: ["revision", "turn"], revisionCount: 2, activeRevision: 3 }, "s1", "u1"), null, "active revision outside the family");
+  assert.equal(parseDeleteMessageOptions(null, "s1", "u1"), null);
 });
 
 /* ------------------------------------------------------------------ */
@@ -545,6 +684,7 @@ const staticStore = {
   editUserMessage: async () => true,
   activateMessageRevision: async () => {},
   deleteMessage: async () => {},
+  loadDeleteMessageOptions: async () => null,
   showToast: () => {},
 };
 const StaticIcon = () => React.createElement("svg", { "aria-hidden": true });
@@ -751,7 +891,7 @@ const assistantMsg = (id) => ({
 
 test("the assistant toolbar delete-after action anchors to the immediately preceding top-level user", async (t) => {
   const ssr = await transcriptSsr(t);
-  const { TranscriptHistory, AssistantTurn, deleteAfterAnchorBefore, hasEntryAfter, entryHasAfter } = await ssr.load(
+  const { TranscriptHistory, AssistantTurn, deleteAfterAnchorBefore } = await ssr.load(
     "/src/features/chat/transcript/AssistantTurn.tsx",
   );
   const { buildTranscriptEntries } = await ssr.load("/src/lib/assistant-turns.ts");
@@ -845,94 +985,19 @@ test("the assistant toolbar delete-after action anchors to the immediately prece
     "a delegate steering row is not a top-level user",
   );
 
-  // "Anything after this turn" is read off the rendered entry sequence:
-  // The turn's own reply entry belongs to this turn, not to "after" it:
-  // only an entry beyond that reply counts, compaction dividers aside.
-  assert.equal(hasEntryAfter([userEntry, turn], 0), false, "the owning reply alone is not after this turn");
-  assert.equal(hasEntryAfter([userEntry, turn], 1), false, "nothing follows the last entry");
-  assert.equal(
-    hasEntryAfter([userEntry, turn, { kind: "message", message: userMsg("u2") }], 0),
-    true,
-    "a later user turn after the reply counts",
-  );
-  assert.equal(
-    hasEntryAfter([userEntry, { kind: "message", message: userMsg("u2") }], 0),
-    true,
-    "a later user entry with no reply between counts",
-  );
-  assert.equal(
-    hasEntryAfter([userEntry, { kind: "compaction", mark: {} }], 0),
-    false,
-    "a trailing compaction divider alone is not a later message",
-  );
-  // Same-turn continuations never count as a later turn, however many
-  // fragments follow (the host's turn boundary starts at the next
-  // independently deletable user row):
-  const compactionEntry = { kind: "compaction", mark: {} };
-  const systemEntry = { kind: "message", message: { id: "s1", role: "system", content: "note", status: "complete", createdAt: "2026-09-24T00:00:00.500Z" } };
-  const nestedEntry = { kind: "message", message: userMsg("n1", { parentToolCallId: "call-1" }) };
-  const nestedParentEntry = { kind: "message", message: userMsg("n2", { nestedParentToolCallId: "call-2" }) };
-  const steeringEntry = { kind: "message", message: userMsg("st1", { steering: true }) };
-  assert.equal(hasEntryAfter([userEntry, turn, compactionEntry, { ...turn, id: "a2" }], 0), false, "a second assistant-turn fragment after a divider is still this turn");
-  assert.equal(hasEntryAfter([userEntry, systemEntry, turn], 0), false, "a system row between prompt and reply does not open a later turn");
-  assert.equal(hasEntryAfter([userEntry, turn, systemEntry], 0), false, "a trailing system row alone is not a later turn");
-  assert.equal(hasEntryAfter([userEntry, turn, nestedEntry], 0), false, "a nested child user row is not an independent turn");
-  assert.equal(hasEntryAfter([userEntry, turn, nestedParentEntry], 0), false, "a nested-parent user row is not an independent turn");
-  // Steering rows carry no turn ownership in the entry data (by type they
-  // are input accepted into an existing turn), so they are not counted as
-  // opening a later turn — the predicate does not guess ownership.
-  assert.equal(hasEntryAfter([userEntry, turn, steeringEntry], 0), false, "a steering row does not prove a later independent turn");
-  assert.equal(
-    hasEntryAfter([userEntry, turn, compactionEntry, systemEntry, { kind: "message", message: userMsg("u3") }], 0),
-    true,
-    "the next independently deletable user row counts after any continuations",
-  );
-  // Windowed transcript: hasMoreAfter conservatively keeps the
-  // everything-after scope only for the last rendered deletable user row.
-  assert.equal(entryHasAfter([userEntry, turn], 0, true), true, "hasMoreAfter=true: the last rendered deletable row keeps its after scope");
-  assert.equal(entryHasAfter([userEntry, turn], 0, false), false, "hasMoreAfter=false: the last rendered deletable row keeps the local result");
-  assert.equal(entryHasAfter([userEntry, turn], 0), false, "hasMoreAfter omitted defaults to the local result");
-  assert.equal(entryHasAfter([userEntry, { kind: "message", message: userMsg("u2") }, turn], 0, true), true, "an earlier row with a visible later turn is unchanged by hasMoreAfter");
-  assert.equal(entryHasAfter([userEntry, { kind: "message", message: userMsg("u2") }, turn], 0, false), true, "…and stays true without hasMoreAfter");
-  // button (one scope: delete this turn), while an earlier turn of the
-  // same history, with a later turn after it, keeps menu semantics.
+  // Scope availability is no longer read off the rendered sequence at all:
+  // every rendered user trash starts as a menu trigger, and the host query
+  // on click decides between direct confirmation and the menu. A last
+  // single-version turn therefore renders the same trigger surface as an
+  // earlier turn; only the host answer (proven above and in host tests)
+  // distinguishes them.
   const twoTurns = renderHistory([userMsg("u1"), assistantMsg("a1"), userMsg("u2"), assistantMsg("a2")]);
   const trashTriggers = twoTurns.html.match(/<button[^>]*aria-label="Delete message"[^>]*>/g) ?? [];
   assert.equal(trashTriggers.length, 2, "both user rows carry a trash");
-  assert.match(trashTriggers[0], /aria-haspopup="menu"/, "an earlier turn still has a choice (this turn / everything after)");
-  assert.match(trashTriggers[0], /aria-expanded="false"/);
-  assert.match(trashTriggers[1], /aria-haspopup="dialog"/, "the last single-version turn goes straight to its confirmation");
-  assert.doesNotMatch(trashTriggers[1], /aria-expanded/, "no menu semantics when there is nothing to choose");
-  // The tail seam uses the same rule: a history whose last row is followed
-  // only by its own reply in the tail still has nothing after that turn,
-  // while a tail that opens the next turn restores the menu choice.
-  const seamHistory = buildTranscriptEntries([userMsg("u1")]).entries;
-  const seamReplyTail = buildTranscriptEntries([userMsg("u1"), assistantMsg("a1")]).entries.find(
-    (entry) => entry.kind === "assistant-turn",
-  );
-  const seamOwnReply = ssr.render(
-    React.createElement(TranscriptHistory, { entries: seamHistory, isRunning: false, tailEntry: seamReplyTail }),
-  );
-  const ownReplyTrigger = seamOwnReply.match(/<button[^>]*aria-label="Delete message"[^>]*>/)?.[0] ?? "";
-  assert.match(ownReplyTrigger, /aria-haspopup="dialog"/, "a tail holding only the turn's own reply still leaves one scope");
-  assert.doesNotMatch(ownReplyTrigger, /aria-expanded/, "no menu semantics across the seam when nothing follows");
-  const seamNextTurnTail = buildTranscriptEntries([userMsg("u2")]).entries[0];
-  const seamNextTurn = ssr.render(
-    React.createElement(TranscriptHistory, { entries: seamHistory, isRunning: false, tailEntry: seamNextTurnTail }),
-  );
-  const nextTurnTrigger = seamNextTurn.match(/<button[^>]*aria-label="Delete message"[^>]*>/)?.[0] ?? "";
-  assert.match(nextTurnTrigger, /aria-haspopup="menu"/, "a tail opening the next turn brings the choice back");
-  assert.match(nextTurnTrigger, /aria-expanded="false"/);
-  // Windowed seam: with more messages beyond the rendered window, the
-  // last rendered deletable row conservatively keeps menu semantics even
-  // though no later turn is visible locally; without the flag the same
-  // render stays single-scope.
-  const seamWindowed = ssr.render(
-    React.createElement(TranscriptHistory, { entries: seamHistory, isRunning: false, tailEntry: seamReplyTail, hasMoreAfter: true }),
-  );
-  const windowedTrigger = seamWindowed.match(/<button[^>]*aria-label="Delete message"[^>]*>/)?.[0] ?? "";
-  assert.match(windowedTrigger, /aria-haspopup="menu"/, "hasMoreAfter=true: an unloaded later turn may exist, so the choice stays");
-  assert.match(windowedTrigger, /aria-expanded="false"/);
+  for (const trigger of trashTriggers) {
+    assert.match(trigger, /aria-haspopup="menu"/, "pre-query trigger surface is uniform; the host decides on click");
+    assert.match(trigger, /aria-expanded="false"/);
+  }
 });
 
 test("every shipped locale carries the delete scope labels", () => {
@@ -948,6 +1013,7 @@ test("every shipped locale carries the delete scope labels", () => {
     "deleteAfterThisTurnConfirmTitle",
     "deleteAfterThisTurnConfirmBody",
     "confirmDelete",
+    "deleteMessageOptionsUnavailable",
     "cancelDelete",
   ];
   for (const [code, catalog] of Object.entries(catalogs)) {

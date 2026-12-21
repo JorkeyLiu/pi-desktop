@@ -4550,6 +4550,133 @@ pub struct DeleteMessagesResult {
     pub last_seq: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteMessageOptionsResult {
+    pub ok: bool,
+    pub session_id: String,
+    pub message_id: String,
+    pub scopes: Vec<String>,
+    pub revision_count: i64,
+    pub active_revision: i64,
+}
+
+/// The independent-top-level anchor rule every scoped deletion enforces.
+fn validate_scoped_delete_anchor(target: &UiMessage) -> Result<()> {
+    if target.role != "user" {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a user message"
+        ));
+    }
+    if target.parent_tool_call_id.is_some() || target.nested_parent_tool_call_id.is_some() {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a top-level user message"
+        ));
+    }
+    if target.steering == Some(true) {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference an independent user message"
+        ));
+    }
+    if target.session_message.is_some() {
+        return Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        ));
+    }
+    Ok(())
+}
+
+/// The stable regenerate family key of one anchor row.
+fn revision_family_root(anchor: &UiMessage) -> String {
+    anchor
+        .revision_root_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(anchor.id.as_str())
+        .to_string()
+}
+
+/// Resolve the anchor's current revision exactly as revision deletion does:
+/// the stamped active revision when it names a stored variant, else the sole
+/// variant, else the unique active variant; anything else is a conflict.
+fn resolve_current_revision(anchor: &UiMessage, family_rows: &[RevisionFamilyRow]) -> Result<i64> {
+    let stamped = anchor.active_revision.unwrap_or(0);
+    let db_active: Vec<i64> = family_rows
+        .iter()
+        .filter(|row| row.is_active)
+        .map(|row| row.revision_index)
+        .collect();
+    if stamped > 0 && family_rows.iter().any(|row| row.revision_index == stamped) {
+        Ok(stamped)
+    } else if family_rows.len() == 1 {
+        Ok(family_rows[0].revision_index)
+    } else if db_active.len() == 1 {
+        Ok(db_active[0])
+    } else {
+        Err(anyhow!(
+            "CONFLICT: current revision cannot be resolved for this message"
+        ))
+    }
+}
+
+/// Read-only scope availability for one scoped-delete anchor, selected from
+/// the canonical transcript with the same anchor rule and `turn_range_end`
+/// boundary the scoped deletion itself uses. This is availability only:
+/// mutation-time guards (protected rows, running turns beyond the anchor,
+/// stale revision) still decide whether a later delete succeeds.
+pub fn delete_message_options(
+    db: &Database,
+    session_id: &str,
+    message_id: &str,
+) -> Result<DeleteMessageOptionsResult> {
+    let message_id = message_id.trim();
+    if message_id.is_empty() {
+        return Err(anyhow!("INVALID_PARAMS: messageId required"));
+    }
+    if session_summary(db, session_id)?.is_none() {
+        return Err(anyhow!("NOT_FOUND: session not found"));
+    }
+    let preimage = TranscriptPreimage::read(db, session_id)?;
+    let messages = preimage.messages(db, session_id)?;
+    let index = messages
+        .iter()
+        .position(|message| message.id == message_id)
+        .ok_or_else(|| anyhow!("NOT_FOUND: messageId is not in this session"))?;
+    let target = &messages[index];
+    validate_scoped_delete_anchor(target)?;
+    let ownership = reliable_turn_ownership(db, session_id)?;
+    // A running anchor turn fails observably; the discard guard also keeps
+    // the protected-row refusal identical to the mutation path.
+    guard_scoped_discard(db, session_id, &ownership, std::slice::from_ref(target))?;
+    let root_user_id = revision_family_root(target);
+    let family_rows = revision_family_rows(db, session_id, &root_user_id)?;
+    let (revision_count, active_revision) = if family_rows.is_empty() {
+        (1, 1)
+    } else {
+        (
+            family_rows.len() as i64,
+            resolve_current_revision(target, &family_rows)?,
+        )
+    };
+    let mut scopes = Vec::new();
+    if revision_count > 1 {
+        scopes.push("revision".to_string());
+    }
+    scopes.push("turn".to_string());
+    if turn_range_end(&messages, index, &ownership) < messages.len() {
+        scopes.push("after".to_string());
+    }
+    Ok(DeleteMessageOptionsResult {
+        ok: true,
+        session_id: session_id.to_string(),
+        message_id: message_id.to_string(),
+        scopes,
+        revision_count,
+        active_revision,
+    })
+}
+
 /// Delete one message or one whole user turn from the canonical transcript.
 ///
 /// Legacy ids-only selection: any non-user target removes only itself; a user
@@ -4654,26 +4781,7 @@ pub fn delete_messages_scoped(
         });
     };
     let target = &messages[index];
-    if target.role != "user" {
-        return Err(anyhow!(
-            "INVALID_PARAMS: messageId must reference a user message"
-        ));
-    }
-    if target.parent_tool_call_id.is_some() || target.nested_parent_tool_call_id.is_some() {
-        return Err(anyhow!(
-            "INVALID_PARAMS: messageId must reference a top-level user message"
-        ));
-    }
-    if target.steering == Some(true) {
-        return Err(anyhow!(
-            "INVALID_PARAMS: messageId must reference an independent user message"
-        ));
-    }
-    if target.session_message.is_some() {
-        return Err(anyhow!(
-            "PERMISSION_DENIED: session messages cannot be deleted"
-        ));
-    }
+    validate_scoped_delete_anchor(target)?;
     match scope {
         "turn" => {
             let end = turn_range_end(&messages, index, &ownership);
@@ -5818,36 +5926,14 @@ fn delete_revision_variant(
     ownership: &HashMap<String, String>,
 ) -> Result<DeleteMessagesResult> {
     let anchor = &messages[anchor_index];
-    let root_user_id = anchor
-        .revision_root_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .unwrap_or(anchor.id.as_str())
-        .to_string();
+    let root_user_id = revision_family_root(anchor);
     let family_rows = revision_family_rows(db, session_id, &root_user_id)?;
     if family_rows.is_empty() {
         return Err(anyhow!(
             "CONFLICT: message has no regenerate revision family"
         ));
     }
-    let stamped = anchor.active_revision.unwrap_or(0);
-    let db_active: Vec<i64> = family_rows
-        .iter()
-        .filter(|row| row.is_active)
-        .map(|row| row.revision_index)
-        .collect();
-    let current = if stamped > 0 && family_rows.iter().any(|row| row.revision_index == stamped) {
-        stamped
-    } else if family_rows.len() == 1 {
-        family_rows[0].revision_index
-    } else if db_active.len() == 1 {
-        db_active[0]
-    } else {
-        return Err(anyhow!(
-            "CONFLICT: current revision cannot be resolved for this message"
-        ));
-    };
+    let current = resolve_current_revision(anchor, &family_rows)?;
     if current != expected_revision {
         return Err(anyhow!(
             "CONFLICT: expectedRevision {expected_revision} does not match current revision {current}"

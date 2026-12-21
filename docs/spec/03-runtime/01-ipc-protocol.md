@@ -1496,6 +1496,20 @@ Minimal interface:
   `guardRemoteInvocation` rejects a `remote:` session id with
   `CAPABILITY_UNAVAILABLE`. No transcript snapshot crosses IPC in either
   direction.
+- `session/deleteMessageOptions({ sessionId, messageId }) -> SessionDeleteMessageOptionsResult`
+  is the read-only, host-authoritative scope-availability query behind the
+  transcript delete affordances. Electron main validates exactly the two
+  ids (any scope field or extra key is `INVALID_ARGUMENT` with no fence or
+  host call), rejects native sessions, fences that session's persistence
+  outbox exactly as deletion does (without dropping it or the live agent),
+  and forwards to the host `session.deleteMessageOptions`. The result is
+  `{ ok, sessionId, messageId, scopes, revisionCount, activeRevision }`.
+  The renderer queries only on trash click — never per rendered row — and
+  opens no menu and no confirmation when the query fails (an older host
+  answers unknown-method; there is no renderer-local guessing fallback).
+  Availability is not a deletion guarantee: mutation-time guards on
+  `session/deleteMessages` still decide. The channel is local-only like
+  the deletion channel (`remote:` ids are `CAPABILITY_UNAVAILABLE`).
 - `session/deleteTailFrom({ sessionId, anchorMessageId }) -> SessionDeleteTailFromResult`
   forwards to the host method of the same name and returns
   `{ ok, sessionId, deletedIds, keptCount, lastSeq }`. The host resolves the

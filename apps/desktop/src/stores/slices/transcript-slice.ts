@@ -5,6 +5,7 @@ import type {
 } from "@pi-desktop/shared";
 import { isRenderableAttachment } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
+import { parseDeleteMessageOptions } from "../../lib/delete-message-options";
 import { resolveComposerSmartStop } from "../../lib/composer-smart-stop";
 import {
   clearSessionPermissions,
@@ -109,6 +110,7 @@ export function createTranscriptSlice({
   | "clearError"
   | "activateMessageRevision"
   | "deleteMessage"
+  | "loadDeleteMessageOptions"
   | "rollbackWorkspaceChange"
   | "rollbackReviewFile"
   | "abort"
@@ -421,6 +423,45 @@ export function createTranscriptSlice({
           errorCode: (error as { code?: string })?.code ?? null,
         });
       }
+    },
+
+    loadDeleteMessageOptions: async (messageId, signal) => {
+      if (!canEdit()) return null;
+      const startState = get();
+      const sessionId = startState.activeSessionId;
+      if (!sessionId || startState.isRunning || startState.runningSessions?.[sessionId]) return null;
+      if (typeof messageId !== "string" || !messageId.trim()) return null;
+      // Same snapshot rule prepareTranscriptAction and deleteMessage use:
+      // once newer rows are published for this session, an answer to the
+      // pre-change query is stale. Revision activation keeps the root id
+      // but replaces the row set, so the messages identity - not the id -
+      // is what must still match when the host answers.
+      const messagesAtStart = startState.messages;
+      const isStale = () => {
+        const current = get();
+        return signal?.aborted === true || current.activeSessionId !== sessionId || current.messages !== messagesAtStart;
+      };
+      let raw: unknown;
+      try {
+        raw = await api.deleteSessionMessageOptions(sessionId, messageId);
+      } catch (error) {
+        if (isStale()) return null;
+        set({
+          error: error instanceof Error ? error.message : String(error),
+          errorCode: (error as { code?: string })?.code ?? null,
+        });
+        return null;
+      }
+      if (isStale() || get().isRunning || get().runningSessions?.[sessionId]) return null;
+      const parsed = parseDeleteMessageOptions(raw, sessionId, messageId);
+      if (!parsed) {
+        set({
+          error: i18n.t("chat.deleteMessageOptionsUnavailable"),
+          errorCode: "CAPABILITY_UNAVAILABLE",
+        });
+        return null;
+      }
+      return parsed;
     },
 
     deleteMessage: async (messageId, scope, expectedRevision) => {

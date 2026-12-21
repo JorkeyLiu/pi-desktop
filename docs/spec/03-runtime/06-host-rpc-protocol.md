@@ -574,6 +574,22 @@ to later refresh and inference; the vendor picker does not collect them.
   deadline. An unknown session or message id is `NOT_FOUND`, a blank id
   is `INVALID_PARAMS`-class. Additive on protocol v11 (D673; desktop IPC
   routes an omitted scope here)
+- `session.deleteMessageOptions` — read-only scope availability for one
+  scoped-delete anchor: `{ sessionId, messageId }` and nothing else. It
+  applies the same independent-top-level anchor rule as
+  `session.deleteMessagesScoped` (non-user, child/nested, steering anchors
+  are `INVALID_PARAMS`-class; a protected `session_message` anchor is
+  `PERMISSION_DENIED`; an anchor owned by a running turn is `CONFLICT`;
+  unknown session/message ids are `NOT_FOUND`) and selects availability
+  from the canonical transcript with the same `turn_range_end` boundary:
+  `"revision"` only when the anchor's canonical regenerate family holds
+  more than one version, `"turn"` always for a valid anchor, and `"after"`
+  only when rows follow the anchor turn. Returns
+  `{ ok, sessionId, messageId, scopes, revisionCount, activeRevision }`
+  where `activeRevision` is resolved exactly as revision deletion resolves
+  it. Same-turn tool/delegate/system/compaction/steering/nested rows
+  never create `"after"`. This selects ranges only; it does not promise a
+  later deletion will pass the mutation-time guards.
 - `session.deleteMessagesScoped` — the scoped delete for an explicit
   desktop scope: `{ sessionId, messageId, scope, expectedRevision? }`.
   `scope` is required and must be `"turn"`, `"after"`, or `"revision"`;
