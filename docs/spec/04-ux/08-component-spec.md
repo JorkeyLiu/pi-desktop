@@ -2268,23 +2268,48 @@ Single message render — either user (plaintext) or assistant (markdown streami
   Delete on user turns. A streaming assistant turn omits its Copy action until
   the response settles. Assistant rows expose no Edit and no single-row
   Delete; their bottom toolbar instead carries Delete after this turn (below).
-  The user-turn Delete chip opens a small trash menu rather than deleting
-  immediately, with three localized items (ADR 0349). The menu opens
-  below its trigger and right-aligned to it (`align="end"` on the shared
-  `AnchoredMenu` default side; the caller passes no side): when
-  below-space cannot fit the menu inside the window viewport, the shared
-  primitive flips it above the trigger instead. The window viewport is
-  the only bound — a below-side menu may overlap the top of the composer
-  dock rather than avoiding it, and stays clickable there.
+  The user-turn Delete chip never deletes immediately. Which scopes apply
+  is computed once, in the row component, from the rendered transcript:
+  "Delete current version only" only when the turn has multiple versions
+  (`revisionCount > 1`); "Delete this turn" always; "Delete after this
+  turn" only when a later independent turn exists — an entry after this
+  row carrying an independently deletable user message (top-level
+  `role: "user"`, no parent/nested parent, not steering, no session
+  origin), matching the host's own turn boundary. Assistant-turn
+  fragments, compaction dividers, system rows, and nested child rows are
+  same-turn continuations and never count, however many follow. Steering
+  rows carry no turn ownership in the entry data (by definition they are
+  input accepted into an existing turn), so they are treated as
+  continuations rather than proof of a later turn. When the transcript
+  is a window with more messages beyond it (`hasMoreAfter`), the last
+  rendered deletable user row conservatively keeps its everything-after
+  scope — an unloaded later turn may exist — while earlier rows are
+  judged on the rendered sequence alone; an after-scope delete with
+  nothing after the anchor is a safe no-op on the host. When more than
+  one scope applies, the chip opens a small trash menu with those items
+  (ADR 0349). When exactly one scope applies — a single-version last
+  turn, where only "Delete this turn" remains — the chip renders no menu
+  at all: it is a plain button (`aria-haspopup="dialog"`, no
+  `aria-expanded` or `aria-controls`) whose click opens that one scope's
+  confirmation directly.
+  directly. The menu opens below its trigger and right-aligned to it
+  (`align="end"` on the shared `AnchoredMenu` default side; the caller
+  passes no side): when below-space cannot fit the menu inside the window
+  viewport, the shared primitive flips it above the trigger instead. The
+  window viewport is the only bound — a below-side menu may overlap the
+  top of the composer dock rather than avoiding it, and stays clickable
+  there.
   - Delete current version only — shown only when the turn has multiple
     versions (`revisionCount > 1`). Asks for confirmation, then removes
     only the current version's branch, including that branch's suffix, via
     the `"revision"` scope with the active revision as `expectedRevision`.
     On success the pager switches to the adjacent previous version, or to
     the next version when there is no previous one.
-  - Delete this turn — removes the whole turn in every version via the
-    `"turn"` scope, so no version remains reachable from the UI. Later
-    independent turns stay.
+  - Delete this turn — asks for confirmation, then removes the whole turn
+    in every version via the explicit `"turn"` scope, so no version
+    remains reachable from the UI. Later independent turns stay. This
+    confirmation is shown in every path: from the menu, and directly from
+    the chip when it is the only applicable scope.
   - Delete after this turn — asks for confirmation, then removes
     everything after this turn via the `"after"` scope while keeping this
     turn itself. The same item and confirmation sit on the assistant

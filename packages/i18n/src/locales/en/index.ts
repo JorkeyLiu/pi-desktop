@@ -474,6 +474,8 @@ export const en = {
     deleteCurrentVersionConfirmTitle: "Delete this version?",
     deleteCurrentVersionConfirmBody: "Only the current version of this message and the conversation that followed it will be deleted. The other versions stay available, and an adjacent version becomes active. This cannot be undone.",
     deleteThisTurn: "Delete this turn",
+    deleteThisTurnConfirmTitle: "Delete this turn?",
+    deleteThisTurnConfirmBody: "This question, its reply, and every version of this turn will be deleted. Later turns stay. This cannot be undone.",
     deleteAfterThisTurn: "Delete everything after this turn",
     deleteAfterThisTurnConfirmTitle: "Delete everything after this turn?",
     deleteAfterThisTurnConfirmBody: "This question and its reply stay. Everything after this turn will be deleted and cannot be recovered.",

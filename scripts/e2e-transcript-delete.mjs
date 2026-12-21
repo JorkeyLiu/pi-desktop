@@ -26,11 +26,18 @@
 //      profile and data directory; the later turn still drives a real
 //      (fixture) provider request whose history carries the surviving turns
 //      and none of the deleted markers.
-//   3. The user row's trash opens a small menu (scoped deletion). This run
-//      drives the rendered menu items, not a bare chip click:
-//        - "Delete this turn" (whole turn, no confirmation in the landed
-//          UI): session A above; it must still cross the hidden child
-//          steering user rows, so a legacy "until next user row" cut fails.
+//   3. The user row's trash opens a small menu (scoped deletion) — but only
+//      when more than one scope applies. With exactly one applicable scope
+//      (a single-version last turn: only "Delete this turn" remains) the
+//      trash renders NO menu at all and the click goes straight to that
+//      scope's confirmation (proven by session E below, plus the aria
+//      surface: aria-haspopup="dialog", no expanded/controls). Every scope
+//      is confirmation-guarded in every path — the panel drives the
+//      rendered items/dialog, not a bare chip click:
+//        - "Delete this turn" (whole turn, confirmation-guarded since the
+//          single-scope shortcut landed): session A above; it must still
+//          cross the hidden child steering user rows, so a legacy "until
+//          next user row" cut fails.
 //        - "Delete everything after this turn" (session C): keeps the
 //          anchor question and its reply, drops every later row including
 //          an orphan assistant tail; guarded by a confirmation dialog —
@@ -39,10 +46,12 @@
 //          the row carries more than one version): confirmation-guarded;
 //          after confirming, the current version and its suffix are removed
 //          and the adjacent previous version becomes the active version.
-//      Confirmation-required scopes must show the dialog; a missing dialog
-//      fails the run. Set `PI_TRANSCRIPT_DELETE_REQUIRE_CONFIRMATION=1` to
-//      also fail the no-confirmation "turn" scope. The menu is always
-//      required: every key interaction below is a real CDP mouse/key press
+//      A missing dialog for any scope fails the run.
+//      `PI_TRANSCRIPT_DELETE_REQUIRE_CONFIRMATION=1` is accepted for
+//      backward compatibility with earlier records; the turn scope now
+//      always dialogs, and this runner requires it unconditionally. With
+//      more than one applicable scope the menu is required: every key
+//      interaction below is a real CDP mouse/key press
 //      (the same Chromium input path `webContents.sendInputEvent` feeds),
 //      never a programmatic `.click()`, and a missing or clipped menu fails
 //      outright — there is no immediate-chip fallback. Every menu opening
@@ -77,6 +86,19 @@
 //      before and after relaunch. Set
 //      `PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1` to fail when the revision
 //      family or pager cannot be established instead of recording a skip.
+//   6. Single-scope shortcut (session E) and its boundary (session F): the
+//      single-version LAST turn of session E has exactly one applicable
+//      scope, so a real click on its trash renders no menu
+//      (`.message-delete-menu-popover` absent, trigger aria-haspopup=
+//      "dialog" with no expanded/controls) and opens the turn confirmation
+//      directly — cancel preserves the row, confirm deletes the turn as
+//      explicit scope "turn" (rendered and canonical absence asserted).
+//      Session F's multi-version last turn still has two scopes, so its
+//      trash still pops the 2-item menu; the turn item is real-clicked and
+//      its confirmation cancelled, leaving the fixture intact. The
+//      geometry phase's session-D tail probes move to turn 39 for the same
+//      reason (turn 40 is now single-scope and gets a direct-confirmation
+//      probe instead of a menu opening).
 //
 // ADAPT POINTS for the deletion UI (single places; labels verified against
 // the concurrently landed EN/ZH strings):
@@ -180,6 +202,14 @@ const M = {
   afterLaterUser: "AFTER-LATER-USER: everything after the anchor goes.",
   afterLaterAssistant: "AFTER-LATER-ASSISTANT: reply after the anchor.",
   afterOrphan: "AFTER-ORPHAN-ASSISTANT: orphan tail row after the anchor.",
+  singleKeepUser: "SINGLE-KEEP-USER: turn before the single-scope one.",
+  singleKeepAssistant: "SINGLE-KEEP-ASSISTANT: its reply.",
+  singleTargetUser: "SINGLE-TARGET-USER: last turn, one version, nothing after.",
+  singleTargetAssistant: "SINGLE-TARGET-ASSISTANT: its reply.",
+  mvKeepUser: "MVKEEP-USER: turn before the multi-version last turn.",
+  mvKeepAssistant: "MVKEEP-ASSISTANT: its reply.",
+  mvTargetUser: "MV-TARGET-USER: last turn carrying two versions.",
+  mvTargetAssistant: "MV-TARGET-ASSISTANT: its reply.",
 };
 
 const TASK_CALL = "del-a-task-call";
@@ -253,6 +283,36 @@ const sessionDRows = Array.from({ length: 40 }, (_, index) => {
     row(`del-d-a${n}`, "assistant", `DEL-D-ASSISTANT-${n}:${LONG_TEXT}`, { createdAt: at(index * 2 + 1) }),
   ];
 }).flat();
+
+// Session E: the single-scope turn. The last turn is single-version with
+// nothing after it, so its trash has exactly one applicable scope (delete
+// this turn): the click must NOT open a menu — it goes straight to that
+// scope's confirmation, and confirming deletes the turn explicitly as
+// scope "turn" (never an auto-delete, never a legacy unscoped call).
+const sessionERows = [
+  row("del-e-u1", "user", M.singleKeepUser, { createdAt: new Date(1_760_000_001_000).toISOString() }),
+  row("del-e-a1", "assistant", M.singleKeepAssistant, { createdAt: new Date(1_760_000_002_000).toISOString() }),
+  row("del-e-u2", "user", M.singleTargetUser, { createdAt: new Date(1_760_000_003_000).toISOString() }),
+  row("del-e-a2", "assistant", M.singleTargetAssistant, { createdAt: new Date(1_760_000_004_000).toISOString() }),
+];
+const DELETED_E_IDS = ["del-e-u2", "del-e-a2"];
+const DELETED_E_MARKERS = [M.singleTargetUser, M.singleTargetAssistant];
+
+// Session F: a multi-version LAST turn (two-version stamp, nothing after
+// it). Two scopes still apply (current version / whole turn), so the trash
+// must still open the 2-item menu — the single-scope shortcut applies only
+// when exactly one scope remains.
+const sessionFRows = [
+  row("del-f-u1", "user", M.mvKeepUser, { createdAt: new Date(1_760_000_001_000).toISOString() }),
+  row("del-f-a1", "assistant", M.mvKeepAssistant, { createdAt: new Date(1_760_000_002_000).toISOString() }),
+  row("del-f-u2", "user", M.mvTargetUser, {
+    createdAt: new Date(1_760_000_003_000).toISOString(),
+    revisionRootId: "del-f-u2",
+    revisionCount: 2,
+    activeRevision: 2,
+  }),
+  row("del-f-a2", "assistant", M.mvTargetAssistant, { createdAt: new Date(1_760_000_004_000).toISOString() }),
+];
 
 const DELETED_C_IDS = ["del-c-u3", "del-c-a3", "del-c-a-orphan"];
 const DELETED_C_MARKERS = [M.afterLaterUser, M.afterLaterAssistant, M.afterOrphan];
@@ -532,6 +592,82 @@ async function clickRenderedDelete(driver, messageId, label, { skipScroll = fals
 }
 
 /**
+ * ARIA surface of one row's delete trigger: single-scope rows must read as
+ * a plain button opening a dialog (aria-haspopup="dialog", no expanded /
+ * controls); menu rows keep the menu semantics. Reads the rendered DOM so
+ * the distinction is proven, not assumed from the click outcome.
+ */
+async function readTriggerAria(driver, messageId) {
+  return driver.evaluate(`(() => {
+    const row = document.querySelector(${JSON.stringify(`[data-message-id="${messageId}"]`)});
+    const btn = row?.querySelector('button[aria-label="Delete message"], button[aria-label="删除消息"]')
+      || Array.from(row?.querySelectorAll("button") ?? []).find((b) => /delete message|删除消息/i.test(b.getAttribute("aria-label") || ""));
+    if (!btn) return { found: false };
+    return {
+      found: true,
+      haspopup: btn.getAttribute("aria-haspopup"),
+      expanded: btn.getAttribute("aria-expanded"),
+      controls: btn.getAttribute("aria-controls"),
+    };
+  })()`);
+}
+
+/** Assert the anchored delete menu is not rendered open anywhere. */
+async function assertNoMenuRendered(driver, label) {
+  const geometry = await readMenuGeometry(driver).catch(() => ({ present: false }));
+  assert.equal(geometry.present, false, `${label}: no delete menu may render for a single-scope trash (geometry ${JSON.stringify(geometry)})`);
+  const anyMenu = await driver.evaluate(`Boolean(document.querySelector('.message-delete-menu-popover.is-open'))`);
+  assert.equal(anyMenu, false, `${label}: an open delete-menu surface exists for a single-scope trash`);
+}
+
+/**
+ * The single-scope rendered deletion: the row's trash has exactly one
+ * applicable scope (single-version last turn), so the real click must NOT
+ * render a menu — it opens that scope's confirmation directly. The dialog
+ * is cancelled first (row preserved: no auto-delete), then the trash is
+ * clicked again and the confirmation accepted with a real press on the
+ * center-hit confirm button; the row leaves the rendered transcript.
+ */
+async function performSingleScopeDelete(driver, messageId, { label }) {
+  const evidence = { messageId, mode: "single-scope-direct-confirm" };
+  const aria = await readTriggerAria(driver, messageId);
+  evidence.triggerAria = aria;
+  assert.equal(aria.found, true, `${label}: delete trigger rendered on ${messageId}`);
+  assert.equal(aria.haspopup, "dialog", `${label}: single-scope trigger must advertise a dialog, not a menu (${JSON.stringify(aria)})`);
+  assert.equal(aria.expanded, null, `${label}: single-scope trigger must not carry aria-expanded (${JSON.stringify(aria)})`);
+  assert.equal(aria.controls, null, `${label}: single-scope trigger must not carry aria-controls (${JSON.stringify(aria)})`);
+
+  evidence.deleteButton = (await clickRenderedDelete(driver, messageId, label)).label;
+  // Give a wrongly-rendered menu every chance to appear, then rule it out:
+  // the confirmation must be the first surface this click produces.
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  await assertNoMenuRendered(driver, label);
+  const dialog = await waitForConfirmation(driver, 15_000);
+  assert.ok(dialog, `${label}: single-scope trash opens the turn confirmation directly (no menu)`);
+  assert.match(dialog.text || "", /delete this turn|删除本轮对话/i, `${label}: the direct confirmation is the turn scope's, got ${JSON.stringify(dialog.text)}`);
+  evidence.dialog = dialog;
+  evidence.screenshot = await saveScreenshot(driver, "single-scope-confirm.png");
+  await assertNoMenuRendered(driver, `${label} with confirmation open`);
+
+  // Cancel first: a single-scope click must never delete without confirming.
+  evidence.cancelClicked = await clickConfirmation(driver, "cancel", label);
+  await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, `${label}: dialog dismissed by cancel`);
+  assert.equal(await rowRendered(driver, messageId), true, `${label}: cancelling the direct confirmation keeps the row rendered`);
+  evidence.cancelPreservedRow = true;
+
+  // Reopen through the same direct path and confirm: the turn is deleted.
+  await clickRenderedDelete(driver, messageId, `${label} (confirmed attempt)`);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  await assertNoMenuRendered(driver, `${label} (confirmed attempt)`);
+  const dialog2 = await waitForConfirmation(driver, 15_000);
+  assert.ok(dialog2, `${label}: direct confirmation reopens on the confirmed attempt`);
+  evidence.confirmClicked = await clickConfirmation(driver, "confirm", label);
+  await waitFor(async () => !(await rowRendered(driver, messageId)), 30_000, `${label}: confirmed single-scope delete removes the row`);
+  evidence.rowGone = true;
+  return evidence;
+}
+
+/**
  * Real-input click on one scoped-deletion menu item. The item must first
  * pass the full geometry contract (viewport-contained, unclipped,
  * hit-testable at its center); the press then lands on that center as a
@@ -653,14 +789,15 @@ async function clickConfirmation(driver, kind, label) {
 }
 
 /**
- * The full rendered deletion for one scope: real-click the row's trash,
+ * The full rendered deletion for one menu scope: real-click the row's trash,
  * real-click the scope's menu item (geometry-verified first), then handle
- * the scope's confirmation contract with real clicks — "revision" and
- * "after" must show the dialog (cancelling it keeps the transcript
- * untouched when `cancelProbe` is set); "turn" deletes without one in the
- * landed UI. A missing/clipped menu or dialog fails the run; there is no
- * legacy immediate-chip fallback. `expectRowGone` is false for the
- * revision scope, where the root row stays and shows the adjacent version.
+ * the confirmation with real clicks — every scope ("revision", "turn",
+ * "after") must show the dialog (cancelling it keeps the transcript
+ * untouched when `cancelProbe` is set). A missing/clipped menu or dialog
+ * fails the run; there is no legacy immediate-chip fallback.
+ * `expectRowGone` is false for the revision scope, where the root row stays
+ * and shows the adjacent version. Rows with exactly one applicable scope
+ * never reach this helper — see `performSingleScopeDelete`.
  */
 async function performRenderedDelete(driver, messageId, { label, menuItem, confirmation = "optional", cancelProbe = false, expectRowGone = true, expectedMenuCount = null, expectedSide = "bottom" }) {
   assert.ok(menuItem, `${label}: performRenderedDelete requires a menu scope`);
@@ -971,7 +1108,31 @@ async function runMenuGeometryPhase(driver) {
   await waitFor(async () => !(await menuPresent()), 10_000, "geometry: outside press closes the menu");
   evidence.outsidePressClose = true;
 
-  // --- Tail opening: latest row settled at the transcript end, trigger
+  // --- Last-turn single-scope probe: turn 40 is single-version with
+  // nothing after it, so its trash has exactly one applicable scope. A
+  // real click must render NO menu and open the turn confirmation
+  // directly; cancelling keeps this disposable fixture intact. The
+  // menu-bearing tail probes below therefore use turn 39 (turn 40 after
+  // it still leaves two scopes: this turn / everything after). ---
+  await ensureMounted("del-d-u40", "geometry last-turn single-scope");
+  const lastAria = await readTriggerAria(driver, "del-d-u40");
+  evidence.lastTurnSingleScope = { triggerAria: lastAria };
+  assert.equal(lastAria.found, true, "geometry last-turn: delete trigger rendered on turn 40");
+  assert.equal(lastAria.haspopup, "dialog", `geometry last-turn: single-scope trigger advertises a dialog, not a menu (${JSON.stringify(lastAria)})`);
+  assert.equal(lastAria.expanded, null, `geometry last-turn: no aria-expanded on a single-scope trigger (${JSON.stringify(lastAria)})`);
+  assert.equal(lastAria.controls, null, `geometry last-turn: no aria-controls on a single-scope trigger (${JSON.stringify(lastAria)})`);
+  await clickRenderedDelete(driver, "del-d-u40", "geometry last-turn single-scope");
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  await assertNoMenuRendered(driver, "geometry last-turn");
+  const lastDialog = await waitForConfirmation(driver, 15_000);
+  assert.ok(lastDialog, "geometry last-turn: the single-scope click opens the turn confirmation directly, without a menu");
+  evidence.lastTurnSingleScope.dialogText = lastDialog.text;
+  evidence.lastTurnSingleScope.cancelClicked = await clickConfirmation(driver, "cancel", "geometry last-turn");
+  await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "geometry last-turn: confirmation cancelled");
+  assert.equal(await rowRendered(driver, "del-d-u40"), true, "geometry last-turn: cancelling deletes nothing");
+  evidence.lastTurnSingleScope.cancelPreservedRow = true;
+
+  // --- Tail opening: turn 39 settled at the transcript end, trigger
   // just above the composer dock. The user-chosen default still opens
   // BELOW the trigger (the menu may overlap the composer's top; only the
   // window viewport bounds it), and a real CDP press on a menu item there
@@ -979,26 +1140,35 @@ async function runMenuGeometryPhase(driver) {
   // because its confirmation cancel keeps this disposable fixture intact
   // for the scroll probe below. Then: scroll probe — the anchored
   // surface follows its trigger while in view, or closes when it leaves. ---
-  const tailGeometry = await openAndMeasure("del-d-u40", "geometry tail below-side", 2, { expectedSide: "bottom", place: "tail" });
+  const tailGeometry = await openAndMeasure("del-d-u39", "geometry tail below-side", 2, { expectedSide: "bottom", place: "tail" });
   evidence.tail = { side: tailGeometry.side, gapPx: tailGeometry.gapPx, composerOverlapPx: tailGeometry.composerOverlapPx, placement: evidence.tailPlacement };
   evidence.tail.itemClicked = await clickRenderedMenuItem(driver, "after", "geometry tail below-side item click", { expectedCount: 2, expectedSide: "bottom" });
   const tailDialog = await waitForConfirmation(driver, 15_000);
   assert.ok(tailDialog, "geometry tail: the after item opens its confirmation from the below-side menu");
   evidence.tail.cancelClicked = await clickConfirmation(driver, "cancel", "geometry tail below-side");
   await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "geometry tail: confirmation cancelled");
-  assert.equal(await rowRendered(driver, "del-d-u40"), true, "geometry tail: cancelling deletes nothing");
+  assert.equal(await rowRendered(driver, "del-d-u39"), true, "geometry tail: cancelling deletes nothing");
   assert.equal(await menuPresent(), false, "geometry tail: menu closed after the item activation");
   // Reopen at the tail for the scroll probe (same placement, no delete).
-  await openAndMeasure("del-d-u40", "geometry bottom", 2, { expectedSide: "bottom", place: "tail" });
+  await openAndMeasure("del-d-u39", "geometry bottom", 2, { expectedSide: "bottom", place: "tail" });
   const beforeScroll = await readMenuGeometry(driver);
-  await driver.evaluate(`(() => {
+  // Real wheel input scrolls the transcript up by ~600px; wait until the
+  // scroller actually moved, then judge the anchored surface: it must
+  // either follow its trigger or close — never stay frozen in place.
+  const scrollProbe = await driver.evaluate(`(() => {
     const scroller = document.querySelector('[data-scroll-owner="transcript"]');
-    if (scroller) scroller.scrollTop = Math.max(0, scroller.scrollTop - 600);
+    return scroller ? { x: scroller.scrollLeft + scroller.getBoundingClientRect().left + scroller.clientWidth / 2, y: scroller.getBoundingClientRect().top + scroller.clientHeight / 2, scrollTop: scroller.scrollTop } : null;
   })()`);
+  assert.ok(scrollProbe, "geometry scroll probe: transcript scroller measurable");
+  await driver.realWheel(scrollProbe.x, scrollProbe.y, -600);
+  await waitFor(async () => {
+    const now = await driver.evaluate(`document.querySelector('[data-scroll-owner="transcript"]')?.scrollTop ?? null`);
+    return now !== null && Math.abs(now - scrollProbe.scrollTop) > 40;
+  }, 15_000, "geometry scroll probe: scroller moved under real wheel input");
   await new Promise((resolve) => setTimeout(resolve, 500));
   const afterScroll = await readMenuGeometry(driver).catch(() => ({ present: false }));
   if (afterScroll.present) {
-    assertMenuGeometry(afterScroll, "geometry after scroll", { expectedSide: "bottom" });
+    assertMenuGeometry(afterScroll, "geometry after scroll");
     const dy = Math.abs(afterScroll.rect.y - beforeScroll.rect.y);
     assert.ok(dy > 40, `geometry: menu must follow a scrolled trigger (moved ${dy}px) or close`);
     evidence.scroll = { behavior: "followed-trigger", dy };
@@ -1233,6 +1403,8 @@ let sessionA = null;
 let sessionB = null;
 let sessionC = null;
 let sessionD = null;
+let sessionE = null;
+let sessionF = null;
 
 async function main() {
   tree = requireRunnableTree(ROOT);
@@ -1269,6 +1441,22 @@ async function main() {
     title: "Transcript delete menu geometry fixture",
     rows: sessionDRows,
   });
+  sessionE = await seedSession({
+    hostBinary: tree.hostBinary,
+    dataDir: PATHS.dataDir,
+    projectDir: PATHS.projectDir,
+    modelBaseUrl: fixture.baseUrl,
+    title: "Transcript delete single-scope fixture",
+    rows: sessionERows,
+  });
+  sessionF = await seedSession({
+    hostBinary: tree.hostBinary,
+    dataDir: PATHS.dataDir,
+    projectDir: PATHS.projectDir,
+    modelBaseUrl: fixture.baseUrl,
+    title: "Transcript delete multi-version last-turn fixture",
+    rows: sessionFRows,
+  });
   // Build session B's real revision family before launch; feasibility is
   // verified canonically and recorded. An infeasible seed skips only the
   // revision delete phase (unless revision was required).
@@ -1281,7 +1469,7 @@ async function main() {
     runResult.phases.revisionSeed.feasible || !REQUIRE_REVISION,
     `revision family seeding infeasible: ${JSON.stringify(runResult.phases.revisionSeed)} (PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1)`,
   );
-  runResult.seeded = { a: sessionA.sessionId, b: sessionB.sessionId, c: sessionC.sessionId, d: sessionD.sessionId };
+  runResult.seeded = { a: sessionA.sessionId, b: sessionB.sessionId, c: sessionC.sessionId, d: sessionD.sessionId, e: sessionE.sessionId, f: sessionF.sessionId };
 
   // ---------------------------------------------------------- launch 1: delete
   driver = await createDesktopDriver({ tree, paths: PATHS, windowKey: "TRANSCRIPTDELETE" });
@@ -1300,15 +1488,17 @@ async function main() {
       topSteeringRowRendered: await rowRendered(driver, "del-a-top-steer"),
     };
 
-    // Rendered deletion of the middle turn via the menu's turn scope (no
-    // confirmation in the landed UI; if a build adds one, the optional
-    // dialog path confirms it).
+    // Rendered deletion of the middle turn via the menu's turn scope. The
+    // turn scope is confirmation-guarded in every path now (the landed UI
+    // dialogs before deleting a turn, from the menu and from the
+    // single-scope shortcut alike): cancel first proves no deletion, then
+    // the confirmed attempt through the same menu path deletes.
     runResult.phases.deleteA = await performRenderedDelete(driver, "del-a-u2", {
       label: "delete middle turn (hidden child steering)",
       menuItem: "turn",
       expectedMenuCount: 2,
-      confirmation: "optional",
-      cancelProbe: false,
+      confirmation: "required",
+      cancelProbe: true,
     });
     await waitForMarker(driver, M.targetAssistant, false, "session A: target assistant reply gone from render");
     await waitForMarker(driver, M.keepUser, true, "session A: first turn survives deletion");
@@ -1388,6 +1578,43 @@ async function main() {
     }
     assert.equal(await rowRendered(driver, "del-c-a-orphan"), false, "session C: orphan tail row leaves the rendered transcript");
 
+    // Single-scope phase on session E: the last turn is single-version
+    // with nothing after it, so its trash must NOT render a menu — the
+    // real click goes straight to the turn confirmation (cancel keeps the
+    // row; confirm deletes the turn as explicit scope "turn").
+    await openSession(driver, sessionE.sessionId, "session E (single-scope)");
+    await waitForMarker(driver, M.singleTargetUser, true, "session E: single-scope last turn rendered before deletion");
+    await waitForMarker(driver, M.singleKeepUser, true, "session E: earlier turn rendered before deletion");
+    runResult.phases.deleteE = await performSingleScopeDelete(driver, "del-e-u2", {
+      label: "delete single-scope last turn (no menu, direct confirmation)",
+    });
+    await waitForMarker(driver, M.singleTargetAssistant, false, "session E: deleted reply gone from render");
+    await waitForMarker(driver, M.singleKeepUser, true, "session E: earlier turn survives single-scope deletion");
+    assert.equal(await rowRendered(driver, "del-e-a2"), false, "session E: deleted reply row leaves the rendered transcript");
+
+    // Boundary phase on session F: a multi-version LAST turn still has two
+    // scopes, so its trash still pops the 2-item menu. Real-click the turn
+    // item, cancel its confirmation, and leave the fixture intact.
+    await openSession(driver, sessionF.sessionId, "session F (multi-version last turn)");
+    await waitForMarker(driver, M.mvTargetUser, true, "session F: multi-version last turn rendered before probe");
+    const mvAria = await readTriggerAria(driver, "del-f-u2");
+    runResult.phases.deleteF = { triggerAria: mvAria };
+    assert.equal(mvAria.found, true, "session F: delete trigger rendered on the multi-version last turn");
+    assert.equal(mvAria.haspopup, "menu", `session F: two scopes remain, so the trigger keeps menu semantics (${JSON.stringify(mvAria)})`);
+    assert.equal(mvAria.expanded, "false", `session F: closed menu trigger reports aria-expanded=false (${JSON.stringify(mvAria)})`);
+    runResult.phases.deleteF.menuGeometry = await (async () => {
+      await clickRenderedDelete(driver, "del-f-u2", "session F multi-version last turn");
+      return waitForMenuGeometry(driver, "session F multi-version last turn", { expectedCount: 2, expectedSide: "bottom" });
+    })();
+    runResult.phases.deleteF.menuItemClicked = await clickRenderedMenuItem(driver, "turn", "session F turn item", { expectedCount: 2, expectedSide: "bottom" });
+    const fDialog = await waitForConfirmation(driver, 15_000);
+    assert.ok(fDialog, "session F: the turn item opens its confirmation from the 2-item menu");
+    runResult.phases.deleteF.dialog = fDialog;
+    runResult.phases.deleteF.cancelClicked = await clickConfirmation(driver, "cancel", "session F turn item confirmation");
+    await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "session F: confirmation cancelled");
+    assert.equal(await rowRendered(driver, "del-f-u2"), true, "session F: cancelling keeps the multi-version last turn rendered");
+    runResult.phases.deleteF.cancelPreservedRow = true;
+
     // Menu geometry/lifecycle on the long session D (same launch): real
     // openings at top/middle/bottom, narrow viewport, keyboard, Escape,
     // outside press, scroll, both entry points. Nothing is deleted here.
@@ -1457,7 +1684,29 @@ async function main() {
     },
     "session C canonical (after-scope)",
   );
-  runResult.phases.canonical = { aIds: canonicalA.ids, bIds: canonicalB.ids, cIds: canonicalC.ids };
+  const canonicalE = await canonicalTranscript(tree, sessionE.sessionId);
+  assertCanonical(
+    canonicalE,
+    {
+      keepIds: ["del-e-u1", "del-e-a1"],
+      dropIds: DELETED_E_IDS,
+      keepMarkers: [M.singleKeepUser, M.singleKeepAssistant],
+      dropMarkers: DELETED_E_MARKERS,
+    },
+    "session E canonical (single-scope direct delete)",
+  );
+  const canonicalF = await canonicalTranscript(tree, sessionF.sessionId);
+  assertCanonical(
+    canonicalF,
+    {
+      keepIds: ["del-f-u1", "del-f-a1", "del-f-u2", "del-f-a2"],
+      dropIds: [],
+      keepMarkers: [M.mvKeepUser, M.mvTargetUser, M.mvTargetAssistant],
+      dropMarkers: [],
+    },
+    "session F canonical (menu probe cancelled, nothing deleted)",
+  );
+  runResult.phases.canonical = { aIds: canonicalA.ids, bIds: canonicalB.ids, cIds: canonicalC.ids, eIds: canonicalE.ids, fIds: canonicalF.ids };
 
   // ------------------------------------------------- launch 2: reload on same profile
   driver = await createDesktopDriver({ tree, paths: PATHS, windowKey: "TRANSCRIPTDELETE" });
@@ -1492,6 +1741,17 @@ async function main() {
       assert.equal(rendered, false, `session C after relaunch: after-anchor marker stays gone ${JSON.stringify(marker.slice(0, 40))}`);
     }
     assert.equal(await rowRendered(driver, "del-c-a-orphan"), false, "session C after relaunch: orphan tail row absent");
+    await openSession(driver, sessionE.sessionId, "session E after relaunch");
+    await waitForMarker(driver, M.singleKeepUser, true, "session E after relaunch: surviving turn renders");
+    for (const marker of DELETED_E_MARKERS) {
+      const rendered = (await transcriptText(driver)).includes(marker);
+      assert.equal(rendered, false, `session E after relaunch: single-scope deleted marker stays gone ${JSON.stringify(marker.slice(0, 40))}`);
+    }
+    assert.equal(await rowRendered(driver, "del-e-u2"), false, "session E after relaunch: single-scope deleted user row absent");
+
+    await openSession(driver, sessionF.sessionId, "session F after relaunch");
+    await waitForMarker(driver, M.mvTargetUser, true, "session F after relaunch: multi-version last turn still renders");
+    assert.equal(await rowRendered(driver, "del-f-u2"), true, "session F after relaunch: cancelled probe left the row in place");
     runResult.phases.afterRelaunch = { hidden: driver.hiddenEvidence.startup };
   } finally {
     await driver.stop();

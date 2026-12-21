@@ -7389,6 +7389,93 @@ window; opening a normal panel afterward must still work.
   renderer `index.html` rebuilt there (`sha256`
   `cd4e5c10cb3cc787e7dafa04549a6cdd482380b5798eca61329310966ff76004`). This bullet is the only later change and is
   docs-only.
+- **Single-scope shortcut — rendered journey PASS**: when exactly one
+  delete scope applies to a user turn (single version, nothing after it),
+  the trash renders no menu and the click goes straight to that scope's
+  confirmation; with more than one scope the menu still appears. The
+  applicable-scope set is computed once in the row component
+  (`revisionCount > 1` → current-version; always → this turn; a later turn
+  after this turn's own reply, compaction dividers aside → everything
+  after) and drives trigger click, menu rendering, and aria together.
+  "Delete this turn" is now confirmation-guarded in every path (menu and
+  single-scope shortcut alike) and always sends the explicit `"turn"`
+  scope. On the pre-change code the new single-scope assertions fail
+  because the last turn's trash opened a menu (and the turn scope deleted
+  with no confirmation); the component suite's single-scope test was
+  written against that behavior first. Evidence from the passing run:
+  session E (single-version last turn) — real CDP click on the trash
+  renders no `.message-delete-menu-popover`, the trigger reads
+  `aria-haspopup="dialog"` with no `aria-expanded`/`aria-controls`, the
+  turn confirmation opens directly, cancel preserves the row, confirm
+  (center-hit real press) deletes the turn as explicit scope `"turn"`;
+  rendered absence and canonical absence (`del-e-u2`/`del-e-a2` dropped,
+  earlier turn kept) asserted before and after relaunch. Session F
+  (multi-version last turn, two scopes) — trigger keeps
+  `aria-haspopup="menu"`/`aria-expanded="false"`, the 2-item menu opens
+  below-side, the turn item is real-clicked and its confirmation
+  cancelled, leaving the fixture canonically intact. Session D's
+  geometry phase gained the same single-scope probe on its last turn
+  (turn 40); its menu-bearing tail probes moved to turn 39, and its
+  scroll probe now drives a real wheel and accepts the menu following
+  its trigger on either flush side (it flipped above after the scroll).
+  Session A (middle turn via the menu's turn item) now runs
+  confirmation-required with a cancel-then-confirm probe. Tested source:
+  worktree `pi-desktop-del-single`, branch
+  `jorkey/fix/delete-menu-single-item` over base `59c183146`
+  (uncommitted candidate diff at run time; runner provenance head
+  `59c183146f480620065e30fef89dc183af11ee0a`, renderer `index.html`
+  `sha256` `222c3e094854a3de2665661f1647ef0bd54545ea8c657fa51d6f1306440c1801`,
+  host binary referenced from the source checkout's debug build of the
+  same base, `sha256`
+  `5c816483357e76572d38002c55cbe81f2ed2942098fbffc509b8921e3e98783f` —
+  `crates/` untouched by this change), Electron 43.6.0 via
+  `PI_ELECTRON_BINARY`, node v24.12.0, darwin-arm64, isolated temporary
+  profile/data/project trees, loopback fixture only, no `verify:ui:*`,
+  no user instance or real history. Suites: `node
+  scripts/e2e-transcript-delete.mjs` exit 0 (all phases: deleteA/B/C/E/F,
+  revision, menu geometry incl. last-turn single-scope probe, canonical
+  A/B/C/E/F, relaunch); `pnpm build:js` PASS; desktop `typecheck` PASS;
+  full `pnpm lint` PASS; core delete suites
+  (`transcript-delete-menu`, `delete-message-preserves-transcript`,
+  `session-delete-messages-ipc`) 46/46 PASS; `transcript-summary`
+  11/11 PASS (memo comparator change). Host-core not rebuilt or retested:
+  no `crates/` code changed. Screenshots retained in the session scratch
+  evidence directory (`delete-single-item-evidence/`, incl.
+  `single-scope-confirm.png`). NOT RUN: old-code E2E rerun of the new
+  assertions (the component-level red state on the old behavior is
+  recorded above; a full old-tree E2E rerun was not repeated).
+- **Review corrections (F1/F2) — rendered journey PASS**: a bounded review
+  found two acceptable-risk issues in the shortcut above, both fixed
+  before integration without reopening the delete semantics. F1: the
+  "later turn" predicate counted any entry after one skipped assistant
+  turn, so same-turn continuations (extra assistant fragments, system
+  rows, nested child rows) could manufacture an everything-after scope.
+  It now counts only an independently deletable user message
+  (`isDeletableUserMessage`), matching the host's turn boundary; unknown
+  steering ownership is documented as a limitation (steering rows are
+  input accepted into an existing turn and carry no turn ownership to
+  prove a new one). F2: a windowed transcript (`hasMoreAfter`) could
+  misjudge its last rendered row as single-scope; the flag is now
+  threaded SessionPane → ChatTranscript → TranscriptHistory/
+  TranscriptTail (including memo comparators) and only the last rendered
+  deletable row conservatively keeps its after scope while later turns
+  are unloaded. Unit coverage: continuation shapes (second fragment,
+  system rows, nested/nested-parent user rows, steering) all false;
+  next independent user true; `entryHasAfter` hasMoreAfter true/false and
+  an SSR windowed-seam render. The rendered E2E does not exercise the
+  windowed-tail shape (its sessions load whole), so F2 rests on the pure
+  predicate + SSR seam tests, stated honestly rather than overstated.
+  Rerun on the same candidate tree (base `59c183146`, renderer
+  `index.html` `sha256`
+  `eac2de78b35b4750305610415fc10aab13d0f50457becbb72f832653e9d8a805`,
+  host unchanged `5c816483…98783f`): `pnpm build:js` PASS, desktop
+  `typecheck` PASS, `pnpm lint` PASS; core delete suites + transcript
+  summary 57/57 PASS; interaction-performance + transcript-style 48/50
+  (the 2 failures are the pre-existing transcript-style baseline —
+  minimap ResizeObserver regex and stop-turn regex — untouched, not
+  fixed here); full `scripts/e2e-transcript-delete.mjs` exit 0 PASS
+  (sessions E/F/A/C, geometry, canonical, relaunch). New log retained in
+  the same scratch evidence directory (`delete-single-e2e-f1f2.log`).
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and

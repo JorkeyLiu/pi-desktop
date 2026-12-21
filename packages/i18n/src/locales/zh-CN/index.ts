@@ -464,6 +464,8 @@ export const zhCN = {
     deleteCurrentVersionConfirmTitle: "删除此版本？",
     deleteCurrentVersionConfirmBody: "仅删除此消息的当前版本及其后的对话，其他版本仍可使用，并切换到相邻版本。此操作无法撤销。",
     deleteThisTurn: "删除本轮对话",
+    deleteThisTurnConfirmTitle: "删除本轮对话？",
+    deleteThisTurnConfirmBody: "本问题、其回复及本轮的全部版本将被删除，之后的对话将保留。此操作无法撤销。",
     deleteAfterThisTurn: "删除本轮之后的全部内容",
     deleteAfterThisTurnConfirmTitle: "删除本轮之后的全部内容？",
     deleteAfterThisTurnConfirmBody: "本问题及其回复将保留，本轮之后的全部内容将被删除且无法恢复。",

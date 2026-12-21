@@ -75,7 +75,31 @@ function SkillInvocationText({ message }: { message: UiMessage }) {
   return <>{parts}</>;
 }
 
-type MessageDeleteConfirmScope = "revision" | "after";
+type MessageDeleteScope = "revision" | "turn" | "after";
+
+/** Every scope asks for confirmation before anything is deleted. */
+type MessageDeleteConfirmScope = MessageDeleteScope;
+
+/**
+ * The authoritative scope items for one user turn's trash. The
+ * current-version scope exists only when the turn has multiple versions;
+ * the whole-turn scope always exists; the everything-after scope exists
+ * only when a later message exists. With a single item there is nothing
+ * to choose between, so the trigger must not open a menu at all — it goes
+ * straight to that item's confirmation. Callers pass `hasAfter` from the
+ * rendered entry sequence (whether any entry follows this turn), never a
+ * guess from the visible window.
+ */
+export function messageDeleteItemScopes(
+  message: Pick<UiMessage, "revisionCount">,
+  hasAfter: boolean,
+): MessageDeleteScope[] {
+  const scopes: MessageDeleteScope[] = [];
+  if ((message.revisionCount ?? 0) > 1) scopes.push("revision");
+  scopes.push("turn");
+  if (hasAfter) scopes.push("after");
+  return scopes;
+}
 
 /**
  * Whether a user row may carry the scoped-delete trash at all: the same
@@ -99,21 +123,37 @@ export function isDeletableUserMessage(message: UiMessage): boolean {
 
 /*
  * The delete affordance for one top-level user turn, shared by the user
- * row's trash and the assistant toolbar's trash. The user row opens a menu
- * naming the three scopes; the assistant row carries only the
- * everything-after scope, so its trash opens that confirmation directly.
- * Every scope names the owning user message by id — never a neighbouring
- * row — and the revision scope also names the version that is active.
+ * row's trash and the assistant toolbar's trash. The user row's scopes are
+ * derived once (`messageDeleteItemScopes`): the current-version scope only
+ * when the turn has multiple versions, the whole-turn scope always, and
+ * the everything-after scope only when a later independent turn exists.
+ * items array drives both the menu rendering and the trigger behavior:
+ * with more than one item the trash opens the menu; with exactly one item
+ * there is nothing to choose, so the trash opens that scope's confirmation
+ * directly and no menu is rendered. The assistant row carries only the
+ * everything-after scope, so its trash likewise opens that confirmation
+ * directly. Every scope names the owning user message by id — never a
+ * neighbouring row — and the revision scope also names the version that
+ * is active.
  */
 export function MessageDeleteMenu({
   message,
   disabled = false,
   variant = "menu",
+  hasAfter = false,
 }: {
   /** The owning top-level user message every scope acts on. */
   message: Pick<UiMessage, "id" | "revisionCount" | "activeRevision">;
   disabled?: boolean;
   variant?: "menu" | "after";
+  /**
+   * Whether any later message exists after this turn (menu variant only).
+   * Drives the everything-after item, and therefore whether the trash has
+   * anything to choose between. Defaults to false (no later entry): a
+   * caller that cannot prove a later message exists must not offer the
+   * after scope.
+   */
+  hasAfter?: boolean;
 }) {
   const { t } = useTranslation();
   const deleteMessage = useAppStore((s) => s.deleteMessage);
@@ -131,8 +171,12 @@ export function MessageDeleteMenu({
   // trash names the one action it performs.
   const deleteLabel =
     variant === "after" ? t("chat.deleteAfterThisTurn") : t("chat.deleteMessage");
-  const multipleVersions = (message.revisionCount ?? 0) > 1;
   const activeRevision = message.activeRevision ?? message.revisionCount ?? 1;
+  // One authoritative items array drives the menu rendering, the trigger
+  // behavior, and the trigger's aria: more than one item opens the menu,
+  // exactly one item goes straight to that scope's confirmation.
+  const items = messageDeleteItemScopes(message, hasAfter);
+  const singleItem = items.length === 1 ? items[0] : undefined;
 
   const restoreTriggerFocus = () => {
     if (triggerRef.current?.isConnected) triggerRef.current.focus();
@@ -152,7 +196,7 @@ export function MessageDeleteMenu({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [confirmScope]);
 
-  const runDelete = async (scope: "turn" | MessageDeleteConfirmScope) => {
+  const runDelete = async (scope: MessageDeleteScope) => {
     if (busyRef.current || disabled) return;
     busyRef.current = true;
     setBusy(true);
@@ -186,6 +230,12 @@ export function MessageDeleteMenu({
       setConfirmScope("after");
       return;
     }
+    // Exactly one scope: nothing to choose, so the trash goes straight
+    // to that scope's confirmation and no menu is rendered.
+    if (singleItem) {
+      setConfirmScope(singleItem);
+      return;
+    }
     setMenuOpen((open) => !open);
   };
 
@@ -210,6 +260,24 @@ export function MessageDeleteMenu({
 
   return (
     <span className="message-delete-menu">
+      {variant === "menu" && singleItem ? (
+        // One scope only: no menu to choose from. The trash is a plain
+        // button that opens that scope's confirmation directly.
+        <TooltipButton
+          ref={(node) => {
+            triggerRef.current = node;
+          }}
+          type="button"
+          className="copy-btn icon danger"
+          tooltip={deleteLabel}
+          ariaLabel={deleteLabel}
+          disabled={disabled || busy}
+          aria-haspopup="dialog"
+          onClick={onTriggerClick}
+        >
+          <IconTrash size={13} />
+        </TooltipButton>
+      ) : (
       <AnchoredMenu
         open={variant === "menu" && menuOpen}
         onClose={() => setMenuOpen(false)}
@@ -241,45 +309,29 @@ export function MessageDeleteMenu({
           </TooltipButton>
         )}
       >
-        {multipleVersions ? (
+        {items.map((scope) => (
           <button
+            key={scope}
             type="button"
             role="menuitem"
             className="context-menu-item danger"
             disabled={disabled}
             onClick={() => {
               setMenuOpen(false);
-              setConfirmScope("revision");
+              setConfirmScope(scope);
             }}
           >
-            <span className="context-menu-label">{t("chat.deleteCurrentVersion")}</span>
+            <span className="context-menu-label">
+              {scope === "revision"
+                ? t("chat.deleteCurrentVersion")
+                : scope === "turn"
+                  ? t("chat.deleteThisTurn")
+                  : t("chat.deleteAfterThisTurn")}
+            </span>
           </button>
-        ) : null}
-        <button
-          type="button"
-          role="menuitem"
-          className="context-menu-item danger"
-          disabled={disabled}
-          onClick={() => {
-            setMenuOpen(false);
-            void runDelete("turn");
-          }}
-        >
-          <span className="context-menu-label">{t("chat.deleteThisTurn")}</span>
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          className="context-menu-item danger"
-          disabled={disabled}
-          onClick={() => {
-            setMenuOpen(false);
-            setConfirmScope("after");
-          }}
-        >
-          <span className="context-menu-label">{t("chat.deleteAfterThisTurn")}</span>
-        </button>
+        ))}
       </AnchoredMenu>
+      )}
       {/* The row's paint containment would clip this fixed confirmation
           overlay (and leave rows painted above its buttons), so it mounts
           on the shared portal overlay host like other modal dialogs. */}
@@ -302,12 +354,16 @@ export function MessageDeleteMenu({
             <h2 id={confirmTitleId} className="message-delete-confirm-title">
               {confirmScope === "revision"
                 ? t("chat.deleteCurrentVersionConfirmTitle")
-                : t("chat.deleteAfterThisTurnConfirmTitle")}
+                : confirmScope === "turn"
+                  ? t("chat.deleteThisTurnConfirmTitle")
+                  : t("chat.deleteAfterThisTurnConfirmTitle")}
             </h2>
             <p id={confirmBodyId} className="message-delete-confirm-body">
               {confirmScope === "revision"
                 ? t("chat.deleteCurrentVersionConfirmBody")
-                : t("chat.deleteAfterThisTurnConfirmBody")}
+                : confirmScope === "turn"
+                  ? t("chat.deleteThisTurnConfirmBody")
+                  : t("chat.deleteAfterThisTurnConfirmBody")}
             </p>
             <div className="message-delete-confirm-actions">
               <Button
@@ -341,9 +397,16 @@ export function MessageDeleteMenu({
 export const MessageRow = memo(function MessageRow({
   message,
   isRunning,
+  hasAfter = false,
 }: {
   message: UiMessage;
   isRunning: boolean;
+  /**
+   * Whether any later entry exists after this row in the rendered
+   * transcript. Forwarded to the delete trash's everything-after scope;
+   * the transcript passes it from the entry sequence, never a guess.
+   */
+  hasAfter?: boolean;
 }) {
   const { t } = useTranslation();
   const openSelectedTextMenu = useTranscriptMenu();
@@ -651,7 +714,7 @@ export const MessageRow = memo(function MessageRow({
               </TooltipButton>
             ) : null}
             {deletableUserMessage ? (
-              <MessageDeleteMenu message={message} disabled={isRunning} />
+              <MessageDeleteMenu message={message} disabled={isRunning} hasAfter={hasAfter} />
             ) : null}
             <ActionSlotSide slot="userAction" side="right" message={slotUser} />
           </div>
