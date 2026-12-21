@@ -2887,7 +2887,6 @@ sklm: {
       reveal: "在文件夹中显示",
       copy: "复制为我的定义",
       rowActions: "{{name}} 的操作",
-      handle: "Task({{name}})",
       shadowedByProject: "项目文件优先",
       notHere: "此处未生效",
       tooBigTag: "超出上限",

@@ -2938,7 +2938,6 @@ importConfirm: "Imported extensions run inside the agent process with the same a
       reveal: "Show in folder",
       copy: "Copy as mine",
       rowActions: "Actions for {{name}}",
-      handle: "Task({{name}})",
       shadowedByProject: "Project file wins",
       notHere: "Not active here",
       tooBigTag: "Too large",

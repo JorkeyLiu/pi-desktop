@@ -290,7 +290,6 @@ export function AgentSubagentsPage() {
         glyph={<IconBot size={16} />}
         name={name}
         off={!definition.enabled}
-        command={t("extensions.subagents.handle", { name: handle })}
         badges={
           <span className="agent-capability-badge">{t("extensions.subagents.sourceBuiltin")}</span>
         }

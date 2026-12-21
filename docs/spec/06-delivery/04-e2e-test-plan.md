@@ -15795,10 +15795,10 @@ This test plan spec is accepted when:
   shadows it.
 - **Steps**:
   1. Open Settings → Agent → Subagents. Confirm a Built-in group lists the
-     one builtin `general` with its localized name, `Task(general)` copy, an
-     inherit tool grant, a Built-in
-     badge, **Copy as mine**, and an enablement switch in the on position.
-     Confirm the row has no Reveal or Delete.
+     one builtin `general` with its localized name, an inherit tool grant, a
+     Built-in badge, **Copy as mine**, and an enablement switch in the on
+     position — and no extra `Task(general)` line, so the row has the same
+     shape as a user row. Confirm the row has no Reveal or Delete.
   2. Confirm the Global group still shows localized `settings.subagentsEmpty`
      copy and the New subagent action.
   3. Switch `general` off from its Built-in row. Confirm the row dims with its

@@ -452,6 +452,20 @@ test("Settings lists shipped builtin subagents with a switch of their own", () =
     builtinRow,
     /setUserSubagentEnabled|revealSubagent|removeUserSubagent/,
   );
+  // A builtin row has the same shape as a user row: localized name, badge,
+  // description, and tools meta — with no extra Task(handle) line, since the
+  // name itself is the handle.
+  assert.match(builtinRow, /extensions\.subagents\.sourceBuiltin/);
+  assert.match(builtinRow, /description=\{definition\.description/);
+  assert.match(builtinRow, /definition\.inheritTools/);
+  assert.doesNotMatch(builtinRow, /command=\{/);
+  assert.doesNotMatch(builtinRow, /extensions\.subagents\.handle/);
+  const ownedRow = subagents.slice(
+    subagents.indexOf("const renderRow"),
+    subagents.indexOf("const addButton"),
+  );
+  assert.notEqual(ownedRow, "", "owned row renderer should be present");
+  assert.doesNotMatch(ownedRow, /command=\{/);
   // The switch writes builtin activation, flipping locally first like the rows
   // that own a document do.
   const toggle = subagents.slice(
