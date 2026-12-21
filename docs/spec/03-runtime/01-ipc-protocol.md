@@ -345,11 +345,26 @@ type AgentStopSubagentsResponse = {
 };
 ```
 
+User-direct subagent input (ADR 0353) rides two additional channels with the
+same local/native/remote gates as stop. `agentSteerSubagent`
+(`AgentSteerSubagentRequest {sessionId, delegationId, content, messageId,
+expectedTurnId?, attachments?: AgentPromptAttachment[]}` →
+`{accepted: true, delegationId, turnId?}`) queues text — with the shared
+Composer's optional image attachments — into a still-running delegation at
+any chain depth; `agentContinueSubagent` (same request shape, attachments
+included) continues a settled chain through the spawn/seed lifecycle
+without awakening an ended parent, preserving the target's logical parent
+context and permission scope. Both dedupe by `messageId`,
+fail closed on stale session/turn or a parallel live chain, and sidecar
+methods are `agent.steerSubagent` / `agent.continueSubagent`. Agent mode,
+locally persisted sessions only: `native-pi:` and `remote:` sessions are
+refused before dispatch.
+
 `pi-desktop/agent/stop-subagents` stops exactly one running subagent: the
 emergency stop handle shown on that child's task card, in its transcript-tab
 footer (the former composer stop slot, chain-latest id), and on its dock
-row. It is the sole user-direct child control kind — there is no desktop
-channel that steers or continues one subagent directly, and no stop-all
+row. It is no longer the sole user-direct child control kind (steer/continue
+above are the text-input kinds), and there is no stop-all
 form: an omitted, empty, or multi-id list
 is rejected in main and in the sidecar, native-Pi sessions are rejected
 before dispatch, and remote sessions are refused both by the renderer's
@@ -357,8 +372,8 @@ local-only guard and by main itself, which requires a locally persisted
 session in its own host before dispatch: `native-pi:` ids are rejected by
 prefix, `remote:` ids are refused by prefix, and a session from another host
 has no local row to resolve, so unknown ids fail closed. The runtime kernel behind it (`stopSubagents`, shared with
-`TaskStop`) stops only records that are still running. All other child
-control stays model-owned inside the agent runtime: `Task` starts it,
+`TaskStop`) stops only records that are still running. Model-owned child
+control stays inside the agent runtime: `Task` starts it,
 `TaskSteer` queues a follow-up into a running one, `Task(resume)` continues a
 settled chain, and `TaskStop` cancels it.
 

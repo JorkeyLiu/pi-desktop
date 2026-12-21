@@ -59,12 +59,12 @@ export type ModelSteerRecordState = SteerTargetState;
 
 /**
  * Who issued the `TaskSteer` call. The parent model owns its direct
- * children; a delegate owns nothing steerable (nested delegation tools
- * stay denied, so a delegate caller is always out of bounds).
+ * children; a delegating subagent (ADR 0353) owns its direct children only.
+ * A non-delegating delegate caller owns nothing steerable.
  */
 export type ModelSteerCaller =
   | { kind: "parent" }
-  | { kind: "delegate"; delegationId?: string };
+  | { kind: "delegate"; delegationId?: string; chainId?: string; canDelegate?: boolean };
 
 /** Raw `TaskSteer` arguments before validation. */
 export type ModelSteerRequest = {
@@ -100,15 +100,31 @@ export function validateModelSteer(
   if (!delegationId) {
     throw codedError("delegationId required", "DELEGATION_NOT_FOUND");
   }
+  const record = lookup(delegationId);
   if (caller.kind === "delegate") {
+    const owned =
+      caller.canDelegate === true &&
+      record !== undefined &&
+      caller.chainId !== undefined &&
+      record.parentChainId === caller.chainId;
+    if (!owned) {
+      throw codedError(
+        `Delegation "${delegationId}" is not yours to steer: a subagent cannot steer ` +
+          `its parent, its siblings, or any other run. Only the agent that started ` +
+          `a delegation (the parent, or its delegating subagent for its direct ` +
+          `children) steers the delegations it started itself.`,
+        MODEL_STEER_OWNERSHIP_ERROR,
+      );
+    }
+  } else if (record && record.parentChainId !== undefined) {
+    // The root parent steers only its direct children (ADR 0353); a nested
+    // leaf belongs to its delegating parent.
     throw codedError(
-      `Delegation "${delegationId}" is not yours to steer: a subagent cannot steer ` +
-        `its parent, its siblings, or any other run. Only the parent agent steers ` +
-        `the delegations it started itself.`,
+      `Delegation "${delegationId}" is not yours to steer: it was started by a ` +
+        `delegating subagent. Wait for its report or steer it through its owner.`,
       MODEL_STEER_OWNERSHIP_ERROR,
     );
   }
-  const record = lookup(delegationId);
   if (!record) {
     throw codedError(
       `Unknown delegation "${delegationId}". Call TaskList to see them.`,

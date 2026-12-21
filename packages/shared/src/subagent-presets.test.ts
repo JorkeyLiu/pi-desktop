@@ -80,7 +80,7 @@ describe("BUILTIN_SUBAGENT_DOCUMENT", () => {
 });
 
 describe("fallbackBuiltinDefinitions", () => {
-  it("emits exactly the one builtin, keyed by its Task handle", () => {
+  it("emits exactly the one shipped builtin, keyed by its Task handle", () => {
     const definitions = fallbackBuiltinDefinitions();
     expect(definitions.map((item) => item.name)).toEqual([BUILTIN_SUBAGENT_NAME]);
     for (const definition of definitions) {

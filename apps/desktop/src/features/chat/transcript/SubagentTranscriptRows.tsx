@@ -15,6 +15,7 @@ import { useMessageImageViewer } from "./useMessageImageViewer";
 import { openRoutedAttachment } from "./attachment-open-routing";
 import { ToolRow } from "./ToolRow";
 import { SubagentHandoffCheckpointRow, handoffCheckpoint } from "./SubagentHandoffCheckpoint";
+import { getToolAction, isDelegationStartTool } from "../../../lib/tool-display";
 import { SubagentTerminateRow, isSubagentTerminated } from "./SubagentTerminateRow";
 import { Markdown } from "../../../components/Markdown";
 
@@ -131,6 +132,12 @@ const SubagentUnitRow = memo(function SubagentUnitRow({
     // An accepted self-handoff is a context checkpoint, not an ordinary tool
     // invocation: it renders as the transcript's own divider row. A pending,
     // running, or refused call keeps the tool row and its lifecycle.
+    // A coordinator delegate's own `Task` starts a nested delegation: it is
+    // that child's card (opening its transcript), not a generic tool row —
+    // the same classification the main transcript applies in ActivityItems.
+    if (isDelegationStartTool(message.toolName) && getToolAction(message.toolName) === "delegate") {
+      return <ToolRow variant="task" message={message} />;
+    }
     return handoffCheckpoint(message) ? (
       <SubagentHandoffCheckpointRow message={message} times={ordinal} />
     ) : (

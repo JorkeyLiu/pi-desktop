@@ -28,8 +28,12 @@ import type {
   SpeechSynthesizeResult,
   SpeechTranscribeRequest,
   AgentStopResponse,
-  AgentStopSubagentsRequest,
   AgentStopSubagentsResponse,
+  AgentStopSubagentsRequest,
+  AgentSteerSubagentRequest,
+  AgentSteerSubagentResponse,
+  AgentContinueSubagentRequest,
+  AgentContinueSubagentResponse,
   AgentQueueChangedEvent,
   AgentQueuePushRequest,
   QueuedTurnSummary,
@@ -1142,6 +1146,12 @@ export const api = {
   /** Emergency stop of exactly one running subagent (its card/tab/dock stop handle). */
   stopSubagents: (req: AgentStopSubagentsRequest) =>
     invoke<AgentStopSubagentsResponse>(IPC.invoke.agentStopSubagents, req),
+  /** Steer one running subagent with direct user text (its tab input). */
+  steerSubagent: (req: AgentSteerSubagentRequest) =>
+    invoke<AgentSteerSubagentResponse>(IPC.invoke.agentSteerSubagent, req),
+  /** Continue one settled subagent with direct user text (its tab input). */
+  continueSubagent: (req: AgentContinueSubagentRequest) =>
+    invoke<AgentContinueSubagentResponse>(IPC.invoke.agentContinueSubagent, req),
   stop: (sessionId: string, turnId?: string) =>
     invoke<AgentStopResponse>(IPC.invoke.agentStop, { sessionId, ...(turnId ? { turnId } : {}) }),
   queuePrompt: (req: AgentQueuePushRequest) =>

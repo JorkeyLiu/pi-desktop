@@ -257,9 +257,15 @@ export function createSessionSlice({
         ...(liveStatusChanged
           ? {}
           : {
-              agentStatuses: status.isRunning
-                ? { ...state.agentStatuses, [id]: status }
-                : withoutRecordKey(state.agentStatuses, id),
+              // An idle parent may still carry live authority: a present
+              // executing set (even the authoritative empty array) must
+              // survive, or a resumed leaf and a known-empty runtime both
+              // collapse back to unknown. Only an authority-less idle
+              // answer deletes the status record.
+              agentStatuses:
+                status.isRunning || status.executingDelegationIds !== undefined
+                  ? { ...state.agentStatuses, [id]: status }
+                  : withoutRecordKey(state.agentStatuses, id),
             }),
         ...(state.activeSessionId === id ? { isRunning: effectiveRunning } : {}),
       }));

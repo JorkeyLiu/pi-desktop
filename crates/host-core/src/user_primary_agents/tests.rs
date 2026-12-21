@@ -77,7 +77,7 @@ fn error_text<T: std::fmt::Debug>(result: Result<T>) -> String {
 }
 
 #[test]
-fn builtin_only_catalog_lists_the_default_agent() {
+fn builtin_only_catalog_lists_only_the_default_agent() {
     let root = tempdir().unwrap();
     with_global_agents(root.path(), || {
         let mut registry = UserPrimaryAgentRegistry::new(root.path());
@@ -98,6 +98,9 @@ fn builtin_only_catalog_lists_the_default_agent() {
         assert!(!registry
             .remove(BUILTIN_PRIMARY_AGENT_ID, None, None)
             .unwrap());
+        // `main` is not shipped: only a user document with id `main` makes
+        // it resolvable (covered below), so an exact read finds nothing.
+        assert!(registry.read("main", None).unwrap().is_none());
     });
 }
 
@@ -277,7 +280,7 @@ fn duplicate_ids_in_one_scope_exclude_the_whole_group_silently() {
         let (records, diagnostics) = registry.catalog(None).unwrap();
         assert_eq!(
             ids(&records),
-            vec!["default".to_string(), "helper".to_string()]
+            vec!["default".to_string(), "helper".to_string(),]
         );
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(markdown_files(&dir).len(), 3);
@@ -774,5 +777,31 @@ fn transfer_moves_the_document_and_its_toggle() {
                 .contains("already exists in the destination scope"),
             "{error}"
         );
+    });
+}
+
+/// A user document with id `main` is an ordinary user-owned global persona:
+/// `main` is not a shipped builtin, so the document is what makes the id
+/// resolvable, and removing it leaves no `main` definition behind.
+#[test]
+fn user_main_document_loads_as_a_global_persona() {
+    let root = tempdir().unwrap();
+    with_global_agents(root.path(), || {
+        let dir = global_dir(root.path());
+        write(
+            &dir,
+            "my-main.md",
+            &document("main", Some("My Main"), "You are my own root."),
+        );
+        let mut registry = UserPrimaryAgentRegistry::new(root.path());
+        let records = registry.list(None).unwrap();
+        let main = find(&records, "main");
+        assert_eq!(main.scope, "global");
+        assert_eq!(main.name.as_deref(), Some("My Main"));
+        assert_eq!(main.prompt, "You are my own root.");
+        let (_, body) = registry.read("main", None).unwrap().unwrap();
+        assert_eq!(body, "You are my own root.");
+        assert!(registry.remove("main", None, None).unwrap());
+        assert!(registry.read("main", None).unwrap().is_none());
     });
 }

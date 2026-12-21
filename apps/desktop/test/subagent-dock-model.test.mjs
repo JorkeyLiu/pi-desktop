@@ -30,18 +30,20 @@ function assistant(id, content) {
 function task(
   id,
   callId,
-  { delegationId, status = "running", agent = "explorer", description, startedAt = 1_000, toolStatus, resume, metrics } = {},
+  { delegationId, status = "running", agent = "explorer", description, startedAt = 1_000, toolStatus, resume, source, metrics, parentDelegationId, parentToolCallId } = {},
 ) {
   const settled = status !== "running";
   return message(id, "tool", "", {
     toolName: "Task",
     toolCallId: callId,
+    ...(parentToolCallId ? { parentToolCallId } : {}),
     toolStatus: toolStatus ?? (delegationId ? "success" : "running"),
     toolArgs: {
       agent,
       task: "long brief that must never be a title",
       ...(description ? { description } : {}),
       ...(resume ? { resume } : {}),
+      ...(source ? { source } : {}),
     },
     ...(delegationId
       ? {
@@ -50,6 +52,7 @@ function task(
               delegationId,
               agent,
               status,
+              ...(parentDelegationId ? { parentDelegationId } : {}),
               startedAt,
               ...(settled ? { completedAt: startedAt + 5_000 } : {}),
               ...(metrics ?? {}),
@@ -87,13 +90,14 @@ async function setup() {
   const { getTranscriptProjection } = await server.ssrLoadModule(
     "/src/lib/transcript-projection.ts",
   );
-  const dock = (messages, running = true) => {
+  const dock = (messages, running = true, executingDelegationIds = undefined) => {
     const projection = getTranscriptProjection(messages);
     return model.collectDockSubagents({
       messages,
       history: projection.history,
       tail: projection.entries.at(-1),
       running,
+      ...(executingDelegationIds !== undefined ? { executingDelegationIds } : {}),
     });
   };
   return { server, model, dock };
@@ -429,6 +433,221 @@ test("a child that has reported nothing carries no counts at all", async () => {
       }),
     ]);
     assert.equal(creating[0].metrics, undefined);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a settled Nexus ancestor is retained while its leaf runs, without inflating the summary count", async () => {
+  const { server, dock, model } = await setup();
+  try {
+    const rows = dock([
+      user("u1"),
+      assistant("a1", "Delegating coordination."),
+      task("t1", "call-nexus", { delegationId: "d-nexus", agent: "nexus", description: "Coordinate the audit", status: "completed" }),
+      assistant("a2", "Nexus delegated a leaf."),
+      task("t2", "call-leaf", { delegationId: "d-leaf", agent: "explorer", description: "Scan the cache module", parentDelegationId: "d-nexus" }),
+    ]);
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(rows.length, 2);
+    assert.equal(byId.get("d-nexus").kind, "ancestor");
+    assert.equal(byId.get("d-nexus").outcome, "completed");
+    assert.equal(byId.get("d-nexus").depth, 0);
+    assert.equal(byId.get("d-nexus").activeDescendantCount, 1);
+    assert.equal(byId.get("d-leaf").kind, "active");
+    assert.equal(byId.get("d-leaf").depth, 1);
+    assert.equal(byId.get("d-leaf").parentDelegationId, "d-nexus");
+    assert.equal(byId.get("d-leaf").outcome, undefined);
+    assert.equal(model.dockSummaryCount(rows), 1);
+    assert.equal(model.dockActiveCount(rows), 1);
+    assert.deepEqual(model.dockChildrenOf(rows, "d-nexus").map((r) => r.delegationId), ["d-leaf"]);
+    // Settled ancestor duration stops at its own completion (startedAt+5000), not at now.
+    assert.equal(model.dockSubagentDuration(byId.get("d-nexus"), 999_000), 5_000);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a settled leaf under a settled Nexus lists nothing (no active descendant)", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock([
+      user("u1"),
+      assistant("a1", "Delegating."),
+      task("t1", "call-nexus", { delegationId: "d-nexus", agent: "nexus", description: "Coordinate", status: "completed" }),
+      assistant("a2", "Leaf done."),
+      task("t2", "call-leaf", { delegationId: "d-leaf", description: "Scan", status: "completed", parentDelegationId: "d-nexus" }),
+    ]);
+    assert.deepEqual(rows, []);
+  } finally {
+    await server.close();
+  }
+});
+
+// A user continuing a settled leaf from its tab spawns a fresh delegation
+// (runtime-shaped synthetic Task row: source "user", resume = prior segment,
+// old turnId) while Main stays idle — the parent never awakens. The dock must
+// still show the resumed leaf under its retained Nexus ancestor, keyed by the
+// latest segment id so a click opens the resumed chain, and it must survive
+// a later ordinary Main user turn.
+function userContinuedLeafMessages({ synthStatus = "running", laterMainTurn = false } = {}) {
+  const messages = [
+    user("u1", "coordinate the audit"),
+    assistant("a-main1", "Delegating."),
+    task("t-nexus", "call-nexus", { delegationId: "d-nexus", status: "completed", agent: "nexus", description: "Coordinate audit" }),
+    message("a-nexus1", "assistant", "coordinated", { parentToolCallId: "call-nexus", agentName: "nexus" }),
+    task("t-leaf", "call-leaf", { delegationId: "d-leaf", status: "completed", agent: "explorer", description: "Scan cache", parentDelegationId: "d-nexus", parentToolCallId: "call-nexus" }),
+    message("a-leaf1", "assistant", "scan done", { parentToolCallId: "call-leaf", agentName: "explorer" }),
+    task("t-synth", "call-synth", { delegationId: "d-leaf-2", status: synthStatus, agent: "explorer", description: "Scan cache again", resume: "d-leaf", source: "user", parentDelegationId: "d-nexus", parentToolCallId: "call-nexus" }),
+    message("a-synth", "assistant", "scanning again", { parentToolCallId: "call-synth", agentName: "explorer" }),
+  ];
+  if (laterMainTurn) {
+    messages.push(user("u2", "another question"), assistant("a-main2", "working"));
+  }
+  return messages;
+}
+
+test("a user-continued leaf shows while the parent session is idle, under its Nexus ancestor", async () => {
+  const { server, dock, model } = await setup();
+  try {
+    // Parent idle, but the runtime status restored on open names the
+    // continuation as executing: the run is genuinely live.
+    const rows = dock(userContinuedLeafMessages(), false, new Set(["d-leaf-2"]));
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(rows.length, 2);
+    // The row id is the latest segment: clicking it opens the resumed chain.
+    assert.equal(byId.get("d-leaf-2")?.kind, "active");
+    assert.equal(byId.get("d-leaf-2")?.depth, 1);
+    assert.equal(byId.get("d-leaf-2")?.parentDelegationId, "d-nexus");
+    assert.equal(byId.get("d-leaf-2")?.activeDescendantCount, 0);
+    assert.equal(byId.get("d-nexus")?.kind, "ancestor");
+    assert.equal(byId.get("d-nexus")?.depth, 0);
+    assert.equal(byId.get("d-nexus")?.activeDescendantCount, 1);
+    assert.equal(model.dockSummaryCount(rows), 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a user-continued leaf survives a later ordinary Main user turn", async () => {
+  const { server, dock, model } = await setup();
+  try {
+    const rows = dock(userContinuedLeafMessages({ laterMainTurn: true }), true, new Set(["d-leaf-2"]));
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(rows.length, 2);
+    assert.equal(byId.get("d-leaf-2")?.kind, "active");
+    assert.equal(byId.get("d-leaf-2")?.depth, 1);
+    assert.equal(byId.get("d-leaf-2")?.parentDelegationId, "d-nexus");
+    assert.equal(byId.get("d-nexus")?.kind, "ancestor");
+    assert.equal(byId.get("d-nexus")?.depth, 0);
+    assert.equal(byId.get("d-nexus")?.activeDescendantCount, 1);
+    assert.equal(model.dockSummaryCount(rows), 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a settled user-origin continuation lists nothing", async () => {
+  const { server, dock } = await setup();
+  try {
+    assert.deepEqual(dock(userContinuedLeafMessages({ synthStatus: "completed" }), false), []);
+    assert.deepEqual(dock(userContinuedLeafMessages({ synthStatus: "completed", laterMainTurn: true }), true), []);
+  } finally {
+    await server.close();
+  }
+});
+
+// Crash/reload safety: the app restarted after a user continuation was
+// persisted as `running` but before its settlement landed. On reopen the
+// restored runtime status names no executing delegation, so the stale
+// marker must not spin in the Dock forever — while a genuine live
+// continuation (above) stays listed under the same idle parent.
+test("a stale persisted-running user marker lists nothing after restart, before any new prompt", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock(userContinuedLeafMessages(), false, new Set());
+    assert.deepEqual(rows, []);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a cancelled ancestor keeps its true outcome while its running leaf stays listed", async () => {
+  const { server, dock } = await setup();
+  try {
+    const messages = userContinuedLeafMessages().map((row) =>
+      row.id === "t-nexus"
+        ? task("t-nexus", "call-nexus", { delegationId: "d-nexus", status: "stopped", agent: "nexus", description: "Coordinate audit" })
+        : row,
+    );
+    const rows = dock(messages, false, new Set(["d-leaf-2"]));
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(byId.get("d-leaf-2")?.kind, "active");
+    assert.equal(byId.get("d-nexus")?.kind, "ancestor");
+    assert.equal(byId.get("d-nexus")?.outcome, "stopped", "the ancestor's own settlement is retained, not relabelled completed");
+    assert.equal(byId.get("d-nexus")?.depth, 0);
+    assert.equal(byId.get("d-leaf-2")?.depth, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("the full breadcrumb survives across two settled ancestors above a resumed leaf", async () => {
+  const { server, dock } = await setup();
+  try {
+    const messages = [
+      user("u1", "coordinate"),
+      assistant("a-main1", "Delegating."),
+      task("t-root", "call-root", { delegationId: "d-root", status: "failed", agent: "nexus", description: "Root audit" }),
+      message("a-root", "assistant", "root done", { parentToolCallId: "call-root", agentName: "nexus" }),
+      task("t-mid", "call-mid", { delegationId: "d-mid", status: "stopped", agent: "mid", description: "Mid review", parentDelegationId: "d-root", parentToolCallId: "call-root" }),
+      message("a-mid", "assistant", "mid done", { parentToolCallId: "call-mid", agentName: "mid" }),
+      task("t-leaf", "call-leaf", { delegationId: "d-leaf", status: "completed", agent: "explorer", description: "Scan cache", parentDelegationId: "d-mid", parentToolCallId: "call-mid" }),
+      task("t-synth", "call-synth", { delegationId: "d-leaf-2", status: "running", agent: "explorer", description: "Scan cache again", resume: "d-leaf", source: "user", parentDelegationId: "d-mid", parentToolCallId: "call-mid" }),
+    ];
+    const rows = dock(messages, false, new Set(["d-leaf-2"]));
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(rows.length, 3, "root, mid and leaf all render");
+    assert.equal(byId.get("d-root")?.outcome, "failed");
+    assert.equal(byId.get("d-root")?.depth, 0);
+    assert.equal(byId.get("d-mid")?.outcome, "stopped");
+    assert.equal(byId.get("d-mid")?.parentDelegationId, "d-root");
+    assert.equal(byId.get("d-mid")?.depth, 1);
+    assert.equal(byId.get("d-leaf-2")?.kind, "active");
+    assert.equal(byId.get("d-leaf-2")?.depth, 2);
+    assert.equal(byId.get("d-root")?.activeDescendantCount, 1);
+    assert.equal(byId.get("d-mid")?.activeDescendantCount, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("an authoritative empty executing set prunes a live-turn running marker too", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock([
+      user("u1"),
+      assistant("a1", "Delegating."),
+      task("t1", "call-1", { delegationId: "d1", description: "Audit" }),
+    ], true, new Set());
+    assert.deepEqual(rows, [], "a persisted running marker cannot override a known-empty runtime set");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a runtime-executing leaf stays visible while the parent is idle even without a user-origin marker", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock([
+      user("u1"),
+      assistant("a1", "Delegating."),
+      task("t1", "call-1", { delegationId: "d1", status: "completed", description: "Audit" }),
+      assistant("a2", "Resumed elsewhere."),
+      task("t2", "call-2", { delegationId: "d2", resume: "d1", description: "Audit again" }),
+    ], false, new Set(["d2"]));
+    assert.deepEqual(rows.map((row) => row.delegationId), ["d2"]);
+    assert.equal(rows[0].kind, "active");
   } finally {
     await server.close();
   }

@@ -7,6 +7,10 @@ const tabSource = await readFile(
   new URL("../src/components/workpanel/SubagentTranscriptTab.tsx", import.meta.url),
   "utf8",
 );
+const composerControllerSource = await readFile(
+  new URL("../src/features/chat/composer/hooks/useSubagentComposerController.ts", import.meta.url),
+  "utf8",
+);
 const rowsSource = await readFile(
   new URL("../src/features/chat/transcript/SubagentTranscriptRows.tsx", import.meta.url),
   "utf8",
@@ -105,7 +109,7 @@ test("the delegation tab renders a message list with a compact model footer", ()
   // restart-reclassified `running` row shares the header outcome. A prompt
   // follows its visible children or its in-flight call; there is no separate
   // prompt-visibility callback or second live rule.
-  assert.match(tabSource, /buildSubagentTranscript\(history\.transcriptMessages, activeDelegationId, \{ statuses \}\)/);
+  assert.match(tabSource, /buildSubagentTranscript\(history\.transcriptMessages, activeDelegationId, \{ statuses: transcriptStatuses \}\)/);
   assert.doesNotMatch(tabSource, /promptVisible:/);
   assert.doesNotMatch(tabSource, /subagentHistoryRunPromptVisible/);
   // The row language lives in the dedicated row module; the tab mounts it from
@@ -118,41 +122,45 @@ test("the delegation tab renders a message list with a compact model footer", ()
   assert.match(rowsSource, /className="message-row assistant"/);
   assert.match(rowsSource, /data-message-id=\{unit\.messageId\}/);
   assert.match(rowsSource, /data-message-id=\{message\.id\}/);
-  // The footer is a compact model/reasoning strip with no field or control
-  // that could steer or continue the child from the user side; the parent
-  // model owns those moves through its own Task tools. Its right end (the
-  // former composer stop slot) carries only the chain-latest child's
-  // compact emergency stop while it runs.
-  assert.match(tabSource, /<footer className="subagent-transcript-footer" data-testid="subagent-panel-footer">/);
-  assert.match(tabSource, /<div className="subagent-transcript-footer-binding">/);
+  // The footer is the shared composer surface restored for user-direct
+  // control: steer a running child, continue a settled one, with staged
+  // images; the model/thinking binding stays a read-only static label. Its
+  // primary action is the shared send/stop slot: the chain-latest child's
+  // compact emergency stop while running, the send button otherwise.
+  assert.match(tabSource, /<footer className="subagent-transcript-composer" data-testid="subagent-panel-footer">/);
+  assert.match(tabSource, /<ComposerShell /);
+  assert.match(tabSource, /<ComposerInput/);
+  assert.match(tabSource, /<ComposerImageStrip/);
+  assert.match(tabSource, /<ComposerSendButton/);
   assert.match(tabSource, /subagent-transcript-model-static/);
-  assert.doesNotMatch(tabSource, /<Textarea/);
-  assert.doesNotMatch(tabSource, /subagentReadOnly|readonlyReason/);
   assert.doesNotMatch(tabSource, /subagent-transcript-model-picker/);
   assert.match(tabSource, /delegateModelId\(result\)/);
   assert.match(tabSource, /delegateThinkingLevel\(result\)/);
-  // No user-direct send/continue survives and the tab calls no stop API
-  // itself: it mounts the shared stop button (exactly one chain-latest id)
-  // in the footer, with no shared composer editor restored around it.
-  assert.doesNotMatch(tabSource, /api\.(steerSubagent|continueSubagent|stopSubagents)\(/);
+  // User-direct input is identity-captured per request and the tab mounts
+  // the shared stop button (exactly one chain-latest id) in the same slot;
+  // it never calls the stop API itself.
+  assert.match(tabSource, /useSubagentComposerController\(\{/);
+  assert.match(composerControllerSource, /api\.steerSubagent\(/);
+  assert.match(composerControllerSource, /api\.continueSubagent\(/);
+  assert.doesNotMatch(tabSource, /api\.stopSubagents\(/);
   assert.match(
     tabSource,
     /<SubagentStopButton delegationId=\{activeDelegationId\} running compact \/>/,
   );
-  assert.doesNotMatch(
-    tabSource,
-    /captureSteerIdentity|captureContinueIdentity|shouldShowSubagentContinue|shouldClearSteerDraft|subagentSteerBlockedReason/,
-  );
-  assert.doesNotMatch(tabSource, /subagentChainInstantiated/);
-  assert.doesNotMatch(tabSource, /ComposerShell|ComposerInput|ComposerImageStrip|ComposerSendButton/);
-  assert.doesNotMatch(tabSource, /useComposerTextDraft|useComposerImageAttachments/);
+  assert.match(composerControllerSource, /captureSteerIdentity\(/);
+  assert.match(composerControllerSource, /captureContinueIdentity\(/);
+  assert.match(tabSource, /shouldShowSubagentContinue/);
+  assert.match(composerControllerSource, /shouldClearSteerDraft/);
+  assert.match(composerControllerSource, /subagentSteerBlockedReason\(/);
+  assert.match(tabSource, /subagentChainInstantiated/);
+  assert.match(composerControllerSource, /useComposerTextDraft/);
+  assert.match(composerControllerSource, /useComposerImageAttachments/);
+  assert.match(tabSource, /panel\.subagentNoInstance/);
+  assert.match(tabSource, /panel\.subagentReadOnly/);
   assert.doesNotMatch(tabSource, /panel\.subagentStale/);
-  assert.doesNotMatch(tabSource, /panel\.subagentNoInstance/);
   assert.doesNotMatch(tabSource, /sendPrompt\(/);
-  // The compact footer keeps the binding visible without a composer box.
-  assert.doesNotMatch(workPanelCss, /\.subagent-transcript-composer/);
-  assert.match(workPanelCss, /\.subagent-transcript-footer \{/);
-  assert.match(workPanelCss, /\.subagent-transcript-footer-binding \{/);
+  // The composer box carries its own historical shell/attachment styling.
+  assert.match(workPanelCss, /\.subagent-transcript-composer \{/);
   assert.match(workPanelCss, /\.subagent-transcript-model-static \{/);
 });
 
@@ -237,12 +245,12 @@ test("the jump control anchors to the transcript viewport, not the footer", () =
   assert.match(tabSource, /units=\{liveActivityUnits\}/);
 });
 
-test("the compact footer needs no read-only copy, per locale", () => {
+test("the composer footer carries the read-only copy, per locale", () => {
   for (const [locale, source] of [
     ["en", englishCatalogSource],
     ["zh-CN", chineseCatalogSource],
   ]) {
-    assert.doesNotMatch(source, /subagentReadOnly/);
+    assert.match(source, /subagentReadOnly: "/);
     assert.match(source, /tabs: \{[^}]*subagent: "/s);
     assert.doesNotMatch(source, /subagentClose/);
   }

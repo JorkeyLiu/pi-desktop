@@ -157,6 +157,33 @@ describe("resolvePrimaryAgentFromCatalog", () => {
       primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
     });
   });
+
+  // `main` is not a shipped builtin (only `default` is): a user may define
+  // their own global/project persona with id `main`, and it resolves like
+  // any other user definition.
+  const userMainRow: PrimaryAgentDefinition = {
+    id: "main",
+    name: "Main",
+    description: "My root coordinator.",
+    prompt: "You are my own root coordinator.",
+    scope: "global",
+  };
+
+  it("resolves a user-defined main persona by its id", () => {
+    expect(isValidPrimaryAgentId("main")).toBe(true);
+    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, userMainRow]), "main")).toEqual({
+      agentId: "main",
+      primaryAgentPrompt: "You are my own root coordinator.",
+    });
+  });
+
+  it("falls back to the builtin default, never blank, when main is absent", () => {
+    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow]), "main")).toEqual({
+      agentId: BUILTIN_PRIMARY_AGENT_ID,
+      primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+      fallbackReason: "missing",
+    });
+  });
 });
 
 describe("builtin persona parity", () => {
@@ -169,4 +196,5 @@ describe("builtin persona parity", () => {
     expect(literal, "host-core no longer declares BUILTIN_PRIMARY_AGENT_PROMPT").not.toBeNull();
     expect(JSON.parse(`"${literal![1]}"`)).toBe(BUILTIN_PRIMARY_AGENT_PROMPT);
   });
+
 });

@@ -55,6 +55,10 @@ export type SteerTargetState = {
   settled: boolean;
   /** Whether a live loop handle exists to receive the steer. */
   hasLiveLoop: boolean;
+  /** Owning delegation chain when spawned by a delegating subagent (ADR 0353). */
+  parentChainId?: string;
+  /** Whether this delegation may itself delegate (ADR 0353). */
+  canDelegate?: boolean;
 };
 
 export type SteerInput = {
@@ -128,7 +132,10 @@ export function validateSubagentSteer(
   const candidateId =
     typeof request.messageId === "string" ? request.messageId.trim() : "";
   const messageId = isUuid(candidateId) ? candidateId : randomUUID();
-  if (seenMessageIds?.has(messageId)) {
+  // Idempotency keys are caller-chosen (user-direct input, ADR 0353) and need
+  // not be UUIDs: a repeat of the same caller id is already-applied even
+  // though its echo row carries a minted UUID.
+  if (seenMessageIds?.has(messageId) || (candidateId !== "" && seenMessageIds?.has(candidateId))) {
     return { outcome: "already-applied", delegationId };
   }
   const message: UiMessage = {
@@ -168,6 +175,26 @@ export async function stopSubagentRecords(
             record !== undefined && record.status === "running",
         )
     : records.filter((record) => record.status === "running");
+  // Cascade (ADR 0353): stopping a delegating run stops its whole subtree.
+  // Descendants are matched by parent chain id, iteratively, so a stopped
+  // coordinator never leaves a running leaf behind.
+  const targetChainIds = new Set(targets.map((record) => record.delegateSessionId));
+  let expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const record of records) {
+      if (
+        record.status === "running" &&
+        !targets.includes(record) &&
+        record.parentChainId !== undefined &&
+        targetChainIds.has(record.parentChainId)
+      ) {
+        targets.push(record);
+        targetChainIds.add(record.delegateSessionId);
+        expanded = true;
+      }
+    }
+  }
   for (const record of targets) {
     record.stopRequested = true;
     record.abort();

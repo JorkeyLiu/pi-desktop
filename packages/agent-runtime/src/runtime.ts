@@ -1,25 +1,37 @@
 import { estimateVisibleResponseOutputTokens } from "./response-token-estimate.js";
 import { Type } from "typebox";
 import {
-  MAX_MUTATION_RECOVERY_FAILURES, BASH_PATCH_FAILURE_KEY,
-  RECOVERABLE_MUTATION_ERROR_CODES, mutationFailureKey, isPatchCommand,
-  mutationTerminationAdvice, mutationTerminationMessage,
-} from "./mutation-recovery.js";
+  MAX_MUTATION_RECOVERY_FAILURES,
+  BASH_PATCH_FAILURE_KEY,
+  RECOVERABLE_MUTATION_ERROR_CODES,
+  mutationFailureKey,
+  isPatchCommand,
+  mutationTerminationAdvice,
+  mutationTerminationMessage,
+  } from "./mutation-recovery.js";
 import {
   ContextInputTracker,
   generationContextInputId,
   messageContextInputId,
-} from "./context-input-tracker.js";
+  } from "./context-input-tracker.js";
 import { resolveMcpToolSelection } from "./mcp-tool-selection.js";
-import { TOOL_ACTIVATION_SECTION, toolDeclarationPolicy, toolActivationSection, restoredToolActivation, syncToolActivation, type ToolDeclarationPolicy } from "./fixed-tool-declarations.js";
+import { TOOL_ACTIVATION_SECTION,
+  toolDeclarationPolicy,
+  toolActivationSection,
+  restoredToolActivation,
+  syncToolActivation,
+  type ToolDeclarationPolicy } from "./fixed-tool-declarations.js";
 import { SystemTranscriptJournal } from "./system-transcript-journal.js";
 import { accountModelStream } from "./request-usage.js";
 import { requestExtensionUi } from "./extensions/ui-request.js";
 import { readLocalRequestErrorDetails } from "./local-request-errors.js";
-import { imageGenerationDescription, imageGenerationParameters } from "./image-generation/tool.js";
-import { todoWriteDescription, todoWriteParameters } from "./todo-tool.js";
+import { imageGenerationDescription,
+  imageGenerationParameters } from "./image-generation/tool.js";
+import { todoWriteDescription,
+  todoWriteParameters } from "./todo-tool.js";
 import { createJevClassifierTool } from "./jev-classifier-tool.js";
-import { scheduledToolParameters, scheduledToolDescriptions } from "./scheduled-tools.js";
+import { scheduledToolParameters,
+  scheduledToolDescriptions } from "./scheduled-tools.js";
 import { withPiFileOpToolNames } from "./pi-file-ops.js";
 import { remoteMutationIdentity } from "./remote-workspace.js";
 import { randomUUID } from "node:crypto";
@@ -38,7 +50,7 @@ import {
   type BeforeToolCallContext,
   type BeforeToolCallResult,
   type PrepareNextTurnContext,
-} from "@earendil-works/pi-agent-core";
+  } from "@earendil-works/pi-agent-core";
 import {
   cleanupSessionResources,
   isContextOverflow,
@@ -54,7 +66,7 @@ import {
   type SimpleStreamOptions,
   type Usage,
   type UserMessage,
-} from "@earendil-works/pi-ai";
+  } from "@earendil-works/pi-ai";
 import {
   DEFAULT_COMMAND_TIMEOUT_MS,
   OAUTH_AUTH_KIND,
@@ -62,12 +74,12 @@ import {
   type TrustedExtensionDiagnostic,
   type TrustedExtensionSpec,
   type TrustedExtensionUiResponse,
-} from "@pi-desktop/shared";
+  } from "@pi-desktop/shared";
 import type {
   TrustedExtensionRunner,
   RegisteredTrustedExtensionAgent,
   TrustedExtensionBridge,
-} from "./extensions/runner.js";
+  } from "./extensions/runner.js";
 import type {
   AgentActivity,
   AgentActivityAgentPhase,
@@ -100,7 +112,7 @@ import type {
   ThinkingLevel,
   ToolTokenUsage,
   UiMessage,
-} from "@pi-desktop/shared";
+  } from "@pi-desktop/shared";
 import {
   addUsage,
   checkpointGeneration,
@@ -135,8 +147,13 @@ import {
   type SubagentSelfHandoffSettings,
   type SubagentWakeReason,
   type SubagentWakeupSettings,
-} from "@pi-desktop/shared";
-import { createStreamCoalescer, type StreamCoalescer } from "./stream-coalescer.js";
+  type AgentSteerSubagentRequest,
+  type AgentSteerSubagentResponse,
+  type AgentContinueSubagentRequest,
+  type AgentContinueSubagentResponse,
+  } from "@pi-desktop/shared";
+import { createStreamCoalescer,
+  type StreamCoalescer } from "./stream-coalescer.js";
 import { createToolArgsPreparation } from "./tool-args-preparation.js";
 import type { RuntimeHost } from "./host-client.js";
 import { classifyAgentError } from "./agent-errors.js";
@@ -153,12 +170,12 @@ import {
   rawProviderOutputTokens,
   usageFromPi,
   usageToPi,
-} from "./agent-messages.js";
+  } from "./agent-messages.js";
 import { withExplicitRequired } from "./tool-schema.js";
 import {
   buildSessionContext,
   sessionEntryToContextMessages,
-} from "./session-context.js";
+  } from "./session-context.js";
 import { prepareCompaction } from "./pi-runtime-compaction-plan.js";
 import {
   captureFromSnapshot,
@@ -168,20 +185,20 @@ import {
   type CompactionCapture,
   type CompactionCaptureConsumer,
   type CompactionCaptureResult,
-} from "./compaction-source.js";
+  } from "./compaction-source.js";
 import { compact } from "./pi-runtime-compaction-summary.js";
 import {
   ESTIMATED_TEXT_CHARS_PER_TOKEN,
   estimateContextTokens,
   estimateTokens,
-} from "./pi-runtime-estimates.js";
+  } from "./pi-runtime-estimates.js";
 import { convertToLlm } from "./pi-runtime-messages.js";
 import type {
   CompactionEntry,
   CompactionPreparation,
   CompactionSettings,
   Entry,
-} from "./pi-runtime-types.js";
+  } from "./pi-runtime-types.js";
 import {
   initialSystemTranscript,
   CONTEXT_BUDGET_SECTION,
@@ -191,11 +208,11 @@ import {
   rebuildSystemTranscript,
   replaceSystemPrompt,
   systemPromptContent,
-} from "./system-transcript.js";
+  } from "./system-transcript.js";
 import {
   dedupeToolCallMessages,
   reportDuplicateToolCallDrop,
-} from "./tool-call-dedupe.js";
+  } from "./tool-call-dedupe.js";
 import {
   apiBindingForProviderModel,
   buildProviderModel,
@@ -206,56 +223,56 @@ import {
   providerRequestFetch,
   providerRequestKey,
   type RuntimeProviderConfig,
-} from "./provider-binding.js";
+  } from "./provider-binding.js";
 import {
   contextBudgetFor,
   automaticCompactionThresholdFor,
   retainedUserMessageBudget,
   type ContextBudget,
-} from "./context-budget.js";
+  } from "./context-budget.js";
 import { PathMutex } from "./path-lock.js";
 import { DelegationChainRegistry } from "./delegation-chain.js";
 import {
   rebuildChainsFromTranscript,
   type DelegationChain,
-} from "./delegation-history.js";
+  } from "./delegation-history.js";
 import {
   clampOutputToContext,
   effectiveModelContextWindow,
   estimateOutputCapInputTokens,
-} from "./output-cap.js";
+  } from "./output-cap.js";
  import {
    composeSubagentSystemPrompt,
-   SubagentRun,
-   SUBAGENT_LIST_TOOL_NAME,
-   SUBAGENT_STEER_TOOL_NAME,
-   SUBAGENT_STOP_TOOL_NAME,
-   SUBAGENT_TOOL_NAME,
-   SUBAGENT_WAIT_TOOL_NAME,
-   type SubagentRunResult,
-   type SubagentToolOutcome,
- } from "./subagent.js";
+  SubagentRun,
+  SUBAGENT_LIST_TOOL_NAME,
+  SUBAGENT_STEER_TOOL_NAME,
+  SUBAGENT_STOP_TOOL_NAME,
+  SUBAGENT_TOOL_NAME,
+  SUBAGENT_WAIT_TOOL_NAME,
+  type SubagentRunResult,
+  type SubagentToolOutcome,
+  } from "./subagent.js";
 import type {
   InstalledSubagentHandoff,
   SubagentHandoffPersistenceError,
-} from "./subagent-handoff.js";
+  } from "./subagent-handoff.js";
 import { writeInstalledHandoffCheckpoint } from "./subagent-handoff-persistence.js";
 import {
   createDelegationCoordinator,
   type CoordinatorRecord,
-} from "./delegation-coordinator.js";
+  } from "./delegation-coordinator.js";
 import { DeliveryReceipts } from "./delivery-receipt.js";
 import {
   markSupersededAncestors,
   selectAutoDeliveryCandidates,
   selectAutoWaitTargets,
-} from "./delegation-report-supersession.js";
+  } from "./delegation-report-supersession.js";
 import {
   createSubagentWakeState,
   createWakeWaiterRegistry,
   type SubagentWakeState,
   type WakeWaitOutcome,
-} from "./subagent-wakeup.js";
+  } from "./subagent-wakeup.js";
 import {
   appendDelegationRow,
   assembleWaitResult,
@@ -271,15 +288,56 @@ import {
   toolRowFromEnvelope,
   type DelegationRowHost,
   type DelegationWaitHost,
-} from "./subagent-progress.js";
+  type UserIntervention,
+  } from "./subagent-progress.js";
+import {
+  classifyModelSteerCaller,
+  continueSubagentDelegation,
+  executeModelSteer,
+  modelSteerTarget,
+  nextChildReportForDelegation,
+  markChildReportsDelivered, releaseChildReportClaims,
+  steerSubagentDelegation,
+  type DelegationSteerHost,
+} from "./delegation-user-input.js";
+import {
+  resolveSpawnAuthorityAtAdmission, acceptDelegationReceipts, directParentConversationRows, initialHandoffDirectiveRecords,
+  captureDelegatingActivity,
+  executeScopedTaskList,
+  abortRunningDirectChildren,
+  settledDelegationInputFromRecord,
+  spawnParentFields,
+  stopScopedDelegations,
+  resolveSpawnCaller,
+  resumeScopeErrorText,
+  spawnDepthErrorText,
+  isDescendantOfRecord,
+  createSpawnAdmissionState,
+  tryReserveSpawn,
+  releaseSpawnReservation,
+  pruneFinishedDelegationRecords,
+  executingDelegationIds,
+  recordsForProgramWaitQuery,
+  abortStaleTurnDelegationRecords,
+  abortRunningDelegationRecords,
+  DelegationScope,
+  currentTurnDelegationRecords,
+  pendingCurrentTurnDelegationRecords,
+} from "./delegation-ownership.js";
+import {
+  executeTaskWait,
+  type TaskWaitHost,
+} from "./delegation-taskwait.js";
 import { createThinkingPhaseTracker } from "./thinking-phase.js";
 import { GenerationThroughputSampler } from "./generation-throughput.js";
 import {
   applyDelegationActivity,
+  applyValidatedSteer,
   finalizeWaitResult,
   listDelegationRecords,
   settleDelegationRecord,
   stopSubagentRecords,
+  validateSubagentSteer,
 } from "./subagent-control.js";
 import {
   mergeDelegationViews,
@@ -754,7 +812,25 @@ export type DelegationRecord = {
    * bills any other turn.
    */
   parentTurnId?: string;
+  /** Immediate delegating parent run id; absent for root-owned runs. */
+  parentDelegationId?: string;
+  /** Parent delegation chain id (stable across the parent's resumes). */
+  parentChainId?: string;
+  /** Whether this run's definition declared `canDelegate: true`. */
+  canDelegate?: boolean;
+  /** Effective permission scope after the caller-scope ceiling (ADR 0353). */
+  permissionScope?: SubagentPermission;
+  /** User-direct interventions delivered to this run, in delivery order. */
+  userInterventions?: UserIntervention[];
+  deliveredToParent?: boolean;
+  childReportClaimed?: boolean; // in-flight implicit-consumption claim (ADR 0353)
+  /**
+   * Visible user/assistant text of a delegating run, for its children's
+   * direct-parent `ReadParentConversation` (ADR 0353).
+   */
+  visibleEntries?: Array<{ role: "user" | "assistant"; content: string }>;
 };
+
 
 
 function agentActivityEqual(
@@ -1032,6 +1108,8 @@ export type AgentRuntimeOptions = {
   mode?: Mode;
   /** Durable host turn ID for the current prompt. */
   turnId?: string;
+  sessionPermissionScope?: SubagentPermission; // Session ceiling seeded at launch; absent = none known.
+  resolveSessionPermissionScope?: () => Promise<SubagentPermission | undefined>; // Current-session authority read at admission.
   provider: RuntimeProviderConfig;
   thinkingLevel: SessionThinkingLevel;
   /** Persisted opt-in for retrying transient provider failures until success. */
@@ -1830,6 +1908,21 @@ export class DesktopAgentRuntime {
    * returns; `TaskWait`/`TaskList`/`TaskStop` drive it afterwards.
    */
   private delegations = new Map<string, DelegationRecord>();
+  /** Synthetic Task call id of an in-flight user-direct continue spawn. */
+  private pendingUserSpawnToolCallId?: string;
+  private pendingUserContinueImages = new Map<string, ImageContent[]>(); private pendingParentReservations = new Map<string, Set<Promise<void>>>();
+  /** Idempotency ledger for user-direct input: messageId -> new delegationId. */
+  private readonly appliedContinueMessageIds = new Map<string, string>();
+  /** Atomic spawn admission reservations (ADR 0353): slots held between
+   * the cap check and record registration, plus chains already claimed
+   * by an in-flight resume, so parallel spawns cannot race past either. */
+  private readonly spawnAdmission = createSpawnAdmissionState();
+  /** In-flight user continues by messageId: parallel duplicates join the
+   * same spawn instead of forking the chain a second time (ADR 0353). */
+  private readonly pendingContinues = new Map<
+    string,
+    Promise<AgentContinueSubagentResponse>
+  >();
   /**
    * Delegations rebuilt from persisted history. Read-only: they have no run
    * handle, timer, or completion promise, and only answer `TaskList`/`TaskWait`.
@@ -1879,6 +1972,7 @@ export class DesktopAgentRuntime {
    * resolves the delegate's permission under it instead of the session identity.
    */
   private delegatePermissionScopes = new Map<string, SubagentPermission>();
+  private sessionPermissionScope?: SubagentPermission; private resolveSessionPermissionScope?: AgentRuntimeOptions["resolveSessionPermissionScope"];
   /** Worktree key of the delegate executing one tool call (ADR 0329). */
   private delegateWorktrees = new Map<string, string>();
   /** Serializes same-path mutations across the parent and its delegates. */
@@ -2032,6 +2126,8 @@ export class DesktopAgentRuntime {
   private mutationRecoveryGraces = new Set<string>();
   /** Tool-call ownership keeps concurrent delegates' mutation budgets apart. */
   private mutationOwners = new Map<string, string>();
+  /** Caller-scope views over the live delegation registry (ADR 0353). */
+  private readonly delegationScope = new DelegationScope(this.delegations, this.mutationOwners);
   /**
    * The model context that owns each running delegate tool call. A delegate
    * owns its own conversation (ADR 0062), so a context-derived decision inside
@@ -2275,6 +2371,7 @@ export class DesktopAgentRuntime {
       };
     }
     this.infiniteProviderRetry = opts.infiniteProviderRetry === true;
+    this.sessionPermissionScope = opts.sessionPermissionScope; this.resolveSessionPermissionScope = opts.resolveSessionPermissionScope;
     this.jevApiKey = opts.jevApiKey;
     this.host = opts.host;
     this.onDiagnostic = opts.onDiagnostic ?? (() => undefined);
@@ -2612,6 +2709,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     if (this.disposed) throw new Error("runtime disposed");
     this.infiniteProviderRetry = enabled;
   }
+  setSessionPermissionScope(scope: SubagentPermission | undefined): void {
+    if (this.disposed) throw new Error("runtime disposed");
+    this.sessionPermissionScope = scope;
+  }
 
   /** Refresh catalog instructions without changing the running session owner. */
   setPluginSkills(skills: PluginSkillDef[]): void {
@@ -2792,6 +2893,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       this.subagents.length > 0
         ? this.delegationChains.promptBlock({
             runningDelegationIds: this.runningDelegationIds(),
+            // Root-owned chains only (ADR 0353): a nested leaf is resumed by
+            // its owning delegating subagent, never advertised to the root.
+            parentChainId: null,
           })
         : "";
     this.composedSections = {
@@ -4386,7 +4490,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             "Exact tool name or a short capability description, for example `BrowserPreview` or `validate plugin`.",
         }),
       }),
-      execute: async (_toolCallId, params) => {
+      execute: async (toolCallId, params) => {
         const query =
           isRecord(params) && typeof params.query === "string"
             ? params.query.trim()
@@ -4633,11 +4737,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     };
   }
 
-  /** Every delegation still working; a resume of one is a queueing attempt. */
   private runningDelegationIds(): Set<string> {
-    return new Set(
-      this.runningDelegations().map((record) => record.delegationId),
-    );
+    return new Set(executingDelegationIds(this.delegations.values()));
   }
 
   /** Model bindings a resumed run may keep (ADR 0279 §4). */
@@ -4743,6 +4844,20 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         // appended while authorization or seeding awaits belong to a later
         // run (a resume captures a fresh bound; TaskSteer never does).
         const parentConversationBound = this.visibleParentHistory.bound();
+        // Bounded nested delegation (ADR 0353): who is spawning? A scoped
+        // delegate tool records its owner in `mutationOwners` for the call;
+        // a user-direct continue carries its synthetic id instead. Neither
+        // is the root turn, and the immediate `Task` call id stays this
+        // call's own id either way.
+        const spawnCaller = resolveSpawnCaller({
+          toolCallId,
+          pendingUserSpawnToolCallId: this.pendingUserSpawnToolCallId,
+          mutationOwners: this.mutationOwners,
+          delegations: this.delegations,
+        });
+        const userSpawn = spawnCaller.userSpawn;
+        const callerOwnerId = spawnCaller.callerOwnerId;
+        const callerRecord = spawnCaller.callerRecord;
         const requested = isRecord(params) ? String(params.agent ?? "") : "";
         const definition = this.subagents.find(
           (candidate) => candidate.name === normalizeSubagentName(requested),
@@ -4753,10 +4868,16 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             `Unknown subagent "${requested}". Available: ${names.join(", ")}.`,
           );
         }
+        if (spawnCaller.staleCallerError) {
+          return this.subagentToolError(toolCallId, spawnCaller.staleCallerError);
+        }
+        const depthError = spawnDepthErrorText(callerRecord, definition.name, definition.canDelegate);
+        if (depthError) return this.subagentToolError(toolCallId, depthError);
         const task =
           isRecord(params) && typeof params.task === "string"
             ? params.task.trim()
             : "";
+        const claimedImages = this.pendingUserContinueImages.get(toolCallId); if (claimedImages) this.pendingUserContinueImages.delete(toolCallId);
         const resume =
           isRecord(params) && typeof params.resume === "string"
             ? params.resume.trim()
@@ -4773,7 +4894,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             `Resuming a subagent cannot change its model. Omit \`model\` to continue ${resume}, or start a new delegation to pick a different model.`,
           );
         }
-        if (!task) {
+        if (!task && !(userSpawn && claimedImages?.length)) {
           return this.subagentToolError(
             toolCallId,
             `Delegating to ${definition.name} needs a non-empty \`task\` brief.`,
@@ -4853,6 +4974,20 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           return this.subagentToolError(toolCallId, resumeLookup.message);
         }
         const resumedChain = resumeLookup?.ok ? resumeLookup.chain : undefined;
+        // Direct-parent resume scope (ADR 0353), on the model path only: the
+        // root resumes root-owned chains; a delegating subagent resumes its
+        // own direct children. User-direct continue (any chain) is exempt
+        // and validated by its own route.
+        if (resumedChain && resumeLookup?.ok) {
+          const resumeScopeError = resumeScopeErrorText({
+            resumedParentChainId: resumedChain.parentChainId,
+            callerRecord,
+            callerOwnerId,
+            userSpawn,
+            resumeId: resume,
+          });
+          if (resumeScopeError) return this.subagentToolError(toolCallId, resumeScopeError);
+        }
         // A resume keeps the chain's own binding (ADR 0279 §4): changing the
         // parent's session model must not strand a chain, and a delegate must
         // never swap models by accident. When the recorded binding is gone the
@@ -4871,9 +5006,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         // spawn is refused rather than started under a turn that is gone.
         if (
           this.disposed ||
-          this.runCancelled ||
-          this.turnHadError ||
-          resumeEpoch !== this.turnEpoch
+          (!callerRecord &&
+            !userSpawn &&
+            (this.runCancelled || this.turnHadError || resumeEpoch !== this.turnEpoch))
         ) {
           return this.subagentToolError(toolCallId, "The parent turn ended before delegation could resume.");
         }
@@ -4938,7 +5073,43 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           );
           if (!current.ok) return this.subagentToolError(toolCallId, current.message);
         }
+        // Atomic admission (ADR 0353): reserve synchronously so parallel
+        // spawns still awaiting worktree creation cannot race past the
+        // session cap or fork one resumed chain twice. The reservation
+        // is released at registration below, or on any downstream
+        // refusal, so a refused spawn leaves no slot or chain held.
+        const spawnChainKey = resumedChain?.delegateSessionId;
+        const admission = tryReserveSpawn(
+          this.spawnAdmission,
+          this.runningDelegations().length,
+          MAX_SUBAGENT_CONCURRENCY,
+          spawnChainKey,
+        );
+        if (admission === "chain") {
+          return this.subagentToolError(
+            toolCallId,
+            `Delegation ${resumedChain?.latestDelegationId ?? resume} is still running. To steer it while it runs, call TaskSteer with its delegationId; TaskWait converges with it when it finishes. Resuming a running delegation is not queued.`,
+          );
+        }
+        if (admission === "cap") {
+          return this.subagentToolError(
+            toolCallId,
+            `${MAX_SUBAGENT_CONCURRENCY} subagents are already running for this session. Wait for some with TaskWait or stop them with TaskStop before delegating more.`,
+          );
+        }
         const delegationId = randomUUID();
+        // A nested leaf's worktree branches from its owning worktree, keyed
+        // by the owner chain (ADR 0353); host-core merges it back there.
+        const ownerWorktreeKey =
+          callerRecord?.worktreeKey ?? resumedChain?.parentChainId;
+        const authority = await resolveSpawnAuthorityAtAdmission({
+          callerRecord, resumedChain, delegations: this.delegations.values(), agentName: definition.name,
+          getChain: (id) => this.delegationChains.getChain(id), transcriptHistory: this.transcriptHistory,
+          sessionPermissionScope: this.sessionPermissionScope, definitionPermission: definition.permission,
+          resolveCurrentSessionPermissionScope: this.resolveSessionPermissionScope,
+        });
+        if (!authority.ok) { releaseSpawnReservation(this.spawnAdmission, spawnChainKey); return this.subagentToolError(toolCallId, authority.error); }
+        const { logicalParentRecord, effectivePermissionScope, parentVisibleEntries } = authority.authority as { logicalParentRecord?: DelegationRecord; effectivePermissionScope?: SubagentPermission; parentVisibleEntries?: Array<{ role: "user" | "assistant"; content: string }> };
         // ADR 0329: in an isolated session a delegate that can write files gets
         // its own worktree, keyed by its chain so a resume reuses it.
         const worktreeKey = delegateNeedsWorktree(this.workspaceRoot, declaredToolNames)
@@ -4949,8 +5120,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             await this.host.call("worktree.delegate.create", {
               sessionId: this.sessionId,
               delegationId: worktreeKey,
+              ...(ownerWorktreeKey ? { ownerDelegationId: ownerWorktreeKey } : {}),
             });
           } catch (error) {
+            releaseSpawnReservation(this.spawnAdmission, spawnChainKey);
             return this.subagentToolError(
               toolCallId,
               `Could not prepare an isolated worktree for the ${definition.name} subagent: ${
@@ -4958,8 +5131,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               }. No work was started.`,
             );
           }
-          if (this.disposed || this.runCancelled || this.turnHadError || resumeEpoch !== this.turnEpoch) {
+          if (
+            this.disposed ||
+            (!callerRecord &&
+              !userSpawn &&
+              (this.runCancelled || this.turnHadError || resumeEpoch !== this.turnEpoch))
+          ) {
             void this.settleDelegateWorktree(worktreeKey, false, delegationId);
+            releaseSpawnReservation(this.spawnAdmission, spawnChainKey);
             return this.subagentToolError(toolCallId, "The parent turn ended before delegation could start.");
           }
         }
@@ -4997,7 +5176,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           objective,
           latestModelId: provider.modelId,
           ...(providerKey ? { latestModelKey: providerKey } : {}),
+          ...(effectivePermissionScope ? { permissionScope: effectivePermissionScope } : {}),
           resumedFrom: resumedChain,
+          ...spawnParentFields(callerRecord, resumedChain),
         });
         // Rows this run writes are attributed to the live parent turn that
         // issued this `Task` call.
@@ -5022,35 +5203,39 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           lastPhase: "waiting-model",
           startedEpoch: this.turnEpoch,
           reportDelivered: false,
-          // The run reports to the turn whose `Task` call started it.
-          parentTurnId: this.turnId,
+          // The run reports to the turn whose `Task` call started it. A
+          // nested or user-continued run has no live parent turn to wake:
+          // its report belongs to its owning delegating parent (or the user).
+          parentTurnId: callerRecord || userSpawn ? undefined : this.turnId,
+          ...spawnParentFields(callerRecord, resumedChain),
+          ...(definition.canDelegate ? { canDelegate: true } : {}),
+          ...(effectivePermissionScope
+            ? { permissionScope: effectivePermissionScope }
+            : {}),
+          ...(definition.canDelegate
+            ? { visibleEntries: task ? [{ role: "user" as const, content: task }] : [] }
+            : {}),
           delegateSessionId: chain.delegateSessionId,
           ...(worktreeKey ? { worktreeKey } : {}),
           ...(resumedChain ? { resumedFrom: resume } : {}),
           ...(modelChangedFrom ? { modelChangedFrom } : {}),
         };
         this.delegations.set(delegationId, record);
-        // Every instruction this run and its chain received, as durable
-        // records. A checkpoint carries them forward, so a later resume keeps
-        // each `Task(resume)` directive even though only a child-steering row
-        // has a persisted child row of its own. The current task is the last
-        // one, and it is the chain's opening instruction only when nothing came
-        // before it.
-        const currentDirective: DelegationHandoffDirective = {
+        // The record now counts as running, so the admission slot is freed.
+        releaseSpawnReservation(this.spawnAdmission, spawnChainKey);
+        // Name the new run in live-truth status at once (ADR 0353).
+        if (!this.disposed) this.emit({ type: "status", status: this.getStatus() });
+        record.handoffDirectiveRecords = initialHandoffDirectiveRecords(
           toolCallId,
-          text: task,
-          ...(resumedContext?.directiveRecords.length
-            ? {}
-            : { opening: true }),
-        };
-        record.handoffDirectiveRecords = [
-          ...(resumedContext?.directiveRecords ?? []),
-          currentDirective,
-        ];
+          task,
+          resumedContext?.directiveRecords,
+        );
         let subagentRun: SubagentRun;
         try {
-          const parentConversationRows = () =>
-            this.visibleParentHistory.rowsThrough(parentConversationBound);
+          // Direct parent only (ADR 0353): a nested leaf reads its owning
+          // delegating subagent's visible text, frozen at this spawn — the
+          // logical parent for a user resume, the caller otherwise.
+          const parentConversationRows = () => directParentConversationRows(logicalParentRecord, () => parentVisibleEntries?.length ? [...parentVisibleEntries].reverse() : (resumedChain?.parentChainId || callerRecord ? [] : this.visibleParentHistory.rowsThrough(parentConversationBound)));
           // Runtime-owned and child-only, registered at this single point
           // before scoping: attached to every delegate run regardless of
           // its definition's tool list. The reserved name never enters the
@@ -5071,6 +5256,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               permissionScopes: this.delegatePermissionScopes,
               worktrees: this.delegateWorktrees,
               callContexts: this.delegateCallContexts,
+              ...(effectivePermissionScope
+                ? { permissionScope: effectivePermissionScope }
+                : {}),
               // The run is constructed below, and this callback is read only
               // while one of its calls is executing, so it always observes the
               // child that owns the call — never a sibling or the parent.
@@ -5131,6 +5319,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             onHandoffInstalled: (installed) =>
               this.persistInstalledHandoffCheckpoint(record, chain, installed),
             ...(initialMessages ? { initialMessages } : {}),
+            ...(claimedImages?.length ? { initialImages: claimedImages } : {}),
+            ...(definition.canDelegate
+              ? { pendingChildReports: () => nextChildReportForDelegation(this.steerHost(), record, abortSignal),
+                  onChildReportsConsumed: (ids) => markChildReportsDelivered(this.steerHost(), ids), onChildReportsAbandoned: (ids) => releaseChildReportClaims(this.steerHost(), ids) }
+              : {}),
           });
         } catch {
           // A constructor/scope failure happens after registry allocation. Make
@@ -5206,6 +5399,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             toolCalls: 0,
             turns: 0,
             ...(resumedChain ? { resumedFrom: resume } : {}),
+            ...(record.parentDelegationId
+              ? { parentDelegationId: record.parentDelegationId }
+              : {}),
+            ...(record.parentChainId ? { parentChainId: record.parentChainId } : {}),
           },
         };
       },
@@ -5294,44 +5491,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     });
     // Hold the settled run as plain data, so the live retention cap cannot
     // make a delegation this session already listed unreadable.
-    this.recoveredDelegations.noteSettled({
-      delegationId: record.delegationId,
-      parentToolCallId: record.parentToolCallId,
-      agentName: record.agentName,
-      modelId: record.modelId,
-      thinkingLevel: record.thinkingLevel,
-      status: record.status,
-      startedAt: record.startedAt,
-      ...(record.completedAt !== undefined
-        ? { completedAt: record.completedAt }
-        : {}),
-      lastActivityAt: record.lastActivityAt,
-      turns: record.result?.turns ?? record.turns,
-      toolCalls: record.result?.toolCalls ?? record.toolCalls,
-      ...(record.usage ? { usage: record.usage } : {}),
-      ...(record.result?.throughput ? { throughput: record.result.throughput } : {}),
-      ...(record.contextTokens !== undefined
-        ? { contextTokens: record.contextTokens }
-        : {}),
-      ...(record.lastToolName ? { lastToolName: record.lastToolName } : {}),
-      ...(record.resumedFrom ? { resumedFrom: record.resumedFrom } : {}),
-      ...(record.modelChangedFrom
-        ? { modelChangedFrom: record.modelChangedFrom }
-        : {}),
-      ...(record.handoffCheckpoint
-        ? { handoffCheckpoint: record.handoffCheckpoint }
-        : {}),
-      ...(record.handoffCheckpointError
-        ? { handoffCheckpointError: record.handoffCheckpointError }
-        : {}),
-      ...(record.result?.error ? { error: record.result.error } : {}),
-      ...(record.result?.report ? { report: record.result.report } : {}),
-    });
+    this.recoveredDelegations.noteSettled(settledDelegationInputFromRecord(record));
+    abortRunningDirectChildren(this.delegations.values(), record);
   }
 
   private publishDelegationSettlement(record: DelegationRecord): void {
     const emission = settlementSnapshotEvent(record);
     if (emission) this.emit(emission.event, emission.turnId);
+    // Refresh live-truth status with the settlement (ADR 0353).
+    if (!this.disposed) this.emit({ type: "status", status: this.getStatus() });
   }
 
   /**
@@ -5392,13 +5560,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   /** Cap retained history so a long session cannot grow the registry forever.
    * Finished records are dropped oldest-first; running ones never are. */
   private pruneFinishedDelegations(): void {
-    const finished = [...this.delegations.values()]
-      .filter((record) => record.status !== "running")
-      .sort((left, right) => (left.completedAt ?? 0) - (right.completedAt ?? 0));
-    const excess = finished.length - MAX_RETAINED_DELEGATIONS;
-    for (const record of finished.slice(0, Math.max(0, excess))) {
-      this.delegations.delete(record.delegationId);
-    }
+    pruneFinishedDelegationRecords(this.delegations, MAX_RETAINED_DELEGATIONS);
   }
 
   private runningDelegations(): DelegationRecord[] {
@@ -5422,41 +5584,22 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     parentErrorInterrupted = false,
     onlyCurrentTurn = false,
   ): void {
-    for (const record of this.runningDelegations()) {
-      if (onlyCurrentTurn && record.parentTurnId !== this.turnId) continue;
-      record.parentErrorInterrupted = parentErrorInterrupted;
-      record.abort();
-    }
+    abortRunningDelegationRecords(this.delegations.values(), { parentErrorInterrupted, onlyCurrentTurn, turnId: this.turnId });
   }
 
   /** Running delegates attached to the live parent turn. */
   private currentTurnDelegations(): DelegationRecord[] {
-    return this.runningDelegations().filter(
-      (record) =>
-        record.parentTurnId === this.turnId &&
-        record.startedEpoch === this.turnEpoch,
-    );
+    return currentTurnDelegationRecords(this.delegations.values(), this.turnId, this.turnEpoch);
   }
 
   /**
    * Current-turn children whose report the parent has not seen yet: still
    * running, or settled before the parent idled and never read through
-   * `TaskWait`. A delegate that finished in a few hundred milliseconds is
-   * "done and unpublished", not "unfinished"; keying the idle resume on
-   * running delegates alone dropped such reports (#226). Stopped and aborted
-   * runs are not auto-delivered. A run started by an earlier turn never pends
-   * here: its report belongs to that turn's history, not this context.
+   * `TaskWait` (#226). Stopped/aborted runs are not auto-delivered, and an
+   * earlier turn's run never pends here.
    */
   private pendingCurrentTurnDelegations(): DelegationRecord[] {
-    return [...this.delegations.values()].filter(
-      (record) =>
-        record.parentTurnId === this.turnId &&
-        record.startedEpoch === this.turnEpoch &&
-        !record.reportDelivered &&
-        !record.reportSupersededBy &&
-        record.status !== "stopped" &&
-        record.status !== "aborted",
-    );
+    return pendingCurrentTurnDelegationRecords(this.delegations.values(), this.turnId, this.turnEpoch);
   }
 
   /**
@@ -5467,23 +5610,17 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * current-turn pending set, so another turn's runs never leak into the
    * default wait or the idle auto-resume.
    */
+
   private recordsForProgramWait(query: { ids?: readonly string[] }): DelegationRecord[] {
-    if (query.ids && query.ids.length > 0) {
-      const wanted = new Set(query.ids.map(String));
-      return [...this.delegations.values()].filter((record) =>
-        wanted.has(record.delegationId),
-      );
-    }
-    return this.pendingCurrentTurnDelegations();
+    return recordsForProgramWaitQuery(
+      this.delegations.values(),
+      this.pendingCurrentTurnDelegations(),
+      query,
+    );
   }
 
   private abortDelegationsFromPreviousTurns(): void {
-    for (const record of this.runningDelegations()) {
-      // A run with no recorded parent turn cannot report anywhere; leave it
-      // rather than aborting work this turn never owned.
-      if (record.parentTurnId === undefined) continue;
-      if (record.parentTurnId !== this.turnId) record.abort();
-    }
+    abortStaleTurnDelegationRecords(this.delegations.values(), this.turnId);
   }
 
   /**
@@ -5513,6 +5650,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   }
 
   private noteDelegationActivity(record: DelegationRecord, envelope: AgentEventEnvelope): void {
+    acceptDelegationReceipts(record, envelope, this.delegations, (m) => this.deliveryReceipts.accept(m));
+    captureDelegatingActivity(record, envelope, {
+      delegateToolCalls: this.delegateToolCalls, delegations: this.delegations,
+      publishDelegationSettlement: (child) => this.publishDelegationSettlement(child),
+    });
     applyDelegationActivity(
       {
         touchPhase: (target, phase, toolName) =>
@@ -5751,6 +5893,30 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     }
   }
 
+
+  /** Host seam for the extracted scoped `TaskWait` orchestration. */
+  private waitToolHost(): TaskWaitHost {
+    return {
+      delegations: this.delegations,
+      callerRecordFor: (toolCallId) => this.delegationScope.callerRecordFor(toolCallId),
+      isDirectChildOf: (record, caller) => this.delegationScope.isDirectChildOf(record, caller),
+      directChildrenOf: (parent) => this.delegationScope.directChildrenOf(parent),
+      recordsForProgramWait: (query) => this.recordsForProgramWait(query),
+      lookupRecovered: (id) => this.recoveredDelegations.lookup(id),
+      programCoordinator: () => this.programCoordinator(),
+      beginDelegationWait: (targets) => this.beginDelegationWait(targets),
+      endDelegationWait: () => this.endDelegationWait(),
+      getSteeringWaitAbort: () => this.steeringWaitAbort,
+      setSteeringWaitAbort: (abort) => { this.steeringWaitAbort = abort; },
+      pendingSteeringSize: () => this.pendingSteering.size,
+      registerWakeWaiter: (listener) => this.wakeWaiters.register(listener),
+      runCancelled: () => this.runCancelled,
+      disposed: () => this.disposed,
+      turnHadError: () => this.turnHadError,
+      expectWaitResult: (toolCallId, receipt) => this.deliveryReceipts.expectWaitResult(toolCallId, receipt),
+    };
+  }
+
   /** `TaskWait`: converge on running delegations (ADR 0089). */
   private buildSubagentWaitTool(): AgentTool {
     return {
@@ -5777,141 +5943,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           }),
         ),
       }),
-      execute: async (toolCallId, params, signal) => {
-        const record = isRecord(params) ? params : {};
-        const ids = Array.isArray(record.delegationIds)
-          ? record.delegationIds.map(String)
-          : [];
-        const mode: "all" | "any" = record.mode === "any" ? "any" : "all";
-        const minCompleted =
-          typeof record.minCompleted === "number" && Number.isFinite(record.minCompleted)
-            ? Math.max(1, Math.floor(record.minCompleted))
-            : 1;
-        const query = ids.length
-          ? { ids, mode, minCompleted }
-          : { mode, minCompleted };
-
-        // Every delegation in this session is a normal wait target, whichever
-        // input started it; a settled report stays cheap to re-read by id.
-        let targets: DelegationRecord[];
-        let unknownIds: string[] = [];
-        /**
-         * Recovered history answers report reads only: it carries no run
-         * handle, so it is never a wait target and never reaches the
-         * coordinator or the delivery receipts.
-         */
-        let historicalSnapshots: ReturnType<
-          typeof snapshotRecoveredDelegation
-        >[] = [];
-        let historicalNote: string | undefined;
-        if (ids.length) {
-          // The live half of the explicit mapping comes from the same entry
-          // the coordinator waits on, so the snapshot and the wait cannot name
-          // different runs; order and duplicates still follow the call's ids.
-          const liveById = new Map(
-            this.recordsForProgramWait({ ids }).map(
-              (entry) => [entry.delegationId, entry] as const,
-            ),
-          );
-          const named = ids
-            .map((id) => liveById.get(id))
-            .filter((entry): entry is DelegationRecord => entry !== undefined);
-          // Historical ids answer from the recovered catalog: the stored
-          // report is readable, and nothing here is waiting or runnable. A
-          // live record always wins over its recovered copy.
-          const recovered: RecoveredDelegation[] = [];
-          const seenRecovered = new Set<string>();
-          for (const id of ids) {
-            if (this.delegations.has(id)) continue;
-            const entry = this.recoveredDelegations.lookup(id);
-            if (!entry || seenRecovered.has(id)) continue;
-            seenRecovered.add(id);
-            recovered.push(entry);
-          }
-          unknownIds = ids.filter((id) => {
-            if (this.delegations.has(id)) return false;
-            return !seenRecovered.has(id);
-          });
-          if (named.length === 0 && recovered.length === 0) {
-            return {
-              content: [{ type: "text", text: "None of the requested delegation ids exist in this session. Call TaskList to see them." }],
-              details: { status: "wakeup", delegations: [], ...(unknownIds.length ? { unknownIds } : {}) },
-            };
-          }
-          // Explicit settled re-reads (already delivered, stopped, or a prior
-          // turn) stay a cheap read through the current view; the coordinator
-          // waits only on the pending subset below.
-          targets = named;
-          historicalSnapshots = recovered.map(snapshotRecoveredDelegation);
-          historicalNote = recoveredWaitNote(recovered);
-        } else {
-          targets = this.programCoordinator().selectProgramTargets({
-            mode,
-            minCompleted,
-          }) as DelegationRecord[];
-          if (targets.length === 0) {
-            return {
-              content: [{ type: "text", text: "No subagents are currently running." }],
-              details: { status: "wakeup", delegations: [] },
-            };
-          }
-        }
-        const hasRunning = targets.some((entry) => entry.status === "running");
-        // A recovered-only read tracks no wait: nothing here can complete, so
-        // no wait state is opened and no interruption is reported.
-        const tracksWait = targets.length > 0;
-        if (tracksWait) this.beginDelegationWait(targets);
-        const waitAbort = new AbortController();
-        this.steeringWaitAbort = waitAbort;
-        let wakeOutcome: WakeWaitOutcome = { timedOut: false, deadlineKind: null, wakeDelegationIds: [] };
-        try {
-          if (tracksWait && !this.pendingSteering.size && hasRunning) {
-            wakeOutcome = await this.programCoordinator().waitForProgramTargets(query, {
-              registerWakeWaiter: (listener) => this.wakeWaiters.register(listener),
-              signal: signal ? AbortSignal.any([signal, waitAbort.signal]) : waitAbort.signal,
-            });
-          }
-        } finally {
-          if (this.steeringWaitAbort === waitAbort) this.steeringWaitAbort = undefined;
-          if (tracksWait) this.endDelegationWait();
-        }
-        const interrupted = tracksWait && this.pendingSteering.size > 0 && !signal?.aborted &&
-          !this.runCancelled && !this.disposed && !this.turnHadError;
-        const plan = this.programCoordinator().planProgramWait(query);
-        const effectiveKind = wakeOutcome.deadlineKind ?? plan.deadlineKind;
-        const effectiveSeconds =
-          plan.wake.kind === "time" ? (plan.wake.value ?? null) : null;
-        const wakeReason = interrupted
-          ? undefined
-          : (wakeOutcome.wakeReason ??
-            (wakeOutcome.timedOut && effectiveKind === "time" ? "time" : undefined));
-        const timedOut = !interrupted && wakeOutcome.timedOut;
-        const finalized = finalizeWaitResult({
-          targets,
-          snapshots: targets.map(snapshotWaitRecord),
-          interrupted,
-          timedOut,
-          deadlineSeconds: effectiveSeconds ?? null,
-          ...(wakeReason ? { wakeReason } : {}),
-          wakeDelegationIds: wakeOutcome.wakeDelegationIds,
-          mode,
-          unknownIds,
-          ...(historicalSnapshots.length ? { historicalSnapshots } : {}),
-          ...(historicalNote ? { historicalNote } : {}),
-        });
-        // The result is not delivery yet: pi may replace or drop it before it
-        // reaches history, so the batch is consumed by the accepted
-        // `toolResult` message that echoes this exact text.
-        // Only a batch carrying live records can mark delivery; a read of
-        // recovered history registers no receipt and marks nothing.
-        if (
-          finalized.receipt.records.length > 0 &&
-          finalized.receipt.includedDelegationIds.size > 0
-        ) {
-          this.deliveryReceipts.expectWaitResult(toolCallId, finalized.receipt);
-        }
-        return { content: finalized.content, details: finalized.details };
-      },
+      execute: async (toolCallId, params, signal) =>
+        executeTaskWait(this.waitToolHost(), toolCallId, params, signal),
     };
   }
 
@@ -5929,19 +5962,30 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       description:
         "List the subagents started by Task in this session with their status and live progress. Returns the current snapshot immediately, even while subagents run, and never waits; call TaskWait to converge on their reports. Use it to check progress, or before TaskStop to choose what to stop.",
       parameters: Type.Object({}),
-      execute: async () =>
-        listDelegationRecords(
-          mergeDelegationViews(
-            [...this.delegations.values()],
-            this.recoveredDelegations.list(),
-          ),
-        ),
+      execute: async (toolCallId) =>
+        executeScopedTaskList({
+          callerRecord: this.delegationScope.callerRecordFor(toolCallId),
+          liveRecords: [...this.delegations.values()],
+          recoveredRecords: this.recoveredDelegations.list(),
+        }),
     };
   }
 
-  /** Shared cancellation path for `TaskStop`. */
-  async stopSubagents(ids: string[] = []) {
-    return stopSubagentRecords([...this.delegations.values()], ids);
+  /**
+   * Shared cancellation path for `TaskStop` and the user stop route.
+   * A model caller is scoped to its direct children (ADR 0353); the user
+   * route passes no caller and may stop any chain (cascade included).
+   */
+  async stopSubagents(ids: string[] = [], caller?: DelegationRecord) {
+    return stopScopedDelegations({
+      records: [...this.delegations.values()],
+      ids,
+      caller,
+    });
+  }
+
+  private isDescendantOf(record: DelegationRecord, ancestor: DelegationRecord): boolean {
+    return isDescendantOfRecord(this.delegations.values(), record, ancestor);
   }
 
   /** `TaskStop`: stop running delegations (ADR 0089). */
@@ -5959,12 +6003,12 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           ),
         ),
       }),
-      execute: async (_toolCallId, params) => {
+      execute: async (toolCallId, params) => {
         const ids =
           isRecord(params) && Array.isArray(params.delegationIds)
             ? params.delegationIds.map(String)
             : [];
-        return this.stopSubagents(ids);
+        return this.stopSubagents(ids, this.delegationScope.callerRecordFor(toolCallId));
       },
     };
   }
@@ -5994,102 +6038,55 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
      };
    }
 
-   /**
-    * Classify a `TaskSteer` caller for the ownership check. The parent
-    * model's own calls carry no delegate attribution; any call a delegate's
-    * scoped tool made carries its owner's delegation id (or, failing that,
-    * membership in a delegate's in-flight set). A delegate caller is never
-    * authorized: nested delegation tools stay denied, so it owns nothing
-    * steerable.
-    */
-   private classifyModelSteerCaller(toolCallId: string): ModelSteerCaller {
-     const owner = this.mutationOwners.get(toolCallId);
-     if (owner) return { kind: "delegate", delegationId: owner };
-     if (this.delegateToolCalls.has(toolCallId) || this.delegateCallContexts.has(toolCallId)) {
-       for (const record of this.delegations.values()) {
-         if (record.pendingToolCallIds?.has(toolCallId)) {
-           return { kind: "delegate", delegationId: record.delegationId };
-         }
-       }
-       return { kind: "delegate" };
-     }
-     for (const record of this.delegations.values()) {
-       if (record.pendingToolCallIds?.has(toolCallId)) {
-         return { kind: "delegate", delegationId: record.delegationId };
-       }
-     }
-     return { kind: "parent" };
-   }
+  private classifyModelSteerCaller(toolCallId: string): ModelSteerCaller {
+    return classifyModelSteerCaller(this.steerHost(), toolCallId);
+  }
 
-   /** Map a live record to the state the model-steer decision reads. */
-   private modelSteerTarget(delegationId: string): ModelSteerRecordState | undefined {
-     const record = this.delegations.get(delegationId);
-     if (!record) return undefined;
-     return {
-       delegationId: record.delegationId,
-       parentToolCallId: record.parentToolCallId,
-       agentName: record.agentName,
-       status: record.status,
-       stopRequested: record.stopRequested,
-       settled: record.run?.isSettled?.() === true,
-       hasLiveLoop: typeof record.run?.steer === "function",
-     };
-   }
+  private modelSteerTarget(delegationId: string): ModelSteerRecordState | undefined {
+    return modelSteerTarget(this.steerHost(), delegationId);
+  }
 
-   /**
-    * Execute one `TaskSteer` call: authorize, validate liveness, queue, and
-    * receipt. Coded rejections become the standard tool-error result
-    * (`afterToolCall` marks `isError`); unexpected failures still throw.
-    * Nothing is spawned, resumed, or stopped on any path.
-    */
-   private async executeModelSteer(toolCallId: string, params: unknown) {
-     const caller = this.classifyModelSteerCaller(toolCallId);
-     const request = readModelSteerRequest(params);
-     let validated: ValidatedModelSteer;
-     try {
-       validated = validateModelSteer(
-         caller,
-         (id) => this.modelSteerTarget(id),
-         request,
-       );
-     } catch (error) {
-       if (isCodedSteerError(error)) return this.subagentToolError(toolCallId, error.message);
-       throw error;
-     }
-     if (validated.validated.outcome === "already-applied") {
-       return modelSteerReceipt(validated.delegationId, validated.validated);
-     }
-     const target = this.delegations.get(validated.delegationId);
-     // The liveness check above held a live loop; a settle in this gap is
-     // retried as a coded rejection, never queued silently.
-     if (!target || !target.run) {
-       return this.subagentToolError(
-         toolCallId,
-         `Delegation "${validated.delegationId}" settled before the steering arrived; ` +
-           `continue it with Task(resume: "${validated.delegationId}").`,
-       );
-     }
-     const ownerTurnId = target.parentTurnId ?? target.taskTurnId;
-     (target.steeredMessageIds ??= new Set());
-     try {
-       applyModelSteer(validated.validated, {
-         sessionId: this.sessionId,
-         ...(ownerTurnId ? { ownerTurnId } : {}),
-         parentToolCallId: target.parentToolCallId,
-         agentName: target.agentName,
-         steerLoop: (text, images, rowId) => target.run!.steer(text, images, rowId),
-         markSteered: (id) => {
-           (target.steeredMessageIds as Set<string>).add(id);
-         },
-         appendRow: (envelope, message) => this.appendDelegationRow(target, envelope, message),
-         emit: (envelope) => this.onEvent(envelope),
-       });
-     } catch (error) {
-       if (isCodedSteerError(error)) return this.subagentToolError(toolCallId, error.message);
-       throw error;
-     }
-     return modelSteerReceipt(validated.delegationId, validated.validated);
-   }
+  private async executeModelSteer(toolCallId: string, params: unknown) {
+    return executeModelSteer(this.steerHost(), toolCallId, params);
+  }
+
+  /** Host seam for the extracted steering/report orchestration module. */
+  private steerHost(): DelegationSteerHost {
+    return {
+      sessionId: this.sessionId,
+      disposed: this.disposed,
+      delegations: this.delegations,
+      mutationOwners: this.mutationOwners,
+      delegateToolCalls: this.delegateToolCalls,
+      delegateCallContexts: this.delegateCallContexts,
+      delegationChains: this.delegationChains,
+      appliedContinueMessageIds: this.appliedContinueMessageIds,
+      pendingContinues: this.pendingContinues,
+      pendingParentReservations: this.pendingParentReservations,
+      transcriptHistory: this.transcriptHistory,
+      appendDelegationRow: (record, envelope, row) => this.appendDelegationRow(record, envelope, row),
+      emit: (envelope) => this.onEvent(envelope),
+      subagentToolError: (toolCallId, text) => this.subagentToolError(toolCallId, text),
+      directChildrenOf: (parent) => this.delegationScope.directChildrenOf(parent),
+      runningDelegationIds: () => this.runningDelegationIds(),
+      getTaskTool: () => this.toolCatalog.get(SUBAGENT_TOOL_NAME),
+      setPendingUserSpawn: (toolCallId) => { this.pendingUserSpawnToolCallId = toolCallId; },
+      setPendingUserContinueImages: (toolCallId, images) => { this.pendingUserContinueImages.set(toolCallId, images); },
+    };
+  }
+
+  async steerSubagent(
+    request: AgentSteerSubagentRequest,
+  ): Promise<AgentSteerSubagentResponse> {
+    return steerSubagentDelegation(this.steerHost(), request);
+  }
+
+  async continueSubagent(
+    request: AgentContinueSubagentRequest,
+  ): Promise<AgentContinueSubagentResponse> {
+    return continueSubagentDelegation(this.steerHost(), request);
+  }
+
 
   private selectedMcpTools(input: string | RuntimePrompt): string[] {
     return resolveMcpToolSelection(
@@ -9882,6 +9879,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       currentTurnId: this.turnId,
       modelId: this.provider.modelId,
       pendingToolConfirmations: 0,
+      // Live-truth seam (ADR 0353): persisted `running` markers are genuine only while named here.
+      executingDelegationIds: [...this.runningDelegationIds()],
       ...(this.agentActivity ? { activity: this.agentActivity } : {}),
     };
   }

@@ -25,7 +25,7 @@ import {
 } from "./model-capabilities.js";
 
 describe("builtin subagent documents", () => {
-  it("ship exactly one general-purpose builtin that inherits session tools/model/thinking", async () => {
+  it("ships only the general-purpose builtin", async () => {
     const { definitions, diagnostics } = await loadSubagentDefinitions(null);
 
     expect(diagnostics).toEqual([]);
@@ -35,7 +35,7 @@ describe("builtin subagent documents", () => {
     for (const document of BUILTIN_SUBAGENT_DOCUMENTS) {
       expect(document).not.toMatch(/max[_-]?turns/i);
     }
-    const general = definitions[0];
+    const general = definitions.find((d) => d.name === BUILTIN_SUBAGENT_NAME)!;
     expect(general.source).toBe("builtin");
     expect(general.description.length).toBeGreaterThan(20);
     expect(general.prompt.length).toBeGreaterThan(50);
@@ -55,11 +55,34 @@ describe("builtin subagent documents", () => {
     // The Settings fallback parses the same shared document, so it cannot
     // drift from the catalog the runtime loads.
     const fallback = fallbackBuiltinDefinitions();
-    expect(fallback).toHaveLength(1);
-    expect(fallback[0].name).toBe(general.name);
-    expect(fallback[0].description).toBe(general.description);
-    expect(fallback[0].prompt).toBe(general.prompt);
-    expect(fallback[0].inheritTools).toBe(general.inheritTools);
+    expect(fallback).toHaveLength(BUILTIN_SUBAGENT_DOCUMENTS.length);
+    const fallbackGeneral = fallback.find((d) => d.name === general.name)!;
+    expect(fallbackGeneral.description).toBe(general.description);
+    expect(fallbackGeneral.prompt).toBe(general.prompt);
+    expect(fallbackGeneral.inheritTools).toBe(general.inheritTools);
+    expect(general.canDelegate ?? false).toBe(false);
+  });
+
+  it("loads a user-defined delegating nexus as a user definition, not a builtin", async () => {
+    // Seeded through the existing user-document seam (the same shape host-core
+    // scans from `~/.agents/subagents`): a delegating `nexus` is the user's
+    // own definition, so it must arrive with source "user" beside the sole
+    // builtin `general`.
+    const { definitions, builtins, diagnostics } = await loadSubagentDefinitions(null, {
+      userDocuments: [
+        {
+          id: "nexus",
+          document:
+            "---\nname: nexus\ndescription: User coordinator.\ntools: inherit\ncanDelegate: true\n---\nDelegate and synthesize.\n",
+        },
+      ],
+    });
+    expect(diagnostics).toEqual([]);
+    expect(builtins.map((d) => d.name)).toEqual(["general"]);
+    const nexus = definitions.find((d) => d.name === "nexus")!;
+    expect(nexus.source).toBe("user");
+    expect(nexus.canDelegate).toBe(true);
+    expect(nexus.inheritTools).toBe(true);
   });
 });
 

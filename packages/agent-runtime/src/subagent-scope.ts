@@ -9,7 +9,7 @@
 
 import { DEFAULT_SUBAGENT_PERMISSION } from "@pi-desktop/shared";
 import type { AgentTool, AgentMessage } from "@earendil-works/pi-agent-core";
-import type { SubagentDefinition } from "@pi-desktop/shared";
+import type { SubagentDefinition, SubagentPermission } from "@pi-desktop/shared";
 
 /**
  * Delegate tool scope for one run: same permission/mutation Owner as `Task`.
@@ -37,9 +37,16 @@ export function scopeDelegateTools(
     callContexts?: Map<string, () => readonly AgentMessage[]>;
     /** The owning agent's live context; installed only while a call runs. */
     contextMessages?: () => readonly AgentMessage[];
+    /**
+     * Effective permission scope overriding the definition's own (ADR 0353):
+     * a child may never be more permissive than its delegating caller, so the
+     * runtime computes the more restrictive of caller and definition scopes
+     * and passes it here. Absent preserves the definition-scope behavior.
+     */
+    permissionScope?: SubagentPermission;
   },
 ): AgentTool[] {
-  const scope = definition.permission ?? DEFAULT_SUBAGENT_PERMISSION;
+  const scope = owners?.permissionScope ?? definition.permission ?? DEFAULT_SUBAGENT_PERMISSION;
   return tools.map((tool) => ({
     ...tool,
     execute: async (toolCallId, args, signal, onUpdate) => {

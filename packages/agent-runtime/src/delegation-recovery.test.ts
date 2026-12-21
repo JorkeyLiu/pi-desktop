@@ -12,6 +12,7 @@ import {
   mergeDelegationViews,
   type RecoveredDelegation,
 } from "./delegation-recovery.js";
+import { rebuildChainsFromTranscript } from "./delegation-history.js";
 
 /**
  * Historical TaskList/TaskWait reads: a restart rebuilds a read-only view of
@@ -110,6 +111,8 @@ function taskRow(options: {
   channel?: "parent" | "user";
   steering?: boolean;
   resume?: string;
+  parentDelegationId?: string;
+  parentChainId?: string;
 }): UiMessage {
   const startedAt = options.startedAt ?? START;
   return {
@@ -138,6 +141,8 @@ function taskRow(options: {
         toolCalls: options.toolCalls ?? 3,
         modelId: "local-model",
         thinkingLevel: "medium",
+        ...(options.parentDelegationId ? { parentDelegationId: options.parentDelegationId } : {}),
+        ...(options.parentChainId ? { parentChainId: options.parentChainId } : {}),
       },
     },
     toolStatus: "success",
@@ -338,6 +343,53 @@ describe("historical TaskList after a restart", () => {
       );
       expect((waited.details as any).unknownIds).toEqual(["del-user"]);
       expect((waited.details as any).status).toBe("wakeup");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("recovers a user-continued run left running at restart as interrupted, latest in its chain", async () => {
+    const history = [
+      taskRow({
+        callId: "task-1",
+        delegationId: "del-1",
+        completedAt: START + 1_000,
+      }),
+      taskRow({
+        callId: "task-user-2",
+        delegationId: "del-user-2",
+        channel: "user",
+        resume: "del-1",
+        status: "running",
+        startedAt: START + 2_000,
+      }),
+    ];
+    // The chain rebuild counts the user continuation as the latest run.
+    const [chain] = rebuildChainsFromTranscript(history);
+    expect(chain?.latestDelegationId).toBe("del-user-2");
+    expect(chain?.latestStatus).toBe("interrupted");
+
+    const runtime = createRuntime(history);
+    try {
+      const listed = await listTool(runtime).execute("list-1", {});
+      const text = (listed.content[0] as { text: string }).text;
+      expect(text).toContain("del-user-2");
+      expect(text).toContain("interrupted");
+      expect(text).not.toContain("del-user-2), running");
+
+      const waited = await waitTool(runtime).execute("wait-1", {
+        delegationIds: ["del-user-2"],
+      });
+      const details = waited.details as any;
+      expect(details.unknownIds).toBeUndefined();
+      expect(details.delegations).toHaveLength(1);
+      expect(details.delegations[0]).toMatchObject({
+        delegationId: "del-user-2",
+        status: "interrupted",
+        recovered: true,
+      });
+      // Recovery is read-only: no live run was fabricated or woken.
+      expect((runtime as any).delegations.size).toBe(0);
     } finally {
       await runtime.dispose();
     }
@@ -591,6 +643,27 @@ describe("history and the live registry", () => {
       expect(ids).toHaveLength(MAX_RECOVERED_DELEGATIONS);
       expect(ids).not.toContain("del-0");
       expect(ids).toContain(`del-${MAX_RECOVERED_DELEGATIONS + 4}`);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("nested delegation history ownership", () => {
+  it("recovered nested rows keep parentDelegationId and parentChainId", async () => {
+    const runtime = createRuntime([
+      taskRow({
+        callId: "task-leaf",
+        delegationId: "del-leaf",
+        parentDelegationId: "del-nexus",
+        parentChainId: "del-nexus",
+        completedAt: START + 1_000,
+      }),
+    ]);
+    try {
+      const entry = recovered(runtime, "del-leaf");
+      expect(entry.parentDelegationId).toBe("del-nexus");
+      expect(entry.parentChainId).toBe("del-nexus");
     } finally {
       await runtime.dispose();
     }

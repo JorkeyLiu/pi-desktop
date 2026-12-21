@@ -19,6 +19,7 @@ import {
   UNMEASURED_CONTEXT,
   type SubagentMetrics,
 } from "./subagent-metrics-values";
+import { isUserOriginTaskMarker } from "./subagent-actions";
 import { isAcceptedSubagentCall } from "./assistant-turns";
 import {
   delegateTaskAgent,
@@ -104,6 +105,12 @@ export type SubagentTranscriptIndex = {
   agents: ReadonlyMap<string, string>;
   /** Every identity's chain key: the call id its component starts at. */
   chainKeys: ReadonlyMap<string, string>;
+  /**
+   * The user-origin `Task` rows (direct user continuations): row set for the
+   * dock, whose parent turn may be long settled or superseded. Chain order
+   * is preserved; every consumer reads latest-per-chain itself.
+   */
+  userOriginRows: ReadonlySet<string>;
   /** Every segment's folded figures, keyed by `Task` call id. */
   metricsByCallId: ReadonlyMap<string, SubagentMetrics>;
 };
@@ -200,6 +207,12 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     delegationCalls.push(row);
     const target = resumeTarget(resumeArgOf(row.message), callByDelegationId);
     if (target) forward.set(target, [...(forward.get(target) ?? EMPTY_LIST), row.callId]);
+  }
+  const userOriginRows = new Set<string>();
+  for (const row of delegationCalls) {
+    if (isUserOriginTaskMarker({ toolArgs: row.message.toolArgs })) {
+      userOriginRows.add(row.message.id);
+    }
   }
 
   const chains = new Map<string, ReadonlySet<string>>();
@@ -397,6 +410,7 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     agents,
     chainKeys,
     metricsByCallId,
+    userOriginRows,
   };
 }
 

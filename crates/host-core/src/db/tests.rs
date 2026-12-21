@@ -230,6 +230,69 @@ fn v23_database_gains_worktree_registry_without_losing_projects() {
     assert_eq!(worktrees, 0);
 }
 
+/// v26 adds durable successful-merge lineage for retired delegate worktrees.
+/// A genuine v25 database gains the empty table, keeps its worktree rows,
+/// and leaves a pre-migration backup; no lineage is fabricated for
+/// delegations that retired before the table existed.
+#[test]
+fn v25_database_gains_empty_worktree_lineage_without_fabricating_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pi.sqlite");
+    let session_id = {
+        let db = Database::open(&path).unwrap();
+        let session =
+            crate::sessions::create_session(&db, Some("Kept".into()), None, None, None, None)
+                .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO worktrees (id, session_id, delegation_id, path, common_dir, branch,
+                                        owner_branch, status, created_at, updated_at)
+                 VALUES ('w1', ?1, 'chain-nexus', '/data/worktrees/p/n1', '/repo/.git',
+                         'pi-desktop/n1', 'pi-desktop/s1', 'active', 1, 1)",
+                params![session.id],
+            )
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "DROP TABLE worktree_lineage;
+                 ALTER TABLE worktrees DROP COLUMN revived_from_lineage;",
+            )
+            .unwrap();
+        db.conn().pragma_update(None, "user_version", 25).unwrap();
+        session.id
+    };
+
+    let db = Database::open(&path).unwrap();
+    assert_eq!(schema_version(db.conn()), SCHEMA_VERSION);
+    assert!(migration_backup_path(&path, 25).exists());
+    let lineage: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM worktree_lineage", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(lineage, 0, "upgrade must not fabricate retirement proof");
+    let branch: String = db
+        .conn()
+        .query_row("SELECT branch FROM worktrees WHERE id = 'w1'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(branch, "pi-desktop/n1");
+    let revived: i64 = db
+        .conn()
+        .query_row(
+            "SELECT revived_from_lineage FROM worktrees WHERE id = 'w1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(revived, 0, "upgraded rows are not revived worktrees");
+    assert!(crate::sessions::get_session(&db, &session_id)
+        .unwrap()
+        .is_some());
+}
+
 /// Deleting a session through any path must keep the worktree row, with its
 /// session cleared, so the orphan cleanup can still remove the directory and
 /// branch that exist on disk.

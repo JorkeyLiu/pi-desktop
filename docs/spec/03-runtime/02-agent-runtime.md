@@ -1335,17 +1335,47 @@ core set rather than the on-demand catalog of §7.1:
   waits for each abort to settle, then persists `status: "stopped"` with
   `completedAt` on `details.stopped[]`. Stopped delegations read as `stopped`.
 - `TaskSteer(delegationId, message)` — queues one follow-up message into a still-running delegation the parent model started itself (ADR 0337). Agent mode only, parent-model only, current-runtime only, live-only: unknown, settled, stopping, loop-less, or delegate-issued targets fail with a coded tool error and no side effect, and `Task(resume)` stays the settled-chain path. The message reaches the child at its next turn boundary without interrupting its current tool batch; the receipt says `queued` with `delivery: "next_turn"` and `source: "model"`, confirming queueing only, never consumption. The queued row keeps the existing `user` role and steering storage — no migration, no new table — and the provenance rides the receipt, never the persisted row.
-- No user-direct child control (ADR 0337) — the desktop surface exposes no IPC
-  that steers, continues, or stops one child, and the subagent transcript tab is
-  read-only. A running delegation is steered with `TaskSteer`, a settled chain
-  is continued with `Task(resume)`, and `TaskStop` cancels it: all three are the
-  parent model's own tool calls, so who controls a child never changes the
-  task nature, the parent-child relation, `TaskList` / `TaskWait` access,
-  result visibility, or accounting. A child is an ordinary child of its
-  session for the whole of its life, and a live parent that still expects a
-  chain keeps its normal turn-local report delivery, so parent-originated
-  coordination (`Task(resume)`, wake reports, `TaskWait` convergence) is
-  unchanged.
+- Bounded nested delegation (ADR 0353) — a definition may declare
+  `canDelegate: true` (default false); only such a delegate receives
+  `Task`/`TaskWait`/`TaskList`/`TaskStop`/`TaskSteer`. The root may spawn a
+  delegating definition (a user definition declaring `canDelegate: true`) or a leaf; a delegating child may
+  spawn **leaf definitions only** (hard maximum depth 2 edges, enforced on
+  spawn and on `resume`). Every `Task` result/details/list/status entry
+  carries `parentDelegationId` (undefined for root-spawned) and the chain id;
+  emitted child messages use the *immediate spawning `Task`* as
+  `parentToolCallId` (`nestedParentToolCallId` keeps its independent
+  tool-nesting meaning). `TaskWait`/`TaskList`/`TaskStop` from a delegating
+  caller are scoped to its direct children; the root sees only its direct
+  children. Stopping a parent cascades to its whole chain with no orphans,
+  the whole-session concurrency cap (10) is shared across depths, a child
+never exceeds its caller's permission authority, and settled nested reports
+  stay with their `nexus` owner. Explicit `TaskWait` and implicit
+  finalization (the delegating child ending its turn without waiting) both
+  deliver each child report into the owner model's next request exactly
+  once: an implicit return re-enters the owner with the settled reports for
+  synthesis instead of reporting its preliminary text upward. A nested leaf
+  worktree merges into its actual owning worktree before the owner merges
+  upward, with durable verified merge lineage behind the existing delegate
+  create/settle RPCs and no blind fallback to the session root.
+  `ReadParentConversation` for a nested delegate reads its direct parent's
+  visible conversation.
+- User-direct child input (ADR 0353) — superseding the no-user-direct rule in
+  ADR 0337 for steer/continue only: `agentSteerSubagent` queues text into any
+  still-running delegation at any chain depth, and `agentContinueSubagent`
+  continues a settled chain through the same spawn/seed lifecycle as `Task`
+  (see `01-ipc-protocol.md` §Sessions). Both carry text plus optional
+  `attachments?: AgentPromptAttachment[]` from the shared Composer and
+  dedupe by caller `messageId`,
+  fail closed on stale session/turn, and never run a parallel live chain or
+  awaken an ended parent. A user intervention is persisted on the target
+  record and surfaced in the next owner-facing completion/wait/list metadata
+  so the responsible parent (a `nexus`) can tell its instructions changed;
+  it does not wake the root unsolicited. `TaskSteer` / `Task(resume)` /
+  `TaskStop` remain the model-owned paths.
+  Crash/reload safety: `AgentStatus.executingDelegationIds` names the
+  delegations the owning process is executing; a persisted `running`
+  user-origin marker left by a dead process is not live after reopen
+  (ADR 0353), while a genuine live continuation remains observable.
   `Task(resume)` refuses a still-running delegation with
   `DELEGATION_NOT_RUNNING` and points the model at `TaskSteer`; the
   session-wide concurrency cap refuses further launches until the parent
@@ -1701,7 +1731,10 @@ so the adapter's derived `max_tokens` / `max_completion_tokens` /
 `max_output_tokens` carry it, and it binds that delegate's own responses only —
 the session's requests keep the model binding. A value past the ceiling is a
 typo and is clamped rather than forwarded to the provider.
-There are no role-specific builtins. The one builtin, `general`, declares
+The only builtin is `general` (leaf). Delegating coordinators are user
+definitions: a user document may declare `canDelegate: true` (for example a
+global `nexus` under `~/.agents/subagents`), making it §5f.1-bound; nothing
+delegating ships as a builtin. `general` declares
 `tools: inherit` (ADR 0246): it receives the parent session's live tool catalog
 minus the deny list, so it can write only insofar as the inherited catalog and
 the permission mode above allow, and it can open `BrowserPreview` only when the

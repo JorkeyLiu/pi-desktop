@@ -17,6 +17,7 @@ const read = (relative) => readFile(new URL(relative, import.meta.url), "utf8");
 const [
   card,
   tab,
+  composerController,
   dock,
   button,
   agentIpc,
@@ -28,6 +29,7 @@ const [
 ] = await Promise.all([
   read("../src/features/chat/transcript/SubagentTaskCard.tsx"),
   read("../src/components/workpanel/SubagentTranscriptTab.tsx"),
+  read("../src/features/chat/composer/hooks/useSubagentComposerController.ts"),
   read("../src/components/SubagentDock.tsx"),
   read("../src/features/chat/transcript/SubagentStopButton.tsx"),
   read("../electron/main/ipc/agent-ipc.ts"),
@@ -64,33 +66,40 @@ test("the card mounts the stop button as a sibling, gated on its own running sta
   assert.doesNotMatch(card, /<SubagentStopButton[^>]*compact/);
 });
 
-test("the tab mounts the compact stop at the former composer slot, chain-latest and stop-only", () => {
+test("the tab mounts the compact stop at the shared primary action, chain-latest", () => {
   // The single running child is derived from the tab's current
   // chain-latest identity, exactly as status/transcript resolve it.
   assert.match(tab, /const activeDelegationId = useMemo\(\s*\n?\s*\(\) => subagentChainLatestDelegationId\(messages, delegationId\),/);
   assert.match(tab, /const running = outcome === "running";/);
+  // The shared composer primary action swaps stop for send: while running
+  // the slot carries only the compact stop for the chain-latest id.
   assert.match(
     tab,
-    /\{running \? \(\s*\n\s*<SubagentStopButton delegationId=\{activeDelegationId\} running compact \/>\s*\n\s*\) : null\}/,
+    /\{primaryAction === "stop" \? \(\s*\n\s*<SubagentStopButton delegationId=\{activeDelegationId\} running compact \/>/,
   );
-  // Stop-only: the composer/input/send/resume surface is not restored, and
-  // the tab reaches the stop route only through the shared button.
-  assert.doesNotMatch(tab, /ComposerShell|ComposerInput|ComposerSendButton|ComposerImageStrip/);
+  assert.match(tab, /<ComposerSendButton/);
+  assert.match(tab, /<ComposerShell /);
+  assert.match(tab, /<ComposerInput/);
   assert.doesNotMatch(tab, /<Textarea|<textarea/);
-  assert.doesNotMatch(tab, /api\.(steerSubagent|continueSubagent|stopSubagents)\(/);
-  assert.doesNotMatch(tab, /captureSteerIdentity|captureContinueIdentity/);
-  // The mount sits inside the compact footer, after the model binding.
+  // The tab reaches the stop route only through the shared button; its own
+  // sends go to steer/continue, identity-captured per request.
+  assert.doesNotMatch(tab, /api\.stopSubagents\(/);
+  assert.match(composerController, /api\.steerSubagent\(/);
+  assert.match(composerController, /api\.continueSubagent\(/);
+  assert.match(composerController, /captureSteerIdentity\(/);
+  assert.match(composerController, /captureContinueIdentity\(/);
+  // The mount sits inside the composer footer, after the model binding.
   const footerAt = tab.indexOf('data-testid="subagent-panel-footer"');
   const stopAt = tab.indexOf("<SubagentStopButton", footerAt);
   const footerEnd = tab.indexOf("</footer>", footerAt);
   assert.ok(footerAt >= 0 && stopAt > footerAt && stopAt < footerEnd, "tab stop is not inside the footer");
 });
 
-test("the dock mounts a compact per-row stop sibling, only with a delegation id", () => {
+test("the dock mounts a compact per-row stop sibling, only on an active row with a delegation id", () => {
   assert.match(dock, /import \{ SubagentStopButton \} from "\.\.\/features\/chat\/transcript\/SubagentStopButton";/);
   assert.match(
     dock,
-    /\{agent\.delegationId \? \(\s*<SubagentStopButton\s+delegationId=\{agent\.delegationId\}\s+running=\{!agent\.creating\}\s+name=\{agent\.role \|\| title\}\s+compact\s+\/>\s*\) : null\}/,
+    /\{agent\.delegationId && agent\.kind === "active" \? \(\s*<SubagentStopButton\s+delegationId=\{agent\.delegationId\}\s+running=\{!agent\.creating\}\s+name=\{agent\.role \|\| title\}\s+compact\s+\/>\s*\) : null\}/,
   );
   // A sibling of the row's open action, never nested inside it, and there is
   // no dock-wide stop in the header or anywhere else in the dock.
@@ -117,7 +126,12 @@ test("the button renders only for a running local child and sends exactly one id
     /state\.sessions\.find\(\(session\) => session\.id === \(paneSessionId \|\| state\.activeSessionId\)\)\?\.source/,
   );
   assert.doesNotMatch(button, /session\.id === state\.activeSessionId/);
-  assert.match(button, /api\.stopSubagents\(\{ sessionId, delegationIds: \[delegationId\] \}\)/);
+  // The click captures its exact run first: a late-settling stop targets
+  // that run only and never releases a newer run's busy lock.
+  assert.match(button, /const targetSessionId = sessionId;/);
+  assert.match(button, /const targetDelegationId = delegationId;/);
+  assert.match(button, /api\.stopSubagents\(\{ sessionId: targetSessionId, delegationIds: \[targetDelegationId\] \}\)/);
+  assert.match(button, /state\.busy\[targetSessionId\] !== targetDelegationId/);
   // Compact is presentational only: tab/dock slots take the shared
   // `stop-btn` box, the card slot adds its 26px class. The id contract is
   // unchanged by the variant.

@@ -328,6 +328,7 @@ pub async fn create_session_worktree(
                 branch: &branch,
                 owner_branch: &repo.branch,
                 port_base: port,
+                revived_from_lineage: false,
             },
         )?
     };
@@ -842,6 +843,13 @@ pub async fn remove_session_worktrees(
     };
     for row in rows.iter().rev() {
         remove_row(state, git, row).await?;
+    }
+    // Discarding the session's worktrees discards its delegations: no
+    // successful-merge lineage may survive to revive anything afterwards.
+    // (A hard session delete cascades the same rows away instead.)
+    {
+        let st = state.lock().await;
+        registry::remove_lineage_for_session(&st.db, session_id)?;
     }
     Ok(())
 }

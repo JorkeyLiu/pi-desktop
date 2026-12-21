@@ -138,6 +138,10 @@ export const IPC = {
     agentAbort: "pi-desktop/agent/abort",
     /** Emergency per-child stop: exactly one running delegation; see `AgentStopSubagentsRequest`. */
     agentStopSubagents: "pi-desktop/agent/stop-subagents",
+    /** User-direct steering of a running subagent; see `AgentSteerSubagentRequest`. */
+    agentSteerSubagent: "pi-desktop/agent/steer-subagent",
+    /** User-direct continuation of a settled subagent; see `AgentContinueSubagentRequest`. */
+    agentContinueSubagent: "pi-desktop/agent/continue-subagent",
     agentStop: "pi-desktop/agent/stop",
     agentQueuePush: "pi-desktop/agent/queue/push",
     agentQueueList: "pi-desktop/agent/queue/list",

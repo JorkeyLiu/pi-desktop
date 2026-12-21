@@ -1147,6 +1147,19 @@ The minimum selection is:
   phases are covered at the runtime level by
   `packages/agent-runtime/src/runtime.test.ts` and
   `packages/agent-runtime/src/subagent-steer.test.ts`.
+- Bounded nested delegation (ADR 0353): `pnpm test:e2e:nested-delegation` (Level 1: runtime + fixture host) and `pnpm test:e2e:nested-delegation:fullstack` (Level 2: real Host NDJSON/SQLite → sidecar/runtime; F1–F4)
+  (`scripts/e2e-nested-delegation.mjs`) — production-path scenarios over
+  the real built runtime and a loopback scripted model (base Main→Sub;
+  mixed Main→Nexus→Sub across branches with explicit-wait and implicit
+  synthesis observed in the actual Main request; direct-parent context;
+  cross-branch scoping; cascade cancel; global cap; exact-condition session-ask cap (S8, with explicit-ask control);
+  direct steer/completed-resume stale guards and root-idle continuation;
+  restart recovery with no ghosts) plus a real-host NDJSON/SQLite/Git
+  nested worktree merge-lineage stage. See
+  `docs/spec/03-runtime/23-nested-delegation-e2e.md` for the scenario
+  table, the A–H coverage map, representative user paths, and the
+  evidence record (baseline `fd87aba32` results and the final-source
+  gate).
 - Subagent execution settings (parent wake-up and self-handoff cards, k-token
   fields, trigger labels and units): `node --test
   apps/desktop/test/subagent-wake-kind-user-path.test.mjs
@@ -15836,10 +15849,10 @@ This test plan spec is accepted when:
   shadows it.
 - **Steps**:
   1. Open Settings → Agent → Subagents. Confirm a Built-in group lists the
-     one builtin `general` with its localized name, `Task(general)` copy, an
-     inherit tool grant, a Built-in
-     badge, **Copy as mine**, and an enablement switch in the on position.
-     Confirm the row has no Reveal or Delete.
+     one builtin `general` with its localized name, an inherit tool grant, a
+     Built-in badge, **Copy as mine**, and an enablement switch in the on
+     position — and no extra `Task(general)` line, so the row has the same
+     shape as a user row. Confirm the row has no Reveal or Delete.
   2. Confirm the Global group still shows localized `settings.subagentsEmpty`
      copy and the New subagent action.
   3. Switch `general` off from its Built-in row. Confirm the row dims with its

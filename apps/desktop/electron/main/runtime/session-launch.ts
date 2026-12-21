@@ -4,10 +4,12 @@ import {
   ErrorCodes as SharedErrorCodes,
   isActiveInProject,
   isCommandShellCatalog,
+  isGlobalPermissionMode,
   JEV_API_KEY_SECRET_REF,
   imageGenerationBindings,
   isImageGenerationModel,
   normalizeAgentId,
+  normalizeGlobalPermissionMode,
   normalizeSubagentWakeupSettings,
   normalizeSubagentSelfHandoffSettings,
   trustedExtensionAgentKeyFromProviderId,
@@ -747,6 +749,16 @@ export function createSessionLaunchRuntime({
       agentId,
       remoteWorkspace ? undefined : projectPath,
     );
+    // Authoritative session permission ceiling for delegated work: the
+    // persisted session mode, with `inherit` resolved against the global
+    // default exactly as primary permission semantics resolve it. Always a
+    // concrete mode (fail-closed `ask` when neither source names one) so a
+    // reused runtime refreshes its seeded ceiling on every launch instead
+    // of dropping it. A renderer-supplied per-turn override never widens
+    // this: `permissionMode` on `agent.prompt` stays a separate record.
+    const sessionPermissionScope = isGlobalPermissionMode(session.permissionMode)
+      ? session.permissionMode
+      : normalizeGlobalPermissionMode(settings?.permissionMode);
     let jevApiKey: string | undefined;
     if (settings.jevEnabled === true) {
       try {
@@ -773,6 +785,9 @@ export function createSessionLaunchRuntime({
         agentId: primaryAgent.agentId,
         // Deprecated echo for older runners; new code reads `agentId`.
         mode: primaryAgent.agentId,
+        // Session permission ceiling seeded at launch; a reused runtime
+        // refreshes it from these params on every launch (never omitted).
+        sessionPermissionScope,
         // The persona is always an explicit value: the builtin product prompt
         // when no definition resolved, never an omission the runtime reinterpreted.
         primaryAgentPrompt: primaryAgent.primaryAgentPrompt,

@@ -28,3 +28,4 @@
 | [live-voice.md](/zh-CN/spec/03-runtime/live-voice) | 应用托管的实时语音通话 |
 
 - [图片生成与编辑](/zh-CN/spec/03-runtime/21-image-generation)
+- [有界嵌套委托 E2E](/zh-CN/spec/03-runtime/23-nested-delegation-e2e)

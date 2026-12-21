@@ -11,11 +11,11 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 
 /*
- * The subagent transcript tab is a read-only view (no user-side send, steer,
- * or continue; the sole exception is the running child's compact emergency
- * stop in the footer). A child's conversation is driven by the parent model's
- * own `Task` / `TaskSteer` / `Task(resume)` / `TaskStop` calls, so the tab
- * ends in a compact model/reasoning footer and renders no input field.
+ * The subagent transcript tab footer carries a text-only direct input plus
+ * the compact model/reasoning binding (and, while running, the emergency
+ * stop). A running chain's input steers; a settled chain's continues. The
+ * input is fail-closed: remote/native sessions and sessions without the
+ * prompt/steer capability render no field at all.
  */
 
 function message(id, role, content, extra = {}) {
@@ -101,14 +101,14 @@ async function setup() {
   return { vite, render, useAppStore, t: i18n.t.bind(i18n) };
 }
 
-function seed(store, { messages, running }) {
+function seed(store, { messages, running, sessions }) {
   // Zustand v5 serves selectors from the initial-state snapshot under SSR
   // (`renderToStaticMarkup`), so fixtures seed through getInitialState. Each
   // test below owns a fresh vite module graph, so seeds never leak across
   // tests.
   Object.assign(store.getInitialState(), {
     activeSessionId: "s1",
-    sessions: [{ id: "s1", source: "local", title: "fixture" }],
+    sessions: sessions ?? [{ id: "s1", source: "local", title: "fixture" }],
     messages,
     agentStatuses: running ? { s1: { currentTurnId: "turn-parent" } } : {},
     runningSessions: running ? { s1: true } : {},
@@ -116,34 +116,51 @@ function seed(store, { messages, running }) {
   });
 }
 
-/** The footer surface the tab renders: a compact binding, never a field.
- * `stop` expects the running child's compact emergency stop at its right end. */
-function assertCompactFooter(html, { stop = false } = {}) {
+/** The footer surface: the shared composer (steer while running, continue
+ * while settled, fail-closed read-only for a remote session) above the
+ * read-only model binding; `stop` expects the running child's compact
+ * emergency stop in the shared primary-action slot. */
+function assertDirectFooter(html, { stop = false, mode = "steer" } = {}) {
   assert.match(html, /data-testid="subagent-panel-footer"/);
-  assert.match(html, /class="subagent-transcript-footer"/);
-  assert.match(html, /class="subagent-transcript-footer-binding"/);
+  assert.match(html, /class="subagent-transcript-composer"/);
   assert.match(html, /class="subagent-transcript-model-static"/);
-  assert.doesNotMatch(html, /<textarea\b/i);
-  assert.doesNotMatch(html, /子智能体由主智能体驱动|input is unavailable/i);
   assert.match(html, /test-model/);
   assert.match(html, /Reasoning/i);
   assert.match(html, /high/);
-  // No send control, no image strip, no keyboard activation path. The stop
-  // control exists only as the running child's compact emergency stop.
-  assert.doesNotMatch(html, /class="send-btn"/);
-  if (stop) {
-    assert.match(html, /class="stop-btn"/);
-    assert.match(html, /aria-label="Stop /);
+  // The editor is the shared contenteditable composer input, never a
+  // textarea.
+  assert.doesNotMatch(html, /<textarea\b/i);
+  assert.match(html, /class="composer-input"/);
+  if (mode === "unavailable") {
+    // Fail-closed: the editor is blocked with the reason as its
+    // placeholder, and neither primary action renders.
+    assert.match(html, /aria-placeholder="Subagent steering is unavailable for remote or native sessions\."/);
+    assert.match(html, /aria-readonly="true"/);
+    assert.doesNotMatch(html, /class="send-btn"/);
+    assert.doesNotMatch(html, /class="stop-btn"/);
+  } else if (mode === "steer") {
+    assert.match(html, /aria-placeholder="Message the running subagent…"/);
+    if (stop) {
+      // Running with an empty draft: the primary action is emergency stop.
+      assert.doesNotMatch(html, /class="send-btn"/);
+      assert.match(html, /class="stop-btn"/);
+      assert.match(html, /aria-label="Stop /);
+    } else {
+      assert.match(html, /class="send-btn"/);
+      assert.doesNotMatch(html, /stop-btn/);
+    }
   } else {
+    assert.match(html, /aria-placeholder="Send a follow-up — continues this subagent…"/);
+    assert.match(html, /class="send-btn"/);
     assert.doesNotMatch(html, /stop-btn/);
   }
   assert.doesNotMatch(html, /SubagentStopButton/);
-  assert.doesNotMatch(html, /subagent-transcript-attachments$/m);
+  assert.doesNotMatch(html, /composer-attachment-strip/);
   assert.doesNotMatch(html, /aria-haspopup/);
   assert.doesNotMatch(html, /composer-model-thinking-chevron/);
 }
 
-test("a running delegation tab renders a compact footer with the emergency stop only", async () => {
+test("a running delegation tab renders a steer input with the emergency stop", async () => {
   const { vite, render, useAppStore } = await setup();
   try {
     seed(useAppStore, {
@@ -159,7 +176,7 @@ test("a running delegation tab renders a compact footer with the emergency stop 
     assert.match(html, /Running/);
     assert.match(html, /data-message-id="a1"/);
     assert.match(html, /working on it/);
-    assertCompactFooter(html, { stop: true });
+    assertDirectFooter(html, { stop: true, mode: "steer" });
     // The stop sits inside the footer, after the model binding: the former
     // composer stop slot, with no composer/input/send restored around it.
     const footerAt = html.indexOf('data-testid="subagent-panel-footer"');
@@ -168,7 +185,7 @@ test("a running delegation tab renders a compact footer with the emergency stop 
   } finally { await vite.close(); }
 });
 
-test("a settled delegation keeps the compact footer: no continue control", async () => {
+test("a settled delegation tab renders a continue input and no stop", async () => {
   const { vite, render, useAppStore } = await setup();
   try {
     seed(useAppStore, {
@@ -180,14 +197,11 @@ test("a settled delegation keeps the compact footer: no continue control", async
     });
     const html = render("d1");
     assert.match(html, /Completed/);
-    assertCompactFooter(html);
-    // The parent model continues a settled chain with `Task(resume)`; the tab
-    // never offers that as a user action.
-    assert.doesNotMatch(html, /send-btn/);
+    assertDirectFooter(html, { mode: "continue" });
   } finally { await vite.close(); }
 });
 
-test("a historical user-origin marker still renders as chain history and stays read-only", async () => {
+test("a historical user-origin marker still renders as chain history; the live run steers", async () => {
   const { vite, render, useAppStore } = await setup();
   try {
     seed(useAppStore, {
@@ -202,8 +216,23 @@ test("a historical user-origin marker still renders as chain history and stays r
     const html = render("d1");
     // The chain's later run is reachable from the same tab.
     assert.match(html, /second run/);
-    // The later run is still running, so the footer carries its compact
-    // emergency stop; read-only means no input/send/resume, not no stop.
-    assertCompactFooter(html, { stop: true });
+    // The later run is still running: steer input plus compact emergency stop.
+    assertDirectFooter(html, { stop: true, mode: "steer" });
+  } finally { await vite.close(); }
+});
+
+test("a remote session renders no direct input (fail-closed local gating)", async () => {
+  const { vite, render, useAppStore } = await setup();
+  try {
+    seed(useAppStore, {
+      messages: [
+        taskMessage("t1", "call-1", "d1", "running"),
+        childAnswer("a1", "call-1", "working on it"),
+      ],
+      running: true,
+      sessions: [{ id: "s1", source: "remote", title: "remote fixture", capabilities: { canPrompt: true, canSteer: true, canStop: true } }],
+    });
+    const html = render("d1");
+    assertDirectFooter(html, { mode: "unavailable" });
   } finally { await vite.close(); }
 });

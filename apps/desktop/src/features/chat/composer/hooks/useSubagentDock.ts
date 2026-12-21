@@ -24,6 +24,17 @@ export function useSubagentDock(sessionId: string | undefined): DockSubagent[] {
   const messages = useAppStore((state) => state.messages);
   const indexCache = useRef(createSubagentIndexCache());
   const running = useAppStore((state) => state.isRunning);
+  // Live-truth delegation ids from the status restored on session open
+  // (and refreshed by every status event). Present-but-empty means the
+  // owning process executes nothing: a persisted `running` user marker
+  // is stale. Absent keeps the model's snapshot behavior (ADR 0353).
+  const executingDelegationIds = useAppStore((state) =>
+    sessionId ? state.agentStatuses[sessionId]?.executingDelegationIds : undefined,
+  );
+  const executingSet = useMemo(
+    () => (executingDelegationIds ? new Set(executingDelegationIds) : undefined),
+    [executingDelegationIds],
+  );
   const compactions = useAppStore((state) =>
     sessionId ? state.sessionCompactions[sessionId] : undefined,
   );
@@ -45,9 +56,10 @@ export function useSubagentDock(sessionId: string | undefined): DockSubagent[] {
         history: projection.history,
         tail: projection.entries.at(-1),
         running,
+        ...(executingSet ? { executingDelegationIds: executingSet } : {}),
         index,
       }),
-    [messages, projection, running, index],
+    [messages, projection, running, executingSet, index],
   );
 }
 

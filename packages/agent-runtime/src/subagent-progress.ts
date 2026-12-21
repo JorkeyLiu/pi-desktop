@@ -80,6 +80,14 @@ export function waitingSubagentsActivity(
  * no completion promise, and no abort path. `recovered` marks the latter so a
  * listing can say the run is not active in this process.
  */
+/** One user-direct message delivered to a delegation (ADR 0353). */
+export type UserIntervention = {
+  messageId: string;
+  text: string;
+  at: number;
+  kind: "steer" | "continue";
+};
+
 export type DelegationView = {
   delegationId: string;
   agentName: string;
@@ -123,6 +131,13 @@ export type DelegationView = {
   };
   /** True for an entry rebuilt from history: nothing runs for it here. */
   recovered?: true;
+  /** Immediate delegating parent run, when spawned by a subagent (ADR 0353). */
+  parentDelegationId?: string;
+  /** Parent delegation chain id, for direct-child scoping across resumes. */
+  parentChainId?: string;
+  permissionScope?: string;
+  /** User-direct interventions delivered to this delegation, in order. */
+  userInterventions?: readonly UserIntervention[];
 };
 
 export function delegationSummary(record: DelegationView): Record<string, unknown> {
@@ -164,6 +179,12 @@ export function delegationSummary(record: DelegationView): Record<string, unknow
       ? { scratchReportPath: record.result.scratchReportPath }
       : {}),
     ...(record.resumedFrom ? { resumedFrom: record.resumedFrom } : {}),
+    ...(record.parentDelegationId ? { parentDelegationId: record.parentDelegationId } : {}),
+    ...(record.parentChainId ? { parentChainId: record.parentChainId } : {}),
+    ...(record.permissionScope ? { permissionScope: record.permissionScope } : {}),
+    ...(record.userInterventions && record.userInterventions.length > 0
+      ? { userInterventions: [...record.userInterventions] }
+      : {}),
     ...(record.modelChangedFrom
       ? { modelChangedFrom: record.modelChangedFrom }
       : {}),
@@ -249,6 +270,10 @@ export type WaitResultSnapshot = {
   report: string;
   /** True when the snapshot was rebuilt from persisted history, not a live run. */
   recovered?: true;
+  parentDelegationId?: string;
+  parentChainId?: string;
+  permissionScope?: string;
+  userInterventions?: readonly UserIntervention[];
 };
 
 /** Read one record as a wait-result snapshot (heartbeat for runners). */
@@ -283,6 +308,12 @@ export function snapshotWaitRecord(record: DelegationRecord): WaitResultSnapshot
     ...(record.contextTokens !== undefined
       ? { contextTokens: record.contextTokens }
       : {}),
+    ...(record.parentDelegationId ? { parentDelegationId: record.parentDelegationId } : {}),
+    ...(record.parentChainId ? { parentChainId: record.parentChainId } : {}),
+    ...(record.userInterventions && record.userInterventions.length > 0
+      ? { userInterventions: [...record.userInterventions] }
+      : {}),
+    ...(record.permissionScope ? { permissionScope: record.permissionScope } : {}),
     report:
       record.status === "running"
         ? formatDelegationHeartbeat(record)

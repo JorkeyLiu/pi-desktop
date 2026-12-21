@@ -1711,18 +1711,22 @@ not a working claim, is what the reader sees.
   elsewhere — a new card, another tab, or the parent model's own `Task(resume)`
   — never strands the tab the user already had and needs no second tab. No tab
   is treated as stale and there is no "continued elsewhere" state.
-- The tab is read-only. Child control belongs to the parent model alone:
-  `Task` starts a child, `TaskSteer` queues a follow-up into a running one,
-  `Task(resume)` continues a settled chain, and `TaskStop` cancels one. No
-  desktop surface steers, continues, or stops a single child, and a tab opened
-  while its `Task` call is still being created follows that same call once the
-  run's identity lands instead of going blank.
-- The tab's footer is a compact read-only model/reasoning strip, not an input:
+- The tab combines the message list with the shared Composer footer (the
+  historical Composer restored for this surface): image pick/paste/preview,
+  IME composition, autosize, and send/stop behave exactly as in the main
+  Composer. Sending to a running child steers it; sending to a settled child
+  continues its chain — alongside, not instead of, the parent model's own
+  `Task`, `TaskSteer`, `Task(resume)`, and `TaskStop` calls. The input is
+  local-only and fails closed (no input at all for remote or native-Pi
+  sessions). A tab opened while its `Task` call is still being created
+  follows that same call once the run's identity lands instead of going blank.
+- Above the Composer the footer carries the compact model/reasoning strip:
   a static bot icon, the model id, `·`, and the reasoning level are plain
-  display with a localized `Model` / `Reasoning level` accessible label. There
-  is no textarea, editor, disabled explanation, draft, Send, Stop, steer,
-  continue, attach, or error slot; whatever the chain's outcome, the footer
-  reads the same and the transcript uses all remaining vertical space.
+  display with a localized `Model` / `Reasoning level` accessible label; the
+  binding never becomes a picker here. While the chain's latest run is
+  running, the Composer's stop slot carries that one child's stop handle;
+  settled runs render no stop control. The transcript fills the space the
+  Composer does not take.
 - A prompt is stated once: a `Task` call renders its `task` argument as one
   user row, and the seeded child row that repeats the same text for a
   continuation is that message, so it never renders a second time. `TaskSteer`
@@ -3588,13 +3592,14 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   bubble), and the delegate's thinking, tool, and answer rows under that call
   render with the same message-list language, so a follow-up prompt reads as
   the next user turn.
-- The tab's footer is a compact model/reasoning strip, not an action slot or
-  input: the bot icon, model id, `·`, and reasoning level are plain display.
-  It offers no textarea, disabled explanation, Send, Stop, continue, or attach
-  action in any state, because a child's conversation is driven by the parent
-  model's own `Task`, `TaskSteer`, `Task(resume)`, and `TaskStop` calls, and no
-  desktop surface steers, continues, or stops one child. The transcript fills
-  the vertical area the removed editor released.
+- The tab's footer is the shared Composer above the compact
+  model/reasoning strip (bot icon, model id, `·`, reasoning level as plain
+  display — no binding picker is required or offered). Send steers a running
+  child and continues a settled chain with text plus optional
+  `attachments?: AgentPromptAttachment[]`; the stop slot stops the chain's
+  latest running run only, alongside the parent model's own `Task`,
+  `TaskSteer`, `Task(resume)`, and `TaskStop` calls. The transcript fills
+  the vertical area the Composer does not take.
 - Tab labels carry the task title the card states — the chain's original
   description — captured when the tab opened, with a strip-order `#n` suffix
   when the same title occurs more than once. A delegate with no description is
@@ -3749,6 +3754,17 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   below it and never scrolls — and it reserves that trailing gutter whether or
   not the rows overflow, so opening a long command detail never narrows the
   transcript or shifts its rows sideways.
+- The footer carries a text-only direct input above the static model binding
+  (§9.9): sending to a running child steers it (`agentSteerSubagent`), sending
+  to a settled child continues its chain (`agentContinueSubagent`). Each send
+  carries a fresh idempotency id; the draft clears only if the same
+  session/delegation and draft revision are still current when the send
+  resolves, so switching tabs or typing newer text is never clobbered.
+  Enter sends per the composer's send setting (Shift+Enter inserts a newline).
+  The input renders only in a local session that may use local tools and may
+  prompt/steer — remote and native-Pi sessions fail closed with no input —
+  and attachments are not offered. A failed send keeps the draft and states
+  the error inline.
 - A delegation whose Task calls are missing renders a localized unavailable
   state. Delegation rows remain excluded from the parent turn stream and
   minimap.
@@ -3759,9 +3775,11 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
 - Every `Task` call that starts a delegation becomes one full-width card rather
   than a compact tool row, a lone delegation included (D265). The card is that
   call's own row inside the ordinary activity group it belongs to: there is no
-  separate subagent container, no main-agent root, no connector, no
-  delegate-to-delegate edge and no downstream summary node, because the runtime
-  exposes no delegation dependencies and forbids nested `Task`.
+  separate subagent container, no main-agent root node and no downstream
+  summary node. Nested delegation exists only through a coordinator delegate
+  (Nexus, depth ≤ 2): its own `Task` calls render as cards inside its scoped
+  transcript, grouped by their spawning call, so a coordinator's tab shows
+  its children without a separate overview surface.
 - Consecutive `Task` starts read as consecutive cards, so a fan-out is one card
   per call rather than one aggregate tile. Parent thinking, workspace tools
   (`Read`/`Grep`/`Bash`/…), delegation cards and lifecycle rows share that same
@@ -3847,9 +3865,11 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   for the parent model. The handle renders only while that child is running
   in a local session — never for a settled or still-creating child, a remote
   session, or a native-Pi session — and there is no session-wide stop-all
-  and no group-header stop (§11.3a). Sending text to a child and resuming a settled one stay
-  model-owned (`TaskSteer` / `Task(resume)`); existing output remains
-  readable, including partial output from stopped delegates.
+  and no group-header stop (§11.3a). The user may also message a child
+  directly from its tab: a running child is steered and a settled one is
+  continued (§9.9), alongside the model-owned `TaskSteer` / `Task(resume)`
+  paths, which are unchanged. Existing output remains readable, including
+  partial output from stopped delegates.
 - A card that appears while the turn is active is visible because its group is
   open; reloaded history keeps the same automatic defaults as any other group. The
   card is not a disclosure, so it has no expansion to restore, and later lifecycle
@@ -4204,8 +4224,10 @@ reasoning-level control.
   the same evidence, covers every active child of the current session across
   earlier turns and dispatches, shows a resumed chain once and as its latest run,
   keeps the chain's original task title, and never shows settled, stale or
-  restart-leftover rows. With no running child the dock renders nothing and
-  reserves no layout space.
+  restart-leftover rows — with one exception: a settled ancestor (for example
+  a finished Nexus coordinator) stays as a context row while any of its
+  descendants is still active, so the running leaf keeps its ancestry.
+  With no running child the dock renders nothing and reserves no layout space.
 - The collapsed header states the active count and the current title inside one
   disclosure, so it is keyboard-operable and never takes focus on updates. The
   disclosure owns the dock's whole header: nothing else may toggle it. Expansion
@@ -4215,6 +4237,16 @@ reasoning-level control.
   session-wide stop (there is no stop-all anywhere): each running child's own
   row carries that child's compact emergency stop as a sibling of its open
   action, and the parent model's `TaskStop` remains the model-owned path.
+- Multi-level delegation renders as a hierarchy in this same dock — there is
+  no separate overview. Rows indent by depth (root coordinator 0, its leaf
+  coordinators 1, their leaves 2). The collapsed summary counts **active**
+  rows only, so a retained settled ancestor never inflates the count. An
+  ancestor row states its settled outcome (or the waiting-on-subagents label
+  when unsettled) with its duration frozen at settlement, plus an
+  "N running below" figure while descendants run; a branch toggle collapses
+  that ancestor's subtree without removing the ancestor row itself. The stop
+  sibling renders only on active rows. Clicking any row — ancestor or leaf —
+  opens that delegation's existing tab; no tabs open automatically.
 - The header is its own surface. The expanded rows begin below a deliberate gap,
   so the header's hover fill never touches the first row's tile and their hover
   states always read as two blocks; the list keeps the same inset at its sides
@@ -4250,6 +4282,28 @@ reasoning-level control.
 - A child whose description cannot be resolved falls back to its role and then to
   the localized unnamed label. The dock reads the conversation the transcript
   holds, so it never promises a title that is not in the loaded window.
+- A leaf tab opened from a nested row shows a minimal ancestry path
+  (Main / Nexus / leaf) above its transcript when every link resolves, and
+  the coordinator's own tab lists its `Task` children as cards in its scoped
+  transcript.
+- Persona scope for the hierarchy: no `main` primary persona ships as a
+  builtin — the only builtin primary Agent is `default`. When the user
+  defines their own personas, a root persona may own global judgment and
+  delegate to a user-defined delegating subagent (for example their own
+  `nexus`) for multi-part work needing local judgment, or directly to a leaf
+  for ordinary single tasks; the delegating subagent owns local coordination
+  of its branch; leaves execute. A user-defined `main` document loads and
+  resolves like any other global/project persona alongside the builtin
+  `default`; selecting any persona never rewrites a user's own documents and
+  never changes an existing session's persona.
+- Scenario (nested dock → tab → direct input): with a settled Nexus and a
+  running leaf, the dock summary reads one running; expanding shows the
+  Nexus ancestor row (Completed, "1 running below") indented above the leaf;
+  collapsing the branch leaves only the ancestor. Clicking the leaf opens
+  its tab; typing and pressing Enter steers the running leaf and clears the
+  draft. From the settled leaf's tab the same input continues its chain.
+  Editing the draft while a send is in flight keeps the newer text. A
+  remote session's tab shows no input.
 - The host-owned session checklist has no Composer surface of its own: it is read
   in the `TodoWrite` row that wrote it (§9.2), and no persistent bottom checklist
   is rendered. The renderer still keeps the committed snapshot by session id (a
