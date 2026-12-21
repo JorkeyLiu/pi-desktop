@@ -46,12 +46,17 @@ function deferNext() {
   deferreds.push({ promise, resolve });
   return deferreds[deferreds.length - 1];
 }
+let loseNextAck = false;
 window.piDesktop = {
   platform: "linux",
   on() { return () => {}; },
   async invoke(channel, payload) {
     if (channel === "pi-desktop/agent/steer-subagent" || channel === "pi-desktop/agent/continue-subagent") {
       calls.push({ channel, payload: JSON.parse(JSON.stringify(payload)) });
+      // Simulated lost acknowledgement: the boundary executed and recorded
+      // the request, but the reply never reaches the renderer, so the send
+      // promise rejects while the draft survives for a user retry.
+      if (loseNextAck) { loseNextAck = false; throw new Error("simulated lost acknowledgement"); }
       if (deferreds.length) return deferreds.shift().promise;
       return { ok: true, data: { accepted: true, delegationId: payload.delegationId } };
     }
@@ -275,6 +280,96 @@ window.directInputProbe = async () => {
   await settle();
   steps.raceDraft = draftValue();
 
+  // 5c) Lost acknowledgement: the boundary executed the send but the reply
+  //     never arrived. Retrying the untouched draft must reuse the same
+  //     request identity (messageId + expectedTurnId) so the runtime's
+  //     messageId idempotency absorbs the retry instead of duplicating the
+  //     steer. After a successful ack the same text is a new intent (new
+  //     id), and editing the text after a loss is also a new intent.
+  seed(both(leafRunning), { running: false, executing: ["d-leaf"], currentTurnId: "turn-parent" });
+  mount(React.createElement(SubagentTranscriptTab, { delegationId: "d-leaf" }));
+  await settle();
+  loseNextAck = true;
+  setDraft("retry me");
+  await settle();
+  flushSync(() => sendButton().click());
+  await settle();
+  steps.lostAckDraft = draftValue();
+  flushSync(() => sendButton().click());
+  await settle();
+  steps.afterRetryDraft = draftValue();
+  setDraft("retry me");
+  await settle();
+  flushSync(() => sendButton().click());
+  await settle();
+  loseNextAck = true;
+  setDraft("edited intent");
+  await settle();
+  flushSync(() => sendButton().click());
+  await settle();
+  steps.lostEditedDraft = draftValue();
+  setDraft("edited intent more");
+  await settle();
+  flushSync(() => sendButton().click());
+  await settle();
+  steps.retrySameId =
+    calls[7].payload.messageId === calls[6].payload.messageId &&
+    calls[7].payload.expectedTurnId === calls[6].payload.expectedTurnId &&
+    calls[7].payload.content === "retry me";
+  steps.newIntentNewId = calls[8].payload.messageId !== calls[6].payload.messageId;
+  steps.editedNewId = calls[10].payload.messageId !== calls[9].payload.messageId;
+
+  // 5d) Lost ack crosses a background mode flip: the steer executed but its
+  //     ack was lost, then the run ends (the detail auto-follows the settled
+  //     chain) with the draft untouched. Retrying must replay the original
+  //     steer identity — never silently become a continue that starts a new
+  //     model run.
+  seed(both(leafRunning), { running: false, executing: ["d-leaf"], currentTurnId: "turn-parent" });
+  mount(React.createElement(SubagentTranscriptTab, { delegationId: "d-leaf" }));
+  await settle();
+  loseNextAck = true;
+  setDraft("steer retry me");
+  await settle();
+  flushSync(() => sendButton().click());
+  await settle();
+  steps.crossSteerLostDraft = draftValue();
+  seed(both(leafDone), { running: false, executing: [], currentTurnId: "turn-2" });
+  await settle();
+  steps.crossSteerSettledHeader = headerStatus();
+  flushSync(() => sendButton().click());
+  await settle();
+  steps.crossSteerPinned =
+    calls[12].channel === "pi-desktop/agent/steer-subagent" &&
+    calls[12].payload.messageId === calls[11].payload.messageId &&
+    calls[12].payload.expectedTurnId === "turn-parent" &&
+    calls[12].payload.delegationId === "d-leaf" &&
+    calls[12].payload.content === "steer retry me";
+
+  // 5e) Mirror image: a continue executed but its ack was lost, and the
+  //     accepted continue started a new run (the view reads running).
+  //     Retrying the untouched draft must replay the original continue
+  //     identity — never steer the new run with the same text.
+  seed(both(leafDone), { running: false, executing: [] });
+  mount(React.createElement(SubagentTranscriptTab, { delegationId: "d-leaf" }));
+  await settle();
+  loseNextAck = true;
+  setDraft("continue retry me");
+  await settle();
+  flushSync(() => sendButton().click());
+  await settle();
+  steps.crossContinueLostDraft = draftValue();
+  seed(both(leafRunning), { running: false, executing: ["d-leaf"], currentTurnId: "turn-parent" });
+  await settle();
+  steps.crossContinueRunningHeader = headerStatus();
+  flushSync(() => sendButton().click());
+  await settle();
+  steps.crossContinuePinned =
+    calls[14].channel === "pi-desktop/agent/continue-subagent" &&
+    calls[14].payload.messageId === calls[13].payload.messageId &&
+    calls[14].payload.expectedTurnId === undefined &&
+    calls[14].payload.delegationId === "d-leaf" &&
+    calls[14].payload.content === "continue retry me";
+
   // 6) Switching to another delegation never carries the draft across.
   rerender(React.createElement(SubagentTranscriptTab, { delegationId: "d-nexus" }));
   await settle();
@@ -294,6 +389,27 @@ window.directInputProbe = async () => {
   await settle();
   steps.nestedCardOpened =
     openCalls.length === opensBefore + 1 && openCalls[openCalls.length - 1] === "d-leaf";
+
+  // 8) Sidecar-crash contract at the renderer: an authoritative empty
+  //    status ({isRunning:false, executingDelegationIds:[]}) delivered as
+  //    a status agent event retires the stale running snapshot — the dock
+  //    hides, the detail reads Stopped (aborted) with no Stop/steer, even
+  //    though the persisted Task marker still says running.
+  seed(both(leafRunning), { running: true, executing: ["d-leaf"], currentTurnId: "turn-parent" });
+  mount(React.createElement(SubagentDock, { sessionId: "s1" }));
+  await settle();
+  steps.crashDockBefore = Boolean(document.querySelector(".subagent-dock-header"));
+  useAppStore.getState().handleAgentEvent({
+    sessionId: "s1", turnId: "turn-crash", ts: Date.parse(AT),
+    event: { type: "status", status: { sessionId: "s1", isRunning: false, pendingToolConfirmations: 0, executingDelegationIds: [] } },
+  });
+  await settle();
+  steps.crashDockAfter = Boolean(document.querySelector(".subagent-dock-header"));
+  mount(React.createElement(SubagentTranscriptTab, { delegationId: "d-leaf" }));
+  await settle();
+  steps.crashHeader = headerStatus();
+  steps.crashStopPresent = Boolean(stopButton());
+  steps.crashPlaceholder = editorEl()?.getAttribute("aria-placeholder");
 
   steps.calls = calls;
   steps.passed =
@@ -320,7 +436,24 @@ window.directInputProbe = async () => {
     steps.switchedDraft === "" &&
     steps.nestedCardText.includes("Scan the cache module") &&
     steps.nestedCardOpened === true &&
-    calls.length === 6 &&
+    calls.length === 15 &&
+    steps.crossSteerLostDraft === "steer retry me" &&
+    steps.crossSteerSettledHeader !== "Running" &&
+    steps.crossSteerPinned === true &&
+    steps.crossContinueLostDraft === "continue retry me" &&
+    steps.crossContinueRunningHeader === "Running" &&
+    steps.crossContinuePinned === true &&
+    steps.crashDockBefore === true &&
+    steps.crashDockAfter === false &&
+    steps.crashHeader === "Stopped" &&
+    steps.crashStopPresent === false &&
+    (steps.crashPlaceholder || "").includes("follow-up") &&
+    steps.lostAckDraft === "retry me" &&
+    steps.afterRetryDraft === "" &&
+    steps.retrySameId === true &&
+    steps.newIntentNewId === true &&
+    steps.lostEditedDraft === "edited intent" &&
+    steps.editedNewId === true &&
     calls[0].channel === "pi-desktop/agent/steer-subagent" &&
     calls[0].payload.sessionId === "s1" && calls[0].payload.delegationId === "d-leaf" &&
     calls[0].payload.content === "focus on the cache module" &&

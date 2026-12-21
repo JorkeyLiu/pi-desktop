@@ -16,6 +16,7 @@ import {
   parseContextRebuildMode,
 } from "./sidecar-rebuild-admission.js";
 import { resolveAgentPromptForwarding } from "./sidecar-prompt.js";
+import { resolveAdmittedSessionPermissionScope } from "./sidecar-permission.js";
 import {
   DesktopAgentRuntime,
   type PluginToolDef,
@@ -354,14 +355,8 @@ async function runtimeFor(
     commandShell: params.commandShell,
     thinkingLevel,
     sessionPermissionScope,
-    resolveSessionPermissionScope: async () => {
-      const detail = await hostProxy.call<{ session?: { permissionMode?: unknown } | null }>("session.get", { id: sessionId });
-      const mode = detail?.session?.permissionMode;
-      if (mode === "ask" || mode === "accept-edits" || mode === "auto") return mode;
-      const settings = await hostProxy.call<{ permissionMode?: unknown }>("settings.get");
-      const globalMode = settings?.permissionMode;
-      return globalMode === "ask" || globalMode === "accept-edits" || globalMode === "auto" ? globalMode : "ask";
-    },
+    resolveSessionPermissionScope: () =>
+      resolveAdmittedSessionPermissionScope((method, params) => hostProxy.call(method, params), sessionId),
     infiniteProviderRetry: params.infiniteProviderRetry === true,
     jevApiKey: params.jevApiKey,
     history,

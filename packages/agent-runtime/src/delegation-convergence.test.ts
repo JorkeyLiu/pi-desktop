@@ -40,6 +40,8 @@ type FixtureOptions = {
   sessionPermissionScope?: string;
   leafAgent?: "explorer" | "fixer";
   gateLeafFirstResponse?: boolean;
+  /** Hold every leaf run's first response at the (re-armable) leaf gate. */
+  gateLeafEachRun?: boolean;
   workspaceRoot?: boolean;
 };
 
@@ -73,6 +75,7 @@ class Fixture {
       sessionPermissionScope: opts.sessionPermissionScope ?? "",
       leafAgent: opts.leafAgent ?? "explorer",
       gateLeafFirstResponse: opts.gateLeafFirstResponse ?? false,
+      gateLeafEachRun: opts.gateLeafEachRun ?? false,
       workspaceRoot: opts.workspaceRoot ?? false,
       history: opts.history ?? [],
       sessionScopeImpl: opts.sessionScopeImpl ?? null,
@@ -166,7 +169,7 @@ class Fixture {
         if (role === "leaf") {
           const isFirst = !this.leafFirstSeen;
           this.leafFirstSeen = true;
-          if (isFirst && this.leafGate && this.leafGateArmed) {
+          if ((isFirst || this.opts.gateLeafEachRun) && this.leafGate && this.leafGateArmed) {
             this.leafGate.signalEntered();
             await this.leafGate.promise;
             emitText("LEAF_FIRST");
@@ -419,6 +422,106 @@ describe("nested delegation convergence (real model loops)", () => {
     try { await f.runtime.steerSubagent({ sessionId: SESSION, delegationId: cont.delegationId, content: "", messageId: "steer-img-1", attachments: img } as any); } catch (e) { chainSteerError = e; }
     if (chainSteerError) expect(chainSteerError.errorCode).toBe("DELEGATION_NOT_RUNNING");
     expect(seg2.steeredMessageIds?.has("steer-img-1") ?? false).toBe(false);
+    await f.waitSettled();
+  }, 90000);
+
+  it("pinned user-input retries across terminal and successor runs never duplicate; new messageId stays a new request", async () => {
+    const f = await makeFixture({ nexusMode: "explicit", gateLeafFirstResponse: true, gateLeafEachRun: true });
+    const promptP = f.runtime.prompt(`Root request ${ROOT_MARKER}: coordinate via nexus.`);
+    promptP.catch(() => {});
+    const leafId = () => f.recordByAgent("explorer")?.delegationId;
+    await f.waitFor(() => !!leafId(), "leaf record");
+    const steerText = "PINNED_STEER_MARKER_1";
+    const markerCount = (m: string) =>
+      f.requests.filter((r) => r.role === "leaf" && JSON.stringify(r.messages).includes(m)).length;
+    const explorerCount = () => f.records().filter((r) => r.agentName === "explorer").length;
+
+    // Original steer accepted on the running leaf; same-id retry while it
+    // is still running returns the original acceptance.
+    const s1 = await f.runtime.steerSubagent({ sessionId: SESSION, delegationId: leafId(), content: steerText, messageId: "pin-steer-1" } as any);
+    expect(s1.accepted).toBe(true);
+    const s1again = await f.runtime.steerSubagent({ sessionId: SESSION, delegationId: leafId(), content: steerText, messageId: "pin-steer-1" } as any);
+    expect(s1again.accepted).toBe(true);
+    expect(s1again.delegationId).toBe(leafId());
+
+    f.leafGate!.release();
+    f.leafGateArmed = false;
+    await promptP.catch(() => {});
+    await f.waitSettled();
+    const markersAfterSettle = markerCount(steerText);
+    expect(markersAfterSettle).toBeGreaterThanOrEqual(1);
+    expect(explorerCount()).toBe(1);
+    expect(f.record(leafId()).status).not.toBe("running");
+
+    // CROSS: pinned steer retry after the original run is terminal, aimed
+    // at the original delegation with its original turn — accepted as the
+    // original result, never re-enqueued onto any loop.
+    const sRetry = await f.runtime.steerSubagent({
+      sessionId: SESSION, delegationId: leafId(), content: steerText, messageId: "pin-steer-1",
+      ...(s1.turnId ? { expectedTurnId: s1.turnId } : {}),
+    } as any);
+    expect(sRetry.accepted).toBe(true);
+    expect(explorerCount()).toBe(1);
+    expect(markerCount(steerText)).toBe(markersAfterSettle);
+
+    // Successor run, held deterministically running at its first response.
+    f.leafGate = makeGate();
+    f.leafGateArmed = true;
+    const cont = await f.runtime.continueSubagent({ sessionId: SESSION, delegationId: leafId(), content: "continue pin", messageId: "uc-pin-1" } as any);
+    expect(cont.accepted).toBe(true);
+    expect(cont.delegationId).not.toBe(leafId());
+    expect(explorerCount()).toBe(2);
+    await Promise.race([f.leafGate.entered, new Promise((r) => setTimeout(r, 15000))]);
+    expect(f.record(cont.delegationId).status).toBe("running");
+
+    // CROSS: same-id continue retry while the successor run has started
+    // returns the original spawn instead of forking the chain again.
+    const contRetryStarted = await f.runtime.continueSubagent({ sessionId: SESSION, delegationId: leafId(), content: "continue pin", messageId: "uc-pin-1" } as any);
+    expect(contRetryStarted.accepted).toBe(true);
+    expect(contRetryStarted.delegationId).toBe(cont.delegationId);
+    expect(explorerCount()).toBe(2);
+
+    // CROSS: pinned steer aimed at the successor segment is already
+    // applied chain-wide — accepted, with no enqueue on the successor.
+    const sSeg2 = await f.runtime.steerSubagent({ sessionId: SESSION, delegationId: cont.delegationId, content: steerText, messageId: "pin-steer-1" } as any);
+    expect(sSeg2.accepted).toBe(true);
+
+    // Positive path: a NEW messageId steer on the running successor is a
+    // genuine new enqueue and reaches its loop.
+    const newSteerText = "NEW_STEER_MARKER_2";
+    const sNew = await f.runtime.steerSubagent({ sessionId: SESSION, delegationId: cont.delegationId, content: newSteerText, messageId: "pin-steer-2" } as any);
+    expect(sNew.accepted).toBe(true);
+
+    f.leafGate!.release();
+    f.leafGateArmed = false;
+    await f.waitSettled();
+    // Request-marker counts cannot prove non-duplication here: the
+    // successor's loop legitimately carries the prior transcript, so the
+    // original steer text reappears in its requests without any new
+    // enqueue. The delivery records are the observable: pin-steer-1 is
+    // recorded exactly once on seg1, never on seg2; the new id exactly
+    // once on seg2.
+    const steerRecorded = (delegationId: string | undefined, id: string) =>
+      !!delegationId && f.record(delegationId).steeredMessageIds?.has(id) === true;
+    expect(steerRecorded(leafId(), "pin-steer-1")).toBe(true);
+    expect(steerRecorded(cont.delegationId, "pin-steer-1")).toBe(false);
+    expect(steerRecorded(cont.delegationId, "pin-steer-2")).toBe(true);
+    expect(markerCount(newSteerText)).toBeGreaterThanOrEqual(1);
+    expect(explorerCount()).toBe(2);
+
+    // CROSS: same-id continue retry after the successor has completed
+    // still returns the original spawn; no new run is opened.
+    const contRetryDone = await f.runtime.continueSubagent({ sessionId: SESSION, delegationId: leafId(), content: "continue pin", messageId: "uc-pin-1" } as any);
+    expect(contRetryDone.accepted).toBe(true);
+    expect(contRetryDone.delegationId).toBe(cont.delegationId);
+    expect(explorerCount()).toBe(2);
+
+    // Positive path: after the ack, a new messageId is a new request and
+    // spawns the next segment.
+    const cont2 = await f.runtime.continueSubagent({ sessionId: SESSION, delegationId: cont.delegationId, content: "continue again", messageId: "uc-pin-2" } as any);
+    expect(cont2.accepted).toBe(true);
+    expect(cont2.delegationId).not.toBe(cont.delegationId);
+    expect(explorerCount()).toBe(3);
     await f.waitSettled();
   }, 90000);
 

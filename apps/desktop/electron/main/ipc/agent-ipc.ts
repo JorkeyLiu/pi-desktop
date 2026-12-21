@@ -1,5 +1,5 @@
 import { expandMcpInvocation } from "../composer-mcp";
-import { DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, normalizeGlobalPermissionMode, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentPromptAttachment, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
+import { DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, resolveEffectivePermissionMode, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentPromptAttachment, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { expandSlashInvocation, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import {
@@ -1083,8 +1083,8 @@ export function registerAgentIpc({
   const sessionPermissionScopeFor = async (session: { permissionMode?: unknown }) => {
     if (isGlobalPermissionMode(session.permissionMode)) return session.permissionMode;
     if (!host) throw new Error("host unavailable");
-    const settings = await host.call<{ permissionMode?: unknown }>("settings.get");
-    return normalizeGlobalPermissionMode(settings?.permissionMode);
+    const settings = await host.call<{ defaultPermissionMode?: unknown }>("settings.get");
+    return resolveEffectivePermissionMode(session.permissionMode, settings?.defaultPermissionMode);
   };
   // Resolve the child's images against the session roots on this host; the
   // sidecar receives refs plus the dispatch-only image bytes, never a raw

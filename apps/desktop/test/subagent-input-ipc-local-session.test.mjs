@@ -39,7 +39,7 @@ function harness({ sessions = new Map(), hostError = null, globalPermissionMode 
     getHost: () => ({
       call: async (method, input) => {
         hostCalls.push({ method, input });
-        if (method === "settings.get") return { permissionMode: globalPermissionMode };
+        if (method === "settings.get") return { defaultPermissionMode: globalPermissionMode };
         if (hostError) throw hostError;
         return { session: sessions.get(input.id) ?? null };
       },
@@ -57,7 +57,7 @@ function harness({ sessions = new Map(), hostError = null, globalPermissionMode 
       return {
         sidecarParams: {
           sessionId,
-          sessionPermissionScope: concrete(session?.permissionMode) ?? concrete(settings?.permissionMode) ?? "ask",
+          sessionPermissionScope: concrete(session?.permissionMode) ?? concrete(settings?.defaultPermissionMode) ?? "ask",
           provider: { id: "fixture-provider", modelId: "fixture-model" },
           thinkingLevel: "off",
           commandShell: { id: "bash" },
@@ -114,7 +114,7 @@ test("continue forwards the full launch params without expectedTurnId when absen
   // Dormant-runtime initialization uses the production launch seam over
   // the CURRENT Host session+settings — no root turn, no root prompt.
   assert.deepEqual(launchCalls, [
-    { sessionId: "s1", session: localSession, settings: { permissionMode: undefined } },
+    { sessionId: "s1", session: localSession, settings: { defaultPermissionMode: undefined } },
   ]);
   assert.deepEqual(hostCalls.map((c) => c.method), ["session.get", "settings.get"]);
   assert.deepEqual(sidecarCalls, [
@@ -226,4 +226,42 @@ test("tightening the persisted session between calls forwards the CURRENT ceilin
   session.permissionMode = "ask";
   await cont(baseReq);
   assert.equal(sidecarCalls[1].input.sessionPermissionScope, "ask");
+});
+
+test("explicit session modes win over the global default; invalid global fails closed", async () => {
+  const explicitAuto = harness({
+    sessions: new Map([["s1", { ...localSession, permissionMode: "auto" }]]),
+    globalPermissionMode: "ask",
+  });
+  await explicitAuto.steer(baseReq);
+  assert.equal(explicitAuto.sidecarCalls[0].input.sessionPermissionScope, "auto");
+  // An explicit session mode never needs the global default.
+  assert.deepEqual(explicitAuto.hostCalls.map((c) => c.method), ["session.get"]);
+
+  const explicitAsk = harness({
+    sessions: new Map([["s1", { ...localSession, permissionMode: "ask" }]]),
+    globalPermissionMode: "auto",
+  });
+  await explicitAsk.steer(baseReq);
+  assert.equal(explicitAsk.sidecarCalls[0].input.sessionPermissionScope, "ask");
+
+  const inheritedAsk = harness({
+    sessions: new Map([["s1", { ...localSession, permissionMode: "inherit" }]]),
+    globalPermissionMode: "ask",
+  });
+  await inheritedAsk.steer(baseReq);
+  assert.equal(inheritedAsk.sidecarCalls[0].input.sessionPermissionScope, "ask");
+
+  const inheritedAuto = harness({
+    sessions: new Map([["s1", { ...localSession, permissionMode: "inherit" }]]),
+    globalPermissionMode: "auto",
+  });
+  await inheritedAuto.steer(baseReq);
+  assert.equal(inheritedAuto.sidecarCalls[0].input.sessionPermissionScope, "auto");
+  const invalidGlobal = harness({
+    sessions: new Map([["s1", { ...localSession, permissionMode: "inherit" }]]),
+    globalPermissionMode: "everything",
+  });
+  await invalidGlobal.steer(baseReq);
+  assert.equal(invalidGlobal.sidecarCalls[0].input.sessionPermissionScope, "ask");
 });

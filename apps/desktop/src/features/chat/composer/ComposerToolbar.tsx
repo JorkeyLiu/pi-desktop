@@ -39,6 +39,7 @@ export type ComposerToolbarProps = {
   modelId?: string;
   thinkingLevel: SessionThinkingLevel;
   composerPermissionMode: Exclude<PermissionMode, "inherit">;
+  permissionModePending?: boolean;
   permissionOpen: boolean;
   setPermissionOpen: Dispatch<SetStateAction<boolean>>;
   controlsBlocked: boolean;
@@ -78,6 +79,7 @@ export function ComposerToolbar({
   modelId,
   thinkingLevel,
   composerPermissionMode,
+  permissionModePending = false,
   permissionOpen,
   setPermissionOpen,
   controlsBlocked,
@@ -145,6 +147,7 @@ export function ComposerToolbar({
         />
         <ComposerPermissionPicker t={t}
           composerPermissionMode={composerPermissionMode}
+          permissionModePending={permissionModePending}
           permissionOpen={permissionOpen} setPermissionOpen={setPermissionOpen}
           controlsBlocked={controlsBlocked} onCloseOtherMenus={() => modelMenu.setOpen(false)}
           onSelect={async (candidate) => {

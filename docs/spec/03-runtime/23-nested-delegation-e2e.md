@@ -31,12 +31,14 @@ Evidence levels are distinct and must not be conflated. **Level 1**
 (`test:e2e:nested-delegation`, scenarios S1–S11) drives the real runtime
 against a *fixture host boundary*: its `tools.execute` stub mirrors the
 host permission-scope contract but is not the real Host process, so Level 1
-is not full cross-process E2E. **Level 2**
-(`pnpm test:e2e:nested-delegation:fullstack`,
-`scripts/e2e-nested-delegation-fullstack.mjs`, scenarios F1–F4) crosses the
-real host-core NDJSON/SQLite boundary into the real sidecar/runtime, with
-only the model transport and launch configuration fixtured. A Level 1 PASS
-never substitutes for a Level 2 result on the same behavior.
+(**`pnpm test:e2e:nested-delegation:fullstack`**,
+`scripts/e2e-nested-delegation-fullstack.mjs`, scenarios F1–F10) crosses the
+real host-core NDJSON/SQLite boundary into the real sidecar/runtime over
+the production `@pi-desktop/host-runtime` transports (`HostProcess` +
+`AgentSidecar`, bound through a recording link that asserts on the exact
+host methods the sidecar proxied), with only the model transport and
+launch configuration fixtured. A Level 1 PASS never substitutes for a
+Level 2 result on the same behavior.
 
 Accepted semantics under test (ADR 0353): one stable `delegateSessionId`
 chain plus a `delegationId` run per launch; unified context/permission cap
@@ -78,6 +80,12 @@ Fullstack (Level 2) scenarios — same scripted model, real Host/sidecar:
 | F2 | Session `ask`, Nexus permission omitted, leaf explicit `auto`; fresh + direct-resumed leaf writes (cf. S8) | The real Host prompts (`permissions.pending`/`permissions.request`); denying via `permissions.resolve` leaves no file on either path — actual approval/rejection at the Host permission boundary (E, Security) |
 | F3 | Complete run, then real Host restart (same SQLite data dir) + fresh sidecar, then direct leaf resume (cf. S9+S10) | Post-parent-cleanup continuation resumes independently through the restarted Host; Main is not auto-woken; persisted SQLite history is intact (C, D, F) |
 | F4 | Session `auto`: fresh leaf `auto` write lands, then session tightened to `ask` and leaf direct-resumed (no root prompt) (cf. F2) | Tightening caps the already-spawned leaf at the real Host: the resumed write prompts and is denied, no file, Main not auto-woken (E, Security) |
+| F5 | Session `inherit`, global `defaultPermissionMode: ask` (written via real Host `settings.set`), Nexus permission omitted, leaf explicit `auto`; fresh write denied, then direct leaf resume approved | The `inherit` ceiling resolves the global default at admission inside the sidecar (projected `settings.get`): the fresh leaf `Write` prompts at the real Host and denial leaves no file; the approved resumed write lands (E, Security) |
+| F6 | Session `inherit`, global `auto`, Nexus omitted, leaf explicit `auto` | Inherited global `auto` admits the leaf write with no Host prompt; the file lands (E, Security) |
+| F7 | Session explicit `auto`, global `ask`, leaf explicit `auto` | The explicit session mode wins over the global default: no Host prompt, file lands (E, Security) |
+| F8 | Session `auto`, global `auto`, leaf definition explicit `ask` | An explicit child `ask` stays restricted under an `auto` session: the leaf `Write` prompts at the real Host and denial leaves no file (E, Security) |
+| F9 | Isolated session (`workspaceRoot` seeded at launch), Nexus omitted permission, leaf `Write`+`Edit` (cf. S11) | `worktree.delegate.create`/`settle` cross the production AgentSidecar proxy only: the leaf create carries the Nexus chain as owner, the leaf settles (merge) before the Nexus, the edited content reaches the Nexus branch tip first and then the isolated session-root worktree — never the main checkout (D, Security) |
+| F10 | Isolated session; phase A delegation completes, then the user directly continues the leaf under an idle root and the sidecar child is SIGKILLed mid-run while the real HostProcess stays alive | Production settlement resets executing state to the authoritative empty set, wakes no ancestor, preserves the unsettled delegate worktree unmerged with its file intact, and leaves interrupted history (continuation present, no fabricated success); the dead leaf rejects steer/stop-as-running and resumes safely afterward (D, Security) |
 
 ## Representative user paths (reused, not multiplied)
 
@@ -102,8 +110,8 @@ this suite does not duplicate it.
 | A. App startup | `pnpm test:e2e:boot` (unchanged surface; nested delegation adds no startup path) |
 | B. Model configuration | No new model surface: definitions ride the existing catalog (`packages/shared/src/subagent-definition.test.ts`, `nested-delegation.test.ts`); main-model pickers/queues are explicitly not required |
 | C. Sessions and streaming chat | S1–S6, S9 above; `packages/agent-runtime/src/runtime.test.ts` "bounded nested delegation (ADR 0353)" and `delegation-recovery.test.ts` for linkage, scoping, cascade, and recovery at unit level |
-| D. Workspace | S11 host stage; `crates/host-core/src/session_worktrees/delegate/tests.rs` (real git worktrees, merge-to-owner, missing-owner fail-closed) |
-| E. Tools and permissions | S7 cap, S8 exact-condition ask cap (S8-control is the explicit-ask precondition control), F2 real-Host prompt/deny on fresh + resumed leaf; shared permission-clamp tests in `nested-delegation.test.ts` |
+| D. Workspace | S11 host stage; F9 production-sidecar nested worktree (leaf merges to owning Nexus worktree before the Nexus merges to the session root, asserted from proxied create/settle); `crates/host-core/src/session_worktrees/delegate/tests.rs` (real git worktrees, merge-to-owner, missing-owner fail-closed) |
+| E. Tools and permissions | S7 cap, S8 exact-condition ask cap (S8-control is the explicit-ask precondition control), F2 real-Host prompt/deny on fresh + resumed leaf, F5–F8 global-default/`inherit` resolution and explicit-child cap at the real Host; shared permission-clamp tests in `nested-delegation.test.ts`; sidecar proxy projection/rejection unit tests in `agent-sidecar-host-proxy.test.ts` |
 | F. Persistence | S10 restart recovery; `delegation-recovery.test.ts` historical `TaskList`/`TaskWait` reads; host delegate lineage rows in S11 |
 | G. Plugin system | Unchanged surface; no nested-delegation scenario (plugins cannot join the chain) |
 | H. Diagnostics | S6/S7 no-deadlock and no-orphan assertions; coded tool errors recorded in scenario output |
@@ -239,3 +247,113 @@ this suite does not duplicate it.
   fail-closed check). Recovered parent context is intentionally
   bounded: `ReadParentConversation` returns a paged, data-only parent
   window, not the full transcript.
+
+### Production sidecar boundary convergence — unit and fullstack green (2026-12-21)
+
+- Tested source: main checkout @ `7e45267dd` plus the bounded sidecar
+  convergence changes (`packages/host-runtime/src/agent-sidecar.ts`,
+  `agent-sidecar-host-proxy.test.ts`, this fullstack harness) and the
+  companion fix making the sidecar consumer read
+  `defaultPermissionMode` (instead of the nonexistent `permissionMode`
+  settings field). `pnpm build:js` rebuilt the shared dists together;
+  the host-core binary matched the Rust source tree (no `crates/*.rs`
+  newer than the binary), so no Rust rebuild was needed.
+- Unit evidence (run): `agent-sidecar-host-proxy.test.ts` over a real
+  stdio `AgentSidecar` — red before the projection (full settings blob
+  crossed to the sidecar), green after: `settings.get` projects to
+  `{ defaultPermissionMode }` only (absent/invalid omits the key),
+  `worktree.delegate.create`/`settle` forward, `secrets.get` and
+  `settings.set` reject with `-32601` and never reach the host link.
+  Host-runtime typecheck passes.
+- Fullstack evidence (run): `node
+  scripts/e2e-nested-delegation-fullstack.mjs` — **29/29 PASS**
+  (F1–F10, exit 0) over the production `HostProcess`/`AgentSidecar`
+  transports with a loopback model and throwaway HOME/data/git state.
+  F5–F8 cover the global-default matrix against the real Host
+  permission boundary (inherit+ask prompts and denial leaves no file;
+  inherit+auto and explicit-session-auto land without prompting;
+  explicit child `ask` stays restricted under session `auto`). F9
+  crosses `worktree.delegate.create`/`settle` through the real
+  `AgentSidecar` proxy and observes the leaf content in the Nexus
+  worktree mid-run before the upward settle (a successful settle
+  retires the delegate row and deletes its branch). F10 SIGKILLs the
+  sidecar child mid-continuation under an idle root with the Host kept
+  alive: the fresh sidecar reports an empty executing set, wakes no
+  ancestor, preserves the unsettled delegate worktree unmerged, and
+  the leaf resumes safely. The Electron-main crash settlement that
+  resets renderer-visible executing state is covered through the
+  production wiring in a real Electron main process
+  (`apps/desktop/test/sidecar-crash-electron-main.mjs`, 21/21 PASS):
+  a real `AgentSidecar` child is SIGKILLed after a real stdio `status`
+  frame, and the production `onExit` emits the authoritative empty
+  status to the renderer sink — exactly once for an idle root (no
+  forged turn, no error/`agent_end` envelope), alongside the existing
+  `settleCrashedSession` finish for an active root turn, and with
+  superseded-instance late frames/exits dropped. The red form
+  (tracker feed + reset emission neutralized on the old exit path)
+  fails exactly the reset assertions while the pre-existing
+  active-turn settlement still passes. History derivation is proven
+  against the existing renderer contract
+  (`subagent-execution-view.ts`): with the captured empty authority a
+  persisted `running` marker resolves to `aborted`, and settled
+  snapshots keep their true outcome — no new persisted enum. The
+  rendered dock pixels themselves remain renderer-owned and were not
+  run here.
+- Environment: macOS host checkout; loopback model only; throwaway
+  HOME/data/git dirs; no real provider, no user instance.
+- Not covered here: Electron UI / rendered permission dialogs. Level 2
+  resolves real Host `permissions.pending`/`permissions.resolve` over
+  NDJSON; the rendered prompt surface remains with the renderer's own
+  tests. No `verify:ui:*` was run.
+
+### Final validation coverage (bounded claim)
+
+Results below are for the tree at the recorded HEAD with the local
+toolchain; the full desktop suite was not run, so no whole-repo green
+claim is made. Retry semantics are renderer-side intent pinning for
+the current run only — no cross-app-restart exactly-once promise is
+made. F10 leaves the delegate worktree unsettled by design: the crash
+path never merges it and never wakes an ancestor. A root session on
+`auto` follows the global default through the canonical permission
+field; an explicit child `ask` still restricts under a session
+`auto`, and a permission-mode change made mid-run takes effect from
+the next turn, not the running one.
+
+| Surface | Result | Real chain → observable assertion |
+| --- | --- | --- |
+| Level 1 in-process (`pnpm test:e2e:nested-delegation`) | 18/18 PASS | runtime + fixture host; S1–S11 scenario outcomes |
+| Production fullstack (`pnpm test:e2e:nested-delegation:fullstack`) | 29/29 PASS (F1–F10) | production `HostProcess`/`AgentSidecar` over real Host NDJSON/SQLite; permission matrix F5–F8, real-proxy worktree F9, crash F10 |
+| Ordinary subagents | 75/75 PASS | non-nested delegation paths unaffected |
+| Isolated real Electron main crash settlement | 21/21 PASS | real Electron 43 main imports production `sidecar.ts`; real `AgentSidecar` SIGKILL → authoritative empty status → renderer derivation `running`→`aborted` (see above) |
+| Desktop targeted (8 files) | 32/32 PASS | real store + picker pending badge; real compositor intent lost-ack across modes; authoritative empty status drives Dock hide / detail `aborted` |
+| Receiver convergence (`delegation-convergence`, 13 tests) | PASS | actual `DesktopAgentRuntime` + `SubagentRun` loop: terminal/successor retry with the same id executes nothing new; a new id executes normally |
+
+Boundary discipline for the lost-ack evidence: the renderer tests
+use a fake IPC transport, so they prove only that the renderer emits
+a stable intent identity; the backend loop tests separately prove
+the receiver accepts that identity idempotently. These are two
+different seams and are not claimed as one end-to-end
+Electron→model lost-ack system test.
+
+Final gates (all run, all pass): `pnpm build:js`; typecheck for
+shared, agent-runtime, host-runtime, i18n, and desktop; `pnpm lint`;
+package tests — shared 1610, agent-runtime 2165, host-runtime 191,
+i18n 28. Rust: `cargo build -p host-core --locked` verified the
+source-built host binary (sha256
+`6c4ff80cdd52808bafa86231e5816d988fea46dd3207f8727edead3719dc034e`);
+the Rust source is unchanged in this change set, so the final pass
+reuses that build and does not re-run `cargo test`. Environment:
+local macOS checkout, isolated data dirs, loopback model; no real
+provider, no `verify:ui:*`, no user desktop instance.
+
+The isolated Electron-main script is run by exact command, not by
+test-runner collection (its name is not a `*.test.*` file and no
+root test command collects it):
+
+```bash
+./node_modules/.bin/electron apps/desktop/test/sidecar-crash-electron-main.mjs
+```
+
+Not covered: rendered Electron UI (dialogs, Dock pixels) under
+`verify:ui:*`; the full desktop suite; cross-restart retry
+exactly-once; any automatic merge/wake on the F10 crash path.

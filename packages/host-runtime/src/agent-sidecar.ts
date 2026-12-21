@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_RPC_TIMEOUT_MS, IMAGE_BATCH_TIMEOUT_MS, imageGenerationPrompts, readNdjsonLines, rpcTimeoutMs, rpcErrorFromWire, rpcErrorToWire } from "@pi-desktop/shared";
+import { DEFAULT_RPC_TIMEOUT_MS, IMAGE_BATCH_TIMEOUT_MS, imageGenerationPrompts, isGlobalPermissionMode, readNdjsonLines, rpcTimeoutMs, rpcErrorFromWire, rpcErrorToWire } from "@pi-desktop/shared";
 import type { ProcessExitHandler, StderrHandler } from "./host-process.js";
 
 // stderr lines kept per sidecar so an unexpected exit can be reported with the
@@ -64,6 +64,13 @@ const HOST_PROXY_ALLOWED = new Set([
   "provider.resolveAuth",
   "provider.resolveSubagentModel",
   "app.health",
+  // Read-only: resolves an `inherit` session's permission ceiling (the
+  // global default) at subagent admission. No settings write is allowed.
+  "settings.get",
+  // Isolated delegate worktrees (ADR 0329): prepare before spawn, settle
+  // after the delegate finishes.
+  "worktree.delegate.create",
+  "worktree.delegate.settle",
   // Trusted extensions (D387): answered by the embedding host, plus the
   // session methods the ExtensionAPI reaches (spec 16 §10.1).
   "extensions.commands.publish",
@@ -511,6 +518,24 @@ export class AgentSidecar {
         }
         if (method === "provider.resolveSubagentModel") {
           const result = await this.resolveSubagentModel(params);
+          this.writeToChild(
+            JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n",
+          );
+          return;
+        }
+        if (method === "settings.get") {
+          // Sidecar-specific read-only contract: permission resolution at
+          // subagent admission consumes only the global permission default.
+          // The full AppSettings blob (network proxy URL, provider
+          // bindings, speech config, …) stays on the host side; an absent
+          // or non-global value projects to `{}` and the consumer's own
+          // fallback applies.
+          if (!this.host) throw new Error("host unavailable");
+          const settings = await this.host.call<Record<string, unknown>>("settings.get", params);
+          const mode = settings?.defaultPermissionMode;
+          const result = isGlobalPermissionMode(mode)
+            ? { defaultPermissionMode: mode }
+            : {};
           this.writeToChild(
             JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n",
           );

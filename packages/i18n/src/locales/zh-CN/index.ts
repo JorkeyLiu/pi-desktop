@@ -824,6 +824,8 @@ export const zhCN = {
     modelBadgeReasoning: "推理",
     modelBadgeVision: "视觉",
     permissionMode: "权限模式",
+    permissionModePendingBadge: "下轮生效",
+    permissionModePendingHint: "从下一轮生效；当前运行仍使用现有权限。",
     reasoningLevel: "推理等级",
     permissionInherit: "跟随默认",
     permissionAsk: "每次询问",

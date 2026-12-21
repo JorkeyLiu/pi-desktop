@@ -17,7 +17,7 @@ import {
   isImageGenerationModel,
   normalizeLargePasteThreshold,
 } from "@pi-desktop/shared";
-import { useAppStore } from "../stores/app-store";
+import { pendingPermissionModeFor, useAppStore } from "../stores/app-store";
 import { latestTurnContextInspector } from "../lib/latest-turn-context";
 import { composerPrimaryAgentId } from "../lib/primary-agent-preferences";
 import { headAsk, queuedAskCount } from "../lib/pending-asks";
@@ -275,6 +275,10 @@ export function Composer({
     sessionPermissionMode === "inherit"
       ? (globalPermissionMode as Exclude<PermissionMode, "inherit">)
       : sessionPermissionMode;
+  // A permission pick made while a run is active is staged, not live: the
+  // chip shows the optimistic mode, so mark it as applying next turn.
+  const permissionModePending =
+    pendingPermissionModeFor(activeSessionId) !== undefined;
   const recentModels = useAppStore((s) => s.recentModels);
   const selectedModel = remoteSession ? { providerId: activeSession?.providerId, modelId: activeSession?.modelId } : inheritedSessionModelBinding({
     draft: activeSession ?? draftConfiguration,
@@ -555,6 +559,7 @@ export function Composer({
             modelId={modelId}
             thinkingLevel={thinkingLevel}
             composerPermissionMode={composerPermissionMode}
+            permissionModePending={permissionModePending}
             permissionOpen={permissionOpen}
             setPermissionOpen={setPermissionOpen}
             controlsBlocked={controlsBlocked}

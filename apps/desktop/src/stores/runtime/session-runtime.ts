@@ -7,6 +7,8 @@ import type {
 } from "@pi-desktop/shared";
 import {
   applyMessageUpdate,
+  isGlobalPermissionMode,
+  type GlobalPermissionMode,
   preparingToolMessage,
   sortMessagesByAnnouncementOrder,
   toolPreparationScope,
@@ -110,6 +112,7 @@ export type SessionRuntime = {
     current: SessionConfiguration | undefined,
     next: SessionConfiguration,
   ) => SessionConfiguration;
+  pendingPermissionMode: (sessionId: string) => GlobalPermissionMode | undefined;
   queueWorkspaceAlignment: <T>(task: () => Promise<T>) => Promise<T>;
   beginSessionSelection: (id: string, intent: number) => SessionSelection;
   isCurrentSessionSelection: (selection: SessionSelection) => boolean;
@@ -617,6 +620,10 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
         if (value !== undefined) merged[key] = value;
       }
       return merged as SessionConfiguration;
+    },
+    pendingPermissionMode: (sessionId) => {
+      const mode = pendingSessionConfigurations.get(sessionId)?.permissionMode;
+      return isGlobalPermissionMode(mode) ? mode : undefined;
     },
     queueWorkspaceAlignment,
     beginSessionSelection: (id, intent) => {

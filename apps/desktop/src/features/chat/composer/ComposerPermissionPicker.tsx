@@ -2,13 +2,14 @@ import type { Dispatch, SetStateAction } from "react";
 import type { TFunction } from "i18next";
 import type { GlobalPermissionMode } from "@pi-desktop/shared";
 import { AnchoredMenu } from "../../../components/settings/AnchoredMenu";
-import { TooltipButton } from "../../../components/ui";
+import { Badge, TooltipButton } from "../../../components/ui";
 import { IconCheck, IconChevronDown, IconShield } from "../../../components/icons";
 import { PERMISSION_MODE_I18N_KEYS } from "../../../lib/permission-mode-labels";
 
 /** Controlled permission UI shared by conversations and task drafts. */
 export function ComposerPermissionPicker({t, composerPermissionMode,
   permissionOpen, setPermissionOpen, controlsBlocked, onCloseOtherMenus, onSelect,
+  permissionModePending = false,
 }: {
   t: TFunction;
   composerPermissionMode: GlobalPermissionMode;
@@ -17,7 +18,12 @@ export function ComposerPermissionPicker({t, composerPermissionMode,
   controlsBlocked: boolean;
   onCloseOtherMenus: () => void;
   onSelect: (mode: GlobalPermissionMode) => void | Promise<void>;
+  /** True while this mode is staged for the next turn (mid-run pick). */
+  permissionModePending?: boolean;
 }) {
+  const triggerLabel = permissionModePending
+    ? `${t("chat.permissionMode")} — ${t("chat.permissionModePendingHint")}`
+    : t("chat.permissionMode");
   return (
         <AnchoredMenu
           className="composer-permission"
@@ -33,8 +39,8 @@ export function ComposerPermissionPicker({t, composerPermissionMode,
               ref={ref}
               type="button"
               className={`icon-btn mode-chip ${permissionOpen ? "active" : ""}`}
-              tooltip={t("chat.permissionMode")}
-              ariaLabel={t("chat.permissionMode")}
+              tooltip={triggerLabel}
+              ariaLabel={triggerLabel}
               aria-haspopup="menu"
               aria-expanded={permissionOpen}
               disabled={controlsBlocked}
@@ -47,6 +53,9 @@ export function ComposerPermissionPicker({t, composerPermissionMode,
               <span className="text-sm">
                 {t(PERMISSION_MODE_I18N_KEYS[composerPermissionMode])}
               </span>
+              {permissionModePending ? (
+                <Badge tone="warning">{t("chat.permissionModePendingBadge")}</Badge>
+              ) : null}
               <IconChevronDown size={12} />
             </TooltipButton>
           )}

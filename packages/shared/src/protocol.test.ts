@@ -14,6 +14,7 @@ import {
   isCommandShellCatalog,
   isCommandShellOption,
   isGlobalPermissionMode,
+  resolveEffectivePermissionMode,
   isToolsOutputParams,
   AGENT_COMPACT_RPC_TIMEOUT_MS,
   COMMAND_RPC_BUFFER_MS,
@@ -193,6 +194,25 @@ describe("Primary Agent protocol contracts", () => {
     expect(normalizeGlobalPermissionMode("accept-edits")).toBe("accept-edits");
     expect(isGlobalPermissionMode("ask")).toBe(true);
     expect(isGlobalPermissionMode("invalid")).toBe(false);
+  });
+
+  it("resolves the effective session permission mode: explicit wins, inherit uses the global default, else fail-closed ask", () => {
+    // Explicit session modes win over the global default in both directions.
+    expect(resolveEffectivePermissionMode("ask", "auto")).toBe("ask");
+    expect(resolveEffectivePermissionMode("accept-edits", "auto")).toBe("accept-edits");
+    expect(resolveEffectivePermissionMode("auto", "ask")).toBe("auto");
+    // `inherit` and unset session modes take the global default.
+    expect(resolveEffectivePermissionMode("inherit", "auto")).toBe("auto");
+    expect(resolveEffectivePermissionMode("inherit", "ask")).toBe("ask");
+    expect(resolveEffectivePermissionMode(undefined, "accept-edits")).toBe("accept-edits");
+    // An unrecognized session value is not trusted as a widening field: it
+    // resolves through the global default like `inherit` does.
+    expect(resolveEffectivePermissionMode("everything", "auto")).toBe("auto");
+    // Neither source names a concrete mode -> fail-closed `ask`.
+    expect(resolveEffectivePermissionMode("inherit", undefined)).toBe("ask");
+    expect(resolveEffectivePermissionMode(undefined, undefined)).toBe("ask");
+    expect(resolveEffectivePermissionMode("everything", "invalid")).toBe("ask");
+    expect(resolveEffectivePermissionMode(null, 42)).toBe("ask");
   });
 
   it("keeps the artifact and queued execution wire shapes explicit", () => {

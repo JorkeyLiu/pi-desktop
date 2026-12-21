@@ -2,8 +2,12 @@
 /**
  * Fullstack nested-delegation E2E (ADR 0353) — evidence Level 2.
  *
- * Real Rust host-core (NDJSON/SQLite) -> real agent sidecar -> real
- * DesktopAgentRuntime -> loopback scripted model. Production Main IPC
+ * Real Rust host-core (NDJSON/SQLite) -> production AgentSidecar ->
+ * real DesktopAgentRuntime -> loopback scripted model. The HostProcess
+ * and AgentSidecar transports are the production @pi-desktop/host-runtime
+ * classes (no hand-written spawn/rpc or arbitrary host.proxy forwarding);
+ * the harness binds them through a recording link so scenarios can assert
+ * on the exact host methods the sidecar proxied. Production Main IPC
  * registration (`registerAgentIpc`) and the AgentHost bridge are the real
  * modules (same wiring seam as scripts/e2e-send-now-subagents.mjs); only
  * the model transport and launch configuration are fixtures. Data is a
@@ -20,18 +24,15 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
-import { IPC, PROTOCOL_VERSION } from "../packages/shared/dist/index.js";
-import { Host, resolveHostBinary } from "./e2e/host.mjs";
-
+import { IPC } from "../packages/shared/dist/index.js";
+import { AgentSidecar, HostProcess } from "../packages/host-runtime/dist/index.js";
+import { resolveHostBinary } from "./e2e/host.mjs";
 if (process.platform === "win32") {
   throw new Error("Fullstack nested-delegation E2E requires Linux/macOS HOME isolation; no Host writes were attempted.");
 }
@@ -67,11 +68,21 @@ execFileSync("git", ["commit", "-qm", "base"], { cwd: projectPath });
 
 const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir, PI_DESKTOP_DATA_DIR: dataDir,
   HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", NO_PROXY: "127.0.0.1,localhost" };
-const host = new Host(hostBinary, dataDir, { env });
-// The fixture Host predates the production HostProcess surface the real
-// PersistenceOutbox drives: it checks isAvailable() before appending.
-// Bridge that one predicate onto the fixture's own liveness fields.
-host.isAvailable = () => Boolean(host.child && !host.exited);
+// Production transport (not the scripts/e2e fixture Host): the same
+// HostProcess Electron Main embeds, so its isAvailable()/call surface is
+// exactly what PersistenceOutbox and the agent IPC drive in production.
+// `runtimeState` is a mutable holder because createEventPersistence reads
+// `runtimeState.host` dynamically across the F3 host restart.
+function createHostProcess() {
+  return new HostProcess({
+    binaryPath: hostBinary,
+    dataDir,
+    env,
+    onStderr: (text) => { if (process.env.DEBUG_HOST) process.stderr.write(text); },
+  });
+}
+let host = createHostProcess();
+const runtimeState = { host };
 
 const results = [];
 function check(id, label, ok, detail = "") {
@@ -115,8 +126,15 @@ const modelServer = createServer(async (req, res) => {
 });
 
 // --- sidecar plumbing (mutable across restart) ---
-let child = null; let lines = null; let sidecar = null; let stderr = "";
-const pending = new Map();
+// Production AgentSidecar (packages/host-runtime), not a hand-written
+// spawn/rpc loop: the class owns stdio framing, reverse host.proxy
+// dispatch against its allowlist, and disposal. The harness only binds
+// it to the production HostProcess through a recording link so scenarios
+// can assert on the exact host methods the sidecar proxied (and prove
+// worktree create/settle crossed the real sidecar, never a direct
+// host.call impersonation).
+let sidecar = null; let stderr = "";
+const proxiedCalls = [];
 const events = [];
 const observers = new Set();
 let eventError = null;
@@ -129,56 +147,39 @@ function until(predicate, label, ms = 30_000) {
     observers.add(checkFn); checkFn();
   });
 }
-function send(message) { child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`); }
-function rpc(method, params) {
-  if (method === "agent.prompt" || method === "agent.continueSubagent") {
-    console.log(`siderpc ${method} sessionId=${params?.sessionId} sessionPermissionScope=${params?.sessionPermissionScope ?? params?.permissionMode} delegationId=${params?.delegationId}`);
-  }
-  const id = randomUUID();
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Timeout: ${method}\n${stderr}`)); }, 30_000);
-    pending.set(id, { resolve, reject, timer });
-    send({ id, method, params });
-  });
-}
 async function startSidecar() {
-  child = spawn(process.execPath, [fileURLToPath(new URL("../packages/agent-runtime/dist/sidecar.js", import.meta.url))], { env, stdio: ["pipe", "pipe", "pipe"] });
-  child.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-8000); });
-  lines = createInterface({ input: child.stdout });
-  lines.on("line", (line) => {
-    let message;
-    try { message = JSON.parse(line); } catch { return; }
-    if (message.method === "host.proxy") {
-      if (message.params?.method === "tools.execute") {
-        const tp = message.params.params ?? {};
+  sidecar = new AgentSidecar({
+    launch: {
+      command: process.execPath,
+      args: [fileURLToPath(new URL("../packages/agent-runtime/dist/sidecar.js", import.meta.url))],
+      env,
+    },
+    onStderr: (text) => { stderr = (stderr + text).slice(-8000); },
+  });
+  const link = {
+    call: async (method, params) => {
+      if (method === "tools.execute") {
+        const tp = params ?? {};
         console.log(`hostreq tools.execute sessionId=${tp.sessionId} permissionScope=${tp.permissionScope} tool=${tp.toolName} delegationId=${tp.delegationId} toolCallId=${tp.toolCallId}`);
       }
-      void host.call(message.params.method, message.params.params).then(
-        (result) => send({ id: message.id, result }),
-        (error) => send({ id: message.id, error: { code: -32000, message: error.message, data: { errorCode: error.errorCode } } }),
-      );
-    } else if (message.id != null) {
-      const entry = pending.get(message.id);
-      if (!entry) return;
-      pending.delete(message.id); clearTimeout(entry.timer);
-      message.error ? entry.reject(new Error(JSON.stringify(message.error))) : entry.resolve(message.result);
-    } else if (message.method === "agent.event") {
-      eventWork = eventWork.then(() => ingest(message.params)).catch((error) => { eventError = error; changed(); });
-    }
+      const result = await host.call(method, params);
+      proxiedCalls.push({ method, params, result });
+      return result;
+    },
+    onNotification: (handler) => host.onNotification(handler),
+    onExit: (handler) => host.onExit(handler),
+  };
+  sidecar.setHost(link);
+  sidecar.onNotification((method, envelope) => {
+    if (method !== "agent.event") return;
+    eventWork = eventWork.then(() => ingest(envelope)).catch((error) => { eventError = error; changed(); });
   });
-  sidecar = { call: rpc, setProjectInstructionRoot() {}, clearProjectInstructionRoot() {}, clearVendorAuthBindings() {} };
+  await sidecar.call("sidecar.configure", { hostBinary, dataDir });
 }
 async function stopSidecar() {
-  for (const entry of pending.values()) { clearTimeout(entry.timer); entry.reject(new Error("sidecar stopped")); }
-  pending.clear();
-  lines?.close();
-  if (child && child.exitCode === null) {
-    const exited = new Promise((r) => child.once("exit", r));
-    child.kill();
-    await Promise.race([exited, delay(3_000)]);
-    if (child.exitCode === null) child.kill("SIGKILL");
-  }
-  child = null; sidecar = null;
+  const current = sidecar;
+  sidecar = null;
+  await current?.dispose();
 }
 
 const activeTurns = new Map();
@@ -202,7 +203,7 @@ const inflightCheckpointer = new InflightCheckpointer(async (checkpoint) => {
 });
 const activeToolCalls = new Map();
 const { persistAgentEvent, flush: flushEventPersistence } = createEventPersistence({
-  runtimeState: { host },
+  runtimeState,
   steeringReplies: new Set(),
   activeTurns,
   activeToolCalls,
@@ -250,6 +251,10 @@ const invoke = (channel, args) => {
 // Launch fixture: exact audit conditions live here — Nexus permission
 // omitted (inherit), leaf permission explicitly "auto".
 let launchDefs = [];
+// Sessions this fixture launches as isolated (ADR 0329): production's
+// launch resolver seeds `workspaceRoot` from the Host-owned session
+// worktree; the fixture mirrors that from the same Host record.
+const isolatedSessions = new Set();
 const providerFor = (modelId) => ({ id: "fixture", name: "Fixture", modelId,
   baseUrl: `http://127.0.0.1:${modelServer.address().port}/v1`,
   apiKey: "", authKind: "none", apiStyle: "openai-chat", supportsReasoning: false, supportedThinkingLevels: ["off"] });
@@ -284,7 +289,7 @@ function delegationIdsFromEvents() {
 }
 
 try {
-  await host.start(PROTOCOL_VERSION);
+  await host.handshake();
   await new Promise((r) => modelServer.listen(0, "127.0.0.1", r));
   await startSidecar();
   registerAgentIpc({
@@ -300,9 +305,14 @@ try {
     async resolveAgentRuntimeLaunch(id, session) {
       const persistedMode = session?.permissionMode;
       const sessionPermissionScope = ["ask", "accept-edits", "auto"].includes(persistedMode) ? persistedMode : undefined;
-      console.log(`launch seed session=${id} persistedMode=${persistedMode} -> ${sessionPermissionScope}`);
-      return { providerId: "fixture", modelId: "parent", projectPath,
-        sidecarParams: { sessionId: id, mode: "agent", ...(sessionPermissionScope ? { sessionPermissionScope } : {}), provider: providerFor("parent"), projectPath, thinkingLevel: "off",
+      // Isolated sessions only: files follow the session worktree while
+      // projectPath stays the project identity (production launch seed).
+      const workspaceRoot = isolatedSessions.has(id)
+        ? (await host.call("worktree.location", { sessionId: id }))?.path
+        : undefined;
+      console.log(`launch seed session=${id} persistedMode=${persistedMode} -> ${sessionPermissionScope} workspaceRoot=${workspaceRoot ?? "-"}`);
+      return { providerId: "fixture", modelId: "parent", projectPath, ...(workspaceRoot ? { workspaceRoot } : {}),
+        sidecarParams: { sessionId: id, mode: "agent", ...(sessionPermissionScope ? { sessionPermissionScope } : {}), ...(workspaceRoot ? { workspaceRoot } : {}), provider: providerFor("parent"), projectPath, thinkingLevel: "off",
           commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
           subagentProviders: { "fixture/nexus": providerFor("nexus"), "fixture/worker": providerFor("worker") },
           subagents: launchDefs } };
@@ -379,25 +389,40 @@ try {
   }
 
   // ---------- F2: session ask caps leaf auto (fresh + direct resume) ----------
-  async function denyPermissionPrompts(untilMs, doneWhen = null) {
+  async function watchPermissions({ decision = "deny", untilMs, doneWhen = null }) {
     const seen = new Set();
     const deadline = Date.now() + untilMs;
     while (Date.now() < deadline) {
-      if (doneWhen?.()) return seen.size;
+      if (doneWhen?.(seen.size)) return seen.size;
       const pendingList = await host.call("permissions.pending", {}).catch(() => null);
       const list = pendingList?.requests ?? pendingList?.pending ?? [];
       for (const req of list) {
         const id = req.requestId ?? req.request?.requestId ?? req.id;
         if (id && !seen.has(id)) {
           seen.add(id);
-          console.log(`permission prompt denied tool=${req.toolName} session=${req.sessionId} path=${JSON.stringify(req.argsPreview ?? req.args_preview ?? "")?.slice(0, 200)}`);
-          await host.call("permissions.resolve", { requestId: id, decision: "deny" });
+          console.log(`permission prompt ${decision} tool=${req.toolName} session=${req.sessionId} path=${JSON.stringify(req.argsPreview ?? req.args_preview ?? "")?.slice(0, 200)}`);
+          await host.call("permissions.resolve", { requestId: id, decision });
         }
       }
-      if (seen.size) return seen.size;
+      if (decision === "deny" && seen.size) return seen.size;
       await delay(100);
     }
     return seen.size;
+  }
+  async function denyPermissionPrompts(untilMs, doneWhen = null) {
+    return watchPermissions({ decision: "deny", untilMs, doneWhen });
+  }
+  // Launch one prompt/continue turn while watching real Host permissions,
+  // then wait for that turn to settle. Returns the prompt count observed.
+  async function runTurn(label, sessionId, launch, { decision = "deny", doneWhen = null, untilMs = 45_000 } = {}) {
+    const promptsP = watchPermissions({ decision, untilMs, doneWhen });
+    const launchedP = launch();
+    await until(() => activeTurns.has(sessionId) || requests.length > 0, `${label} turn start`, 15_000).catch(() => {});
+    await until(() => !activeTurns.has(sessionId), `${label} turn did not settle`, 45_000);
+    await launchedP.catch(() => {});
+    const prompts = await promptsP;
+    await eventWork;
+    return prompts;
   }
   if (only("F2")) {
     launchDefs = [nexusDef, leafDef]; // nexus permission omitted, leaf explicit auto
@@ -519,6 +544,321 @@ try {
     requests.length = 0; events.length = 0;
   }
 
+  // ---------- F5-F8: global default / explicit session & leaf permissions ----------
+  // Nexus permission is omitted (inherit) in every case. The global default
+  // is written to real Host settings; an `inherit` session resolves it at
+  // admission inside the sidecar via the projected settings.get contract
+  // ({ defaultPermissionMode } only — see agent-sidecar-host-proxy.test.ts).
+  async function nestedWriteSetup({ sessionMode, globalMode, leafPermission, file }) {
+    await host.call("settings.set", { defaultPermissionMode: globalMode });
+    launchDefs = [nexusDef, { ...leafDef, permission: leafPermission }];
+    let nexusStage = 0; let parentStage = 0; let workerStage = 0;
+    const content = `${file} content\n`;
+    script = (record) => {
+      if (record.model === "worker") {
+        workerStage += 1;
+        if (workerStage === 1) return { calls: [{ id: `${file}-w1`, name: "Write", args: { path: file, content } }] };
+        if (workerStage === 2) return { text: `leaf attempted ${file}` };
+        if (workerStage === 3) return { calls: [{ id: `${file}-w2`, name: "Write", args: { path: file, content } }] };
+        return { text: `leaf resumed ${file}` };
+      }
+      if (record.model === "nexus") {
+        if (nexusStage === 0) { nexusStage = 1; return { calls: [{ id: `${file}-task`, name: "Task", args: { agent: "explorer", task: "write the file" } }] }; }
+        if (nexusStage === 1 && toolResults(record, "Task")) { nexusStage = 2; return { calls: [{ id: `${file}-wait`, name: "TaskWait", args: {} }] }; }
+        return { text: `nexus ${file}` };
+      }
+      if (parentStage === 0) { parentStage = 1; return { calls: [{ id: `${file}-ptask`, name: "Task", args: { agent: "nexus", task: "delegate the write" } }] }; }
+      if (parentStage === 1 && toolResults(record, "Task")) { parentStage = 2; return { calls: [{ id: `${file}-pwait`, name: "TaskWait", args: {} }] }; }
+      return { text: `final ${file}` };
+    };
+    const sessionId = (await host.call("session.create", { title: `nested ${file}`, mode: "agent", projectPath })).session.id;
+    await host.call("session.configure", { id: sessionId, mode: "agent", permissionMode: sessionMode });
+    return sessionId;
+  }
+
+  if (only("F5")) {
+    const file = "inherit-ask.txt";
+    const sessionId = await nestedWriteSetup({ sessionMode: "inherit", globalMode: "ask", leafPermission: "auto", file });
+    const persisted = (await host.call("session.get", { id: sessionId }))?.session?.permissionMode;
+    check("F5", "session persisted as inherit so the global default resolves at admission", persisted === "inherit", `permissionMode=${persisted}`);
+    const denied = await runTurn("F5 fresh", sessionId,
+      () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate a file write under inherited ask." }]),
+      { decision: "deny" });
+    check("F5", "inherit session + global ask: inherit nexus / auto leaf Write prompts at real Host; denial leaves no file",
+      denied >= 1 && !existsSync(join(projectPath, file)),
+      `promptsDenied=${denied} fileExists=${existsSync(join(projectPath, file))} proxiedSettingsGet=${proxiedCalls.some((c) => c.method === "settings.get")}`);
+    const leafEntry = delegationIdsFromEvents().find((e) => e.parentToolCallId);
+    let approved = 0;
+    if (leafEntry) {
+      approved = await runTurn("F5 resume", sessionId,
+        () => invoke(IPC.invoke.agentContinueSubagent, [{ sessionId, delegationId: leafEntry.id, content: "try the write again", messageId: "f5-resume-1" }]),
+        { decision: "allow-once", doneWhen: () => existsSync(join(projectPath, file)) });
+    }
+    check("F5", "approved resumed leaf Write lands through the real Host", Boolean(leafEntry) && existsSync(join(projectPath, file)),
+      `leaf=${leafEntry?.id} promptsApproved=${approved} fileExists=${existsSync(join(projectPath, file))}`);
+    requests.length = 0; events.length = 0;
+  }
+
+  if (only("F6")) {
+    const file = "inherit-auto.txt";
+    const sessionId = await nestedWriteSetup({ sessionMode: "inherit", globalMode: "auto", leafPermission: "auto", file });
+    const prompts = await runTurn("F6", sessionId,
+      () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate a file write under inherited auto." }]),
+      { decision: "deny", doneWhen: () => existsSync(join(projectPath, file)) });
+    check("F6", "inherit session + global auto: leaf auto Write lands with no Host prompt",
+      prompts === 0 && existsSync(join(projectPath, file)),
+      `prompts=${prompts} fileExists=${existsSync(join(projectPath, file))} proxiedSettingsGet=${proxiedCalls.some((c) => c.method === "settings.get")}`);
+    requests.length = 0; events.length = 0;
+  }
+
+  if (only("F7")) {
+    const file = "explicit-auto-global-ask.txt";
+    const sessionId = await nestedWriteSetup({ sessionMode: "auto", globalMode: "ask", leafPermission: "auto", file });
+    const prompts = await runTurn("F7", sessionId,
+      () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate a file write under explicit session auto." }]),
+      { decision: "deny", doneWhen: () => existsSync(join(projectPath, file)) });
+    check("F7", "explicit session auto beats global ask: leaf auto Write lands with no Host prompt",
+      prompts === 0 && existsSync(join(projectPath, file)),
+      `prompts=${prompts} fileExists=${existsSync(join(projectPath, file))}`);
+    requests.length = 0; events.length = 0;
+  }
+
+  if (only("F8")) {
+    const file = "auto-session-ask-leaf.txt";
+    const sessionId = await nestedWriteSetup({ sessionMode: "auto", globalMode: "auto", leafPermission: "ask", file });
+    const denied = await runTurn("F8", sessionId,
+      () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate a file write with an explicitly ask leaf." }]),
+      { decision: "deny" });
+    check("F8", "session auto + explicit child ask stays restricted: leaf Write prompts at real Host; denial leaves no file",
+      denied >= 1 && !existsSync(join(projectPath, file)),
+      `promptsDenied=${denied} fileExists=${existsSync(join(projectPath, file))}`);
+    requests.length = 0; events.length = 0;
+  }
+
+  // ---------- F9: nested delegate worktrees through the production sidecar ----------
+  // Isolated session (workspaceRoot seeded at launch): the leaf's
+  // Write+Edit settle into its owning nexus worktree first, then the nexus
+  // settles upward into the session-root worktree. Create/settle must cross
+  // the real AgentSidecar proxy — asserted from the recording host link,
+  // never by calling host.call directly for create/settle.
+  if (only("F9")) {
+    await host.call("settings.set", { defaultPermissionMode: "auto" });
+    launchDefs = [nexusDef, { ...leafDef, tools: ["Write", "Edit", "Read"], permission: "auto" }];
+    proxiedCalls.length = 0;
+    let nexusStage = 0; let parentStage = 0; let workerStage = 0;
+    const nexusGate = gate();
+    script = async (record) => {
+      if (record.model === "worker") {
+        workerStage += 1;
+        if (workerStage === 1) return { calls: [{ id: "f9-write", name: "Write", args: { path: "wt-leaf.txt", content: "line1\n" } }] };
+        if (workerStage === 2) {
+          const writeResult = toolResults(record, "Write");
+          const tag = writeResult.match(/"tag"\s*:\s*"([0-9A-Fa-f]{4})"/)?.[1] ?? writeResult.match(/#([0-9A-Fa-f]{4})\]/)?.[1];
+          if (!tag) return { text: "leaf F9 missing write tag" };
+          return { calls: [{ id: "f9-edit", name: "Edit", args: { path: "wt-leaf.txt", tag, ops: "PUT >1:\n+edited-by-leaf\n" } }] };
+        }
+        return { text: "leaf F9 done" };
+      }
+      if (record.model === "nexus") {
+        if (nexusStage === 0) { nexusStage = 1; return { calls: [{ id: "f9-task", name: "Task", args: { agent: "explorer", task: "write and edit wt-leaf.txt" } }] }; }
+        if (nexusStage === 1 && toolResults(record, "Task")) { nexusStage = 2; return { calls: [{ id: "f9-wait", name: "TaskWait", args: {} }] }; }
+        if (nexusStage === 2) { nexusStage = 3; await nexusGate.promise; return { text: "nexus F9" }; }
+        return { text: "nexus F9" };
+      }
+      if (parentStage === 0) { parentStage = 1; return { calls: [{ id: "f9-ptask", name: "Task", args: { agent: "nexus", task: "coordinate the worktree write" } }] }; }
+      if (parentStage === 1 && toolResults(record, "Task")) { parentStage = 2; return { calls: [{ id: "f9-pwait", name: "TaskWait", args: {} }] }; }
+      return { text: "final F9" };
+    };
+    const sessionId = (await host.call("session.create", { title: "F9 nested worktree", mode: "agent", projectPath, isolated: true })).session.id;
+    isolatedSessions.add(sessionId);
+    try {
+      await host.call("session.configure", { id: sessionId, mode: "agent", permissionMode: "auto" });
+      const sessionRoot = (await host.call("worktree.location", { sessionId }))?.path;
+      check("F9", "isolated session worktree root resolved from real Host", Boolean(sessionRoot), `sessionRoot=${sessionRoot}`);
+      // Observe the Nexus tip while the Nexus turn is still held at the
+      // gate (stage 2): after the leaf settles upward, the edited content
+      // sits in the Nexus worktree, but a successful settle retires the
+      // delegate row and deletes its branch, so it cannot be read back
+      // after the run. Poll concurrently; always release the gate.
+      let intermediateOk = false;
+      const intermediateP = (async () => {
+        try {
+          await until(() => Boolean(proxiedCalls.find((c) => c.method === "worktree.delegate.create" && !c.params?.ownerDelegationId && c.result?.worktree?.branch)), 30000);
+          const branch = proxiedCalls.find((c) => c.method === "worktree.delegate.create" && !c.params?.ownerDelegationId && c.result?.worktree?.branch)?.result?.worktree?.branch;
+          const listing = execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: projectPath, encoding: "utf8" });
+          let nexusPath = "";
+          for (const block of listing.split("\n\n")) {
+            const lines = block.split("\n");
+            if (lines.some((l) => l === `branch refs/heads/${branch}`)) nexusPath = lines.find((l) => l.startsWith("worktree "))?.slice("worktree ".length) ?? "";
+          }
+          if (!nexusPath) return;
+          await until(() => {
+            try {
+              const p = join(nexusPath, "wt-leaf.txt");
+              return existsSync(p) && readFileSync(p, "utf8").includes("edited-by-leaf") && !existsSync(join(sessionRoot, "wt-leaf.txt"));
+            } catch { return false; }
+          }, 30000);
+          intermediateOk = true;
+        } catch { intermediateOk = false; } finally { nexusGate.release(); }
+      })();
+      const prompts = await runTurn("F9", sessionId,
+        () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate an isolated worktree write and edit." }]),
+        { decision: "deny", doneWhen: () => Boolean(sessionRoot) && existsSync(join(sessionRoot, "wt-leaf.txt")) });
+      const creates = proxiedCalls.filter((c) => c.method === "worktree.delegate.create");
+      const settles = proxiedCalls.filter((c) => c.method === "worktree.delegate.settle");
+      const leafCreate = creates.find((c) => c.params?.ownerDelegationId);
+      const nexusCreate = creates.find((c) => leafCreate && c.params?.delegationId === leafCreate.params.ownerDelegationId);
+      const leafSettleIdx = settles.findIndex((c) => leafCreate && c.params?.delegationId === leafCreate.params.delegationId);
+      const nexusSettleIdx = settles.findIndex((c) => nexusCreate && c.params?.delegationId === nexusCreate.params.delegationId);
+      check("F9", "delegate worktree create/settle crossed the production AgentSidecar proxy: leaf owned by nexus, leaf settles first",
+        Boolean(leafCreate && nexusCreate && leafSettleIdx >= 0 && nexusSettleIdx > leafSettleIdx && settles[leafSettleIdx]?.params?.merge === true),
+        `creates=${JSON.stringify(creates.map((c) => c.params))} settles=${JSON.stringify(settles.map((c) => c.params))}`);
+      await intermediateP;
+      const sessionContent = sessionRoot && existsSync(join(sessionRoot, "wt-leaf.txt")) ? readFileSync(join(sessionRoot, "wt-leaf.txt"), "utf8") : "";
+      check("F9", "leaf Write+Edit merged into owning nexus worktree first (observed mid-run before upward settle), then into the isolated session root (not the main checkout)",
+        prompts === 0 && intermediateOk && sessionContent.includes("edited-by-leaf") && !existsSync(join(projectPath, "wt-leaf.txt")),
+        `prompts=${prompts} nexusIntermediateHasEdit=${intermediateOk} sessionHasEdit=${sessionContent.includes("edited-by-leaf")} mainCheckoutHasFile=${existsSync(join(projectPath, "wt-leaf.txt"))}`);
+    } finally {
+      isolatedSessions.delete(sessionId);
+    }
+    requests.length = 0; events.length = 0;
+  }
+
+  // ---------- F10: sidecar crash during an independent leaf continuation ----------
+  // Main/root is idle; the user directly continues the leaf (no root turn).
+  // The sidecar child is killed abnormally (SIGKILL, never a graceful stop)
+  // while the leaf is executing; the real HostProcess stays alive. A fresh
+  // production sidecar must then report no executing delegations, wake no
+  // ancestor, preserve the unsettled delegate worktree unmerged, and leave
+  // interrupted history — after which the leaf resumes safely.
+  if (only("F10")) {
+    await host.call("settings.set", { defaultPermissionMode: "auto" });
+    launchDefs = [nexusDef, { ...leafDef, tools: ["Write", "Read"], permission: "auto" }];
+    proxiedCalls.length = 0; requests.length = 0; events.length = 0;
+    const gateB = gate();
+    let nexusStage = 0; let parentStage = 0; let workerStage = 0;
+    script = async (record) => {
+      if (record.model === "worker") {
+        workerStage += 1;
+        if (workerStage === 1) return { calls: [{ id: "f10-write-a", name: "Write", args: { path: "wt-f10a.txt", content: "phase-a\n" } }] };
+        if (workerStage === 2) return { text: "leaf F10 phase A done" };
+        if (workerStage === 3) return { calls: [{ id: "f10-write-b", name: "Write", args: { path: "wt-f10b.txt", content: "phase-b\n" } }] };
+        if (workerStage === 4) return { hold: gateB.promise, text: "leaf F10 phase B done" };
+        return { text: "leaf F10 resumed done" };
+      }
+      if (record.model === "nexus") {
+        if (nexusStage === 0) { nexusStage = 1; return { calls: [{ id: "f10-task", name: "Task", args: { agent: "explorer", task: "write wt-f10a.txt" } }] }; }
+        if (nexusStage === 1 && toolResults(record, "Task")) { nexusStage = 2; return { calls: [{ id: "f10-wait", name: "TaskWait", args: {} }] }; }
+        return { text: "nexus F10" };
+      }
+      if (parentStage === 0) { parentStage = 1; return { calls: [{ id: "f10-ptask", name: "Task", args: { agent: "nexus", task: "coordinate the F10 write" } }] }; }
+      if (parentStage === 1 && toolResults(record, "Task")) { parentStage = 2; return { calls: [{ id: "f10-pwait", name: "TaskWait", args: {} }] }; }
+      return { text: "final F10" };
+    };
+    const pollFor = async (fn, ms = 30_000) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) { const v = await fn(); if (v) return v; await delay(120); }
+      return null;
+    };
+    const sessionId = (await host.call("session.create", { title: "F10 sidecar crash", mode: "agent", projectPath, isolated: true })).session.id;
+    isolatedSessions.add(sessionId);
+    try {
+      await host.call("session.configure", { id: sessionId, mode: "agent", permissionMode: "auto" });
+      const sessionRoot = (await host.call("worktree.location", { sessionId }))?.path;
+      await runTurn("F10", sessionId,
+        () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate the F10 phase A write." }]),
+        { decision: "deny", doneWhen: () => Boolean(sessionRoot) && existsSync(join(sessionRoot, "wt-f10a.txt")) });
+      await eventWork;
+      const leafEntry = delegationIdsFromEvents().find((e) => e.parentToolCallId);
+      check("F10", "phase A leaf delegation completes into the isolated session root", Boolean(leafEntry) && existsSync(join(sessionRoot, "wt-f10a.txt")),
+        `leaf=${leafEntry?.id} fileA=${existsSync(join(sessionRoot, "wt-f10a.txt"))}`);
+      // Phase B: direct user continuation of the leaf with NO root prompt.
+      const parentReqsAtB = requests.filter((r) => r.model === "parent").length;
+      const nexusReqsAtB = requests.filter((r) => r.model === "nexus").length;
+      const statusBeforeB = (await invoke(IPC.invoke.agentGetStatus, [sessionId]).catch(() => null))?.status;
+      let contOutcome = null;
+      const contP = invoke(IPC.invoke.agentContinueSubagent, [{ sessionId, delegationId: leafEntry.id, content: "continue-F10 please", messageId: "f10-resume-b" }])
+        .then((r) => { contOutcome = { accepted: r?.accepted === true }; })
+        .catch((error) => { contOutcome = { accepted: false, error: String(error?.message ?? error).slice(0, 300) }; });
+      let lastStatus = null;
+      const executingSeen = await pollFor(async () => {
+        const r = await invoke(IPC.invoke.agentGetStatus, [sessionId]).catch((e) => { lastStatus = `ERR:${String(e?.message ?? e).slice(0, 200)}`; return null; });
+        if (typeof lastStatus !== "string") lastStatus = r?.status ?? null;
+        return (r?.status?.executingDelegationIds?.length ?? 0) > 0 ? r.status : null;
+      });
+      const delegateWorktreeWithB = await pollFor(() => {
+        const listing = execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: projectPath, encoding: "utf8" });
+        for (const block of listing.split("\n\n")) {
+          const p = block.split("\n").find((l) => l.startsWith("worktree "))?.slice("worktree ".length);
+          if (p && existsSync(join(p, "wt-f10b.txt"))) return p;
+        }
+        return null;
+      });
+      check("F10", "direct continuation executes under an idle root (executing observed, no ancestor model request)",
+        Boolean(executingSeen && delegateWorktreeWithB) &&
+        statusBeforeB?.executingDelegationIds?.length === 0 &&
+        requests.filter((r) => r.model === "parent").length === parentReqsAtB &&
+        requests.filter((r) => r.model === "nexus").length === nexusReqsAtB &&
+        !existsSync(join(sessionRoot, "wt-f10b.txt")),
+        `before=${JSON.stringify(statusBeforeB?.executingDelegationIds)} executing=${JSON.stringify(executingSeen?.executingDelegationIds)} lastStatus=${JSON.stringify(lastStatus)} delegateWorktree=${delegateWorktreeWithB} sessionRootHasB=${existsSync(join(sessionRoot, "wt-f10b.txt"))}`);
+      // Durable appends for the completed Write land before the kill (the
+      // crash point under test is after that write, mid-model-request).
+      await eventWork;
+      await flushEventPersistence();
+      await persistenceOutbox.flush(() => host);
+      const parentReqsAtKill = requests.filter((r) => r.model === "parent").length;
+      const nexusReqsAtKill = requests.filter((r) => r.model === "nexus").length;
+      // Abnormal death: SIGKILL the production sidecar child — never dispose().
+      const child = sidecar.child;
+      child.kill("SIGKILL");
+      await pollFor(() => (child.exitCode !== null || child.signalCode !== null) ? child : null, 10_000);
+      await contP;
+      check("F10", "sidecar child died abnormally (SIGKILL) after accepting the continuation (execution is async; its RPC acceptance is not completion)",
+        child.signalCode === "SIGKILL" && contOutcome?.accepted === true,
+        `signal=${child.signalCode} exitCode=${child.exitCode} cont=${JSON.stringify(contOutcome)}`);
+      await stopSidecar();
+      // Fresh production sidecar against the SAME live HostProcess.
+      await startSidecar();
+      const statusAfter = (await invoke(IPC.invoke.agentGetStatus, [sessionId]).catch(() => null))?.status;
+      const persisted = await host.call("session.get", { id: sessionId });
+      const persistedText = JSON.stringify(persisted?.session?.messages ?? []);
+      const worktreePreserved = Boolean(delegateWorktreeWithB) && existsSync(join(delegateWorktreeWithB, "wt-f10b.txt")) &&
+        readFileSync(join(delegateWorktreeWithB, "wt-f10b.txt"), "utf8") === "phase-b\n";
+      check("F10", "after sidecar-only restart: executing empty, ancestors silent, unsettled worktree preserved unmerged, interrupted history (no fabricated success)",
+        statusAfter?.isRunning === false && (statusAfter?.executingDelegationIds ?? []).length === 0 &&
+        requests.filter((r) => r.model === "parent").length === parentReqsAtKill &&
+        requests.filter((r) => r.model === "nexus").length === nexusReqsAtKill &&
+        worktreePreserved && !existsSync(join(sessionRoot, "wt-f10b.txt")) &&
+        persistedText.includes("continue-F10 please") && !persistedText.includes("leaf F10 phase B done"),
+        `status=${JSON.stringify(statusAfter)} worktreePreserved=${worktreePreserved} sessionRootHasB=${existsSync(join(sessionRoot, "wt-f10b.txt"))} historyHasContinuation=${persistedText.includes("continue-F10 please")} historyHasFabricatedSuccess=${persistedText.includes("leaf F10 phase B done")}`);
+      const steerOutcome = await invoke(IPC.invoke.agentSteerSubagent, [{ sessionId, delegationId: leafEntry.id, content: "are you still there?", messageId: "f10-steer-dead" }])
+        .then((r) => ({ threw: false, text: JSON.stringify(r).slice(0, 300) }))
+        .catch((error) => ({ threw: true, text: String(error?.message ?? error).slice(0, 300) }));
+      const stopOutcome = await invoke(IPC.invoke.agentStopSubagents, [{ sessionId, delegationIds: [leafEntry.id] }])
+        .then((r) => ({ threw: false, text: JSON.stringify(r).slice(0, 300) }))
+        .catch((error) => ({ threw: true, text: String(error?.message ?? error).slice(0, 300) }));
+      const notRunning = (o) => o.threw || !o.text.includes('"running"');
+      check("F10", "dead leaf can no longer be steered or stopped as running",
+        notRunning(steerOutcome) && notRunning(stopOutcome),
+        `steer=${JSON.stringify(steerOutcome)} stop=${JSON.stringify(stopOutcome)}`);
+      // Safe again: a fresh direct continuation resumes and settles upward.
+      let resume2 = null;
+      await invoke(IPC.invoke.agentContinueSubagent, [{ sessionId, delegationId: leafEntry.id, content: "continue-F10 again please", messageId: "f10-resume-c" }])
+        .then((r) => { resume2 = { accepted: r?.accepted === true }; })
+        .catch((error) => { resume2 = { accepted: false, error: String(error?.message ?? error).slice(0, 300) }; });
+      const settledB = await pollFor(() => (existsSync(join(sessionRoot, "wt-f10b.txt")) ? readFileSync(join(sessionRoot, "wt-f10b.txt"), "utf8") : null), 30_000);
+      check("F10", "leaf resumes safely after the crash and settles into the session root without waking ancestors",
+        resume2?.accepted === true && settledB === "phase-b\n" &&
+        requests.filter((r) => r.model === "parent").length === parentReqsAtKill &&
+        requests.filter((r) => r.model === "nexus").length === nexusReqsAtKill,
+        `resume=${JSON.stringify(resume2)} settledB=${JSON.stringify(settledB)}`);
+    } finally {
+      gateB.release();
+      isolatedSessions.delete(sessionId);
+    }
+    requests.length = 0; events.length = 0;
+  }
+
   // ---------- F3: Day-2 post-restart resume, direct-parent context ----------
   if (only("F3")) {
     launchDefs = [nexusDef, { ...leafDef, permission: undefined }];
@@ -572,7 +912,10 @@ try {
     await persistenceOutbox.flush(() => host);
     // Restart: real Host process restart (SQLite persists) + fresh sidecar.
     await stopSidecar();
-    await host.restart(PROTOCOL_VERSION);
+    await host.dispose();
+    host = createHostProcess();
+    runtimeState.host = host;
+    await host.handshake();
     await startSidecar();
     const restoredRows = ((await host.call("session.get", { id: sessionId }))?.session?.messages ?? [])
       .map((m) => `${m.role}/${m.toolName ?? "-"}/${m.toolCallId ?? "-"}/parent=${m.parentToolCallId ?? "-"}/deleg=${m.toolResult?.details?.delegationId ?? m.details?.delegationId ?? "-"}/agent=${m.toolArgs?.agent ?? m.toolResult?.details?.agent ?? m.agentName ?? "-"}`);
@@ -605,10 +948,11 @@ try {
   await stopSidecar().catch(() => {});
   modelServer.closeAllConnections?.();
   await new Promise((r) => modelServer.close(r)).catch(() => {});
-  await host.stop().catch(() => {});
+  await host.dispose().catch(() => {});
   inflightCheckpointer.dispose();
   persistenceOutbox.dispose();
-  rmSync(root, { recursive: true, force: true });
+  if (process.env.PI_NESTED_DELEGATION_KEEP_ROOT) console.log(`keeping temp root: ${root}`);
+  else rmSync(root, { recursive: true, force: true });
 }
 
 const failed = results.filter((r) => !r.ok);

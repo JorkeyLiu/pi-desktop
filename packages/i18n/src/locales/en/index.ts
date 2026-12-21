@@ -832,6 +832,9 @@ export const en = {
     modelBadgeReasoning: "reasoning",
     modelBadgeVision: "vision",
     permissionMode: "Permission mode",
+    permissionModePendingBadge: "Next turn",
+    permissionModePendingHint:
+      "Applies next turn; the current run keeps its current permission level.",
     reasoningLevel: "Reasoning level",
     permissionInherit: "Default",
     permissionAsk: "Ask every time",

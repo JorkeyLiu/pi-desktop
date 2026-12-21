@@ -64,6 +64,29 @@ ceiling, worktree ownership) and no parallel spawn path.
   delegates so a post-parent-cleanup continuation branches from that lineage;
   a missing owner row fails closed rather than blindly falling back to the
   session root worktree.
+- **Sidecar proxy surface.** The production sidecar reverse-proxy allowlist
+  admits `worktree.delegate.create`/`settle` (above) and a read-only
+  `settings.get` used solely to resolve an `inherit` session's permission
+  ceiling at subagent admission. That method is a sidecar-specific
+  contract: the host-side proxy forwards the call internally but projects
+  the result to `{ defaultPermissionMode }` only, so the full settings
+  blob (e.g. network proxy URL) never enters the sidecar process. No
+  settings write and no secrets method is admitted. The sidecar remains a
+  trusted runtime reached only through the model's restricted tool
+  surface; Host-side worktree owner/path/session checks stay authoritative.
+- **Sidecar-crash settlement.** An unexpected sidecar exit settles more than
+  root turns: Electron main tracks the runtime-authoritative executing
+  delegation set per session from `status` events and, on an unexpected
+  exit, resets each tracked session to the authoritative empty status —
+  including sessions whose only live work was an independent user
+  continuation with no root turn to abort. No turn is forged for an idle
+  root, no ancestor is auto-woken, and unsettled delegate worktrees and
+  transcripts are left exactly as the Host recorded them (interrupted,
+  never merged or deleted by the crash path). Frames from a superseded
+  sidecar instance are dropped so a dead leaf cannot be resurrected as
+  executing by late events. The renderer derives the interrupted
+  history from that empty authority — a persisted `running` marker
+  resolves to `aborted` — so no new persisted state is required.
 - **Direct-parent reads.** `ReadParentConversation` for a nested delegate reads
   its direct parent's visible conversation (the nexus's visible entries), not
   the root transcript.

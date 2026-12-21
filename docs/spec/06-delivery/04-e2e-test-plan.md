@@ -1153,7 +1153,7 @@ The minimum selection is:
   phases are covered at the runtime level by
   `packages/agent-runtime/src/runtime.test.ts` and
   `packages/agent-runtime/src/subagent-steer.test.ts`.
-- Bounded nested delegation (ADR 0353): `pnpm test:e2e:nested-delegation` (Level 1: runtime + fixture host) and `pnpm test:e2e:nested-delegation:fullstack` (Level 2: real Host NDJSON/SQLite → sidecar/runtime; F1–F4)
+- Bounded nested delegation (ADR 0353): `pnpm test:e2e:nested-delegation` (Level 1: runtime + fixture host) and `pnpm test:e2e:nested-delegation:fullstack` (Level 2: production `HostProcess`/`AgentSidecar` transports over real Host NDJSON/SQLite → sidecar/runtime; F1–F10, including the global-default/`inherit` permission matrix F5–F8, the production-sidecar nested worktree F9, and the sidecar-crash-during-independent-continuation F10), plus the isolated real-Electron-main crash-settlement step (`./node_modules/.bin/electron apps/desktop/test/sidecar-crash-electron-main.mjs`, exact-command only — not collected by any root test command; authoritative empty status → renderer `running`→`aborted` derivation). Final bounded coverage and gates for this surface: `docs/spec/03-runtime/23-nested-delegation-e2e.md` § "Final validation coverage")
   (`scripts/e2e-nested-delegation.mjs`) — production-path scenarios over
   the real built runtime and a loopback scripted model (base Main→Sub;
   mixed Main→Nexus→Sub across branches with explicit-wait and implicit

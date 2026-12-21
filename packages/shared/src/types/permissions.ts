@@ -20,3 +20,17 @@ export function normalizeGlobalPermissionMode(
 ): GlobalPermissionMode {
   return isGlobalPermissionMode(value) ? value : fallback;
 }
+
+/** Effective permission mode for one session: an explicit concrete session
+ * mode (`ask`/`accept-edits`/`auto`) wins; `inherit`, an unset mode, or any
+ * value neither source names resolves through the global default
+ * (`defaultPermissionMode`), failing closed to `ask`. This is the single
+ * resolution rule every launch, continuation, and admission path shares. */
+export function resolveEffectivePermissionMode(
+  sessionPermissionMode: unknown,
+  globalDefaultPermissionMode: unknown,
+): GlobalPermissionMode {
+  return isGlobalPermissionMode(sessionPermissionMode)
+    ? sessionPermissionMode
+    : normalizeGlobalPermissionMode(globalDefaultPermissionMode);
+}

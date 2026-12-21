@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { AppSettings, ModelInfo } from "@pi-desktop/shared";
+import type { AppSettings, GlobalPermissionMode, ModelInfo } from "@pi-desktop/shared";
 import {
   DEFAULT_PRIMARY_AGENT_ID,
   migrateKeybindingOverrides,
@@ -127,6 +127,17 @@ const runtimeStoreAccess: StoreAccess = {
   },
 };
 const sessionRuntime: SessionRuntime = createSessionRuntime(runtimeStoreAccess);
+
+/**
+ * Concrete permission mode staged for a session while its run is active.
+ * Read during render: staging, flush, and flush-failure paths each publish a
+ * store update alongside the pending-map change, so the chip stays in sync.
+ */
+export function pendingPermissionModeFor(
+  sessionId: string | null | undefined,
+): GlobalPermissionMode | undefined {
+  return sessionId ? sessionRuntime.pendingPermissionMode(sessionId) : undefined;
+}
 const catalogRuntime: CatalogRuntime = createCatalogRuntime();
 const interactionRuntime: InteractionRuntime = createInteractionRuntime();
 const notifyInteractivePrompt = createInteractivePromptNotifier(

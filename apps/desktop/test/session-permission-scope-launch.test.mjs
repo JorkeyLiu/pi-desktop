@@ -65,18 +65,38 @@ function harness(t) {
 
 test("an ask session seeds sessionPermissionScope=ask even when the global default is auto", async (t) => {
   const { launch } = harness(t);
-  const params = (await launch({ permissionMode: "ask" }, { permissionMode: "auto" })).sidecarParams;
+  const params = (await launch({ permissionMode: "ask" }, { defaultPermissionMode: "auto" })).sidecarParams;
   assert.equal(params.sessionPermissionScope, "ask");
   // The preferred field only: the legacy per-turn `permissionMode` record
   // must not ride along and shadow the session ceiling at the sidecar.
   assert.equal(params.permissionMode, undefined);
 });
 
+test("an explicit session mode wins over the global default in both directions", async (t) => {
+  const { launch } = harness(t);
+  assert.equal(
+    (await launch({ permissionMode: "auto" }, { defaultPermissionMode: "ask" })).sidecarParams.sessionPermissionScope,
+    "auto",
+  );
+  assert.equal(
+    (await launch({ permissionMode: "accept-edits" }, { defaultPermissionMode: "auto" })).sidecarParams.sessionPermissionScope,
+    "accept-edits",
+  );
+});
+
 test("inherit resolves against the global default; no source names a mode -> fail-closed ask", async (t) => {
   const { launch } = harness(t);
   assert.equal(
-    (await launch({ permissionMode: "inherit" }, { permissionMode: "accept-edits" })).sidecarParams.sessionPermissionScope,
+    (await launch({ permissionMode: "inherit" }, { defaultPermissionMode: "accept-edits" })).sidecarParams.sessionPermissionScope,
     "accept-edits",
+  );
+  assert.equal(
+    (await launch({ permissionMode: "inherit" }, { defaultPermissionMode: "auto" })).sidecarParams.sessionPermissionScope,
+    "auto",
+  );
+  assert.equal(
+    (await launch({ permissionMode: "inherit" }, { defaultPermissionMode: "ask" })).sidecarParams.sessionPermissionScope,
+    "ask",
   );
   assert.equal(
     (await launch({ permissionMode: "inherit" }, {})).sidecarParams.sessionPermissionScope,
@@ -86,8 +106,15 @@ test("inherit resolves against the global default; no source names a mode -> fai
     (await launch({}, {})).sidecarParams.sessionPermissionScope,
     "ask",
   );
+  assert.equal(
+    (await launch({}, { defaultPermissionMode: "accept-edits" })).sidecarParams.sessionPermissionScope,
+    "accept-edits",
+  );
+  assert.equal(
+    (await launch({ permissionMode: "inherit" }, { defaultPermissionMode: "everything" })).sidecarParams.sessionPermissionScope,
+    "ask",
+  );
 });
-
 test("tightening re-reads the CURRENT persisted ceiling on the next launch (reuse refresh)", async (t) => {
   const { launch } = harness(t);
   const session = { permissionMode: "auto" };
@@ -102,7 +129,7 @@ test("tightening re-reads the CURRENT persisted ceiling on the next launch (reus
   // not trusted as a widen field either: resolution falls back to the
   // global default (and to fail-closed `ask` when that is absent too).
   assert.equal(
-    (await launch({ permissionMode: "everything" }, { permissionMode: "auto" })).sidecarParams.sessionPermissionScope,
+    (await launch({ permissionMode: "everything" }, { defaultPermissionMode: "auto" })).sidecarParams.sessionPermissionScope,
     "auto",
   );
 });

@@ -4141,7 +4141,13 @@ reasoning-level control.
   history (D670 / ADR 0343).
   The permission menu stays 120px wide; its Chinese Composer short label for
   Accept edits is `允许编辑` / `允許編輯` so the option remains single-line
-  beside its selection indicator.
+  beside its selection indicator. A permission pick made while a run is
+  active does not change the current run: the chip shows the picked mode
+  with a visible "Next turn" badge, and its accessible label states that
+  the change applies next turn while the current run keeps its current
+  permission level. The badge clears only after the staged pick is flushed
+  at idle; a failed flush leaves it staged and marked. A staged
+  model-only change never carries the permission badge.
 - The right toolbar owns the remaining-capacity context inspector (when the
   newest assistant turn has usage) immediately left of one combined model ×
   reasoning-level chip. Explicitly installed plugins may add user-invoked

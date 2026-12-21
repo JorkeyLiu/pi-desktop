@@ -4,12 +4,11 @@ import {
   ErrorCodes as SharedErrorCodes,
   isActiveInProject,
   isCommandShellCatalog,
-  isGlobalPermissionMode,
   JEV_API_KEY_SECRET_REF,
   imageGenerationBindings,
   isImageGenerationModel,
+  resolveEffectivePermissionMode,
   normalizeAgentId,
-  normalizeGlobalPermissionMode,
   normalizeSubagentWakeupSettings,
   normalizeSubagentSelfHandoffSettings,
   trustedExtensionAgentKeyFromProviderId,
@@ -756,9 +755,10 @@ export function createSessionLaunchRuntime({
     // reused runtime refreshes its seeded ceiling on every launch instead
     // of dropping it. A renderer-supplied per-turn override never widens
     // this: `permissionMode` on `agent.prompt` stays a separate record.
-    const sessionPermissionScope = isGlobalPermissionMode(session.permissionMode)
-      ? session.permissionMode
-      : normalizeGlobalPermissionMode(settings?.permissionMode);
+    const sessionPermissionScope = resolveEffectivePermissionMode(
+      session.permissionMode,
+      settings?.defaultPermissionMode,
+    );
     let jevApiKey: string | undefined;
     if (settings.jevEnabled === true) {
       try {

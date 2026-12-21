@@ -28,6 +28,11 @@ import type { RuntimeState } from "./context";
 import type { FinishTurn } from "./plans";
 import { formatSkillToolContent, type LoadedSkillDocument } from "../skill-document";
 import { currentSystemProxyRelayUrl } from "../network-proxy";
+import {
+  emptyAgentStatus,
+  takeExecutingDelegationSessions,
+  trackExecutingDelegations,
+} from "./sidecar-crash-settlement";
 
 export type SidecarRuntimeDependencies = {
   runtimeState: RuntimeState;
@@ -326,6 +331,8 @@ export function createSidecarRuntime({
       },
     });
   };
+  /** Latest runtime-authoritative executing delegations per session (sidecar-crash-settlement). */
+  const executingDelegations = new Map<string, Set<string>>();
   const activeToolCalls = new Map<
     string,
     {
@@ -392,6 +399,9 @@ export function createSidecarRuntime({
   const wireSidecar = (s: AgentSidecar) => {
 
   s.onNotification((method, params) => {
+    // A superseded instance's late frames must not resurrect execution
+    // state the replacement has already settled.
+    if (runtimeState.sidecar && runtimeState.sidecar !== s) return;
     if (method === "native.agent.event") {
       // Native AgentSession already persisted the event to its canonical Pi
       // JSONL. It owns neither the Desktop outbox nor Host queue/turn state.
@@ -401,6 +411,7 @@ export function createSidecarRuntime({
     if (method === "agent.event") {
       const envelope = params as AgentEventEnvelope;
       const event = envelope.event;
+      trackExecutingDelegations(executingDelegations, envelope);
       if (event.type === "tool_start") {
         activeToolCalls.set(toolKey(envelope.sessionId, event.toolCallId), {
           sessionId: envelope.sessionId,
@@ -503,6 +514,7 @@ export function createSidecarRuntime({
     logger.flushChild("agent");
     const interruptedToolCalls = [...activeToolCalls.values()];
     activeToolCalls.clear();
+    const executingSessions = takeExecutingDelegationSessions(executingDelegations);
     runtimeState.sidecar = null;
     steeringReplies.clear();
     if (intentional || isQuitting()) return;
@@ -546,6 +558,19 @@ export function createSidecarRuntime({
           data: String(error),
         });
       });
+    }
+    // Delegations executing without a root turn (an independent user
+    // continuation) died with the sidecar too, but settleCrashedSession
+    // cannot reach them: no turn row exists to abort. Reset each tracked
+    // session to the authoritative empty status so no ghost execution
+    // survives the restart; nothing durable is forged or deleted — the
+    // leaf transcript and any unsettled delegate worktree stay as-is.
+    for (const sessionId of executingSessions) {
+      emitAgentEvent({
+        sessionId,
+        ts: Date.now(),
+        event: { type: "status", status: emptyAgentStatus(sessionId) },
+      } satisfies AgentEventEnvelope);
     }
     logger.app("runtime", "error", "agent sidecar exited unexpectedly", {
       data: {
