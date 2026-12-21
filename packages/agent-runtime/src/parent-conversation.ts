@@ -7,8 +7,9 @@
  * total size are the integrator's budget; this tool never re-reads a
  * transcript from disk and takes no session id or path). Each call asks the
  * source for a fresh iterable and scans it lazily: rows are projected and
- * filtered (optional literal, case-insensitive `query`, never trimmed and
- * never echoed) before pagination. The page starts at the requested
+ * filtered (optional literal, case-insensitive `query` — a single keyword
+ * or a batch matched with OR, each message emitted once, never trimmed
+ * and never echoed) before pagination. The page starts at the requested
  * `offset` (or at the position decoded from `cursor`, which is mutually
  * exclusive with an explicit `offset`) and fills whole messages
  * newest-first, returned chronological within the page. Scanning stops at
@@ -51,7 +52,7 @@ import {
   encodeParentConversationCursor,
   decodeParentConversationCursor,
   newParentConversationRunId,
-  parentConversationQueryDigest,
+  normalizeParentConversationQuery,
 } from "./parent-conversation-cursor.js";
 import {
   fitSliceEnd,
@@ -68,6 +69,16 @@ export const READ_PARENT_CONVERSATION_DEFAULT_LIMIT = 20;
 
 /** Hard maximum page size; a larger requested `limit` is clamped to this. */
 export const READ_PARENT_CONVERSATION_MAX_LIMIT = 50;
+
+/** Maximum submitted `query` array entries (duplicates count). */
+export const READ_PARENT_CONVERSATION_MAX_QUERY_KEYWORDS = 16;
+
+/**
+ * Maximum total submitted `query` length in JS string characters across
+ * all entries (duplicates count; a single string has the same maximum).
+ * This tightens the formerly unbounded string query.
+ */
+export const READ_PARENT_CONVERSATION_MAX_QUERY_CHARS = 4096;
 
 /** V2 result budget in UTF-8 bytes (shared contract, re-exported). */
 export const READ_PARENT_CONVERSATION_MAX_RESULT_BYTES =
@@ -88,8 +99,12 @@ export type ParentConversationRow = Pick<
 
 /** Arguments accepted by `ReadParentConversation`. No id/path controls. */
 export type ReadParentConversationParams = {
-  /** Optional literal, case-insensitive substring filter over content. */
-  query?: string;
+  /**
+   * Optional literal, case-insensitive substring filter over content:
+   * one keyword, or a batch of up to 16 keywords matched with OR (each
+   * matching message is returned once). Never trimmed; spaces are literal.
+   */
+  query?: string | string[];
   /** Messages to skip from the newest filtered message. Default 0. */
   offset?: number;
   /**
@@ -123,10 +138,22 @@ const HISTORICAL_CONTEXT_NOTE =
 const PARAMETERS = Type.Object(
   {
     query: Type.Optional(
-      Type.String({
-        description:
-          "Optional literal, case-insensitive substring filter over message content, applied before pagination. Not trimmed; not echoed in the result. When continuing with cursor, resupply the same query.",
-      }),
+      Type.Union(
+        [
+          Type.String({ maxLength: READ_PARENT_CONVERSATION_MAX_QUERY_CHARS }),
+          Type.Array(
+            Type.String({ maxLength: READ_PARENT_CONVERSATION_MAX_QUERY_CHARS }),
+            {
+              minItems: 1,
+              maxItems: READ_PARENT_CONVERSATION_MAX_QUERY_KEYWORDS,
+            },
+          ),
+        ],
+        {
+          description:
+            `Optional literal, case-insensitive substring filter over message content, applied before pagination: a single keyword string, or an array of up to ${READ_PARENT_CONVERSATION_MAX_QUERY_KEYWORDS} keyword strings matched with OR (a message matching several keywords is returned once). The total submitted length across all entries is at most ${READ_PARENT_CONVERSATION_MAX_QUERY_CHARS} characters. Not trimmed (spaces are literal); not echoed in the result. An empty string matches every message. When continuing with cursor, resupply the same query (keyword order, case, and duplicates do not change its identity).`,
+        },
+      ),
     ),
     offset: Type.Optional(
       Type.Integer({
@@ -160,7 +187,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 type ParsedParams =
   | {
       ok: true;
-      query: string | undefined;
+      query: string | string[] | undefined;
       offset: number;
       offsetPresent: boolean;
       cursor: string | undefined;
@@ -186,12 +213,59 @@ function parseParams(raw: unknown): ParsedParams {
     };
   }
 
-  let query: string | undefined;
+  let query: string | string[] | undefined;
   if (params.query !== undefined) {
-    if (typeof params.query !== "string") {
-      return { ok: false, message: "ReadParentConversation query must be a string." };
+    // Submitted limits count duplicates as submitted; normalization
+    // (case-fold/dedup/sort) happens later, only for matching/cursor
+    // identity. The schema enforces the per-entry bounds on the
+    // production validation path; this execute-side parse re-enforces
+    // every bound (including the cross-entry total the schema cannot
+    // express) for direct executions.
+    if (typeof params.query === "string") {
+      if (params.query.length > READ_PARENT_CONVERSATION_MAX_QUERY_CHARS) {
+        return {
+          ok: false,
+          message: `ReadParentConversation query is too long (maximum ${READ_PARENT_CONVERSATION_MAX_QUERY_CHARS} characters).`,
+        };
+      }
+      query = params.query;
+    } else if (Array.isArray(params.query)) {
+      if (params.query.length === 0) {
+        return {
+          ok: false,
+          message:
+            "ReadParentConversation query array must contain at least one keyword; omit query to match every message, or pass a nonempty array.",
+        };
+      }
+      if (params.query.length > READ_PARENT_CONVERSATION_MAX_QUERY_KEYWORDS) {
+        return {
+          ok: false,
+          message: `ReadParentConversation query array has too many entries (maximum ${READ_PARENT_CONVERSATION_MAX_QUERY_KEYWORDS} keywords).`,
+        };
+      }
+      if (params.query.some((entry) => typeof entry !== "string")) {
+        return {
+          ok: false,
+          message: "ReadParentConversation query array entries must all be strings.",
+        };
+      }
+      const totalLength = (params.query as string[]).reduce(
+        (sum, entry) => sum + entry.length,
+        0,
+      );
+      if (totalLength > READ_PARENT_CONVERSATION_MAX_QUERY_CHARS) {
+        return {
+          ok: false,
+          message: `ReadParentConversation query is too long in total (maximum ${READ_PARENT_CONVERSATION_MAX_QUERY_CHARS} characters across all entries).`,
+        };
+      }
+      query = params.query as string[];
+    } else {
+      return {
+        ok: false,
+        message: "ReadParentConversation query must be a string or an array of strings.",
+      };
     }
-    query = params.query;
   }
 
   const offsetPresent = params.offset !== undefined;
@@ -438,11 +512,16 @@ export function createReadParentConversationTool(
       "(formatVersion 2): messages (chronological within the page), offset, limit " +
       "(default 20, clamped to 50), returned, hasMore, nextOffset, nextCursor, " +
       "truncated (always false), contentTruncated (always false). Optional query is a " +
-      "literal, case-insensitive substring filter applied before pagination; offset " +
+      "literal, case-insensitive substring filter applied before pagination: one " +
+      `keyword string, or an array of up to ${READ_PARENT_CONVERSATION_MAX_QUERY_KEYWORDS} keywords matched with OR ` +
+      `(total submitted length at most ${READ_PARENT_CONVERSATION_MAX_QUERY_CHARS} characters; a message matching ` +
+      "several keywords is returned once; an empty string matches every message; " +
+      "spaces are literal, never trimmed); offset " +
       "skips that many filtered messages from the newest — feed nextOffset back as " +
       "offset, with the same query, for older pages at message boundaries. Prefer " +
       "feeding nextCursor back as cursor (mutually exclusive with offset; resupply " +
-      "the same query, limit may change) to continue: a message too large for one " +
+      "the same query — keyword order, case, and duplicates do not change its identity; " +
+      "limit may change) to continue: a message too large for one " +
       `page is returned as sequential fragments (fragment start/end/total in UTF-16 ` +
       `indices) and is never cut off. The serialized result is capped at ` +
       `${PARENT_CONVERSATION_RESULT_MAX_BYTES} UTF-8 bytes including metadata and ` +
@@ -462,7 +541,10 @@ export function createReadParentConversationTool(
         );
       }
 
-      const queryDigest = parentConversationQueryDigest(parsed.query);
+      // One shared normalization drives both cursor identity and
+      // filtering below, so the two can never disagree.
+      const normalizedQuery = normalizeParentConversationQuery(parsed.query);
+      const queryDigest = normalizedQuery.digest;
       let startMessageOffset = parsed.offset;
       let startContentOffset = 0;
       if (parsed.cursor !== undefined) {
@@ -473,9 +555,6 @@ export function createReadParentConversationTool(
         startMessageOffset = decoded.value.messageOffset;
         startContentOffset = decoded.value.contentOffset;
       }
-
-      const needle =
-        parsed.query === undefined ? undefined : parsed.query.toLowerCase();
 
       // --- Lazy scan over filtered matches (newest first). ---
       // Fragment continuation: capture only the target message, then one
@@ -499,7 +578,14 @@ export function createReadParentConversationTool(
           }
           const message = visibleParentMessage(row);
           if (!message) continue;
-          if (needle !== undefined && !message.content.toLowerCase().includes(needle)) {
+          // OR over the canonical keywords; a message is visited (and
+          // emitted) at most once however many keywords it matches.
+          if (
+            !normalizedQuery.matchesAll &&
+            !normalizedQuery.keywords.some((keyword) =>
+              message.content.toLowerCase().includes(keyword),
+            )
+          ) {
             continue;
           }
           matchedIndex += 1;

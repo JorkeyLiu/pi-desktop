@@ -378,7 +378,7 @@ export function autoResumeReadParentModelFixture({ userMarker, delegateAMarker }
 //    until hasMore is false.
 // The fixture reassembles fragments and only reports the marker when the
 // joined text contains it contiguously with no truncation marker.
-export function oversizedContinuationModelFixture({ marker }) {
+export function oversizedContinuationModelFixture({ marker, initialQuery, continuationQuery }) {
   assert.ok(marker, "fixture needs the parent user marker");
   const state = {
     errors: [], requests: [], parentToolNames: [], childToolNamesEver: [],
@@ -486,10 +486,9 @@ export function oversizedContinuationModelFixture({ marker }) {
         res.end("data: [DONE]\n\n");
         return;
       }
-      const query = marker.toLowerCase();
       const args = !last
-        ? { query }
-        : { query, cursor: last.nextCursor };
+        ? { query: initialQuery ?? marker.toLowerCase() }
+        : { query: continuationQuery ?? initialQuery ?? marker.toLowerCase(), cursor: last.nextCursor };
       emitToolCall(`rpc-oversized-${calls.length + 1}`, "ReadParentConversation", args);
       res.end("data: [DONE]\n\n");
     } catch (error) {
@@ -499,4 +498,20 @@ export function oversizedContinuationModelFixture({ marker }) {
     }
   };
   return { handler, state };
+}
+
+// Multi-keyword continuation variant: the parent's oversized user message
+// carries two keywords (both in the one long message). The child first
+// calls with a batch query in one order/case, then continues fragments
+// with the same canonical set submitted reordered, recased, and with a
+// duplicate entry — which must keep the cursor valid. The doubly-matching
+// long message is reassembled from fragments exactly once.
+export function multiKeywordContinuationModelFixture({ marker, queries, followupQueries }) {
+  assert.ok(marker, "fixture needs the parent user marker");
+  assert.ok(Array.isArray(queries) && queries.length > 0, "fixture needs a keyword batch");
+  return oversizedContinuationModelFixture({
+    marker,
+    initialQuery: queries,
+    continuationQuery: followupQueries ?? queries,
+  });
 }

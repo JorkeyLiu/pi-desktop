@@ -3148,7 +3148,8 @@ When a path moves, update its line here and nowhere else.
   `data-icon="parentRead"`) shared by main and child sessions alike, instead
   of the generic wrench; a merely similar plugin tool keeps the generic
   glyph. Its hint is the
-  `query` keyword it filtered by (no hint without one); its chip states how
+  `query` keyword(s) it filtered by (a keyword batch heads as its
+  comma-joined keywords; no hint without one); its chip states how
   many messages the returned page carried, read from the validated payload
   itself — never a match total, and never from the counter-only `details`
   alone. The producer's combined `truncated` flag earns no generic chip on

@@ -24,6 +24,7 @@ import { PROTOCOL_VERSION } from "../packages/shared/dist/protocol.js";
 import { createServer } from "node:http";
 import {
   autoResumeReadParentModelFixture,
+  multiKeywordContinuationModelFixture,
   oversizedContinuationModelFixture,
   readParentConversationModelFixture,
 } from "./e2e/read-parent-conversation-model.mjs";
@@ -769,6 +770,99 @@ try {
         && !hostCalls3.some((c) => c.method === "tools.execute" && c.params?.toolName === "ReadParentConversation"),
       `taskWait=${s3.taskWaitCalls}`);
     check("oversized: mock provider recorded no fixture errors", s3.errors.length === 0, s3.errors.join(" | "));
+  }
+
+  // Multi-keyword continuation: the parent's oversized user message carries
+  // two keywords. The restricted child requests a batch first, then
+  // continues fragments with the same canonical set reordered/recased/
+  // duplicated. The doubly-matching long message must reassemble exactly
+  // once, byte for byte. Deterministic loopback model only; real runtime.
+  {
+    const { DesktopAgentRuntime } = await import(
+      join(root, "packages", "agent-runtime", "dist", "runtime.js")
+    );
+    const multiMarker = "READPARENT-MULTI-TAIL-MARKER-55";
+    const multiTerm = "MULTITERM";
+    const multiBody = `Project notes review ${multiTerm}: ${"n".repeat(300_000)} ${multiMarker} ask explorer for a one-line summary.`;
+    const firstBatch = [multiMarker.toLowerCase(), multiTerm.toLowerCase()];
+    const followupBatch = [multiTerm, multiMarker.toLowerCase(), multiTerm.toLowerCase()];
+    const model4 = multiKeywordContinuationModelFixture({
+      marker: multiMarker,
+      queries: firstBatch,
+      followupQueries: followupBatch,
+    });
+    const server4 = createServer(model4.handler);
+    await new Promise((r) => server4.listen(0, "127.0.0.1", r));
+    const baseUrl4 = `http://127.0.0.1:${server4.address().port}/v1`;
+    const prov4 = (modelId) => ({
+      id: "fixture", name: "Fixture", modelId, baseUrl: baseUrl4,
+      apiKey: "", authKind: "none", apiStyle: "openai-chat", supportsReasoning: false,
+      supportedThinkingLevels: ["off"],
+    });
+    const hostCalls4 = [];
+    let runtime4;
+    try {
+      runtime4 = new DesktopAgentRuntime({
+        sessionId: "readparent-multi-e2e-session",
+        mode: "agent",
+        provider: prov4("parent"),
+        thinkingLevel: "off",
+        projectPath: projectA,
+        commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
+        subagents: [{
+          name: "explorer",
+          description: "Summarize the project notes",
+          prompt: "Summarize the project notes you can access in one line.",
+          tools: ["Read"],
+          source: "user",
+          model: { providerId: "fixture", modelId: "worker" },
+        }],
+        subagentProviders: { "fixture/worker": prov4("worker") },
+        host: {
+          onNotification: () => () => {},
+          call: async (method, params = {}) => {
+            hostCalls4.push({ method, params });
+            if (method === "project.instructions.resolve") return { entries: [] };
+            if (method === "tools.execute") return { ok: true, content: "fixture" };
+            return {};
+          },
+        },
+        onEvent: () => {},
+      });
+      await Promise.race([
+        runtime4.prompt(multiBody),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("multi-keyword ReadParentConversation E2E prompt timed out")), 60_000)),
+      ]);
+    } finally {
+      await runtime4?.dispose();
+      server4.closeAllConnections?.();
+      await new Promise((r) => server4.close(r));
+    }
+    const s4 = model4.state;
+    const pages4 = s4.fragmentPages;
+    const calls4 = s4.readParentCalls;
+    const reassembled4 = pages4.flatMap((pg) => pg.messages ?? []).map((m) => m.content).join("");
+    const batchWalkOk = calls4.length >= 2
+      && JSON.stringify(calls4[0].args.query) === JSON.stringify(firstBatch)
+      && !("cursor" in calls4[0].args) && !("offset" in calls4[0].args)
+      && calls4.slice(1).every((c, i) => JSON.stringify(c.args.query) === JSON.stringify(followupBatch)
+        && c.args.cursor === pages4[i].nextCursor && typeof c.args.cursor === "string"
+        && !("offset" in c.args));
+    check("multi-keyword: child requested a batch, then continued with the reordered/recased/deduplicated set",
+      batchWalkOk && s4.childSawMarkerBeforeTool === false,
+      `calls=${calls4.length} args=${JSON.stringify(calls4.map((c) => c.args.query))}`);
+    check("multi-keyword: doubly-matching long message reassembles byte-for-byte, exactly once",
+      pages4.length >= 2 && reassembled4 === multiBody
+        && reassembled4.split(multiMarker).length - 1 === 1
+        && reassembled4.includes(multiTerm)
+        && !reassembled4.includes("[truncated]"),
+      `pages=${pages4.length} joinedLen=${reassembled4.length} markers=${reassembled4.split(multiMarker).length - 1}`);
+    check("multi-keyword: child report carries the tail marker and parent converged through TaskWait",
+      (s4.childFinalText ?? "").includes(multiMarker)
+        && s4.taskWaitCalls === 1 && (s4.taskWaitResultText ?? "").includes(multiMarker)
+        && !hostCalls4.some((c) => c.method === "tools.execute" && c.params?.toolName === "ReadParentConversation"),
+      `taskWait=${s4.taskWaitCalls}`);
+    check("multi-keyword: mock provider recorded no fixture errors", s4.errors.length === 0, s4.errors.join(" | "));
   }
 } catch (error) {
   check("the run completed", false, String(error));

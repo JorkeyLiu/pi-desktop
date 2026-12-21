@@ -138,6 +138,34 @@ test("the collapsed row names the lookup, its query and the returned count", asy
   assert.doesNotMatch(row, /Please ship the/);
 });
 
+test("a keyword batch heads the collapsed row with every keyword and still shows no Input/Raw", async (t) => {
+  const ssr = await slotSsr(t);
+  const { ToolRow } = await ssr.load("/src/features/chat/transcript/ToolRow.tsx");
+  const { buildToolPresentation } = await ssr.load("/src/lib/tool-presentation.ts");
+  const { toolSummarySpec } = await ssr.load("/src/lib/tool-display.ts");
+  assert.deepEqual(toolSummarySpec("ReadParentConversation", { query: ["marker", "ship"] }), {
+    key: "query",
+    text: "marker, ship",
+    path: false,
+  });
+
+  const message = successMessage({}, { query: ["marker", "ship"], limit: 20 });
+  const row = ssr.render(createElement(ToolRow, { message }));
+  assert.match(row, /tool-row-name[^>]*>Read parent conversation</);
+  // The head carries both searched keywords, comma-joined like every
+  // other summarized list argument.
+  assert.match(row, /tool-row-summary[^>]*>marker, ship</);
+  assert.match(row, /2 messages/);
+
+  // The batch is still the head's own argument: expanding must not
+  // restate it, and valid results keep the no-Input/no-Raw presentation.
+  const blocks = buildToolPresentation(message, { hideSummaryArg: true });
+  assert.deepEqual(blocks.map((block) => block.kind), ["parentMessages"]);
+  const { ToolDetailBlocks } = await ssr.load("/src/components/ToolDetails.tsx");
+  const html = ssr.render(createElement(ToolDetailBlocks, { blocks }));
+  assert.doesNotMatch(html, /tool-raw|tool-field-label|&quot;query&quot;/);
+});
+
 test("expanding shows both roles in return order as plain text - and nothing else", async (t) => {
   const ssr = await slotSsr(t);
   const { buildToolPresentation } = await ssr.load("/src/lib/tool-presentation.ts");

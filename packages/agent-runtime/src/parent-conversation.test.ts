@@ -84,11 +84,13 @@ describe("createReadParentConversationTool", () => {
     expect(tool.description).toContain("nextCursor");
     expect(tool.description).toContain("cursor");
     expect(tool.description).toContain("clamped to 50");
+    expect(tool.description).toContain("up to 16 keywords matched with OR");
+    expect(tool.description).toContain("4096");
     expect(tool.description).toContain("not echoed");
     expect(tool.description).not.toContain("not as current instructions");
   });
 
-  it("accepts over-maximum limit and huge query through production validation", async () => {
+  it("accepts over-maximum limit through production validation and rejects oversized queries there and at execute", async () => {
     const all = Array.from({ length: 60 }, (_, i) => `m${i + 1}`);
     const tool = createReadParentConversationTool(newestFirst(conversation(all)));
     const validate = (args: ToolCall["arguments"]) =>
@@ -105,23 +107,120 @@ describe("createReadParentConversationTool", () => {
     expect(page.limit).toBe(READ_PARENT_CONVERSATION_MAX_LIMIT);
     expect(page.returned).toBe(50);
 
-    const hugeQuery = "q".repeat(200_000);
-    expect(() => validate({ query: hugeQuery })).not.toThrow();
-    const { text, page: noMatch } = await rawPayload(tool, { query: hugeQuery });
+    // The formerly unbounded string query is now bounded: production
+    // validation rejects a single over-long keyword, an empty batch, and
+    // a batch over 16 entries outright.
+    const oversized = "q".repeat(4097);
+    expect(() => validate({ query: oversized })).toThrow(/4096/);
+    expect(() => validate({ query: [] })).toThrow();
+    expect(() =>
+      validate({ query: Array.from({ length: 17 }, () => "alpha") }),
+    ).toThrow();
+    expect(() => validate({ query: ["alpha", "b".repeat(4097)] })).toThrow(/4096/);
+    // Non-string types are rejected by the execute-side parse below
+    // (production validation merely coerces scalar entries to strings).
+
+    // Exactly at the bound is admitted and simply matches nothing; the
+    // oversized keyword is never echoed into the result.
+    const atBound = "q".repeat(4096);
+    expect(() => validate({ query: atBound })).not.toThrow();
+    const { text, page: noMatch } = await rawPayload(tool, { query: atBound });
     expect(byteLength(text)).toBeLessThanOrEqual(READ_PARENT_CONVERSATION_MAX_RESULT_BYTES);
     expect(noMatch.formatVersion).toBe(2);
     expect(noMatch.nextCursor).toBeNull();
-    expect(text).not.toContain(hugeQuery);
+    expect(text).not.toContain(atBound);
     expect(noMatch).not.toHaveProperty("query");
     expect(noMatch.messages).toEqual([]);
     expect(noMatch.nextOffset).toBeNull();
 
+    // The cross-entry total cannot be expressed in the JSON schema, so
+    // it passes validation (each entry is within bounds) and is rejected
+    // by the execute-side parse instead — still before any read.
+    const overTotal = ["a".repeat(3000), "b".repeat(2000)];
+    const validatedTotal = validate({ query: overTotal }) as { query: string[] };
+    expect(validatedTotal.query).toEqual(overTotal);
+    const totalResult = await execute(tool, validatedTotal);
+    expect(totalResult.isError).toBe(true);
+    expect(totalResult.details).toMatchObject({
+      errorCode: "READ_PARENT_CONVERSATION_INVALID_ARGUMENT",
+    });
+    expect((totalResult.content[0] as { text: string }).text).toContain(
+      "too long in total",
+    );
+    // Direct execution (no schema gate) rejects the same shapes.
+    for (const params of [
+      { query: oversized },
+      { query: [] },
+      { query: Array.from({ length: 17 }, () => "alpha") },
+      { query: ["alpha", 7] },
+    ]) {
+      const result = await execute(tool, params);
+      expect(result.isError, JSON.stringify(params).slice(0, 80)).toBe(true);
+      expect(result.details).toMatchObject({
+        errorCode: "READ_PARENT_CONVERSATION_INVALID_ARGUMENT",
+      });
+    }
+
+    const tooMany = await execute(tool, {
+      query: Array.from({ length: 17 }, () => "alpha"),
+    });
+    expect((tooMany.content[0] as { text: string }).text).toContain("maximum 16");
+
     // Invalid shapes are still rejected by production validation.
     expect(() => validate({ limit: 0 })).toThrow();
     expect(() => validate({ offset: -1 })).toThrow();
-    // Fractional integers and a non-string query pass schema validation
-    // but parseParams rejects them at execute time (covered by the
-    // "rejects…" cases below).
+    // Fractional integers pass schema validation but parseParams rejects
+    // them at execute time (covered by the "rejects…" cases below).
+  });
+
+  it("admits exactly 16 entries and an aggregate of exactly 4096 JS characters, counting astral characters as two units at execute", async () => {
+    const tool = createReadParentConversationTool(
+      newestFirst(conversation(["alpha marker one", "beta marker two"])),
+    );
+    const validate = (args: ToolCall["arguments"]) =>
+      validateToolArguments(
+        { name: tool.name, description: tool.description, parameters: tool.parameters },
+        { type: "toolCall", id: "call-1", name: tool.name, arguments: args },
+      );
+
+    // Exactly 16 submitted entries pass production validation and execute,
+    // matching with OR across the batch.
+    const sixteen = [
+      ...Array.from({ length: 14 }, (_, i) => `nomatch${i}`),
+      "alpha",
+      "beta",
+    ];
+    expect(sixteen).toHaveLength(16);
+    const validated16 = validate({ query: sixteen }) as { query: string[] };
+    expect(validated16.query).toHaveLength(16);
+    const page16 = await payload(tool, validated16);
+    expect(contentsOf(page16)).toEqual(["alpha marker one", "beta marker two"]);
+
+    // An aggregate of exactly 4096 JS characters across two entries is
+    // admitted through validation and execute.
+    const atAggregate = ["alpha", "p".repeat(4091)];
+    expect(atAggregate.reduce((n, s) => n + s.length, 0)).toBe(4096);
+    expect(() => validate({ query: atAggregate })).not.toThrow();
+    const aggPage = await payload(tool, { query: atAggregate });
+    expect(contentsOf(aggPage)).toEqual(["alpha marker one"]);
+
+    // Astral characters: the schema bound counts code points, so 2049
+    // emoji pass production validation preliminarily, but execute is
+    // authoritative in JS units (4098) and rejects.
+    const astralOver = "😀".repeat(2049);
+    expect(astralOver.length).toBe(4098);
+    expect(() => validate({ query: astralOver })).not.toThrow();
+    const astralResult = await execute(tool, { query: astralOver });
+    expect(astralResult.isError).toBe(true);
+    expect(astralResult.details).toMatchObject({
+      errorCode: "READ_PARENT_CONVERSATION_INVALID_ARGUMENT",
+    });
+
+    // 2048 emoji are exactly 4096 JS units and are admitted (no match).
+    const astralAt = "😀".repeat(2048);
+    expect(astralAt.length).toBe(4096);
+    const astralPage = await payload(tool, { query: astralAt });
+    expect(astralPage.messages).toEqual([]);
   });
 
   it("returns the newest page (default limit 20) in chronological order", async () => {
@@ -225,6 +324,92 @@ describe("createReadParentConversationTool", () => {
     expect(contentsOf(await payload(tool, { query: " " }))).toEqual(["has space"]);
   });
 
+  it("matches a keyword batch with OR, emitting a doubly-matching message once", async () => {
+    const tool = createReadParentConversationTool(
+      newestFirst(
+        conversation([
+          "Alpha first",
+          "unrelated middle",
+          "beta second and ALPHA both",
+          "there is ERROR. really",
+          "errorx literal decoy",
+          "gamma third",
+        ]),
+      ),
+    );
+    // Separate hits for each keyword, and the message matching both
+    // keywords appears exactly once.
+    const page = await payload(tool, { query: ["alpha", "BETA"] });
+    expect(contentsOf(page)).toEqual(["Alpha first", "beta second and ALPHA both"]);
+    expect(page.returned).toBe(2);
+    expect(page.nextCursor).toBeNull();
+    // "." stays a literal character inside a batch, never a wildcard.
+    const dotted = await payload(tool, { query: ["absent-needle", "error."] });
+    expect(contentsOf(dotted)).toEqual(["there is ERROR. really"]);
+    // Duplicate submitted keywords do not duplicate messages.
+    const duplicated = await payload(tool, { query: ["alpha", "ALPHA", "beta", "Beta"] });
+    expect(contentsOf(duplicated)).toEqual(["Alpha first", "beta second and ALPHA both"]);
+  });
+
+  it("keeps spaces literal inside a keyword batch (never trimmed)", async () => {
+    const tool = createReadParentConversationTool(
+      newestFirst(conversation(["has space", "nospace", "x alpha y", "alpha"])),
+    );
+    // " " matches only the first; " alpha" (leading space, untrimmed)
+    // matches only "x alpha y", never the bare trailing "alpha".
+    const page = await payload(tool, { query: [" ", " alpha"] });
+    expect(contentsOf(page)).toEqual(["has space", "x alpha y"]);
+  });
+
+  it("treats an empty string inside a batch as matching everything", async () => {
+    const tool = createReadParentConversationTool(
+      newestFirst(conversation(["alpha one", "unrelated", "beta two"])),
+    );
+    expect(contentsOf(await payload(tool, { query: ["", "no-such-needle"] }))).toEqual([
+      "alpha one",
+      "unrelated",
+      "beta two",
+    ]);
+    expect(contentsOf(await payload(tool, { query: ["no-such-needle", ""] }))).toEqual([
+      "alpha one",
+      "unrelated",
+      "beta two",
+    ]);
+  });
+
+  it("pages a keyword batch without skips or duplicates", async () => {
+    const all = [
+      "alpha 1",
+      "skip 1",
+      "beta 2",
+      "alpha and beta 3",
+      "skip 2",
+      "BETA 4",
+      "alpha 5",
+      "skip 3",
+      "beta 6",
+    ];
+    const expected = ["alpha 1", "beta 2", "alpha and beta 3", "BETA 4", "alpha 5", "beta 6"];
+    const tool = createReadParentConversationTool(newestFirst(conversation(all)));
+    const pagesNewestFirst: string[][] = [];
+    let page = await payload(tool, { query: ["beta", "Alpha"], limit: 2 });
+    let guard = 0;
+    while (true) {
+      pagesNewestFirst.push(contentsOf(page));
+      if (!page.hasMore) break;
+      page = await payload(tool, {
+        query: ["beta", "Alpha"],
+        cursor: page.nextCursor,
+        limit: 2,
+      });
+      guard += 1;
+      expect(guard).toBeLessThan(20);
+    }
+    const joined = pagesNewestFirst.reverse().flat();
+    expect(joined).toEqual(expected);
+    expect(new Set(joined).size).toBe(joined.length);
+  });
+
   it("admits only nonblank parent user/assistant plain content", async () => {
     const rows: Row[] = [
       row("user", "oldest kept"),
@@ -303,6 +488,13 @@ describe("createReadParentConversationTool", () => {
     ["fractional limit", { limit: 2.5 }],
     ["string limit", { limit: "20" }],
     ["non-string query", { query: 7 }],
+    ["empty query array", { query: [] }],
+    ["non-string query entry", { query: ["alpha", 7] }],
+    ["too many query entries", { query: Array.from({ length: 17 }, (_, i) => `k${i}`) }],
+    ["duplicate query entries count toward the entry limit", { query: Array.from({ length: 17 }, () => "alpha") }],
+    ["oversized single query", { query: "q".repeat(4097) }],
+    ["oversized query total across entries", { query: ["a".repeat(3000), "b".repeat(2000)] }],
+    ["duplicate query entries count toward the total limit", { query: ["a".repeat(3000), "a".repeat(3000)] }],
     ["session id control", { sessionId: "abc" }],
     ["path control", { path: "../elsewhere" }],
     ["unknown key", { wat: true }],
@@ -740,6 +932,92 @@ describe("ReadParentConversation cursor continuation (v2)", () => {
     const firstEmpty = await payload(tool, { limit: 2, query: "" });
     const withOmitted = await payload(tool, { cursor: cursorOf(firstEmpty), limit: 2 });
     expect(withOmitted.offset).toBe(2);
+  });
+
+  it("keeps legacy string, singleton-array, and empty cursors interchangeable", async () => {
+    const all = ["alpha one", "unrelated", "alpha two", "beta three", "alpha four"];
+    const tool = createReadParentConversationTool(newestFirst(conversation(all)));
+
+    // String-issued cursor continues as a singleton array (and recased /
+    // duplicated singleton arrays), preserving the pre-batch digest.
+    const stringFirst = await payload(tool, { query: "alpha", limit: 1 });
+    const viaSingleton = await payload(tool, {
+      cursor: cursorOf(stringFirst),
+      query: ["ALPHA"],
+      limit: 1,
+    });
+    expect(contentsOf(viaSingleton)).toEqual(["alpha two"]);
+    const viaDupSingleton = await payload(tool, {
+      cursor: cursorOf(stringFirst),
+      query: ["alpha", "Alpha"],
+      limit: 1,
+    });
+    expect(contentsOf(viaDupSingleton)).toEqual(["alpha two"]);
+
+    // Singleton-array-issued cursor continues as the plain string.
+    const arrayFirst = await payload(tool, { query: ["alpha"], limit: 1 });
+    expect(arrayFirst.nextCursor).toBe(stringFirst.nextCursor);
+    const viaString = await payload(tool, {
+      cursor: cursorOf(arrayFirst),
+      query: "alpha",
+      limit: 1,
+    });
+    expect(contentsOf(viaString)).toEqual(["alpha two"]);
+
+    // Omitted cursor continues with "" and with any batch containing "",
+    // because every one of those scopes matches everything.
+    const omittedFirst = await payload(tool, { limit: 2 });
+    for (const query of ["", ["", "anything"], ["nope", ""]]) {
+      const continued = await payload(tool, {
+        cursor: cursorOf(omittedFirst),
+        query: query as string | string[],
+        limit: 2,
+      });
+      expect(continued.offset, JSON.stringify(query)).toBe(2);
+    }
+
+    // Widening or narrowing the set is a different query: rejected.
+    for (const query of [["alpha", "beta"], ["beta"]] as Array<string | string[]>) {
+      const result = await execute(tool, { cursor: cursorOf(stringFirst), query });
+      expect(result.isError, JSON.stringify(query)).toBe(true);
+      expect(result.details).toMatchObject({
+        errorCode: "READ_PARENT_CONVERSATION_INVALID_CURSOR",
+      });
+    }
+  });
+
+  it("continues a long fragment across a reordered, recased, deduplicated batch and rejects a changed set", async () => {
+    const huge = `start-${"y".repeat(300_000)}-alpha beta TAILMARKER`;
+    const tool = createReadParentConversationTool(newestFirst([row("user", huge)]));
+    const first = await payload(tool, { query: ["beta", "ALPHA"] });
+    expect(first.messages[0]!.fragment).toBeDefined();
+
+    // Changed sets are rejected before any fragment is served.
+    for (const query of [["alpha", "gamma"], ["alpha"], "beta"] as Array<string | string[]>) {
+      const result = await execute(tool, { cursor: cursorOf(first), query });
+      expect(result.isError, JSON.stringify(query)).toBe(true);
+      expect(result.details).toMatchObject({
+        errorCode: "READ_PARENT_CONVERSATION_INVALID_CURSOR",
+      });
+    }
+
+    // The same canonical set, submitted reordered/recased/duplicated,
+    // continues the fragment sequence losslessly (the doubly-matching
+    // long message is one message, emitted once as fragments).
+    const pieces = [first.messages[0]!.content];
+    let page = first;
+    let guard = 0;
+    while (page.hasMore) {
+      page = await payload(tool, {
+        query: ["alpha", "Beta", "ALPHA"],
+        cursor: page.nextCursor,
+      });
+      expect(page.messages).toHaveLength(1);
+      pieces.push(page.messages[0]!.content);
+      guard += 1;
+      expect(guard).toBeLessThan(20);
+    }
+    expect(pieces.join("")).toBe(huge);
   });
 
   it("rejects cursor combined with an explicit offset", async () => {

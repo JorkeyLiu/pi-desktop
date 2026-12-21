@@ -2136,8 +2136,19 @@ is pushed to the child.
   invisible to this run. A `Task(resume)` continuation recaptures a fresh
   bound; a `TaskSteer` continues the same run and never recaptures.
 - **Parameters, lazy paging, bounded result (formatVersion 2, ADR 0351).**
-  `query` is an optional literal, case-insensitive substring filter,
-  never trimmed and never echoed. `offset` defaults to `0`, the latest
+  `query` is an optional literal, case-insensitive substring filter over
+  message content: either one keyword string, or an array of up to 16
+  keyword strings matched with OR — a message matching several keywords is
+  emitted exactly once. Keywords are never trimmed (spaces are literal)
+  and never echoed. Submitted size is bounded: at most 16 array entries
+  and at most 4,096 JS string characters in total across all entries (a
+  single string has the same 4,096 maximum; duplicates count as submitted).
+  This intentionally tightens the formerly unbounded string query: the
+  schema carries the shape, entry count, and a preliminary per-entry
+  bound under real validation, while the execute path is authoritative
+  for the submitted total length and rejects an empty array and
+  non-string entries. An empty string matches every message, including
+  inside an array. `offset` defaults to `0`, the latest
   matching messages. `limit` defaults to `20`; values above `50` are
   clamped to `50` under real validation (the schema sets no maximum, so
   production argument validation admits an over-maximum request and the
@@ -2157,7 +2168,14 @@ is pushed to the child.
   because no content is discarded — continuation replaces loss.
   `nextCursor` is an opaque, stateless, versioned token binding the tool
   instance's run scope, the normalized query (by digest, never echoed),
-  and the page position (message offset + content offset). It is mutually
+  and the page position (message offset + content offset). Normalization
+  is shared by matching and cursor identity: keywords are case-folded,
+  deduplicated, and sorted, so keyword order, case, and duplicates do not
+  change cursor scope, and a single string and a one-element array are
+  interchangeable. Digests issued for an omitted/empty query and for a
+  single keyword are preserved unchanged, so pre-batch cursors keep
+  resolving; a batch containing an empty string digests exactly like the
+  omitted query, because both match everything. It is mutually
   exclusive with an explicit `offset`; `limit` may change between pages,
   and repeating a cursor reproduces its page. `nextOffset` keeps its
   message-boundary meaning and is `null` while a fragment continues (it

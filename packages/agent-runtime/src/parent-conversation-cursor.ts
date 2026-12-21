@@ -23,22 +23,73 @@ export function newParentConversationRunId(): string {
 }
 
 /**
+ * The submitted `query` shape: one literal keyword, a batch of literal
+ * keywords matched with OR, or omitted (match everything).
+ */
+export type ParentConversationQuery = string | string[] | undefined;
+
+export type NormalizedParentConversationQuery = {
+  /**
+   * Canonical keyword set: case-folded, deduplicated, and sorted by
+   * UTF-16 code unit. Omitted, `""`, and any batch containing `""`
+   * canonicalize to `[""]` and match every message.
+   */
+  keywords: string[];
+  /** Whether every message matches (the set contains `""`). */
+  matchesAll: boolean;
+  /** Cursor-binding digest of the canonical set (see below). */
+  digest: string;
+};
+
+function digestOf(serialized: string): string {
+  return createHash("sha256").update(serialized, "utf8").digest("hex").slice(0, 16);
+}
+
+/**
+ * The single normalization shared by filtering and cursor identity:
+ * case-fold (never trim — spaces are literal), deduplicate, and sort, so
+ * keyword order, case, and duplicates never change matching or cursor
+ * scope. Callers must already have validated the submitted shape (see
+ * `parseParams` in `parent-conversation.ts`): an empty array is invalid
+ * there and never reaches this function from the tool.
+ *
+ * Digest compatibility: the pre-batch digests are preserved exactly —
+ * omitted/`""` hash the JSON text `""`, and a single distinct keyword
+ * hashes its JSON string — so cursors issued before batch support keep
+ * resolving. A set containing `""` also hashes as `""` because it matches
+ * everything, exactly like the omitted query. Two or more distinct
+ * non-empty keywords hash the JSON text of the canonical array, which
+ * cannot collide with the string forms above.
+ */
+export function normalizeParentConversationQuery(
+  query: ParentConversationQuery,
+): NormalizedParentConversationQuery {
+  const entries = query === undefined ? [""] : Array.isArray(query) ? query : [query];
+  const keywords = [...new Set(entries.map((entry) => entry.toLowerCase()))].sort(
+    (a, b) => (a < b ? -1 : a > b ? 1 : 0),
+  );
+  const matchesAll = keywords.includes("");
+  const digest = matchesAll
+    ? digestOf(JSON.stringify(""))
+    : keywords.length === 1
+      ? digestOf(JSON.stringify(keywords[0]!))
+      : digestOf(JSON.stringify(keywords));
+  return { keywords: matchesAll ? [""] : keywords, matchesAll, digest };
+}
+
+/**
  * Digest identifying the normalized query for cursor binding. The query
  * is normalized exactly as the filter normalizes it — lowercased, never
  * trimmed — so a case-only change still continues (`alpha` issued,
  * `ALPHA` resumed), while added/removed surrounding whitespace does not.
  * `undefined` and `""` are the same full-match query and digest
- * identically. The normalized string is hashed as its JSON text, a
+ * identically. The normalized form is hashed as its JSON text, a
  * lossless UTF-8 representation: lone UTF-16 surrogates survive as
  * `\uXXXX` escapes instead of collapsing to U+FFFD, so distinct JS
  * query strings never share a digest binding.
  */
-export function parentConversationQueryDigest(query: string | undefined): string {
-  const normalized = (query ?? "").toLowerCase();
-  return createHash("sha256")
-    .update(JSON.stringify(normalized), "utf8")
-    .digest("hex")
-    .slice(0, 16);
+export function parentConversationQueryDigest(query: ParentConversationQuery): string {
+  return normalizeParentConversationQuery(query).digest;
 }
 
 export function encodeParentConversationCursor(args: {
