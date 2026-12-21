@@ -515,6 +515,16 @@ function ownedChainRows(
       // A `Task` call of the chain is a root record, never a child row: it
       // identifies the chain and carries the run's outcome and delegation id.
       if (message.toolCallId && chain.has(message.toolCallId)) context.push(message);
+      // A coordinator delegate's own `Task` call is a child row of this
+      // chain's turn (its parent is a chain call): the nested delegation's
+      // card belongs in this tab, opening its own transcript.
+      else if (
+        message.parentToolCallId &&
+        chain.has(message.parentToolCallId) &&
+        !isProjectedChildMessage(message)
+      ) {
+        messages.push(message);
+      }
       continue;
     }
     const parent = message.parentToolCallId;

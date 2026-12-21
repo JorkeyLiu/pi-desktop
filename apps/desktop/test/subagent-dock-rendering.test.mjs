@@ -692,3 +692,32 @@ test("the row action's own rules outrank the shared button that loads after them
     );
   }
 });
+
+test("a nested leaf renders indented under its settled Nexus ancestor, counted once", async () => {
+  const { server, useAppStore, render } = await setup();
+  try {
+    seed(useAppStore, {
+      messages: [
+        { id: "u1", role: "user", content: "go", createdAt: AT },
+        { id: "a1", role: "assistant", content: "Coordinating.", createdAt: AT },
+        { ...task("t1", "d-nexus", "Coordinate the audit", "nexus"), toolResult: { details: { delegationId: "d-nexus", agent: "nexus", status: "completed", startedAt: Date.parse(AT) - 60_000, completedAt: Date.parse(AT) - 30_000 } } },
+        { id: "a2", role: "assistant", content: "Leaf delegated.", createdAt: AT },
+        { ...task("t2", "d-leaf", "Scan the cache module", "explorer"), toolResult: { details: { delegationId: "d-leaf", agent: "explorer", status: "running", parentDelegationId: "d-nexus", startedAt: Date.parse(AT) - 5_000 } } },
+      ],
+    });
+    const html = render();
+    assertNoNestedButtons(html);
+    // Summary counts active work only: one running leaf, titled by the leaf.
+    assert.match(plain(html), /1 subagent running · Scan the cache module/);
+    // Ancestor retained, settled, indented hierarchy via data attributes.
+    assert.match(html, /data-depth="0" data-kind="ancestor"/);
+    assert.match(html, /data-depth="1" data-kind="active"/);
+    assert.match(html, /Completed/);
+    assert.match(html, /1 running below/);
+    // Branch toggle present for the ancestor; stop only on the active leaf row.
+    assert.match(html, /subagent-dock-branch-toggle/);
+    assert.equal((html.match(/class="stop-btn"/g) ?? []).length, 1);
+  } finally {
+    await server.close();
+  }
+});

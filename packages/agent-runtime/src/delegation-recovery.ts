@@ -39,7 +39,7 @@ import {
 } from "@pi-desktop/shared";
 import { isRecord, timestampMs } from "./agent-messages.js";
 import type { SubagentHandoffPersistenceError } from "./subagent-handoff.js";
-import type { DelegationView, WaitResultSnapshot } from "./subagent-progress.js";
+import type { DelegationView, UserIntervention, WaitResultSnapshot } from "./subagent-progress.js";
 
 /**
  * Historical entries one session keeps. It matches the live registry's
@@ -103,6 +103,9 @@ export type SettledDelegationInput = {
   executionTurnId?: string;
   resumedFrom?: string;
   modelChangedFrom?: string;
+  parentDelegationId?: string;
+  parentChainId?: string;
+  userInterventions?: readonly UserIntervention[];
   handoffCheckpoint?: DelegationHandoffCheckpoint;
   handoffCheckpointError?: SubagentHandoffPersistenceError;
   report?: string;
@@ -249,10 +252,12 @@ function persistedUsage(value: unknown): MessageUsage | undefined {
 
 /**
  * Every parent-owned delegation the transcript can prove, newest first capped at
- * `limit`. A `source: "user"` `Task` row is a user-channel continuation, not a
- * parent task: the parent neither lists, waits on, nor resumes it implicitly,
- * so it stays out of the recovered catalog exactly as it stays out of the live
- * listing.
+ * `limit`. A user-channel continuation (`source: "user"` with a `resume` link)
+ * is a real run of its chain, so it recovers like any other chain row: a run
+ * the app closed mid-flight reads `interrupted`, never stuck `running`, and the
+ * recovered entry wakes nobody (ADR 0353). A `source: "user"` row with no
+ * `resume` link proves no chain — a legacy marker — and stays out of the
+ * catalog exactly as it stays out of the live listing.
  */
 export function buildRecoveredDelegations(
   transcript: readonly UiMessage[],
@@ -262,7 +267,7 @@ export function buildRecoveredDelegations(
   for (const row of transcript) {
     if (row.role !== "tool" || row.toolName !== "Task" || !row.toolCallId) continue;
     const args = isRecord(row.toolArgs) ? row.toolArgs : undefined;
-    if (args?.source === "user" || row.steering === true) continue;
+    if ((args?.source === "user" && typeof args?.resume !== "string") || row.steering === true) continue;
     const details = detailsOf(row);
     const delegationId = stringValue(details, "delegationId");
     if (!delegationId) continue;
@@ -357,6 +362,8 @@ export function buildRecoveredDelegations(
     const executionTurnId = stringValue(details, "executionTurnId");
     const resumedFrom = stringValue(details, "resumedFrom");
     const modelChangedFrom = stringValue(details, "modelChangedFrom");
+    const parentDelegationId = stringValue(details, "parentDelegationId");
+    const parentChainId = stringValue(details, "parentChainId");
     const checkpoint = isDelegationHandoffCheckpoint(details?.handoffCheckpoint)
       ? details?.handoffCheckpoint
       : undefined;
@@ -381,6 +388,8 @@ export function buildRecoveredDelegations(
       ...(executionTurnId ? { executionTurnId } : {}),
       ...(resumedFrom ? { resumedFrom } : {}),
       ...(modelChangedFrom ? { modelChangedFrom } : {}),
+      ...(parentDelegationId ? { parentDelegationId } : {}),
+      ...(parentChainId ? { parentChainId } : {}),
       ...(usage ? { usage } : {}),
       ...(checkpoint ? { handoffCheckpoint: checkpoint } : {}),
       ...(checkpointError ? { handoffCheckpointError: checkpointError } : {}),
@@ -451,6 +460,11 @@ export class RecoveredDelegationCatalog {
       ...(record.executionTurnId ? { executionTurnId: record.executionTurnId } : {}),
       ...(record.resumedFrom ? { resumedFrom: record.resumedFrom } : {}),
       ...(record.modelChangedFrom ? { modelChangedFrom: record.modelChangedFrom } : {}),
+      ...(record.parentDelegationId ? { parentDelegationId: record.parentDelegationId } : {}),
+      ...(record.parentChainId ? { parentChainId: record.parentChainId } : {}),
+      ...(record.userInterventions && record.userInterventions.length > 0
+        ? { userInterventions: [...record.userInterventions] }
+        : {}),
       ...(record.handoffCheckpoint ? { handoffCheckpoint: record.handoffCheckpoint } : {}),
       ...(record.handoffCheckpointError
         ? { handoffCheckpointError: record.handoffCheckpointError }

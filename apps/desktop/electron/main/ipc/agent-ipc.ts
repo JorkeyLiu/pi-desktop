@@ -1,5 +1,5 @@
 import { expandMcpInvocation } from "../composer-mcp";
-import { DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isRpcTimeoutError, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
+import { DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isRpcTimeoutError, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { expandSlashInvocation, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import {
@@ -973,7 +973,7 @@ export function registerAgentIpc({
 
   // Emergency per-child stop from the running child's card/tab footer/dock: exactly one
   // delegation id, local sessions only. There is deliberately no stop-all
-  // form and no message/resume twin on this channel.
+  // form on this channel; user-direct message input has its own channels.
   handle(IPC.invoke.agentStopSubagents, async (req: AgentStopSubagentsRequest) => {
     if (!req || typeof req.sessionId !== "string" || !req.sessionId.trim() ||
       !Array.isArray(req.delegationIds) || req.delegationIds.length !== 1 ||
@@ -1010,6 +1010,70 @@ export function registerAgentIpc({
     return sidecar.call<AgentStopSubagentsResponse>("agent.stopSubagents", {
       sessionId: req.sessionId,
       delegationIds: [req.delegationIds[0].trim()],
+    });
+  });
+
+  // User-direct subagent input (ADR 0353): steer a running delegation or
+  // continue a settled one, at any depth. Same local-session gate as the
+  // per-child stop above; the sidecar runtime owns liveness/idempotency.
+  const validateSubagentInputRequest = (
+    req: AgentSteerSubagentRequest | AgentContinueSubagentRequest,
+    label: string,
+  ) => {
+    if (
+      !req || typeof req.sessionId !== "string" || !req.sessionId.trim() ||
+      typeof req.delegationId !== "string" || !req.delegationId.trim() || req.delegationId.length > 128 ||
+      typeof req.content !== "string" || !req.content.trim() || req.content.length > 100_000 ||
+      typeof req.messageId !== "string" || !req.messageId.trim() || req.messageId.length > 128 ||
+      (req.expectedTurnId !== undefined &&
+        (typeof req.expectedTurnId !== "string" || req.expectedTurnId.length > 128))
+    ) {
+      throw Object.assign(new Error(`Invalid subagent ${label} request`), {
+        errorCode: ErrorCodes.INVALID_ARGUMENT,
+      });
+    }
+    rejectNativeAgentOperation(req.sessionId);
+    if (req.sessionId.startsWith("remote:")) {
+      throw Object.assign(new Error(`Subagent ${label} requires a local session`), {
+        errorCode: ErrorCodes.CAPABILITY_UNAVAILABLE,
+      });
+    }
+  };
+  const requireLocalPersistedSession = async (sessionId: string) => {
+    if (!host) throw new Error("host unavailable");
+    const detail = await host.call<{ session?: { id: string } | null }>("session.get", {
+      id: sessionId,
+    });
+    if (!detail?.session) {
+      throw Object.assign(new Error("Subagent input requires a local session"), {
+        errorCode: ErrorCodes.CAPABILITY_UNAVAILABLE,
+      });
+    }
+  };
+
+  handle(IPC.invoke.agentSteerSubagent, async (req: AgentSteerSubagentRequest) => {
+    validateSubagentInputRequest(req, "steer");
+    await requireLocalPersistedSession(req.sessionId);
+    if (!sidecar) throw new Error("sidecar unavailable");
+    return sidecar.call<AgentSteerSubagentResponse>("agent.steerSubagent", {
+      sessionId: req.sessionId,
+      delegationId: req.delegationId.trim(),
+      content: req.content,
+      messageId: req.messageId,
+      ...(req.expectedTurnId ? { expectedTurnId: req.expectedTurnId } : {}),
+    });
+  });
+
+  handle(IPC.invoke.agentContinueSubagent, async (req: AgentContinueSubagentRequest) => {
+    validateSubagentInputRequest(req, "continue");
+    await requireLocalPersistedSession(req.sessionId);
+    if (!sidecar) throw new Error("sidecar unavailable");
+    return sidecar.call<AgentContinueSubagentResponse>("agent.continueSubagent", {
+      sessionId: req.sessionId,
+      delegationId: req.delegationId.trim(),
+      content: req.content,
+      messageId: req.messageId,
+      ...(req.expectedTurnId ? { expectedTurnId: req.expectedTurnId } : {}),
     });
   });
 

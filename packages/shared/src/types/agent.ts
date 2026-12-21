@@ -452,11 +452,11 @@ export type AgentEventEnvelope = {
 /**
  * Emergency stop of exactly one running subagent, requested directly by the
  * user from that child's task card, transcript-tab footer, or dock row.
- * This is the sole user-direct child
- * control: there is no stop-all form (an omitted or multi-id list is
- * rejected along the whole route), no message send, and no resume. The
- * runtime kernel still stops only records that are still running, so a
- * settled or unknown id is a no-op rather than an error.
+ * There is no stop-all form (an omitted or multi-id list is rejected along
+ * the whole route). The runtime kernel still stops only records that are
+ * still running, so a settled or unknown id is a no-op rather than an
+ * error. User-direct message input is separate: `agentSteerSubagent` for a
+ * running delegation and `agentContinueSubagent` for a settled one.
  */
 export type AgentStopSubagentsRequest = {
   sessionId: string;
@@ -469,3 +469,46 @@ export type AgentStopSubagentsResponse = {
   pending: string[];
 };
 
+
+/**
+ * User-direct text input to a running subagent at any depth of the
+ * delegation chain (ADR 0353). `messageId` is the caller's idempotency key:
+ * a repeated delivery with the same id is accepted without re-applying the
+ * steering. `expectedTurnId`, when present, must match the target's owning
+ * turn or the request fails closed as stale.
+ */
+export type AgentSteerSubagentRequest = {
+  sessionId: string;
+  delegationId: string;
+  content: string;
+  messageId: string;
+  expectedTurnId?: string;
+};
+
+export type AgentSteerSubagentResponse = {
+  accepted: true;
+  delegationId: string;
+  turnId?: string;
+};
+
+/**
+ * User-direct text input that resumes a settled subagent chain (ADR 0353).
+ * Spawns a fresh delegation on the settled chain through the normal
+ * spawn/resume lifecycle; it never awakens an ended parent. Same
+ * idempotency (`messageId`) and stale-turn (`expectedTurnId`) contract as
+ * {@link AgentSteerSubagentRequest}.
+ */
+export type AgentContinueSubagentRequest = {
+  sessionId: string;
+  delegationId: string;
+  content: string;
+  messageId: string;
+  expectedTurnId?: string;
+};
+
+export type AgentContinueSubagentResponse = {
+  accepted: true;
+  /** The newly spawned delegation id (the resumed chain's next run). */
+  delegationId: string;
+  turnId?: string;
+};

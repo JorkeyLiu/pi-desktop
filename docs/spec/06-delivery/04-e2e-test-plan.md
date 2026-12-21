@@ -1141,6 +1141,14 @@ The minimum selection is:
   phases are covered at the runtime level by
   `packages/agent-runtime/src/runtime.test.ts` and
   `packages/agent-runtime/src/subagent-steer.test.ts`.
+- Bounded nested delegation (ADR 0353): deterministic provider-mocked
+  scenarios (root→nexus→leaf user path, scoped wait/list routing, depth
+  denial, cascade stop, direct-parent history, user steer/continue
+  idempotency, owner-visible interventions, reload ownership, nested
+  worktree merge-to-owner) — see `docs/spec/03-runtime/23-nested-delegation-e2e.md`
+  for the scenario table and recorded evidence, including the
+  `pnpm test:e2e:subagents` (70/70) and
+  `pnpm test:e2e:send-now-subagents` (PASS) isolated runs.
 - Subagent execution settings (parent wake-up and self-handoff cards, k-token
   fields, trigger labels and units): `node --test
   apps/desktop/test/subagent-wake-kind-user-path.test.mjs

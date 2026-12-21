@@ -656,6 +656,34 @@ async function handle(method: string, params: any): Promise<unknown> {
       const result = await runtime.stopSubagents([ids[0].trim()]);
       return { pending: result.details.stopPending?.flatMap((record) => typeof record.delegationId === "string" ? [record.delegationId] : []) ?? [] };
     }
+    case "agent.steerSubagent": {
+      // User-direct steering of a running delegation at any depth
+      // (ADR 0353). A native-Pi session has no runtime entry and fails here.
+      // The runtime owns session/turn/liveness validation and idempotency.
+      const sessionId = String(params.sessionId ?? "");
+      const runtime = sessionId ? runtimes.get(sessionId) : undefined;
+      if (!runtime) throw new Error("No active runtime for this session");
+      return runtime.steerSubagent({
+        sessionId,
+        delegationId: String(params.delegationId ?? ""),
+        content: String(params.content ?? ""),
+        messageId: String(params.messageId ?? ""),
+        ...(typeof params.expectedTurnId === "string" ? { expectedTurnId: params.expectedTurnId } : {}),
+      });
+    }
+    case "agent.continueSubagent": {
+      // User-direct continuation of a settled delegation chain (ADR 0353).
+      const sessionId = String(params.sessionId ?? "");
+      const runtime = sessionId ? runtimes.get(sessionId) : undefined;
+      if (!runtime) throw new Error("No active runtime for this session");
+      return runtime.continueSubagent({
+        sessionId,
+        delegationId: String(params.delegationId ?? ""),
+        content: String(params.content ?? ""),
+        messageId: String(params.messageId ?? ""),
+        ...(typeof params.expectedTurnId === "string" ? { expectedTurnId: params.expectedTurnId } : {}),
+      });
+    }
     case "agent.stop": {
       const sessionId = String(params.sessionId);
       const turnId = typeof params.turnId === "string" ? params.turnId : undefined;
@@ -703,6 +731,8 @@ async function handle(method: string, params: any): Promise<unknown> {
           sessionId,
           isRunning: false,
           pendingToolConfirmations: 0,
+          // No live runtime owns any run: the authoritative empty set.
+          executingDelegationIds: [],
         },
       };
     }

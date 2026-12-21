@@ -194,10 +194,11 @@ window.subagentRejectedDockProbe = async (resume) => {
   const later = tab()?.textContent ?? "";
   check(later.includes(LATER_ROW), "later child row missing from the tab");
 
-  // The rejected resume adds no input field anywhere: the tab ends in its
-  // compact model footer, whose right end carries the running child's
-  // compact emergency stop, and each dock row carries its own.
-  check(!footerField()?.querySelector("textarea"), "tab still offers a textarea");
+  // The rejected resume adds no *model* input: the tab's only text field is
+  // the user's direct steer input for the running child, in its compact
+  // footer above the model binding, whose right end carries the running
+  // child's compact emergency stop, and each dock row carries its own.
+  check(footerField()?.querySelector('[data-testid="subagent-direct-input"] textarea'), "running tab lost its direct steer input");
   check(
     footerField()?.querySelector(".subagent-transcript-footer-binding .subagent-transcript-model-static"),
     "tab footer does not keep the model binding",
@@ -212,7 +213,7 @@ window.subagentRejectedDockProbe = async (resume) => {
 };
 `;
 
-test("a rejected Task(resume) keeps both live children in the dock with a read-only tab", {
+test("a rejected Task(resume) keeps both live children in the dock; the running tab steers directly", {
   skip: process.platform === "linux" && !process.env.DISPLAY ? "Electron requires a display" : false,
 }, async () => {
   const temp = await mkdtemp(join(process.env.PI_SCRATCH_DIR ?? tmpdir(), "subagent-rejected-dock-"));
@@ -271,7 +272,7 @@ app.whenReady().then(async () => {
     }
     assert.equal(code, 0, output.slice(-6000));
     // Both resume spellings (delegation id and bare call id) keep the dock at
-    // two entries and the tab read-only. Title membership is asserted inside
+    // two entries and the running tab's direct steer input. Title membership is asserted inside
     // the probe; here the passing probe carries the regression.
     assert.match(output, /REJECTED_DOCK_PROBE \{"passed":true,"resume":"d1"/);
     assert.match(output, /REJECTED_DOCK_PROBE \{"passed":true,"resume":"tc-orig-1"/);

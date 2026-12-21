@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECONDS,
   MAX_SUBAGENT_PROVIDERS,
+  BUILTIN_NEXUS_NAME,
   BUILTIN_SUBAGENT_NAME,
   fallbackBuiltinDefinitions,
   subagentCanMutate,
@@ -25,17 +26,17 @@ import {
 } from "./model-capabilities.js";
 
 describe("builtin subagent documents", () => {
-  it("ship exactly one general-purpose builtin that inherits session tools/model/thinking", async () => {
+  it("ship the general-purpose and delegating nexus builtins", async () => {
     const { definitions, diagnostics } = await loadSubagentDefinitions(null);
 
     expect(diagnostics).toEqual([]);
-    expect(definitions.map((d) => d.name)).toEqual([BUILTIN_SUBAGENT_NAME]);
+    expect(definitions.map((d) => d.name)).toEqual(expect.arrayContaining([BUILTIN_SUBAGENT_NAME, BUILTIN_NEXUS_NAME]));
     expect(definitions).toHaveLength(BUILTIN_SUBAGENT_DOCUMENTS.length);
     // The turn cap is gone (ADR 0253): no builtin document declares one.
     for (const document of BUILTIN_SUBAGENT_DOCUMENTS) {
       expect(document).not.toMatch(/max[_-]?turns/i);
     }
-    const general = definitions[0];
+    const general = definitions.find((d) => d.name === BUILTIN_SUBAGENT_NAME)!;
     expect(general.source).toBe("builtin");
     expect(general.description.length).toBeGreaterThan(20);
     expect(general.prompt.length).toBeGreaterThan(50);
@@ -55,11 +56,14 @@ describe("builtin subagent documents", () => {
     // The Settings fallback parses the same shared document, so it cannot
     // drift from the catalog the runtime loads.
     const fallback = fallbackBuiltinDefinitions();
-    expect(fallback).toHaveLength(1);
-    expect(fallback[0].name).toBe(general.name);
-    expect(fallback[0].description).toBe(general.description);
-    expect(fallback[0].prompt).toBe(general.prompt);
-    expect(fallback[0].inheritTools).toBe(general.inheritTools);
+    expect(fallback).toHaveLength(BUILTIN_SUBAGENT_DOCUMENTS.length);
+    const fallbackGeneral = fallback.find((d) => d.name === general.name)!;
+    expect(fallbackGeneral.description).toBe(general.description);
+    expect(fallbackGeneral.prompt).toBe(general.prompt);
+    expect(fallbackGeneral.inheritTools).toBe(general.inheritTools);
+    const nexus = definitions.find((d) => d.name === BUILTIN_NEXUS_NAME)!;
+    expect(nexus.canDelegate).toBe(true);
+    expect(general.canDelegate ?? false).toBe(false);
   });
 });
 

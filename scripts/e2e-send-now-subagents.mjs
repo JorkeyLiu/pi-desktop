@@ -190,7 +190,17 @@ try {
           subagents: ["explorer", "reviewer"].map((name) => ({ name, description: "Local fixture delegate", tools: ["Read"],
             prompt: "Answer the fixture task.", source: "builtin", model: { providerId: "fixture", modelId: "delegate-fixture" } })) } };
     },
-    emitAgentEvent: (envelope) => bridge?.ingest(envelope), setNotificationViewingSessionId() {},
+    emitAgentEvent: (envelope) => bridge?.ingest(envelope),
+    // Fixture announce+emit: persist hook first, then emit (production stamps
+    // allocator coordinates in runtime/sidecar.ts; this suite asserts queue
+    // behavior, not coordinates).
+    announceAndEmit: async (envelope, options) => {
+      if (options?.persist) await options.persist(envelope);
+      bridge?.ingest(envelope);
+      options?.afterEmit?.(envelope);
+      return envelope;
+    },
+    setNotificationViewingSessionId() {},
     async optionalWorkspaceRoot() { return projectPath; },
     composerCommandService: { async buildComposerCommands() { return []; } }, async loadComposerTemplatesCached() { return []; },
     async finishApprovedExecution() {}, async dispatchApprovedPlan() {}, async dispatchExecutionForProposal() {},

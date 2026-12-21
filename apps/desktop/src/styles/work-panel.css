@@ -687,6 +687,31 @@ body:has(> .context-menu) .work-panel-header {
   flex-basis: 26px;
 }
 
+.subagent-transcript-ancestry {
+  color: var(--ds-text-muted);
+  font-size: var(--text-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.subagent-transcript-direct-input {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding-bottom: 6px;
+}
+.subagent-transcript-direct-field {
+  flex: 1 1 auto;
+  min-width: 0;
+  resize: vertical;
+}
+.subagent-transcript-direct-send { flex: 0 0 auto; }
+.subagent-transcript-direct-error {
+  flex-basis: 100%;
+  color: var(--ds-text-danger, #c0362c);
+  font-size: var(--text-sm);
+}
+
 .subagent-transcript-error {
   padding-top: 6px;
   color: var(--ds-text-danger, #c0362c);

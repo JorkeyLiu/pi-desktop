@@ -99,6 +99,10 @@ export type DelegationChain = {
   handoffCheckpoints?: DelegationHandoffCheckpoint[];
   /** Latest activity timestamp; orders the prompt listing, newest first. */
   lastActivityAt: number;
+  /** Immediate delegating parent run, when this chain was spawned by one. */
+  parentDelegationId?: string;
+  /** Parent delegation chain id, stable across the parent's own resumes. */
+  parentChainId?: string;
 };
 
 export type ResumableChain = DelegationChain & {
@@ -238,10 +242,10 @@ export function taskObjectiveFromArgs(args: unknown): string {
  * Whether a persisted `Task` row was written by a direct user continuation
  * (`toolArgs.source === "user"`), not by a parent model `Task` call.
  *
- * Such rows only exist in transcripts written by earlier app versions; the
- * runtime no longer creates them. They are still recognized so historical
- * transcripts rebuild the parent context without replaying a user-origin
- * marker as if the model had issued that `Task` call.
+ * User-direct continuations write these rows today (ADR 0353). They are
+ * recognized so the parent transcript rebuild never replays a user-origin
+ * marker as if the model had issued that `Task` call, while chain and
+ * recovery rebuilds still count the run itself.
  */
 export function isUserOriginTaskRow(message: UiMessage): boolean {
   if (message.role !== "tool" || message.toolName !== "Task") return false;
@@ -805,6 +809,8 @@ export type RebuiltTaskCall = {
   status?: string;
   /** Installed self-handoff checkpoint this `Task` row recorded, when any. */
   handoffCheckpoint?: unknown;
+  parentDelegationId?: string;
+  parentChainId?: string;
 };
 /**
  * Status a rebuilt chain carries after a restart (ADR 0279 §12). The settled
@@ -869,6 +875,14 @@ export function rebuildChainsFromTranscript(
     const task = typeof args?.task === "string" ? args.task.trim() : "";
     const modelId =
       typeof details?.modelId === "string" ? details.modelId : undefined;
+    const parentDelegationId =
+      typeof details?.parentDelegationId === "string" && details.parentDelegationId
+        ? details.parentDelegationId
+        : undefined;
+    const parentChainId =
+      typeof details?.parentChainId === "string" && details.parentChainId
+        ? details.parentChainId
+        : undefined;
     const call: RebuiltTaskCall = {
       toolCallId: row.toolCallId,
       delegationId,
@@ -881,6 +895,8 @@ export function rebuildChainsFromTranscript(
       ...(details?.handoffCheckpoint !== undefined
         ? { handoffCheckpoint: details.handoffCheckpoint }
         : {}),
+      ...(parentDelegationId ? { parentDelegationId } : {}),
+      ...(parentChainId ? { parentChainId } : {}),
       createdAt: timestampMs(row.createdAt) || Date.now(),
     };
     // Settling a delegation rewrites its `Task` row in place, so a transcript
@@ -946,6 +962,8 @@ export function rebuildChainsFromTranscript(
       latestStatus: latest?.status,
       lastActivityAt: latest?.createdAt ?? root.createdAt,
       ...(checkpoints.length > 0 ? { handoffCheckpoints: checkpoints } : {}),
+      ...(root.parentDelegationId ? { parentDelegationId: root.parentDelegationId } : {}),
+      ...(root.parentChainId ? { parentChainId: root.parentChainId } : {}),
     });
   }
   return chains;

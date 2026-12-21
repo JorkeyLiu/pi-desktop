@@ -5,7 +5,9 @@ import { IconBot, IconChevronDown, IconChevronUp } from "./icons";
 import { SubagentStopButton } from "../features/chat/transcript/SubagentStopButton";
 import { formatToolDuration } from "../lib/tool-display";
 import {
+  dockChildrenOf,
   dockSubagentDuration,
+  dockSummaryCount,
   type DockSubagent,
 } from "../features/chat/composer/subagent-dock-model";
 import {
@@ -46,13 +48,38 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
   const now = useDockClock(agents.length > 0);
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
   const openSubagentTab = useAppStore((state) => state.openSubagentTab);
+  // Branch collapse is dock-local view state: ancestors stay visible (and
+  // expanded by default) while any descendant is active — the model only
+  // retains them then — and the reader may fold a branch without losing
+  // the ancestor row itself, which keeps its active-below count.
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => { setCollapsed(new Set()); }, [sessionId]);
   if (agents.length === 0) return null;
-  const head = agents[0]!;
+  const activeCount = dockSummaryCount(agents);
+  const head = agents.find((agent) => agent.kind === "active") ?? agents[0]!;
   const headTitle = head.title || t("chat.subagentUnnamed");
   const summary = t("chat.subagentDock.summary", {
-    count: agents.length,
+    count: activeCount,
     title: headTitle,
   });
+  const hiddenKeys = new Set<string>();
+  for (const agent of agents) {
+    if (!agent.delegationId || !collapsed.has(agent.delegationId)) continue;
+    const stack = dockChildrenOf(agents, agent.delegationId);
+    while (stack.length) {
+      const child = stack.pop()!;
+      if (hiddenKeys.has(child.key)) continue;
+      hiddenKeys.add(child.key);
+      if (child.delegationId) stack.push(...dockChildrenOf(agents, child.delegationId));
+    }
+  }
+  const visibleAgents = agents.filter((agent) => !hiddenKeys.has(agent.key));
+  const toggleBranch = (delegationId: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(delegationId)) next.delete(delegationId); else next.add(delegationId);
+      return next;
+    });
   return (
     <div className={`subagent-dock${expanded ? " is-expanded" : ""}`}>
       <div className="subagent-dock-header">
@@ -81,12 +108,15 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
             role="list"
             tabIndex={expanded ? 0 : -1}
           >
-            {agents.map((agent) => (
+            {visibleAgents.map((agent) => (
               <SubagentDockRow
                 key={agent.key}
                 agent={agent}
                 now={now}
                 canOpen={localToolsAllowed}
+                hasChildren={agent.delegationId ? dockChildrenOf(agents, agent.delegationId).length > 0 : false}
+                collapsed={agent.delegationId ? collapsed.has(agent.delegationId) : false}
+                onToggleBranch={agent.delegationId ? () => toggleBranch(agent.delegationId!) : undefined}
                 onOpen={() => {
                   if (!agent.delegationId) return;
                   openSubagentTab(
@@ -108,17 +138,25 @@ function SubagentDockRow({
   now,
   canOpen,
   onOpen,
+  hasChildren = false,
+  collapsed = false,
+  onToggleBranch,
 }: {
   agent: DockSubagent;
   now: number;
   canOpen: boolean;
   onOpen: () => void;
+  hasChildren?: boolean;
+  collapsed?: boolean;
+  onToggleBranch?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const title = agent.title || t("chat.subagentUnnamed");
   const status = agent.creating
     ? t("chat.subagentCreating")
-    : t("chat.subagentStatus.running");
+    : agent.kind === "ancestor"
+      ? t(`chat.subagentStatus.${agent.outcome ?? "running"}`, { defaultValue: t("chat.subagentDock.waitingOnSubagents") })
+      : t("chat.subagentStatus.running");
   const elapsed = dockSubagentDuration(agent, now);
   const duration =
     elapsed !== undefined
@@ -141,7 +179,19 @@ function SubagentDockRow({
   // work but neither action can target it yet.
   const actionable = Boolean(agent.delegationId);
   return (
-    <div className="subagent-dock-row" role="listitem" title={detail}>
+    <div className="subagent-dock-row" role="listitem" title={detail} data-depth={agent.depth} data-kind={agent.kind}>
+      {hasChildren && onToggleBranch ? (
+        <Button
+          type="button"
+          variant="ghost"
+          className="subagent-dock-branch-toggle"
+          aria-expanded={!collapsed}
+          aria-label={t(collapsed ? "chat.subagentDock.expandBranch" : "chat.subagentDock.collapseBranch", { title })}
+          onClick={onToggleBranch}
+        >
+          {collapsed ? <IconChevronDown size={12} /> : <IconChevronUp size={12} />}
+        </Button>
+      ) : null}
       {/* The row body is the open action itself: a native button, so a click
           anywhere on it — and Enter or Space — reaches the child's chain tab.
           The stop control is a sibling instead of a nested button, which keeps
@@ -182,13 +232,21 @@ function SubagentDockRow({
             <span className="subagent-dock-row-metrics" title={metricsLine}>
               {metricsLine}
             </span>
+            {agent.activeDescendantCount > 0 ? (
+              <>
+                <span className="subagent-sep" aria-hidden="true">{" · "}</span>
+                <span className="subagent-dock-row-active-below">
+                  {t("chat.subagentDock.activeBelow", { count: agent.activeDescendantCount })}
+                </span>
+              </>
+            ) : null}
           </span>
         </span>
       </Button>
       {/* Per-row emergency stop, a sibling of the open action: only a row
           carrying a delegation id can stop its one running child, and a
           still-creating row (no handle yet) has nothing to stop. */}
-      {agent.delegationId ? (
+      {agent.delegationId && agent.kind === "active" ? (
         <SubagentStopButton
           delegationId={agent.delegationId}
           running={!agent.creating}

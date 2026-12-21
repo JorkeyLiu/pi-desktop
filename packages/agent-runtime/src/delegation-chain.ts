@@ -83,6 +83,8 @@ export class DelegationChainRegistry {
     /** `providerId/modelId` key that resolved, so a resume can re-resolve it. */
     latestModelKey?: string;
     resumedFrom?: DelegationChain;
+    parentDelegationId?: string;
+    parentChainId?: string;
   }): DelegationChain {
     const existing = options.resumedFrom
       ? this.chains.get(options.resumedFrom.delegateSessionId)
@@ -98,6 +100,16 @@ export class DelegationChainRegistry {
           latestModelKey: options.latestModelKey ?? existing.latestModelKey,
           latestStatus: "running",
           lastActivityAt: Date.now(),
+          ...(options.parentDelegationId
+            ? { parentDelegationId: options.parentDelegationId }
+            : existing.parentDelegationId
+              ? { parentDelegationId: existing.parentDelegationId }
+              : {}),
+          ...(options.parentChainId
+            ? { parentChainId: options.parentChainId }
+            : existing.parentChainId
+              ? { parentChainId: existing.parentChainId }
+              : {}),
         }
       : {
           delegateSessionId: options.delegateSessionId,
@@ -113,6 +125,8 @@ export class DelegationChainRegistry {
           latestModelKey: options.latestModelKey,
           latestStatus: "running",
           lastActivityAt: Date.now(),
+          ...(options.parentDelegationId ? { parentDelegationId: options.parentDelegationId } : {}),
+          ...(options.parentChainId ? { parentChainId: options.parentChainId } : {}),
         };
     this.install(chain);
     return chain;
@@ -204,6 +218,8 @@ export class DelegationChainRegistry {
    */
   resumableList(options: {
     runningDelegationIds: ReadonlySet<string>;
+    /** Scope to one parent chain (`null` = root-owned; absent = any). */
+    parentChainId?: string | null;
   }): ResumableChain[] {
     const candidates: ResumableChain[] = [];
     for (const chain of this.chains.values()) {
@@ -213,6 +229,13 @@ export class DelegationChainRegistry {
       // continuation target. `runningDelegationIds` is the live authority;
       // `latestStatus` covers a chain the caller did not enumerate.
       if (chain.latestStatus === "running") continue;
+      if (options.parentChainId === null && chain.parentChainId !== undefined) continue;
+      if (
+        typeof options.parentChainId === "string" &&
+        chain.parentChainId !== options.parentChainId
+      ) {
+        continue;
+      }
       if (options.runningDelegationIds.has(latest)) continue;
       candidates.push({
         ...chain,
@@ -234,6 +257,7 @@ export class DelegationChainRegistry {
 
   promptBlock(options: {
     runningDelegationIds: ReadonlySet<string>;
+    parentChainId?: string | null;
   }): string {
     return formatResumableList(this.resumableList(options));
   }

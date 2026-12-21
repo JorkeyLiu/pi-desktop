@@ -1,0 +1,466 @@
+/**
+ * Model/user steering and scoped child-report delivery for delegations
+ * (ADR 0337, ADR 0353), extracted from `runtime.ts` so the hotspot owns
+ * only call sites. Every function operates on the delegation registry
+ * through the host seam below; spawning still goes through the runtime's
+ * single `Task` tool path (user continuation executes that tool), so no
+ * second spawn path exists here.
+ */
+
+import { randomUUID } from "node:crypto";
+import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
+import type {
+  AgentContinueSubagentRequest,
+  AgentContinueSubagentResponse,
+  AgentSteerSubagentRequest,
+  AgentSteerSubagentResponse,
+  AgentEventEnvelope,
+  UiMessage,
+} from "@pi-desktop/shared";
+import { isRecord } from "./agent-messages.js";
+import type { DelegationChainRegistry } from "./delegation-chain.js";
+import { taskMessageSnapshot } from "./delegation-message.js";
+import type { DelegationRecord } from "./runtime.js";
+import { SUBAGENT_TOOL_NAME } from "./subagent.js";
+import { applyValidatedSteer, validateSubagentSteer } from "./subagent-control.js";
+import { assembleWaitResult, snapshotWaitRecord } from "./subagent-progress.js";
+import {
+  applyModelSteer,
+  isCodedSteerError,
+  modelSteerReceipt,
+  readModelSteerRequest,
+  validateModelSteer,
+  type ModelSteerCaller,
+  type ModelSteerRecordState,
+  type ValidatedModelSteer,
+} from "./subagent-steer.js";
+
+/** Runtime state the steering/report orchestration reads and mutates. */
+export type DelegationSteerHost = {
+  sessionId: string;
+  disposed: boolean;
+  delegations: Map<string, DelegationRecord>;
+  mutationOwners: Map<string, string>;
+  delegateToolCalls: Map<string, { name: string; args: unknown }>;
+  delegateCallContexts: Map<string, () => readonly unknown[]>;
+  delegationChains: Pick<DelegationChainRegistry, "lookup">;
+  appliedContinueMessageIds: Map<string, string>;
+  pendingContinues: Map<string, Promise<AgentContinueSubagentResponse>>;
+  transcriptHistory: UiMessage[];
+  appendDelegationRow: (record: DelegationRecord, envelope: AgentEventEnvelope, row: UiMessage) => void;
+  emit: (envelope: AgentEventEnvelope) => void;
+  subagentToolError: (toolCallId: string, text: string) => AgentToolResult<unknown>;
+  directChildrenOf: (parent: DelegationRecord) => DelegationRecord[];
+  runningDelegationIds: () => ReadonlySet<string>;
+  getTaskTool: () => AgentTool | undefined;
+  setPendingUserSpawn: (toolCallId: string | undefined) => void;
+};
+
+/** Coded rejection for the user-direct subagent input route (ADR 0353). */
+export function delegationInputError(message: string, errorCode: string): Error {
+  return Object.assign(new Error(message), { errorCode });
+}
+
+ /**
+  * Classify a `TaskSteer` caller for the ownership check. The parent
+  * model's own calls carry no delegate attribution; any call a delegate's
+  * scoped tool made carries its owner's delegation id (or, failing that,
+  * membership in a delegate's in-flight set). A delegate caller is never
+  * authorized: nested delegation tools stay denied, so it owns nothing
+  * steerable.
+  */
+ export function classifyModelSteerCaller(host: DelegationSteerHost, toolCallId: string): ModelSteerCaller {
+   const owner = host.mutationOwners.get(toolCallId);
+   if (owner) {
+     const record = host.delegations.get(owner);
+     return {
+       kind: "delegate",
+       delegationId: owner,
+       chainId: record?.delegateSessionId,
+       canDelegate: record?.canDelegate === true,
+     };
+   }
+   if (host.delegateToolCalls.has(toolCallId) || host.delegateCallContexts.has(toolCallId)) {
+     for (const record of host.delegations.values()) {
+       if (record.pendingToolCallIds?.has(toolCallId)) {
+         return { kind: "delegate", delegationId: record.delegationId };
+       }
+     }
+     return { kind: "delegate" };
+   }
+   for (const record of host.delegations.values()) {
+     if (record.pendingToolCallIds?.has(toolCallId)) {
+       return { kind: "delegate", delegationId: record.delegationId };
+     }
+   }
+   return { kind: "parent" };
+ }
+
+
+ /** Map a live record to the state the model-steer decision reads. */
+ export function modelSteerTarget(host: DelegationSteerHost, delegationId: string): ModelSteerRecordState | undefined {
+   const record = host.delegations.get(delegationId);
+   if (!record) return undefined;
+   return {
+     delegationId: record.delegationId,
+     parentToolCallId: record.parentToolCallId,
+     agentName: record.agentName,
+     status: record.status,
+     stopRequested: record.stopRequested,
+     settled: record.run?.isSettled?.() === true,
+     hasLiveLoop: typeof record.run?.steer === "function",
+     parentChainId: record.parentChainId,
+     canDelegate: record.canDelegate === true,
+   };
+ }
+
+
+ /**
+  * Execute one `TaskSteer` call: authorize, validate liveness, queue, and
+  * receipt. Coded rejections become the standard tool-error result
+  * (`afterToolCall` marks `isError`); unexpected failures still throw.
+  * Nothing is spawned, resumed, or stopped on any path.
+  */
+ export async function executeModelSteer(host: DelegationSteerHost, toolCallId: string, params: unknown) {
+   const caller = classifyModelSteerCaller(host, toolCallId);
+   const request = readModelSteerRequest(params);
+   let validated: ValidatedModelSteer;
+   try {
+     validated = validateModelSteer(
+       caller,
+       (id) => modelSteerTarget(host, id),
+       request,
+     );
+   } catch (error) {
+     if (isCodedSteerError(error)) return host.subagentToolError(toolCallId, error.message);
+     throw error;
+   }
+   if (validated.validated.outcome === "already-applied") {
+     return modelSteerReceipt(validated.delegationId, validated.validated);
+   }
+   const target = host.delegations.get(validated.delegationId);
+   // The liveness check above held a live loop; a settle in this gap is
+   // retried as a coded rejection, never queued silently.
+   if (!target || !target.run) {
+     return host.subagentToolError(
+       toolCallId,
+       `Delegation "${validated.delegationId}" settled before the steering arrived; ` +
+         `continue it with Task(resume: "${validated.delegationId}").`,
+     );
+   }
+   const ownerTurnId = target.parentTurnId ?? target.taskTurnId;
+   (target.steeredMessageIds ??= new Set());
+   try {
+     applyModelSteer(validated.validated, {
+       sessionId: host.sessionId,
+       ...(ownerTurnId ? { ownerTurnId } : {}),
+       parentToolCallId: target.parentToolCallId,
+       agentName: target.agentName,
+       steerLoop: (text, images, rowId) => target.run!.steer(text, images, rowId),
+       markSteered: (id) => {
+         (target.steeredMessageIds as Set<string>).add(id);
+       },
+       appendRow: (envelope, message) => host.appendDelegationRow(target, envelope, message),
+       emit: (envelope) => host.emit(envelope),
+     });
+   } catch (error) {
+     if (isCodedSteerError(error)) return host.subagentToolError(toolCallId, error.message);
+     throw error;
+   }
+   if (target.visibleEntries) {
+    target.visibleEntries.push({ role: "user", content: validated.validated.text });
+  }
+  return modelSteerReceipt(validated.delegationId, validated.validated);
+ }
+
+
+
+/**
+ * User-direct steering of a running delegation at any depth (ADR 0353).
+ * Fail-closed on stale session, unknown delegation, non-running target, or
+ * a mismatched expected turn. Delivery is idempotent by `messageId`: a
+ * repeated id returns accepted without re-applying. The intervention is
+ * persisted as the steering echo row and recorded on the target so the
+ * owning parent sees it in its next completion/wait/list metadata.
+ */
+export async function steerSubagentDelegation(
+host: DelegationSteerHost,
+request: AgentSteerSubagentRequest,
+): Promise<AgentSteerSubagentResponse> {
+  if (!request || request.sessionId !== host.sessionId) {
+    throw delegationInputError("Stale session for subagent steering.", "DELEGATION_SESSION_MISMATCH");
+  }
+  const delegationId = typeof request.delegationId === "string" ? request.delegationId.trim() : "";
+  const content = typeof request.content === "string" ? request.content : "";
+  const messageId = typeof request.messageId === "string" ? request.messageId.trim() : "";
+  if (!delegationId) throw delegationInputError("delegationId required", "DELEGATION_NOT_FOUND");
+  if (!content.trim()) throw delegationInputError("Steering text required", "INVALID_ARGUMENT");
+  if (!messageId) throw delegationInputError("messageId required", "INVALID_ARGUMENT");
+  if (host.disposed) throw delegationInputError("The agent runtime is disposed.", "DELEGATION_NOT_RUNNING");
+  const target = host.delegations.get(delegationId);
+  if (!target) {
+    throw delegationInputError(`Unknown delegation "${delegationId}".`, "DELEGATION_NOT_FOUND");
+  }
+  (target.steeredMessageIds ??= new Set());
+  if (target.steeredMessageIds.has(messageId)) {
+    return { accepted: true, delegationId, ...(target.taskTurnId ? { turnId: target.taskTurnId } : {}) };
+  }
+  if (
+    request.expectedTurnId &&
+    target.taskTurnId &&
+    request.expectedTurnId !== target.taskTurnId &&
+    request.expectedTurnId !== target.parentTurnId
+  ) {
+    throw delegationInputError(
+      `Stale turn "${request.expectedTurnId}" for delegation "${delegationId}".`,
+      "DELEGATION_STALE_TURN",
+    );
+  }
+  const state = modelSteerTarget(host, delegationId);
+  let validated: ReturnType<typeof validateSubagentSteer>;
+  try {
+    validated = validateSubagentSteer(state, { delegationId, text: content, messageId }, target.steeredMessageIds);
+  } catch (error) {
+    if (isCodedSteerError(error)) throw error;
+    throw error;
+  }
+  if (validated.outcome === "already-applied") {
+    return { accepted: true, delegationId, ...(target.taskTurnId ? { turnId: target.taskTurnId } : {}) };
+  }
+  const ownerTurnId = target.parentTurnId ?? target.taskTurnId;
+  try {
+    applyValidatedSteer(validated, {
+      sessionId: host.sessionId,
+      ...(ownerTurnId ? { ownerTurnId } : {}),
+      parentToolCallId: target.parentToolCallId,
+      agentName: target.agentName,
+      steerLoop: (text, images, rowId) => target.run!.steer(text, images, rowId),
+      markSteered: (id) => {
+        (target.steeredMessageIds as Set<string>).add(id);
+      },
+      appendRow: (envelope, message) => host.appendDelegationRow(target, envelope, message),
+      emit: (envelope) => host.emit(envelope),
+    });
+  } catch (error) {
+    if (isCodedSteerError(error)) throw error;
+    throw error;
+  }
+  target.steeredMessageIds.add(messageId);
+  (target.userInterventions ??= []).push({ messageId, text: content, at: Date.now(), kind: "steer" });
+  if (target.visibleEntries) {
+    target.visibleEntries.push({ role: "user", content });
+  }
+  return {
+    accepted: true,
+    delegationId,
+    ...(target.taskTurnId ? { turnId: target.taskTurnId } : {}),
+  };
+}
+
+
+/**
+ * User-direct continuation of a settled delegation chain at any depth
+ * (ADR 0353). Reuses the exact `Task` spawn path with `resume` and a
+ * synthetic Task call id; emits the Task row envelopes so history and
+ * restart recovery keep chain ownership. Never awakens an ended parent:
+ * the new run's parent is its owning delegating chain or the user.
+ * Idempotent by `messageId` (returns the spawned delegation again).
+ */
+export async function continueSubagentDelegation(
+host: DelegationSteerHost,
+request: AgentContinueSubagentRequest,
+): Promise<AgentContinueSubagentResponse> {
+  if (!request || request.sessionId !== host.sessionId) {
+    throw delegationInputError("Stale session for subagent continuation.", "DELEGATION_SESSION_MISMATCH");
+  }
+  const delegationId = typeof request.delegationId === "string" ? request.delegationId.trim() : "";
+  const content = typeof request.content === "string" ? request.content : "";
+  const messageId = typeof request.messageId === "string" ? request.messageId.trim() : "";
+  if (!delegationId) throw delegationInputError("delegationId required", "DELEGATION_NOT_FOUND");
+  if (!content.trim()) throw delegationInputError("Continuation text required", "INVALID_ARGUMENT");
+  if (!messageId) throw delegationInputError("messageId required", "INVALID_ARGUMENT");
+  if (host.disposed) throw delegationInputError("The agent runtime is disposed.", "DELEGATION_NOT_RUNNING");
+  const prior = host.appliedContinueMessageIds.get(messageId);
+  if (prior) {
+    const existing = host.delegations.get(prior);
+    return {
+      accepted: true,
+      delegationId: prior,
+      ...(existing?.taskTurnId ? { turnId: existing.taskTurnId } : {}),
+    };
+  }
+  // A parallel duplicate of this same user message joins the in-flight
+  // spawn and answers with its delegation instead of forking the chain
+  // a second time (ADR 0353 atomic admission).
+  const pending = host.pendingContinues.get(messageId);
+  if (pending) return pending;
+  let resolvePending!: (response: AgentContinueSubagentResponse) => void;
+  let rejectPending!: (error: unknown) => void;
+  const pendingPromise = new Promise<AgentContinueSubagentResponse>((resolve, reject) => {
+    resolvePending = resolve;
+    rejectPending = reject;
+  });
+  pendingPromise.catch(() => {});
+  host.pendingContinues.set(messageId, pendingPromise);
+  try {
+  const chain = host.delegationChains.lookup(delegationId);
+  if (!chain) {
+    throw delegationInputError(`Unknown delegation "${delegationId}".`, "DELEGATION_NOT_FOUND");
+  }
+  if (chain.latestDelegationId && host.runningDelegationIds().has(chain.latestDelegationId)) {
+    throw delegationInputError(
+      `Delegation "${delegationId}" is still running; steer it instead of continuing it.`,
+      "DELEGATION_RUNNING",
+    );
+  }
+  const latestRecord = chain.latestDelegationId
+    ? host.delegations.get(chain.latestDelegationId)
+    : undefined;
+  if (
+    request.expectedTurnId &&
+    latestRecord?.taskTurnId &&
+    request.expectedTurnId !== latestRecord.taskTurnId &&
+    request.expectedTurnId !== latestRecord.parentTurnId
+  ) {
+    throw delegationInputError(
+      `Stale turn "${request.expectedTurnId}" for delegation "${delegationId}".`,
+      "DELEGATION_STALE_TURN",
+    );
+  }
+  const taskTool = host.getTaskTool();
+  if (!taskTool) {
+    throw delegationInputError("Subagent delegation is unavailable in this session.", "DELEGATION_NOT_RUNNING");
+  }
+  const syntheticToolCallId = randomUUID();
+  const parentRecord = chain.parentChainId
+    ? [...host.delegations.values()].find(
+        (record) => record.delegateSessionId === chain.parentChainId && record.status === "running",
+      )
+    : undefined;
+  const attribution = chain.parentChainId
+    ? {
+        parentToolCallId: parentRecord?.parentToolCallId ?? latestRecord?.parentToolCallId,
+        agentName: parentRecord?.agentName,
+      }
+    : {};
+  const turnId = latestRecord?.taskTurnId ?? parentRecord?.taskTurnId;
+  const emitSynthetic = (event: AgentEventEnvelope["event"]) =>
+    host.emit({
+      sessionId: host.sessionId,
+      ...(turnId ? { turnId } : {}),
+      ts: Date.now(),
+      event,
+      ...(attribution.parentToolCallId ? { parentToolCallId: attribution.parentToolCallId } : {}),
+      ...(attribution.agentName ? { agentName: attribution.agentName } : {}),
+    });
+  const args = { agent: chain.agentName, task: content, resume: delegationId, source: "user" };
+  emitSynthetic({ type: "tool_start", toolCallId: syntheticToolCallId, toolName: SUBAGENT_TOOL_NAME, args });
+  host.setPendingUserSpawn(syntheticToolCallId);
+  let result: AgentToolResult<unknown>;
+  try {
+    result = await taskTool.execute(syntheticToolCallId, {
+      agent: chain.agentName,
+      task: content,
+      resume: delegationId,
+    }, undefined, undefined);
+  } finally {
+    host.setPendingUserSpawn(undefined);
+  }
+  emitSynthetic({ type: "tool_end", toolCallId: syntheticToolCallId, result, isError: false });
+  const details = isRecord(result) && isRecord(result.details) ? result.details : undefined;
+  const newDelegationId = typeof details?.delegationId === "string" ? details.delegationId : "";
+  if (!newDelegationId || typeof details?.error === "string") {
+    const message = typeof details?.error === "string" ? details.error : "The continuation could not start.";
+    throw delegationInputError(message, "DELEGATION_NOT_RUNNING");
+  }
+  const record = host.delegations.get(newDelegationId);
+  if (!record) {
+    throw delegationInputError("The continuation could not start.", "DELEGATION_NOT_RUNNING");
+  }
+  // The synthetic Task row joins history directly: a later resume or a
+  // restart rebuild reads the same chain ownership the model path writes.
+  const taskMessage = taskMessageSnapshot({
+    toolCallId: syntheticToolCallId,
+    toolName: SUBAGENT_TOOL_NAME,
+    args,
+    startedAt: record.startedAt,
+    endedAt: Date.now(),
+    result,
+  });
+  record.taskMessage = {
+    ...taskMessage,
+    ...(attribution.parentToolCallId ? { parentToolCallId: attribution.parentToolCallId } : {}),
+    ...(attribution.agentName ? { agentName: attribution.agentName } : {}),
+  } as UiMessage;
+  if (!host.transcriptHistory.some((row) => row.id === syntheticToolCallId)) {
+    host.transcriptHistory.push(record.taskMessage);
+  }
+  host.appliedContinueMessageIds.set(messageId, newDelegationId);
+  (record.userInterventions ??= []).push({ messageId, text: content, at: Date.now(), kind: "continue" });
+  if (record.visibleEntries) {
+    record.visibleEntries.push({ role: "user", content });
+  }
+  const response: AgentContinueSubagentResponse = {
+    accepted: true,
+    delegationId: newDelegationId,
+    ...(record.taskTurnId ? { turnId: record.taskTurnId } : {}),
+  };
+  resolvePending(response);
+  return response;
+  } catch (error) {
+    rejectPending(error);
+    throw error;
+  } finally {
+    host.pendingContinues.delete(messageId);
+  }
+}
+
+/**
+ * Next undelivered direct-child report batch for a delegating run
+ * (ADR 0353): waits for the first pending child to settle, then assembles
+ * every settled-undelivered direct child (with user-intervention notes).
+ * Resolves `undefined` when no child is running or undelivered, or when
+ * the delegating run aborts. Delivery is marked here, at the moment the
+ * report is steered into the delegating run's context.
+ */
+export async function nextChildReportForDelegation(
+host: DelegationSteerHost,
+parent: DelegationRecord,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  for (;;) {
+    if (signal.aborted || parent.status !== "running") return undefined;
+    const children = host.directChildrenOf(parent);
+    const settled = children.filter(
+      (child) =>
+        child.status !== "running" &&
+        child.status !== "stopped" &&
+        child.status !== "aborted" &&
+        !child.deliveredToParent &&
+        !child.reportSupersededBy,
+    );
+    if (settled.length > 0) {
+      for (const child of settled) child.deliveredToParent = true;
+      const assembled = assembleWaitResult(settled.map(snapshotWaitRecord));
+      const interventions = settled.flatMap((child) =>
+        (child.userInterventions ?? []).map(
+          (entry) => `- ${child.agentName} (${child.delegationId}): ${entry.text}`,
+        ),
+      );
+      return interventions.length > 0
+        ? `User intervention during the delegation(s) below:\n${interventions.join("\n")}\n\n${assembled.text}`
+        : assembled.text;
+    }
+    const running = children.filter((child) => child.status === "running");
+    if (running.length === 0) return undefined;
+    const settledEarly = await Promise.race([
+      Promise.all(running.map((child) => child.completion)).then(() => true),
+      new Promise<boolean>((resolve) => {
+        if (signal.aborted) resolve(false);
+        else signal.addEventListener("abort", () => resolve(false), { once: true });
+      }),
+    ]);
+    if (!settledEarly) return undefined;
+  }
+}
+

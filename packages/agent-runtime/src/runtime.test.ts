@@ -14964,3 +14964,525 @@ describe("compaction capture attachment materialization by consumer", () => {
     }
   });
 });
+
+describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
+  const nexusDef: SubagentDefinition = {
+    name: "nexus",
+    description: "Coordinates leaf subagents.",
+    tools: [],
+    inheritTools: true,
+    canDelegate: true,
+    prompt: "Decompose and delegate leaf work.",
+    source: "builtin",
+  };
+  const leafDef: SubagentDefinition = {
+    name: "explorer",
+    description: "Search the workspace and report findings.",
+    tools: ["Read", "Glob", "Grep"],
+    prompt: "Report file paths and line numbers.",
+    source: "builtin",
+  };
+
+  function resetRuns() {
+    subagentRuns.calls.length = 0;
+    subagentRuns.instances.length = 0;
+    subagentRuns.steered.length = 0;
+    subagentRuns.steeredImages.length = 0;
+    subagentRuns.deferred = true;
+    subagentRuns.resolveRun = undefined;
+    subagentRuns.result = undefined;
+    subagentRuns.ignoreAbort = false;
+  }
+
+  async function startNexus(runtime: DesktopAgentRuntime) {
+    const started = await runtimeTool(runtime, "Task").execute("root-task-1", {
+      agent: "nexus",
+      task: "Coordinate the investigation.",
+    });
+    const nexusId = (started.details as any).delegationId as string;
+    const nexusTools = subagentRuns.calls[subagentRuns.calls.length - 1].tools as any[];
+    return { started, nexusId, nexusTools };
+  }
+
+  async function startLeaf(nexusTools: any[], callId = "nexus-task-1") {
+    const task = nexusTools.find((tool) => tool.name === "Task");
+    return task.execute(callId, { agent: "explorer", task: "Search one corner." });
+  }
+
+  function settleInstance(index: number, report: string) {
+    const instance = subagentRuns.instances[index];
+    instance.settled = true;
+    instance.resolve({
+      agentName: "explorer",
+      status: "completed",
+      report,
+      turns: 1,
+      toolCalls: 0,
+    });
+  }
+
+  it("root spawns nexus as an ordinary direct child with delegation tools", async () => {
+    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { started, nexusId, nexusTools } = await startNexus(runtime);
+      expect((started.details as any).parentDelegationId).toBeUndefined();
+      const record = (runtime as any).delegations.get(nexusId);
+      expect(record.parentDelegationId).toBeUndefined();
+      expect(record.canDelegate).toBe(true);
+      const names = nexusTools.map((tool) => tool.name);
+      for (const name of ["Task", "TaskWait", "TaskList", "TaskStop", "TaskSteer"]) {
+        expect(names).toContain(name);
+      }
+      const leaf = await startLeaf(nexusTools);
+      const leafNames = (subagentRuns.calls[1].tools as any[]).map((tool) => tool.name);
+      expect(leafNames).not.toContain("Task");
+      expect(leafNames).not.toContain("TaskWait");
+      expect((leaf.details as any).parentDelegationId).toBe(nexusId);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("nexus spawns a leaf whose immediate Task owns the rows and parent linkage", async () => {
+    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { nexusId, nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools, "nexus-task-42");
+      const leafId = (leaf.details as any).delegationId as string;
+      const leafRecord = (runtime as any).delegations.get(leafId);
+      const nexusRecord = (runtime as any).delegations.get(nexusId);
+      expect(leafRecord.parentToolCallId).toBe("nexus-task-42");
+      expect(leafRecord.parentDelegationId).toBe(nexusId);
+      expect(leafRecord.parentChainId).toBe(nexusRecord.delegateSessionId);
+      expect(leafRecord.parentTurnId).toBeUndefined();
+      expect(leafRecord.canDelegate).toBeUndefined();
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("rejects a delegating child spawning another delegating definition", async () => {
+    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { nexusTools } = await startNexus(runtime);
+      const task = nexusTools.find((tool) => tool.name === "Task");
+      const before = subagentRuns.calls.length;
+      const denied = await task.execute("nexus-task-9", {
+        agent: "nexus",
+        task: "Spawn another coordinator.",
+      });
+      expect(String((denied.details as any).error)).toContain("leaf");
+      expect(subagentRuns.calls).toHaveLength(before);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("scopes TaskList and TaskWait to direct children", async () => {
+    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { nexusId, nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools);
+      const leafId = (leaf.details as any).delegationId as string;
+
+      const rootList = await runtimeTool(runtime, "TaskList").execute("list-root", {});
+      const rootIds = ((rootList.details as any).delegations as any[]).map((d) => d.delegationId);
+      expect(rootIds).toEqual([nexusId]);
+
+      const nexusListTool = nexusTools.find((tool) => tool.name === "TaskList");
+      const nexusList = await nexusListTool.execute("list-nexus", {});
+      const nexusEntries = (nexusList.details as any).delegations as any[];
+      expect(nexusEntries.map((d) => d.delegationId)).toEqual([leafId]);
+      expect(nexusEntries[0].parentDelegationId).toBe(nexusId);
+
+      settleInstance(1, "leaf report body");
+      const leafRecord = (runtime as any).delegations.get(leafId);
+      await leafRecord.completion;
+      const waitTool = nexusTools.find((tool) => tool.name === "TaskWait");
+      const waited = await waitTool.execute("wait-nexus", {});
+      expect(JSON.stringify(waited.content)).toContain("leaf report body");
+      expect(leafRecord.deliveredToParent).toBe(true);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("cascades a stop from nexus to its leaf", async () => {
+    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { nexusId, nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools);
+      const leafId = (leaf.details as any).delegationId as string;
+      await runtime.stopSubagents([nexusId]);
+      const nexusRecord = (runtime as any).delegations.get(nexusId);
+      const leafRecord = (runtime as any).delegations.get(leafId);
+      expect(nexusRecord.status).not.toBe("running");
+      expect(leafRecord.status).not.toBe("running");
+      await nexusRecord.completion;
+      await leafRecord.completion;
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("accepts user steering at any depth, idempotently, and surfaces the intervention", async () => {
+    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { nexusId, nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools);
+      const leafId = (leaf.details as any).delegationId as string;
+
+      await expect(
+        runtime.steerSubagent({
+          sessionId: "other-session",
+          delegationId: leafId,
+          content: "change direction",
+          messageId: "msg-1",
+        }),
+      ).rejects.toMatchObject({ errorCode: "DELEGATION_SESSION_MISMATCH" });
+
+      const accepted = await runtime.steerSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "change direction",
+        messageId: "msg-1",
+      });
+      expect(accepted).toMatchObject({ accepted: true, delegationId: leafId });
+      expect(subagentRuns.steered).toEqual(["change direction"]);
+
+      const again = await runtime.steerSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "change direction",
+        messageId: "msg-1",
+      });
+      expect(again.accepted).toBe(true);
+      expect(subagentRuns.steered).toEqual(["change direction"]);
+
+      const nexusListTool = nexusTools.find((tool) => tool.name === "TaskList");
+      const listed = await nexusListTool.execute("list-after-steer", {});
+      const entry = ((listed.details as any).delegations as any[])[0];
+      expect(entry.userInterventions).toEqual([
+        expect.objectContaining({ messageId: "msg-1", text: "change direction", kind: "steer" }),
+      ]);
+      expect(nexusId).toBeTruthy();
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("continues a settled nested chain for the user without awakening the parent", async () => {
+    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { nexusId, nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools);
+      const leafId = (leaf.details as any).delegationId as string;
+
+      await expect(
+        runtime.continueSubagent({
+          sessionId: "session-1",
+          delegationId: nexusId,
+          content: "keep going",
+          messageId: "cont-running",
+        }),
+      ).rejects.toMatchObject({ errorCode: "DELEGATION_RUNNING" });
+
+      settleInstance(1, "first leaf report");
+      const leafRecord = (runtime as any).delegations.get(leafId);
+      await leafRecord.completion;
+      const callsBefore = subagentRuns.calls.length;
+
+      const continued = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "keep going",
+        messageId: "cont-1",
+      });
+      expect(continued.accepted).toBe(true);
+      expect(continued.delegationId).not.toBe(leafId);
+      expect(subagentRuns.calls).toHaveLength(callsBefore + 1);
+      const newRecord = (runtime as any).delegations.get(continued.delegationId);
+      expect(newRecord.resumedFrom).toBe(leafId);
+      expect(newRecord.parentDelegationId).toBe(nexusId);
+      expect(newRecord.parentToolCallId).not.toBe("nexus-task-1");
+
+      const repeated = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "keep going",
+        messageId: "cont-1",
+      });
+      expect(repeated.delegationId).toBe(continued.delegationId);
+      expect(subagentRuns.calls).toHaveLength(callsBefore + 1);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("F1: explicit foreign ids never retarget a scoped wait to sibling, root, or idless defaults", async () => {
+    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { nexusId: nexusAId, nexusTools: toolsA } = await startNexus(runtime);
+      const rootTask = runtimeTool(runtime, "Task");
+      const startedB = await rootTask.execute("root-task-2", {
+        agent: "nexus",
+        task: "Coordinate the second investigation.",
+      });
+      const nexusBId = (startedB.details as any).delegationId as string;
+      const toolsB = subagentRuns.calls[subagentRuns.calls.length - 1].tools as any[];
+      const leafA = await startLeaf(toolsA, "a-task-1");
+      const leafAId = (leafA.details as any).delegationId as string;
+      const leafB = await startLeaf(toolsB, "b-task-1");
+      const leafBId = (leafB.details as any).delegationId as string;
+
+      const waitB = toolsB.find((tool: any) => tool.name === "TaskWait");
+      settleInstance(3, "B leaf report");
+      await (runtime as any).delegations.get(leafBId).completion;
+
+      // Nexus B naming A's leaf, the root's nexus records, and an unknown id:
+      // every id is foreign, so no target may be selected and none of the
+      // foreign reports may surface.
+      const foreign = await waitB.execute("wait-foreign", {
+        delegationIds: [leafAId, nexusAId, nexusBId, "no-such-delegation"],
+      });
+      const foreignText = JSON.stringify(foreign.content);
+      expect(foreignText).not.toContain("B leaf report");
+      expect((foreign.details as any).delegations).toEqual([]);
+      expect((foreign.details as any).unknownIds).toEqual([
+        leafAId,
+        nexusAId,
+        nexusBId,
+        "no-such-delegation",
+      ]);
+      expect((runtime as any).delegations.get(leafBId).deliveredToParent).toBeFalsy();
+      expect((runtime as any).delegations.get(leafAId).deliveredToParent).toBeFalsy();
+
+      // Root naming only nested/unknown ids must not retarget either.
+      const rootWait = runtimeTool(runtime, "TaskWait");
+      const rootForeign = await rootWait.execute("wait-root-foreign", {
+        delegationIds: [leafBId, "no-such-delegation"],
+      });
+      expect(JSON.stringify(rootForeign.content)).not.toContain("B leaf report");
+      expect((rootForeign.details as any).delegations).toEqual([]);
+      expect((rootForeign.details as any).unknownIds).toEqual([
+        leafBId,
+        "no-such-delegation",
+      ]);
+
+      // A no-id wait from B still converges on B's own settled child only.
+      const own = await waitB.execute("wait-own", {});
+      expect(JSON.stringify(own.content)).toContain("B leaf report");
+      expect((runtime as any).delegations.get(leafBId).deliveredToParent).toBe(true);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("F2: concurrent spawns at the cap admit exactly to the cap (barrier-held worktree create)", async () => {
+    let releaseCreate!: () => void;
+    let createEntered!: () => void;
+    const createGate = new Promise<void>((resolve) => { releaseCreate = resolve; });
+    const createEnteredPromise = new Promise<void>((resolve) => { createEntered = resolve; });
+    let creates = 0;
+    const host = {
+      call: vi.fn(async (method: string) => {
+        if (method === "worktree.delegate.create") {
+          creates += 1;
+          createEntered();
+          await createGate;
+          return { worktree: { branch: "pi-desktop/s-d", status: "active" } };
+        }
+        if (method === "worktree.delegate.settle") return { settlement: { result: "merged", commits: 0 } };
+        return undefined;
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const writerDef: SubagentDefinition = {
+      name: "fixer",
+      description: "Implement a change.",
+      tools: ["Read", "Edit", "Write"],
+      prompt: "Implement it.",
+      source: "builtin",
+    };
+    const runtime = createRuntime({
+      subagents: [writerDef],
+      host: host as never,
+      projectPath: "/work/app",
+      workspaceRoot: "/data/wt/app/s1",
+      turnId: "turn-1",
+    });
+    resetRuns();
+    try {
+      const tool = runtimeTool(runtime, "Task");
+      const MAX = MAX_SUBAGENT_CONCURRENCY;
+      const pending: Promise<any>[] = [];
+      for (let index = 0; index < MAX + 2; index += 1) {
+        pending.push(tool.execute(`race-${index}`, { agent: "fixer", task: "Do it." }));
+      }
+      await createEnteredPromise;
+      releaseCreate();
+      const results = await Promise.all(pending);
+      const admitted = results.filter((r) => typeof (r.details as any).delegationId === "string" && !(r.details as any).error);
+      const rejected = results.filter((r) => typeof (r.details as any).error === "string");
+      expect(admitted).toHaveLength(MAX);
+      expect(rejected).toHaveLength(2);
+      for (const r of rejected) {
+        expect(String((r.details as any).error)).toContain(`${MAX} subagents are already running`);
+      }
+      expect(creates).toBe(MAX);
+      expect((runtime as any).runningDelegations()).toHaveLength(MAX);
+      expect(subagentRuns.calls).toHaveLength(MAX);
+    } finally {
+      releaseCreate();
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("F2: parallel resume and same-messageId user continue never fork one chain twice", async () => {
+    const runtime = createRuntime({ subagents: [leafDef], turnId: "turn-1" });
+    resetRuns();
+    subagentRuns.deferred = false;
+    try {
+      const tool = runtimeTool(runtime, "Task");
+      const started = await tool.execute("seed-1", { agent: "explorer", task: "Seed the chain." });
+      const seedId = (started.details as any).delegationId as string;
+      const seedRecord = (runtime as any).delegations.get(seedId);
+      await seedRecord.completion;
+      const callsBefore = subagentRuns.calls.length;
+
+      const [resumeA, resumeB] = await Promise.all([
+        tool.execute("resume-a", { agent: "explorer", task: "Continue A.", resume: seedId }),
+        tool.execute("resume-b", { agent: "explorer", task: "Continue B.", resume: seedId }),
+      ]);
+      const resumeResults = [resumeA, resumeB];
+      const admitted = resumeResults.filter((r) => typeof (r.details as any).delegationId === "string" && !(r.details as any).error);
+      const rejected = resumeResults.filter((r) => typeof (r.details as any).error === "string");
+      expect(admitted).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(subagentRuns.calls).toHaveLength(callsBefore + 1);
+      const admittedRecord = (runtime as any).delegations.get((admitted[0].details as any).delegationId);
+      await admittedRecord.completion;
+
+      const [contA, contB] = await Promise.all([
+        runtime.continueSubagent({
+          sessionId: "session-1",
+          delegationId: seedId,
+          content: "User continue.",
+          messageId: "cont-same",
+        }),
+        runtime.continueSubagent({
+          sessionId: "session-1",
+          delegationId: seedId,
+          content: "User continue.",
+          messageId: "cont-same",
+        }),
+      ]);
+      expect(contA.accepted).toBe(true);
+      expect(contB.delegationId).toBe(contA.delegationId);
+      expect(subagentRuns.calls).toHaveLength(callsBefore + 2);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("user-continued leaf settlement replaces its synthetic Task row snapshot (Dock clears)", async () => {
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1", onEvent });
+    resetRuns();
+    try {
+      const { nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools);
+      const leafId = (leaf.details as any).delegationId as string;
+      settleInstance(1, "first leaf report");
+      await (runtime as any).delegations.get(leafId).completion;
+
+      const continued = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "keep going",
+        messageId: "cont-settle",
+      });
+      const newRecord = (runtime as any).delegations.get(continued.delegationId);
+      const syntheticId = newRecord.taskMessage.id as string;
+      expect(syntheticId).toBeTruthy();
+      // The synthetic row starts life as the running snapshot the Dock reads.
+      expect((newRecord.taskMessage.toolResult.details as any).status).toBe("running");
+
+      onEvent.mockClear();
+      settleInstance(2, "continued leaf report");
+      await newRecord.completion;
+
+      // Settlement arrives on the same runtime event path as an ordinary
+      // spawn: a message_end snapshot replacing the synthetic row by id,
+      // carrying the settled status so the hidden/running marker clears.
+      const replacements = onEvent.mock.calls
+        .map(([envelope]) => (envelope as any).event)
+        .filter((event) => event?.type === "message_end" && event.message?.id === syntheticId);
+      expect(replacements.length).toBeGreaterThan(0);
+      const settled = replacements[replacements.length - 1].message;
+      expect(settled.toolResult.details.status).toBe("completed");
+      expect(settled.toolResult.details.delegationId).toBe(continued.delegationId);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+  it("status reports live executing delegation ids so a reopened renderer can tell a genuine user continuation from a stale marker", async () => {
+    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools);
+      const leafId = (leaf.details as any).delegationId as string;
+      settleInstance(1, "first leaf report");
+      await (runtime as any).delegations.get(leafId).completion;
+
+      const continued = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "keep going",
+        messageId: "cont-status",
+      });
+      // The user-origin continuation runs while the parent turn is idle:
+      // the status the renderer restores on session open must still name
+      // the live delegation, or the Dock cannot tell this genuine run
+      // from a stale persisted-running marker left by a dead process.
+      expect(runtime.getStatus().executingDelegationIds).toContain(continued.delegationId);
+
+      const newRecord = (runtime as any).delegations.get(continued.delegationId);
+      settleInstance(2, "continued leaf report");
+      await newRecord.completion;
+      expect(runtime.getStatus().executingDelegationIds ?? []).not.toContain(continued.delegationId);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+    // A restarted process owns no live run: the same status read reports
+    // no executing delegations, which is what lets the reopened Dock
+    // settle the persisted running marker instead of spinning forever.
+    const restarted = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    try {
+      expect(restarted.getStatus().executingDelegationIds ?? []).toEqual([]);
+    } finally {
+      await restarted.dispose();
+    }
+  });
+});

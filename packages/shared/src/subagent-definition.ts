@@ -47,6 +47,15 @@ export type SubagentDefinition = {
    * and MCP tools the parent is allowed to call.
    */
   inheritTools?: boolean;
+  /**
+   * Whether a delegate spawned from this definition may itself delegate
+   * (ADR 0353). Explicit opt-in only: absent or false keeps the delegate a
+   * leaf with no `Task` family tools. A delegating delegate receives the
+   * scoped {@link SUBAGENT_DELEGATION_TOOLS} set and may spawn only
+   * non-delegating definitions, so the delegation tree is at most two edges
+   * below the root session whatever this flag says.
+   */
+  canDelegate?: boolean;
   /** Provider/model this definition pins, when it pins one. */
   model?: SubagentModelPin;
   /** Ordered, definition-scoped alternatives after a provider failure. */
@@ -106,6 +115,23 @@ export const SUBAGENT_INHERIT_TOKEN = "inherit";
  * the parent runtime's deferred-tool set and compaction flag, so they stay
  * denied even though the child receives the full catalog without searching.
  */
+/**
+ * The delegation lifecycle a `canDelegate` definition receives, scoped by
+ * the runtime to its own direct children (ADR 0353). These names are
+ * denied to every other delegate by {@link SUBAGENT_INHERIT_DENY_TOOLS};
+ * declaring `canDelegate: true` re-admits exactly this set from the parent
+ * catalog. The runtime enforces that a delegating delegate spawns only
+ * non-delegating definitions, so granting these tools never opens a third
+ * delegation edge.
+ */
+export const SUBAGENT_DELEGATION_TOOLS: readonly string[] = [
+  "Task",
+  "TaskWait",
+  "TaskList",
+  "TaskStop",
+  "TaskSteer",
+];
+
 export const SUBAGENT_INHERIT_DENY_TOOLS: readonly string[] = [
   "Task",
   "TaskWait",
@@ -129,7 +155,7 @@ export const SUBAGENT_INHERIT_DENY_TOOLS: readonly string[] = [
  *   are still included so a definition can add Bash on top of inherit.
  */
 export function resolveSubagentToolNames(
-  definition: Pick<SubagentDefinition, "tools" | "inheritTools">,
+  definition: Pick<SubagentDefinition, "tools" | "inheritTools" | "canDelegate">,
   parentToolNames: readonly string[],
 ): string[] {
   const declared = definition.tools.filter(
@@ -137,6 +163,12 @@ export function resolveSubagentToolNames(
   );
   if (!definition.inheritTools) return [...declared];
   const deny = new Set(SUBAGENT_INHERIT_DENY_TOOLS);
+  // A delegating delegate (ADR 0353) re-admits exactly the scoped delegation
+  // lifecycle; every other deny entry (mode switches, asktool, ToolSearch)
+  // stays denied even then.
+  if (definition.canDelegate === true) {
+    for (const name of SUBAGENT_DELEGATION_TOOLS) deny.delete(name);
+  }
   const resolved: string[] = [];
   for (const name of [...parentToolNames, ...declared]) {
     if (deny.has(name)) continue;
@@ -144,6 +176,13 @@ export function resolveSubagentToolNames(
     resolved.push(name);
   }
   return resolved;
+}
+
+/** Whether a definition may itself delegate; absence is the default false. */
+export function subagentCanDelegate(
+  definition: Pick<SubagentDefinition, "canDelegate">,
+): boolean {
+  return definition.canDelegate === true;
 }
 
 /** Tools that can change the workspace; declaring one makes a delegate
@@ -449,6 +488,19 @@ export function parseSubagentDefinition(
     }
   }
 
+  // `canDelegate` is a strict boolean capability (ADR 0353): only the exact
+  // spellings `true`/`false` count, anything else is ignored with a warning
+  // so a typo can never silently grant delegation.
+  const declaredCanDelegate = asScalar(frontmatter.get("candelegate"))?.trim().toLowerCase();
+  let canDelegate: boolean | undefined;
+  if (declaredCanDelegate === "true") canDelegate = true;
+  else if (declaredCanDelegate === "false") canDelegate = false;
+  else if (declaredCanDelegate !== undefined) {
+    warnings.push(
+      `ignoring unrecognized canDelegate "${declaredCanDelegate}" (use true or false; delegation stays off)`,
+    );
+  }
+
   const maxTokens = parseMaxTokens(
     asScalar(frontmatter.get("maxtokens")),
     warnings,
@@ -483,6 +535,7 @@ export function parseSubagentDefinition(
       description,
       tools,
       ...(inheritTools ? { inheritTools: true } : {}),
+      ...(canDelegate !== undefined ? { canDelegate } : {}),
       ...(model ? { model } : {}),
       ...(fallbackModels.length ? { fallbackModels } : {}),
       ...(thinkingLevel ? { thinkingLevel } : {}),

@@ -990,6 +990,18 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Nested delegations indent under their parent; the row's own padding stays
+   untouched so the flat geometry tests keep their exact declaration. */
+.subagent-dock-row[data-depth="1"] { margin-left: 18px; }
+.subagent-dock-row[data-depth="2"] { margin-left: 36px; }
+.subagent-dock-branch-toggle {
+  display: grid; flex: 0 0 auto; width: 18px; height: 18px; place-items: center;
+  border: 0; border-radius: var(--radius-sm); padding: 0; background: transparent;
+  color: var(--ds-text-secondary); cursor: pointer;
+}
+.subagent-dock-branch-toggle:hover { background: var(--ds-bg-hover); color: var(--ds-text-primary); }
+.subagent-dock-row[data-kind="ancestor"] .subagent-dock-row-title { color: var(--ds-text-secondary); }
+
 .todo-dock {
   margin-bottom: 8px;
   border: 1px solid var(--ds-border-subtle);

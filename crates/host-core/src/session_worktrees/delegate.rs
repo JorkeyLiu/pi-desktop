@@ -95,12 +95,21 @@ pub fn tool_env(
     }
 }
 
-async fn session_row(state: &SharedState, session_id: &str) -> Result<WorktreeRow, WorktreeError> {
+/// The worktree a new delegate branches from and eventually merges back
+/// into: the delegation owner's own worktree when a delegating subagent
+/// spawns it (ADR 0353), otherwise the session row. A named owner that has
+/// no live worktree row is an error, never a silent fall back to the
+/// session root — a nested leaf must never merge into the wrong worktree.
+async fn owner_row(
+    state: &SharedState,
+    session_id: &str,
+    owner_delegation_id: Option<&str>,
+) -> Result<WorktreeRow, WorktreeError> {
     let st = state.lock().await;
-    let row = registry::for_owner(&st.db, session_id, None)?.ok_or_else(|| {
+    let row = registry::for_owner(&st.db, session_id, owner_delegation_id)?.ok_or_else(|| {
         WorktreeError::new(
             "WORKTREE_NOT_ISOLATED",
-            "the session has no isolated worktree",
+            "the owning worktree has no isolated row",
         )
     })?;
     if row.status == WorktreeStatus::Missing || !is_real_dir(Path::new(&row.path)) {
@@ -215,8 +224,11 @@ pub async fn create_delegate_worktree(
     git: &GitRunner,
     session_id: &str,
     delegation_id: &str,
+    owner_delegation_id: Option<&str>,
 ) -> Result<WorktreeSummary, WorktreeError> {
-    let session = session_row(state, session_id).await?;
+    // The owning worktree: a delegating subagent's own worktree for a nested
+    // leaf, else the session's (ADR 0353).
+    let session = owner_row(state, session_id, owner_delegation_id).await?;
     let existing = registry::for_owner(&state.lock().await.db, session_id, Some(delegation_id))?;
     if let Some(row) = existing {
         let _guard = repo_lock::lock(Path::new(&row.common_dir)).await;
@@ -403,7 +415,24 @@ pub async fn settle_delegate_worktree(
         return Ok(DelegateSettlement::NoChanges);
     }
 
-    let session = session_row(state, session_id).await?;
+    // Merge lands in the worktree that owns this branch (the delegating
+    // parent's worktree for a nested leaf), resolved by branch so a settle
+    // needs no owner parameter.
+    let session = {
+        let st = state.lock().await;
+        let rows = registry::for_session(&st.db, session_id)?;
+        rows.into_iter()
+            .find(|candidate| candidate.branch == row.owner_branch)
+            .filter(|candidate| {
+                candidate.status != WorktreeStatus::Missing
+                    && is_real_dir(Path::new(&candidate.path))
+            })
+    };
+    let Some(session) = session else {
+        return Ok(DelegateSettlement::NotMerged {
+            reason: "the owning worktree is gone".to_string(),
+        });
+    };
     let permit = match checkpoint_session(
         state,
         git,

@@ -1774,11 +1774,15 @@ Project drag/drop follows these patterns:
   fixed gap above the composer's top edge, at any composer height — because the
   composer is outside the control's containing block. This keeps the
   conversation readable without a second scrollbar or an empty tail.
-- Clicking a delegation topology node opens (or activates) a dedicated
-  `subagent` tab in the work panel instead of expanding the transcript or
-  replacing the tab strip. Multiple delegations coexist as independent tabs —
-  ten subagents yield ten tabs — with the standard tab affordances (activate,
-  drag-reorder, close via ×, middle-click, or Delete, and wheel overflow).
+- Clicking a delegation node — a transcript card, a dock row at any depth
+  (§11.3a of the component spec), or a delegation topology node — opens (or
+  activates) a dedicated `subagent` tab in the work panel instead of
+  expanding the transcript or replacing the tab strip. Tabs open only on
+  that explicit click: a fan-out never mass-opens tabs, so ten subagents
+  yield zero tabs until the user opens some. Delegations the user has
+  opened coexist as independent tabs with the standard tab affordances
+  (activate, drag-reorder, close via ×, middle-click, or Delete, and wheel
+  overflow).
   A tab shows the delegation as a message list: a turn renders its prompt as a
   user row only when one of its children is in the visible projection. A live
   streaming child joins that same turn with its prompt; once it settles
@@ -1788,13 +1792,15 @@ Project drag/drop follows these patterns:
   rejected resume started no run, so it renders no row there: its brief was
   never delivered, and the failed request stays visible only as the parent's
   failed tool row. A continuation's prompt appears once — its `Task` marker
-  row — never again as a repeated child echo. The tab is read-only: child
-  control belongs to the
-  parent model's own `Task`, `TaskSteer`, `Task(resume)`, and `TaskStop` calls,
-  so the footer is a compact model/reasoning strip (bot icon, model id `·`
-  reasoning level) rendered as plain display, and the transcript occupies the
-  rest of the pane. There is no textarea, disabled explanation, Send, attach,
-  or draft control in any state. The sole exception is the emergency stop:
+  row — never again as a repeated child echo. The footer carries a
+  text-only direct input above a compact model/reasoning strip (bot icon,
+  model id `·` reasoning level) rendered as plain display, and the
+  transcript occupies the rest of the pane. Sending to a running child
+  steers it; sending to a settled child continues its chain — alongside,
+  not instead of, the parent model's own `Task`, `TaskSteer`,
+  `Task(resume)`, and `TaskStop` calls. The input is local-only and fails
+  closed (no input at all for remote or native-Pi sessions); there is no
+  attachment control. The other user-direct exception is the emergency stop:
   while the chain's latest run is running, the footer's right end (the former
   composer stop slot) carries that one child's compact stop handle; settled,
   `stopped`, or `aborted` runs render no stop control. Every tab of a chain follows its newest run: a continuation opened

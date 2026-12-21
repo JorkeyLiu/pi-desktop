@@ -15,6 +15,8 @@ import {
   delegationIsCreating,
   isDelegationActivityItem,
   subagentOutcome,
+  type SubagentOutcome,
+  type SubagentTiming,
 } from "../../../lib/subagent-topology";
 import { toolResultPayload } from "../../../lib/tool-presentation";
 
@@ -33,6 +35,26 @@ export type DockSubagent = {
   title: string;
   role: string;
   creating: boolean;
+  /**
+   * The spawning delegation this row was delegated by, resolved to that
+   * chain's latest segment id. Absent for a root delegation (spawned by the
+   * session's own agent) and while a creating row has no handle yet.
+   */
+  parentDelegationId?: string;
+  /** Hierarchy depth: 0 for a root delegation, 1 for its children, and so on. */
+  depth: number;
+  /**
+   * `active` rows are still running themselves. `ancestor` rows have settled
+   * (or are still creating) and are retained only because a descendant is
+   * active, so the path to the running work stays readable.
+   */
+  kind: "active" | "ancestor";
+  /** The row's own outcome, stated for a retained ancestor. */
+  outcome?: string;
+  /** Own completion time for a settled ancestor, so its duration stops ticking. */
+  completedAt?: number;
+  /** Number of active descendants below this row (itself excluded). */
+  activeDescendantCount: number;
   /** `startedAt` from the runtime, or the call's timestamp while creating. */
   startedAt?: number;
   /**
@@ -105,8 +127,11 @@ function callStartedAt(message: UiMessage): number | undefined {
  * longer live is reconstructed exactly as the transcript reconstructs it
  * (`collectDelegationStatuses` with `turnLive: false` turns every leftover
  * `running` into `aborted`), and an `aborted` node is not running, so it is not
- * a row: completed, stopped, failed, timed-out, interrupted and
- * runtime-restart leftovers never clutter the dock.
+ * an active row: completed, stopped, failed, timed-out, interrupted and
+ * runtime-restart leftovers never clutter the dock as active rows. The one
+ * exception is hierarchy: a settled ancestor whose descendant is still
+ * active is retained as an `ancestor` row (below) so the running leaf keeps
+ * its place in the tree; summary counts include active rows only.
  *
  * Consequence worth keeping: entries outside the live set are skipped instead
  * of computed. That is the same answer — a non-live entry can only produce
@@ -127,6 +152,7 @@ export function collectDockSubagents({
   history,
   tail,
   running,
+  executingDelegationIds,
   index: providedIndex,
 }: {
   /** Full session messages: titles resolve across a whole resume chain. */
@@ -134,58 +160,173 @@ export function collectDockSubagents({
   history: readonly TranscriptEntry[];
   tail: TranscriptEntry | undefined;
   running: boolean;
+  /**
+   * Live-truth delegation ids from the runtime status restored on open
+   * (ADR 0353). When present, a user-origin row reading `running` whose
+   * delegation the owning process is not executing is a stale marker
+   * from a dead process, not a live run. Absent (legacy/native status)
+   * keeps snapshot behavior.
+   */
+  executingDelegationIds?: ReadonlySet<string>;
   /** A caller-held analysis of the same messages; built here when absent. */
   index?: SubagentTranscriptIndex;
 }): DockSubagent[] {
-  if (!running) return [];
-  const live = collectLiveDelegationEntries(history, tail, running);
-  if (live.size === 0) return [];
-  // One analysis of this transcript answers every row's chain question: the
-  // live row set is what the dock iterates, not what it re-scans for.
   const index = providedIndex ?? subagentTranscriptIndex(messages);
+  // The session running flag gates parent-turn delegations only: a
+  // user-origin continuation runs while the parent stays idle (it never
+  // awakens the parent), so its absence must not hide rows the user started.
+  const live = running ? collectLiveDelegationEntries(history, tail, true) : new Map<string, true>();
+  if (!running && index.userOriginRows.size === 0) return [];
   const entries = tail ? [...history, tail] : [...history];
-  const rows = new Map<string, DockSubagent>();
+  type Candidate = DockSubagent & { outcome: string };
+  const candidates = new Map<string, Candidate>();
+  const byDelegation = new Map<string, Candidate>();
+  const consider = (message: UiMessage, statuses: ReadonlyMap<string, SubagentOutcome>, timings: ReadonlyMap<string, SubagentTiming>) => {
+    const payload = asRecord(toolResultPayload(message));
+    const delegationId = typeof payload?.delegationId === "string" ? payload.delegationId.trim() : "";
+    if (delegationId && index.latestDelegationId(delegationId) !== delegationId) return;
+    const outcome = subagentOutcome(message, statuses);
+    // Stale-marker prune (ADR 0353): a user-origin row can outlive its
+    // process with status `running` persisted and no settlement ever
+    // written. When the owning process's live-truth set is known and
+    // does not name this delegation, the marker is dead, not running —
+    // skip it instead of synthesizing an outcome. Parent-turn rows keep
+    // the live-set reconstruction above; settled snapshots never reach
+    // this branch because their outcome is not `running`.
+    if (
+      executingDelegationIds !== undefined &&
+      delegationId &&
+      index.userOriginRows.has(message.id) &&
+      outcome === "running" &&
+      !executingDelegationIds.has(delegationId)
+    ) {
+      return;
+    }
+    const key = delegationId ? `delegation:${delegationId}` : `call:${message.toolCallId || message.id}`;
+    if (candidates.has(key)) return;
+    const role = stringField(payload, "agent") || stringField(asRecord(message.toolArgs), "agent");
+    const timing = delegationId ? timings.get(delegationId) : undefined;
+    const startedAt = timing?.startedAt ?? timestamp(payload?.startedAt) ?? callStartedAt(message);
+    const completedAt = timing?.completedAt ?? timestamp(payload?.completedAt);
+    const metrics = delegationId ? dockSubagentMetrics(index, delegationId) : undefined;
+    const parentRaw = typeof payload?.parentDelegationId === "string" ? payload.parentDelegationId.trim() : "";
+    const parentDelegationId = parentRaw && delegationId ? index.latestDelegationId(parentRaw) : "";
+    const candidate: Candidate = {
+      key,
+      ...(delegationId ? { delegationId } : {}),
+      title: (delegationId ? index.title(delegationId) : "") || role,
+      role,
+      creating: delegationIsCreating(message),
+      ...(parentDelegationId ? { parentDelegationId } : {}),
+      depth: 0,
+      kind: outcome === "running" ? "active" : "ancestor",
+      outcome,
+      ...(completedAt !== undefined ? { completedAt } : {}),
+      activeDescendantCount: 0,
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(metrics ? { metrics } : {}),
+    };
+    candidates.set(key, candidate);
+    if (delegationId) byDelegation.set(delegationId, candidate);
+  };
+  const noStatuses = new Map<string, never>();
+  const noTimings = new Map<string, never>();
+  const isUserRow = (message: UiMessage) => index.userOriginRows.has(message.id);
   for (const entry of entries) {
-    if (entry.kind !== "assistant-turn" || !live.has(entry.id)) continue;
-    const items: AssistantActivityItem[] = assistantTurnTools(entry).map(
-      (message) => ({ kind: "tool" as const, message }),
-    );
-    const statuses = collectDelegationStatuses(items, { turnLive: true });
-    const timings = collectDelegationTimings(items);
+    if (entry.kind !== "assistant-turn") continue;
+    const turnLive = live.has(entry.id);
+    const items: AssistantActivityItem[] = assistantTurnTools(entry).map((message) => ({ kind: "tool" as const, message }));
+    // Parent-turn rows use the live set (turnLive reconstruction bounds a
+    // settled parent's leftovers); user-origin rows are considered in every
+    // turn, snapshot-authoritative — the same exemption the topology's
+    // status reconstruction already gives them — except that a known
+    // live-truth set prunes a `running` marker its process no longer
+    // executes (see `consider`).
+    const statuses = turnLive ? collectDelegationStatuses(items, { turnLive: true }) : undefined;
+    const timings = turnLive ? collectDelegationTimings(items) : noTimings;
     for (const item of items) {
       if (!isDelegationActivityItem(item)) continue;
-      const { message } = item;
-      const payload = asRecord(toolResultPayload(message));
-      const rawId = payload?.delegationId;
-      const delegationId = typeof rawId === "string" ? rawId.trim() : "";
-      // A resumed chain is one piece of work: only its latest run is live.
-      if (delegationId && index.latestDelegationId(delegationId) !== delegationId) {
-        continue;
-      }
-      if (subagentOutcome(message, statuses) !== "running") continue;
-      const key = delegationId
-        ? `delegation:${delegationId}`
-        : `call:${message.toolCallId || message.id}`;
-      if (rows.has(key)) continue;
-      const role = stringField(payload, "agent") || stringField(asRecord(message.toolArgs), "agent");
-      const timing = delegationId ? timings.get(delegationId) : undefined;
-      const startedAt =
-        timing?.startedAt ??
-        timestamp(payload?.startedAt) ??
-        callStartedAt(message);
-      const metrics = delegationId ? dockSubagentMetrics(index, delegationId) : undefined;
-      rows.set(key, {
-        key,
-        ...(delegationId ? { delegationId } : {}),
-        title: (delegationId ? index.title(delegationId) : "") || role,
-        role,
-        creating: delegationIsCreating(message),
-        ...(startedAt !== undefined ? { startedAt } : {}),
-        ...(metrics ? { metrics } : {}),
-      });
+      if (!turnLive && !isUserRow(item.message)) continue;
+      consider(item.message, statuses ?? noStatuses, timings);
     }
   }
-  return [...rows.values()];
+  // User-origin rows the projection never groups into a turn (hidden markers
+  // outside any visible turn): consider them from the raw messages so a
+  // continuation stays listed whatever later turns the parent runs.
+  for (const message of messages) {
+    if (!isUserRow(message)) continue;
+    consider(message, noStatuses, noTimings);
+  }
+  // Ancestor backfill: a user-origin leaf's ancestor rows may sit in turns
+  // the live set no longer covers. Synthesize them from the chain index
+  // (title/agent/parentage resolve across the whole transcript) so the
+  // running leaf keeps its ancestry. Outcome/duration stay unsettled-worded:
+  // the index carries no settlement facts, and the row only retains path
+  // context while a descendant runs.
+  const synthesizeAncestors = () => {
+    for (const candidate of [...candidates.values()]) {
+      if (!candidate.parentDelegationId) continue;
+      const parentId = candidate.parentDelegationId;
+      if (byDelegation.has(parentId)) continue;
+      const parentTitle = index.title(parentId);
+      const parentRole = index.agents.get(parentId) ?? "";
+      const synthesized: Candidate = {
+        key: `delegation:${parentId}`,
+        delegationId: parentId,
+        title: parentTitle || parentRole,
+        role: parentRole,
+        creating: false,
+        depth: 0,
+        kind: "ancestor",
+        outcome: "completed",
+        activeDescendantCount: 0,
+      };
+      candidates.set(synthesized.key, synthesized);
+      byDelegation.set(parentId, synthesized);
+    }
+  };
+  synthesizeAncestors();
+  const active = [...candidates.values()].filter((c) => c.outcome === "running");
+  if (active.length === 0) return [];
+  const resolveParent = (c: Candidate): Candidate | undefined => {
+    if (!c.parentDelegationId) return undefined;
+    return byDelegation.get(c.parentDelegationId) ?? byDelegation.get(index.latestDelegationId(c.parentDelegationId));
+  };
+  const retained = new Set<Candidate>(active);
+  for (const start of active) {
+    let cursor: Candidate | undefined = resolveParent(start);
+    const seen = new Set<Candidate>();
+    while (cursor && !seen.has(cursor)) { seen.add(cursor); retained.add(cursor); cursor = resolveParent(cursor); }
+  }
+  for (const c of retained) {
+    let count = 0;
+    for (const a of active) {
+      if (a === c) continue;
+      let cursor: Candidate | undefined = resolveParent(a);
+      const seen = new Set<Candidate>();
+      while (cursor && !seen.has(cursor)) { if (cursor === c) { count += 1; break; } seen.add(cursor); cursor = resolveParent(cursor); }
+    }
+    c.activeDescendantCount = count;
+    let depth = 0;
+    let cursor: Candidate | undefined = resolveParent(c);
+    const seenDepth = new Set<Candidate>([c]);
+    while (cursor && !seenDepth.has(cursor)) { depth += 1; seenDepth.add(cursor); cursor = resolveParent(cursor); }
+    c.depth = depth;
+  }
+  return [...candidates.values()].filter((c) => retained.has(c)).map((c) => ({ ...c, ...(c.kind === "active" ? { outcome: undefined } : {}) }));
+}
+
+export function dockChildrenOf(rows: readonly DockSubagent[], delegationId: string): DockSubagent[] {
+  const target = delegationId.trim();
+  return target ? rows.filter((row) => row.parentDelegationId === target) : [];
+}
+
+export function dockActiveCount(rows: readonly DockSubagent[]): number {
+  return rows.filter((row) => row.kind === "active").length;
+}
+
+export function dockSummaryCount(rows: readonly DockSubagent[]): number {
+  return dockActiveCount(rows);
 }
 
 /**
@@ -219,14 +360,15 @@ function dockSubagentMetrics(
   };
 }
 /**
- * How long a row has been running, from its own start. Live elapsed is UI only:
- * a settled row never reaches the dock, and a missing start reports none.
+ * How long a row has been running, from its own start. Live elapsed is UI only.
+ * A retained settled ancestor stops at its own completion time instead of
+ * ticking to now; a missing start reports none.
  */
 export function dockSubagentDuration(
   agent: DockSubagent,
   now: number,
 ): number | undefined {
-  return agent.startedAt === undefined
-    ? undefined
-    : Math.max(0, now - agent.startedAt);
+  if (agent.startedAt === undefined) return undefined;
+  const end = agent.kind === "ancestor" && agent.completedAt !== undefined ? agent.completedAt : now;
+  return Math.max(0, end - agent.startedAt);
 }

@@ -61,6 +61,7 @@ import {
   type SubagentTranscriptUnit,
 } from "../../lib/subagent-hydration";
 import { delegateModelId, delegateThinkingLevel } from "../../features/chat/transcript/model";
+import { SubagentDirectInput } from "./SubagentDirectInput";
 
 /**
  * The work-panel tab showing one delegation as a conversation (issue #917).
@@ -69,14 +70,11 @@ import { delegateModelId, delegateThinkingLevel } from "../../features/chat/tran
  * parent sent renders as a user row, and the rows the delegate produced under
  * that call render with the main transcript's own message-list language.
  *
- * This view is read-only apart from one emergency control. A child's
- * conversation is driven by the parent model alone — `Task` starts it,
- * `TaskSteer` queues a follow-up into a running one, `Task(resume)`
- * continues a settled one, `TaskStop` cancels one — so the footer is a
- * compact model/reasoning strip with no send, steer, or continue control.
- * While the chain's latest run is running, the footer's right end (the
- * former composer stop slot) carries that one child's compact emergency
- * stop; there is no composer to restore it beside.
+ * The footer carries a text-only direct input beside the emergency stop:
+ * while the chain runs, sending steers it; once settled, sending continues
+ * it. The parent model still drives the child through `Task`/`TaskSteer`/
+ * `Task(resume)`/`TaskStop`; the direct input is the user's own text to the
+ * same chain-latest delegation, gated fail-closed to local sessions.
  *
  * The tab is its whole chain, not one run of it: status and transcript resolve
  * the chain's newest run, so a continuation opened elsewhere (a new card,
@@ -157,6 +155,44 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     return direct ?? "aborted";
   }, [messages, activeDelegationId, statuses]);
   const running = outcome === "running";
+  // Minimal ancestry path (Main / … / this chain) from the Task records this
+  // tab already carries: each payload's `parentDelegationId` names the
+  // immediate spawner. Shown only when a parent link actually resolves —
+  // a root delegation renders no path rather than an invented one.
+  const ancestryPath = useMemo(() => {
+    const byDelegation = new Map<string, { label: string; parent?: string }>();
+    for (const message of messages) {
+      if (message.role !== "tool") continue;
+      const payload = toolResultPayload(message);
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) continue;
+      const record = payload as Record<string, unknown>;
+      const id = typeof record.delegationId === "string" ? record.delegationId : "";
+      if (!id || byDelegation.has(id)) continue;
+      const args = (message.toolArgs ?? {}) as Record<string, unknown>;
+      const label =
+        (typeof args.description === "string" && args.description) ||
+        (typeof record.agent === "string" && record.agent) ||
+        id;
+      byDelegation.set(id, {
+        label,
+        ...(typeof record.parentDelegationId === "string" && record.parentDelegationId
+          ? { parent: record.parentDelegationId }
+          : {}),
+      });
+    }
+    const labels: string[] = [];
+    let cursor: string | undefined = activeDelegationId;
+    const seen = new Set<string>();
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      const node = byDelegation.get(cursor);
+      if (!node) return null;
+      labels.unshift(node.label);
+      cursor = node.parent ? subagentChainLatestDelegationId(messages, node.parent) : undefined;
+      if (node.parent && cursor === node.parent) cursor = node.parent;
+    }
+    return labels.length > 1 ? labels.map((label) => label) : null;
+  }, [messages, activeDelegationId]);
 
   const delegateSettings = useMemo(() => {
     const result = messages.find((message) => {
@@ -769,6 +805,11 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
           <span className="subagent-transcript-status" role="status">
             {t(`chat.subagentStatus.${outcome}`)}
           </span>
+          {ancestryPath ? (
+            <span className="subagent-transcript-ancestry" data-testid="subagent-ancestry">
+              {t("chat.subagentAncestryLabel")}: {[t("chat.subagentAncestryRoot"), ...ancestryPath].join(" / ")}
+            </span>
+          ) : null}
           {chainMetrics ? (
             <div
               className="subagent-transcript-metrics"
@@ -971,6 +1012,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
           </section>
         ) : null}
         <footer className="subagent-transcript-footer" data-testid="subagent-panel-footer">
+          <SubagentDirectInput sessionId={activeSessionId ?? null} delegationId={activeDelegationId} running={running} />
           <div className="subagent-transcript-footer-binding">
             <span
               className="subagent-transcript-model-static"

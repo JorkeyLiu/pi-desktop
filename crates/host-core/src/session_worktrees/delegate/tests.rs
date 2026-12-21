@@ -63,7 +63,7 @@ async fn env() -> Env {
 
 impl Env {
     async fn create(&self, delegation: &str) -> PathBuf {
-        create_delegate_worktree(&self.state, &self.git, &self.session, delegation)
+        create_delegate_worktree(&self.state, &self.git, &self.session, delegation, None)
             .await
             .unwrap();
         tool_root(&self.state.lock().await.db, &self.session, Some(delegation))
@@ -361,7 +361,7 @@ async fn a_switched_branch_never_receives_a_subagent_checkpoint() {
 
     git_cmd(&env.session_root, &["checkout", "-q", "-b", "side"]);
     fs::write(env.session_root.join("parent.txt"), "draft").unwrap();
-    let error = create_delegate_worktree(&env.state, &env.git, &env.session, "chain-b")
+    let error = create_delegate_worktree(&env.state, &env.git, &env.session, "chain-b", None)
         .await
         .unwrap_err();
     assert_eq!(error.code, "WORKTREE_SESSION_BRANCH_CHANGED");
@@ -399,4 +399,46 @@ async fn a_subagent_folder_replaced_by_a_link_is_reattached_without_its_target()
     assert_eq!(read(&a.join("g.txt")), "committed");
     assert_eq!(read(&outside.join("KEEP_ME.txt")), "keep");
     assert!(!outside.join("g.txt").exists());
+}
+
+/// ADR 0353: a nested leaf branches from its delegating owner's worktree
+/// and merges back there first — never independently into the session
+/// worktree. The owner then merges its own worktree into the session.
+#[tokio::test]
+async fn a_nested_leaf_merges_into_its_owning_worktree_before_the_owner_merges_up() {
+    let env = env().await;
+    let nexus = env.create("chain-nexus").await;
+    fs::write(nexus.join("nexus.txt"), "from nexus").unwrap();
+
+    create_delegate_worktree(
+        &env.state,
+        &env.git,
+        &env.session,
+        "chain-leaf",
+        Some("chain-nexus"),
+    )
+    .await
+    .unwrap();
+    let leaf = tool_root(&env.state.lock().await.db, &env.session, Some("chain-leaf"))
+        .unwrap()
+        .unwrap();
+    assert_ne!(leaf, nexus);
+    assert_eq!(read(&leaf.join("nexus.txt")), "from nexus");
+    fs::write(leaf.join("leaf.txt"), "from leaf").unwrap();
+
+    let settlement = env.settle("chain-leaf", true).await;
+    assert!(
+        matches!(settlement, DelegateSettlement::Merged { .. }),
+        "{settlement:?}"
+    );
+    assert_eq!(read(&nexus.join("leaf.txt")), "from leaf");
+    assert!(!env.session_root.join("leaf.txt").exists());
+
+    let settlement = env.settle("chain-nexus", true).await;
+    assert!(
+        matches!(settlement, DelegateSettlement::Merged { .. }),
+        "{settlement:?}"
+    );
+    assert_eq!(read(&env.session_root.join("leaf.txt")), "from leaf");
+    assert_eq!(read(&env.session_root.join("nexus.txt")), "from nexus");
 }

@@ -86,11 +86,11 @@ test("the tab mounts the compact stop at the former composer slot, chain-latest 
   assert.ok(footerAt >= 0 && stopAt > footerAt && stopAt < footerEnd, "tab stop is not inside the footer");
 });
 
-test("the dock mounts a compact per-row stop sibling, only with a delegation id", () => {
+test("the dock mounts a compact per-row stop sibling, only on an active row with a delegation id", () => {
   assert.match(dock, /import \{ SubagentStopButton \} from "\.\.\/features\/chat\/transcript\/SubagentStopButton";/);
   assert.match(
     dock,
-    /\{agent\.delegationId \? \(\s*<SubagentStopButton\s+delegationId=\{agent\.delegationId\}\s+running=\{!agent\.creating\}\s+name=\{agent\.role \|\| title\}\s+compact\s+\/>\s*\) : null\}/,
+    /\{agent\.delegationId && agent\.kind === "active" \? \(\s*<SubagentStopButton\s+delegationId=\{agent\.delegationId\}\s+running=\{!agent\.creating\}\s+name=\{agent\.role \|\| title\}\s+compact\s+\/>\s*\) : null\}/,
   );
   // A sibling of the row's open action, never nested inside it, and there is
   // no dock-wide stop in the header or anywhere else in the dock.

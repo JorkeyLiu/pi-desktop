@@ -18,6 +18,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  BUILTIN_NEXUS_DOCUMENT,
   BUILTIN_SUBAGENT_DOCUMENT,
   mergeSubagentDefinitions,
   parseSubagentDefinition,
@@ -60,6 +61,7 @@ export function subagentDefinitionDir(_workspaceRoot: string): string {
  * model, and thinking level (ADR 0246).
  */
 export const BUILTIN_SUBAGENT_DOCUMENTS: readonly string[] = [
+  BUILTIN_NEXUS_DOCUMENT,
   BUILTIN_SUBAGENT_DOCUMENT,
 ];
 

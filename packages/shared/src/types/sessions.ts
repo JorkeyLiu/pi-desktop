@@ -480,6 +480,15 @@ export type AgentStatus = {
   modelId?: string;
   pendingToolConfirmations: number;
   activity?: AgentActivity;
+  /**
+   * Delegations this process is executing right now (ADR 0353). The
+   * renderer restores status on session open; a user-origin continuation
+   * runs while the parent turn is idle, so `isRunning` alone cannot tell
+   * a genuine live continuation from a persisted `running` Task marker
+   * left by a previous process. Absent means the status source does not
+   * report live delegations (legacy/native) and says nothing.
+   */
+  executingDelegationIds?: string[];
 };
 
 /** Bounded provider diagnostics shown while the runtime waits before retrying. */

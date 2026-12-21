@@ -1931,3 +1931,93 @@ describe("generation throughput", () => {
     });
   });
 });
+
+describe("SubagentRun bounded nested delegation (ADR 0353)", () => {
+  it("frames a delegating definition with leaf-only spawning", () => {
+    const prompt = composeSubagentSystemPrompt({
+      definition: definition({ canDelegate: true }),
+      toolNames: ["Read", "Task", "TaskWait"],
+    });
+    expect(prompt).toContain("may not spawn another delegating agent");
+    expect(prompt).not.toContain("or delegate further");
+    const leaf = composeSubagentSystemPrompt({
+      definition: definition(),
+      toolNames: ["Read"],
+    });
+    expect(leaf).toContain("or delegate further");
+  });
+
+  it("stays alive for child reports, steers them in, then settles", async () => {
+    const pendingChildReports = vi
+      .fn()
+      .mockResolvedValueOnce("CHILD REPORT: leaf found x at a.ts:10")
+      .mockResolvedValue(undefined);
+    const { run } = createRun({
+      definition: definition({ canDelegate: true }),
+      pendingChildReports,
+    });
+    const steer = vi.fn();
+    let idleCalls = 0;
+    run.agent = {
+      prompt: vi.fn(async () => {
+        run.handleEvent({
+          type: "message_end",
+          message: assistantMessage({
+            content: [{ type: "text", text: "Preliminary plan." }],
+          }),
+        });
+      }),
+      waitForIdle: vi.fn(async () => {
+        idleCalls += 1;
+        if (idleCalls === 2) {
+          run.handleEvent({
+            type: "message_end",
+            message: assistantMessage({
+              content: [{ type: "text", text: "Integrated final report." }],
+            }),
+          });
+        }
+      }),
+      steer,
+      abort: vi.fn(),
+    };
+
+    const result = await (run as unknown as SubagentRun).run();
+
+    expect(pendingChildReports).toHaveBeenCalledTimes(2);
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(steer.mock.calls[0][0]).toMatchObject({
+      role: "user",
+      content: "CHILD REPORT: leaf found x at a.ts:10",
+    });
+    expect(result.status).toBe("completed");
+    expect(result.report).toContain("Integrated final report.");
+  });
+
+  it("settles immediately when no child report is pending", async () => {
+    const pendingChildReports = vi.fn().mockResolvedValue(undefined);
+    const { run } = createRun({
+      definition: definition({ canDelegate: true }),
+      pendingChildReports,
+    });
+    run.agent = {
+      prompt: vi.fn(async () => {
+        run.handleEvent({
+          type: "message_end",
+          message: assistantMessage({
+            content: [{ type: "text", text: "Done with no children." }],
+          }),
+        });
+      }),
+      waitForIdle: vi.fn().mockResolvedValue(undefined),
+      steer: vi.fn(),
+      abort: vi.fn(),
+    };
+
+    const result = await (run as unknown as SubagentRun).run();
+
+    expect(pendingChildReports).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe("completed");
+    expect(result.report).toContain("Done with no children.");
+  });
+});
