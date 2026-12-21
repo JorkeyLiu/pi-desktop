@@ -87,6 +87,12 @@ function load(file, imports) {
 }
 
 const messageRowFile = new URL("../src/features/chat/transcript/MessageRow.tsx", import.meta.url);
+// The shared roving-focus handler the delete menu now imports; the real
+// module loads (its react import is type-only and erased).
+const { onMenuKeyDown } = load(
+  new URL("../src/features/chat/transcript/menu-keyboard.ts", import.meta.url),
+  { react: {} },
+);
 
 /* ------------------------------------------------------------------ */
 /* 1. Interaction harness: a minimal hooks renderer over element     */
@@ -276,6 +282,7 @@ function mountDeleteMenu(tContext, props, { calls, optionCalls = [], deleteOptio
     "../../../components/settings/AnchoredMenu": { AnchoredMenu: AnchoredMenuStub },
     "./shared": sharedStub,
     "./TranscriptMenu": { useTranscriptMenu: () => () => {} },
+    "./menu-keyboard": { onMenuKeyDown },
     "./ActionBarSlots": { ActionSlotSide: NullStub },
     "./UserMessageEditor": { UserMessageEditor: NullStub },
     "./SessionMessageOrigin": { SessionMessageOrigin: NullStub },
@@ -722,6 +729,7 @@ const { MessageRow } = load(messageRowFile, {
   },
   "./TranscriptMenu": { useTranscriptMenu: () => () => {} },
   "./ActionBarSlots": { ActionSlotSide: () => null },
+  "./menu-keyboard": { onMenuKeyDown },
   "./UserMessageEditor": { UserMessageEditor: () => null },
   "./SessionMessageOrigin": { SessionMessageOrigin: () => null },
   "./useMessageImageViewer": {

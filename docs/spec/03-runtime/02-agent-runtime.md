@@ -666,12 +666,21 @@ conversation-only view from the same baseline. The request carries an optional
 `mode` of `"task_flow"` or `"message_flow"`; an absent field means `task_flow`,
 and an unknown value is refused with `INVALID_ARGUMENT` instead of being
 silently defaulted. The rebuild triggers are the builtin command
-`builtin.agent.rebuildContext` (`/rebuild`, which always requests `task_flow`)
-and the Rebuild action in the composer context inspector, whose shared mode
-control selects the mode of its own request; undo has its own entry points in
+`builtin.agent.rebuildContext` (`/rebuild`, which always requests `task_flow`),
+the Rebuild action in the composer context inspector, whose shared mode
+control selects the mode of its own request, and the per-message anchored
+entry on a completed assistant turn's action bar, whose menu offers the same
+two modes and asks no confirmation — a rebuild is undoable and the raw
+transcript is untouched, unlike delete; undo has its own entry points in
 §5.1b. Automatic compaction, provider overflow recovery, `new_context`, and
 `/compact` keep their existing behavior; neither operation adds a threshold,
 setting, schedule, or model tool.
+
+An anchored rebuild carries `anchorMessageId` — the last durable message id
+of the chosen turn — as an inclusive end: the transcript head through the
+anchor is projected and every row after the anchor is kept verbatim raw. An
+absent anchor rebuilds through the tail. An anchor that is not found in the
+transcript is refused and installs nothing.
 
 The projection starts from the baseline: the most recent actual compaction
 checkpoint — `summary`, `fresh_window`, or retained-tail fallback — carried

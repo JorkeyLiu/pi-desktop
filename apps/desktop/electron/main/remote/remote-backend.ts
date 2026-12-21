@@ -247,7 +247,11 @@ export function createRemoteBackend(options: RemoteBackendOptions): RemoteBacken
         const req = args[0] as AgentRebuildContextRequest;
         const accepted = await client.request<{ accepted?: boolean }>(
           "session/rebuildContext",
-          { sessionId: hostIdFor(args), ...(req.mode ? { mode: req.mode } : {}) },
+          {
+            sessionId: hostIdFor(args),
+            ...(req.mode ? { mode: req.mode } : {}),
+            ...(req.anchorMessageId ? { anchorMessageId: req.anchorMessageId } : {}),
+          },
         );
         return { accepted: accepted?.accepted === true } satisfies AgentRebuildContextResponse;
       }

@@ -55,7 +55,8 @@ builtin command contracts.
   stamp `strategy: "task_flow"` and record the projection in
   `details.rebuildMode` and the mark's `rebuildMode`; a legacy record without it
   reads as `task_flow`. `/rebuild` always requests the default and gains no
-  slash argument — the inspector's shared mode control picks the mode — and a
+  slash argument — the inspector's shared mode control and the per-message
+  anchored entry on a completed assistant turn pick the mode — and a
   rebuild in the other mode reprojects the raw baseline instead of the
   projection in force. A later rebuild moves the one active rebuild line, and
   undo clears whichever mode is in force; it never adds a second row

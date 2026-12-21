@@ -46,6 +46,7 @@ const TurnIdParams = Type.Object({ turnId: Type.String({ minLength: 1 }) });
 const RebuildContextParams = Type.Object({
   sessionId: Type.String({ minLength: 1 }),
   mode: Type.Optional(Type.Union([Type.Literal("task_flow"), Type.Literal("message_flow")])),
+  anchorMessageId: Type.Optional(Type.String({ minLength: 1 })),
 });
 const AttachParams = Type.Object({
   sessionId: Type.String({ minLength: 1 }),
@@ -376,7 +377,7 @@ export function createOperations(): Map<RacpOperation, OperationHandler> {
     const input = check(RebuildContextParams, params);
     const rebuild = context.operations.sessions.rebuildContext;
     if (!rebuild) throw new RacpError("CAPABILITY_UNAVAILABLE", "task-context rebuild is not offered by this Host");
-    return rebuild.call(context.operations.sessions, input.sessionId, input.mode);
+    return rebuild.call(context.operations.sessions, input.sessionId, input.mode, input.anchorMessageId);
   });
   handlers.set("session/undoContextRebuild", async (context, params) => {
     const input = check(SessionIdParams, params);

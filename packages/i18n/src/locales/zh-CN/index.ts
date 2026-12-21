@@ -532,6 +532,7 @@ export const zhCN = {
     contextRebuildDroppedThinking: "丢弃的思考块",
     contextRebuildDroppedMessages: "被折叠掉的消息",
     contextRebuildAction: "重建上下文",
+    rebuildContextHere: "在此处重建上下文",
     contextRebuildActionTitle: "按任务流重建模型上下文，不请求模型生成摘要",
     contextRebuildActionTitleMessageFlow: "按消息流重建模型上下文，不请求模型生成摘要",
     contextRebuildQueued: "重建已排队，将在下一个安全边界执行",

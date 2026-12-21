@@ -207,6 +207,69 @@ function staleAnchorHistory(totalTokens: number): UiMessage[] {
     },
   ];
 }
+/**
+ * History for an anchored rebuild: anchoring on the `anchor-t2` tool row
+ * projects everything through that folded Read turn, while the reply and
+ * user message after it stay raw behind the checkpoint.
+ */
+function anchoredHistory(): UiMessage[] {
+  const createdAt = (second: number) => `2026-07-28T00:00:0${second}Z`;
+  return [
+    {
+      id: "anchor-u1",
+      role: "user",
+      content: "older task context",
+      createdAt: createdAt(0),
+      status: "complete",
+    },
+    {
+      id: "anchor-a1",
+      role: "assistant",
+      content: "older answer",
+      createdAt: createdAt(1),
+      status: "complete",
+    },
+    {
+      id: "anchor-u2",
+      role: "user",
+      content: "now inspect the log",
+      createdAt: createdAt(2),
+      status: "complete",
+    },
+    {
+      id: "anchor-a2",
+      role: "assistant",
+      content: "Checking the log now.",
+      createdAt: createdAt(3),
+      status: "complete",
+    },
+    {
+      id: "anchor-t2",
+      role: "tool",
+      content: "raw log body line",
+      toolResult: { content: [{ type: "text", text: "raw log body line" }] },
+      toolCallId: "call-raw",
+      toolName: "Read",
+      toolArgs: { path: "app.log" },
+      createdAt: createdAt(4),
+      status: "complete",
+    },
+    {
+      id: "anchor-a3",
+      role: "assistant",
+      content: "Log inspected: all clear.",
+      createdAt: createdAt(5),
+      status: "complete",
+    },
+    {
+      id: "anchor-u3",
+      role: "user",
+      content: "thanks, summarize",
+      createdAt: createdAt(6),
+      status: "complete",
+    },
+  ];
+}
 
 function contextUsageOf(record: ContextCompactionRecord): {
   beforeTokens: number;
@@ -2209,5 +2272,102 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     } finally {
       await runtime.dispose();
     }
+  });
+  it("projects from the start through the anchor inclusive and keeps only what follows raw", async () => {
+    const host = { call: vi.fn(compactionSourceResponder({ messages: anchoredHistory() })) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent, history: anchoredHistory() });
+
+    // The anchor is the tool-result row of the Read turn: that whole turn is
+    // the last thing projected, and only the messages after it stay raw.
+    expect(await runtime.rebuildContext(undefined, "anchor-t2")).toBe(true);
+
+    const checkpoints = appendedCheckpoints(host);
+    expect(checkpoints).toHaveLength(1);
+    const checkpoint = checkpoints[0]!;
+    expect(checkpoint.throughMessageId).toBe("anchor-t2");
+    expect(contextUsageOf(checkpoint).afterTokens).toBeGreaterThan(0);
+    expect(contextUsageOf(checkpoint).beforeTokens).toBeGreaterThan(0);
+
+    const tail = checkpoint.retainedTail as AgentMessage[];
+    const tailJson = JSON.stringify(tail);
+    expect(tailJson).toContain("older task context");
+    expect(tailJson).toContain("older answer");
+    expect(tailJson).toContain("now inspect the log");
+    expect(tailJson).toContain("Checking the log now.");
+    // The anchor turn's own tool pair is folded by the projection, not kept raw.
+    expect(tailJson).toContain("[historical tool record]");
+    expect(tailJson).not.toContain("raw log body line");
+    expect(tail.some((message) => message.role === "toolResult")).toBe(false);
+    expect(tailJson).not.toContain("\"toolCall\"");
+    // Strictly-after messages are not in the persisted tail at all.
+    expect(tailJson).not.toContain("Log inspected: all clear.");
+    expect(tailJson).not.toContain("thanks, summarize");
+    expect(noticeIndexes(tail)).toEqual([tail.length - 1]);
+
+    // Installed view: baseline + projected head..anchor + notice + raw suffix.
+    const messages = (runtime as any).liveSessionContext().messages as AgentMessage[];
+    const noticeIndex = noticeIndexes(messages)[0]!;
+    const suffix = messages.slice(noticeIndex + 1);
+    const suffixJson = JSON.stringify(suffix);
+    expect(suffixJson).toContain("Log inspected: all clear.");
+    expect(suffixJson).toContain("thanks, summarize");
+    expect(suffixJson).not.toContain("[historical tool record]");
+    expect(suffixJson).not.toContain("raw log body line");
+    expect(suffix.some((message) => message.role === "toolResult")).toBe(false);
+    const prefixJson = JSON.stringify(messages.slice(0, noticeIndex));
+    expect(prefixJson).toContain("[historical tool record]");
+
+    const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: true, strategy: "task_flow" });
+    await runtime.dispose();
+  });
+
+  it("refuses an anchored rebuild whose anchor is not in the source window", async () => {
+    const host = { call: vi.fn(compactionSourceResponder({ messages: anchoredHistory() })) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent, history: anchoredHistory() });
+
+    expect(await runtime.rebuildContext(undefined, "missing-anchor")).toBe(false);
+
+    expect(appendedCheckpoints(host)).toEqual([]);
+    const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: false, strategy: "task_flow" });
+    expect(ends[0].error.message).toContain("anchor");
+    await runtime.dispose();
+  });
+
+  it("treats an anchor at the last source message as a tail rebuild", async () => {
+    const host = { call: vi.fn(compactionSourceResponder({ messages: anchoredHistory() })) };
+    const runtime = createRuntime({ host, history: anchoredHistory() });
+
+    expect(await runtime.rebuildContext(undefined, "anchor-u3")).toBe(true);
+
+    const checkpoint = appendedCheckpoints(host)[0]!;
+    expect(checkpoint.throughMessageId).toBe("anchor-u3");
+    const tailJson = JSON.stringify(checkpoint.retainedTail);
+    expect(tailJson).toContain("[historical tool record]");
+    expect(tailJson).toContain("Log inspected: all clear.");
+    expect(tailJson).toContain("thanks, summarize");
+    const messages = (runtime as any).liveSessionContext().messages as AgentMessage[];
+    expect(messages.slice(noticeIndexes(messages)[0]! + 1)).toEqual([]);
+    await runtime.dispose();
+  });
+
+  it("projects just the first message when the anchor is the first source message", async () => {
+    const host = { call: vi.fn(compactionSourceResponder({ messages: anchoredHistory() })) };
+    const runtime = createRuntime({ host, history: anchoredHistory() });
+
+    expect(await runtime.rebuildContext(undefined, "anchor-u1")).toBe(true);
+
+    const checkpoint = appendedCheckpoints(host)[0]!;
+    expect(checkpoint.throughMessageId).toBe("anchor-u1");
+    const messages = (runtime as any).liveSessionContext().messages as AgentMessage[];
+    const suffixJson = JSON.stringify(messages.slice(noticeIndexes(messages)[0]! + 1));
+    expect(suffixJson).toContain("older answer");
+    expect(suffixJson).toContain("raw log body line");
+    await runtime.dispose();
   });
 });

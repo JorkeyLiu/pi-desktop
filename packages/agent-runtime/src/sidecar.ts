@@ -13,6 +13,7 @@ import { readLocalRequestErrorDetails } from "./local-request-errors.js";
 import {
   admitContextUndo,
   admitTaskFlowRebuild,
+  parseContextRebuildAnchor,
   parseContextRebuildMode,
 } from "./sidecar-rebuild-admission.js";
 import { resolveAgentPromptForwarding } from "./sidecar-prompt.js";
@@ -122,6 +123,11 @@ type RuntimeParams = {
    * above, which is the Agent identity echo of the launch payload.
    */
   rebuildMode?: ContextRebuildMode;
+  /**
+   * Last message an anchored `agent.rebuildContext` projects (inclusive).
+   * Separate from `rebuildMode` for the same reason; absent is a tail rebuild.
+   */
+  rebuildAnchorMessageId?: string;
   /** Durable host turn ID for the prompt currently being executed. */
   turnId?: string;
   thinkingLevel?: SessionThinkingLevel;
@@ -618,12 +624,14 @@ async function handle(method: string, params: any): Promise<unknown> {
       // comparison can relaunch a runtime mid-turn. Reuse the running runtime
       // as-is; only a session that never launched creates one here.
       // The projection rides in `rebuildMode`, never in `mode`: that field is
-      // the launch payload's deprecated Agent identity echo.
+      // the launch payload's deprecated Agent identity echo. The optional
+      // anchor rides in `rebuildAnchorMessageId` for the same reason.
       const rebuild = await admitTaskFlowRebuild(
         runtimes,
         String(params.sessionId ?? ""),
         () => runtimeFor(params),
         parseContextRebuildMode(params.rebuildMode),
+        parseContextRebuildAnchor(params.rebuildAnchorMessageId),
       );
       return { accepted: rebuild.accepted };
     }

@@ -331,11 +331,14 @@ export type AppState = {
    * The optional session is the one whose context is rebuilt (the active one
    * when omitted), and the optional mode is the projection asked for —
    * `task_flow` when the caller states none, which is what `/rebuild` and the
-   * palette entry send. Both modes install the same checkpoint family.
+   * palette entry send. Both modes install the same checkpoint family. The
+   * optional anchor is the inclusive end of an anchored rebuild; absent means
+   * the whole transcript is projected.
    */
   rebuildContext: (
     sessionId?: string,
     mode?: ContextRebuildMode,
+    anchorMessageId?: string,
   ) => Promise<void>;
   /**
    * Undo the context rebuild in force, restoring the context it replaced.

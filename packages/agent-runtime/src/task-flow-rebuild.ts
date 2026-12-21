@@ -129,6 +129,13 @@ export type ContextCheckpointHost = {
     found: boolean;
     messages: AgentMessage[];
     /**
+     * Durable row id per message, aligned with `messages`. An anchored
+     * rebuild resolves its anchor against this namespace (the same ids
+     * `throughMessageId` is filed in), so the boundary it installs names a
+     * row the host holds.
+     */
+    ids?: readonly string[];
+    /**
      * `@path` reference text per image block, aligned with `messages`:
      * `imageReferences[i]` describes `messages[i]` and is `undefined` when that
      * message carried no reference. The rebuild restores it where the
@@ -274,14 +281,19 @@ function replayableRawMessages(messages: readonly AgentMessage[]): AgentMessage[
 
 /**
  * One accepted request: the operation that owns the queue plus, for a rebuild,
- * the projection it asked for. The mode travels with the request so a rebuild
- * that is still queued — or one requested again while it waits — installs
- * exactly the projection the last accepted request named.
+ * the projection it asked for. The mode and the anchor travel with the request
+ * so a rebuild that is still queued — or one requested again while it waits —
+ * installs exactly the projection the last accepted request named.
  */
 type QueuedContextOperation = {
   operation: ContextCheckpointOperation;
   /** Projection the rebuild installs; absent on an undo. */
   mode?: ContextRebuildMode;
+  /**
+   * Durable id of the last message the rebuild projects (inclusive); absent
+   * on an undo and on an unanchored rebuild, which projects everything.
+   */
+  anchorMessageId?: string;
 };
 
 /**
@@ -317,29 +329,43 @@ export class ContextCheckpointLifecycle {
       : undefined;
   }
 
+  /** The anchor a queued rebuild will project through, when it named one. */
+  get queuedRebuildAnchor(): string | undefined {
+    return this.pending?.operation === "rebuild"
+      ? this.pending.anchorMessageId
+      : undefined;
+  }
+
   /**
    * Accept one operation, optionally asking a rebuild for a projection. A
    * duplicate of the queued or applying operation is coalesced into it; a
    * different operation is refused so rebuild and undo can never interleave on
    * the same context line.
    *
-   * Coalescing keeps the newest requested mode: the queued rebuild has not run
-   * yet, so the projection it installs is the one the last accepted request
-   * named.
+   * Coalescing keeps the newest requested mode and anchor together: the
+   * queued rebuild has not run yet, so the projection it installs is the one
+   * the last accepted request named. A newest request without an anchor
+   * clears a queued one, so the pair wanted by the last caller always wins.
    */
   async request(
     operation: ContextCheckpointOperation,
     mode?: ContextRebuildMode,
+    anchorMessageId?: string,
   ): Promise<boolean> {
     if (this.host.isDisposed()) return false;
     if (this.inFlight) return this.inFlight.operation === operation;
     const requested: QueuedContextOperation =
       operation === "rebuild"
-        ? { operation, mode: mode ?? DEFAULT_CONTEXT_REBUILD_MODE }
+        ? {
+            operation,
+            mode: mode ?? DEFAULT_CONTEXT_REBUILD_MODE,
+            ...(anchorMessageId ? { anchorMessageId } : {}),
+          }
         : { operation };
     if (this.pending) {
       if (this.pending.operation !== operation) return false;
       if (requested.mode) this.pending.mode = requested.mode;
+      this.pending.anchorMessageId = requested.anchorMessageId;
       return true;
     }
     this.pending = requested;
@@ -356,7 +382,10 @@ export class ContextCheckpointLifecycle {
     try {
       return request.operation === "undo"
         ? await this.runUndo()
-        : await this.runRebuild(request.mode ?? DEFAULT_CONTEXT_REBUILD_MODE);
+        : await this.runRebuild(
+            request.mode ?? DEFAULT_CONTEXT_REBUILD_MODE,
+            request.anchorMessageId,
+          );
     } finally {
       this.inFlight = undefined;
     }
@@ -442,7 +471,10 @@ export class ContextCheckpointLifecycle {
     return [...this.baselineMessages(baseline), ...rawTail];
   }
 
-  private async runRebuild(mode: ContextRebuildMode): Promise<boolean> {
+  private async runRebuild(
+    mode: ContextRebuildMode,
+    anchorMessageId?: string,
+  ): Promise<boolean> {
     const strategy = strategyOf("rebuild");
     this.start("rebuild");
     // The projection starts at the latest real compaction: a rebuild never
@@ -457,16 +489,39 @@ export class ContextCheckpointLifecycle {
         "Context rebuild has no durable transcript boundary for the latest compaction",
       );
     }
+    // An anchored rebuild projects from the start through the anchor message
+    // inclusive, and installs its checkpoint through the anchor's own id:
+    // every raw message after it then stays behind the boundary exactly as
+    // messages after a tail rebuild's boundary do today. The anchor resolves
+    // here, at apply time, against the same raw-after-baseline window the
+    // projection reads — an anchor outside it (or no id namespace to resolve
+    // against) refuses through the failure path instead of clamping to a
+    // boundary the caller did not ask for.
+    let projectThrough = source.messages.length;
+    let anchoredThroughId: string | undefined;
+    if (anchorMessageId) {
+      const anchorIndex = (source.ids ?? []).indexOf(anchorMessageId);
+      if (anchorIndex < 0) {
+        return this.finishFailure(
+          strategy,
+          "Context rebuild anchor message is not in the transcript after the latest compaction",
+        );
+      }
+      projectThrough = anchorIndex + 1;
+      anchoredThroughId = anchorMessageId;
+    }
+    const projectMessages = source.messages.slice(0, projectThrough);
+    const projectImageReferences = source.imageReferences?.slice(0, projectThrough);
     // Both projections restore the `@path` each attachment recorded in place of
     // the image block it drops, so the link stays in the model's view without
     // its bytes.
     const { messages, stats } =
       mode === "message_flow"
-        ? projectMessageFlow(source.messages, {
-            imageReferences: source.imageReferences,
+        ? projectMessageFlow(projectMessages, {
+            imageReferences: projectImageReferences,
           })
-        : projectTaskFlow(source.messages, {
-            imageReferences: source.imageReferences,
+        : projectTaskFlow(projectMessages, {
+            imageReferences: projectImageReferences,
           });
     if (messages.length === 0) {
       return this.finishFailure(
@@ -476,7 +531,7 @@ export class ContextCheckpointLifecycle {
           : "The transcript has no task flow to rebuild from",
       );
     }
-    const throughId = this.host.throughEntryId();
+    const throughId = anchoredThroughId ?? this.host.throughEntryId();
     if (!throughId) {
       return this.finishFailure(
         strategy,

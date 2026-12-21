@@ -370,7 +370,7 @@ async function seed(locale) {
   check(undoBtn(), "undo control missing");
   check(document.getElementById("transcript")
     .querySelectorAll(".context-inspector-rebuild-action, .context-inspector-undo-action").length === 0,
-  "context action controls may never live inside the transcript");
+  "the inspector footer controls (.context-inspector-rebuild-action / .context-inspector-undo-action) may never live inside the transcript; the per-message anchored rebuild entry (MessageRebuildMenu) is the sanctioned exception and is covered by transcript-rebuild-menu.test.mjs");
   check(rebuildBtn().textContent === i18n.t("chat.contextRebuildAction"), "rebuild label must be localized");
   check(undoBtn().textContent === i18n.t("chat.contextUndoAction"), "undo label must be localized");
   check(rebuildBtn().getAttribute("title") === i18n.t("chat.contextRebuildActionTitle"), "rebuild title must be localized");

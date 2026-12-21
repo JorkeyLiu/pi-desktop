@@ -89,7 +89,7 @@ export function createRebuildSlice({
 > {
   const request = async (
     operation: ContextOperation,
-    options: { sessionId?: string; mode?: ContextRebuildMode } = {},
+    options: { sessionId?: string; mode?: ContextRebuildMode; anchorMessageId?: string } = {},
   ) => {
     const state = get();
     const sessionId = options.sessionId ?? state.activeSessionId;
@@ -154,7 +154,13 @@ export function createRebuildSlice({
       });
 
     try {
-      const rebuildRequest: RebuildRequest = { sessionId, mode };
+      const rebuildRequest: RebuildRequest = {
+        sessionId,
+        mode,
+        ...(operation === "rebuild" && options.anchorMessageId
+          ? { anchorMessageId: options.anchorMessageId }
+          : {}),
+      };
       const reply =
         operation === "rebuild"
           ? await api.rebuildContext(rebuildRequest)
@@ -188,7 +194,8 @@ export function createRebuildSlice({
   };
 
   return {
-    rebuildContext: (sessionId, mode) => request("rebuild", { sessionId, mode }),
+    rebuildContext: (sessionId, mode, anchorMessageId) =>
+      request("rebuild", { sessionId, mode, anchorMessageId }),
     undoContextRebuild: () => request("undo"),
   };
 }

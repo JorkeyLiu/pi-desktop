@@ -262,6 +262,14 @@ capability belongs to the user, not to a new trigger.
    Undo rebuild control beside the Rebuild control in the same action footer;
    there is no undo trigger, threshold, setting, schedule, or model tool
    either.)*
+
+   *(Amendment, 2026-12-21: a third entry point now exists — a per-message
+   anchored rebuild on a completed assistant turn's action bar, offering the
+   same two modes from a menu. Its request carries `anchorMessageId`, the
+   turn's last durable message id, as an inclusive end: the head through the
+   anchor is projected and everything after it stays verbatim raw; an absent
+   anchor still means a tail rebuild. This amends the "two entry points"
+   count above; the no-automatic-trigger rule is unchanged.)*
 2. **The projection is deterministic and read from the baseline.**
    A rebuild reprojects the session's raw transcript and ignores every earlier
    checkpoint, including earlier rebuilds, so repeated rebuilds converge on the

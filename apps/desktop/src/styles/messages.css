@@ -1182,6 +1182,20 @@
   z-index: 70;
 }
 
+/* The assistant turn's anchored rebuild entry reuses the delete menu's
+   surface; only the wrapper names differ. */
+.message-rebuild-menu {
+  display: inline-flex;
+}
+
+.message-rebuild-menu-anchor {
+  display: inline-flex;
+}
+
+.message-rebuild-menu-popover {
+  z-index: 70;
+}
+
 .message-delete-confirm-title {
   margin: 0 0 8px;
   color: var(--ds-text-primary);

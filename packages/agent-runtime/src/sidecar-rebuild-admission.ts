@@ -35,9 +35,26 @@ export function parseContextRebuildMode(value: unknown): ContextRebuildMode {
   });
 }
 
+/**
+ * Resolve the optional rebuild anchor.
+ *
+ * Absent keeps today's tail behavior. A present non-string value is refused
+ * as invalid params instead of being coerced; a string is passed through
+ * untouched — whether it names a message in the session's source window is
+ * decided by the runtime at apply time.
+ */
+export function parseContextRebuildAnchor(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string" && value.length > 0) return value;
+  throw Object.assign(new Error("anchorMessageId must be a non-empty string when present"), {
+    rpcCode: -32602,
+    errorCode: "INVALID_ARGUMENT",
+  });
+}
+
 /** The runtime capabilities admission needs. */
 export type RebuildTarget = {
-  rebuildContext: (mode?: ContextRebuildMode) => Promise<boolean>;
+  rebuildContext: (mode?: ContextRebuildMode, anchorMessageId?: string) => Promise<boolean>;
 };
 
 /** The inverse operation's capability; a runtime with a rebuild has an undo. */
@@ -58,9 +75,10 @@ export async function admitTaskFlowRebuild<T extends RebuildTarget>(
   sessionId: string,
   create: () => Promise<T>,
   mode: ContextRebuildMode = DEFAULT_CONTEXT_REBUILD_MODE,
+  anchorMessageId?: string,
 ): Promise<{ runtime: T; accepted: boolean }> {
   const runtime = runtimes.get(sessionId) ?? (await create());
-  return { runtime, accepted: await runtime.rebuildContext(mode) };
+  return { runtime, accepted: await runtime.rebuildContext(mode, anchorMessageId) };
 }
 
 /**

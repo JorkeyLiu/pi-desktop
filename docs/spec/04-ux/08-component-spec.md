@@ -2268,7 +2268,8 @@ Single message render — either user (plaintext) or assistant (markdown streami
   and the expanded markdown is indented by a subtle theme-token left rule. It
   is never concatenated into answer markdown.
 - Hover actions: quiet icon-only action chips under the bubble — Copy on idle
-  assistant turns; Fork and Regenerate on completed assistant turns; Edit and
+  assistant turns; Fork, Regenerate, and an anchored Rebuild entry on completed
+  assistant turns where rebuild is available for the session; Edit and
   Delete on user turns. A streaming assistant turn omits its Copy action until
   the response settles. Assistant rows expose no Edit and no Delete in
   any form; deletion lives exclusively on the user turn's trash menu.
@@ -2318,8 +2319,8 @@ Single message render — either user (plaintext) or assistant (markdown streami
     turn, asks for confirmation, then removes everything after this turn
     via the `"after"` scope while keeping this turn itself. This scope is
     offered only from the user row's trash menu above; the assistant
-    bottom toolbar carries no delete entry (its Copy, Fork, and
-    Regenerate actions remain).
+    bottom toolbar carries no delete entry (its Copy, Fork, Regenerate, and
+    Rebuild actions remain).
   A protected collaboration row in the selected range refuses the delete
   whole and leaves the transcript unchanged. Chips
   render the glyph
@@ -2484,8 +2485,12 @@ Single message render — either user (plaintext) or assistant (markdown streami
   until a newer provider measurement exists. The transcript still shows one
   row per compaction (D203).
 - The panel keeps one cohesive action footer with two separate controls for the
-  visible session — Rebuild context and Undo rebuild. Neither control appears in
-  the chat stream or on a rebuild row. Both request operations under **D671**,
+  visible session — Rebuild context and Undo rebuild. Neither footer control
+  appears in the chat stream or on a rebuild row. The sanctioned exception is
+  the per-message anchored rebuild entry on a completed assistant turn's
+  action bar: it opens a menu with the two rebuild modes, asks no
+  confirmation, and dispatches with the turn's last durable message as the
+  inclusive anchor (runtime §5.1a). Both request operations under **D671**,
   **D672**, and **D678** (ADR 0344) and read their state from one shared rebuild-lifecycle
   source that is restored on startup; neither keeps an independent optimistic
   stack. An idle request starts at once, a streaming request is accepted and

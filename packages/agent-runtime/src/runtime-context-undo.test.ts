@@ -352,6 +352,26 @@ describe("DesktopAgentRuntime context undo", () => {
     await runtime.dispose();
   });
 
+  it("undoes an anchored rebuild back to the baseline plus all raw messages", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+
+    // Anchor on the first user row projects just it; the second stays raw.
+    expect(await runtime.rebuildContext(undefined, "old-user")).toBe(true);
+    const rebuilt = appendedCheckpoints(host)[0]!;
+    expect(rebuilt.throughMessageId).toBe("old-user");
+    expect(JSON.stringify(rebuilt.retainedTail)).not.toContain("continue the task");
+
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    const restore = appendedCheckpoints(host)[1]!;
+    expect(restore.details).toMatchObject({ strategy: "context_restore" });
+    const tail = tailJson(restore.retainedTail as unknown[]);
+    expect(tail).toContain("older task context");
+    expect(tail).toContain("continue the task");
+    expect(tail).not.toContain(TASK_FLOW_BOUNDARY_NOTICE);
+    await runtime.dispose();
+  });
+
   it("records the restored context estimate on the undo checkpoint and event", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const onEvent = vi.fn();

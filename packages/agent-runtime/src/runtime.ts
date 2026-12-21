@@ -7275,16 +7275,19 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * The reply reports acceptance only; the queue installs the checkpoint at
    * the next safe boundary and reports progress with `strategy: "task_flow"`.
    * An omitted mode is the default task-flow projection, so every caller
-   * written before the mode existed keeps the behavior it requested.
+   * written before the mode existed keeps the behavior it requested. An
+   * anchor names the last message projected (inclusive); everything raw
+   * after it stays behind the installed boundary.
    */
   async requestTaskFlowRebuild(
     mode?: ContextRebuildMode,
+    anchorMessageId?: string,
   ): Promise<boolean> {
     const busy =
       this.agent.state.isStreaming ||
       this.compactionInProgress ||
       this.getStatus().isRunning;
-    if (busy) return this.contextCheckpoints.request("rebuild", mode);
+    if (busy) return this.contextCheckpoints.request("rebuild", mode, anchorMessageId);
     // Idle rebuilds read the live transcript, whose user records hold the
     // model copy: a pasted text's body is already hydrated there and carries
     // no `@path` to find. Overlay the durable rows for the same ids — the
@@ -7292,7 +7295,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     // same traces. Best effort: a host that cannot serve the durable read
     // falls back to the live window, exactly as before.
     const captured = await this.captureCompactionInput("rebuild");
-    if (!captured.ok) return this.contextCheckpoints.request("rebuild", mode);
+    if (!captured.ok) return this.contextCheckpoints.request("rebuild", mode, anchorMessageId);
     const window = captured.capture.windowAfter(undefined, mode);
     const overlay = new Map<
       string,
@@ -7309,7 +7312,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     });
     this.rebuildDurableOverlay = overlay;
     try {
-      return await this.contextCheckpoints.request("rebuild", mode);
+      return await this.contextCheckpoints.request("rebuild", mode, anchorMessageId);
     } finally {
       this.rebuildDurableOverlay = undefined;
     }
@@ -7319,8 +7322,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * Retained name for the same operation: a caller that only ever rebuilt task
    * flow keeps working, and it accepts a mode when the caller names one.
    */
-  async rebuildContext(mode?: ContextRebuildMode): Promise<boolean> {
-    return this.requestTaskFlowRebuild(mode);
+  async rebuildContext(
+    mode?: ContextRebuildMode,
+    anchorMessageId?: string,
+  ): Promise<boolean> {
+    return this.requestTaskFlowRebuild(mode, anchorMessageId);
   }
 
   /**

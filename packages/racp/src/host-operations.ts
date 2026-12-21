@@ -64,8 +64,11 @@ export interface RacpSessionCatalog {
    * Host's runtime installs the checkpoint at a safe boundary, so `accepted`
    * reports admission only. Optional: a Host that does not implement the queue
    * omits it and the operation answers `CAPABILITY_UNAVAILABLE`.
+   *
+   * `anchorMessageId`, when present, names the last message projected
+   * (inclusive); messages after it stay raw behind the checkpoint.
    */
-  rebuildContext?(sessionId: string, mode?: ContextRebuildMode): Promise<{ accepted: boolean }>;
+  rebuildContext?(sessionId: string, mode?: ContextRebuildMode, anchorMessageId?: string): Promise<{ accepted: boolean }>;
   /**
    * Undo the newest installed task-context rebuild. The Host restores the
    * projection the rebuild replaced, one rebuild at a time; `accepted` reports

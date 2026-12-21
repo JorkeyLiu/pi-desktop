@@ -12,6 +12,7 @@ import type {
 import { formatCompactTokenCount } from "@pi-desktop/shared";
 import {
   checkpointStrategy,
+  contextRebuildAvailability,
   sameContextRebuildMetrics,
   sameContextRebuildStats,
 } from "../../../lib/context-rebuild";
@@ -42,6 +43,7 @@ import {
 import { activityItemsEqual } from "./ActivityGroup";
 import { GeneratedImages } from "./GeneratedImages";
 import { MessageRow } from "./MessageRow";
+import { MessageRebuildMenu } from "./MessageRebuildMenu";
 import { useTranscriptMenu } from "./TranscriptMenu";
 import { ContextRebuildRow, isContextRebuildMark } from "./ContextRebuildRow";
 import {
@@ -195,6 +197,19 @@ function transcriptEntryKey(entry: TranscriptEntry): string {
   return entry.message.id;
 }
 
+/**
+ * The turn's last durable message id, scanned from the end of its parts: the
+ * inclusive end an anchored rebuild projects through. `undefined` when the
+ * turn carries no message part at all, in which case no anchor exists.
+ */
+export function lastTurnMessageId(entry: Pick<AssistantTurnEntry, "parts">): string | undefined {
+  for (let index = entry.parts.length - 1; index >= 0; index -= 1) {
+    const part = entry.parts[index];
+    if (part.kind === "message") return part.message.id;
+  }
+  return undefined;
+}
+
 type TranscriptHistoryProps = {
   entries: TranscriptEntry[];
   isRunning: boolean;
@@ -287,6 +302,21 @@ export const AssistantTurn = memo(function AssistantTurn({
         ?? (paneSessionId.startsWith("remote:") ? { id: paneSessionId } : undefined),
       "canEditMessages",
     ));
+  // The anchored rebuild entry shares the context inspector's availability
+  // gate — pi-native source, `canPrompt`, a session id — threaded through the
+  // pane session exactly like `canEditMessages` above; emptiness is the
+  // turn's own message parts, as the inspector's is the session's messages.
+  const turnHasMessage = entry.parts.some((part) => part.kind === "message");
+  const canRebuildContext = useAppStore((s) =>
+    contextRebuildAvailability(
+      sessionSummaryById(s.sessions, paneSessionId)
+        ?? (paneSessionId.startsWith("remote:") ? { id: paneSessionId } : undefined),
+      paneSessionId || undefined,
+      turnHasMessage,
+    ) === "available");
+  // The inclusive rebuild end (see lastTurnMessageId); no message part means
+  // no anchor and no entry.
+  const rebuildAnchorMessageId = lastTurnMessageId(entry);
   const summary = getAssistantTurnSummary(entry);
   const { actionMessage, metaMessage, latestUsageMessage } = summary;
   const modelId = metaMessage?.modelId ?? latestUsageMessage?.modelId;
@@ -397,6 +427,12 @@ export const AssistantTurn = memo(function AssistantTurn({
             >
               <IconReview size={13} />
             </TooltipButton> : null}
+            {canRebuildContext && rebuildAnchorMessageId ? (
+              <MessageRebuildMenu
+                sessionId={paneSessionId || undefined}
+                anchorMessageId={rebuildAnchorMessageId}
+              />
+            ) : null}
             <ActionSlotSide slot="assistantAction" side="right" message={slotReply} />
           </div>
         ) : null}

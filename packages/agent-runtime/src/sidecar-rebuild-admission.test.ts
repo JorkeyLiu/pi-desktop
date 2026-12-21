@@ -68,4 +68,49 @@ describe("task-context rebuild admission", () => {
     expect(admitted.runtime).toBe(created);
     expect(modes).toEqual(["message_flow"]);
   });
+
+describe("task-context rebuild admission anchor", () => {
+  it("forwards the anchor to the live runtime alongside the mode", async () => {
+    const calls: Array<[string | undefined, string | undefined]> = [];
+    const runtime = {
+      rebuildContext: async (mode?: string, anchorMessageId?: string) => {
+        calls.push([mode, anchorMessageId]);
+        return true;
+      },
+    };
+    const runtimes = new Map<string, typeof runtime>([["s1", runtime]]);
+    const create = async () => {
+      throw new Error("rebuild admission must not relaunch the runtime");
+    };
+
+    const admitted = await admitTaskFlowRebuild(runtimes, "s1", create, "message_flow", "msg-42");
+    expect(admitted.accepted).toBe(true);
+    expect(calls).toEqual([["message_flow", "msg-42"]]);
+
+    // No anchor reaches the runtime as undefined, exactly as before.
+    await admitTaskFlowRebuild(runtimes, "s1", create, "task_flow");
+    expect(calls).toEqual([["message_flow", "msg-42"], ["task_flow", undefined]]);
+  });
+
+  it("forwards the anchor when admission creates the runtime", async () => {
+    const calls: Array<[string | undefined, string | undefined]> = [];
+    const created = {
+      rebuildContext: async (mode?: string, anchorMessageId?: string) => {
+        calls.push([mode, anchorMessageId]);
+        return true;
+      },
+    };
+
+    const admitted = await admitTaskFlowRebuild(
+      new Map<string, typeof created>(),
+      "s2",
+      async () => created,
+      "task_flow",
+      "anchor-7",
+    );
+    expect(admitted.accepted).toBe(true);
+    expect(admitted.runtime).toBe(created);
+    expect(calls).toEqual([["task_flow", "anchor-7"]]);
+  });
+});
 });

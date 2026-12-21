@@ -543,6 +543,7 @@ export const en = {
     contextRebuildDroppedThinking: "Reasoning blocks dropped",
     contextRebuildDroppedMessages: "Messages folded away",
     contextRebuildAction: "Rebuild context",
+    rebuildContextHere: "Rebuild context here",
     contextRebuildActionTitle: "Rebuild the model context from the task flow without asking the model for a summary",
     contextRebuildActionTitleMessageFlow: "Rebuild the model context from the message flow without asking the model for a summary",
     contextRebuildQueued: "Rebuild queued; it runs at the next safe boundary",

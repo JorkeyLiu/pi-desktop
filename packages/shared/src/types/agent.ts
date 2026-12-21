@@ -177,6 +177,13 @@ export type AgentCompactResponse = {
 export type AgentRebuildContextRequest = {
   sessionId: string;
   mode?: ContextRebuildMode;
+  /**
+   * Durable id of the last message the rebuild projects. Messages from the
+   * start through this one (inclusive) are rebuilt; every message after it
+   * stays verbatim raw behind the checkpoint boundary. Absent means the
+   * whole transcript is projected, exactly as before.
+   */
+  anchorMessageId?: string;
 };
 
 export type AgentRebuildContextResponse = {

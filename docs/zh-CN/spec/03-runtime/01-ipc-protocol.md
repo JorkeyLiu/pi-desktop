@@ -314,6 +314,7 @@ type ContextRebuildMode = "task_flow" | "message_flow";
 type AgentRebuildContextRequest = {
  sessionId: string;
  mode?: ContextRebuildMode;
+ anchorMessageId?: string;
 };
 type AgentRebuildContextResponse = { accepted: boolean };
 ```
@@ -327,6 +328,10 @@ type AgentRebuildContextResponse = { accepted: boolean };
 `agent.rebuildContext`。投影从最近一次实际压缩检查点加上其边界之后的原始转录行开始；
 没有实际压缩时从完整原始转录开始。更早的 `task_flow` / `context_restore` 记录不是
 来源，因此压缩后的重建绝不复活该边界之前的原始行。
+
+可选的 `anchorMessageId` 是包含式终点：存在时（所选助手回合的最后一条持久消息 id），
+投影转录头部到锚点为止，锚点之后的行原样保留；缺省时投影到尾部。锚点在转录中找不到
+时被拒绝，且不安装任何内容。
 
 活动回合在这里不是拒绝条件。请求会被接受（`accepted: true`），重建排队到下一个安全
 回合边界——运行中的助手回合与其工具结果落定之后、下一次提供商请求之前——因此不会在

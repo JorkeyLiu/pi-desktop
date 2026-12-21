@@ -5,7 +5,6 @@ import {
   useId,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
@@ -42,6 +41,7 @@ import {
 } from "./shared";
 import { useTranscriptMenu } from "./TranscriptMenu";
 import { getExtraMessageAttachments } from "./extra-attachments";
+import { onMenuKeyDown } from "./menu-keyboard";
 import { useMessageImageViewer } from "./useMessageImageViewer";
 
 function SkillInvocationText({ message }: { message: UiMessage }) {
@@ -249,25 +249,6 @@ export function MessageDeleteMenu({
         }
       }
     })();
-  };
-
-  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    const items = Array.from(
-      event.currentTarget.querySelectorAll<HTMLButtonElement>(
-        '[role="menuitem"]:not(:disabled)',
-      ),
-    );
-    if (!items.length) return;
-    event.preventDefault();
-    const current = items.indexOf(document.activeElement as HTMLButtonElement);
-    const next =
-      event.key === "Home"
-        ? 0
-        : event.key === "End"
-          ? items.length - 1
-          : (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-    items[next]?.focus();
   };
 
   return (

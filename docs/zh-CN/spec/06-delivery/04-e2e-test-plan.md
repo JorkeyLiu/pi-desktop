@@ -6287,6 +6287,7 @@ eleven-tool-round desktop paths are verified by
 | C / E / F / 安全 / 品质 —— 任务流上下文重建与撤销重建 | E2E-REBUILD-task-flow-user-path |
 | C / E / F / 品质 — 消息流上下文重建模式 | E2E-REBUILD-message-flow-user-path |
 | C / F / 品质 — 重建后切换会话时的窗口化检查点可见性 | E2E-REBUILD-switch-session-after-rebuild |
+| C / E / F / 品质 —— 按消息锚定的上下文重建 | E2E-REBUILD-anchored-user-path |
 
 `US-UI-*` 视觉场景（§UI shell 视觉场景）追踪到
 [决策日志 §D](/zh-CN/spec/08-meta/decisions-log) 中的法典平价决策
@@ -10232,6 +10233,20 @@ PI_DESKTOP_HOST_BIN=target/debug/pi-desktop-host-core \
 [03-runtime/02-agent-runtime §5.1a/§5.1b](/zh-CN/spec/03-runtime/02-agent-runtime)，
 协议见 [01-ipc-protocol §5.4a/§5.4b](/zh-CN/spec/03-runtime/01-ipc-protocol)，
 决策记录见 [ADR 0344](/adr/0344-task-flow-context-rebuild)。
+
+### E2E-REBUILD-anchored-user-path
+
+- **前提条件：** 与 `E2E-REBUILD-task-flow-user-path` 相同的已构建 Desktop/Host/sidecar 与隔离的本地 SSE
+  夹具。夹具会话包含至少两个已完成回合（用户、助手、用户、助手），后一个回合带一次普通工具调用，
+  并另有一个带已完成回合的 pi-native 会话。
+- **步骤：**
+  1. 从第一个已完成助手回合的操作栏打开重建菜单并选择「任务流」——不出现确认；恰好派发一次
+     `rebuildContext` 请求，携带该回合最后一条消息的 id 作为 `anchorMessageId`。
+  2. 确认重建行渲染在锚点回合之后，发送下一个提示，并读取夹具收到的请求。
+  3. 从检查器页脚撤销该重建，确认原始行返回。
+  4. 在 pi-native 会话中打开同一已完成回合，确认不提供重建入口。
+- **期望：** 已安装检查点只投影到锚点为止；锚点之后的行在下一次请求中原样（verbatim raw）送达提供商，
+  原始转录不变，撤销恢复普通转录视图。pi-native 会话只显示复制/分叉/重新生成。
 
 ### E2E-REBUILD-task-flow-user-path
 

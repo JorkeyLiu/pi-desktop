@@ -13822,6 +13822,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | C / E / F / Security / Quality — Task-flow context rebuild and undo rebuild | E2E-REBUILD-task-flow-user-path |
 | C / E / F / Quality — Message-flow context rebuild mode | E2E-REBUILD-message-flow-user-path |
 | C / F / Quality — windowed checkpoint visibility after rebuild | E2E-REBUILD-switch-session-after-rebuild |
+| C / E / F / Quality — Anchored per-message context rebuild | E2E-REBUILD-anchored-user-path |
 | Quality (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
 
 The `US-UI-*` visual scenarios (§UI shell visual scenarios) trace to the
@@ -22550,6 +22551,28 @@ single active rebuild can be undone. The runtime contract is
 the protocol is
 [01-ipc-protocol §5.4a/§5.4b](../03-runtime/01-ipc-protocol.md), and the
 decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
+
+### E2E-REBUILD-anchored-user-path
+
+- **Preconditions:** Same built Desktop/Host/sidecar and isolated local SSE
+  fixture as `E2E-REBUILD-task-flow-user-path`. The fixture session holds at
+  least two completed turns (user, assistant, user, assistant) with an ordinary
+  tool call in the later turn, plus a pi-native session with a completed turn.
+- **Steps:**
+  1. Open the Rebuild menu from the first completed assistant turn's action
+     bar and select `Task flow` — no confirmation appears; exactly one
+     `rebuildContext` request is dispatched, carrying the turn's last message
+     id as `anchorMessageId`.
+  2. Check the rendered rebuild row sits after the anchor turn, and send the
+     next prompt; read the fixture request.
+  3. Undo the rebuild from the inspector footer and confirm the raw rows
+     return.
+  4. Open the same completed turn in the pi-native session and confirm no
+     rebuild entry is offered.
+- **Expected:** The installed checkpoint projects the head through the anchor
+  only; rows after the anchor reach the provider verbatim raw in the next
+  request, the raw transcript is unchanged, and undo restores the plain
+  transcript view. The pi-native session shows Copy/Fork/Regenerate only.
 
 ### E2E-REBUILD-task-flow-user-path
 

@@ -459,7 +459,7 @@ test("task-context rebuild is queued on every transport and never mistaken for a
   assert.match(runtimeService, /DEFAULT_CONTEXT_REBUILD_MODE/);
   // The same queued semantics exist on the Host runtime path, which forwards
   // the requested mode and reconciles against that mode's checkpoint.
-  assert.match(runtimeService, /async rebuildContext\(\s*sessionId: string,\s*mode: ContextRebuildMode = DEFAULT_CONTEXT_REBUILD_MODE,?\s*\)/);
+  assert.match(runtimeService, /async rebuildContext\(\s*sessionId: string,\s*mode: ContextRebuildMode = DEFAULT_CONTEXT_REBUILD_MODE,\s*anchorMessageId\?: string,?\s*\)/);
   assert.match(runtimeService, /sidecar\.call<\{ accepted\?: boolean \}>\("agent\.rebuildContext"/);
   assert.match(runtimeService, /taskFlowCheckpointId\(detail\.session, mode\)/);
   assert.match(runtimeService, /taskFlowCheckpointId\(settled\.session, mode\)/);

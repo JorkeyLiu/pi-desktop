@@ -440,6 +440,7 @@ type ContextRebuildMode = "task_flow" | "message_flow";
 type AgentRebuildContextRequest = {
   sessionId: string;
   mode?: ContextRebuildMode;
+  anchorMessageId?: string;
 };
 type AgentRebuildContextResponse = { accepted: boolean };
 ```
@@ -457,6 +458,12 @@ actual compaction checkpoint plus the raw transcript rows after its boundary,
 or from the full raw transcript when no actual compaction exists; earlier
 `task_flow` / `context_restore` records are not a source, so a rebuild after a
 compaction never resurrects raw rows from before that boundary.
+
+The optional `anchorMessageId` is an inclusive end: when present (the last
+durable message id of the chosen assistant turn), the transcript head through
+the anchor is projected and every row after it is kept verbatim raw; when
+absent, the rebuild projects through the tail. An anchor that is not found in
+the transcript is refused and installs nothing.
 
 An active turn is not a refusal here. The request is accepted
 (`accepted: true`) and the rebuild is queued to the next safe turn boundary,

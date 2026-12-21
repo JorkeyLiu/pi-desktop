@@ -333,6 +333,12 @@
   text-overflow: ellipsis;
 }
 
+.context-menu-hint {
+  color: var(--ds-text-muted);
+  font-size: var(--text-xs-plus);
+  white-space: nowrap;
+}
+
 .context-menu-separator {
   height: 1px;
   margin: 5px 6px;

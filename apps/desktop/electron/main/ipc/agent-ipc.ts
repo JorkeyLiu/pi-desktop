@@ -832,6 +832,17 @@ export function registerAgentIpc({
     // what the runtime builds and which checkpoint reconciles a deadline, so
     // a `message_flow` request is never settled by a `task_flow` record.
     const mode = req.mode ?? DEFAULT_CONTEXT_REBUILD_MODE;
+    // The anchor is optional and travels beside the mode; a present value
+    // that is not a string is refused rather than coerced into a boundary.
+    const anchorMessageId = req.anchorMessageId;
+    if (
+      anchorMessageId !== undefined &&
+      (typeof anchorMessageId !== "string" || anchorMessageId.length === 0)
+    ) {
+      throw Object.assign(new Error("anchorMessageId must be a non-empty string"), {
+        errorCode: ErrorCodes.INVALID_ARGUMENT,
+      });
+    }
     const settings = await host.call<any>("settings.get");
     const detail = await host.call<{ session?: any }>("session.get", {
       id: req.sessionId,
@@ -855,6 +866,7 @@ export function registerAgentIpc({
       result = await sidecar.call("agent.rebuildContext", {
         ...launch.sidecarParams,
         rebuildMode: mode,
+        ...(anchorMessageId ? { rebuildAnchorMessageId: anchorMessageId } : {}),
       });
     } catch (error) {
       if (!isRpcTimeoutError(error)) throw error;

@@ -560,10 +560,12 @@ export class RuntimeService implements RuntimePort {
    * `rebuildMode` because `mode` in the launch payload is the legacy Agent
    * identity. The mode also decides which checkpoint a deadline reconciles
    * against, so a request cannot be settled by another projection's record.
+   * `anchorMessageId`, when present, is forwarded beside it the same way.
    */
   async rebuildContext(
     sessionId: string,
     mode: ContextRebuildMode = DEFAULT_CONTEXT_REBUILD_MODE,
+    anchorMessageId?: string,
   ): Promise<{ accepted: boolean }> {
     const host = this.requireHost();
     const sidecar = this.requireSidecar();
@@ -577,6 +579,7 @@ export class RuntimeService implements RuntimePort {
       const result = await sidecar.call<{ accepted?: boolean }>("agent.rebuildContext", {
         ...launch.sidecarParams,
         rebuildMode: mode,
+        ...(anchorMessageId ? { rebuildAnchorMessageId: anchorMessageId } : {}),
       });
       return { accepted: result?.accepted !== false };
     } catch (error) {
