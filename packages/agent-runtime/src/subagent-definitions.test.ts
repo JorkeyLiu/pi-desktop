@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECONDS,
   MAX_SUBAGENT_PROVIDERS,
-  BUILTIN_NEXUS_NAME,
   BUILTIN_SUBAGENT_NAME,
   fallbackBuiltinDefinitions,
   subagentCanMutate,
@@ -26,11 +25,11 @@ import {
 } from "./model-capabilities.js";
 
 describe("builtin subagent documents", () => {
-  it("ship the general-purpose and delegating nexus builtins", async () => {
+  it("ships only the general-purpose builtin", async () => {
     const { definitions, diagnostics } = await loadSubagentDefinitions(null);
 
     expect(diagnostics).toEqual([]);
-    expect(definitions.map((d) => d.name)).toEqual(expect.arrayContaining([BUILTIN_SUBAGENT_NAME, BUILTIN_NEXUS_NAME]));
+    expect(definitions.map((d) => d.name)).toEqual([BUILTIN_SUBAGENT_NAME]);
     expect(definitions).toHaveLength(BUILTIN_SUBAGENT_DOCUMENTS.length);
     // The turn cap is gone (ADR 0253): no builtin document declares one.
     for (const document of BUILTIN_SUBAGENT_DOCUMENTS) {
@@ -61,9 +60,29 @@ describe("builtin subagent documents", () => {
     expect(fallbackGeneral.description).toBe(general.description);
     expect(fallbackGeneral.prompt).toBe(general.prompt);
     expect(fallbackGeneral.inheritTools).toBe(general.inheritTools);
-    const nexus = definitions.find((d) => d.name === BUILTIN_NEXUS_NAME)!;
-    expect(nexus.canDelegate).toBe(true);
     expect(general.canDelegate ?? false).toBe(false);
+  });
+
+  it("loads a user-defined delegating nexus as a user definition, not a builtin", async () => {
+    // Seeded through the existing user-document seam (the same shape host-core
+    // scans from `~/.agents/subagents`): a delegating `nexus` is the user's
+    // own definition, so it must arrive with source "user" beside the sole
+    // builtin `general`.
+    const { definitions, builtins, diagnostics } = await loadSubagentDefinitions(null, {
+      userDocuments: [
+        {
+          id: "nexus",
+          document:
+            "---\nname: nexus\ndescription: User coordinator.\ntools: inherit\ncanDelegate: true\n---\nDelegate and synthesize.\n",
+        },
+      ],
+    });
+    expect(diagnostics).toEqual([]);
+    expect(builtins.map((d) => d.name)).toEqual(["general"]);
+    const nexus = definitions.find((d) => d.name === "nexus")!;
+    expect(nexus.source).toBe("user");
+    expect(nexus.canDelegate).toBe(true);
+    expect(nexus.inheritTools).toBe(true);
   });
 });
 

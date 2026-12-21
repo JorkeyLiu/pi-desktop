@@ -128,11 +128,7 @@ fn create_catalog_read_rename_remove_round_trip_over_rpc() {
             assert_eq!(catalog["diagnostics"], json!([]));
             assert_eq!(
                 agent_ids(&catalog),
-                vec![
-                    "default".to_string(),
-                    "main".to_string(),
-                    "scout".to_string()
-                ]
+                vec!["default".to_string(), "scout".to_string()]
             );
 
             let read = call(
@@ -267,11 +263,7 @@ fn explicit_id_wins_over_an_arbitrary_file_name_over_rpc() {
                 .unwrap();
             assert_eq!(
                 agent_ids(&catalog),
-                vec![
-                    "default".to_string(),
-                    "main".to_string(),
-                    "scout".to_string()
-                ]
+                vec!["default".to_string(), "scout".to_string()]
             );
             let row = catalog["agents"]
                 .as_array()
@@ -331,11 +323,7 @@ fn missing_or_invalid_ids_are_silently_skipped_over_rpc() {
                 .unwrap();
             assert_eq!(
                 agent_ids(&catalog),
-                vec![
-                    "default".to_string(),
-                    "main".to_string(),
-                    "scout".to_string()
-                ]
+                vec!["default".to_string(), "scout".to_string()]
             );
             assert_eq!(catalog["diagnostics"], json!([]));
             let read = call(
@@ -388,10 +376,7 @@ fn duplicate_scope_group_is_excluded_and_writes_are_rejected_over_rpc() {
             let catalog = call(&fx.state, &fx.tx, "primaryAgents.catalog", json!({}))
                 .await
                 .unwrap();
-            assert_eq!(
-                agent_ids(&catalog),
-                vec!["default".to_string(), "main".to_string()]
-            );
+            assert_eq!(agent_ids(&catalog), vec!["default".to_string()]);
             assert_eq!(catalog["diagnostics"], json!([]));
 
             let error = call(

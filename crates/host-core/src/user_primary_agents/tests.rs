@@ -77,18 +77,12 @@ fn error_text<T: std::fmt::Debug>(result: Result<T>) -> String {
 }
 
 #[test]
-fn builtin_only_catalog_lists_the_default_and_main_agents() {
+fn builtin_only_catalog_lists_only_the_default_agent() {
     let root = tempdir().unwrap();
     with_global_agents(root.path(), || {
         let mut registry = UserPrimaryAgentRegistry::new(root.path());
         let records = registry.list(None).unwrap();
-        assert_eq!(
-            ids(&records),
-            vec![
-                BUILTIN_PRIMARY_AGENT_ID.to_string(),
-                MAIN_PRIMARY_AGENT_ID.to_string()
-            ]
-        );
+        assert_eq!(ids(&records), vec![BUILTIN_PRIMARY_AGENT_ID.to_string()]);
         let builtin = find(&records, BUILTIN_PRIMARY_AGENT_ID);
         assert_eq!(builtin.name.as_deref(), Some("Default"));
         assert_eq!(builtin.scope, "builtin");
@@ -104,17 +98,9 @@ fn builtin_only_catalog_lists_the_default_and_main_agents() {
         assert!(!registry
             .remove(BUILTIN_PRIMARY_AGENT_ID, None, None)
             .unwrap());
-        // The selectable builtin `main` root coordinator resolves like any
-        // other builtin row — and is not a file either.
-        let main = find(&records, MAIN_PRIMARY_AGENT_ID);
-        assert_eq!(main.name.as_deref(), Some("Main"));
-        assert_eq!(main.scope, "builtin");
-        assert_eq!(main.prompt, MAIN_PRIMARY_AGENT_PROMPT);
-        assert!(main.path.is_none());
-        let (main_agent, main_body) = registry.read(MAIN_PRIMARY_AGENT_ID, None).unwrap().unwrap();
-        assert_eq!(main_agent.id, MAIN_PRIMARY_AGENT_ID);
-        assert_eq!(main_body, MAIN_PRIMARY_AGENT_PROMPT);
-        assert!(!registry.remove(MAIN_PRIMARY_AGENT_ID, None, None).unwrap());
+        // `main` is not shipped: only a user document with id `main` makes
+        // it resolvable (covered below), so an exact read finds nothing.
+        assert!(registry.read("main", None).unwrap().is_none());
     });
 }
 
@@ -135,11 +121,7 @@ fn explicit_id_owns_identity_regardless_of_file_name() {
         let records = registry.list(None).unwrap();
         assert_eq!(
             ids(&records),
-            vec![
-                "default".to_string(),
-                "main".to_string(),
-                "scout".to_string()
-            ]
+            vec!["default".to_string(), "scout".to_string()]
         );
         let scout = find(&records, "scout");
         assert_eq!(scout.name.as_deref(), Some("Scout"));
@@ -184,11 +166,7 @@ fn documents_without_a_usable_id_are_silently_skipped() {
         let (records, diagnostics) = registry.catalog(None).unwrap();
         assert_eq!(
             ids(&records),
-            vec![
-                "default".to_string(),
-                "main".to_string(),
-                "scout".to_string()
-            ]
+            vec!["default".to_string(), "scout".to_string()]
         );
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(markdown_files(&dir).len(), 5);
@@ -302,11 +280,7 @@ fn duplicate_ids_in_one_scope_exclude_the_whole_group_silently() {
         let (records, diagnostics) = registry.catalog(None).unwrap();
         assert_eq!(
             ids(&records),
-            vec![
-                "default".to_string(),
-                "helper".to_string(),
-                "main".to_string()
-            ]
+            vec!["default".to_string(), "helper".to_string(),]
         );
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(markdown_files(&dir).len(), 3);
@@ -402,11 +376,7 @@ fn cross_scope_precedence_and_default_override() {
         // The project `default` document shadows the global one, not both.
         assert_eq!(
             ids(&scoped),
-            vec![
-                BUILTIN_PRIMARY_AGENT_ID.to_string(),
-                MAIN_PRIMARY_AGENT_ID.to_string(),
-                "scout".to_string()
-            ]
+            vec![BUILTIN_PRIMARY_AGENT_ID.to_string(), "scout".to_string()]
         );
 
         // An explicit global scope still addresses the global document.
@@ -810,11 +780,11 @@ fn transfer_moves_the_document_and_its_toggle() {
     });
 }
 
-/// A user document with id `main` shadows the builtin Main persona by id,
-/// exactly like `default`; removing the document restores the builtin text
-/// (backward compatibility for pre-existing user personas).
+/// A user document with id `main` is an ordinary user-owned global persona:
+/// `main` is not a shipped builtin, so the document is what makes the id
+/// resolvable, and removing it leaves no `main` definition behind.
 #[test]
-fn user_main_document_shadows_builtin_main() {
+fn user_main_document_loads_as_a_global_persona() {
     let root = tempdir().unwrap();
     with_global_agents(root.path(), || {
         let dir = global_dir(root.path());
@@ -832,7 +802,6 @@ fn user_main_document_shadows_builtin_main() {
         let (_, body) = registry.read("main", None).unwrap().unwrap();
         assert_eq!(body, "You are my own root.");
         assert!(registry.remove("main", None, None).unwrap());
-        let (_, body) = registry.read("main", None).unwrap().unwrap();
-        assert_eq!(body, MAIN_PRIMARY_AGENT_PROMPT);
+        assert!(registry.read("main", None).unwrap().is_none());
     });
 }

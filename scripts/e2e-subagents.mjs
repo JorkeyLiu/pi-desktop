@@ -329,14 +329,14 @@ try {
       ),
     `${withDisabledBuiltin.definitions.length} definitions, ${withDisabledBuiltin.builtins.length} builtins`,
   );
-  const builtinNames = ["general", "nexus"];
+  const builtinNames = ["general"];
   check(
     "the global registry document reaches the loader as a user definition",
     byName.get("log-reader")?.source === "user",
     `source=${byName.get("log-reader")?.source}`,
   );
   check(
-    "the general and nexus builtins remain available beside it",
+    "only the general builtin remains available beside it",
     merged.definitions.filter((definition) => definition.source === "builtin").length ===
       builtinNames.length &&
       builtinNames.every((name) => byName.get(name)?.source === "builtin"),
@@ -366,11 +366,10 @@ try {
       !builtinGeneral.fallbackModels?.length,
     JSON.stringify({ source: builtinGeneral?.source, tools: builtinGeneral?.tools, inheritTools: builtinGeneral?.inheritTools, model: builtinGeneral?.model, thinkingLevel: builtinGeneral?.thinkingLevel }),
   );
-  const builtinNexus = byName.get("nexus");
   check(
-    "builtin nexus is the delegating coordinator builtin",
-    builtinNexus?.source === "builtin" && builtinNexus.canDelegate === true,
-    JSON.stringify({ source: builtinNexus?.source, canDelegate: builtinNexus?.canDelegate }),
+    "no builtin nexus is shipped: a delegating nexus is a user definition, not a builtin",
+    byName.get("nexus")?.source !== "builtin",
+    JSON.stringify({ source: byName.get("nexus")?.source, canDelegate: byName.get("nexus")?.canDelegate }),
   );
   check(
     "the declared tools survive the round trip to the loader",

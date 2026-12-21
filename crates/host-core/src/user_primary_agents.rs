@@ -53,10 +53,7 @@ use document::{
     display_text, render_document, update_document, NameEdit, MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS,
 };
 use identity::{normalize_new, valid_id};
-use scan::{
-    builtin_definition, builtin_definitions, main_builtin_definition, parse_record, path_project,
-    project_dir,
-};
+use scan::{builtin_definition, parse_record, path_project, project_dir};
 
 /// The builtin instance of the Agent type. Canonical identity of the default
 /// primary Agent; user files may shadow it by id.
@@ -76,13 +73,6 @@ const PRIMARY_AGENT_LEAF: &str = "agents";
 /// call.
 pub const BUILTIN_PRIMARY_AGENT_PROMPT: &str =
     "You are PI-Desktop, a coding agent. Answer in the user's language. Be concise, direct, and actionable.";
-
-/// Builtin `main` root-coordinator persona. Mirrors `MAIN_PRIMARY_AGENT_PROMPT`
-/// in `packages/shared/src/primary-agents.ts`; that test pins the two copies.
-/// A user file with id `main` shadows it; the builtin default is unchanged.
-pub const MAIN_PRIMARY_AGENT_ID: &str = "main";
-pub const MAIN_PRIMARY_AGENT_PROMPT: &str =
-    "You are Main, the root coordinator in PI-Desktop. Own global judgment: understand the goal, decide the approach, and delegate execution. For multi-part work needing local judgment, delegate to Nexus, which coordinates its own branch; for ordinary single tasks, delegate directly to a leaf subagent. Leaves execute; you synthesize their reports, resolve conflicts, and answer the user. Answer in the user's language. Be concise, direct, and actionable.";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -294,7 +284,7 @@ impl UserPrimaryAgentRegistry {
     /// catalog includes switched-off rows; consumers that only want active
     /// personas filter on `enabled`.
     fn catalog_records(&self, project_path: Option<&str>) -> Vec<UserPrimaryAgentRecord> {
-        let mut resolved = builtin_definitions();
+        let mut resolved = vec![builtin_definition()];
         for record in self.merged(project_path) {
             let record = self.with_enabled(record, project_path);
             if let Some(slot) = resolved.iter_mut().find(|slot| slot.id == record.id) {
@@ -384,7 +374,6 @@ impl UserPrimaryAgentRegistry {
             // exact request for its id resolves it when no user document
             // declares that id.
             0 if wanted == BUILTIN_PRIMARY_AGENT_ID => Ok(Some(builtin_definition())),
-            0 if wanted == MAIN_PRIMARY_AGENT_ID => Ok(Some(main_builtin_definition())),
             0 => Ok(None),
             1 => Ok(found
                 .into_iter()

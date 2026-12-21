@@ -7494,7 +7494,7 @@ describe("DesktopAgentRuntime subagents", () => {
     description: "Search the workspace and report findings.",
     tools: ["Read", "Glob", "Grep"],
     prompt: "Report file paths and line numbers.",
-    source: "builtin",
+    source: "user",
   };
   const pinned: SubagentDefinition = {
     name: "reviewer",
@@ -14966,6 +14966,8 @@ describe("compaction capture attachment materialization by consumer", () => {
 });
 
 describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
+  // Test-only user-defined delegating coordinator (source "user"), injected
+  // directly as a runtime definition; PI-Desktop ships no builtin `nexus`.
   const nexusDef: SubagentDefinition = {
     name: "nexus",
     description: "Coordinates leaf subagents.",
@@ -14973,7 +14975,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
     inheritTools: true,
     canDelegate: true,
     prompt: "Decompose and delegate leaf work.",
-    source: "builtin",
+    source: "user",
   };
   const leafDef: SubagentDefinition = {
     name: "explorer",

@@ -13,6 +13,20 @@ filesystem writes in a throwaway git project; the host worktree stage (S11)
 uses the real host-core over NDJSON with real SQLite and git worktrees when
 a binary built from this source tree exists.
 
+**Test assembly and the shipped catalog.** PI-Desktop ships exactly one
+builtin subagent (`general`) and one builtin primary Agent (`default`); there
+are no shipped builtin `nexus`/`main` presets. In this suite's scenario
+labels, `Main` is the root session and `Nexus` is a *role name* for a
+test-only delegating definition: the scripts inject definitions with
+`source: "user"` and `canDelegate: true` through the runtime/launch
+assembly seam, standing in for a user-defined global subagent document (the
+adjustment a user's own `~/.agents/subagents/nexus` definition would take,
+loaded by the existing user-document mechanism covered in
+`subagent-definitions.test.ts`). They never rely on a shipped builtin
+`nexus`, and no product catalog entry is added to make them pass. The same
+delegation depth, reporting, and permission behavior applies when a real
+user-defined delegating subagent (whatever its name) drives the chain.
+
 Evidence levels are distinct and must not be conflated. **Level 1**
 (`test:e2e:nested-delegation`, scenarios S1–S11) drives the real runtime
 against a *fixture host boundary*: its `tools.execute` stub mirrors the

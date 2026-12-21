@@ -12,8 +12,9 @@
 ## Context
 
 Ordinary delegation is one edge deep: root spawns a leaf, waits, reads the
-report. Coordinators that need to fan work out further (a `nexus` that plans,
-delegates slices to leaves, and synthesizes) had to either do the leaf work
+report. Coordinators that need to fan work out further (for example a
+user-defined `nexus` that plans, delegates slices to leaves, and synthesizes)
+had to either do the leaf work
 themselves or grow an unbounded recursion. The product contract requires a
 bounded, authorized middle tier: exactly one extra edge, leaf-only below it,
 with the same session-wide safety rails (shared concurrency cap, permission
@@ -23,10 +24,14 @@ ceiling, worktree ownership) and no parallel spawn path.
 
 - **Opt-in flag.** A subagent definition may declare `canDelegate: boolean`
   (default `false`). Only a `canDelegate` delegate receives the delegation
-  tools (`Task`, `TaskWait`, `TaskList`, `TaskStop`, `TaskSteer`). The shipped
-  builtin `nexus` is the delegating definition; builtin `general` is unchanged
-  (leaf, no delegation tools).
-- **Depth rule.** The root may spawn `nexus` or a leaf. A delegating child may
+  tools (`Task`, `TaskWait`, `TaskList`, `TaskStop`, `TaskSteer`). No builtin
+  ships with delegation: the only shipped builtin subagent is `general`
+  (leaf, no delegation tools). A delegating coordinator such as `nexus` is a
+  user-defined definition (for example a global `~/.agents/subagents` document
+  declaring `canDelegate: true`); likewise the only shipped builtin primary
+  Agent is `default`, and a `main` primary persona exists only when the user
+  defines one. Tests inject such a user definition through test assembly.
+- **Depth rule.** The root may spawn a delegating definition or a leaf. A delegating child may
   spawn **leaf definitions only** — hard maximum depth 2 edges. The rule is
   enforced at spawn and on `resume` (a delegating caller resuming a
   delegate-capable definition is rejected), and a stale/unknown caller record

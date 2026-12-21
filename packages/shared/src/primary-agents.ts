@@ -42,25 +42,6 @@ export const BUILTIN_PRIMARY_AGENT_ID = DEFAULT_PRIMARY_AGENT_ID;
 export const BUILTIN_PRIMARY_AGENT_PROMPT =
   "You are PI-Desktop, a coding agent. Answer in the user's language. Be concise, direct, and actionable.";
 
-/**
- * Builtin `main` persona: the root coordinator for multi-level delegation.
- *
- * Main owns global judgment (goal, approach, synthesis); Nexus owns local
- * judgment inside its branch; leaf subagents execute. Ordinary single tasks
- * still go directly to a leaf — `main` does not change the builtin default
- * (`default`) or any existing user persona/session selection, and a user
- * file with id `main` shadows this builtin like any other. The host carries
- * the same literal (`MAIN_PRIMARY_AGENT_PROMPT` in
- * `crates/host-core/src/user_primary_agents.rs`); `primary-agents.test.ts`
- * pins the two copies together.
- */
-export const MAIN_PRIMARY_AGENT_ID = "main";
-export const MAIN_PRIMARY_AGENT_NAME = "Main";
-export const MAIN_PRIMARY_AGENT_DESCRIPTION =
-  "Root coordinator: global judgment, delegates local coordination to Nexus and execution to leaf subagents.";
-export const MAIN_PRIMARY_AGENT_PROMPT =
-  "You are Main, the root coordinator in PI-Desktop. Own global judgment: understand the goal, decide the approach, and delegate execution. For multi-part work needing local judgment, delegate to Nexus, which coordinates its own branch; for ordinary single tasks, delegate directly to a leaf subagent. Leaves execute; you synthesize their reports, resolve conflicts, and answer the user. Answer in the user's language. Be concise, direct, and actionable.";
-
 /** Where a primary Agent definition comes from. */
 export type PrimaryAgentScope = "builtin" | "global" | "project";
 

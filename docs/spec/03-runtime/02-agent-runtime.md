@@ -1204,9 +1204,9 @@ that cannot be carried fails visibly.
 The session Agent can hand separable pieces of work to delegates that run in
 their own context, in the background, and report back on demand.
 
-**Catalog.** Definitions are Markdown documents from two sources: the two
-builtins shipped inline (`general` and the delegating `nexus`, defined once in `@pi-desktop/shared` as
-`BUILTIN_SUBAGENT_DOCUMENT` / `BUILTIN_NEXUS_DOCUMENT` and parsed by both the runtime catalog and the
+**Catalog.** Definitions are Markdown documents from two sources: the one
+builtin shipped inline (`general`, defined once in `@pi-desktop/shared` as
+`BUILTIN_SUBAGENT_DOCUMENT` and parsed by both the runtime catalog and the
 Settings fallback) and the global user documents under
 `~/.agents/subagents/*.md`. There is no project-level subagent directory and
 `.pi/agents` is not scanned for capabilities. User documents are filtered by
@@ -1338,7 +1338,7 @@ core set rather than the on-demand catalog of §7.1:
 - Bounded nested delegation (ADR 0353) — a definition may declare
   `canDelegate: true` (default false); only such a delegate receives
   `Task`/`TaskWait`/`TaskList`/`TaskStop`/`TaskSteer`. The root may spawn a
-  delegating definition (builtin `nexus`) or a leaf; a delegating child may
+  delegating definition (a user definition declaring `canDelegate: true`) or a leaf; a delegating child may
   spawn **leaf definitions only** (hard maximum depth 2 edges, enforced on
   spawn and on `resume`). Every `Task` result/details/list/status entry
   carries `parentDelegationId` (undefined for root-spawned) and the chain id;
@@ -1731,7 +1731,10 @@ so the adapter's derived `max_tokens` / `max_completion_tokens` /
 `max_output_tokens` carry it, and it binds that delegate's own responses only —
 the session's requests keep the model binding. A value past the ceiling is a
 typo and is clamped rather than forwarded to the provider.
-Builtins are `general` (leaf) and `nexus` (delegating, §5f.1-bound). `general` declares
+The only builtin is `general` (leaf). Delegating coordinators are user
+definitions: a user document may declare `canDelegate: true` (for example a
+global `nexus` under `~/.agents/subagents`), making it §5f.1-bound; nothing
+delegating ships as a builtin. `general` declares
 `tools: inherit` (ADR 0246): it receives the parent session's live tool catalog
 minus the deny list, so it can write only insofar as the inherited catalog and
 the permission mode above allow, and it can open `BrowserPreview` only when the

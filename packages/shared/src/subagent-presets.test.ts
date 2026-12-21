@@ -12,7 +12,6 @@
 import { describe, expect, it } from "vitest";
 import {
   BUILTIN_SUBAGENT_DOCUMENT,
-  BUILTIN_NEXUS_NAME,
   BUILTIN_SUBAGENT_NAME,
   fallbackBuiltinDefinitions,
 } from "./subagent-presets.js";
@@ -81,9 +80,9 @@ describe("BUILTIN_SUBAGENT_DOCUMENT", () => {
 });
 
 describe("fallbackBuiltinDefinitions", () => {
-  it("emits exactly the two shipped builtins, keyed by their Task handles", () => {
+  it("emits exactly the one shipped builtin, keyed by its Task handle", () => {
     const definitions = fallbackBuiltinDefinitions();
-    expect(definitions.map((item) => item.name)).toEqual([BUILTIN_SUBAGENT_NAME, BUILTIN_NEXUS_NAME]);
+    expect(definitions.map((item) => item.name)).toEqual([BUILTIN_SUBAGENT_NAME]);
     for (const definition of definitions) {
       expect(definition.source).toBe("builtin");
       expect(definition.inheritTools).toBe(true);

@@ -4,9 +4,6 @@ import { describe, expect, it } from "vitest";
 import {
   BUILTIN_PRIMARY_AGENT_ID,
   BUILTIN_PRIMARY_AGENT_PROMPT,
-  MAIN_PRIMARY_AGENT_ID,
-  MAIN_PRIMARY_AGENT_NAME,
-  MAIN_PRIMARY_AGENT_PROMPT,
   MAX_PRIMARY_AGENTS,
   MAX_PRIMARY_AGENT_BYTES,
   PRIMARY_AGENT_ID_PATTERN,
@@ -161,47 +158,30 @@ describe("resolvePrimaryAgentFromCatalog", () => {
     });
   });
 
-  const mainRow: PrimaryAgentDefinition = {
-    id: MAIN_PRIMARY_AGENT_ID,
-    name: MAIN_PRIMARY_AGENT_NAME,
-    description: "Root coordinator.",
-    prompt: MAIN_PRIMARY_AGENT_PROMPT,
-    scope: "builtin",
+  // `main` is not a shipped builtin (only `default` is): a user may define
+  // their own global/project persona with id `main`, and it resolves like
+  // any other user definition.
+  const userMainRow: PrimaryAgentDefinition = {
+    id: "main",
+    name: "Main",
+    description: "My root coordinator.",
+    prompt: "You are my own root coordinator.",
+    scope: "global",
   };
 
-  it("resolves the builtin main coordinator persona by its id", () => {
-    expect(isValidPrimaryAgentId(MAIN_PRIMARY_AGENT_ID)).toBe(true);
-    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, mainRow]), MAIN_PRIMARY_AGENT_ID)).toEqual({
-      agentId: MAIN_PRIMARY_AGENT_ID,
-      primaryAgentPrompt: MAIN_PRIMARY_AGENT_PROMPT,
+  it("resolves a user-defined main persona by its id", () => {
+    expect(isValidPrimaryAgentId("main")).toBe(true);
+    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, userMainRow]), "main")).toEqual({
+      agentId: "main",
+      primaryAgentPrompt: "You are my own root coordinator.",
     });
-    // Role split is in the prompt itself: Main = global judgment, Nexus =
-    // local coordination, leaves = execution.
-    expect(MAIN_PRIMARY_AGENT_PROMPT).toContain("global judgment");
-    expect(MAIN_PRIMARY_AGENT_PROMPT).toContain("Nexus");
-    expect(MAIN_PRIMARY_AGENT_PROMPT).toContain("leaf subagent");
-    expect(MAIN_PRIMARY_AGENT_PROMPT).toContain("synthesize");
   });
 
   it("falls back to the builtin default, never blank, when main is absent", () => {
-    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow]), MAIN_PRIMARY_AGENT_ID)).toEqual({
+    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow]), "main")).toEqual({
       agentId: BUILTIN_PRIMARY_AGENT_ID,
       primaryAgentPrompt: BUILTIN_PRIMARY_AGENT_PROMPT,
       fallbackReason: "missing",
-    });
-  });
-
-  it("honors a user definition that shadows the builtin main id", () => {
-    const shadow: PrimaryAgentDefinition = {
-      id: MAIN_PRIMARY_AGENT_ID,
-      name: "My main",
-      description: "",
-      prompt: "You are our own main.",
-      scope: "global",
-    };
-    expect(resolvePrimaryAgentFromCatalog(catalog([builtinRow, shadow]), MAIN_PRIMARY_AGENT_ID)).toEqual({
-      agentId: MAIN_PRIMARY_AGENT_ID,
-      primaryAgentPrompt: "You are our own main.",
     });
   });
 });
@@ -217,13 +197,4 @@ describe("builtin persona parity", () => {
     expect(JSON.parse(`"${literal![1]}"`)).toBe(BUILTIN_PRIMARY_AGENT_PROMPT);
   });
 
-  it("matches the host's MAIN_PRIMARY_AGENT_PROMPT literal", () => {
-    const source = readFileSync(
-      new URL("../../../crates/host-core/src/user_primary_agents.rs", import.meta.url),
-      "utf8",
-    );
-    const literal = source.match(/pub const MAIN_PRIMARY_AGENT_PROMPT: &str =\s*"((?:[^"\\]|\\.)*)";/);
-    expect(literal, "host-core no longer declares MAIN_PRIMARY_AGENT_PROMPT").not.toBeNull();
-    expect(JSON.parse(`"${literal![1]}"`)).toBe(MAIN_PRIMARY_AGENT_PROMPT);
-  });
 });

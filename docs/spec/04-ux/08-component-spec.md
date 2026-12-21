@@ -4283,13 +4283,16 @@ reasoning-level control.
   (Main / Nexus / leaf) above its transcript when every link resolves, and
   the coordinator's own tab lists its `Task` children as cards in its scoped
   transcript.
-- Persona scope for the hierarchy: the builtin `main` primary persona owns
-  global judgment and delegates to Nexus for multi-part work needing local
-  judgment, or directly to a leaf for ordinary single tasks; Nexus owns
-  local coordination of its branch; leaves execute. `main` is selectable in
-  the delegate/primary pool alongside the builtin `default` and user
-  personas; selecting it never rewrites a user's own `main` document, which
-  shadows the builtin, and never changes an existing session's persona.
+- Persona scope for the hierarchy: no `main` primary persona ships as a
+  builtin — the only builtin primary Agent is `default`. When the user
+  defines their own personas, a root persona may own global judgment and
+  delegate to a user-defined delegating subagent (for example their own
+  `nexus`) for multi-part work needing local judgment, or directly to a leaf
+  for ordinary single tasks; the delegating subagent owns local coordination
+  of its branch; leaves execute. A user-defined `main` document loads and
+  resolves like any other global/project persona alongside the builtin
+  `default`; selecting any persona never rewrites a user's own documents and
+  never changes an existing session's persona.
 - Scenario (nested dock → tab → direct input): with a settled Nexus and a
   running leaf, the dock summary reads one running; expanding shows the
   Nexus ancestor row (Completed, "1 running below") indented above the leaf;

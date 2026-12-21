@@ -4,6 +4,8 @@
 
 确定性场景以真正证明每项行为的最低层级覆盖有界嵌套委托，不为每个单元运行 Electron。生产路径套件（`pnpm test:e2e:nested-delegation`、`scripts/e2e-nested-delegation.mjs`）驱动真实构建的 `DesktopAgentRuntime` 及其真实 `Task`/`TaskWait`/`TaskList`/`TaskStop`/`TaskSteer` 工具面，对接确定性回环脚本化模型（`scripts/e2e/nested-delegation-model.mjs`）；只有模型服务是脚本化的。没有伪造的 `SubagentRun` 队列、没有用户应用、没有真实 provider 或付费 API，也没有 `verify:ui:*`。工具副作用是 throwaway git 项目中的真实文件写入；host worktree 阶段（S11）在存在本源码树构建的二进制时，使用真实 host-core 经 NDJSON 提供真实 SQLite 与 git worktree。
 
+**测试装配与内置目录。** 产品只内置一个子代理（`general`）和一个主代理（`default`），没有内置的 `nexus`/`main` 预设。本套件场景标签中的 `Main` 指根会话，`Nexus` 是仅供测试的委派定义角色名：脚本以 `source: "user"`、`canDelegate: true` 通过运行时/启动装配接点注入，相当于用户自己在全局级定义的委派子代理文档（既有用户文档加载机制见 `subagent-definitions.test.ts`）。它们不依赖任何产品内置 `nexus`，也不为通过测试新增内置目录项；用户自己的（如 `~/.agents/subagents` 中）委派子代理走相同的深度、报告与权限链路。
+
 证据层级必须区分，不能互相替代。**Level 1**（`test:e2e:nested-delegation`，场景 S1–S11）针对*fixture host 边界*驱动真实 runtime：其 `tools.execute` stub 镜像 host 权限范围契约，但不是真实 Host 进程，因此 Level 1 不是完整的跨进程 E2E。**Level 2**（`pnpm test:e2e:nested-delegation:fullstack`、`scripts/e2e-nested-delegation-fullstack.mjs`，场景 F1–F4）跨越真实 host-core NDJSON/SQLite 边界进入真实 sidecar/runtime，只有模型传输与启动配置是 fixture。Level 1 的 PASS 不能替代同一行为的 Level 2 结果。
 
 受测的已接受语义（ADR 0353）：一条稳定的 `delegateSessionId` 链加每次启动一个 `delegationId` run；统一的上下文/权限上限（子级永不超过调用方权限）；显式 `TaskWait` 与隐式收尾都让所属父模型恰好消费一次每个子报告；用户在已完成祖先之下恢复 leaf 时独立运行——保留逻辑父上下文与权限，且永不自动唤醒 Main 或 Nexus；并发上限跨层级全局共享；wait/list/stop/steer 作用域仅限直接子级；停止会级联；host 在现有的 `worktree.delegate.create`/`worktree.delegate.settle` RPC 之后记录持久化的已验证合并谱系，不盲目回退到会话根；subagent 页签恢复共享 Composer（图片选择/粘贴/预览、IME、自动高度、发送/停止），steer/continue 带 `attachments?: AgentPromptAttachment[]` 并由 `expectedTurnId` 守卫。本套件不要求任何不支持的主模型选择器/队列界面。

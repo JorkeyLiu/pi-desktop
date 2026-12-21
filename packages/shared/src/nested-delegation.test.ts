@@ -1,7 +1,7 @@
 /**
  * Contract tests for bounded nested delegation (ADR 0353): the explicit
  * `canDelegate` capability on subagent definitions, the scoped delegation
- * tool set it grants, the shipped `nexus` builtin, and the user-direct
+ * tool set it grants, a user-defined delegating definition, and the user-direct
  * steer/continue wire shapes.
  */
 
@@ -11,11 +11,7 @@ import {
   resolveSubagentToolNames,
   SUBAGENT_DELEGATION_TOOLS,
 } from "./subagent-definition.js";
-import {
-  BUILTIN_NEXUS_DOCUMENT,
-  BUILTIN_NEXUS_NAME,
-  fallbackBuiltinDefinitions,
-} from "./subagent-presets.js";
+import { fallbackBuiltinDefinitions } from "./subagent-presets.js";
 import { IPC } from "./protocol.js";
 import type {
   AgentContinueSubagentRequest,
@@ -132,21 +128,32 @@ Probe body.`);
   });
 });
 
-describe("builtin nexus", () => {
-  it("ships as a delegating builtin beside general", () => {
-    expect(BUILTIN_NEXUS_NAME).toBe("nexus");
-    const parsed = parseSubagentDefinition(BUILTIN_NEXUS_DOCUMENT, { source: "builtin" });
+describe("user-defined delegating coordinator", () => {
+  it("loads a user `nexus` definition with canDelegate; the only builtin is general", () => {
+    // A delegating `nexus` is the user's own global definition
+    // (`~/.agents/subagents/*.md`), never a shipped builtin: parse the same
+    // document shape a user file carries, sourced as "user".
+    const document = [
+      "---",
+      "name: nexus",
+      "description: A coordinating subagent that decomposes work and delegates leaf tasks.",
+      "tools: inherit",
+      "canDelegate: true",
+      "---",
+      "",
+      "You are a coordinating subagent. Decompose and delegate.",
+      "",
+    ].join("\n");
+    const parsed = parseSubagentDefinition(document, { source: "user" });
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     expect(parsed.definition.name).toBe("nexus");
-    expect(parsed.definition.source).toBe("builtin");
+    expect(parsed.definition.source).toBe("user");
     expect(parsed.definition.canDelegate).toBe(true);
     expect(parsed.definition.inheritTools).toBe(true);
-    const names = fallbackBuiltinDefinitions().map((d) => d.name);
-    expect(names).toContain("general");
-    expect(names).toContain("nexus");
-    const general = fallbackBuiltinDefinitions().find((d) => d.name === "general");
-    expect(general?.canDelegate ?? false).toBe(false);
+    const builtins = fallbackBuiltinDefinitions();
+    expect(builtins.map((d) => d.name)).toEqual(["general"]);
+    expect(builtins[0]?.canDelegate ?? false).toBe(false);
   });
 });
 

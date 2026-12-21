@@ -240,7 +240,9 @@ class Fixture {
       ...(this.sessionScopeImpl ? { resolveSessionPermissionScope: () => this.sessionScopeImpl!() } : {}),
       commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
       subagents: [
-        { name: "nexus", description: "Coordinator", prompt: "Decompose and delegate.", tools: [], inheritTools: true, canDelegate: true, source: "builtin", model: { providerId: "fixture", modelId: "nexus" }, ...(this.opts.nexusPermission ? { permission: this.opts.nexusPermission } : {}) },
+        // Test-only user-defined delegating coordinator, injected directly;
+        // no builtin `nexus` ships with the product.
+        { name: "nexus", description: "Coordinator", prompt: "Decompose and delegate.", tools: [], inheritTools: true, canDelegate: true, source: "user", model: { providerId: "fixture", modelId: "nexus" }, ...(this.opts.nexusPermission ? { permission: this.opts.nexusPermission } : {}) },
         { name: "explorer", description: "Explorer", prompt: "Report findings.", tools: ["Read"], source: "user", model: { providerId: "fixture", modelId: "worker" }, permission: "auto" },
         { name: "fixer", description: "Writer", prompt: "Write things.", tools: ["Write"], source: "user", model: { providerId: "fixture", modelId: "worker" } },
       ],

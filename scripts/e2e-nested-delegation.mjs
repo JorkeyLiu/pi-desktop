@@ -119,14 +119,18 @@ function makeRuntime({ baseUrl, sessionId, projectPath, defs, hostCalls, events,
   });
 }
 
+// Test assembly only: this delegating `nexus` mimics a user-defined global
+// subagent (as if scanned from an isolated ~/.agents/subagents fixture with
+// `canDelegate: true`) and is injected through the runtime's `subagents`
+// seam. It is NOT a shipped builtin — the only shipped builtin is `general`.
 const NEXUS = (extra = {}) => ({
   name: "nexus", description: "Coordinates leaf subagents.", tools: [], inheritTools: true,
-  canDelegate: true, prompt: "Decompose and delegate leaf work.", source: "builtin",
+  canDelegate: true, prompt: "Decompose and delegate leaf work.", source: "user",
   model: { providerId: "fixture", modelId: "nexus" }, ...extra,
 });
 const LEAF = (extra = {}) => ({
   name: "explorer", description: "Search the workspace and report findings.",
-  tools: ["Read", "Write"], prompt: "Report findings.", source: "builtin",
+  tools: ["Read", "Write"], prompt: "Report findings.", source: "user",
   model: { providerId: "fixture", modelId: "worker" }, ...extra,
 });
 

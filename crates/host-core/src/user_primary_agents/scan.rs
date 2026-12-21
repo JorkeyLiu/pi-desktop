@@ -20,7 +20,7 @@ use super::document::{self, MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS};
 use super::identity::normalize_stored;
 use super::{
     UserPrimaryAgentRecord, BUILTIN_PRIMARY_AGENT_ID, BUILTIN_PRIMARY_AGENT_PROMPT,
-    MAIN_PRIMARY_AGENT_ID, MAIN_PRIMARY_AGENT_PROMPT, MAX_PRIMARY_AGENT_BYTES, PRIMARY_AGENT_LEAF,
+    MAX_PRIMARY_AGENT_BYTES, PRIMARY_AGENT_LEAF,
 };
 
 pub(super) fn parse_record(path: &Path, scope: &str) -> Option<UserPrimaryAgentRecord> {
@@ -79,49 +79,25 @@ pub(super) fn parse_record(path: &Path, scope: &str) -> Option<UserPrimaryAgentR
     })
 }
 
-fn builtin_record(id: &str, name: &str, description: &str, prompt: &str) -> UserPrimaryAgentRecord {
+pub(super) fn builtin_definition() -> UserPrimaryAgentRecord {
     let now = Utc::now().to_rfc3339();
     UserPrimaryAgentRecord {
-        id: id.into(),
-        name: Some(name.into()),
-        description: description.into(),
-        prompt: prompt.into(),
+        id: BUILTIN_PRIMARY_AGENT_ID.into(),
+        name: Some("Default".into()),
+        description: "The default primary Agent persona.".into(),
+        prompt: BUILTIN_PRIMARY_AGENT_PROMPT.into(),
         scope: "builtin".into(),
         project_path: None,
         path: None,
-        // A builtin is always available; it has no file and no toggle, so no
-        // state entry can switch it off. A user file shadows it by id.
+        // The builtin default is always available; it has no file and no
+        // toggle, so no state entry can switch it off.
         enabled: true,
         enabled_source: None,
         global_enabled: None,
-        size_bytes: prompt.len() as u64,
+        size_bytes: BUILTIN_PRIMARY_AGENT_PROMPT.len() as u64,
         created_at: now.clone(),
         updated_at: now,
     }
-}
-
-pub(super) fn builtin_definition() -> UserPrimaryAgentRecord {
-    builtin_record(
-        BUILTIN_PRIMARY_AGENT_ID,
-        "Default",
-        "The default primary Agent persona.",
-        BUILTIN_PRIMARY_AGENT_PROMPT,
-    )
-}
-
-pub(super) fn main_builtin_definition() -> UserPrimaryAgentRecord {
-    builtin_record(
-        MAIN_PRIMARY_AGENT_ID,
-        "Main",
-        "Root coordinator: global judgment, delegates local coordination to Nexus and execution to leaf subagents.",
-        MAIN_PRIMARY_AGENT_PROMPT,
-    )
-}
-
-/// Every builtin seed row (default first, then main). User documents shadow
-/// either by id through the catalog's normal slot replacement.
-pub(super) fn builtin_definitions() -> Vec<UserPrimaryAgentRecord> {
-    vec![builtin_definition(), main_builtin_definition()]
 }
 
 /// Best-effort project root for a file inside `<project>/.agents/agents/`.

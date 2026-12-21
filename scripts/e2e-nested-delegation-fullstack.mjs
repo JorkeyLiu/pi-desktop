@@ -324,11 +324,14 @@ try {
     isSessionBusy: coordination.isSessionBusy, log() {}, onQueueChange: () => {} });
   await bridge.agentHost.start();
 
+  // Test assembly only: mimics a user-defined global delegating subagent
+  // (isolated fixture, `canDelegate: true`) injected via launchDefs. The only
+  // shipped builtin subagent is `general`; there is no shipped nexus/main.
   const nexusDef = { name: "nexus", description: "Coordinates leaves", tools: [], inheritTools: true,
-    canDelegate: true, prompt: "Delegate and synthesize.", source: "builtin",
+    canDelegate: true, prompt: "Delegate and synthesize.", source: "user",
     model: { providerId: "fixture", modelId: "nexus" } }; // permission omitted on purpose
   const leafDef = { name: "explorer", description: "Writes findings", tools: ["Write", "Read"],
-    permission: "auto", prompt: "Do the leaf task.", source: "builtin",
+    permission: "auto", prompt: "Do the leaf task.", source: "user",
     model: { providerId: "fixture", modelId: "worker" } };
 
   // ---------- F1: implicit finalization across real Host boundary ----------
