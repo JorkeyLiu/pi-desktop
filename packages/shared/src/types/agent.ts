@@ -475,7 +475,9 @@ export type AgentStopSubagentsResponse = {
  * delegation chain (ADR 0353). `messageId` is the caller's idempotency key:
  * a repeated delivery with the same id is accepted without re-applying the
  * steering. `expectedTurnId`, when present, must match the target's owning
- * turn or the request fails closed as stale.
+ * turn or the request fails closed as stale. `attachments` restores the
+ * historical child image input: an image-only steer (empty `content` with at
+ * least one valid image) is allowed; the runtime caps images per request.
  */
 export type AgentSteerSubagentRequest = {
   sessionId: string;
@@ -483,6 +485,7 @@ export type AgentSteerSubagentRequest = {
   content: string;
   messageId: string;
   expectedTurnId?: string;
+  attachments?: AgentPromptAttachment[];
 };
 
 export type AgentSteerSubagentResponse = {
@@ -504,6 +507,7 @@ export type AgentContinueSubagentRequest = {
   content: string;
   messageId: string;
   expectedTurnId?: string;
+  attachments?: AgentPromptAttachment[];
 };
 
 export type AgentContinueSubagentResponse = {

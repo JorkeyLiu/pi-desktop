@@ -1792,15 +1792,16 @@ Project drag/drop follows these patterns:
   rejected resume started no run, so it renders no row there: its brief was
   never delivered, and the failed request stays visible only as the parent's
   failed tool row. A continuation's prompt appears once — its `Task` marker
-  row — never again as a repeated child echo. The footer carries a
-  text-only direct input above a compact model/reasoning strip (bot icon,
-  model id `·` reasoning level) rendered as plain display, and the
-  transcript occupies the rest of the pane. Sending to a running child
-  steers it; sending to a settled child continues its chain — alongside,
-  not instead of, the parent model's own `Task`, `TaskSteer`,
-  `Task(resume)`, and `TaskStop` calls. The input is local-only and fails
-  closed (no input at all for remote or native-Pi sessions); there is no
-  attachment control. The other user-direct exception is the emergency stop:
+  row — never again as a repeated child echo. The footer carries the
+  shared Composer (image pick/paste/preview, IME, autosize, send/stop)
+  above a compact model/reasoning strip (bot icon, model id `·` reasoning
+  level) rendered as plain display, and the transcript occupies the rest
+  of the pane. Sending to a running child steers it; sending to a settled
+  child continues its chain, in both cases with text plus optional
+  `attachments?: AgentPromptAttachment[]` — alongside, not instead of, the
+  parent model's own `Task`, `TaskSteer`, `Task(resume)`, and `TaskStop`
+  calls. The input is local-only and fails closed (no input at all for
+  remote or native-Pi sessions). The other user-direct exception is the emergency stop:
   while the chain's latest run is running, the footer's right end (the former
   composer stop slot) carries that one child's compact stop handle; settled,
   `stopped`, or `aborted` runs render no stop control. Every tab of a chain follows its newest run: a continuation opened

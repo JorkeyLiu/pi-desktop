@@ -571,3 +571,84 @@ test("a stale persisted-running user marker lists nothing after restart, before 
     await server.close();
   }
 });
+
+test("a cancelled ancestor keeps its true outcome while its running leaf stays listed", async () => {
+  const { server, dock } = await setup();
+  try {
+    const messages = userContinuedLeafMessages().map((row) =>
+      row.id === "t-nexus"
+        ? task("t-nexus", "call-nexus", { delegationId: "d-nexus", status: "stopped", agent: "nexus", description: "Coordinate audit" })
+        : row,
+    );
+    const rows = dock(messages, false, new Set(["d-leaf-2"]));
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(byId.get("d-leaf-2")?.kind, "active");
+    assert.equal(byId.get("d-nexus")?.kind, "ancestor");
+    assert.equal(byId.get("d-nexus")?.outcome, "stopped", "the ancestor's own settlement is retained, not relabelled completed");
+    assert.equal(byId.get("d-nexus")?.depth, 0);
+    assert.equal(byId.get("d-leaf-2")?.depth, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("the full breadcrumb survives across two settled ancestors above a resumed leaf", async () => {
+  const { server, dock } = await setup();
+  try {
+    const messages = [
+      user("u1", "coordinate"),
+      assistant("a-main1", "Delegating."),
+      task("t-root", "call-root", { delegationId: "d-root", status: "failed", agent: "nexus", description: "Root audit" }),
+      message("a-root", "assistant", "root done", { parentToolCallId: "call-root", agentName: "nexus" }),
+      task("t-mid", "call-mid", { delegationId: "d-mid", status: "stopped", agent: "mid", description: "Mid review", parentDelegationId: "d-root", parentToolCallId: "call-root" }),
+      message("a-mid", "assistant", "mid done", { parentToolCallId: "call-mid", agentName: "mid" }),
+      task("t-leaf", "call-leaf", { delegationId: "d-leaf", status: "completed", agent: "explorer", description: "Scan cache", parentDelegationId: "d-mid", parentToolCallId: "call-mid" }),
+      task("t-synth", "call-synth", { delegationId: "d-leaf-2", status: "running", agent: "explorer", description: "Scan cache again", resume: "d-leaf", source: "user", parentDelegationId: "d-mid", parentToolCallId: "call-mid" }),
+    ];
+    const rows = dock(messages, false, new Set(["d-leaf-2"]));
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(rows.length, 3, "root, mid and leaf all render");
+    assert.equal(byId.get("d-root")?.outcome, "failed");
+    assert.equal(byId.get("d-root")?.depth, 0);
+    assert.equal(byId.get("d-mid")?.outcome, "stopped");
+    assert.equal(byId.get("d-mid")?.parentDelegationId, "d-root");
+    assert.equal(byId.get("d-mid")?.depth, 1);
+    assert.equal(byId.get("d-leaf-2")?.kind, "active");
+    assert.equal(byId.get("d-leaf-2")?.depth, 2);
+    assert.equal(byId.get("d-root")?.activeDescendantCount, 1);
+    assert.equal(byId.get("d-mid")?.activeDescendantCount, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("an authoritative empty executing set prunes a live-turn running marker too", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock([
+      user("u1"),
+      assistant("a1", "Delegating."),
+      task("t1", "call-1", { delegationId: "d1", description: "Audit" }),
+    ], true, new Set());
+    assert.deepEqual(rows, [], "a persisted running marker cannot override a known-empty runtime set");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a runtime-executing leaf stays visible while the parent is idle even without a user-origin marker", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock([
+      user("u1"),
+      assistant("a1", "Delegating."),
+      task("t1", "call-1", { delegationId: "d1", status: "completed", description: "Audit" }),
+      assistant("a2", "Resumed elsewhere."),
+      task("t2", "call-2", { delegationId: "d2", resume: "d1", description: "Audit again" }),
+    ], false, new Set(["d2"]));
+    assert.deepEqual(rows.map((row) => row.delegationId), ["d2"]);
+    assert.equal(rows[0].kind, "active");
+  } finally {
+    await server.close();
+  }
+});

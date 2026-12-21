@@ -688,3 +688,27 @@ test("known-idle empty-window reread keeps the projected cold read", async (t) =
   assert.equal(isProjectedChildMessage(child), true, "the idle reread really did project");
   assert.equal(state.sessionHistory[id]?.childPayloadProjected, true);
 });
+
+test("reload: an idle answer carrying an authoritative empty executing set keeps it", async (t) => {
+  const id = "reload-idle-executing-empty";
+  seedStore(id);
+  mockReads(t, id, async () => ({
+    status: { sessionId: id, isRunning: false, pendingToolConfirmations: 0, executingDelegationIds: [] },
+  }));
+  await useAppStore.getState().selectSession(id);
+  const state = useAppStore.getState();
+  assert.equal(state.runningSessions[id], false);
+  assert.deepEqual(state.agentStatuses[id]?.executingDelegationIds, [], "authoritative [] is preserved, not deleted as unknown");
+});
+
+test("reload: an idle parent answer naming an executing leaf keeps the leaf authority", async (t) => {
+  const id = "reload-idle-executing-leaf";
+  seedStore(id);
+  mockReads(t, id, async () => ({
+    status: { sessionId: id, isRunning: false, pendingToolConfirmations: 0, executingDelegationIds: ["d-leaf"] },
+  }));
+  await useAppStore.getState().selectSession(id);
+  const state = useAppStore.getState();
+  assert.equal(state.runningSessions[id], false, "the parent turn itself is idle");
+  assert.deepEqual(state.agentStatuses[id]?.executingDelegationIds, ["d-leaf"], "the independently resumed leaf stays known-executing");
+});

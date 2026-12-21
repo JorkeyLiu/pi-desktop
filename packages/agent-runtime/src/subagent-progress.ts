@@ -135,6 +135,7 @@ export type DelegationView = {
   parentDelegationId?: string;
   /** Parent delegation chain id, for direct-child scoping across resumes. */
   parentChainId?: string;
+  permissionScope?: string;
   /** User-direct interventions delivered to this delegation, in order. */
   userInterventions?: readonly UserIntervention[];
 };
@@ -180,6 +181,7 @@ export function delegationSummary(record: DelegationView): Record<string, unknow
     ...(record.resumedFrom ? { resumedFrom: record.resumedFrom } : {}),
     ...(record.parentDelegationId ? { parentDelegationId: record.parentDelegationId } : {}),
     ...(record.parentChainId ? { parentChainId: record.parentChainId } : {}),
+    ...(record.permissionScope ? { permissionScope: record.permissionScope } : {}),
     ...(record.userInterventions && record.userInterventions.length > 0
       ? { userInterventions: [...record.userInterventions] }
       : {}),
@@ -270,6 +272,7 @@ export type WaitResultSnapshot = {
   recovered?: true;
   parentDelegationId?: string;
   parentChainId?: string;
+  permissionScope?: string;
   userInterventions?: readonly UserIntervention[];
 };
 
@@ -310,6 +313,7 @@ export function snapshotWaitRecord(record: DelegationRecord): WaitResultSnapshot
     ...(record.userInterventions && record.userInterventions.length > 0
       ? { userInterventions: [...record.userInterventions] }
       : {}),
+    ...(record.permissionScope ? { permissionScope: record.permissionScope } : {}),
     report:
       record.status === "running"
         ? formatDelegationHeartbeat(record)

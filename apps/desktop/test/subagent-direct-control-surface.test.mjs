@@ -5,10 +5,11 @@ import test from "node:test";
 /*
  * User-direct child control surface (multi-level delegation):
  * - emergency stop of exactly one running child (`agentStopSubagents`, one id);
- * - text-only direct input in the child's tab: steer a running child,
- *   continue a settled one (`agentSteerSubagent` / `agentContinueSubagent`),
- *   local sessions only;
- * - still absent: attachment plumbing for child input and any stop-all form.
+ * - direct input in the child's tab on the shared composer surface: steer a
+ *   running child, continue a settled one (`agentSteerSubagent` /
+ *   `agentContinueSubagent`), local sessions only, with image attachments
+ *   staged and prepared at the host prompt-attachment boundary;
+ * - still absent: any stop-all form.
  *
  * Renderer-owned parts are asserted here (api methods, remote-safety
  * local-only entries, tab input mount). The protocol/shared/sidecar/main
@@ -35,7 +36,7 @@ const [
   subagentControl,
   subagentTools,
   subagentTranscriptTab,
-  subagentDirectInput,
+  subagentComposerController,
   subagentResume,
 ] = await Promise.all([
   read("../../../packages/shared/src/protocol.ts"),
@@ -51,7 +52,7 @@ const [
   read("../../../packages/agent-runtime/src/subagent-control.ts"),
   read("../../../packages/agent-runtime/src/subagent.ts"),
   read("../src/components/workpanel/SubagentTranscriptTab.tsx"),
-  read("../src/components/workpanel/SubagentDirectInput.tsx"),
+  read("../src/features/chat/composer/hooks/useSubagentComposerController.ts"),
   read("../../../packages/agent-runtime/src/subagent-resume.ts"),
 ]);
 
@@ -77,10 +78,17 @@ test("main, renderer API, and remote safety carry stop plus local-only direct in
   assert.match(api, /continueSubagent: \(req: AgentContinueSubagentRequest\)/);
   assert.match(api, /IPC\.invoke\.agentSteerSubagent/);
   assert.match(api, /IPC\.invoke\.agentContinueSubagent/);
-  // The attachment plumbing existed only for user child input and stays gone:
-  // direct input is text-only.
-  assert.doesNotMatch(promptAttachments, /prepareSubagentPromptAttachments|PreparedSubagentAttachment/);
-  assert.doesNotMatch(promptAttachments, /MAX_SUBAGENT_INLINE_ATTACHMENTS/);
+  // Attachment plumbing is restored at the same host security boundary as
+  // main-composer prompts: session-root-contained image preparation.
+  assert.match(promptAttachments, /prepareSubagentPromptAttachments/);
+  assert.match(promptAttachments, /PreparedSubagentAttachment/);
+  assert.match(promptAttachments, /MAX_SUBAGENT_INLINE_ATTACHMENTS = 8/);
+  assert.match(agentIpc, /prepareSubagentPromptAttachments\(/);
+  assert.match(agentIpc, /attachments: prepared\.map\(\(attachment\) => attachment\.message\)/);
+  // Direct input may be image-only: empty content is valid with attachments.
+  assert.match(agentIpc, /!req\.content\.trim\(\) && !req\.attachments\?\.length/);
+  // The shared request types carry the staged images.
+  assert.match(sharedAgentTypes, /attachments\?: AgentPromptAttachment\[\]/);
   // Emergency stop and direct input are local-only for remote sessions.
   assert.match(remoteSafety, /const localOnly = new Set<string>\(\[/);
   assert.match(remoteSafety, /IPC\.invoke\.agentStopSubagents/);
@@ -110,21 +118,25 @@ test("the runtime kernels behind the parent model's Task tools survive", () => {
   assert.match(subagentResume, /TaskSteer/);
 });
 
-test("the transcript tab mounts the text-only direct input, not a composer", () => {
-  assert.match(subagentTranscriptTab, /<footer className="subagent-transcript-footer" data-testid="subagent-panel-footer">/);
+test("the transcript tab mounts the shared composer surface for direct input", () => {
+  assert.match(subagentTranscriptTab, /<footer className="subagent-transcript-composer" data-testid="subagent-panel-footer">/);
+  assert.match(subagentTranscriptTab, /<ComposerShell /);
+  assert.match(subagentTranscriptTab, /<ComposerInput/);
+  assert.match(subagentTranscriptTab, /<ComposerImageStrip/);
+  assert.match(subagentTranscriptTab, /<ComposerSendButton/);
   assert.match(subagentTranscriptTab, /subagent-transcript-model-static/);
-  assert.match(subagentTranscriptTab, /<SubagentDirectInput sessionId=\{activeSessionId \?\? null\} delegationId=\{activeDelegationId\} running=\{running\} \/>/);
+  // One shared primary action: stop while running, send otherwise.
   assert.match(
     subagentTranscriptTab,
     /<SubagentStopButton delegationId=\{activeDelegationId\} running compact \/>/,
   );
-  assert.doesNotMatch(subagentTranscriptTab, /ComposerShell|ComposerInput|ComposerSendButton/);
-  // The input component itself: shared primitives, text-only, fail-closed gates.
-  assert.match(subagentDirectInput, /api\.steerSubagent\(req\)/);
-  assert.match(subagentDirectInput, /api\.continueSubagent\(req\)/);
-  assert.match(subagentDirectInput, /canUseLocalTools/);
-  assert.match(subagentDirectInput, /canSteer/);
-  assert.match(subagentDirectInput, /canPrompt/);
-  assert.match(subagentDirectInput, /crypto\.randomUUID\(\)/);
-  assert.doesNotMatch(subagentDirectInput, /attachment/i);
+  // Steer/continue dispatch is identity-captured per request in the
+  // extracted composer controller the tab mounts.
+  assert.match(subagentTranscriptTab, /useSubagentComposerController\(\{/);
+  assert.match(subagentComposerController, /captureSteerIdentity\(/);
+  assert.match(subagentComposerController, /captureContinueIdentity\(/);
+  assert.match(subagentComposerController, /api\.steerSubagent\(/);
+  assert.match(subagentComposerController, /api\.continueSubagent\(/);
+  // The retired text-only component is gone; its surface lives in the tab.
+  assert.doesNotMatch(subagentTranscriptTab, /SubagentDirectInput/);
 });

@@ -64,7 +64,7 @@ const scopedIds = ids.filter((id) => {
 });
 const effectiveIds = callerRecord && !ids.length
   ? host.directChildrenOf(callerRecord)
-      .filter((child) => !child.deliveredToParent && !child.reportSupersededBy)
+      .filter((child) => !child.deliveredToParent && !child.childReportClaimed && !child.reportSupersededBy)
       .map((child) => child.delegationId)
   : scopedIds;
 const query = effectiveIds.length
@@ -215,14 +215,12 @@ const finalized = finalizeWaitResult({
 // `toolResult` message that echoes this exact text.
 // Only a batch carrying live records can mark delivery; a read of
 // recovered history registers no receipt and marks nothing.
-if (callerRecord) {
-  // The delegating parent consumed these reports through this tool
-  // result; auto-delivery must not steer them a second time.
-  for (const id of finalized.receipt.includedDelegationIds) {
-    const child = host.delegations.get(id);
-    if (child) child.deliveredToParent = true;
-  }
-} else if (
+// Same receipt seam for root and delegating callers: delivery is marked
+// only when the accepted `toolResult` echoes this exact text, so a result
+// pi drops or replaces leaves the report pending instead of marking a
+// report that never arrived. The delegating parent's acceptance boundary
+// marks `deliveredToParent` from the same receipt.
+if (
   finalized.receipt.records.length > 0 &&
   finalized.receipt.includedDelegationIds.size > 0
 ) {

@@ -97,6 +97,8 @@ pub struct WorktreeRow {
     pub port_base: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// True only for a worktree revived from lineage (schema v26).
+    pub revived_from_lineage: bool,
 }
 
 impl WorktreeRow {
@@ -121,11 +123,12 @@ pub struct NewWorktree<'a> {
     pub branch: &'a str,
     pub owner_branch: &'a str,
     pub port_base: Option<i64>,
+    pub revived_from_lineage: bool,
 }
 
 const COLUMNS: &str = "id, session_id, delegation_id, path, common_dir, prefix, branch,
                        owner_branch, status, setup_status, setup_log, port_base,
-                       created_at, updated_at";
+                       created_at, updated_at, revived_from_lineage";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<(WorktreeRow, String, Option<String>)> {
     Ok((
@@ -144,6 +147,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<(WorktreeRow, String, Option<Stri
             port_base: row.get(11)?,
             created_at: row.get(12)?,
             updated_at: row.get(13)?,
+            revived_from_lineage: row.get::<_, i64>(14)? != 0,
         },
         row.get(8)?,
         row.get(9)?,
@@ -173,8 +177,8 @@ pub fn insert(db: &Database, new: &NewWorktree<'_>) -> Result<WorktreeRow> {
     db.conn().execute(
         "INSERT INTO worktrees (id, session_id, delegation_id, path, common_dir, prefix,
                                 branch, owner_branch, status, setup_status, port_base,
-                                created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'creating', NULL, ?9, ?10, ?10)",
+                                revived_from_lineage, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'creating', NULL, ?9, ?10, ?11, ?11)",
         params![
             id,
             new.session_id,
@@ -185,6 +189,7 @@ pub fn insert(db: &Database, new: &NewWorktree<'_>) -> Result<WorktreeRow> {
             new.branch,
             new.owner_branch,
             new.port_base,
+            new.revived_from_lineage as i64,
             now
         ],
     )?;
@@ -286,6 +291,137 @@ pub fn remove(db: &Database, id: &str) -> Result<bool> {
         > 0)
 }
 
+// ---- lineage tombstones (schema v26) ---------------------------------------
+//
+// A delegate row is deleted when its worktree retires, branch included, so
+// the row alone cannot later prove the retirement was a verified successful
+// settle. `worktree_lineage` is that proof: one row per (session, delegation),
+// written only after `land` (or a verified no-change settle) succeeded and
+// re-verified against git ancestry before any revival trusts it.
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeLineage {
+    pub session_id: String,
+    pub delegation_id: String,
+    /// The owning delegation, or `None` when the session worktree owned it.
+    pub owner_delegation_id: Option<String>,
+    pub branch: String,
+    pub owner_branch: String,
+    pub common_dir: String,
+    pub prefix: String,
+    pub path: String,
+    /// Delegate branch tip at settle time.
+    pub source_commit: String,
+    /// Owner-branch tip verified to contain `source_commit`.
+    pub target_commit: String,
+    /// `merged` or `no_changes`; cancellations and failed merges never land here.
+    pub outcome: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub struct NewLineage<'a> {
+    pub session_id: &'a str,
+    pub delegation_id: &'a str,
+    pub owner_delegation_id: Option<&'a str>,
+    pub branch: &'a str,
+    pub owner_branch: &'a str,
+    pub common_dir: &'a str,
+    pub prefix: &'a str,
+    pub path: &'a str,
+    pub source_commit: &'a str,
+    pub target_commit: &'a str,
+    pub outcome: &'a str,
+}
+
+const LINEAGE_COLUMNS: &str = "session_id, delegation_id, owner_delegation_id, branch,
+                              owner_branch, common_dir, prefix, path, source_commit,
+                              target_commit, outcome, created_at, updated_at";
+
+fn lineage_from_row(row: &Row<'_>) -> rusqlite::Result<WorktreeLineage> {
+    Ok(WorktreeLineage {
+        session_id: row.get(0)?,
+        delegation_id: row.get(1)?,
+        owner_delegation_id: row.get(2)?,
+        branch: row.get(3)?,
+        owner_branch: row.get(4)?,
+        common_dir: row.get(5)?,
+        prefix: row.get(6)?,
+        path: row.get(7)?,
+        source_commit: row.get(8)?,
+        target_commit: row.get(9)?,
+        outcome: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+/// Record (or refresh) the verified retirement of one delegation. A later
+/// successful settle of a revived worktree supersedes the earlier proof.
+pub fn record_lineage(db: &Database, new: &NewLineage<'_>) -> Result<WorktreeLineage> {
+    let now = now_ms();
+    db.conn().execute(
+        "INSERT INTO worktree_lineage (session_id, delegation_id, owner_delegation_id,
+                                        branch, owner_branch, common_dir, prefix, path,
+                                        source_commit, target_commit, outcome,
+                                        created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+         ON CONFLICT(session_id, delegation_id) DO UPDATE SET
+           owner_delegation_id = excluded.owner_delegation_id,
+           branch = excluded.branch,
+           owner_branch = excluded.owner_branch,
+           common_dir = excluded.common_dir,
+           prefix = excluded.prefix,
+           path = excluded.path,
+           source_commit = excluded.source_commit,
+           target_commit = excluded.target_commit,
+           outcome = excluded.outcome,
+           updated_at = excluded.updated_at",
+        params![
+            new.session_id,
+            new.delegation_id,
+            new.owner_delegation_id,
+            new.branch,
+            new.owner_branch,
+            new.common_dir,
+            new.prefix,
+            new.path,
+            new.source_commit,
+            new.target_commit,
+            new.outcome,
+            now
+        ],
+    )?;
+    lineage_for(db, new.session_id, new.delegation_id)?
+        .ok_or_else(|| anyhow!("recorded lineage for {} not found", new.delegation_id))
+}
+
+pub fn lineage_for(
+    db: &Database,
+    session_id: &str,
+    delegation_id: &str,
+) -> Result<Option<WorktreeLineage>> {
+    Ok(db
+        .conn()
+        .prepare_cached(&format!(
+            "SELECT {LINEAGE_COLUMNS} FROM worktree_lineage
+             WHERE session_id = ?1 AND delegation_id = ?2"
+        ))?
+        .query_row(params![session_id, delegation_id], lineage_from_row)
+        .optional()?)
+}
+
+/// Drop every lineage row of a session. Discarding a session's worktrees is
+/// a discard of its delegations too: no retirement proof may survive it.
+/// (A hard session delete cascades instead; see the schema.)
+pub fn remove_lineage_for_session(db: &Database, session_id: &str) -> Result<usize> {
+    Ok(db.conn().execute(
+        "DELETE FROM worktree_lineage WHERE session_id = ?1",
+        params![session_id],
+    )?)
+}
+
 /// Lowest port block not held by any row whose every port `is_free` accepts:
 /// the agent may use any port of its block, so one busy port rules the block
 /// out. The unique index on `port_base` still guards the insert against a
@@ -329,6 +465,7 @@ mod tests {
             branch: "pi-desktop/x",
             owner_branch: "main",
             port_base: None,
+            revived_from_lineage: false,
         }
     }
 
@@ -426,5 +563,51 @@ mod tests {
             next_port_base(&db, |port| port != last).unwrap(),
             Some(PORT_RANGE_START + PORT_BLOCK)
         );
+    }
+
+    fn lineage<'a>(session: &'a str, delegation: &'a str) -> NewLineage<'a> {
+        NewLineage {
+            session_id: session,
+            delegation_id: delegation,
+            owner_delegation_id: None,
+            branch: "pi-desktop/b",
+            owner_branch: "main",
+            common_dir: "/repo/.git",
+            prefix: "",
+            path: "/w/b",
+            source_commit: "aaaa",
+            target_commit: "bbbb",
+            outcome: "merged",
+        }
+    }
+
+    #[test]
+    fn lineage_round_trips_and_upserts_by_session_and_delegation() {
+        let (_dir, db, session) = db_with_session();
+        let recorded = record_lineage(&db, &lineage(&session, "d1")).unwrap();
+        assert_eq!(recorded.outcome, "merged");
+        assert_eq!(recorded.owner_delegation_id, None);
+        let mut again = lineage(&session, "d1");
+        again.target_commit = "cccc";
+        again.outcome = "no_changes";
+        let refreshed = record_lineage(&db, &again).unwrap();
+        assert_eq!(refreshed.target_commit, "cccc");
+        assert_eq!(refreshed.outcome, "no_changes");
+        assert_eq!(refreshed.created_at, recorded.created_at);
+        assert_eq!(
+            lineage_for(&db, &session, "d1").unwrap().unwrap().branch,
+            "pi-desktop/b"
+        );
+        assert!(lineage_for(&db, &session, "other").unwrap().is_none());
+        assert_eq!(remove_lineage_for_session(&db, &session).unwrap(), 1);
+        assert!(lineage_for(&db, &session, "d1").unwrap().is_none());
+    }
+
+    #[test]
+    fn deleting_a_session_cascades_its_lineage() {
+        let (_dir, db, session) = db_with_session();
+        record_lineage(&db, &lineage(&session, "d1")).unwrap();
+        crate::sessions::delete_session(&db, &session).unwrap();
+        assert!(lineage_for(&db, &session, "d1").unwrap().is_none());
     }
 }

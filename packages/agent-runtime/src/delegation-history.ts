@@ -103,6 +103,8 @@ export type DelegationChain = {
   parentDelegationId?: string;
   /** Parent delegation chain id, stable across the parent's own resumes. */
   parentChainId?: string;
+  /** Effective permission ceiling of this chain's latest run, when recorded. */
+  permissionScope?: string;
 };
 
 export type ResumableChain = DelegationChain & {
@@ -811,6 +813,7 @@ export type RebuiltTaskCall = {
   handoffCheckpoint?: unknown;
   parentDelegationId?: string;
   parentChainId?: string;
+  permissionScope?: string;
 };
 /**
  * Status a rebuilt chain carries after a restart (ADR 0279 §12). The settled
@@ -883,6 +886,10 @@ export function rebuildChainsFromTranscript(
       typeof details?.parentChainId === "string" && details.parentChainId
         ? details.parentChainId
         : undefined;
+    const permissionScope =
+      details?.permissionScope === "ask" || details?.permissionScope === "accept-edits" || details?.permissionScope === "auto"
+        ? details.permissionScope
+        : undefined;
     const call: RebuiltTaskCall = {
       toolCallId: row.toolCallId,
       delegationId,
@@ -897,6 +904,7 @@ export function rebuildChainsFromTranscript(
         : {}),
       ...(parentDelegationId ? { parentDelegationId } : {}),
       ...(parentChainId ? { parentChainId } : {}),
+      ...(permissionScope ? { permissionScope } : {}),
       createdAt: timestampMs(row.createdAt) || Date.now(),
     };
     // Settling a delegation rewrites its `Task` row in place, so a transcript
@@ -964,6 +972,7 @@ export function rebuildChainsFromTranscript(
       ...(checkpoints.length > 0 ? { handoffCheckpoints: checkpoints } : {}),
       ...(root.parentDelegationId ? { parentDelegationId: root.parentDelegationId } : {}),
       ...(root.parentChainId ? { parentChainId: root.parentChainId } : {}),
+      ...(latest?.permissionScope ? { permissionScope: latest.permissionScope } : {}),
     });
   }
   return chains;

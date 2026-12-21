@@ -198,9 +198,9 @@ window.subagentRejectedDockProbe = async (resume) => {
   // the user's direct steer input for the running child, in its compact
   // footer above the model binding, whose right end carries the running
   // child's compact emergency stop, and each dock row carries its own.
-  check(footerField()?.querySelector('[data-testid="subagent-direct-input"] textarea'), "running tab lost its direct steer input");
+  check(footerField()?.querySelector(".composer-input"), "running tab lost its direct steer input");
   check(
-    footerField()?.querySelector(".subagent-transcript-footer-binding .subagent-transcript-model-static"),
+    footerField()?.querySelector(".subagent-transcript-model-static"),
     "tab footer does not keep the model binding",
   );
   check(tab()?.querySelector(".stop-btn"), "tab footer lost the running child's emergency stop");

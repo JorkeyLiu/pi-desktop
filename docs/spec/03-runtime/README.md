@@ -26,3 +26,4 @@
 
 - [Image generation and editing](21-image-generation.md)
 - [Portable configuration sync](22-config-sync.md)
+- [Bounded nested delegation E2E](23-nested-delegation-e2e.md)

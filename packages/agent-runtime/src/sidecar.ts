@@ -157,6 +157,9 @@ type RuntimeParams = {
   /** Continue each delegate after a text-only turn (AppSettings.subagentContinueOnText). */
   subagentContinueOnText?: boolean;
   attachmentsDir?: string;
+  /** Session permission ceiling seeded at launch (ask/accept-edits/auto); legacy alias: permissionMode. */
+  sessionPermissionScope?: string;
+  permissionMode?: string;
   userMessageId?: string;
   /**
    * The prompt text persisted for this turn when it differs from the model
@@ -225,6 +228,8 @@ async function runtimeFor(
     ),
   });
   const thinkingLevel = normalizeThinkingLevel(params.thinkingLevel);
+  const sessionPermissionScopeRaw = params.sessionPermissionScope ?? params.permissionMode;
+  const sessionPermissionScope = sessionPermissionScopeRaw === "ask" || sessionPermissionScopeRaw === "accept-edits" || sessionPermissionScopeRaw === "auto" ? sessionPermissionScopeRaw : undefined;
   const pluginTools = params.pluginTools ?? [];
   const pluginSkills = params.pluginSkills ?? [];
   const trustedExtensions = params.trustedExtensions ?? [];
@@ -297,6 +302,7 @@ async function runtimeFor(
     reusable.setSubagentWakeup(params.subagentWakeup);
     reusable.setSubagentSelfHandoff(params.subagentSelfHandoff);
     reusable.setSubagentContinueOnText(params.subagentContinueOnText);
+    reusable.setSessionPermissionScope(sessionPermissionScope);
     reusable.setPrimaryAgent(agentId);
     return reusable;
   }
@@ -347,6 +353,15 @@ async function runtimeFor(
     provider,
     commandShell: params.commandShell,
     thinkingLevel,
+    sessionPermissionScope,
+    resolveSessionPermissionScope: async () => {
+      const detail = await hostProxy.call<{ session?: { permissionMode?: unknown } | null }>("session.get", { id: sessionId });
+      const mode = detail?.session?.permissionMode;
+      if (mode === "ask" || mode === "accept-edits" || mode === "auto") return mode;
+      const settings = await hostProxy.call<{ permissionMode?: unknown }>("settings.get");
+      const globalMode = settings?.permissionMode;
+      return globalMode === "ask" || globalMode === "accept-edits" || globalMode === "auto" ? globalMode : "ask";
+    },
     infiniteProviderRetry: params.infiniteProviderRetry === true,
     jevApiKey: params.jevApiKey,
     history,
@@ -669,19 +684,27 @@ async function handle(method: string, params: any): Promise<unknown> {
         content: String(params.content ?? ""),
         messageId: String(params.messageId ?? ""),
         ...(typeof params.expectedTurnId === "string" ? { expectedTurnId: params.expectedTurnId } : {}),
+        ...(Array.isArray(params.attachments) ? { attachments: params.attachments } : {}),
       });
     }
     case "agent.continueSubagent": {
       // User-direct continuation of a settled delegation chain (ADR 0353).
+      // After a sidecar restart no runtime exists: a complete launch payload
+      // lazily creates one (history restored, no prompt/turn) so the resume
+      // can proceed; steering a dead run never initializes one.
       const sessionId = String(params.sessionId ?? "");
-      const runtime = sessionId ? runtimes.get(sessionId) : undefined;
+      let runtime = sessionId ? runtimes.get(sessionId) : undefined;
+      if (!runtime && sessionId && params.provider?.modelId) runtime = await runtimeFor(params);
       if (!runtime) throw new Error("No active runtime for this session");
+      const continueScope = params.sessionPermissionScope;
+      if (continueScope === "ask" || continueScope === "accept-edits" || continueScope === "auto") runtime.setSessionPermissionScope(continueScope);
       return runtime.continueSubagent({
         sessionId,
         delegationId: String(params.delegationId ?? ""),
         content: String(params.content ?? ""),
         messageId: String(params.messageId ?? ""),
         ...(typeof params.expectedTurnId === "string" ? { expectedTurnId: params.expectedTurnId } : {}),
+        ...(Array.isArray(params.attachments) ? { attachments: params.attachments } : {}),
       });
     }
     case "agent.stop": {

@@ -4,8 +4,9 @@
  * beyond the records passed in; the runtime owns the registry and calls.
  */
 
-import type { AgentEventEnvelope } from "@pi-desktop/shared";
+import type { AgentEventEnvelope, DelegationHandoffDirective, UiMessage } from "@pi-desktop/shared";
 import { isRecord } from "./agent-messages.js";
+import { originalTaskFromTranscript, selectChainRows, type DelegationChain } from "./delegation-history.js";
 import type { SettledDelegationInput } from "./delegation-recovery.js";
 import { mergeDelegationViews } from "./delegation-recovery.js";
 import type { DelegationRecord } from "./runtime.js";
@@ -58,11 +59,10 @@ export function isDirectChildOfRecord(
  * (`ask` < `accept-edits` < `auto`); `inherit`/absent impose no ceiling.
  */
 export function effectiveSpawnPermissionScope(
-  callerScope: string | undefined,
-  definitionScope: string | undefined,
+  ...scopes: Array<string | undefined>
 ): string | undefined {
   let effective: string | undefined;
-  for (const candidate of [callerScope, definitionScope]) {
+  for (const candidate of scopes) {
     if (!candidate || candidate === "inherit") continue;
     if (
       !effective ||
@@ -256,6 +256,198 @@ export function spawnParentFields(
   return {};
 }
 
+/**
+ * Single authority resolution for one spawn/resume (ADR 0353): the logical
+ * parent record and the effective permission ceiling. The ceiling is the
+ * stricter of the seeded session permission, the logical parent chain's
+ * persisted ceiling, the live caller's scope, and the definition's scope;
+ * `inherit`/absent impose none (see effectiveSpawnPermissionScope).
+ */
+export type SpawnAuthority = {
+  logicalParentRecord?: DelegationRecord;
+  effectivePermissionScope?: string;
+  /** Recovered direct-parent visible text when no live parent record exists. */
+  parentVisibleEntries?: Array<{ role: "user" | "assistant"; content: string }>;
+};
+
+export function resolveSpawnAuthority(input: {
+  callerRecord?: DelegationRecord;
+  resumedChain?: {
+    parentChainId?: string;
+    permissionScope?: string;
+  };
+  delegations: Iterable<DelegationRecord>;
+  getChain?: (delegateSessionId: string) => DelegationChain | undefined;
+  transcriptHistory?: readonly UiMessage[];
+  sessionPermissionScope?: string;
+  definitionPermission?: string;
+}): SpawnAuthority {
+  let logicalParentRecord = input.callerRecord;
+  if (!logicalParentRecord && input.resumedChain?.parentChainId) {
+    const parentChainId = input.resumedChain.parentChainId;
+    const candidates = [...input.delegations].filter(
+      (record) => record.delegateSessionId === parentChainId,
+    );
+    logicalParentRecord =
+      candidates.find((record) => record.status === "running") ??
+      candidates.reduce<DelegationRecord | undefined>(
+        (latest, record) =>
+          !latest || record.startedAt > latest.startedAt ? record : latest,
+        undefined,
+      );
+  }
+  // After a restart no live parent record survives, but the parent chain was
+  // rebuilt from persisted rows: its ceiling and its own visible text are
+  // recovered from that authoritative history, never from the root's rows.
+  const parentChain =
+    !logicalParentRecord && input.resumedChain?.parentChainId
+      ? input.getChain?.(input.resumedChain.parentChainId)
+      : undefined;
+  const recoveredEntries =
+    parentChain && input.transcriptHistory
+      ? recoveredDelegatingVisibleEntries(input.transcriptHistory, parentChain)
+      : undefined;
+  const chainCeiling =
+    logicalParentRecord?.permissionScope ??
+    parentChain?.permissionScope ??
+    input.resumedChain?.permissionScope;
+  // A nested resume whose ancestor ceiling cannot be proven (missing or
+  // malformed persisted metadata) must not widen to the definition/session
+  // scope by silently dropping the ancestor cap: fall back to the bounded
+  // `ask` ceiling. A live caller record proves its own scope, and ordinary
+  // root-owned spawns are untouched.
+  const nestedCeilingUnproven =
+    !input.callerRecord &&
+    !!input.resumedChain?.parentChainId &&
+    chainCeiling === undefined;
+  return {
+    ...(logicalParentRecord ? { logicalParentRecord } : {}),
+    ...(recoveredEntries?.length ? { parentVisibleEntries: recoveredEntries } : {}),
+    effectivePermissionScope: effectiveSpawnPermissionScope(
+      input.sessionPermissionScope,
+      chainCeiling,
+      input.callerRecord?.permissionScope,
+      input.definitionPermission,
+      nestedCeilingUnproven ? "ask" : undefined,
+    ),
+  };
+}
+
+/**
+ * Admission-time authority (ADR 0353): resolve the CURRENT session
+ * permission through the bound host authority read, then intersect it with
+ * the persisted ancestor ceiling. A bound read that fails rejects the
+ * spawn outright — a stale launch seed is never substituted for a failed
+ * authoritative read. Without a bound read the launch seed applies
+ * (direct-API/test compatibility).
+ */
+export async function resolveSpawnAuthorityAtAdmission(
+  input: Parameters<typeof resolveSpawnAuthority>[0] & {
+    agentName: string;
+    resolveCurrentSessionPermissionScope?: () => Promise<string | undefined>;
+  },
+): Promise<{ ok: true; authority: SpawnAuthority } | { ok: false; error: string }> {
+  if (!input.resolveCurrentSessionPermissionScope) {
+    return { ok: true, authority: resolveSpawnAuthority(input) };
+  }
+  let currentSessionPermissionScope: string | undefined;
+  try {
+    currentSessionPermissionScope = await input.resolveCurrentSessionPermissionScope();
+  } catch {
+    return {
+      ok: false,
+      error: `Could not verify the current session permission for the ${input.agentName} subagent. No work was started.`,
+    };
+  }
+  return {
+    ok: true,
+    authority: resolveSpawnAuthority({ ...input, sessionPermissionScope: currentSessionPermissionScope }),
+  };
+}
+
+/**
+ * Rebuild a delegating parent's visible text from its persisted chain rows
+ * (ADR 0353 restart path): the opening brief recovered from its `Task` row,
+ * then its own settled assistant text and direct steering input, in
+ * transcript order. Child-report prompts are excluded, matching the live
+ * capture (`captureDelegatingActivity` folds assistant text only).
+ */
+export function recoveredDelegatingVisibleEntries(
+  transcript: readonly UiMessage[],
+  parentChain: Pick<DelegationChain, "toolCallIds" | "agentName">,
+): Array<{ role: "user" | "assistant"; content: string }> {
+  const entries: Array<{ role: "user" | "assistant"; content: string }> = [];
+  const opening = originalTaskFromTranscript(transcript, parentChain);
+  if (opening) entries.push({ role: "user", content: opening });
+  for (const row of selectChainRows(transcript, parentChain)) {
+    if (row.role === "assistant") {
+      if (row.content.trim() && row.status !== "error" && !row.isError && !row.error) {
+        entries.push({ role: "assistant", content: row.content });
+      }
+    } else if (row.role === "user" && row.steering === true) {
+      const text = row.content.trim();
+      if (text && text !== opening) entries.push({ role: "user", content: row.content });
+    }
+  }
+  return entries;
+}
+
+/**
+ * Delivery-receipt acceptance for a delegating run's own events (ADR 0353):
+ * feed the settled message to the shared receipt log and mark the accepted
+ * batch's direct children delivered to this parent. The caller registers
+ * its TaskWait batches through the same receipt seam the root uses, so a
+ * result pi drops or replaces never marks these records.
+ */
+export function acceptDelegationReceipts(
+  record: DelegationRecord,
+  envelope: AgentEventEnvelope,
+  delegations: Map<string, DelegationRecord>,
+  accept: (message: { role: string; content?: unknown; toolCallId?: string }) => string[],
+): void {
+  if (envelope.event.type !== "message_end") return;
+  for (const id of accept(envelope.event.message)) {
+    const child = delegations.get(id);
+    if (child?.parentChainId === record.delegateSessionId) child.deliveredToParent = true;
+  }
+}
+
+/**
+ * Direct-parent conversation rows for a child's `ReadParentConversation`:
+ * the logical parent's own visible text, newest first, frozen at spawn;
+ * root-parent history rows when there is no logical parent record.
+ */
+export function directParentConversationRows(
+  logicalParentRecord: DelegationRecord | undefined,
+  fallback: () => Iterable<{ role: "user" | "assistant"; content: string }>,
+): Iterable<{ role: "user" | "assistant"; content: string }> {
+  return logicalParentRecord?.visibleEntries?.length
+    ? [...logicalParentRecord.visibleEntries].reverse()
+    : fallback();
+}
+
+/**
+ * Every instruction this run and its chain received, as durable records
+ * (ADR 0353 handoff): prior delivered directives carried forward, plus the
+ * current task — the chain's opening instruction only when nothing came
+ * before it.
+ */
+export function initialHandoffDirectiveRecords(
+  toolCallId: string,
+  task: string,
+  priorDirectives: readonly DelegationHandoffDirective[] | undefined,
+): DelegationHandoffDirective[] {
+  const prior = priorDirectives ?? [];
+  return [
+    ...prior,
+    {
+      toolCallId,
+      text: task,
+      ...(prior.length ? {} : { opening: true }),
+    },
+  ];
+}
+
 /** Root-owned, current-turn, undelivered pending delegations (idle-resume set). */
 export function isPendingCurrentTurnDelegation(
   record: DelegationRecord,
@@ -332,6 +524,7 @@ export function settledDelegationInputFromRecord(
     ...(record.resumedFrom ? { resumedFrom: record.resumedFrom } : {}),
     ...(record.parentDelegationId ? { parentDelegationId: record.parentDelegationId } : {}),
     ...(record.parentChainId ? { parentChainId: record.parentChainId } : {}),
+    ...(record.permissionScope ? { permissionScope: record.permissionScope } : {}),
     ...(record.userInterventions && record.userInterventions.length > 0
       ? { userInterventions: [...record.userInterventions] }
       : {}),

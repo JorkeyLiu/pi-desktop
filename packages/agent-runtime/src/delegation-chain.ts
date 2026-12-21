@@ -44,6 +44,11 @@ export class DelegationChainRegistry {
     return this.chains.get(sessionId);
   }
 
+  /** Chain by its stable session identity, when this registry holds it. */
+  getChain(delegateSessionId: string): DelegationChain | undefined {
+    return this.chains.get(delegateSessionId);
+  }
+
   resolveResume(options: {
     resume: string;
     agentName: string;
@@ -85,6 +90,7 @@ export class DelegationChainRegistry {
     resumedFrom?: DelegationChain;
     parentDelegationId?: string;
     parentChainId?: string;
+    permissionScope?: string;
   }): DelegationChain {
     const existing = options.resumedFrom
       ? this.chains.get(options.resumedFrom.delegateSessionId)
@@ -110,6 +116,11 @@ export class DelegationChainRegistry {
             : existing.parentChainId
               ? { parentChainId: existing.parentChainId }
               : {}),
+          ...(options.permissionScope
+            ? { permissionScope: options.permissionScope }
+            : existing.permissionScope
+              ? { permissionScope: existing.permissionScope }
+              : {}),
         }
       : {
           delegateSessionId: options.delegateSessionId,
@@ -127,10 +138,12 @@ export class DelegationChainRegistry {
           lastActivityAt: Date.now(),
           ...(options.parentDelegationId ? { parentDelegationId: options.parentDelegationId } : {}),
           ...(options.parentChainId ? { parentChainId: options.parentChainId } : {}),
+          ...(options.permissionScope ? { permissionScope: options.permissionScope } : {}),
         };
     this.install(chain);
     return chain;
   }
+
 
   noteReads(
     delegateSessionId: string,

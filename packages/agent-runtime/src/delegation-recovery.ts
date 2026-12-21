@@ -105,6 +105,7 @@ export type SettledDelegationInput = {
   modelChangedFrom?: string;
   parentDelegationId?: string;
   parentChainId?: string;
+  permissionScope?: string;
   userInterventions?: readonly UserIntervention[];
   handoffCheckpoint?: DelegationHandoffCheckpoint;
   handoffCheckpointError?: SubagentHandoffPersistenceError;
@@ -364,6 +365,11 @@ export function buildRecoveredDelegations(
     const modelChangedFrom = stringValue(details, "modelChangedFrom");
     const parentDelegationId = stringValue(details, "parentDelegationId");
     const parentChainId = stringValue(details, "parentChainId");
+    const permissionScopeRaw = stringValue(details, "permissionScope");
+    const permissionScope =
+      permissionScopeRaw === "ask" || permissionScopeRaw === "accept-edits" || permissionScopeRaw === "auto"
+        ? permissionScopeRaw
+        : undefined;
     const checkpoint = isDelegationHandoffCheckpoint(details?.handoffCheckpoint)
       ? details?.handoffCheckpoint
       : undefined;
@@ -390,6 +396,7 @@ export function buildRecoveredDelegations(
       ...(modelChangedFrom ? { modelChangedFrom } : {}),
       ...(parentDelegationId ? { parentDelegationId } : {}),
       ...(parentChainId ? { parentChainId } : {}),
+      ...(permissionScope ? { permissionScope } : {}),
       ...(usage ? { usage } : {}),
       ...(checkpoint ? { handoffCheckpoint: checkpoint } : {}),
       ...(checkpointError ? { handoffCheckpointError: checkpointError } : {}),
@@ -461,6 +468,7 @@ export class RecoveredDelegationCatalog {
       ...(record.resumedFrom ? { resumedFrom: record.resumedFrom } : {}),
       ...(record.modelChangedFrom ? { modelChangedFrom: record.modelChangedFrom } : {}),
       ...(record.parentDelegationId ? { parentDelegationId: record.parentDelegationId } : {}),
+      ...(record.permissionScope ? { permissionScope: record.permissionScope } : {}),
       ...(record.parentChainId ? { parentChainId: record.parentChainId } : {}),
       ...(record.userInterventions && record.userInterventions.length > 0
         ? { userInterventions: [...record.userInterventions] }

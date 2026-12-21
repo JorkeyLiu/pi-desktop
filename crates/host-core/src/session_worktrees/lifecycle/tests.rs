@@ -344,6 +344,7 @@ async fn startup_reconcile_drops_partial_rows_and_marks_vanished_worktrees() {
                 branch: "pi-desktop/partial",
                 owner_branch: "main",
                 port_base: None,
+                revived_from_lineage: false,
             },
         )
         .unwrap();

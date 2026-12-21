@@ -9,12 +9,14 @@
 
 import { randomUUID } from "node:crypto";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import type {
   AgentContinueSubagentRequest,
   AgentContinueSubagentResponse,
   AgentSteerSubagentRequest,
   AgentSteerSubagentResponse,
   AgentEventEnvelope,
+  MessageAttachment,
   UiMessage,
 } from "@pi-desktop/shared";
 import { isRecord } from "./agent-messages.js";
@@ -46,6 +48,8 @@ export type DelegationSteerHost = {
   delegationChains: Pick<DelegationChainRegistry, "lookup">;
   appliedContinueMessageIds: Map<string, string>;
   pendingContinues: Map<string, Promise<AgentContinueSubagentResponse>>;
+  /** In-flight user resumes per parent chain, reserved before async spawn work. */
+  pendingParentReservations: Map<string, Set<Promise<void>>>;
   transcriptHistory: UiMessage[];
   appendDelegationRow: (record: DelegationRecord, envelope: AgentEventEnvelope, row: UiMessage) => void;
   emit: (envelope: AgentEventEnvelope) => void;
@@ -54,11 +58,61 @@ export type DelegationSteerHost = {
   runningDelegationIds: () => ReadonlySet<string>;
   getTaskTool: () => AgentTool | undefined;
   setPendingUserSpawn: (toolCallId: string | undefined) => void;
+  setPendingUserContinueImages: (toolCallId: string, images: ImageContent[]) => void;
 };
 
 /** Coded rejection for the user-direct subagent input route (ADR 0353). */
 export function delegationInputError(message: string, errorCode: string): Error {
   return Object.assign(new Error(message), { errorCode });
+}
+
+/** Restored child-input image cap (historical subagent image path). */
+export const MAX_CHILD_INPUT_IMAGES = 8;
+
+/**
+ * Image blocks one user-direct child input carries. Entries need a non-empty
+ * `data` string and an `image/*` mime type; malformed entries are dropped.
+ * Over the cap the whole input fails closed as INVALID_ARGUMENT.
+ */
+export function parseChildInputImages(value: unknown): ImageContent[] {
+  if (!Array.isArray(value) || value.length === 0) return [];
+  if (value.length > MAX_CHILD_INPUT_IMAGES) {
+    throw delegationInputError("A subagent input carries too many images", "INVALID_ARGUMENT");
+  }
+  return value.flatMap((entry) => {
+    const record = (entry ?? {}) as Record<string, unknown>;
+    const data = typeof record.data === "string" ? record.data.trim() : "";
+    const mimeType = typeof record.mimeType === "string" ? record.mimeType.trim().toLowerCase() : "";
+    if (!data || !mimeType.startsWith("image/")) return [];
+    return [{ type: "image" as const, data, mimeType }];
+  });
+}
+
+/**
+ * Durable attachment refs one child input keeps on its transcript row.
+ * `data` is deliberately dropped: rows render from the ref, and base64 never
+ * belongs in persisted transcript state. A `ref` wins; a `path` entry (the
+ * shared prompt-attachment shape) persists as its own ref.
+ */
+export function parseChildInputAttachments(value: unknown): MessageAttachment[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    const record = (entry ?? {}) as Record<string, unknown>;
+    const kind = record.kind === "image" ? "image" : record.kind === "file" ? "file" : undefined;
+    const name = typeof record.name === "string" ? record.name.trim() : "";
+    const refRaw = typeof record.ref === "string" ? record.ref.trim() : typeof record.path === "string" ? record.path.trim() : "";
+    if (!kind || !name || !refRaw) return [];
+    const mimeType = typeof record.mimeType === "string" ? record.mimeType.trim() : "";
+    const inlinePath = typeof record.inlinePath === "string" ? record.inlinePath.trim() : "";
+    return [{
+      kind,
+      name,
+      ref: refRaw,
+      ...(mimeType ? { mimeType } : {}),
+      ...(typeof record.size === "number" && Number.isFinite(record.size) ? { size: record.size } : {}),
+      ...(inlinePath ? { inlinePath } : {}),
+    }];
+  });
 }
 
  /**
@@ -156,7 +210,16 @@ export function delegationInputError(message: string, errorCode: string): Error 
        ...(ownerTurnId ? { ownerTurnId } : {}),
        parentToolCallId: target.parentToolCallId,
        agentName: target.agentName,
-       steerLoop: (text, images, rowId) => target.run!.steer(text, images, rowId),
+      steerLoop: (text, images, rowId) => {
+        try {
+          target.run!.steer(text, images, rowId);
+        } catch {
+          throw delegationInputError(
+            `Delegation "${validated.delegationId}" settled before the steering arrived; continue it with Task(resume: "${validated.delegationId}").`,
+            "DELEGATION_NOT_RUNNING",
+          );
+        }
+      },
        markSteered: (id) => {
          (target.steeredMessageIds as Set<string>).add(id);
        },
@@ -193,8 +256,10 @@ request: AgentSteerSubagentRequest,
   const delegationId = typeof request.delegationId === "string" ? request.delegationId.trim() : "";
   const content = typeof request.content === "string" ? request.content : "";
   const messageId = typeof request.messageId === "string" ? request.messageId.trim() : "";
+  const images = parseChildInputImages((request as { attachments?: unknown }).attachments);
+  const attachments = parseChildInputAttachments((request as { attachments?: unknown }).attachments);
   if (!delegationId) throw delegationInputError("delegationId required", "DELEGATION_NOT_FOUND");
-  if (!content.trim()) throw delegationInputError("Steering text required", "INVALID_ARGUMENT");
+  if (!content.trim() && images.length === 0) throw delegationInputError("Steering text required", "INVALID_ARGUMENT");
   if (!messageId) throw delegationInputError("messageId required", "INVALID_ARGUMENT");
   if (host.disposed) throw delegationInputError("The agent runtime is disposed.", "DELEGATION_NOT_RUNNING");
   const target = host.delegations.get(delegationId);
@@ -202,7 +267,12 @@ request: AgentSteerSubagentRequest,
     throw delegationInputError(`Unknown delegation "${delegationId}".`, "DELEGATION_NOT_FOUND");
   }
   (target.steeredMessageIds ??= new Set());
-  if (target.steeredMessageIds.has(messageId)) {
+  // Chain-scoped idempotency: the same caller message aimed at the next
+  // segment of this chain was already applied to the chain, once.
+  const chainApplied = [...host.delegations.values()].some(
+    (record) => record.delegateSessionId === target.delegateSessionId && record.steeredMessageIds?.has(messageId),
+  );
+  if (chainApplied) {
     return { accepted: true, delegationId, ...(target.taskTurnId ? { turnId: target.taskTurnId } : {}) };
   }
   if (
@@ -217,17 +287,20 @@ request: AgentSteerSubagentRequest,
     );
   }
   const state = modelSteerTarget(host, delegationId);
-  let validated: ReturnType<typeof validateSubagentSteer>;
-  try {
-    validated = validateSubagentSteer(state, { delegationId, text: content, messageId }, target.steeredMessageIds);
-  } catch (error) {
-    if (isCodedSteerError(error)) throw error;
-    throw error;
-  }
+  const validated = validateSubagentSteer(state, { delegationId, text: content, messageId, images, attachments }, target.steeredMessageIds);
   if (validated.outcome === "already-applied") {
     return { accepted: true, delegationId, ...(target.taskTurnId ? { turnId: target.taskTurnId } : {}) };
   }
   const ownerTurnId = target.parentTurnId ?? target.taskTurnId;
+  // Re-check liveness immediately before delivery: a settle in the gap
+  // since validation is a coded rejection, never a silent queue onto a
+  // dead loop (applyValidatedSteer maps a throwing loop the same way).
+  if (target.status !== "running" || !target.run || target.run.isSettled?.() === true) {
+    throw delegationInputError(
+      `Delegation "${delegationId}" settled before the steering arrived; continue it with Task(resume: "${delegationId}").`,
+      "DELEGATION_NOT_RUNNING",
+    );
+  }
   try {
     applyValidatedSteer(validated, {
       sessionId: host.sessionId,
@@ -276,11 +349,22 @@ request: AgentContinueSubagentRequest,
   const delegationId = typeof request.delegationId === "string" ? request.delegationId.trim() : "";
   const content = typeof request.content === "string" ? request.content : "";
   const messageId = typeof request.messageId === "string" ? request.messageId.trim() : "";
+  const images = parseChildInputImages((request as { attachments?: unknown }).attachments);
+  const attachments = parseChildInputAttachments((request as { attachments?: unknown }).attachments);
   if (!delegationId) throw delegationInputError("delegationId required", "DELEGATION_NOT_FOUND");
-  if (!content.trim()) throw delegationInputError("Continuation text required", "INVALID_ARGUMENT");
+  if (!content.trim() && images.length === 0) throw delegationInputError("Continuation text required", "INVALID_ARGUMENT");
   if (!messageId) throw delegationInputError("messageId required", "INVALID_ARGUMENT");
   if (host.disposed) throw delegationInputError("The agent runtime is disposed.", "DELEGATION_NOT_RUNNING");
-  const prior = host.appliedContinueMessageIds.get(messageId);
+  // Chain-scoped idempotency: the same caller message aimed at a different
+  // chain is a different message; aimed at this chain again it joins or
+  // returns the one spawn it already produced. The chain (stable identity:
+  // delegateSessionId) is resolved synchronously before any await.
+  const chain = host.delegationChains.lookup(delegationId);
+  if (!chain) {
+    throw delegationInputError(`Unknown delegation "${delegationId}".`, "DELEGATION_NOT_FOUND");
+  }
+  const scopedMessageKey = `${chain.delegateSessionId}:${messageId}`;
+  const prior = host.appliedContinueMessageIds.get(scopedMessageKey);
   if (prior) {
     const existing = host.delegations.get(prior);
     return {
@@ -292,7 +376,7 @@ request: AgentContinueSubagentRequest,
   // A parallel duplicate of this same user message joins the in-flight
   // spawn and answers with its delegation instead of forking the chain
   // a second time (ADR 0353 atomic admission).
-  const pending = host.pendingContinues.get(messageId);
+  const pending = host.pendingContinues.get(scopedMessageKey);
   if (pending) return pending;
   let resolvePending!: (response: AgentContinueSubagentResponse) => void;
   let rejectPending!: (error: unknown) => void;
@@ -301,12 +385,9 @@ request: AgentContinueSubagentRequest,
     rejectPending = reject;
   });
   pendingPromise.catch(() => {});
-  host.pendingContinues.set(messageId, pendingPromise);
+  host.pendingContinues.set(scopedMessageKey, pendingPromise);
+  let releaseParentReservation: (() => void) | undefined;
   try {
-  const chain = host.delegationChains.lookup(delegationId);
-  if (!chain) {
-    throw delegationInputError(`Unknown delegation "${delegationId}".`, "DELEGATION_NOT_FOUND");
-  }
   if (chain.latestDelegationId && host.runningDelegationIds().has(chain.latestDelegationId)) {
     throw delegationInputError(
       `Delegation "${delegationId}" is still running; steer it instead of continuing it.`,
@@ -337,6 +418,25 @@ request: AgentContinueSubagentRequest,
         (record) => record.delegateSessionId === chain.parentChainId && record.status === "running",
       )
     : undefined;
+  // Reserve ownership synchronously, before any async spawn work: a parent
+  // that is running at this instant accepts the resumed child into its
+  // scope, and its finalization waits for the reservation instead of
+  // settling past a child that has not registered yet. A parent already
+  // finished reserves nothing: independent semantics, never a dangling
+  // child and never an ancestor wake.
+
+  if (parentRecord && chain.parentChainId) {
+    let resolveReservation!: () => void;
+    const reservation = new Promise<void>((resolve) => (resolveReservation = resolve));
+    const reservations = host.pendingParentReservations.get(chain.parentChainId) ?? new Set();
+    reservations.add(reservation);
+    host.pendingParentReservations.set(chain.parentChainId, reservations);
+    releaseParentReservation = () => {
+      reservations.delete(reservation);
+      if (reservations.size === 0) host.pendingParentReservations.delete(chain.parentChainId!);
+      resolveReservation();
+    };
+  }
   const attribution = chain.parentChainId
     ? {
         parentToolCallId: parentRecord?.parentToolCallId ?? latestRecord?.parentToolCallId,
@@ -353,9 +453,10 @@ request: AgentContinueSubagentRequest,
       ...(attribution.parentToolCallId ? { parentToolCallId: attribution.parentToolCallId } : {}),
       ...(attribution.agentName ? { agentName: attribution.agentName } : {}),
     });
-  const args = { agent: chain.agentName, task: content, resume: delegationId, source: "user" };
+  const args = { agent: chain.agentName, task: content, resume: delegationId, source: "user", ...(attachments.length ? { attachments } : {}) };
   emitSynthetic({ type: "tool_start", toolCallId: syntheticToolCallId, toolName: SUBAGENT_TOOL_NAME, args });
   host.setPendingUserSpawn(syntheticToolCallId);
+  if (images.length > 0) host.setPendingUserContinueImages(syntheticToolCallId, images);
   let result: AgentToolResult<unknown>;
   try {
     result = await taskTool.execute(syntheticToolCallId, {
@@ -364,6 +465,7 @@ request: AgentContinueSubagentRequest,
       resume: delegationId,
     }, undefined, undefined);
   } finally {
+    releaseParentReservation?.();
     host.setPendingUserSpawn(undefined);
   }
   emitSynthetic({ type: "tool_end", toolCallId: syntheticToolCallId, result, isError: false });
@@ -395,7 +497,7 @@ request: AgentContinueSubagentRequest,
   if (!host.transcriptHistory.some((row) => row.id === syntheticToolCallId)) {
     host.transcriptHistory.push(record.taskMessage);
   }
-  host.appliedContinueMessageIds.set(messageId, newDelegationId);
+  host.appliedContinueMessageIds.set(scopedMessageKey, newDelegationId);
   (record.userInterventions ??= []).push({ messageId, text: content, at: Date.now(), kind: "continue" });
   if (record.visibleEntries) {
     record.visibleEntries.push({ role: "user", content });
@@ -408,10 +510,12 @@ request: AgentContinueSubagentRequest,
   resolvePending(response);
   return response;
   } catch (error) {
+    releaseParentReservation?.();
     rejectPending(error);
     throw error;
   } finally {
-    host.pendingContinues.delete(messageId);
+
+    host.pendingContinues.delete(scopedMessageKey);
   }
 }
 
@@ -420,14 +524,18 @@ request: AgentContinueSubagentRequest,
  * (ADR 0353): waits for the first pending child to settle, then assembles
  * every settled-undelivered direct child (with user-intervention notes).
  * Resolves `undefined` when no child is running or undelivered, or when
- * the delegating run aborts. Delivery is marked here, at the moment the
- * report is steered into the delegating run's context.
+ * the delegating run aborts. Assembly never marks delivery; the caller
+ * marks the batch delivered only after the run consumed it.
  */
 export async function nextChildReportForDelegation(
 host: DelegationSteerHost,
 parent: DelegationRecord,
   signal: AbortSignal,
-): Promise<string | undefined> {
+): Promise<{ text: string; childIds: readonly string[] } | undefined> {
+  const abortRace = () => new Promise<boolean>((resolve) => {
+    if (signal.aborted) resolve(false);
+    else signal.addEventListener("abort", () => resolve(false), { once: true });
+  });
   for (;;) {
     if (signal.aborted || parent.status !== "running") return undefined;
     const children = host.directChildrenOf(parent);
@@ -437,30 +545,68 @@ parent: DelegationRecord,
         child.status !== "stopped" &&
         child.status !== "aborted" &&
         !child.deliveredToParent &&
+        !child.childReportClaimed &&
         !child.reportSupersededBy,
     );
     if (settled.length > 0) {
-      for (const child of settled) child.deliveredToParent = true;
+      // Assemble WITHOUT marking: delivery is marked by
+      // markChildReportsDelivered only after the delegating run actually
+      // The batch is claimed at selection: an idless TaskWait in the same
+      // consumption turn must not re-inject it (F2). The claim clears on
+      // consumption (markChildReportsDelivered) or abandonment (release).
+      // consumed this batch (prompted to idle), never at assembly.
       const assembled = assembleWaitResult(settled.map(snapshotWaitRecord));
+      for (const child of settled) child.childReportClaimed = true;
       const interventions = settled.flatMap((child) =>
         (child.userInterventions ?? []).map(
           (entry) => `- ${child.agentName} (${child.delegationId}): ${entry.text}`,
         ),
       );
-      return interventions.length > 0
-        ? `User intervention during the delegation(s) below:\n${interventions.join("\n")}\n\n${assembled.text}`
-        : assembled.text;
+      return {
+        text: interventions.length > 0
+          ? `User intervention during the delegation(s) below:\n${interventions.join("\n")}\n\n${assembled.text}`
+          : assembled.text,
+        childIds: settled.map((child) => child.delegationId),
+      };
+    }
+    // A reserved user resume has not registered its record yet; wait for
+    // the reservation to settle (the child then appears above) instead of
+    // finalizing the parent past an accepted child.
+    const reservations = host.pendingParentReservations.get(parent.delegateSessionId);
+    if (reservations && reservations.size > 0) {
+      const proceeded = await Promise.race([
+        Promise.all([...reservations]).then(() => true),
+        abortRace(),
+      ]);
+      if (!proceeded) return undefined;
+      continue;
     }
     const running = children.filter((child) => child.status === "running");
     if (running.length === 0) return undefined;
     const settledEarly = await Promise.race([
       Promise.all(running.map((child) => child.completion)).then(() => true),
-      new Promise<boolean>((resolve) => {
-        if (signal.aborted) resolve(false);
-        else signal.addEventListener("abort", () => resolve(false), { once: true });
-      }),
+      abortRace(),
     ]);
     if (!settledEarly) return undefined;
+  }
+}
+
+/** Mark a consumed child-report batch delivered (once per result identity). */
+export function markChildReportsDelivered(host: DelegationSteerHost, childIds: readonly string[]): void {
+  for (const id of childIds) {
+    const child = host.delegations.get(id);
+    if (child) {
+      child.deliveredToParent = true;
+      child.childReportClaimed = false;
+    }
+  }
+}
+
+/** Release an unconsumed claimed batch (abort/error mid-consumption) so a later idle turn can deliver it again. */
+export function releaseChildReportClaims(host: DelegationSteerHost, childIds: readonly string[]): void {
+  for (const id of childIds) {
+    const child = host.delegations.get(id);
+    if (child && !child.deliveredToParent) child.childReportClaimed = false;
   }
 }
 

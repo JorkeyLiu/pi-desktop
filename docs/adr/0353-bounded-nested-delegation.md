@@ -42,22 +42,37 @@ ceiling, worktree ownership) and no parallel spawn path.
   Nested results stay with their `nexus` owner (delivered into its loop);
   they do not surface unsolicited at the root. Stops cascade down the chain;
   a child failure or disposal never leaves an orphan.
+- **Report consumption.** Explicit `TaskWait` and implicit finalization
+  (a delegating child ending its turn without waiting) must both actually
+  cause the owning parent model to consume each child report once, in a
+  later model request. An implicit return re-enters the delegating child
+  with the settled leaf reports so it synthesizes; its preliminary text is
+  never delivered upward as the report.
 - **Resource authority.** The whole-session concurrency cap (10) is shared
   across depths. A child's effective permission scope is the minimum of the
   caller's and the definition's — children cannot exceed caller authority.
 - **Worktree ownership.** A nested leaf worktree branches from, and merges
   back into, its *actual owning* worktree (the nexus delegate's worktree)
-  before the owner merges upward. A missing owner row fails the merge closed
-  rather than falling back to the session root worktree.
+  before the owner merges upward, behind the existing
+  `worktree.delegate.create`/`worktree.delegate.settle` RPCs (no new RPC
+  surface). The host records durable verified merge lineage for settled
+  delegates so a post-parent-cleanup continuation branches from that lineage;
+  a missing owner row fails closed rather than blindly falling back to the
+  session root worktree.
 - **Direct-parent reads.** `ReadParentConversation` for a nested delegate reads
   its direct parent's visible conversation (the nexus's visible entries), not
   the root transcript.
 - **User-direct input.** The user may target any chain depth directly:
   `agentSteerSubagent` queues text into a still-running delegation;
   `agentContinueSubagent` continues a settled chain reusing the spawn/seed
-  lifecycle (it does not awaken an ended parent). Both are text-only,
-  dedupe by caller `messageId`, reject stale session/turn (`expectedTurnId`)
-  and parallel live chains, and share stop's local/native/remote gates.
+  lifecycle (it does not awaken an ended parent). Both carry the shared
+  Composer payload — text plus optional `attachments?: AgentPromptAttachment[]`
+  (image pick/paste/preview included) — dedupe by caller `messageId`, reject
+  stale session/turn (`expectedTurnId`) and parallel live chains, and share
+  stop's local/native/remote gates. A user continuation of a leaf under
+  completed ancestors runs independently: it preserves the leaf's logical
+  parent context and permission scope and never auto-wakes the root or the
+  `nexus` owner.
   A user intervention is persisted on the target and surfaced in the next
   owner-facing completion/wait/list metadata so the responsible `nexus` can
   see its instructions changed — without unsolicited root wake-up.

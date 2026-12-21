@@ -43,6 +43,7 @@ fn fixture(lines: &str) -> Fixture {
         port_base: None,
         created_at: 0,
         updated_at: 0,
+        revived_from_lineage: false,
     };
     Fixture {
         _dir: dir,

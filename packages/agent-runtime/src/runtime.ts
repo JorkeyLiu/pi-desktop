@@ -296,11 +296,12 @@ import {
   executeModelSteer,
   modelSteerTarget,
   nextChildReportForDelegation,
+  markChildReportsDelivered, releaseChildReportClaims,
   steerSubagentDelegation,
   type DelegationSteerHost,
 } from "./delegation-user-input.js";
 import {
-  effectiveSpawnPermissionScope,
+  resolveSpawnAuthorityAtAdmission, acceptDelegationReceipts, directParentConversationRows, initialHandoffDirectiveRecords,
   captureDelegatingActivity,
   executeScopedTaskList,
   abortRunningDirectChildren,
@@ -821,8 +822,8 @@ export type DelegationRecord = {
   permissionScope?: SubagentPermission;
   /** User-direct interventions delivered to this run, in delivery order. */
   userInterventions?: UserIntervention[];
-  /** Settled report already handed to the owning delegating parent. */
   deliveredToParent?: boolean;
+  childReportClaimed?: boolean; // in-flight implicit-consumption claim (ADR 0353)
   /**
    * Visible user/assistant text of a delegating run, for its children's
    * direct-parent `ReadParentConversation` (ADR 0353).
@@ -1107,6 +1108,8 @@ export type AgentRuntimeOptions = {
   mode?: Mode;
   /** Durable host turn ID for the current prompt. */
   turnId?: string;
+  sessionPermissionScope?: SubagentPermission; // Session ceiling seeded at launch; absent = none known.
+  resolveSessionPermissionScope?: () => Promise<SubagentPermission | undefined>; // Current-session authority read at admission.
   provider: RuntimeProviderConfig;
   thinkingLevel: SessionThinkingLevel;
   /** Persisted opt-in for retrying transient provider failures until success. */
@@ -1907,6 +1910,7 @@ export class DesktopAgentRuntime {
   private delegations = new Map<string, DelegationRecord>();
   /** Synthetic Task call id of an in-flight user-direct continue spawn. */
   private pendingUserSpawnToolCallId?: string;
+  private pendingUserContinueImages = new Map<string, ImageContent[]>(); private pendingParentReservations = new Map<string, Set<Promise<void>>>();
   /** Idempotency ledger for user-direct input: messageId -> new delegationId. */
   private readonly appliedContinueMessageIds = new Map<string, string>();
   /** Atomic spawn admission reservations (ADR 0353): slots held between
@@ -1968,6 +1972,7 @@ export class DesktopAgentRuntime {
    * resolves the delegate's permission under it instead of the session identity.
    */
   private delegatePermissionScopes = new Map<string, SubagentPermission>();
+  private sessionPermissionScope?: SubagentPermission; private resolveSessionPermissionScope?: AgentRuntimeOptions["resolveSessionPermissionScope"];
   /** Worktree key of the delegate executing one tool call (ADR 0329). */
   private delegateWorktrees = new Map<string, string>();
   /** Serializes same-path mutations across the parent and its delegates. */
@@ -2366,6 +2371,7 @@ export class DesktopAgentRuntime {
       };
     }
     this.infiniteProviderRetry = opts.infiniteProviderRetry === true;
+    this.sessionPermissionScope = opts.sessionPermissionScope; this.resolveSessionPermissionScope = opts.resolveSessionPermissionScope;
     this.jevApiKey = opts.jevApiKey;
     this.host = opts.host;
     this.onDiagnostic = opts.onDiagnostic ?? (() => undefined);
@@ -2702,6 +2708,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   setInfiniteProviderRetry(enabled: boolean): void {
     if (this.disposed) throw new Error("runtime disposed");
     this.infiniteProviderRetry = enabled;
+  }
+  setSessionPermissionScope(scope: SubagentPermission | undefined): void {
+    if (this.disposed) throw new Error("runtime disposed");
+    this.sessionPermissionScope = scope;
   }
 
   /** Refresh catalog instructions without changing the running session owner. */
@@ -4867,6 +4877,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           isRecord(params) && typeof params.task === "string"
             ? params.task.trim()
             : "";
+        const claimedImages = this.pendingUserContinueImages.get(toolCallId); if (claimedImages) this.pendingUserContinueImages.delete(toolCallId);
         const resume =
           isRecord(params) && typeof params.resume === "string"
             ? params.resume.trim()
@@ -4883,7 +4894,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             `Resuming a subagent cannot change its model. Omit \`model\` to continue ${resume}, or start a new delegation to pick a different model.`,
           );
         }
-        if (!task) {
+        if (!task && !(userSpawn && claimedImages?.length)) {
           return this.subagentToolError(
             toolCallId,
             `Delegating to ${definition.name} needs a non-empty \`task\` brief.`,
@@ -5091,12 +5102,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         // by the owner chain (ADR 0353); host-core merges it back there.
         const ownerWorktreeKey =
           callerRecord?.worktreeKey ?? resumedChain?.parentChainId;
-        // Permission ceiling (ADR 0353): a child is never more permissive
-        // than its delegating caller (`ask` < `accept-edits` < `auto`).
-        const effectivePermissionScope = effectiveSpawnPermissionScope(
-          callerRecord?.permissionScope,
-          definition.permission,
-        ) as SubagentPermission | undefined;
+        const authority = await resolveSpawnAuthorityAtAdmission({
+          callerRecord, resumedChain, delegations: this.delegations.values(), agentName: definition.name,
+          getChain: (id) => this.delegationChains.getChain(id), transcriptHistory: this.transcriptHistory,
+          sessionPermissionScope: this.sessionPermissionScope, definitionPermission: definition.permission,
+          resolveCurrentSessionPermissionScope: this.resolveSessionPermissionScope,
+        });
+        if (!authority.ok) { releaseSpawnReservation(this.spawnAdmission, spawnChainKey); return this.subagentToolError(toolCallId, authority.error); }
+        const { logicalParentRecord, effectivePermissionScope, parentVisibleEntries } = authority.authority as { logicalParentRecord?: DelegationRecord; effectivePermissionScope?: SubagentPermission; parentVisibleEntries?: Array<{ role: "user" | "assistant"; content: string }> };
         // ADR 0329: in an isolated session a delegate that can write files gets
         // its own worktree, keyed by its chain so a resume reuses it.
         const worktreeKey = delegateNeedsWorktree(this.workspaceRoot, declaredToolNames)
@@ -5163,6 +5176,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           objective,
           latestModelId: provider.modelId,
           ...(providerKey ? { latestModelKey: providerKey } : {}),
+          ...(effectivePermissionScope ? { permissionScope: effectivePermissionScope } : {}),
           resumedFrom: resumedChain,
           ...spawnParentFields(callerRecord, resumedChain),
         });
@@ -5199,7 +5213,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             ? { permissionScope: effectivePermissionScope }
             : {}),
           ...(definition.canDelegate
-            ? { visibleEntries: [{ role: "user" as const, content: task }] }
+            ? { visibleEntries: task ? [{ role: "user" as const, content: task }] : [] }
             : {}),
           delegateSessionId: chain.delegateSessionId,
           ...(worktreeKey ? { worktreeKey } : {}),
@@ -5211,33 +5225,17 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         releaseSpawnReservation(this.spawnAdmission, spawnChainKey);
         // Name the new run in live-truth status at once (ADR 0353).
         if (!this.disposed) this.emit({ type: "status", status: this.getStatus() });
-        // Every instruction this run and its chain received, as durable
-        // records. A checkpoint carries them forward, so a later resume keeps
-        // each `Task(resume)` directive even though only a child-steering row
-        // has a persisted child row of its own. The current task is the last
-        // one, and it is the chain's opening instruction only when nothing came
-        // before it.
-        const currentDirective: DelegationHandoffDirective = {
+        record.handoffDirectiveRecords = initialHandoffDirectiveRecords(
           toolCallId,
-          text: task,
-          ...(resumedContext?.directiveRecords.length
-            ? {}
-            : { opening: true }),
-        };
-        record.handoffDirectiveRecords = [
-          ...(resumedContext?.directiveRecords ?? []),
-          currentDirective,
-        ];
+          task,
+          resumedContext?.directiveRecords,
+        );
         let subagentRun: SubagentRun;
         try {
-          const parentConversationRows = () => {
-            // Direct parent only (ADR 0353): a nested leaf reads its owning
-            // delegating subagent's visible text, frozen at this spawn.
-            if (callerRecord?.visibleEntries) {
-              return [...callerRecord.visibleEntries].reverse();
-            }
-            return this.visibleParentHistory.rowsThrough(parentConversationBound);
-          };
+          // Direct parent only (ADR 0353): a nested leaf reads its owning
+          // delegating subagent's visible text, frozen at this spawn — the
+          // logical parent for a user resume, the caller otherwise.
+          const parentConversationRows = () => directParentConversationRows(logicalParentRecord, () => parentVisibleEntries?.length ? [...parentVisibleEntries].reverse() : (resumedChain?.parentChainId || callerRecord ? [] : this.visibleParentHistory.rowsThrough(parentConversationBound)));
           // Runtime-owned and child-only, registered at this single point
           // before scoping: attached to every delegate run regardless of
           // its definition's tool list. The reserved name never enters the
@@ -5321,11 +5319,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             onHandoffInstalled: (installed) =>
               this.persistInstalledHandoffCheckpoint(record, chain, installed),
             ...(initialMessages ? { initialMessages } : {}),
+            ...(claimedImages?.length ? { initialImages: claimedImages } : {}),
             ...(definition.canDelegate
-              ? {
-                  pendingChildReports: () =>
-                    nextChildReportForDelegation(this.steerHost(), record, abortSignal),
-                }
+              ? { pendingChildReports: () => nextChildReportForDelegation(this.steerHost(), record, abortSignal),
+                  onChildReportsConsumed: (ids) => markChildReportsDelivered(this.steerHost(), ids), onChildReportsAbandoned: (ids) => releaseChildReportClaims(this.steerHost(), ids) }
               : {}),
           });
         } catch {
@@ -5653,9 +5650,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   }
 
   private noteDelegationActivity(record: DelegationRecord, envelope: AgentEventEnvelope): void {
+    acceptDelegationReceipts(record, envelope, this.delegations, (m) => this.deliveryReceipts.accept(m));
     captureDelegatingActivity(record, envelope, {
-      delegateToolCalls: this.delegateToolCalls,
-      delegations: this.delegations,
+      delegateToolCalls: this.delegateToolCalls, delegations: this.delegations,
       publishDelegationSettlement: (child) => this.publishDelegationSettlement(child),
     });
     applyDelegationActivity(
@@ -6065,6 +6062,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       delegationChains: this.delegationChains,
       appliedContinueMessageIds: this.appliedContinueMessageIds,
       pendingContinues: this.pendingContinues,
+      pendingParentReservations: this.pendingParentReservations,
       transcriptHistory: this.transcriptHistory,
       appendDelegationRow: (record, envelope, row) => this.appendDelegationRow(record, envelope, row),
       emit: (envelope) => this.onEvent(envelope),
@@ -6073,6 +6071,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       runningDelegationIds: () => this.runningDelegationIds(),
       getTaskTool: () => this.toolCatalog.get(SUBAGENT_TOOL_NAME),
       setPendingUserSpawn: (toolCallId) => { this.pendingUserSpawnToolCallId = toolCallId; },
+      setPendingUserContinueImages: (toolCallId, images) => { this.pendingUserContinueImages.set(toolCallId, images); },
     };
   }
 

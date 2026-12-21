@@ -25,6 +25,7 @@ import {
   isSvgAttachment,
   locateInlineAttachmentPlacements,
   MAX_INLINE_IMAGE_BYTES,
+  MAX_INLINED_IMAGE_HISTORY_BYTES,
   SVG_MIME_TYPE,
   type AgentPromptAttachment,
   type MessageAttachment,
@@ -440,3 +441,100 @@ export async function assembleTurnPrompt(
   };
 }
 
+export const MAX_SUBAGENT_INLINE_ATTACHMENTS = 8;
+
+export type PreparedSubagentAttachment = {
+  /** Durable transcript entry: a content-addressed ref, never bytes. */
+  message: MessageAttachment;
+  /** Base64 bytes this child request carries to the child provider. */
+  data: string;
+};
+
+/**
+ * Prepare images the user attached to a subagent's own input (child steer or
+ * direct continuation). Image-only, with its own count and total-byte caps,
+ * on the same session-roots security boundary as the main prompt: paths
+ * outside project/scratch/attachment roots, non-image or unreadable bytes,
+ * and oversized images are refused with coded errors, never degraded to a
+ * text path.
+ */
+export async function prepareSubagentPromptAttachments(
+  dataRoot: string,
+  sessionId: string,
+  projectPath: string | undefined,
+  attachments: readonly AgentPromptAttachment[],
+  promptContent: string,
+): Promise<PreparedSubagentAttachment[]> {
+  if (attachments.length > MAX_SUBAGENT_INLINE_ATTACHMENTS) {
+    throw Object.assign(
+      new Error(
+        `A subagent input carries at most ${MAX_SUBAGENT_INLINE_ATTACHMENTS} images; ${attachments.length} were attached.`,
+      ),
+      { errorCode: ErrorCodes.INVALID_ARGUMENT },
+    );
+  }
+  const inlineSpans = locateInlineAttachmentPlacements(promptContent, attachments);
+  const prepared: PreparedSubagentAttachment[] = [];
+  let totalBytes = 0;
+  for (const [index, attachment] of attachments.entries()) {
+    const source = resolvePromptPath(dataRoot, sessionId, projectPath, attachment.path);
+    if (!source) {
+      throw Object.assign(new Error(`Attachment path is outside the session roots: ${attachment.path}`), {
+        errorCode: ErrorCodes.PATH_OUTSIDE_WORKSPACE,
+      });
+    }
+    const name = attachment.name.trim() || source.absolute.split(/[\\/]/).at(-1) || "attachment";
+    const declared = promptMimeType(source.absolute, attachment.mimeType, name);
+    if (!isImagePromptAttachment(attachment, source.absolute)) {
+      throw Object.assign(
+        new Error(`A subagent input carries images only: ${name} is not an image.`),
+        { errorCode: ErrorCodes.UNSUPPORTED },
+      );
+    }
+    const size = statSync(source.absolute).size;
+    if (size > MAX_INLINE_IMAGE_BYTES) {
+      throw Object.assign(
+        new Error(
+          `${name} is ${size} bytes; an image sent to a subagent is limited to ${MAX_INLINE_IMAGE_BYTES} bytes.`,
+        ),
+        { errorCode: ErrorCodes.PAYLOAD_TOO_LARGE },
+      );
+    }
+    totalBytes += size;
+    if (totalBytes > MAX_INLINED_IMAGE_HISTORY_BYTES) {
+      throw Object.assign(
+        new Error(
+          `Images attached to one subagent input exceed ${MAX_INLINED_IMAGE_HISTORY_BYTES} bytes in total.`,
+        ),
+        { errorCode: ErrorCodes.PAYLOAD_TOO_LARGE },
+      );
+    }
+    const bytes = await readFile(source.absolute);
+    const mimeType = sniffImageMimeType(bytes);
+    if (!mimeType) {
+      throw Object.assign(
+        new Error(
+          `A subagent input carries images only: ${name} is not a readable image (declared ${declared}).`,
+        ),
+        { errorCode: ErrorCodes.UNSUPPORTED },
+      );
+    }
+    const ref =
+      source.root === "attachment" && attachment.path.trim().startsWith("attachments/")
+        ? attachment.path.trim()
+        : ensureAttachmentBlob(dataRoot, bytes);
+    const inlinePath = inlineSpans[index]?.marker;
+    prepared.push({
+      message: {
+        kind: "image",
+        name,
+        ref,
+        mimeType,
+        size,
+        ...(inlinePath ? { inlinePath } : {}),
+      },
+      data: bytes.toString("base64"),
+    });
+  }
+  return prepared;
+}

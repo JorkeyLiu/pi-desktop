@@ -1141,14 +1141,19 @@ The minimum selection is:
   phases are covered at the runtime level by
   `packages/agent-runtime/src/runtime.test.ts` and
   `packages/agent-runtime/src/subagent-steer.test.ts`.
-- Bounded nested delegation (ADR 0353): deterministic provider-mocked
-  scenarios (root→nexus→leaf user path, scoped wait/list routing, depth
-  denial, cascade stop, direct-parent history, user steer/continue
-  idempotency, owner-visible interventions, reload ownership, nested
-  worktree merge-to-owner) — see `docs/spec/03-runtime/23-nested-delegation-e2e.md`
-  for the scenario table and recorded evidence, including the
-  `pnpm test:e2e:subagents` (70/70) and
-  `pnpm test:e2e:send-now-subagents` (PASS) isolated runs.
+- Bounded nested delegation (ADR 0353): `pnpm test:e2e:nested-delegation` (Level 1: runtime + fixture host) and `pnpm test:e2e:nested-delegation:fullstack` (Level 2: real Host NDJSON/SQLite → sidecar/runtime; F1–F4)
+  (`scripts/e2e-nested-delegation.mjs`) — production-path scenarios over
+  the real built runtime and a loopback scripted model (base Main→Sub;
+  mixed Main→Nexus→Sub across branches with explicit-wait and implicit
+  synthesis observed in the actual Main request; direct-parent context;
+  cross-branch scoping; cascade cancel; global cap; exact-condition session-ask cap (S8, with explicit-ask control);
+  direct steer/completed-resume stale guards and root-idle continuation;
+  restart recovery with no ghosts) plus a real-host NDJSON/SQLite/Git
+  nested worktree merge-lineage stage. See
+  `docs/spec/03-runtime/23-nested-delegation-e2e.md` for the scenario
+  table, the A–H coverage map, representative user paths, and the
+  evidence record (baseline `fd87aba32` results and the final-source
+  gate).
 - Subagent execution settings (parent wake-up and self-handoff cards, k-token
   fields, trigger labels and units): `node --test
   apps/desktop/test/subagent-wake-kind-user-path.test.mjs

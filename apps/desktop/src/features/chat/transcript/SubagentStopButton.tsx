@@ -113,17 +113,23 @@ export function SubagentStopButton({
   }
 
   const stop = async () => {
-    if (useSubagentStops.getState().busy[sessionId]) return;
-    useSubagentStops.setState((state) => ({ busy: { ...state.busy, [sessionId]: delegationId } }));
+    // Capture the exact run this click belongs to. A late-settling stop for
+    // a previous run must target that run only and must never release a
+    // newer run's busy lock.
+    const targetSessionId = sessionId;
+    const targetDelegationId = delegationId;
+    if (useSubagentStops.getState().busy[targetSessionId]) return;
+    useSubagentStops.setState((state) => ({ busy: { ...state.busy, [targetSessionId]: targetDelegationId } }));
     try {
-      const result = await api.stopSubagents({ sessionId, delegationIds: [delegationId] });
-      addSubagentStopPending(sessionId, result.pending);
+      const result = await api.stopSubagents({ sessionId: targetSessionId, delegationIds: [targetDelegationId] });
+      addSubagentStopPending(targetSessionId, result.pending);
     } catch (error) {
       useAppStore.getState().showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
     } finally {
       useSubagentStops.setState((state) => {
+        if (state.busy[targetSessionId] !== targetDelegationId) return state;
         const busy = { ...state.busy };
-        delete busy[sessionId];
+        delete busy[targetSessionId];
         return { busy };
       });
     }

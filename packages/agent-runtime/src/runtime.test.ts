@@ -15108,6 +15108,13 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
       const waitTool = nexusTools.find((tool) => tool.name === "TaskWait");
       const waited = await waitTool.execute("wait-nexus", {});
       expect(JSON.stringify(waited.content)).toContain("leaf report body");
+      // Receipt semantics: execution alone does not mark delivery; only the
+      // accepted toolResult message_end through the activity seam does.
+      expect(leafRecord.deliveredToParent).toBeFalsy();
+      const waitedText = ((waited.content as any[]) ?? []).filter((b: any) => b?.type === "text").map((b: any) => b.text).join("");
+      (runtime as any).noteDelegationActivity((runtime as any).delegations.get(nexusId), {
+        event: { type: "message_end", message: { role: "toolResult", toolCallId: "wait-nexus", content: [{ type: "text", text: waitedText }] } },
+      });
       expect(leafRecord.deliveredToParent).toBe(true);
     } finally {
       await runtime.dispose();
@@ -15287,6 +15294,11 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
       // A no-id wait from B still converges on B's own settled child only.
       const own = await waitB.execute("wait-own", {});
       expect(JSON.stringify(own.content)).toContain("B leaf report");
+      expect((runtime as any).delegations.get(leafBId).deliveredToParent).toBeFalsy();
+      const ownText = ((own.content as any[]) ?? []).filter((b: any) => b?.type === "text").map((b: any) => b.text).join("");
+      (runtime as any).noteDelegationActivity((runtime as any).delegations.get(nexusBId), {
+        event: { type: "message_end", message: { role: "toolResult", toolCallId: "wait-own", content: [{ type: "text", text: ownText }] } },
+      });
       expect((runtime as any).delegations.get(leafBId).deliveredToParent).toBe(true);
     } finally {
       await runtime.dispose();

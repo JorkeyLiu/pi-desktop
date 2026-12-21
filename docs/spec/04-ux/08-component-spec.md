@@ -1711,18 +1711,22 @@ not a working claim, is what the reader sees.
   elsewhere — a new card, another tab, or the parent model's own `Task(resume)`
   — never strands the tab the user already had and needs no second tab. No tab
   is treated as stale and there is no "continued elsewhere" state.
-- The tab is read-only. Child control belongs to the parent model alone:
-  `Task` starts a child, `TaskSteer` queues a follow-up into a running one,
-  `Task(resume)` continues a settled chain, and `TaskStop` cancels one. No
-  desktop surface steers, continues, or stops a single child, and a tab opened
-  while its `Task` call is still being created follows that same call once the
-  run's identity lands instead of going blank.
-- The tab's footer is a compact read-only model/reasoning strip, not an input:
+- The tab combines the message list with the shared Composer footer (the
+  historical Composer restored for this surface): image pick/paste/preview,
+  IME composition, autosize, and send/stop behave exactly as in the main
+  Composer. Sending to a running child steers it; sending to a settled child
+  continues its chain — alongside, not instead of, the parent model's own
+  `Task`, `TaskSteer`, `Task(resume)`, and `TaskStop` calls. The input is
+  local-only and fails closed (no input at all for remote or native-Pi
+  sessions). A tab opened while its `Task` call is still being created
+  follows that same call once the run's identity lands instead of going blank.
+- Above the Composer the footer carries the compact model/reasoning strip:
   a static bot icon, the model id, `·`, and the reasoning level are plain
-  display with a localized `Model` / `Reasoning level` accessible label. There
-  is no textarea, editor, disabled explanation, draft, Send, Stop, steer,
-  continue, attach, or error slot; whatever the chain's outcome, the footer
-  reads the same and the transcript uses all remaining vertical space.
+  display with a localized `Model` / `Reasoning level` accessible label; the
+  binding never becomes a picker here. While the chain's latest run is
+  running, the Composer's stop slot carries that one child's stop handle;
+  settled runs render no stop control. The transcript fills the space the
+  Composer does not take.
 - A prompt is stated once: a `Task` call renders its `task` argument as one
   user row, and the seeded child row that repeats the same text for a
   continuation is that message, so it never renders a second time. `TaskSteer`
@@ -3585,13 +3589,14 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   bubble), and the delegate's thinking, tool, and answer rows under that call
   render with the same message-list language, so a follow-up prompt reads as
   the next user turn.
-- The tab's footer is a compact model/reasoning strip, not an action slot or
-  input: the bot icon, model id, `·`, and reasoning level are plain display.
-  It offers no textarea, disabled explanation, Send, Stop, continue, or attach
-  action in any state, because a child's conversation is driven by the parent
-  model's own `Task`, `TaskSteer`, `Task(resume)`, and `TaskStop` calls, and no
-  desktop surface steers, continues, or stops one child. The transcript fills
-  the vertical area the removed editor released.
+- The tab's footer is the shared Composer above the compact
+  model/reasoning strip (bot icon, model id, `·`, reasoning level as plain
+  display — no binding picker is required or offered). Send steers a running
+  child and continues a settled chain with text plus optional
+  `attachments?: AgentPromptAttachment[]`; the stop slot stops the chain's
+  latest running run only, alongside the parent model's own `Task`,
+  `TaskSteer`, `Task(resume)`, and `TaskStop` calls. The transcript fills
+  the vertical area the Composer does not take.
 - Tab labels carry the task title the card states — the chain's original
   description — captured when the tab opened, with a strip-order `#n` suffix
   when the same title occurs more than once. A delegate with no description is

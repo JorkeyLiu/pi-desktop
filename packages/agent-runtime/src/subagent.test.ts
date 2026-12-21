@@ -1947,26 +1947,30 @@ describe("SubagentRun bounded nested delegation (ADR 0353)", () => {
     expect(leaf).toContain("or delegate further");
   });
 
-  it("stays alive for child reports, steers them in, then settles", async () => {
+  it("stays alive for child reports, prompts them in, then settles", async () => {
     const pendingChildReports = vi
       .fn()
-      .mockResolvedValueOnce("CHILD REPORT: leaf found x at a.ts:10")
+      .mockResolvedValueOnce({ text: "CHILD REPORT: leaf found x at a.ts:10", childIds: ["child-1"] })
       .mockResolvedValue(undefined);
+    const onChildReportsConsumed = vi.fn();
+    const onChildReportsAbandoned = vi.fn();
     const { run } = createRun({
       definition: definition({ canDelegate: true }),
       pendingChildReports,
+      onChildReportsConsumed,
+      onChildReportsAbandoned,
     });
-    const steer = vi.fn();
     let idleCalls = 0;
+    const prompt = vi.fn(async (_message?: unknown) => {
+      run.handleEvent({
+        type: "message_end",
+        message: assistantMessage({
+          content: [{ type: "text", text: "Preliminary plan." }],
+        }),
+      });
+    });
     run.agent = {
-      prompt: vi.fn(async () => {
-        run.handleEvent({
-          type: "message_end",
-          message: assistantMessage({
-            content: [{ type: "text", text: "Preliminary plan." }],
-          }),
-        });
-      }),
+      prompt,
       waitForIdle: vi.fn(async () => {
         idleCalls += 1;
         if (idleCalls === 2) {
@@ -1978,18 +1982,21 @@ describe("SubagentRun bounded nested delegation (ADR 0353)", () => {
           });
         }
       }),
-      steer,
       abort: vi.fn(),
     };
 
     const result = await (run as unknown as SubagentRun).run();
 
     expect(pendingChildReports).toHaveBeenCalledTimes(2);
-    expect(steer).toHaveBeenCalledTimes(1);
-    expect(steer.mock.calls[0][0]).toMatchObject({
+    // Idle agent: the report enters as a fresh prompt (call 2), never a queued steer.
+    expect(prompt).toHaveBeenCalledTimes(2);
+    expect(prompt.mock.calls[1][0]).toMatchObject({
       role: "user",
       content: "CHILD REPORT: leaf found x at a.ts:10",
     });
+    expect(onChildReportsConsumed).toHaveBeenCalledTimes(1);
+    expect(onChildReportsConsumed).toHaveBeenCalledWith(["child-1"]);
+    expect(onChildReportsAbandoned).not.toHaveBeenCalled();
     expect(result.status).toBe("completed");
     expect(result.report).toContain("Integrated final report.");
   });

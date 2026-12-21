@@ -348,10 +348,13 @@ type AgentStopSubagentsResponse = {
 User-direct subagent input (ADR 0353) rides two additional channels with the
 same local/native/remote gates as stop. `agentSteerSubagent`
 (`AgentSteerSubagentRequest {sessionId, delegationId, content, messageId,
-expectedTurnId?}` → `{accepted: true, delegationId, turnId?}`) queues text
-into a still-running delegation at any chain depth; `agentContinueSubagent`
-(same request shape) continues a settled chain through the spawn/seed
-lifecycle without awakening an ended parent. Both dedupe by `messageId`,
+expectedTurnId?, attachments?: AgentPromptAttachment[]}` →
+`{accepted: true, delegationId, turnId?}`) queues text — with the shared
+Composer's optional image attachments — into a still-running delegation at
+any chain depth; `agentContinueSubagent` (same request shape, attachments
+included) continues a settled chain through the spawn/seed lifecycle
+without awakening an ended parent, preserving the target's logical parent
+context and permission scope. Both dedupe by `messageId`,
 fail closed on stale session/turn or a parallel live chain, and sidecar
 methods are `agent.steerSubagent` / `agent.continueSubagent`. Agent mode,
 locally persisted sessions only: `native-pi:` and `remote:` sessions are

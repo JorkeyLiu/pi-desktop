@@ -19,6 +19,10 @@ import {
   type SubagentTiming,
 } from "../../../lib/subagent-topology";
 import { toolResultPayload } from "../../../lib/tool-presentation";
+import {
+  delegationIsExecuting,
+  resolveDelegationOutcome,
+} from "../../../lib/subagent-execution-view";
 
 /**
  * One child agent that is still running somewhere in the open session.
@@ -176,7 +180,13 @@ export function collectDockSubagents({
   // user-origin continuation runs while the parent stays idle (it never
   // awakens the parent), so its absence must not hide rows the user started.
   const live = running ? collectLiveDelegationEntries(history, tail, true) : new Map<string, true>();
-  if (!running && index.userOriginRows.size === 0) return [];
+  if (
+    !running &&
+    index.userOriginRows.size === 0 &&
+    !(executingDelegationIds?.size)
+  ) {
+    return [];
+  }
   const entries = tail ? [...history, tail] : [...history];
   type Candidate = DockSubagent & { outcome: string };
   const candidates = new Map<string, Candidate>();
@@ -185,23 +195,18 @@ export function collectDockSubagents({
     const payload = asRecord(toolResultPayload(message));
     const delegationId = typeof payload?.delegationId === "string" ? payload.delegationId.trim() : "";
     if (delegationId && index.latestDelegationId(delegationId) !== delegationId) return;
-    const outcome = subagentOutcome(message, statuses);
-    // Stale-marker prune (ADR 0353): a user-origin row can outlive its
-    // process with status `running` persisted and no settlement ever
-    // written. When the owning process's live-truth set is known and
-    // does not name this delegation, the marker is dead, not running —
-    // skip it instead of synthesizing an outcome. Parent-turn rows keep
-    // the live-set reconstruction above; settled snapshots never reach
-    // this branch because their outcome is not `running`.
-    if (
-      executingDelegationIds !== undefined &&
-      delegationId &&
-      index.userOriginRows.has(message.id) &&
-      outcome === "running" &&
-      !executingDelegationIds.has(delegationId)
-    ) {
-      return;
-    }
+    // One derived execution view (see subagent-execution-view): a known
+    // executing set demotes a stale persisted `running` marker and forces
+    // `running` for a delegation the runtime names, whatever its snapshot
+    // or parent turn says. The demoted row stays a candidate so it can be
+    // retained as a true-outcome ancestor of a still-running descendant;
+    // with no active descendant it drops out below. Unknown authority
+    // (undefined) preserves the snapshot reconstruction exactly.
+    const outcome = resolveDelegationOutcome(
+      subagentOutcome(message, statuses),
+      delegationId,
+      executingDelegationIds,
+    );
     const key = delegationId ? `delegation:${delegationId}` : `call:${message.toolCallId || message.id}`;
     if (candidates.has(key)) return;
     const role = stringField(payload, "agent") || stringField(asRecord(message.toolArgs), "agent");
@@ -246,7 +251,18 @@ export function collectDockSubagents({
     const timings = turnLive ? collectDelegationTimings(items) : noTimings;
     for (const item of items) {
       if (!isDelegationActivityItem(item)) continue;
-      if (!turnLive && !isUserRow(item.message)) continue;
+      if (!turnLive && !isUserRow(item.message)) {
+        // A runtime-executing delegation is considered in every turn: an
+        // independently resumed leaf stays listed while its parent turn
+        // is long settled, marker provenance aside.
+        const rowId = asRecord(toolResultPayload(item.message))?.delegationId;
+        if (
+          typeof rowId !== "string" ||
+          !delegationIsExecuting(rowId, executingDelegationIds)
+        ) {
+          continue;
+        }
+      }
       consider(item.message, statuses ?? noStatuses, timings);
     }
   }
@@ -254,7 +270,15 @@ export function collectDockSubagents({
   // outside any visible turn): consider them from the raw messages so a
   // continuation stays listed whatever later turns the parent runs.
   for (const message of messages) {
-    if (!isUserRow(message)) continue;
+    if (!isUserRow(message)) {
+      const rowId = asRecord(toolResultPayload(message))?.delegationId;
+      if (
+        typeof rowId !== "string" ||
+        !delegationIsExecuting(rowId, executingDelegationIds)
+      ) {
+        continue;
+      }
+    }
     consider(message, noStatuses, noTimings);
   }
   // Ancestor backfill: a user-origin leaf's ancestor rows may sit in turns
@@ -264,25 +288,80 @@ export function collectDockSubagents({
   // the index carries no settlement facts, and the row only retains path
   // context while a descendant runs.
   const synthesizeAncestors = () => {
-    for (const candidate of [...candidates.values()]) {
-      if (!candidate.parentDelegationId) continue;
-      const parentId = candidate.parentDelegationId;
-      if (byDelegation.has(parentId)) continue;
-      const parentTitle = index.title(parentId);
-      const parentRole = index.agents.get(parentId) ?? "";
-      const synthesized: Candidate = {
-        key: `delegation:${parentId}`,
-        delegationId: parentId,
-        title: parentTitle || parentRole,
-        role: parentRole,
-        creating: false,
-        depth: 0,
-        kind: "ancestor",
-        outcome: "completed",
-        activeDescendantCount: 0,
-      };
-      candidates.set(synthesized.key, synthesized);
-      byDelegation.set(parentId, synthesized);
+    // Ancestor facts come from the ancestor's own Task row and lifecycle
+    // statuses over the whole transcript — never an invented outcome. A
+    // cancelled/failed/stopped ancestor keeps that outcome; only a row
+    // with no settlement fact at all falls back to the topology's
+    // reconstruction. The walk repeats so a synthesized parent's own
+    // parent chain (the full breadcrumb) synthesizes too.
+    const allItems = messages
+      .filter((message) => message.role === "tool")
+      .map((message) => ({ kind: "tool" as const, message }));
+    const allStatuses = collectDelegationStatuses(allItems, { turnLive: false });
+    const allTimings = collectDelegationTimings(allItems);
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const candidate of [...candidates.values()]) {
+        if (!candidate.parentDelegationId) continue;
+        const parentId = candidate.parentDelegationId;
+        if (byDelegation.has(parentId)) continue;
+        let parentMessage: UiMessage | undefined;
+        for (const message of messages) {
+          if (message.role !== "tool") continue;
+          const record = asRecord(toolResultPayload(message));
+          if (record?.delegationId === parentId) parentMessage = message;
+        }
+        if (!parentMessage) continue;
+        const parentPayload = asRecord(toolResultPayload(parentMessage));
+        const parentOutcome = resolveDelegationOutcome(
+          subagentOutcome(parentMessage, allStatuses),
+          parentId,
+          executingDelegationIds,
+        );
+        const parentRaw =
+          typeof parentPayload?.parentDelegationId === "string"
+            ? parentPayload.parentDelegationId.trim()
+            : "";
+        const grandParentId =
+          parentRaw && parentRaw !== parentId
+            ? index.latestDelegationId(parentRaw)
+            : "";
+        const timing = allTimings.get(parentId);
+        const synthesized: Candidate = {
+          key: `delegation:${parentId}`,
+          delegationId: parentId,
+          title:
+            index.title(parentId) ||
+            stringField(parentPayload, "agent") ||
+            stringField(asRecord(parentMessage.toolArgs), "agent"),
+          role:
+            index.agents.get(parentId) ??
+            stringField(parentPayload, "agent") ??
+            "",
+          creating: false,
+          ...(grandParentId && grandParentId !== parentId
+            ? { parentDelegationId: grandParentId }
+            : {}),
+          depth: 0,
+          kind: "ancestor",
+          outcome: parentOutcome,
+          ...(timing?.startedAt !== undefined
+            ? { startedAt: timing.startedAt }
+            : timestamp(parentPayload?.startedAt) !== undefined
+              ? { startedAt: timestamp(parentPayload?.startedAt) }
+              : {}),
+          ...(timing?.completedAt !== undefined
+            ? { completedAt: timing.completedAt }
+            : timestamp(parentPayload?.completedAt) !== undefined
+              ? { completedAt: timestamp(parentPayload?.completedAt) }
+              : {}),
+          activeDescendantCount: 0,
+        };
+        candidates.set(synthesized.key, synthesized);
+        byDelegation.set(parentId, synthesized);
+        progressed = true;
+      }
     }
   };
   synthesizeAncestors();

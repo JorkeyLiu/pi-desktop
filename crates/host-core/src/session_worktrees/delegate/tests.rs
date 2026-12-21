@@ -442,3 +442,593 @@ async fn a_nested_leaf_merges_into_its_owning_worktree_before_the_owner_merges_u
     assert_eq!(read(&env.session_root.join("leaf.txt")), "from leaf");
     assert_eq!(read(&env.session_root.join("nexus.txt")), "from nexus");
 }
+
+/// Creation-admission race: leaf B resolves its (revived) owner, then the
+/// first leaf's settle runs to completion — cascading, retiring, and
+/// deleting that owner — before B takes the repository lock. B must not
+/// build against the stale snapshot: admission re-resolves the owner under
+/// the lock (reviving it afresh from lineage, from the current tip) and B
+/// is created safely, then settles normally. Deterministic: the create
+/// gate parks B at the exact post-resolution sync point; no sleeps.
+#[tokio::test]
+async fn a_leaf_admitted_during_its_siblings_settle_creates_from_the_current_owner() {
+    let env = env().await;
+    settled_chain(&env).await;
+
+    // Leaf A resumes under the retired nexus (reviving it) and writes work.
+    create_delegate_worktree(
+        &env.state,
+        &env.git,
+        &env.session,
+        "chain-leaf-a",
+        Some("chain-nexus"),
+    )
+    .await
+    .unwrap();
+    let leaf_a = tool_root(
+        &env.state.lock().await.db,
+        &env.session,
+        Some("chain-leaf-a"),
+    )
+    .unwrap()
+    .unwrap();
+    fs::write(leaf_a.join("a.txt"), "from a").unwrap();
+    fs::write(env.session_root.join("user-dirty.txt"), "mine").unwrap();
+
+    // Leaf B's creation is parked right after it resolved the revived nexus
+    // as its owner — before it holds the repository lock or inserts its row.
+    let gate = arm_create_gate("chain-leaf-b");
+    let state = env.state.clone();
+    let git = env.git.clone();
+    let session = env.session.clone();
+    let admitted = tokio::spawn(async move {
+        create_delegate_worktree(&state, &git, &session, "chain-leaf-b", Some("chain-nexus")).await
+    });
+    gate.arrived.notified().await;
+
+    // A settles first: with no child row under the nexus yet, the cascade
+    // lands A's work in the session and retires (deletes) the nexus.
+    assert!(matches!(
+        env.settle("chain-leaf-a", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+    assert!(env.row("chain-nexus").await.is_none());
+    assert_eq!(read(&env.session_root.join("a.txt")), "from a");
+
+    // Release B: admission must re-resolve the owner durably (fresh revival
+    // from the current session tip), never fall back or build on the stale
+    // snapshot.
+    gate.release.notify_one();
+    let summary = admitted
+        .await
+        .unwrap()
+        .expect("leaf B admission survives its sibling's settle");
+    let _ = summary;
+    let leaf_b = tool_root(
+        &env.state.lock().await.db,
+        &env.session,
+        Some("chain-leaf-b"),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(env.row("chain-nexus").await.is_some(), "owner re-revived");
+    assert_eq!(read(&leaf_b.join("a.txt")), "from a");
+    assert_eq!(read(&leaf_b.join("leaf.txt")), "from leaf");
+    assert_eq!(read(&env.session_root.join("user-dirty.txt")), "mine");
+
+    fs::write(leaf_b.join("b.txt"), "from b").unwrap();
+    assert!(matches!(
+        env.settle("chain-leaf-b", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+    assert_eq!(read(&env.session_root.join("b.txt")), "from b");
+    assert!(env.row("chain-nexus").await.is_none());
+}
+
+/// The retirement commit in lineage is proof, not the fresh base: after the
+/// chain retired, the session committed unrelated new work. A resumed leaf
+/// must start from the owner's CURRENT tip (seeing that new content, with
+/// no spurious old-base divergence on settle), while the user's uncommitted
+/// session files stay untouched.
+#[tokio::test]
+async fn a_resumed_leaf_starts_from_the_owners_current_tip() {
+    let env = env().await;
+    settled_chain(&env).await;
+
+    // Unrelated new committed work lands in the session workspace after
+    // retirement, plus the user's own uncommitted file.
+    fs::write(env.session_root.join("new-in-session.txt"), "session new").unwrap();
+    git_cmd(&env.session_root, &["add", "new-in-session.txt"]);
+    git_cmd(
+        &env.session_root,
+        &["commit", "-q", "-m", "session advances"],
+    );
+    fs::write(env.session_root.join("user-dirty.txt"), "mine").unwrap();
+
+    resume_leaf(&env).await.unwrap();
+    let leaf = tool_root(&env.state.lock().await.db, &env.session, Some("chain-leaf"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read(&leaf.join("new-in-session.txt")),
+        "session new",
+        "resumed leaf must see the owner's current committed content"
+    );
+    assert_eq!(read(&leaf.join("leaf.txt")), "from leaf");
+    assert_eq!(read(&env.session_root.join("user-dirty.txt")), "mine");
+    assert!(git_cmd(&env.session_root, &["status", "--porcelain"]).contains("user-dirty.txt"));
+
+    fs::write(leaf.join("further.txt"), "further").unwrap();
+    assert!(
+        matches!(
+            env.settle("chain-leaf", true).await,
+            DelegateSettlement::Merged { .. }
+        ),
+        "the resumed leaf's result merges back without old-base divergence"
+    );
+    assert_eq!(read(&env.session_root.join("further.txt")), "further");
+    assert_eq!(
+        read(&env.session_root.join("new-in-session.txt")),
+        "session new"
+    );
+    assert!(env.row("chain-nexus").await.is_none());
+}
+
+/// Two leaves resumed independently under the same retired nexus: the first
+/// leaf's settle must not merge away or delete the revived nexus while the
+/// second leaf is still active. The second leaf's cancellation retains its
+/// work and the nexus; its later successful settle cascades everything
+/// (both leaves' work) into the session.
+#[tokio::test]
+async fn a_revived_nexus_survives_until_its_last_resumed_child_settles() {
+    let env = env().await;
+    settled_chain(&env).await;
+
+    for delegation in ["chain-leaf-a", "chain-leaf-b"] {
+        create_delegate_worktree(
+            &env.state,
+            &env.git,
+            &env.session,
+            delegation,
+            Some("chain-nexus"),
+        )
+        .await
+        .unwrap();
+    }
+    let leaf_a = tool_root(
+        &env.state.lock().await.db,
+        &env.session,
+        Some("chain-leaf-a"),
+    )
+    .unwrap()
+    .unwrap();
+    let leaf_b = tool_root(
+        &env.state.lock().await.db,
+        &env.session,
+        Some("chain-leaf-b"),
+    )
+    .unwrap()
+    .unwrap();
+    let nexus_root = tool_root(
+        &env.state.lock().await.db,
+        &env.session,
+        Some("chain-nexus"),
+    )
+    .unwrap()
+    .unwrap();
+
+    fs::write(leaf_a.join("a.txt"), "from a").unwrap();
+    fs::write(leaf_b.join("b.txt"), "from b").unwrap();
+
+    // First leaf settles successfully while the second is still active:
+    // its work lands in the revived nexus, which must survive untouched
+    // for the sibling (row, folder, and branch all still there).
+    assert!(matches!(
+        env.settle("chain-leaf-a", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+    assert!(
+        env.row("chain-nexus").await.is_some(),
+        "revived nexus must not be retired under its active child"
+    );
+    assert_eq!(read(&nexus_root.join("a.txt")), "from a");
+    assert!(leaf_b.join("b.txt").exists(), "sibling workspace intact");
+    assert!(
+        !env.session_root.join("a.txt").exists(),
+        "first child's work waits in the nexus until the last child settles"
+    );
+
+    // The sibling is cancelled with uncommitted work: settle(!merge) keeps
+    // its row and folder, and the nexus stays reachable too.
+    assert_eq!(
+        env.settle("chain-leaf-b", false).await,
+        DelegateSettlement::Kept
+    );
+    assert!(env.row("chain-nexus").await.is_some());
+    assert_eq!(read(&leaf_b.join("b.txt")), "from b");
+
+    // The sibling's later successful settle completes the cascade: both
+    // leaves' work reaches the session and the nexus finally retires.
+    assert!(matches!(
+        env.settle("chain-leaf-b", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+    assert_eq!(read(&env.session_root.join("a.txt")), "from a");
+    assert_eq!(read(&env.session_root.join("b.txt")), "from b");
+    assert!(env.row("chain-nexus").await.is_none());
+}
+
+/// A conflicting resumed sibling retains its row, workspace, and the revived
+/// nexus — a failed cascade hop never deletes reachable work.
+#[tokio::test]
+async fn a_conflicting_resumed_sibling_keeps_the_revived_nexus() {
+    let env = env().await;
+    settled_chain(&env).await;
+    for delegation in ["chain-leaf-a", "chain-leaf-b"] {
+        create_delegate_worktree(
+            &env.state,
+            &env.git,
+            &env.session,
+            delegation,
+            Some("chain-nexus"),
+        )
+        .await
+        .unwrap();
+    }
+    let leaf_a = tool_root(
+        &env.state.lock().await.db,
+        &env.session,
+        Some("chain-leaf-a"),
+    )
+    .unwrap()
+    .unwrap();
+    let leaf_b = tool_root(
+        &env.state.lock().await.db,
+        &env.session,
+        Some("chain-leaf-b"),
+    )
+    .unwrap()
+    .unwrap();
+    fs::write(leaf_a.join("f.txt"), "A\ntwo\nthree\n").unwrap();
+    fs::write(leaf_b.join("f.txt"), "B\ntwo\nthree\n").unwrap();
+
+    assert!(matches!(
+        env.settle("chain-leaf-a", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+    assert!(matches!(
+        env.settle("chain-leaf-b", true).await,
+        DelegateSettlement::Conflict { .. }
+    ));
+    assert!(env.row("chain-leaf-b").await.is_some());
+    assert!(env.row("chain-nexus").await.is_some());
+    // The conflicted child's work stays reachable in its own workspace
+    // (with the usual conflict markers for resolution).
+    assert!(read(&leaf_b.join("f.txt")).contains("B"));
+}
+
+/// A leaf whose nexus settled successfully (merged into the session) can be
+/// resumed by the user on its own: the retired nexus is revived from the
+/// verified merge, the leaf merges into the revived nexus first, and only
+/// then does the nexus merge into the session. The user's uncommitted
+/// session files are left untouched by the revival.
+#[tokio::test]
+async fn a_completed_leaf_resumes_after_its_nexus_merged_up() {
+    let env = env().await;
+    let nexus = env.create("chain-nexus").await;
+    fs::write(nexus.join("nexus.txt"), "from nexus").unwrap();
+    create_delegate_worktree(
+        &env.state,
+        &env.git,
+        &env.session,
+        "chain-leaf",
+        Some("chain-nexus"),
+    )
+    .await
+    .unwrap();
+    let leaf = tool_root(&env.state.lock().await.db, &env.session, Some("chain-leaf"))
+        .unwrap()
+        .unwrap();
+    fs::write(leaf.join("leaf.txt"), "from leaf").unwrap();
+    assert!(matches!(
+        env.settle("chain-leaf", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+    assert!(matches!(
+        env.settle("chain-nexus", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+    assert!(env.row("chain-nexus").await.is_none());
+    assert_eq!(read(&env.session_root.join("leaf.txt")), "from leaf");
+
+    // The user's own uncommitted file in the session worktree.
+    fs::write(env.session_root.join("user-dirty.txt"), "mine").unwrap();
+
+    // Independent resume of the completed leaf.
+    create_delegate_worktree(
+        &env.state,
+        &env.git,
+        &env.session,
+        "chain-leaf",
+        Some("chain-nexus"),
+    )
+    .await
+    .unwrap();
+    let revived_leaf = tool_root(&env.state.lock().await.db, &env.session, Some("chain-leaf"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&revived_leaf.join("leaf.txt")), "from leaf");
+    assert_eq!(read(&revived_leaf.join("nexus.txt")), "from nexus");
+    // The revival left the session's dirty file uncommitted and untouched.
+    assert_eq!(read(&env.session_root.join("user-dirty.txt")), "mine");
+    assert!(git_cmd(&env.session_root, &["status", "--porcelain"]).contains("user-dirty.txt"));
+
+    fs::write(revived_leaf.join("leaf-again.txt"), "again").unwrap();
+    assert!(matches!(
+        env.settle("chain-leaf", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+    // The leaf's settle cascades: leaf into the revived nexus, then the
+    // nexus into the session — the revived nexus has no run of its own to
+    // settle it, and the runtime never names it again.
+    assert_eq!(read(&env.session_root.join("leaf-again.txt")), "again");
+    assert!(env.row("chain-nexus").await.is_none());
+    assert_eq!(
+        env.settle("chain-nexus", true).await,
+        DelegateSettlement::None
+    );
+}
+
+/// The same resume works when the nexus settled with no changes at all.
+#[tokio::test]
+async fn a_completed_leaf_resumes_after_its_nexus_settled_without_changes() {
+    let env = env().await;
+    env.create("chain-nexus").await;
+    create_delegate_worktree(
+        &env.state,
+        &env.git,
+        &env.session,
+        "chain-leaf",
+        Some("chain-nexus"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        env.settle("chain-leaf", true).await,
+        DelegateSettlement::NoChanges
+    );
+    assert_eq!(
+        env.settle("chain-nexus", true).await,
+        DelegateSettlement::NoChanges
+    );
+
+    create_delegate_worktree(
+        &env.state,
+        &env.git,
+        &env.session,
+        "chain-leaf",
+        Some("chain-nexus"),
+    )
+    .await
+    .unwrap();
+    let leaf = tool_root(&env.state.lock().await.db, &env.session, Some("chain-leaf"))
+        .unwrap()
+        .unwrap();
+    fs::write(leaf.join("leaf.txt"), "from leaf").unwrap();
+    assert!(matches!(
+        env.settle("chain-leaf", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+    // The cascade carried the leaf's work through the revived nexus into
+    // the session; no nexus settle remains for the runtime to perform.
+    assert_eq!(read(&env.session_root.join("leaf.txt")), "from leaf");
+    assert_eq!(
+        env.settle("chain-nexus", true).await,
+        DelegateSettlement::None
+    );
+}
+
+/// Nexus and leaf both settle successfully; both rows retire.
+async fn settled_chain(env: &Env) {
+    let nexus = env.create("chain-nexus").await;
+    fs::write(nexus.join("nexus.txt"), "from nexus").unwrap();
+    create_delegate_worktree(
+        &env.state,
+        &env.git,
+        &env.session,
+        "chain-leaf",
+        Some("chain-nexus"),
+    )
+    .await
+    .unwrap();
+    let leaf = tool_root(&env.state.lock().await.db, &env.session, Some("chain-leaf"))
+        .unwrap()
+        .unwrap();
+    fs::write(leaf.join("leaf.txt"), "from leaf").unwrap();
+    assert!(matches!(
+        env.settle("chain-leaf", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+    assert!(matches!(
+        env.settle("chain-nexus", true).await,
+        DelegateSettlement::Merged { .. }
+    ));
+}
+
+async fn resume_leaf(env: &Env) -> Result<WorktreeSummary, WorktreeError> {
+    create_delegate_worktree(
+        &env.state,
+        &env.git,
+        &env.session,
+        "chain-leaf",
+        Some("chain-nexus"),
+    )
+    .await
+}
+
+async fn lineage(env: &Env, delegation: &str) -> Option<registry::WorktreeLineage> {
+    registry::lineage_for(&env.state.lock().await.db, &env.session, delegation).unwrap()
+}
+
+async fn tamper_lineage(env: &Env, sql: &str) {
+    env.state
+        .lock()
+        .await
+        .db
+        .conn()
+        .execute(sql, rusqlite::params![env.session])
+        .unwrap();
+}
+
+/// Without lineage the retired parent is indistinguishable from an abnormal
+/// deletion: the resume fails closed and creates nothing.
+#[tokio::test]
+async fn a_leaf_resume_without_lineage_is_rejected_and_creates_nothing() {
+    let env = env().await;
+    settled_chain(&env).await;
+    assert!(lineage(&env, "chain-nexus").await.is_some());
+    tamper_lineage(
+        &env,
+        "DELETE FROM worktree_lineage WHERE session_id = ?1 AND delegation_id = 'chain-nexus'",
+    )
+    .await;
+    fs::write(env.session_root.join("user-dirty.txt"), "mine").unwrap();
+
+    let error = resume_leaf(&env).await.unwrap_err();
+    assert_eq!(error.code, "WORKTREE_NOT_ISOLATED");
+    assert!(env.row("chain-nexus").await.is_none());
+    assert!(env.row("chain-leaf").await.is_none());
+    assert_eq!(read(&env.session_root.join("user-dirty.txt")), "mine");
+}
+
+/// Corrupted lineage — bogus commit, foreign repository, or a target the
+/// owner branch no longer contains — is rejected at every step; restoring
+/// the verified values makes the same resume succeed again.
+#[tokio::test]
+async fn corrupted_lineage_is_rejected_until_restored() {
+    let env = env().await;
+    settled_chain(&env).await;
+    let original = lineage(&env, "chain-nexus").await.unwrap();
+
+    tamper_lineage(
+        &env,
+        "UPDATE worktree_lineage SET target_commit = '0000000000000000000000000000000000000000' \
+         WHERE session_id = ?1 AND delegation_id = 'chain-nexus'",
+    )
+    .await;
+    assert_eq!(
+        resume_leaf(&env).await.unwrap_err().code,
+        "WORKTREE_NOT_ISOLATED"
+    );
+
+    {
+        let st = env.state.lock().await;
+        st.db
+            .conn()
+            .execute(
+                "UPDATE worktree_lineage SET target_commit = ?2, common_dir = '/elsewhere/.git' \
+                 WHERE session_id = ?1 AND delegation_id = 'chain-nexus'",
+                rusqlite::params![env.session, original.target_commit],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        resume_leaf(&env).await.unwrap_err().code,
+        "WORKTREE_NOT_ISOLATED"
+    );
+
+    // A real commit the owner branch does not contain: ancestry must fail.
+    git_cmd(&env.project, &["checkout", "-q", "-b", "side-sha"]);
+    fs::write(env.project.join("side.txt"), "side").unwrap();
+    git_cmd(&env.project, &["add", "side.txt"]);
+    git_cmd(&env.project, &["commit", "-q", "-m", "side"]);
+    let side_sha = git_cmd(&env.project, &["rev-parse", "side-sha"]);
+    git_cmd(&env.project, &["checkout", "-q", "main"]);
+    {
+        let st = env.state.lock().await;
+        st.db
+            .conn()
+            .execute(
+                "UPDATE worktree_lineage SET target_commit = ?2, common_dir = ?3 \
+                 WHERE session_id = ?1 AND delegation_id = 'chain-nexus'",
+                rusqlite::params![env.session, side_sha.trim(), original.common_dir],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        resume_leaf(&env).await.unwrap_err().code,
+        "WORKTREE_NOT_ISOLATED"
+    );
+    assert!(env.row("chain-nexus").await.is_none());
+    assert!(env.row("chain-leaf").await.is_none());
+
+    {
+        let st = env.state.lock().await;
+        st.db
+            .conn()
+            .execute(
+                "UPDATE worktree_lineage SET target_commit = ?2, common_dir = ?3 \
+                 WHERE session_id = ?1 AND delegation_id = 'chain-nexus'",
+                rusqlite::params![env.session, original.target_commit, original.common_dir],
+            )
+            .unwrap();
+    }
+    resume_leaf(&env).await.unwrap();
+    assert!(env.row("chain-leaf").await.is_some());
+}
+
+/// Cancellation creates no successful lineage, whether the run kept changes
+/// or dropped clean: its leaf cannot resume through it afterwards.
+#[tokio::test]
+async fn cancelled_settles_create_no_lineage() {
+    let env = env().await;
+    let nexus = env.create("chain-nexus").await;
+    fs::write(nexus.join("nexus.txt"), "from nexus").unwrap();
+    assert_eq!(
+        env.settle("chain-nexus", false).await,
+        DelegateSettlement::Kept
+    );
+    assert!(lineage(&env, "chain-nexus").await.is_none());
+
+    fs::remove_file(nexus.join("nexus.txt")).unwrap();
+    assert_eq!(
+        env.settle("chain-nexus", false).await,
+        DelegateSettlement::NoChanges
+    );
+    assert!(lineage(&env, "chain-nexus").await.is_none());
+    assert_eq!(
+        resume_leaf(&env).await.unwrap_err().code,
+        "WORKTREE_NOT_ISOLATED"
+    );
+}
+
+/// Discarding a session's worktrees discards its lineage with them.
+#[tokio::test]
+async fn discarding_session_worktrees_removes_lineage() {
+    let env = env().await;
+    settled_chain(&env).await;
+    assert!(lineage(&env, "chain-nexus").await.is_some());
+    lifecycle::remove_session_worktrees(&env.state, &env.git, &env.session)
+        .await
+        .unwrap();
+    assert!(lineage(&env, "chain-nexus").await.is_none());
+    assert!(lineage(&env, "chain-leaf").await.is_none());
+    assert_eq!(
+        resume_leaf(&env).await.unwrap_err().code,
+        "WORKTREE_NOT_ISOLATED"
+    );
+}
+
+/// The nexus itself also resumes after settling, fresh from the session.
+#[tokio::test]
+async fn a_settled_nexus_resumes_fresh_from_the_session() {
+    let env = env().await;
+    settled_chain(&env).await;
+    let nexus = env.create("chain-nexus").await;
+    assert_eq!(read(&nexus.join("nexus.txt")), "from nexus");
+    assert_eq!(read(&nexus.join("leaf.txt")), "from leaf");
+    assert_eq!(
+        env.settle("chain-nexus", true).await,
+        DelegateSettlement::NoChanges
+    );
+}

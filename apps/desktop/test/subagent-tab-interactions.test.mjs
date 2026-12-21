@@ -116,36 +116,46 @@ function seed(store, { messages, running, sessions }) {
   });
 }
 
-/** The footer surface: direct input (mode steer/continue, or unavailable
- * fail-closed) above the compact model binding; `stop` expects the running
- * child's compact emergency stop at the binding's right end. */
+/** The footer surface: the shared composer (steer while running, continue
+ * while settled, fail-closed read-only for a remote session) above the
+ * read-only model binding; `stop` expects the running child's compact
+ * emergency stop in the shared primary-action slot. */
 function assertDirectFooter(html, { stop = false, mode = "steer" } = {}) {
   assert.match(html, /data-testid="subagent-panel-footer"/);
-  assert.match(html, /class="subagent-transcript-footer"/);
-  assert.match(html, /class="subagent-transcript-footer-binding"/);
+  assert.match(html, /class="subagent-transcript-composer"/);
   assert.match(html, /class="subagent-transcript-model-static"/);
   assert.match(html, /test-model/);
   assert.match(html, /Reasoning/i);
   assert.match(html, /high/);
+  // The editor is the shared contenteditable composer input, never a
+  // textarea.
+  assert.doesNotMatch(html, /<textarea\b/i);
+  assert.match(html, /class="composer-input"/);
   if (mode === "unavailable") {
-    assert.doesNotMatch(html, /<textarea\b/i);
-    assert.doesNotMatch(html, /subagent-transcript-direct-send/);
+    // Fail-closed: the editor is blocked with the reason as its
+    // placeholder, and neither primary action renders.
+    assert.match(html, /aria-placeholder="Subagent steering is unavailable for remote or native sessions\."/);
+    assert.match(html, /aria-readonly="true"/);
+    assert.doesNotMatch(html, /class="send-btn"/);
+    assert.doesNotMatch(html, /class="stop-btn"/);
+  } else if (mode === "steer") {
+    assert.match(html, /aria-placeholder="Message the running subagent…"/);
+    if (stop) {
+      // Running with an empty draft: the primary action is emergency stop.
+      assert.doesNotMatch(html, /class="send-btn"/);
+      assert.match(html, /class="stop-btn"/);
+      assert.match(html, /aria-label="Stop /);
+    } else {
+      assert.match(html, /class="send-btn"/);
+      assert.doesNotMatch(html, /stop-btn/);
+    }
   } else {
-    assert.match(html, /data-testid="subagent-direct-input"/);
-    assert.match(html, /<textarea\b[^>]*class="[^"]*subagent-transcript-direct-field/);
-    assert.match(html, /subagent-transcript-direct-send/);
-    assert.match(html, mode === "steer" ? /Steer this subagent/ : /Continue this subagent/);
-  }
-  // Text-only: no composer send button, image strip, or menu activation.
-  assert.doesNotMatch(html, /class="send-btn"/);
-  if (stop) {
-    assert.match(html, /class="stop-btn"/);
-    assert.match(html, /aria-label="Stop /);
-  } else {
+    assert.match(html, /aria-placeholder="Send a follow-up — continues this subagent…"/);
+    assert.match(html, /class="send-btn"/);
     assert.doesNotMatch(html, /stop-btn/);
   }
   assert.doesNotMatch(html, /SubagentStopButton/);
-  assert.doesNotMatch(html, /subagent-transcript-attachments$/m);
+  assert.doesNotMatch(html, /composer-attachment-strip/);
   assert.doesNotMatch(html, /aria-haspopup/);
   assert.doesNotMatch(html, /composer-model-thinking-chevron/);
 }

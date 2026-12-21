@@ -38,7 +38,7 @@ import { useAppStore } from "../../stores/app-store";
 import { useFollowScroll } from "../../hooks/use-follow-scroll";
 import { useTranscriptSearchFocus } from "../../hooks/use-transcript-search-focus";
 import { useSubagentHistory } from "../../hooks/use-subagent-history";
-import { IconArrowDown, IconBot } from "../icons";
+import { IconArrowDown, IconBot, IconImage } from "../icons";
 import { TooltipButton } from "../ui";
 import { DisclosureAnchorContext } from "../../lib/disclosure-anchor-context";
 import { TranscriptDisclosureProvider } from "../../features/chat/transcript/disclosure";
@@ -61,7 +61,22 @@ import {
   type SubagentTranscriptUnit,
 } from "../../lib/subagent-hydration";
 import { delegateModelId, delegateThinkingLevel } from "../../features/chat/transcript/model";
-import { SubagentDirectInput } from "./SubagentDirectInput";
+import { ComposerInput } from "../../features/chat/composer/ComposerInput";
+import { ComposerShell } from "../../features/chat/composer/ComposerShell";
+import { useComposerAutosize } from "../../features/chat/composer/hooks/useComposerAutosize";
+import { useSubagentComposerController } from "../../features/chat/composer/hooks/useSubagentComposerController";
+import { ComposerImageStrip } from "../../features/chat/composer/ComposerImageStrip";
+import {
+  ComposerSendButton,
+  composerPrimaryAction,
+} from "../../features/chat/composer/ComposerPrimaryAction";
+import { shouldShowSubagentContinue } from "../../lib/subagent-actions";
+import { subagentChainInstantiated } from "../../lib/subagent-chain";
+import {
+  executingAuthorityFromStatus,
+  resolveDelegationOutcome,
+} from "../../lib/subagent-execution-view";
+import { useChatSessionCapability } from "../../hooks/use-chat-session-capability";
 
 /**
  * The work-panel tab showing one delegation as a conversation (issue #917).
@@ -70,11 +85,13 @@ import { SubagentDirectInput } from "./SubagentDirectInput";
  * parent sent renders as a user row, and the rows the delegate produced under
  * that call render with the main transcript's own message-list language.
  *
- * The footer carries a text-only direct input beside the emergency stop:
- * while the chain runs, sending steers it; once settled, sending continues
- * it. The parent model still drives the child through `Task`/`TaskSteer`/
- * `Task(resume)`/`TaskStop`; the direct input is the user's own text to the
- * same chain-latest delegation, gated fail-closed to local sessions.
+ * The footer carries the shared composer editor: while the chain runs,
+ * sending steers it; once settled, sending continues it. Images staged in
+ * the panel ride the same prompt-attachment boundary as the main composer.
+ * Liveness, Send and Stop all read the one derived execution view (live
+ * `AgentStatus` authority over the persisted topology), so a leaf the
+ * runtime is executing reads running even while its parent is idle, and a
+ * stale persisted `running` marker never overrides a known-empty set.
  *
  * The tab is its whole chain, not one run of it: status and transcript resolve
  * the chain's newest run, so a continuation opened elsewhere (a new card,
@@ -121,6 +138,36 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   const isRunning = useAppStore(
     (state) => (activeSessionId ? state.runningSessions[activeSessionId] ?? false : false),
   );
+  const session = useAppStore((state) =>
+    state.sessions.find((item) => item.id === state.activeSessionId),
+  );
+  const source = session?.source;
+  const isRemote = source === "remote" || (activeSessionId?.startsWith("remote:") ?? false);
+  const isNative = source === "pi-native" || (activeSessionId?.startsWith("native-pi:") ?? false);
+  const readOnlySession = isRemote || isNative;
+  const canSteerParent = useChatSessionCapability("canSteer");
+  const canPromptParent = useChatSessionCapability("canPrompt");
+  const enterToSend = useAppStore((state) => state.settings?.enterToSend ?? true);
+  // The live execution authority for this session: the raw array identity
+  // is stable in the store, so the set is memoized from it. Present (even
+  // empty) is authoritative; absent is unknown.
+  const executingIds = useAppStore((state) =>
+    activeSessionId ? state.agentStatuses[activeSessionId]?.executingDelegationIds : undefined,
+  );
+  const executingAuthority = useMemo(
+    () =>
+      executingAuthorityFromStatus(
+        executingIds === undefined
+          ? undefined
+          : {
+              sessionId: activeSessionId ?? "",
+              isRunning: false,
+              pendingToolConfirmations: 0,
+              executingDelegationIds: executingIds,
+            },
+      ),
+    [executingIds],
+  );
 
   const toolItems = useMemo(
     () =>
@@ -143,7 +190,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     () => subagentChainLatestDelegationId(messages, delegationId),
     [messages, delegationId],
   );
-  const outcome = useMemo<SubagentOutcome>(() => {
+  const snapshotOutcome = useMemo<SubagentOutcome>(() => {
     const chain = messages.filter(
       (message) => message.role === "tool" && toolResultPayload(message) &&
         typeof toolResultPayload(message) === "object" &&
@@ -154,7 +201,21 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     const direct = statuses.get(activeDelegationId);
     return direct ?? "aborted";
   }, [messages, activeDelegationId, statuses]);
+  // The unified derived view: the live authority wins per delegation id.
+  // Ancestors are resolved by their own ids in the dock; this tab's header,
+  // editor, Send and Stop read the chain-latest delegation's resolution.
+  const outcome = resolveDelegationOutcome(
+    snapshotOutcome,
+    activeDelegationId,
+    executingAuthority,
+  );
   const running = outcome === "running";
+  const transcriptStatuses = useMemo(() => {
+    if (executingAuthority === undefined) return statuses;
+    const resolved = new Map(statuses);
+    resolved.set(activeDelegationId, outcome);
+    return resolved;
+  }, [statuses, activeDelegationId, outcome, executingAuthority]);
   // Minimal ancestry path (Main / … / this chain) from the Task records this
   // tab already carries: each payload's `parentDelegationId` names the
   // immediate spawner. Shown only when a parent link actually resolves —
@@ -206,14 +267,49 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
       thinkingLevel: result ? delegateThinkingLevel(result) : undefined,
     };
   }, [messages, activeDelegationId]);
+  const instantiated = useMemo(
+    () => subagentChainInstantiated(messages, activeDelegationId),
+    [messages, activeDelegationId],
+  );
+  const continuable = shouldShowSubagentContinue({
+    outcome,
+    hasInstance: instantiated,
+    canPromptParent,
+    readOnlySession,
+  });
+  // Submission workflow (draft, staged images, identity-guarded send)
+  // lives in the dedicated controller hook; the tab keeps rendering.
+  const {
+    text,
+    images,
+    imagePreview,
+    editDraft,
+    sending,
+    sendError,
+    attachmentsAllowed,
+    steerBlockedReason,
+    steerEnabled,
+    continueEnabled,
+    sendComposer,
+  } = useSubagentComposerController({
+    delegationId,
+    activeDelegationId,
+    activeSessionId,
+    running,
+    continuable,
+    readOnlySession,
+    canSteerParent,
+    canPromptParent,
+  });
+
   // Turns are built from the one child projection the tab draws: retained
   // page rows plus in-flight activity the page has not confirmed. A child in
   // either source brings its prompt, and no source can leave an orphan prompt.
   // The header's reconstructed statuses ride along, so a persisted `running`
   // row reclassified after a restart draws no prompt either.
   const transcriptResult = useMemo(
-    () => buildSubagentTranscript(history.transcriptMessages, activeDelegationId, { statuses }),
-    [history.transcriptMessages, activeDelegationId, statuses],
+    () => buildSubagentTranscript(history.transcriptMessages, activeDelegationId, { statuses: transcriptStatuses }),
+    [history.transcriptMessages, activeDelegationId, transcriptStatuses],
   );
   // The turns are the data; the flat unit list is what the pane mounts, so a
   // hydration batch is a row offset inside it rather than a second projection.
@@ -797,6 +893,38 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   const modelLabel = [delegateSettings.modelId, delegateSettings.thinkingLevel]
     .filter(Boolean)
     .join(" · ");
+  const readonlyReason = !running && !continuable
+    ? !instantiated
+      ? t("panel.subagentNoInstance")
+      : readOnlySession
+        ? t("chat.subagentSteerReadOnly")
+        : t("panel.subagentReadOnly")
+    : null;
+  const composerPlaceholder = running
+    ? (steerBlockedReason ?? t("chat.subagentSteerPlaceholder"))
+    : t("chat.subagentContinuePlaceholder");
+  const sendLabel = sending
+    ? running
+      ? t("chat.subagentSteerSending")
+      : t("chat.subagentContinueSending")
+    : running
+      ? t("chat.subagentSteerSend")
+      : t("chat.subagentContinueSend");
+  const hasContent = text.value.trim().length > 0 || images.references.length > 0;
+  const sendDisabled = running
+    ? !steerEnabled || !hasContent
+    : !continueEnabled || !hasContent;
+  const primaryAction = composerPrimaryAction(running, hasContent, !running || steerEnabled);
+  const readOnlyComposer = !running && !continuable;
+  const editorBlocked = readOnlyComposer ? true : running ? !steerEnabled : sending;
+  useComposerAutosize(text.ref, text.value, "subagent-panel");
+  const attachError = images.error
+    ? images.error.code === "not-an-image"
+      ? t("chat.subagentImagesOnly")
+      : images.error.code === "unavailable"
+        ? t("chat.subagentAttachUnavailable")
+        : (images.error.detail ?? null)
+    : null;
 
   return (
     <DisclosureAnchorContext.Provider value={disclosureAnchorNotifier}>
@@ -933,7 +1061,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
                       <SubagentTranscriptRows
                         units={[promptUnit]}
                         handoffOrdinals={handoffOrdinals}
-                        running={isRunning}
+                        running={running}
                         registerRow={registerRow}
                       />
                       <div
@@ -952,7 +1080,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
                   <SubagentTranscriptRows
                     units={visibleUnits}
                     handoffOrdinals={handoffOrdinals}
-                    running={isRunning}
+                    running={running}
                     registerRow={registerRow}
                   />
                   <div
@@ -1006,31 +1134,101 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
               <SubagentTranscriptRows
                 units={liveActivityUnits}
                 handoffOrdinals={handoffOrdinals}
-                running={isRunning}
+                running={running}
               />
             </div>
           </section>
         ) : null}
-        <footer className="subagent-transcript-footer" data-testid="subagent-panel-footer">
-          <SubagentDirectInput sessionId={activeSessionId ?? null} delegationId={activeDelegationId} running={running} />
-          <div className="subagent-transcript-footer-binding">
-            <span
-              className="subagent-transcript-model-static"
-              aria-label={`${t("chat.model")}: ${delegateSettings.modelId || "—"}. ${t("chat.reasoningLevel")}: ${delegateSettings.thinkingLevel || "—"}`}
-              title={modelLabel || undefined}
-            >
-              <span className="composer-model-thinking-icon" aria-hidden="true"><IconBot size={14} /></span>
-              <span className="composer-model-thinking-model">{delegateSettings.modelId || "—"}</span>
-              <span className="composer-model-thinking-dot" aria-hidden="true">·</span>
-              <span className="composer-model-thinking-level">{delegateSettings.thinkingLevel || "—"}</span>
-            </span>
-            {/* Emergency stop at the former composer stop slot: the
-                chain-latest running child only, compact and stop-only.
-                The button itself enforces the local/native/remote gates. */}
-            {running ? (
-              <SubagentStopButton delegationId={activeDelegationId} running compact />
-            ) : null}
-          </div>
+        <footer className="subagent-transcript-composer" data-testid="subagent-panel-footer">
+          <ComposerShell className="subagent-transcript-shell" gated={editorBlocked}>
+            <ComposerImageStrip
+              references={images.references}
+              sources={imagePreview.sources}
+              onOpen={(reference) => imagePreview.open(reference)}
+              onRemove={(id) => images.remove(id)}
+              onPreview={t("chat.imagePreview.title")}
+              onRemoveLabel={(name) => t("chat.removeFileReference", { name })}
+              failedLabel={t("chat.imagePreview.error")}
+            />
+            <ComposerInput
+              imagePreview={imagePreview}
+              inputRef={text.ref}
+              value={text.value}
+              placeholderText={
+                readOnlyComposer
+                  ? (readonlyReason ?? t("panel.subagentReadOnly"))
+                  : composerPlaceholder
+              }
+              placeholderKey={`subagent-${outcome}`}
+              inputBlocked={editorBlocked}
+              pasting={images.busy}
+              enterToSend={enterToSend}
+              runActive={running}
+              title={readOnlyComposer ? (readonlyReason ?? undefined) : undefined}
+              onPaste={(event) => {
+                const files = Array.from(event.clipboardData?.files ?? []);
+                if (!files.length) return;
+                event.preventDefault();
+                void images.paste(files);
+              }}
+              onSubmit={() => void sendComposer()}
+              onInsertNewline={() => text.insertNewline()}
+              onInput={editDraft}
+              onCompositionStart={() => undefined}
+              onCompositionEnd={() => text.syncFromEditor()}
+              onSettledInput={() => undefined}
+              onFocus={() => undefined}
+              onBlur={() => undefined}
+            />
+            {readOnlyComposer ? null : (
+              <div className="subagent-transcript-composer-controls composer-toolbar">
+                <div className="composer-left">
+                  <TooltipButton
+                    type="button"
+                    className="icon-btn icon-btn-square"
+                    tooltip={t("chat.addImages")}
+                    ariaLabel={t("chat.addImages")}
+                    disabled={images.busy || !attachmentsAllowed || readOnlySession}
+                    onClick={() => void images.pick()}
+                  >
+                    <IconImage size={15} aria-hidden="true" />
+                  </TooltipButton>
+                </div>
+                <div className="composer-right">
+                  <span
+                    className="subagent-transcript-model-static"
+                    aria-label={`${t("chat.model")}: ${delegateSettings.modelId || "—"}. ${t("chat.reasoningLevel")}: ${delegateSettings.thinkingLevel || "—"}`}
+                    title={modelLabel || undefined}
+                  >
+                    <span className="composer-model-thinking-icon" aria-hidden="true"><IconBot size={14} /></span>
+                    <span className="composer-model-thinking-model">{delegateSettings.modelId || "—"}</span>
+                    <span className="composer-model-thinking-dot" aria-hidden="true">·</span>
+                    <span className="composer-model-thinking-level">{delegateSettings.thinkingLevel || "—"}</span>
+                  </span>
+                  {primaryAction === "stop" ? (
+                    <SubagentStopButton delegationId={activeDelegationId} running compact />
+                  ) : (
+                    <ComposerSendButton
+                      tooltip={sendLabel}
+                      ariaLabel={sendLabel}
+                      disabled={sendDisabled}
+                      onClick={() => void sendComposer()}
+                    />
+                  )}
+                </div>
+              </div>
+            )}
+          </ComposerShell>
+          {attachError ? (
+            <div className="subagent-transcript-error" role="alert">
+              {attachError}
+            </div>
+          ) : null}
+          {readOnlyComposer || !sendError ? null : (
+            <div className="subagent-transcript-error" role="alert">
+              {sendError}
+            </div>
+          )}
         </footer>
       </div>
     </DisclosureAnchorContext.Provider>

@@ -2312,6 +2312,7 @@ sklm: {
     // tab whose Task chain is missing). A settled child is still resumed by the
     // parent model's `Task(resume)`; the tab only displays the chain's binding.
     subagentNoInstance: "Never started — nothing to continue.",
+    subagentReadOnly: "Subagents are driven by the main agent — input is unavailable.",
     subagentEmpty: "Subagent details are no longer available.",
     subagentHistoryEmpty: "This subagent has no messages yet.",
     subagentLiveActivity: "Live activity",

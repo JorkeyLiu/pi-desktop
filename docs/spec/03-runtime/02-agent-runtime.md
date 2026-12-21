@@ -1348,15 +1348,24 @@ core set rather than the on-demand catalog of §7.1:
   caller are scoped to its direct children; the root sees only its direct
   children. Stopping a parent cascades to its whole chain with no orphans,
   the whole-session concurrency cap (10) is shared across depths, a child
-  never exceeds its caller's permission authority, and settled nested reports
-  stay with their `nexus` owner. A nested leaf worktree merges into its
-  actual owning worktree before the owner merges upward. `ReadParentConversation`
-  for a nested delegate reads its direct parent's visible conversation.
+never exceeds its caller's permission authority, and settled nested reports
+  stay with their `nexus` owner. Explicit `TaskWait` and implicit
+  finalization (the delegating child ending its turn without waiting) both
+  deliver each child report into the owner model's next request exactly
+  once: an implicit return re-enters the owner with the settled reports for
+  synthesis instead of reporting its preliminary text upward. A nested leaf
+  worktree merges into its actual owning worktree before the owner merges
+  upward, with durable verified merge lineage behind the existing delegate
+  create/settle RPCs and no blind fallback to the session root.
+  `ReadParentConversation` for a nested delegate reads its direct parent's
+  visible conversation.
 - User-direct child input (ADR 0353) — superseding the no-user-direct rule in
   ADR 0337 for steer/continue only: `agentSteerSubagent` queues text into any
   still-running delegation at any chain depth, and `agentContinueSubagent`
   continues a settled chain through the same spawn/seed lifecycle as `Task`
-  (see `01-ipc-protocol.md` §Sessions). Both dedupe by caller `messageId`,
+  (see `01-ipc-protocol.md` §Sessions). Both carry text plus optional
+  `attachments?: AgentPromptAttachment[]` from the shared Composer and
+  dedupe by caller `messageId`,
   fail closed on stale session/turn, and never run a parallel live chain or
   awaken an ended parent. A user intervention is persisted on the target
   record and surfaced in the next owner-facing completion/wait/list metadata

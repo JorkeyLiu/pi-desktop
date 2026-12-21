@@ -10,23 +10,36 @@ import { register } from "node:module";
  * closed via `session.get`, and a locally persisted session forwards the
  * request (delegationId trimmed, expectedTurnId only when present) to the
  * matching sidecar method. The sidecar runtime owns liveness/idempotency;
- * main owns only these gates plus request shape validation.
+ * main owns only these gates plus request shape validation. Main also
+ * forwards the persisted session's CURRENT permission ceiling
+ * (`sessionPermissionScope`, `inherit` resolved against the global
+ * default, fail-closed `ask`) so an independent resume after the session
+ * was tightened observes the tightened ceiling, never a launch-time seed;
+ * the renderer never supplies that value.
+ *
+ * Continuation additionally resolves the FULL production launch config
+ * (`resolveAgentRuntimeLaunch` over the current Host session+settings)
+ * and forwards `sidecarParams` with the continue request, so the sidecar
+ * can lazily initialize a dormant runtime after a Host+sidecar restart.
+ * That path opens no root turn and issues no root prompt. Steer never
+ * resolves a launch: it only addresses a live runtime.
  */
 
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const { IPC } = await import("@pi-desktop/shared");
 const { registerAgentIpc } = await import("../electron/main/ipc/agent-ipc.ts");
 
-function harness({ sessions = new Map(), hostError = null } = {}) {
+function harness({ sessions = new Map(), hostError = null, globalPermissionMode } = {}) {
   const handlers = new Map();
   const hostCalls = [];
   const sidecarCalls = [];
+  const launchCalls = [];
   registerAgentIpc({
     registrar: { handle: (channel, handler) => handlers.set(channel, handler) },
     getHost: () => ({
       call: async (method, input) => {
         hostCalls.push({ method, input });
-        assert.equal(method, "session.get");
+        if (method === "settings.get") return { permissionMode: globalPermissionMode };
         if (hostError) throw hostError;
         return { session: sessions.get(input.id) ?? null };
       },
@@ -38,10 +51,23 @@ function harness({ sessions = new Map(), hostError = null } = {}) {
       },
     }),
     getAgentHostBridge: () => null,
+    resolveAgentRuntimeLaunch: async (sessionId, session, settings) => {
+      launchCalls.push({ sessionId, session, settings });
+      const concrete = (v) => (v === "ask" || v === "accept-edits" || v === "auto" ? v : undefined);
+      return {
+        sidecarParams: {
+          sessionId,
+          sessionPermissionScope: concrete(session?.permissionMode) ?? concrete(settings?.permissionMode) ?? "ask",
+          provider: { id: "fixture-provider", modelId: "fixture-model" },
+          thinkingLevel: "off",
+          commandShell: { id: "bash" },
+        },
+      };
+    },
   });
   const steer = (req) => handlers.get(IPC.invoke.agentSteerSubagent)(req);
   const cont = (req) => handlers.get(IPC.invoke.agentContinueSubagent)(req);
-  return { hostCalls, sidecarCalls, steer, cont };
+  return { hostCalls, sidecarCalls, launchCalls, steer, cont };
 }
 
 const localSession = { id: "s1", title: "fixture", messageCount: 0, messages: [] };
@@ -53,16 +79,23 @@ const baseReq = {
 };
 
 test("steer forwards a locally persisted session request to agent.steerSubagent", async () => {
-  const { hostCalls, sidecarCalls, steer } = harness({
+  const { hostCalls, sidecarCalls, launchCalls, steer } = harness({
     sessions: new Map([["s1", localSession]]),
   });
   const result = await steer({ ...baseReq, expectedTurnId: "t1" });
   assert.deepEqual(result, { accepted: true, delegationId: "d1" });
-  assert.deepEqual(hostCalls, [{ method: "session.get", input: { id: "s1" } }]);
+  assert.deepEqual(hostCalls, [
+    { method: "session.get", input: { id: "s1" } },
+    { method: "settings.get", input: undefined },
+  ]);
+  // Steer only ever addresses a live runtime: it must never resolve a
+  // launch (which is what would resurrect a dormant one).
+  assert.deepEqual(launchCalls, []);
   assert.deepEqual(sidecarCalls, [
     {
       method: "agent.steerSubagent",
       input: {
+        sessionPermissionScope: "ask",
         sessionId: "s1",
         delegationId: "d1",
         content: "Focus on the parser.",
@@ -73,14 +106,26 @@ test("steer forwards a locally persisted session request to agent.steerSubagent"
   ]);
 });
 
-test("continue forwards without expectedTurnId when absent", async () => {
-  const { sidecarCalls, cont } = harness({ sessions: new Map([["s1", localSession]]) });
+test("continue forwards the full launch params without expectedTurnId when absent", async () => {
+  const { hostCalls, sidecarCalls, launchCalls, cont } = harness({
+    sessions: new Map([["s1", localSession]]),
+  });
   await cont(baseReq);
+  // Dormant-runtime initialization uses the production launch seam over
+  // the CURRENT Host session+settings — no root turn, no root prompt.
+  assert.deepEqual(launchCalls, [
+    { sessionId: "s1", session: localSession, settings: { permissionMode: undefined } },
+  ]);
+  assert.deepEqual(hostCalls.map((c) => c.method), ["session.get", "settings.get"]);
   assert.deepEqual(sidecarCalls, [
     {
       method: "agent.continueSubagent",
       input: {
         sessionId: "s1",
+        sessionPermissionScope: "ask",
+        provider: { id: "fixture-provider", modelId: "fixture-model" },
+        thinkingLevel: "off",
+        commandShell: { id: "bash" },
         delegationId: "d1",
         content: "Focus on the parser.",
         messageId: "m1",
@@ -140,4 +185,45 @@ test("a host session.get failure propagates and never reaches the sidecar", asyn
   const { sidecarCalls, steer } = harness({ hostError: failure });
   await assert.rejects(steer(baseReq), failure);
   assert.deepEqual(sidecarCalls, []);
+});
+
+test("an explicit session permission mode is the forwarded ceiling even over an auto global", async () => {
+  const { hostCalls, sidecarCalls, cont } = harness({
+    sessions: new Map([["s1", { ...localSession, permissionMode: "accept-edits" }]]),
+    globalPermissionMode: "auto",
+  });
+  await cont(baseReq);
+  assert.equal(sidecarCalls[0].input.sessionPermissionScope, "accept-edits");
+  assert.deepEqual(hostCalls.map((c) => c.method), ["session.get", "settings.get"]);
+});
+
+test("inherit resolves against the global default; empty global fails closed to ask", async () => {
+  const inherited = harness({
+    sessions: new Map([["s1", { ...localSession, permissionMode: "inherit" }]]),
+    globalPermissionMode: "auto",
+  });
+  await inherited.cont(baseReq);
+  assert.equal(inherited.sidecarCalls[0].input.sessionPermissionScope, "auto");
+
+  const unset = harness({
+    sessions: new Map([["s1", { ...localSession, permissionMode: "inherit" }]]),
+  });
+  await unset.steer(baseReq);
+  assert.equal(unset.sidecarCalls[0].input.sessionPermissionScope, "ask");
+});
+
+test("tightening the persisted session between calls forwards the CURRENT ceiling on resume", async () => {
+  const session = { ...localSession, permissionMode: "auto" };
+  const { sidecarCalls, steer, cont } = harness({
+    sessions: new Map([["s1", session]]),
+    globalPermissionMode: "auto",
+  });
+  await steer(baseReq);
+  assert.equal(sidecarCalls[0].input.sessionPermissionScope, "auto");
+  // The user tightens the session while the child is settled; an
+  // independent resume must carry the tightened ceiling, not the seed the
+  // runtime launched with.
+  session.permissionMode = "ask";
+  await cont(baseReq);
+  assert.equal(sidecarCalls[1].input.sessionPermissionScope, "ask");
 });

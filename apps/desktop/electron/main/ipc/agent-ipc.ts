@@ -1,11 +1,12 @@
 import { expandMcpInvocation } from "../composer-mcp";
-import { DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isRpcTimeoutError, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
+import { DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, normalizeGlobalPermissionMode, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentPromptAttachment, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { expandSlashInvocation, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import {
   assembleTurnPrompt,
   durableUserMessageId,
   preparePromptAttachments,
+  prepareSubagentPromptAttachments,
   promptContentForModel,
   type PreparedPromptAttachment,
 } from "../prompt-attachments";
@@ -1016,14 +1017,37 @@ export function registerAgentIpc({
   // User-direct subagent input (ADR 0353): steer a running delegation or
   // continue a settled one, at any depth. Same local-session gate as the
   // per-child stop above; the sidecar runtime owns liveness/idempotency.
+  // The renderer stages images through the same pick/paste/import surface
+  // as the main composer; main re-resolves every path against the session
+  // roots before anything reaches the sidecar.
+  type SubagentInputRequest =
+    | AgentSteerSubagentRequest
+    | AgentContinueSubagentRequest;
+  const subagentAttachments = (req: SubagentInputRequest): AgentPromptAttachment[] =>
+    Array.isArray(req.attachments) ? req.attachments : [];
   const validateSubagentInputRequest = (
-    req: AgentSteerSubagentRequest | AgentContinueSubagentRequest,
+    req: SubagentInputRequest,
     label: string,
   ) => {
+    const attachments = Array.isArray(req?.attachments) ? req.attachments : undefined;
+    const attachmentsValid =
+      attachments === undefined ||
+      attachments.every(
+        (attachment) =>
+          attachment &&
+          typeof attachment.path === "string" &&
+          attachment.path.trim().length > 0 &&
+          attachment.path.length <= 4096 &&
+          typeof attachment.name === "string" &&
+          attachment.kind === "image",
+      );
     if (
       !req || typeof req.sessionId !== "string" || !req.sessionId.trim() ||
       typeof req.delegationId !== "string" || !req.delegationId.trim() || req.delegationId.length > 128 ||
-      typeof req.content !== "string" || !req.content.trim() || req.content.length > 100_000 ||
+      typeof req.content !== "string" || req.content.length > 100_000 ||
+      // An image-only input is valid; textless and imageless is not.
+      (!req.content.trim() && !(attachments?.length)) ||
+      !attachmentsValid ||
       typeof req.messageId !== "string" || !req.messageId.trim() || req.messageId.length > 128 ||
       (req.expectedTurnId !== undefined &&
         (typeof req.expectedTurnId !== "string" || req.expectedTurnId.length > 128))
@@ -1041,7 +1065,7 @@ export function registerAgentIpc({
   };
   const requireLocalPersistedSession = async (sessionId: string) => {
     if (!host) throw new Error("host unavailable");
-    const detail = await host.call<{ session?: { id: string } | null }>("session.get", {
+    const detail = await host.call<{ session?: { id: string; projectPath?: string; permissionMode?: unknown } | null }>("session.get", {
       id: sessionId,
     });
     if (!detail?.session) {
@@ -1049,29 +1073,90 @@ export function registerAgentIpc({
         errorCode: ErrorCodes.CAPABILITY_UNAVAILABLE,
       });
     }
+    return detail.session;
+  };
+  // The persisted session's permission ceiling, resolved exactly as launch
+  // resolution resolves it (`inherit` -> the global default, fail-closed
+  // `ask`). Sent with user-direct input so an independent resume after the
+  // session was tightened observes the CURRENT ceiling, never the seed the
+  // runtime launched with; the renderer never supplies this value.
+  const sessionPermissionScopeFor = async (session: { permissionMode?: unknown }) => {
+    if (isGlobalPermissionMode(session.permissionMode)) return session.permissionMode;
+    if (!host) throw new Error("host unavailable");
+    const settings = await host.call<{ permissionMode?: unknown }>("settings.get");
+    return normalizeGlobalPermissionMode(settings?.permissionMode);
+  };
+  // Resolve the child's images against the session roots on this host; the
+  // sidecar receives refs plus the dispatch-only image bytes, never a raw
+  // renderer path. A refusal here fails the send visibly instead of
+  // degrading the user's picture to a filename.
+  const prepareSubagentImages = async (
+    req: SubagentInputRequest,
+    projectPath: string | undefined,
+  ) => {
+    const prepared = await prepareSubagentPromptAttachments(
+      dataDir,
+      req.sessionId,
+      projectPath,
+      subagentAttachments(req),
+      req.content,
+    );
+    return prepared.length
+      ? {
+          attachments: prepared.map((attachment) => ({
+            path: attachment.message.ref,
+            name: attachment.message.name,
+            kind: "image" as const,
+            ...(attachment.message.mimeType ? { mimeType: attachment.message.mimeType } : {}),
+            ...(attachment.message.size !== undefined ? { size: attachment.message.size } : {}),
+            ...(attachment.message.inlinePath ? { inlinePath: attachment.message.inlinePath } : {}),
+          })),
+          images: prepared.map((attachment) => ({
+            data: attachment.data,
+            mimeType: attachment.message.mimeType,
+            name: attachment.message.name,
+          })),
+        }
+      : {};
   };
 
-  handle(IPC.invoke.agentSteerSubagent, async (req: AgentSteerSubagentRequest) => {
+  handle(IPC.invoke.agentSteerSubagent, async (req: SubagentInputRequest) => {
     validateSubagentInputRequest(req, "steer");
-    await requireLocalPersistedSession(req.sessionId);
+    const session = await requireLocalPersistedSession(req.sessionId);
     if (!sidecar) throw new Error("sidecar unavailable");
+    const images = await prepareSubagentImages(req, session.projectPath);
     return sidecar.call<AgentSteerSubagentResponse>("agent.steerSubagent", {
+      sessionPermissionScope: await sessionPermissionScopeFor(session),
       sessionId: req.sessionId,
       delegationId: req.delegationId.trim(),
       content: req.content,
+      ...images,
       messageId: req.messageId,
       ...(req.expectedTurnId ? { expectedTurnId: req.expectedTurnId } : {}),
     });
   });
 
-  handle(IPC.invoke.agentContinueSubagent, async (req: AgentContinueSubagentRequest) => {
+  handle(IPC.invoke.agentContinueSubagent, async (req: SubagentInputRequest) => {
     validateSubagentInputRequest(req, "continue");
-    await requireLocalPersistedSession(req.sessionId);
+    const session = await requireLocalPersistedSession(req.sessionId);
     if (!sidecar) throw new Error("sidecar unavailable");
+    if (!host) throw new Error("host unavailable");
+    const images = await prepareSubagentImages(req, session.projectPath);
+    // Approved continuation must work on a dormant session (after a
+    // Host+sidecar restart there is no runtime to address): resolve the
+    // full production launch config from the CURRENT persisted session
+    // and settings and hand it to the sidecar, which lazily initializes
+    // the runtime from it. This opens no root turn and issues no root
+    // prompt; the sidecar only builds the runtime the continuation
+    // addresses. Steer never does this — it only ever addresses a live
+    // runtime and must not resurrect one.
+    const settings = await host.call<any>("settings.get");
+    const launch = await resolveAgentRuntimeLaunch(req.sessionId, session, settings);
     return sidecar.call<AgentContinueSubagentResponse>("agent.continueSubagent", {
-      sessionId: req.sessionId,
+      ...launch.sidecarParams,
       delegationId: req.delegationId.trim(),
       content: req.content,
+      ...images,
       messageId: req.messageId,
       ...(req.expectedTurnId ? { expectedTurnId: req.expectedTurnId } : {}),
     });
