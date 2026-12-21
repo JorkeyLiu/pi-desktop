@@ -319,7 +319,7 @@ const multiVersionUser = { id: "u1", revisionCount: 3, activeRevision: 2 };
 
 test("the user trash opens the scoped menu and the current-version scope confirms before deleting", async (t) => {
   const calls = [];
-  const ui = mountDeleteMenu(t, { message: multiVersionUser }, { calls });
+  const ui = mountDeleteMenu(t, { message: multiVersionUser, hasAfter: true }, { calls });
 
   let tree = ui.render();
   const trigger = ui.triggerOf(tree);
@@ -376,12 +376,15 @@ test("the user trash opens the scoped menu and the current-version scope confirm
   assert.deepEqual(calls, [["u1", "revision", 2]], "the owning user id and active revision are passed");
 });
 
-test("without multiple versions there is no current-version item, and deleting the turn needs no confirmation", async (t) => {
+test("without multiple versions but with later messages there is no current-version item, and the turn scope confirms from the menu", async (t) => {
   const calls = [];
-  const ui = mountDeleteMenu(t, { message: { id: "u2", revisionCount: 1, activeRevision: 1 } }, { calls });
+  const ui = mountDeleteMenu(t, { message: { id: "u2", revisionCount: 1, activeRevision: 1 }, hasAfter: true }, { calls });
 
   let tree = ui.render();
-  ui.click(ui.triggerOf(tree));
+  const trigger = ui.triggerOf(tree);
+  assert.equal(trigger.props["aria-haspopup"], "menu", "two scopes keep the menu trigger semantics");
+  assert.equal(trigger.props["aria-expanded"], false);
+  ui.click(trigger);
   tree = ui.render();
   assert.deepEqual(
     ui.menuItemsOf(tree).map(textOf),
@@ -390,15 +393,59 @@ test("without multiple versions there is no current-version item, and deleting t
   );
 
   ui.click(ui.menuItemsOf(tree)[0]);
+  tree = ui.render();
+  const dialog = ui.dialogOf(tree);
+  assert.ok(dialog, "the turn scope asks for confirmation before deleting");
+  assert.match(textOf(dialog), /Delete this turn\\?/);
+  assert.match(textOf(dialog), /Later turns stay/);
+  assert.deepEqual(calls, [], "nothing is deleted before confirmation");
+  ui.click(ui.dialogButtonOf(tree, chat.confirmDelete));
+  await flush();
+  assert.deepEqual(calls, [["u2", "turn"]], "the menu passes the explicit turn scope (all versions, later turns kept)");
+});
+
+test("a single-version turn with nothing after it has one scope: the trash opens its confirmation directly, with no menu", async (t) => {
+  const calls = [];
+  const ui = mountDeleteMenu(t, { message: { id: "u2", revisionCount: 1, activeRevision: 1 } }, { calls });
+
+  let tree = ui.render();
+  const trigger = ui.triggerOf(tree);
+  assert.equal(trigger.props.ariaLabel, chat.deleteMessage);
+  assert.equal(trigger.props["aria-haspopup"], "dialog", "single-item mode is a plain button opening a dialog, not a menu trigger");
+  assert.equal(trigger.props["aria-expanded"], undefined, "no menu semantics in single-item mode");
+  assert.equal(trigger.props["aria-controls"], undefined);
+  assert.equal(ui.anchoredMenuOf(tree), undefined, "no anchored menu is rendered for one scope");
+  assert.equal(ui.menuItemsOf(tree).length, 0);
+  assert.equal(ui.dialogOf(tree), undefined);
+
+  ui.click(trigger);
+  tree = ui.render();
+  assert.equal(ui.anchoredMenuOf(tree), undefined, "clicking the trash still renders no menu");
+  assert.equal(ui.menuItemsOf(tree).length, 0);
+  const dialog = ui.dialogOf(tree);
+  assert.ok(dialog, "the single turn scope opens its confirmation directly");
+  assert.match(textOf(dialog), /Delete this turn\\?/);
+  assert.match(textOf(dialog), /every version of this turn will be deleted/);
+  assert.deepEqual(calls, [], "nothing is deleted before confirmation");
+
+  ui.click(ui.dialogButtonOf(tree, chat.cancelDelete));
+  tree = ui.render();
+  assert.equal(ui.dialogOf(tree), undefined, "cancel closes the confirmation");
+  assert.deepEqual(calls, [], "cancel deletes nothing");
+
+  ui.click(ui.triggerOf(tree));
+  tree = ui.render();
+  assert.ok(ui.dialogOf(tree), "the confirmation reopens on the confirmed attempt");
+  ui.click(ui.dialogButtonOf(tree, chat.confirmDelete));
   await flush();
   tree = ui.render();
-  assert.equal(ui.dialogOf(tree), undefined, "the turn scope deletes immediately");
-  assert.deepEqual(calls, [["u2", "turn"]], "the menu passes the explicit turn scope (all versions, later turns kept)");
+  assert.equal(ui.dialogOf(tree), undefined, "the confirmation closes after deleting");
+  assert.deepEqual(calls, [["u2", "turn"]], "the direct path passes the explicit turn scope, never the legacy omitted scope");
 });
 
 test("the after scope from the user menu confirms that the selected question and reply stay", async (t) => {
   const calls = [];
-  const ui = mountDeleteMenu(t, { message: { id: "u3" } }, { calls });
+  const ui = mountDeleteMenu(t, { message: { id: "u3" }, hasAfter: true }, { calls });
 
   let tree = ui.render();
   ui.click(ui.triggerOf(tree));
@@ -417,7 +464,7 @@ test("the after scope from the user menu confirms that the selected question and
 
 test("arrow keys move between items on the anchored surface, and its close prop dismisses without deleting", async (t) => {
   const calls = [];
-  const ui = mountDeleteMenu(t, { message: multiVersionUser }, { calls });
+  const ui = mountDeleteMenu(t, { message: multiVersionUser, hasAfter: true }, { calls });
 
   let tree = ui.render();
   ui.click(ui.triggerOf(tree));
@@ -704,7 +751,7 @@ const assistantMsg = (id) => ({
 
 test("the assistant toolbar delete-after action anchors to the immediately preceding top-level user", async (t) => {
   const ssr = await transcriptSsr(t);
-  const { TranscriptHistory, AssistantTurn, deleteAfterAnchorBefore } = await ssr.load(
+  const { TranscriptHistory, AssistantTurn, deleteAfterAnchorBefore, hasEntryAfter, entryHasAfter } = await ssr.load(
     "/src/features/chat/transcript/AssistantTurn.tsx",
   );
   const { buildTranscriptEntries } = await ssr.load("/src/lib/assistant-turns.ts");
@@ -797,6 +844,95 @@ test("the assistant toolbar delete-after action anchors to the immediately prece
     undefined,
     "a delegate steering row is not a top-level user",
   );
+
+  // "Anything after this turn" is read off the rendered entry sequence:
+  // The turn's own reply entry belongs to this turn, not to "after" it:
+  // only an entry beyond that reply counts, compaction dividers aside.
+  assert.equal(hasEntryAfter([userEntry, turn], 0), false, "the owning reply alone is not after this turn");
+  assert.equal(hasEntryAfter([userEntry, turn], 1), false, "nothing follows the last entry");
+  assert.equal(
+    hasEntryAfter([userEntry, turn, { kind: "message", message: userMsg("u2") }], 0),
+    true,
+    "a later user turn after the reply counts",
+  );
+  assert.equal(
+    hasEntryAfter([userEntry, { kind: "message", message: userMsg("u2") }], 0),
+    true,
+    "a later user entry with no reply between counts",
+  );
+  assert.equal(
+    hasEntryAfter([userEntry, { kind: "compaction", mark: {} }], 0),
+    false,
+    "a trailing compaction divider alone is not a later message",
+  );
+  // Same-turn continuations never count as a later turn, however many
+  // fragments follow (the host's turn boundary starts at the next
+  // independently deletable user row):
+  const compactionEntry = { kind: "compaction", mark: {} };
+  const systemEntry = { kind: "message", message: { id: "s1", role: "system", content: "note", status: "complete", createdAt: "2026-09-24T00:00:00.500Z" } };
+  const nestedEntry = { kind: "message", message: userMsg("n1", { parentToolCallId: "call-1" }) };
+  const nestedParentEntry = { kind: "message", message: userMsg("n2", { nestedParentToolCallId: "call-2" }) };
+  const steeringEntry = { kind: "message", message: userMsg("st1", { steering: true }) };
+  assert.equal(hasEntryAfter([userEntry, turn, compactionEntry, { ...turn, id: "a2" }], 0), false, "a second assistant-turn fragment after a divider is still this turn");
+  assert.equal(hasEntryAfter([userEntry, systemEntry, turn], 0), false, "a system row between prompt and reply does not open a later turn");
+  assert.equal(hasEntryAfter([userEntry, turn, systemEntry], 0), false, "a trailing system row alone is not a later turn");
+  assert.equal(hasEntryAfter([userEntry, turn, nestedEntry], 0), false, "a nested child user row is not an independent turn");
+  assert.equal(hasEntryAfter([userEntry, turn, nestedParentEntry], 0), false, "a nested-parent user row is not an independent turn");
+  // Steering rows carry no turn ownership in the entry data (by type they
+  // are input accepted into an existing turn), so they are not counted as
+  // opening a later turn — the predicate does not guess ownership.
+  assert.equal(hasEntryAfter([userEntry, turn, steeringEntry], 0), false, "a steering row does not prove a later independent turn");
+  assert.equal(
+    hasEntryAfter([userEntry, turn, compactionEntry, systemEntry, { kind: "message", message: userMsg("u3") }], 0),
+    true,
+    "the next independently deletable user row counts after any continuations",
+  );
+  // Windowed transcript: hasMoreAfter conservatively keeps the
+  // everything-after scope only for the last rendered deletable user row.
+  assert.equal(entryHasAfter([userEntry, turn], 0, true), true, "hasMoreAfter=true: the last rendered deletable row keeps its after scope");
+  assert.equal(entryHasAfter([userEntry, turn], 0, false), false, "hasMoreAfter=false: the last rendered deletable row keeps the local result");
+  assert.equal(entryHasAfter([userEntry, turn], 0), false, "hasMoreAfter omitted defaults to the local result");
+  assert.equal(entryHasAfter([userEntry, { kind: "message", message: userMsg("u2") }, turn], 0, true), true, "an earlier row with a visible later turn is unchanged by hasMoreAfter");
+  assert.equal(entryHasAfter([userEntry, { kind: "message", message: userMsg("u2") }, turn], 0, false), true, "…and stays true without hasMoreAfter");
+  // button (one scope: delete this turn), while an earlier turn of the
+  // same history, with a later turn after it, keeps menu semantics.
+  const twoTurns = renderHistory([userMsg("u1"), assistantMsg("a1"), userMsg("u2"), assistantMsg("a2")]);
+  const trashTriggers = twoTurns.html.match(/<button[^>]*aria-label="Delete message"[^>]*>/g) ?? [];
+  assert.equal(trashTriggers.length, 2, "both user rows carry a trash");
+  assert.match(trashTriggers[0], /aria-haspopup="menu"/, "an earlier turn still has a choice (this turn / everything after)");
+  assert.match(trashTriggers[0], /aria-expanded="false"/);
+  assert.match(trashTriggers[1], /aria-haspopup="dialog"/, "the last single-version turn goes straight to its confirmation");
+  assert.doesNotMatch(trashTriggers[1], /aria-expanded/, "no menu semantics when there is nothing to choose");
+  // The tail seam uses the same rule: a history whose last row is followed
+  // only by its own reply in the tail still has nothing after that turn,
+  // while a tail that opens the next turn restores the menu choice.
+  const seamHistory = buildTranscriptEntries([userMsg("u1")]).entries;
+  const seamReplyTail = buildTranscriptEntries([userMsg("u1"), assistantMsg("a1")]).entries.find(
+    (entry) => entry.kind === "assistant-turn",
+  );
+  const seamOwnReply = ssr.render(
+    React.createElement(TranscriptHistory, { entries: seamHistory, isRunning: false, tailEntry: seamReplyTail }),
+  );
+  const ownReplyTrigger = seamOwnReply.match(/<button[^>]*aria-label="Delete message"[^>]*>/)?.[0] ?? "";
+  assert.match(ownReplyTrigger, /aria-haspopup="dialog"/, "a tail holding only the turn's own reply still leaves one scope");
+  assert.doesNotMatch(ownReplyTrigger, /aria-expanded/, "no menu semantics across the seam when nothing follows");
+  const seamNextTurnTail = buildTranscriptEntries([userMsg("u2")]).entries[0];
+  const seamNextTurn = ssr.render(
+    React.createElement(TranscriptHistory, { entries: seamHistory, isRunning: false, tailEntry: seamNextTurnTail }),
+  );
+  const nextTurnTrigger = seamNextTurn.match(/<button[^>]*aria-label="Delete message"[^>]*>/)?.[0] ?? "";
+  assert.match(nextTurnTrigger, /aria-haspopup="menu"/, "a tail opening the next turn brings the choice back");
+  assert.match(nextTurnTrigger, /aria-expanded="false"/);
+  // Windowed seam: with more messages beyond the rendered window, the
+  // last rendered deletable row conservatively keeps menu semantics even
+  // though no later turn is visible locally; without the flag the same
+  // render stays single-scope.
+  const seamWindowed = ssr.render(
+    React.createElement(TranscriptHistory, { entries: seamHistory, isRunning: false, tailEntry: seamReplyTail, hasMoreAfter: true }),
+  );
+  const windowedTrigger = seamWindowed.match(/<button[^>]*aria-label="Delete message"[^>]*>/)?.[0] ?? "";
+  assert.match(windowedTrigger, /aria-haspopup="menu"/, "hasMoreAfter=true: an unloaded later turn may exist, so the choice stays");
+  assert.match(windowedTrigger, /aria-expanded="false"/);
 });
 
 test("every shipped locale carries the delete scope labels", () => {
@@ -806,6 +942,8 @@ test("every shipped locale carries the delete scope labels", () => {
     "deleteCurrentVersionConfirmTitle",
     "deleteCurrentVersionConfirmBody",
     "deleteThisTurn",
+    "deleteThisTurnConfirmTitle",
+    "deleteThisTurnConfirmBody",
     "deleteAfterThisTurn",
     "deleteAfterThisTurnConfirmTitle",
     "deleteAfterThisTurnConfirmBody",

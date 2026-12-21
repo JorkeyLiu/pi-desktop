@@ -256,7 +256,7 @@ function TranscriptBody({
             // view, which is exactly the jitter this avoids.
             <div className="transcript-hydration-spacer" aria-hidden />
           ) : null}
-          <TranscriptHistory entries={historyEntries} isRunning={isRunning} liveDelegations={liveDelegations} />
+          <TranscriptHistory entries={historyEntries} isRunning={isRunning} liveDelegations={liveDelegations} tailEntry={tailEntry ?? undefined} hasMoreAfter={hasMoreAfter} />
           {tailEntry ? (
             <TranscriptTail
               entry={tailEntry}
@@ -264,6 +264,7 @@ function TranscriptBody({
               isActive={transcriptRunning && tailEntry.kind === "assistant-turn"}
               runtimeActivity={specializedActivity}
               deleteAfterAnchor={deleteAfterAnchorBefore(historyEntries, historyEntries.length)}
+              hasMoreAfter={hasMoreAfter}
             />
           ) : null}
           <div
