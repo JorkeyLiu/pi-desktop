@@ -1734,6 +1734,19 @@ Project drag/drop follows these patterns:
   of a scroll; a keystroke inside a text field belongs to that field; and input a
   nested scroller consumes is not the outer scroller's gesture. Arrow keys still
   scroll and Space still activates a focused title.
+- A plain (unmodified) PageUp/PageDown pages the transcript from the pinned
+  bottom and back when the press belongs to the transcript pane: focus is on
+  the page itself (the shell body cannot scroll), or inside the transcript -
+  the scroller (which is focusable for this) or a control in it. Every other
+  surface keeps its keys: a blocking overlay, an inert or `aria-hidden`
+  subtree, a sibling scroller (sidebar, review), a modal or settings surface,
+  an editable field or select, and a menu/listbox context are all left
+  untouched. Page steps one viewport less an overlap line; the press is
+  consumed so the page behind the app shell never receives it, and the
+  resulting scroll event releases or resumes follow exactly like a wheel
+  gesture. A modified PageUp/PageDown is a chord, not a page - the
+  configurable shortcut layer owns those - and a press inside a nested
+  scroll owner the press can move stays with that owner.
 - A bounded block inside a tool card (the checklist list, a value list, a
   payload's field rows, a document body) scrolls itself while it has somewhere
   to go and hands the wheel to the transcript at its own edges and over its own

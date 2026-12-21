@@ -13442,7 +13442,14 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   three-row checklist, its progress line and the gap under it, a 25-row
   checklist in both directions with both edge hand-offs, the card's value list,
   payload fields and document body, and the ownership of a gesture the list
-  itself consumes. Renderer contracts are also covered by
+  itself consumes. Plain PageUp/PageDown paging from the pinned bottom -
+  with page focus, scroller focus, a sibling editor holding focus, a key
+  inside the chained checklist, modified presses, and the presses a sibling
+  scroller, a native select, a blocking overlay, an `aria-hidden` subtree,
+  and a menu inside the transcript must not claim - is covered by
+  `pnpm test:e2e:transcript-keyboard-paging`
+  (`scripts/e2e-transcript-keyboard-paging.mjs`), delivering keys as real
+  `keyDown`/`keyUp` input. Renderer contracts are also covered by
   `apps/desktop/test/tool-presentation.test.mjs` and
   `apps/desktop/test/todo-checklist-card.test.mjs`; `runtime-todos.test.ts`
   covers tool validation and the committed list surviving the runtime's result

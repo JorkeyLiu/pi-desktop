@@ -313,6 +313,21 @@ export const SCROLL_GESTURE_KEYS: ReadonlySet<string> = new Set([
   " ",
 ]);
 
+/**
+ * The page step a paging key asks this scroller for, in pixels.
+ *
+ * One page is the visible height less a line of overlap, so a key press
+ * keeps the last line in view as the reading anchor. Unknown keys ask for
+ * no step; the caller decides what an unmodified key means.
+ */
+export function scrollPageStepPx(key: string, clientHeight: number): number {
+  if (!Number.isFinite(clientHeight) || clientHeight <= 0) return 0;
+  const magnitude = Math.max(0, clientHeight - 40);
+  if (key === "PageUp") return magnitude === 0 ? 0 : -magnitude;
+  if (key === "PageDown") return magnitude;
+  return 0;
+}
+
 /** Marks a scroll container so input can be attributed to the nearest one. */
 export const SCROLL_OWNER_ATTRIBUTE = "data-scroll-owner";
 

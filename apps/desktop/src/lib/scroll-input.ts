@@ -25,7 +25,8 @@ const CONTROL_SELECTOR = [
   "[role='radio']",
 ].join(", ");
 
-const EDITABLE_SELECTOR = "input, textarea, [contenteditable='true']";
+const EDITABLE_SELECTOR =
+  "input, textarea, select, [contenteditable]:not([contenteditable='false'])";
 
 /**
  * Reads what one DOM input event means for `owner`, a marked scroll container

@@ -226,6 +226,10 @@ function TranscriptBody({
         data-scroll-owner="transcript"
         onContextMenu={onContextMenu}
         onScroll={handleScroll}
+        // Focusable so keyboard paging has a focusable scroll surface to
+        // land on, like the nested scrollers that already are (D302); the
+        // explicit paging keys are owned by `useTranscriptScroll`.
+        tabIndex={0}
         role="log"
         aria-live="polite"
       >

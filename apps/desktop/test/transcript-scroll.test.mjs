@@ -17,6 +17,7 @@ import {
   wheelDirectionFromDelta,
   isReaderForwardReach,
   repinsFollowAfterScroll,
+  scrollPageStepPx,
 } from "../src/lib/transcript-scroll.ts";
 
 function update(overrides = {}) {
@@ -572,4 +573,16 @@ test("a list that does not overflow never owns the gesture", () => {
 test("a gesture with no vertical direction keeps the geometry answer", () => {
   const atBottom = { ...halfway, scrollTop: 500 };
   assert.equal(chainedOwnerConsumesGesture(atBottom, 0), true);
+});
+
+test("a paging key steps by one viewport less the overlap line", () => {
+  assert.equal(scrollPageStepPx("PageUp", 686), -646);
+  assert.equal(scrollPageStepPx("PageDown", 686), 646);
+  assert.equal(scrollPageStepPx("PageUp", 30), 0, "a viewport thinner than the overlap cannot page");
+});
+
+test("non-paging keys and a box without layout ask for no step", () => {
+  assert.equal(scrollPageStepPx("ArrowDown", 686), 0);
+  assert.equal(scrollPageStepPx(" ", 686), 0);
+  assert.equal(scrollPageStepPx("PageDown", 0), 0);
 });

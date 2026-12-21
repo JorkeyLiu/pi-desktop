@@ -36,6 +36,7 @@ import {
   isTranscriptBottom,
   LATER_REVEAL_THRESHOLD_PX,
   reduceTranscriptScroll,
+  scrollPageStepPx,
   shouldContinueEarlierHistory,
   shouldOfferLatestNavigation,
   transcriptHasLayout,
@@ -51,6 +52,7 @@ import {
   type VisibleFragmentAnchor,
 } from "../../../../lib/transcript-prepend-anchor";
 import { readScrollInputContext } from "../../../../lib/scroll-input";
+import { isBlockingOverlayActive } from "../../../../lib/blocking-overlay";
 import { useDisclosureAnchor } from "../../../../hooks/use-disclosure-anchor";
 import type { TranscriptSearchTarget } from "../../../../lib/transcript-reading";
 import { useTranscriptSearchFocus } from "../../../../hooks/use-transcript-search-focus";
@@ -343,6 +345,76 @@ export function useTranscriptScroll({
     [cancelReadingPosition, continueEarlierHistory, releaseDisclosureAnchor],
   );
 
+  /*
+    Plain PageUp/PageDown page this scroller when the press belongs to the
+    transcript pane: focus is on the page itself (the shell body cannot
+    scroll - overflow hidden - so the key would otherwise go nowhere), or
+    inside this transcript's wrap. Every other surface keeps its keys: a
+    blocking overlay, an inert or aria-hidden subtree, a sibling scroller
+    (sidebar, review), a modal or settings surface, the composer editor,
+    and a menu/listbox context are all left untouched - a press from any
+    of them never reaches the write below. Within the gate the existing
+    ownership rules still apply: an editable field or select owns the key,
+    and a nested scroll owner keeps a gesture it can consume. A modified
+    press is a chord, not a page: the configurable shortcut layer owns
+    those. The press is prevented and the step is written synchronously
+    after the gesture is stamped, so the scroll event that follows releases
+    follow exactly like a wheel would - a pinned reader pages up first
+    try, and the same press that lands in the re-pin band below the bottom
+    re-pins. The listener is window-level because a page-root press never
+    reaches the wrap, and it is gated on this pane being visible so a
+    retained off-screen pane cannot claim a key meant for the pane on
+    screen.
+  */
+  const handlePagingKeydown = useCallback((event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (
+      event.key !== "PageUp" &&
+      event.key !== "PageDown"
+    ) {
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    if (isBlockingOverlayActive()) return;
+    if (!paneVisibleRef.current) return;
+    const target = event.target;
+    const wrap = wrapRef.current;
+    const atPageRoot =
+      target === document.body || target === document.documentElement;
+    const insideWrap =
+      wrap !== null && target instanceof Node && wrap.contains(target);
+    if (!atPageRoot && !insideWrap) return;
+    if (target instanceof Element) {
+      if (target.closest('[inert], [aria-hidden="true"]') !== null) return;
+      if (
+        target.closest(
+          '[role="menu"], [role="listbox"], [role="tree"], [role="grid"]',
+        ) !== null
+      ) {
+        return;
+      }
+    }
+    const el = scrollRef.current;
+    if (!el || !transcriptHasLayout(el)) return;
+    const input = readScrollInputContext(event, el, contentRef.current);
+    if (!isScrollGestureInput("keydown", input)) return;
+    const step = scrollPageStepPx(event.key, el.clientHeight);
+    if (step === 0) return;
+    event.preventDefault();
+    markScrollGesture(event);
+    const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    const scrollTarget = Math.min(
+      maxScrollTop,
+      Math.max(0, el.scrollTop + step),
+    );
+    // The write itself: the native scroll event it produces is what
+    // `handleScroll` turns into the follow release, comparing against the
+    // offset it last recorded - pre-recording the target here would hide
+    // the upward move from that comparison and keep follow pinned.
+    el.scrollTop = scrollTarget;
+    if (event.key === "PageUp") continueEarlierHistory(true);
+  }, [continueEarlierHistory, markScrollGesture]);
+
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
@@ -351,14 +423,16 @@ export function useTranscriptScroll({
     el.addEventListener("touchmove", markScrollGesture, { passive: true });
     el.addEventListener("pointerdown", markScrollGesture, { passive: true });
     el.addEventListener("keydown", markScrollGesture, { passive: true });
+    window.addEventListener("keydown", handlePagingKeydown);
     return () => {
       el.removeEventListener("wheel", markScrollGesture);
       el.removeEventListener("touchstart", markScrollGesture);
       el.removeEventListener("touchmove", markScrollGesture);
       el.removeEventListener("pointerdown", markScrollGesture);
       el.removeEventListener("keydown", markScrollGesture);
+      window.removeEventListener("keydown", handlePagingKeydown);
     };
-  }, [markScrollGesture]);
+  }, [handlePagingKeydown, markScrollGesture]);
 
   // Cold first visits still settle at the newest turn. A runtime bookmark wins
   // over initialization and progressive hydration when an evicted pane remounts.
