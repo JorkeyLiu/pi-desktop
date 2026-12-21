@@ -2270,8 +2270,8 @@ Single message render — either user (plaintext) or assistant (markdown streami
 - Hover actions: quiet icon-only action chips under the bubble — Copy on idle
   assistant turns; Fork and Regenerate on completed assistant turns; Edit and
   Delete on user turns. A streaming assistant turn omits its Copy action until
-  the response settles. Assistant rows expose no Edit and no single-row
-  Delete; their bottom toolbar instead carries Delete after this turn (below).
+  the response settles. Assistant rows expose no Edit and no Delete in
+  any form; deletion lives exclusively on the user turn's trash menu.
   The user-turn Delete chip never deletes immediately. Which scopes apply
   is host-authoritative: clicking the chip queries the host for that
   anchor's delete options (`session/deleteMessageOptions`), selected from
@@ -2316,10 +2316,10 @@ Single message render — either user (plaintext) or assistant (markdown streami
     the chip when it is the only applicable scope.
   - Delete after this turn — when the host reports rows after the anchor
     turn, asks for confirmation, then removes everything after this turn
-    via the `"after"` scope while keeping this turn itself. The same item
-    and confirmation sit on the assistant bottom toolbar, anchored on
-    that assistant turn; when the host reports no after scope the toolbar
-    trash opens nothing.
+    via the `"after"` scope while keeping this turn itself. This scope is
+    offered only from the user row's trash menu above; the assistant
+    bottom toolbar carries no delete entry (its Copy, Fork, and
+    Regenerate actions remain).
   A protected collaboration row in the selected range refuses the delete
   whole and leaves the transcript unchanged. Chips
   render the glyph

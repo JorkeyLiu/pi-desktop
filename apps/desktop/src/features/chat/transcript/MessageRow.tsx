@@ -101,25 +101,22 @@ export function isDeletableUserMessage(message: UiMessage): boolean {
 }
 
 /*
- * The delete affordance for one top-level user turn, shared by the user
- * row's trash and the assistant toolbar's trash. Scope availability is
- * host-authoritative: clicking the trash queries the host for this anchor's
- * scopes (the same anchor rule and turn boundary scoped deletion uses) and
- * only then acts — one scope opens that scope's confirmation directly, more
- * than one opens the anchored menu, and a failed query opens nothing. The
- * assistant variant offers only the everything-after scope, and only when
- * the host says one exists. The revision scope names the host-resolved
- * active revision; the renderer never derives it from the row.
+ * The delete affordance for one top-level user turn, on the user row's
+ * trash only — assistant turns carry no delete entry. Scope availability
+ * is host-authoritative: clicking the trash queries the host for this
+ * anchor's scopes (the same anchor rule and turn boundary scoped deletion
+ * uses) and only then acts — one scope opens that scope's confirmation
+ * directly, more than one opens the anchored menu, and a failed query
+ * opens nothing. The revision scope names the host-resolved active
+ * revision; the renderer never derives it from the row.
  */
 export function MessageDeleteMenu({
   message,
   disabled = false,
-  variant = "menu",
 }: {
   /** The owning top-level user message every scope acts on. */
   message: Pick<UiMessage, "id">;
   disabled?: boolean;
-  variant?: "menu" | "after";
 }) {
   const { t } = useTranslation();
   const deleteMessage = useAppStore((s) => s.deleteMessage);
@@ -134,10 +131,8 @@ export function MessageDeleteMenu({
   const menuId = `message-delete-menu-${rawId}`;
   const confirmTitleId = `message-delete-confirm-title-${rawId}`;
   const confirmBodyId = `message-delete-confirm-body-${rawId}`;
-  // The user row's trash names the scoped menu; the assistant toolbar's
-  // trash names the one action it performs.
-  const deleteLabel =
-    variant === "after" ? t("chat.deleteAfterThisTurn") : t("chat.deleteMessage");
+  // The user row's trash names the scoped menu.
+  const deleteLabel = t("chat.deleteMessage");
   // Host-returned scopes for the currently open menu, and the host-resolved
   // active revision a revision-scoped confirmation must name. Both are set
   // only by a fresh query on trigger click; rendering never queries.
@@ -222,7 +217,7 @@ export function MessageDeleteMenu({
 
   const onTriggerClick = () => {
     if (disabled || busyRef.current || queryingRef.current || confirmScope) return;
-    if (variant === "menu" && menuOpen) {
+    if (menuOpen) {
       setMenuOpen(false);
       return;
     }
@@ -238,10 +233,6 @@ export function MessageDeleteMenu({
         if (seq !== querySeqRef.current || controller.signal.aborted) return;
         if (!options) return;
         setHostActiveRevision(options.activeRevision);
-        if (variant === "after") {
-          if (options.scopes.includes("after")) setConfirmScope("after");
-          return;
-        }
         setItems(options.scopes);
         if (options.scopes.length === 1) {
           setConfirmScope(options.scopes[0]);
@@ -282,7 +273,7 @@ export function MessageDeleteMenu({
   return (
     <span className="message-delete-menu">
       <AnchoredMenu
-        open={variant === "menu" && menuOpen}
+        open={menuOpen}
         onClose={() => setMenuOpen(false)}
         className="message-delete-menu-anchor"
         menuClassName="context-menu message-delete-menu-popover"
@@ -303,9 +294,9 @@ export function MessageDeleteMenu({
             tooltip={deleteLabel}
             ariaLabel={deleteLabel}
             disabled={disabled || busy || querying}
-            aria-haspopup={variant === "after" ? "dialog" : "menu"}
-            aria-expanded={variant === "menu" ? menuOpen : undefined}
-            aria-controls={variant === "menu" && menuOpen ? menuId : undefined}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            aria-controls={menuOpen ? menuId : undefined}
             onClick={onTriggerClick}
           >
             <IconTrash size={13} />

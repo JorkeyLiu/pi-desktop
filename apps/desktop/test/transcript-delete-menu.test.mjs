@@ -1,5 +1,5 @@
 /**
- * Transcript delete scopes (user trash menu + assistant toolbar action).
+ * Transcript delete scopes (user trash menu only).
  *
  * Three layers, all against the production component source:
  *  1. Interaction: `MessageDeleteMenu` is driven through its real handlers
@@ -14,10 +14,11 @@
  *  2. Gates on the rendered user row: the trash renders only for an editable
  *     top-level user message, disabled while running, never for a protected
  *     session message.
- *  3. Rendered runtime (Vite SSR, real modules): the assistant toolbar gains
- *     the delete-after action only when the turn's owning visible top-level
- *     user row is mounted immediately before it — never for a partial window
- *     opening on the turn, a system fragment, or a protected row.
+ *  3. Rendered runtime (Vite SSR, real modules): a completed assistant turn
+ *     never carries a delete action — in history or as the tail, ordinary or
+ *     revision-bearing — while its Copy/Fork/Regenerate actions remain and
+ *     the owning user row keeps its trash (whose menu retains the
+ *     delete-after scope, proven in layer 1).
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -512,36 +513,29 @@ test("arrow keys move between items on the anchored surface, and its close prop 
   assert.deepEqual(calls, []);
 });
 
-test("the assistant variant confirms after only when the host offers it; absent after opens nothing", async (t) => {
-  const withCalls = [];
-  const withUi = mountDeleteMenu(t, { message: { id: "u9" }, variant: "after" }, {
-    calls: withCalls,
+test("MessageDeleteMenu is user-menu-only: it opens the scoped menu (including after), never an assistant-style direct after confirmation", async (t) => {
+  const calls = [];
+  // A stray `variant` prop must not resurrect the removed assistant
+  // variant: the only delete surface is the user row's scoped menu.
+  const ui = mountDeleteMenu(t, { message: { id: "u9" }, variant: "after" }, {
+    calls,
     deleteOptions: { ...hostOptions(["turn", "after"]), messageId: "u9" },
   });
-  let tree = withUi.render();
-  const trigger = withUi.triggerOf(tree);
-  assert.equal(trigger.props.ariaLabel, chat.deleteAfterThisTurn);
-  assert.equal(trigger.props["aria-haspopup"], "dialog");
-  withUi.click(trigger);
+  let tree = ui.render();
+  const trigger = ui.triggerOf(tree);
+  assert.equal(trigger.props.ariaLabel, chat.deleteMessage, "the trigger names the user delete menu, not the assistant delete-after action");
+  assert.equal(trigger.props["aria-haspopup"], "menu");
+  ui.click(trigger);
   await settle();
-  tree = withUi.render();
-  assert.equal(withUi.menuItemsOf(tree).length, 0, "no menu opens on the assistant variant");
-  assert.ok(withUi.dialogOf(tree), "the after confirmation opens directly");
-  withUi.click(withUi.dialogButtonOf(tree, chat.confirmDelete));
+  tree = ui.render();
+  assert.deepEqual(ui.menuItemsOf(tree).map(textOf), [chat.deleteThisTurn, chat.deleteAfterThisTurn], "the after scope is reached through the user menu");
+  assert.equal(ui.dialogOf(tree), undefined, "no direct assistant-style confirmation opens");
+  ui.click(ui.menuItemsOf(tree)[1]);
+  tree = ui.render();
+  assert.ok(ui.dialogOf(tree), "selecting after in the user menu asks for confirmation");
+  ui.click(ui.dialogButtonOf(tree, chat.confirmDelete));
   await settle();
-  assert.deepEqual(withCalls, [["u9", "after"]]);
-
-  const withoutCalls = [];
-  const withoutUi = mountDeleteMenu(t, { message: { id: "u9" }, variant: "after" }, {
-    calls: withoutCalls,
-    deleteOptions: { ...hostOptions(["turn"]), messageId: "u9" },
-  });
-  tree = withoutUi.render();
-  withoutUi.click(withoutUi.triggerOf(tree));
-  await settle();
-  tree = withoutUi.render();
-  assert.equal(withoutUi.dialogOf(tree), undefined, "absent after cannot open a bogus confirmation");
-  assert.deepEqual(withoutCalls, []);
+  assert.deepEqual(calls, [["u9", "after"]]);
 });
 
 test("a failed host query (older host) opens no menu and deletes nothing", async (t) => {
@@ -809,8 +803,10 @@ test("a protected session message never renders the trash, and a read-only sessi
 });
 
 /* ------------------------------------------------------------------ */
-/* 3. Rendered runtime: assistant anchor mapping through the real     */
-/*    projection and rows (Vite SSR).                                 */
+/* 3. Rendered runtime: assistant rows never carry a delete action    */
+/*    (ordinary/revision, history/tail) through the real projection   */
+/*    and rows (Vite SSR); Copy/Fork/Regenerate and the user trash    */
+/*    remain.                                                         */
 /* ------------------------------------------------------------------ */
 
 const workspacePackageSource = (entry) =>
@@ -889,9 +885,9 @@ const assistantMsg = (id) => ({
   createdAt: "2026-09-24T00:00:01.000Z",
 });
 
-test("the assistant toolbar delete-after action anchors to the immediately preceding top-level user", async (t) => {
+test("a completed assistant turn never carries a delete action (history or tail, ordinary or revision-bearing), while Copy/Fork/Regenerate and the user trash remain", async (t) => {
   const ssr = await transcriptSsr(t);
-  const { TranscriptHistory, AssistantTurn, deleteAfterAnchorBefore } = await ssr.load(
+  const { TranscriptHistory, TranscriptTail, AssistantTurn } = await ssr.load(
     "/src/features/chat/transcript/AssistantTurn.tsx",
   );
   const { buildTranscriptEntries } = await ssr.load("/src/lib/assistant-turns.ts");
@@ -900,33 +896,38 @@ test("the assistant toolbar delete-after action anchors to the immediately prece
     const { entries } = buildTranscriptEntries(messages);
     return { html: ssr.render(React.createElement(TranscriptHistory, { entries, isRunning: false })), entries };
   };
+  const assertNoAssistantDelete = (html, label) => {
+    assert.doesNotMatch(html, /Delete everything after this turn/, `${label}: no assistant delete-after action`);
+  };
+  const assertAssistantActionsRemain = (html, label) => {
+    assert.match(html, /aria-label="Copy"/, `${label}: Copy remains`);
+    assert.match(html, /aria-label="Branch from this reply"/, `${label}: Fork remains`);
+    assert.match(html, /aria-label="Regenerate"/, `${label}: Regenerate remains`);
+  };
 
+  // Ordinary completed history turn.
   const normal = renderHistory([userMsg("u1"), assistantMsg("a1")]);
-  assert.equal(
-    normal.html.match(/aria-label="Delete everything after this turn"/g)?.length,
-    1,
-    "the owning user's assistant turn carries the action once",
-  );
+  assertNoAssistantDelete(normal.html, "ordinary history");
+  assertAssistantActionsRemain(normal.html, "ordinary history");
   assert.match(normal.html, /aria-label="Delete message"/, "the user row keeps its own trash");
 
-  const partial = renderHistory([assistantMsg("a1")]);
-  assert.doesNotMatch(
-    partial.html,
-    /Delete everything after this turn/,
-    "a partial window opening on the turn has no visible owner to anchor to",
-  );
+  // Revision-bearing turn (multi-version owning user row).
+  const revision = renderHistory([
+    userMsg("u1", { revisionCount: 2, activeRevision: 2 }),
+    assistantMsg("a1"),
+  ]);
+  assertNoAssistantDelete(revision.html, "revision history");
+  assertAssistantActionsRemain(revision.html, "revision history");
+  assert.match(revision.html, /aria-label="Delete message"/, "the revision-bearing user row keeps its trash");
 
-  const afterSystem = renderHistory([
+  // Partial window, system-interposed, and protected-owner shapes: still no
+  // assistant delete (there is no assistant delete entry at all now).
+  assertNoAssistantDelete(renderHistory([assistantMsg("a1")]).html, "partial window");
+  assertNoAssistantDelete(renderHistory([
     userMsg("u1"),
     { id: "s1", role: "system", content: "A system note", status: "complete", createdAt: "2026-09-24T00:00:00.500Z" },
     assistantMsg("a1"),
-  ]);
-  assert.doesNotMatch(
-    afterSystem.html,
-    /Delete everything after this turn/,
-    "a system fragment between prompt and reply is never skipped to reach an earlier user",
-  );
-
+  ]).html, "system-interposed");
   const protectedUser = {
     ...userMsg("u1"),
     sessionMessage: {
@@ -937,61 +938,30 @@ test("the assistant toolbar delete-after action anchors to the immediately prece
       kind: "task",
     },
   };
-  const protectedTurn = renderHistory([protectedUser, assistantMsg("a1")]);
-  assert.doesNotMatch(
-    protectedTurn.html,
-    /Delete everything after this turn/,
-    "a protected collaboration row is not an anchor",
-  );
+  assertNoAssistantDelete(renderHistory([protectedUser, assistantMsg("a1")]).html, "protected owner");
 
-  // The direct component stays anchorless unless the transcript hands it one,
-  // which keeps a standalone reply bar free of a guessed delete action.
+  // The tail surface and the direct component: no delete either, and a
+  // stray legacy `deleteAfterAnchor` prop must not resurrect one.
   const { entries } = buildTranscriptEntries([userMsg("u1"), assistantMsg("a1")]);
   const turnEntry = entries.find((entry) => entry.kind === "assistant-turn");
-  assert.doesNotMatch(
-    ssr.render(React.createElement(AssistantTurn, { entry: turnEntry, isActive: false })),
-    /Delete everything after this turn/,
-  );
-  assert.match(
-    ssr.render(
-      React.createElement(AssistantTurn, {
-        entry: turnEntry,
-        isActive: false,
-        deleteAfterAnchor: userMsg("u1"),
-      }),
-    ),
-    /aria-label="Delete everything after this turn"/,
-  );
+  const tailHtml = ssr.render(React.createElement(TranscriptTail, {
+    entry: turnEntry, isRunning: false, isActive: false,
+  }));
+  assertNoAssistantDelete(tailHtml, "tail");
+  assert.doesNotMatch(tailHtml, /Delete message/, "tail: no trash on the assistant turn");
+  assertAssistantActionsRemain(tailHtml, "tail");
+  const directHtml = ssr.render(React.createElement(AssistantTurn, {
+    entry: turnEntry, isActive: false, deleteAfterAnchor: userMsg("u1"),
+  }));
+  assertNoAssistantDelete(directHtml, "direct AssistantTurn with stray legacy anchor prop");
+  assertAssistantActionsRemain(directHtml, "direct AssistantTurn");
+  assert.doesNotMatch(directHtml, /Delete message/, "direct: no trash on the assistant turn");
 
-  // The anchor rule itself: immediate ownership, compaction dividers aside.
-  const anchorOf = (list, index) => deleteAfterAnchorBefore(list, index)?.id;
-  const userEntry = { kind: "message", message: userMsg("u1") };
-  const turn = { kind: "assistant-turn", id: "a1", parts: [] };
-  assert.equal(anchorOf([userEntry, turn], 1), "u1");
-  assert.equal(anchorOf([turn], 0), undefined, "window-leading turn");
-  assert.equal(
-    anchorOf([userEntry, { kind: "compaction", mark: {} }, turn], 2),
-    "u1",
-    "a compaction divider does not break ownership",
-  );
-  assert.equal(
-    anchorOf([userEntry, turn, { kind: "compaction", mark: {} }, { ...turn, id: "a2" }], 3),
-    undefined,
-    "a later fragment after another turn is not re-anchored to the first prompt",
-  );
-  assert.equal(
-    anchorOf([{ kind: "message", message: userMsg("u1", { parentToolCallId: "call-1" }) }, turn], 1),
-    undefined,
-    "a delegate steering row is not a top-level user",
-  );
-
-  // Scope availability is no longer read off the rendered sequence at all:
-  // every rendered user trash starts as a menu trigger, and the host query
-  // on click decides between direct confirmation and the menu. A last
-  // single-version turn therefore renders the same trigger surface as an
-  // earlier turn; only the host answer (proven above and in host tests)
-  // distinguishes them.
+  // Scope availability is not read off the rendered sequence: every
+  // rendered user trash starts as a menu trigger, and the host query on
+  // click decides between direct confirmation and the menu.
   const twoTurns = renderHistory([userMsg("u1"), assistantMsg("a1"), userMsg("u2"), assistantMsg("a2")]);
+  assertNoAssistantDelete(twoTurns.html, "two completed turns");
   const trashTriggers = twoTurns.html.match(/<button[^>]*aria-label="Delete message"[^>]*>/g) ?? [];
   assert.equal(trashTriggers.length, 2, "both user rows carry a trash");
   for (const trigger of trashTriggers) {

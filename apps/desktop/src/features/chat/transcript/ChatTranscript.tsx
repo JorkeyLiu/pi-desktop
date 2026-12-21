@@ -13,11 +13,7 @@ import {
   RunActivityIndicator,
   WorkingIndicator,
 } from "./ActivityGroup";
-import {
-  TranscriptHistory,
-  TranscriptTail,
-  deleteAfterAnchorBefore,
-} from "./AssistantTurn";
+import { TranscriptHistory, TranscriptTail } from "./AssistantTurn";
 import { collectLiveDelegationEntries } from "../../../lib/live-delegation-entries";
 import { reuseReadonlyMap } from "../../../lib/assistant-turns";
 import { useTranscriptScroll } from "./hooks/useTranscriptScroll";
@@ -267,7 +263,6 @@ function TranscriptBody({
               isRunning={isRunning}
               isActive={transcriptRunning && tailEntry.kind === "assistant-turn"}
               runtimeActivity={specializedActivity}
-              deleteAfterAnchor={deleteAfterAnchorBefore(historyEntries, historyEntries.length)}
             />
           ) : null}
           <div

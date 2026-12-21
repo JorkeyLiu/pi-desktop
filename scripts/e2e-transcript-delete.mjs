@@ -69,9 +69,11 @@
 //      composer dock is accepted (window-viewport containment only).
 //   4. Menu geometry/lifecycle phase (session D, 40 long turns): the same
 //      menu is opened from the top, middle, and bottom of a long
-//      transcript, at a narrow viewport, from both the user-row trash
-//      (2 items single-version, 3 items multi-version) and the assistant
-//      bottom-toolbar trash (confirmation directly, no menu). Arrow/Home/
+//      transcript, at a narrow viewport, from the user-row trash
+//      (2 items single-version, 3 items multi-version). The assistant
+//      bottom toolbar is also probed: it must carry NO delete action at
+//      all (deletion lives exclusively on the user row's trash menu),
+//      while its Copy/Fork/Regenerate actions remain. Arrow/Home/
 //      End navigation and focus, Escape close with focus restore, outside
 //      press close, and scroll handling (the anchored surface follows its
 //      trigger or closes when it leaves the viewport) are driven with real
@@ -864,12 +866,12 @@ async function waitForMenuGeometry(driver, label, { expectedCount = null, expect
  * Menu geometry/lifecycle on the long synthetic session D: real-input
  * opening at top/middle/bottom scroll positions and a narrow viewport,
  * keyboard navigation and focus, Escape/outside-press close, scroll
- * handling, the two-entry-point rule (user trash menu vs assistant
- * bottom-toolbar confirmation), and the 2-item vs 3-item menu shapes.
+ * handling, the user-only delete entry point (the assistant bottom
+ * toolbar carries no delete action), and the 2-item vs 3-item menu shapes.
  * Screenshots land in the evidence dir named by the returned paths.
  */
 async function runMenuGeometryPhase(driver) {
-  const evidence = { openings: [], keyboard: {}, assistantEntry: {} };
+  const evidence = { openings: [], keyboard: {}, assistantAbsence: {} };
   // A long session opens on its latest window; rows above it mount only
   // through the real scroll-to-top path (grow the window, then fetch older
   // pages). Drive that path until the target row is in the DOM — the
@@ -1262,8 +1264,14 @@ async function runMenuGeometryPhase(driver) {
     await driver.setViewport(null, null);
   }
 
-  // --- Assistant bottom-toolbar entry: confirmation directly, no menu. ---
-  await scrollRowTo("del-d-a20", "geometry assistant entry");
+  // --- Assistant bottom toolbar: NO delete entry at all. ---
+  // Deletion lives exclusively on the eligible top-level user row's trash
+  // menu (whose delete-after item is driven by the real user-menu journeys
+  // above and in session C). The assistant footer must not offer a delete
+  // whose label is ambiguous about what it removes; this probe fails if
+  // any delete-labelled button exists in the assistant turn, while the
+  // Copy/Fork/Regenerate actions remain.
+  await scrollRowTo("del-d-a20", "geometry assistant absence");
   // The assistant toolbar is hover-revealed; move over the row first.
   const assistantRowCenter = await driver.evaluate(`(() => {
     const row = document.querySelector('[data-message-id="del-d-a20"]');
@@ -1273,33 +1281,23 @@ async function runMenuGeometryPhase(driver) {
   })()`);
   if (assistantRowCenter) await driver.moveMouse(assistantRowCenter.x, assistantRowCenter.y);
   await new Promise((resolve) => setTimeout(resolve, 350));
-  const assistantTarget = await driver.evaluate(`(() => {
+  const assistantProbe = await driver.evaluate(`(() => {
     const row = document.querySelector('[data-message-id="del-d-a20"]');
     // The bottom toolbar lives in the turn container, not inside the
     // message-id row element; scope to this turn only.
     const scope = row?.closest(".assistant-turn") ?? row;
     const labelOf = (b) => [b.getAttribute("aria-label"), b.title, b.textContent].filter(Boolean).join(" ").trim();
-    const buttons = Array.from(scope?.querySelectorAll("button") ?? []);
-    const match = buttons.find((b) => !b.disabled && /delete everything after/i.test(labelOf(b)));
-    if (!match) return { found: false, labels: buttons.map(labelOf).slice(0, 12) };
-    const r = match.getBoundingClientRect();
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
-    const hit = document.elementFromPoint(cx, cy);
-    if (!hit || !(hit === match || match.contains(hit))) return { found: false, label: labelOf(match), hit: hit ? (hit.getAttribute("aria-label") || hit.className || hit.tagName) : null, center: { x: cx, y: cy } };
-    return { found: true, label: labelOf(match), center: { x: cx, y: cy } };
+    const buttons = Array.from(scope?.querySelectorAll(".message-actions button") ?? []);
+    const labels = buttons.map(labelOf);
+    const deleteLabels = labels.filter((label) => /delete|删除/i.test(label));
+    return { labels, deleteLabels };
   })()`);
-  assert.equal(assistantTarget.found, true, `geometry: assistant bottom toolbar carries a hit-testable delete-after action (${JSON.stringify(assistantTarget)})`);
-  await driver.realClick(assistantTarget.center.x, assistantTarget.center.y);
-  const dialog = await waitForConfirmation(driver, 15_000);
-  assert.ok(dialog, "geometry: assistant trash opens the after confirmation directly");
-  assert.equal(await menuPresent(), false, "geometry: assistant trash must not open a menu");
-  evidence.assistantEntry = { button: assistantTarget.label, dialog: dialog.confirmLabel, noMenu: true };
-  evidence.assistantScreenshot = await saveScreenshot(driver, "geometry-assistant-confirm.png");
-  const cancelled = await clickConfirmation(driver, "cancel", "geometry assistant entry");
-  evidence.assistantEntry.cancelClicked = cancelled;
-  await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "geometry: assistant confirmation cancelled");
-  assert.equal(await rowRendered(driver, "del-d-u20"), true, "geometry: cancelling the assistant confirmation deletes nothing");
+  assert.deepEqual(assistantProbe.deleteLabels, [], `geometry: assistant bottom toolbar carries no delete action (${JSON.stringify(assistantProbe)})`);
+  assert.ok(assistantProbe.labels.some((label) => /copy/i.test(label)), `geometry: assistant Copy action remains (${JSON.stringify(assistantProbe.labels)})`);
+  assert.equal(await menuPresent(), false, "geometry: no delete menu is open from the assistant toolbar");
+  evidence.assistantAbsence = { deleteLabels: assistantProbe.deleteLabels, buttonLabels: assistantProbe.labels };
+  evidence.assistantScreenshot = await saveScreenshot(driver, "geometry-assistant-no-delete.png");
+  assert.equal(await rowRendered(driver, "del-d-u20"), true, "geometry: the owning user turn remains rendered (its trash menu is the delete entry)");
 
   return evidence;
 }

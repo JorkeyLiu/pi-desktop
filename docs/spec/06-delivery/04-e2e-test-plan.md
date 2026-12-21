@@ -7148,9 +7148,11 @@ window; opening a normal panel afterward must still work.
      of it from the UI and after reload, while the turns before and after
      it stay; a hidden child steering row inside the turn does not cut
      the selection short, so the assistant tail after it is gone too.
-     3) `"after"`: from the user trash menu and from the assistant bottom
-     toolbar, confirmation keeps the anchor turn whole and removes
-     everything after it, including a different-turn orphan tail that
+    3) `"after"`: from the user trash menu only, confirmation keeps the
+    anchor turn whole and removes everything after it, including a
+    different-turn orphan tail that physically follows the anchor turn.
+    The assistant bottom toolbar carries no delete entry in any form
+    (Copy/Fork/Regenerate only).
      physically follows the anchor turn. 4) Guard: for every scope, a
      protected collaboration `session_message` anywhere in the selected
      range (archived variant rows included) refuses the whole delete with
@@ -7187,7 +7189,8 @@ window; opening a normal panel afterward must still work.
     (`INVALID_PARAMS`-class) and a stale one (`CONFLICT`), both with no
     change; single-version turns not offering the revision item (implicit
     in the menu match, not asserted); the `"after"` entry point from the
-    assistant bottom toolbar; `PERMISSION_DENIED` for a protected
+    assistant bottom toolbar (historical: that entry was later removed
+    entirely; see the assistant-no-delete record below); `PERMISSION_DENIED` for a protected
     collaboration `session_message` anywhere in a scope's range; identical
     response shape across scopes; the corrected legacy omitted-scope
     boundary (hidden child and same-turn steering rows inside the turn); an
@@ -7254,7 +7257,9 @@ window; opening a normal panel afterward must still work.
   Coverage in this run: explicit `"turn"` (no confirmation), `"revision"`
   and `"after"` (confirmation cancel by real press keeps the transcript,
   reopening and confirming deletes), the assistant bottom-toolbar entry
-  (confirmation directly, no menu, cancel keeps the row), canonical
+  (confirmation directly, no menu, cancel keeps the row; historical —
+  that assistant entry was later removed and the current runner asserts
+  its absence instead), canonical
   transcript + relaunch survival for sessions A/B/C, the post-delete
   prompt's model context carrying none of the deleted markers, and a
   40-turn long session D (top/middle/bottom openings via the real
@@ -7280,7 +7285,8 @@ window; opening a normal panel afterward must still work.
 - **E2E suites / Result (geometry journey)**:
   `E2E-CHAT-delete-turn-rendered-user-path` PASS (exit 0) under
   `PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1`; all phases passed including
-  `menuGeometry` (6 measured openings, keyboard, assistant entry) and
+  `menuGeometry` (6 measured openings, keyboard, assistant entry —
+  historical; that entry was later removed), and
   `afterRelaunch`. Screenshots are retained in the session scratch
   evidence directory (`delete-menu-evidence-final/`: top, middle, bottom,
   multi-version, narrow, keyboard-reopen, assistant-confirm).
@@ -7381,7 +7387,9 @@ window; opening a normal panel afterward must still work.
   flipped-above) and `afterRelaunch`. Screenshots retained in the session
   scratch evidence directory (`delete-menu-direction-f1/`: top, middle,
   tail-below-side, bottom, multi-version, narrow-720, narrow-560,
-  flip-opened-below, short-flip, keyboard-reopen, assistant-confirm).
+  flip-opened-below, short-flip, keyboard-reopen, assistant-confirm;
+  historical: the assistant-confirm evidence predates removal of the
+  assistant delete entry — see the assistant-no-delete record below).
 - **Environment (direction correction)**: node v24.12.0, darwin-arm64,
   host binary referenced from the source checkout's release build of the
   same base (`sha256`
@@ -7530,7 +7538,10 @@ window; opening a normal panel afterward must still work.
   (`sessions.rs:2587` unnecessary unwrap, untouched code); full
   `scripts/e2e-transcript-delete.mjs` exit 0 PASS (sessions A/B/C/E/F,
   real-pointer menu geometry incl. the 3-item multi-version shape, both
-  entry points, canonical read-back, relaunch persistence). Environment:
+  entry points (historical: at that time the user-menu entry plus the
+  assistant-toolbar entry; the assistant entry was later removed — see
+  the assistant-no-delete record below), canonical read-back, relaunch
+  persistence). Environment:
   isolated worktree of this branch over the base above, synthetic profiles
   and loopback model fixture only, Electron binary referenced from the
   host checkout, host binary built from the worktree source into the
@@ -7549,6 +7560,48 @@ window; opening a normal panel afterward must still work.
   `scripts/e2e-transcript-delete.mjs` reran exit 0 PASS on that final
   executable source (renderer `index.html` `sha256` above; host
   unchanged).
+- **Assistant-no-delete correction — PASS (current direction)**: the
+  delete-after entry that briefly sat on the assistant bottom toolbar
+  was removed entirely; deletion is offered only from the eligible
+  top-level user row's trash menu (revision/turn/after scopes and the
+  host-authoritative backend unchanged). The geometry runner now
+  proves absence on the assistant row instead of exercising an entry:
+  hovering a completed assistant turn collects its footer buttons —
+  `deleteLabels: []`, `buttonLabels: ["Copy", "Branch from this reply",
+  "Regenerate"]` — with no menu opened, while the real user-menu
+  "after" journey (anchor turn kept whole, suffix removed, canonical
+  read-back and relaunch) stays intact. `pnpm test:e2e:transcript`
+  likewise expects only Copy/Fork/Regenerate on settled assistant
+  turns. Tested source: dirty main checkout on `jorkey/integration`,
+  head `3a7364481742f33dd05fc3f659b481b7eb8830e2`, base
+  `e98d83a05f7ed048a1d54611e169dca450b59579` (`origin/main`, per the
+  runner), 12 worktree status entries at run time, worktree diff
+  `sha256`
+  `48fb1c418817f9f92b0ca484ba73e3da9de64c6c632b42ed4bdeee7cb1078197`
+  (this documentation record and one test-section comment were written
+  after the run; no executable source changed afterward). E2E suites:
+  `pnpm test:e2e:transcript` PASS (exit 0; settled-turn probes assert
+  Copy/Fork/Regenerate with no assistant delete, detailed and compact,
+  complete/aborted/error) and
+  `PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1 node scripts/e2e-transcript-delete.mjs`
+  exit 0 PASS (sessions A/B/C/D/E/F, revision phase
+  `deleted-current-version-2/2`, menu geometry incl. assistant
+  absence, single-scope direct confirm, relaunch persistence).
+  Environment: node v24.12.0, darwin-arm64, host debug binary `sha256`
+  `1809d0113f976cd38907c1c73c711750549953971361322790080d18f874e8cb`,
+  renderer `index.html` `sha256`
+  `623e43dc958e5e7669d938491bb4155f0882222b7220055cd4f7ef4d80a1a578`,
+  Electron from the existing checkout `node_modules` (no install),
+  isolated temporary data/profile/project trees, loopback fixture
+  only, no `verify:ui:*`, no real sessions/providers. Screenshots and
+  runner evidence are retained in the session scratch directory
+  (`delete-e2e-evidence/`, incl. `geometry-assistant-no-delete.png`).
+  Companion checks: `pnpm build:js`, desktop `typecheck`, and
+  `pnpm lint` PASS; `transcript-delete-menu` 19/19 (the new
+  no-assistant-delete assertions failed on the pre-fix baseline first:
+  assistant-variant trigger label and an assistant delete-after button
+  in rendered history), core delete suites 59/59 PASS,
+  `transcript-summary` 11/11 PASS.
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and

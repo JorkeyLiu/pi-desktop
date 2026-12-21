@@ -94,9 +94,13 @@ row, leaving the rest of the turn behind as an orphan tail.
   same-turn steering user rows for both omitted-scope and scoped deletes;
   a non-user target still deletes only itself.
 - New UI actions (delete current version only on multi-version turns,
-  delete this turn, delete after this turn from both the user trash menu
-  and the assistant bottom toolbar) map one-to-one onto scopes instead
-  of growing a second desktop IPC channel.
+  delete this turn, delete after this turn — all from the user trash
+  menu) map one-to-one onto scopes instead of growing a second desktop
+  IPC channel. (Current direction: an assistant-toolbar delete-after
+  entry was briefly shipped alongside the user menu and later removed —
+  its label was ambiguous about whether it deleted the assistant reply
+  or only later messages. The scopes and host methods are unchanged;
+  deletion is offered only from the eligible top-level user row.)
 - `deletedIds` in the unchanged response stays authoritative: a caller
   reconciles its window from what was actually dropped.
 - The scoped journeys and the two-method routing are specified in

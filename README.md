@@ -386,7 +386,7 @@ You can:
 
 ## See what the agent is doing
 
-Prune a conversation without losing its shape: from a user turn's trash menu you can delete only the current version of a regenerated answer, delete the whole turn in every version, or delete everything after that turn — and the assistant toolbar offers the same delete-after-this-turn action. Later independent turns stay put when you delete a single turn.
+Prune a conversation without losing its shape: from a user turn's trash menu you can delete only the current version of a regenerated answer, delete the whole turn in every version, or delete everything after that turn. Assistant turns offer no delete action; deletion lives only on the user turn's trash menu. Later independent turns stay put when you delete a single turn.
 
 <table>
 <tr>

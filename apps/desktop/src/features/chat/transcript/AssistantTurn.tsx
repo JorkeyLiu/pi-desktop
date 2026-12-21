@@ -8,7 +8,6 @@ import { useTranslation } from "react-i18next";
 import type {
   AgentActivity,
   ContextCompactionMark,
-  UiMessage,
 } from "@pi-desktop/shared";
 import { formatCompactTokenCount } from "@pi-desktop/shared";
 import {
@@ -42,7 +41,7 @@ import {
 } from "./shared";
 import { activityItemsEqual } from "./ActivityGroup";
 import { GeneratedImages } from "./GeneratedImages";
-import { MessageDeleteMenu, MessageRow } from "./MessageRow";
+import { MessageRow } from "./MessageRow";
 import { useTranscriptMenu } from "./TranscriptMenu";
 import { ContextRebuildRow, isContextRebuildMark } from "./ContextRebuildRow";
 import {
@@ -62,20 +61,13 @@ type AssistantTurnProps = {
   delegationsLive?: boolean;
   runtimeActivity?: AgentActivity;
   isRunning?: boolean;
-  /**
-   * The visible top-level user message this turn answers, when one is
-   * mounted immediately before it. It anchors the toolbar's
-   * delete-everything-after action; absent when the turn opens the window
-   * or follows anything else, so no action ever guesses an anchor.
-   */
-  deleteAfterAnchor?: UiMessage;
 };
 
 function assistantTurnPropsEqual(
   previous: AssistantTurnProps,
   next: AssistantTurnProps,
 ) {
-  if (previous.isActive !== next.isActive || previous.delegationsLive !== next.delegationsLive || previous.runtimeActivity !== next.runtimeActivity || previous.isRunning !== next.isRunning || previous.deleteAfterAnchor !== next.deleteAfterAnchor) return false;
+  if (previous.isActive !== next.isActive || previous.delegationsLive !== next.delegationsLive || previous.runtimeActivity !== next.runtimeActivity || previous.isRunning !== next.isRunning) return false;
   if (previous.entry === next.entry) return true;
   if (
     previous.entry.id !== next.entry.id ||
@@ -144,54 +136,18 @@ export function transcriptEntryEqual(
   return false;
 }
 
-/**
- * The visible top-level user message the entry at `beforeIndex` answers, for
- * anchoring that turn's delete-everything-after action. The anchor must be
- * the entry mounted immediately before it (compaction dividers aside): a
- * turn that opens the loaded window has no visible owner, a turn following
- * a system fragment or another turn is not anchored to an earlier prompt,
- * and a child, nested-parent, steering, or protected collaboration user
- * row never counts — the same independent-top-level definition the host
- * enforces for a scoped-delete anchor. Anything short of that direct
- * ownership returns `undefined` rather than guessing.
- */
-export function deleteAfterAnchorBefore(
-  entries: readonly TranscriptEntry[],
-  beforeIndex: number,
-): UiMessage | undefined {
-  for (let index = beforeIndex - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (entry.kind === "compaction") continue;
-    if (entry.kind !== "message") return undefined;
-    const { message } = entry;
-    if (
-      message.role !== "user" ||
-      message.parentToolCallId ||
-      message.nestedParentToolCallId ||
-      message.steering === true ||
-      message.sessionMessage
-    ) {
-      return undefined;
-    }
-    return message;
-  }
-  return undefined;
-}
-
 export function TranscriptEntryView({
   entry,
   isRunning,
   isActive,
   delegationsLive,
   runtimeActivity,
-  deleteAfterAnchor,
 }: {
   entry: TranscriptEntry;
   isRunning: boolean;
   isActive: boolean;
   delegationsLive?: boolean;
   runtimeActivity?: AgentActivity;
-  deleteAfterAnchor?: UiMessage;
 }) {
   if (entry.kind === "assistant-turn") {
     return (
@@ -201,7 +157,6 @@ export function TranscriptEntryView({
         delegationsLive={delegationsLive}
         runtimeActivity={runtimeActivity}
         isRunning={isRunning}
-        deleteAfterAnchor={deleteAfterAnchor}
       />
     );
   }
@@ -258,18 +213,13 @@ export const TranscriptHistory = memo(function TranscriptHistory({
 }: TranscriptHistoryProps) {
   return (
     <>
-      {entries.map((entry, index) => (
+      {entries.map((entry) => (
         <TranscriptEntryView
           key={transcriptEntryKey(entry)}
           entry={entry}
           isRunning={isRunning}
           isActive={false}
           delegationsLive={entry.kind === "assistant-turn" && liveDelegations?.has(entry.id)}
-          deleteAfterAnchor={
-            entry.kind === "assistant-turn"
-              ? deleteAfterAnchorBefore(entries, index)
-              : undefined
-          }
         />
       ))}
     </>
@@ -296,13 +246,11 @@ export const TranscriptTail = memo(function TranscriptTail({
   isRunning,
   isActive,
   runtimeActivity,
-  deleteAfterAnchor,
 }: {
   entry: TranscriptEntry;
   isRunning: boolean;
   isActive: boolean;
   runtimeActivity?: AgentActivity;
-  deleteAfterAnchor?: UiMessage;
 }) {
   return (
     <TranscriptEntryView
@@ -310,14 +258,12 @@ export const TranscriptTail = memo(function TranscriptTail({
       isRunning={isRunning}
       isActive={isActive}
       runtimeActivity={runtimeActivity}
-      deleteAfterAnchor={deleteAfterAnchor}
     />
   );
 }, (previous, next) =>
   previous.isRunning === next.isRunning &&
   previous.isActive === next.isActive &&
   previous.runtimeActivity === next.runtimeActivity &&
-  previous.deleteAfterAnchor === next.deleteAfterAnchor &&
   transcriptEntryEqual(previous.entry, next.entry)
 );
 
@@ -327,7 +273,6 @@ export const AssistantTurn = memo(function AssistantTurn({
   delegationsLive,
   runtimeActivity,
   isRunning,
-  deleteAfterAnchor,
 }: AssistantTurnProps) {
   const { t } = useTranslation();
   const openSelectedTextMenu = useTranscriptMenu();
@@ -452,13 +397,6 @@ export const AssistantTurn = memo(function AssistantTurn({
             >
               <IconReview size={13} />
             </TooltipButton> : null}
-            {canEditMessages && deleteAfterAnchor ? (
-              <MessageDeleteMenu
-                message={deleteAfterAnchor}
-                variant="after"
-                disabled={isRunning}
-              />
-            ) : null}
             <ActionSlotSide slot="assistantAction" side="right" message={slotReply} />
           </div>
         ) : null}
