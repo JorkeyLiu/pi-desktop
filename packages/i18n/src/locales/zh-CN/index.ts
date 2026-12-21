@@ -461,6 +461,7 @@ export const zhCN = {
     retryingEdit: "重试中…",
     deleteMessage: "删除消息",
     deleteCurrentVersion: "仅删除当前版本",
+    deleteMessageOptionsUnavailable: "无法加载这条消息的删除选项，未删除任何内容。",
     deleteCurrentVersionConfirmTitle: "删除此版本？",
     deleteCurrentVersionConfirmBody: "仅删除此消息的当前版本及其后的对话，其他版本仍可使用，并切换到相邻版本。此操作无法撤销。",
     deleteThisTurn: "删除本轮对话",

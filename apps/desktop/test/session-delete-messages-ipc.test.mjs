@@ -95,6 +95,7 @@ function harness(hostCall, fence = { remaining: 0, paused: false, failed: 0 }) {
     logs,
     sidecarCalls,
     handle: handlers.get(IPC.invoke.sessionDeleteMessages),
+    optionsHandle: handlers.get(IPC.invoke.sessionDeleteMessageOptions),
   };
 }
 
@@ -307,4 +308,82 @@ test("a host without the scoped method rejects the call without dropping the out
     "host:session.deleteMessagesScoped",
   ]);
   assert.equal(h.sidecarCalls.length, 0);
+});
+
+const optionsResult = {
+  ok: true,
+  sessionId: "session-1",
+  messageId: "u2",
+  scopes: ["turn"],
+  revisionCount: 1,
+  activeRevision: 1,
+};
+
+test("the delete-options channel fences, forwards exactly the two ids, and returns the host answer without dropping or disposing", async () => {
+  const calls = [];
+  const h = harness(async (method, input) => {
+    calls.push({ method, input });
+    return { ...optionsResult };
+  });
+  assert.ok(IPC_WHITELIST.has(IPC.invoke.sessionDeleteMessageOptions));
+  const result = await h.optionsHandle({ sessionId: "session-1", messageId: "u2" });
+  assert.deepEqual(result, optionsResult);
+  assert.deepEqual(calls, [
+    { method: "session.deleteMessageOptions", input: { sessionId: "session-1", messageId: "u2" } },
+  ]);
+  assert.deepEqual(h.events, ["fence:session-1", "host:session.deleteMessageOptions"], "read-only: no drop, no dispose");
+  assert.equal(h.sidecarCalls.length, 0);
+});
+
+test("delete-option payloads with scope fields or bad ids are rejected before fence or host", async () => {
+  for (const input of [
+    { sessionId: "session-1", messageId: "u2", scope: "turn" },
+    { sessionId: "session-1", messageId: "u2", expectedRevision: 1 },
+    { sessionId: "session-1", messageId: "u2", extra: true },
+    { sessionId: "", messageId: "u2" },
+    { sessionId: "session-1", messageId: " " },
+    { sessionId: 42, messageId: "u2" },
+    null,
+  ]) {
+    const h = harness(async () => assert.fail("an invalid options payload must not reach the host"));
+    await assert.rejects(
+      () => h.optionsHandle(input),
+      (error) => error.errorCode === ErrorCodes.INVALID_ARGUMENT,
+    );
+    assert.deepEqual(h.events, [], `no fence or host call for ${JSON.stringify(input)}`);
+  }
+});
+
+test("an older host without deleteMessageOptions rejects observably, with no fallback call", async () => {
+  const methods = [];
+  const h = harness(async (method) => {
+    methods.push(method);
+    throw Object.assign(new Error(`method not found: ${method}`), { errorCode: "METHOD_NOT_FOUND" });
+  });
+  await assert.rejects(() => h.optionsHandle({ sessionId: "session-1", messageId: "u2" }), { message: /method not found/ });
+  assert.deepEqual(methods, ["session.deleteMessageOptions"], "exactly one host call, never a guessed legacy substitute");
+  assert.deepEqual(h.events, ["fence:session-1", "host:session.deleteMessageOptions"]);
+});
+
+test("a native session is rejected from the options channel before fence or host", async () => {
+  const h = harness(async () => assert.fail("native options must not reach the host"));
+  await assert.rejects(
+    () => h.optionsHandle({ sessionId: "native-pi:fixture", messageId: "u1" }),
+    (error) => error.errorCode === ErrorCodes.INVALID_ARGUMENT,
+  );
+  assert.deepEqual(h.events, []);
+});
+
+test("a remote session cannot invoke the local delete-options channel", () => {
+  const safety = load("../src/lib/remote-ipc-safety.ts", {
+    "@pi-desktop/shared": shared,
+    i18next: { default: { t: (key) => key } },
+  });
+  assert.throws(
+    () => safety.guardRemoteInvocation(IPC.invoke.sessionDeleteMessageOptions, {
+      sessionId: "remote:host:session",
+      messageId: "u1",
+    }),
+    (error) => error.code === "CAPABILITY_UNAVAILABLE",
+  );
 });

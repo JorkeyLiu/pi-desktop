@@ -30,8 +30,10 @@
 //      when more than one scope applies. With exactly one applicable scope
 //      (a single-version last turn: only "Delete this turn" remains) the
 //      trash renders NO menu at all and the click goes straight to that
-//      scope's confirmation (proven by session E below, plus the aria
-//      surface: aria-haspopup="dialog", no expanded/controls). Every scope
+//      scope's confirmation (proven by session E below). Scope availability
+//      is host-authoritative: the trash queries the host on click, so the
+//      pre-click trigger always carries menu semantics and only the host
+//      answer decides menu-vs-direct-confirmation. Every scope
 //      is confirmation-guarded in every path — the panel drives the
 //      rendered items/dialog, not a bare chip click:
 //        - "Delete this turn" (whole turn, confirmation-guarded since the
@@ -89,8 +91,8 @@
 //   6. Single-scope shortcut (session E) and its boundary (session F): the
 //      single-version LAST turn of session E has exactly one applicable
 //      scope, so a real click on its trash renders no menu
-//      (`.message-delete-menu-popover` absent, trigger aria-haspopup=
-//      "dialog" with no expanded/controls) and opens the turn confirmation
+//      (`.message-delete-menu-popover` absent once the host answers) and
+//      opens the turn confirmation
 //      directly — cancel preserves the row, confirm deletes the turn as
 //      explicit scope "turn" (rendered and canonical absence asserted).
 //      Session F's multi-version last turn still has two scopes, so its
@@ -208,6 +210,8 @@ const M = {
   singleTargetAssistant: "SINGLE-TARGET-ASSISTANT: its reply.",
   mvKeepUser: "MVKEEP-USER: turn before the multi-version last turn.",
   mvKeepAssistant: "MVKEEP-ASSISTANT: its reply.",
+  mvFirstUser: "MV-FIRST-USER: archived first version of the last turn.",
+  mvFirstAssistant: "MV-FIRST-ASSISTANT: archived first reply.",
   mvTargetUser: "MV-TARGET-USER: last turn carrying two versions.",
   mvTargetAssistant: "MV-TARGET-ASSISTANT: its reply.",
 };
@@ -269,8 +273,8 @@ const sessionCRows = [
 ];
 
 // Session D: 40 long turns for the menu geometry/lifecycle phase. Turn 10
-// carries a two-version stamp (menu shape only; no revision family is built
-// and nothing is deleted from this session).
+// carries a two-version stamp; its real revision family is built in
+// `seedSessionDFamily` before launch (nothing is deleted from this session).
 const LONG_TEXT = " Long-form filler sentence to make this turn tall enough to scroll. ".repeat(6);
 const sessionDRows = Array.from({ length: 40 }, (_, index) => {
   const n = String(index + 1).padStart(2, "0");
@@ -298,10 +302,11 @@ const sessionERows = [
 const DELETED_E_IDS = ["del-e-u2", "del-e-a2"];
 const DELETED_E_MARKERS = [M.singleTargetUser, M.singleTargetAssistant];
 
-// Session F: a multi-version LAST turn (two-version stamp, nothing after
-// it). Two scopes still apply (current version / whole turn), so the trash
-// must still open the 2-item menu — the single-scope shortcut applies only
-// when exactly one scope remains.
+// Session F: a multi-version LAST turn (two-version stamp backed by a real
+// family from `seedSessionFFamily`, nothing after it). Two scopes still
+// apply (current version / whole turn), so the trash must still open the
+// 2-item menu — the single-scope shortcut applies only when exactly one
+// scope remains.
 const sessionFRows = [
   row("del-f-u1", "user", M.mvKeepUser, { createdAt: new Date(1_760_000_001_000).toISOString() }),
   row("del-f-a1", "assistant", M.mvKeepAssistant, { createdAt: new Date(1_760_000_002_000).toISOString() }),
@@ -592,10 +597,11 @@ async function clickRenderedDelete(driver, messageId, label, { skipScroll = fals
 }
 
 /**
- * ARIA surface of one row's delete trigger: single-scope rows must read as
- * a plain button opening a dialog (aria-haspopup="dialog", no expanded /
- * controls); menu rows keep the menu semantics. Reads the rendered DOM so
- * the distinction is proven, not assumed from the click outcome.
+ * ARIA surface of one row's delete trigger before any click. Availability
+ * is decided by the host query on click, so every user-row trigger reads
+ * as a (closed) menu trigger; the single-vs-menu distinction is proven by
+ * the click outcome below (direct confirmation vs measured menu), not by
+ * a renderer guess baked into the trigger.
  */
 async function readTriggerAria(driver, messageId) {
   return driver.evaluate(`(() => {
@@ -633,9 +639,8 @@ async function performSingleScopeDelete(driver, messageId, { label }) {
   const aria = await readTriggerAria(driver, messageId);
   evidence.triggerAria = aria;
   assert.equal(aria.found, true, `${label}: delete trigger rendered on ${messageId}`);
-  assert.equal(aria.haspopup, "dialog", `${label}: single-scope trigger must advertise a dialog, not a menu (${JSON.stringify(aria)})`);
-  assert.equal(aria.expanded, null, `${label}: single-scope trigger must not carry aria-expanded (${JSON.stringify(aria)})`);
-  assert.equal(aria.controls, null, `${label}: single-scope trigger must not carry aria-controls (${JSON.stringify(aria)})`);
+  assert.equal(aria.haspopup, "menu", `${label}: pre-query trigger carries menu semantics until the host answers (${JSON.stringify(aria)})`);
+  assert.equal(aria.expanded, "false", `${label}: pre-query trigger starts collapsed (${JSON.stringify(aria)})`);
 
   evidence.deleteButton = (await clickRenderedDelete(driver, messageId, label)).label;
   // Give a wrongly-rendered menu every chance to appear, then rule it out:
@@ -1118,9 +1123,8 @@ async function runMenuGeometryPhase(driver) {
   const lastAria = await readTriggerAria(driver, "del-d-u40");
   evidence.lastTurnSingleScope = { triggerAria: lastAria };
   assert.equal(lastAria.found, true, "geometry last-turn: delete trigger rendered on turn 40");
-  assert.equal(lastAria.haspopup, "dialog", `geometry last-turn: single-scope trigger advertises a dialog, not a menu (${JSON.stringify(lastAria)})`);
-  assert.equal(lastAria.expanded, null, `geometry last-turn: no aria-expanded on a single-scope trigger (${JSON.stringify(lastAria)})`);
-  assert.equal(lastAria.controls, null, `geometry last-turn: no aria-controls on a single-scope trigger (${JSON.stringify(lastAria)})`);
+  assert.equal(lastAria.haspopup, "menu", `geometry last-turn: pre-query trigger carries menu semantics until the host answers (${JSON.stringify(lastAria)})`);
+  assert.equal(lastAria.expanded, "false", `geometry last-turn: pre-query trigger starts collapsed (${JSON.stringify(lastAria)})`);
   await clickRenderedDelete(driver, "del-d-u40", "geometry last-turn single-scope");
   await new Promise((resolve) => setTimeout(resolve, 600));
   await assertNoMenuRendered(driver, "geometry last-turn");
@@ -1337,55 +1341,100 @@ async function hostCall(tree, method, params) {
 }
 
 /**
- * Build session B's two-version family through the host RPC the edit flow
+ * Build a two-version revision family through the host RPC the edit flow
  * itself uses: version 1 archived (not active), then version 2 saved with
  * makeActive so the presented transcript is the version-2 branch at
- * revision 2 of 2. Returns canonical evidence; never throws for a seeding
- * mismatch — the caller records `revisionSeed` and skips the phase unless
- * revision was required.
+ * revision 2 of 2. The delete-scope query reads the canonical
+ * `message_revisions` family, so a pager stamp alone never makes the
+ * revision scope available \u2014 the fixture must build the real family
+ * exactly like session B.
  */
-async function seedRevisionFamily(tree, sessionId) {
-  const rootV1 = row("del-b-u2", "user", M.revFirstUser, {
-    createdAt: new Date(1_760_000_003_000).toISOString(),
-    revisionRootId: "del-b-u2",
-  });
-  const answerV1 = row("del-b-a2v1", "assistant", M.revFirstAssistant, {
-    createdAt: new Date(1_760_000_004_000).toISOString(),
-  });
-  const rootV2 = row("del-b-u2", "user", M.revTargetUser, {
-    createdAt: new Date(1_760_000_003_000).toISOString(),
-    revisionRootId: "del-b-u2",
-  });
-  const answerV2 = row("del-b-a2v2", "assistant", M.revTargetAssistant, {
-    createdAt: new Date(1_760_000_004_000).toISOString(),
-  });
-  // Version 1 archived (inactive), version 2 active: the store shape the
-  // host revision tests build for a 2/2 family.
+async function seedTwoVersionFamily(tree, sessionId, { rootId, v1, v2, activeUserText, suffixIds = [] }) {
   const first = await hostCall(tree, "session.saveRevision", {
     sessionId,
-    rootUserId: "del-b-u2",
-    messages: [rootV1, answerV1],
+    rootUserId: rootId,
+    messages: v1,
     makeActive: false,
   });
   const second = await hostCall(tree, "session.saveRevision", {
     sessionId,
-    rootUserId: "del-b-u2",
-    messages: [rootV2, answerV2],
+    rootUserId: rootId,
+    messages: v2,
     makeActive: true,
   });
   const canonical = await canonicalTranscript(tree, sessionId);
-  const root = canonical.messages.find((message) => message.id === "del-b-u2");
+  const root = canonical.messages.find((message) => message.id === rootId);
   const evidence = {
     first,
     second,
     revisionCount: root?.revisionCount ?? null,
     activeRevision: root?.activeRevision ?? null,
-    activeRootIsV2: root?.content === M.revTargetUser,
-    laterTurnIntact: canonical.ids.includes("del-b-u3") && canonical.activeText.includes(M.revLaterUser),
+    activeRootIsV2: root?.content === activeUserText,
+    laterTurnIntact: suffixIds.every((id) => canonical.ids.includes(id)),
   };
   evidence.feasible =
     evidence.revisionCount === 2 && evidence.activeRevision === 2 && evidence.activeRootIsV2 && evidence.laterTurnIntact;
   return evidence;
+}
+
+async function seedRevisionFamily(tree, sessionId) {
+  const at = (ms) => new Date(ms).toISOString();
+  return seedTwoVersionFamily(tree, sessionId, {
+    rootId: "del-b-u2",
+    v1: [
+      row("del-b-u2", "user", M.revFirstUser, { createdAt: at(1_760_000_003_000), revisionRootId: "del-b-u2" }),
+      row("del-b-a2v1", "assistant", M.revFirstAssistant, { createdAt: at(1_760_000_004_000) }),
+    ],
+    v2: [
+      row("del-b-u2", "user", M.revTargetUser, { createdAt: at(1_760_000_003_000), revisionRootId: "del-b-u2" }),
+      row("del-b-a2v2", "assistant", M.revTargetAssistant, { createdAt: at(1_760_000_004_000) }),
+    ],
+    activeUserText: M.revTargetUser,
+    suffixIds: ["del-b-u3"],
+  });
+}
+
+/**
+ * Session F's real two-version family: version 2 is the seeded last turn,
+ * version 1 is archived beside it. Without this store the host correctly
+ * reports a single scope for the stamp-only fixture.
+ */
+async function seedSessionFFamily(tree, sessionId) {
+  const at = (ms) => new Date(ms).toISOString();
+  return seedTwoVersionFamily(tree, sessionId, {
+    rootId: "del-f-u2",
+    v1: [
+      row("del-f-u2", "user", M.mvFirstUser, { createdAt: at(1_760_000_003_000), revisionRootId: "del-f-u2" }),
+      row("del-f-a2v1", "assistant", M.mvFirstAssistant, { createdAt: at(1_760_000_004_000) }),
+    ],
+    v2: [
+      row("del-f-u2", "user", M.mvTargetUser, { createdAt: at(1_760_000_003_000), revisionRootId: "del-f-u2" }),
+      row("del-f-a2", "assistant", M.mvTargetAssistant, { createdAt: at(1_760_000_004_000) }),
+    ],
+    activeUserText: M.mvTargetUser,
+  });
+}
+
+/**
+ * Session D turn-10's real two-version family (geometry phase expects the
+ * 3-item menu there): version 2 reproduces the seeded turn-10 rows exactly,
+ * version 1 is archived; turns 11-40 stay intact as the suffix.
+ */
+async function seedSessionDFamily(tree, sessionId) {
+  const at = (ms) => new Date(ms).toISOString();
+  return seedTwoVersionFamily(tree, sessionId, {
+    rootId: "del-d-u10",
+    v1: [
+      row("del-d-u10", "user", `DEL-D-USER-10-V1:${LONG_TEXT}`, { createdAt: at(1_760_000_019_000), revisionRootId: "del-d-u10" }),
+      row("del-d-a10v1", "assistant", `DEL-D-ASSISTANT-10-V1:${LONG_TEXT}`, { createdAt: at(1_760_000_020_000) }),
+    ],
+    v2: [
+      row("del-d-u10", "user", `DEL-D-USER-10:${LONG_TEXT}`, { createdAt: at(1_760_000_019_000), revisionRootId: "del-d-u10" }),
+      row("del-d-a10", "assistant", `DEL-D-ASSISTANT-10:${LONG_TEXT}`, { createdAt: at(1_760_000_020_000) }),
+    ],
+    activeUserText: `DEL-D-USER-10:${LONG_TEXT}`,
+    suffixIds: ["del-d-u11", "del-d-u40"],
+  });
 }
 
 /** Assert the canonical transcript keeps survivors and drops deleted ids/markers. */
@@ -1465,6 +1514,13 @@ async function main() {
   } catch (error) {
     runResult.phases.revisionSeed = { feasible: false, error: String(error) };
   }
+  // Sessions F and D-turn-10 need the same real family store: their
+  // phases assert multi-scope menus that only a canonical 2-version
+  // family can produce through the host-authoritative scope query.
+  runResult.phases.sessionFSeed = await seedSessionFFamily(tree, sessionF.sessionId);
+  assert.ok(runResult.phases.sessionFSeed.feasible, `session F family seeding infeasible: ${JSON.stringify(runResult.phases.sessionFSeed)}`);
+  runResult.phases.sessionDSeed = await seedSessionDFamily(tree, sessionD.sessionId);
+  assert.ok(runResult.phases.sessionDSeed.feasible, `session D family seeding infeasible: ${JSON.stringify(runResult.phases.sessionDSeed)}`);
   assert.ok(
     runResult.phases.revisionSeed.feasible || !REQUIRE_REVISION,
     `revision family seeding infeasible: ${JSON.stringify(runResult.phases.revisionSeed)} (PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1)`,

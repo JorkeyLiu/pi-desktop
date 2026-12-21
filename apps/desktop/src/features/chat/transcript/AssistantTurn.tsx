@@ -42,7 +42,7 @@ import {
 } from "./shared";
 import { activityItemsEqual } from "./ActivityGroup";
 import { GeneratedImages } from "./GeneratedImages";
-import { isDeletableUserMessage, MessageDeleteMenu, MessageRow } from "./MessageRow";
+import { MessageDeleteMenu, MessageRow } from "./MessageRow";
 import { useTranscriptMenu } from "./TranscriptMenu";
 import { ContextRebuildRow, isContextRebuildMark } from "./ContextRebuildRow";
 import {
@@ -178,73 +178,6 @@ export function deleteAfterAnchorBefore(
   return undefined;
 }
 
-/**
- * Whether a later independent *turn* exists after the entry at `index` in
- * the rendered sequence — the fact behind a user row's
- * delete-everything-after scope. "Later turn" follows the host's own
- * definition of an independently deletable turn: an entry after `index`
- * counts only when it is a message entry carrying an independently
- * deletable user message (`isDeletableUserMessage`: top-level `role:
- * "user"`, no parent/nested parent, not steering, no session origin).
- * Everything else — assistant-turn fragments however many, compaction
- * dividers, system rows, nested/hidden user rows folded into a delegation
- * run — is same-turn continuation and never counts. This matches the
- * backend's turn boundary: an after-scope delete starts at the next
- * independent user row, so a turn whose only successors are continuations
- * has nothing "after" it to choose.
- *
- * Known limitation, stated plainly: entries carry no reliable turn
- * ownership for steering rows. By the shared type's definition a steering
- * row is input accepted into an *existing* turn, so it is treated as
- * same-turn continuation here; there is no data on the row that could
- * prove a steering row opened a different turn, and this predicate does
- * not guess one.
- */
-export function hasEntryAfter(
-  entries: readonly TranscriptEntry[],
-  index: number,
-): boolean {
-  for (let cursor = index + 1; cursor < entries.length; cursor += 1) {
-    const entry = entries[cursor];
-    if (entry.kind === "message" && isDeletableUserMessage(entry.message)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/** Index of the last entry carrying an independently deletable user message, or -1. */
-export function lastDeletableUserEntryIndex(
-  entries: readonly TranscriptEntry[],
-): number {
-  for (let cursor = entries.length - 1; cursor >= 0; cursor -= 1) {
-    const entry = entries[cursor];
-    if (entry.kind === "message" && isDeletableUserMessage(entry.message)) {
-      return cursor;
-    }
-  }
-  return -1;
-}
-
-/**
- * Effective "anything after this turn" for the entry at `index`, including
- * the windowed-transcript case: when the rendered sequence is a window with
- * more messages beyond it (`hasMoreWindowAfter`), the last rendered
- * deletable user row may still have an unloaded later turn after it, so it
- * conservatively keeps its everything-after scope (the host treats an
- * after-scope delete with nothing after the anchor as a safe no-op). Rows
- * before the last deletable one are judged purely on the rendered
- * sequence, exactly as `hasEntryAfter` does.
- */
-export function entryHasAfter(
-  entries: readonly TranscriptEntry[],
-  index: number,
-  hasMoreWindowAfter = false,
-): boolean {
-  if (hasEntryAfter(entries, index)) return true;
-  return hasMoreWindowAfter && index === lastDeletableUserEntryIndex(entries);
-}
-
 export function TranscriptEntryView({
   entry,
   isRunning,
@@ -252,7 +185,6 @@ export function TranscriptEntryView({
   delegationsLive,
   runtimeActivity,
   deleteAfterAnchor,
-  hasAfter = false,
 }: {
   entry: TranscriptEntry;
   isRunning: boolean;
@@ -260,8 +192,6 @@ export function TranscriptEntryView({
   delegationsLive?: boolean;
   runtimeActivity?: AgentActivity;
   deleteAfterAnchor?: UiMessage;
-  /** Whether any later entry exists after this one (see `hasEntryAfter`). */
-  hasAfter?: boolean;
 }) {
   if (entry.kind === "assistant-turn") {
     return (
@@ -282,7 +212,7 @@ export function TranscriptEntryView({
       <CompactionRow mark={entry.mark} />
     );
   }
-  return <MessageRow message={entry.message} isRunning={isRunning} hasAfter={hasAfter} />;
+  return <MessageRow message={entry.message} isRunning={isRunning} />;
 }
 
 /**
@@ -314,19 +244,6 @@ type TranscriptHistoryProps = {
   entries: TranscriptEntry[];
   isRunning: boolean;
   liveDelegations?: ReadonlyMap<string, true>;
-  /**
-   * The entry rendered after this history, when there is one. Passed as an
-   * entry rather than a flag so the boundary row is judged by the same
-   * `hasEntryAfter` rule as every other row: a tail that is the last
-   * history row's own reply still leaves that row with nothing after it.
-   */
-  tailEntry?: TranscriptEntry;
-  /**
-   * Whether the rendered window has more messages after it (see
-   * `entryHasAfter`): the last rendered deletable user row conservatively
-   * keeps its everything-after scope while later turns are unloaded.
-   */
-  hasMoreAfter?: boolean;
 };
 
 /**
@@ -338,12 +255,7 @@ export const TranscriptHistory = memo(function TranscriptHistory({
   entries,
   isRunning,
   liveDelegations,
-  tailEntry,
-  hasMoreAfter = false,
 }: TranscriptHistoryProps) {
-  // The boundary row's "after" fact is computed over the history with the
-  // tail appended, so same-turn continuations are skipped across the seam.
-  const sequence = tailEntry ? [...entries, tailEntry] : entries;
   return (
     <>
       {entries.map((entry, index) => (
@@ -358,7 +270,6 @@ export const TranscriptHistory = memo(function TranscriptHistory({
               ? deleteAfterAnchorBefore(entries, index)
               : undefined
           }
-          hasAfter={entryHasAfter(sequence, index, hasMoreAfter)}
         />
       ))}
     </>
@@ -367,16 +278,7 @@ export const TranscriptHistory = memo(function TranscriptHistory({
   if (
     previous.isRunning !== next.isRunning ||
     previous.liveDelegations !== next.liveDelegations ||
-    previous.entries.length !== next.entries.length ||
-    (previous.hasMoreAfter ?? false) !== (next.hasMoreAfter ?? false)
-  ) {
-    return false;
-  }
-  if (
-    (previous.tailEntry === undefined) !== (next.tailEntry === undefined) ||
-    (previous.tailEntry !== undefined &&
-      next.tailEntry !== undefined &&
-      !transcriptEntryEqual(previous.tailEntry, next.tailEntry))
+    previous.entries.length !== next.entries.length
   ) {
     return false;
   }
@@ -395,15 +297,12 @@ export const TranscriptTail = memo(function TranscriptTail({
   isActive,
   runtimeActivity,
   deleteAfterAnchor,
-  hasMoreAfter = false,
 }: {
   entry: TranscriptEntry;
   isRunning: boolean;
   isActive: boolean;
   runtimeActivity?: AgentActivity;
   deleteAfterAnchor?: UiMessage;
-  /** Windowed-transcript flag; see `entryHasAfter`. */
-  hasMoreAfter?: boolean;
 }) {
   return (
     <TranscriptEntryView
@@ -412,7 +311,6 @@ export const TranscriptTail = memo(function TranscriptTail({
       isActive={isActive}
       runtimeActivity={runtimeActivity}
       deleteAfterAnchor={deleteAfterAnchor}
-      hasAfter={entryHasAfter([entry], 0, hasMoreAfter)}
     />
   );
 }, (previous, next) =>
@@ -420,7 +318,6 @@ export const TranscriptTail = memo(function TranscriptTail({
   previous.isActive === next.isActive &&
   previous.runtimeActivity === next.runtimeActivity &&
   previous.deleteAfterAnchor === next.deleteAfterAnchor &&
-  (previous.hasMoreAfter ?? false) === (next.hasMoreAfter ?? false) &&
   transcriptEntryEqual(previous.entry, next.entry)
 );
 

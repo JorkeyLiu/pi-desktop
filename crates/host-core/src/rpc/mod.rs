@@ -3341,6 +3341,20 @@ async fn handle_request(
             .map_err(session_collaboration_rpc_err)?;
             serde_json::to_value(deleted).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
         }
+        "session.deleteMessageOptions" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
+            let message_id = params
+                .get("messageId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "messageId required", "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            let options = sessions::delete_message_options(&st.db, session_id, message_id)
+                .map_err(session_collaboration_rpc_err)?;
+            serde_json::to_value(options).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+        }
         "session.truncateFrom" => {
             let session_id = params
                 .get("sessionId")
@@ -10466,6 +10480,138 @@ mod tests {
             .map(|message| message["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, vec!["protected-u0", "protected-agent-1"]);
+    }
+    #[tokio::test]
+    async fn delete_message_options_rpc_reports_host_scopes() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let session = sessions::create_session(
+            &app_state.db,
+            Some("Options".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let message = |id: &str, role: &str, ts: &str| {
+            let mut row: sessions::UiMessage = serde_json::from_value(json!({
+                "id": id,
+                "role": role,
+                "content": id,
+                "createdAt": ts
+            }))
+            .unwrap();
+            row.role = role.into();
+            row
+        };
+        // One visible turn with a long same-turn trace: tool/delegate/system
+        // rows, a nested child user row and a same-turn steering row must
+        // not create an "after" scope.
+        let mut nested = message("n1", "user", "2025-05-01T00:00:02Z");
+        nested.parent_tool_call_id = Some("call-1".into());
+        let mut steering = message("st1", "user", "2025-05-01T00:00:03Z");
+        steering.steering = Some(true);
+        for row in [
+            message("u1", "user", "2025-05-01T00:00:00Z"),
+            message("t1", "tool", "2025-05-01T00:00:01Z"),
+            nested.clone(),
+            steering.clone(),
+            message("s1", "system", "2025-05-01T00:00:04Z"),
+            message("a1", "assistant", "2025-05-01T00:00:05Z"),
+        ] {
+            sessions::append_message(&app_state.db, &session.id, &row, None).unwrap();
+        }
+        let state = Arc::new(Mutex::new(app_state));
+        let call = |method: &'static str, params: Value| {
+            let state = state.clone();
+            async move { handle_request(state, method, params, mpsc::unbounded_channel().0).await }
+        };
+        let only_turn = call(
+            "session.deleteMessageOptions",
+            json!({ "sessionId": session.id, "messageId": "u1" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(only_turn["scopes"], json!(["turn"]), "{only_turn}");
+        assert_eq!(only_turn["revisionCount"], json!(1));
+        // A real later independent turn (canonical, loaded or not) adds after.
+        for row in [
+            message("u2", "user", "2025-05-01T00:00:06Z"),
+            message("a2", "assistant", "2025-05-01T00:00:07Z"),
+        ] {
+            sessions::append_message(&state.lock().await.db, &session.id, &row, None).unwrap();
+        }
+        let with_after = call(
+            "session.deleteMessageOptions",
+            json!({ "sessionId": session.id, "messageId": "u1" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(with_after["scopes"], json!(["turn", "after"]));
+        let last_turn = call(
+            "session.deleteMessageOptions",
+            json!({ "sessionId": session.id, "messageId": "u2" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(last_turn["scopes"], json!(["turn"]));
+        // Invalid anchors fail observably instead of guessing scopes.
+        for (id, code) in [
+            ("a1", "INVALID_PARAMS"),
+            ("n1", "INVALID_PARAMS"),
+            ("st1", "INVALID_PARAMS"),
+            ("gone", "NOT_FOUND"),
+        ] {
+            let error = call(
+                "session.deleteMessageOptions",
+                json!({ "sessionId": session.id, "messageId": id }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.data.unwrap()["errorCode"], code, "{id}");
+        }
+        // Multiple canonical versions: revision offered with the host's
+        // active revision; a sole version (u2 above) never offers it.
+        let session2 = sessions::create_session(
+            &state.lock().await.db,
+            Some("OptionsRevisions".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let branch = |answer_id: &str| {
+            let mut root = message("v1", "user", "2025-05-01T00:00:01Z");
+            root.revision_root_id = Some("v1".into());
+            vec![
+                root,
+                message(answer_id, "assistant", "2025-05-01T00:00:01Z"),
+            ]
+        };
+        {
+            let st = state.lock().await;
+            let b1 = branch("va1");
+            let b2 = branch("va2");
+            sessions::save_message_revision(&st.db, &session2.id, "v1", &b1, false).unwrap();
+            sessions::save_message_revision(&st.db, &session2.id, "v1", &b2, true).unwrap();
+            let mut live = b2[0].clone();
+            live.revision_count = Some(2);
+            live.active_revision = Some(2);
+            sessions::append_message(&st.db, &session2.id, &live, None).unwrap();
+            sessions::append_message(&st.db, &session2.id, &b2[1], None).unwrap();
+        }
+        let multi = call(
+            "session.deleteMessageOptions",
+            json!({ "sessionId": session2.id, "messageId": "v1" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(multi["scopes"], json!(["revision", "turn"]));
+        assert_eq!(multi["revisionCount"], json!(2));
+        assert_eq!(multi["activeRevision"], json!(2));
     }
     #[tokio::test]
     async fn truncate_from_rpc_cuts_without_shipping_the_kept_prefix() {

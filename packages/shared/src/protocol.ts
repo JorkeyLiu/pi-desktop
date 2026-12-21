@@ -187,6 +187,8 @@ export const IPC = {
     sessionDeleteTailFrom: "pi-desktop/session/deleteTailFrom",
     /** Delete a message range in host-core without sending the transcript. */
     sessionDeleteMessages: "pi-desktop/session/deleteMessages",
+    /** Host-authoritative delete scope availability for one anchor. */
+    sessionDeleteMessageOptions: "pi-desktop/session/deleteMessageOptions",
     sessionSaveRevision: "pi-desktop/session/saveRevision",
     sessionListRevisions: "pi-desktop/session/listRevisions",
     sessionActivateRevision: "pi-desktop/session/activateRevision",

@@ -16,6 +16,7 @@ import type {
   AgentRebuildContextResponse,
   UiMessage,
   MessageRevisionSummary,
+  SessionDeleteMessageOptionsResult,
   SessionDeleteMessagesResult,
   SessionDeleteMessagesScope,
   SessionDeleteTailFromResult,
@@ -1071,6 +1072,11 @@ export const api = {
     invoke<SessionDeleteTailFromResult>(IPC.invoke.sessionDeleteTailFrom, {
       sessionId,
       anchorMessageId,
+    }),
+  deleteSessionMessageOptions: (sessionId: string, messageId: string) =>
+    invoke<SessionDeleteMessageOptionsResult>(IPC.invoke.sessionDeleteMessageOptions, {
+      sessionId,
+      messageId,
     }),
   deleteSessionMessages: (
     sessionId: string,

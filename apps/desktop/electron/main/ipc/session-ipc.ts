@@ -14,6 +14,7 @@ import {
   type Mode,
   type PrimaryAgentId,
   type SessionThinkingLevel,
+  type SessionDeleteMessageOptionsResult,
   type SessionDeleteMessagesResult,
   type SessionDeleteMessagesScope,
   type SessionDeleteTailFromResult,
@@ -127,6 +128,34 @@ function parseSessionDeleteMessagesInput(input: unknown): {
     ...(scope !== undefined ? { scope: scope as SessionDeleteMessagesScope } : {}),
     ...(expectedRevision !== undefined ? { expectedRevision } : {}),
   };
+}
+
+/**
+ * Strict shape for `session.deleteMessageOptions`: exactly the two ids.
+ * Any scope field is rejected here so the query can never be mistaken for a
+ * deletion request with a guessed range.
+ */
+function parseSessionDeleteMessageOptionsInput(input: unknown): {
+  sessionId: string;
+  messageId: string;
+} {
+  const record = input && typeof input === "object"
+    ? input as Record<string, unknown>
+    : {};
+  for (const key of Object.keys(record)) {
+    if (key !== "sessionId" && key !== "messageId") {
+      throw invalidMessageDelete(`unsupported deleteMessageOptions field: ${key}`);
+    }
+  }
+  const sessionId = record.sessionId;
+  if (typeof sessionId !== "string" || !sessionId.trim()) {
+    throw invalidMessageDelete("sessionId required");
+  }
+  const messageId = record.messageId;
+  if (typeof messageId !== "string" || !messageId.trim()) {
+    throw invalidMessageDelete("messageId required");
+  }
+  return { sessionId, messageId };
 }
 
 function importSelectionKey(value: unknown): string | null {
@@ -708,6 +737,30 @@ export function registerSessionIpc({
           .catch(() => undefined);
       }
       return result;
+    },
+  );
+  handle(
+    IPC.invoke.sessionDeleteMessageOptions,
+    async (input: unknown) => {
+      if (!host) throw new Error("host unavailable");
+      const { sessionId, messageId } = parseSessionDeleteMessageOptionsInput(input);
+      rejectNativeMutation(sessionId, "delete option lookup");
+      // Land this session's pending appends first, exactly as deletion does,
+      // so availability is selected from the same canonical rows a following
+      // delete would cut. The query never drops the outbox or the live agent.
+      const fence = await persistenceOutbox.waitForSession(sessionId, () => host);
+      if (fence.remaining > 0 || fence.failed > 0) {
+        logger.app("persistence", "warn", "delete options outbox fence incomplete", {
+          sessionId,
+          data: { pending: fence.remaining, failed: fence.failed, paused: fence.paused },
+        });
+      }
+      // An older host has no such method and answers unknown-method; there is
+      // deliberately no legacy fallback to guess scopes from the renderer.
+      return host.call<SessionDeleteMessageOptionsResult>("session.deleteMessageOptions", {
+        sessionId,
+        messageId,
+      });
     },
   );
   handle(

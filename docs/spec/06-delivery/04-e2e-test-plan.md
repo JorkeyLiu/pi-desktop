@@ -7476,6 +7476,44 @@ window; opening a normal panel afterward must still work.
   fixed here); full `scripts/e2e-transcript-delete.mjs` exit 0 PASS
   (sessions E/F/A/C, geometry, canonical, relaunch). New log retained in
   the same scratch evidence directory (`delete-single-e2e-f1f2.log`).
+- **Host-authoritative delete-scope query (2026 candidate, base
+  `b41514e33fba64809026f8e2a24e1c69c187cb0a`, branch
+  `jorkey/fix/transcript-delete-query`, renderer `index.html` `sha256`
+  `f6d498745f60c748c6b40d9d6c5c9f952885ccf141ec6c3f3fabebb1619621e2`,
+  host `sha256`
+  `5903479e959f857e5187d87c76b4ff9f342b1895ebeffb9cfa278d53e045e50c`)**:
+  Delete-scope availability moved to the host: a read-only
+  `session.deleteMessageOptions` query (shared IPC
+  `pi-desktop/session/deleteMessageOptions`) reuses the scoped-deletion
+  anchor and `turn_range_end` boundary, so the renderer no longer derives
+  `after` from loaded entries or `hasMoreAfter`, nor `revision` from pager
+  stamps. One scope opens the existing confirmation directly; more than
+  one opens the existing menu; a failed/older-host query opens nothing.
+  Old behavior failed first: the host test hit method-not-found `-32601`
+  before the RPC existed, and the renderer codified bogus `after`
+  availability from `hasMoreAfter` (removed). Rerun: `pnpm build:js` PASS,
+  desktop `typecheck` PASS, `pnpm lint` PASS; targeted node suites
+  (transcript-delete-menu, session-delete-messages-ipc,
+  delete-message-preserves-transcript, transcript-summary,
+  transcript-live-parallel-order, transcript-announcement-order,
+  session-transcript, session-transcript-updates) 111/111 PASS;
+  interaction-performance + transcript-style 48/50 (the 2 failures are the
+  pre-existing transcript-style baseline — minimap ResizeObserver regex
+  and stop-turn regex — untouched, not fixed here); cargo
+  `delete_message_options` + 3 `delete_messages_scoped` tests PASS,
+  `cargo fmt --check` PASS, clippy shows 1 pre-existing warning
+  (`sessions.rs:2587` unnecessary unwrap, untouched code); full
+  `scripts/e2e-transcript-delete.mjs` exit 0 PASS (sessions A/B/C/E/F,
+  real-pointer menu geometry incl. the 3-item multi-version shape, both
+  entry points, canonical read-back, relaunch persistence). Environment:
+  isolated worktree of this branch over the base above, synthetic profiles
+  and loopback model fixture only, Electron binary referenced from the
+  host checkout, host binary built from the worktree source into the
+  shared Cargo target cache, node v24.12.0, darwin-arm64; no `verify:ui:*`,
+  no user app/database/providers touched. Session F/D fixtures now build
+  real two-version families via `session.saveRevision` (like session B):
+  a pager stamp alone is not a canonical family and correctly yields the
+  turn scope only.
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and

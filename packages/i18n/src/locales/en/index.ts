@@ -471,6 +471,7 @@ export const en = {
     retryingEdit: "Retrying…",
     deleteMessage: "Delete message",
     deleteCurrentVersion: "Delete current version only",
+    deleteMessageOptionsUnavailable: "Could not load the delete options for this message. Nothing was deleted.",
     deleteCurrentVersionConfirmTitle: "Delete this version?",
     deleteCurrentVersionConfirmBody: "Only the current version of this message and the conversation that followed it will be deleted. The other versions stay available, and an adjacent version becomes active. This cannot be undone.",
     deleteThisTurn: "Delete this turn",

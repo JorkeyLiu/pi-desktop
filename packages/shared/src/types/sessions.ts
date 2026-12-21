@@ -464,6 +464,24 @@ export type SessionDeleteMessagesResult = {
   lastSeq: number;
 };
 
+/**
+ * Host-authoritative delete scope availability for one anchor. The host
+ * selects these from the canonical transcript with the same anchor rule and
+ * turn boundary as scoped deletion: `revision` only for a multi-version
+ * family, `turn` always for a valid anchor, `after` only when rows follow
+ * the anchor turn. Availability is not a deletion guarantee — mutation-time
+ * guards still apply. `activeRevision` is the host-resolved current version
+ * a revision deletion must name as `expectedRevision`.
+ */
+export type SessionDeleteMessageOptionsResult = {
+  ok: boolean;
+  sessionId: string;
+  messageId: string;
+  scopes: SessionDeleteMessagesScope[];
+  revisionCount: number;
+  activeRevision: number;
+};
+
 /** Host-owned result of a physical tail deletion; no transcript payload. */
 export type SessionDeleteTailFromResult = {
   ok: boolean;
