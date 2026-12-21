@@ -2043,10 +2043,14 @@ pub fn create_session_with_options(
 }
 
 /// The persisted per-session permission mode, or None for unknown sessions.
+/// Soft-deleted rows count as unknown, matching the existence definition
+/// every other session read uses (`SUMMARY_SELECT` filters `deleted_at`).
 pub fn session_permission_mode(db: &Database, id: &str) -> Result<Option<String>> {
     Ok(db
         .conn()
-        .prepare_cached("SELECT permission_mode FROM sessions WHERE id = ?1")?
+        .prepare_cached(
+            "SELECT permission_mode FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+        )?
         .query_row(params![id], |row| row.get(0))
         .optional()?)
 }

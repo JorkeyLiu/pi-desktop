@@ -310,6 +310,37 @@ export function chainDeliveryDirectives(
   transcript: readonly UiMessage[],
   chain: Pick<DelegationChain, "toolCallIds" | "agentName">,
 ): DelegationDirective[] {
+  // One pass indexes provenance by identity: the first successful Task row
+  // and the first steering echo per chain call, plus every chain steering
+  // row in transcript order. First-match wins, exactly as the per-call
+  // `find` scans did; the indexes live only for this derivation.
+  const calls = new Set(chain.toolCallIds);
+  const callById = new Map<string, { row: UiMessage; position: number }>();
+  const echoByParent = new Map<string, UiMessage>();
+  const steeringRows: Array<{ row: UiMessage; position: number }> = [];
+  transcript.forEach((row, position) => {
+    if (
+      row.role === "tool" &&
+      row.toolName === "Task" &&
+      typeof row.toolCallId === "string" &&
+      calls.has(row.toolCallId) &&
+      !callById.has(row.toolCallId)
+    ) {
+      callById.set(row.toolCallId, { row, position });
+    } else if (
+      row.role === "user" &&
+      row.steering === true &&
+      typeof row.parentToolCallId === "string" &&
+      calls.has(row.parentToolCallId)
+    ) {
+      if (!echoByParent.has(row.parentToolCallId)) {
+        echoByParent.set(row.parentToolCallId, row);
+      }
+      if (row.agentName === chain.agentName) {
+        steeringRows.push({ row, position });
+      }
+    }
+  });
   const ordered: Array<{
     directive: DelegationDirective;
     position: number;
@@ -317,21 +348,14 @@ export function chainDeliveryDirectives(
   }> = [];
   const consumedRows = new Set<string>();
   for (const toolCallId of chain.toolCallIds) {
-    const call = transcript.find(
-      (row) =>
-        row.role === "tool" && row.toolName === "Task" && row.toolCallId === toolCallId,
-    );
+    const entry = callById.get(toolCallId);
+    const call = entry?.row;
     // A failed invocation never delivered work to a delegate, so it is not an
     // instruction of the chain.
     if (!call || call.isError || call.toolStatus === "error") continue;
     const args = isRecord(call.toolArgs) ? call.toolArgs : undefined;
     const text = typeof args?.task === "string" ? args.task : "";
-    const echo = transcript.find(
-      (row) =>
-        row.role === "user" &&
-        row.parentToolCallId === toolCallId &&
-        row.steering === true,
-    );
+    const echo = echoByParent.get(toolCallId);
     if (echo) consumedRows.add(echo.id);
     const body = echo?.content ?? text;
     const attachments = echo ? directiveAttachmentRefs(echo) : undefined;
@@ -352,15 +376,14 @@ export function chainDeliveryDirectives(
         opening: false,
         row,
       },
-      position: transcript.indexOf(call),
+      position: entry.position,
       order: ordered.length,
     });
   }
   // A direction the runtime delivered through child steering keeps its own
   // persisted row; the opening task above is the only instruction that has no
   // row of its own.
-  for (const row of selectChainRows(transcript, chain)) {
-    if (row.role !== "user" || row.steering !== true) continue;
+  for (const { row, position } of steeringRows) {
     if (consumedRows.has(row.id)) continue;
     const attachments = directiveAttachmentRefs(row);
     if (!row.content?.trim() && !attachments?.length) continue;
@@ -372,7 +395,7 @@ export function chainDeliveryDirectives(
         opening: false,
         row,
       },
-      position: transcript.indexOf(row),
+      position,
       order: ordered.length,
     });
   }

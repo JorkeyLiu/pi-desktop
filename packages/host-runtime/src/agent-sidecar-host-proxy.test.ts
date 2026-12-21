@@ -82,6 +82,40 @@ it("omits defaultPermissionMode when the stored value is absent or invalid", asy
   expect(JSON.stringify(result)).not.toContain("proxy-secret");
 });
 
+// `session.getPermissionMode` is the narrow admission read: it forwards to
+// host-core and projects the answer down to the single persisted mode, so a
+// host that (incorrectly) attaches transcript/detail fields cannot leak them
+// into the sidecar, and a missing/invalid mode never crosses as authority.
+it.each(["ask", "accept-edits", "auto", "inherit"])(
+  "projects session.getPermissionMode to { permissionMode } only (%s)",
+  async (mode) => {
+    const { calls, probe } = harness(() => ({
+      permissionMode: mode,
+      session: { id: "s", permissionMode: "auto", messages: [{ content: "transcript-secret" }] },
+    }));
+    const result = await probe("session.getPermissionMode");
+    expect(calls).toEqual([{ method: "session.getPermissionMode", params: { sessionId: "s" } }]);
+    expect(result).toEqual({ permissionMode: mode });
+    expect(JSON.stringify(result)).not.toContain("transcript-secret");
+  },
+);
+
+it("rejects a session.getPermissionMode answer without a valid persisted mode", async () => {
+  for (const reply of [{}, { permissionMode: null }, { permissionMode: "everything" }, { permissionMode: 42 }]) {
+    const { probe } = harness(() => reply);
+    await expect(probe("session.getPermissionMode")).rejects.toThrow(/permission mode/i);
+  }
+});
+
+it("surfaces a host failure on session.getPermissionMode as a proxy error (fail closed)", async () => {
+  const { probe } = harness((method) => {
+    if (method === "session.getPermissionMode") throw new Error("session not found");
+    return { forwarded: method };
+  });
+  await expect(probe("session.getPermissionMode")).rejects.toThrow(/session not found/i);
+  await expect(probe("worktree.delegate.create")).resolves.toEqual({ forwarded: "worktree.delegate.create" });
+});
+
 it.each(["secrets.get", "settings.set"])(
   "still rejects host methods the runtime never calls: %s",
   async (method) => {

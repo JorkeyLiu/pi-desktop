@@ -133,3 +133,13 @@ ceiling, worktree ownership) and no parallel spawn path.
   returns into the nexus loop (the root path keeps its message-acceptance
   receipt semantics); queued-retry/resume still route through the same
   undelivered-report assembly.
+- Addendum (admission read): the current-session permission ceiling is read
+  at every spawn/continuation through the narrow `session.getPermissionMode`
+  host RPC (one persisted index column) instead of the full `session.get`
+  transcript read. The authority semantics are unchanged — concrete mode
+  wins, `inherit` resolves the global default, ancestor intersection and
+  isolated-worktree preparation happen only after admission succeeds — but
+  an unknown session or a failed/malformed read now rejects admission
+  outright rather than falling back to the global default. The sidecar
+  proxy allowlists the narrow method and projects it to
+  `{ permissionMode }` only (spec 03 §06).

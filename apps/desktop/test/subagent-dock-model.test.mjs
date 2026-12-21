@@ -652,3 +652,154 @@ test("a runtime-executing leaf stays visible while the parent is idle even witho
     await server.close();
   }
 });
+
+// Performance regressions: a long unrelated settled history must not change
+// what the dock resolves for the one live leaf (or invent rows for a settled
+// one). The fixtures keep the real projection/index path; only the length
+// varies, so a full-history status/timing derivation would still pass here
+// but a wrong candidate restriction would not.
+function longSettledHistory(count) {
+  const rows = [user("u-long", "earlier work")];
+  for (let i = 0; i < count; i += 1) {
+    rows.push(assistant(`a-long-${i}`, `settled step ${i}`));
+    if (i % 2 === 0) {
+      rows.push(
+        task(`t-long-${i}`, `call-long-${i}`, {
+          delegationId: `d-long-${i}`,
+          status: "completed",
+          description: `settled ${i}`,
+        }),
+      );
+    }
+  }
+  return rows;
+}
+
+test("a live leaf is still resolved after a long settled history", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock([
+      ...longSettledHistory(600),
+      user("u-live", "continue the audit"),
+      assistant("a-live", "Delegating."),
+      task("t-live", "call-live", { delegationId: "d-live", description: "Live audit" }),
+    ]);
+    assert.deepEqual(rows.map((row) => row.delegationId), ["d-live"]);
+    assert.equal(rows[0].kind, "active");
+    assert.equal(rows[0].title, "Live audit");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a long settled history alone lists nothing while running", async () => {
+  const { server, dock } = await setup();
+  try {
+    assert.deepEqual(dock([...longSettledHistory(600)], true), []);
+    assert.deepEqual(dock([...longSettledHistory(600)], false), []);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a failed ancestor keeps its outcome above a resumed leaf after long history", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock(
+      [
+        ...longSettledHistory(600),
+        user("u1", "coordinate"),
+        assistant("a-main1", "Delegating."),
+        task("t-root", "call-root", { delegationId: "d-root", status: "failed", agent: "nexus", description: "Root audit" }),
+        task("t-leaf", "call-leaf", { delegationId: "d-leaf", status: "completed", agent: "explorer", description: "Scan cache", parentDelegationId: "d-root", parentToolCallId: "call-root" }),
+        task("t-synth", "call-synth", { delegationId: "d-leaf-2", status: "running", agent: "explorer", description: "Scan cache again", resume: "d-leaf", source: "user", parentDelegationId: "d-root", parentToolCallId: "call-root" }),
+      ],
+      false,
+      new Set(["d-leaf-2"]),
+    );
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(byId.get("d-leaf-2")?.kind, "active");
+    assert.equal(byId.get("d-root")?.kind, "ancestor");
+    assert.equal(byId.get("d-root")?.outcome, "failed");
+    assert.equal(byId.get("d-leaf-2")?.depth, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("an ancestor settled only by a later lifecycle row keeps that outcome", async () => {
+  const { server, dock } = await setup();
+  try {
+    // The ancestor's own Task snapshot still says running; the TaskStop row
+    // after it is the only settlement fact. The synthesized ancestor must
+    // read `stopped` from that row, not reconstruct `aborted`.
+    const rows = dock(
+      [
+        user("u1", "coordinate"),
+        assistant("a-main1", "Delegating."),
+        task("t-root", "call-root", { delegationId: "d-root", agent: "nexus", description: "Root audit" }),
+        lifecycle("s-root", "TaskStop", [{ delegationId: "d-root", agent: "nexus", status: "running" }], { stopped: true }),
+        task("t-leaf", "call-leaf", { delegationId: "d-leaf", status: "completed", agent: "explorer", description: "Scan cache", parentDelegationId: "d-root", parentToolCallId: "call-root" }),
+        task("t-synth", "call-synth", { delegationId: "d-leaf-2", status: "running", agent: "explorer", description: "Scan cache again", resume: "d-leaf", source: "user", parentDelegationId: "d-root", parentToolCallId: "call-root" }),
+      ],
+      false,
+      new Set(["d-leaf-2"]),
+    );
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(byId.get("d-leaf-2")?.kind, "active");
+    assert.equal(byId.get("d-root")?.kind, "ancestor");
+    assert.equal(byId.get("d-root")?.outcome, "stopped");
+    assert.equal(byId.get("d-leaf-2")?.depth, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+// A rejected `Task(resume …)` after the accepted ancestor must not replace
+// that ancestor's identity. The production rejected shape carries no
+// delegation handle: `toolStatus: "error"`, no `details.delegationId`, and an
+// `error.code: "RESUME_REJECTED"` envelope (see subagent-rejected-resume.test.mjs
+// rejectedResume). It is therefore absent from the index's accepted rows, and
+// ancestor synthesis keeps resolving the accepted ancestor's own row.
+test("a rejected resume after the ancestor does not replace its accepted identity", async () => {
+  const { server, dock, model } = await setup();
+  try {
+    const rejected = message("t-rejected", "tool", "", {
+      toolName: "Task",
+      toolCallId: "call-rejected",
+      toolStatus: "error",
+      toolArgs: { agent: "explorer", task: "brief", description: "Retry the scan", resume: "d-leaf" },
+      toolResult: { error: { code: "RESUME_REJECTED", message: "delegation d-leaf is still running" } },
+      error: { code: "RESUME_REJECTED", message: "delegation d-leaf is still running" },
+    });
+    const rows = dock(
+      [
+        user("u1", "coordinate"),
+        assistant("a-main1", "Delegating."),
+        task("t-root", "call-root", { delegationId: "d-root", status: "failed", agent: "nexus", description: "Root audit" }),
+        message("a-root", "assistant", "root done", { parentToolCallId: "call-root", agentName: "nexus" }),
+        task("t-leaf", "call-leaf", { delegationId: "d-leaf", status: "completed", agent: "explorer", description: "Scan cache", parentDelegationId: "d-root", parentToolCallId: "call-root" }),
+        task("t-synth", "call-synth", { delegationId: "d-leaf-2", status: "running", agent: "explorer", description: "Scan cache again", resume: "d-leaf", source: "user", parentDelegationId: "d-root", parentToolCallId: "call-root" }),
+        // The rejected attempt lands after the running leaf and names the
+        // leaf's chain, but it started no run and must not become a row or
+        // retarget the leaf/ancestor identities.
+        rejected,
+      ],
+      false,
+      new Set(["d-leaf-2"]),
+    );
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(rows.length, 2, "only the running leaf and its retained ancestor");
+    assert.equal(byId.get("d-leaf-2")?.kind, "active");
+    assert.equal(byId.get("d-leaf-2")?.parentDelegationId, "d-root");
+    assert.equal(byId.get("d-leaf-2")?.depth, 1);
+    assert.equal(byId.get("d-root")?.kind, "ancestor");
+    assert.equal(byId.get("d-root")?.outcome, "failed", "the ancestor keeps its accepted terminal outcome");
+    assert.equal(byId.get("d-root")?.title, "Root audit");
+    assert.equal(byId.get("d-root")?.activeDescendantCount, 1);
+    assert.deepEqual(model.dockChildrenOf(rows, "d-root").map((r) => r.delegationId), ["d-leaf-2"]);
+    assert.equal(model.dockSummaryCount(rows), 1);
+  } finally {
+    await server.close();
+  }
+});

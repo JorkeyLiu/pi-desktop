@@ -859,6 +859,75 @@ try {
     requests.length = 0; events.length = 0;
   }
 
+  // ---------- F11: narrow admission read; deleted session fails closed ----------
+  // The admission resolver must read the persisted mode through
+  // `session.getPermissionMode` (proxied by the production AgentSidecar),
+  // never the full `session.get` transcript read. A concrete session `ask`
+  // caps an `auto` leaf even under a global `auto`; once the session is
+  // deleted through the real Host, a direct resume must be refused at
+  // admission — no model request, no file — instead of falling back to the
+  // global `auto` default.
+  if (only("F11")) {
+    await host.call("settings.set", { defaultPermissionMode: "auto" });
+    launchDefs = [nexusDef, leafDef]; // leaf explicit auto
+    proxiedCalls.length = 0; requests.length = 0; events.length = 0;
+    let nexusStage = 0; let parentStage = 0; let workerStage = 0;
+    script = (record) => {
+      if (record.model === "worker") {
+        workerStage += 1;
+        if (workerStage === 1) return { calls: [{ id: "f11-write-fresh", name: "Write", args: { path: "narrow-fresh.txt", content: "must not land\n" } }] };
+        return { text: "leaf F11 attempted" };
+      }
+      if (record.model === "nexus") {
+        if (nexusStage === 0) { nexusStage = 1; return { calls: [{ id: "f11-task", name: "Task", args: { agent: "explorer", task: "write the file" } }] }; }
+        if (nexusStage === 1 && toolResults(record, "Task")) { nexusStage = 2; return { calls: [{ id: "f11-wait", name: "TaskWait", args: {} }] }; }
+        return { text: "nexus F11" };
+      }
+      if (parentStage === 0) { parentStage = 1; return { calls: [{ id: "f11-ptask", name: "Task", args: { agent: "nexus", task: "delegate the write F11" } }] }; }
+      if (parentStage === 1 && toolResults(record, "Task")) { parentStage = 2; return { calls: [{ id: "f11-wait", name: "TaskWait", args: {} }] }; }
+      return { text: "final F11" };
+    };
+    const sessionId = (await host.call("session.create", { title: "F11 narrow admission", mode: "agent", projectPath })).session.id;
+    await host.call("session.configure", { id: sessionId, mode: "agent", permissionMode: "ask" });
+    const denied = await runTurn("F11 fresh", sessionId,
+      () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate a file write under session ask (F11)." }]),
+      { decision: "deny" });
+    const narrowReads = proxiedCalls.filter((c) => c.method === "session.getPermissionMode");
+    const narrowResultsOk = narrowReads.length >= 1 && narrowReads.every((c) => c.result?.permissionMode === "ask" && !("session" in (c.result ?? {})));
+    const admissionSessionGets = proxiedCalls.filter((c) => c.method === "session.get");
+    check("F11", "fresh admission read the persisted mode through the narrow proxied RPC (only the initial history load uses session.get)",
+      denied >= 1 && !existsSync(join(projectPath, "narrow-fresh.txt")) && narrowReads.length >= 2 && narrowResultsOk && admissionSessionGets.length <= 1,
+      `promptsDenied=${denied} fileExists=${existsSync(join(projectPath, "narrow-fresh.txt"))} narrowReads=${JSON.stringify(narrowReads.map((c) => c.result))} proxiedSessionGets=${admissionSessionGets.length}`);
+    const leafEntry = delegationIdsFromEvents().find((e) => e.parentToolCallId);
+    check("F11", "leaf delegation id harvested for the deleted-session resume", Boolean(leafEntry), JSON.stringify(delegationIdsFromEvents()).slice(0, 300));
+    if (leafEntry) {
+      // Drain pending transcript appends first: a late outbox flush would
+      // otherwise re-append rows after the delete below.
+      await flushEventPersistence();
+      await persistenceOutbox.flush(() => host);
+      const deleted = await host.call("session.delete", { id: sessionId });
+      const modeAfterDelete = await host.call("session.getPermissionMode", { sessionId }).then(() => "answered").catch(() => "rejected");
+      check("F11", "session deleted through the real Host; the narrow read now rejects it (NOT_FOUND)",
+        deleted?.ok === true && modeAfterDelete === "rejected",
+        `deleted=${JSON.stringify(deleted)} modeAfterDelete=${modeAfterDelete}`);
+      const workerReqsBefore = requests.filter((r) => r.model === "worker").length;
+      const parentReqsBefore = requests.filter((r) => r.model === "parent").length;
+      let resumeError = "";
+      const accepted = await invoke(IPC.invoke.agentContinueSubagent, [{ sessionId, delegationId: leafEntry.id, content: "try again after delete", messageId: "f11-resume-1" }])
+        .then((r) => r?.accepted === true)
+        .catch((error) => { resumeError = String(error?.message ?? error).slice(0, 300); return false; });
+      await delay(1500);
+      await eventWork;
+      check("F11", "deleted-session resume is refused at admission: no model request, no file, no global-auto fallback",
+        accepted === false &&
+        requests.filter((r) => r.model === "worker").length === workerReqsBefore &&
+        requests.filter((r) => r.model === "parent").length === parentReqsBefore &&
+        !existsSync(join(projectPath, "narrow-fresh.txt")),
+        `accepted=${accepted} resumeError=${resumeError} workerReqs=${workerReqsBefore}->${requests.filter((r) => r.model === "worker").length} parentReqs=${parentReqsBefore}->${requests.filter((r) => r.model === "parent").length}`);
+    }
+    requests.length = 0; events.length = 0;
+  }
+
   // ---------- F3: Day-2 post-restart resume, direct-parent context ----------
   if (only("F3")) {
     launchDefs = [nexusDef, { ...leafDef, permission: undefined }];

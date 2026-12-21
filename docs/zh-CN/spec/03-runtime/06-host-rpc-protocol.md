@@ -271,6 +271,12 @@ type ToolBudgetHealth = {
   行为、不识别该字段的调用方不应收到它，因此以“字段缺失”而非“空回显”标识旧式回答。
 - `session.delete` — 对隔离会话还会删除其 worktree 和分支（丢弃未合并的工作）
 - `session.getScratchPath` — 会话的 scratch 目录（D114），按需创建
+- `session.getPermissionMode({ sessionId })` — 从单列索引读取持久化的每会话权限模式
+  （`inherit | ask | accept-edits | auto`），不读取或序列化 transcript。它供智能体
+  边车（sidecar）的子代理准入使用：每次派发/续行都必须解析当前会话上限 — 具体模式
+  即上限，`inherit` 遵循全局默认（`settings.get`），边车代理只投影
+  `{ permissionMode }`。空 id 为 `INVALID_PARAMS`（1002），未知或软删除会话为
+  `NOT_FOUND`（1007），因此准入失败关闭，不回退全局默认。新增读取；协议版本不变。
 - `session.rename` — 在主机边界裁剪并校验标题，接受 1–80 个 Unicode 码点；成功后将标题来源
   标记为 `manual`，但不更新 `updated_at`、转录内容、消息数或历史通知标题快照。
 - `session.deriveTitle` — `{ id, title }`：应用确定性的首条提示兜底标题，返回

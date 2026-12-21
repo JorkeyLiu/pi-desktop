@@ -1102,6 +1102,122 @@ describe("chain delivery directives", () => {
       "task-resume",
     ]);
   });
+
+  it("keeps first-match provenance and transcript order for duplicate rows", () => {
+    const duplicateCall: UiMessage = {
+      ...taskRow("task-root-duplicate", "Duplicate root loses."),
+      toolCallId: "task-root",
+    };
+    const echo = (id: string, content: string): UiMessage => ({
+      id,
+      role: "user",
+      content,
+      createdAt: "2026-10-05T00:00:01Z",
+      steering: true,
+      parentToolCallId: "task-root",
+      agentName: "explorer",
+      status: "complete",
+    });
+    const transcript: UiMessage[] = [
+      // Last on the chain, first in the transcript: delivery order follows
+      // transcript position, not chain order.
+      taskRow("task-resume", "Earlier here.", { resume: "delegation-1" }),
+      taskRow("task-root", "Map the parser."),
+      duplicateCall,
+      echo("echo-first", "Root echo wins."),
+      echo("echo-second", "Second echo stands alone."),
+      taskRow("task-continue", "Look again.", { resume: "delegation-1" }),
+    ];
+    const directives = chainDeliveryDirectives(transcript, chain);
+    expect(
+      directives.map((directive) => [
+        directive.toolCallId,
+        directive.rowId,
+        directive.text,
+      ]),
+    ).toEqual([
+      ["task-resume", undefined, "Earlier here."],
+      ["task-root", "echo-first", "Root echo wins."],
+      [undefined, "echo-second", "Second echo stands alone."],
+      ["task-continue", undefined, "Look again."],
+    ]);
+    expect(directives.map((directive) => directive.opening)).toEqual([
+      true,
+      false,
+      false,
+      false,
+    ]);
+  });
+
+  it("does not consume an echo behind a failed or missing Task row", () => {
+    const failedCall: UiMessage = {
+      ...taskRow("task-continue", "Failed attempt.", {
+        resume: "delegation-1",
+      }),
+      isError: true,
+    };
+    const steeringRow = (
+      id: string,
+      content: string,
+      parentToolCallId: string,
+      agentName: string,
+    ): UiMessage => ({
+      id,
+      role: "user",
+      content,
+      createdAt: "2026-10-05T00:00:01Z",
+      steering: true,
+      parentToolCallId,
+      agentName,
+      status: "complete",
+    });
+    const transcript: UiMessage[] = [
+      taskRow("task-root", "Map the parser."),
+      // Matched to the root call by identity alone, even under another
+      // agent name; the chain-row pass below would reject it on agent.
+      steeringRow("echo-root", "Root echo.", "task-root", "other"),
+      failedCall,
+      steeringRow("echo-failed", "Behind a failed call.", "task-continue", "explorer"),
+      // No Task row for task-resume at all: the steering row stands alone.
+      steeringRow("echo-orphan", "Behind a missing call.", "task-resume", "explorer"),
+      // A foreign-agent steering row with no delivering call is never the
+      // chain's alone to claim.
+      steeringRow("echo-foreign", "Foreign orphan.", "task-resume", "other"),
+    ];
+    const directives = chainDeliveryDirectives(transcript, chain);
+    expect(
+      directives.map((directive) => [
+        directive.toolCallId,
+        directive.rowId,
+        directive.text,
+      ]),
+    ).toEqual([
+      ["task-root", "echo-root", "Root echo."],
+      [undefined, "echo-failed", "Behind a failed call."],
+      [undefined, "echo-orphan", "Behind a missing call."],
+    ]);
+  });
+
+  it("consumes an empty echo without emitting a directive for its call", () => {
+    const transcript: UiMessage[] = [
+      taskRow("task-root", "Map the parser."),
+      taskRow("task-continue", "Look again.", { resume: "delegation-1" }),
+      {
+        id: "echo-empty",
+        role: "user",
+        content: "   ",
+        createdAt: "2026-10-05T00:00:01Z",
+        steering: true,
+        parentToolCallId: "task-continue",
+        agentName: "explorer",
+        status: "complete",
+      },
+    ];
+    const directives = chainDeliveryDirectives(transcript, chain);
+    expect(directives.map((directive) => directive.text)).toEqual([
+      "Map the parser.",
+    ]);
+  });
 });
 
 /** A published Flash fixture whose Completions replay needs a reasoning marker. */

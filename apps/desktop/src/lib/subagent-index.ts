@@ -106,6 +106,24 @@ export type SubagentTranscriptIndex = {
   /** Every identity's chain key: the call id its component starts at. */
   chainKeys: ReadonlyMap<string, string>;
   /**
+   * The user-origin `Task` rows themselves, in session order: the dock's
+   * standalone candidates, so it never re-scans every message to find them.
+   */
+  userOriginMessages: readonly UiMessage[];
+  /**
+   * Every lifecycle row (`TaskWait`/`TaskList`/`TaskStop`), in session
+   * order: the rows that carry delegation statuses and timings for the
+   * topology derivation, kept so a consumer can restrict that derivation
+   * to the delegations it actually shows.
+   */
+  lifecycleRows: readonly UiMessage[];
+  /**
+   * The accepted `Task` rows that carry a delegation id, keyed by that id
+   * and in session order per id: a consumer resolving one ancestor reads
+   * its own row here instead of searching the whole transcript.
+   */
+  taskRowsByDelegationId: ReadonlyMap<string, readonly UiMessage[]>;
+  /**
    * The user-origin `Task` rows (direct user continuations): row set for the
    * dock, whose parent turn may be long settled or superseded. Chain order
    * is preserved; every consumer reads latest-per-chain itself.
@@ -114,6 +132,7 @@ export type SubagentTranscriptIndex = {
   /** Every segment's folded figures, keyed by `Task` call id. */
   metricsByCallId: ReadonlyMap<string, SubagentMetrics>;
 };
+
 
 /**
  * The analysis of one messages array.
@@ -151,6 +170,8 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
   const delegationCalls: CallRow[] = [];
   /** Every tool row with a call id, for the segment fold's fallback path. */
   const toolRows: UiMessage[] = [];
+  /** Every lifecycle row, in session order, for topology-status consumers. */
+  const lifecycleRows: UiMessage[] = [];
   /** First described call per call id, in session order. */
   const firstTitle = new Map<string, { order: number; title: string }>();
   /** Latest lifecycle roster entry per delegation id, in session order. */
@@ -184,6 +205,7 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     if (message.role !== "tool") continue;
     if (callId) toolRows.push(message);
     if (delegationLifecycleKind(message.toolName)) {
+      lifecycleRows.push(message);
       collectRosterMetrics(message, lifecycle);
       continue;
     }
@@ -209,9 +231,21 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     if (target) forward.set(target, [...(forward.get(target) ?? EMPTY_LIST), row.callId]);
   }
   const userOriginRows = new Set<string>();
+  const userOriginMessages: UiMessage[] = [];
+  const taskRowsByDelegationId = new Map<string, UiMessage[]>();
   for (const row of delegationCalls) {
+    // `delegationIdForMessage` falls back to the call id when the row carries
+    // no handle yet; only a payload id identifies a delegation row for the
+    // keyed lookup, so a creating row never masquerades as its own ancestor.
+    const payload = asRecord(toolResultPayload(row.message));
+    if (typeof payload?.delegationId === "string" && payload.delegationId) {
+      const rows = taskRowsByDelegationId.get(payload.delegationId);
+      if (rows) rows.push(row.message);
+      else taskRowsByDelegationId.set(payload.delegationId, [row.message]);
+    }
     if (isUserOriginTaskMarker({ toolArgs: row.message.toolArgs })) {
       userOriginRows.add(row.message.id);
+      userOriginMessages.push(row.message);
     }
   }
 
@@ -411,6 +445,9 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     chainKeys,
     metricsByCallId,
     userOriginRows,
+    userOriginMessages,
+    lifecycleRows,
+    taskRowsByDelegationId,
   };
 }
 

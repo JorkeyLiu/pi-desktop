@@ -85,6 +85,7 @@ Fullstack (Level 2) scenarios — same scripted model, real Host/sidecar:
 | F7 | Session explicit `auto`, global `ask`, leaf explicit `auto` | The explicit session mode wins over the global default: no Host prompt, file lands (E, Security) |
 | F8 | Session `auto`, global `auto`, leaf definition explicit `ask` | An explicit child `ask` stays restricted under an `auto` session: the leaf `Write` prompts at the real Host and denial leaves no file (E, Security) |
 | F9 | Isolated session (`workspaceRoot` seeded at launch), Nexus omitted permission, leaf `Write`+`Edit` (cf. S11) | `worktree.delegate.create`/`settle` cross the production AgentSidecar proxy only: the leaf create carries the Nexus chain as owner, the leaf settles (merge) before the Nexus, the edited content reaches the Nexus branch tip first and then the isolated session-root worktree — never the main checkout (D, Security) |
+| F11 | Session concrete `ask` with global `auto`; fresh leaf `auto` write, then the running session is deleted through the real Host and the leaf is directly resumed | Admission reads the persisted mode through the narrow `session.getPermissionMode` proxy (never `session.get` for admission): the fresh leaf `Write` prompts and denial leaves no file; after deletion the resumed admission fails closed with no model request, no file, and no wider global-`auto` fallback (E, Security, Performance) |
 | F10 | Isolated session; phase A delegation completes, then the user directly continues the leaf under an idle root and the sidecar child is SIGKILLed mid-run while the real HostProcess stays alive | Production settlement resets executing state to the authoritative empty set, wakes no ancestor, preserves the unsettled delegate worktree unmerged with its file intact, and leaves interrupted history (continuation present, no fabricated success); the dead leaf rejects steer/stop-as-running and resumes safely afterward (D, Security) |
 
 ## Representative user paths (reused, not multiplied)
@@ -357,3 +358,133 @@ root test command collects it):
 Not covered: rendered Electron UI (dialogs, Dock pixels) under
 `verify:ui:*`; the full desktop suite; cross-restart retry
 exactly-once; any automatic merge/wake on the F10 crash path.
+
+### Narrow admission permission read — unit, Rust and fullstack green (2026-12-21)
+
+- Tested source: main checkout @ `36b2d4c55` plus the narrow-read change
+  set (Rust `session.getPermissionMode`, sidecar proxy projection,
+  sidecar admission resolver, this spec). `pnpm build:js` rebuilt the
+  JS dists; `cargo build -p host-core --locked` rebuilt the host binary
+  from the same source tree.
+- Test-first evidence: the Rust RPC test
+  (`session_get_permission_mode_reads_only_the_index_row`), the sidecar
+  resolver tests, and the host-proxy tests were red before the change
+  (method not found / resolver still called `session.get` / proxy
+  rejected the method) and green after.
+- Rust evidence (run): the new RPC test covers the `inherit` default, a
+  concrete mode re-read after `session.configure`, unknown session
+  (`1007`), blank/absent id (`1002`), an unreadable transcript (a
+  directory in place of the JSONL file) answered with zero full
+  transcript parses (`read_stats`), and a soft-deleted row rejected.
+  Full suite: `cargo test -p host-core --locked` — 1205 passed, 6
+  ignored. `cargo fmt --check` and `cargo clippy -p host-core
+  --all-targets` clean.
+- Sidecar evidence (run): resolver tests prove concrete modes never
+  read settings, `inherit` resolves the projected global default
+  (fail-closed `ask` when absent), host failures and malformed answers
+  reject instead of falling back, and every admission re-reads (no
+  cache). Proxy tests over a real stdio `AgentSidecar` prove the
+  projection to `{ permissionMode }` only, rejection of invalid
+  answers, and that sensitive methods (`secrets.get`, `settings.set`)
+  still reject with `-32601`.
+- Fullstack evidence (run): `node
+  scripts/e2e-nested-delegation-fullstack.mjs` — **33/33 PASS**
+  (F1–F11, exit 0) over the production `HostProcess`/`AgentSidecar`
+  transports with a loopback model and throwaway HOME/data/git state.
+  F11 additionally proves admission used only the narrow proxied read
+  (the single proxied `session.get` is the initial history load) and
+  that a deleted session's direct resume is refused with no model
+  request and no file.
+- Isolated performance sample (not a product gate): a synthetic
+  4000-message / ~33 MB transcript against the debug host-core build —
+  full `session.get` median 1146.92 ms returning 33,371,008 bytes vs
+  `session.getPermissionMode` median 0.21 ms returning 24 bytes. This
+  isolates the admission read's cost; it does not establish that any
+  particular user's multi-second Task latency is caused by this read
+  alone. No timing threshold was added to CI.
+- Not run: `verify:ui:*` (no UI change); real providers or the user's
+  running instance (none needed — loopback model only).
+
+### Consolidated creation-path performance convergence — final evidence (2026-12-21)
+
+This section records the wider bounded performance audit that ran
+alongside the narrow admission read above. It does not repeat that
+section's contract; it adds the other two landed fixes, a read-only
+Host worktree measurement, and the final unified validation state.
+
+Tested source: base `36b2d4c55e94d9b1748c957ad0733cdde97589a3`
+(`jorkey/integration`) plus the current 17-file working diff. Production
+source hashes were verified unchanged between the start and end of
+final validation (manifests held outside the repository). Environment:
+Darwin arm64, Node 24.12.0, pnpm 12.8.1, cargo 1.94.1.
+
+Landed fixes beyond the narrow permission RPC:
+
+- `delegation-history.ts` (`chainDeliveryDirectives`): a single local
+  index built per call replaces the repeated scan, preserving
+  first-match, echo-skipping, and provenance semantics. Equivalence is
+  pinned by a fixed-seed differential test over 15 generated cases
+  against the old implementation. Same-process isolated benchmark
+  (50,000 rows, 50 calls): old copy 28 ms vs current esbuild output
+  0.68 ms. (A separate ~105 ms figure from another harness is not
+  mixed into this comparison.)
+- Subagent Dock (`subagent-dock-model.ts` / `subagent-index.ts`): the
+  Dock reuses the existing WeakMap/incremental roster index; no new
+  persistent cache was added. Same-script isolated samples: 50,000
+  rows with no candidates 34.443 ms → ~0.001 ms; a separate non-empty
+  75,000-row sample measured 0.230 ms (live leaf) and 2.353 ms (user
+  leaf + failed ancestor). The non-empty sample has no old-implementation
+  baseline, so no speedup multiple is claimed for it. Remaining costs
+  are kept honestly: live-turn status computation, light historical
+  entry identity checks, and lifecycle filtering for missing ancestors
+  — this is not claimed to be fully O(1). The skeleton→creating UI
+  timing is unchanged; no fake readiness was introduced.
+
+Read-only Host worktree audit (no lock changes; measurements only):
+
+- Setup: tiny scratch git repository on APFS, driven through the real
+  `HostProcess` → debug host-core. Timings are total RPC latency
+  including queuing, commit, and checkout; the sidecar is not involved.
+- Clean sequential creates: 100.8 / 100.3 / 99.5 ms (n=3). Dirty tree
+  with 200 files: 244.5 ms (n=1). Dirty tree adding 2,000 files:
+  1204.4 ms (n=1) — a composite of checkpoint + checkout that is not
+  decomposed here.
+- Concurrency on the same repository (repository lock serializes):
+  clean tree, 4 concurrent — total 397.7 ms, individual calls
+  99.2 / 202.7 / 300.3 / 397.5 ms. 2,200 committed files, 4 concurrent
+  — total 1391.9 ms (single round).
+- These are small samples and are not extrapolated. The repository
+  lock's correctness protection is unchanged. The 5 s silent wait for
+  active tools and settle competition were not measured. Read-only
+  tools without `Write`/`Edit` do not take a delegate worktree in an
+  isolated workspace (static `delegateNeedsWorktree` judgment, not a
+  name heuristic).
+
+Final unified validation (run against the 17-file diff above):
+
+- `pnpm build:js`, desktop typecheck, and `pnpm lint` — all pass.
+- Rust (run earlier on identical source hashes; not re-run because the
+  Rust source did not change afterward): `cargo test -p host-core
+  --locked` 1205 passed / 6 ignored; `cargo fmt --check` and clippy
+  clean.
+- Backend package tests (independent validation pass, source hashes
+  held): agent-runtime 2171, host-runtime 197, shared 1610 (src + dist)
+  — all pass.
+- Renderer test groups (8 groups): 108 pass.
+- E2E: nested-delegation 18 checks, fullstack 33 checks, subagents 75
+  — all pass. The existing isolated hidden-Electron workload
+  (`node scripts/e2e-transcript-event-workload.mjs`) passes its 11
+  scenarios, including `dockClearedOnAgentEnd`.
+
+NOT RUN:
+
+- Real providers and the user's running instance (loopback/fixture
+  models only).
+- `verify:ui:*`.
+- The broad desktop suite (known baseline issues; out of scope here).
+- A dedicated full-application Dock interaction path in Electron (no
+  existing scenario covers click/disclosure). Its substitute evidence
+  is the 108 component/model checks plus the real hidden-Electron
+  workload above; click/disclosure behavior is explicitly not claimed
+  as verified.
+- No code tests were re-run after this documentation-only change.

@@ -84,12 +84,21 @@ function indexFacts(index, messages) {
     };
   }
   const entries = (map) => [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
+  // The dock's row tables must agree with a full rebuild too; an inert tail
+  // update reuses the whole index object, so its tables stay the same rows.
+  const byDelegation = (map) =>
+    [...map.entries()]
+      .map(([id, rows]) => [id, rows.map((row) => row.id)])
+      .sort(([a], [b]) => a.localeCompare(b));
   return {
     byId,
     titles: entries(index.titles),
     agents: entries(index.agents),
     chainKeys: entries(index.chainKeys),
     metricsByCallId: entries(index.metricsByCallId),
+    userOriginMessages: index.userOriginMessages.map((row) => row.id),
+    lifecycleRows: index.lifecycleRows.map((row) => row.id),
+    taskRowsByDelegationId: byDelegation(index.taskRowsByDelegationId),
   };
 }
 

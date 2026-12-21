@@ -17,15 +17,21 @@ import {
 function harness({
   sessionMode,
   globalDefaultMode,
+  permissionReadError,
+  permissionReadResult,
 }: {
   sessionMode?: unknown;
   globalDefaultMode?: unknown;
+  permissionReadError?: Error;
+  permissionReadResult?: unknown;
 }) {
   const calls: Array<{ method: string; params: unknown }> = [];
   const callHost: PermissionHostCall = async <T>(method: string, params?: unknown): Promise<T> => {
     calls.push({ method, params });
-    if (method === "session.get") {
-      return { session: sessionMode === undefined ? null : { permissionMode: sessionMode } } as T;
+    if (method === "session.getPermissionMode") {
+      if (permissionReadError) throw permissionReadError;
+      if (permissionReadResult !== undefined) return permissionReadResult as T;
+      return { permissionMode: sessionMode } as T;
     }
     if (method === "settings.get") {
       return { defaultPermissionMode: globalDefaultMode } as T;
@@ -40,7 +46,7 @@ describe("resolveAdmittedSessionPermissionScope", () => {
     const { calls, resolve } = harness({ sessionMode: "inherit", globalDefaultMode: "auto" });
     await expect(resolve()).resolves.toBe("auto");
     expect(calls).toEqual([
-      { method: "session.get", params: { id: "session-1" } },
+      { method: "session.getPermissionMode", params: { sessionId: "session-1" } },
       { method: "settings.get", params: undefined },
     ]);
   });
@@ -53,13 +59,13 @@ describe("resolveAdmittedSessionPermissionScope", () => {
   it("an explicit session ask stays the ceiling under a global auto and never reads settings", async () => {
     const { calls, resolve } = harness({ sessionMode: "ask", globalDefaultMode: "auto" });
     await expect(resolve()).resolves.toBe("ask");
-    expect(calls.map((c) => c.method)).toEqual(["session.get"]);
+    expect(calls.map((c) => c.method)).toEqual(["session.getPermissionMode"]);
   });
 
   it("an explicit session auto wins over a global ask without reading settings", async () => {
     const { calls, resolve } = harness({ sessionMode: "auto", globalDefaultMode: "ask" });
     await expect(resolve()).resolves.toBe("auto");
-    expect(calls.map((c) => c.method)).toEqual(["session.get"]);
+    expect(calls.map((c) => c.method)).toEqual(["session.getPermissionMode"]);
   });
 
   it("an explicit accept-edits session mode wins over both globals", async () => {
@@ -69,20 +75,50 @@ describe("resolveAdmittedSessionPermissionScope", () => {
       .resolves.toBe("accept-edits");
   });
 
-  it("an unset session mode resolves through the global default", async () => {
-    const { resolve } = harness({ globalDefaultMode: "accept-edits" });
-    await expect(resolve()).resolves.toBe("accept-edits");
+  it("an unset session mode fails closed instead of reading the global default", async () => {
+    const { calls, resolve } = harness({ globalDefaultMode: "accept-edits" });
+    await expect(resolve()).rejects.toThrow(/permission mode/i);
+    expect(calls.map((c) => c.method)).toEqual(["session.getPermissionMode"]);
   });
 
-  it("an unrecognized session value is not a widening field: it resolves through the global default", async () => {
-    const { resolve } = harness({ sessionMode: "everything", globalDefaultMode: "auto" });
-    await expect(resolve()).resolves.toBe("auto");
+  it("an unrecognized session value fails closed instead of widening through the global default", async () => {
+    const { calls, resolve } = harness({ sessionMode: "everything", globalDefaultMode: "auto" });
+    await expect(resolve()).rejects.toThrow(/permission mode/i);
+    expect(calls.map((c) => c.method)).toEqual(["session.getPermissionMode"]);
   });
 
-  it("no concrete mode from either source fails closed to ask", async () => {
+  it("no concrete global default under inherit fails closed to ask", async () => {
     await expect(harness({ sessionMode: "inherit" }).resolve()).resolves.toBe("ask");
     await expect(harness({ sessionMode: "inherit", globalDefaultMode: "everything" }).resolve())
       .resolves.toBe("ask");
-    await expect(harness({}).resolve()).resolves.toBe("ask");
+  });
+
+  it("a host failure on the permission read rejects admission and never falls back to settings", async () => {
+    const { calls, resolve } = harness({
+      sessionMode: "auto",
+      globalDefaultMode: "auto",
+      permissionReadError: new Error("session not found"),
+    });
+    await expect(resolve()).rejects.toThrow(/session not found/i);
+    expect(calls.map((c) => c.method)).toEqual(["session.getPermissionMode"]);
+  });
+
+  it("a malformed permission read (missing session) rejects admission", async () => {
+    for (const permissionReadResult of [null, {}, { permissionMode: null }, { permissionMode: 42 }]) {
+      const { resolve } = harness({ globalDefaultMode: "auto", permissionReadResult });
+      await expect(resolve()).rejects.toThrow(/permission mode/i);
+    }
+  });
+
+  it("re-reads the current mode on every admission (no cache): a tightened session re-resolves", async () => {
+    let mode: unknown = "auto";
+    const callHost: PermissionHostCall = async <T>(method: string): Promise<T> => {
+      if (method === "session.getPermissionMode") return { permissionMode: mode } as T;
+      if (method === "settings.get") return { defaultPermissionMode: "auto" } as T;
+      throw new Error(`Unexpected host call ${method}`);
+    };
+    await expect(resolveAdmittedSessionPermissionScope(callHost, "session-1")).resolves.toBe("auto");
+    mode = "ask";
+    await expect(resolveAdmittedSessionPermissionScope(callHost, "session-1")).resolves.toBe("ask");
   });
 });

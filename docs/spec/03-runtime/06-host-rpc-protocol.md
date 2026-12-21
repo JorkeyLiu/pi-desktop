@@ -472,6 +472,16 @@ to later refresh and inference; the vendor picker does not collect them.
   branch (discarding unmerged work)
 - `session.getScratchPath` — the session's scratch directory (D114), created
   on demand
+- `session.getPermissionMode({ sessionId })` — the persisted per-session
+  permission mode (`inherit | ask | accept-edits | auto`) read from the single
+  index column, without reading or serializing the transcript. It exists for
+  subagent admission in the agent sidecar, which must resolve the current
+  session ceiling on every spawn/continuation: a concrete mode is the
+  ceiling, `inherit` defers to the global default (`settings.get`), and the
+  sidecar proxy projects the answer to `{ permissionMode }` only. A blank id
+  is `INVALID_PARAMS` (1002) and an unknown or soft-deleted session is
+  `NOT_FOUND` (1007), so admission fails closed instead of falling back to
+  the global default. Additive read; no protocol version bump.
 - `session.rename({ id, title })` trims and validates the title at the host
   boundary. It accepts 1–80 Unicode code points and returns `{ ok: boolean }`;
   blank or overlong titles are `INVALID_PARAMS`. A successful rename changes

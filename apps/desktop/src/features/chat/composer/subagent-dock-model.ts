@@ -187,7 +187,8 @@ export function collectDockSubagents({
   ) {
     return [];
   }
-  const entries = tail ? [...history, tail] : [...history];
+  // No entries copy: the turn walk below indexes history and appends the
+  // tail in place, so a streamed snapshot stays copy-free.
   type Candidate = DockSubagent & { outcome: string };
   const candidates = new Map<string, Candidate>();
   const byDelegation = new Map<string, Candidate>();
@@ -237,18 +238,27 @@ export function collectDockSubagents({
   const noStatuses = new Map<string, never>();
   const noTimings = new Map<string, never>();
   const isUserRow = (message: UiMessage) => index.userOriginRows.has(message.id);
-  for (const entry of entries) {
-    if (entry.kind !== "assistant-turn") continue;
+  for (let entryIndex = 0; entryIndex <= history.length; entryIndex += 1) {
+    const entry = entryIndex === history.length ? tail : history[entryIndex];
+    if (!entry || entry.kind !== "assistant-turn") continue;
     const turnLive = live.has(entry.id);
+    // Settled turns are only considered for user-origin/executing rows,
+    // which the index passes below already cover; when the index can name
+    // them, a settled turn needs no tool walk at all.
+    if (!turnLive && index.taskRowsByDelegationId) continue;
     const items: AssistantActivityItem[] = assistantTurnTools(entry).map((message) => ({ kind: "tool" as const, message }));
     // Parent-turn rows use the live set (turnLive reconstruction bounds a
     // settled parent's leftovers); user-origin rows are considered in every
     // turn, snapshot-authoritative — the same exemption the topology's
     // status reconstruction already gives them — except that a known
     // live-truth set prunes a `running` marker its process no longer
-    // executes (see `consider`).
-    const statuses = turnLive ? collectDelegationStatuses(items, { turnLive: true }) : undefined;
-    const timings = turnLive ? collectDelegationTimings(items) : noTimings;
+    // executes (see `consider`). The status/timing derivation runs only
+    // for a live turn that actually carries a delegation item; every other
+    // turn's rows can only be settled candidates the pruning below drops.
+    const hasDelegation = items.some(isDelegationActivityItem);
+    const statuses =
+      turnLive && hasDelegation ? collectDelegationStatuses(items, { turnLive: true }) : undefined;
+    const timings = turnLive && hasDelegation ? collectDelegationTimings(items) : noTimings;
     for (const item of items) {
       if (!isDelegationActivityItem(item)) continue;
       if (!turnLive && !isUserRow(item.message)) {
@@ -267,19 +277,21 @@ export function collectDockSubagents({
     }
   }
   // User-origin rows the projection never groups into a turn (hidden markers
-  // outside any visible turn): consider them from the raw messages so a
-  // continuation stays listed whatever later turns the parent runs.
-  for (const message of messages) {
-    if (!isUserRow(message)) {
-      const rowId = asRecord(toolResultPayload(message))?.delegationId;
-      if (
-        typeof rowId !== "string" ||
-        !delegationIsExecuting(rowId, executingDelegationIds)
-      ) {
-        continue;
-      }
-    }
+  // outside any visible turn): consider them from the index's own row list
+  // so a continuation stays listed whatever later turns the parent runs.
+  // The index already resolved exactly these rows when it was built.
+  for (const message of index.userOriginMessages ?? []) {
     consider(message, noStatuses, noTimings);
+  }
+  // Runtime-executing delegations the projection never showed: read their
+  // own accepted rows from the index's per-delegation lists. Only ids the
+  // runtime names executing are read, so the cost stays bounded by the
+  // running set rather than the transcript.
+  if (executingDelegationIds?.size) {
+    for (const [rowId, rows] of index.taskRowsByDelegationId ?? []) {
+      if (!delegationIsExecuting(rowId, executingDelegationIds)) continue;
+      for (const message of rows) consider(message, noStatuses, noTimings);
+    }
   }
   // Ancestor backfill: a user-origin leaf's ancestor rows may sit in turns
   // the live set no longer covers. Synthesize them from the chain index
@@ -289,33 +301,95 @@ export function collectDockSubagents({
   // context while a descendant runs.
   const synthesizeAncestors = () => {
     // Ancestor facts come from the ancestor's own Task row and lifecycle
+    // Ancestor rows worth synthesizing: every candidate that carries a
+    // parent not already in the delegation map. With none (the common
+    // settled-or-absent dock, and every leaf already whole in the live
+    // turns) there is nothing to backfill, and no derivation runs at all.
+    const missing = new Set<string>();
+    for (const candidate of candidates.values()) {
+      if (candidate.parentDelegationId && !byDelegation.has(candidate.parentDelegationId)) {
+        missing.add(candidate.parentDelegationId);
+      }
+    }
+    if (missing.size === 0) return;
+    // One payload pass over the related rows only: the missing ancestors'
+    // own accepted `Task` rows from the index, plus every lifecycle row
+    // (they carry the statuses/timings for those ids, and there is no
+    // per-delegation lifecycle index to narrower it further). Every other
+    // tool row in the transcript is skipped without reading its payload:
+    // its status/timing cannot change an ancestor being synthesized here.
+    // `resolveAncestor` below grows `missing` with each synthesized row's
+    // own parent, and the loop re-derives that one row from its own
+    // payload instead of another pass.
+    const lifecycleItems: AssistantActivityItem[] = (index.lifecycleRows ?? []).map((message) => ({
+      kind: "tool" as const,
+      message,
+    }));
+    const ancestorStatuses = (ids: ReadonlySet<string>) => {
+      const items = lifecycleItems.filter((item) => {
+        const payload = asRecord(toolResultPayload(item.message));
+        const lists = [payload?.delegations, payload?.stopped];
+        return lists.some(
+          (list) =>
+            Array.isArray(list) &&
+            list.some((entry) => {
+              const id = asRecord(entry)?.delegationId;
+              return typeof id === "string" && ids.has(id);
+            }),
+        );
+      });
+      for (const id of ids) {
+        for (const message of index.taskRowsByDelegationId?.get(id) ?? []) {
+          items.push({ kind: "tool" as const, message });
+        }
+      }
+      return collectDelegationStatuses(items, { turnLive: false });
+    };
+    const ancestorTimings = (ids: ReadonlySet<string>) => {
+      const items = lifecycleItems.filter((item) => {
+        const payload = asRecord(toolResultPayload(item.message));
+        const lists = [payload?.delegations, payload?.stopped];
+        return lists.some(
+          (list) =>
+            Array.isArray(list) &&
+            list.some((entry) => {
+              const id = asRecord(entry)?.delegationId;
+              return typeof id === "string" && ids.has(id);
+            }),
+        );
+      });
+      for (const id of ids) {
+        for (const message of index.taskRowsByDelegationId?.get(id) ?? []) {
+          items.push({ kind: "tool" as const, message });
+        }
+      }
+      return collectDelegationTimings(items);
+    };
+    // The ancestor's own latest row, from the index's per-delegation list:
+    // the old walk kept the last matching tool row in session order, which
+    // is this list's tail when its rows are all the accepted segments.
+    const latestAncestorMessage = (id: string): UiMessage | undefined => {
+      const rows = index.taskRowsByDelegationId?.get(id);
+      return rows?.[rows.length - 1];
+    };
     // statuses over the whole transcript — never an invented outcome. A
     // cancelled/failed/stopped ancestor keeps that outcome; only a row
     // with no settlement fact at all falls back to the topology's
     // reconstruction. The walk repeats so a synthesized parent's own
     // parent chain (the full breadcrumb) synthesizes too.
-    const allItems = messages
-      .filter((message) => message.role === "tool")
-      .map((message) => ({ kind: "tool" as const, message }));
-    const allStatuses = collectDelegationStatuses(allItems, { turnLive: false });
-    const allTimings = collectDelegationTimings(allItems);
     let progressed = true;
     while (progressed) {
       progressed = false;
-      for (const candidate of [...candidates.values()]) {
-        if (!candidate.parentDelegationId) continue;
-        const parentId = candidate.parentDelegationId;
-        if (byDelegation.has(parentId)) continue;
-        let parentMessage: UiMessage | undefined;
-        for (const message of messages) {
-          if (message.role !== "tool") continue;
-          const record = asRecord(toolResultPayload(message));
-          if (record?.delegationId === parentId) parentMessage = message;
+      for (const parentId of [...missing]) {
+        if (byDelegation.has(parentId)) {
+          missing.delete(parentId);
+          continue;
         }
+        const parentMessage = latestAncestorMessage(parentId);
         if (!parentMessage) continue;
         const parentPayload = asRecord(toolResultPayload(parentMessage));
         const parentOutcome = resolveDelegationOutcome(
-          subagentOutcome(parentMessage, allStatuses),
+          subagentOutcome(parentMessage, ancestorStatuses(new Set([parentId]))),
           parentId,
           executingDelegationIds,
         );
@@ -327,7 +401,7 @@ export function collectDockSubagents({
           parentRaw && parentRaw !== parentId
             ? index.latestDelegationId(parentRaw)
             : "";
-        const timing = allTimings.get(parentId);
+        const timing = ancestorTimings(new Set([parentId])).get(parentId);
         const synthesized: Candidate = {
           key: `delegation:${parentId}`,
           delegationId: parentId,
@@ -360,10 +434,44 @@ export function collectDockSubagents({
         };
         candidates.set(synthesized.key, synthesized);
         byDelegation.set(parentId, synthesized);
+        missing.delete(parentId);
+        if (grandParentId && grandParentId !== parentId && !byDelegation.has(grandParentId)) {
+          missing.add(grandParentId);
+        }
         progressed = true;
       }
     }
   };
+  synthesizeAncestors();
+  const attemptsExecuting = () => {
+    // Candidates already visible need no rescue; only an executing id with
+    // no candidate at all can add a row, and its own accepted rows are read
+    // from the index (see the executing pass above). With an index that
+    // cannot name them, fall back to the raw scan — identity-only, so a
+    // snapshot without the index lists stays correct.
+    const needed = new Set<string>();
+    for (const id of executingDelegationIds ?? []) {
+      if (!byDelegation.has(id)) needed.add(id);
+    }
+    if (needed.size === 0) return;
+    if (index.taskRowsByDelegationId) {
+      for (const id of needed) {
+        for (const message of index.taskRowsByDelegationId.get(id) ?? []) {
+          consider(message, noStatuses, noTimings);
+        }
+      }
+      return;
+    }
+    for (const message of messages) {
+      if (message.role !== "tool") continue;
+      const rowId = asRecord(toolResultPayload(message))?.delegationId;
+      if (typeof rowId !== "string" || !needed.has(rowId)) continue;
+      consider(message, noStatuses, noTimings);
+    }
+  };
+  attemptsExecuting();
+  // A leaf rescued above may itself carry a parent the first synthesis did
+  // not see; synthesize again (a no-op when every parent is already known).
   synthesizeAncestors();
   const active = [...candidates.values()].filter((c) => c.outcome === "running");
   if (active.length === 0) return [];

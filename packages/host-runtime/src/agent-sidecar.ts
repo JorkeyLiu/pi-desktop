@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_RPC_TIMEOUT_MS, IMAGE_BATCH_TIMEOUT_MS, imageGenerationPrompts, isGlobalPermissionMode, readNdjsonLines, rpcTimeoutMs, rpcErrorFromWire, rpcErrorToWire } from "@pi-desktop/shared";
+import { DEFAULT_RPC_TIMEOUT_MS, IMAGE_BATCH_TIMEOUT_MS, PERMISSION_MODES, imageGenerationPrompts, isGlobalPermissionMode, readNdjsonLines, rpcTimeoutMs, rpcErrorFromWire, rpcErrorToWire } from "@pi-desktop/shared";
 import type { ProcessExitHandler, StderrHandler } from "./host-process.js";
 
 // stderr lines kept per sidecar so an unexpected exit can be reported with the
@@ -53,6 +53,8 @@ const HOST_PROXY_ALLOWED = new Set([
   "tools.abort",
   "tools.list",
   "session.get",
+  // Narrow persisted-mode read for subagent admission (no transcript load).
+  "session.getPermissionMode",
   "session.appendMessage",
   // The one consistent read a checkpoint is generated from: durable rows, the
   // checkpoint chain, and the boundary they were captured at.
@@ -520,6 +522,30 @@ export class AgentSidecar {
           const result = await this.resolveSubagentModel(params);
           this.writeToChild(
             JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n",
+          );
+          return;
+        }
+        if (method === "session.getPermissionMode") {
+          // Sidecar-specific narrow contract: subagent admission consumes
+          // only the persisted permission mode. The host answer is projected
+          // down to that one field and validated — a missing or invalid
+          // mode rejects here (fail closed) rather than crossing into the
+          // sidecar as authority, and any detail/transcript fields a host
+          // might attach never cross.
+          if (!this.host) throw new Error("host unavailable");
+          const detail = await this.host.call<Record<string, unknown>>(
+            "session.getPermissionMode",
+            params,
+          );
+          const mode = detail?.permissionMode;
+          if (!(PERMISSION_MODES as readonly unknown[]).includes(mode)) {
+            throw Object.assign(
+              new Error("session permission mode read returned no valid persisted permission mode"),
+              { code: -32000 },
+            );
+          }
+          this.writeToChild(
+            JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { permissionMode: mode } }) + "\n",
           );
           return;
         }

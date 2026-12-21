@@ -3477,6 +3477,23 @@ async fn handle_request(
             .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             Ok(json!({ "messages": messages }))
         }
+        "session.getPermissionMode" => {
+            // Narrow admission read (spec 03 §06): the single persisted
+            // permission-mode column, no transcript read or serialization.
+            // An unknown session is NOT_FOUND so admission fails closed
+            // instead of falling back to the global default.
+            let session_id = params
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            let mode = sessions::session_permission_mode(&st.db, session_id)
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                .ok_or_else(|| rpc_err(1007, "session not found", "NOT_FOUND"))?;
+            Ok(json!({ "permissionMode": mode }))
+        }
         "session.getScratchPath" => {
             let session_id = params
                 .get("sessionId")
@@ -12125,6 +12142,132 @@ mod tests {
         let st = state.lock().await;
         assert_eq!(st.plugins.locale(), "en-US");
     }
+
+    #[tokio::test]
+    async fn session_get_permission_mode_reads_only_the_index_row() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let state = Arc::new(Mutex::new(app_state));
+        let tx = mpsc::unbounded_channel().0;
+
+        let created = handle_request(state.clone(), "session.create", json!({}), tx.clone())
+            .await
+            .unwrap();
+        let id = created["session"]["id"].as_str().unwrap().to_string();
+
+        // A fresh session persists the historical `inherit` default.
+        let inherit = handle_request(
+            state.clone(),
+            "session.getPermissionMode",
+            json!({ "sessionId": id }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(inherit, json!({ "permissionMode": "inherit" }));
+
+        // A concrete mode round-trips, and a re-read after reconfigure sees
+        // the new value (the admission resolver never caches).
+        handle_request(
+            state.clone(),
+            "session.configure",
+            json!({ "id": id, "mode": "agent", "permissionMode": "accept-edits" }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        let concrete = handle_request(
+            state.clone(),
+            "session.getPermissionMode",
+            json!({ "sessionId": id }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(concrete, json!({ "permissionMode": "accept-edits" }));
+
+        // Unknown sessions and blank ids fail closed — never a default mode
+        // the caller could mistake for authority.
+        let missing = handle_request(
+            state.clone(),
+            "session.getPermissionMode",
+            json!({ "sessionId": "no-such-session" }),
+            tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.code, 1007);
+        let blank = handle_request(
+            state.clone(),
+            "session.getPermissionMode",
+            json!({ "sessionId": "  " }),
+            tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blank.code, 1002);
+        let absent = handle_request(
+            state.clone(),
+            "session.getPermissionMode",
+            json!({}),
+            tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(absent.code, 1002);
+
+        // The narrow read must not touch the transcript: replace the
+        // transcript file with a directory (unreadable as JSONL) and prove
+        // the answer is unchanged with zero full transcript parses.
+        let data_dir_path = {
+            let guard = state.lock().await;
+            guard.db.data_dir().to_path_buf()
+        };
+        let path = crate::transcripts::transcript_path(&data_dir_path, &id).unwrap();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let _ = fs::remove_file(&path);
+        fs::create_dir_all(&path).unwrap();
+        crate::transcripts::read_stats::reset();
+        let after = handle_request(
+            state.clone(),
+            "session.getPermissionMode",
+            json!({ "sessionId": id }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after, json!({ "permissionMode": "accept-edits" }));
+        assert_eq!(
+            crate::transcripts::read_stats::full_parses(),
+            0,
+            "the permission-mode read must not parse the transcript"
+        );
+
+        // A soft-deleted row is an unknown session for this read too.
+        {
+            let guard = state.lock().await;
+            guard
+                .db
+                .conn()
+                .execute(
+                    "UPDATE sessions SET deleted_at = 1 WHERE id = ?1",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+        }
+        let deleted = handle_request(
+            state.clone(),
+            "session.getPermissionMode",
+            json!({ "sessionId": id }),
+            tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(deleted.code, 1007);
+    }
 }
 
 #[cfg(test)]
@@ -12374,7 +12517,6 @@ mod update_settings_tests {
         assert!(physical["session"].get("order").is_none());
     }
 }
-
 #[cfg(test)]
 #[path = "user_primary_agents_rpc_tests.rs"]
 mod user_primary_agents_rpc_tests;
