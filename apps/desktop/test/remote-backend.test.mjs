@@ -158,6 +158,26 @@ test("handles() covers exactly the channels the remote profile serves", () => {
   assert.equal(backend.handles("pi-desktop/anything/unknown"), false);
 });
 
+test("agentCompact rejects locally with the retired error and never contacts the remote Host (ADR 0355)", async () => {
+  let contacted = false;
+  const { backend, client } = makeBackend({
+    // A pre-retirement Host would happily summarize; the handler must fail
+    // before this is ever reached.
+    "session/compact": () => {
+      contacted = true;
+      return { accepted: true };
+    },
+  });
+  await assert.rejects(
+    backend.invoke(IPC.invoke.agentCompact, [{ sessionId: REMOTE_SESSION_ID }]),
+    (error) =>
+      error.errorCode === "CONTEXT_COMPACTION_RETIRED" &&
+      /Rebuild context/.test(error.message),
+  );
+  assert.equal(contacted, false, "the remote client was never contacted");
+  assert.deepEqual(client.calls, [], "no remote request was issued");
+});
+
 test("agentRebuildContext forwards the Host's session/rebuildContext and reports admission only", async () => {
   const { backend, client } = makeBackend({
     "session/rebuildContext": () => ({ accepted: true }),

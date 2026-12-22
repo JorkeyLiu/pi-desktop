@@ -830,8 +830,8 @@ describe("thinking attempt teardown", () => {
       },
     },
     {
-      name: "overflow recovery stops thinking before compaction and reopens on a real frame",
-      mode: "rerun",
+      name: "provider overflow is terminal: thinking finalizes and no compressed retry continues",
+      mode: "terminal",
       run: async ({ runtime, agent, send }) => {
         const overflow = {
           ...settledContent([thinkingBlock("plan")], "error"),
@@ -848,28 +848,11 @@ describe("thinking attempt teardown", () => {
           await send({ type: "turn_end" });
           await send({ type: "agent_end", messages: [] });
         });
-        (runtime as unknown as { runCompaction: unknown }).runCompaction = vi.fn(
-          async () => true,
-        );
         agent.continue = vi.fn(async () => {
-          expect(
-            (runtime as unknown as { overflowRecoveryInProgress: boolean })
-              .overflowRecoveryInProgress,
-          ).toBe(true);
-          agent.state.messages = [{ role: "user", content: "hello", timestamp: 1 }];
-          await streamAttempt(send, "recovered");
-          await send({
-            type: "message_end",
-            message: settledContent(
-              [thinkingBlock("recovered"), textBlock("recovered response")],
-              "stop",
-            ),
-          });
-          await send({ type: "turn_end" });
-          await send({ type: "agent_end", messages: [] });
+          throw new Error("overflow must not continue with a compressed retry");
         });
         await runtime.prompt("hello", "user-1");
-        expect(agent.continue).toHaveBeenCalledOnce();
+        expect(agent.continue).not.toHaveBeenCalled();
       },
     },
     {

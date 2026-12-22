@@ -16,9 +16,6 @@ export async function runPaletteCommand(commandId: string): Promise<void> {
     case "builtin.session.new":
       await store.newSession();
       break;
-    case "builtin.agent.compact":
-      await store.compactContext();
-      break;
     case "builtin.agent.rebuildContext":
       await store.rebuildContext();
       break;

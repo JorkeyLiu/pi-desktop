@@ -23,26 +23,22 @@ builtin command contracts.
 | id | title | keywords | category | risk | behavior |
 |---|---|---|---|---|---|
 | `builtin.session.new` | New Task | new, chat, task | Session | low | reuse the latest empty session in the current group or create a durable empty session, then focus the composer |
-| `builtin.agent.compact` | Compact Conversation Context | compact, context, tokens | Session | low | create a model-context checkpoint for the idle active session |
 | `builtin.mode.agent` | Switch to Agent | mode, agent | Session | low | reset the idle session's primary Agent to the builtin `default` (provider, model, and thinking level unchanged); with no active session, set the next-session default (`defaultAgentId`) |
 | `builtin.agent.rebuildContext` | Rebuild Context from Transcript | rebuild, context, task flow, message flow, reproject | Session | low | reproject an idle session's model context from its baseline (the latest actual compaction plus later raw rows, or the full transcript when none) as a deterministic checkpoint; the optional `mode` selects `task_flow` (the default) or `message_flow`, both stamp `details.strategy = "task_flow"`, and the projection is recorded in `details.rebuildMode` (**D671**, **D678**, ADR 0344) |
 | `builtin.agent.undoContextRebuild` | Undo Context Rebuild (`commands.undoContextRebuild`) | undo, rebuild, context, restore | Session | low | invert the one active context rebuild, whichever projection mode installed it, by appending a deterministic `context_restore` checkpoint that restores the latest actual compaction prefix plus later raw rows (or the full transcript when none), never an older rebuild projection; available only while one rebuild is active (**D672**, ADR 0344) |
 
 ## 4. Visibility and execution rules
 
-- The five IDs are the complete first-party registry. Removed IDs are not
+- The four IDs are the complete first-party registry. Removed IDs are not
   palette results and are not renderer dispatch cases; plugin commands remain
   independently discoverable.
 - `New Task` uses the current project or temporary group. It selects the
   group's most recent empty session when present; otherwise it reveals the
   empty home on the first frame and creates the durable empty session. The
   action is idempotent within a group.
-- `Compact Conversation Context` is available while the active session is idle;
-  an active turn or checkpoint remains busy according to the existing compaction
-  contract.
 - `Rebuild Context from Transcript` shares the idle path with compaction but is
   not refused while a turn streams: it is accepted and runs at the next safe
-  turn boundary. It issues no provider request, is separate from `/compact`, and
+  turn boundary. It issues no provider request, and
   appends one checkpoint stamped `details.strategy = "task_flow"` with its
   `taskFlow` projection counts and the `task_flow_v1` replay tail. The optional
   request `mode` selects the projection: `task_flow`, the default, keeps the
@@ -141,7 +137,6 @@ in the same registry that feeds palette search
 | alias | palette id |
 |---|---|
 | `/new` | `builtin.session.new` |
-| `/compact` | `builtin.agent.compact` |
 | `/agent-mode` | `builtin.mode.agent` |
 | `/rebuild` | `builtin.agent.rebuildContext` |
 | `/undo-rebuild` | `builtin.agent.undoContextRebuild` |
@@ -149,7 +144,7 @@ in the same registry that feeds palette search
 Aliases share one namespace with template and plugin command names; builtin
 aliases win collisions, then project templates, then user templates, then
 plugin commands. Selecting an alias inserts `/alias `; sending `/new`,
-`/compact`, `/rebuild`, or `/undo-rebuild` alone executes locally without
+`/rebuild`, or `/undo-rebuild` alone executes locally without
 creating an empty prompt. The
 `/agent-mode` alias also supports a prompt body: `/agent-mode <prompt>` resets
 the idle session's primary Agent to the builtin `default` (or the next-session

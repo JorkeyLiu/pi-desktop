@@ -11,7 +11,6 @@ export type BuiltinCommandDef = CommandItem & {
 
 export const BUILTIN_COMMANDS: BuiltinCommandDef[] = [
   { id: "builtin.session.new", title: "New task", category: "Session", keywords: ["new", "chat", "task"], source: "builtin", slash: "new" },
-  { id: "builtin.agent.compact", title: "Compact conversation context", category: "Session", keywords: ["compact", "context", "tokens"], source: "builtin", slash: "compact" },
   { id: "builtin.mode.agent", title: "Switch to Agent", category: "Session", keywords: ["agent"], source: "builtin", slash: "agent-mode" },
   // A task-context rebuild is queued by the runtime, not applied by the
   // command; the transcript compaction row is the completion signal. The title

@@ -10,8 +10,6 @@ import type {
   AgentCapabilityMove,
   AgentCapabilityQuery,
   AgentEventEnvelope,
-  AgentCompactRequest,
-  AgentCompactResponse,
   AgentRebuildContextRequest,
   AgentRebuildContextResponse,
   UiMessage,
@@ -1124,8 +1122,6 @@ export const api = {
     invoke<{ text: string }>(IPC.invoke.speechTranscribe, req),
   speechSynthesize: (req: SpeechSynthesizeRequest) =>
     invoke<SpeechSynthesizeResult>(IPC.invoke.speechSynthesize, req),
-  compact: (req: AgentCompactRequest) =>
-    invoke<AgentCompactResponse>(IPC.invoke.agentCompact, req),
   /**
    * Ask the runtime to rebuild the session's context from the task flow.
    * `accepted` only means the request was queued for the next safe boundary;

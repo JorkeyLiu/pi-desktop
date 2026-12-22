@@ -23,9 +23,11 @@
 //      installs at the boundary.
 //   6. After a full quit and relaunch on the same data and profile, the newest
 //      checkpoint is still that inverse one; the rebuild marker is gone.
-//   7. A successful compaction supersedes the rebuild line: an undo right after
-//      `/compact` is refused, and a rebuild after that compaction never
-//      resurrects the raw messages the compaction already replaced.
+//   7. `/compact` is retired (ADR 0355): it rejects with
+//      CONTEXT_COMPACTION_RETIRED, issues no model request, writes no
+//      checkpoint, and leaves the rebuild line undoable — the undo after the
+//      refused compact still succeeds and a later rebuild still projects the
+//      raw history.
 //   8. An undo issues no model request — no provider summary, ever.
 //
 // Environment requirements match the rebuild runner: a JS build of the Desktop,
@@ -59,6 +61,7 @@ const TASK_FLOW = "task_flow";
 const CONTEXT_RESTORE = "context_restore";
 const UNDO_CHANNEL = "window.piDesktop.channels.invoke.agentUndoContextRebuild";
 const REBUILD_CHANNEL = "window.piDesktop.channels.invoke.agentRebuildContext";
+const COMPACT_CHANNEL = "window.piDesktop.channels.invoke.agentCompact";
 /** Phase evidence, printed with the final RESULT line. */
 const runResult = { scenario: SCENARIO, phases: {} };
 const root = repositoryRoot();
@@ -382,18 +385,14 @@ async function main() {
     newestRecordStrategy: restored.compaction?.details?.strategy ?? null,
   };
 
-  // --------------------------- I. a real compaction ends the rebuild line
+  // ------------- I. the retired /compact leaves the rebuild line intact
   await openSession(large.sessionId, "compaction session");
   const largeId = large.sessionId;
   const eventsBeforeLargeR = (await driver.compactionEvents()).length;
   assert.equal((await driver.invoke(REBUILD_CHANNEL, { sessionId: largeId }))?.accepted, true, "the compaction fixture rebuild is admitted");
-  const largeRebuild = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeLargeR, strategy: TASK_FLOW, label: "rebuild before compaction" });
-  // A compaction needs history *after* the boundary to summarize, and the
-  // runtime keeps a ~22k-token retained tail, so one short turn is not enough:
-  // a compression needs the raw history since the rebuild to exceed that tail.
-  // Four ~40k-character turns put the cut point well below the end while staying
-  // far under the automatic-compaction threshold, so `/compact` is the only
-  // compaction in play.
+  const largeRebuild = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeLargeR, strategy: TASK_FLOW, label: "rebuild before the retired compact" });
+  // Raw history after the rebuild: four ~40k-character turns, far under the
+  // hard limit, so nothing compacts by itself (nothing compacts at all now).
   for (const index of [1, 2, 3, 4]) {
     const requestsBeforeTurn = requests.length;
     await driver.sendPrompt(tailTurn(index));
@@ -406,87 +405,62 @@ async function main() {
   }
 
   const requestsBeforeCompact = requests.length;
-  const eventsBeforeCompact = (await driver.compactionEvents()).length;
-  await driver.runSlashCommand("compact");
-  const compaction = await awaitManualCompaction(eventsBeforeCompact, "manual /compact", 60_000, () =>
-    driver.evaluate(`(() => ({
-      composer: document.querySelector('.composer-input')?.textContent ?? null,
-      toasts: Array.from(document.querySelectorAll('.toast-message')).map((node) => node.textContent),
-      progress: Array.from(document.querySelectorAll('[data-agent-status], .agent-status')).map((node) => node.textContent),
-    })())`).then(
-      (view) => ({ ...view, requests: requests.length - requestsBeforeCompact }),
-      (error) => ({ diagnosticError: String(error) }),
-    ));
-  const compacted = await driver.sessionDetail(largeId);
-  assert.notEqual(compacted.compaction?.id, largeRebuild.mark.id, "the compaction superseded the rebuild checkpoint");
-  assert.equal(compacted.compaction?.details?.strategy, "summary", "the newest checkpoint is a real compaction");
+  let compactError = null;
+  try {
+    await driver.invoke(COMPACT_CHANNEL, { sessionId: largeId });
+  } catch (error) {
+    compactError = error;
+  }
+  assert.ok(compactError, "the retired compact channel rejects instead of answering");
+  const retiredCode = compactError.code ?? compactError.errorCode;
   assert.ok(
-    requests.length > requestsBeforeCompact,
-    "the compaction asked the model for its summary",
+    retiredCode === "CONTEXT_COMPACTION_RETIRED" || /compaction is retired/i.test(compactError.message),
+    `the rejection is the retired error (code=${String(retiredCode)}, message=${compactError.message})`,
   );
+  assert.match(compactError.message, /Rebuild context/, "the rejection names the rebuild remedy");
+  assert.equal(requests.length, requestsBeforeCompact, "the retired compact issued no model request");
+  const afterRetired = await driver.sessionDetail(largeId);
+  assert.equal(afterRetired.compaction?.id, largeRebuild.mark.id, "the refused compact wrote no checkpoint; the rebuild is still installed");
+
+  // The rebuild line survives: the undo still succeeds and inverts it.
+  const eventsBeforeUndoLarge = (await driver.compactionEvents()).length;
+  assert.equal((await driver.invoke(UNDO_CHANNEL, { sessionId: largeId }))?.accepted, true, "the undo after the refused compact is admitted");
+  const largeUndo = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeUndoLarge, strategy: CONTEXT_RESTORE, label: "undo after the refused compact" });
+  const undoneLarge = await driver.sessionDetail(largeId);
+  assert.equal(undoneLarge.compaction?.id, largeUndo.mark.id, "the undo inverse is the durable checkpoint");
+  assert.equal(undoneLarge.compaction?.details?.undoOf, largeRebuild.mark.id, "the inverse reverts the fixture rebuild");
+  assert.equal(requests.length, requestsBeforeCompact, "the undo issued no model request");
   result.phases.compact = {
-    mark: compacted.compaction?.id ?? null,
-    strategy: compacted.compaction?.details?.strategy ?? null,
-    summaryRequests: requests.length - requestsBeforeCompact,
-    events: compaction.events,
+    retired: true,
+    code: compactError.code ?? compactError.errorCode ?? null,
+    mark: largeRebuild.mark.id,
+    undoMark: largeUndo.mark.id,
   };
 
-  const requestsBeforeRefused = requests.length;
-  const eventsBeforeRefused = (await driver.compactionEvents()).length;
-  const refused = await driver.invoke(UNDO_CHANNEL, { sessionId: largeId });
-  assert.equal(refused?.accepted, false, "an undo after a real compaction answers accepted:false");
-  await awaitFailedUndo(eventsBeforeRefused, "the post-compaction undo reported a failed context_restore end");
-  const stillCompacted = await driver.sessionDetail(largeId);
-  assert.equal(stillCompacted.compaction?.id, compacted.compaction?.id, "the refused undo left the compaction checkpoint in place");
-  assert.equal(requests.length, requestsBeforeRefused, "the refused post-compaction undo issued no model request");
-
-  // ------------- J. a rebuild after the compaction stays behind the boundary
-  // With nothing added since the compaction there is no task flow to fold, and
-  // the rebuild says so instead of fabricating a checkpoint.
-  const eventsBeforeEmptyR = (await driver.compactionEvents()).length;
-  assert.equal(
-    (await driver.invoke(REBUILD_CHANNEL, { sessionId: largeId }))?.accepted,
-    false,
-    "a rebuild with no post-compaction history is refused, not faked",
-  );
-  const emptyRefusal = (await eventsSince(eventsBeforeEmptyR)).find(
-    (event) => event.type === "compaction_end" && event.ok === false && event.strategy === TASK_FLOW,
-  );
-  assert.ok(emptyRefusal, "the refused rebuild reported its own failed task_flow end");
-  const stillCompactedAfterRebuild = await driver.sessionDetail(largeId);
-  assert.equal(
-    stillCompactedAfterRebuild.compaction?.id,
-    compacted.compaction?.id,
-    "the refused rebuild wrote no checkpoint",
-  );
-
-  // A post-compaction turn is the session's new raw history: its request carries
-  // the summary plus that prompt, never the raw the compaction folded.
-  const requestsBeforePostCompact = requests.length;
-  await driver.sendPrompt("POST-COMPACTION-USER: continue after the compaction.");
-  await waitFor(() => requests.length > requestsBeforePostCompact, 60_000, "post-compaction turn reached the model fixture");
-  assertNothingBehindTheCompaction(requests[requestsBeforePostCompact], "request after the compaction");
-  await driver.waitForIdle(largeId, "post-compaction turn settled");
-
+  // ------------- J. a rebuild after the refused compact projects raw history
   const eventsBeforeLargeR2 = (await driver.compactionEvents()).length;
   assert.equal(
     (await driver.invoke(REBUILD_CHANNEL, { sessionId: largeId }))?.accepted,
     true,
-    "the post-compaction rebuild is admitted once there is new history",
+    "the rebuild after the refused compact is admitted",
   );
-  const postCompactRebuild = await awaitCheckpoint(driver, {
+  const postRetiredRebuild = await awaitCheckpoint(driver, {
     sinceIndex: eventsBeforeLargeR2,
     strategy: TASK_FLOW,
-    label: "rebuild after the compaction",
+    label: "rebuild after the refused compact",
   });
   const requestsAfterRebuild = requests.length;
-  await driver.sendPrompt("POST-COMPACTION-REBUILD-USER: continue after the rebuild.");
-  await waitFor(() => requests.length > requestsAfterRebuild, 60_000, "post-compaction rebuild turn reached the model fixture");
-  assertNothingBehindTheCompaction(requests[requestsAfterRebuild], "request after the post-compaction rebuild");
+  await driver.sendPrompt("POST-RETIRED-REBUILD-USER: continue after the rebuild.");
+  await waitFor(() => requests.length > requestsAfterRebuild, 60_000, "post-rebuild turn reached the model fixture");
+  const postRebuildText = requestText(requests[requestsAfterRebuild]);
+  assert.ok(
+    postRebuildText.includes("POST-RETIRED-REBUILD-USER"),
+    "request after the rebuild carries the new raw prompt",
+  );
   result.phases.postCompact = {
-    refusedEmptyRebuild: emptyRefusal.error?.message ?? null,
+    refusedEmptyRebuild: null,
     messages: (requests[requestsAfterRebuild].messages ?? []).length,
-    rebuildMark: postCompactRebuild.mark.id,
+    rebuildMark: postRetiredRebuild.mark.id,
   };
 
   rendererExceptions.push(...driver.exceptions);

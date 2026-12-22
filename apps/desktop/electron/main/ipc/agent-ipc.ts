@@ -1,5 +1,5 @@
 import { expandMcpInvocation } from "../composer-mcp";
-import { DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, resolveEffectivePermissionMode, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentPromptAttachment, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
+import { CONTEXT_COMPACTION_RETIRED_MESSAGE, DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, resolveEffectivePermissionMode, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentPromptAttachment, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { expandSlashInvocation, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import {
@@ -771,54 +771,13 @@ export function registerAgentIpc({
     }
   });
 
-  handle(IPC.invoke.agentCompact, async (req: { sessionId: string }) => {
-    rejectNativeAgentOperation(req.sessionId);
-    if (!host || !sidecar) throw new Error("backend unavailable");
-    if (activeTurns.has(req.sessionId)) {
-      throw Object.assign(new Error("Session already has an active turn"), {
-        errorCode: ErrorCodes.AGENT_BUSY,
-      });
-    }
-    const settings = await host.call<any>("settings.get");
-    const detail = await host.call<{ session?: any }>("session.get", {
-      id: req.sessionId,
+  handle(IPC.invoke.agentCompact, async (_req: { sessionId: string }) => {
+    // Retired compatibility surface (ADR 0355): the channel stays registered
+    // so legacy callers get an explicit actionable error instead of a silent
+    // no-op, a false success, or a summary. No host/sidecar/provider work runs.
+    throw Object.assign(new Error(CONTEXT_COMPACTION_RETIRED_MESSAGE), {
+      errorCode: ErrorCodes.CONTEXT_COMPACTION_RETIRED,
     });
-    if (!detail.session) {
-      throw Object.assign(new Error("Session not found"), {
-        errorCode: ErrorCodes.NOT_FOUND,
-      });
-    }
-    const launch = await resolveAgentRuntimeLaunch(
-      req.sessionId,
-      detail.session,
-      settings,
-    );
-    sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
-    // A lost reply is not the sidecar's verdict: the sidecar keeps summarizing
-    // and persists the checkpoint through host-core, so the durable record
-    // decides whether this manual compaction succeeded (issue #795).
-    const startedWith = compactionRecordId(detail.session);
-    let result: unknown;
-    try {
-      result = await sidecar.call("agent.compact", launch.sidecarParams);
-    } catch (error) {
-      if (!isRpcTimeoutError(error)) throw error;
-      const settled = await host.call<{ session?: unknown }>("session.get", {
-        id: req.sessionId,
-      });
-      const landed = compactionRecordId(settled.session);
-      if (landed === startedWith) throw error;
-      logger.app("session", "warn", "manual compaction outlived its transport deadline; the checkpoint landed", {
-        sessionId: req.sessionId,
-        data: { compactionId: landed },
-      });
-      return { accepted: true };
-    }
-    logger.app("session", "info", "context compacted manually", {
-      sessionId: req.sessionId,
-      data: { providerId: launch.providerId, modelId: launch.modelId },
-    });
-    return result;
   });
 
   handle(IPC.invoke.agentRebuildContext, async (req: AgentRebuildContextRequest) => {

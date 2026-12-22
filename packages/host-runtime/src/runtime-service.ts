@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { RuntimePort, TurnStartRequest, TurnSteerRequest } from "@pi-desktop/agent-host";
 import {
+  CONTEXT_COMPACTION_RETIRED_MESSAGE,
   DEFAULT_CONTEXT_REBUILD_MODE,
   ErrorCodes,
   compactionRecordId,
@@ -516,36 +517,14 @@ export class RuntimeService implements RuntimePort {
     await this.requireSidecar().call("asktool.resolve", { ...resolution, sessionId, requestId });
   }
 
-  /** Manual context checkpoint on an idle session. */
-  async compact(sessionId: string): Promise<{ accepted: boolean }> {
-    if (this.activeTurns.has(sessionId)) throw typedError("Session already has an active turn", ErrorCodes.AGENT_BUSY);
-    const host = this.requireHost();
-    const sidecar = this.requireSidecar();
-    const settings = await host.call<Record<string, unknown>>("settings.get");
-    const detail = await host.call<{ session?: Record<string, unknown> | null }>("session.get", { id: sessionId });
-    if (!detail.session) throw typedError("Session not found", ErrorCodes.NOT_FOUND);
-    const launch = await this.options.launch.resolve(sessionId, detail.session, settings ?? {});
-    sidecar.setProjectInstructionRoot(sessionId, launch.projectPath);
-    // A lost reply says nothing about the sidecar's own verdict: it keeps
-    // summarizing and persists the checkpoint through host-core, so the durable
-    // record decides whether this manual compaction succeeded (issue #795).
-    const startedWith = compactionRecordId(detail.session);
-    try {
-      const result = await sidecar.call<{ accepted?: boolean }>("agent.compact", launch.sidecarParams);
-      return { accepted: result?.accepted !== false };
-    } catch (error) {
-      if (!isRpcTimeoutError(error)) throw error;
-      const settled = await host.call<{ session?: Record<string, unknown> | null }>("session.get", {
-        id: sessionId,
-      });
-      const landed = compactionRecordId(settled.session);
-      if (landed === startedWith) throw error;
-      this.options.log("warn", "manual compaction outlived its transport deadline; the checkpoint landed", {
-        sessionId,
-        compactionId: landed,
-      });
-      return { accepted: true };
-    }
+  /**
+   * Retired compatibility surface (ADR 0355): manual summary compaction no
+   * longer runs on a remote host either. The RACP `session/compact` method
+   * stays registered and answers with this explicit error; nothing is
+   * summarized, mutated, or aliased to a rebuild.
+   */
+  async compact(_sessionId: string): Promise<{ accepted: boolean }> {
+    throw typedError(CONTEXT_COMPACTION_RETIRED_MESSAGE, ErrorCodes.CONTEXT_COMPACTION_RETIRED);
   }
 
   /**

@@ -741,11 +741,10 @@ describe("DesktopAgentRuntime context undo", () => {
     await runtime.dispose();
   });
 
-  it("refuses an undo whose restored context would immediately auto-compact", async () => {
+  it("allows an undo above the former 90% threshold but below the hard limit", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const onEvent = vi.fn();
     const runtime = createRuntime({ host, onEvent });
-    const generateCompaction = vi.spyOn(runtime as any, "generateCompaction");
 
     expect(await runtime.rebuildContext()).toBe(true);
     const rebuild = appendedCheckpoints(host)[0]!;
@@ -756,10 +755,33 @@ describe("DesktopAgentRuntime context undo", () => {
       keepRecentTokens: 1,
     });
 
+    // 210k is past the retired 90% automatic-compaction threshold but below
+    // the true hard limit, so the undo now proceeds instead of refusing.
+    expect(await runtime.undoContextRebuild()).toBe(true);
+    expect(appendedCheckpoints(host)).toHaveLength(2);
+    expect((runtime as any).activeCompaction.id).not.toBe(rebuild.id);
+    expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(false);
+    await runtime.dispose();
+  });
+
+  it("refuses an undo whose restored context would exceed the hard limit", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const rebuild = appendedCheckpoints(host)[0]!;
+    vi.spyOn(runtime as any, "contextBudget").mockReturnValue({
+      tokens: 230_000,
+      hardLimit: 224_000,
+      requestHeadroom: 32_000,
+      keepRecentTokens: 1,
+    });
+
     expect(await runtime.undoContextRebuild()).toBe(false);
 
-    // 210k is past 90% of the 224k hard limit: the preview refuses before
-    // anything is appended, so the rebuild stays installed and visible.
+    // At/above the hard limit the preview refuses before anything is
+    // appended, so the rebuild stays installed and visible.
     expect(appendedCheckpoints(host)).toHaveLength(1);
     expect((runtime as any).activeCompaction.id).toBe(rebuild.id);
     expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(true);
@@ -770,10 +792,9 @@ describe("DesktopAgentRuntime context undo", () => {
       strategy: "context_restore",
       error: {
         code: "CONTEXT_COMPACTION_FAILED",
-        message: expect.stringContaining("immediately require automatic compaction"),
+        message: expect.stringContaining("run a context rebuild first"),
       },
     });
-    expect(generateCompaction).not.toHaveBeenCalled();
     await runtime.dispose();
   });
 

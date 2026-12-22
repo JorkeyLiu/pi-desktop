@@ -26,6 +26,10 @@ export function err<T = never>(
   };
 }
 
+/** Actionable text for `CONTEXT_COMPACTION_RETIRED`, shared by every legacy surface. */
+export const CONTEXT_COMPACTION_RETIRED_MESSAGE =
+  "Context compaction is retired and no summary was generated. Use Rebuild context (/rebuild, or the context inspector) to rebuild this conversation's context, then undo with /undo-rebuild if needed; your history is unchanged.";
+
 export const ErrorCodes = {
   PROTOCOL_MISMATCH: "PROTOCOL_MISMATCH",
   HOST_UNAVAILABLE: "HOST_UNAVAILABLE",
@@ -117,6 +121,12 @@ export const ErrorCodes = {
   MODEL_ALIAS_TOO_LONG: "MODEL_ALIAS_TOO_LONG",
   CONTEXT_TOO_LARGE: "CONTEXT_TOO_LARGE",
   CONTEXT_COMPACTION_FAILED: "CONTEXT_COMPACTION_FAILED",
+  /**
+   * Automatic/manual summary compaction of a main session is retired
+   * (ADR 0355). The legacy surfaces that still carry this code answer with
+   * it instead of summarizing, silently no-oping, or aliasing a rebuild.
+   */
+  CONTEXT_COMPACTION_RETIRED: "CONTEXT_COMPACTION_RETIRED",
   STREAM_FAILED: "STREAM_FAILED",
   EMPTY_MODEL_RESPONSE: "EMPTY_MODEL_RESPONSE",
   /**

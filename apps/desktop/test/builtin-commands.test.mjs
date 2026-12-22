@@ -13,13 +13,12 @@ const [registry, dispatch, specEn, specZh] = await Promise.all([
 
 const coreIds = [
   "builtin.session.new",
-  "builtin.agent.compact",
   "builtin.mode.agent",
   "builtin.agent.rebuildContext",
   "builtin.agent.undoContextRebuild",
 ];
 
-const coreAliases = ["new", "compact", "agent-mode", "rebuild", "undo-rebuild"];
+const coreAliases = ["new", "agent-mode", "rebuild", "undo-rebuild"];
 // Plan/Goal operating modes are removed: a primary Agent is only a
 // user-owned Markdown persona prompt, so the mode-switch commands and their
 // composer slash aliases must not exist in the registry or dispatch. Spec

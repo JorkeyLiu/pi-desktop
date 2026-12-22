@@ -100,7 +100,6 @@ export function createTranscriptSlice({
   flushPendingSessionConfiguration,
 }: TranscriptSliceDependencies): Pick<
   AppState,
-  | "compactContext"
   | "rebuildContext"
   | "undoContextRebuild"
   | "retryAssistantMessage"
@@ -122,39 +121,6 @@ export function createTranscriptSlice({
   };
   return {
     ...createRebuildSlice({ get, set, withoutRecordKey }),
-
-    compactContext: async () => {
-      const state = get();
-      const sessionId = state.activeSessionId;
-      if (!sessionId || state.isRunning) return;
-      set((current) => ({
-        isRunning: true,
-        runningSessions: {
-          ...current.runningSessions,
-          [sessionId]: true,
-        },
-      }));
-      try {
-        await api.compact({ sessionId });
-      } catch (error) {
-        set((current) => ({
-          isRunning:
-            current.activeSessionId === sessionId ? false : current.isRunning,
-          runningSessions: {
-            ...current.runningSessions,
-            [sessionId]: false,
-          },
-        }));
-        if ((error as { code?: string })?.code !== "CONTEXT_COMPACTION_FAILED") {
-          get().showToast(
-            error instanceof Error
-              ? error.message
-              : i18n.t("contextCompaction.failed"),
-            { variant: "error" },
-          );
-        }
-      }
-    },
 
     retryAssistantMessage: async (messageId) => {
       if (!canEdit()) return;

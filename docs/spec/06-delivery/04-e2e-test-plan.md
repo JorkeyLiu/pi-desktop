@@ -9737,6 +9737,12 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 
 #### E2E-084: Long tool loop compacts before the provider context limit
 
+> Superseded by ADR 0355: main-session summary compaction (threshold,
+> overflow retry, `new_context`, `/compact`) is retired. The current
+> expectation is the hard-limit terminal `CONTEXT_TOO_LARGE` stop with
+> history preserved, plus manual rebuild/undo; the steps below are retained
+> as the historical scenario record.
+
 - **Preconditions**: Provider configured with known pi-ai context/output
   limits; a fixture can produce repeated tool turns and large capped tool
   results without finishing the agent run. Automatic protection is always on
@@ -10949,8 +10955,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   controls in English. 2) Switch the primary Agent via the picker on the idle
   session and send a prompt; confirm the turn uses the new persona and no
   approval surface appears. 3) Inspect the Commands section and confirm it
-  contains `builtin.session.new`, `builtin.agent.compact`, and the Switch-to-Agent
-  `builtin.mode.agent`, with `/new`, `/compact`, and `/agent-mode` in the builtin
+  contains `builtin.session.new` and the Switch-to-Agent
+  `builtin.mode.agent`, with `/new` and `/agent-mode` in the builtin
   `/` group. Confirm the removed command IDs (`builtin.mode.plan`,
   `builtin.mode.goal`), `/plan-mode`, `/goal-mode`, and the `newChat` /
   `openProject` / `openSettings` dispatch aliases are absent. Type a prompt and

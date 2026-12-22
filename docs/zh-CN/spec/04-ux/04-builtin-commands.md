@@ -22,21 +22,18 @@ builtin.<domain>.<action>
 | id | 标题 | 关键词 | 类别 | 风险 | 行为 |
 |---|---|---|---|---|---|
 | `builtin.session.new` | 新建任务 | new、chat、task | Session | 低 | 复用当前分组最新空会话，否则立即露出空首页并创建持久空会话，然后聚焦输入框 |
-| `builtin.agent.compact` | 压缩对话上下文 | compact、context、tokens | Session | 低 | 为当前空闲会话创建模型上下文检查点 |
 | `builtin.mode.agent` | 切换到 Agent | mode、agent | Session | 低 | 将空闲会话模式设为 Agent |
 | `builtin.agent.rebuildContext` | 从转录重建上下文 | rebuild、context、task flow、reproject | Session | 低 | 从基线（最近一次实际压缩加其后的原始行，没有压缩时为完整转录）为当前空闲会话重新投影模型上下文，生成确定性的任务流检查点（**D671**、ADR 0344） |
 | `builtin.agent.undoContextRebuild` | 撤销上下文重建（`commands.undoContextRebuild`） | undo、rebuild、context、restore | Session | 低 | 通过追加确定性的 `context_restore` 检查点反向撤销唯一活动任务流重建，恢复最近一次实际压缩前缀及其后全部原始行（没有压缩时为完整转录），绝不恢复更早的重建投影；仅在存在唯一活动重建时可用（**D672**、ADR 0344） |
 
 ## 4. 可见性与执行规则
 
-- 五个 ID 构成完整的第一方 registry。移除的 ID 不会出现在命令面板结果中，
+- 四个 ID 构成完整的第一方 registry。移除的 ID 不会出现在命令面板结果中，
   也不再有渲染器 dispatch case；插件命令仍可独立发现。
 - `New Task` 使用当前项目或临时分组。若该组最新会话为空则选中复用；否则
   在第一帧露出空首页并创建持久空会话。同一分组内该操作是幂等的。
-- `Compact Conversation Context` 在当前会话空闲时可用；活动回合或检查点期间
-  继续遵循既有的忙碌与压缩契约。
 - `Rebuild Context from Transcript` 与压缩共享空闲路径，但在回合流式进行时不会被拒绝：
-  请求被接受，并在下一个安全回合边界执行。它不发提供商请求、与 `/compact` 相互独立，
+  请求被接受，并在下一个安全回合边界执行。它不发提供商请求，
   并追加一个标记 `details.strategy = "task_flow"` 的检查点，带 `taskFlow` 投影计数与
   `task_flow_v1` 重放尾部。后续重建移动唯一活动重建线，绝不增加第二行（**D671**，
   由 **D672** 修订、ADR 0344）。
@@ -88,12 +85,11 @@ type CommandExecutionResult =
 | 别名 | 命令面板 ID |
 |---|---|
 | `/new` | `builtin.session.new` |
-| `/compact` | `builtin.agent.compact` |
 | `/agent-mode` | `builtin.mode.agent` |
 | `/rebuild` | `builtin.agent.rebuildContext` |
 | `/undo-rebuild` | `builtin.agent.undoContextRebuild` |
 
-用户模板和插件命令。选择别名会插入 `/alias `；单独发送 `/new`、`/compact`、
+用户模板和插件命令。选择别名会插入 `/alias `；单独发送 `/new`、
 `/rebuild` 或 `/undo-rebuild` 时，会在本地执行，不会创建空提示。`/agent-mode` 支持
 附带提示词：
 `/agent-mode <prompt>` 会切换空闲会话（或下一个会话默认值），并通过正常提示路径发送

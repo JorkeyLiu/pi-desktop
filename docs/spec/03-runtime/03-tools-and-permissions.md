@@ -8,8 +8,8 @@
 | Topic | Decision |
 |---|---|
 | Harness | One open harness for every primary Agent: same tools, MCP, permission mechanism, model selection, normal termination/cancellation (D670 / ADR 0343). There are no Agent/Plan/Goal modes and no mode-specific tool catalogs, prompts, or approval surfaces. |
-| Primary Agent tools | Read / Glob / Grep / Write / Edit / Bash / TodoWrite / new_context / asktool / BrowserPreview / GenerateImages + registered plugin tools + optional Jev classifier |
-| Removed tools | `EnterPlanMode` / `SubmitPlan` / `EnterGoalMode` / `SubmitGoal` no longer exist; `new_context` compacts instead of switching modes |
+| Primary Agent tools | Read / Glob / Grep / Write / Edit / Bash / TodoWrite / asktool / BrowserPreview / GenerateImages + registered plugin tools + optional Jev classifier |
+| Removed tools | `EnterPlanMode` / `SubmitPlan` / `EnterGoalMode` / `SubmitGoal` no longer exist; `new_context` is retired with main-session summary compaction (ADR 0355) and is no longer offered |
 | Removed gating | No Write/Edit hard deny, no plugin plan-safe gating, no contract-mode rules; permission modes (`ask` / `accept-edits` / `auto`) and the outside-path gate apply uniformly |
 | Plugin `planSafeActions` | Historical (ADR 0211): the manifest field is still carried, but no mode gate consumes it — every registered plugin tool is offered to the single harness under the normal risk/permission policy |
 | Local permission approval | No automatic deadline; explicit decision or cancellation required |
@@ -27,7 +27,6 @@ Let the agent get things done, but stay under control by default.
 | Tool | Risk | Description |
 |---|---|---|
 | `Read` | low | Read files within the workspace; returns line-numbered content and a `[path#TAG]` header |
-| `new_context` | low | Start a new context window at the next turn boundary; takes no parameters and changes no environment state |
 | `Glob` | low | List files by pattern |
 | `Grep` | low | Content search; uses system `rg` when installed, else in-process; mints a per-file `tag` |
 | `BrowserPreview` | low | Open a workspace-relative preview in the bundled Browser plugin (fails if `pi.browser` is disabled) |
@@ -730,9 +729,10 @@ bypass this policy.
 ### 10.1 Removed contract tools (historical)
 
 `EnterPlanMode`, `SubmitPlan`, `EnterGoalMode`, and `SubmitGoal` no longer
-exist. `new_context` needs no confirmation: it only asks the runtime to compact
-at the next turn boundary, which the host would do on its own once the hard
-budget is reached (see [02-agent-runtime](02-agent-runtime.md) §5.1).
+exist. `new_context` is likewise gone: main-session summary compaction is
+retired (ADR 0355), so the tool is neither offered nor honored; a legacy
+definition naming it drops the name like any other unassignable tool (see
+[02-agent-runtime](02-agent-runtime.md) §5.1).
 `.pi/plan/*.md` and `.pi/goal/*.md` artifacts are not created; no approval
 workflow, mode transition, or active-turn/configuration boundary remains.
 Historical transcripts may still name these tools; the visible tool list is

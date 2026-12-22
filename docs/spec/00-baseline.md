@@ -185,7 +185,7 @@
     `project.set`; group sessions and context default to the primary root,
     while explicit absolute paths under registered group roots use host
     canonical containment**
-43. Context management: **pi-native checkpoint summaries in Codex's shape —
+43. *(superseded for the main session by ADR 0355)* Context management: **pi-native checkpoint summaries in Codex's shape —
      inline compaction at the deterministic pre-request hard guard, the summary
      plus only the latest active user message while a turn continues (and no
      naked historical user messages after a completed turn), durable host
@@ -227,3 +227,10 @@ details:
 > D623 / ADR 0064 amends the inline automatic compaction trigger to 90% of
 > the derived hard budget. The hard limit remains the final provider-request
 > guard; no background compaction or storage/protocol change is introduced.
+> ADR 0355 then retires main-session summary compaction entirely: automatic
+> threshold/next-turn compaction, the overflow compressed retry, manual
+> `/compact`, and the model `new_context` tool are gone; the hard limit alone
+> stops a turn with an actionable `CONTEXT_TOO_LARGE` error and manual
+> rebuild/undo are the remedy. Item 43 above is superseded accordingly;
+> stored summary, fresh-window, and retained-tail fallback checkpoints still
+> decode, replay, and serve as rebuild baselines.

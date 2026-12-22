@@ -416,22 +416,15 @@ type AgentCompactRequest = { sessionId: string };
 type AgentCompactResponse = { accepted: boolean };
 ```
 
-`pi-desktop/agent/compact` creates a model-context checkpoint for an idle
-session. It is available even when automatic context protection is disabled.
-Missing provider/session configuration fails through the normal `AppError`
-envelope; an active turn or compaction returns `AGENT_BUSY`.
-
-`agent.compact` is a blocking summary request, not a status poll: the sidecar
-serializes the conversation into one prompt, streams one model summary, and may
-retry a transient failure. Its transport deadline is therefore derived from that
-budget — `(1 + 3) × 180s` stream watchdog `+ 14s` of retry backoff `+ 10s`
-slack — instead of the flat 130s default, which expired while the sidecar was
-still summarizing a large context (**D614**, issue #795). The host also treats a
-transport deadline as "unknown" rather than "failed": when the call times out it
-re-reads the session's durable record, and reports success when a new checkpoint
-landed, because the sidecar persists through host-core whether or not Electron
-received the reply. A verdict the sidecar itself reported (for example
-`CONTEXT_COMPACTION_FAILED`) is never reconciled this way.
+`pi-desktop/agent/compact` is a **retired compatibility surface** (ADR 0355):
+the channel stays registered so older callers fail explicitly instead of
+silently. Every invocation — idle or busy, desktop or native session —
+rejects with `CONTEXT_COMPACTION_RETIRED` and the actionable rebuild
+guidance; no host read, sidecar call, provider request, or mutation runs,
+and no success is reported. The request/response types remain on the wire
+for compatibility. The same retired error answers sidecar `agent.compact`,
+RACP `session/compact`, remote `agentCompact`, and extension `ctx.compact`;
+the MCP `pi_agent_compact` operation is removed from the catalog entirely.
 
 ### 5.4a rebuildContext
 
@@ -977,8 +970,8 @@ status fallback.
 is active. `starting` is the prompt handoff; `waiting-model` is the interval
 after a provider request is issued and before the first assistant event;
 `preparing` is the gap after a tool batch and before the next provider request;
-`compacting` is an in-progress context checkpoint (threshold, overflow, or
-manual); `recovering` is the silent-turn re-run; `retrying` is an abortable
+`compacting` is an in-progress context checkpoint (a queued rebuild or
+undo draining at its safe boundary; summary compaction is retired, ADR 0355); `recovering` is the silent-turn re-run; `retrying` is an abortable
 provider backoff; and `waiting-subagents` is a parent wait on delegated work,
 with a live running count and each target's latest coarse child action (waiting
 for the model, thinking, or the current tool). The renderer keeps this status
@@ -999,10 +992,10 @@ while a Bash tool runs; it is not an AgentEvent.
 `turn_end` closes one model/tool turn but is not a terminal desktop run event:
 another provider request may follow immediately. Renderer busy state and
 durable turn completion therefore settle only on `agent_end` or `error`.
-Compaction is always inline: `compaction_start` keeps the run busy, a manual
-operation settles on its matching `compaction_end`, and threshold/overflow
-compaction stays inside the active agent run. There is no pre-computed phase to
-distinguish (D203).
+Checkpoint installation is always inline: `compaction_start` keeps the run
+busy and the operation settles on its matching `compaction_end`. There is no
+pre-computed phase to distinguish (D203), and no automatic threshold or
+overflow compaction remains to run ahead of the boundary (ADR 0355).
 
 `compaction_end.mark` is present whenever a checkpoint was installed. It is the
 renderer's whole view of that compaction: `id`, the `throughMessageId` anchor the
@@ -1047,10 +1040,9 @@ settles through an `ok: false` end carrying the `TURN_ABORTED` code instead of
 leaving the renderer waiting. Both rebuild modes queue the same way and report
 the same family; `rebuildMode` distinguishes the projection, never the strategy.
 
-Automatic summary failures may still produce a successful lifecycle event with
-`fallback: "retained_tail"`; this means a durable, aggressively bounded tail
-checkpoint was installed and the run may continue with reduced historical
-context. Manual compaction never silently falls back.
+Stored `fallback: "retained_tail"` checkpoints from before the retirement
+(ADR 0355) still replay their retained window; no new fallback checkpoint is
+ever produced, and no lifecycle event claims one.
 
 Provider `error` events may include bounded diagnostic fields in
 `AppError.details`: `phase` (`request` or `stream`), `providerStatus`,
@@ -2756,7 +2748,7 @@ Submit-time resolution distinguishes three outcomes: a resolved
 builtin/plugin/extension command dispatches locally, a template, an unknown
 alias, and a command entry without a dispatchable id stay on the prompt path,
 and an unreadable source refuses the submission. The refusal is deliberate —
-with the source down the composer cannot prove `/compact` is not a builtin, and
+with the source down the composer cannot prove `/rebuild` is not a builtin, and
 a control command sent to the model as literal text is acted on. The refusal
 keeps the draft, shows `chat.slashCommandSourceUnavailable`, and leaves the TTL
 cache cold so the next submit retries the read; a warm cache keeps resolving
@@ -2988,7 +2980,6 @@ The named tools cover the common Agent workflow:
   `pi_session_rename`, `pi_session_fork`, `pi_session_delete`,
   `pi_session_configure`
 - `pi_agent_prompt`, `pi_agent_status`, `pi_agent_stop`, `pi_agent_abort`,
-  `pi_agent_compact`
 - `pi_plans_pending`, `pi_plans_resolve`
 - `pi_workspace_diff`, `pi_fs_list`, `pi_fs_read`
 
@@ -3092,8 +3083,9 @@ Native continuation refusal codes include `NATIVE_PI_SESSION_BUSY`,
 `NATIVE_PI_SESSION_CHANGED`, `NATIVE_PI_PROVIDER_UNAVAILABLE`, and
 `NATIVE_PI_PROJECT_UNTRUSTED` plus format/newline/cwd-specific codes.
 
-Native compact and queue push/list reject with `NATIVE_PI_UNSUPPORTED` before
-Desktop host/queue access. Queue remove/prioritize continue to take an opaque
+Native compact rejects with `CONTEXT_COMPACTION_RETIRED` (ADR 0355) before
+Desktop host/queue access, like every other compact surface; queue push/list
+reject with `NATIVE_PI_UNSUPPORTED`. Queue remove/prioritize continue to take an opaque
 host `turnId`, not a session id: native paths never create host queue entries.
 Supporting a native queue later requires an explicit source/session contract;
 a turn-id prefix is not source authentication.

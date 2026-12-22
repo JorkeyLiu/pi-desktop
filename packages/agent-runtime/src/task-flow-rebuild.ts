@@ -36,10 +36,7 @@ import {
   CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
   TASK_FLOW_RETAINED_TAIL_SHAPE,
 } from "./compaction-tail.js";
-import {
-  automaticCompactionThresholdFor,
-  type ContextBudget,
-} from "./context-budget.js";
+import type { ContextBudget } from "./context-budget.js";
 import {
   MESSAGE_FLOW_SUMMARY_MARKER,
   projectMessageFlow,
@@ -162,7 +159,6 @@ export type ContextCheckpointHost = {
   beforeTokens: () => number;
   /** Budget the candidate checkpoint would install. */
   candidateBudget: (checkpoint: ContextCompactionRecord) => ContextBudget;
-  isCompactionEnabled: () => boolean;
   /** Provider-safe duplicate-tool-call removal for replayed raw messages. */
   normalizeToolCalls: (messages: AgentMessage[]) => AgentMessage[];
   createCheckpoint: (input: {
@@ -563,7 +559,7 @@ export class ContextCheckpointLifecycle {
         ),
         fileOps: { read: new Set(), written: new Set(), edited: new Set() },
         settings: {
-          enabled: this.host.isCompactionEnabled(),
+          enabled: false,
           reserveTokens: 0,
           keepRecentTokens: 0,
         },
@@ -639,7 +635,7 @@ export class ContextCheckpointLifecycle {
         tokensBefore: this.host.beforeTokens(),
         fileOps: { read: new Set(), written: new Set(), edited: new Set() },
         settings: {
-          enabled: this.host.isCompactionEnabled(),
+          enabled: false,
           reserveTokens: 0,
           keepRecentTokens: 0,
         },
@@ -655,14 +651,15 @@ export class ContextCheckpointLifecycle {
       },
     });
     // Preview what the restored view would cost before anything is appended or
-    // installed: an undo that immediately trips automatic compaction would
-    // replace one problem with another, so it is refused and the current view
-    // stays exactly as it is.
+    // installed: only the true hard limit refuses an undo now that automatic
+    // summary compaction is retired, so a restore above the former trigger
+    // but below the limit still installs. An over-limit restore is refused
+    // and the current view stays exactly as it is.
     const budget = this.host.candidateBudget(checkpoint);
-    if (budget.tokens >= automaticCompactionThresholdFor(budget)) {
+    if (budget.tokens >= budget.hardLimit) {
       return this.finishFailure(
         strategy,
-        "Context undo was refused: the restored context would immediately require automatic compaction",
+        "Context undo was refused: the restored context would exceed the safe model budget; run a context rebuild first",
         checkpoint.tokensBefore,
       );
     }

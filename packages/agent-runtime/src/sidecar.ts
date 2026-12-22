@@ -41,6 +41,8 @@ import { applyNodeNetworkProxy } from "./node-proxy.js";
 import { applyAdditiveDefaultCaCertificates } from "./system-ca.js";
 import { NATIVE_PI_SESSION_PREFIX } from "./native-pi-session-id.js";
 import {
+  CONTEXT_COMPACTION_RETIRED_MESSAGE,
+  ErrorCodes,
   isCommandShellOption,
   normalizeAgentId,
   normalizeNetworkProxy,
@@ -613,9 +615,11 @@ async function handle(method: string, params: any): Promise<unknown> {
       );
     }
     case "agent.compact": {
-      const runtime = await runtimeFor(params);
-      await runtime.compactManually();
-      return { accepted: true };
+      // Retired compatibility surface (ADR 0355): no runtime is created, no
+      // provider request is made, and nothing is mutated or aliased to a rebuild.
+      throw Object.assign(new Error(CONTEXT_COMPACTION_RETIRED_MESSAGE), {
+        errorCode: ErrorCodes.CONTEXT_COMPACTION_RETIRED,
+      });
     }
     case "agent.rebuildContext": {
       // A rebuild queues on the session's live runtime and installs at that

@@ -327,7 +327,6 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const onEvent = vi.fn();
     const runtime = createRuntime({ host, onEvent });
-    const generateCompaction = vi.spyOn(runtime as any, "generateCompaction");
 
     const accepted = await runtime.rebuildContext();
 
@@ -362,7 +361,6 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       retainedTailMode: "completed_turn",
     });
     expect(checkpoint.usage).toBeUndefined();
-    expect(generateCompaction).not.toHaveBeenCalled();
     await runtime.dispose();
   });
 
@@ -1824,7 +1822,6 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const onEvent = vi.fn();
     const runtime = createRuntime({ host, onEvent });
     vi.spyOn(runtime as any, "contextBudget").mockReturnValue(overBudget());
-    const generateCompaction = vi.spyOn(runtime as any, "generateCompaction");
 
     expect(await runtime.rebuildContext()).toBe(false);
 
@@ -1840,8 +1837,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(
       host.call.mock.calls.filter(([method]) => method === "session.appendCompaction"),
     ).toEqual([]);
-    // The rebuild never falls back to a model-generated summary.
-    expect(generateCompaction).not.toHaveBeenCalled();
+    // The rebuild never falls back to a model-generated summary (retired).
     await runtime.dispose();
   });
 
@@ -2074,7 +2070,6 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       onEvent,
       pluginTools: [{ name: "plugin_demo_probe", description: "probe", parameters: {} }],
     });
-    const generateCompaction = vi.spyOn(runtime as any, "generateCompaction");
     const requests: Array<{ modelId: string; messages: AgentMessage[] }> = [];
     const assistant = (content: unknown[], stopReason: string) => ({
       role: "assistant",
@@ -2262,8 +2257,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       expect((runtime as any).pendingSteerBinding).toBeUndefined();
 
       // The rebuild is deterministic: one checkpoint, no summary model call.
-      expect(generateCompaction).not.toHaveBeenCalled();
-      expect(host.call.mock.calls.filter(([method]) => method === "session.appendCompaction")).toHaveLength(1);
+        expect(host.call.mock.calls.filter(([method]) => method === "session.appendCompaction")).toHaveLength(1);
       const starts = eventsOf(onEvent).filter((event) => event.type === "compaction_start");
       expect(starts).toEqual([{ type: "compaction_start", reason: "manual", strategy: "task_flow" }]);
       const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");

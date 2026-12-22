@@ -33,11 +33,10 @@
 //      and delegation record are back and only one task-flow notice is present.
 //   7. Undoing the rebuild removes the marker entirely and the next request
 //      carries the raw history again, with no projection notice at all.
-//   8. A real summary compaction after a message_flow rebuild ends the rebuild
-//      line: no marker remains, the newest checkpoint records no projection,
-//      and the undo is refused. The panel control keeps the reader's own
-//      per-session selection for the next rebuild, so it is recorded rather
-//      than asserted to reset.
+//   8. `/compact` is retired (ADR 0355): after a message_flow rebuild it
+//      rejects with CONTEXT_COMPACTION_RETIRED, issues no model request,
+//      writes no checkpoint, and the marker plus undo survive intact. The
+//      panel control keeps the reader's own per-session selection.
 //
 // Every assertion drives a hidden window. The harness builds the child
 // environment with `e2eEnv()` (`PI_E2E=1`, no `PI_E2E_SHOW`), which is the exact
@@ -92,6 +91,7 @@ const MESSAGE_FLOW = "message_flow";
 const CONTEXT_RESTORE = "context_restore";
 const REBUILD_CHANNEL = "window.piDesktop.channels.invoke.agentRebuildContext";
 const UNDO_CHANNEL = "window.piDesktop.channels.invoke.agentUndoContextRebuild";
+const COMPACT_CHANNEL = "window.piDesktop.channels.invoke.agentCompact";
 /** Phase evidence, printed with the final RESULT line. */
 const runResult = { scenario: SCENARIO, phases: {} };
 const root = repositoryRoot();
@@ -649,7 +649,7 @@ async function main() {
       secondAccepted: secondUndo?.accepted ?? null,
     };
 
-    // ------------- J. a real summary compaction ends the mode lifecycle
+    // ------------- J. the retired /compact leaves the rebuild line intact
     const largeId = largeSession.sessionId;
     await openSession(driver, largeId, "compaction session");
     await driver.openContextInspector();
@@ -659,7 +659,7 @@ async function main() {
     const largeRebuild = await awaitCheckpoint(driver, {
       sinceIndex: eventsBeforeLarge,
       strategy: TASK_FLOW,
-      label: "message_flow rebuild before the compaction",
+      label: "message_flow rebuild before the retired compact",
       mode: MESSAGE_FLOW,
     });
     await assertSingleMarker(driver, {
@@ -673,45 +673,51 @@ async function main() {
       await waitFor(() => requests.length > before, 60_000, `compaction-fixture turn ${index} reached the model fixture`);
       await driver.waitForIdle(largeId, `compaction-fixture turn ${index} settled`);
     }
-    const eventsBeforeCompact = (await driver.compactionEvents()).length;
     const requestsBeforeCompact = requests.length;
-    await driver.runSlashCommand("compact");
-    await waitFor(
-      async () =>
-        (await driver.compactionEvents())
-          .slice(eventsBeforeCompact)
-          .some(
-            (event) =>
-              event.type === "compaction_end" &&
-              event.ok === true &&
-              (event.strategy === "summary" || event.mark?.strategy === "summary"),
-          ),
-      90_000,
-      "manual /compact installed a summary checkpoint",
-    );
-    const compacted = await driver.sessionDetail(largeId);
-    assert.equal(compacted.compaction?.details?.strategy, "summary", "the newest checkpoint is a real compaction");
-    assert.ok(requests.length > requestsBeforeCompact, "the compaction asked the model for its summary");
-    const rowsAfterCompact = await assertNoMarker(driver, "after the summary compaction");
+    let compactError = null;
+    try {
+      await driver.invoke(COMPACT_CHANNEL, { sessionId: largeId });
+    } catch (error) {
+      compactError = error;
+    }
+    assert.ok(compactError, "the retired compact channel rejects instead of answering");
+    const retiredCode = compactError.code ?? compactError.errorCode;
+  assert.ok(
+    retiredCode === "CONTEXT_COMPACTION_RETIRED" || /compaction is retired/i.test(compactError.message),
+    `the rejection is the retired error (code=${String(retiredCode)}, message=${compactError.message})`,
+  );
+    assert.match(compactError.message, /Rebuild context/, "the rejection names the rebuild remedy");
+    assert.equal(requests.length, requestsBeforeCompact, "the retired compact issued no model request");
+    const afterRetired = await driver.sessionDetail(largeId);
+    assert.equal(afterRetired.compaction?.id, largeRebuild.mark.id, "the refused compact wrote no checkpoint; the message_flow rebuild is still installed");
+    assert.equal(afterRetired.compaction?.details?.rebuildMode, MESSAGE_FLOW, "the installed checkpoint still records the message_flow projection");
+    const rowsAfterRetired = await assertSingleMarker(driver, {
+      checkpointId: largeRebuild.mark.id,
+      mode: MESSAGE_FLOW,
+      label: "after the refused compact",
+    });
     await driver.closeContextInspector();
     await driver.openContextInspector();
-    // The panel control is the choice the next rebuild asks for, not a
-    // statement about the installed checkpoint: it keeps the reader's own
-    // selection for this session. What the compaction must clear is the
-    // rebuild's recorded mode and its undo, which is asserted below.
-    const panelAfterCompact = await driver.contextModePanel();
-    assert.equal(compacted.compaction?.details?.rebuildMode, undefined, "the real compaction records no rebuild projection");
-    const refusedUndo = await driver.invoke(UNDO_CHANNEL, { sessionId: largeId });
-    assert.equal(refusedUndo?.accepted, false, "the undo is refused after a real compaction");
-    const afterRefused = await driver.sessionDetail(largeId);
-    assert.equal(afterRefused.compaction?.id, compacted.compaction?.id, "the refused undo left the compaction checkpoint in place");
+    const panelAfterRetired = await driver.contextModePanel();
+    const eventsBeforeUndoLarge = (await driver.compactionEvents()).length;
+    assert.equal((await driver.invoke(UNDO_CHANNEL, { sessionId: largeId }))?.accepted, true, "the undo survives the refused compact");
+    const largeUndo = await awaitCheckpoint(driver, {
+      sinceIndex: eventsBeforeUndoLarge,
+      strategy: CONTEXT_RESTORE,
+      label: "undo after the refused compact",
+    });
+    const afterUndo = await driver.sessionDetail(largeId);
+    assert.equal(afterUndo.compaction?.id, largeUndo.mark.id, "the undo inverse is the durable checkpoint");
+    assert.equal(requests.length, requestsBeforeCompact, "the undo issued no model request");
     result.phases.summaryReset = {
-      mark: compacted.compaction?.id ?? null,
-      strategy: compacted.compaction?.details?.strategy ?? null,
-      markerRows: rowsAfterCompact.length,
-      panelMode: panelAfterCompact.mode,
-      summaryRequests: requests.length - requestsBeforeCompact,
-      undoAccepted: refusedUndo?.accepted ?? null,
+      retired: true,
+      code: compactError.code ?? compactError.errorCode ?? null,
+      mark: largeRebuild.mark.id,
+      strategy: afterRetired.compaction?.details?.strategy ?? null,
+      markerRows: rowsAfterRetired.checkpointId ? 1 : 0,
+      panelMode: panelAfterRetired.mode,
+      summaryRequests: 0,
+      undoAccepted: true,
       rebuildMode: largeRebuild.mark.rebuildMode ?? null,
     };
 

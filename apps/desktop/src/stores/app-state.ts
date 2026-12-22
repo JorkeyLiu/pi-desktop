@@ -324,7 +324,6 @@ export type AppState = {
   sendQueuedNow: (promptId: string) => Promise<void>;
   refreshQueuedPrompts: (sessionId: string) => Promise<void>;
   applyQueueChanged: (event: AgentQueueChangedEvent) => void;
-  compactContext: () => Promise<void>;
   /**
    * Ask the runtime to rebuild this session's context from its own task flow.
    *

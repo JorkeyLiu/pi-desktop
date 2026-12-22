@@ -200,7 +200,6 @@ const CONTROL_OPERATION_SPECS: OperationSpec[] = [
   spec("agentInstructionsGet", "agent/instructions/get", "Read global or project AGENTS.md instructions.", "read", ["query"]),
   spec("agentInstructionsSave", "agent/instructions/save", "Write global or project AGENTS.md instructions.", "dangerous", ["input"]),
   spec("agentPrompt", "agent/prompt", "Send a prompt to a session's Agent.", "write", ["request"]),
-  spec("agentCompact", "agent/compact", "Compact an idle session context.", "write", ["request"]),
   spec("agentRebuildContext", "agent/rebuildContext", "Queue a task-context rebuild for a session; the runtime installs it at a safe boundary.", "write", ["request"]),
   spec("agentUndoContextRebuild", "agent/undoContextRebuild", "Undo the newest task-context rebuild for a session; the runtime restores the previous context at a safe boundary.", "write", ["request"]),
   spec("agentAbort", "agent/abort", "Abort an active Agent turn.", "write", ["request"]),
@@ -392,13 +391,6 @@ const CORE_TOOL_SPECS = [
     "Abort the active Agent turn.",
     objectSchema({ sessionId: stringSchema("Target session id.") }, ["sessionId"]),
     "agent/abort",
-    (input) => [input],
-  ),
-  coreTool(
-    "pi_agent_compact",
-    "Compact an idle session context.",
-    objectSchema({ sessionId: stringSchema("Target session id.") }, ["sessionId"]),
-    "agent/compact",
     (input) => [input],
   ),
   coreTool(

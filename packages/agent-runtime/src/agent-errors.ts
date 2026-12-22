@@ -469,6 +469,18 @@ export function classifyAgentError(err: unknown): ClassifiedAgentError {
   if (/CONTEXT_COMPACTION_FAILED/i.test(rawMessage)) {
     return result("CONTEXT_COMPACTION_FAILED", false);
   }
+  if (
+    providerCode === ErrorCodes.CONTEXT_COMPACTION_RETIRED ||
+    /CONTEXT_COMPACTION_RETIRED/i.test(rawMessage)
+  ) {
+    return result("CONTEXT_COMPACTION_RETIRED", false);
+  }
+  if (
+    providerCode === ErrorCodes.CONTEXT_TOO_LARGE ||
+    /CONTEXT_TOO_LARGE/i.test(rawMessage)
+  ) {
+    return result("CONTEXT_TOO_LARGE", false);
+  }
   // Network failures never carry an HTTP status; probe before status logic so
   // "fetch failed" causes don't fall through to the generic bucket. The cause
   // chain is summarized as a coarse category plus the transport errno, so the

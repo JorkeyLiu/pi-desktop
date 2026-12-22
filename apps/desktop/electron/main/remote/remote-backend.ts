@@ -9,7 +9,7 @@
  * speaks RACP-WS to the remote `pi-host`; the renderer is unaware of the
  * transport (spec §3.4). Unsupported remote channels fail closed in the router.
  */
-import { ErrorCodes, IPC } from "@pi-desktop/shared";
+import { CONTEXT_COMPACTION_RETIRED_MESSAGE, ErrorCodes, IPC } from "@pi-desktop/shared";
 import type {
   AgentCompactResponse,
   AgentPromptRequest,
@@ -228,8 +228,11 @@ export function createRemoteBackend(options: RemoteBackendOptions): RemoteBacken
         return { aborted: true };
       }
       case IPC.invoke.agentCompact: {
-        await client.request("session/compact", { sessionId: hostIdFor(args) });
-        return { accepted: true } satisfies AgentCompactResponse;
+        // Retired (ADR 0355): fail locally before any remote request, so a
+        // pre-retirement Host can never summarize on behalf of this client.
+        throw Object.assign(new Error(CONTEXT_COMPACTION_RETIRED_MESSAGE), {
+          errorCode: ErrorCodes.CONTEXT_COMPACTION_RETIRED,
+        });
       }
       case IPC.invoke.agentRebuildContext: {
         // The Host queues the rebuild and installs its checkpoint at a safe

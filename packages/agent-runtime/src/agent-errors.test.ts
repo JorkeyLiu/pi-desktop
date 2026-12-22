@@ -318,6 +318,25 @@ describe("classifyAgentError", () => {
     });
   });
 
+  it("classifies the retired-compaction marker as CONTEXT_COMPACTION_RETIRED, non-retriable", () => {
+    expect(classifyAgentError(Object.assign(
+      new Error("Context compaction is retired and no summary was generated. Use Rebuild context (/rebuild, or the context inspector) to rebuild this conversation's context, then undo with /undo-rebuild if needed; your history is unchanged."),
+      { errorCode: "CONTEXT_COMPACTION_RETIRED" },
+    ))).toMatchObject({ code: "CONTEXT_COMPACTION_RETIRED", retriable: false });
+    expect(classifyAgentError(new Error("CONTEXT_COMPACTION_RETIRED: retired"))).toMatchObject({
+      code: "CONTEXT_COMPACTION_RETIRED", retriable: false,
+    });
+  });
+
+  it("classifies the hard-limit marker by provider code and by message", () => {
+    expect(classifyAgentError(Object.assign(new Error("too large"), {
+      code: "CONTEXT_TOO_LARGE",
+    }))).toMatchObject({ code: "CONTEXT_TOO_LARGE", retriable: false });
+    expect(classifyAgentError(new Error("CONTEXT_TOO_LARGE: exceeds the safe model context budget"))).toMatchObject({
+      code: "CONTEXT_TOO_LARGE", retriable: false,
+    });
+  });
+
   it("keeps context checkpoint failures distinct from provider failures", () => {
     expect(
       classifyAgentError(

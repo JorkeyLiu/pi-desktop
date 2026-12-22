@@ -34,7 +34,7 @@ test("native dispatch and events carry durable user acknowledgement", () => {
 });
 
 test("native compact and session-addressed queue endpoints reject before host or queue access", () => {
-  for (const operation of ["agentCompact", "agentRebuildContext", "agentUndoContextRebuild", "agentQueuePush", "agentQueueList"]) {
+  for (const operation of ["agentRebuildContext", "agentUndoContextRebuild", "agentQueuePush", "agentQueueList"]) {
     const start = agent.indexOf(`handle(IPC.invoke.${operation},`);
     const body = agent.slice(start, agent.indexOf("\n  handle(", start + 1));
     assert.match(body, /rejectNativeAgentOperation\(req\.sessionId\)/, operation);
@@ -45,6 +45,12 @@ test("native compact and session-addressed queue endpoints reject before host or
     }
   }
   assert.match(agent, /errorCode: "NATIVE_PI_UNSUPPORTED"/);
+  // Compact is retired before any native-session check (ADR 0355): the
+  // handler rejects with the retired error and touches no backend at all.
+  const compactStart = agent.indexOf("handle(IPC.invoke.agentCompact,");
+  const compactBody = agent.slice(compactStart, agent.indexOf("\n  handle(", compactStart + 1));
+  assert.match(compactBody, /CONTEXT_COMPACTION_RETIRED/);
+  assert.doesNotMatch(compactBody, /host\.call|rejectNativeAgentOperation/);
 });
 
 // Real slices/IPC with synthetic state; no Electron process or native home.
@@ -66,9 +72,12 @@ test("unsupported native agent IPC never reaches host or queue", async () => {
     registrar: { handle: (channel, handler) => handlers.set(channel, handler) },
     getHost: () => backend, getSidecar: () => backend, getAgentHostBridge: () => backend,
   });
-  for (const operation of ["agentCompact", "agentRebuildContext", "agentUndoContextRebuild", "agentQueuePush", "agentQueueList"]) {
+  for (const operation of ["agentRebuildContext", "agentUndoContextRebuild", "agentQueuePush", "agentQueueList"]) {
     await assert.rejects(handlers.get(IPC.invoke[operation])({ sessionId: "native-pi:fixture", content: "unused", itemId: "unused" }), { errorCode: "NATIVE_PI_UNSUPPORTED" });
   }
+  // Retired compact (ADR 0355) rejects before the native check and before
+  // any backend access (the Proxy above fails the test if touched).
+  await assert.rejects(handlers.get(IPC.invoke.agentCompact)({ sessionId: "native-pi:fixture" }), { errorCode: "CONTEXT_COMPACTION_RETIRED" });
 });
 
 const user = (id) => ({ id, role: "user", content: "identical prompt", createdAt: "2026-09-14T00:00:00Z", status: "complete" });
