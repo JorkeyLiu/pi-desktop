@@ -7045,8 +7045,10 @@ describe("DesktopAgentRuntime subagents", () => {
     try {
       await running;
       // Round 3 exists, so TaskList answered without waiting on the running
-      // child: no clock advance, no steer, no child settlement.
-      expect(requests).toHaveLength(4);
+      // child: no clock advance, no steer, no child settlement. Round 5 is
+      // the idle auto-resume delivering the stopped report once, exactly as
+      // an explicit TaskWait would (unified consumption).
+      expect(requests).toHaveLength(5);
       expect(listResult?.text).toContain("running");
       expect(listResult?.text).toContain("explorer");
       // A snapshot is not a wait outcome.
@@ -7818,6 +7820,43 @@ describe("DesktopAgentRuntime subagents", () => {
     await runtime.dispose();
   });
 
+  it("implicitly delivers a stopped root report once when the parent idles without TaskWait", async () => {
+    const runtime = createRuntime({ subagentDefs: [explorer] });
+    subagentRuns.calls.length = 0;
+    subagentRuns.instances.length = 0;
+    subagentRuns.deferred = true;
+    subagentRuns.resolveRun = undefined;
+    const task = taskTool(runtime);
+    const stop = (runtime as any).agent.state.tools.find(
+      (entry: any) => entry.name === "TaskStop",
+    );
+    const prompt = stubAcceptedPrompt(runtime);
+    const started = await task.execute("task-stopped-1", {
+      agent: "explorer",
+      task: "Find it.",
+    });
+    const delegationId = (started.details as any).delegationId as string;
+    await stop.execute("stop-1", { delegationIds: [delegationId] });
+    await vi.waitFor(() => {
+      expect((runtime as any).delegations.get(delegationId).status).toBe("stopped");
+    });
+    // A stopped report is still a report: idle finalization must deliver it
+    // through the same acceptance receipt as any other settlement.
+    expect((runtime as any).keepTurnOpenForDelegates()).toBe(true);
+    await (runtime as any).resumeAfterDelegations();
+    expect(prompt).toHaveBeenCalledTimes(1);
+    const delivered = String(
+      (prompt.mock.calls as unknown as unknown[][])[0]?.[0] ?? "",
+    );
+    expect(delivered).toContain("aborted");
+    expect((runtime as any).delegations.get(delegationId).reportDelivered).toBe(true);
+    // Single shot: a later idle does not replay the stopped report.
+    await (runtime as any).resumeAfterDelegations();
+    expect(prompt).toHaveBeenCalledTimes(1);
+    subagentRuns.deferred = false;
+    await runtime.dispose();
+  });
+
   it("does not replay a report that TaskWait already returned", async () => {
     const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
@@ -8350,6 +8389,75 @@ describe("DesktopAgentRuntime subagents", () => {
       );
       expect(subagentRuns.calls).toHaveLength(0);
       await runtime.dispose();
+    });
+
+    it("rejects resume and user-direct continue of a disabled definition, and restores on re-enable", async () => {
+      const disabledExplorer: AgentDefinition = { ...explorer, enabled: false };
+      const history: UiMessage[] = [delegateRow("child-1", "task-1")];
+      const seedChain = async (runtime: DesktopAgentRuntime) => {
+        (runtime as any).transcriptHistory.push({
+          id: "task-1",
+          role: "tool",
+          content: "",
+          createdAt: "2026-08-06T00:00:00.000Z",
+          toolCallId: "task-1",
+          toolName: "Task",
+          toolArgs: { agent: "explorer", task: "Explore." },
+          toolResult: { details: { delegationId: "del-1", agent: "explorer", agentId: "explorer", status: "completed" } },
+          toolStatus: "success",
+        });
+        (runtime as any).delegationChains.hydrate(
+          (await import("./delegation-history.js")).rebuildChainsFromTranscript(
+            (runtime as any).transcriptHistory,
+          ),
+        );
+      };
+
+      // An enabled sibling keeps the root Task tool present (a catalog
+      // whose only delegate is disabled offers no delegation tools); the
+      // disabled explorer row itself stays in the catalog snapshot.
+      const scribe: AgentDefinition = { ...explorer, id: "scribe", name: "scribe" };
+      const disabled = createRuntime({ subagentDefs: [disabledExplorer, scribe], history });
+      await seedChain(disabled);
+      subagentRuns.calls.length = 0;
+
+      const resumed = await startTask(disabled, "task-2", {
+        agent: "explorer",
+        task: "Continue.",
+        resume: "del-1",
+      });
+      expect(String((resumed.details as any).error)).toContain("is disabled");
+      expect(subagentRuns.calls).toHaveLength(0);
+
+      await expect(
+        disabled.continueSubagent({
+          sessionId: "session-1",
+          delegationId: "del-1",
+          content: "keep going",
+          messageId: "cont-disabled-1",
+        }),
+      ).rejects.toThrow("is disabled");
+      expect(subagentRuns.calls).toHaveLength(0);
+      await disabled.dispose();
+
+      // Re-enabling (a fresh catalog snapshot with the definition enabled)
+      // restores both paths: resume starts a delegate again.
+      const enabled = createRuntime({ subagentDefs: [explorer], history });
+      await seedChain(enabled);
+      subagentRuns.calls.length = 0;
+      subagentRuns.deferred = true;
+      try {
+        const restored = await startTask(enabled, "task-2", {
+          agent: "explorer",
+          task: "Continue.",
+          resume: "del-1",
+        });
+        expect((restored.details as any).error).toBeUndefined();
+        expect(subagentRuns.calls).toHaveLength(1);
+      } finally {
+        subagentRuns.deferred = false;
+        await enabled.dispose();
+      }
     });
 
     it("reports an unknown resume id without starting a delegate", async () => {
@@ -11714,6 +11822,159 @@ describe("isolated-session subagent worktrees (ADR 0329)", () => {
       await runtime.dispose();
       subagentRuns.deferred = false;
     }
+  });
+
+  it("keeps the worktree owner when the owner live record was pruned", async () => {
+    // Chain: root -> fixer (writable) -> nexus (Task-only) -> writer-worker.
+    // Pruning the fixer live record (the 100-record retention cap) must not
+    // strand the grandchild ownerless: the chain registry retains the key.
+    const host = worktreeHost({ result: "merged", commits: 1 });
+    const coordinator: AgentDefinition = {
+      id: "nexus", name: "nexus", description: "Coordinates writers.",
+      tools: [], prompt: "Delegate and synthesize.", scope: "global",
+    };
+    const writerWorker: AgentDefinition = {
+      id: "writer-worker", name: "writer-worker", description: "Implement a change piece.",
+      tools: ["Read", "Write", "Edit"], prompt: "Implement it.", scope: "builtin",
+    };
+    const runtime = createRuntime({
+      subagentDefs: [writer, coordinator, writerWorker],
+      organization: { parents: { fixer: "default", nexus: "fixer", "writer-worker": "nexus" } },
+      host: host as never, projectPath: "/work/app", workspaceRoot: "/data/wt/app/s1", turnId: "turn-1",
+    });
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    try {
+      const started = await tool(runtime, "Task").execute("task-root", { agent: "fixer", task: "Coordinate." });
+      const fixerId = (started.details as any).delegationId as string;
+      const fixerTools = subagentRuns.calls[0].tools as any[];
+      const nexusStarted = await fixerTools.find((entry: any) => entry.name === "Task").execute("fixer-task-nexus", { agent: "nexus", task: "Delegate." });
+      expect((nexusStarted.details as any).error).toBeUndefined();
+      (runtime as any).delegations.delete(fixerId);
+      const nexusTools = subagentRuns.calls[1].tools as any[];
+      const leafStarted = await nexusTools.find((entry: any) => entry.name === "Task").execute("nexus-task-leaf", { agent: "writer-worker", task: "Write the file." });
+      expect((leafStarted.details as any).error).toBeUndefined();
+      const leafId = (leafStarted.details as any).delegationId as string;
+      expect(calls(host, "worktree.delegate.create")[1]).toEqual({
+        sessionId: "session-1", delegationId: leafId, ownerDelegationId: fixerId,
+      });
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("resolves the owner from persisted chains after a restart, and fails closed without a verifiable key", async () => {
+    const coordinator: AgentDefinition = {
+      id: "nexus", name: "nexus", description: "Coordinates writers.",
+      tools: [], prompt: "Delegate and synthesize.", scope: "global",
+    };
+    const writerWorker: AgentDefinition = {
+      id: "writer-worker", name: "writer-worker", description: "Implement a change piece.",
+      tools: ["Read", "Write", "Edit"], prompt: "Implement it.", scope: "builtin",
+    };
+    const persistedRow = (toolCallId: string, agent: string, delegationId: string, extra: Record<string, unknown> = {}) => ({
+      id: `row-${toolCallId}`, role: "tool", content: "", toolCallId, toolName: "Task",
+      toolArgs: { agent, task: "persisted work" },
+      toolResult: { details: { delegationId, agent, agentId: agent, status: "completed", ...extra } },
+      toolStatus: "success", createdAt: new Date(1_700_000_000_000).toISOString(),
+    }) as unknown as UiMessage;
+    const history = (fixerExtra: Record<string, unknown>) => [
+      persistedRow("call-fixer", "fixer", "d-fixer", fixerExtra),
+      persistedRow("call-nexus", "nexus", "d-nexus", { parentChainId: "d-fixer", parentDelegationId: "d-fixer" }),
+      persistedRow("call-leaf", "writer-worker", "d-leaf", { parentChainId: "d-nexus", parentDelegationId: "d-nexus", worktreeKey: "d-leaf" }),
+    ];
+    const organization = { parents: { fixer: "default", nexus: "fixer", "writer-worker": "nexus" } };
+    // Restart: no live records; the persisted fixer chain carries its key.
+    // The user continues the deep leaf directly, as the product route does.
+    const host = worktreeHost({ result: "merged", commits: 1 });
+    const runtime = createRuntime({
+      subagentDefs: [writer, coordinator, writerWorker], organization,
+      host: host as never, projectPath: "/work/app", workspaceRoot: "/data/wt/app/s1",
+      history: history({ worktreeKey: "d-fixer" }), turnId: "turn-1",
+    });
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    subagentRuns.calls.length = 0;
+    try {
+      const continued = await runtime.continueSubagent({
+        sessionId: "session-1", delegationId: "d-leaf", content: "keep going", messageId: "cont-restart-1",
+      });
+      expect(continued.accepted).toBe(true);
+      expect(calls(host, "worktree.delegate.create")[0]).toEqual({
+        sessionId: "session-1", delegationId: "d-leaf", ownerDelegationId: "d-fixer",
+      });
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+    // Legacy persisted chain with delegation ancestors but no verifiable
+    // key anywhere: fail closed instead of silently owning from the root.
+    const legacyHost = worktreeHost({ result: "merged", commits: 1 });
+    const legacy = createRuntime({
+      subagentDefs: [writer, coordinator, writerWorker], organization,
+      host: legacyHost as never, projectPath: "/work/app", workspaceRoot: "/data/wt/app/s1",
+      history: history({}), turnId: "turn-1",
+    });
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    subagentRuns.calls.length = 0;
+    try {
+      await expect(legacy.continueSubagent({
+        sessionId: "session-1", delegationId: "d-leaf", content: "keep going", messageId: "cont-restart-legacy",
+      })).rejects.toThrow("lineage_unverified");
+      expect(calls(legacyHost, "worktree.delegate.create")).toHaveLength(0);
+      expect(subagentRuns.calls).toHaveLength(0);
+    } finally {
+      await legacy.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("carries sessionWorktree on the immediate Task details for a read-only delegate in an isolated session", async () => {
+    const reader: AgentDefinition = {
+      id: "reader", name: "reader", description: "Read things.",
+      tools: ["Read"], prompt: "Read.", scope: "builtin",
+    };
+    const runtime = createRuntime({
+      subagentDefs: [reader], workspaceRoot: "/data/wt/app/s1", turnId: "turn-1",
+    });
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    try {
+      const started = await tool(runtime, "Task").execute("task-root-sw", { agent: "reader", task: "Read it." });
+      expect((started.details as any).error).toBeUndefined();
+      expect((started.details as any).sessionWorktree).toBe(true);
+      expect((started.details as any).worktreeKey).toBeUndefined();
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it.each(["abort", "dispose"] as const)("does not register a read-only delegate when the root is %s during admission", async (action) => {
+    const reader: AgentDefinition = {
+      id: "reader", name: "reader", description: "Read things.",
+      tools: ["Read"], prompt: "Read.", scope: "builtin",
+    };
+    const runtime = createRuntime({ subagentDefs: [reader], turnId: "turn-1" });
+    subagentRuns.calls.length = 0;
+    subagentRuns.result = undefined;
+    let releasePermission!: (scope: string | undefined) => void;
+    let admissionEntered = false;
+    (runtime as any).resolveSessionPermissionScope = vi.fn(
+      () => new Promise<string | undefined>((resolve) => { admissionEntered = true; releasePermission = resolve; }),
+    );
+    const pending = tool(runtime, "Task").execute("task-f4", { agent: "reader", task: "Read it." });
+    await vi.waitFor(() => expect(admissionEntered).toBe(true));
+    if (action === "abort") await runtime.abort(); else await runtime.dispose();
+    releasePermission("ask");
+    const result = await pending;
+    expect((result.details as any).error).toContain("parent turn ended");
+    expect(subagentRuns.calls).toHaveLength(0);
+    expect((runtime as any).delegations.size).toBe(0);
+    expect((runtime as any).spawnAdmission.reservations).toBe(0);
+    await runtime.dispose();
   });
 
   it("describes every settlement in the report", () => {

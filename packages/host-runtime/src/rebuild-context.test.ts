@@ -67,7 +67,7 @@ const launch: LaunchResolver = {
       providerId: String(session.providerId ?? "p1"),
       modelId: String(session.modelId ?? "m1"),
       projectPath: "/work/project",
-      sidecarParams: { sessionId, mode: "agent" },
+      sidecarParams: { sessionId },
     };
   },
 };
@@ -169,12 +169,11 @@ describe("RuntimeService task-context rebuild", () => {
     await expect(service.rebuildContext("s1")).rejects.toThrow("sidecar RPC timeout: agent.rebuildContext");
   });
 
-  it("forwards the requested projection beside the Agent identity echo", async () => {
+  it("forwards the requested projection as rebuildMode", async () => {
     const { sidecar, service } = build();
     await expect(service.rebuildContext("s1", "message_flow")).resolves.toEqual({ accepted: true });
-    // `mode` stays the deprecated Agent identity of the launch payload; the
-    // projection travels as `rebuildMode` so the two never overwrite each other.
-    expect(sidecar.calls[0].params).toMatchObject({ rebuildMode: "message_flow", mode: "agent" });
+    expect(sidecar.calls[0].params).toMatchObject({ rebuildMode: "message_flow" });
+    expect(sidecar.calls[0].params).not.toHaveProperty("mode");
     const dflt = build();
     await expect(dflt.service.rebuildContext("s1")).resolves.toEqual({ accepted: true });
     expect(dflt.sidecar.calls[0].params).toMatchObject({ rebuildMode: "task_flow" });

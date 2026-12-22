@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::{repository, string};
 use crate::db::{ms_to_ts, now_ms, Database};
-use crate::sessions::BUILTIN_PRIMARY_AGENT_ID;
+use crate::sessions::BUILTIN_DEFAULT_AGENT_ID;
 use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -271,7 +271,7 @@ pub(super) fn list(db: &Database) -> Result<Value> {
         FROM sessions s
         LEFT JOIN providers p ON p.id=s.provider_id
         LEFT JOIN models m ON m.provider_id=s.provider_id AND m.model_id=s.model_id
-        WHERE s.deleted_at IS NULL AND s.agent_id='{BUILTIN_PRIMARY_AGENT_ID}'
+        WHERE s.deleted_at IS NULL AND s.agent_id='{BUILTIN_DEFAULT_AGENT_ID}'
         ORDER BY s.updated_at DESC,s.id DESC LIMIT ?1"
     ))?;
     let rows = statement.query_map(params![MAX_DISCOVERABLE_SESSIONS], |row| {

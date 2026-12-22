@@ -136,6 +136,8 @@ export type DelegationView = {
   /** Parent delegation chain id, for direct-child scoping across resumes. */
   parentChainId?: string;
   permissionScope?: string;
+  worktreeKey?: string;
+  sessionWorktree?: boolean;
   /** User-direct interventions delivered to this delegation, in order. */
   userInterventions?: readonly UserIntervention[];
 };
@@ -182,6 +184,8 @@ export function delegationSummary(record: DelegationView): Record<string, unknow
     ...(record.parentDelegationId ? { parentDelegationId: record.parentDelegationId } : {}),
     ...(record.parentChainId ? { parentChainId: record.parentChainId } : {}),
     ...(record.permissionScope ? { permissionScope: record.permissionScope } : {}),
+    ...(record.worktreeKey ? { worktreeKey: record.worktreeKey } : {}),
+    ...(record.sessionWorktree ? { sessionWorktree: true } : {}),
     ...(record.userInterventions && record.userInterventions.length > 0
       ? { userInterventions: [...record.userInterventions] }
       : {}),

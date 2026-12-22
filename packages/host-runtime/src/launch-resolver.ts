@@ -39,10 +39,11 @@ import {
 } from "@pi-desktop/agent-runtime";
 
 import {
-  agentModelCandidates,
   fallbackAgentCatalog,
   fetchAgentCatalog,
   isExplicitModelSelection,
+  knownProviderModelIds,
+  rootAgentPinCandidates,
 } from "./agent-catalog.js";
 import type { HostRpc } from "./host-ports.js";
 
@@ -93,8 +94,6 @@ export type ResolvedLaunch = {
     sessionId: string;
     /** Primary Agent identity the session runs under. */
     agentId: AgentId;
-    /** @deprecated Echo of `agentId` for older runners; new code reads `agentId`. */
-    mode: Mode;
     /** Canonical root definition resolved from the Host catalog. */
     agentDefinition: AgentDefinition;
     /** The full unified catalog for this project scope. */
@@ -295,18 +294,33 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
     );
     // A pin names its provider by id, vendor key, or display name; resolve
     // it against the enabled rows the same way delegate bindings do, and
-    // carry the row id forward so selection below stays by-id.
-    const agentPin = explicitUserModel
-      ? undefined
-      : agentModelCandidates(rootAgent.definition)
-          .map((pin) => {
-            const row = findSubagentProviderSource(
-              pin.providerId,
-              providers.providers.filter((item) => item.enabled !== false),
-            );
-            return row ? { ...pin, providerId: row.id } : undefined;
-          })
-          .find((pin) => pin !== undefined);
+    // carry the row id forward so selection below stays by-id. Candidates
+    // are tried in [model, ...fallbackModels] order: a pin whose model the
+    // provider is no longer known to offer is skipped for the next fallback
+    // instead of silently launching on a delisted model. When every
+    // candidate resolved to a row but none is offered, fail diagnosably;
+    // an unknown model list never rejects a pin.
+    let agentPin: { providerId: string; modelId: string } | undefined;
+    if (!explicitUserModel) {
+      const enabled = providers.providers.filter((item) => item.enabled !== false);
+      const candidates = rootAgentPinCandidates(rootAgent.definition, (providerId) =>
+        findSubagentProviderSource(providerId, enabled),
+      );
+      for (const { pin, row } of candidates) {
+        const known = knownProviderModelIds(row);
+        if (known && !known.has(pin.modelId.trim().toLowerCase())) continue;
+        agentPin = pin;
+        break;
+      }
+      if (!agentPin && candidates.length > 0) {
+        throw launchError(
+          `Agent "${rootAgent.agentId}" model pins are not offered by their providers: ${candidates
+            .map(({ pin }) => `${pin.providerId}/${pin.modelId}`)
+            .join(", ")}`,
+          ErrorCodes.MODEL_NOT_CONFIGURED,
+        );
+      }
+    }
     const defaultProviderId = typeof settings.defaultProviderId === "string" ? settings.defaultProviderId : undefined;
     const defaultModelId = typeof settings.defaultModelId === "string" ? settings.defaultModelId : undefined;
     const provider =
@@ -476,8 +490,6 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
       sidecarParams: {
         sessionId,
         agentId: rootAgent.agentId,
-        // Deprecated echo for older runners; new code reads `agentId`.
-        mode: rootAgent.agentId,
         // Canonical unified definition + catalog (ADR 0354): the runtime
         // derives persona, tools, delegation, and delegate model pins from
         // these.

@@ -1,7 +1,6 @@
 import {
   AGENT_RPC_METHODS,
-  BUILTIN_AGENT_ORGANIZATION,
-  builtinAgentDefinitions,
+  degradedAgentCatalog,
   isModelSelectionSource,
   type AgentCatalog,
   type AgentDefinition,
@@ -55,18 +54,15 @@ export function isExplicitModelSelection(
 
 /**
  * The shipped catalog, used only when the host registry cannot be read at
- * all. It is the product's own builtin definitions and organization — never
- * fabricated user definitions — so an unreadable catalog degrades to the
- * ordinary shipped agents instead of inventing new delegable permissions.
+ * all. It is the product's own builtin definitions with an empty
+ * organization — never fabricated user definitions or delegation edges —
+ * so an unreadable catalog degrades to the ordinary shipped agents
+ * without inventing delegable permissions. (The builtin organization
+ * itself is revived only by the Rust host when no organization file
+ * exists; see `degradedAgentCatalog`.)
  */
 export function fallbackAgentCatalog(): AgentCatalog {
-  return {
-    agents: builtinAgentDefinitions(),
-    organization: BUILTIN_AGENT_ORGANIZATION,
-    diagnostics: [
-      { message: "agent catalog unavailable; using the builtin agents" },
-    ],
-  };
+  return degradedAgentCatalog();
 }
 
 function isAgentCatalog(value: unknown): value is AgentCatalog {
@@ -121,4 +117,40 @@ export function agentModelCandidates(
   return [definition.model, ...(definition.fallbackModels ?? [])].filter(
     (pin): pin is AgentModelPin => !!pin?.providerId?.trim() && !!pin?.modelId?.trim(),
   );
+}
+
+/**
+ * The model ids a provider row is known to offer, lowercased for
+ * comparison, or `undefined` when the row's model list is absent/empty
+ * (unknown — callers must not reject a pin against an unknown list).
+ */
+export function knownProviderModelIds(
+  row: { models?: readonly { id?: unknown }[] } | null | undefined,
+): ReadonlySet<string> | undefined {
+  if (!row?.models?.length) return undefined;
+  const ids = new Set<string>();
+  for (const model of row.models) {
+    if (typeof model?.id === "string" && model.id.trim()) ids.add(model.id.trim().toLowerCase());
+  }
+  return ids.size ? ids : undefined;
+}
+
+/**
+ * A root definition's model pins ([model, ...fallbackModels], in order)
+ * resolved to the provider rows they name, with each pin's providerId
+ * replaced by the row id. Pins naming no resolvable row are omitted;
+ * whether a resolved row still offers the pinned model is the caller's
+ * check (`knownProviderModelIds`), since only launchers know vendor
+ * account availability.
+ */
+export function rootAgentPinCandidates<R extends { id: string }>(
+  definition: Pick<AgentDefinition, "model" | "fallbackModels"> | undefined,
+  findRow: (providerId: string) => R | undefined,
+): { pin: AgentModelPin; row: R }[] {
+  const candidates: { pin: AgentModelPin; row: R }[] = [];
+  for (const pin of agentModelCandidates(definition)) {
+    const row = findRow(pin.providerId);
+    if (row) candidates.push({ pin: { ...pin, providerId: row.id }, row });
+  }
+  return candidates;
 }

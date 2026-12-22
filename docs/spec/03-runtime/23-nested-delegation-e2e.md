@@ -77,7 +77,7 @@ required by any scenario here.
 ## Production-path scenarios
 > **Note on the per-definition-permission rows (S8, F2, F5–F8, F11, and the
 > acceptance-E row and final-validation wording that cite them):** these rows
-> record ADR 0353-period evidence. Their premise — a definition (or an
+> record evidence from the ADR 0353 period. Their premise — a definition (or an
 > omitted definition permission) attaching a permission scope that the
 > session mode then caps — was superseded by ADR 0354: definitions carry no
 > `permission` field, and permissions resolve only from the ADE
@@ -100,7 +100,10 @@ required by any scenario here.
 | S8 | Session `ask`, Nexus permission omitted (inherit), leaf definition explicit `auto`; leaf writes fresh and after direct resume | Exact audited condition: the effective scope must cap the leaf at `ask` on both paths — the host boundary denies and no file lands. (Precondition control, not the audit condition: explicit Nexus `ask` — S8-control, scenario id `S8-control`) (E, Security) |
 | S9 | User steer on the running nested leaf, then user continue after settlement | Stale `expectedTurnId` rejected; steer/resume idempotent by `messageId`; steer text consumed by the leaf; completed-leaf resume runs independently with Main/Nexus not auto-woken (C, D) |
 | S10 | Dispose a runtime with a leaf in flight; reopen with its history | Restart: interrupted work recovers as `[]`-style history — no ghost worker run, no executing ids, recovered `TaskList` states the truth; legacy rows without parent fields recover as root-owned (F) |
-| S11 | Real host: isolated session, Nexus delegate worktree, leaf delegate worktree under it | Leaf merges into the owning worktree first, owner then merges to the session root; post-parent-cleanup leaf continuation follows verified lineage or fails closed — never a blind root fallback (D, F) |
+| S11 (F16-DEEP-LINEAGE-E2E) | Real host (Host-direct NDJSON/SQLite/git evidence only — not a runtime full-chain claim; the runtime deep chain is F12): isolated session, six-edge owner-linked delegate chain L1..L6 each writing its own file, then a post-settle unrelated commit directly on the session root | Each level settles merge=true stepwise into its owner (L6→L5→…→L1→session root) with all six files in the session root; reviving the deepest level by its original `delegationId` branches from the current session tip (unrelated commit + all six files present, never a stale tip); the revived work merges back with every file intact and no residual delegate worktrees/branches (D, F) |
+| S14 (F13-PARALLEL-COORDINATORS) | Two instances of the same coordinator definition in parallel under root, each dispatching its own leaves, plus an independent Auditor branch direct from root; gates force B-before-A completion; instance A consumes leaf A1 via explicit `TaskWait` and leaf A2 implicitly after ending its turn | Out-of-order completion order is gate-forced and logged (B1→SYNTH-B→A1→A2→SYNTH-A); root harvests each coordinator synthesis and the auditor report exactly once (delivery records, not raw text counts); A2's scripted tool failure (Write into a missing directory) is consumed by its own coordinator and relayed in its synthesis; sibling sentinels never cross (no leaf sentinels at root, no cross-branch/auditor leakage into a coordinator) (C, E) |
+| S15 (F15-STOP-REPORT-RESUME-GUARDS) | Nexus `TaskStop`s its held leaf; then the leaf definition is disabled/enabled across fresh catalog snapshots with rebuilt history (the S10 restart seam); then the same `messageId` is continued twice | (a) Exactly one harvested `TaskStop` tool-result entry reaches the coordinator and zero reach root (no `TaskStop` entry, no leaf-id-bearing `Task`/`TaskWait` entry), with no duplicate wake while the parent idles; the implicit child-report text criterion is covered by unit tests, not by this count; (b) disabled definition: `continueSubagent` rejected as disabled with zero worker model requests, re-enabling accepts and runs the leaf exactly once; (c) same-`messageId` retry ×2 runs the leaf exactly once more (strong count; S9's legacy weak bound is unchanged) (C, D) |
+| S16 (F17-ROOT-MAXTOKENS-WIRE) | Root definition declares `maxTokens=1234` through the fixture catalog on the Responses adapter; control root declares none | Wire-level evidence under the loopback recorder: every root request carries `max_output_tokens=1234`; the undeclared control keeps the generic catalog default `8192` (complements `root-definition-max-tokens.test.ts`) (B) |
 
 Fullstack (Level 2) scenarios — same scripted model, real Host/sidecar:
 
@@ -108,7 +111,7 @@ Fullstack (Level 2) scenarios — same scripted model, real Host/sidecar:
 |---|----------|---------------------|
 | F1 | Implicit finalization across the real Host boundary (cf. S3) | Main consumes the Nexus synthesis (not the preliminary text) in an actual Main model request, and the leaf `Write` lands through the real host filesystem (C) |
 | F2 | Session `ask`, Nexus permission omitted, leaf explicit `auto`; fresh + direct-resumed leaf writes (cf. S8) | The real Host prompts (`permissions.pending`/`permissions.request`); denying via `permissions.resolve` leaves no file on either path — actual approval/rejection at the Host permission boundary (E, Security) |
-| F3 | Complete run, then real Host restart (same SQLite data dir) + fresh sidecar, then direct leaf resume (cf. S9+S10) | Post-parent-cleanup continuation resumes independently through the restarted Host; Main is not auto-woken; persisted SQLite history is intact (C, D, F) |
+| F3 | Complete run, then real Host restart (same SQLite data dir) + fresh sidecar, then direct leaf resume (cf. S9+S10); Day-3 extension appends a SECOND full restart (runtime+sidecar+Host rebuilt again) and a further independent leaf continuation with a fresh `ReadParentConversation` | Post-parent-cleanup continuation resumes independently through the restarted Host; Main is not auto-woken; persisted SQLite history is intact; after restart2 the history row count is monotonic (no loss), the deep leaf continues again with ancestors still silent, and the fresh Day-3 direct-parent read still carries the Nexus marker and never the root-only marker (C, D, F) |
 | F4 | Session `auto`: fresh leaf `auto` write lands, then session tightened to `ask` and leaf direct-resumed (no root prompt) (cf. F2) | Tightening caps the already-spawned leaf at the real Host: the resumed write prompts and is denied, no file, Main not auto-woken (E, Security) |
 | F5 | Session `inherit`, global `defaultPermissionMode: ask` (written via real Host `settings.set`), Nexus permission omitted, leaf explicit `auto`; fresh write denied, then direct leaf resume approved | The `inherit` ceiling resolves the global default at admission inside the sidecar (projected `settings.get`): the fresh leaf `Write` prompts at the real Host and denial leaves no file; the approved resumed write lands (E, Security) |
 | F6 | Session `inherit`, global `auto`, Nexus omitted, leaf explicit `auto` | Inherited global `auto` admits the leaf write with no Host prompt; the file lands (E, Security) |
@@ -117,6 +120,11 @@ Fullstack (Level 2) scenarios — same scripted model, real Host/sidecar:
 | F9 | Isolated session (`workspaceRoot` seeded at launch), Nexus omitted permission, leaf `Write`+`Edit` (cf. S11) | `worktree.delegate.create`/`settle` cross the production AgentSidecar proxy only: the leaf create carries the Nexus chain as owner, the leaf settles (merge) before the Nexus, the edited content reaches the Nexus branch tip first and then the isolated session-root worktree — never the main checkout (D, Security) |
 | F11 | Session concrete `ask` with global `auto`; fresh leaf `auto` write, then the running session is deleted through the real Host and the leaf is directly resumed | Admission reads the persisted mode through the narrow `session.getPermissionMode` proxy (never `session.get` for admission): the fresh leaf `Write` prompts and denial leaves no file; after deletion the resumed admission fails closed with no model request, no file, and no wider global-`auto` fallback (E, Security, Performance) |
 | F10 | Isolated session; phase A delegation completes, then the user directly continues the leaf under an idle root and the sidecar child is SIGKILLed mid-run while the real HostProcess stays alive | Production settlement resets executing state to the authoritative empty set, wakes no ancestor, preserves the unsettled delegate worktree unmerged with its file intact, and leaves interrupted history (continuation present, no fabricated success); the dead leaf rejects steer/stop-as-running and resumes safely afterward (D, Security) |
+| F12 (F12-DEEP5-WORKTREE) | Isolated session; five-edge writable chain root→L1→L2→L3→L4→leaf through the real Host→Sidecar→Runtime chain, each layer writing its own file in its own delegate worktree (never a direct `delegate.create` bypass — create/settle are asserted on the recording sidecar link) | The owner-linked create chain has all five edges; proxied settles are merge=true and strictly monotonic leaf→root (root-to-leaf settle indices 4,3,2,1,0, generalizing F9); the isolated session root ends with all five layer files; the main checkout has no intermediate files (D, Security) |
+| F13 (F14-DYNAMIC-ORG-MIDRUN) | Real Host agents `nexus`/`lead`/`explorer` (created via `agents.create`); root→nexus→explorer with the leaf gated at the model, then mid-run Host RPC edits (`agents.setEnabled` nexus=false, `organization.set` explorer→lead) verified against the real catalog before the gate releases; then same-session next launch, a new root session, and org restore | In-flight leaf settles under its original nexus/root despite the mid-run edit (file lands, synthesis delivered to nexus exactly once, `executingDelegationIds` empty, no orphans); the freeze ends at relaunch — the same session's next launch follows the fresh catalog (nexus dispatch refused `not a subordinate`, zero nexus requests; lead→explorer works); a new root session cannot penetrate the disabled nexus and dispatches explorer directly via the new lead edge (delivered to root once); after restore, nexus dispatch works again and root `TaskList` still lists the pre-edit direct-child history (C, E, F) |
+| F14 (F18-CATALOG-DEGRADE) | Root launch in Host-catalog mode with exactly one injected `agents.catalog` failure at the harness recording sidecar link (counted intercept, thrown toward `fetchAgentCatalog`) | Launch degrades via the production fallback to `degradedAgentCatalog()`: builtin `default`+`general` with an empty organization (no invented `general->default` edge; the single diagnostic is `agent catalog unavailable; using the builtin agents`); the root session still starts and completes an ordinary turn with only parent requests; neither the diagnostic nor the injected-failure text appears in the persisted transcript or any model request, and the reply is persisted (B, F, Security) |
+| F15 (A-ROADMAP) | Two coordinator instances in parallel under root, each with a gated leaf (gate-forced order on the real Host→Sidecar→Runtime chain); mid-run `session.configure` tightens the session `auto`→`ask` while both leaves are in flight; then branch A newly dispatches a writing leaf; full runtime+sidecar+Host restart with a root `TaskList` turn | In-flight leaves keep their captured `auto` scope (both writes land unprompted with exact contents, observed as `permissionScope=auto` at the Host after the tightening); the new dispatch runs under `ask`, prompts at the real Host and is denied (zero file, denial report consumed by branch A, each synthesis delivered to root exactly once, branch B unaffected); after restart root `TaskList` names both coordinator branches (`recovered from history`), the persisted history retains the denied report, `executingDelegationIds` is empty, and no ghost model requests occur (C, E, F, Security) |
+| F16 (B-MULTIDOMAIN-GIT) | Isolated session; root→three domain coordinators→writers in delegate worktrees writing disjoint files, settled stepwise writer→coordinator→session root. Phase 1: domains B/C land in parallel under `auto` while coordinator A is held, then the session is tightened to `ask` and A's fresh writer is denied. Phase 2: A's held writer is cancelled via coordinator `TaskStop` and a replacement leaf completes the same task. Phase 3: A/B writers write the SAME file and settle sequentially | (1) Denied writer: exactly one Host prompt denied, zero file in session root and main checkout, coordinator A consumed the denial, B/C exact contents untouched. (2) Replacement leaf merges exact content after the coordinator consumed the `TaskStop` report. (3) Same-file conflict fails closed per `delegate.rs`/`DelegateSettlement::Conflict`: the later settle returns `conflict` naming the file, the session root keeps the first merged version byte-for-byte, the parent sees the explicit NOT-merged note, and the loser branch/worktree remain discoverable with the loser's content — never a silent overwrite or deletion. Final session-root tree is verified file-by-file by exact content; the main checkout holds none of the domain files (D, E, F, Security) |
 
 ## Representative user paths (reused, not multiplied)
 
@@ -518,3 +526,194 @@ NOT RUN:
   workload above; click/disclosure behavior is explicitly not claimed
   as verified.
 - No code tests were re-run after this documentation-only change.
+
+### Deep-five, parallel coordinators, stop/resume guards, root maxTokens wire — new scenarios (2026-12-22)
+
+Tested source: main checkout `jorkey/integration` @ `8327c37fb` plus the
+uncommitted audit-fix working diff present in that checkout (not
+reverted). `pnpm build:js` and `cargo build -p host-core --locked` were
+rebuilt from that source before the runs, so both suites exercised the
+current tree, not the stale dist/binary left from earlier builds.
+Environment: macOS dev host; loopback scripted models only; throwaway
+HOME/data/git state; no user's Desktop, no paid API, no `verify:ui:*`.
+
+Numbering: the requested scenario families landed in the next free
+slots of each script's existing scheme — F12-DEEP5-WORKTREE as fullstack
+F12, F13-PARALLEL-COORDINATORS as nested S14, F15-STOP-REPORT-RESUME-GUARDS
+as nested S15, F17-ROOT-MAXTOKENS-WIRE as nested S16. Only the two
+harness scripts, the shared loopback model fixture
+(`scripts/e2e/nested-delegation-model.mjs`: request-body/url recording
+plus a Responses-wire reply branch), and this document changed; no
+product code and no pre-existing assertion was modified.
+
+Results (full runs, this source):
+
+- `node scripts/e2e-nested-delegation.mjs` — **34/34 PASS** (was 24;
+  +S14 ×4, +S15 ×4, +S16 ×2). S14 completion order was
+  `B1→SYNTH-B→A1→A2→SYNTH-A` with each root-bound synthesis/audit
+  delivery harvested exactly once; S15 stop deliveries were
+  parent=1/root=0 by harvested-record count, the disabled-definition
+  continue was rejected with zero worker requests, and the duplicated
+  `messageId` produced exactly one additional leaf run; S16 wire values
+  were `[1234]` declared and `[8192]` control.
+- `node scripts/e2e-nested-delegation-fullstack.mjs` — **35/36 PASS**
+  (was 33 checks / 33 PASS on the earlier source). New F12 passes
+  (create chain of five edges; settle indices root→leaf `4,3,2,1,0`;
+  five files in the isolated session root; none in the main checkout).
+  The single failure is the pre-existing F10 check "leaf resumes safely
+  after the crash and settles into the session root without waking
+  ancestors": the post-crash direct resume is now refused with
+  `lineage_unverified — the delegating ancestor chain has no verifiable
+  worktree owner` and no file settles. This failure is **not** caused
+  by the new scenarios: it reproduces deterministically (full run plus
+  two isolated `PI_NESTED_DELEGATION_FS_ONLY=F10` runs) and identically
+  with the fullstack harness edits stashed (same error, same check).
+  It is recorded here as an exposed defect on the current tree for the
+  owning layer; the F10 assertion was not weakened and no product code
+  was changed to accommodate it. All other F10 checks (crash settlement,
+  empty executing set, preserved unsettled worktree, interrupted
+  history, dead-leaf steer/stop refusal) pass.
+
+NOT RUN: `verify:ui:*` (no UI change); real providers or the user's
+running instance (loopback models only); `scripts/e2e-subagents.mjs`
+was not re-run in this gate (outside the two requested suites).
+
+### Dynamic organization mid-run, deep host lineage, catalog degradation — new scenarios (2026-12-22)
+
+Tested source: main checkout `jorkey/integration` @ `8327c37fb` plus the
+uncommitted audit-fix working diff present in that checkout (the F12 /
+S14 / S15 / S16 scenarios and the F10 low-entropy fix already in the tree
+were retained, not reverted). `pnpm build:js` and
+`cargo build -p host-core --locked` were rebuilt from that source before
+the runs.
+Environment: macOS dev host; loopback scripted models only; throwaway
+HOME/data/git state (F13 creates its `nexus`/`lead`/`explorer` agents in
+that throwaway HOME via real Host `agents.create`); no user's Desktop, no
+paid API, no `verify:ui:*`.
+
+Numbering: requested families landed in the next free slots of each
+script's existing scheme (family name keeps the requested number, slot =
+next free in the target script, as with F13→S14 / F15→S15 / F17→S16):
+F14-DYNAMIC-ORG-MIDRUN as fullstack **F13**, F16-DEEP-LINEAGE-E2E as an
+extension of nested **S11** (no new slot), F18-CATALOG-DEGRADE as
+fullstack **F14**. Only `scripts/e2e-nested-delegation-fullstack.mjs`,
+`scripts/e2e-nested-delegation.mjs`, and this document changed in this
+round; no product code, no new harness, and no superseded dual-track
+assertion (S11's weak failed-closed-or-lineage check was replaced by the
+strong revival assertions).
+
+Verified catalog-freeze semantics (code-first, as asserted by F13): the
+catalog is frozen *within a running execution tree* — descendants inherit
+it unchanged so organization edits cannot reparent running work
+(`packages/agent-runtime/src/runtime.ts` launch freeze + `matches()`
+full-catalog compare; `sidecar.ts` refuses a mid-tree rebuild while
+delegations run). But the catalog is fetched fresh on every launch
+(`session-launch.ts` + host-runtime `launch-resolver.ts`), so the freeze
+ends at the relaunch boundary: an idle runtime is retired and the same
+session's next prompt dispatches under the *new* organization. F13
+asserts exactly this boundary (Phase B), not a session-lifetime freeze.
+
+Level honesty: F16/S11 is Host-direct evidence only (NDJSON/SQLite/git
+six-edge lineage + current-tip revival). The runtime deep chain is
+covered by fullstack F12; no full-chain claim is made for S11.
+F18's seam is the harness recording sidecar link: one counted
+`agents.catalog` intercept throws toward `fetchAgentCatalog`, and the
+harness launch resolution mirrors the production degradation
+(`degradedAgentCatalog()` from shared contracts). No product code changed.
+
+Results (full runs, this source):
+
+- `node scripts/e2e-nested-delegation.mjs` — **34/34 PASS** (baseline
+  34/34; S11 extended 2-edge→6-edge at the same 3 checks). S11: stepwise
+  L6→L1 owner-visible settles, all six `levelN.txt` in the session root;
+  revived L6 (original delegationId) contains the post-settle unrelated
+  commit and all six files; revived file merges back with all files
+  intact, zero residual branches, `git worktree list` count = 2
+  (main + session root).
+- `node scripts/e2e-nested-delegation-fullstack.mjs` — **42/42 PASS**
+  (baseline 36/36; +F13 ×4, +F14 ×2). F13 Phase A: mid-run disable +
+  reparent verified in the real catalog while the leaf was gated; the
+  in-flight leaf still landed its file, `NEXUS-SYNTH-F13A` reached nexus
+  exactly once, `executingDelegationIds` empty. Phase B (same session,
+  next launch): nexus refused `Agent "Nexus" (nexus) is not a subordinate
+  of "default"… Available: general, lead, explorer.` with zero nexus
+  requests; lead→explorer landed + `LEAD-SYNTH-F13B` once. Phase C (new
+  root session): nexus refused again (zero requests); direct
+  root→explorer via the new lead edge landed + delivered to root once.
+  Phase D (restored org): nexus→explorer works again and root `TaskList`
+  still lists the pre-edit direct child (recovered-from-history). F14:
+  exactly one injected `agents.catalog` failure; resolved catalog is
+  `default,general` with `parents={}` and the single builtin diagnostic;
+  root completed an ordinary turn on parent requests only; diagnostic
+  and injected-failure text absent from transcript and model requests;
+  `ROOT-OK-F14` persisted. F10 (pre-existing low-entropy fix) passes in
+  the full run as part of the 42.
+
+NOT RUN: `verify:ui:*` (no UI change); real providers or the user's
+running instance (loopback models only); `scripts/e2e-subagents.mjs`
+was not re-run in this gate (outside the two requested suites).
+
+### Roadmap parallel + multidomain Git + second-restart Day-3 — new scenarios (2026-12-22)
+
+Tested source: main checkout `jorkey/integration` @ `8327c37fb` plus
+the uncommitted audit-fix working diff present in that checkout (kept,
+not reverted). The host-core binary in `target/debug` was verified
+same-source before the runs (no `crates/**/*.rs` newer than the
+binary); the JS dists were the checkout's current build (F15/F16/F3
+ran against them with no rebuild needed). Environment: macOS dev
+host; loopback scripted models only; throwaway HOME/data/git state;
+no user's Desktop, no paid API, no `verify:ui:*`.
+
+Numbering: A-ROADMAP as fullstack **F15**, B-MULTIDOMAIN-GIT as
+fullstack **F16** (next free slots), C-DAY2-SECOND-RESTART as an
+extension of **F3** (no new slot). Only
+`scripts/e2e-nested-delegation-fullstack.mjs` and this document
+changed; no product code, no new harness, no helper changes — the
+scenarios compose the existing gate/`watchPermissions`/`runTurn`/
+restart/settle primitives only.
+
+Code-first semantics confirmed before writing assertions:
+
+- Mid-run permission tightening: spawn/continue admission re-reads
+  the current persisted session mode
+  (`resolveSpawnAuthorityAtAdmission`, delegation-ownership.ts),
+  while a running delegation executes with the scope captured at its
+  spawn. F15 observes exactly this at the Host boundary in one run:
+  in-flight writes cross as `permissionScope=auto` after the
+  tightening, the new dispatch crosses as `permissionScope=ask`.
+- Same-file delegate conflict: `delegate.rs` `DelegateSettlement::
+  Conflict` (and its `a_conflict_is_kept_for_the_subagent...` test)
+  keeps the conflict in the loser worktree, marks its row `conflict`,
+  and leaves the session root holding the first merged version; the
+  runtime surfaces it to the parent as the explicit NOT-merged note
+  (`delegateWorktreeNote`). F16 phase 3 asserts this observed
+  behavior end-to-end over the real settle path — no silent
+  overwrite occurred.
+
+Results (full runs, this source):
+
+- `node scripts/e2e-nested-delegation.mjs` — **34/34 PASS** (baseline
+  unchanged).
+- `node scripts/e2e-nested-delegation-fullstack.mjs` — **54/54 PASS**
+  (baseline 42; +F15 ×3, +F16 ×6, +F3 Day-3 extension ×3). F15: both
+  gated leaves landed exact contents under captured `auto` after the
+  persisted `auto`→`ask` tightening; the new ask writer was denied
+  once with zero file and branch-A consumption; post-restart
+  `TaskList` named both branches recovered from history with no
+  ghost requests. F16: B/C exact contents landed stepwise; the ask
+  writer was denied with zero file anywhere; the `TaskStop`-
+  cancelled writer's replacement merged exact content; the
+  same-file conflict settle returned
+  `{"files":["shared-f16.txt"],"result":"conflict"}`, the session
+  root kept `FROM-A` byte-for-byte, and the loser branch/worktree
+  remained listed with the `FROM-B` content; final tree verified
+  file-by-file. F3 Day-3: restart2 kept the history row count
+  monotonic (22→22 across the restart, 22→28 after Day-3), the deep
+  leaf continued again with parent/nexus request counts unchanged
+  (3→3 / 4→4), and the fresh Day-3 `ReadParentConversation` still
+  carried only the Nexus marker.
+
+NOT RUN: `verify:ui:*` (no UI change); real providers or the user's
+running instance (loopback models only); the conflicted loser
+worktree from F16 phase 3 is intentionally left conflicted in the
+throwaway tree (that preservation is the asserted behavior).

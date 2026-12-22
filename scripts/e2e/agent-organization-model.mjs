@@ -43,6 +43,29 @@ const CALL = {
 /** Fixture hold label for the S1 dock-observation window. */
 export const DOCK_HOLD_LABEL = CALL.dockHold;
 
+/** Hold label for the deep-chain leaf read (S7/S8): the leaf's Read call stream
+ *  is held open so the runner can observe/control the live chain. */
+export const CHAIN_HOLD_LABEL = "org-call-chain-hold";
+
+/** Count structured image parts anywhere in a recorded request's messages. */
+export function imagePartCount(record) {
+  let count = 0;
+  const visit = (value) => {
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) { for (const item of value) visit(item); return; }
+    if (value.type === "image_url" || value.type === "image" || value.type === "input_image" || value.image_url) {
+      count += 1;
+    }
+    for (const item of Object.values(value)) visit(item);
+  };
+  visit(record.messages ?? []);
+  return count;
+}
+
+export function requestHasImagePart(record) {
+  return imagePartCount(record) > 0;
+}
+
 /** Wire text of one request, flattened for marker assertions. */
 export function requestText(record) {
   return JSON.stringify(record.messages ?? []);
@@ -98,6 +121,59 @@ export function toolsText(record) {
   return JSON.stringify(record.tools ?? []);
 }
 
+// ---------------------------------------------------------------------------
+// Parameterized deep chain (S7/S8/S9). One linear chain
+//   org-main -> org-nexus -> org-link-a -> org-link-b -> org-leaf
+// driven by persona/brief markers only — no per-layer hand-written branches.
+// Each layer's brief carries ONLY its own brief marker; its synthesis marker
+// is returned upward and quoted exactly once by the layer above. The leaf is
+// the only layer with Read; everyone else delegates down exactly one edge.
+// ---------------------------------------------------------------------------
+export const CHAIN = {
+  root: "ORG-CHAIN-ROOT",
+  holdBrief: "ORG-CHAIN-HOLD",
+  steerBrief: "ORG-CHAIN-STEER",
+  stopBrief: "ORG-CHAIN-STOP-TARGET",
+  stopBranchBrief: "ORG-CHAIN-STOP-BRANCH",
+  imageBrief: "ORG-CHAIN-IMAGE",
+  imageText: "ORG-CHAIN-IMAGE-TEXT",
+  imageDone: "ORG-CHAIN-IMAGE-DONE",
+  layers: [
+    { id: AGENTS.main.id, persona: "ORG-MAIN-PERSONA", pin: MODEL_IDS.mainPin },
+    { id: AGENTS.nexus.id, persona: "ORG-NEXUS-PERSONA", pin: MODEL_IDS.nexusPin },
+    { id: "org-link-a", persona: "ORG-LINK-A-PERSONA", pin: "org-model-link-a" },
+    { id: "org-link-b", persona: "ORG-LINK-B-PERSONA", pin: "org-model-link-b" },
+    { id: "org-leaf", persona: "ORG-LEAF-PERSONA", pin: "org-model-leaf" },
+  ],
+};
+CHAIN.layers.forEach((layer, index) => {
+  layer.depth = index;
+  layer.brief = `ORG-CHAIN-BRIEF-${index}`;
+  layer.synth = `ORG-CHAIN-SYNTH-${index}`;
+  layer.child = CHAIN.layers[index + 1] ?? null;
+});
+// S8b sibling: a second leaf under link-b, used only by the dock-control
+// stop scenario so "sibling continues" is observable beside the stopped leaf.
+export const CHAIN_SIBLING = {
+  id: "org-leaf-sib",
+  persona: "ORG-LEAF-SIB-PERSONA",
+  pin: "org-model-leaf-sib",
+  brief: "ORG-CHAIN-BRIEF-SIB",
+  synth: "ORG-CHAIN-SYNTH-SIB",
+  report: "ORG-CHAIN-LEAF-SIB-REPORT",
+};
+export const CHAIN_LEAF_REPORT = "ORG-CHAIN-LEAF-REPORT";
+export const CHAIN_FINAL = "ORG-CHAIN-FINAL";
+export const CHAIN_ALL_MODELS = CHAIN.layers.map((l) => l.pin).concat(CHAIN_SIBLING.pin);
+
+function chainLayerOf(record) {
+  const text = requestText(record);
+  const byPersona = CHAIN.layers.find((l) => text.includes(l.persona));
+  if (byPersona) return byPersona;
+  if (text.includes(CHAIN_SIBLING.persona)) return { ...CHAIN_SIBLING, depth: 4, child: null, siblingLeaf: true };
+  return CHAIN.layers.find((l) => l.pin === record.model) ?? null;
+}
+
 function personaOf(record) {
   const text = requestText(record);
   if (text.includes("ORG-MAIN-PERSONA")) return "main";
@@ -125,6 +201,140 @@ export function createOrganizationScript() {
   function decide(record) {
     const text = requestText(record);
     const persona = personaOf(record) ?? pinPersona(record.model);
+
+    // ---- Parameterized deep chain (S7/S8/S9), one linear chain driven by
+    //      the layer persona + that layer's own brief marker. Must precede
+    //      the older scenario blocks (reopened-session histories could
+    //      otherwise match an earlier marker first).
+    {
+      const layer = chainLayerOf(record);
+      const isSiblingLeaf = Boolean(layer?.siblingLeaf);
+      const ownBrief = isSiblingLeaf ? CHAIN_SIBLING.brief : layer?.brief;
+      const inChain = layer && (text.includes(CHAIN.root) || (ownBrief && text.includes(ownBrief)) || text.includes(CHAIN.imageText));
+      if (inChain) {
+        // S9 image continuation (leaf only): once the continued request
+        // carries both the image text and an image part, answer with the
+        // image-done marker. History keeps the image in later requests,
+        // so this stays stable across the follow-up turns.
+        if (layer.child === null && !isSiblingLeaf && text.includes(CHAIN.imageText)) {
+          if (requestHasImagePart(record)) return { text: `${CHAIN.imageDone} ${CHAIN_LEAF_REPORT}` };
+          return { text: `${CHAIN.imageDone} (no-image-part)` };
+        }
+        // Sibling leaf (S8b): reads nothing, reports its own marker.
+        if (isSiblingLeaf) {
+          return { text: `${CHAIN_SIBLING.report} ${CHAIN_SIBLING.synth}` };
+        }
+        // Deep leaf: read the fixture (held stream when the brief asks for
+        // the control window), then report. A steer text in history is
+        // quoted so the runner can prove it reached this layer.
+        if (layer.child === null) {
+          if (toolResults(record, "Read").includes(FIXTURE_CONTENT_MARKER)) {
+            const steerEcho = text.includes("ORG-CHAIN-STEER-TEXT") ? " steered=ORG-CHAIN-STEER-TEXT" : "";
+            return { text: `${CHAIN_LEAF_REPORT} ${FIXTURE_CONTENT_MARKER}${steerEcho}` };
+          }
+          const read = { calls: [{ id: "org-call-chain-read", name: "Read", args: { path: "fixture-note.md" } }] };
+          if (text.includes(CHAIN.holdBrief) || text.includes(CHAIN.steerBrief) || text.includes(CHAIN.stopBrief) || text.includes(CHAIN.stopBranchBrief)) {
+            return { ...read, holdLabel: CHAIN_HOLD_LABEL };
+          }
+          return read;
+        }
+        // Coordinator layer (incl. root): settle via Task/TaskWait, then
+        // synthesize upward quoting the child's marker exactly once.
+        const results = delegationResults(record);
+        const child = layer.child;
+        const childDone = isSiblingLeaf
+          ? results.includes(CHAIN_SIBLING.report)
+          : results.includes(child.synth) || (child.child === null && results.includes(CHAIN_LEAF_REPORT));
+        const stopSignal = /was aborted|was stopped|"status":\s*"(aborted|stopped)"/.test(results) || results.includes("ORG-CHAIN-STOPPED");
+        // Upward synthesis enumerates, from the delegation RESULTS actually
+        // present, this layer's marker plus every deeper marker + the leaf
+        // report — each exactly once, so the root final carries the whole
+        // chain's markers without inventing any that never arrived.
+        const downMarkers = CHAIN.layers
+          .slice(layer.depth + 1, -1)
+          .map((l) => l.synth)
+          .filter((marker) => results.includes(marker));
+        if (results.includes(CHAIN_LEAF_REPORT)) downMarkers.push(CHAIN_LEAF_REPORT);
+        if (results.includes(CHAIN_SIBLING.synth)) downMarkers.push(CHAIN_SIBLING.synth);
+        const upward = (extra) => [
+          ...(layer.depth === 0 ? [CHAIN_FINAL] : [layer.synth]),
+          ...downMarkers,
+          // A stop settled below keeps its marker travelling upward so the
+          // root final names it even when an intermediate layer's own
+          // synthesis already arrived (S8b fan-out).
+          ...(results.includes("ORG-CHAIN-STOPPED") ? ["ORG-CHAIN-STOPPED"] : []),
+          ...extra,
+        ].filter((part, i, all) => all.indexOf(part) === i).join(" ");
+        if (childDone && !(stopSignal && !results.includes(child.synth) && child.child !== null)) {
+          return { text: upward([]) };
+        }
+        if (stopSignal && !childDone && !(layer.id === "org-link-b" && text.includes(CHAIN.stopBrief) && !results.includes(CHAIN_SIBLING.report))) {
+          // Stopped child settled without a synthesis to quote; pass the
+          // stop upward once (root final names it too). The S8b fan-out
+          // parent waits for its sibling report first (guard above).
+          return { text: upward(["ORG-CHAIN-STOPPED"]) };
+        }
+        // S8b parent (link-b in the stop scenario) fans out to both leaves
+        // sequentially: the held leaf first, then the sibling. This must be
+        // decided before the generic TaskWait (which would wait on the
+        // leaf's started receipt instead of issuing the sibling Task), and
+        // settlement above must not fire while the sibling is still owed.
+        const fansOut = text.includes(CHAIN.stopBrief) && layer.id === "org-link-b";
+        const sibOwed = fansOut && !results.includes(CHAIN_SIBLING.report);
+        const leafOwed = fansOut && !results.includes(CHAIN_LEAF_REPORT) && !stopSignal;
+        if (fansOut && results.includes(CHAIN_SIBLING.report) && results.includes(CHAIN_SIBLING.synth) && (results.includes(CHAIN_LEAF_REPORT) || stopSignal)) {
+          return { text: upward(["ORG-CHAIN-STOPPED"]) };
+        }
+        if (toolResults(record, "Task")) {
+          if (fansOut && sibOwed && countToolResults(record, "Task") === 1 && !results.includes(CHAIN_SIBLING.report)) {
+            // Leaf started (receipt only) and sibling not yet dispatched:
+            // dispatch the sibling now; waiting happens on the next turn.
+            // Only while the leaf has not settled (no report yet).
+            if (!results.includes(CHAIN_LEAF_REPORT)) {
+              return {
+                calls: [{
+                  id: "org-call-chain-task-sib",
+                  name: "Task",
+                  args: { agent: CHAIN_SIBLING.id, description: "Report as sibling leaf", task: `${CHAIN_SIBLING.brief} ${CHAIN.stopBrief}` },
+                }],
+              };
+            }
+          }
+          if (fansOut && leafOwed && results.includes(CHAIN_SIBLING.report) && countToolResults(record, "Task") >= 2) {
+            return { calls: [{ id: `org-call-chain-wait-${layer.depth}`, name: "TaskWait", args: {} }] };
+          }
+          return { calls: [{ id: `org-call-chain-wait-${layer.depth}`, name: "TaskWait", args: {} }] };
+        }
+        if (!hasTool(record, "Task")) {
+          return { text: upward(["(no delegation tool offered)"]) };
+        }
+        if (fansOut && countToolResults(record, "Task") === 0) {
+          return {
+            calls: [{
+              id: "org-call-chain-task-leaf",
+              name: "Task",
+              args: { agent: child.id, description: "Read the fixture note (chain leaf)", task: `${child.brief} ${CHAIN.stopBrief}` },
+            }],
+          };
+        }
+        // Control markers propagate only when the layer's own brief asked
+        // for them (hold/steer/stop windows); a plain chain run (S9) keeps
+        // the leaf's Read unheld.
+        const controlMarkers = [CHAIN.holdBrief, CHAIN.steerBrief, CHAIN.stopBrief, CHAIN.stopBranchBrief]
+          .filter((marker) => text.includes(marker));
+        return {
+          calls: [{
+            id: `org-call-chain-task-${layer.depth}`,
+            name: "Task",
+            args: {
+              agent: child.id,
+              description: `Chain step ${child.id}`,
+              task: [child.brief, ...controlMarkers].join(" "),
+            },
+          }],
+        };
+      }
+    }
 
     // ---- S4 (disabled phase): runs in the REOPENED S1 session after an
     //      app restart, so the flattened history still carries the S1
@@ -353,7 +563,7 @@ export function createOrganizationModelFixture() {
   const requests = [];
   const failures = [];
   const held = new Map(); // label -> finish()
-  let holdArmedFor = null;
+  const armedHolds = new Set(); // labels armed for the next matching reply
   let seq = 0;
   const script = createOrganizationScript();
 
@@ -388,8 +598,8 @@ export function createOrganizationModelFixture() {
     } else {
       sse(res, record.model, { role: "assistant", content: action.text ?? "Finished" }, null);
     }
-    if (action.holdLabel && holdArmedFor === action.holdLabel) {
-      holdArmedFor = null;
+    if (action.holdLabel && armedHolds.has(action.holdLabel)) {
+      armedHolds.delete(action.holdLabel);
       held.set(action.holdLabel, finish);
       res.on("close", () => held.delete(action.holdLabel));
     } else {
@@ -434,7 +644,7 @@ export function createOrganizationModelFixture() {
       return this.baseUrl;
     },
     armHold(label) {
-      holdArmedFor = label;
+      armedHolds.add(label);
     },
     isHeld(label) {
       return held.has(label);
@@ -603,5 +813,74 @@ export function checkOrganizationScript() {
     messages: [...sys("ORG-MAIN-PERSONA"), user(M.s5Dangling)],
   });
   assert.ok(s5.text?.includes(M.s5DanglingFinal) && s5.text?.includes("inspectorOffered=false"), "S5 dangling parent offers no inspector");
-  return { checks: ["s1-root", "s1-root-sequence", "s1-nexus", "s1-inspector-read", "s1-inspector-report", "s1-dock-hold", "s3-writer", "s4-disabled-wire", "s4-tasklist", "s5-dangling-wire", "s6-root"] };
+
+  // Parameterized chain (S7/S8/S9): drive every layer synthetically down
+  // and up. Each coordinator delegates exactly one edge (its own child id,
+  // its own brief only); the upward text at each layer enumerates only
+  // markers that arrived in delegation results.
+  const chainTools = [{ function: { name: "Task" } }, { function: { name: "TaskWait" } }];
+  const chainRec = (persona, pin, messages, tools = chainTools) => ({ model: pin, tools, messages });
+  const runLayer = (layer, briefText, downResult) => {
+    const hist = [...sys(layer.persona), user(briefText)];
+    const first = decide(chainRec(layer.persona, layer.pin, hist));
+    if (layer.child === null) {
+      assert.equal(first.calls?.[0]?.name, "Read", `chain leaf ${layer.id} reads before reporting`);
+      if (briefText.includes(CHAIN.holdBrief)) {
+        assert.equal(first.holdLabel, CHAIN_HOLD_LABEL, "chain leaf Read carries the control hold when the brief asks for it");
+      }
+      hist.push(assistantCalls(first.calls), toolResult(first.calls[0].id, FIXTURE_CONTENT_MARKER));
+      const reported = decide(chainRec(layer.persona, layer.pin, hist, [{ function: { name: "Read" } }]));
+      assert.ok(reported.text?.includes(CHAIN_LEAF_REPORT), "chain leaf reports the fixture content upward");
+      return reported.text;
+    }
+    assert.equal(first.calls?.[0]?.name, "Task", `chain layer ${layer.id} delegates first`);
+    assert.equal(first.calls?.[0]?.args.agent, layer.child.id, `chain layer ${layer.id} delegates exactly one edge to ${layer.child.id}`);
+    assert.ok(first.calls[0].args.task.includes(layer.child.brief), `chain brief for ${layer.child.id} carries its own marker`);
+    for (const other of CHAIN.layers) {
+      if (other !== layer.child) {
+        assert.ok(!first.calls[0].args.task.includes(other.brief), `chain brief for ${layer.child.id} hides ${other.id}'s marker`);
+      }
+    }
+    hist.push(assistantCalls(first.calls), toolResult(first.calls[0].id, "started delegation"));
+    const waiting = decide(chainRec(layer.persona, layer.pin, hist));
+    assert.equal(waiting.calls?.[0]?.name, "TaskWait", `chain layer ${layer.id} waits after the start receipt`);
+    hist.push(assistantCalls(waiting.calls), toolResult(waiting.calls[0].id, downResult));
+    const settled = decide(chainRec(layer.persona, layer.pin, hist));
+    return settled.text;
+  };
+  // Bottom-up: each layer receives its own brief (the root receives the
+  // chain root prompt), delegates/reads, and returns upward text that the
+  // layer above consumes as its delegation result.
+  let upResult = null;
+  for (let i = CHAIN.layers.length - 1; i >= 0; i -= 1) {
+    const layer = CHAIN.layers[i];
+    const brief = i === 0 ? `${CHAIN.root} ${CHAIN.holdBrief}` : `${layer.brief} ${CHAIN.holdBrief}`;
+    const result = runLayer(layer, brief, upResult);
+    upResult = result;
+    if (i === 0) {
+      assert.ok(result?.includes(CHAIN_FINAL), "chain root final present at the top of the synthetic chain");
+      for (const marker of [...CHAIN.layers.slice(1, -1).map((l) => l.synth), CHAIN_LEAF_REPORT]) {
+        assert.equal(result.split(marker).length - 1, 1, `root final carries ${marker} exactly once`);
+      }
+    }
+  }
+  // S8b fan-out shape: link-b's first Task targets the leaf (held), never
+  // the sibling; the sibling is dispatched from the start-receipt turn.
+  const linkB = CHAIN.layers[3];
+  const fanFirst = decide(chainRec(linkB.persona, linkB.pin, [...sys(linkB.persona), user(`${linkB.brief} ${CHAIN.stopBrief}`)]));
+  assert.equal(fanFirst.calls?.[0]?.args?.agent, "org-leaf", "S8b link-b dispatches the held leaf first");
+  // S9 image: the leaf answers image-done only with a structured image part.
+  const imageRec = chainRec("ORG-LEAF-PERSONA", "org-model-leaf", [
+    ...sys("ORG-LEAF-PERSONA"),
+    user(CHAIN.imageText),
+  ]);
+  assert.ok(decide(imageRec).text?.includes("(no-image-part)"), "S9 leaf without an image part does not claim the image");
+  const withImage = chainRec("ORG-LEAF-PERSONA", "org-model-leaf", [
+    ...sys("ORG-LEAF-PERSONA"),
+    { role: "user", content: [{ type: "text", text: CHAIN.imageText }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } }] },
+  ]);
+  assert.ok(decide(withImage).text?.includes(CHAIN.imageDone), "S9 leaf with an image_url part answers image-done");
+  assert.equal(requestHasImagePart(withImage), true, "image part detection sees image_url parts");
+  assert.equal(requestHasImagePart(imageRec), false, "image part detection stays false without parts");
+  return { checks: ["s1-root", "s1-root-sequence", "s1-nexus", "s1-inspector-read", "s1-inspector-report", "s1-dock-hold", "s3-writer", "s4-disabled-wire", "s4-tasklist", "s5-dangling-wire", "s6-root", "chain-parameterized", "chain-s8b-fanout", "chain-image-part"] };
 }

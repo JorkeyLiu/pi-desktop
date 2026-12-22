@@ -3,8 +3,9 @@
 //! A scan adopts only regular `.md` files it lists itself: symlinks are
 //! rejected (they could point outside the agents root), and every unreadable,
 //! oversize, empty-prompt, `id`-less, `description`-less, or otherwise
-//! unparseable document is simply not an agent definition and is skipped
-//! without a diagnostic, mirroring the shared parser's error outcome in
+//! unparseable document is not adopted — but it is reported as a structured
+//! diagnostic naming the file and the failure category (never prompt text),
+//! mirroring the shared parser's error outcome in
 //! `packages/shared/src/agent-definition-parse.ts`. Identity comes from the
 //! document's own `id` frontmatter field; the file name is arbitrary.
 
@@ -18,8 +19,8 @@ use crate::agent_capabilities::{capability_dir, file_timestamp, CapabilityLevel}
 use super::document::{self, fm_list, fm_scalar, MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS};
 use super::identity::normalize_stored;
 use super::{
-    AgentModelPin, AgentRecord, AgentSource, AgentTools, AGENT_LEAF, BUILTIN_DEFAULT_AGENT_ID,
-    BUILTIN_GENERAL_AGENT_ID, MAX_AGENT_BYTES,
+    AgentDiagnostic, AgentModelPin, AgentRecord, AgentSource, AgentTools, AGENT_LEAF,
+    BUILTIN_DEFAULT_AGENT_ID, BUILTIN_GENERAL_AGENT_ID, MAX_AGENT_BYTES,
 };
 
 pub(super) const DEFAULT_IDLE_TIMEOUT_SECONDS: u32 = 300;
@@ -38,7 +39,15 @@ const NON_ORDINARY_TOOLS: [&str; 11] = [
     "new_context",
     "ToolSearch",
 ];
-
+/// Retired frontmatter keys, diagnosed rather than honored. Keep in sync
+/// with `RETIRED_AGENT_KEYS` in `packages/shared/src/agent-definition-parse.ts`.
+const RETIRED_AGENT_KEYS: [&str; 5] = [
+    "candelegate",
+    "inherittools",
+    "permission",
+    "availability",
+    "parent",
+];
 const THINKING_LEVELS: [&str; 8] = [
     "off", "minimal", "low", "medium", "high", "xhigh", "max", "omit",
 ];
@@ -93,39 +102,79 @@ pub(super) fn parse_model(map: &document::FrontValueMap) -> Option<Option<AgentM
     pin_from_text(&model).map(Some)
 }
 
+fn scan_diagnostic(
+    path: &Path,
+    scope: &str,
+    category: &str,
+    agent_id: Option<String>,
+) -> AgentDiagnostic {
+    AgentDiagnostic {
+        path: Some(path.to_string_lossy().to_string()),
+        scope: Some(scope.to_string()),
+        agent_id,
+        message: format!("{category}: agent definition file was not adopted"),
+    }
+}
+
+#[allow(dead_code)]
 pub(super) fn parse_record(path: &Path, scope: &str) -> Option<AgentRecord> {
+    parse_record_with_diagnostic(path, scope).0
+}
+
+pub(super) fn parse_record_with_diagnostic(
+    path: &Path,
+    scope: &str,
+) -> (Option<AgentRecord>, Vec<AgentDiagnostic>) {
     // Symlinks (including ones that escape the agents directory) are never
     // followed: the scan only adopts regular files it lists itself.
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink() || metadata.len() > MAX_AGENT_BYTES as u64 {
-        return None;
+    let reject = |category: &str, agent_id: Option<String>| {
+        (None, vec![scan_diagnostic(path, scope, category, agent_id)])
+    };
+    let Some(metadata) = fs::symlink_metadata(path).ok() else {
+        return reject("unreadable", None);
+    };
+    if metadata.file_type().is_symlink() {
+        return reject("symlink", None);
     }
-    let raw = fs::read_to_string(path).ok()?;
+    if metadata.len() > MAX_AGENT_BYTES as u64 {
+        return reject("too-large", None);
+    }
+    let Some(raw) = fs::read_to_string(path).ok() else {
+        return reject("unreadable", None);
+    };
     if raw.len() > MAX_AGENT_BYTES {
-        return None;
+        return reject("too-large", None);
     }
     let (front, body) = document::front_value_map(&raw);
     let prompt = body.trim();
     if prompt.is_empty() {
-        return None;
+        return reject("empty-prompt", None);
     }
     // Identity is the document's own `id` field, read exactly. A document
     // without a usable `id` is not an agent definition at all.
-    let id_value = fm_scalar(&front, "id").or_else(|| document::read_scalar(&raw, "id", None))?;
-    let id = normalize_stored(&id_value)?;
+    let Some(id_value) =
+        fm_scalar(&front, "id").or_else(|| document::read_scalar(&raw, "id", None))
+    else {
+        return reject("missing-id", None);
+    };
+    let Some(id) = normalize_stored(&id_value) else {
+        return reject("invalid-id", None);
+    };
     // Display name falls back to the id when absent or blank (shared parser).
     let name = document::read_scalar(&raw, "name", fm_scalar(&front, "name").as_ref())
         .map(|value| document::clip(&document::single_line(&value), MAX_NAME_CHARS))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| id.clone());
     // `description` is required: a document without one is not adopted.
-    let description = document::read_scalar(
+    let Some(description) = document::read_scalar(
         &raw,
         "description",
         fm_scalar(&front, "description").as_ref(),
     )
     .map(|value| document::clip(&document::single_line(&value), MAX_DESCRIPTION_CHARS))
-    .filter(|value| !value.is_empty())?;
+    .filter(|value| !value.is_empty()) else {
+        return reject("missing-description", Some(id.clone()));
+    };
 
     // Tools: absent means `"*"`; a lone `"*"` means every ordinary tool; a
     // `"*"` mixed with names is not adopted. `inherit` and non-ordinary tool
@@ -136,7 +185,7 @@ pub(super) fn parse_record(path: &Path, scope: &str) -> Option<AgentRecord> {
         let declared = fm_list(&front, "tools");
         if declared.iter().any(|tool| tool == "*") {
             if declared.len() > 1 {
-                return None;
+                return reject("invalid-tools", Some(id.clone()));
             }
             AgentTools::Star
         } else {
@@ -153,10 +202,14 @@ pub(super) fn parse_record(path: &Path, scope: &str) -> Option<AgentRecord> {
         }
     };
 
-    let model = parse_model(&front)?;
+    let Some(model) = parse_model(&front) else {
+        return reject("invalid-model", Some(id.clone()));
+    };
     let mut fallback_models: Vec<AgentModelPin> = Vec::new();
     for value in fm_list(&front, "fallbackmodels") {
-        let pin = pin_from_text(&value)?;
+        let Some(pin) = pin_from_text(&value) else {
+            return reject("invalid-fallback-model", Some(id.clone()));
+        };
         if !fallback_models.contains(&pin) {
             fallback_models.push(pin);
         }
@@ -194,44 +247,61 @@ pub(super) fn parse_record(path: &Path, scope: &str) -> Option<AgentRecord> {
         21_600,
     );
 
+    // Adopted records still diagnose retired keys, one per key, with no
+    // prompt text in the message.
+    let retired_diagnostics: Vec<AgentDiagnostic> = RETIRED_AGENT_KEYS
+        .iter()
+        .filter(|key| front.contains_key(**key))
+        .map(|key| AgentDiagnostic {
+            path: Some(path.to_string_lossy().to_string()),
+            scope: Some(scope.to_string()),
+            agent_id: Some(id.clone()),
+            message: format!(
+                "retired-key: ignoring retired `{key}` key: it is not part of an agent definition"
+            ),
+        })
+        .collect();
     let updated_at = file_timestamp(path);
     let display = path.to_string_lossy().to_string();
-    Some(AgentRecord {
-        id,
-        name,
-        description,
-        prompt: prompt.to_string(),
-        tools,
-        model,
-        fallback_models: if fallback_models.is_empty() {
-            None
-        } else {
-            Some(fallback_models)
-        },
-        thinking_level,
-        max_tokens,
-        idle_timeout_seconds,
-        max_duration_seconds,
-        scope: scope.to_string(),
-        source: Some(AgentSource {
+    (
+        Some(AgentRecord {
+            id,
+            name,
+            description,
+            prompt: prompt.to_string(),
+            tools,
+            model,
+            fallback_models: if fallback_models.is_empty() {
+                None
+            } else {
+                Some(fallback_models)
+            },
+            thinking_level,
+            max_tokens,
+            idle_timeout_seconds,
+            max_duration_seconds,
             scope: scope.to_string(),
-            path: Some(display.clone()),
+            source: Some(AgentSource {
+                scope: scope.to_string(),
+                path: Some(display.clone()),
+            }),
+            project_path: if scope == "project" {
+                path_project(path).map(str::to_string)
+            } else {
+                None
+            },
+            path: Some(display),
+            // Activation lives in capability state, never in the document. A scan
+            // only records the definition; the registry fills in `enabled`.
+            enabled: true,
+            enabled_source: None,
+            global_enabled: None,
+            size_bytes: raw.len() as u64,
+            created_at: updated_at.clone(),
+            updated_at,
         }),
-        project_path: if scope == "project" {
-            path_project(path).map(str::to_string)
-        } else {
-            None
-        },
-        path: Some(display),
-        // Activation lives in capability state, never in the document. A scan
-        // only records the definition; the registry fills in `enabled`.
-        enabled: true,
-        enabled_source: None,
-        global_enabled: None,
-        size_bytes: raw.len() as u64,
-        created_at: updated_at.clone(),
-        updated_at,
-    })
+        retired_diagnostics,
+    )
 }
 
 pub(super) fn builtin_definitions() -> Vec<AgentRecord> {

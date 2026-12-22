@@ -96,7 +96,6 @@ function createRuntime(
   return new DesktopAgentRuntime({
     host: { call: vi.fn(), onNotification: vi.fn(() => () => {}) } as never,
     sessionId,
-    mode: "agent",
     provider,
     commandShell: { ...commandShell },
     thinkingLevel: "medium",

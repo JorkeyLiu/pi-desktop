@@ -121,7 +121,16 @@ async fn owner_row(
         return Ok(row);
     }
     match owner_delegation_id {
-        Some(owner_id) => revive_retired_owner(state, git, session_id, owner_id, 0).await,
+        Some(owner_id) => {
+            revive_retired_owner(
+                state,
+                git,
+                session_id,
+                owner_id,
+                &mut std::collections::HashSet::new(),
+            )
+            .await
+        }
         None => Err(WorktreeError::new(
             "WORKTREE_NOT_ISOLATED",
             "the owning worktree has no isolated row",
@@ -189,10 +198,9 @@ fn lineage_unverified() -> WorktreeError {
     not_isolated("the owning worktree retired without verifiable successful-merge lineage")
 }
 
-/// Bound on ancestor revivals: chains are at most two edges deep (ADR 0353),
-/// so anything longer is corrupt evidence, not a deeper product feature.
-const MAX_LINEAGE_DEPTH: usize = 4;
-
+/// Ancestor revival has no numeric depth bound: the walk terminates
+/// naturally at a live owner or the session root, and a visited set guards
+/// against cycles (which fail closed as unverified lineage).
 /// Bound on owner re-resolutions during one creation admission: the owner
 /// snapshot is taken before the repository lock, so a sibling settle racing
 /// admission can invalidate it; a couple of re-resolutions from durable
@@ -245,9 +253,9 @@ async fn revive_retired_owner(
     git: &GitRunner,
     session_id: &str,
     delegation_id: &str,
-    depth: usize,
+    visited: &mut std::collections::HashSet<String>,
 ) -> Result<WorktreeRow, WorktreeError> {
-    if depth > MAX_LINEAGE_DEPTH {
+    if !visited.insert(delegation_id.to_string()) {
         return Err(lineage_unverified());
     }
     let lineage = {
@@ -300,7 +308,7 @@ async fn revive_retired_owner(
                         git,
                         session_id,
                         grandparent_id,
-                        depth + 1,
+                        visited,
                     ))
                     .await?
                 }

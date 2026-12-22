@@ -114,7 +114,7 @@ describe("Flash reasoning after Desktop session restoration", () => {
     const provider = { ...flashProvider(), vendorKey: "deepseek" };
     let captured: Payload | undefined;
     const runtime = new DesktopAgentRuntime({
-      sessionId: "restore-flash", mode: "agent", provider, thinkingLevel: "high",
+      sessionId: "restore-flash", provider, thinkingLevel: "high",
       commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
       history: [{
         id: "old-answer", role: "assistant", content: "answer", thinking: "private plan",

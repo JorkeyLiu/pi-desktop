@@ -186,7 +186,7 @@ try {
     lockAbortReason: coordination.lockAbortReason, finishTurn,
     async resolveAgentRuntimeLaunch(id) {
       return { providerId: provider.id, modelId: provider.modelId, projectPath,
-        sidecarParams: { sessionId: id, mode: "agent", provider, projectPath, thinkingLevel: "off",
+        sidecarParams: { sessionId: id, provider, projectPath, thinkingLevel: "off",
           commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
           subagentProviders: { "fixture/delegate-fixture": { ...provider, modelId: "delegate-fixture" } },
           ...runtimeAgentFields(fixtureAgentCatalog(["explorer", "reviewer"].map((name) => ({

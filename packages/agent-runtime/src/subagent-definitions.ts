@@ -2,34 +2,18 @@
  * Where unified agent definitions come from, and how a definition's model
  * pin turns into a usable provider binding (ADR 0354).
  *
- * Discovery follows the former primary-agent seam: builtin definitions,
- * the user's global `~/.agents/agents/*.md`, and the project's
- * `<project>/.agents/agents/*.md`, shadowing by `id` (project > global >
- * builtin). Electron main/host-core may instead hand already-scanned
- * documents in; this module keeps one parser and one merge for all sources.
- * The organization is stored separately (`~/.agents/organization.json`);
- * an absent file materializes the shipped builtin organization, and an
- * explicitly saved empty organization stays empty.
- *
- * Load failures degrade to diagnostics: a malformed document must not cost
- * the session its other agents, let alone its turn.
+ * Catalog discovery/scanning (builtin + global + project documents
+ * shadowed by `id`, plus the organization) is owned by host-core and
+ * handed to the runtime as a frozen snapshot; this module only keeps
+ * model-pin to provider-binding resolution. (The former in-runtime
+ * `loadAgentCatalog` loader was removed: it had no production callers and
+ * its merge/fallback semantics diverged from the host-core path.)
  */
 
-import { readdir, readFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import {
-  BUILTIN_AGENT_ORGANIZATION,
-  MAX_AGENTS,
   OAUTH_AUTH_KIND,
   agentModelKey,
-  builtinAgentDefinitions,
-  parseAgentDefinition,
-  validateAgentOrganization,
-  type AgentCatalog,
   type AgentDefinition,
-  type AgentOrganization,
-  type AgentScope,
 } from "@pi-desktop/shared";
 import {
   capabilitiesFromModelConfig,
@@ -51,216 +35,7 @@ export type VendorModelBinding = ThinkingCapabilitySet & {
   modelConfig: ModelConfig;
 };
 
-/** Global directory for user-owned definitions. */
-export function agentDefinitionDir(_workspaceRoot?: string | null): string {
-  return join(homedir(), ".agents", "agents");
-}
 
-/** Project directory for project-owned definitions. */
-export function projectAgentDefinitionDir(projectPath: string): string {
-  return join(projectPath, ".agents", "agents");
-}
-
-/** Organization file location next to the global definitions directory. */
-export function agentOrganizationPath(): string {
-  return join(homedir(), ".agents", "organization.json");
-}
-
-/** Definitions PI-Desktop ships (`default` and `general`), parsed afresh. */
-export function builtinAgentCatalogDefinitions(): AgentDefinition[] {
-  return builtinAgentDefinitions();
-}
-
-/**
- * One document from a registry scan. Electron main reads the registry —
- * host-core owns it — and hands the documents in.
- */
-export type UserAgentDocument = {
-  /** Registry id, for diagnostics only; identity comes from the document. */
-  id: string;
-  /** Raw document text, frontmatter included. */
-  document: string;
-  /** Absolute path, so a diagnostic and the UI can point at the same file. */
-  filePath?: string;
-  /** Owning level; absent defaults by source list (see load options). */
-  scope?: AgentScope;
-};
-
-export type LoadAgentCatalogOptions = {
-  /** Global directory override, primarily for isolated tests. */
-  overrideDir?: string;
-  /** Project directory override; defaults to `<project>/.agents/agents`. */
-  projectOverrideDir?: string;
-  /** Documents already scanned by host-core from the global directory. */
-  userDocuments?: readonly UserAgentDocument[];
-  /** Documents already scanned by host-core from the project directory. */
-  projectDocuments?: readonly UserAgentDocument[];
-  /** Definition ids whose shipped builtin row is switched off. */
-  disabledBuiltins?: readonly string[];
-  /** Organization override; absent reads the organization file, then builtin. */
-  organization?: AgentOrganization;
-  /** Organization file override; absent reads the default global path. */
-  organizationPath?: string;
-};
-
-function parseDocuments(
-  documents: readonly UserAgentDocument[],
-  scope: AgentScope,
-  projectPath: string | undefined,
-): { definitions: AgentDefinition[]; diagnostics: string[] } {
-  const definitions: AgentDefinition[] = [];
-  const diagnostics: string[] = [];
-  for (const entry of documents) {
-    const label = entry.filePath ?? `agent document "${entry.id}"`;
-    const parsed = parseAgentDefinition(entry.document);
-    for (const warning of parsed.warnings) diagnostics.push(`${label}: ${warning}`);
-    if (!parsed.ok) {
-      diagnostics.push(`${label}: ${parsed.errors.join("; ")}`);
-      continue;
-    }
-    definitions.push({
-      ...parsed.definition,
-      scope: entry.scope ?? scope,
-      ...(entry.filePath ? { source: { scope: entry.scope ?? scope, path: entry.filePath } } : {}),
-      ...(projectPath ? { projectPath } : {}),
-    });
-  }
-  return { definitions, diagnostics };
-}
-
-async function loadDocumentDir(
-  dir: string,
-  scope: AgentScope,
-  projectPath: string | undefined,
-): Promise<{ definitions: AgentDefinition[]; diagnostics: string[] }> {
-  let names: string[];
-  try {
-    names = (await readdir(dir)).filter((name) => /\.md$/i.test(name)).sort();
-  } catch {
-    // A missing directory is the common case, not an error.
-    return { definitions: [], diagnostics: [] };
-  }
-  const documents: UserAgentDocument[] = [];
-  const diagnostics: string[] = [];
-  for (const name of names) {
-    const filePath = join(dir, name);
-    try {
-      documents.push({ id: name, document: await readFile(filePath, "utf8"), filePath });
-    } catch (err) {
-      diagnostics.push(
-        `${filePath}: unreadable (${err instanceof Error ? err.message : String(err)})`,
-      );
-    }
-  }
-  const parsed = parseDocuments(documents, scope, projectPath);
-  return { definitions: parsed.definitions, diagnostics: [...diagnostics, ...parsed.diagnostics] };
-}
-
-async function loadOrganizationFile(
-  path: string,
-): Promise<AgentOrganization | undefined> {
-  try {
-    const raw = await readFile(path, "utf8");
-    const parsed = JSON.parse(raw) as { parents?: Record<string, string> } | null;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const parents = parsed.parents;
-    if (!parents || typeof parents !== "object" || Array.isArray(parents)) return undefined;
-    const clean: Record<string, string> = {};
-    for (const [child, parent] of Object.entries(parents)) {
-      if (typeof parent === "string") clean[child] = parent;
-    }
-    return { parents: clean };
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Resolve the catalog for one project context: builtin, global, and project
- * definitions shadowed by `id`, plus the organization. The returned
- * `builtins` carry every shipped definition that still wins its id, whether
- * or not it is switched on, so Settings can render an off builtin as a row;
- * `catalog.agents` is what a session may launch or delegate to.
- */
-export async function loadAgentCatalog(
-  workspaceRoot: string | null | undefined,
-  options: LoadAgentCatalogOptions = {},
-): Promise<AgentCatalog & { builtins: AgentDefinition[] }> {
-  const diagnostics: string[] = [];
-  const builtins = builtinAgentCatalogDefinitions();
-
-  const globalDir = options.overrideDir ?? agentDefinitionDir(workspaceRoot);
-  const projectDir =
-    options.projectOverrideDir ??
-    (workspaceRoot ? projectAgentDefinitionDir(workspaceRoot) : undefined);
-
-  const diskGlobal =
-    options.userDocuments === undefined
-      ? await loadDocumentDir(globalDir, "global", undefined)
-      : { definitions: [], diagnostics: [] };
-  const handedGlobal = parseDocuments(options.userDocuments ?? [], "global", undefined);
-  const diskProject =
-    options.projectDocuments === undefined && projectDir
-      ? await loadDocumentDir(projectDir, "project", workspaceRoot ?? undefined)
-      : { definitions: [], diagnostics: [] };
-  const handedProject = parseDocuments(
-    options.projectDocuments ?? [],
-    "project",
-    workspaceRoot ?? undefined,
-  );
-  diagnostics.push(
-    ...diskGlobal.diagnostics,
-    ...handedGlobal.diagnostics,
-    ...diskProject.diagnostics,
-    ...handedProject.diagnostics,
-  );
-
-  // Shadowing by id: project > global > builtin. Inputs are ordered
-  // seeded-first within each level, so the first row for an id wins.
-  const byId = new Map<string, AgentDefinition>();
-  const dropped: string[] = [];
-  const offer = (definition: AgentDefinition) => {
-    if (byId.has(definition.id)) return;
-    if (byId.size >= MAX_AGENTS) {
-      dropped.push(definition.id);
-      return;
-    }
-    byId.set(definition.id, definition);
-  };
-  for (const definition of handedProject.definitions) offer(definition);
-  for (const definition of diskProject.definitions) offer(definition);
-  for (const definition of handedGlobal.definitions) offer(definition);
-  for (const definition of diskGlobal.definitions) offer(definition);
-  for (const definition of builtins) offer(definition);
-  if (dropped.length > 0) {
-    diagnostics.push(`dropped agents past the catalog cap: ${dropped.join(", ")}`);
-  }
-
-  const disabled = new Set(options.disabledBuiltins ?? []);
-  const winningBuiltins = [...byId.values()].filter(
-    (definition) => definition.scope === "builtin",
-  );
-  const agents = [...byId.values()].filter(
-    (definition) => !(definition.scope === "builtin" && disabled.has(definition.id)),
-  );
-
-  let organization =
-    options.organization ??
-    (await loadOrganizationFile(options.organizationPath ?? agentOrganizationPath())) ??
-    BUILTIN_AGENT_ORGANIZATION;
-  const orgIssues = validateAgentOrganization(organization);
-  if (orgIssues.length > 0) {
-    for (const issue of orgIssues) diagnostics.push(`organization: ${issue.message}`);
-    organization = BUILTIN_AGENT_ORGANIZATION;
-  }
-
-  return {
-    agents,
-    organization,
-    diagnostics: diagnostics.map((message) => ({ message })),
-    builtins: winningBuiltins,
-  };
-}
 
 /** The stored-provider fields a pin can be resolved against. */
 export type SubagentProviderSource = {

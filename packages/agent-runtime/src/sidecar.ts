@@ -17,6 +17,7 @@ import {
   parseContextRebuildMode,
 } from "./sidecar-rebuild-admission.js";
 import { resolveAgentPromptForwarding } from "./sidecar-prompt.js";
+import { resolveSubagentInputAttachments } from "./sidecar-subagent-input.js";
 import { resolveAdmittedSessionPermissionScope } from "./sidecar-permission.js";
 import {
   DesktopAgentRuntime,
@@ -62,7 +63,6 @@ import type {
   ContextCompactionSettings,
   ContextRebuildMode,
   CommandShellOption,
-  Mode,
   SessionThinkingLevel,
   UiMessage,
 } from "@pi-desktop/shared";
@@ -120,11 +120,8 @@ type RuntimeParams = {
   agentDefinition?: AgentDefinition;
   /** Frozen catalog snapshot incl. organization for this execution tree. */
   agentCatalog?: AgentCatalog;
-  /** @deprecated Legacy launch echo; identity comes from `agentDefinition`. */
-  mode?: Mode;
   /**
-   * Projection a queued `agent.rebuildContext` installs. Separate from `mode`
-   * above, which is the Agent identity echo of the launch payload.
+   * Projection a queued `agent.rebuildContext` installs.
    */
   rebuildMode?: ContextRebuildMode;
   /**
@@ -144,8 +141,6 @@ type RuntimeParams = {
   pluginSkills?: PluginSkillDef[];
   /** Trusted extensions enabled for this session (D387). */
   trustedExtensions?: TrustedExtensionSpec[];
-  /** @deprecated Superseded by `agentCatalog`; agents the session may spawn. */
-  subagents?: never;
   /** Provider bindings for pinned models, keyed by `agentModelKey`. */
   subagentProviders?: Record<string, RuntimeProviderConfig>;
   /** Opted-in override keys, separate from definition-only pinned bindings. */
@@ -683,13 +678,14 @@ async function handle(method: string, params: any): Promise<unknown> {
       const sessionId = String(params.sessionId ?? "");
       const runtime = sessionId ? runtimes.get(sessionId) : undefined;
       if (!runtime) throw new Error("No active runtime for this session");
+      const attachments = resolveSubagentInputAttachments(params);
       return runtime.steerSubagent({
         sessionId,
         delegationId: String(params.delegationId ?? ""),
         content: String(params.content ?? ""),
         messageId: String(params.messageId ?? ""),
         ...(typeof params.expectedTurnId === "string" ? { expectedTurnId: params.expectedTurnId } : {}),
-        ...(Array.isArray(params.attachments) ? { attachments: params.attachments } : {}),
+        ...(attachments ? { attachments } : {}),
       });
     }
     case "agent.continueSubagent": {
@@ -703,13 +699,14 @@ async function handle(method: string, params: any): Promise<unknown> {
       if (!runtime) throw new Error("No active runtime for this session");
       const continueScope = params.sessionPermissionScope;
       if (continueScope === "ask" || continueScope === "accept-edits" || continueScope === "auto") runtime.setSessionPermissionScope(continueScope);
+      const attachments = resolveSubagentInputAttachments(params);
       return runtime.continueSubagent({
         sessionId,
         delegationId: String(params.delegationId ?? ""),
         content: String(params.content ?? ""),
         messageId: String(params.messageId ?? ""),
         ...(typeof params.expectedTurnId === "string" ? { expectedTurnId: params.expectedTurnId } : {}),
-        ...(Array.isArray(params.attachments) ? { attachments: params.attachments } : {}),
+        ...(attachments ? { attachments } : {}),
       });
     }
     case "agent.stop": {

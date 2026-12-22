@@ -1,5 +1,5 @@
 use super::*;
-use crate::agents::BUILTIN_PRIMARY_AGENT_ID;
+use crate::agents::BUILTIN_DEFAULT_AGENT_ID;
 
 #[test]
 fn project_memory_is_path_scoped_and_bounded() {
@@ -795,11 +795,11 @@ fn migrates_v7_chat_modes_settings_and_scheduled_values_to_agent() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(agent_id, BUILTIN_PRIMARY_AGENT_ID);
+    assert_eq!(agent_id, BUILTIN_DEFAULT_AGENT_ID);
     let settings = db.get_setting("app").unwrap().unwrap();
     assert_eq!(
         settings["defaultAgentId"],
-        serde_json::json!(BUILTIN_PRIMARY_AGENT_ID)
+        serde_json::json!(BUILTIN_DEFAULT_AGENT_ID)
     );
     assert!(settings.get("defaultMode").is_none());
     assert_eq!(settings["theme"], serde_json::json!("dark"));
@@ -824,7 +824,7 @@ fn migrates_v7_chat_modes_settings_and_scheduled_values_to_agent() {
         )
         .unwrap();
     let config_value = serde_json::from_str::<Value>(&config).unwrap();
-    assert_eq!(config_value["agentId"], BUILTIN_PRIMARY_AGENT_ID);
+    assert_eq!(config_value["agentId"], BUILTIN_DEFAULT_AGENT_ID);
     assert!(config_value.get("mode").is_none());
     assert_eq!(config_value["notification"]["mode"], "silent");
     assert_eq!(
@@ -1198,7 +1198,7 @@ fn migration_accepts_current_platform_shell_when_catalog_marks_it_unavailable() 
         .unwrap();
     let settings = serde_json::from_str::<Value>(&raw).unwrap();
     assert_eq!(settings["defaultCommandShell"], shell_id);
-    assert_eq!(settings["defaultAgentId"], BUILTIN_PRIMARY_AGENT_ID);
+    assert_eq!(settings["defaultAgentId"], BUILTIN_DEFAULT_AGENT_ID);
     assert!(settings.get("defaultMode").is_none());
 }
 
@@ -1390,7 +1390,7 @@ fn migrates_v9_running_turns_before_creating_single_turn_index() {
         )
         .unwrap();
     let config_value = serde_json::from_str::<Value>(&config).unwrap();
-    assert_eq!(config_value["agentId"], BUILTIN_PRIMARY_AGENT_ID);
+    assert_eq!(config_value["agentId"], BUILTIN_DEFAULT_AGENT_ID);
     assert!(config_value.get("mode").is_none());
     drop(db);
     assert_readable_migration_backup(&path, 9);

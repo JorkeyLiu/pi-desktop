@@ -87,7 +87,7 @@ test("create forwards flat params to agents.create and emits a definition change
   ]);
 });
 
-test("update requires targetId and forwards the payload flat", async () => {
+test("update requires targetId and resolves scope with the workspace fallback", async () => {
   const { handlers, calls } = setup({ hostResult: { agent: definition("scout") } });
   await assert.rejects(
     () => handlers.get("pi-desktop/agent/update")({ id: "scout" }),
@@ -96,8 +96,49 @@ test("update requires targetId and forwards the payload flat", async () => {
   await handlers.get("pi-desktop/agent/update")({ targetId: "scout", prompt: "New.", tools: ["read"] });
   assert.deepEqual(calls[0], {
     method: "agents.update",
-    params: { targetId: "scout", prompt: "New.", tools: ["read"] },
+    params: { targetId: "scout", prompt: "New.", tools: ["read"], projectPath: "/work/project" },
   });
+});
+
+test("update honors scope over projectPath (global drops it, project falls back to the workspace)", async () => {
+  const { handlers, calls } = setup({ hostResult: { agent: definition("scout") } });
+  await handlers.get("pi-desktop/agent/update")({ targetId: "scout", prompt: "P.", scope: "project" });
+  assert.deepEqual(calls[0].params, {
+    targetId: "scout",
+    prompt: "P.",
+    scope: "project",
+    projectPath: "/work/project",
+  });
+  await handlers.get("pi-desktop/agent/update")({
+    targetId: "scout",
+    prompt: "G.",
+    scope: "global",
+    projectPath: "/x",
+  });
+  assert.deepEqual(calls[1].params, { targetId: "scout", prompt: "G.", scope: "global" });
+});
+
+test("reveals honor scope over projectPath", async () => {
+  const hostResult = {
+    agent: definition("scout", { source: { scope: "global", path: "/home/u/.agents/agents/scout.md" } }),
+    body: "secret prompt",
+  };
+  const global = setup({ hostResult });
+  await global.handlers.get("pi-desktop/agent/reveal")({ id: "scout", scope: "global", projectPath: "/somewhere" });
+  assert.deepEqual(global.calls, [{ method: "agents.read", params: { id: "scout" } }]);
+  const project = setup({ hostResult });
+  await project.handlers.get("pi-desktop/agent/reveal")({ id: "scout", scope: "project" });
+  assert.deepEqual(project.calls, [
+    { method: "agents.read", params: { id: "scout", projectPath: "/work/project" } },
+  ]);
+});
+
+test("remove resolves scope through the shared target-scope rule", async () => {
+  const { handlers, calls } = setup({ hostResult: { ok: true } });
+  await handlers.get("pi-desktop/agent/remove")({ id: "scout", scope: "project" });
+  assert.deepEqual(calls[0].params, { id: "scout", scope: "project", projectPath: "/work/project" });
+  await handlers.get("pi-desktop/agent/remove")({ id: "scout", scope: "global", projectPath: "/x" });
+  assert.deepEqual(calls[1].params, { id: "scout", scope: "global" });
 });
 
 test("read requires an id", async () => {
@@ -225,7 +266,7 @@ test("root launch falls back to the builtin row for a disabled definition", asyn
   assert.equal(resolved.agentDefinition.prompt, "Builtin persona.");
 });
 
-test("root launch with no catalog synthesizes a builtin-only catalog, never an empty one", async () => {
+test("root launch with no catalog uses the shared degraded catalog (empty organization)", async () => {
   const resolved = await resolveSessionAgentLaunch({
     agentId: "scout",
     loadCatalog: async () => undefined,
@@ -234,7 +275,24 @@ test("root launch with no catalog synthesizes a builtin-only catalog, never an e
   assert.equal(resolved.agentId, "default");
   assert.deepEqual(
     resolved.agentCatalog.agents.map((row) => row.id),
-    ["default"],
+    ["default", "general"],
   );
+  assert.deepEqual(resolved.agentCatalog.organization, { parents: {} });
   assert.equal(resolved.agentDefinition.prompt.length > 0, true);
+});
+
+test("root launch with a failing catalog load degrades identically", async () => {
+  const resolved = await resolveSessionAgentLaunch({
+    agentId: "scout",
+    loadCatalog: async () => {
+      throw new Error("host down");
+    },
+    logger: silentLogger,
+  });
+  assert.equal(resolved.agentId, "default");
+  assert.deepEqual(
+    resolved.agentCatalog.agents.map((row) => row.id),
+    ["default", "general"],
+  );
+  assert.deepEqual(resolved.agentCatalog.organization, { parents: {} });
 });

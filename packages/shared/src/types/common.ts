@@ -48,6 +48,11 @@ export function normalizeAgentId(value: unknown, fallback: AgentId = DEFAULT_AGE
  * @deprecated Use {@link normalizeAgentId}. Maps the legacy mode words
  * plan/goal/chat to the builtin default instance and passes any other
  * non-empty string through.
+ *
+ * Retained deliberately for persisted-storage folding at session launch
+ * (stored legacy `mode` values collapse to the primary agent id). That is
+ * a storage-compat fold over old rows, not a second definition track:
+ * runtime identity always comes from the resolved agent definition.
  */
 export function normalizeMode(value: unknown, fallback: Mode = DEFAULT_AGENT_ID): Mode {
   return normalizeAgentId(value, fallback);

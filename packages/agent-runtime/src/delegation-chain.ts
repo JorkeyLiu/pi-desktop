@@ -97,6 +97,8 @@ export class DelegationChainRegistry {
     parentDelegationId?: string;
     parentChainId?: string;
     permissionScope?: string;
+    worktreeKey?: string;
+    sessionWorktree?: boolean;
   }): DelegationChain {
     const existing = options.resumedFrom
       ? this.chains.get(options.resumedFrom.delegateSessionId)
@@ -128,6 +130,12 @@ export class DelegationChainRegistry {
             : existing.permissionScope
               ? { permissionScope: existing.permissionScope }
               : {}),
+          ...(options.worktreeKey ?? existing.worktreeKey
+            ? { worktreeKey: options.worktreeKey ?? existing.worktreeKey }
+            : {}),
+          ...(options.sessionWorktree ?? existing.sessionWorktree
+            ? { sessionWorktree: options.sessionWorktree ?? existing.sessionWorktree }
+            : {}),
         }
       : {
           delegateSessionId: options.delegateSessionId,
@@ -147,6 +155,8 @@ export class DelegationChainRegistry {
           ...(options.parentDelegationId ? { parentDelegationId: options.parentDelegationId } : {}),
           ...(options.parentChainId ? { parentChainId: options.parentChainId } : {}),
           ...(options.permissionScope ? { permissionScope: options.permissionScope } : {}),
+          ...(options.worktreeKey ? { worktreeKey: options.worktreeKey } : {}),
+          ...(options.sessionWorktree ? { sessionWorktree: true } : {}),
         };
     this.install(chain);
     return chain;

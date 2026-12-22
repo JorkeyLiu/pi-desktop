@@ -323,6 +323,52 @@ export type SubagentRunOptions = {
 };
 
 /**
+ * Built-in tool names known not to change files or run commands. External
+ * tools are absent by construction: their names alone cannot prove the
+ * negative, so the prompt hedges for them instead.
+ */
+const KNOWN_NON_MUTATING_TOOL_NAMES = new Set([
+  "Read",
+  "Glob",
+  "Grep",
+  "Skill",
+  "TodoWrite",
+  "ToolSearch",
+  "asktool",
+  READ_PARENT_CONVERSATION_TOOL_NAME,
+  SUBAGENT_TERMINATE_TOOL_NAME,
+]);
+
+/** Name segments that signal a tool may change state or run a command. */
+const MUTATING_TOOL_NAME_SEGMENTS = new Set([
+  "write",
+  "edit",
+  "bash",
+  "patch",
+  "create",
+  "update",
+  "delete",
+  "exec",
+  "shell",
+]);
+
+/**
+ * Whether a resolved tool name may mutate. Resolved tools carry no
+ * mutability metadata, so this is a name-segment heuristic (camelCase and
+ * separator splits, so `mcp_files_write_file` and `Write` both match);
+ * absence of a signal is not proof of read-only-ness.
+ */
+function toolNameMayMutate(name: string): boolean {
+  if (KNOWN_NON_MUTATING_TOOL_NAMES.has(name)) return false;
+  const segments = name
+    .replace(/([a-z0-9])([A-Z])/g, "$1/$2")
+    .split(/[^a-zA-Z0-9]+/)
+    .filter(Boolean)
+    .map((segment) => segment.toLowerCase());
+  return segments.some((segment) => MUTATING_TOOL_NAME_SEGMENTS.has(segment));
+}
+
+/**
  * Compose the delegate's system prompt.
  *
  * The session runtime owns the shared parts (shell dialect, scratch
@@ -354,12 +400,17 @@ export function composeSubagentSystemPrompt(options: {
 }): string {
   const { definition } = options;
   const resolved = options.toolNames;
+  // The tool label is the resolved spawn-time set whenever the caller
+  // supplied one — an empty set reads "none" and never falls back to the
+  // definition's declared list, which the resolved set may have narrowed.
   const declaredTools =
-    resolved && resolved.length > 0
-      ? resolved.join(", ")
+    resolved !== undefined
+      ? resolved.length > 0
+        ? resolved.join(", ")
+        : "none"
       : agentToolsLabel(definition);
   // Continue-on-text attaches the runtime-owned terminate tool after the
-  // definition's tools, so the prompt's tool list must name it too.
+  // resolved tools, so the prompt's tool list must name it too.
   const toolList = options.continueOnText
     ? `${declaredTools}, ${SUBAGENT_TERMINATE_TOOL_NAME}`
     : declaredTools;
@@ -379,14 +430,30 @@ export function composeSubagentSystemPrompt(options: {
     // Mutation capability is a fact of the final tool set: the resolved
     // spawn-time names when given, else the definition's explicit list.
     // A `"*"` definition without resolved names makes no claim either way.
+    // Limitation: resolved tools carry no mutability metadata, so external
+    // (MCP/plugin) tools are classified by name segments only; when a name
+    // gives no signal the prompt hedges instead of asserting either way.
     ...(() => {
       const mutationNames =
         resolved ?? (Array.isArray(definition.tools) ? definition.tools : undefined);
       if (mutationNames === undefined) return [];
+      if (mutationNames.some(toolNameMayMutate)) {
+        return [
+          "You may change files, but only the ones the task is about; leave everything else untouched. If the task asks you to write a file, write it.",
+        ];
+      }
+      if (options.canDelegateNow) {
+        return [
+          "You have no file-changing tools of your own in this run, but you can complete write-like work by delegating it to a subordinate that has the tools for it; never report an edit you could not have made yourself or through such a delegate.",
+        ];
+      }
+      if (mutationNames.every((name) => KNOWN_NON_MUTATING_TOOL_NAMES.has(name))) {
+        return [
+          "You have no tools that change files or run commands, so never report an edit you could not have made.",
+        ];
+      }
       return [
-        mutationNames.some((name) => name === "Write" || name === "Edit" || name === "Bash")
-          ? "You may change files, but only the ones the task is about; leave everything else untouched. If the task asks you to write a file, write it."
-          : "You have no tools that change files or run commands, so never report an edit you could not have made.",
+        "No tool name above identifies a file-changing tool, but an external tool's effect cannot be told from its name alone; never report an edit you could not have made with the tools you actually called.",
       ];
     })(),
     options.continueOnText

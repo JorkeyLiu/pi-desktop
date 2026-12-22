@@ -410,7 +410,7 @@ mod tests {
             sessions::session_mode(&st.db, &legacy.id)
                 .unwrap()
                 .as_deref(),
-            Some(sessions::BUILTIN_PRIMARY_AGENT_ID)
+            Some(sessions::BUILTIN_DEFAULT_AGENT_ID)
         );
         let state = Arc::new(Mutex::new(st));
         let created = call(

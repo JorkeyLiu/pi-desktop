@@ -32,7 +32,6 @@ async function probeExtensionCwd(options: { projectPath?: string; scratchDir: st
     sessionId: "cwd-probe",
     ...(options.projectPath ? { projectPath: options.projectPath } : {}),
     scratchDir: options.scratchDir,
-    mode: "agent",
     thinkingLevel: "off",
     provider: {
       id: "fixture", name: "Fixture", apiKey: "", authKind: "none",
@@ -69,7 +68,6 @@ describe("Desktop extension lifecycle", () => {
       } as never,
       sessionId: "hooks-load-race",
       projectPath: root,
-      mode: "agent",
       thinkingLevel: "off",
       provider: {
         id: "fixture", name: "Fixture", apiKey: "", authKind: "none",
@@ -130,7 +128,6 @@ describe("Desktop extension lifecycle", () => {
         onNotification: () => () => {},
       } as never,
       sessionId: "hooks-test",
-      mode: "agent",
       thinkingLevel: "off",
       provider: {
         id: "fixture", name: "Fixture", apiKey: "", authKind: "none",
@@ -197,7 +194,6 @@ describe("Desktop extension lifecycle", () => {
       } as never,
       sessionId: "hooks-test",
       projectPath: root,
-      mode: "agent",
       thinkingLevel: "off",
       provider: {
         id: "fixture", name: "Fixture", apiKey: "", authKind: "none",
@@ -249,7 +245,7 @@ it("retains local extension loading but rejects implicit workspace exec for a re
   const runtime = new DesktopAgentRuntime({
     host: { call: async () => ({}), onNotification: () => () => {} } as never,
     sessionId: "remote-extension", remoteWorkspace: { hostKey: "ssh", path: "/remote/workspace" },
-    mode: "agent", thinkingLevel: "off",
+    thinkingLevel: "off",
     provider: { id: "local-model", name: "Local", apiKey: "", authKind: "none", baseUrl: "http://127.0.0.1:1/v1", modelId: "fixture", supportsReasoning: false, supportedThinkingLevels: ["off"] },
     commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
     trustedExtensions: [{ id: entry, entry, label: "Local model helper", root, source: "plugin" }],

@@ -25,6 +25,8 @@ type HostOptions = {
   organization?: { parents: Record<string, string> };
   /** Throw this host error code from `agents.catalog` instead. */
   catalogError?: string;
+  /** Return a malformed catalog (agents not an array) instead. */
+  catalogMalformed?: boolean;
 };
 
 const builtinAgent: AgentDefinition = {
@@ -68,6 +70,9 @@ function hostWith(
           case "agents.catalog":
             if (options.catalogError) {
               throw Object.assign(new Error("catalog failed"), { errorCode: options.catalogError });
+            }
+            if (options.catalogMalformed) {
+              return { agents: "nope", organization: { parents: {} } } as T;
             }
             return {
               agents: options.agents ?? [builtinAgent],
@@ -278,7 +283,6 @@ describe("headless primary Agent identity", () => {
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
     const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "researcher" }, {});
     expect(launch.sidecarParams.agentId).toBe("researcher");
-    expect(launch.sidecarParams.mode).toBe("researcher");
     expect(launch.sidecarParams.agentDefinition.prompt).toBe("You are a careful researcher.");
     expect(calls.find((call) => call.method === "agents.catalog")?.params).toEqual({});
   });
@@ -462,6 +466,41 @@ describe("model selection source precedence", () => {
     expect(launch.modelId).toBe("gpt-b");
   });
 
+  it("skips a delisted root pin for the next fallbackModels entry", async () => {
+    const delisted: AgentDefinition = {
+      ...pinnedResearcher,
+      model: { providerId: "p2", modelId: "gpt-gone" },
+      fallbackModels: [{ providerId: "p1", modelId: "gpt-a" }],
+    };
+    const { host } = hostWith([provider, pinProvider], { p1: "sk-1", p2: "sk-2" }, { agents: [builtinAgent, delisted] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", { agentId: "researcher" }, { defaultProviderId: "p1", defaultModelId: "gpt-a" });
+    expect(launch.providerId).toBe("p1");
+    expect(launch.modelId).toBe("gpt-a");
+  });
+
+  it("fails diagnosably when every root pin is delisted", async () => {
+    const delisted: AgentDefinition = {
+      ...pinnedResearcher,
+      model: { providerId: "p2", modelId: "gpt-gone" },
+      fallbackModels: [{ providerId: "p1", modelId: "gpt-also-gone" }],
+    };
+    const { host } = hostWith([provider, pinProvider], { p1: "sk-1", p2: "sk-2" }, { agents: [builtinAgent, delisted] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    await expect(
+      resolver.resolve("s1", { agentId: "researcher" }, { defaultProviderId: "p1", defaultModelId: "gpt-a" }),
+    ).rejects.toMatchObject({ errorCode: "MODEL_NOT_CONFIGURED" });
+  });
+
+  it("accepts a root pin when the provider model list is unknown", async () => {
+    const unknownList: HostProviderRecord = { ...pinProvider, models: undefined };
+    const { host } = hostWith([provider, unknownList], { p1: "sk-1", p2: "sk-2" }, { agents: [builtinAgent, pinnedResearcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", { agentId: "researcher" }, {});
+    expect(launch.providerId).toBe("p2");
+    expect(launch.modelId).toBe("gpt-b");
+  });
+
   it("resolves a delegate child's own pin without rewriting the root's explicit choice", async () => {
     const scout: AgentDefinition = {
       id: "scout",
@@ -546,10 +585,28 @@ describe("catalog failure degradation", () => {
     const { host } = hostWith([provider], { p1: "sk-test" }, { catalogError: "INTERNAL" });
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
     const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "researcher" }, {});
-    const catalog = launch.sidecarParams.agentCatalog as { agents: Array<{ id: string }> };
+    const catalog = launch.sidecarParams.agentCatalog as {
+      agents: Array<{ id: string }>;
+      organization: { parents: Record<string, string> };
+    };
     expect(catalog.agents.map((row) => row.id)).toEqual(["default", "general"]);
+    // A read failure never revives the builtin organization edges.
+    expect(catalog.organization).toEqual({ parents: {} });
     expect(launch.sidecarParams.agentDefinition.id).toBe("default");
     expect(launch.sidecarParams.agentDefinition.prompt).toBe(BUILTIN_DEFAULT_AGENT_PROMPT);
+  });
+
+  it("degrades identically on a malformed catalog answer", async () => {
+    const { host } = hostWith([provider], { p1: "sk-test" }, { catalogMalformed: true });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "researcher" }, {});
+    const catalog = launch.sidecarParams.agentCatalog as {
+      agents: Array<{ id: string }>;
+      organization: { parents: Record<string, string> };
+    };
+    expect(catalog.agents.map((row) => row.id)).toEqual(["default", "general"]);
+    expect(catalog.organization).toEqual({ parents: {} });
+    expect(launch.sidecarParams.agentDefinition.id).toBe("default");
   });
 });
 

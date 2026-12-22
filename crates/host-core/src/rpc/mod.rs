@@ -2464,7 +2464,7 @@ async fn handle_request(
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             let mut settings = normalize_settings_value(stored.unwrap_or_else(|| {
                 json!({
-                    "defaultAgentId": sessions::BUILTIN_PRIMARY_AGENT_ID,
+                    "defaultAgentId": sessions::BUILTIN_DEFAULT_AGENT_ID,
                     "defaultCommandShell": tools::shell::default_shell_id(),
                     "theme": "dark",
                     "enterToSend": true,
@@ -9823,12 +9823,12 @@ mod tests {
                 }),
             )
             .unwrap();
-            assert_eq!(task.agent_id, sessions::BUILTIN_PRIMARY_AGENT_ID, "{mode}");
+            assert_eq!(task.agent_id, sessions::BUILTIN_DEFAULT_AGENT_ID, "{mode}");
             app_state
                 .db
                 .set_setting(
                     "app",
-                    &json!({ "defaultAgentId": sessions::BUILTIN_PRIMARY_AGENT_ID }),
+                    &json!({ "defaultAgentId": sessions::BUILTIN_DEFAULT_AGENT_ID }),
                 )
                 .unwrap();
             let state = Arc::new(Mutex::new(app_state));
@@ -9844,7 +9844,7 @@ mod tests {
                 sessions::session_mode(&st.db, result["sessionId"].as_str().unwrap()).unwrap();
             assert_eq!(
                 agent.as_deref(),
-                Some(sessions::BUILTIN_PRIMARY_AGENT_ID),
+                Some(sessions::BUILTIN_DEFAULT_AGENT_ID),
                 "{mode}"
             );
             let session_count: i64 = st
@@ -9886,10 +9886,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result["task"]["mode"], sessions::BUILTIN_PRIMARY_AGENT_ID);
+        assert_eq!(result["task"]["mode"], sessions::BUILTIN_DEFAULT_AGENT_ID);
         let st = state.lock().await;
         let mode = sessions::session_mode(&st.db, result["sessionId"].as_str().unwrap()).unwrap();
-        assert_eq!(mode.as_deref(), Some(sessions::BUILTIN_PRIMARY_AGENT_ID));
+        assert_eq!(mode.as_deref(), Some(sessions::BUILTIN_DEFAULT_AGENT_ID));
         assert!(result["runId"].as_str().is_some());
     }
 

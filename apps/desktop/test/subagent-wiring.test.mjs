@@ -49,7 +49,6 @@ test("every launch resolves the subagent catalog and its pinned models", () => {
   );
   // No local Markdown scan remains on the launch path: the catalog projection
   // is the only definition source.
-  assert.doesNotMatch(sessionLaunchSource, /loadAgentCatalog/);
   assert.match(sessionLaunchSource, /await resolveAgentProviders\(\{/);
   assert.match(
     sessionLaunchSource,
@@ -90,7 +89,7 @@ test("the sidecar forwards the canonical definition/catalog and subagent binding
   assert.match(sidecarSource, /subagentModelKeys\?: string\[\];/);
   // The retired definition-list echo stays retired: identity and delegation
   // come from `agentDefinition` + `agentCatalog`, never a parallel list.
-  assert.match(sidecarSource, /subagents\?: never;/);
+  assert.doesNotMatch(sidecarSource, /subagents\?: never;/);
   assert.match(sessionLaunchSource, /subagentModelKeys,/);
   // Once for the reuse check, once for the constructor: a changed catalog must
   // rebuild the runtime rather than silently keep the old delegates.

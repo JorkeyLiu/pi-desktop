@@ -202,7 +202,6 @@ test("session launch resolves the selected Agent and always states an explicit p
       const h = harness({ module });
       const launch = await h.launch({ projectPath: personal }, { defaultAgentId: "custom-reviewer" });
       assert.equal(launch.sidecarParams.agentId, "custom-reviewer");
-      assert.equal(launch.sidecarParams.mode, "custom-reviewer");
       assert.equal(launch.sidecarParams.agentDefinition.prompt, "You are a meticulous reviewer.");
     }
 

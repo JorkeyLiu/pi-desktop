@@ -51,6 +51,7 @@
 - [21-image-generation.md](/zh-CN/spec/03-runtime/21-image-generation)
 - [22-config-sync.md](/zh-CN/spec/03-runtime/22-config-sync)
 - [23-nested-delegation-e2e.md](/zh-CN/spec/03-runtime/23-nested-delegation-e2e)
+- [24-agent-organization-acceptance.md](/zh-CN/spec/03-runtime/24-agent-organization-acceptance)
 - [svg-attachment-input.md](/zh-CN/spec/03-runtime/svg-attachment-input)
 
 ## 4. 用户体验

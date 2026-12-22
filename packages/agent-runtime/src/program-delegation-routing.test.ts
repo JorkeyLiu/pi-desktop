@@ -124,7 +124,6 @@ function createRuntime(overrides: { subagentWakeup?: unknown } = {}) {
   return new DesktopAgentRuntime({
     host: { call: vi.fn(), onNotification: vi.fn(() => () => {}) } as never,
     sessionId: "session-1",
-    mode: "agent",
     turnId: "parent-turn",
     provider,
     commandShell,

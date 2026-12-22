@@ -85,7 +85,6 @@ function createSessionHarness() {
   const runtime = new DesktopAgentRuntime({
     host: { call: vi.fn(), onNotification: vi.fn(() => () => {}) } as never,
     sessionId: "session-1",
-    mode: "agent",
     turnId: "turn-1",
     provider,
     commandShell: commandShell as never,

@@ -382,8 +382,8 @@ try {
     readdirSync(agentsDir).join(", "),
   );
 
-  // Catalog-driven shape assertions (loadAgentCatalog / agents.catalog is
-  // the one read model; the deprecated loader alias is gone).
+  // Catalog-driven shape assertions (agents.catalog is the one read
+  // model; the former in-runtime catalog loader is removed).
   const catalog = await catalogOf(projectA);
   const byId = new Map((catalog.agents ?? []).map((agent) => [agent.id, agent]));
   check(

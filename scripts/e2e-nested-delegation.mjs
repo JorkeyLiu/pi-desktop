@@ -33,6 +33,7 @@ import {
   toolResultText,
 } from "./e2e/nested-delegation-model.mjs";
 import {
+  FIXTURE_ROOT_AGENT,
   fixtureAgentCatalog,
   fixtureDescendants,
   hasOnlyUnifiedDefinitionFields,
@@ -74,16 +75,16 @@ async function stopServer(server) {
   await new Promise((r) => server.close(r));
 }
 
-function makeRuntime({ baseUrl, sessionId, projectPath, catalog, hostCalls, events, history, sessionPermissionScope }) {
-  const provider = (modelId) => ({
+function makeRuntime({ baseUrl, sessionId, projectPath, catalog, hostCalls, events, history, sessionPermissionScope, rootApiStyle }) {
+  const provider = (modelId, apiStyle = "openai-chat") => ({
     id: "fixture", name: "Fixture", modelId, baseUrl,
-    apiKey: "", authKind: "none", apiStyle: "openai-chat",
+    apiKey: "", authKind: "none", apiStyle,
     supportsReasoning: false, supportedThinkingLevels: ["off"],
   });
   return new DesktopAgentRuntime({
     sessionId,
     mode: "agent",
-    provider: provider("parent"),
+    provider: provider("parent", rootApiStyle),
     thinkingLevel: "off",
     projectPath,
     // Unified launch contract (ADR 0354): ONLY the canonical root
@@ -99,6 +100,7 @@ function makeRuntime({ baseUrl, sessionId, projectPath, catalog, hostCalls, even
       "fixture/worker": provider("worker"),
       "fixture/nexus": provider("nexus"),
       "fixture/middle": provider("middle"),
+      "fixture/auditor": provider("auditor"),
     },
     host: {
       onNotification: () => () => {},
@@ -823,6 +825,299 @@ await runScenario("S13", async (ctx) => {
     `writeScopes=${writeScopes.join(",")} leafToolResult=${leafToolResult.slice(0, 200)}`);
 });
 
+// S14 (F13-PARALLEL-COORDINATORS): two instances of the SAME coordinator
+// definition run in parallel under root, each dispatching its own leaves,
+// plus an independent Auditor branch straight from root. Gates force
+// out-of-order completion (branch B finishes first). Inside instance A,
+// leaf A1 is consumed via explicit TaskWait while leaf A2 is delivered
+// implicitly after A ends its turn; A2 is scripted to fail on a tool
+// error (Write into a missing directory) and its failure report must be
+// consumed by A. Root receives each synthesized report exactly once and
+// sibling-branch sentinels never cross.
+await runScenario("S14", async (ctx) => {
+  const AUDITOR = {
+    id: "auditor", name: "Auditor", description: "Independent root-level auditor.",
+    tools: ["Read"], prompt: "Audit and report.", scope: "global",
+    model: { providerId: "fixture", modelId: "auditor" },
+  };
+  const parents = { nexus: "default", explorer: "nexus", auditor: "default" };
+  const gateB = gate(); const gateA1 = gate(); const gateA2 = gate();
+  const completionLog = [];
+  let parentStage = 0;
+  let a1AckHandled = false; let a2Dispatched = false; let a2AckHandled = false; let aSynthSent = false;
+  let bAckHandled = false; let bSynthSent = false; let bDispatched = false;
+  const model = createNestedDelegationModel(async (record) => {
+    if (process.env.S14_DEBUG) console.log(`S14DBG req#${record.index} model=${record.model} A=${record.raw.includes("coordinate-A")} B=${record.raw.includes("coordinate-B")} leafB1=${record.raw.includes("LEAF-B1")} prelimB=${record.raw.includes("PRELIM-B")} synthB=${record.raw.includes("SYNTH-B")} results=${[...record.toolResults.values()].map((e) => `${e.name}:${e.text.slice(0, 60).replace(/\n/g, " ")}`).join(" | ")}`);
+    if (record.model === "worker") {
+      if (record.raw.includes("leaf-B1")) {
+        await gateB.promise;
+        completionLog.push("B1");
+        return { text: "LEAF-B1-SENTINEL-B" };
+      }
+      if (record.raw.includes("leaf-A2")) {
+        await gateA2.promise;
+        if (latestToolResultText(record, "Write")) {
+          completionLog.push("A2");
+          return { text: "LEAF-A2-FAILED-SENTINEL-A" };
+        }
+        return { calls: [{ id: "s14-a2-write", name: "Write", args: { path: "no-such-dir-a2/file.txt", content: "x" } }] };
+      }
+      await gateA1.promise;
+      completionLog.push("A1");
+      return { text: "LEAF-A1-SENTINEL-A" };
+    }
+    if (record.model === "auditor") return { text: "AUDIT-REPORT-S14 AUDIT-SENTINEL" };
+    if (record.model === "nexus") {
+      const branchA = record.raw.includes("coordinate-A");
+      if (!branchA && bSynthSent) return { text: "SYNTH-B-S14" };
+      if (branchA && aSynthSent) return { text: "SYNTH-A-S14 consumed A2 failure" };
+      if (branchA) {
+        if (record.raw.includes("LEAF-A2-FAILED-SENTINEL-A") && !aSynthSent) {
+          aSynthSent = true; completionLog.push("SYNTH-A");
+          return { text: "SYNTH-A-S14 consumed A2 failure" };
+        }
+        if (toolResultText(record, "TaskWait") && !a2Dispatched) {
+          a2Dispatched = true;
+          return { calls: [{ id: "s14-a2-task", name: "Task", args: { agent: "explorer", task: "leaf-A2 doomed write" } }] };
+        }
+        if (toolResultText(record, "Task") && a2Dispatched && !a2AckHandled) {
+          a2AckHandled = true;
+          queueMicrotask(() => gateA2.release());
+          return { text: "PRELIM-A-S14 not synthesized yet" };
+        }
+        if (toolResultText(record, "Task") && !a1AckHandled) {
+          a1AckHandled = true;
+          queueMicrotask(() => gateB.release());
+          return { calls: [{ id: "s14-a-wait", name: "TaskWait", args: {} }] };
+        }
+        if (!a1AckHandled && !a2Dispatched) {
+          return { calls: [{ id: "s14-a1-task", name: "Task", args: { agent: "explorer", task: "leaf-A1 work" } }] };
+        }
+        return { text: "PRELIM-A-S14 not synthesized yet" };
+      }
+      if (record.raw.includes("LEAF-B1-SENTINEL-B") && !bSynthSent) {
+        bSynthSent = true; completionLog.push("SYNTH-B");
+        queueMicrotask(() => gateA1.release());
+        return { text: "SYNTH-B-S14" };
+      }
+      if (toolResultText(record, "Task") && !bAckHandled) {
+        bAckHandled = true;
+        return { calls: [{ id: "s14-b-wait", name: "TaskWait", args: {} }] };
+      }
+      if (toolResultText(record, "TaskWait") && !bSynthSent) {
+        bSynthSent = true; completionLog.push("SYNTH-B");
+        queueMicrotask(() => gateA1.release());
+        return { text: "SYNTH-B-S14" };
+      }
+      if (!bDispatched) {
+        bDispatched = true;
+        return { calls: [{ id: "s14-b-task", name: "Task", args: { agent: "explorer", task: "leaf-B1 work" } }] };
+      }
+      // Spurious wake turns (empty harvested results) must not re-dispatch:
+      // end the turn; implicit finalization re-enters with the leaf report.
+      return { text: "PRELIM-B-S14 not synthesized yet" };
+    }
+    if (parentStage === 0) {
+      parentStage = 1;
+      return { calls: [
+        { id: "s14-ta", name: "Task", args: { agent: "nexus", task: "coordinate-A branch" } },
+        { id: "s14-tb", name: "Task", args: { agent: "nexus", task: "coordinate-B branch" } },
+        { id: "s14-tau", name: "Task", args: { agent: "auditor", task: "audit independently" } },
+      ] };
+    }
+    if (parentStage === 1 && latestToolResultText(record, "Task")) { parentStage = 2; return { calls: [{ id: "s14-pwait", name: "TaskWait", args: {} }] }; }
+    return { text: "final S14" };
+  });
+  ctx.modelState = model.state;
+  const { server, baseUrl } = await startServer(model); ctx.setServer(server);
+  const runtime = makeRuntime({ baseUrl, sessionId: "s14", projectPath: ctx.projectPath, catalog: catalogFor([NEXUS(), LEAF(), AUDITOR], parents), hostCalls: ctx.hostCalls, events: ctx.events });
+  ctx.setRuntime(runtime);
+  await boundedPrompt(runtime, "Run two coordinator instances and an independent audit in parallel");
+  const order = (name) => completionLog.indexOf(name);
+  check("S14", "gate-forced out-of-order completion: branch B leaf and synthesis finish before branch A leaves and synthesis",
+    order("B1") >= 0 && order("B1") < order("A1") && order("A1") < order("A2") && order("SYNTH-B") >= 0 && order("SYNTH-B") < order("SYNTH-A"),
+    `completionLog=${completionLog.join("->")}`);
+  const deliveriesTo = (modelName, sentinel) => model.state.requests
+    .filter((r) => r.model === modelName)
+    .filter((r) => [...r.toolResults.values()].some((e) => ["Task", "TaskWait"].includes(e.name) && e.text.includes(sentinel))).length;
+  const parentReqs = model.state.requests.filter((r) => r.model === "parent");
+  check("S14", "root receives each coordinator synthesis and the auditor report exactly once (delivery records)",
+    deliveriesTo("parent", "SYNTH-A-S14") === 1 && deliveriesTo("parent", "SYNTH-B-S14") === 1 && deliveriesTo("parent", "AUDIT-REPORT-S14") === 1 && model.state.errors.length === 0,
+    `synthA=${deliveriesTo("parent", "SYNTH-A-S14")} synthB=${deliveriesTo("parent", "SYNTH-B-S14")} audit=${deliveriesTo("parent", "AUDIT-REPORT-S14")} errors=${model.state.errors.length}`);
+  const nexusAReqs = model.state.requests.filter((r) => r.model === "nexus" && r.raw.includes("coordinate-A"));
+  const nexusBReqs = model.state.requests.filter((r) => r.model === "nexus" && r.raw.includes("coordinate-B"));
+  const aConsumedFailure = nexusAReqs.some((r) => r.raw.includes("LEAF-A2-FAILED-SENTINEL-A"));
+  check("S14", "scripted leaf tool failure is consumed by its own coordinator (implicit delivery) and relayed in its synthesis",
+    aConsumedFailure && parentReqs.some((r) => r.raw.includes("SYNTH-A-S14 consumed A2 failure")),
+    `aReqs=${nexusAReqs.length} aConsumedFailure=${aConsumedFailure}`);
+  const leafSentinelsInRoot = parentReqs.some((r) => r.raw.includes("LEAF-A1-SENTINEL-A") || r.raw.includes("LEAF-B1-SENTINEL-B") || r.raw.includes("LEAF-A2-FAILED-SENTINEL-A"));
+  const bSentinelInA = nexusAReqs.some((r) => r.raw.includes("LEAF-B1-SENTINEL-B") || r.raw.includes("SYNTH-B-S14"));
+  const aSentinelInB = nexusBReqs.some((r) => r.raw.includes("SENTINEL-A") || r.raw.includes("SYNTH-A-S14"));
+  const auditSentinelInNexus = [...nexusAReqs, ...nexusBReqs].some((r) => r.raw.includes("AUDIT-SENTINEL"));
+  check("S14", "sibling branches are mutually invisible: no leaf sentinels at root, no cross-branch or auditor leakage into a coordinator",
+    !leafSentinelsInRoot && !bSentinelInA && !aSentinelInB && !auditSentinelInNexus,
+    `leafInRoot=${leafSentinelsInRoot} bInA=${bSentinelInA} aInB=${aSentinelInB} auditInNexus=${auditSentinelInNexus}`);
+});
+
+// S15 (F15-STOP-REPORT-RESUME-GUARDS): (a) exactly one harvested
+// TaskStop tool-result entry reaches the coordinator and zero reach
+// root (the implicit child-report text criterion is unit-covered); (b) a disabled leaf definition rejects
+// continueSubagent with zero model requests, re-enabling restores it
+// (fresh catalog snapshots + rebuilt history, the restart seam S10
+// uses); (c) the same messageId continued twice runs the leaf exactly
+// once more (strong count, unlike S9's weak bound).
+await runScenario("S15", async (ctx) => {
+  const leafGate = gate();
+  let parentStage = 0; let nexusStage = 0; let workerRuns = 0; let leafId = null;
+  const model = createNestedDelegationModel(async (record) => {
+    if (record.model === "worker") {
+      workerRuns += 1;
+      if (workerRuns === 1) await leafGate.promise;
+      return { text: workerRuns === 1 ? "LEAF-S15" : "LEAF-S15-RESUMED" };
+    }
+    if (record.model === "nexus") {
+      const taskText = toolResultText(record, "Task");
+      if (taskText && !leafId) leafId = uuids(taskText).at(-1) ?? leafId;
+      if (nexusStage === 0) { nexusStage = 1; return { calls: [{ id: "s15-task", name: "Task", args: { agent: "explorer", task: "held leaf work" } }] }; }
+      if (nexusStage === 1 && taskText && leafId) { nexusStage = 2; return { calls: [{ id: "s15-stop", name: "TaskStop", args: { delegationIds: [leafId] } }] }; }
+      if (nexusStage === 2 && toolResultText(record, "TaskStop")) {
+        nexusStage = 3;
+        queueMicrotask(() => leafGate.release());
+        return { text: "NEXUS-S15-SYNTH consumed-stop" };
+      }
+      return { text: "NEXUS-S15-SYNTH consumed-stop" };
+    }
+    if (parentStage === 0) { parentStage = 1; return { calls: [{ id: "s15-ptask", name: "Task", args: { agent: "nexus", task: "coordinate held work" } }] }; }
+    if (parentStage === 1 && latestToolResultText(record, "Task")) { parentStage = 2; return { calls: [{ id: "s15-pwait", name: "TaskWait", args: {} }] }; }
+    return { text: "final S15" };
+  });
+  ctx.modelState = model.state;
+  const { server, baseUrl } = await startServer(model); ctx.setServer(server);
+  const enabledCatalog = catalogFor([NEXUS(), LEAF()]);
+  const runtime = makeRuntime({ baseUrl, sessionId: "s15", projectPath: ctx.projectPath, catalog: enabledCatalog, hostCalls: ctx.hostCalls, events: ctx.events });
+  ctx.setRuntime(runtime);
+  await boundedPrompt(runtime, "Coordinate held work, stop the leaf, then finish");
+  await delay(400);
+  // Delivery records, not raw text occurrences: the fixture harvests each
+  // distinct tool result into exactly one request record, so counting
+  // harvested TaskStop entries per model counts consumptions. The stop
+  // result text ("Stopped 1 subagent.") carries no delegation id, so the
+  // record identity is the TaskStop entry itself; root must harvest zero
+  // TaskStop entries and zero leaf-id-bearing Task/TaskWait entries.
+  const stopDeliveriesToNexus = model.state.requests
+    .filter((r) => r.model === "nexus")
+    .filter((r) => [...r.toolResults.values()].some((e) => e.name === "TaskStop" && /stopped/i.test(e.text))).length;
+  const stopDeliveriesToRoot = model.state.requests
+    .filter((r) => r.model === "parent")
+    .filter((r) => [...r.toolResults.values()].some((e) => e.name === "TaskStop" || (["Task", "TaskWait"].includes(e.name) && leafId && e.text.includes(leafId)))).length;
+  const nexusReqsAtIdle = model.state.requests.filter((r) => r.model === "nexus").length;
+  await delay(500);
+  const nexusReqsAfterIdle = model.state.requests.filter((r) => r.model === "nexus").length;
+  check("S15", "TaskStop leaf: exactly one harvested TaskStop tool-result entry reaches the coordinator, zero reach root, no duplicate wake while idle",
+    Boolean(leafId) && stopDeliveriesToNexus === 1 && stopDeliveriesToRoot === 0 && nexusReqsAfterIdle === nexusReqsAtIdle,
+    `leafId=${leafId} toNexus=${stopDeliveriesToNexus} toRoot=${stopDeliveriesToRoot} nexusReqsIdle=${nexusReqsAtIdle}->${nexusReqsAfterIdle} nexusResults=${JSON.stringify(model.state.requests.filter((r) => r.model === "nexus").flatMap((r) => [...r.toolResults.values()].map((e) => `${e.name}:${e.text.slice(0, 160)}`))).slice(0, 900)}`);
+  const history = [];
+  const toolStartByCall = new Map();
+  for (const e of ctx.events) {
+    const ev = e?.event;
+    if (!ev) continue;
+    if (ev.type === "tool_start" && ev.toolCallId) toolStartByCall.set(ev.toolCallId, { toolName: ev.toolName, args: ev.args ?? {} });
+    else if (ev.type === "message_end" && ev.message) history.push(ev.message);
+    else if (ev.type === "tool_end" && ev.toolCallId) {
+      const start = toolStartByCall.get(ev.toolCallId) ?? {};
+      history.push({
+        id: `row-${ev.toolCallId}`, role: "tool", content: "",
+        createdAt: new Date().toISOString(),
+        toolCallId: ev.toolCallId, toolName: start.toolName,
+        toolArgs: start.args ?? {},
+        toolResult: ev.result,
+        toolStatus: ev.isError ? "error" : "success",
+        ...(e.parentToolCallId ? { parentToolCallId: e.parentToolCallId } : {}),
+      });
+    }
+  }
+  await runtime.dispose();
+  ctx.setRuntime(null);
+  const workerReqs = () => model.state.requests.filter((r) => r.model === "worker").length;
+  const disabledRuntime = makeRuntime({
+    baseUrl, sessionId: "s15", projectPath: ctx.projectPath,
+    catalog: catalogFor([NEXUS(), LEAF({ enabled: false })]),
+    hostCalls: ctx.hostCalls, events: [], history: structuredClone(history),
+  });
+  let disabledError = "";
+  try {
+    await disabledRuntime.continueSubagent({ sessionId: "s15", delegationId: leafId, content: "continue while disabled", messageId: "s15-cont-disabled" });
+  } catch (error) { disabledError = String(error?.message ?? error); }
+  await delay(400);
+  check("S15", "disabled leaf definition: continueSubagent rejected as disabled with zero worker model requests",
+    /disabled/i.test(disabledError) && workerReqs() === workerRuns,
+    `error=${disabledError.slice(0, 300)} workerReqs=${workerReqs()} workerRuns=${workerRuns}`);
+  await disabledRuntime.dispose();
+  const enabledRuntime = makeRuntime({
+    baseUrl, sessionId: "s15", projectPath: ctx.projectPath,
+    catalog: enabledCatalog,
+    hostCalls: ctx.hostCalls, events: [], history: structuredClone(history),
+  });
+  ctx.setRuntime(enabledRuntime);
+  const runsBeforeEnable = workerRuns;
+  const reenabled = await enabledRuntime.continueSubagent({ sessionId: "s15", delegationId: leafId, content: "continue re-enabled", messageId: "s15-cont-enabled" })
+    .then((r) => ({ accepted: r?.accepted === true })).catch((e) => ({ accepted: false, error: String(e?.message ?? e).slice(0, 300) }));
+  await until(() => workerRuns > runsBeforeEnable, "re-enabled leaf run", 10_000).catch(() => {});
+  await delay(400);
+  check("S15", "re-enabled leaf definition: continueSubagent accepted and the leaf runs exactly once",
+    reenabled.accepted === true && workerRuns === runsBeforeEnable + 1,
+    `reenabled=${JSON.stringify(reenabled)} workerRuns=${runsBeforeEnable}->${workerRuns}`);
+  const runsBeforeDup = workerRuns;
+  const workerReqsBeforeDup = workerReqs();
+  const dup1 = await enabledRuntime.continueSubagent({ sessionId: "s15", delegationId: leafId, content: "dup continue", messageId: "s15-cont-dup" })
+    .then((r) => ({ accepted: r?.accepted === true })).catch((e) => ({ accepted: false, error: String(e?.message ?? e).slice(0, 300) }));
+  const dup2 = await enabledRuntime.continueSubagent({ sessionId: "s15", delegationId: leafId, content: "dup continue", messageId: "s15-cont-dup" })
+    .then((r) => ({ accepted: r?.accepted === true })).catch((e) => ({ accepted: false, error: String(e?.message ?? e).slice(0, 300) }));
+  await until(() => workerRuns > runsBeforeDup, "duplicate-message leaf run", 10_000).catch(() => {});
+  await delay(600);
+  check("S15", "same messageId continue retried twice: leaf actually runs exactly once more (strong count)",
+    dup1.accepted === true && dup2.accepted === true && workerRuns === runsBeforeDup + 1 && workerReqs() === workerReqsBeforeDup + 1,
+    `dup1=${JSON.stringify(dup1)} dup2=${JSON.stringify(dup2)} workerRuns=${runsBeforeDup}->${workerRuns} workerReqs=${workerReqsBeforeDup}->${workerReqs()}`);
+});
+
+// S16 (F17-ROOT-MAXTOKENS-WIRE): root definition maxTokens reaches the
+// wire as max_output_tokens on the Responses adapter; an undeclared
+// root keeps the generic catalog default (8192). Complements
+// root-definition-max-tokens.test.ts with loopback wire evidence.
+await runScenario("S16", async (ctx) => {
+  const model = createNestedDelegationModel(() => ({ text: "root reply S16" }));
+  ctx.modelState = model.state;
+  const { server, baseUrl } = await startServer(model); ctx.setServer(server);
+  const N = 1234;
+  const declared = fixtureAgentCatalog([], {}, { root: { ...FIXTURE_ROOT_AGENT, maxTokens: N } });
+  const runtime = makeRuntime({
+    baseUrl, sessionId: "s16", projectPath: ctx.projectPath, catalog: declared,
+    hostCalls: ctx.hostCalls, events: ctx.events, rootApiStyle: "responses",
+  });
+  ctx.setRuntime(runtime);
+  await boundedPrompt(runtime, "Reply briefly");
+  const declaredReqs = model.state.requests.filter((r) => r.model === "parent");
+  const declaredWire = declaredReqs.map((r) => r.body?.max_output_tokens);
+  check("S16", "root maxTokens=N reaches the wire as max_output_tokens=N on every root request",
+    declaredReqs.length >= 1 && declaredWire.every((v) => v === N) && model.state.errors.length === 0,
+    `wire=${JSON.stringify(declaredWire)} urls=${JSON.stringify(declaredReqs.map((r) => r.url))} errors=${model.state.errors.map(String).join(";").slice(0, 300)}`);
+  await runtime.dispose();
+  ctx.setRuntime(null);
+  const beforeDefault = model.state.requests.length;
+  const runtime2 = makeRuntime({
+    baseUrl, sessionId: "s16-default", projectPath: ctx.projectPath,
+    catalog: fixtureAgentCatalog([], {}),
+    hostCalls: ctx.hostCalls, events: [], rootApiStyle: "responses",
+  });
+  ctx.setRuntime(runtime2);
+  await boundedPrompt(runtime2, "Reply briefly again");
+  const defaultReqs = model.state.requests.slice(beforeDefault).filter((r) => r.model === "parent");
+  const defaultWire = defaultReqs.map((r) => r.body?.max_output_tokens);
+  check("S16", "root without declared maxTokens keeps the generic catalog default on the wire (8192)",
+    defaultReqs.length >= 1 && defaultWire.every((v) => v === 8192),
+    `wire=${JSON.stringify(defaultWire)} errors=${model.state.errors.map(String).join(";").slice(0, 300)}`);
+});
+
 // S11: host stage — real NDJSON/SQLite/Git nested delegate worktree lineage.
 if (!ONLY.size || ONLY.has("S11")) {
   const { Host, resolveHostBinary } = await import("./e2e/host.mjs");
@@ -845,8 +1140,6 @@ if (!ONLY.size || ONLY.has("S11")) {
       const created = await host.call("session.create", { title: "Nested WT", mode: "agent", projectPath: project, isolated: true });
       const sessionId = created?.session?.id ?? created?.id;
       if (!sessionId) throw new Error(`session.create returned no id: ${JSON.stringify(created).slice(0, 300)}`);
-      const nexusId = "11111111-1111-4111-8111-111111111111";
-      const leafId = "22222222-2222-4222-8222-222222222222";
       // delegate.create deliberately returns only a WorktreeSummary
       // {branch,status,setupStatus} — no filesystem paths cross to the
       // renderer. Resolve real checkout paths from git itself by branch.
@@ -859,49 +1152,89 @@ if (!ONLY.size || ONLY.has("S11")) {
         }
         return null;
       };
+      // Six-edge Host-direct chain (F16-DEEP-LINEAGE-E2E): L1..L6 delegate
+      // worktrees, each owned by the level above. This stage is Host-direct
+      // NDJSON/SQLite/git evidence only — the runtime deep chain is covered
+      // by fullstack F12; no full-chain claim is made here.
+      const levelIds = [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+        "33333333-3333-4333-8333-333333333333",
+        "44444444-4444-4444-8444-444444444444",
+        "55555555-5555-4555-8555-555555555555",
+        "66666666-6666-4666-8666-666666666666",
+      ];
       const sessionRoot = (await host.call("worktree.location", { sessionId }))?.path;
-      const nexusWt = await host.call("worktree.delegate.create", { sessionId, delegationId: nexusId });
-      const nexusPath = worktreePathByBranch(nexusWt?.worktree?.branch);
-      const leafWt = await host.call("worktree.delegate.create", { sessionId, delegationId: leafId, ownerDelegationId: nexusId });
-      const leafPath = worktreePathByBranch(leafWt?.worktree?.branch);
-      if (!sessionRoot || !nexusPath || !leafPath) throw new Error(`delegate.create paths missing: ${JSON.stringify({ sessionRoot, nexusWt, leafWt }).slice(0, 500)}`);
-      writeFileSync(join(leafPath, "leaf.txt"), "leaf work\n");
-      await host.call("worktree.delegate.settle", { sessionId, delegationId: leafId, merge: true });
-      const inNexus = existsSync(join(nexusPath, "leaf.txt"));
-      writeFileSync(join(nexusPath, "nexus.txt"), "nexus work\n");
-      await host.call("worktree.delegate.settle", { sessionId, delegationId: nexusId, merge: true });
-      // Session root is the isolated session worktree (ADR 0329), not the
-      // main checkout: owner settlement merges upward into it.
-      const projectHasBoth = existsSync(join(sessionRoot, "leaf.txt")) && existsSync(join(sessionRoot, "nexus.txt"));
-      check("S11", "nested leaf merges into owning nexus worktree before owner merges to session root",
-        inNexus && projectHasBoth, `inNexus=${inNexus} projectHasBoth=${projectHasBoth}`);
-      // Post-parent-cleanup continuation: creating the leaf again after owner
-      // settlement must either fail closed or branch from verified lineage —
-      // never silently fall back to the session root.
-      // Unrelated work lands in the session root AFTER the owner retired:
-      // revival must branch from the owner's CURRENT tip (incl. this
-      // commit), and the revived leaf's new work must merge back upward
-      // without disturbing it.
-      writeFileSync(join(sessionRoot, "unrelated-s11.txt"), "unrelated after owner retire\n");
+      if (!sessionRoot) throw new Error("worktree.location returned no session root path");
+      const levelBranches = [];
+      const levelPaths = [];
+      for (let n = 1; n <= 6; n += 1) {
+        const createdLevel = await host.call("worktree.delegate.create", {
+          sessionId,
+          delegationId: levelIds[n - 1],
+          ...(n > 1 ? { ownerDelegationId: levelIds[n - 2] } : {}),
+        });
+        const branch = createdLevel?.worktree?.branch;
+        const levelPath = branch ? worktreePathByBranch(branch) : null;
+        if (!levelPath) throw new Error(`delegate.create level ${n} path missing: ${JSON.stringify(createdLevel).slice(0, 300)}`);
+        levelBranches.push(branch);
+        levelPaths.push(levelPath);
+        writeFileSync(join(levelPath, `level${n}.txt`), `level ${n} work\n`);
+      }
+      // Settle strictly leaf -> root; after each settle the level file must
+      // be visible in its owner (the parent worktree, or the session root
+      // for L1) before the next level settles upward.
+      let stepwiseOk = true;
+      const stepwise = [];
+      for (let n = 6; n >= 1; n -= 1) {
+        await host.call("worktree.delegate.settle", { sessionId, delegationId: levelIds[n - 1], merge: true });
+        const ownerPath = n > 1 ? levelPaths[n - 2] : sessionRoot;
+        const ok = existsSync(join(ownerPath, `level${n}.txt`));
+        stepwiseOk = stepwiseOk && ok;
+        stepwise.push(`L${n}->owner:${ok}`);
+      }
+      const allInSessionRoot = [1, 2, 3, 4, 5, 6].every((n) => existsSync(join(sessionRoot, `level${n}.txt`)));
+      check("S11", "Host-direct six-edge delegate chain settles leaf->root stepwise into each owner, all six level files in the isolated session root",
+        stepwiseOk && allInSessionRoot, `stepwise=${stepwise.join(",")} allInSessionRoot=${allInSessionRoot} sessionRoot=${sessionRoot}`);
+      // Unrelated work lands on the session tip AFTER every level retired:
+      // revival of the deepest level must branch from the CURRENT tip
+      // (incl. this commit), never from a stale snapshot, and its new work
+      // must merge back upward without disturbing any of it.
+      writeFileSync(join(sessionRoot, "unrelated-s11.txt"), "unrelated after six-edge settle\n");
       execFileSync("git", ["add", "unrelated-s11.txt"], { cwd: sessionRoot });
-      execFileSync("git", ["commit", "-qm", "unrelated after owner retire"], { cwd: sessionRoot });
-      let continuation = "failed-closed"; let againHasUnrelated = false; let mergedBack = false;
-      try {
-        const again = await host.call("worktree.delegate.create", { sessionId, delegationId: leafId, ownerDelegationId: nexusId });
-        const againPath = worktreePathByBranch(again?.worktree?.branch) ?? "";
-        continuation = againPath && existsSync(join(againPath, "leaf.txt")) ? "lineage-preserved" : `recreated:${againPath}`;
-        againHasUnrelated = Boolean(againPath) && existsSync(join(againPath, "unrelated-s11.txt"));
-        if (againPath) {
-          writeFileSync(join(againPath, "leaf2.txt"), "revived leaf work\n");
-          await host.call("worktree.delegate.settle", { sessionId, delegationId: leafId, merge: true });
-          mergedBack = existsSync(join(sessionRoot, "leaf2.txt")) && existsSync(join(sessionRoot, "unrelated-s11.txt"));
-        }
-      } catch { continuation = "failed-closed"; }
-      check("S11", "post-parent-cleanup leaf continuation never blind-falls-back to session root",
-        continuation === "failed-closed" || continuation === "lineage-preserved", `continuation=${continuation}`);
-      check("S11", "revived leaf branches from current owner tip (incl. post-retirement unrelated commit) and merges back intact",
-        continuation === "lineage-preserved" && againHasUnrelated && mergedBack,
-        `againHasUnrelated=${againHasUnrelated} mergedBack=${mergedBack} continuation=${continuation}`);
+      execFileSync("git", ["commit", "-qm", "unrelated after six-edge settle"], { cwd: sessionRoot });
+      const revived = await host.call("worktree.delegate.create", { sessionId, delegationId: levelIds[5], ownerDelegationId: levelIds[4] });
+      const revivedBranch = revived?.worktree?.branch;
+      const revivedPath = revivedBranch ? worktreePathByBranch(revivedBranch) : null;
+      const revivedHasUnrelated = Boolean(revivedPath) && existsSync(join(revivedPath, "unrelated-s11.txt"));
+      const revivedHasAllLevels = Boolean(revivedPath)
+        && [1, 2, 3, 4, 5, 6].every((n) => existsSync(join(revivedPath, `level${n}.txt`)));
+      check("S11", "deepest level revived by its original delegationId branches from the current session tip (incl. the post-settle unrelated commit and all six level files)",
+        Boolean(revivedPath) && revivedHasUnrelated && revivedHasAllLevels,
+        `revivedPath=${revivedPath} hasUnrelated=${revivedHasUnrelated} hasAllLevels=${revivedHasAllLevels}`);
+      let mergedAll = false;
+      let noResidual = false;
+      let worktreeCountAfter = -1;
+      if (revivedPath) {
+        writeFileSync(join(revivedPath, "revived-s11.txt"), "revived deepest work\n");
+        await host.call("worktree.delegate.settle", { sessionId, delegationId: levelIds[5], merge: true });
+        mergedAll = [1, 2, 3, 4, 5, 6].every((n) => existsSync(join(sessionRoot, `level${n}.txt`)))
+          && existsSync(join(sessionRoot, "unrelated-s11.txt"))
+          && existsSync(join(sessionRoot, "revived-s11.txt"));
+        const branchGone = (branch) => {
+          try {
+            execFileSync("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: project });
+            return false;
+          } catch { return true; }
+        };
+        const allBranches = [...levelBranches, revivedBranch].filter(Boolean);
+        worktreeCountAfter = git("worktree", "list", "--porcelain").split("\n")
+          .filter((l) => l.startsWith("worktree ")).length;
+        // Only the main checkout and the isolated session-root worktree remain.
+        noResidual = allBranches.every(branchGone) && worktreeCountAfter === 2;
+      }
+      check("S11", "revived deepest work merges back to the session root with every file intact and no residual delegate worktrees or branches",
+        mergedAll && noResidual, `mergedAll=${mergedAll} noResidual=${noResidual} worktreeCount=${worktreeCountAfter}`);
     } catch (error) {
       check("S11", "host nested worktree scenario completed", false, String(error).slice(0, 500));
     } finally {

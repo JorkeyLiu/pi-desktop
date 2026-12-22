@@ -11,6 +11,7 @@ import {
   agentToolsLabel,
   availableAgents,
   builtinAgentDefinitions,
+  degradedAgentCatalog,
   canAgentDelegateTo,
   isAgentEnabled,
   isValidAgentId,
@@ -337,6 +338,15 @@ describe("builtins and launch resolution", () => {
     expect(builtins[0]).toEqual(BUILTIN_DEFAULT_AGENT);
     expect(BUILTIN_AGENT_ORGANIZATION).toEqual({ parents: { general: "default" } });
     expect(canAgentDelegateTo(BUILTIN_AGENT_ORGANIZATION, "default", "general")).toBe(true);
+  });
+
+  it("degrades to builtin definitions with an EMPTY organization, never the builtin edges", () => {
+    const catalog = degradedAgentCatalog();
+    expect(catalog.agents.map((a) => a.id)).toEqual(["default", "general"]);
+    expect(catalog.organization).toEqual({ parents: {} });
+    expect(canAgentDelegateTo(catalog.organization, "default", "general")).toBe(false);
+    expect(catalog.diagnostics).toHaveLength(1);
+    expect(catalog.diagnostics[0].message).toContain("unavailable");
   });
 
   it("launches any enabled agent directly by id, never by display name", () => {

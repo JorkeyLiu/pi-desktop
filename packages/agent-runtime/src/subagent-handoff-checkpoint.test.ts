@@ -1058,7 +1058,6 @@ describe("checkpoint persistence failure is observable", () => {
     const runtime = new DesktopAgentRuntime({
       host: host as never,
       sessionId: "session-1",
-      mode: "agent",
       provider,
       commandShell: {
         id: "bash",

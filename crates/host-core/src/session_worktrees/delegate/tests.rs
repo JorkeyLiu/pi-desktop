@@ -1033,3 +1033,72 @@ async fn a_settled_nexus_resumes_fresh_from_the_session() {
         DelegateSettlement::NoChanges
     );
 }
+
+/// A retired lineage deeper than the old four-edge bound revives: the
+/// traversal ends at the session row by visited-set cycle guard, not by a
+/// numeric depth cap (ADR 0354: no hidden depth limit).
+#[tokio::test]
+async fn a_deep_retired_lineage_revives_beyond_four_edges() {
+    let env = env().await;
+    for i in 0..=6usize {
+        let id = format!("chain-{i}");
+        let owner = (i > 0).then(|| format!("chain-{}", i - 1));
+        create_delegate_worktree(&env.state, &env.git, &env.session, &id, owner.as_deref())
+            .await
+            .unwrap();
+        let root = tool_root(&env.state.lock().await.db, &env.session, Some(&id))
+            .unwrap()
+            .unwrap();
+        fs::write(root.join(format!("level-{i}.txt")), format!("level {i}")).unwrap();
+    }
+    for i in (0..=6usize).rev() {
+        env.settle(&format!("chain-{i}"), true).await;
+    }
+    assert!(env.row("chain-6").await.is_none());
+    assert!(env.row("chain-0").await.is_none());
+
+    // Resuming under the deepest retired ancestor must walk six lineage
+    // edges back to the session and revive every ancestor on the way.
+    create_delegate_worktree(
+        &env.state,
+        &env.git,
+        &env.session,
+        "chain-new",
+        Some("chain-6"),
+    )
+    .await
+    .unwrap();
+    let root = tool_root(&env.state.lock().await.db, &env.session, Some("chain-new"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&root.join("level-6.txt")), "level 6");
+    assert_eq!(read(&root.join("level-0.txt")), "level 0");
+}
+
+/// A cyclic lineage fails closed instead of recursing forever, and leaves
+/// no partially revived worktree behind.
+#[tokio::test]
+async fn a_cyclic_lineage_is_rejected() {
+    let env = env().await;
+    settled_chain(&env).await;
+    tamper_lineage(
+        &env,
+        "UPDATE worktree_lineage SET owner_delegation_id = 'chain-leaf' \
+         WHERE session_id = ?1 AND delegation_id = 'chain-nexus'",
+    )
+    .await;
+
+    let error = create_delegate_worktree(
+        &env.state,
+        &env.git,
+        &env.session,
+        "chain-new",
+        Some("chain-nexus"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "WORKTREE_NOT_ISOLATED");
+    assert!(env.row("chain-new").await.is_none());
+    assert!(env.row("chain-nexus").await.is_none());
+    assert!(env.row("chain-leaf").await.is_none());
+}

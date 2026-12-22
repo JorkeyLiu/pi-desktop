@@ -31,6 +31,19 @@ export type SubagentProviderRetryState = {
   claim: (error: ClassifiedAgentError, phase: "request" | "stream") => number | undefined;
 };
 
+/**
+ * Layer a definition's explicit output cap onto a built provider model.
+ * Shared by the delegate binding below and the root runtime, so a root
+ * definition's `maxTokens` caps its requests exactly like a delegate's.
+ * Absent a cap the built model (and the catalog limit it carries) stands.
+ */
+export function applyDefinitionMaxTokens<T extends { maxTokens: number }>(
+  model: T,
+  maxTokens: number | undefined,
+): T {
+  return maxTokens !== undefined ? { ...model, maxTokens } : model;
+}
+
 /** Transport and credentials for one exact provider/model; replace together on fallback. */
 export function subagentModelBinding(opts: {
   provider: RuntimeProviderConfig;
@@ -50,10 +63,7 @@ export function subagentModelBinding(opts: {
   // (provider-binding.ts), so a delegate's user-supplied pictures reach the
   // child endpoint exactly like the parent chat's. Only the definition's
   // explicit output cap is layered here.
-  const model =
-    opts.maxTokens !== undefined
-      ? { ...builtModel, maxTokens: opts.maxTokens }
-      : builtModel;
+  const model = applyDefinitionMaxTokens(builtModel, opts.maxTokens);
   const models = createProviderModels(opts.provider, model);
   const omitThinking = opts.thinkingLevel === "omit";
   const agentThinkingLevel = agentThinkingLevelFor(opts.thinkingLevel);

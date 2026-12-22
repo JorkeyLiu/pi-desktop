@@ -158,7 +158,6 @@ describe("TaskSteer loop integration", () => {
       const runtime = new DesktopAgentRuntime({
         host: { call: vi.fn(), onNotification: vi.fn(() => () => {}) } as never,
         sessionId: "session-loop",
-        mode: "agent",
         turnId: "parent-turn",
         provider: providerFor(port),
         commandShell,

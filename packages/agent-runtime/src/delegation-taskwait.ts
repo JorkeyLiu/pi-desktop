@@ -14,6 +14,7 @@ import {
   type RecoveredDelegation,
 } from "./delegation-recovery.js";
 import { isRecord } from "./agent-messages.js";
+import { isUnconsumedReport } from "./delegation-ownership.js";
 import type { DelegationRecord } from "./runtime.js";
 import { finalizeWaitResult } from "./subagent-control.js";
 import { snapshotWaitRecord } from "./subagent-progress.js";
@@ -64,7 +65,7 @@ const scopedIds = ids.filter((id) => {
 });
 const effectiveIds = callerRecord && !ids.length
   ? host.directChildrenOf(callerRecord)
-      .filter((child) => !child.deliveredToParent && !child.childReportClaimed && !child.reportSupersededBy)
+      .filter((child) => isUnconsumedReport(child))
       .map((child) => child.delegationId)
   : scopedIds;
 const query = effectiveIds.length

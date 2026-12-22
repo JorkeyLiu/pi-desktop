@@ -272,10 +272,10 @@ fn explicit_id_wins_over_an_arbitrary_file_name_over_rpc() {
     });
 }
 
-/// Documents without a usable `id` are silently not adopted: the catalog lists
-/// nothing for them and stays diagnostic-free.
+/// Documents without a usable `id` are not adopted: the catalog lists
+/// nothing for them and reports a diagnostic per file.
 #[test]
-fn missing_or_invalid_ids_are_silently_skipped_over_rpc() {
+fn missing_or_invalid_ids_are_reported_and_skipped_over_rpc() {
     let global_root = tempfile::tempdir().unwrap();
     let global_agents = global_root.path().join("agents");
     let data = tempfile::tempdir().unwrap();
@@ -313,7 +313,22 @@ fn missing_or_invalid_ids_are_silently_skipped_over_rpc() {
                     "scout".to_string()
                 ]
             );
-            assert_eq!(catalog["diagnostics"], json!([]));
+            let diagnostics = catalog["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), 2, "{catalog}");
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d["path"].as_str().unwrap().contains("reviewer.md")
+                        && d["message"].as_str().unwrap().contains("missing-id")),
+                "{catalog}"
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d["path"].as_str().unwrap().contains("Upper.md")
+                        && d["message"].as_str().unwrap().contains("invalid-id")),
+                "{catalog}"
+            );
             let read = call(
                 &fx.state,
                 &fx.tx,
@@ -363,7 +378,13 @@ fn duplicate_scope_group_is_excluded_and_writes_are_rejected_over_rpc() {
                 agent_ids(&catalog),
                 vec!["default".to_string(), "general".to_string()]
             );
-            assert_eq!(catalog["diagnostics"], json!([]));
+            let diagnostics = catalog["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), 2, "{catalog}");
+            assert!(
+                diagnostics.iter().all(|d| d["agentId"] == "scout"
+                    && d["message"].as_str().unwrap().contains("duplicate")),
+                "{catalog}"
+            );
 
             let error = call(&fx.state, &fx.tx, "agents.read", json!({ "id": "scout" }))
                 .await

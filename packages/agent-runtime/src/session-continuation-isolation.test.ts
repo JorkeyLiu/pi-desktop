@@ -112,7 +112,6 @@ describe("server-side continuation isolation", () => {
     try {
       const runtime = new DesktopAgentRuntime({
         sessionId: "dispose-cleanup-session",
-        mode: "agent",
         provider,
         thinkingLevel: "off",
         commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },

@@ -126,6 +126,13 @@ export type DelegationChain = {
   parentChainId?: string;
   /** Effective permission ceiling of this chain's latest run, when recorded. */
   permissionScope?: string;
+  /** Worktree key this chain's runs own, when any run was isolated. Persists
+   * so owner resolution survives a restart or live-record pruning. */
+  worktreeKey?: string;
+  /** This chain verifiably executed in the session workspace (it owned no
+   * worktree of its own). Persisted at spawn alongside `worktreeKey` so
+   * owner resolution reads the same fact after a restart as it did live. */
+  sessionWorktree?: boolean;
 };
 
 export type ResumableChain = DelegationChain & {
@@ -860,6 +867,8 @@ export type RebuiltTaskCall = {
   parentDelegationId?: string;
   parentChainId?: string;
   permissionScope?: string;
+  worktreeKey?: string;
+  sessionWorktree?: boolean;
 };
 /**
  * Status a rebuilt chain carries after a restart (ADR 0279 §12). The settled
@@ -936,6 +945,11 @@ export function rebuildChainsFromTranscript(
       details?.permissionScope === "ask" || details?.permissionScope === "accept-edits" || details?.permissionScope === "auto"
         ? details.permissionScope
         : undefined;
+    const worktreeKey =
+      typeof details?.worktreeKey === "string" && details.worktreeKey.trim()
+        ? details.worktreeKey.trim()
+        : undefined;
+    const sessionWorktree = details?.sessionWorktree === true ? true : undefined;
     const call: RebuiltTaskCall = {
       toolCallId: row.toolCallId,
       delegationId,
@@ -954,6 +968,8 @@ export function rebuildChainsFromTranscript(
       ...(parentDelegationId ? { parentDelegationId } : {}),
       ...(parentChainId ? { parentChainId } : {}),
       ...(permissionScope ? { permissionScope } : {}),
+      ...(worktreeKey ? { worktreeKey } : {}),
+      ...(sessionWorktree ? { sessionWorktree } : {}),
       createdAt: timestampMs(row.createdAt) || Date.now(),
     };
     // Settling a delegation rewrites its `Task` row in place, so a transcript
@@ -1023,6 +1039,14 @@ export function rebuildChainsFromTranscript(
       ...(root.parentDelegationId ? { parentDelegationId: root.parentDelegationId } : {}),
       ...(root.parentChainId ? { parentChainId: root.parentChainId } : {}),
       ...(latest?.permissionScope ? { permissionScope: latest.permissionScope } : {}),
+      ...(() => {
+        const key = [...ordered].reverse().find((call) => call.worktreeKey)?.worktreeKey;
+        return key ? { worktreeKey: key } : {};
+      })(),
+      ...(() => {
+        const marked = [...ordered].reverse().find((call) => call.sessionWorktree);
+        return marked ? { sessionWorktree: true } : {};
+      })(),
     });
   }
   return chains;

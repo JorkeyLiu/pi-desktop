@@ -475,7 +475,7 @@ fn write_and_index(
                 prepared.records.len() as i64,
                 prepared.created_ms,
                 prepared.updated_ms,
-                sessions::BUILTIN_PRIMARY_AGENT_ID
+                sessions::BUILTIN_DEFAULT_AGENT_ID
             ],
         )?;
         for (seq, record) in prepared.records.iter().enumerate() {
@@ -718,7 +718,7 @@ pub fn import_batch(db: &Database, plugin_id: &str, params: &Value) -> Result<Va
                     item.records.len() as i64,
                     item.created_ms,
                     item.updated_ms,
-                    sessions::BUILTIN_PRIMARY_AGENT_ID
+                    sessions::BUILTIN_DEFAULT_AGENT_ID
                 ],
             )?;
             for (seq, record) in item.records.iter().enumerate() {

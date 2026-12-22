@@ -66,6 +66,27 @@ export function registerAgentDefinitionIpc({
     return root?.trim() ? { projectPath: root.trim() } : {};
   };
 
+  /**
+   * Scope resolution for handlers addressing one stored definition at its
+   * own level (`AgentTarget`): an explicit `scope` decides the level and
+   * `projectPath` is only secondary (a project scope without a path falls
+   * back to the active workspace root). Without a scope, the historical
+   * `scopeQuery` semantics apply: explicit `projectPath: null` is global,
+   * a string names the project, and a missing key uses the workspace root.
+   */
+  const targetScopeQuery = async (
+    request?: { scope?: "global" | "project"; projectPath?: string | null } | null,
+  ): Promise<{ scope?: "global" | "project"; projectPath?: string }> => {
+    if (request?.scope === "global") return { scope: "global" };
+    if (request?.scope === "project") {
+      const trimmed = request.projectPath?.trim();
+      if (trimmed) return { scope: "project", projectPath: trimmed };
+      const root = await optionalWorkspaceRoot().catch(() => null);
+      return root?.trim() ? { scope: "project", projectPath: root.trim() } : { scope: "project" };
+    }
+    return scopeQuery(request ? { projectPath: request.projectPath } : undefined);
+  };
+
   /** Only that surface changed: unrelated capability surfaces must not refetch. */
   const notifyDefinitionChanged = () => {
     sendToRenderer(IPC.event.agentChanged, { kind: "definition" });
@@ -118,9 +139,10 @@ export function registerAgentDefinitionIpc({
     async (payload: AgentRevealParams | undefined) => {
       if (!host) throw new Error("host unavailable");
       if (!payload?.id?.trim()) throw new Error("agent id required");
+      const resolvedScope = await targetScopeQuery(payload);
       const res = await host.call<AgentReadResult>(AGENT_RPC_METHODS.read, {
         id: payload.id,
-        ...(await scopeQuery({ projectPath: payload.projectPath ?? null })),
+        ...(resolvedScope.projectPath ? { projectPath: resolvedScope.projectPath } : {}),
       });
       const path = res.agent?.source?.path;
       if (!path) throw new Error("agent not found");
@@ -144,12 +166,17 @@ export function registerAgentDefinitionIpc({
     IPC.invoke.agentUpdate,
     async (payload: AgentUpdatePayload | undefined) => {
       if (!host) throw new Error("host unavailable");
-      const { targetId, ...rest } = payload ?? ({} as AgentUpdatePayload);
+      const { targetId, scope, projectPath, ...rest } = payload ?? ({} as AgentUpdatePayload);
       if (!targetId?.trim()) throw new Error("agent targetId required");
-      // `targetId` addresses the document as it exists now; the remaining
-      // fields (including `scope`/`projectPath`) travel verbatim so a same-id
-      // definition at the other level is not modified.
-      const res = await host.call(AGENT_RPC_METHODS.update, { targetId, ...rest });
+      // `targetId` addresses the document as it exists now; scope resolves
+      // through the shared target-scope rule (scope first, projectPath as
+      // the project context) so a same-id definition at the other level is
+      // not modified, mirroring create/read.
+      const res = await host.call(AGENT_RPC_METHODS.update, {
+        targetId,
+        ...rest,
+        ...(await targetScopeQuery({ scope, projectPath })),
+      });
       notifyDefinitionChanged();
       return res;
     },
@@ -162,8 +189,7 @@ export function registerAgentDefinitionIpc({
       if (!payload?.id?.trim()) throw new Error("agent id required");
       const res = await host.call(AGENT_RPC_METHODS.remove, {
         id: payload.id,
-        ...(payload.scope ? { scope: payload.scope } : {}),
-        ...(await scopeQuery({ projectPath: payload.projectPath ?? null })),
+        ...(await targetScopeQuery(payload)),
       });
       notifyDefinitionChanged();
       return res;

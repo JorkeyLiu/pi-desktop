@@ -10,8 +10,10 @@
 //! else. A file name is an arbitrary OS-valid `.md` name: it is never read as
 //! identity, and no display name, file name, slug, hash, alias, or hidden
 //! mapping participates in resolution. A document without a usable `id` — or
-//! one that is unreadable, oversize, or has an empty prompt — is simply not a
-//! primary Agent definition and is skipped silently.
+//! one that is unreadable, oversize, or has an empty prompt — is not a
+//! primary Agent definition and is skipped, reported as a catalog
+//! diagnostic. Retired frontmatter keys on an otherwise adopted document
+//! are likewise diagnosed per key (`retired-key`) without changing adoption.
 //!
 //! `name` is optional display text. A document without a `name` line produces
 //! a record without a name field; consumers fall back to the id for display.
@@ -21,9 +23,10 @@
 //!
 //! **Duplicates** are per scope: an id declared by more than one document in
 //! the same scope is ambiguous, so the whole group stays unpublished —
-//! silently, not first-file-wins. Cross-scope precedence is unchanged: project
-//! shadows global, and a user document shadows the builtin by id (so a user
-//! `default` document overrides the builtin persona). A create or rename that
+//! reported as catalog diagnostics, not first-file-wins. Cross-scope
+//! precedence is unchanged: project shadows global, and a user document
+//! shadows the builtin by id (so a user `default` document overrides the
+//! builtin persona). A create or rename that
 //! would collide with any other document's id in the same scope — including a
 //! document the catalog hides because of a collision — is rejected before
 //! anything is written.
@@ -57,14 +60,15 @@ use document::{
     MAX_NAME_CHARS,
 };
 use identity::{normalize_new, valid_id};
-use scan::{builtin_definition, builtin_definitions, parse_record, path_project, project_dir};
+use scan::{
+    builtin_definition, builtin_definitions, parse_record_with_diagnostic, path_project,
+    project_dir,
+};
 
 /// The builtin instance of the Agent type. Canonical identity of the default
 /// primary Agent; user files may shadow it by id.
 pub const BUILTIN_DEFAULT_AGENT_ID: &str = "default";
 pub const BUILTIN_GENERAL_AGENT_ID: &str = "general";
-/// Compat alias for the builtin default id (migrating callers).
-pub const BUILTIN_PRIMARY_AGENT_ID: &str = BUILTIN_DEFAULT_AGENT_ID;
 const MAX_AGENTS: usize = 64;
 /// How many numeric file-name suffixes a create may try before giving up.
 const MAX_FILENAME_ATTEMPTS: usize = 64;
@@ -382,6 +386,16 @@ impl AgentRegistry {
         project_path: Option<&str>,
         scope: &str,
     ) -> Vec<AgentRecord> {
+        self.scan_level_with_diagnostics(level, project_path, scope)
+            .0
+    }
+
+    fn scan_level_with_diagnostics(
+        &self,
+        level: CapabilityLevel,
+        project_path: Option<&str>,
+        scope: &str,
+    ) -> (Vec<AgentRecord>, Vec<AgentDiagnostic>) {
         let dir = match level {
             CapabilityLevel::Global => {
                 capability_dir(CapabilityLevel::Global, None, AGENT_LEAF).ok()
@@ -389,42 +403,81 @@ impl AgentRegistry {
             CapabilityLevel::Project => project_dir(project_path),
         };
         let Some(dir) = dir else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        sorted_files(&dir, "md")
-            .iter()
-            .filter_map(|path| parse_record(path, scope))
-            .collect()
+        let mut records = Vec::new();
+        let mut diagnostics = Vec::new();
+        for path in sorted_files(&dir, "md") {
+            let (record, file_diagnostics) = parse_record_with_diagnostic(&path, scope);
+            if let Some(record) = record {
+                records.push(record);
+            }
+            diagnostics.extend(file_diagnostics);
+        }
+        (records, diagnostics)
     }
 
     /// What a scope actually exposes: an id declared by more than one document
     /// in the same scope is ambiguous, so the whole group is dropped — never
-    /// first-wins — and nothing is reported.
-    fn unique(records: Vec<AgentRecord>) -> Vec<AgentRecord> {
+    /// first-wins — and each dropped definition is reported as a diagnostic.
+    fn unique_with_diagnostics(
+        records: Vec<AgentRecord>,
+    ) -> (Vec<AgentRecord>, Vec<AgentDiagnostic>) {
         let mut grouped: BTreeMap<String, Vec<AgentRecord>> = BTreeMap::new();
         for record in records {
             grouped.entry(record.id.clone()).or_default().push(record);
         }
-        grouped
-            .into_values()
-            .filter(|group| group.len() == 1)
-            .filter_map(|mut group| group.pop())
-            .collect()
+        let mut kept = Vec::new();
+        let mut diagnostics = Vec::new();
+        for group in grouped.into_values() {
+            if group.len() == 1 {
+                kept.extend(group);
+            } else {
+                for record in group {
+                    diagnostics.push(AgentDiagnostic {
+                        path: record.path.clone(),
+                        scope: Some(record.scope.clone()),
+                        agent_id: Some(record.id.clone()),
+                        message: format!(
+                            "duplicate: agent id \"{}\" is declared by multiple files in one scope and was not adopted",
+                            record.id
+                        ),
+                    });
+                }
+            }
+        }
+        (kept, diagnostics)
     }
 
     fn merged(&self, project_path: Option<&str>) -> Vec<AgentRecord> {
+        self.merged_with_diagnostics(project_path).0
+    }
+
+    fn merged_with_diagnostics(
+        &self,
+        project_path: Option<&str>,
+    ) -> (Vec<AgentRecord>, Vec<AgentDiagnostic>) {
         // Project shadows global by id; user documents shadow the builtin by
         // id. Only unshadowed, unambiguous definitions take part.
+        let mut diagnostics = Vec::new();
         let mut merged: BTreeMap<String, AgentRecord> = BTreeMap::new();
-        for record in Self::unique(self.scan_level(CapabilityLevel::Global, None, "global")) {
+        let (global, global_diagnostics) =
+            self.scan_level_with_diagnostics(CapabilityLevel::Global, None, "global");
+        diagnostics.extend(global_diagnostics);
+        let (global, unique_diagnostics) = Self::unique_with_diagnostics(global);
+        diagnostics.extend(unique_diagnostics);
+        for record in global {
             merged.insert(record.id.clone(), record);
         }
-        for record in
-            Self::unique(self.scan_level(CapabilityLevel::Project, project_path, "project"))
-        {
+        let (project, project_diagnostics) =
+            self.scan_level_with_diagnostics(CapabilityLevel::Project, project_path, "project");
+        diagnostics.extend(project_diagnostics);
+        let (project, unique_diagnostics) = Self::unique_with_diagnostics(project);
+        diagnostics.extend(unique_diagnostics);
+        for record in project {
             merged.insert(record.id.clone(), record);
         }
-        merged.into_values().collect()
+        (merged.into_values().collect(), diagnostics)
     }
 
     /// Fill in activation for one record. The toggle is capability state, not
@@ -480,11 +533,19 @@ impl AgentRegistry {
     /// catalog includes switched-off rows; consumers that only want active
     /// personas filter on `enabled`.
     fn catalog_records(&self, project_path: Option<&str>) -> Vec<AgentRecord> {
+        self.catalog_records_with_diagnostics(project_path).0
+    }
+
+    fn catalog_records_with_diagnostics(
+        &self,
+        project_path: Option<&str>,
+    ) -> (Vec<AgentRecord>, Vec<AgentDiagnostic>) {
         let mut resolved: Vec<AgentRecord> = builtin_definitions()
             .into_iter()
             .map(|record| self.with_enabled(record, project_path))
             .collect();
-        for record in self.merged(project_path) {
+        let (merged, diagnostics) = self.merged_with_diagnostics(project_path);
+        for record in merged {
             let record = self.with_enabled(record, project_path);
             if let Some(slot) = resolved.iter_mut().find(|slot| slot.id == record.id) {
                 *slot = record;
@@ -493,30 +554,30 @@ impl AgentRegistry {
             }
         }
         resolved.sort_by(|a, b| a.id.cmp(&b.id));
-        resolved
+        (resolved, diagnostics)
     }
 
     pub fn list(&self, project_path: Option<&str>) -> Result<Vec<AgentRecord>> {
         Ok(self.catalog_records(project_path))
     }
 
-    /// Resolved catalog: definitions plus the user organization. File
-    /// adopting is silent, so diagnostics carry only organization problems
-    /// isolated on load.
+    /// Resolved catalog: definitions plus the user organization. Diagnostics
+    /// carry scan problems (files that could not be adopted, duplicate-id
+    /// groups) plus organization problems isolated on load.
     pub fn catalog(&self, project_path: Option<&str>) -> Result<AgentCatalogData> {
         let (organization, messages) = organization::load();
+        let (agents, scan_diagnostics) = self.catalog_records_with_diagnostics(project_path);
+        let mut diagnostics = scan_diagnostics;
+        diagnostics.extend(messages.into_iter().map(|message| AgentDiagnostic {
+            path: None,
+            scope: None,
+            agent_id: None,
+            message,
+        }));
         Ok(AgentCatalogData {
-            agents: self.catalog_records(project_path),
+            agents,
             organization,
-            diagnostics: messages
-                .into_iter()
-                .map(|message| AgentDiagnostic {
-                    path: None,
-                    scope: None,
-                    agent_id: None,
-                    message,
-                })
-                .collect(),
+            diagnostics,
         })
     }
 

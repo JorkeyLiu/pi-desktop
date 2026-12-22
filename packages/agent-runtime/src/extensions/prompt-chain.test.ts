@@ -47,7 +47,6 @@ it.each([
       },
       sessionId: "prompt-chain-fixture",
       projectPath: root,
-      mode: "agent",
       thinkingLevel: "off",
       compactionSettings: { enabled: false, reserveTokens: 0, keepRecentTokens: 0 },
       provider: {

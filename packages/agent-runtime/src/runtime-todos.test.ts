@@ -12,7 +12,6 @@ describe("TodoWrite Agent user path", () => {
     const runtime = new DesktopAgentRuntime({
       host: { call: hostCall as never },
       sessionId: "todo-session",
-      mode: "agent",
       provider: { id: "local", name: "Local", baseUrl: "http://127.0.0.1:11434/v1", modelId: "local-model", apiKey: "", authKind: "none", supportsReasoning: false, supportedThinkingLevels: ["off"] },
       commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
       thinkingLevel: "off",
@@ -84,7 +83,6 @@ describe("TodoWrite Agent user path", () => {
     const runtime = new DesktopAgentRuntime({
       host: { call: hostCall as never },
       sessionId: "todo-session",
-      mode: "agent",
       provider: { id: "local", name: "Local", baseUrl: "http://127.0.0.1:11434/v1", modelId: "local-model", apiKey: "", authKind: "none", supportsReasoning: false, supportedThinkingLevels: ["off"] },
       commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
       thinkingLevel: "off",
@@ -131,7 +129,6 @@ describe("TodoWrite Agent user path", () => {
     const runtime = new DesktopAgentRuntime({
       host: { call: hostCall as never },
       sessionId: "todo-session",
-      mode: "agent",
       provider: { id: "local", name: "Local", baseUrl: "http://127.0.0.1:11434/v1", modelId: "local-model", apiKey: "", authKind: "none", supportsReasoning: false, supportedThinkingLevels: ["off"] },
       commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
       thinkingLevel: "off",

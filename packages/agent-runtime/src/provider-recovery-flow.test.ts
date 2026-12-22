@@ -73,7 +73,6 @@ function fixture(steps: Step[]) {
   vi.stubGlobal("fetch", fetch);
   const runtime = new DesktopAgentRuntime({
     sessionId: "fixture-session",
-    mode: "agent",
     provider,
     thinkingLevel: "off",
     commandShell: {

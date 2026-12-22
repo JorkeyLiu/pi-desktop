@@ -13,7 +13,10 @@
 // created ONLY through the real Settings UI (create/save/reopen after an app
 // restart, organization edited in its section) — no prepared Markdown is
 // written and nothing is injected into the runtime. Sessions are started by
-// picking agents/models in the composer and typing real prompts.
+// picking agents/models in the composer and typing real prompts. The one
+// exception is SO-DIAGNOSTICS, which seeds malformed/duplicate files at the
+// same external file boundary to prove the diagnostics surface; project B in
+// SO-PROJECT-SWITCH is likewise only registered (projects.create).
 //
 // Synchronization is by events/conditions (fixture holds, request records,
 // session idle, DOM state) — never an arbitrary sleep. Failures capture a DOM
@@ -34,7 +37,7 @@
 // environment evidence. Exit 1 iff any recorded scenario FAILs.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -50,30 +53,60 @@ import {
   PRODUCTION_READINESS_MARKERS,
 } from "./e2e/agent-organization-contract.mjs";
 import {
+  CHAIN,
+  CHAIN_ALL_MODELS,
+  CHAIN_FINAL,
+  CHAIN_HOLD_LABEL,
+  CHAIN_LEAF_REPORT,
+  CHAIN_SIBLING,
   createOrganizationModelFixture,
   DOCK_HOLD_LABEL,
   checkOrganizationScript,
   delegationResults,
   hasTool,
+  imagePartCount,
+  requestHasImagePart,
   requestText,
   toolNames,
 } from "./e2e/agent-organization-model.mjs";
 import {
+  agentRowText,
+  attemptOrganizationCycle,
+  clickDockRowStop,
+  clickSubagentPanelStop,
   closeSettings,
   copyAgentViaUi,
   createAgentViaUi,
   deleteAgentViaUi,
   discoverNewSession,
   dockObserve,
+  dockObserveChain,
+  dockWaitEmpty,
+  editAgentViaUi,
+  listComposerAgentOptions,
   listSessionIds,
   newSession,
   openSettingsAgents,
+  openSubagentTabByTitle,
   pickAgentInComposer,
   pickModelInComposer,
+  probeDockRowStop,
+  probeSubagentPanelStop,
+  readAgentDiagnostics,
+  readAgentEnabled,
+  readDockRows,
+  readOrganizationParent,
+  readSettingsProjectLabel,
   reopenAgentPrompt,
   saveScreenshot,
+  selectSettingsProject,
   setAgentEnabled,
   setOrganizationParent,
+  subagentPanelClickSend,
+  subagentPanelEditorText,
+  subagentPanelPasteImage,
+  subagentPanelText,
+  subagentPanelType,
 } from "./e2e/agent-organization-ui.mjs";
 import { Host } from "./e2e/host.mjs";
 import {
@@ -125,6 +158,8 @@ function runCheck() {
   const seams = [
     ["apps/desktop/src/components/SubagentDock.tsx", "data-depth"],
     ["apps/desktop/src/components/SubagentDock.tsx", "subagent-dock-row"],
+    ["apps/desktop/src/features/chat/transcript/SubagentStopButton.tsx", "stop-btn"],
+    ["apps/desktop/src/components/workpanel/SubagentTranscriptTab.tsx", "subagentSteerPlaceholder"],
   ];
   const seamResults = [];
   for (const [rel, needle] of seams) {
@@ -237,6 +272,7 @@ async function main() {
   const watchdog = setTimeout(async () => {
     console.error(`watchdog: ${WATCHDOG_MS}ms exceeded; forcing cleanup`);
     try { if (holdArmed && fixture?.isHeld(DOCK_HOLD_LABEL)) fixture.release(DOCK_HOLD_LABEL); } catch {}
+    try { if (fixture?.isHeld(CHAIN_HOLD_LABEL)) fixture.release(CHAIN_HOLD_LABEL); } catch {}
     try { await driver?.stop(); } catch {}
     try { await fixture?.close(); } catch {}
     emitResult({ scenario: SCENARIO, status: "FAIL", reason: "watchdog timeout", results, phases, provenance });
@@ -298,7 +334,7 @@ async function main() {
         authKind: "none",
         apiStyle: "chat_completions",
         defaultModelId: MODEL_IDS.default,
-        models: ALL_MODEL_IDS.map((id) => ({ id, availableForSubagents: true })),
+        models: [...new Set([...ALL_MODEL_IDS, ...CHAIN_ALL_MODELS])].map((id) => ({ id, availableForSubagents: true })),
       });
       await host.call("settings.set", {
         language: "en",
@@ -656,6 +692,628 @@ async function main() {
       };
     });
 
+    // ---- SO-CYCLE-REJECT: cycle-forming parent choice is rejected in the UI --
+    // Probed production behavior (agent-organization-model.ts parentChoicesFor
+    // offers every non-self agent incl. descendants; AgentAgentsPage renders
+    // orgIssues and disables Save): the option stays offered, an
+    // "Organization cycle: ..." alert appears, Save is disabled, and cancelling
+    // leaves the stored organization untouched. Chain here is the restored
+    // Main -> Nexus -> Inspector from S6 setup.
+    await runScenario(results, "SO-CYCLE-REJECT", "Setting Main's parent to its descendant Inspector is rejected in the UI; stored organization unchanged", async () => {
+      needSetup("SO-CYCLE-REJECT");
+      await openSettingsAgents(driver);
+      const before = {
+        main: await readOrganizationParent(driver, AGENTS.main.id),
+        nexus: await readOrganizationParent(driver, AGENTS.nexus.id),
+        inspector: await readOrganizationParent(driver, AGENTS.inspector.id),
+      };
+      assert.ok(before.main.includes("No parent"), `Main starts as root (saw: ${before.main})`);
+      assert.ok(before.nexus.includes(AGENTS.main.name), `Nexus parent is Main (saw: ${before.nexus})`);
+      assert.ok(before.inspector.includes(AGENTS.nexus.name), `Inspector parent is Nexus (saw: ${before.inspector})`);
+      const { issueText, saveDisabled } = await attemptOrganizationCycle(driver, AGENTS.main.id, AGENTS.inspector.id);
+      assert.ok(/cycle/i.test(issueText), `cycle issue names the problem (saw: ${issueText})`);
+      assert.ok(issueText.includes(AGENTS.main.id) && issueText.includes(AGENTS.inspector.id), `cycle issue names the loop members (saw: ${issueText})`);
+      assert.equal(saveDisabled, true, "organization Save stays disabled while the cycle issue is present");
+      const after = {
+        main: await readOrganizationParent(driver, AGENTS.main.id),
+        nexus: await readOrganizationParent(driver, AGENTS.nexus.id),
+        inspector: await readOrganizationParent(driver, AGENTS.inspector.id),
+      };
+      assert.deepEqual(after, before, "stored organization unchanged after rejecting the cycle");
+      await closeSettings(driver);
+      return { issueText, before, after };
+    });
+
+    // ---- SO-EDIT-CLEAR-RESTART: edit-save round trip + clear parent ----------
+    // Edit Inspector through the real editor (prompt verbatim incl. its
+    // persona marker, tools Read+Glob+Grep -> Read+Grep, model pin
+    // inspectorPin -> override), restart, reopen and compare verbatim; then
+    // clear its parent (No parent), restart, and direct-start it to prove the
+    // edited pin/tools/prompt drive a real turn with no parent.
+    await runScenario(results, "SO-EDIT-CLEAR-RESTART", "UI edit of Inspector (prompt/tools/model) survives restart verbatim; clearing parent survives restart and direct start still completes", async () => {
+      needSetup("SO-EDIT-CLEAR-RESTART");
+      const EDITED_PROMPT = `${AGENTS.inspector.prompt} Edited for SO-EDIT-CLEAR-RESTART (ORG-EDITED-PERSONA).`;
+      const EDITED_TOOLS = ["Read", "Grep"];
+      await openSettingsAgents(driver);
+      await editAgentViaUi(driver, AGENTS.inspector.id, { prompt: EDITED_PROMPT, tools: EDITED_TOOLS, modelId: MODEL_IDS.override });
+      await closeSettings(driver);
+      await driver.stop();
+      await driver.launch();
+      await openSettingsAgents(driver);
+      const reopenedPrompt = await reopenAgentPrompt(driver, AGENTS.inspector.id);
+      assert.equal(reopenedPrompt, EDITED_PROMPT, "edited prompt survives restart verbatim");
+      const editedRow = await agentRowText(driver, AGENTS.inspector.id);
+      assert.ok(editedRow.includes(`tools: ${EDITED_TOOLS.join(", ")}`), `edited tools meta persisted (saw: ${editedRow.slice(0, 240)})`);
+      await setOrganizationParent(driver, AGENTS.inspector.id, null);
+      await closeSettings(driver);
+      await driver.stop();
+      await driver.launch();
+      await openSettingsAgents(driver);
+      // The catalog reloads asynchronously after restart (same condition
+      // wait SO-CREATE uses); a single immediate read can race the render.
+      let clearedRow = "";
+      await waitFor(async () => {
+        clearedRow = await agentRowText(driver, AGENTS.inspector.id);
+        return Boolean(clearedRow);
+      }, 30_000, "Inspector row present after parent-clear restart");
+      assert.ok(clearedRow, "Inspector row present after parent-clear restart");
+      assert.ok(!clearedRow.includes("Parent:"), `Inspector row shows no parent after clearing (saw: ${clearedRow.slice(0, 240)})`);
+      const clearedChoice = await readOrganizationParent(driver, AGENTS.inspector.id);
+      assert.ok(clearedChoice.includes("No parent"), `organization choice is No parent (root) (saw: ${clearedChoice})`);
+      await closeSettings(driver);
+      const before = await newSession(driver);
+      await pickAgentInComposer(driver, AGENTS.inspector);
+      const idx = fixture.requests.length;
+      await driver.sendPrompt(`${M.s5Direct} please read ${FIXTURE_FILE}`);
+      const sessionId = await discoverNewSession(driver, before);
+      await fixture.waitForRequest((r) => r.model === MODEL_IDS.override && requestText(r).includes("ORG-EDITED-PERSONA") && requestText(r).includes(M.s5Direct), "edited-Inspector first request on the edited pin", 60_000, idx);
+      await driver.waitForIdle(sessionId, "SO-EDIT direct session idle");
+      await fixture.waitForRequest((r) => r.model === MODEL_IDS.override && requestText(r).includes(FIXTURE_CONTENT_MARKER), "edited-Inspector report request", 60_000, idx);
+      await driver.waitForIdle(sessionId, "SO-EDIT direct session idle after report");
+      const since = fixture.requestsSince(idx);
+      assert.ok(since.length > 0 && since.every((r) => r.model === MODEL_IDS.override), "edited model pin (override) drove the restarted direct turn");
+      assert.ok(since.some((r) => hasTool(r, "Read")), "edited tools still offer Read");
+      assert.ok(!since.some((r) => hasTool(r, "Glob")), "edited tools no longer offer Glob");
+      const { text } = await sessionText(driver, sessionId);
+      assert.ok(text.includes(M.s5DirectReport), "parentless edited Inspector completes its direct turn");
+      assert.ok(text.includes(FIXTURE_CONTENT_MARKER), "parentless edited Inspector actually read the fixture");
+      return { sessionId, clearedRow: clearedRow.slice(0, 300), clearedChoice };
+    });
+
+    // ---- SO-GENERAL-TOGGLE: builtin visibility follows its enable switch -----
+    // Product-visible surface only: the builtin row's switch and the Composer
+    // picker option DOM (disabled agents are not selectable). No RPC-level
+    // persistence detail is asserted here.
+    await runScenario(results, "SO-GENERAL-TOGGLE", "Disabling builtin General hides it from the Composer picker across restart; re-enabling restores it", async () => {
+      needSetup("SO-GENERAL-TOGGLE");
+      const GENERAL = { id: "general", name: "General" };
+      await openSettingsAgents(driver);
+      await setAgentEnabled(driver, GENERAL, false);
+      assert.equal(await readAgentEnabled(driver, GENERAL.id), false, "general row switch off after disabling");
+      await closeSettings(driver);
+      const disabledOptions = await listComposerAgentOptions(driver);
+      assert.ok(disabledOptions.some((o) => o.id === AGENTS.main.id), `picker still lists enabled agents (saw: ${JSON.stringify(disabledOptions.map((o) => o.id))})`);
+      assert.ok(!disabledOptions.some((o) => o.id === GENERAL.id), `disabled general absent from Composer picker options (saw: ${JSON.stringify(disabledOptions.map((o) => o.id))})`);
+      await driver.stop();
+      await driver.launch();
+      await openSettingsAgents(driver);
+      await waitFor(async () => (await readAgentEnabled(driver, GENERAL.id)) === false, 30_000, "general still disabled after restart");
+      await closeSettings(driver);
+      const afterRestart = await listComposerAgentOptions(driver);
+      assert.ok(!afterRestart.some((o) => o.id === GENERAL.id), "general still absent from Composer picker after restart");
+      await openSettingsAgents(driver);
+      await setAgentEnabled(driver, GENERAL, true);
+      assert.equal(await readAgentEnabled(driver, GENERAL.id), true, "general row switch on after re-enabling");
+      await closeSettings(driver);
+      const restored = await listComposerAgentOptions(driver);
+      assert.ok(restored.some((o) => o.id === GENERAL.id), `re-enabled general back in Composer picker (saw: ${JSON.stringify(restored.map((o) => o.id))})`);
+      return { disabledIds: disabledOptions.map((o) => o.id), restoredIds: restored.map((o) => o.id) };
+    });
+
+    // ---- SO-DIAGNOSTICS: malformed + duplicate seeded definitions -------------
+    // External file boundary seeding into the isolated HOME agents dir
+    // (same boundary class as the provider seed above): one missing-
+    // description document, two same-id documents, one well-formed neighbor.
+    // The settings diagnostics surface is a count note whose tooltip title
+    // carries `path: category: ...` per entry (AgentAgentsPage.tsx:874-882).
+    await runScenario(results, "SO-DIAGNOSTICS", "Seeded malformed + duplicate definitions surface as counted diagnostics with filenames/categories; well-formed neighbor and existing agents stay usable", async () => {
+      needSetup("SO-DIAGNOSTICS");
+      const agentsDir = join(paths.homeDir, ".agents", "agents");
+      const seeded = {
+        "zz-diag-neighbor.md": "---\nid: org-diag-neighbor\nname: Diag Neighbor\ndescription: Seeded well-formed neighbor for SO-DIAGNOSTICS.\n---\n\nYou are Diag Neighbor (ORG-DIAG-NEIGHBOR-PERSONA). Stand by.\n",
+        "zz-diag-dup-a.md": "---\nid: org-diag-dup\nname: Diag Dup A\ndescription: First of two same-id seeded documents.\n---\n\nYou are Diag Dup A (ORG-DIAG-DUP-A-PERSONA). Stand by.\n",
+        "zz-diag-dup-b.md": "---\nid: org-diag-dup\nname: Diag Dup B\ndescription: Second of two same-id seeded documents.\n---\n\nYou are Diag Dup B (ORG-DIAG-DUP-B-PERSONA). Stand by.\n",
+        "zz-diag-malformed.md": "---\nid: org-diag-bad\nname: Diag Bad\n---\n\nYou are Diag Bad (ORG-DIAG-BAD-PERSONA). This document has no description.\n",
+      };
+      try {
+        await driver.stop();
+        mkdirSync(agentsDir, { recursive: true });
+        for (const [file, content] of Object.entries(seeded)) writeFileSync(join(agentsDir, file), content);
+        await driver.launch();
+        await openSettingsAgents(driver);
+        let diag = null;
+        await waitFor(async () => { diag = await readAgentDiagnostics(driver); return Boolean(diag); }, 30_000, "diagnostics note rendered");
+        assert.ok(diag.noteText.includes("3 agent definition notices"), `diagnostics note counts all three seeded problems (saw: ${diag.noteText})`);
+        for (const needle of ["zz-diag-malformed.md", "missing-description", "zz-diag-dup-a.md", "zz-diag-dup-b.md", "duplicate", "org-diag-dup"]) {
+          assert.ok(diag.title.includes(needle), `diagnostics tooltip names "${needle}" (saw: ${diag.title.slice(0, 600)})`);
+        }
+        await waitFor(async () => (await agentRowText(driver, "org-diag-neighbor")).includes("Diag Neighbor"), 30_000, "seeded neighbor row rendered");
+        assert.equal(await readAgentEnabled(driver, "org-diag-neighbor"), true, "seeded well-formed neighbor is enabled");
+        const mainRow = await agentRowText(driver, AGENTS.main.id);
+        assert.ok(mainRow.includes(AGENTS.main.name), `existing agent row unaffected by diagnostics (saw: ${mainRow.slice(0, 200)})`);
+        await closeSettings(driver);
+        return { noteText: diag.noteText, title: diag.title };
+      } finally {
+        for (const file of Object.keys(seeded)) rmSync(join(agentsDir, file), { force: true });
+      }
+    });
+
+    // ---- SO-PROJECT-SWITCH: per-project disable via the settings picker ------
+    // Mechanism probed in AgentAgentsPage/useAgentProjects: the settings page
+    // has its own project picker (current + registered projects) that scopes
+    // the catalog and every enable toggle. Project B is registered through
+    // the Host RPC external boundary (projects.create, same class as the
+    // provider seed) at an app-restart boundary; the app workspace itself
+    // stays project A throughout — this asserts the in-app settings project
+    // view switch, not a workspace switch.
+    await runScenario(results, "SO-PROJECT-SWITCH", "Writer disabled in project B view only: project A view stays enabled, B view keeps the override; override cleared afterwards", async () => {
+      needSetup("SO-PROJECT-SWITCH");
+      const projectBDir = join(paths.tempRoot, "project-b");
+      mkdirSync(projectBDir, { recursive: true });
+      git(projectBDir, ["init", "-q"]);
+      git(projectBDir, ["config", "user.email", "org-e2e@example.invalid"]);
+      git(projectBDir, ["config", "user.name", "Organization E2E"]);
+      writeFileSync(join(projectBDir, FIXTURE_FILE), `# Fixture note\n${FIXTURE_CONTENT_MARKER}\n`);
+      git(projectBDir, ["add", "."]);
+      git(projectBDir, ["commit", "-qm", "organization fixture B"]);
+      await openSettingsAgents(driver);
+      const projectALabel = await readSettingsProjectLabel(driver);
+      assert.ok(projectALabel, "settings project picker shows the current (A) project label");
+      assert.equal(await readAgentEnabled(driver, AGENTS.writer.id), true, "writer enabled in project A baseline");
+      await closeSettings(driver);
+      await driver.stop();
+      const host = new Host(tree.hostBinary, paths.dataDir, { quiet: true });
+      await host.start();
+      try {
+        await host.call("projects.create", { path: projectBDir });
+      } finally {
+        await host.stop();
+      }
+      await driver.launch();
+      await openSettingsAgents(driver);
+      const projectBLabel = "project-b";
+      await selectSettingsProject(driver, projectBLabel);
+      await waitFor(async () => (await readSettingsProjectLabel(driver)) === projectBLabel && (await readAgentEnabled(driver, AGENTS.writer.id)) !== null, 30_000, "project B view selected with writer row rendered");
+      assert.equal(await readAgentEnabled(driver, AGENTS.writer.id), true, "writer enabled in project B before any B override");
+      await setAgentEnabled(driver, AGENTS.writer, false);
+      assert.equal(await readAgentEnabled(driver, AGENTS.writer.id), false, "writer disabled in project B view");
+      await selectSettingsProject(driver, projectALabel);
+      await waitFor(async () => (await readSettingsProjectLabel(driver)) === projectALabel && (await readAgentEnabled(driver, AGENTS.writer.id)) === true, 30_000, "project A view shows writer enabled again");
+      await selectSettingsProject(driver, projectBLabel);
+      await waitFor(async () => (await readSettingsProjectLabel(driver)) === projectBLabel && (await readAgentEnabled(driver, AGENTS.writer.id)) === false, 30_000, "project B view still shows writer disabled");
+      // Cleanup: clear the B override so the run ends with no residue.
+      await setAgentEnabled(driver, AGENTS.writer, true);
+      await selectSettingsProject(driver, projectALabel);
+      await waitFor(async () => (await readAgentEnabled(driver, AGENTS.writer.id)) === true, 30_000, "writer enabled in project A after cleanup");
+      await closeSettings(driver);
+      return { projectALabel, projectBLabel };
+    });
+
+    // ---- S7/S8/S9: parameterized deep chain ----------------------------------
+    // Linear chain main -> nexus -> link-a -> link-b -> leaf created through
+    // the same Settings UI (definitions only ever come from the real UI).
+    // SO-EDIT left Inspector parentless on the override pin, so the chain
+    // deliberately does not involve Inspector. org-leaf-sib exists under
+    // link-b only as the S8b sibling definition; the linear runs never
+    // dispatch to it.
+    const CHAIN_DEFS = {
+      linkA: { id: "org-link-a", name: "Organization Link A", description: "Deep-chain coordinator (E2E).", prompt: "You are Organization Link A (ORG-LINK-A-PERSONA). Coordinate your delegates and pass their evidence upward.", tools: [], modelId: "org-model-link-a" },
+      linkB: { id: "org-link-b", name: "Organization Link B", description: "Deep-chain coordinator (E2E).", prompt: "You are Organization Link B (ORG-LINK-B-PERSONA). Coordinate your delegates and pass their evidence upward.", tools: [], modelId: "org-model-link-b" },
+      leaf: { id: "org-leaf", name: "Organization Leaf", description: "Deep-chain leaf reader (E2E).", prompt: "You are Organization Leaf (ORG-LEAF-PERSONA). Read the files your brief names and report what they contain.", tools: ["Read"], modelId: "org-model-leaf" },
+      sib: { id: "org-leaf-sib", name: "Organization Leaf Sibling", description: "Deep-chain sibling leaf (E2E).", prompt: "You are Organization Leaf Sibling (ORG-LEAF-SIB-PERSONA). Report briefly on your brief.", tools: ["Read"], modelId: "org-model-leaf-sib" },
+    };
+    let chainReady = false;
+    const chainTitles = CHAIN.layers.slice(1).map((l) => `Chain step ${l.id}`);
+    const countPinsSince = (idx) => {
+      const counts = {};
+      for (const r of fixture.requestsSince(idx)) counts[r.model] = (counts[r.model] ?? 0) + 1;
+      return counts;
+    };
+    const lastAssistantText = (detail) => {
+      const messages = detail?.messages ?? [];
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i]?.role === "assistant") return JSON.stringify(messages[i].content ?? "");
+      }
+      return "";
+    };
+
+    await runScenario(results, "S7-DEEP5-PRODUCT", "Five-layer chain main->nexus->link-a->link-b->leaf: per-layer dispatch/synthesize, brief isolation, monotonic dock, leaf reads fixture", async () => {
+      needSetup("S7");
+      await openSettingsAgents(driver);
+      for (const def of [CHAIN_DEFS.linkA, CHAIN_DEFS.linkB, CHAIN_DEFS.leaf, CHAIN_DEFS.sib]) {
+        await createAgentViaUi(driver, def);
+      }
+      await setOrganizationParent(driver, AGENTS.nexus.id, AGENTS.main.id);
+      await setOrganizationParent(driver, "org-link-a", "org-nexus", "Organization Nexus");
+      await setOrganizationParent(driver, "org-link-b", "org-link-a", "Organization Link A");
+      await setOrganizationParent(driver, "org-leaf", "org-link-b", "Organization Link B");
+      await setOrganizationParent(driver, "org-leaf-sib", "org-link-b", "Organization Link B");
+      await closeSettings(driver);
+      chainReady = true;
+
+      const before = await newSession(driver);
+      await pickAgentInComposer(driver, AGENTS.main);
+      const idx = fixture.requests.length;
+      fixture.armHold(CHAIN_HOLD_LABEL);
+      await driver.sendPrompt(`${CHAIN.root} ${CHAIN.holdBrief} delegate down the chain and synthesize`);
+      const sessionId = await discoverNewSession(driver, before);
+      let dockObs = null;
+      try {
+        await fixture.waitForRequest(
+          (r) => r.model === CHAIN.layers[4].pin && requestText(r).includes(CHAIN.layers[4].brief),
+          "S7 leaf first request", 90_000, idx,
+        );
+        await waitFor(() => fixture.isHeld(CHAIN_HOLD_LABEL), 90_000, "S7 chain hold open");
+        dockObs = await dockObserveChain(driver, { titles: chainTitles, rowCount: 4 });
+      } finally {
+        if (fixture.isHeld(CHAIN_HOLD_LABEL)) fixture.release(CHAIN_HOLD_LABEL);
+      }
+      await driver.waitForIdle(sessionId, "S7 session idle");
+      await fixture.waitForRequest(
+        (r) => r.model === MODEL_IDS.mainPin && requestText(r).includes(CHAIN.layers[1].synth),
+        "S7 root final request", 90_000, idx,
+      );
+      await driver.waitForIdle(sessionId, "S7 session idle after root final");
+      const since = fixture.requestsSince(idx);
+      const models = new Set(since.map((r) => r.model));
+      for (const layer of CHAIN.layers) assert.ok(models.has(layer.pin), `chain pin ${layer.pin} (${layer.id}) used`);
+      assert.ok(!models.has(MODEL_IDS.default), "agent pins beat the session default model across the chain");
+      // Per-layer brief isolation: each layer's requests carry only its own
+      // brief marker — never a sibling layer's brief, the root prompt, or
+      // the S1 root-only token.
+      for (const layer of CHAIN.layers.slice(1)) {
+        const mine = since.filter((r) => r.model === layer.pin && requestText(r).includes(layer.brief));
+        assert.ok(mine.length > 0, `${layer.id} requests carry its own brief ${layer.brief}`);
+        // A coordinator's flattened history legitimately echoes the Task
+        // call it issued, so its direct child's brief may appear in later
+        // requests; every other layer's brief sentinel must never appear.
+        const allowed = new Set([layer.brief, layer.child?.brief].filter(Boolean));
+        for (const r of mine) {
+          const text = requestText(r);
+          assert.ok(!text.includes(CHAIN.root), `${layer.id} never sees the root prompt`);
+          assert.ok(!text.includes(M.rootOnly), `${layer.id} never sees the root-only token`);
+          for (const other of CHAIN.layers.slice(1)) {
+            if (!allowed.has(other.brief)) assert.ok(!text.includes(other.brief), `${layer.id} never sees ${other.id}'s brief`);
+          }
+        }
+      }
+      const leafPin = CHAIN.layers[4].pin;
+      assert.ok(since.some((r) => r.model === leafPin && hasTool(r, "Read")), "leaf wire offers the Read tool");
+      assert.ok(
+        since.some((r) => r.model === leafPin && requestText(r).includes(FIXTURE_CONTENT_MARKER)),
+        "leaf actually read the fixture file content",
+      );
+      const { detail, text } = await sessionText(driver, sessionId);
+      assert.ok(text.includes(CHAIN_FINAL), "root final marker shown in session");
+      assert.ok(text.includes(FIXTURE_CONTENT_MARKER), "fixture content surfaced in the settled session");
+      const finalText = lastAssistantText(detail);
+      for (const marker of [...CHAIN.layers.slice(1, -1).map((l) => l.synth), CHAIN_LEAF_REPORT]) {
+        assert.equal(finalText.split(marker).length - 1, 1, `root final carries ${marker} exactly once (saw: ${finalText.slice(0, 300)})`);
+      }
+      return { sessionId, dockRows: dockObs?.rows ?? null, models: [...models] };
+    });
+
+    // ---- S8: real user controls in dock / transcript panel -------------------
+    // Each segment drives the live product DOM (dock row Stop, panel
+    // Composer steer, panel Stop). A control absent from the real DOM is
+    // recorded NOT RUN for that segment with probe evidence — never
+    // substituted with a direct IPC call. A control that exists but does
+    // not act is a FAIL segment (real defect evidence, not weakened).
+    await runScenario(results, "S8-DOCK-CONTROL", "Dock/transcript user controls: steer running leaf, stop one leaf (sibling completes), stop a coordinator branch (subtree clears, next round works)", async () => {
+      needSetup("S8");
+      if (!chainReady) throw new Error("NOT RUN dependency: S7 chain setup did not complete");
+      const segments = [];
+      const notRunError = (reason, probe) => Object.assign(new Error(reason), { notRunSegment: true, probe });
+      const releaseIfHeld = () => { if (fixture.isHeld(CHAIN_HOLD_LABEL)) fixture.release(CHAIN_HOLD_LABEL); };
+      const runSegment = async (name, fn) => {
+        let sessionId = null;
+        try {
+          const detail = await fn((id) => { sessionId = id; });
+          segments.push({ segment: name, status: "PASS", ...(detail ?? {}) });
+        } catch (error) {
+          releaseIfHeld();
+          if (sessionId) await driver.waitForIdle(sessionId, `S8 ${name} cleanup idle`).catch(() => null);
+          if (error?.notRunSegment) {
+            segments.push({ segment: name, status: "NOT RUN", reason: String(error.message), probe: error.probe ?? null });
+          } else {
+            const shotPath = await shot(`s8-${name.toLowerCase()}-failure.png`);
+            segments.push({ segment: name, status: "FAIL", error: String(error?.stack ?? error).slice(0, 1500), screenshot: shotPath });
+          }
+        }
+      };
+
+      // a) Steer the running leaf from its transcript panel Composer.
+      await runSegment("steer-leaf", async (noteSession) => {
+        const before = await newSession(driver);
+        await pickAgentInComposer(driver, AGENTS.main);
+        const idx = fixture.requests.length;
+        fixture.armHold(CHAIN_HOLD_LABEL);
+        await driver.sendPrompt(`${CHAIN.root} ${CHAIN.steerBrief} run the chain`);
+        const sessionId = await discoverNewSession(driver, before);
+        noteSession(sessionId);
+        const ancestorPins = CHAIN.layers.slice(0, 4).map((l) => l.pin);
+        try {
+          await fixture.waitForRequest(
+            (r) => r.model === CHAIN.layers[4].pin && requestText(r).includes(CHAIN.layers[4].brief),
+            "S8a leaf first request", 90_000, idx,
+          );
+          await waitFor(() => fixture.isHeld(CHAIN_HOLD_LABEL), 90_000, "S8a chain hold open");
+          const countsBefore = countPinsSince(idx);
+          try {
+            await openSubagentTabByTitle(driver, "Chain step org-leaf");
+            await subagentPanelType(driver, "ORG-CHAIN-STEER-TEXT please keep reading");
+            await subagentPanelClickSend(driver, "Send to subagent");
+          } catch (error) {
+            const shotPath = await shot("s8a-panel-surface.png");
+            throw notRunError(`leaf transcript Composer steer surface absent in real DOM: ${String(error?.message ?? error)}`, { screenshot: shotPath, panelText: (await subagentPanelText(driver)).slice(0, 300) });
+          }
+          // While the leaf stream is still held, no ancestor may have made
+          // a new request because of the steer.
+          const countsAfterSteer = countPinsSince(idx);
+          for (const pin of ancestorPins) {
+            assert.equal(countsAfterSteer[pin] ?? 0, countsBefore[pin] ?? 0, `ancestor ${pin} made no new request on steer`);
+          }
+        } finally {
+          releaseIfHeld();
+        }
+        const steerReq = await fixture.waitForRequest(
+          (r) => r.model === CHAIN.layers[4].pin && requestText(r).includes("ORG-CHAIN-STEER-TEXT"),
+          "S8a leaf request carrying the steer text", 90_000, idx,
+        );
+        assert.ok(requestText(steerReq).includes(FIXTURE_CONTENT_MARKER), "steer reached the leaf's post-Read turn (steer + Read result together)");
+        await driver.waitForIdle(sessionId, "S8a session idle");
+        const { text } = await sessionText(driver, sessionId);
+        assert.ok(text.includes(CHAIN_FINAL), "chain completes after the steer");
+        return { sessionId, ancestorCountsBeforeSteer: countPinsSince(idx) };
+      });
+
+      // b) Stop the single held leaf; the sibling leaf must still complete
+      //    and the parent delivery must carry the stop report implicitly.
+      await runSegment("stop-leaf", async (noteSession) => {
+        const before = await newSession(driver);
+        await pickAgentInComposer(driver, AGENTS.main);
+        const idx = fixture.requests.length;
+        fixture.armHold(CHAIN_HOLD_LABEL);
+        await driver.sendPrompt(`${CHAIN.root} ${CHAIN.stopBrief} fan out to both leaves`);
+        const sessionId = await discoverNewSession(driver, before);
+        noteSession(sessionId);
+        let surface = null;
+        try {
+          await fixture.waitForRequest(
+            (r) => r.model === CHAIN.layers[4].pin && requestText(r).includes(CHAIN.layers[4].brief),
+            "S8b leaf first request", 90_000, idx,
+          );
+          await waitFor(() => fixture.isHeld(CHAIN_HOLD_LABEL), 90_000, "S8b chain hold open");
+          await fixture.waitForRequest((r) => r.model === CHAIN_SIBLING.pin, "S8b sibling dispatched while leaf held", 90_000, idx);
+          const dockRows = await readDockRows(driver);
+          const dockProbe = await probeDockRowStop(driver, "Read the fixture note (chain leaf)");
+          if (dockProbe) {
+            await clickDockRowStop(driver, "Read the fixture note (chain leaf)");
+            surface = "dock-row";
+          } else {
+            await openSubagentTabByTitle(driver, "Read the fixture note (chain leaf)").catch(() => null);
+            const panelProbe = await probeSubagentPanelStop(driver);
+            if (!panelProbe) {
+              const shotPath = await shot("s8b-stop-absent.png");
+              throw notRunError("no per-leaf Stop control in dock row or transcript panel footer", { dockRows, dockProbe, panelProbe, screenshot: shotPath });
+            }
+            await clickSubagentPanelStop(driver);
+            surface = "panel-footer";
+          }
+          // The stop must settle the held leaf without releasing the hold:
+          // the root final names the stop while the sibling completed.
+          await fixture.waitForRequest(
+            (r) => r.model === MODEL_IDS.mainPin && requestText(r).includes("ORG-CHAIN-STOPPED"),
+            "S8b root request after leaf stop", 90_000, idx,
+          );
+          await driver.waitForIdle(sessionId, "S8b session idle");
+          await dockWaitEmpty(driver, 30_000);
+        } finally {
+          releaseIfHeld();
+        }
+        assert.ok(fixture.requestsSince(idx).some((r) => r.model === CHAIN_SIBLING.pin), "sibling leaf ran beside the stopped leaf");
+        const { detail, text } = await sessionText(driver, sessionId);
+        assert.ok(text.includes("ORG-CHAIN-STOPPED"), "parent/root delivery carries the leaf stop report");
+        assert.ok(text.includes(CHAIN_SIBLING.synth), "sibling synthesis reached the root delivery");
+        const finalText = lastAssistantText(detail);
+        assert.ok(!finalText.includes(CHAIN_LEAF_REPORT), "stopped leaf produces no completion report in the root final");
+        return { sessionId, surface };
+      });
+
+      // c) Stop a coordinator branch (link-a): the whole subtree execution
+      //    must vanish, the root receives the branch stop report, and a
+      //    subsequent round starts normally.
+      await runSegment("stop-branch", async (noteSession) => {
+        const before = await newSession(driver);
+        await pickAgentInComposer(driver, AGENTS.main);
+        const idx = fixture.requests.length;
+        fixture.armHold(CHAIN_HOLD_LABEL);
+        await driver.sendPrompt(`${CHAIN.root} ${CHAIN.stopBranchBrief} run the chain`);
+        const sessionId = await discoverNewSession(driver, before);
+        noteSession(sessionId);
+        let surface = null;
+        try {
+          await fixture.waitForRequest(
+            (r) => r.model === CHAIN.layers[4].pin && requestText(r).includes(CHAIN.layers[4].brief),
+            "S8c leaf first request", 90_000, idx,
+          );
+          await waitFor(() => fixture.isHeld(CHAIN_HOLD_LABEL), 90_000, "S8c chain hold open");
+          const dockRows = await readDockRows(driver);
+          const dockProbe = await probeDockRowStop(driver, "Chain step org-link-a");
+          if (dockProbe) {
+            await clickDockRowStop(driver, "Chain step org-link-a");
+            surface = "dock-row";
+          } else {
+            await openSubagentTabByTitle(driver, "Chain step org-link-a").catch(() => null);
+            const panelProbe = await probeSubagentPanelStop(driver);
+            if (!panelProbe) {
+              const shotPath = await shot("s8c-stop-absent.png");
+              throw notRunError("no Stop control for the running coordinator branch in dock row (ancestor rows render none) or transcript panel footer", { dockRows, dockProbe, panelProbe, screenshot: shotPath });
+            }
+            await clickSubagentPanelStop(driver);
+            surface = "panel-footer";
+          }
+          await fixture.waitForRequest(
+            (r) => r.model === MODEL_IDS.mainPin && requestText(r).includes("ORG-CHAIN-STOPPED"),
+            "S8c root request after branch stop", 90_000, idx,
+          );
+          await driver.waitForIdle(sessionId, "S8c session idle");
+          await dockWaitEmpty(driver, 30_000);
+        } finally {
+          releaseIfHeld();
+        }
+        const { text } = await sessionText(driver, sessionId);
+        assert.ok(text.includes("ORG-CHAIN-STOPPED"), "root received the branch stop report");
+        // No orphans: a fresh plain chain round in a new session completes.
+        const before2 = await newSession(driver);
+        await pickAgentInComposer(driver, AGENTS.main);
+        const idx2 = fixture.requests.length;
+        await driver.sendPrompt(`${CHAIN.root} run the chain again`);
+        const s2 = await discoverNewSession(driver, before2);
+        await driver.waitForIdle(s2, "S8c next round idle");
+        const { text: nextText } = await sessionText(driver, s2);
+        assert.ok(nextText.includes(CHAIN_FINAL), "subsequent round completes after the branch stop");
+        return { sessionId, surface, nextSessionId: s2 };
+      });
+
+      const failures = segments.filter((s) => s.status === "FAIL");
+      if (failures.length) {
+        throw new Error(`S8 segment failures: ${failures.map((s) => `${s.segment}: ${String(s.error).split("\n")[0]}`).join("; ")}`);
+      }
+      return { segments, notRunSegments: segments.filter((s) => s.status === "NOT RUN").map((s) => s.segment) };
+    });
+
+    // ---- S9: restart, then continue the deep leaf with an image -------------
+    // Completes one plain chain round, probes draft persistence on both the
+    // main composer and the leaf panel across a real restart, then pastes a
+    // test image into the deep leaf's panel Composer and sends text. The
+    // leaf's next wire request must carry both the text and a structured
+    // image part; ancestors must make no new requests.
+    await runScenario(results, "S9-CONTINUE-RESTART-IMAGE", "After restart, deep leaf continues via panel paste+send: request carries image part + text, ancestors untouched, result visible", async () => {
+      needSetup("S9");
+      if (!chainReady) throw new Error("NOT RUN dependency: S7 chain setup did not complete");
+      const PNG_1PX_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+      const openLeafTabDeep = async () => {
+        const attempts = ["Chain step org-leaf", "Chain step org-nexus", "Chain step org-link-a", "Chain step org-link-b", "Chain step org-leaf"];
+        const errors = [];
+        for (const title of attempts) {
+          try {
+            await openSubagentTabByTitle(driver, title);
+            if (title === "Chain step org-leaf") return title;
+          } catch (error) { errors.push(`${title}: ${String(error?.message ?? error)}`); }
+        }
+        throw new Error(`could not open the deep leaf transcript tab (attempts: ${errors.join("; ")})`);
+      };
+      const before = await newSession(driver);
+      await pickAgentInComposer(driver, AGENTS.main);
+      const idx = fixture.requests.length;
+      await driver.sendPrompt(`${CHAIN.root} ${CHAIN.imageBrief} run the chain once`);
+      const sessionId = await discoverNewSession(driver, before);
+      await driver.waitForIdle(sessionId, "S9 first chain round idle");
+      {
+        const { text } = await sessionText(driver, sessionId);
+        assert.ok(text.includes(CHAIN_FINAL), "first chain round completes before restart");
+      }
+      const ancestorCountsBefore = countPinsSince(idx);
+      // Draft probes (pre-restart): main composer first (chat view), then the
+      // leaf panel. Neither is sent.
+      await driver.evaluate(`(() => {
+        const editor = Array.from(document.querySelectorAll(".composer-input[contenteditable='true']"))
+          .find((el) => !el.closest("[data-testid='subagent-transcript-tab']"));
+        if (!editor) return false;
+        editor.focus();
+        document.execCommand("selectAll", false, null);
+        return document.execCommand("insertText", false, "ORG-CHAIN-MAIN-DRAFT-PROBE");
+      })()`).catch(() => false);
+      await openLeafTabDeep();
+      await subagentPanelType(driver, "ORG-CHAIN-DRAFT-PROBE");
+      // Real application restart on the same data/profile.
+      await driver.stop();
+      await driver.launch();
+      await driver.selectSession(sessionId);
+      await waitFor(async () => Boolean(await driver.evaluate(
+        `(document.body?.innerText ?? "").includes(${JSON.stringify(CHAIN_FINAL)})`,
+      ).catch(() => false)), 30_000, "restored chain transcript visible after restart");
+      const mainDraftAfter = await driver.evaluate(
+        `Array.from(document.querySelectorAll(".composer-input[contenteditable='true']"))
+           .find((el) => !el.closest("[data-testid='subagent-transcript-tab']"))?.textContent ?? ""`,
+      ).catch(() => "");
+      await openLeafTabDeep();
+      const panelTextAfterRestart = await subagentPanelText(driver);
+      assert.ok(
+        panelTextAfterRestart.includes(CHAIN_LEAF_REPORT),
+        `deep leaf history visible in its transcript tab after restart (saw: ${panelTextAfterRestart.slice(0, 300)})`,
+      );
+      const panelDraftAfter = await subagentPanelEditorText(driver);
+      const draftProbe = {
+        mainPreserved: String(mainDraftAfter).includes("ORG-CHAIN-MAIN-DRAFT-PROBE"),
+        panelPreserved: String(panelDraftAfter).includes("ORG-CHAIN-DRAFT-PROBE"),
+      };
+      // Both composers keep drafts in renderer memory only (main:
+      // composer-draft-cache.ts states nothing is written to disk; the
+      // subagent panel draft likewise resets per delegation/session), so
+      // losing both across a full restart is consistent product semantics —
+      // recorded NOT RUN below, never forced. Only an inconsistent split
+      // (main preserved, panel lost) is reported as a defect.
+      const notRunSegments = [];
+      if (draftProbe.mainPreserved && !draftProbe.panelPreserved) {
+        throw new Error(`inconsistent draft persistence across restart: main composer draft preserved but subagent panel draft lost (probe: ${JSON.stringify(draftProbe)})`);
+      }
+      if (!draftProbe.mainPreserved && !draftProbe.panelPreserved) {
+        notRunSegments.push("draft-persistence (both composers are renderer-memory only across restart; consistent semantics, probed above)");
+      }
+      await subagentPanelPasteImage(driver, PNG_1PX_BASE64);
+      await subagentPanelType(driver, CHAIN.imageText);
+      await subagentPanelClickSend(driver, "Send");
+      const imageTextReq = await fixture.waitForRequest(
+        (r) => r.model === CHAIN.layers[4].pin && requestText(r).includes(CHAIN.imageText),
+        "S9 leaf continuation request with image text", 90_000, idx,
+      );
+      let imageReq = imageTextReq;
+      if (!requestHasImagePart(imageReq)) {
+        // The text-only continuation (if any) raced ahead of the image
+        // bearing one; give the image-carrying request its own window
+        // before calling the wire shape a defect.
+        imageReq = await fixture.waitForRequest(
+          (r) => r.model === CHAIN.layers[4].pin && requestHasImagePart(r),
+          "S9 leaf request carrying an image part", 30_000, Math.max(idx, imageTextReq.index),
+        ).catch(() => null);
+      }
+      if (!imageReq) {
+        const shotPath = await shot("s9-image-missing-on-wire.png");
+        const leafSummary = fixture.requestsSince(idx)
+          .filter((r) => r.model === CHAIN.layers[4].pin)
+          .map((r) => ({ index: r.index, imageParts: imagePartCount(r), hasImageText: requestText(r).includes(CHAIN.imageText) }));
+        throw new Error(`leaf continuation request carried text but no structured image part (screenshot: ${shotPath}); leaf requests: ${JSON.stringify(leafSummary)}`);
+      }
+      assert.ok(requestHasImagePart(imageReq), "leaf continuation request carries a structured image part");
+      assert.ok(imagePartCount(imageReq) >= 1, `image part count >= 1 (saw ${imagePartCount(imageReq)})`);
+      await driver.waitForIdle(sessionId, "S9 continuation idle");
+      await waitFor(async () => (await subagentPanelText(driver)).includes(CHAIN.imageDone), 30_000, "leaf continuation result visible in transcript panel");
+      const ancestorCountsAfter = countPinsSince(idx);
+      for (const layer of CHAIN.layers.slice(0, 4)) {
+        assert.equal(ancestorCountsAfter[layer.pin] ?? 0, ancestorCountsBefore[layer.pin] ?? 0, `ancestor ${layer.id} made no new request for the leaf continuation`);
+      }
+      return {
+        sessionId,
+        imagePartCount: imagePartCount(imageReq),
+        ancestorCountsBefore,
+        ancestorCountsAfter,
+        draftProbe,
+        notRunSegments,
+      };
+    });
+
     // ---- renderer exceptions -------------------------------------------------
     const exceptions = driver?.exceptions ?? [];
     results.push({
@@ -695,6 +1353,7 @@ async function main() {
   } finally {
     clearTimeout(watchdog);
     try { if (holdArmed && fixture?.isHeld(DOCK_HOLD_LABEL)) fixture.release(DOCK_HOLD_LABEL); } catch {}
+    try { if (fixture?.isHeld(CHAIN_HOLD_LABEL)) fixture.release(CHAIN_HOLD_LABEL); } catch {}
     try { await driver?.stop(); } catch {}
     try { await fixture?.close(); } catch {}
     if (paths) removeTaskflowWorkspace(paths);

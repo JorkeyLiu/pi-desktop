@@ -51,6 +51,10 @@ const bindingSource = await readFile(
   new URL("../../../packages/agent-runtime/src/subagent-model-binding.ts", import.meta.url),
   "utf8",
 );
+const rootRuntimeSource = await readFile(
+  new URL("../../../packages/agent-runtime/src/runtime.ts", import.meta.url),
+  "utf8",
+);
 const hostDocument = await readFile(
   new URL("../../../crates/host-core/src/agents/document.rs", import.meta.url),
   "utf8",
@@ -126,9 +130,29 @@ test("the runtime overrides the built model instead of replacing it", () => {
     bindingSource,
     /const builtModel = buildProviderModel\(opts\.provider\);/,
   );
+  // The cap is layered by one shared helper: it spreads the built model and
+  // overrides only `maxTokens`, returning the built model untouched when the
+  // definition declares no cap.
   assert.match(
     bindingSource,
-    /opts\.maxTokens !== undefined[\s\S]*?\{ \.\.\.builtModel, maxTokens: opts\.maxTokens \}[\s\S]*?: builtModel;/,
+    /export function applyDefinitionMaxTokens<T extends \{ maxTokens: number \}>[\s\S]*?return maxTokens !== undefined \? \{ \.\.\.model, maxTokens \} : model;/,
+  );
+  assert.match(bindingSource, /applyDefinitionMaxTokens\(builtModel, opts\.maxTokens\)/);
+  // Both root model builds — construction and the steered rebinding — go
+  // through the same helper instead of inlining the override.
+  assert.equal(
+    rootRuntimeSource.match(
+      /applyDefinitionMaxTokens\(buildProviderModel\(this\.provider\), this\.agentDefinition\.maxTokens\)/g,
+    )?.length,
+    2,
+  );
+  assert.match(
+    rootRuntimeSource,
+    /const model = applyDefinitionMaxTokens\(buildProviderModel\(this\.provider\), this\.agentDefinition\.maxTokens\);\s+this\.model = model;/,
+  );
+  assert.match(
+    rootRuntimeSource,
+    /this\.model = applyDefinitionMaxTokens\(buildProviderModel\(this\.provider\), this\.agentDefinition\.maxTokens\);/,
   );
   // The provider registry and the omit-thinking path both read `model`, so a
   // cap that bypassed it would silently not apply to the request.

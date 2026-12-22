@@ -31,7 +31,7 @@ function fixture(
   let persistenceFailure: Error | undefined;
   let respond = () => answer([{ type: "text", text: "Done." }]);
   const runtime = new DesktopAgentRuntime({
-    sessionId: "fixture", mode: "agent", provider, thinkingLevel: "off", history, pluginSkills: skills,
+    sessionId: "fixture", provider, thinkingLevel: "off", history, pluginSkills: skills,
     ...(compaction ? { compaction } : {}),
     commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
     host: { call: async <T>(method: string, params?: unknown): Promise<T> => {

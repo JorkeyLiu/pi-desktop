@@ -437,6 +437,87 @@ export function initialHandoffDirectiveRecords(
   ];
 }
 
+/**
+ * The one unconsumed-report predicate shared by explicit `TaskWait` and
+ * implicit finalization (root idle-resume and delegating-parent child
+ * reports): a report is consumable until its owning parent's acceptance
+ * receipt marks it delivered, an implicit batch claims it, or a successor
+ * supersedes it. Status never gates consumption — stopped and aborted
+ * reports are delivered exactly like completed ones, so the parent model
+ * integrates the abort instead of never learning of it.
+ */
+export function isUnconsumedReport(record: {
+  deliveredToParent?: boolean;
+  childReportClaimed?: boolean;
+  reportSupersededBy?: string;
+}): boolean {
+  return (
+    !record.deliveredToParent &&
+    !record.childReportClaimed &&
+    !record.reportSupersededBy
+  );
+}
+
+/** One ancestor chain as owner resolution sees it: live record or persisted chain. */
+export type AncestorWorktreeLookup = {
+  worktreeKey?: string;
+  parentChainId?: string;
+  /** This chain verifiably executed in the session workspace (it owned no
+   * worktree of its own). Recorded once at spawn — in the live record/chain
+   * and in the persisted Task-row details alike — so the same fact reads
+   * identically from a live record or a chain rebuilt after a restart. A
+   * legacy row written before this fact existed carries no marker and stays
+   * unverified: absence of a key alone never proves session execution. */
+  sessionWorktree?: boolean;
+};
+
+export type AncestorWorktreeResolution =
+  | { kind: "session" }
+  | { kind: "owner"; worktreeKey: string }
+  | { kind: "unverified"; ancestorChainId: string };
+
+/**
+ * Resolve the execution ancestor whose worktree owns a new writable
+ * delegate's isolated worktree. Walks the ancestor chain through live
+ * records and persisted chains alike (the lookup answers either), so a
+ * restart or a pruned live record cannot strand the walk.
+ *
+ * What counts as verified, exhaustively: session-owned when there is no
+ * delegation ancestor, or when some ancestor entry carries the
+ * `sessionWorktree` fact — written at that chain's spawn, where a session
+ * resolution with no worktree of its own is exactly the condition under
+ * which it executed in the session workspace (induction over the spawn
+ * path: root spawns qualify directly, descendants qualify only through a
+ * session resolution, which itself required this fact on an ancestor).
+ * Owner when some ancestor carries a `worktreeKey` (nearest such entry
+ * wins). Anything else — a missing or cyclic link, or a chain that
+ * terminates keyless and unmarked — is `unverified` and fails closed
+ * instead of silently falling back to the session root.
+ */
+export function resolveAncestorWorktreeOwner(input: {
+  ancestorChainId?: string;
+  lookupChain: (chainId: string) => AncestorWorktreeLookup | undefined;
+}): AncestorWorktreeResolution {
+  const first = input.ancestorChainId;
+  if (!first) return { kind: "session" };
+  const visited = new Set<string>();
+  let cursor: string | undefined = first;
+  while (cursor) {
+    if (visited.has(cursor)) return { kind: "unverified", ancestorChainId: cursor };
+    visited.add(cursor);
+    const entry = input.lookupChain(cursor);
+    if (!entry) return { kind: "unverified", ancestorChainId: cursor };
+    if (entry.worktreeKey) {
+      return { kind: "owner", worktreeKey: entry.worktreeKey };
+    }
+    if (entry.sessionWorktree) {
+      return { kind: "session" };
+    }
+    cursor = entry.parentChainId;
+  }
+  return { kind: "unverified", ancestorChainId: first };
+}
+
 /** Root-owned, current-turn, undelivered pending delegations (idle-resume set). */
 export function isPendingCurrentTurnDelegation(
   record: DelegationRecord,
@@ -448,9 +529,7 @@ export function isPendingCurrentTurnDelegation(
     record.parentTurnId === turnId &&
     record.startedEpoch === turnEpoch &&
     !record.reportDelivered &&
-    !record.reportSupersededBy &&
-    record.status !== "stopped" &&
-    record.status !== "aborted"
+    isUnconsumedReport(record)
   );
 }
 

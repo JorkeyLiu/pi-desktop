@@ -59,6 +59,22 @@ export const BUILTIN_AGENT_ORGANIZATION: AgentOrganization = {
   parents: { [BUILTIN_GENERAL_AGENT_ID]: BUILTIN_DEFAULT_AGENT_ID },
 };
 
+/**
+ * The catalog both launch entries degrade to when the host catalog cannot
+ * be read at all (RPC failure or malformed answer): the builtin
+ * definitions with an EMPTY organization. Reviving the shipped builtin
+ * organization is reserved for "no organization file exists", which the
+ * Rust host answers authoritatively; a read failure must never invent
+ * delegation edges the user may not have.
+ */
+export function degradedAgentCatalog(): AgentCatalog {
+  return {
+    agents: builtinAgentDefinitions(),
+    organization: { parents: {} },
+    diagnostics: [{ message: "agent catalog unavailable; using the builtin agents" }],
+  };
+}
+
 export type AgentLaunchFallbackReason = "missing" | "disabled" | "unavailable";
 
 /** The agent a root session launches with, resolved from the catalog. */

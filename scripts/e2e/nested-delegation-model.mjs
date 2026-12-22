@@ -54,6 +54,37 @@ export function createNestedDelegationModel(respond) {
     res.end("data: [DONE]\n\n");
   }
 
+  function replyResponses(res, model, calls, text) {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const id = `resp-nested-${++state.sequence}`;
+    const send = (event) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+    const base = { id, object: "response", model, status: "in_progress" };
+    send({ type: "response.created", response: base });
+    const output = [];
+    if (calls?.length) {
+      calls.forEach((call, index) => {
+        const item = { type: "function_call", id: `fc_${call.id}`, call_id: call.id, name: call.name, arguments: JSON.stringify(call.args ?? {}), status: "completed" };
+        output.push(item);
+        send({ type: "response.output_item.added", output_index: index, item: { ...item, arguments: "", status: "in_progress" } });
+        send({ type: "response.function_call_arguments.delta", item_id: item.id, output_index: index, delta: item.arguments });
+        send({ type: "response.function_call_arguments.done", item_id: item.id, output_index: index, arguments: item.arguments, name: call.name });
+        send({ type: "response.output_item.done", output_index: index, item });
+      });
+    } else {
+      const body = text ?? "Finished";
+      const item = { type: "message", id: `msg_${id}`, role: "assistant", content: [{ type: "output_text", text: body, annotations: [] }], status: "completed" };
+      output.push(item);
+      send({ type: "response.output_item.added", output_index: 0, item: { ...item, content: [], status: "in_progress" } });
+      send({ type: "response.content_part.added", item_id: item.id, output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
+      send({ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: body });
+      send({ type: "response.output_text.done", item_id: item.id, output_index: 0, content_index: 0, text: body });
+      send({ type: "response.content_part.done", item_id: item.id, output_index: 0, content_index: 0, part: item.content[0] });
+      send({ type: "response.output_item.done", output_index: 0, item });
+    }
+    send({ type: "response.completed", response: { ...base, status: "completed", output, usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } });
+    res.end("data: [DONE]\n\n");
+  }
+
   const handler = async (req, res) => {
     try {
       if (req.method === "GET" && req.url?.endsWith("/models")) {
@@ -87,6 +118,11 @@ export function createNestedDelegationModel(respond) {
         raw: JSON.stringify(request.messages ?? []),
         toolResults,
         index: state.requests.length,
+        // Wire-level body + url: scenarios asserting request-shaping
+        // contracts (e.g. root maxTokens -> max_output_tokens) read the
+        // exact JSON the runtime sent, not a reconstruction from messages.
+        body: request,
+        url: req.url ?? "",
       };
       state.requests.push(record);
       const action = await respond(record, state);
@@ -96,6 +132,15 @@ export function createNestedDelegationModel(respond) {
         state.callsById.set(call.id, call.name);
       }
       if (res.writableEnded) return;
+      // OpenAI Responses wire shape (apiStyle "responses"): the adapter
+      // posts to /responses and parses response.* SSE events. Scenarios
+      // pinned to that adapter (root maxTokens wire evidence) need the
+      // fixture to answer in kind; chat-shaped requests keep the legacy
+      // chat.completion.chunk reply above.
+      if ((req.url ?? "").includes("/responses")) {
+        replyResponses(res, request.model, action?.calls, action?.text);
+        return;
+      }
       reply(res, request.model, action?.calls, action?.text);
     } catch (error) {
       state.errors.push(error);

@@ -350,10 +350,9 @@ export async function createAgentViaUi(driver, def) {
 // ---------------------------------------------------------------------------
 // Organization section
 // ---------------------------------------------------------------------------
-export async function setOrganizationParent(driver, childId, parentId) {
-  const child = Object.values(AGENTS).find((a) => a.id === childId);
+async function chooseOrganizationParent(driver, childId, parentId, parentLabel = null) {
   const parent = parentId ? Object.values(AGENTS).find((a) => a.id === parentId) : null;
-  const optionLabel = parent ? parent.name : "No parent (root)";
+  const optionLabel = parentLabel ?? (parent ? parent.name : "No parent (root)");
   const wrapperCss = `[data-testid="agent-org-parent-${childId}"]`;
   await waitResolved(driver, UI.orgParentWrapper(childId), `agent-org-parent-${childId}`);
   await realClickIn(driver, `
@@ -366,7 +365,10 @@ export async function setOrganizationParent(driver, childId, parentId) {
     const opts = Array.from(document.querySelectorAll(".settings-menu-select-menu [role='option'], .settings-menu-select-menu button"));
     const hit = opts.find((o) => (o.querySelector(".settings-menu-select-option-label")?.textContent?.trim() ?? o.textContent?.trim()) === ${JSON.stringify(optionLabel)});
     return __orgInfo(hit ?? null);`, `org-parent-option:${optionLabel}`);
-  void child;
+}
+
+export async function setOrganizationParent(driver, childId, parentId, parentLabel = null) {
+  await chooseOrganizationParent(driver, childId, parentId, parentLabel);
   await realClickIn(driver, `
     const el = __orgResolve(${JSON.stringify(UI.orgSave)}, null);
     return __orgInfo(el);`, "agent-org-save");
@@ -376,9 +378,68 @@ export async function setOrganizationParent(driver, childId, parentId) {
   }, UI_TIMEOUT, "organization save settled (button re-disabled)");
 }
 
+/** The trigger label currently shown for one organization child row. */
+export async function readOrganizationParent(driver, childId) {
+  return driver.evaluate(
+    `document.querySelector(${JSON.stringify(`[data-testid="agent-org-parent-${childId}"]`)})?.textContent?.trim().replace(/\\s+/g, " ") ?? ""`,
+  ).catch(() => "");
+}
+
+/**
+ * Attempt a cycle-forming parent choice and capture how the product rejects
+ * it. Production behavior (agent-organization-model.ts parentChoicesFor +
+ * AgentAgentsPage orgIssues): cycle-forming options stay offered, the issue
+ * list renders under the section, and Save stays disabled. The draft is
+ * always cancelled afterwards so the stored organization is untouched; if
+ * no rejection is visible this raises instead of passing silently.
+ */
+export async function attemptOrganizationCycle(driver, childId, parentId) {
+  await chooseOrganizationParent(driver, childId, parentId);
+  let issueText = "";
+  let saveDisabled = null;
+  try {
+    await waitFor(async () => {
+      const state = await driver.evaluate(`(() => ({
+        issue: document.querySelector("[data-testid='agent-org-issues']")?.textContent?.trim().replace(/\\s+/g, " ") ?? "",
+        saveDisabled: document.querySelector("[data-testid='agent-org-save']")?.closest("button")?.disabled ?? null,
+      }))()`).catch(() => null);
+      issueText = state?.issue ?? "";
+      saveDisabled = state?.saveDisabled ?? null;
+      return Boolean(issueText);
+    }, 10_000, "organization cycle issue rendered");
+  } catch { /* captured state below decides; cancel still runs */ }
+  await clickCandidate(driver, UI.orgCancel, "agent-org-cancel-cycle");
+  await waitFor(async () => {
+    const gone = await driver.evaluate(`!document.querySelector("[data-testid='agent-org-issues']")`).catch(() => false);
+    return Boolean(gone);
+  }, 10_000, "organization cycle draft cancelled (issue cleared)");
+  if (!issueText || saveDisabled !== true) {
+    throw await gap(driver, "agent-org-cycle-rejected",
+      `cycle-forming choice was not rejected in the UI: issue=${JSON.stringify(issueText)} saveDisabled=${JSON.stringify(saveDisabled)}`);
+  }
+  return { issueText, saveDisabled };
+}
+
 // ---------------------------------------------------------------------------
 // Agent rows: enable toggle + armed delete
 // ---------------------------------------------------------------------------
+/** Current enable-switch state of one agent row (null until the row renders). */
+export async function readAgentEnabled(driver, id) {
+  const state = await driver.evaluate(`(() => {
+    const row = document.querySelector(${JSON.stringify(ROW_CSS(id))});
+    const sw = row?.querySelector("[role='switch']");
+    return sw ? sw.getAttribute("aria-checked") : null;
+  })()`).catch(() => null);
+  return state === null || state === undefined ? null : state === "true";
+}
+
+/** Visible text of one agent row ("" until the row renders). */
+export async function agentRowText(driver, id) {
+  return driver.evaluate(
+    `document.querySelector(${JSON.stringify(ROW_CSS(id))})?.textContent?.trim().replace(/\\s+/g, " ") ?? ""`,
+  ).catch(() => "");
+}
+
 export async function setAgentEnabled(driver, def, enabled) {
   const read = () => driver.evaluate(`(() => {
     const row = document.querySelector(${JSON.stringify(ROW_CSS(def.id))});
@@ -482,12 +543,50 @@ export async function copyAgentViaUi(driver, sourceId, newId) {
   return { rowText, promptAtCopy };
 }
 
-/** Reopen an agent in the editor, read its prompt field, cancel back out. */
-export async function reopenAgentPrompt(driver, id) {
+/** Open an existing agent in the editor sheet via its row edit button. */
+export async function openAgentEditor(driver, id) {
   await realClickIn(driver, `
     const row = document.querySelector(${JSON.stringify(`[data-testid="agent-row-${id}"]`)});
     const el = row?.querySelector(${JSON.stringify(`[data-testid="agent-edit-${id}"]`)});
     return __orgInfo(el ?? null);`, `agent-edit-${id}`);
+  await waitResolved(driver, UI.editorSheet, "agent-editor-sheet (open)");
+}
+
+/**
+ * Edit an existing agent through the same editor sheet createAgentViaUi
+ * drives: open the row, fill only the fields present in `changes`
+ * (description/prompt/tools/modelId), save, and verify the row's tools meta
+ * when tools changed. Scope and id are left as stored (the sheet renders
+ * scope static in edit mode).
+ */
+export async function editAgentViaUi(driver, id, changes) {
+  await openAgentEditor(driver, id);
+  if (changes.description !== undefined) {
+    await fillCandidate(driver, UI.fieldDescription, changes.description, "agent-description-input", { scopeCss: SHEET_CSS });
+  }
+  if (changes.prompt !== undefined) {
+    await fillCandidate(driver, UI.fieldPrompt, changes.prompt, "agent-prompt-input", { scopeCss: SHEET_CSS });
+  }
+  if (changes.tools !== undefined) await setToolsViaUi(driver, changes.tools);
+  if (changes.modelId) await setModelPin(driver, changes.modelId);
+  await clickCandidate(driver, UI.saveButton, "agent-editor-save", { scopeCss: SHEET_CSS });
+  await waitFor(async () => {
+    const sheet = await resolveInfo(driver, UI.editorSheet).catch(() => null);
+    return !sheet?.found;
+  }, UI_TIMEOUT, `editor sheet closed after editing ${id}`);
+  if (changes.tools !== undefined) {
+    const expectedMeta = `tools: ${changes.tools.length ? changes.tools.join(", ") : "none"}`;
+    try {
+      await waitFor(async () => (await agentRowText(driver, id)).includes(expectedMeta), UI_TIMEOUT, `agent row ${id} with "${expectedMeta}"`);
+    } catch {
+      throw await gap(driver, `agent-row-${id}`, `edited row missing or tools meta is not "${expectedMeta}"`);
+    }
+  }
+}
+
+/** Reopen an agent in the editor, read its prompt field, cancel back out. */
+export async function reopenAgentPrompt(driver, id) {
+  await openAgentEditor(driver, id);
   await waitResolved(driver, UI.editorSheet, "agent-editor-sheet (reopen)");
   const info = await resolveInfo(driver, UI.fieldPrompt, SHEET_CSS).catch(() => null);
   const prompt = info?.value ?? "";
@@ -499,9 +598,70 @@ export async function reopenAgentPrompt(driver, id) {
   return prompt;
 }
 
+/**
+ * The settings page diagnostics note: visible count text plus the tooltip
+ * title carrying one `path: message` line per diagnostic (AgentAgentsPage
+ * renders exactly those two surfaces). Null until the note renders.
+ */
+export async function readAgentDiagnostics(driver) {
+  return driver.evaluate(`(() => {
+    const hit = Array.from(document.querySelectorAll("p.agent-capability-scope-note"))
+      .find((el) => (el.textContent ?? "").includes("agent definition notice"));
+    return hit ? { noteText: (hit.textContent ?? "").trim(), title: hit.getAttribute("title") ?? "" } : null;
+  })()`).catch(() => null);
+}
+
+/** Label currently shown by the settings-page project picker trigger. */
+export async function readSettingsProjectLabel(driver) {
+  return driver.evaluate(
+    `document.querySelector(".agent-capability-project-select button.settings-menu-select-trigger")?.textContent?.trim().replace(/\\s+/g, " ") ?? ""`,
+  ).catch(() => "");
+}
+
+/** Switch the settings-page project view via its AgentProjectPicker menu. */
+export async function selectSettingsProject(driver, label) {
+  await realClickIn(driver, `
+    const el = document.querySelector(".agent-capability-project-select button.settings-menu-select-trigger")
+      ?? document.querySelector(".agent-capability-project-picker button");
+    return __orgInfo(el ?? null);`, "settings-project-picker-trigger");
+  await realClickIn(driver, `
+    const opts = Array.from(document.querySelectorAll(".settings-menu-select-menu [role='option'], .settings-menu-select-menu button"));
+    const hit = opts.find((o) => (o.querySelector(".settings-menu-select-option-label")?.textContent?.trim() ?? o.textContent?.trim()) === ${JSON.stringify(label)});
+    return __orgInfo(hit ?? null);`, `settings-project-option:${label}`);
+}
+
 // ---------------------------------------------------------------------------
 // Composer pickers + sessions
 // ---------------------------------------------------------------------------
+/**
+ * Open the composer agent picker, read every rendered option id/text, then
+ * close the menu by toggling the chip again (ComposerAgentPicker toggles
+ * open state on chip click). Presence/absence assertions read this DOM.
+ */
+export async function listComposerAgentOptions(driver) {
+  await clickCandidate(driver, UI.agentChip, "composer-agent-picker");
+  let options = [];
+  try {
+    await waitFor(async () => {
+      options = await driver.evaluate(
+        `Array.from(document.querySelectorAll("[data-testid^='composer-agent-option-']")).map((el) => ({
+          id: el.getAttribute("data-testid").slice("composer-agent-option-".length),
+          text: (el.textContent ?? "").trim().replace(/\\s+/g, " "),
+        }))`,
+      ).catch(() => []);
+      return options.length > 0;
+    }, UI_TIMEOUT, "composer agent options rendered");
+  } catch {
+    throw await gap(driver, "composer-agent-options", "no composer agent options rendered");
+  }
+  await clickCandidate(driver, UI.agentChip, "composer-agent-picker-close");
+  await waitFor(async () => {
+    const count = await driver.evaluate(`document.querySelectorAll("[data-testid^='composer-agent-option-']").length`).catch(() => -1);
+    return count === 0;
+  }, 10_000, "composer agent menu closed");
+  return options;
+}
+
 export async function pickAgentInComposer(driver, def) {
   await clickCandidate(driver, UI.agentChip, "composer-agent-picker");
   await clickCandidate(driver, UI.agentOption(def.id), `composer-agent-option-${def.id}`);
@@ -639,6 +799,221 @@ export async function dockObserve(driver, expectedTabText) {
     throw await gap(driver, "subagent-transcript-tab", `tab did not show "${expectedTabText}"`);
   }
   return { rows };
+}
+
+// ---------------------------------------------------------------------------
+// Deep-chain / dock-control helpers (S7/S8/S9). These generalize the S1 dock
+// reader above: same `.subagent-dock-row` + `data-depth` seam, any depth.
+// ---------------------------------------------------------------------------
+
+/** Live dock rows (index/depth/kind/title text) in DOM order; [] when hidden. */
+export async function readDockRows(driver) {
+  return driver.evaluate(`Array.from(document.querySelectorAll(".subagent-dock-row")).map((row, i) => ({
+    index: i,
+    depth: Number(row.getAttribute("data-depth") ?? -1),
+    kind: row.getAttribute("data-kind"),
+    text: (row.textContent ?? "").trim().replace(/\\s+/g, " ").slice(0, 240),
+  }))`).catch(() => []);
+}
+
+async function expandDock(driver) {
+  await waitResolved(driver, UI.dock, "subagent-dock");
+  const header = await resolveInfo(driver, UI.dockHeaderToggle).catch(() => null);
+  if (header?.ariaExpanded !== "true") {
+    await clickCandidate(driver, UI.dockHeaderToggle, "subagent-dock-toggle");
+  }
+}
+
+/**
+ * Generalized S1 dock observation for a linear chain: wait until at least
+ * `rowCount` rows render, assert depth is non-decreasing in DOM order, and
+ * (when titles are given) that the first `titles.length` row texts contain
+ * the expected titles in order. Returns the rows that satisfied the wait.
+ */
+export async function dockObserveChain(driver, { titles = [], rowCount = titles.length, timeoutMs = UI_TIMEOUT } = {}) {
+  await expandDock(driver);
+  let rows = [];
+  try {
+    await waitFor(async () => {
+      rows = await readDockRows(driver);
+      return rows.length >= rowCount;
+    }, timeoutMs, `dock shows at least ${rowCount} rows`);
+  } catch {
+    throw await gap(driver, "subagent-dock-rows", `expected >=${rowCount} rows, saw ${JSON.stringify(rows)}`);
+  }
+  const depths = rows.map((r) => r.depth);
+  const monotonic = depths.every((d, i) => i === 0 || d >= depths[i - 1]);
+  if (!monotonic) {
+    throw await gap(driver, "subagent-dock-depth", `dock depths not non-decreasing: ${JSON.stringify(rows)}`);
+  }
+  titles.forEach((title, i) => {
+    if (!rows[i]?.text?.includes(title)) {
+      throw new Error(`dock row ${i} should contain "${title}" (saw: ${JSON.stringify(rows.map((r) => r.text))})`);
+    }
+  });
+  return { rows };
+}
+
+/** Wait until the dock is fully collapsed away (no rows, dock unmounted). */
+export async function dockWaitEmpty(driver, timeoutMs = 30_000) {
+  await waitFor(async () => (await readDockRows(driver)).length === 0, timeoutMs, "dock empty (no active rows)");
+}
+
+/**
+ * Probe a dock row's per-row Stop button (SubagentStopButton compact:
+ * `button.stop-btn`, aria-label "Stop <name>"). Returns null when the row
+ * or its stop control is absent — the caller records NOT RUN for that
+ * segment instead of substituting an IPC call.
+ */
+export async function probeDockRowStop(driver, titleText) {
+  const info = await driver.evaluate(`(() => { ${RESOLVER}
+    const rows = Array.from(document.querySelectorAll(".subagent-dock-row"));
+    const row = rows.find((r) => (r.textContent ?? "").includes(${JSON.stringify(titleText)}));
+    if (!row) return null;
+    const btn = row.querySelector("button.stop-btn, button[aria-label^='Stop']");
+    return __orgInfo(btn ?? null);
+  })()`).catch(() => null);
+  return info?.found ? info : null;
+}
+
+/** Real CDP click on a dock row's Stop button (row found by title text). */
+export async function clickDockRowStop(driver, titleText) {
+  // Rows exist in the DOM while the dock is collapsed, but the collapsed
+  // clip makes them non-hit-testable; expand first (the S1 dock path).
+  await expandDock(driver).catch(() => null);
+  await realClickIn(driver, `
+    const rows = Array.from(document.querySelectorAll(".subagent-dock-row"));
+    const row = rows.find((r) => (r.textContent ?? "").includes(${JSON.stringify(titleText)}));
+    const el = row?.querySelector("button.stop-btn, button[aria-label^='Stop']");
+    return __orgInfo(el ?? null);`, `dock-row-stop:${titleText}`);
+}
+
+/**
+ * Open a subagent transcript tab. Prefers the dock row's main action (the
+ * S1 path); falls back to the settled task card in the transcript (the
+ * post-restart S9 path, where no dock exists).
+ */
+export async function openSubagentTabByTitle(driver, titleText) {
+  const dockRow = await driver.evaluate(
+    `Boolean(Array.from(document.querySelectorAll(".subagent-dock-row")).find((r) => (r.textContent ?? "").includes(${JSON.stringify(titleText)})))`,
+  ).catch(() => false);
+  if (dockRow) {
+    await expandDock(driver);
+    await realClickIn(driver, `
+      const rows = Array.from(document.querySelectorAll(".subagent-dock-row"));
+      const row = rows.find((r) => (r.textContent ?? "").includes(${JSON.stringify(titleText)}));
+      const el = row?.querySelector(".subagent-dock-row-main") ?? row;
+      return __orgInfo(el ?? null);`, `dock-row-open:${titleText}`);
+  } else {
+    await realClickIn(driver, `
+      const cards = Array.from(document.querySelectorAll(".subagent-task"));
+      const card = cards.find((c) => (c.textContent ?? "").includes(${JSON.stringify(titleText)}));
+      const el = card?.querySelector(".subagent-task-card");
+      return __orgInfo(el ?? null);`, `task-card-open:${titleText}`);
+  }
+  await waitResolved(driver, UI.subagentTab, "subagent-transcript-tab (open by title)");
+}
+
+const PANEL_SCOPE = '[data-testid="subagent-transcript-tab"]';
+
+/** Visible text of the open subagent transcript panel ("" until mounted). */
+export async function subagentPanelText(driver) {
+  return driver.evaluate(
+    `document.querySelector(${JSON.stringify(PANEL_SCOPE)})?.textContent?.trim().replace(/\\s+/g, " ") ?? ""`,
+  ).catch(() => "");
+}
+
+/**
+ * Type into the subagent panel composer (scoped to the transcript tab, so
+ * the main composer is never touched). Uses the editor's own insertText
+ * command, which fires the same input events real typing produces; the
+ * draft mirror (editDraft) observes them.
+ */
+export async function subagentPanelType(driver, text) {
+  await waitResolved(driver, [{ css: `${PANEL_SCOPE} .composer-input[contenteditable="true"]` }], "subagent-panel-composer");
+  const typed = await driver.evaluate(`(() => {
+    const editor = document.querySelector(${JSON.stringify(`${PANEL_SCOPE} .composer-input[contenteditable="true"]`)});
+    if (!editor) return false;
+    editor.focus();
+    document.execCommand("selectAll", false, null);
+    return document.execCommand("insertText", false, ${JSON.stringify(text)});
+  })()`).catch(() => false);
+  if (!typed) throw await gap(driver, "subagent-panel-type", "editor insertText refused");
+  await waitFor(async () => {
+    const panel = await driver.evaluate(
+      `document.querySelector(${JSON.stringify(`${PANEL_SCOPE} .composer-input[contenteditable="true"]`)})?.textContent ?? ""`,
+    ).catch(() => "");
+    return panel.includes(text);
+  }, 10_000, "subagent panel composer shows typed text");
+}
+
+/** Click the panel composer's Send button by its localized aria-label. */
+export async function subagentPanelClickSend(driver, ariaLabel) {
+  await clickCandidate(driver, [{ aria: ariaLabel }, { aria: "Send to subagent" }, { aria: "Send" }], `subagent-panel-send:${ariaLabel}`, { scopeCss: PANEL_SCOPE });
+}
+
+/**
+ * Probe the panel footer's Stop button (shown while running with an empty
+ * draft; SubagentTranscriptTab primaryAction). Null when absent.
+ */
+export async function probeSubagentPanelStop(driver) {
+  const info = await driver.evaluate(`(() => { ${RESOLVER}
+    const panel = document.querySelector(${JSON.stringify(PANEL_SCOPE)});
+    const btn = panel?.querySelector(".subagent-transcript-composer button.stop-btn, .subagent-transcript-composer button[aria-label^='Stop']");
+    return __orgInfo(btn ?? null);
+  })()`).catch(() => null);
+  return info?.found ? info : null;
+}
+
+/** Real CDP click on the panel footer's Stop button. */
+export async function clickSubagentPanelStop(driver) {
+  await realClickIn(driver, `
+    const panel = document.querySelector(${JSON.stringify(PANEL_SCOPE)});
+    const el = panel?.querySelector(".subagent-transcript-composer button.stop-btn, .subagent-transcript-composer button[aria-label^='Stop']");
+    return __orgInfo(el ?? null);`, "subagent-panel-stop");
+}
+
+/**
+ * Paste an image into the subagent panel composer through a real DOM paste
+ * event carrying a File (the same handler the user's clipboard paste hits:
+ * TranscriptTab onPaste -> images.paste -> host staging). Waits until the
+ * staged-image strip renders the attachment.
+ */
+export async function subagentPanelPasteImage(driver, pngBase64, name = "chain-test.png") {
+  await waitResolved(driver, [{ css: `${PANEL_SCOPE} .composer-input[contenteditable="true"]` }], "subagent-panel-composer (paste)");
+  const dispatched = await driver.evaluate(`(() => {
+    const editor = document.querySelector(${JSON.stringify(`${PANEL_SCOPE} .composer-input[contenteditable="true"]`)});
+    if (!editor) return false;
+    const binary = atob(${JSON.stringify(pngBase64)});
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    const file = new File([bytes], ${JSON.stringify(name)}, { type: "image/png" });
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    editor.focus();
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: transfer });
+    return editor.dispatchEvent(event);
+  })()`).catch(() => false);
+  // dispatchEvent returns false when a handler calls preventDefault — the
+  // panel's onPaste does exactly that once it accepts files, so false here
+  // means "handled", not "refused". The staged-strip wait below is the
+  // real acceptance check.
+  void dispatched;
+  try {
+    await waitFor(async () => Boolean(await driver.evaluate(
+      `document.querySelectorAll(${JSON.stringify(`${PANEL_SCOPE} .composer-attachment-image`)}).length > 0`,
+    ).catch(() => false)), 15_000, "staged image rendered in subagent panel composer");
+  } catch {
+    throw await gap(driver, "subagent-panel-paste-image-staged", "pasted image never staged in the panel composer strip");
+  }
+}
+
+/** Current text of the subagent panel composer editor (draft probe). */
+export async function subagentPanelEditorText(driver) {
+  return driver.evaluate(
+    `document.querySelector(${JSON.stringify(`${PANEL_SCOPE} .composer-input[contenteditable="true"]`)})?.textContent ?? ""`,
+  ).catch(() => "");
 }
 
 export async function saveScreenshot(driver, dir, name) {

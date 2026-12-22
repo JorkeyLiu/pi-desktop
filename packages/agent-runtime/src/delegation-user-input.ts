@@ -20,6 +20,7 @@ import type {
   UiMessage,
 } from "@pi-desktop/shared";
 import { isRecord } from "./agent-messages.js";
+import { isUnconsumedReport } from "./delegation-ownership.js";
 import type { DelegationChainRegistry } from "./delegation-chain.js";
 import { taskMessageSnapshot } from "./delegation-message.js";
 import type { DelegationRecord } from "./runtime.js";
@@ -537,13 +538,7 @@ parent: DelegationRecord,
     if (signal.aborted || parent.status !== "running") return undefined;
     const children = host.directChildrenOf(parent);
     const settled = children.filter(
-      (child) =>
-        child.status !== "running" &&
-        child.status !== "stopped" &&
-        child.status !== "aborted" &&
-        !child.deliveredToParent &&
-        !child.childReportClaimed &&
-        !child.reportSupersededBy,
+      (child) => child.status !== "running" && isUnconsumedReport(child),
     );
     if (settled.length > 0) {
       // Assemble WITHOUT marking: delivery is marked by

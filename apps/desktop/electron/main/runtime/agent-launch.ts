@@ -1,4 +1,5 @@
 import {
+  degradedAgentCatalog,
   resolveAgentLaunch,
   type AgentCatalog,
   type AgentDefinition,
@@ -121,19 +122,8 @@ async function resolveAgainstCatalog(
     resolved: {
       agentId: outcome.agentId,
       agentDefinition: outcome.definition,
-      // `resolveAgentLaunch` on an absent catalog already substitutes the
-      // builtin definition; keep the catalog echo consistent with it by
-      // carrying the answered catalog, or a builtin-only one.
-      agentCatalog: catalog ?? builtinOnlyCatalog(outcome.definition),
+      agentCatalog: catalog ?? degradedAgentCatalog(),
     },
     ...(outcome.fallbackReason ? { reason: outcome.fallbackReason } : {}),
-  };
-}
-
-function builtinOnlyCatalog(definition: AgentDefinition): AgentCatalog {
-  return {
-    agents: [definition],
-    organization: { parents: {} },
-    diagnostics: [{ message: "agent catalog unavailable; using the builtin agent" }],
   };
 }

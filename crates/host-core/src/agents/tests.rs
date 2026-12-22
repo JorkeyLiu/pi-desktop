@@ -84,26 +84,26 @@ fn builtin_only_catalog_lists_only_the_builtin_agents() {
         let records = registry.list(None).unwrap();
         assert_eq!(
             ids(&records),
-            vec![BUILTIN_PRIMARY_AGENT_ID.to_string(), "general".to_string()]
+            vec![BUILTIN_DEFAULT_AGENT_ID.to_string(), "general".to_string()]
         );
         let general = find(&records, "general");
         assert_eq!(general.name, "General");
         assert_eq!(general.scope, "builtin");
         assert_eq!(general.description, "A general-purpose agent.");
-        let builtin = find(&records, BUILTIN_PRIMARY_AGENT_ID);
+        let builtin = find(&records, BUILTIN_DEFAULT_AGENT_ID);
         assert_eq!(builtin.name, "Default");
         assert_eq!(builtin.scope, "builtin");
         assert_eq!(builtin.prompt, BUILTIN_DEFAULT_AGENT_PROMPT);
         assert!(builtin.path.is_none());
         let (agent, body) = registry
-            .read(BUILTIN_PRIMARY_AGENT_ID, None)
+            .read(BUILTIN_DEFAULT_AGENT_ID, None)
             .unwrap()
             .unwrap();
         // The builtin is resolved like any other row, but it is not a file.
-        assert_eq!(agent.id, BUILTIN_PRIMARY_AGENT_ID);
+        assert_eq!(agent.id, BUILTIN_DEFAULT_AGENT_ID);
         assert_eq!(body, BUILTIN_DEFAULT_AGENT_PROMPT);
         assert!(!registry
-            .remove(BUILTIN_PRIMARY_AGENT_ID, None, None)
+            .remove(BUILTIN_DEFAULT_AGENT_ID, None, None)
             .unwrap());
         // `main` is not shipped: only a user document with id `main` makes
         // it resolvable (covered below), so an exact read finds nothing.
@@ -152,9 +152,9 @@ fn explicit_id_owns_identity_regardless_of_file_name() {
 }
 
 /// A document with no usable `id` is not a primary Agent definition: it is
-/// skipped silently and the catalog reports no diagnostics.
+/// not adopted, and the catalog reports a structured diagnostic per file.
 #[test]
-fn documents_without_a_usable_id_are_silently_skipped() {
+fn documents_without_a_usable_id_are_reported_and_skipped() {
     let root = tempdir().unwrap();
     with_global_agents(root.path(), || {
         let dir = global_dir(root.path());
@@ -173,6 +173,12 @@ fn documents_without_a_usable_id_are_silently_skipped() {
         // Malformed ids are dropped too.
         write(&dir, "upper.md", &document("Upper", None, "You shout."));
         write(&dir, "reserved.md", &document("plan", None, "You plan."));
+        // A malformed model pin is not adopted either.
+        write(
+            &dir,
+            "badpin.md",
+            "---\nid: badpin\ndescription: Does things.\nmodel: noslash\n---\n\nYou pin badly.\n",
+        );
         let registry = AgentRegistry::new(root.path());
         let AgentCatalogData {
             agents: records,
@@ -187,11 +193,79 @@ fn documents_without_a_usable_id_are_silently_skipped() {
                 "scout".to_string()
             ]
         );
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert_eq!(markdown_files(&dir).len(), 5);
+        // Each unadopted file is reported with its path and failure category
+        // (prompt text never appears), while the catalog itself is unchanged.
+        assert_eq!(diagnostics.len(), 5, "{diagnostics:?}");
+        let by_file = |file: &str| {
+            diagnostics
+                .iter()
+                .find(|d| d.path.as_deref().unwrap_or_default().contains(file))
+                .unwrap_or_else(|| panic!("no diagnostic for {file}: {diagnostics:?}"))
+        };
+        assert!(by_file("reviewer.md").message.contains("missing-id"));
+        assert!(by_file("编审.md").message.contains("missing-id"));
+        assert!(by_file("upper.md").message.contains("invalid-id"));
+        assert!(by_file("reserved.md").message.contains("invalid-id"));
+        let badpin = by_file("badpin.md");
+        assert!(badpin.message.contains("invalid-model"), "{badpin:?}");
+        assert_eq!(badpin.agent_id.as_deref(), Some("badpin"));
+        assert_eq!(badpin.scope.as_deref(), Some("global"));
+        assert!(
+            diagnostics.iter().all(|d| !d.message.contains("You ")),
+            "{diagnostics:?}"
+        );
+        assert_eq!(markdown_files(&dir).len(), 6);
         assert!(registry.read("reviewer", None).unwrap().is_none());
         assert!(registry.read("Upper", None).unwrap().is_none());
         assert!(registry.read("plan", None).unwrap().is_none());
+    });
+}
+
+/// Retired keys on an adopted document are diagnosed per key and never
+/// honored; a clean document adds no diagnostic.
+#[test]
+fn retired_keys_are_diagnosed_on_adopted_documents() {
+    let root = tempdir().unwrap();
+    with_global_agents(root.path(), || {
+        let dir = global_dir(root.path());
+        write(
+            &dir,
+            "legacy.md",
+            "---\nid: legacy\ndescription: Does things.\ncanDelegate: true\ninheritTools: true\n---\n\nYou delegate. Secret prompt words.\n",
+        );
+        write(
+            &dir,
+            "clean.md",
+            &document("clean", Some("Clean"), "You clean."),
+        );
+        let registry = AgentRegistry::new(root.path());
+        let AgentCatalogData {
+            agents: records,
+            diagnostics,
+            ..
+        } = registry.catalog(None).unwrap();
+        assert!(ids(&records).contains(&"legacy".to_string()));
+        assert!(ids(&records).contains(&"clean".to_string()));
+        let retired: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.message.contains("retired-key"))
+            .collect();
+        assert_eq!(retired.len(), 2, "{diagnostics:?}");
+        assert!(retired.iter().any(|d| d.message.contains("candelegate")));
+        assert!(retired.iter().any(|d| d.message.contains("inherittools")));
+        assert!(retired
+            .iter()
+            .all(|d| d.agent_id.as_deref() == Some("legacy")));
+        assert!(retired.iter().all(|d| d.scope.as_deref() == Some("global")));
+        assert!(retired.iter().all(|d| d
+            .path
+            .as_deref()
+            .unwrap_or_default()
+            .contains("legacy.md")));
+        assert!(diagnostics
+            .iter()
+            .all(|d| !d.message.contains("Secret prompt")));
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
     });
 }
 
@@ -274,10 +348,10 @@ fn quoted_name_round_trips() {
 }
 
 /// An id declared by more than one document in the same scope is ambiguous:
-/// the whole group stays unpublished — both files, not the first one — and
-/// nothing is reported. Explicit save/read/remove then refuse the id.
+/// the whole group stays unpublished — both files, not the first one — with
+/// a diagnostic per dropped definition. Explicit save/read/remove refuse the id.
 #[test]
-fn duplicate_ids_in_one_scope_exclude_the_whole_group_silently() {
+fn duplicate_ids_in_one_scope_exclude_the_whole_group_and_report_each() {
     let root = tempdir().unwrap();
     with_global_agents(root.path(), || {
         let dir = global_dir(root.path());
@@ -306,7 +380,18 @@ fn duplicate_ids_in_one_scope_exclude_the_whole_group_silently() {
                 "helper".to_string()
             ]
         );
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(diagnostics
+            .iter()
+            .all(|d| d.agent_id.as_deref() == Some("scout")));
+        assert!(diagnostics.iter().all(|d| d.message.contains("duplicate")));
+        let mut paths: Vec<&str> = diagnostics
+            .iter()
+            .filter_map(|d| d.path.as_deref())
+            .collect();
+        paths.sort();
+        assert!(paths[0].contains("a-scout.md"), "{paths:?}");
+        assert!(paths[1].contains("z-scout.md"), "{paths:?}");
         assert_eq!(markdown_files(&dir).len(), 3);
         assert!(error_text(registry.read("scout", None)).contains("more than one document"));
         assert!(
@@ -357,7 +442,7 @@ fn cross_scope_precedence_and_default_override() {
             &global_dir(root.path()),
             "house-default.md",
             &document(
-                BUILTIN_PRIMARY_AGENT_ID,
+                BUILTIN_DEFAULT_AGENT_ID,
                 Some("House Default"),
                 "You are the house default.",
             ),
@@ -376,14 +461,14 @@ fn cross_scope_precedence_and_default_override() {
             &project.path().join(".agents").join("agents"),
             "project-default.md",
             &document(
-                BUILTIN_PRIMARY_AGENT_ID,
+                BUILTIN_DEFAULT_AGENT_ID,
                 Some("Project Default"),
                 "Project default.",
             ),
         );
         let mut registry = AgentRegistry::new(root.path());
         let global = registry.list(None).unwrap();
-        let default = find(&global, BUILTIN_PRIMARY_AGENT_ID);
+        let default = find(&global, BUILTIN_DEFAULT_AGENT_ID);
         assert_eq!(default.scope, "global");
         assert_eq!(default.name, "House Default");
         assert_eq!(default.prompt, "You are the house default.");
@@ -392,16 +477,16 @@ fn cross_scope_precedence_and_default_override() {
         let scoped = registry.list(Some(&project_path)).unwrap();
         assert_eq!(find(&scoped, "scout").scope, "project");
         assert_eq!(find(&scoped, "scout").prompt, "Project scout.");
-        assert_eq!(find(&scoped, BUILTIN_PRIMARY_AGENT_ID).scope, "project");
+        assert_eq!(find(&scoped, BUILTIN_DEFAULT_AGENT_ID).scope, "project");
         assert_eq!(
-            find(&scoped, BUILTIN_PRIMARY_AGENT_ID).name,
+            find(&scoped, BUILTIN_DEFAULT_AGENT_ID).name,
             "Project Default".to_string()
         );
         // The project `default` document shadows the global one, not both.
         assert_eq!(
             ids(&scoped),
             vec![
-                BUILTIN_PRIMARY_AGENT_ID.to_string(),
+                BUILTIN_DEFAULT_AGENT_ID.to_string(),
                 "general".to_string(),
                 "scout".to_string()
             ]
@@ -651,6 +736,19 @@ fn description_is_required() {
         let records = registry.list(None).unwrap();
         assert!(!ids(&records).iter().any(|id| id == "nodesc"));
         assert_eq!(find(&records, "scout").description, "Does things.");
+        let catalog = registry.catalog(None).unwrap();
+        assert_eq!(catalog.diagnostics.len(), 1, "{:?}", catalog.diagnostics);
+        let diagnostic = &catalog.diagnostics[0];
+        assert!(diagnostic
+            .path
+            .as_deref()
+            .unwrap_or_default()
+            .contains("nodesc.md"));
+        assert!(
+            diagnostic.message.contains("missing-description"),
+            "{diagnostic:?}"
+        );
+        assert_eq!(diagnostic.agent_id.as_deref(), Some("nodesc"));
         // Blank description on update is rejected; a real one replaces.
         let mut clear = blank_input();
         clear.description = Some(String::new());
@@ -713,7 +811,7 @@ fn enabled_state_is_separate_from_the_document() {
         assert!(!row.enabled);
         assert_eq!(row.enabled_source, Some(AgentEnabledSource::Inherited));
         assert_eq!(row.global_enabled, Some(false));
-        assert!(find(&rows, BUILTIN_PRIMARY_AGENT_ID).enabled);
+        assert!(find(&rows, BUILTIN_DEFAULT_AGENT_ID).enabled);
 
         // A project override wins for this project only; the global default
         // and other projects keep the switched-off value.

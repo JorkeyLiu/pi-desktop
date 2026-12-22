@@ -177,6 +177,41 @@ describe("composeSubagentSystemPrompt", () => {
     expect(prompt).not.toContain("inherit (parent tools)");
   });
 
+  it("tells a tools:[] coordinator it can complete write-like work through a subordinate", () => {
+    const prompt = composeSubagentSystemPrompt({
+      definition: definition({ tools: [] }),
+      toolNames: ["Task", "TaskWait", "Read"],
+      canDelegateNow: true,
+    });
+
+    expect(prompt).toContain("Task, TaskWait, Read");
+    expect(prompt).toContain("by delegating it to a subordinate");
+    expect(prompt).not.toContain("You have no tools that change files or run commands");
+    expect(prompt).not.toContain("external tool's effect cannot be told from its name alone");
+  });
+
+  it("treats an MCP write-shaped resolved tool as mutating, not read-only", () => {
+    const prompt = composeSubagentSystemPrompt({
+      definition: definition({ tools: ["Read"] }),
+      toolNames: ["Read", "mcp_files_write_file"],
+    });
+
+    expect(prompt).toContain("Read, mcp_files_write_file");
+    expect(prompt).toContain("You may change files");
+    expect(prompt).not.toContain("You have no tools that change files or run commands");
+    expect(prompt).not.toContain("external tool's effect cannot be told from its name alone");
+  });
+
+  it("never falls back to the declared list when the resolved set is empty", () => {
+    const prompt = composeSubagentSystemPrompt({
+      definition: definition({ tools: ["Write"] }),
+      toolNames: [],
+    });
+
+    expect(prompt).toContain("tools you have: none.");
+    expect(prompt).not.toContain("You may change files");
+  });
+
   it("names the terminate tool in continue-on-text mode", () => {
     const prompt = composeSubagentSystemPrompt({
       definition: definition(),

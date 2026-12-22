@@ -28,9 +28,10 @@ import {
   type UserSkillRecord,
 } from "@pi-desktop/shared";
 import {
-  agentModelCandidates,
   fetchAgentCatalog,
   isExplicitModelSelection,
+  knownProviderModelIds,
+  rootAgentPinCandidates,
 } from "@pi-desktop/host-runtime";
 import {
   capabilitiesFromModelConfig,
@@ -373,18 +374,41 @@ export function createSessionLaunchRuntime({
     // A pin names its provider by id, vendor key, or display name (the
     // spelling a person writes in a definition); resolve it against the
     // enabled rows the same way delegate bindings resolve theirs, and
-    // carry the row id forward so selection below stays by-id.
-    const agentPin = extensionAgentKey || explicitUserModel
-      ? undefined
-      : agentModelCandidates(rootAgentLaunch.agentDefinition)
-          .map((pin) => {
-            const row = findSubagentProviderSource(
-              pin.providerId,
-              providers.providers.filter((item) => item.enabled !== false),
-            );
-            return row ? { ...pin, providerId: row.id } : undefined;
-          })
-          .find((pin) => pin !== undefined);
+    // carry the row id forward so selection below stays by-id. Candidates
+    // are tried in [model, ...fallbackModels] order: a pin the provider is
+    // no longer known to offer (or a vendor account cannot serve) is
+    // skipped for the next fallback instead of silently launching on a
+    // delisted model. When every candidate resolved to a row but none is
+    // offered, fail diagnosably; an unknown model list never rejects a pin.
+    let agentPin: { providerId: string; modelId: string } | undefined;
+    let chosenVendorBinding: Awaited<ReturnType<VendorOAuth["bindingFor"]>> | undefined;
+    if (!extensionAgentKey && !explicitUserModel) {
+      const enabled = providers.providers.filter((item) => item.enabled !== false);
+      const candidates = rootAgentPinCandidates(rootAgentLaunch.agentDefinition, (providerId) =>
+        findSubagentProviderSource(providerId, enabled),
+      );
+      for (const { pin, row } of candidates) {
+        const known = knownProviderModelIds(row);
+        if (known && !known.has(pin.modelId.trim().toLowerCase())) continue;
+        if (row.authKind === OAUTH_AUTH_KIND) {
+          const binding = await vendorOAuth.bindingFor(row.id, pin.modelId).catch(() => undefined);
+          if (!binding) continue;
+          chosenVendorBinding = binding;
+        }
+        agentPin = pin;
+        break;
+      }
+      if (!agentPin && candidates.length > 0) {
+        throw Object.assign(
+          new Error(
+            `Agent "${rootAgentLaunch.agentId}" model pins are not offered by their providers: ${candidates
+              .map(({ pin }) => `${pin.providerId}/${pin.modelId}`)
+              .join(", ")}`,
+          ),
+          { errorCode: ErrorCodes.MODEL_NOT_CONFIGURED },
+        );
+      }
+    }
     const provider: RuntimeProvider = extensionAgentKey
       ? {
           id: requestedProviderId!,
@@ -456,11 +480,12 @@ export function createSessionLaunchRuntime({
     // The authenticated collection owns a vendor account's available model IDs
     // and wire endpoint. models.dev owns metadata; one account can span multiple
     // wire APIs and gateway catalogs.
-    const vendorBinding = isVendorAccount
-      ? await vendorOAuth
-          .bindingFor(provider.id, modelId)
-          .catch(() => undefined)
-      : undefined;
+    const vendorBinding =
+      isVendorAccount && chosenVendorBinding && agentPin?.providerId === provider.id && agentPin.modelId === modelId
+        ? chosenVendorBinding
+        : isVendorAccount
+          ? await vendorOAuth.bindingFor(provider.id, modelId).catch(() => undefined)
+          : undefined;
     if (isVendorAccount && !vendorBinding) {
       throw Object.assign(
         new Error(`Vendor account does not offer model "${modelId}"`),
@@ -791,8 +816,6 @@ export function createSessionLaunchRuntime({
       sidecarParams: {
         sessionId,
         agentId: primaryAgent.agentId,
-        // Deprecated echo for older runners; new code reads `agentId`.
-        mode: primaryAgent.agentId,
         // Session permission ceiling seeded at launch; a reused runtime
         // refreshes it from these params on every launch (never omitted).
         sessionPermissionScope,

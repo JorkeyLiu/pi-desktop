@@ -12,7 +12,7 @@ use super::{create_migration_backup, now_ms, Connection, Context, Path, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value;
 
-pub(crate) use crate::agents::BUILTIN_PRIMARY_AGENT_ID;
+pub(crate) use crate::agents::BUILTIN_DEFAULT_AGENT_ID;
 
 /// Historical mode word normalization for this migration's own boundary:
 /// removed product modes resolve to the builtin instance, while `agent` names
@@ -20,7 +20,7 @@ pub(crate) use crate::agents::BUILTIN_PRIMARY_AGENT_ID;
 fn normalize_agent_id(value: &str) -> String {
     let id = value.trim().to_lowercase();
     if id.is_empty() || matches!(id.as_str(), "plan" | "goal" | "chat") {
-        return BUILTIN_PRIMARY_AGENT_ID.into();
+        return BUILTIN_DEFAULT_AGENT_ID.into();
     }
     id
 }
@@ -36,7 +36,7 @@ fn migrate_sessions_to_agent_id(tx: &Transaction<'_>) -> Result<()> {
     }
     tx.execute(
         &format!(
-            "UPDATE sessions SET agent_id = '{BUILTIN_PRIMARY_AGENT_ID}'
+            "UPDATE sessions SET agent_id = '{BUILTIN_DEFAULT_AGENT_ID}'
              WHERE agent_id IN ('plan', 'goal', 'chat')"
         ),
         [],
@@ -134,7 +134,7 @@ fn migrate_scheduled_configs_to_agent_id(tx: &Transaction<'_>) -> Result<()> {
                     .filter(|value| !value.is_empty())
                     .map(normalize_agent_id)
             })
-            .unwrap_or_else(|| BUILTIN_PRIMARY_AGENT_ID.into());
+            .unwrap_or_else(|| BUILTIN_DEFAULT_AGENT_ID.into());
         object.insert("agentId".into(), Value::String(legacy));
         object.remove("mode");
         object.remove("operatingMode");
@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn normalize_maps_legacy_modes_to_builtin() {
         for legacy in ["plan", "goal", "chat", " Plan ", "", "  "] {
-            assert_eq!(normalize_agent_id(legacy), BUILTIN_PRIMARY_AGENT_ID);
+            assert_eq!(normalize_agent_id(legacy), BUILTIN_DEFAULT_AGENT_ID);
         }
         assert_eq!(normalize_agent_id("Co-Pilot"), "co-pilot");
         // The Agent type word is an ordinary user id, never an alias.
@@ -189,7 +189,7 @@ mod tests {
         assert!(migrate_primary_agent_settings(&mut settings));
         assert_eq!(
             settings["defaultAgentId"],
-            Value::String(BUILTIN_PRIMARY_AGENT_ID.into())
+            Value::String(BUILTIN_DEFAULT_AGENT_ID.into())
         );
         assert!(settings.get("defaultMode").is_none());
         // Second run is a no-op.

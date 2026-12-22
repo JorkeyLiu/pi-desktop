@@ -103,7 +103,6 @@ import type {
   ContextRebuildMode,
   ContextUsageEstimate,
   MessageUsage,
-  Mode,
   MessageAttachment,
   AgentId,
   SessionMessageOrigin,
@@ -241,6 +240,7 @@ import {
   effectiveModelContextWindow,
   estimateOutputCapInputTokens,
   } from "./output-cap.js";
+import { applyDefinitionMaxTokens } from "./subagent-model-binding.js";
  import {
    composeSubagentSystemPrompt,
   SubagentRun,
@@ -322,6 +322,7 @@ import {
   DelegationScope,
   currentTurnDelegationRecords,
   pendingCurrentTurnDelegationRecords,
+  resolveAncestorWorktreeOwner,
 } from "./delegation-ownership.js";
 import {
   agentDefinitionsById,
@@ -718,6 +719,10 @@ export type DelegationRecord = {
    * worktree in an isolated session (ADR 0329); absent otherwise.
    */
   worktreeKey?: string;
+  /** This run verifiably executed in the session workspace (no worktree of
+   * its own); persisted into the Task-row details so owner resolution after
+   * a restart reads the same fact as it did live. */
+  sessionWorktree?: boolean;
   /** Original Task transcript snapshot, available after its immediate result. */
   taskMessage?: UiMessage;
   taskTurnId?: string;
@@ -998,8 +1003,6 @@ export type AgentRuntimeOptions = {
    * catalog (`default` + `general`, `general -> default`).
    */
   agentCatalog?: AgentCatalog;
-  /** @deprecated Use `agentId`; legacy session modes normalize to the primary Agent. */
-  mode?: Mode;
   /** Durable host turn ID for the current prompt. */
   turnId?: string;
   sessionPermissionScope?: GlobalPermissionMode; // Session ceiling seeded at launch; absent = none known.
@@ -1083,10 +1086,6 @@ export type AgentRuntimeOptions = {
   /** Bounded diagnostics routed to the Electron logger, never the transcript. */
   onDiagnostic?: (diagnostic: AgentRuntimeDiagnostic) => void;
   /**
-   * @deprecated Superseded by `agentCatalog`: definitions are derived from
-   * the catalog snapshot, and delegation candidacy from its organization.
-   */
-  /**
    * Provider resolved for each definition that pins one, keyed by its model
    * key. Main owns credential lookup, so a pinned provider that is missing
    * here is unavailable and the delegate must fail loudly rather than
@@ -1110,8 +1109,6 @@ export type RuntimeMatchConfig = {
   agentDefinition?: AgentDefinition;
   /** Catalog snapshot; compared in full (organization edits retire the runtime). */
   agentCatalog?: AgentCatalog;
-  /** @deprecated Use `agentId`. */
-  mode?: Mode;
   provider: RuntimeProviderConfig;
   thinkingLevel: SessionThinkingLevel;
   jevApiKey?: string;
@@ -2173,7 +2170,7 @@ export class DesktopAgentRuntime {
     // The tool catalog is built after transcript hydration below: delegation
     // tool visibility derives from recovered subordinates, which only exist
     // once history is read (restart with no organization candidates).
-    const model = buildProviderModel(this.provider);
+    const model = applyDefinitionMaxTokens(buildProviderModel(this.provider), this.agentDefinition.maxTokens);
     this.model = model;
     const models = createProviderModels(this.provider, model);
     this.models = models;
@@ -2623,7 +2620,7 @@ export class DesktopAgentRuntime {
         supportedThinkingLevels: [...thinkingCapabilities.supportedThinkingLevels],
       };
     }
-    this.model = buildProviderModel(this.provider);
+    this.model = applyDefinitionMaxTokens(buildProviderModel(this.provider), this.agentDefinition.maxTokens);
     this.models = createProviderModels(this.provider, this.model);
     this.agent.state.model = this.model;
     this.agent.state.thinkingLevel = agentThinkingLevel(this.thinkingLevel);
@@ -4745,11 +4742,20 @@ export class DesktopAgentRuntime {
           return this.subagentToolError(toolCallId, spawnCaller.staleCallerError);
         }
         const callerAgentId = callerRecord?.agentId ?? this.agentId;
+        const isResumeSpawn = isRecord(params) && typeof params.resume === "string" && params.resume.trim() !== "";
+        // Enabled admission applies to every dispatch, resume and
+        // user-direct continue included: a disabled definition must never
+        // start new execution, whatever ownership the chain already has.
+        if ((userSpawn || isResumeSpawn) && !this.enabledIds.has(definition.id)) {
+          return this.subagentToolError(
+            toolCallId,
+            `Agent "${definition.name}" (${definition.id}) is disabled, so it cannot be resumed or continued. Re-enable it before continuing this work; no execution was started.`,
+          );
+        }
         // Organization admission (model path, new spawns): the target must
         // be a strict, availability-reachable descendant of the caller's
         // agent. Resume and user-direct continue ride execution ownership,
         // not the organization, so an org edit can never strand them.
-        const isResumeSpawn = isRecord(params) && typeof params.resume === "string" && params.resume.trim() !== "";
         if (!userSpawn && !isResumeSpawn) {
           if (!mayDelegateTo(this.agentCatalog, callerAgentId, definition.id, this.enabledIds)) {
             const reachable = this.reachableDescendantsOf(callerAgentId).join(", ");
@@ -4879,6 +4885,16 @@ export class DesktopAgentRuntime {
         // run continues on the definition's current one and says so in its
         // lifecycle details, because refusing would strand the chain forever.
         const resumeEpoch = this.turnEpoch;
+        // Single staleness predicate for every admission yield: a nested
+        // spawn is guarded by its caller record's liveness (it may outlive
+        // the root turn), a root spawn by the current turn's epoch.
+        const isSpawnStale = () =>
+          this.disposed ||
+          (callerRecord
+            ? !this.delegations.has(callerRecord.delegationId) ||
+              callerRecord.status !== "running"
+            : !userSpawn &&
+              (this.runCancelled || this.turnHadError || resumeEpoch !== this.turnEpoch));
         const resumedProvider = resumedChain
           ? await resumedChainProvider(
               resumedChain,
@@ -4889,12 +4905,7 @@ export class DesktopAgentRuntime {
         // A spawn belongs to the parent turn that issued it: if that turn was
         // cancelled, errored, or replaced while authorization yielded, the
         // spawn is refused rather than started under a turn that is gone.
-        if (
-          this.disposed ||
-          (!callerRecord &&
-            !userSpawn &&
-            (this.runCancelled || this.turnHadError || resumeEpoch !== this.turnEpoch))
-        ) {
+        if (isSpawnStale()) {
           return this.subagentToolError(toolCallId, "The parent turn ended before delegation could resume.");
         }
         // Authorization may yield while a parallel Task starts this chain.
@@ -5001,38 +5012,35 @@ export class DesktopAgentRuntime {
         // A Task-only coordinator (ordinary tools []) therefore still
         // anchors a writable subordinate's isolated worktree — ordinary
         // tools [] never breaks the workspace chain.
-        const ownerWorktreeKey = (() => {
-          let cursor: DelegationRecord | undefined = callerRecord;
-          while (cursor) {
-            if (cursor.worktreeKey) return cursor.worktreeKey;
-            const parentChainId = cursor.parentChainId;
-            cursor = parentChainId
-              ? [...this.delegations.values()].find(
-                  (record) => record.delegateSessionId === parentChainId,
-                )
-              : undefined;
-          }
-          // Resume under a settled ancestor: resolve the parent chain's
-          // nearest worktree-holding record the same way a fresh spawn
-          // would — the parent chain id alone is not a worktree owner
-          // (a Task-only coordinator holds none), so an ownerless resume
-          // stays session-owned instead of reviving a nonexistent row.
-          let resumedCursor = resumedChain?.parentChainId
-            ? [...this.delegations.values()].find(
-                (record) => record.delegateSessionId === resumedChain.parentChainId,
-              )
+        // Walk the execution ancestor chain through live records and the
+        // persisted chain registry alike, so a restart or a pruned live
+        // record cannot blind the walk into a session-root fallback. A
+        // delegation ancestor with no verifiable worktree key resolves
+        // `unverified` and is refused below when this run needs a worktree.
+        const ancestorWorktreeResolution = resolveAncestorWorktreeOwner({
+          ancestorChainId: callerRecord?.delegateSessionId ?? resumedChain?.parentChainId,
+          lookupChain: (chainId) => {
+            const live = [...this.delegations.values()].filter(
+              (record) => record.delegateSessionId === chainId,
+            );
+            const liveWithKey = live.find((record) => record.worktreeKey);
+            const liveRecord = liveWithKey ?? live[live.length - 1];
+            const chain = this.delegationChains.getChain(chainId);
+            if (!liveRecord && !chain) return undefined;
+            const key = liveWithKey?.worktreeKey ?? chain?.worktreeKey;
+            return {
+              ...(key ? { worktreeKey: key } : {}),
+              parentChainId: chain?.parentChainId ?? liveRecord?.parentChainId,
+              ...(chain?.sessionWorktree ?? liveRecord?.sessionWorktree
+                ? { sessionWorktree: true }
+                : {}),
+            };
+          },
+        });
+        const ownerWorktreeKey =
+          ancestorWorktreeResolution.kind === "owner"
+            ? ancestorWorktreeResolution.worktreeKey
             : undefined;
-          while (resumedCursor) {
-            if (resumedCursor.worktreeKey) return resumedCursor.worktreeKey;
-            const parentChainId = resumedCursor.parentChainId;
-            resumedCursor = parentChainId
-              ? [...this.delegations.values()].find(
-                  (record) => record.delegateSessionId === parentChainId,
-                )
-              : undefined;
-          }
-          return undefined;
-        })();
         const authority = await resolveSpawnAuthorityAtAdmission({
           callerRecord, resumedChain, delegations: this.delegations.values(), agentName: definition.name,
           getChain: (id) => this.delegationChains.getChain(id), transcriptHistory: this.transcriptHistory,
@@ -5046,6 +5054,15 @@ export class DesktopAgentRuntime {
         const worktreeKey = delegateNeedsWorktree(this.workspaceRoot, declaredToolNames)
           ? resumedChain?.delegateSessionId ?? delegationId
           : undefined;
+        const sessionWorktree =
+          ancestorWorktreeResolution.kind === "session" && !worktreeKey;
+        if (worktreeKey && ancestorWorktreeResolution.kind === "unverified") {
+          releaseSpawnReservation(this.spawnAdmission, spawnChainKey);
+          return this.subagentToolError(
+            toolCallId,
+            `Could not prepare an isolated worktree for the ${definition.name} subagent: lineage_unverified — the delegating ancestor chain has no verifiable worktree owner, so the worktree cannot be anchored without guessing. No work was started.`,
+          );
+        }
         if (worktreeKey) {
           try {
             await this.host.call("worktree.delegate.create", {
@@ -5061,16 +5078,6 @@ export class DesktopAgentRuntime {
                 error instanceof Error ? error.message : String(error)
               }. No work was started.`,
             );
-          }
-          if (
-            this.disposed ||
-            (!callerRecord &&
-              !userSpawn &&
-              (this.runCancelled || this.turnHadError || resumeEpoch !== this.turnEpoch))
-          ) {
-            void this.settleDelegateWorktree(worktreeKey, false, delegationId);
-            releaseSpawnReservation(this.spawnAdmission, spawnChainKey);
-            return this.subagentToolError(toolCallId, "The parent turn ended before delegation could start.");
           }
         }
         const controller = new AbortController();
@@ -5098,6 +5105,16 @@ export class DesktopAgentRuntime {
             ? params.description.trim()
             : task;
         const providerKey = this.delegationModelKeyFor(provider);
+        // Unified creation-window recheck on every path (worktree or not):
+        // admission authority and worktree creation both yielded, so the
+        // parent turn / caller may be gone before registration. Settle any
+        // created worktree without merging and release the slot; nothing is
+        // registered or started for a stale spawn.
+        if (isSpawnStale()) {
+          if (worktreeKey) void this.settleDelegateWorktree(worktreeKey, false, delegationId);
+          releaseSpawnReservation(this.spawnAdmission, spawnChainKey);
+          return this.subagentToolError(toolCallId, "The parent turn ended before delegation could start.");
+        }
         const chain = this.delegationChains.start({
           delegateSessionId: resumedChain?.delegateSessionId ?? delegationId,
           delegationId,
@@ -5110,6 +5127,8 @@ export class DesktopAgentRuntime {
           ...(providerKey ? { latestModelKey: providerKey } : {}),
           resumedFrom: resumedChain,
           ...spawnParentFields(callerRecord, resumedChain),
+          ...(worktreeKey ? { worktreeKey } : {}),
+          ...(sessionWorktree ? { sessionWorktree: true } : {}),
         });
         // Derived lifecycle capability: organization descendants now, or
         // existing direct execution children when resuming a chain.
@@ -5163,6 +5182,7 @@ export class DesktopAgentRuntime {
             : {}),
           delegateSessionId: chain.delegateSessionId,
           ...(worktreeKey ? { worktreeKey } : {}),
+          ...(sessionWorktree ? { sessionWorktree: true } : {}),
           ...(resumedChain ? { resumedFrom: resume } : {}),
           ...(modelChangedFrom ? { modelChangedFrom } : {}),
         };
@@ -5378,6 +5398,8 @@ export class DesktopAgentRuntime {
               ? { parentDelegationId: record.parentDelegationId }
               : {}),
             ...(record.parentChainId ? { parentChainId: record.parentChainId } : {}),
+            ...(worktreeKey ? { worktreeKey } : {}),
+            ...(sessionWorktree ? { sessionWorktree: true } : {}),
           },
         };
       },
@@ -5573,9 +5595,11 @@ export class DesktopAgentRuntime {
 
   /**
    * Current-turn children whose report the parent has not seen yet: still
-   * running, or settled before the parent idled and never read through
-   * `TaskWait` (#226). Stopped/aborted runs are not auto-delivered, and an
-   * earlier turn's run never pends here.
+   * running, or settled (completed, stopped, or aborted) before the parent
+   * idled and never read through `TaskWait` (#226). Implicit delivery uses
+   * the same unconsumed-report predicate as explicit `TaskWait`, so every
+   * settled status is consumed exactly once; an earlier turn's run never
+   * pends here.
    */
   private pendingCurrentTurnDelegations(): DelegationRecord[] {
     return pendingCurrentTurnDelegationRecords(this.delegations.values(), this.turnId, this.turnEpoch);

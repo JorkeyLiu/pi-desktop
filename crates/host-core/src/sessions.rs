@@ -19,7 +19,7 @@ pub use usage::record_usage;
 
 /// The builtin instance of the Agent type, owned by the primary Agent catalog.
 /// Re-exported here so session code carries no second copy of the identity.
-pub use crate::agents::BUILTIN_PRIMARY_AGENT_ID;
+pub use crate::agents::BUILTIN_DEFAULT_AGENT_ID;
 
 /// Maximum number of Unicode scalar values accepted for a user-defined title.
 pub const MAX_SESSION_TITLE_CHARS: usize = 80;
@@ -53,10 +53,10 @@ pub fn normalize_mode(mode: Option<&str>) -> String {
 pub fn normalize_agent_id(value: Option<&str>) -> String {
     match value.map(str::trim).map(str::to_lowercase) {
         Some(id) if matches!(id.as_str(), "plan" | "goal" | "chat") => {
-            BUILTIN_PRIMARY_AGENT_ID.into()
+            BUILTIN_DEFAULT_AGENT_ID.into()
         }
         Some(id) if !id.is_empty() => id,
-        _ => BUILTIN_PRIMARY_AGENT_ID.into(),
+        _ => BUILTIN_DEFAULT_AGENT_ID.into(),
     }
 }
 
@@ -77,7 +77,7 @@ fn default_thinking_level() -> String {
 }
 
 fn default_agent_id() -> String {
-    BUILTIN_PRIMARY_AGENT_ID.to_string()
+    BUILTIN_DEFAULT_AGENT_ID.to_string()
 }
 
 /// Per-session permission mode (D115). `inherit` defers to the global
@@ -8673,7 +8673,7 @@ mod tests {
         .unwrap();
 
         // The legacy `chat` id normalizes to the builtin default instance.
-        assert_eq!(configured.agent_id, BUILTIN_PRIMARY_AGENT_ID);
+        assert_eq!(configured.agent_id, BUILTIN_DEFAULT_AGENT_ID);
         assert_eq!(configured.provider_id.as_deref(), Some("provider-1"));
         assert_eq!(configured.model_id.as_deref(), Some("model-1"));
         assert_eq!(configured.thinking_level, "high");
@@ -8683,7 +8683,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(preserved.thinking_level, "high");
-        assert_eq!(preserved.agent_id, BUILTIN_PRIMARY_AGENT_ID);
+        assert_eq!(preserved.agent_id, BUILTIN_DEFAULT_AGENT_ID);
         // Agent ids are an open set: an unknown id is stored normalized
         // rather than rejected.
         let custom = configure_session(&db, &session.id, "Coach", None, None)
@@ -10874,7 +10874,7 @@ mod tests {
         assert_eq!(fork.summary.project_path, source.project_path);
         assert_eq!(fork.summary.provider_id.as_deref(), Some("provider-1"));
         assert_eq!(fork.summary.model_id.as_deref(), Some("model-1"));
-        assert_eq!(fork.summary.agent_id, BUILTIN_PRIMARY_AGENT_ID);
+        assert_eq!(fork.summary.agent_id, BUILTIN_DEFAULT_AGENT_ID);
         assert_eq!(fork.summary.thinking_level, "high");
         assert_eq!(fork.summary.permission_mode, "auto");
         assert_eq!(fork.messages.len(), 2);
@@ -10928,7 +10928,7 @@ mod tests {
         let fork_final = get_session(&db, &fork.summary.id).unwrap().unwrap();
         assert_eq!(source_final.messages.len(), 2);
         // The legacy `chat` id normalized to the builtin default at creation.
-        assert_eq!(source_final.summary.agent_id, BUILTIN_PRIMARY_AGENT_ID);
+        assert_eq!(source_final.summary.agent_id, BUILTIN_DEFAULT_AGENT_ID);
         assert_eq!(source_final.summary.model_id.as_deref(), Some("model-1"));
         assert_eq!(fork_final.messages.len(), 3);
         // The configured user id `agent` stays an ordinary identity.

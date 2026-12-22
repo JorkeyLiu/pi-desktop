@@ -48,6 +48,7 @@
 - [21-image-generation.md](03-runtime/21-image-generation.md)
 - [22-config-sync.md](03-runtime/22-config-sync.md)
 - [23-nested-delegation-e2e.md](03-runtime/23-nested-delegation-e2e.md)
+- [24-agent-organization-acceptance.md](03-runtime/24-agent-organization-acceptance.md)
 - [svg-attachment-input.md](03-runtime/svg-attachment-input.md)
 
 ## 4. UX

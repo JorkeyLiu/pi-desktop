@@ -27,7 +27,7 @@ it.each(["session", "delegate"])(
     vi.stubGlobal("fetch", fetch);
     const onEvent = (event: AgentEventEnvelope) => events.push(event);
     const runtime = kind === "session" ? new DesktopAgentRuntime({
-      sessionId: "certificate-session", mode: "agent", provider,
+      sessionId: "certificate-session", provider,
       thinkingLevel: "off", onEvent,
       host: { call: async <T>(method: string): Promise<T> => {
         if (method === "session.appendMessage") return undefined as T;
