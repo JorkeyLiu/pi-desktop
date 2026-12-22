@@ -5,7 +5,7 @@ import type { ContextCompactionFallback, ContextCompactionMark, ContextCompactio
 import type { AgentStatus } from "./sessions.js";
 import type { MessageUsage, ToolTokenUsage, UiMessage, VoiceOrigin } from "./messages.js";
 import type { PermissionDecision, Risk } from "./permissions.js";
-import type { SessionThinkingLevel, ThinkingLevel } from "./models.js";
+import type { ModelSelectionSource, SessionThinkingLevel, ThinkingLevel } from "./models.js";
 import type { RacpPermissionMode } from "../racp.js";
 
 export type AgentPromptRequest = {
@@ -91,6 +91,12 @@ export type AgentSteerRequest = Pick<
   modelSelection?: {
     providerId?: string;
     modelId?: string;
+    /**
+     * Origin of this selection, beside the model fields it describes
+     * (`"user"` only for an explicit Composer choice). Absent/null/unknown
+     * is automatic and never counts as `"user"`. See `ModelSelectionSource`.
+     */
+    modelSelectionSource?: ModelSelectionSource | null;
     thinkingLevel?: SessionThinkingLevel;
   };
 };

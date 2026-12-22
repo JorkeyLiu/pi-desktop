@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { DesktopAgentRuntime } from "../packages/agent-runtime/dist/runtime.js";
+import { fixtureAgentCatalog, runtimeAgentFields } from "./e2e/unified-agent-fixture.mjs";
 
 // Real Runtime -> pi Agent -> SubagentRun. Only the provider and host tool
 // boundary are deterministic fixtures; no production model or Desktop state.
@@ -91,8 +92,11 @@ const projectPath = mkdtempSync(join(artifactRoot, "subagent-edit-isolation-"));
 const runtime = new DesktopAgentRuntime({
   sessionId: "fixture-edit-isolation", mode: "agent", provider: provider("parent"), thinkingLevel: "off", projectPath,
   commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
-  subagents: [{ name: "writer", description: "Fixture writer", prompt: "Edit the task's file",
-    tools: [toolName], source: "user", permission: "accept-edits", model: { providerId: "fixture", modelId: "worker" } }],
+  // ADR 0354: no per-definition permission. The environment session value
+  // (accept-edits) is the sole permission input, seeded at launch.
+  sessionPermissionScope: "accept-edits",
+  ...runtimeAgentFields(fixtureAgentCatalog([{ id: "writer", name: "Writer", description: "Fixture writer", prompt: "Edit the task's file",
+    tools: [toolName], scope: "global", model: { providerId: "fixture", modelId: "worker" } }], { writer: "default" })),
   subagentProviders: { "fixture/worker": provider("worker") },
   host: { onNotification: () => () => {}, call: async (method, params) => {
     if (method === "project.instructions.resolve") return { entries: [] };

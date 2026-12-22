@@ -3,29 +3,36 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  BUILTIN_PRIMARY_AGENT_ID,
-  BUILTIN_PRIMARY_AGENT_PROMPT,
+  BUILTIN_DEFAULT_AGENT_ID,
+  BUILTIN_DEFAULT_AGENT_PROMPT,
   DEFAULT_SUBAGENT_WAKEUP_TIME_SECONDS,
-  type PrimaryAgentDefinition,
+  agentModelKey,
+  type AgentDefinition,
 } from "@pi-desktop/shared";
 import { describe, expect, it } from "vitest";
 
 import { createHeadlessLaunchResolver, type HostProviderRecord } from "./launch-resolver.js";
+import {
+  isExplicitModelSelection,
+  resolveModelSelectionSource,
+} from "./agent-catalog.js";
 
 type Call = { method: string; params: Record<string, unknown> };
 
 type HostOptions = {
-  /** Effective primary Agent catalog rows; the builtin row by default. */
-  agents?: PrimaryAgentDefinition[];
-  /** Throw this host error code from `primaryAgents.catalog` instead. */
+  /** Effective Agent catalog rows; the builtin row by default. */
+  agents?: AgentDefinition[];
+  organization?: { parents: Record<string, string> };
+  /** Throw this host error code from `agents.catalog` instead. */
   catalogError?: string;
 };
 
-const builtinAgent: PrimaryAgentDefinition = {
-  id: BUILTIN_PRIMARY_AGENT_ID,
+const builtinAgent: AgentDefinition = {
+  id: BUILTIN_DEFAULT_AGENT_ID,
   name: "Agent",
   description: "Default primary agent.",
-  prompt: BUILTIN_PRIMARY_AGENT_PROMPT,
+  prompt: BUILTIN_DEFAULT_AGENT_PROMPT,
+  tools: "*",
   scope: "builtin",
 };
 
@@ -54,19 +61,19 @@ function hostWith(
             return { value: secrets[String(params.id)] } as T;
           case "skills.active":
             return { skills: [{ id: "review", name: "Review", enabled: true, description: "Review code" }] } as T;
-          case "agents.active":
-            return { subagents: [] } as T;
-          case "agents.disabledBuiltins":
-            return { disabled: [] } as T;
           case "project.group.context":
             return { context: null } as T;
           case "project.memory.get":
             return { memory: { content: "remember me" } } as T;
-          case "primaryAgents.catalog":
+          case "agents.catalog":
             if (options.catalogError) {
               throw Object.assign(new Error("catalog failed"), { errorCode: options.catalogError });
             }
-            return { agents: options.agents ?? [builtinAgent], diagnostics: [] } as T;
+            return {
+              agents: options.agents ?? [builtinAgent],
+              organization: options.organization ?? { parents: {} },
+              diagnostics: [],
+            } as T;
           default:
             throw new Error(`unexpected ${method}`);
         }
@@ -244,11 +251,12 @@ describe("createHeadlessLaunchResolver", () => {
 });
 
 describe("headless primary Agent identity", () => {
-  const researcher: PrimaryAgentDefinition = {
+  const researcher: AgentDefinition = {
     id: "researcher",
     name: "Researcher",
     description: "Finds primary sources.",
     prompt: "You are a careful researcher.",
+    tools: "*",
     scope: "global",
   };
 
@@ -271,39 +279,40 @@ describe("headless primary Agent identity", () => {
     const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "researcher" }, {});
     expect(launch.sidecarParams.agentId).toBe("researcher");
     expect(launch.sidecarParams.mode).toBe("researcher");
-    expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are a careful researcher.");
-    expect(calls.find((call) => call.method === "primaryAgents.catalog")?.params).toEqual({});
+    expect(launch.sidecarParams.agentDefinition.prompt).toBe("You are a careful researcher.");
+    expect(calls.find((call) => call.method === "agents.catalog")?.params).toEqual({});
   });
 
   it("honors a user definition that shadows the builtin id", async () => {
-    const shadow: PrimaryAgentDefinition = {
-      id: BUILTIN_PRIMARY_AGENT_ID,
+    const shadow: AgentDefinition = {
+      id: BUILTIN_DEFAULT_AGENT_ID,
       name: "House style",
       description: "",
       prompt: "You are the team's own agent.",
+      tools: "*",
       scope: "project",
     };
     const { host } = hostWith([provider], { p1: "sk-test" }, { agents: [shadow, researcher] });
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
     const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a" }, {});
-    expect(launch.sidecarParams.agentId).toBe(BUILTIN_PRIMARY_AGENT_ID);
-    expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are the team's own agent.");
+    expect(launch.sidecarParams.agentId).toBe(BUILTIN_DEFAULT_AGENT_ID);
+    expect(launch.sidecarParams.agentDefinition.prompt).toBe("You are the team's own agent.");
   });
 
   it("falls back to the explicit builtin persona when no definition matches", async () => {
     const { host } = hostWith([provider], { p1: "sk-test" }, { agents: [builtinAgent, researcher] });
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
     const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "gone" }, {});
-    expect(launch.sidecarParams.agentId).toBe(BUILTIN_PRIMARY_AGENT_ID);
-    expect(launch.sidecarParams.primaryAgentPrompt).toBe(BUILTIN_PRIMARY_AGENT_PROMPT);
+    expect(launch.sidecarParams.agentId).toBe(BUILTIN_DEFAULT_AGENT_ID);
+    expect(launch.sidecarParams.agentDefinition.prompt).toBe(BUILTIN_DEFAULT_AGENT_PROMPT);
   });
 
   it("falls back to the explicit builtin persona when the catalog cannot be read", async () => {
     const { host } = hostWith([provider], { p1: "sk-test" }, { catalogError: "INTERNAL" });
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
     const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "researcher" }, {});
-    expect(launch.sidecarParams.agentId).toBe(BUILTIN_PRIMARY_AGENT_ID);
-    expect(launch.sidecarParams.primaryAgentPrompt).toBe(BUILTIN_PRIMARY_AGENT_PROMPT);
+    expect(launch.sidecarParams.agentId).toBe(BUILTIN_DEFAULT_AGENT_ID);
+    expect(launch.sidecarParams.agentDefinition.prompt).toBe(BUILTIN_DEFAULT_AGENT_PROMPT);
   });
 
   it("keeps the session's stored identity over a legacy mode override", async () => {
@@ -316,7 +325,7 @@ describe("headless primary Agent identity", () => {
       { mode: "goal" },
     );
     expect(launch.sidecarParams.agentId).toBe("researcher");
-    expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are a careful researcher.");
+    expect(launch.sidecarParams.agentDefinition.prompt).toBe("You are a careful researcher.");
   });
 
   it("applies the configured default Agent when the session stores none", async () => {
@@ -328,7 +337,7 @@ describe("headless primary Agent identity", () => {
       { defaultAgentId: "researcher" },
     );
     expect(launch.sidecarParams.agentId).toBe("researcher");
-    expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are a careful researcher.");
+    expect(launch.sidecarParams.agentDefinition.prompt).toBe("You are a careful researcher.");
   });
 
   it("carries APPEND_SYSTEM.md and AGENTS.md alongside the resolved persona", async () => {
@@ -344,7 +353,7 @@ describe("headless primary Agent identity", () => {
         { providerId: "p1", modelId: "gpt-a", agentId: "researcher", projectPath: workspace.root },
         {},
       );
-      expect(launch.sidecarParams.primaryAgentPrompt).toBe("You are a careful researcher.");
+      expect(launch.sidecarParams.agentDefinition.prompt).toBe("You are a careful researcher.");
       expect(launch.sidecarParams.appendSystemPrompt).toBe("Always answer in the user's language.");
       expect(
         (launch.sidecarParams.projectInstructions as { entries: Array<{ source: string; content: string }> })
@@ -353,5 +362,218 @@ describe("headless primary Agent identity", () => {
     } finally {
       await workspace.cleanup();
     }
+  });
+});
+
+describe("model selection source precedence", () => {
+  const pinProvider: HostProviderRecord = {
+    ...provider,
+    id: "p2",
+    name: "PinCo",
+    models: [
+      { id: "gpt-b", contextWindow: 128_000, maxTokens: 8_192, thinkingLevels: ["off"], defaultThinkingLevel: null, availableForSubagents: false },
+    ],
+  };
+
+  const pinnedResearcher: AgentDefinition = {
+    id: "researcher",
+    name: "Researcher",
+    description: "Finds primary sources.",
+    prompt: "You are a careful researcher.",
+    tools: "*",
+    scope: "global",
+    model: { providerId: "p2", modelId: "gpt-b" },
+  };
+
+  it("lets an explicit user choice (modelSelectionSource 'user') beat the agent pin", async () => {
+    const { host } = hostWith([provider, pinProvider], { p1: "sk-1", p2: "sk-2" }, { agents: [builtinAgent, pinnedResearcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve(
+      "s1",
+      { providerId: "p1", modelId: "gpt-a", modelSelectionSource: "user", agentId: "researcher" },
+      {},
+    );
+    expect(launch.providerId).toBe("p1");
+    expect(launch.modelId).toBe("gpt-a");
+    expect(launch.sidecarParams.agentDefinition.model).toEqual({ providerId: "p2", modelId: "gpt-b" });
+  });
+
+  it("does not let a per-turn provider/model override without a source marker beat the agent pin", async () => {
+    const { host } = hostWith([provider, pinProvider], { p1: "sk-1", p2: "sk-2" }, { agents: [builtinAgent, pinnedResearcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve(
+      "s1",
+      { providerId: "p2", modelId: "gpt-b", agentId: "researcher" },
+      {},
+      { providerId: "p1", modelId: "gpt-a" },
+    );
+    expect(launch.providerId).toBe("p2");
+    expect(launch.modelId).toBe("gpt-b");
+  });
+
+  it("lets a per-turn override carrying modelSelectionSource 'user' beat the agent pin", async () => {
+    const { host } = hostWith([provider, pinProvider], { p1: "sk-1", p2: "sk-2" }, { agents: [builtinAgent, pinnedResearcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve(
+      "s1",
+      { providerId: "p2", modelId: "gpt-b", agentId: "researcher" },
+      {},
+      { providerId: "p1", modelId: "gpt-a", modelSelectionSource: "user" },
+    );
+    expect(launch.providerId).toBe("p1");
+    expect(launch.modelId).toBe("gpt-a");
+  });
+
+  it("does not let a per-turn override with source 'agent' beat the agent pin", async () => {
+    const { host } = hostWith([provider, pinProvider], { p1: "sk-1", p2: "sk-2" }, { agents: [builtinAgent, pinnedResearcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve(
+      "s1",
+      { providerId: "p2", modelId: "gpt-b", agentId: "researcher" },
+      {},
+      { providerId: "p1", modelId: "gpt-a", modelSelectionSource: "agent" },
+    );
+    expect(launch.providerId).toBe("p2");
+    expect(launch.modelId).toBe("gpt-b");
+  });
+
+  it("apply the agent pin over an automatic stored session model with no source marker", async () => {
+    const { host } = hostWith([provider, pinProvider], { p1: "sk-1", p2: "sk-2" }, { agents: [builtinAgent, pinnedResearcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve(
+      "s1",
+      { providerId: "p1", modelId: "gpt-a", agentId: "researcher" },
+      { defaultProviderId: "p1", defaultModelId: "gpt-a" },
+    );
+    expect(launch.providerId).toBe("p2");
+    expect(launch.modelId).toBe("gpt-b");
+  });
+
+  it("uses the pin's fallbackModels when the pin provider has no enabled row", async () => {
+    const fallbackResearcher: AgentDefinition = {
+      ...pinnedResearcher,
+      model: { providerId: "gone", modelId: "gpt-z" },
+      fallbackModels: [{ providerId: "p2", modelId: "gpt-b" }],
+    };
+    const { host } = hostWith([provider, pinProvider], { p1: "sk-1", p2: "sk-2" }, { agents: [builtinAgent, fallbackResearcher] });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", { agentId: "researcher" }, { defaultProviderId: "p1", defaultModelId: "gpt-a" });
+    expect(launch.providerId).toBe("p2");
+    expect(launch.modelId).toBe("gpt-b");
+  });
+
+  it("resolves a delegate child's own pin without rewriting the root's explicit choice", async () => {
+    const scout: AgentDefinition = {
+      id: "scout",
+      name: "Scout",
+      description: "Looks around.",
+      prompt: "You scout.",
+      tools: ["read"],
+      scope: "global",
+      model: { providerId: "p2", modelId: "gpt-b" },
+    };
+    const { host } = hostWith(
+      [provider, pinProvider],
+      { p1: "sk-1", p2: "sk-2" },
+      { agents: [builtinAgent, scout], organization: { parents: { scout: "default" } } },
+    );
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve(
+      "s1",
+      { providerId: "p1", modelId: "gpt-a", modelSelectionSource: "user" },
+      {},
+    );
+    expect(launch.providerId).toBe("p1");
+    expect(launch.modelId).toBe("gpt-a");
+    const catalog = launch.sidecarParams.agentCatalog as { agents: AgentDefinition[] };
+    expect(catalog.agents.find((row) => row.id === "scout")?.model).toEqual({ providerId: "p2", modelId: "gpt-b" });
+    const providers = launch.sidecarParams.subagentProviders as Record<string, { id: string; modelId: string }>;
+    expect(providers[agentModelKey({ providerId: "p2", modelId: "gpt-b" })]).toMatchObject({ id: "p2", modelId: "gpt-b" });
+  });
+});
+
+describe("canonical catalog in the launch params", () => {
+  function agent(id: string, extra: Partial<AgentDefinition> = {}): AgentDefinition {
+    return {
+      id,
+      name: id,
+      description: "",
+      prompt: `You are ${id}.`,
+      tools: "*",
+      scope: "global",
+      ...extra,
+    };
+  }
+
+  async function launchCatalog(agents: AgentDefinition[], organization: { parents: Record<string, string> }) {
+    const { host } = hostWith([provider], { p1: "sk-test" }, { agents, organization });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a" }, {});
+    return launch.sidecarParams;
+  }
+
+  it("passes the catalog through unchanged and sends no legacy subagents field", async () => {
+    const agents = [builtinAgent, agent("general"), agent("leaf")];
+    const organization = { parents: { general: "default", leaf: "general" } };
+    const params = await launchCatalog(agents, organization);
+    expect(params.agentCatalog).toEqual({ agents, organization, diagnostics: [] });
+    expect("subagents" in params).toBe(false);
+    expect("primaryAgentPrompt" in params).toBe(false);
+  });
+
+  it("keeps a disabled agent row in the catalog (availability is derived, not filtered here)", async () => {
+    const params = await launchCatalog(
+      [builtinAgent, agent("general", { enabled: false }), agent("leaf")],
+      { parents: { general: "default", leaf: "general" } },
+    );
+    const catalog = params.agentCatalog as { agents: Array<{ id: string }> };
+    expect(catalog.agents.map((row) => row.id)).toEqual(["default", "general", "leaf"]);
+  });
+
+  it("keeps an empty-tools agent in the catalog as-is", async () => {
+    const params = await launchCatalog(
+      [builtinAgent, agent("quiet", { tools: [] }), agent("loud", { tools: "*" })],
+      { parents: {} },
+    );
+    const catalog = params.agentCatalog as { agents: AgentDefinition[] };
+    expect(catalog.agents.find((row) => row.id === "quiet")?.tools).toEqual([]);
+    expect(catalog.agents.find((row) => row.id === "loud")?.tools).toBe("*");
+  });
+});
+
+describe("catalog failure degradation", () => {
+  it("falls back to the shipped builtin catalog, never an empty fake one", async () => {
+    const { host } = hostWith([provider], { p1: "sk-test" }, { catalogError: "INTERNAL" });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", { providerId: "p1", modelId: "gpt-a", agentId: "researcher" }, {});
+    const catalog = launch.sidecarParams.agentCatalog as { agents: Array<{ id: string }> };
+    expect(catalog.agents.map((row) => row.id)).toEqual(["default", "general"]);
+    expect(launch.sidecarParams.agentDefinition.id).toBe("default");
+    expect(launch.sidecarParams.agentDefinition.prompt).toBe(BUILTIN_DEFAULT_AGENT_PROMPT);
+  });
+});
+
+describe("resolveModelSelectionSource", () => {
+  it("does not count a per-turn provider/model alone as a user choice", () => {
+    expect(resolveModelSelectionSource({}, { providerId: "p1" })).toBeUndefined();
+    expect(resolveModelSelectionSource({ modelSelectionSource: "agent" }, { modelId: "m" })).toBe("agent");
+    expect(isExplicitModelSelection({}, { providerId: "p1", modelId: "m" })).toBe(false);
+  });
+
+  it("lets an override source marker win over the stored marker", () => {
+    expect(resolveModelSelectionSource({ modelSelectionSource: "agent" }, { modelSelectionSource: "user" })).toBe("user");
+    expect(resolveModelSelectionSource({ modelSelectionSource: "user" }, { modelSelectionSource: "default" })).toBe("default");
+    expect(resolveModelSelectionSource({ modelSelectionSource: "user" }, { modelSelectionSource: "user", providerId: "p1" })).toBe("user");
+  });
+
+  it("reads a known stored marker and treats anything else as automatic", () => {
+    expect(resolveModelSelectionSource({ modelSelectionSource: "user" })).toBe("user");
+    expect(resolveModelSelectionSource({ modelSelectionSource: "agent" })).toBe("agent");
+    expect(resolveModelSelectionSource({ modelSelectionSource: "default" })).toBe("default");
+    expect(resolveModelSelectionSource({ modelSelectionSource: "garbage" })).toBeUndefined();
+    expect(resolveModelSelectionSource({})).toBeUndefined();
+    expect(resolveModelSelectionSource({ modelSelectionSource: null })).toBeUndefined();
+    expect(isExplicitModelSelection({ modelSelectionSource: "agent" })).toBe(false);
+    expect(isExplicitModelSelection({ modelSelectionSource: "user" })).toBe(true);
   });
 });

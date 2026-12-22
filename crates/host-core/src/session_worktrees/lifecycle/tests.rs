@@ -34,6 +34,7 @@ async fn new_session(env: &Env, project: &Path) -> String {
     sessions::create_session_with_options(
         &st.db,
         sessions::SessionCreateOptions {
+            model_selection_source: None,
             title: Some("Isolated".into()),
             agent_id: None,
             provider_id: None,
@@ -252,6 +253,7 @@ fn new_session_blocking(db: &Database, project: &Path) -> String {
     sessions::create_session_with_options(
         db,
         sessions::SessionCreateOptions {
+            model_selection_source: None,
             title: None,
             agent_id: None,
             provider_id: None,

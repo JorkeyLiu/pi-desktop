@@ -68,6 +68,9 @@ import {
   type UserMessage,
   } from "@earendil-works/pi-ai";
 import {
+  BUILTIN_AGENT_ORGANIZATION,
+  BUILTIN_DEFAULT_AGENT,
+  builtinAgentDefinitions,
   DEFAULT_COMMAND_TIMEOUT_MS,
   OAUTH_AUTH_KIND,
   type TrustedExtensionCommand,
@@ -102,13 +105,14 @@ import type {
   MessageUsage,
   Mode,
   MessageAttachment,
-  PrimaryAgentId,
+  AgentId,
   SessionMessageOrigin,
   Risk,
-  SubagentDefinition,
+  AgentDefinition,
+  AgentCatalog,
   SubagentRunStatus,
   SessionThinkingLevel,
-  SubagentThinkingLevel,
+  AgentThinkingLevel,
   ThinkingLevel,
   ToolTokenUsage,
   UiMessage,
@@ -131,21 +135,20 @@ import {
   isAskToolQuestionWithinLimit,
   isToolsOutputParams,
   MAX_ASK_TOOL_QUESTION_CHARS,
-  MAX_SUBAGENT_CONCURRENCY,
   normalizeAgentId,
   normalizeAskToolOption,
-  normalizeSubagentName,
-  resolveSubagentToolNames,
+  resolveAgentToolNames,
+  agentToolsLabel,
+  AGENT_DELEGATION_TOOLS,
   splitInlineContent,
-  subagentModelKey,
-  subagentToolsLabel,
+  agentModelKey,
   normalizeSubagentSelfHandoffSettings,
   normalizeSubagentWakeupSettings,
   type DelegationHandoffDirective,
   type DelegationHandoffCheckpoint,
   type ResolvedSubagentSelfHandoffSettings,
   type ResolvedSubagentWakeupSettings,
-  type SubagentPermission,
+  type GlobalPermissionMode,
   type SubagentSelfHandoffSettings,
   type SubagentWakeReason,
   type SubagentWakeupSettings,
@@ -307,7 +310,6 @@ import {
   stopScopedDelegations,
   resolveSpawnCaller,
   resumeScopeErrorText,
-  spawnDepthErrorText,
   isDescendantOfRecord,
   createSpawnAdmissionState,
   tryReserveSpawn,
@@ -321,6 +323,16 @@ import {
   currentTurnDelegationRecords,
   pendingCurrentTurnDelegationRecords,
 } from "./delegation-ownership.js";
+import {
+  agentDefinitionsById,
+  enabledAgentIds,
+  executionCycleErrorText,
+  mayDelegateTo,
+  reachableDescendantIds,
+  tryAdmitWorkingSpawn,
+  workingCapErrorText,
+  workingDelegationCount,
+} from "./agent-organization.js";
 import {
   executeTaskWait,
   type TaskWaitHost,
@@ -372,7 +384,7 @@ import {
    type ValidatedModelSteer,
  } from "./subagent-steer.js";
 import {
-  composePrimaryAgentSystemPrompt,
+  composeAgentSystemPrompt,
   DEFAULT_RUNTIME_SYSTEM_PROMPT,
 } from "./mode-prompts.js";
 import { agentThinkingLevel, clampThinkingLevel, omitThinkingModel } from "./thinking-level.js";
@@ -713,7 +725,7 @@ export type DelegationRecord = {
   parentToolCallId: string;
   agentName: string;
   modelId: string;
-  thinkingLevel: SubagentThinkingLevel;
+  thinkingLevel: AgentThinkingLevel;
   status: DelegationStatus;
   startedAt: number;
   completedAt?: number;
@@ -800,10 +812,21 @@ export type DelegationRecord = {
   parentDelegationId?: string;
   /** Parent delegation chain id (stable across the parent's resumes). */
   parentChainId?: string;
-  /** Whether this run's definition declared `canDelegate: true`. */
-  canDelegate?: boolean;
-  /** Effective permission scope after the caller-scope ceiling (ADR 0353). */
-  permissionScope?: SubagentPermission;
+  /** Unified definition id this run executes. */
+  agentId: string;
+  /**
+   * Ancestor agent ids of this execution, root first, excluding this
+   * run's own agent: the dynamic cycle guard for nested spawns.
+   */
+  ancestorAgentIds?: readonly string[];
+  /**
+   * Effective session permission scope resolved at admission. New runs
+   * always carry the current session value; the field is never written
+   * from a definition or an ancestor record.
+   */
+  permissionScope?: GlobalPermissionMode;
+  /** True while this run is blocked waiting for direct-child reports. */
+  awaitingChildReports?: boolean;
   /** User-direct interventions delivered to this run, in delivery order. */
   userInterventions?: UserIntervention[];
   deliveredToParent?: boolean;
@@ -959,16 +982,28 @@ export type PluginToolDef = {
 export type AgentRuntimeOptions = {
   host: RuntimeHost;
   sessionId: string;
-  /** Primary Agent identity selected at launch; legacy modes normalize to it. */
-  agentId?: PrimaryAgentId;
-  /** Persona replacement for the builtin default; blank falls back. */
-  primaryAgentPrompt?: string;
+  /**
+   * Resolved root agent definition (ADR 0354): the agent the user starts
+   * this session from, already resolved by the launcher (any enabled
+   * definition may root a session). Its `prompt` is the persona block and
+   * its `tools` select the root's ordinary tools. Absent falls back to
+   * the builtin `default` definition.
+   */
+  agentDefinition?: AgentDefinition;
+  /**
+   * Snapshot of the unified catalog (definitions + organization) this
+   * execution tree runs under. Frozen for the session: descendants
+   * inherit it unchanged, so organization edits cannot reparent running
+   * work; a relaunch resolves a fresh one. Absent means the builtin
+   * catalog (`default` + `general`, `general -> default`).
+   */
+  agentCatalog?: AgentCatalog;
   /** @deprecated Use `agentId`; legacy session modes normalize to the primary Agent. */
   mode?: Mode;
   /** Durable host turn ID for the current prompt. */
   turnId?: string;
-  sessionPermissionScope?: SubagentPermission; // Session ceiling seeded at launch; absent = none known.
-  resolveSessionPermissionScope?: () => Promise<SubagentPermission | undefined>; // Current-session authority read at admission.
+  sessionPermissionScope?: GlobalPermissionMode; // Session ceiling seeded at launch; absent = none known.
+  resolveSessionPermissionScope?: () => Promise<GlobalPermissionMode | undefined>; // Current-session authority read at admission.
   provider: RuntimeProviderConfig;
   thinkingLevel: SessionThinkingLevel;
   /** Persisted opt-in for retrying transient provider failures until success. */
@@ -979,7 +1014,7 @@ export type AgentRuntimeOptions = {
    * Additive user instructions from `APPEND_SYSTEM.md`, resolved by the
    * launcher. They sit after the platform/operational rules and before the
    * project instruction chain. `SYSTEM.md` is retired: it is never read here,
-   * and the persona comes only from `primaryAgentPrompt`.
+   * and the persona comes only from `agentDefinition.prompt`.
    */
   appendSystemPrompt?: string;
   /** Session-bound workspace root used for path-scoped instruction requests. */
@@ -1048,10 +1083,9 @@ export type AgentRuntimeOptions = {
   /** Bounded diagnostics routed to the Electron logger, never the transcript. */
   onDiagnostic?: (diagnostic: AgentRuntimeDiagnostic) => void;
   /**
-   * Subagent definitions this session may delegate to (ADR 0062), already
-   * merged and capped by Electron main. Empty means no `Task` tool at all.
+   * @deprecated Superseded by `agentCatalog`: definitions are derived from
+   * the catalog snapshot, and delegation candidacy from its organization.
    */
-  subagents?: SubagentDefinition[];
   /**
    * Provider resolved for each definition that pins one, keyed by its model
    * key. Main owns credential lookup, so a pinned provider that is missing
@@ -1072,9 +1106,10 @@ export type AgentRuntimeDiagnostic = {
 };
 
 export type RuntimeMatchConfig = {
-  agentId?: PrimaryAgentId;
-  /** Explicit persona compared verbatim; blank normalizes to the builtin. */
-  primaryAgentPrompt?: string;
+  /** Resolved root definition; compared by id + prompt + tools. */
+  agentDefinition?: AgentDefinition;
+  /** Catalog snapshot; compared in full (organization edits retire the runtime). */
+  agentCatalog?: AgentCatalog;
   /** @deprecated Use `agentId`. */
   mode?: Mode;
   provider: RuntimeProviderConfig;
@@ -1091,7 +1126,6 @@ export type RuntimeMatchConfig = {
   remoteWorkspace?: { hostKey: string; path: string };
   workspaceRoot?: string;
   commandShell: CommandShellOption;
-  subagents?: SubagentDefinition[];
   subagentProviders?: Record<string, RuntimeProviderConfig>;
   /** Resolved keys explicitly opted into Task.model selection; pins alone grant no override. */
   subagentModelKeys?: string[];
@@ -1608,8 +1642,11 @@ export class DesktopAgentRuntime {
   private turnId?: string;
   private disposed = false;
   readonly sessionId: string;
-  private agentId: PrimaryAgentId;
-  private primaryAgentPrompt?: string;
+  private agentId: AgentId;
+  /** Resolved root definition (ADR 0354); `agentId` mirrors its id. */
+  private agentDefinition: AgentDefinition;
+  /** Catalog snapshot frozen for this execution tree. */
+  private agentCatalog: AgentCatalog;
   private provider: RuntimeProviderConfig;
   private thinkingLevel: SessionThinkingLevel;
   private host: RuntimeHost;
@@ -1632,8 +1669,10 @@ export class DesktopAgentRuntime {
   private extensionTurnIndex = 0;
   /** Headers an extension edited in `before_provider_headers` for the current turn. */
   private extensionProviderHeaders?: Record<string, string>;
-  /** Subagent definitions offered through the `Task` tool (ADR 0062). */
-  private subagents: SubagentDefinition[];
+  /** Snapshot definitions by id (ADR 0354). */
+  private definitionsById: Map<string, AgentDefinition>;
+  /** Enabled definition ids in the snapshot. */
+  private enabledIds: Set<string>;
   private subagentProviders: Record<string, RuntimeProviderConfig>;
   private subagentModelKeys: Set<string>;
   /** On-demand Task.model grants; never mixed into launch opt-in matching. */
@@ -1706,8 +1745,8 @@ export class DesktopAgentRuntime {
    * keyed by tool call id (ADR 0089). The host reads it on `tools.execute` and
    * resolves the delegate's permission under it instead of the session identity.
    */
-  private delegatePermissionScopes = new Map<string, SubagentPermission>();
-  private sessionPermissionScope?: SubagentPermission; private resolveSessionPermissionScope?: AgentRuntimeOptions["resolveSessionPermissionScope"];
+  private delegatePermissionScopes = new Map<string, GlobalPermissionMode>();
+  private sessionPermissionScope?: GlobalPermissionMode; private resolveSessionPermissionScope?: AgentRuntimeOptions["resolveSessionPermissionScope"];
   /** Worktree key of the delegate executing one tool call (ADR 0329). */
   private delegateWorktrees = new Map<string, string>();
   /** Serializes same-path mutations across the parent and its delegates. */
@@ -2060,8 +2099,21 @@ export class DesktopAgentRuntime {
     this.sessionId = opts.sessionId;
     this.wakeWaiters = createWakeWaiterRegistry(opts.sessionId);
     this.turnId = opts.turnId;
-    this.agentId = normalizeAgentId(opts.agentId ?? (opts as { mode?: unknown }).mode);
-    this.primaryAgentPrompt = opts.primaryAgentPrompt?.trim() || undefined;
+    // The launcher resolves the root definition (ADR 0354); absent a
+    // catalog the builtin pair and shipped organization apply, so the
+    // runtime always works from one snapshot shape.
+    this.agentCatalog = opts.agentCatalog ?? {
+      agents: builtinAgentDefinitions(),
+      organization: BUILTIN_AGENT_ORGANIZATION,
+      diagnostics: [],
+    };
+    this.definitionsById = agentDefinitionsById(this.agentCatalog);
+    this.enabledIds = enabledAgentIds(this.agentCatalog);
+    this.agentDefinition =
+      opts.agentDefinition ??
+      this.definitionsById.get(normalizeAgentId((opts as { agentId?: unknown }).agentId as string | undefined)) ??
+      BUILTIN_DEFAULT_AGENT;
+    this.agentId = normalizeAgentId(this.agentDefinition.id);
     this.provider = opts.provider;
     const thinkingIntent = resolveThinkingIntent(
       opts.provider,
@@ -2092,7 +2144,7 @@ export class DesktopAgentRuntime {
     this.pluginTools = opts.pluginTools ?? [];
     this.pluginSkills = [...(opts.pluginSkills ?? [])].sort((left, right) => left.id.localeCompare(right.id));
     this.trustedExtensionSpecs = opts.trustedExtensions ?? [];
-    this.subagents = opts.subagents ?? [];
+    // `subagents` is no longer read; candidacy derives from the snapshot.
     this.subagentProviders = opts.subagentProviders ?? {};
     this.subagentModelKeys = new Set(opts.subagentModelKeys ?? []);
     this.subagentOverrideProviders = {};
@@ -2118,7 +2170,9 @@ export class DesktopAgentRuntime {
     );
     this.sessionContinueOnText = opts.subagentContinueOnText === true;
 
-    this.rebuildToolCatalog();
+    // The tool catalog is built after transcript hydration below: delegation
+    // tool visibility derives from recovered subordinates, which only exist
+    // once history is read (restart with no organization candidates).
     const model = buildProviderModel(this.provider);
     this.model = model;
     const models = createProviderModels(this.provider, model);
@@ -2152,26 +2206,19 @@ export class DesktopAgentRuntime {
       rebuildChainsFromTranscript(this.transcriptHistory),
     );
     this.recoveredDelegations.hydrate(this.transcriptHistory);
+    this.rebuildToolCatalog();
     // Parts: [0] is the selected primary Agent persona; [1:] are the operational
     // rules no persona may remove (tool guidance, delegation, scratch, skills).
     const defaultSystemPromptParts = [
       DEFAULT_RUNTIME_SYSTEM_PROMPT,
       // Workflow rules.
-      "Complete the requested work and relevant checks without expanding scope. Preserve unrelated user changes. Resolve recoverable blockers yourself.",
+      "Complete the requested work and relevant checks without expanding scope. Preserve unrelated user changes. Resolve recoverable blockers; surface the ones that need the user.",
       // Visibility rules.
       "Before each tool batch, briefly state its purpose. Keep the user informed during long work. The final response must state the outcome, verification, and remaining blockers. Never claim actions or checks you did not perform.",
-      // Delegation steering (ADR 0089).
-      ...(this.subagents.length
-        ? [
-            `## Delegation
-Do the work yourself by default. Delegate only bounded, independent tasks with a clear benefit over direct execution.
-No recursive delegation, duplicate work, or agent debates.
-Allow at most one optional review pass unless the user requests more. Fix and retest concrete, in-scope defects without restarting broad reviews.
-Do not invent objections or turn speculative risks into blockers. Stop when the requested work is complete and relevant checks pass, or report a genuine blocker.`,
-            ...(this.subagentModelSummary()
-              ? [this.subagentModelSummary()!]
-              : []),
-          ]
+      // Delegation facts (ADR 0354): objective position and reachable
+      // descendants only — how the agent works is its persona's business.
+      ...(this.rootDelegationFacts()
+        ? [this.rootDelegationFacts()!]
         : []),
       // Editing workflow.
       `Editing workflow: inside the advertised workspace, use Edit for small, uniquely anchored changes and Write for new files or intentional whole-file rewrites. Never modify the same path concurrently. Do not use shell apply_patch, git apply, patch, or hand-edited unified-diff files. On failure, diagnose the cause, refresh content or anchors with Read or a complete tool-provided reveal when needed, and correct the payload before retrying. After three failed edit attempts on the same path in one user turn, stop editing that path, report the exact error, and continue unblocked work. For an authorized worktree outside the advertised workspace, use a guarded, deterministic Bash edit that aborts on unexpected content, then verify the diff.`,
@@ -2191,8 +2238,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     // rules in the default parts always stay — tool guidance, delegation
     // steering and scratch mechanics keep the desktop working.
     this.baseSystemPrompt = [
-      composePrimaryAgentSystemPrompt({
-        primaryAgentPrompt: this.primaryAgentPrompt,
+      composeAgentSystemPrompt({
+        prompt: this.agentDefinition.prompt,
       }),
       ...defaultSystemPromptParts.slice(1),
     ].join("\n\n");
@@ -2416,7 +2463,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     if (this.disposed) throw new Error("runtime disposed");
     this.infiniteProviderRetry = enabled;
   }
-  setSessionPermissionScope(scope: SubagentPermission | undefined): void {
+  setSessionPermissionScope(scope: GlobalPermissionMode | undefined): void {
     if (this.disposed) throw new Error("runtime disposed");
     this.sessionPermissionScope = scope;
   }
@@ -2433,19 +2480,25 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     this.setAgentSystemPrompt(this.composeSystemPrompt());
   }
 
-  /** Update the primary Agent identity selected for this session. */
-  setPrimaryAgent(agentId: PrimaryAgentId): void {
+  /**
+   * Update the root agent for this session from the resolved launch
+   * definition (ADR 0354). The catalog snapshot is unchanged: a mid-
+   * session root switch re-derives the root's ordinary tools and
+   * delegation reachability from the same snapshot.
+   */
+  setAgentDefinition(definition: AgentDefinition): void {
     if (this.disposed) throw new Error("runtime disposed");
-    const next = normalizeAgentId(agentId);
-    if (this.agentId === next) return;
-    this.agentId = next;
+    if (this.agentDefinition.id === definition.id && this.agentDefinition.prompt === definition.prompt) return;
+    this.agentDefinition = definition;
+    this.agentId = normalizeAgentId(definition.id);
     this.activeDeferredToolNames.clear();
     this.rebuildToolCatalog();
     this.restoreDeferredToolsFromContext();
     this.setAgentTools(this.activeTools());
+    this.setAgentSystemPrompt(this.composeSystemPrompt());
   }
 
-  getAgentId(): PrimaryAgentId {
+  getAgentId(): AgentId {
     return this.agentId;
   }
 
@@ -2597,7 +2650,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     const memoryPrompt = projectMemoryPrompt(this.projectMemory);
     const optionalToolsPrompt = this.optionalToolsPrompt();
     const resumablePrompt =
-      this.subagents.length > 0
+      this.definitionsById.size > 0
         ? this.delegationChains.promptBlock({
             runningDelegationIds: this.runningDelegationIds(),
             // Root-owned chains only (ADR 0353): a nested leaf is resumed by
@@ -2632,7 +2685,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * it otherwise, and the next turn recomposes anyway.
    */
   private refreshResumablePrompt(): void {
-    if (this.subagents.length === 0) return;
+    if (this.definitionsById.size === 0) return;
     if (!this.agent) return;
     if (this.composedSystemPrompt === undefined) return;
     if (this.agentSystemPromptContent() !== this.composedSystemPrompt) {
@@ -2813,8 +2866,14 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return (
       !this.disposed &&
       providerMatches &&
-      this.agentId === normalizeAgentId(config.agentId ?? (config as { mode?: unknown }).mode) &&
-      (this.primaryAgentPrompt ?? "") === (config.primaryAgentPrompt?.trim() ?? "") &&
+      this.agentId === normalizeAgentId(config.agentDefinition?.id) &&
+      this.agentDefinition.prompt === (config.agentDefinition?.prompt ?? BUILTIN_DEFAULT_AGENT.prompt) &&
+      safeJson(this.agentDefinition.tools) === safeJson(config.agentDefinition?.tools ?? BUILTIN_DEFAULT_AGENT.tools) &&
+      safeJson(this.agentCatalog) === safeJson(config.agentCatalog ?? {
+        agents: builtinAgentDefinitions(),
+        organization: BUILTIN_AGENT_ORGANIZATION,
+        diagnostics: [],
+      }) &&
       this.jevApiKey === config.jevApiKey &&
       this.thinkingLevel ===
         resolveThinkingIntent(config.provider, config.thinkingLevel).level &&
@@ -2830,10 +2889,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       (this.projectPath ?? "") === (config.remoteWorkspace?.path ?? config.projectPath?.trim() ?? "") &&
       safeJson(this.remoteWorkspace ?? null) === safeJson(config.remoteWorkspace ?? null) &&
       (this.workspaceRoot ?? "") === (config.workspaceRoot?.trim() ?? "") &&
-      // Editing `~/.agents/subagents/*.md` must reach the next prompt. Definition
-      // bodies are part of the `Task` tool's behavior, so unlike skills they
-      // are compared in full.
-      safeJson(this.subagents) === safeJson(config.subagents ?? []) &&
+      // Editing a definition or the organization must reach the next
+      // prompt through a fresh catalog snapshot (compared above).
       safeJson(this.subagentProviders) === safeJson(config.subagentProviders ?? {}) &&
       safeJson([...this.subagentModelKeys].sort()) ===
         safeJson([...new Set(config.subagentModelKeys ?? [])].sort()) &&
@@ -4032,7 +4089,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     // Delegation declarations are always published; publishing a schema
     // never grants delegation permission by itself.
     const subagentTools =
-      this.subagents.length
+      this.rootDelegationToolsVisible()
         ? [
              this.buildSubagentTool(),
              this.buildSubagentWaitTool(),
@@ -4095,7 +4152,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
 
   private refreshToolDeclarationPolicy(): void {
     const previous = this.declarationPolicy;
-    const policy = toolDeclarationPolicy(this.model, [...this.toolCatalog.values()], this.deferredToolNames, this.composeSystemPrompt(), this.provider.id);
+    const policy = toolDeclarationPolicy(this.model, this.rootVisibleTools(), new Set([...this.deferredToolNames].filter((name) => this.rootOrdinaryToolNames().has(name))), this.composeSystemPrompt(), this.provider.id);
     if (previous && previous.key !== policy.key && this.trackToolActivation) {
       this.activeDeferredToolNames.clear();
       this.activationHydrated = true;
@@ -4105,6 +4162,22 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     if (policy.fallback && (previous?.key !== policy.key || previous.fallback !== policy.fallback)) {
       process.stderr.write(`[agent-runtime] fixed tool declarations unavailable (${policy.fallback}); using on-demand declarations; ToolSearch cache stability is not guaranteed.\n`);
     }
+  }
+
+  /** Tools the root may actually use: definition-selected ordinary tools,
+   * position tools, and delegation lifecycle tools when derived-visible. */
+  private rootVisibleTools(): AgentTool[] {
+    const ordinary = this.rootOrdinaryToolNames();
+    const delegationVisible = this.rootDelegationToolsVisible();
+    return [...this.toolCatalog.values()].filter((tool) => {
+      const name = tool.name;
+      if (AGENT_DELEGATION_TOOLS.includes(name)) return delegationVisible;
+      if (name === TOOL_SEARCH_NAME) return true;
+      if (name === ASK_TOOL_NAME || name === "TodoWrite") {
+        return true;
+      }
+      return ordinary.has(name);
+    });
   }
 
   private declaredTools(): AgentTool[] {
@@ -4125,19 +4198,102 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     );
   }
 
+  /** Ordinary tool names the root agent definition selects from the environment catalog. */
+  private rootOrdinaryToolNames(): Set<string> {
+    return new Set(resolveAgentToolNames(this.agentDefinition, [...this.toolCatalog.keys()]));
+  }
+
+  /** Strict organization descendants of an agent id in the frozen catalog. */
+  private reachableDescendantsOf(agentId: string): string[] {
+    return reachableDescendantIds(this.agentCatalog, agentId, this.enabledIds);
+  }
+
+  /**
+   * Persisted direct subordinates of one execution parent chain, attributed
+   * by actual `parentChainId` — never by the organization. Recovered
+   * delegations and hydrated chains both count: either proves this parent
+   * once owned the child, so lifecycle visibility survives a restart even
+   * when the organization no longer offers the branch as spawn candidates.
+   * Visibility only — Task creation admission still checks the organization
+   * per spawn, and a persisted child of another branch never matches.
+   */
+  private hasPersistedDirectChildren(parentChainId: string): boolean {
+    return (
+      this.recoveredDelegations.list().some((entry) => entry.parentChainId === parentChainId) ||
+      this.delegationChains.list().some((chain) => chain.parentChainId === parentChainId)
+    );
+  }
+
+  /** Whether recovered/hydrated history proves root-owned subordinates. */
+  private hasPersistedRootDelegations(): boolean {
+    return (
+      this.recoveredDelegations.list().some((entry) => !entry.parentChainId) ||
+      this.delegationChains.list().some((chain) => !chain.parentChainId)
+    );
+  }
+
+  /**
+   * Whether the root currently sees the Task lifecycle tools: it has
+   * organization descendants it may spawn, or existing subordinates (live,
+   * or persisted across a restart) whose lifecycle tools must not vanish
+   * because the new-run candidate set changed. Derived at catalog build;
+   * execution admission re-checks organization per spawn.
+   */
+  private rootDelegationToolsVisible(): boolean {
+    return (
+      this.reachableDescendantsOf(this.agentId).length > 0 ||
+      [...this.delegations.values()].some((record) => !record.parentChainId) ||
+      this.hasPersistedRootDelegations()
+    );
+  }
+
+  /** Factual delegation block for the root system prompt (no harness doctrine). */
+  private rootDelegationFacts(): string | undefined {
+    const descendants = this.reachableDescendantsOf(this.agentId);
+    const owned =
+      [...this.delegations.values()].some((record) => !record.parentChainId) ||
+      this.hasPersistedRootDelegations();
+    if (descendants.length === 0 && !owned) return undefined;
+    const lines = [
+      "## Delegation",
+      "You may delegate work with the Task tool. Delegation is available to any agent that has subordinates in the organization; spawning starts the named agent in the background, and TaskWait converges on its report.",
+    ];
+    if (descendants.length > 0) {
+      const names = descendants
+        .map((id) => {
+          const definition = this.definitionsById.get(id);
+          return definition ? `${id} (${definition.name})` : id;
+        })
+        .join(", ");
+      lines.push(`Agents you may spawn in this session (address by id): ${names}.`);
+    }
+    if (owned) {
+      lines.push("You already have subordinates in this session; their reports arrive through TaskWait/TaskList.");
+    }
+    return lines.join("\n");
+  }
+
   private activeTools(): AgentTool[] {
+    const ordinary = this.rootOrdinaryToolNames();
+    const delegationVisible = this.rootDelegationToolsVisible();
     return [...this.toolCatalog.entries()]
-      .filter(
-        ([name]) =>
-          this.isCoreTool(name) ||
-          name === TOOL_SEARCH_NAME ||
-          this.activeDeferredToolNames.has(name),
-      )
+      .filter(([name]) => {
+        if (AGENT_DELEGATION_TOOLS.includes(name)) return delegationVisible;
+        if (name === TOOL_SEARCH_NAME) return true;
+        // Harness-position tools (ask, checklist) are
+        // granted by position, not by the definition's ordinary selection.
+        if (name === ASK_TOOL_NAME || name === "TodoWrite") {
+          return this.isCoreTool(name);
+        }
+        return ordinary.has(name) && (this.isCoreTool(name) || this.activeDeferredToolNames.has(name));
+      })
       .map(([, tool]) => tool);
   }
 
   private optionalToolsPrompt(): string {
+    const ordinary = this.rootOrdinaryToolNames();
     const entries: ToolCatalogEntry[] = [...this.deferredToolNames]
+      .filter((name) => ordinary.has(name))
       .map((name) => this.toolCatalog.get(name))
       .filter((tool): tool is AgentTool => tool !== undefined)
       .map((tool) => ({
@@ -4201,7 +4357,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             : "";
         const matches = this.findDeferredTools(query);
         const activated = this.activateDeferredTools(matches);
-        const available = [...this.deferredToolNames];
+        const available = [...this.deferredToolNames].filter((name) => this.rootOrdinaryToolNames().has(name));
         const availablePreview = available.slice(0, MAX_TOOL_SEARCH_RESULT_NAMES);
         const remaining = available.length - availablePreview.length;
         const text =
@@ -4226,10 +4382,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   /** Provider a delegate runs on: the definition's pin resolved by Electron
    * main, or the session's own provider when it pins nothing. */
   private subagentProvider(
-    definition: SubagentDefinition,
+    definition: AgentDefinition,
   ): RuntimeProviderConfig | undefined {
     if (!definition.model) return this.provider;
-    return this.subagentProviders[subagentModelKey(definition.model)];
+    return this.subagentProviders[agentModelKey(definition.model)];
   }
 
   /**
@@ -4265,11 +4421,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * Task catalog prints that key, and models copy it back into `model`.
    */
   private isDefinitionPinOverride(
-    definition: SubagentDefinition,
+    definition: AgentDefinition,
     key: string,
   ): boolean {
     if (!definition.model) return false;
-    if (key === subagentModelKey(definition.model)) return true;
+    if (key === agentModelKey(definition.model)) return true;
     const slash = key.indexOf("/");
     if (slash < 1) return false;
     const requestedProvider = key
@@ -4392,9 +4548,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * collaboration rules are deliberately left out — a delegate has no user to
    * talk to, and its report format is set by `composeSubagentSystemPrompt`.
    */
-  private subagentGuidance(definition: SubagentDefinition): string[] {
+  private subagentGuidance(definition: AgentDefinition): string[] {
     const tools = new Set(
-      resolveSubagentToolNames(definition, [...this.toolCatalog.keys()]),
+      resolveAgentToolNames(definition, [...this.toolCatalog.keys()]),
     );
     const blocks: string[] = [];
     if (tools.has("Read") || tools.has("Grep") || tools.has("Glob")) {
@@ -4450,9 +4606,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return {
       definitionKeys: (definition) => {
         const keys = new Set<string>();
-        if (definition.model) keys.add(subagentModelKey(definition.model));
+        if (definition.model) keys.add(agentModelKey(definition.model));
         for (const pin of definition.fallbackModels ?? []) {
-          keys.add(subagentModelKey(pin));
+          keys.add(agentModelKey(pin));
         }
         return keys;
       },
@@ -4488,22 +4644,27 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * agent file changes the tool, and nothing else about the prompt.
    */
   private buildSubagentTool(): AgentTool {
-    const names = this.subagents.map((definition) => definition.name);
-    const catalog = this.subagents
+    const descendantIds = this.reachableDescendantsOf(this.agentId);
+    const descendantDefs = descendantIds
+      .map((id) => this.definitionsById.get(id))
+      .filter((definition): definition is AgentDefinition => definition !== undefined);
+    const names = descendantDefs.map((definition) => definition.id);
+    // Agents are addressed by stable id only; the display name is shown for
+    // humans but never accepted as a Task `agent` value.
+    const catalog = descendantDefs
       .map((definition) => {
         const defaultModel = definition.model
-          ? `${subagentModelKey(definition.model)}; omit model or repeat this key to keep this default.`
+          ? `${agentModelKey(definition.model)}; omit model or repeat this key to keep this default.`
           : "inherits the session.";
-        return `- ${definition.name} (tools: ${subagentToolsLabel(definition)}): ${definition.description} Default model: ${defaultModel}`;
+        return `- ${definition.id} (${definition.name}; tools: ${agentToolsLabel(definition)}): ${definition.description} Default model: ${defaultModel}`;
       })
       .join("\n");
     return {
       name: SUBAGENT_TOOL_NAME,
       label: "Task",
       description: [
-        "Start one subagent in the background and return immediately; you keep working while it runs, then converge with TaskWait when you need its report.\n\nPrefer doing the work yourself. Only delegate when it saves significant context or enables genuine parallelism — not for tasks you can finish in a few tool calls.",
-        "Use it only when the work is genuinely separable and substantial: parallel investigation of independent directions that each need many tool calls (one Task per direction in the same assistant message), a large multi-file implementation with a complete spec, an adversarial review of a non-trivial change you already finished, or a wide search whose raw output would fill this context. A single file lookup or a small edit does not warrant delegation.",
-        "Do not delegate what you can finish in a couple of tool calls, and do not delegate anything that needs the user — a subagent cannot ask a question or propose a plan on your behalf.",
+        "Start one subagent in the background and return immediately; it runs while you keep working, and TaskWait converges on its report when you need it. The named agent runs in its own context with its own final tool set (listed below); this call starts that run — it does not copy your context or your tools into it.",
+        "A subagent cannot ask the user a question or propose a plan on your behalf; work that needs the user stays with you.",
         ...(this.availableSubagentModelKeys().length
           ? [
               "Only pass `model` when deliberately overriding the definition default with a listed delegation model; otherwise omit it. Repeating the definition's own Default model key, or the exact parent provider/model, is the same as omitting `model`.",
@@ -4514,11 +4675,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         "Give the delegate a self-contained `task` with the goal, relevant facts, any necessary paths, and the expected report. It can consult the parent discussion via ReadParentConversation. Use TaskSteer to message a running delegate and Task with `resume` to continue a settled one.",
         "To run delegates concurrently, emit several Task calls in one assistant message. Task and ordinary tools in the same message start together; use later model turns when one call depends on another's result. You may keep working or talk to the user while delegates run; the runtime delivers their reports when they finish. Call TaskStop only to cancel.",
         "To continue a previous subagent, pass its `resume` id (the `delegationId` returned by Task). Saying \"reuse\" in prose is not enough. Do not pass `model` when resuming; start a new delegation to change models.",
-        `Available subagents:\n${catalog}`,
+        `Available agents:\n${catalog}`,
       ].join("\n\n"),
       parameters: Type.Object({
         agent: Type.String({
-          description: `Name of the subagent to run: ${names.join(", ")}.`,
+          description: `Agent id to run: ${names.join(", ")}. Address agents by id, never by display name.`,
         }),
         task: Type.String({
           description:
@@ -4567,20 +4728,43 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         // authorization/seeding awaits must not widen it.
         const callerVisibleBound = callerRecord?.visibleHistory?.bound();
         const requested = isRecord(params) ? String(params.agent ?? "") : "";
-        const definition = this.subagents.find(
-          (candidate) => candidate.name === normalizeSubagentName(requested),
-        );
+        const requestedId = requested.trim();
+        const definition = this.definitionsById.get(requestedId);
         if (!definition) {
+          const displayMatch = [...this.definitionsById.values()].find(
+            (candidate) => candidate.name === requestedId,
+          );
           return this.subagentToolError(
             toolCallId,
-            `Unknown subagent "${requested}". Available: ${names.join(", ")}.`,
+            displayMatch
+              ? `Unknown agent id "${requested}". "${requestedId}" is a display name, not an agent id; address agents by id. Available: ${names.join(", ")}.`
+              : `Unknown agent "${requested}". Available: ${names.join(", ")}.`,
           );
         }
         if (spawnCaller.staleCallerError) {
           return this.subagentToolError(toolCallId, spawnCaller.staleCallerError);
         }
-        const depthError = spawnDepthErrorText(callerRecord, definition.name, definition.canDelegate);
-        if (depthError) return this.subagentToolError(toolCallId, depthError);
+        const callerAgentId = callerRecord?.agentId ?? this.agentId;
+        // Organization admission (model path, new spawns): the target must
+        // be a strict, availability-reachable descendant of the caller's
+        // agent. Resume and user-direct continue ride execution ownership,
+        // not the organization, so an org edit can never strand them.
+        const isResumeSpawn = isRecord(params) && typeof params.resume === "string" && params.resume.trim() !== "";
+        if (!userSpawn && !isResumeSpawn) {
+          if (!mayDelegateTo(this.agentCatalog, callerAgentId, definition.id, this.enabledIds)) {
+            const reachable = this.reachableDescendantsOf(callerAgentId).join(", ");
+            return this.subagentToolError(
+              toolCallId,
+              `Agent "${definition.name}" (${definition.id}) is not a subordinate of "${callerAgentId}" in the organization. Available: ${reachable || "none"}.`,
+            );
+          }
+          const cycleError = executionCycleErrorText({
+            callerAgentId,
+            targetAgentId: definition.id,
+            ancestorAgentIds: callerRecord?.ancestorAgentIds ?? [],
+          });
+          if (cycleError) return this.subagentToolError(toolCallId, cycleError);
+        }
         const task =
           isRecord(params) && typeof params.task === "string"
             ? params.task.trim()
@@ -4651,22 +4835,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             );
           }
         }
-        const declaredToolNames = resolveSubagentToolNames(
+        const declaredToolNames = resolveAgentToolNames(
           definition,
           [...this.toolCatalog.keys()],
         );
-        const tools = declaredToolNames
+        const ordinaryTools = declaredToolNames
           .map((name) => this.toolCatalog.get(name))
           .filter((tool): tool is AgentTool => tool !== undefined);
-        if (
-          tools.length === 0 &&
-          !definition.tools?.includes(READ_PARENT_CONVERSATION_TOOL_NAME)
-        ) {
-          return this.subagentToolError(
-            toolCallId,
-            `The ${definition.name} subagent declares no tool available in this session.`,
-          );
-        }
+        // Empty ordinary tools is legal: a pure coordinator/reasoner run
+        // still works (lifecycle tools attach below when derived).
         const startedAt = Date.now();
         // The delegate runs in the background (ADR 0089): `Task` returns
         // immediately with a delegation id, and TaskWait converges later.
@@ -4675,7 +4852,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               this.delegationChains,
               this.runningDelegationIds(),
               resume,
-              definition.name,
+              definition.id,
             )
           : undefined;
         if (resume && resumeLookup && !resumeLookup.ok) {
@@ -4726,15 +4903,18 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             this.delegationChains,
             this.runningDelegationIds(),
             resume,
-            definition.name,
+            definition.id,
           );
           if (!current.ok) return this.subagentToolError(toolCallId, current.message);
         }
-        if (this.runningDelegations().length >= MAX_SUBAGENT_CONCURRENCY) {
-          return this.subagentToolError(
-            toolCallId,
-            `${MAX_SUBAGENT_CONCURRENCY} subagents are already running for this session. Wait for some with TaskWait or stop them with TaskStop before delegating more.`,
-          );
+        if (
+          tryAdmitWorkingSpawn({
+            records: this.delegations.values(),
+            reservations: this.spawnAdmission.reservations,
+            childPerformsWork: true,
+          }) === "cap"
+        ) {
+          return this.subagentToolError(toolCallId, workingCapErrorText());
         }
         if (resumedProvider) provider = resumedProvider;
         const modelChangedFrom =
@@ -4777,7 +4957,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             this.delegationChains,
             this.runningDelegationIds(),
             resume,
-            definition.name,
+            definition.id,
           );
           if (!current.ok) return this.subagentToolError(toolCallId, current.message);
         }
@@ -4787,10 +4967,19 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         // is released at registration below, or on any downstream
         // refusal, so a refused spawn leaves no slot or chain held.
         const spawnChainKey = resumedChain?.delegateSessionId;
+        if (
+          tryAdmitWorkingSpawn({
+            records: this.delegations.values(),
+            reservations: this.spawnAdmission.reservations,
+            childPerformsWork: true,
+          }) === "cap"
+        ) {
+          return this.subagentToolError(toolCallId, workingCapErrorText());
+        }
         const admission = tryReserveSpawn(
           this.spawnAdmission,
           this.runningDelegations().length,
-          MAX_SUBAGENT_CONCURRENCY,
+          Number.MAX_SAFE_INTEGER,
           spawnChainKey,
         );
         if (admission === "chain") {
@@ -4800,24 +4989,58 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           );
         }
         if (admission === "cap") {
-          return this.subagentToolError(
-            toolCallId,
-            `${MAX_SUBAGENT_CONCURRENCY} subagents are already running for this session. Wait for some with TaskWait or stop them with TaskStop before delegating more.`,
-          );
+          return this.subagentToolError(toolCallId, workingCapErrorText());
         }
         const delegationId = randomUUID();
         // A nested leaf's worktree branches from its owning worktree, keyed
         // by the owner chain (ADR 0353); host-core merges it back there.
-        const ownerWorktreeKey =
-          callerRecord?.worktreeKey ?? resumedChain?.parentChainId;
+        // The merge owner is this run's actual execution parent's worktree:
+        // the caller record's own key, else (when the caller is a pure
+        // coordinator with no worktree of its own) the nearest execution
+        // ancestor that has one, else the resumed chain's parent chain.
+        // A Task-only coordinator (ordinary tools []) therefore still
+        // anchors a writable subordinate's isolated worktree — ordinary
+        // tools [] never breaks the workspace chain.
+        const ownerWorktreeKey = (() => {
+          let cursor: DelegationRecord | undefined = callerRecord;
+          while (cursor) {
+            if (cursor.worktreeKey) return cursor.worktreeKey;
+            const parentChainId = cursor.parentChainId;
+            cursor = parentChainId
+              ? [...this.delegations.values()].find(
+                  (record) => record.delegateSessionId === parentChainId,
+                )
+              : undefined;
+          }
+          // Resume under a settled ancestor: resolve the parent chain's
+          // nearest worktree-holding record the same way a fresh spawn
+          // would — the parent chain id alone is not a worktree owner
+          // (a Task-only coordinator holds none), so an ownerless resume
+          // stays session-owned instead of reviving a nonexistent row.
+          let resumedCursor = resumedChain?.parentChainId
+            ? [...this.delegations.values()].find(
+                (record) => record.delegateSessionId === resumedChain.parentChainId,
+              )
+            : undefined;
+          while (resumedCursor) {
+            if (resumedCursor.worktreeKey) return resumedCursor.worktreeKey;
+            const parentChainId = resumedCursor.parentChainId;
+            resumedCursor = parentChainId
+              ? [...this.delegations.values()].find(
+                  (record) => record.delegateSessionId === parentChainId,
+                )
+              : undefined;
+          }
+          return undefined;
+        })();
         const authority = await resolveSpawnAuthorityAtAdmission({
           callerRecord, resumedChain, delegations: this.delegations.values(), agentName: definition.name,
           getChain: (id) => this.delegationChains.getChain(id), transcriptHistory: this.transcriptHistory,
-          sessionPermissionScope: this.sessionPermissionScope, definitionPermission: definition.permission,
+          sessionPermissionScope: this.sessionPermissionScope,
           resolveCurrentSessionPermissionScope: this.resolveSessionPermissionScope,
         });
         if (!authority.ok) { releaseSpawnReservation(this.spawnAdmission, spawnChainKey); return this.subagentToolError(toolCallId, authority.error); }
-        const { logicalParentRecord, effectivePermissionScope, parentVisibleEntries } = authority.authority as { logicalParentRecord?: DelegationRecord; effectivePermissionScope?: SubagentPermission; parentVisibleEntries?: Array<{ role: "user" | "assistant"; content: string }> };
+        const { logicalParentRecord, effectivePermissionScope, parentVisibleEntries } = authority.authority as { logicalParentRecord?: DelegationRecord; effectivePermissionScope?: GlobalPermissionMode; parentVisibleEntries?: Array<{ role: "user" | "assistant"; content: string }> };
         // ADR 0329: in an isolated session a delegate that can write files gets
         // its own worktree, keyed by its chain so a resume reuses it.
         const worktreeKey = delegateNeedsWorktree(this.workspaceRoot, declaredToolNames)
@@ -4854,7 +5077,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         // An absent capability claim is not a claim of non-reasoning: a level
         // the user selected, or one the delegate inherits from the session,
         // reaches this run instead of being replaced by `off`.
-        const thinkingLevel: SubagentThinkingLevel =
+        const thinkingLevel: AgentThinkingLevel =
           definition.thinkingLevel === "omit"
             ? "omit"
             : resolveThinkingIntent(
@@ -4880,14 +5103,23 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           delegationId,
           toolCallId,
           agentName: definition.name,
+          agentId: definition.id,
           originalTask: resumedChain?.originalTask ?? task,
           objective,
           latestModelId: provider.modelId,
           ...(providerKey ? { latestModelKey: providerKey } : {}),
-          ...(effectivePermissionScope ? { permissionScope: effectivePermissionScope } : {}),
           resumedFrom: resumedChain,
           ...spawnParentFields(callerRecord, resumedChain),
         });
+        // Derived lifecycle capability: organization descendants now, or
+        // existing direct execution children when resuming a chain.
+        const childDelegates =
+          this.reachableDescendantsOf(definition.id).length > 0 ||
+          (resumedChain?.delegateSessionId !== undefined &&
+            ([...this.delegations.values()].some(
+              (existing) => existing.parentChainId === resumedChain.delegateSessionId,
+            ) ||
+              this.hasPersistedDirectChildren(resumedChain.delegateSessionId)));
         // Rows this run writes are attributed to the live parent turn that
         // issued this `Task` call.
         const rowTurnId = this.turnId;
@@ -4916,11 +5148,11 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           // its report belongs to its owning delegating parent (or the user).
           parentTurnId: callerRecord || userSpawn ? undefined : this.turnId,
           ...spawnParentFields(callerRecord, resumedChain),
-          ...(definition.canDelegate ? { canDelegate: true } : {}),
-          ...(effectivePermissionScope
-            ? { permissionScope: effectivePermissionScope }
-            : {}),
-          ...(definition.canDelegate
+          agentId: definition.id,
+          ancestorAgentIds: callerRecord
+            ? [this.agentId, ...(callerRecord.ancestorAgentIds ?? [])]
+            : [],
+          ...(childDelegates
             ? {
                 visibleHistory: (() => {
                   const history = new VisibleParentHistory();
@@ -4975,15 +5207,20 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           // before scoping: attached to every delegate run regardless of
           // its definition's tool list. The reserved name never enters the
           // parent catalog, so no resolved tool can already carry it.
+          const lifecycleTools = childDelegates
+            ? AGENT_DELEGATION_TOOLS.map((name) => this.toolCatalog.get(name)).filter(
+                (tool): tool is AgentTool => tool !== undefined,
+              )
+            : [];
           const toolsForRun = [
-            ...tools,
+            ...ordinaryTools,
+            ...lifecycleTools,
             withExplicitRequired(
               createReadParentConversationTool(parentConversationRows),
             ),
           ];
           const scopedTools = scopeDelegateTools(
             toolsForRun,
-            definition,
             delegationId,
             worktreeKey,
             {
@@ -5012,8 +5249,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
             infiniteProviderRetry: this.infiniteProviderRetry,
             thinkingLevel,
             fallbackModels: (definition.fallbackModels ?? []).map((pin) => ({
-              key: subagentModelKey(pin),
-              provider: this.subagentProviders[subagentModelKey(pin)],
+              key: agentModelKey(pin),
+              provider: this.subagentProviders[agentModelKey(pin)],
             })),
             inheritedThinkingLevel: this.thinkingLevel,
             onModelChange: (next, level) => {
@@ -5030,6 +5267,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               guidance: this.subagentGuidance(definition),
               toolNames: toolsForRun.map((tool) => tool.name),
               continueOnText: this.sessionContinueOnText,
+              canDelegateNow: childDelegates,
+              ownerAgentId: callerRecord?.agentId ?? logicalParentRecord?.agentId ?? this.agentId,
             }),
             tools: scopedTools,
             onEvent: (envelope) => {
@@ -5055,7 +5294,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               this.persistInstalledHandoffCheckpoint(record, chain, installed),
             ...(initialMessages ? { initialMessages } : {}),
             ...(claimedImages?.length ? { initialImages: claimedImages } : {}),
-            ...(definition.canDelegate
+            ...(childDelegates
               ? { pendingChildReports: () => nextChildReportForDelegation(this.steerHost(), record, abortSignal),
                   onChildReportsConsumed: (ids) => markChildReportsDelivered(this.steerHost(), ids), onChildReportsAbandoned: (ids) => releaseChildReportClaims(this.steerHost(), ids) }
               : {}),
@@ -5127,6 +5366,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           details: {
             delegationId,
             agent: definition.name,
+            agentId: definition.id,
             status: "running",
             startedAt,
             modelId: provider.modelId,
@@ -5682,8 +5922,15 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
           }),
         ),
       }),
-      execute: async (toolCallId, params, signal) =>
-        executeTaskWait(this.waitToolHost(), toolCallId, params, signal),
+      execute: async (toolCallId, params, signal) => {
+        const caller = this.delegationScope.callerRecordFor(toolCallId);
+        if (caller) caller.awaitingChildReports = true;
+        try {
+          return await executeTaskWait(this.waitToolHost(), toolCallId, params, signal);
+        } finally {
+          if (caller) caller.awaitingChildReports = false;
+        }
+      },
     };
   }
 
@@ -5837,7 +6084,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   }
 
   private activateDeferredTools(names: readonly string[]): string[] {
+    const ordinary = this.rootOrdinaryToolNames();
     const activated = names.filter(name => this.deferredToolNames.has(name)
+      && ordinary.has(name)
       && !this.activeDeferredToolNames.has(name));
     for (const name of activated) this.activeDeferredToolNames.add(name);
     return activated;
@@ -5847,7 +6096,9 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     const normalizedQuery = query.toLowerCase();
     if (!normalizedQuery) return [];
     const terms = normalizedQuery.split(/[\s,;|/]+/).filter(Boolean);
+    const ordinary = this.rootOrdinaryToolNames();
     return [...this.deferredToolNames]
+      .filter((name) => ordinary.has(name))
       .map((name) => {
         const tool = this.toolCatalog.get(name);
         const normalizedName = name.toLowerCase();

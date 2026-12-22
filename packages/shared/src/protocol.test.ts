@@ -36,12 +36,28 @@ describe("Primary Agent protocol contracts", () => {
   it("uses protocol v11/schema v16 and exposes the primary-agent, schedule, and shell channels", () => {
     expect(PROTOCOL_VERSION).toBe(11);
     expect(SCHEMA_VERSION).toBe(16);
-    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentList)).toBe(true);
-    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentCatalog)).toBe(true);
-    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentCreate)).toBe(true);
-    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentUpdate)).toBe(true);
-    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentRead)).toBe(true);
-    expect(IPC_WHITELIST.has(IPC.invoke.primaryAgentRemove)).toBe(true);
+    // Unified agent channels (ADR 0354) ride the same whitelist.
+    expect(IPC.invoke.agentCatalog).toBe("pi-desktop/agent/catalog");
+    expect(IPC.invoke.agentOrganizationSet).toBe("pi-desktop/agent/organization/set");
+    expect(IPC.invoke.agentReveal).toBe("pi-desktop/agent/reveal");
+    expect(IPC.event.agentChanged).toBe("pi-desktop/agent/event/changed");
+    for (const channel of [
+      IPC.invoke.agentCatalog,
+      IPC.invoke.agentList,
+      IPC.invoke.agentRead,
+      IPC.invoke.agentCreate,
+      IPC.invoke.agentUpdate,
+      IPC.invoke.agentRemove,
+      IPC.invoke.agentSetEnabled,
+      IPC.invoke.agentResetEnabled,
+      IPC.invoke.agentTransfer,
+      IPC.invoke.agentReveal,
+      IPC.invoke.agentOrganizationGet,
+      IPC.invoke.agentOrganizationSet,
+      IPC.event.agentChanged,
+    ]) {
+      expect(IPC_WHITELIST.has(channel)).toBe(true);
+    }
     expect(IPC_WHITELIST.has(IPC.invoke.scheduledList)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.invoke.scheduledCreate)).toBe(true);
     expect(IPC_WHITELIST.has(IPC.invoke.scheduledUpdate)).toBe(true);

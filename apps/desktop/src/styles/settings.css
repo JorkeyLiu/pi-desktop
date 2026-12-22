@@ -2346,6 +2346,13 @@
   opacity: 0.55;
 }
 
+/* A dangling organization parent greys the row without switching it off:
+   the agent stays directly startable, its chain is only unreachable. */
+.agent-capability-row.is-dangling .agent-capability-glyph,
+.agent-capability-row.is-dangling .agent-capability-copy {
+  opacity: 0.6;
+}
+
 .agent-capability-glyph {
   display: inline-flex;
   width: 28px;

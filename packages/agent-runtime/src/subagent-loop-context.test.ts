@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { SubagentDefinition } from "@pi-desktop/shared";
+import type { AgentDefinition } from "@pi-desktop/shared";
 import { SubagentRun } from "./subagent.js";
 import type { RuntimeProviderConfig } from "./provider-binding.js";
 
@@ -32,13 +32,14 @@ const provider: RuntimeProviderConfig = {
   supportedThinkingLevels: ["off"],
 };
 
-function definition(): SubagentDefinition {
+function definition(): AgentDefinition {
   return {
+    id: "explorer",
     name: "explorer",
     description: "Search the workspace and report findings.",
     tools: ["Read"],
     prompt: "Find the answer and report it.",
-    source: "builtin",
+    scope: "builtin",
   };
 }
 

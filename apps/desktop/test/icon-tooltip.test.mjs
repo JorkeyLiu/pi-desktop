@@ -47,7 +47,7 @@ test("icon-only actions expose localized hover tooltips", () => {
     ["components/ProjectInstructionsDialog.tsx", "settings.cancel"],
     ["components/extensions/McpEditorSheet.tsx", "common.close"],
     ["components/settings/SkillEditorSheet.tsx", "common.close"],
-    ["components/settings/SubagentEditorSheet.tsx", "common.close"],
+    ["components/settings/AgentEditorSheet.tsx", "common.close"],
     ["components/extensions/ScopeControl.tsx", "common.close"],
     ["components/settings/AgentCapabilityLayout.tsx", "settings.clearSearch"],
     ["components/Sidebar.tsx", "nav.sessionActions"],

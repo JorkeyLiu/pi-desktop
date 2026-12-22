@@ -36,10 +36,12 @@ test("runtime rejects an image binding retained by an existing conversation", as
   const { createSessionLaunchRuntime } = await import("../electron/main/runtime/session-launch.ts");
   const shell = { id: "cmd", label: "Command Prompt", dialect: "cmd", available: true, isDefault: true };
   const runtime = createSessionLaunchRuntime({
-    runtimeState: { host: { call: async (method) => {
+    logger: { app: () => {} },
+    runtimeState: { host: { isAvailable: () => true, call: async (method) => {
       if (method === "commandShells.list") return { configuredId: null, effective: shell, fallback: false, choices: [shell] };
       if (method === "providers.list") return { providers: [{ ...providers[0], authKind: "none" }] };
       if (method === "providers.getSecret") return {};
+      if (method === "agents.catalog") return { agents: [], organization: { parents: {} }, diagnostics: [] };
       throw new Error(`Unexpected host call: ${method}`);
     } } },
     modelsDevCatalog: { configureAccount: () => {}, ensureLoaded: async () => {} },

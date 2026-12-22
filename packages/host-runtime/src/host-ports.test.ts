@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BUILTIN_PRIMARY_AGENT_ID } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT_ID } from "@pi-desktop/shared";
 
 import { createHostQueueStore, createHostSessionPort, fromHostQueueEntry, toSessionSummary } from "./host-ports.js";
 
@@ -42,12 +42,12 @@ describe("host ports", () => {
     // generic `agent` value is the Agent type word: the identity is the builtin
     // default the run resolved, not a definition named after the type.
     expect(toSessionSummary({ id: "x", mode: "agent" })).toMatchObject({
-      agentId: BUILTIN_PRIMARY_AGENT_ID,
+      agentId: BUILTIN_DEFAULT_AGENT_ID,
       mode: "agent",
     });
     // Legacy plan/goal echoes normalize onto the same builtin identity.
     expect(toSessionSummary({ id: "x", mode: "plan" })).toMatchObject({
-      agentId: BUILTIN_PRIMARY_AGENT_ID,
+      agentId: BUILTIN_DEFAULT_AGENT_ID,
       mode: "plan",
     });
     // An explicit `agent` id is an ordinary user definition and stays as stored.
@@ -57,7 +57,7 @@ describe("host ports", () => {
     });
     // An old host's non-identity echo never becomes an identity either.
     expect(toSessionSummary({ id: "x", mode: "weird", permissionMode: "yolo", planningState: "?" })).toMatchObject({
-      agentId: BUILTIN_PRIMARY_AGENT_ID,
+      agentId: BUILTIN_DEFAULT_AGENT_ID,
       mode: "agent",
       permissionMode: "ask",
       planningState: "inactive",

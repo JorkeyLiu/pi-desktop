@@ -313,13 +313,13 @@ test("a pin keeps the full configured model id even when its suffix is another m
   assert.equal(subagentModelOrphanPin("anthropic/model", prefixedOnly), "anthropic/model");
 });
 
-test("the editor model field is a configured-only searchable picker with an empty-state action", async () => {
+test("the unified editor model field is a configured-only searchable picker with an empty-state action", async () => {
   const source = await readFile(
-    new URL("../src/components/settings/SubagentEditorSheet.tsx", import.meta.url),
+    new URL("../src/components/settings/AgentEditorSheet.tsx", import.meta.url),
     "utf8",
   );
   const modelField = source.slice(
-    source.indexOf('label={t("extensions.subagents.model")}'),
+    source.indexOf('data-testid="agent-model-pin-field"'),
     source.indexOf('label={t("extensions.subagents.thinking")}'),
   );
   // A definition may pin any configured model, so the list is long enough that
@@ -328,14 +328,11 @@ test("the editor model field is a configured-only searchable picker with an empt
   assert.match(modelField, /<SubagentModelPicker/);
   assert.doesNotMatch(modelField, /<Select/);
   assert.doesNotMatch(modelField, /<optgroup/);
-  assert.match(modelField, /extensions\.subagents\.modelPickEmpty/);
-  assert.match(modelField, /extensions\.subagents\.modelPickEmptyAction/);
-  assert.match(modelField, /setSettingsTab\("agent"\)/);
-  // No hand-typed model id: the field never renders a free-text input.
   assert.doesNotMatch(modelField, /<Input/);
   assert.doesNotMatch(modelField, /modelPickCustom/);
+  assert.match(source, /extensions\.subagents\.modelPickEmptyAction/);
+  assert.match(source, /setSettingsTab\("agent"\)/);
   assert.match(source, /subagentModelChoices\(providers\)/);
-  assert.match(source, /resetSubagentTemplate\(draft\)/);
 });
 
 test("the model menu scrolls inside itself and filters, instead of using an OS-drawn list", async () => {
@@ -370,9 +367,9 @@ test("the shared option-menu styles bound the list height and let it scroll", as
   assert.match(menu[1], /max-height:/);
 });
 
-test("the editor exposes the no-pass thinking option", async () => {
+test("the unified editor exposes the no-pass thinking option", async () => {
   const source = await readFile(
-    new URL("../src/components/settings/SubagentEditorSheet.tsx", import.meta.url),
+    new URL("../src/components/settings/AgentEditorSheet.tsx", import.meta.url),
     "utf8",
   );
   const thinkingField = source.slice(
@@ -380,5 +377,5 @@ test("the editor exposes the no-pass thinking option", async () => {
   );
   assert.match(thinkingField, /id: "omit"/);
   assert.match(thinkingField, /extensions\.subagents\.thinkingOmit/);
-  assert.match(thinkingField, /SUBAGENT_THINKING_LEVELS/);
+  assert.match(thinkingField, /AGENT_THINKING_LEVELS/);
 });

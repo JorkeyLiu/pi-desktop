@@ -20,7 +20,7 @@ import {
 } from "./thinking-level.js";
 import { captureProviderResponse, carriesRetryDelayHeaders, createProviderRetryStream } from "./provider-retry.js";
 import type { AgentOptions } from "@earendil-works/pi-agent-core";
-import type { SubagentThinkingLevel } from "@pi-desktop/shared";
+import type { AgentThinkingLevel } from "@pi-desktop/shared";
 import type { ClassifiedAgentError } from "./agent-errors.js";
 import type { ProviderFetchFailure } from "./provider-transport-recovery.js";
 
@@ -34,7 +34,7 @@ export type SubagentProviderRetryState = {
 /** Transport and credentials for one exact provider/model; replace together on fallback. */
 export function subagentModelBinding(opts: {
   provider: RuntimeProviderConfig;
-  thinkingLevel: SubagentThinkingLevel;
+  thinkingLevel: AgentThinkingLevel;
   sessionId: string;
   maxTokens?: number;
   onUsage?: UsageObserver;

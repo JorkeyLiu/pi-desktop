@@ -20,6 +20,8 @@ import { getExtraMessageAttachments } from "../src/features/chat/transcript/extr
 import { isRemoteSession, safeSessionSummary, sessionAllows } from "../src/lib/remote-session-safety.ts";
 import { openRoutedAttachment } from "../src/features/chat/transcript/attachment-open-routing.ts";
 import { sessionSummaryById } from "../src/lib/session-index.ts";
+import { resolveCurrentProjectPath } from "../src/lib/session-panes.ts";
+import { onMenuKeyDown } from "../src/features/chat/transcript/menu-keyboard.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 register(pathToFileURL(join(here, "helpers/ts-import-hooks.mjs")));
@@ -44,6 +46,16 @@ const t = (key, values) => {
 /** The chip reads the live conversation title from the store, like the app. */
 const store = { selectSession: async () => {}, sessions: [] };
 const useAppStore = (selector) => selector(store);
+
+/** AnchoredMenu's static slice: the trigger always renders; the portaled
+    menu surface mounts only while open, which these scenarios never do. */
+const AnchoredMenu = ({ open, trigger, children }) =>
+  React.createElement(
+    React.Fragment,
+    null,
+    typeof trigger === "function" ? trigger({ current: null }) : trigger,
+    open ? children : null,
+  );
 
 const Icon = () => React.createElement("svg", { "aria-hidden": true });
 
@@ -132,6 +144,13 @@ const { MessageRow } = load(new URL("../src/features/chat/transcript/MessageRow.
       React.createElement("button", { ...props, "aria-label": ariaLabel ?? tooltip }),
   },
   "../../../stores/app-store": { useAppStore },
+  // The real current-project selector: the row derives its workspace root
+  // from the store on screen, and the stub store carries sessions/workspace.
+  "../../../lib/session-panes": { resolveCurrentProjectPath },
+  // The overflow menu stays closed in these scenarios; its own behavior is
+  // covered by the transcript menu suites.
+  "../../../components/settings/AnchoredMenu": { AnchoredMenu },
+  "./menu-keyboard": { onMenuKeyDown },
   "../../../lib/remote-session-safety": {
     isRemoteSession,
     safeSessionSummary,

@@ -41,6 +41,7 @@ import { applyNodeNetworkProxy } from "./node-proxy.js";
 import { applyAdditiveDefaultCaCertificates } from "./system-ca.js";
 import { NATIVE_PI_SESSION_PREFIX } from "./native-pi-session-id.js";
 import {
+  BUILTIN_DEFAULT_AGENT,
   CONTEXT_COMPACTION_RETIRED_MESSAGE,
   ErrorCodes,
   isCommandShellOption,
@@ -52,8 +53,9 @@ import {
 import type {
   AgentEventEnvelope,
   AskToolResolution,
-  PrimaryAgentId,
-  SubagentDefinition,
+  AgentId,
+  AgentCatalog,
+  AgentDefinition,
   SubagentWakeupSettings,
   SubagentSelfHandoffSettings,
   ContextCompactionRecord,
@@ -114,11 +116,11 @@ function testRuntimeIdentity(sessionId: string) {
 
 type RuntimeParams = {
   sessionId: string;
-  /** Primary Agent identity selected at launch; legacy modes normalize to it. */
-  agentId?: PrimaryAgentId;
-  /** Persona replacement for the builtin default; blank falls back. */
-  primaryAgentPrompt?: string;
-  /** @deprecated Use `agentId`; legacy session modes normalize to the primary Agent. */
+  /** Resolved root agent definition selected at launch (ADR 0354). */
+  agentDefinition?: AgentDefinition;
+  /** Frozen catalog snapshot incl. organization for this execution tree. */
+  agentCatalog?: AgentCatalog;
+  /** @deprecated Legacy launch echo; identity comes from `agentDefinition`. */
   mode?: Mode;
   /**
    * Projection a queued `agent.rebuildContext` installs. Separate from `mode`
@@ -142,9 +144,9 @@ type RuntimeParams = {
   pluginSkills?: PluginSkillDef[];
   /** Trusted extensions enabled for this session (D387). */
   trustedExtensions?: TrustedExtensionSpec[];
-  /** Delegates this session may spawn through `Task` (ADR 0062). */
-  subagents?: SubagentDefinition[];
-  /** Provider bindings for pinned models, keyed by `subagentModelKey`. */
+  /** @deprecated Superseded by `agentCatalog`; agents the session may spawn. */
+  subagents?: never;
+  /** Provider bindings for pinned models, keyed by `agentModelKey`. */
   subagentProviders?: Record<string, RuntimeProviderConfig>;
   /** Opted-in override keys, separate from definition-only pinned bindings. */
   subagentModelKeys?: string[];
@@ -220,7 +222,8 @@ async function runtimeFor(
   currentPrompt?: string,
 ): Promise<DesktopAgentRuntime> {
   const sessionId = String(params.sessionId);
-  const agentId = normalizeAgentId(params.agentId ?? params.mode);
+  const agentDefinition = params.agentDefinition ?? BUILTIN_DEFAULT_AGENT;
+  const agentId = normalizeAgentId(agentDefinition.id);
   if (!isCommandShellOption(params.commandShell) || !params.commandShell.available) {
     throw Object.assign(new Error("active command shell is invalid or unavailable"), {
       rpcCode: -32000,
@@ -242,7 +245,7 @@ async function runtimeFor(
   const pluginTools = params.pluginTools ?? [];
   const pluginSkills = params.pluginSkills ?? [];
   const trustedExtensions = params.trustedExtensions ?? [];
-  const subagents = params.subagents ?? [];
+  const agentCatalog = params.agentCatalog;
   const subagentModelKeys = params.subagentModelKeys ?? [];
   const subagentProviders = Object.fromEntries(
     Object.entries(params.subagentProviders ?? {}).map(([key, pinned]) => [
@@ -270,14 +273,13 @@ async function runtimeFor(
     });
   }
   const reusable = existing?.matches({
-    agentId,
-    primaryAgentPrompt: params.primaryAgentPrompt,
+    agentDefinition,
+    agentCatalog,
     provider,
     thinkingLevel,
     pluginTools,
     pluginSkills,
     trustedExtensions,
-    subagents,
     subagentProviders,
     subagentModelKeys,
     jevApiKey: params.jevApiKey,
@@ -312,7 +314,7 @@ async function runtimeFor(
     reusable.setSubagentSelfHandoff(params.subagentSelfHandoff);
     reusable.setSubagentContinueOnText(params.subagentContinueOnText);
     reusable.setSessionPermissionScope(sessionPermissionScope);
-    reusable.setPrimaryAgent(agentId);
+    reusable.setAgentDefinition(agentDefinition);
     return reusable;
   }
 
@@ -356,8 +358,8 @@ async function runtimeFor(
   const runtime = new DesktopAgentRuntime({
     host: hostProxy,
     sessionId,
-    agentId,
-    primaryAgentPrompt: params.primaryAgentPrompt,
+    agentDefinition,
+    agentCatalog,
     turnId: params.turnId,
     provider,
     commandShell: params.commandShell,
@@ -378,7 +380,6 @@ async function runtimeFor(
     pluginTools,
     pluginSkills,
     trustedExtensions,
-    subagents,
     subagentProviders,
     subagentModelKeys,
     projectPath: params.projectPath,
@@ -517,11 +518,8 @@ async function handle(method: string, params: any): Promise<unknown> {
           (envelope) => notify("native.agent.event", envelope),
           typeof params.userMessageId === "string" ? params.userMessageId : undefined,
           {
-            agentId: params.agentId as PrimaryAgentId | undefined,
-            primaryAgentPrompt:
-              typeof params.primaryAgentPrompt === "string"
-                ? params.primaryAgentPrompt
-                : undefined,
+            agentId: params.agentDefinition?.id as AgentId | undefined,
+            prompt: params.agentDefinition?.prompt,
             appendSystemPrompt:
               typeof params.appendSystemPrompt === "string"
                 ? params.appendSystemPrompt

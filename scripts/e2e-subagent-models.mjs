@@ -1,10 +1,17 @@
 #!/usr/bin/env node
-/** E2E-166 and E2E-SUBAGENT-ordered-model-fallback-preserves-work: real sidecar + local transport. */
+/**
+ * E2E-166 and E2E-SUBAGENT-ordered-model-fallback-preserves-work: real
+ * sidecar + local transport. Agents are fixture-defined under the ADR
+ * 0354 unified AgentDefinition/AgentCatalog contract (declared `id`,
+ * display-only `name`, `tools: "*"` for the whole ordinary catalog) —
+ * NOT Product E2E.
+ */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { readNdjsonLines } from "../packages/shared/dist/ndjson.js";
 import { fileURLToPath } from "node:url";
+import { fixtureAgentCatalog, runtimeAgentFields } from "./e2e/unified-agent-fixture.mjs";
 
 const requests = [];
 const resolutions = [];
@@ -88,17 +95,16 @@ const EXPECTED_INHERITED_PARENT_TOOLS = [
   "Skill",
 ];
 const builtinGeneralDefinition = {
-  name: "general",
+  id: "general",
+  name: "General",
   description: "A general-purpose subagent.",
-  tools: [],
-  inheritTools: true,
+  tools: "*",
   prompt: "Do the delegated work and report back.",
-  source: "builtin",
+  scope: "builtin",
 };
 const definition = (name, pin, options = {}) => ({
-  name, description: "Read-only fixture", tools: options.tools ?? ["Read"], prompt: "Return Fixture finished without using tools.",
-  source: "user",
-  ...(options.inheritTools ? { inheritTools: true } : {}),
+  id: name, name, description: "Read-only fixture", tools: options.tools ?? ["Read"], prompt: "Return Fixture finished without using tools.",
+  scope: "global",
   ...(pin ? { model: { providerId: "fixture", modelId: pin } } : {}),
 });
 const child = spawn(process.execPath, [fileURLToPath(new URL("../packages/agent-runtime/dist/sidecar.js", import.meta.url))], {
@@ -148,21 +154,24 @@ async function run(id, args, expectedModel, keys = ["fixture/allowed"], sessionI
   const inheritCatalog = options.inheritCatalog === true;
   const fallbackModels = options.fallbackModels;
   const primaryModel = options.primaryModel ?? (fallbackModels ? "unavailable-primary" : "private");
-  const subagents = [
+  const definitions = [
     { ...definition("reviewer", primaryModel),
       ...(fallbackModels ? { fallbackModels: fallbackModels.map((modelId) => ({ providerId: "fixture", modelId })) } : {}),
     },
     inheritCatalog ? builtinGeneralDefinition : definition("explorer"),
-    ...(inheritCatalog ? [definition("worker", undefined, { inheritTools: true, tools: [] })] : []),
+    ...(inheritCatalog ? [definition("worker", undefined, { tools: "*" })] : []),
   ];
   const marker = `scenario-${id}`;
   if (options.history) histories.set(sessionId, options.history);
   const before = requests.length;
   scenarios.set(id, { marker, args: { ...args, task: `Complete fixture ${id}.` } });
+  // Root `default` parents every delegate here, preserving the flat
+  // reachability the legacy flat list used to imply.
+  const catalog = fixtureAgentCatalog(definitions, Object.fromEntries(definitions.map((a) => [a.id, "default"])));
   await rpc("agent.prompt", {
     sessionId, turnId: id, content: marker, mode: "agent", provider: model("parent"), thinkingLevel: "off",
     commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
-    subagents,
+    ...runtimeAgentFields(catalog),
     pluginTools: inheritCatalog ? fixturePluginTools : undefined,
     pluginSkills: inheritCatalog ? fixtureSkills : undefined,
     subagentProviders: { ...bindings, ...options.bindings }, subagentModelKeys: keys,
@@ -238,14 +247,14 @@ async function run(id, args, expectedModel, keys = ["fixture/allowed"], sessionI
     if (args.agent === "worker") {
       assert.match(
         parent.tools.find((tool) => tool.function?.name === "Task").function.description,
-        /worker \(tools: inherit\)/,
+        /\(worker; tools: \*\)/,
       );
       assert.match(system, /# Skills/);
       assert.match(system, /fixture\.skills\/release-notes/);
-      assert.ok(delegatedToolNames.includes("Skill"), "inherit worker receives Skill");
+      assert.ok(delegatedToolNames.includes("Skill"), "star-tools worker receives Skill");
       assert.ok(
         delegatedToolNames.includes("plugin_fixture_echo"),
-        "inherit worker receives the fixture plugin tool",
+        "star-tools worker receives the fixture plugin tool",
       );
       assert.match(delegatedSystem, /# Skills/);
       assert.match(delegatedSystem, /fixture\.skills\/release-notes/);
@@ -253,18 +262,18 @@ async function run(id, args, expectedModel, keys = ["fixture/allowed"], sessionI
       for (const inherited of EXPECTED_INHERITED_PARENT_TOOLS) {
         assert.ok(
           delegatedToolNames.includes(inherited),
-          `inherit worker receives parent catalog tool ${inherited}`,
+          `star-tools worker receives parent catalog tool ${inherited}`,
         );
       }
       for (const denied of INHERIT_DENY_TOOLS) {
-        assert.ok(!delegatedToolNames.includes(denied), `${denied} must not be inherited`);
+        assert.ok(!delegatedToolNames.includes(denied), `${denied} must not be inherited by the star-tools worker`);
       }
     } else {
-      // The builtin `general` declares `tools: inherit` and pins no model or
+      // The builtin `general` declares `tools: "*"` and pins no model or
       // thinking level, so it receives the parent catalog (minus the deny
       // list), Skill guidance, and the parent session's model.
-      assert.ok(delegatedToolNames.includes("Skill"), "builtin general receives Skill via inherit");
-      assert.ok(delegatedToolNames.includes("plugin_fixture_echo"), "builtin general receives the fixture plugin tool via inherit");
+      assert.ok(delegatedToolNames.includes("Skill"), "builtin general receives Skill via star tools");
+      assert.ok(delegatedToolNames.includes("plugin_fixture_echo"), "builtin general receives the fixture plugin tool via star tools");
       assert.match(delegatedSystem, /# Skills/);
       assert.match(delegatedSystem, /fixture\.skills\/release-notes/);
       for (const inherited of EXPECTED_INHERITED_PARENT_TOOLS) {

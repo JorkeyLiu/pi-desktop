@@ -6,8 +6,9 @@ import { DesktopAgentRuntime } from "./runtime.js";
 import type { RuntimeProviderConfig } from "./runtime.js";
 import type {
   CommandShellOption,
-  SubagentDefinition,
+  AgentDefinition,
 } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 
 /**
  * TaskSteer through the real child loop.
@@ -118,12 +119,13 @@ const commandShell: CommandShellOption = {
   isDefault: true,
 };
 
-const worker: SubagentDefinition = {
+const worker: AgentDefinition = {
+  id: "worker",
   name: "worker",
   description: "Do the work and report back.",
   tools: ["Read"],
   prompt: "Do the work and report back.",
-  source: "builtin",
+  scope: "builtin",
 };
 
 function providerFor(port: number): RuntimeProviderConfig {
@@ -161,7 +163,7 @@ describe("TaskSteer loop integration", () => {
         provider: providerFor(port),
         commandShell,
         thinkingLevel: "off",
-        subagents: [worker],
+        agentCatalog: { agents: [BUILTIN_DEFAULT_AGENT, worker], organization: { parents: { worker: "default" } }, diagnostics: [] },
         onEvent: vi.fn(),
       });
       try {

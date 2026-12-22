@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { portalToBody } from "../../lib/portal-visibility";
 import { useTranslation } from "react-i18next";
-import type { PrimaryAgentDefinition, ProjectWorkspace, SessionCollaborationSummary, SessionReference } from "@pi-desktop/shared";
+import type { AgentDefinition, ProjectWorkspace, SessionCollaborationSummary, SessionReference } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
-import { primaryAgentCatalogScope, primaryAgentDisplayLabel } from "../../lib/primary-agent-display";
+import { agentCatalogScope, agentDisplayLabel } from "../../lib/agent-display";
 import { IconArrowUpRight, IconBranch, IconClock, IconFolder } from "../../components/icons";
 import { observeSessionCollaboration } from "./session-collaboration-reader";
 import {
@@ -47,7 +47,7 @@ export function SessionHoverCard({
     space: card.space,
     branch: card.branch,
   });
-  const [sessionAgents, setSessionAgents] = useState<PrimaryAgentDefinition[]>();
+  const [sessionAgents, setSessionAgents] = useState<AgentDefinition[]>();
   const { session, target } = card;
 
   useEffect(() => {
@@ -74,7 +74,7 @@ export function SessionHoverCard({
     let current = true;
     setSessionAgents(undefined);
     void api
-      .primaryAgentCatalog(primaryAgentCatalogScope(session.projectPath))
+      .agentCatalog(agentCatalogScope(session.projectPath))
       .then((catalog) => {
         if (current) setSessionAgents(catalog.agents);
       })
@@ -116,7 +116,7 @@ export function SessionHoverCard({
     return () => observer.disconnect();
   }, [target]);
 
-  const agentLabel = primaryAgentDisplayLabel(session.agentId, sessionAgents, t);
+  const agentLabel = agentDisplayLabel(session.agentId, sessionAgents, t);
   const result = summary ? currentCollaborationResult(summary) : undefined;
   const modelLabel = summary?.modelName || summary?.providerName;
   const timestamp = (value: string | undefined) => formatSessionTimestamp(value, i18n.language);

@@ -1,30 +1,35 @@
 /**
- * Where subagent definitions come from, and how a definition's model pin turns
- * into a usable provider binding (ADR 0062).
+ * Where unified agent definitions come from, and how a definition's model
+ * pin turns into a usable provider binding (ADR 0354).
  *
- * Discovery has two sources, in shadowing order: the user's global
- * `~/.agents/subagents/*.md` documents handed in by Electron main (D202), and
- * the definitions PI-Desktop ships. Project workspaces never provide subagents;
- * a repository cannot silently add a delegate to a user's agent catalog.
+ * Discovery follows the former primary-agent seam: builtin definitions,
+ * the user's global `~/.agents/agents/*.md`, and the project's
+ * `<project>/.agents/agents/*.md`, shadowing by `id` (project > global >
+ * builtin). Electron main/host-core may instead hand already-scanned
+ * documents in; this module keeps one parser and one merge for all sources.
+ * The organization is stored separately (`~/.agents/organization.json`);
+ * an absent file materializes the shipped builtin organization, and an
+ * explicitly saved empty organization stays empty.
  *
- * The builtin is inline rather than a packaged resource file: it must exist in
- * every install for the `Task` tool to be worth offering, and a missing-file
- * fallback path is a worse failure mode than a constant. Its document lives in
- * `@pi-desktop/shared` (`BUILTIN_SUBAGENT_DOCUMENT`) so Settings' fallback and
- * the runtime catalog parse the same source.
+ * Load failures degrade to diagnostics: a malformed document must not cost
+ * the session its other agents, let alone its turn.
  */
 
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  BUILTIN_SUBAGENT_DOCUMENT,
-  mergeSubagentDefinitions,
-  parseSubagentDefinition,
-  subagentModelKey,
-  subagentPinnedProviders,
+  BUILTIN_AGENT_ORGANIZATION,
+  MAX_AGENTS,
   OAUTH_AUTH_KIND,
-  type SubagentDefinition,
+  agentModelKey,
+  builtinAgentDefinitions,
+  parseAgentDefinition,
+  validateAgentOrganization,
+  type AgentCatalog,
+  type AgentDefinition,
+  type AgentOrganization,
+  type AgentScope,
 } from "@pi-desktop/shared";
 import {
   capabilitiesFromModelConfig,
@@ -46,177 +51,214 @@ export type VendorModelBinding = ThinkingCapabilitySet & {
   modelConfig: ModelConfig;
 };
 
-/** Global directory for user-owned definitions; project roots are not consulted. */
-export function subagentDefinitionDir(_workspaceRoot: string): string {
-  return join(homedir(), ".agents", "subagents");
+/** Global directory for user-owned definitions. */
+export function agentDefinitionDir(_workspaceRoot?: string | null): string {
+  return join(homedir(), ".agents", "agents");
+}
+
+/** Project directory for project-owned definitions. */
+export function projectAgentDefinitionDir(projectPath: string): string {
+  return join(projectPath, ".agents", "agents");
+}
+
+/** Organization file location next to the global definitions directory. */
+export function agentOrganizationPath(): string {
+  return join(homedir(), ".agents", "organization.json");
+}
+
+/** Definitions PI-Desktop ships (`default` and `general`), parsed afresh. */
+export function builtinAgentCatalogDefinitions(): AgentDefinition[] {
+  return builtinAgentDefinitions();
 }
 
 /**
- * Definitions PI-Desktop ships: the single general-purpose builtin whose
- * document lives in `@pi-desktop/shared`
- * (`BUILTIN_SUBAGENT_DOCUMENT`), so the runtime catalog and the Settings
- * fallback parse the same source. It declares `tools: inherit` and pins
- * no model or thinking level, so it runs with the parent session's tools,
- * model, and thinking level (ADR 0246).
+ * One document from a registry scan. Electron main reads the registry —
+ * host-core owns it — and hands the documents in.
  */
-export const BUILTIN_SUBAGENT_DOCUMENTS: readonly string[] = [
-  BUILTIN_SUBAGENT_DOCUMENT,
-];
-
-/** Parsed builtins, rebuilt per call so a bad constant surfaces as a
- * diagnostic in exactly the same way a bad project document does. */
-function builtinSubagents(): {
-  definitions: SubagentDefinition[];
-  diagnostics: string[];
-} {
-  const definitions: SubagentDefinition[] = [];
-  const diagnostics: string[] = [];
-  for (const raw of BUILTIN_SUBAGENT_DOCUMENTS) {
-    const parsed = parseSubagentDefinition(raw, { source: "builtin" });
-    if (parsed.ok) definitions.push(parsed.definition);
-    else diagnostics.push(`builtin subagent invalid: ${parsed.errors.join("; ")}`);
-  }
-  return { definitions, diagnostics };
-}
-
-async function loadGlobalSubagents(
-  dir: string,
-): Promise<{ definitions: SubagentDefinition[]; diagnostics: string[] }> {
-  const definitions: SubagentDefinition[] = [];
-  const diagnostics: string[] = [];
-  let names: string[];
-  try {
-    names = (await readdir(dir)).filter((name) => /\.md$/i.test(name)).sort();
-  } catch {
-    // No `~/.agents/subagents` directory is the common case, not an error.
-    return { definitions, diagnostics };
-  }
-  for (const name of names) {
-    const filePath = join(dir, name);
-    let raw: string;
-    try {
-      raw = await readFile(filePath, "utf8");
-    } catch (err) {
-      diagnostics.push(
-        `${filePath}: unreadable (${err instanceof Error ? err.message : String(err)})`,
-      );
-      continue;
-    }
-    const parsed = parseSubagentDefinition(raw, {
-      source: "user",
-      fallbackName: name,
-      filePath,
-    });
-    for (const warning of parsed.warnings) diagnostics.push(`${filePath}: ${warning}`);
-    if (parsed.ok) definitions.push(parsed.definition);
-    else diagnostics.push(`${filePath}: ${parsed.errors.join("; ")}`);
-  }
-  return { definitions, diagnostics };
-}
-
-/**
- * One document from the user's registry (D202). Electron main reads the
- * registry — host-core owns it — and hands the documents in, so this module
- * keeps one parser and one merge for all three sources.
- */
-export type UserSubagentDocument = {
-  /** Registry id, used as the fallback name when the frontmatter omits one. */
+export type UserAgentDocument = {
+  /** Registry id, for diagnostics only; identity comes from the document. */
   id: string;
   /** Raw document text, frontmatter included. */
   document: string;
   /** Absolute path, so a diagnostic and the UI can point at the same file. */
   filePath?: string;
+  /** Owning level; absent defaults by source list (see load options). */
+  scope?: AgentScope;
 };
 
-export type LoadSubagentOptions = {
+export type LoadAgentCatalogOptions = {
   /** Global directory override, primarily for isolated tests. */
   overrideDir?: string;
-  /** Documents already scanned by host-core from `~/.agents/subagents`. */
-  userDocuments?: readonly UserSubagentDocument[];
-  /**
-   * Handles whose shipped definition the user turned off (D202 activation for
-   * builtins, which are constants rather than documents). Their definitions
-   * stay out of `definitions` but still reach `builtins`.
-   */
+  /** Project directory override; defaults to `<project>/.agents/agents`. */
+  projectOverrideDir?: string;
+  /** Documents already scanned by host-core from the global directory. */
+  userDocuments?: readonly UserAgentDocument[];
+  /** Documents already scanned by host-core from the project directory. */
+  projectDocuments?: readonly UserAgentDocument[];
+  /** Definition ids whose shipped builtin row is switched off. */
   disabledBuiltins?: readonly string[];
+  /** Organization override; absent reads the organization file, then builtin. */
+  organization?: AgentOrganization;
+  /** Organization file override; absent reads the default global path. */
+  organizationPath?: string;
 };
 
-function loadUserSubagents(documents: readonly UserSubagentDocument[]): {
-  definitions: SubagentDefinition[];
-  diagnostics: string[];
-} {
-  const definitions: SubagentDefinition[] = [];
+function parseDocuments(
+  documents: readonly UserAgentDocument[],
+  scope: AgentScope,
+  projectPath: string | undefined,
+): { definitions: AgentDefinition[]; diagnostics: string[] } {
+  const definitions: AgentDefinition[] = [];
   const diagnostics: string[] = [];
   for (const entry of documents) {
-    const label = entry.filePath ?? `user subagent "${entry.id}"`;
-    const parsed = parseSubagentDefinition(entry.document, {
-      source: "user",
-      fallbackName: entry.id,
-      ...(entry.filePath ? { filePath: entry.filePath } : {}),
-    });
+    const label = entry.filePath ?? `agent document "${entry.id}"`;
+    const parsed = parseAgentDefinition(entry.document);
     for (const warning of parsed.warnings) diagnostics.push(`${label}: ${warning}`);
-    if (parsed.ok) definitions.push(parsed.definition);
-    else diagnostics.push(`${label}: ${parsed.errors.join("; ")}`);
+    if (!parsed.ok) {
+      diagnostics.push(`${label}: ${parsed.errors.join("; ")}`);
+      continue;
+    }
+    definitions.push({
+      ...parsed.definition,
+      scope: entry.scope ?? scope,
+      ...(entry.filePath ? { source: { scope: entry.scope ?? scope, path: entry.filePath } } : {}),
+      ...(projectPath ? { projectPath } : {}),
+    });
   }
   return { definitions, diagnostics };
 }
 
-/**
- * Definitions offered to a session: the user's global documents and the
- * builtins, minus the builtins the user turned off. Load failures degrade to
- * diagnostics: a malformed document must not cost the session its other
- * delegates, let alone its turn.
- *
- * `builtins` carries every shipped definition that still wins its handle,
- * whether or not it is switched on, so Settings can render an off builtin as a
- * row with its own switch; `definitions` is what `Task` may actually offer.
- */
-export async function loadSubagentDefinitions(
-  workspaceRoot: string | null | undefined,
-  options: LoadSubagentOptions = {},
-): Promise<{
-  definitions: SubagentDefinition[];
-  builtins: SubagentDefinition[];
-  diagnostics: string[];
-}> {
-  const builtin = builtinSubagents();
-  const dir =
-    options.overrideDir ??
-    (workspaceRoot ? subagentDefinitionDir(workspaceRoot) : undefined);
-  const disk =
-    options.userDocuments === undefined && dir
-      ? await loadGlobalSubagents(dir)
-      : { definitions: [], diagnostics: [] };
-  const user = loadUserSubagents(options.userDocuments ?? []);
-  const merged = mergeSubagentDefinitions([
-    ...disk.definitions,
-    ...user.definitions,
-    ...builtin.definitions,
-  ]);
-  const diagnostics = [
-    ...disk.diagnostics,
-    ...user.diagnostics,
-    ...builtin.diagnostics,
-  ];
-  if (merged.dropped.length > 0) {
-    diagnostics.push(
-      `dropped subagents past the catalog cap: ${merged.dropped.join(", ")}`,
-    );
+async function loadDocumentDir(
+  dir: string,
+  scope: AgentScope,
+  projectPath: string | undefined,
+): Promise<{ definitions: AgentDefinition[]; diagnostics: string[] }> {
+  let names: string[];
+  try {
+    names = (await readdir(dir)).filter((name) => /\.md$/i.test(name)).sort();
+  } catch {
+    // A missing directory is the common case, not an error.
+    return { definitions: [], diagnostics: [] };
   }
-  // A switched-off builtin is excluded from the delegation catalog and from
-  // nothing else: a user document of the same name still shadows it, and a
-  // handle the user re-enables needs no document of its own to come back.
-  const disabled = new Set(options.disabledBuiltins ?? []);
-  const builtins = merged.definitions.filter(
-    (definition) => definition.source === "builtin",
+  const documents: UserAgentDocument[] = [];
+  const diagnostics: string[] = [];
+  for (const name of names) {
+    const filePath = join(dir, name);
+    try {
+      documents.push({ id: name, document: await readFile(filePath, "utf8"), filePath });
+    } catch (err) {
+      diagnostics.push(
+        `${filePath}: unreadable (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+  }
+  const parsed = parseDocuments(documents, scope, projectPath);
+  return { definitions: parsed.definitions, diagnostics: [...diagnostics, ...parsed.diagnostics] };
+}
+
+async function loadOrganizationFile(
+  path: string,
+): Promise<AgentOrganization | undefined> {
+  try {
+    const raw = await readFile(path, "utf8");
+    const parsed = JSON.parse(raw) as { parents?: Record<string, string> } | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const parents = parsed.parents;
+    if (!parents || typeof parents !== "object" || Array.isArray(parents)) return undefined;
+    const clean: Record<string, string> = {};
+    for (const [child, parent] of Object.entries(parents)) {
+      if (typeof parent === "string") clean[child] = parent;
+    }
+    return { parents: clean };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolve the catalog for one project context: builtin, global, and project
+ * definitions shadowed by `id`, plus the organization. The returned
+ * `builtins` carry every shipped definition that still wins its id, whether
+ * or not it is switched on, so Settings can render an off builtin as a row;
+ * `catalog.agents` is what a session may launch or delegate to.
+ */
+export async function loadAgentCatalog(
+  workspaceRoot: string | null | undefined,
+  options: LoadAgentCatalogOptions = {},
+): Promise<AgentCatalog & { builtins: AgentDefinition[] }> {
+  const diagnostics: string[] = [];
+  const builtins = builtinAgentCatalogDefinitions();
+
+  const globalDir = options.overrideDir ?? agentDefinitionDir(workspaceRoot);
+  const projectDir =
+    options.projectOverrideDir ??
+    (workspaceRoot ? projectAgentDefinitionDir(workspaceRoot) : undefined);
+
+  const diskGlobal =
+    options.userDocuments === undefined
+      ? await loadDocumentDir(globalDir, "global", undefined)
+      : { definitions: [], diagnostics: [] };
+  const handedGlobal = parseDocuments(options.userDocuments ?? [], "global", undefined);
+  const diskProject =
+    options.projectDocuments === undefined && projectDir
+      ? await loadDocumentDir(projectDir, "project", workspaceRoot ?? undefined)
+      : { definitions: [], diagnostics: [] };
+  const handedProject = parseDocuments(
+    options.projectDocuments ?? [],
+    "project",
+    workspaceRoot ?? undefined,
   );
+  diagnostics.push(
+    ...diskGlobal.diagnostics,
+    ...handedGlobal.diagnostics,
+    ...diskProject.diagnostics,
+    ...handedProject.diagnostics,
+  );
+
+  // Shadowing by id: project > global > builtin. Inputs are ordered
+  // seeded-first within each level, so the first row for an id wins.
+  const byId = new Map<string, AgentDefinition>();
+  const dropped: string[] = [];
+  const offer = (definition: AgentDefinition) => {
+    if (byId.has(definition.id)) return;
+    if (byId.size >= MAX_AGENTS) {
+      dropped.push(definition.id);
+      return;
+    }
+    byId.set(definition.id, definition);
+  };
+  for (const definition of handedProject.definitions) offer(definition);
+  for (const definition of diskProject.definitions) offer(definition);
+  for (const definition of handedGlobal.definitions) offer(definition);
+  for (const definition of diskGlobal.definitions) offer(definition);
+  for (const definition of builtins) offer(definition);
+  if (dropped.length > 0) {
+    diagnostics.push(`dropped agents past the catalog cap: ${dropped.join(", ")}`);
+  }
+
+  const disabled = new Set(options.disabledBuiltins ?? []);
+  const winningBuiltins = [...byId.values()].filter(
+    (definition) => definition.scope === "builtin",
+  );
+  const agents = [...byId.values()].filter(
+    (definition) => !(definition.scope === "builtin" && disabled.has(definition.id)),
+  );
+
+  let organization =
+    options.organization ??
+    (await loadOrganizationFile(options.organizationPath ?? agentOrganizationPath())) ??
+    BUILTIN_AGENT_ORGANIZATION;
+  const orgIssues = validateAgentOrganization(organization);
+  if (orgIssues.length > 0) {
+    for (const issue of orgIssues) diagnostics.push(`organization: ${issue.message}`);
+    organization = BUILTIN_AGENT_ORGANIZATION;
+  }
+
   return {
-    definitions: merged.definitions.filter(
-      (definition) =>
-        !(definition.source === "builtin" && disabled.has(definition.name)),
-    ),
-    builtins,
-    diagnostics,
+    agents,
+    organization,
+    diagnostics: diagnostics.map((message) => ({ message })),
+    builtins: winningBuiltins,
   };
 }
 
@@ -281,17 +323,31 @@ export function subagentProviderLookupError(
   return `no provider matches "${providerId}"`;
 }
 
+/** Distinct providers pinned across definitions, capped like the catalog. */
+function pinnedProviders(definitions: readonly AgentDefinition[]): string[] {
+  const providers: string[] = [];
+  for (const definition of definitions) {
+    for (const pin of [definition.model, ...(definition.fallbackModels ?? [])]) {
+      const providerId = pin?.providerId;
+      if (!providerId || providers.includes(providerId)) continue;
+      if (providers.length >= 8) return providers;
+      providers.push(providerId);
+    }
+  }
+  return providers;
+}
+
 /**
  * Resolve every distinct model pin into a provider binding the sidecar can
- * use, keyed by `subagentModelKey`.
+ * use, keyed by `agentModelKey`.
  *
  * A pin that cannot be resolved is deliberately left out of the map instead of
  * falling back to the session provider: a definition that asks for a cheap
  * model must not silently start spending the expensive one. The runtime turns
  * the missing entry into a tool error naming the pin.
  */
-export async function resolveSubagentProviders(input: {
-  definitions: readonly SubagentDefinition[];
+export async function resolveAgentProviders(input: {
+  definitions: readonly AgentDefinition[];
   providers: readonly SubagentProviderSource[];
   getSecret: (providerId: string) => Promise<string | undefined>;
   /** Per-model binding for a vendor-account row, resolved by Electron main. */
@@ -310,15 +366,15 @@ export async function resolveSubagentProviders(input: {
 }> {
   const resolved: Record<string, RuntimeProviderConfig> = {};
   const diagnostics: string[] = [];
-  const allowed = subagentPinnedProviders(input.definitions);
+  const allowed = pinnedProviders(input.definitions);
   const secrets = new Map<string, string | undefined>();
 
   const pins = input.definitions.flatMap((definition) =>
     [definition.model, ...(definition.fallbackModels ?? [])]
-      .flatMap((pin) => pin ? [{ name: definition.name, pin }] : []),
+      .flatMap((pin) => pin ? [{ name: definition.id, pin }] : []),
   );
   for (const { name, pin } of pins) {
-    const key = subagentModelKey(pin);
+    const key = agentModelKey(pin);
     if (resolved[key]) continue;
     if (!allowed.includes(pin.providerId)) {
       diagnostics.push(

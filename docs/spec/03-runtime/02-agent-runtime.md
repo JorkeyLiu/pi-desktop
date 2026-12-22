@@ -766,6 +766,25 @@ explains that the compaction replaced the view; that copy is UI-owned.
 
 ## 5b. Primary Agent selection (no operating modes)
 
+**Unified catalog (ADR 0354).** There is no separate primary-agent pool
+beside a subagent pool: `default`, `general`, and every user definition are
+rows of the one `AgentDefinition` catalog
+(`packages/shared/src/agent-definition.ts`, split into
+`agent-definition-types.ts` / `agent-tools.ts` /
+`agent-definition-parse.ts` / `agent-organization.ts` / `agent-launch.ts`
+with the entry file re-exporting all of them). Identity, scope shadowing,
+and launch fallback below describe that catalog's resolution.
+
+Root model origin: a session persists `modelSelectionSource`
+(`"user" | "agent" | "default"`, nullable, at the same level as
+`providerId`/`modelId` on the session record). Only an explicit Composer
+choice writes `"user"`; absent, `null`, or an unknown value is automatic
+resolution and never counts as `"user"`. At root launch the precedence is
+explicit user selection > the launched agent definition's pin >
+environment default, and the explicit user choice covers only the agent
+the user is operating — it is not inherited by delegates, whose own pins
+(or a spawning `Task` call's pin) apply instead.
+
 *(D670 / ADR 0343: this section supersedes the former `Agent | Plan | Goal`
 operating-mode selector, the `OperatingMode` / `ProposalKind` /
 `PlanningState` / `PlanExecutionState` projection, the contract-mode approval
@@ -1019,42 +1038,25 @@ that cannot be carried fails visibly.
 The session Agent can hand separable pieces of work to delegates that run in
 their own context, in the background, and report back on demand.
 
-**Catalog.** Definitions are Markdown documents from two sources: the one
-builtin shipped inline (`general`, defined once in `@pi-desktop/shared` as
-`BUILTIN_SUBAGENT_DOCUMENT` and parsed by both the runtime catalog and the
-Settings fallback) and the global user documents under
-`~/.agents/subagents/*.md`. There is no project-level subagent directory and
-`.pi/agents` is not scanned for capabilities. User documents are filtered by
-the app-local enabled state before they reach the loader, and the shipped
-builtins are filtered by that same app-local state inside it (ADR 0270).
-Electron main loads
-`subagentProviders` in the sidecar params, so editing a definition takes effect
-on the next prompt. The catalog is capped at `MAX_SUBAGENT_DEFINITIONS` (16);
-a malformed or unreadable document becomes a launch diagnostic and never fails
-the launch. Transcripts keep rendering the persisted agent name from history,
-so delegations made under retired builtin names still display; resuming one by
-a removed builtin name is incompatible (the catalog no longer contains it) and
-returns an unknown-agent tool error rather than migrating the record.
+**Catalog (ADR 0354).** There is one definition pool: the unified
+`AgentDefinition` documents along the primary seam — project
+(`<project>/.agents/agents/`) over global (`~/.agents/agents/`) over the
+builtins `default` and `general` shipped in `@pi-desktop/shared`. The
+organization is a separate global document (ADR 0354). Scope shadowing,
+enable provenance, duplicate-id exclusion, diagnostics, and launch
+fallback follow §5b. Transcripts keep rendering the persisted agent name
+from history.
 
-Frontmatter adds `permission: inherit | ask | accept-edits | auto` (default
-`inherit`), which controls the scope the delegate's tool calls resolve under
-instead of the session mode (§5f.1). `tools: inherit` (alone or with assignable
-extras) opts a definition into the parent session's live tool catalog minus a
-deny list (ADR 0246 / D415); the shipped `general` builtin declares
-`tools: inherit`, pins no `model` or `thinkingLevel`, and therefore inherits
-the parent session's tools, model, and thinking level. `idle-timeout`
-and `max-duration` still parse for compatibility but no longer kill a run
-(D328). Only builtin and user definitions may declare a permission scope —
-both express a choice the user already made, whereas a project definition
-arrives with the repository, so honoring its scope would let cloned code grant
-itself `auto`. A project document that declares a non-`inherit` scope keeps
-loading with a warning and its delegates run under the session's effective
-mode; a user who wants the scope copies the document into their own agents
-directory. The builtin `general` does
-not override the parent session by default: it follows `auto` completely
-(including explicit external paths) while `ask` and `accept-edits` retain
-their normal approval behavior. An explicit builtin or user scope remains an
-intentional override.
+A definition carries only the agent itself: stable declared `id` (primary
+grammar, ≤64 chars; `name` is display text, never an address), `description`,
+persona prompt, ordinary-tool selection, and stored model preferences.
+`tools` is `"*"` (every applicable ordinary tool the environment offers),
+an explicit ordinary-tool name list, or `[]` (deliberately no ordinary
+tools); it never selects delegation or position-exclusive tools, and there
+is no `inherit` token. `model` is the object pin `{ providerId, modelId }`,
+with `fallbackModels`, `thinkingLevel`, and `maxTokens` as stored
+preferences. A definition declares no permission scope, no delegation
+opt-in, and no depth: retired keys are diagnosed with warnings and ignored.
 
 **Tools (ADR 0089).** Delegation is a four-tool lifecycle, built only in Agent
 mode and only when the catalog is non-empty, and all four belong to the Agent
@@ -1150,12 +1152,19 @@ core set rather than the on-demand catalog of §7.1:
   waits for each abort to settle, then persists `status: "stopped"` with
   `completedAt` on `details.stopped[]`. Stopped delegations read as `stopped`.
 - `TaskSteer(delegationId, message)` — queues one follow-up message into a still-running delegation the parent model started itself (ADR 0337). Agent mode only, parent-model only, current-runtime only, live-only: unknown, settled, stopping, loop-less, or delegate-issued targets fail with a coded tool error and no side effect, and `Task(resume)` stays the settled-chain path. The message reaches the child at its next turn boundary without interrupting its current tool batch; the receipt says `queued` with `delivery: "next_turn"` and `source: "model"`, confirming queueing only, never consumption. The queued row keeps the existing `user` role and steering storage — no migration, no new table — and the provenance rides the receipt, never the persisted row.
-- Bounded nested delegation (ADR 0353) — a definition may declare
-  `canDelegate: true` (default false); only such a delegate receives
-  `Task`/`TaskWait`/`TaskList`/`TaskStop`/`TaskSteer`. The root may spawn a
-  delegating definition (a user definition declaring `canDelegate: true`) or a leaf; a delegating child may
-  spawn **leaf definitions only** (hard maximum depth 2 edges, enforced on
-  spawn and on `resume`). Every `Task` result/details/list/status entry
+- Organization-derived nested delegation (ADR 0354) — delegation tools
+  (`Task`/`TaskWait`/`TaskList`/`TaskStop`/`TaskSteer`) are derived, never
+  selected: an executing agent receives them when it has reachable
+  descendants in the global single-parent `AgentOrganization` forest.
+  Admission is strict-descendant traversal relative to the caller against
+  the current project's enabled set; a missing or disabled intermediate
+  node blocks its whole subtree (the user may still start those agents
+  directly — reachability constrains delegation, not ownership). There is
+  no numeric depth limit and no leaf-only tier: each step moves strictly
+  downward in a finite acyclic forest, so a chain terminates by structure.
+  Admission is enforced on spawn and on `resume`; an executing run's
+  established ownership and reporting line are execution facts and do not
+  drift when the organization document changes. Every `Task` result/details/list/status entry
   carries `parentDelegationId` (undefined for root-spawned) and the chain id;
   emitted child messages use the *immediate spawning `Task`* as
   `parentToolCallId` (`nestedParentToolCallId` keeps its independent
@@ -1546,14 +1555,16 @@ so the adapter's derived `max_tokens` / `max_completion_tokens` /
 `max_output_tokens` carry it, and it binds that delegate's own responses only —
 the session's requests keep the model binding. A value past the ceiling is a
 typo and is clamped rather than forwarded to the provider.
-The only builtin is `general` (leaf). Delegating coordinators are user
-definitions: a user document may declare `canDelegate: true` (for example a
-global `nexus` under `~/.agents/subagents`), making it §5f.1-bound; nothing
-delegating ships as a builtin. `general` declares
-`tools: inherit` (ADR 0246): it receives the parent session's live tool catalog
-minus the deny list, so it can write only insofar as the inherited catalog and
-the permission mode above allow, and it can open `BrowserPreview` only when the
-parent catalog includes it.
+Both shipped builtins are `default` and `general`; the shipped
+organization makes `general` a direct subordinate of `default`, preserving
+ordinary root-to-`general` delegation (an explicitly saved empty
+organization is truly empty). `general` declares `tools: "*"`: every
+applicable ordinary tool the environment offers, excluding delegation and
+position-bound tools, so it can write only insofar as the environment's
+session permission allows. Any enabled definition — including a
+zero-ordinary-tool coordinator — may be root-launched by the user and, when
+it has reachable descendants, may delegate to them at any depth the forest
+allows.
 `BrowserPreview` only opens a live-reloading workspace HTML page; responsive,
 keyboard-focus, and reduced-motion checks require project-provided browser
 tests or other tooling. Its statuses are `completed`, `failed`,
@@ -1887,23 +1898,15 @@ commits and merges in the session worktree, waiting at most a few seconds for
 tools already running. Read-only and Bash-only delegates, and every delegate
 of a non-isolated session, are unchanged.
 
-### 5f.1 Delegate permission scope (ADR 0089)
+### 5f.1 Delegate permission (ADR 0354)
 
-A delegate's tool calls flow through the same host `tools.execute` path as the
-parent's. When the definition declares a non-`inherit` `permission` **and its
-source is `builtin` or `user`**, the sidecar attaches the scope to the
-delegate's tool RPCs and host-core resolves the call under that mode instead of
-the session's effective permission mode. With no declared scope — the default,
-and the policy used by the builtins — no override is attached, so the delegate
-inherits the parent's effective permission mode, including `auto` for explicit
-external paths. A `project` definition's declared scope is dropped at parse
-time with a warning, so opening an untrusted repository cannot escalate its
-own delegates past the session mode. Two gates stay above any explicit scope,
-exactly as they stay above the session mode: the contract modes' hard deny
-(delegation only exists in Agent mode) and the external-path gate. An explicit
-`accept-edits` still means "Write/Edit inside the workspace resolve without a
-prompt; external paths and other tools keep their normal approval behavior";
-an explicit scope remains an intentional override.
+Definitions carry no permission field, and there is no per-definition scope
+to resolve: every executing agent in a delegation tree — root and delegates
+at any depth — resolves its tool calls under the environment's effective
+session permission mode through the same host `tools.execute` path.
+Skipping an intermediate organization node cannot bypass or add a
+permission layer, because no definition declares one. The external-path
+gate applies exactly as it does to the session's own calls.
 
 The surrounding contracts live in `03-tools-and-permissions.md` §10.2 (what a
 delegate may call), `04-data-storage.md` §4.7a (persisted attribution),
@@ -2453,11 +2456,14 @@ order: the delegation framing, the definition's Markdown body, and the tool
 guidance its resolved tools earn. The body sits ahead of the workspace guidance
 so a project's own instructions still have the last word.
 
-The framing states the shape of the delegate's situation, which is not
-inferable from the body: it is one delegated task, the delegate cannot see the
-user, ask a question, or delegate further, it has exactly the listed tools, and
-its final message is the only thing the main agent receives. Listed names are
-the spawn-time resolved set when `tools: inherit` is on. A read-only
+The framing states execution facts that are not inferable from the body:
+the current agent, its direct owner (or that the user started it), the
+delegates it may currently reach, and its effective tools. It must not
+prescribe the user's way of working, assert a leaf-only position, or grant
+tools, models, or permissions beyond what the session and the resolved
+definition already allow. Listed names are the spawn-time resolved set
+(`"*"` expanded against the environment, or the definition's explicit
+ordinary-tool list). A read-only
 definition is additionally told never to report an edit it could not have made;
 a write-capable one is told to touch only the files the task is about.
 Mutation framing uses the resolved set, not the raw frontmatter extras.

@@ -464,16 +464,16 @@ globalThis.toolReviewProbe = async (payloads: ToolReviewPayloads) => {
       { turns: turns.length, toolRows: toolRows.length },
     );
 
-    const subagentList = document.createElement("div");
-    subagentList.className = "subagent-transcript-list";
-    column.append(subagentList);
+    const delegateRows = document.createElement("div");
+    delegateRows.className = "subagent-transcript-list";
+    column.append(delegateRows);
     const subagentHosts: HTMLElement[] = [];
     const subagentMessagesById = new Map<string, UiMessage>();
     for (const row of toolRows) {
       if (row.kind !== "tool") continue;
       subagentMessagesById.set(row.message.id, row.message);
       // Exactly what `SubagentTranscriptTab` mounts for a delegate tool row.
-      subagentHosts.push(mount(subagentList, <ToolRow message={row.message} />));
+      subagentHosts.push(mount(delegateRows, <ToolRow message={row.message} />));
     }
     await settle();
     const subCounts = subagentHosts.map((host) => countsText(host));

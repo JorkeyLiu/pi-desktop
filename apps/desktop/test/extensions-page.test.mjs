@@ -38,7 +38,9 @@ const hostCapabilitySources = [
   readFileSync(join(here, "../../../crates/host-core/src/agent_capabilities.rs"), "utf8"),
   readFileSync(join(here, "../../../crates/host-core/src/user_skills.rs"), "utf8"),
   readFileSync(join(here, "../../../crates/host-core/src/mcp_servers.rs"), "utf8"),
-  readFileSync(join(here, "../../../crates/host-core/src/user_subagents.rs"), "utf8"),
+  readFileSync(join(here, "../../../crates/host-core/src/agents.rs"), "utf8"),
+  readFileSync(join(here, "../../../crates/host-core/src/agents/scan.rs"), "utf8"),
+  readFileSync(join(here, "../../../crates/host-core/src/agents/organization.rs"), "utf8"),
 ].join("\n");
 const styles = await loadStyles();
 const allSources = [
@@ -164,7 +166,7 @@ test("Settings exposes three independent Agent capability destinations", () => {
   assert.match(settingsComponents.get("AgentSkillsPage.tsx"), /AgentProjectPicker/);
   assert.match(settingsComponents.get("AgentSkillsPage.tsx"), /settings\.capabilityFilterGlobal/);
   assert.match(settingsComponents.get("AgentSkillsPage.tsx"), /settings\.capabilityFilterProject/);
-  assert.doesNotMatch(settingsComponents.get("AgentSubagentsPage.tsx"), /AgentProjectPicker|projectPath/);
+  assert.match(settingsComponents.get("AgentAgentsPage.tsx"), /AgentProjectPicker|projectPath/);
 });
 
 test("capability sections flow at natural height with skeleton loading", () => {
@@ -208,23 +210,41 @@ test("MCP management reuses the modal and validates its locked id and transport 
 });
 
 test("project records shadow global records before disabled records are filtered", () => {
+  // Skills dedupe/filter semantics (unchanged host capability seam).
   assert.match(hostCapabilitySources, /existing\.id != record\.id/);
   assert.match(hostCapabilitySources, /if record\.enabled \{/);
   assert.match(hostCapabilitySources, /record\.name\.eq_ignore_ascii_case/);
+  // Agents: project shadows global by id, user documents shadow builtins by
+  // id, and ambiguous same-level ids are dropped by unique().
+  assert.match(hostCapabilitySources, /Project shadows global by id/);
+  assert.match(hostCapabilitySources, /fn merged\(/);
+  assert.match(hostCapabilitySources, /merged\.insert\(record\.id\.clone\(\), record\)/);
+  assert.match(hostCapabilitySources, /group\.len\(\) == 1/);
+  assert.match(hostCapabilitySources, /fn catalog_records\(/);
+  assert.match(hostCapabilitySources, /builtin_definitions\(\)/);
 });
 
-test("subagents are global-only and use the agents root", () => {
-  const page = settingsComponents.get("AgentSubagentsPage.tsx");
-  const helper = readFileSync(join(settingsDir, "subagent-settings.ts"), "utf8");
-  assert.match(page, /GLOBAL_SUBAGENTS_PATH = "~\/\.agents\/subagents"/);
-  // Global-only means no level to pick and no project to resolve against. It no
-  // longer means read-only: authoring lives here now (D257).
-  assert.doesNotMatch(page, /AgentProjectPicker|projectPath/);
-  assert.doesNotMatch(helper, /AgentProjectPicker|projectPath/);
-  assert.match(helper, /level: "global"/);
-  assert.match(page, /api\.subagentCatalog|fetchSubagentPageData/);
-  assert.match(electronMainSrc, /IPC\.invoke\.subagentList/);
-  assert.match(hostCapabilitySources, /capability_dir\(CapabilityLevel::Global, None, "subagents"\)/);
+test("agents live in one registry at global and project levels", () => {
+  const page = settingsComponents.get("AgentAgentsPage.tsx");
+  const helper = readFileSync(join(settingsDir, "agent-draft.ts"), "utf8");
+  // The unified registry resolves a project for project-level definitions
+  // and writes through the single agent API at both levels.
+  assert.match(page, /AgentProjectPicker/);
+  assert.match(page, /projectPath/);
+  assert.match(helper, /agentWriteInput/);
+  assert.match(page, /api\.agentCatalog|fetchCatalog/);
+  assert.match(electronMainSrc, /IPC\.invoke\.agentList/);
+  assert.match(page, /api\.agentCatalog|fetchCatalog/);
+  assert.match(electronMainSrc, /IPC\.invoke\.agentList/);
+  assert.doesNotMatch(page, /GLOBAL_SUBAGENTS_PATH|api\.subagentCatalog/);
+  // Builtin rows offer copy-as-mine (gated by owned ids) and the enable
+  // toggle; no edit/reveal/delete affordances on builtin rows.
+  const builtinRow = page.slice(page.indexOf("const renderBuiltin"), page.indexOf("const addButton"));
+  assert.match(builtinRow, /agent-copy-\$\{agent\.id\}/);
+  assert.match(builtinRow, /extensions\.subagents\.copy/);
+  assert.match(builtinRow, /!ownedIds\.has\(agent\.id\)/);
+  assert.match(builtinRow, /toggleBuiltin\(agent\)/);
+  assert.doesNotMatch(builtinRow, /agent-edit-|agentReveal/);
 });
 
 test("capability implementation does not use legacy .pi capability roots", () => {
@@ -241,7 +261,8 @@ test("capability implementation does not use legacy .pi capability roots", () =>
   assert.doesNotMatch(implementation, /\.pi\/(?:agents|skills|mcp)/);
   assert.match(implementation, /~\/\.agents\/skills/);
   assert.match(implementation, /~\/\.agents\/servers/);
-  assert.match(implementation, /~\/\.agents\/subagents/);
+  assert.match(implementation, /~\/\.agents\/agents/);
+  assert.doesNotMatch(implementation, /~\/\.agents\/subagents/);
 });
 
 test("agent capability styling uses design tokens and supports reduced motion", () => {

@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DesktopAgentRuntime } from "./runtime.js";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 import { buildRecoveredDelegations } from "./delegation-recovery.js";
 import { resolveSpawnAuthority } from "./delegation-ownership.js";
 
@@ -36,7 +37,6 @@ type FixtureOptions = {
   nexusMode?: "implicit" | "explicit" | "hold-synth" | "implicit-wait";
   history?: any[];
   sessionScopeImpl?: ((() => Promise<string | undefined>) | null);
-  nexusPermission?: string;
   sessionPermissionScope?: string;
   leafAgent?: "explorer" | "fixer";
   gateLeafFirstResponse?: boolean;
@@ -57,6 +57,8 @@ class Fixture {
   idsByRole: Record<string, string[]> = { parent: [], nexus: [] };
   readParentRaws: string[] = [];
   leafReadDone = false;
+  /** Every scope ever stamped on a delegate tool call (probe, see below). */
+  scopesStamped = new Set<string>();
   leafGate: Gate | null = null;
   leafGateArmed = false;
   nexusSynthGate: Gate | null = null;
@@ -71,7 +73,6 @@ class Fixture {
   constructor(opts: FixtureOptions = {}) {
     this.opts = {
       nexusMode: opts.nexusMode ?? "implicit",
-      nexusPermission: opts.nexusPermission ?? "",
       sessionPermissionScope: opts.sessionPermissionScope ?? "",
       leafAgent: opts.leafAgent ?? "explorer",
       gateLeafFirstResponse: opts.gateLeafFirstResponse ?? false,
@@ -88,6 +89,8 @@ class Fixture {
   record(id: string) { return (this.runtime as any).delegations.get(id); }
   records(): any[] { return [...(this.runtime as any).delegations.values()]; }
   recordByAgent(agent: string) { return this.records().find((r) => r.agentName === agent); }
+  /** Session scopes actually stamped on delegate tool calls (behavioral probe). */
+  delegateScopesSeen(): string[] { return [...this.scopesStamped]; }
   settledTaskRow(delegationId: string) {
     const msgs = this.events
       .map((e: any) => e?.event?.message ?? e?.message)
@@ -233,7 +236,7 @@ class Fixture {
     const prov = (modelId: string) => ({ id: "fixture", name: "Fixture", modelId, baseUrl: this.baseUrl, apiKey: "", authKind: "none", apiStyle: "openai-chat", supportsReasoning: false, supportedThinkingLevels: ["off"] });
     this.runtime = new DesktopAgentRuntime({
       sessionId: SESSION,
-      mode: "agent",
+      agentDefinition: BUILTIN_DEFAULT_AGENT,
       provider: prov("parent"),
       thinkingLevel: "off",
       projectPath: this.projectDir,
@@ -242,13 +245,19 @@ class Fixture {
       ...(this.opts.history.length ? { history: this.opts.history } : {}),
       ...(this.sessionScopeImpl ? { resolveSessionPermissionScope: () => this.sessionScopeImpl!() } : {}),
       commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
-      subagents: [
-        // Test-only user-defined delegating coordinator, injected directly;
-        // no builtin `nexus` ships with the product.
-        { name: "nexus", description: "Coordinator", prompt: "Decompose and delegate.", tools: [], inheritTools: true, canDelegate: true, source: "user", model: { providerId: "fixture", modelId: "nexus" }, ...(this.opts.nexusPermission ? { permission: this.opts.nexusPermission } : {}) },
-        { name: "explorer", description: "Explorer", prompt: "Report findings.", tools: ["Read"], source: "user", model: { providerId: "fixture", modelId: "worker" }, permission: "auto" },
-        { name: "fixer", description: "Writer", prompt: "Write things.", tools: ["Write"], source: "user", model: { providerId: "fixture", modelId: "worker" } },
-      ],
+      agentCatalog: {
+        agents: [
+          BUILTIN_DEFAULT_AGENT,
+          // Test-only user-defined coordinator (tools [] is legal), injected
+          // directly; no builtin `nexus` ships with the product. Delegation
+          // authority comes from the organization below, never the definition.
+          { id: "nexus", name: "nexus", description: "Coordinator", prompt: "Decompose and delegate.", tools: [], scope: "global", model: { providerId: "fixture", modelId: "nexus" } },
+          { id: "explorer", name: "explorer", description: "Explorer", prompt: "Report findings.", tools: ["Read"], scope: "global", model: { providerId: "fixture", modelId: "worker" } },
+          { id: "fixer", name: "fixer", description: "Writer", prompt: "Write things.", tools: ["Write"], scope: "global", model: { providerId: "fixture", modelId: "worker" } },
+        ],
+        organization: { parents: { nexus: "default", explorer: "nexus", fixer: "nexus" } },
+        diagnostics: [],
+      },
       subagentProviders: { "fixture/nexus": prov("nexus"), "fixture/worker": prov("worker") },
       host: {
         onNotification: () => () => {},
@@ -265,6 +274,14 @@ class Fixture {
       },
       onEvent: (e: any) => { this.events.push(e); },
     } as any);
+    // Behavioral probe: the runtime stamps each delegate tool call's scope
+    // into `delegatePermissionScopes` only for the call's duration (deleted
+    // in `finally`), so a post-settlement read always sees an empty map.
+    // Record every stamp instead — same observable behavior, read whenever.
+    const stamped = this.scopesStamped;
+    (this.runtime as any).delegatePermissionScopes = new (class extends Map<string, string> {
+      override set(key: string, value: string) { stamped.add(value); return super.set(key, value); }
+    })();
   }
 
   async runPrompt() {
@@ -313,46 +330,51 @@ describe("nested delegation convergence (real model loops)", () => {
     expect(f.recordByAgent("explorer").deliveredToParent).toBe(true);
   }, 60000);
 
-  it("user-continued leaf reads its direct Nexus parent, not root; permission ceiling survives user resume", async () => {
-    const f = await makeFixture({ nexusMode: "explicit", nexusPermission: "ask" });
+  it("user-continued leaf reads its direct Nexus parent, not root; session permission survives user resume", async () => {
+    const f = await makeFixture({ nexusMode: "explicit", sessionPermissionScope: "ask" });
     await f.runPrompt();
     const leafId = f.idsByRole.nexus[0];
     const liveLeaf = f.record(leafId);
-    expect(liveLeaf.permissionScope).toBe("ask");
+    expect(f.delegateScopesSeen()).toContain("ask");
+    expect(liveLeaf.permissionScope).toBeUndefined();
     f.leafReadDone = false;
     const cont = await f.runtime.continueSubagent({ sessionId: SESSION, delegationId: leafId, content: "keep going user", messageId: "uc-readparent-1" } as any);
     await f.waitSettled();
     const resumed = f.record(cont.delegationId);
-    expect(resumed.permissionScope).toBe("ask");
+    expect(resumed.permissionScope).toBeUndefined();
+    expect(f.delegateScopesSeen()).toContain("ask");
     expect(resumed.parentChainId).toBe(liveLeaf.parentChainId);
     const lastRaw = f.readParentRaws[f.readParentRaws.length - 1] ?? "";
     expect(lastRaw).toContain(BRIEF_MARKER);
     expect(lastRaw).not.toContain(ROOT_MARKER);
-    // Persisted Task-row details carry the ceiling so a restart recovers it.
-    // The settled Task-row snapshot the host persists carries the ceiling,
-    // and recovery reads it back.
+    // New writes define no permission; a historical row carrying one is
+    // still read back by recovery (compat), tested on a hand-built row.
     await f.waitFor(() => !!f.settledTaskRow(cont.delegationId), "settlement row");
     const settledRow = f.settledTaskRow(cont.delegationId);
-    expect(settledRow.toolResult.details.permissionScope).toBe("ask");
-    const recovered = buildRecoveredDelegations([settledRow]).find((d) => d.delegationId === cont.delegationId);
+    expect(settledRow.toolResult.details.permissionScope).toBeUndefined();
+    const historicalRow = { ...settledRow, toolResult: { ...settledRow.toolResult, details: { ...settledRow.toolResult.details, permissionScope: "ask" } } };
+    const recovered = buildRecoveredDelegations([historicalRow]).find((d) => d.delegationId === cont.delegationId);
     expect(recovered?.permissionScope).toBe("ask");
   }, 60000);
 
-  it("S8: session ask caps nexus-omitted + leaf auto at ask, fresh and user-resumed", async () => {
+  it("S8: session ask is the single permission for nexus and leaf, fresh and user-resumed", async () => {
     const f = await makeFixture({ nexusMode: "explicit", sessionPermissionScope: "ask" });
     await f.runPrompt();
     const leafId = f.idsByRole.nexus[0];
-    expect(f.recordByAgent("nexus").permissionScope).toBe("ask");
-    expect(f.record(leafId).permissionScope).toBe("ask");
+    expect(f.recordByAgent("nexus").permissionScope).toBeUndefined();
+    expect(f.record(leafId).permissionScope).toBeUndefined();
+    expect(f.delegateScopesSeen()).toContain("ask");
+    expect(f.delegateScopesSeen()).not.toContain("auto");
     const cont = await f.runtime.continueSubagent({ sessionId: SESSION, delegationId: leafId, content: "keep going user", messageId: "uc-s8-1" } as any);
     await f.waitSettled();
-    expect(f.record(cont.delegationId).permissionScope).toBe("ask");
-    // The settled Task-row snapshot the host persists carries the ceiling,
-    // and recovery reads it back.
+    expect(f.record(cont.delegationId).permissionScope).toBeUndefined();
+    expect(f.delegateScopesSeen()).toContain("ask");
+    // New writes define no permission; historical rows still read back.
     await f.waitFor(() => !!f.settledTaskRow(cont.delegationId), "settlement row");
     const settledRow = f.settledTaskRow(cont.delegationId);
-    expect(settledRow.toolResult.details.permissionScope).toBe("ask");
-    const recovered = buildRecoveredDelegations([settledRow]).find((d) => d.delegationId === cont.delegationId);
+    expect(settledRow.toolResult.details.permissionScope).toBeUndefined();
+    const historicalRow = { ...settledRow, toolResult: { ...settledRow.toolResult, details: { ...settledRow.toolResult.details, permissionScope: "ask" } } };
+    const recovered = buildRecoveredDelegations([historicalRow]).find((d) => d.delegationId === cont.delegationId);
     expect(recovered?.permissionScope).toBe("ask");
   }, 60000);
 
@@ -548,8 +570,8 @@ describe("nested delegation convergence (real model loops)", () => {
     expect(f.recordByAgent("explorer").deliveredToParent).toBe(true);
   }, 60000);
 
-  it("restart: resumed nested leaf reads recovered Nexus parent (never root) and keeps recovered ask ceiling", async () => {
-    const f = await makeFixture({ nexusMode: "explicit", nexusPermission: "ask" });
+  it("restart: resumed nested leaf reads recovered Nexus parent (never root) under the current session ask scope", async () => {
+    const f = await makeFixture({ nexusMode: "explicit", sessionPermissionScope: "ask" });
     await f.runPrompt();
     const leafId = f.idsByRole.nexus[0];
     await f.waitFor(() => !!f.settledTaskRow(leafId), "leaf settlement row");
@@ -569,11 +591,12 @@ describe("nested delegation convergence (real model loops)", () => {
     const nexusArgs = { agent: "nexus", task: `Coordinate. ${BRIEF_MARKER} assignment.` };
     const nexusSettled = f.settledTaskRow(parentChainId);
     const nexusRow = { role: "tool", toolName: "Task", toolCallId: nexusToolCallId, toolArgs: { agent: nexusArgs.agent, task: nexusArgs.task }, toolResult: { details: nexusSettled.toolResult.details }, createdAt: nexusSettled.timestamp ?? Date.now() };
-    const f2 = await makeFixture({ history: [nexusRow, ...delegateRows] });
+    const f2 = await makeFixture({ history: [nexusRow, ...delegateRows], sessionPermissionScope: "ask" });
     const cont = await f2.runtime.continueSubagent({ sessionId: SESSION, delegationId: leafId, content: "keep going after restart", messageId: "uc-restart-1" } as any);
     await f2.waitSettled();
     const resumed = f2.record(cont.delegationId);
-    expect(resumed.permissionScope).toBe("ask");
+    expect(resumed.permissionScope).toBeUndefined();
+    expect(resumed.agentId).toBe("explorer");
     expect(resumed.parentChainId).toBe(f.record(leafId).parentChainId);
     const lastRaw = f2.readParentRaws[f2.readParentRaws.length - 1] ?? "";
     expect(lastRaw).toContain(BRIEF_MARKER);
@@ -584,11 +607,16 @@ describe("nested delegation convergence (real model loops)", () => {
     const f = await makeFixture({ nexusMode: "explicit", sessionScopeImpl: async () => "auto" });
     await f.runPrompt();
     const leafId = f.idsByRole.nexus[0];
-    expect(f.record(leafId).permissionScope).toBe("auto");
+    expect(f.record(leafId).permissionScope).toBeUndefined();
+    expect(f.delegateScopesSeen()).toContain("auto");
     f.sessionScopeImpl = async () => "ask";
+    // The resumed leaf must execute a scoped tool for the tightened scope to
+    // be stamped; reset the script flag so it calls ReadParentConversation.
+    f.leafReadDone = false;
     const cont = await f.runtime.continueSubagent({ sessionId: SESSION, delegationId: leafId, content: "keep going tightened", messageId: "uc-tighten-1" } as any);
     await f.waitSettled();
-    expect(f.record(cont.delegationId).permissionScope).toBe("ask");
+    expect(f.record(cont.delegationId).permissionScope).toBeUndefined();
+    expect(f.delegateScopesSeen()).toContain("ask");
     f.sessionScopeImpl = async () => { throw new Error("host authority unavailable"); };
     const before = f.records().filter((r) => r.agentName === "explorer").length;
     await expect(f.runtime.continueSubagent({ sessionId: SESSION, delegationId: leafId, content: "keep going unverifiable", messageId: "uc-unverifiable-1" } as any)).rejects.toBeTruthy();
@@ -596,17 +624,20 @@ describe("nested delegation convergence (real model loops)", () => {
   }, 60000);
 });
 
-describe("spawn authority recovery fallbacks", () => {
-  it("nested resume with unproven ancestor ceiling fails closed to ask under session auto", () => {
-    const missing = resolveSpawnAuthority({ delegations: [], resumedChain: { parentChainId: "nexus-chain" }, getChain: () => undefined, sessionPermissionScope: "auto", definitionPermission: "auto" });
-    expect(missing.effectivePermissionScope).toBe("ask");
-    const malformed = resolveSpawnAuthority({ delegations: [], resumedChain: { parentChainId: "nexus-chain" }, getChain: () => ({ delegateSessionId: "nexus-chain", agentName: "nexus", toolCallIds: [] }) as any, sessionPermissionScope: "auto", definitionPermission: "auto" });
-    expect(malformed.effectivePermissionScope).toBe("ask");
+describe("spawn authority session scope (ADR 0354)", () => {
+  // One permission source: the current session value. Ancestor records and
+  // definitions never raise or lower it, so missing/malformed recovery data
+  // cannot change the outcome; only the session scope itself matters.
+  it("missing or malformed ancestor data leaves the session scope untouched", () => {
+    const missing = resolveSpawnAuthority({ delegations: [], resumedChain: { parentChainId: "nexus-chain" }, getChain: () => undefined, sessionPermissionScope: "auto" });
+    expect(missing.effectivePermissionScope).toBe("auto");
+    const malformed = resolveSpawnAuthority({ delegations: [], resumedChain: { parentChainId: "nexus-chain" }, getChain: () => ({ delegateSessionId: "nexus-chain", agentName: "nexus", toolCallIds: [] }) as any, sessionPermissionScope: "auto" });
+    expect(malformed.effectivePermissionScope).toBe("auto");
   });
-  it("proven recovered ancestor ceiling is honored; root-owned spawns unchanged", () => {
-    const proven = resolveSpawnAuthority({ delegations: [], resumedChain: { parentChainId: "nexus-chain" }, getChain: () => ({ delegateSessionId: "nexus-chain", agentName: "nexus", toolCallIds: [], permissionScope: "auto" }) as any, sessionPermissionScope: "auto", definitionPermission: "auto" });
-    expect(proven.effectivePermissionScope).toBe("auto");
-    const root = resolveSpawnAuthority({ delegations: [], resumedChain: {}, sessionPermissionScope: "auto", definitionPermission: "auto" });
+  it("a recovered ancestor scope never widens or narrows the session scope; root-owned spawns unchanged", () => {
+    const proven = resolveSpawnAuthority({ delegations: [], resumedChain: { parentChainId: "nexus-chain" }, getChain: () => ({ delegateSessionId: "nexus-chain", agentName: "nexus", toolCallIds: [], permissionScope: "accept-edits" }) as any, sessionPermissionScope: "ask" });
+    expect(proven.effectivePermissionScope).toBe("ask");
+    const root = resolveSpawnAuthority({ delegations: [], resumedChain: {}, sessionPermissionScope: "auto" });
     expect(root.effectivePermissionScope).toBe("auto");
   });
 });

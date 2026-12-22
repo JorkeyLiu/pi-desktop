@@ -2,9 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type {
   CommandShellOption,
-  SubagentDefinition,
+  AgentDefinition,
   UiMessage,
 } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 import { DesktopAgentRuntime } from "./runtime.js";
 import type { RuntimeProviderConfig } from "./runtime.js";
 import {
@@ -84,12 +85,13 @@ const commandShell: CommandShellOption = {
   isDefault: true,
 };
 
-const explorer: SubagentDefinition = {
+const explorer: AgentDefinition = {
+  id: "explorer",
   name: "explorer",
   description: "Search the workspace and report findings.",
   tools: ["Read", "Glob", "Grep"],
   prompt: "Report file paths and line numbers.",
-  source: "builtin",
+  scope: "builtin",
 };
 
 const START = 1_700_000_000_000;
@@ -219,7 +221,7 @@ function createRuntime(history: UiMessage[] = []): DesktopAgentRuntime {
     provider,
     commandShell,
     thinkingLevel: "medium",
-    subagents: [explorer],
+    agentCatalog: { agents: [BUILTIN_DEFAULT_AGENT, explorer], organization: { parents: { explorer: "default" } }, diagnostics: [] },
     history,
     onEvent: vi.fn(),
   });

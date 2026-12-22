@@ -1,20 +1,20 @@
-import { BUILTIN_PRIMARY_AGENT_PROMPT } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT_PROMPT } from "@pi-desktop/shared";
 import { describe, expect, it } from "vitest";
 import {
-  composePrimaryAgentSystemPrompt,
+  composeAgentSystemPrompt,
   DEFAULT_RUNTIME_SYSTEM_PROMPT,
 } from "./mode-prompts.js";
 
-describe("primary agent persona composition", () => {
+describe("agent persona composition", () => {
   it("uses the builtin persona when no prompt is selected", () => {
-    expect(composePrimaryAgentSystemPrompt()).toBe(DEFAULT_RUNTIME_SYSTEM_PROMPT);
-    const overriddenBase = composePrimaryAgentSystemPrompt({}, "base instructions");
+    expect(composeAgentSystemPrompt()).toBe(DEFAULT_RUNTIME_SYSTEM_PROMPT);
+    const overriddenBase = composeAgentSystemPrompt({}, "base instructions");
     expect(overriddenBase).toBe("base instructions");
   });
 
-  it("replaces the persona with the selected primary Agent prompt", () => {
-    const prompt = composePrimaryAgentSystemPrompt(
-      { primaryAgentPrompt: "You are a meticulous reviewer." },
+  it("replaces the persona with the selected agent prompt", () => {
+    const prompt = composeAgentSystemPrompt(
+      { prompt: "You are a meticulous reviewer." },
       "base instructions",
     );
     expect(prompt).toBe("You are a meticulous reviewer.");
@@ -22,7 +22,7 @@ describe("primary agent persona composition", () => {
   });
 
   it("treats a blank prompt as absent instead of inserting whitespace", () => {
-    expect(composePrimaryAgentSystemPrompt({ primaryAgentPrompt: "   \n\t" })).toBe(
+    expect(composeAgentSystemPrompt({ prompt: "   \n\t" })).toBe(
       DEFAULT_RUNTIME_SYSTEM_PROMPT,
     );
   });
@@ -31,12 +31,12 @@ describe("primary agent persona composition", () => {
     // Additive `APPEND_SYSTEM.md` text has one insertion point in the runtime
     // (after platform/operational rules, before the project chain). It must not
     // be spliced into the persona block here, which would reposition it.
-    const prompt = composePrimaryAgentSystemPrompt({ primaryAgentPrompt: "P" });
+    const prompt = composeAgentSystemPrompt({ prompt: "P" });
     expect(prompt).toBe("P");
   });
 
-  it("shares one builtin persona literal with the primary Agent catalog", () => {
-    expect(DEFAULT_RUNTIME_SYSTEM_PROMPT).toBe(BUILTIN_PRIMARY_AGENT_PROMPT);
+  it("shares one builtin persona literal with the agent catalog", () => {
+    expect(DEFAULT_RUNTIME_SYSTEM_PROMPT).toBe(BUILTIN_DEFAULT_AGENT_PROMPT);
     expect(DEFAULT_RUNTIME_SYSTEM_PROMPT.trim().length).toBeGreaterThan(0);
   });
 });

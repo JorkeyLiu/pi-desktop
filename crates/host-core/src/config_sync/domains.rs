@@ -22,7 +22,7 @@ pub const DOMAIN_APPLICATION: &str = "application";
 pub const DOMAIN_PROVIDERS: &str = "providers";
 pub const DOMAIN_MCP: &str = "mcp";
 pub const DOMAIN_SKILLS: &str = "skills";
-pub const DOMAIN_SUBAGENTS: &str = "subagents";
+pub const DOMAIN_AGENTS: &str = "agents";
 pub const DOMAIN_INSTRUCTIONS: &str = "instructions";
 pub const DOMAIN_PLUGINS: &str = "plugins";
 pub const DOMAIN_AUTOMATION: &str = "automation";
@@ -63,7 +63,7 @@ pub const ALL_DOMAINS: [&str; 9] = [
     DOMAIN_PROVIDERS,
     DOMAIN_MCP,
     DOMAIN_SKILLS,
-    DOMAIN_SUBAGENTS,
+    DOMAIN_AGENTS,
     DOMAIN_INSTRUCTIONS,
     DOMAIN_PLUGINS,
     DOMAIN_AUTOMATION,
@@ -173,17 +173,17 @@ pub const DOMAIN_ADAPTERS: &[DomainAdapterSpec] = &[
         recovery_policy: "bounded package write journal",
     },
     DomainAdapterSpec {
-        domain: DOMAIN_SUBAGENTS,
+        domain: DOMAIN_AGENTS,
         schema_version: 1,
         exportable_fields: &[
             "definition",
             "prompt",
-            "model references",
-            "tool preferences",
+            "model and tool preferences",
+            "organization",
         ],
         secret_fields: &[],
-        local_overlays: &["global-only ownership", "privileges", "execution approval"],
-        identity: "global subagent id",
+        local_overlays: &["global-only ownership", "enabled state"],
+        identity: "global agent id plus organization",
         references: &["provider/model ids"],
         merge_granularity: "one definition",
         activation_policy: "approval required before discovery",

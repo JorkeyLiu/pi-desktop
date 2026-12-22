@@ -6,9 +6,9 @@ import {
   IPC,
   ok,
   type AppSettings,
-  type PrimaryAgentCatalog,
   type Result,
 } from "@pi-desktop/shared";
+import { fetchAgentCatalog } from "@pi-desktop/host-runtime";
 import type { AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
 import type { HostProcess } from "../host-process";
@@ -16,7 +16,7 @@ import { ROUTE_LOCAL, type BackendRouter } from "../remote/backend-router";
 import { registerAgentExtensionIpc } from "../agent-extensions-ipc";
 import { readNpmPath, writeNpmPath } from "../npm-preferences";
 import { registerAgentIpc } from "./agent-ipc";
-import { resolveNativePiAgentPrompt } from "../runtime/primary-agent-launch";
+import { resolveNativePiAgentLaunch } from "../runtime/agent-launch";
 import { registerAppIpc } from "./app-ipc";
 import { registerDiagnosticsIpc } from "./diagnostics-ipc";
 import { registerMarketIpc } from "./market-ipc";
@@ -34,8 +34,8 @@ import { registerFastModelTitleIpc } from "./fast-model-title-ipc";
 import { registerSettingsIpc } from "./settings-ipc";
 import { registerStorageIpc } from "../storage/ipc";
 import { registerConfigSyncIpc } from "./config-sync-ipc";
+import { registerAgentDefinitionIpc } from "./agent-definition-ipc";
 import { registerSkillsIpc } from "./skills-ipc";
-import { registerPrimaryAgentIpc } from "./primary-agent-ipc";
 import { registerAgentImportIpc } from "./agent-import-ipc";
 import { registerRemoteHostIpc } from "./remote-host-ipc";
 import { fetchSkillMarketDocument, searchSkillMarket } from "../skill-market-catalog";
@@ -70,8 +70,6 @@ export type RegisterIpcDependencies = {
   getBackendRouter?: () => BackendRouter | null;
   getNotificationViewingSessionId: () => string | null;
   setNotificationViewingSessionId: (sessionId: string | null) => void;
-  activeUserSubagentDocuments: (...args: any[]) => Promise<any>;
-  disabledBuiltinSubagents: () => Promise<string[]>;
   disabledBuiltinSkills: () => Promise<string[]>;
   liveCallService?: LiveCallService;
   liveVoiceWidget?: LiveVoiceWidget;
@@ -136,8 +134,6 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     bindingForModel,
     agentExtensions,
     activeUserSkills,
-    activeUserSubagentDocuments,
-    disabledBuiltinSubagents,
     disabledBuiltinSkills,
     pluginActiveInProject,
     getWorkPanelReservationWidth,
@@ -432,14 +428,13 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     // persona is resolved here; the host adapter owns additive APPEND_SYSTEM.md
     // against the session's validated cwd. One-shot title/classifier/plugin
     // callers are unaffected.
-    resolveNativeAgentPrompt: (configuredAgentId) =>
-      resolveNativePiAgentPrompt({
+    resolveNativeAgentLaunch: (configuredAgentId) =>
+      resolveNativePiAgentLaunch({
         configuredAgentId,
         loadCatalog: async () => {
           const currentHost = getHost();
           if (!currentHost) return undefined;
-          const catalog = await currentHost.call<PrimaryAgentCatalog>("primaryAgents.catalog", {});
-          return catalog && Array.isArray(catalog.agents) ? catalog : undefined;
+          return fetchAgentCatalog(currentHost);
         },
         logger: {
           unavailable: (error) =>
@@ -493,20 +488,18 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     searchSkillMarket,
     fetchSkillMarketDocument,
     optionalWorkspaceRoot,
-    activeUserSubagentDocuments,
-    disabledBuiltinSubagents,
     disabledBuiltinSkills,
     stripWinLongPrefix,
     sendToRenderer,
     logger,
   });
-  registerPrimaryAgentIpc({
+  registerAgentDefinitionIpc({
     registrar,
     getHost,
     optionalWorkspaceRoot,
     stripWinLongPrefix,
+    showItemInFolder: (path) => shell.showItemInFolder(path),
     sendToRenderer,
-    logger,
   });
 
 

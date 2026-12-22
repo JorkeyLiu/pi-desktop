@@ -1,22 +1,22 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  BUILTIN_PRIMARY_AGENT_ID,
-  availablePrimaryAgents,
+  BUILTIN_DEFAULT_AGENT_ID,
+  availableAgents,
   normalizeAgentId,
   type AppSettings,
-  type PrimaryAgentDefinition,
+  type AgentDefinition,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
 import {
-  primaryAgentDisplayLabel,
-  primaryAgentDisplayName,
-  primaryAgentEffectiveId,
-} from "../../lib/primary-agent-display";
+  agentDisplayLabel,
+  agentDisplayName,
+  agentEffectiveId,
+} from "../../lib/agent-display";
 import { useAppStore } from "../../stores/app-store";
 import { SettingsRow } from "../../features/settings/primitives";
 import { SettingsMenuSelect } from "./SettingsMenuSelect";
-import { primaryAgentErrorMessage } from "./primary-agent-errors";
+import { agentErrorMessage } from "./agent-errors";
 
 /**
  * Default primary Agent for new sessions (Settings > Chat). The catalog here
@@ -36,16 +36,16 @@ export function DefaultAgentRow({
 }) {
   const { t } = useTranslation();
   const showToast = useAppStore((state) => state.showToast);
-  const [agents, setAgents] = useState<PrimaryAgentDefinition[] | null>(null);
+  const [agents, setAgents] = useState<AgentDefinition[] | null>(null);
   const [busy, setBusy] = useState(false);
-  const resetPrimaryAgentDefaults = useAppStore(
-    (state) => state.resetPrimaryAgentDefaults,
+  const resetAgentDefaults = useAppStore(
+    (state) => state.resetAgentDefaults,
   );
   useEffect(() => {
     let cancelled = false;
     const load = () =>
       api
-        .primaryAgentCatalog({ projectPath: null })
+        .agentCatalog({ projectPath: null })
         .then((catalog) => {
           if (cancelled) return;
           // Belt and braces: a host that answers with project rows anyway must
@@ -58,13 +58,13 @@ export function DefaultAgentRow({
         })
         .catch((error) => {
           if (cancelled) return;
-          showToast(primaryAgentErrorMessage(error, t), { variant: "error" });
+          showToast(agentErrorMessage(error, t), { variant: "error" });
         });
     void load();
-    const offPrimaryAgentChanged = api.onPrimaryAgentChanged(() => void load());
+    const offAgentChanged = api.onAgentDefinitionChanged(() => void load());
     return () => {
       cancelled = true;
-      offPrimaryAgentChanged();
+      offAgentChanged();
     };
   }, [showToast, t]);
 
@@ -73,20 +73,20 @@ export function DefaultAgentRow({
   const stored = normalizeAgentId(settings.defaultAgentId);
   // A catalog read that answered decides what the row shows, so the value
   // agrees with the launch; while the read is pending the stored id stands.
-  const current = agents === null ? stored : primaryAgentEffectiveId(stored, agents);
+  const current = agents === null ? stored : agentEffectiveId(stored, agents);
   // A switched-off definition stays in the management list but is not an
   // active choice. The same shared filter governs this picker and the composer
   // picker; the identity the launch falls back to still resolves below.
-  const activeAgents = availablePrimaryAgents({ agents: agents ?? [], diagnostics: [] });
+  const activeAgents = availableAgents({ agents: agents ?? [] });
   const options =
     activeAgents.map((agent) => ({
       id: agent.id,
-      label: primaryAgentDisplayName(agent, t),
+      label: agentDisplayName(agent, t),
     })) ?? [];
   const effective =
     options.some((option) => option.id === current) || agents === null
       ? options
-      : [...options, { id: current, label: primaryAgentDisplayLabel(current, agents, t) }];
+      : [...options, { id: current, label: agentDisplayLabel(current, agents, t) }];
 
   return (
     <SettingsRow title={t("settings.defaultAgent")} description={t("settings.defaultAgentDesc")}>
@@ -96,12 +96,12 @@ export function DefaultAgentRow({
         value={current}
         busy={busy}
         onChange={(id) => {
-          const next = normalizeAgentId(id, BUILTIN_PRIMARY_AGENT_ID);
+          const next = normalizeAgentId(id, BUILTIN_DEFAULT_AGENT_ID);
           setBusy(true);
           void saveSettings({ defaultAgentId: next, defaultMode: next })
             // The explicit default must reach future sessions instead of being
             // shadowed by an older project/global pick.
-            .then(() => resetPrimaryAgentDefaults())
+            .then(() => resetAgentDefaults())
             .finally(() => setBusy(false));
         }}
         options={effective}

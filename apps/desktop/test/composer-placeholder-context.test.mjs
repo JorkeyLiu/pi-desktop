@@ -46,7 +46,7 @@ test("both shipped locales provide welcome, command, file, and shortcut guidance
 });
 
 test("the slash hint keeps the core session command aliases available", () => {
-  for (const alias of ["new", "compact", "agent-mode"]) {
+  for (const alias of ["new", "agent-mode", "rebuild", "undo-rebuild"]) {
     assert.match(builtinCommands, new RegExp(`slash: "${alias}"`), alias);
   }
   for (const alias of ["plan-mode", "goal-mode"]) {

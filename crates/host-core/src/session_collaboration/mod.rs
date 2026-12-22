@@ -141,6 +141,7 @@ fn spawn(db: &Database, input: &Value) -> Result<Value> {
     let created = sessions::create_session_with_options(
         db,
         sessions::SessionCreateOptions {
+            model_selection_source: None,
             title: Some(
                 input
                     .get("title")

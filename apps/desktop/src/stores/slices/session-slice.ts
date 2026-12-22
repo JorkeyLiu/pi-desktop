@@ -5,7 +5,7 @@ import type {
   SessionSummary,
   UiMessage,
 } from "@pi-desktop/shared";
-import { BUILTIN_PRIMARY_AGENT_ID, isProjectedChildMessage, MAIN_HISTORY_SCOPE } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT_ID, isProjectedChildMessage, MAIN_HISTORY_SCOPE } from "@pi-desktop/shared";
 import {
   EMPTY_SESSION_WINDOW,
   sessionIsReusableEmpty,
@@ -33,10 +33,10 @@ import { saveLastSelectedSession } from "../../lib/workspace-preferences";
 import { normalizeProjectPath, saveSidebarPreferences } from "../../lib/sidebar-preferences";
 import { preferencesFromState } from "../helpers/store-helpers";
 import {
-  preferredPrimaryAgentId,
-  rememberPrimaryAgentPreference,
-  resetRememberedPrimaryAgentDefaults,
-} from "../../lib/primary-agent-preferences";
+  preferredAgentId,
+  rememberAgentPreference,
+  resetRememberedAgentDefaults,
+} from "../../lib/agent-preferences";
 import { api } from "../../lib/api";
 import { isRemoteSession, safeSessionSummary, sessionAllows } from "../../lib/remote-session-safety";
 import { createRefreshCoordinator } from "../../lib/refresh-coordinator";
@@ -176,8 +176,8 @@ export function createSessionSlice({
    | "newSession"
    | "forkSession"
    | "forkAssistantMessage"
-   | "rememberPrimaryAgent"
-   | "resetPrimaryAgentDefaults"
+   | "rememberAgent"
+   | "resetAgentDefaults"
    | "configureActiveSession"
    | "abortSession"
  > {
@@ -1029,7 +1029,7 @@ export function createSessionSlice({
         );
         if (
           latest &&
-          latest.agentId === preferredPrimaryAgentId(get(), requestedProjectPath) &&
+          latest.agentId === preferredAgentId(get(), requestedProjectPath) &&
           sessionIsReusableEmpty(latest, {
             isolated,
             running: get().runningSessions[latest.id] === true,
@@ -1069,13 +1069,13 @@ export function createSessionSlice({
         runMessageFork(messageId, sourceSessionId),
       ),
 
-    rememberPrimaryAgent: (agent, projectPath) => {
-      set((state) => rememberPrimaryAgentPreference(state, agent, projectPath));
+    rememberAgent: (agent, projectPath) => {
+      set((state) => rememberAgentPreference(state, agent, projectPath));
       saveSidebarPreferences(preferencesFromState(get()));
     },
 
-    resetPrimaryAgentDefaults: () => {
-      set((state) => resetRememberedPrimaryAgentDefaults(state));
+    resetAgentDefaults: () => {
+      set((state) => resetRememberedAgentDefaults(state));
       saveSidebarPreferences(preferencesFromState(get()));
     },
 
@@ -1084,12 +1084,15 @@ export function createSessionSlice({
       if (!sessionId) {
         set((state) => ({
           draftConfiguration: {
-            agentId: config.agentId ?? get().settings?.defaultAgentId ?? BUILTIN_PRIMARY_AGENT_ID,
+            agentId: config.agentId ?? get().settings?.defaultAgentId ?? BUILTIN_DEFAULT_AGENT_ID,
             mode: config.mode,
             thinkingLevel: config.thinkingLevel,
             providerId:
               config.providerId ?? state.draftConfiguration?.providerId,
             modelId: config.modelId ?? state.draftConfiguration?.modelId,
+            modelSelectionSource:
+              config.modelSelectionSource ??
+              state.draftConfiguration?.modelSelectionSource,
             permissionMode:
               config.permissionMode ?? state.draftConfiguration?.permissionMode,
           },

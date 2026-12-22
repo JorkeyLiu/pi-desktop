@@ -1,41 +1,47 @@
 import { join } from "node:path";
 import {
-  DEFAULT_PRIMARY_AGENT_ID,
+  DEFAULT_AGENT_ID,
   ErrorCodes as SharedErrorCodes,
+  availableAgents,
   isActiveInProject,
   isCommandShellCatalog,
   JEV_API_KEY_SECRET_REF,
   imageGenerationBindings,
   isImageGenerationModel,
+  resolveAgentLaunch,
   resolveEffectivePermissionMode,
   normalizeAgentId,
   normalizeSubagentWakeupSettings,
   normalizeSubagentSelfHandoffSettings,
   trustedExtensionAgentKeyFromProviderId,
+  type AgentCatalog,
   type CommandShellCatalog,
   type McpServerRecord,
   type ModelBinding,
+  type ModelSelectionSource,
   type Mode,
-  type PrimaryAgentCatalog,
-  type PrimaryAgentId,
+  type AgentId,
   type Risk,
   type SessionThinkingLevel,
   type SubagentWakeupSettings,
   type SubagentSelfHandoffSettings,
   type UserSkillRecord,
-  type UserSubagentRecord,
 } from "@pi-desktop/shared";
 import {
+  agentModelCandidates,
+  fetchAgentCatalog,
+  isExplicitModelSelection,
+} from "@pi-desktop/host-runtime";
+import {
   capabilitiesFromModelConfig,
+  findSubagentProviderSource,
   resolveThinkingIntent,
   loadAppendSystemPrompt,
   loadInstructionChain,
-  loadSubagentDefinitions,
   modelConfigWithBinding,
   optionalProviderHeaders,
-  resolveSubagentProviders,
+  resolveAgentProviders,
   visionFromModelConfig,
-  type UserSubagentDocument,
 } from "@pi-desktop/agent-runtime";
 import { builtinSkills } from "../builtin-skills";
 import { OAUTH_AUTH_KIND, type VendorOAuth } from "../oauth";
@@ -52,9 +58,9 @@ import type { LoadedSkillDocument } from "../skill-document";
 import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts";
 import { loadRemoteWorkspaceInstructions } from "../remote/remote-workspace-instructions.js";
 import {
-  resolvePrimaryAgentLaunch,
-  type PrimaryAgentLaunchResolution,
-} from "./primary-agent-launch.js";
+  resolveSessionAgentLaunch,
+  type SessionAgentLaunchResolution,
+} from "./agent-launch.js";
 
 const ErrorCodes = {
   ...SharedErrorCodes,
@@ -154,72 +160,25 @@ export function createSessionLaunchRuntime({
   }
 
   /**
-   * The user's own subagent definitions, filtered to the ones a session on this
-   * project sees, as documents the runtime can parse (D202).
-   *
-   * host-core owns the registry and the activation scope; the document text is
-   * read here because this is where the other two definition sources are read
-   * too, so all three reach `loadSubagentDefinitions` in the same shape.
+   * The unified agent catalog for one project scope, fetched fresh on every
+   * launch so definition or organization edits take effect on the next prompt
+   * (and a changed catalog cannot reuse-match a stale runtime). A remote
+   * workspace is never scanned as a local directory: its catalog resolves at
+   * the global level. Returns `undefined` when the host cannot answer —
+   * callers degrade to the shipped builtin definition explicitly, never to
+   * an empty fake catalog.
    */
-  async function activeUserSubagentDocuments(
+  async function agentCatalogForProject(
     projectPath: string | undefined,
-  ): Promise<UserSubagentDocument[]> {
-    if (!runtimeState.host?.isAvailable()) return [];
-    let records: UserSubagentRecord[] = [];
+  ): Promise<AgentCatalog | undefined> {
+    if (!runtimeState.host?.isAvailable()) return undefined;
     try {
-      const result = await runtimeState.host!.call<{ subagents: UserSubagentRecord[] }>(
-        "agents.active",
-        { projectPath: projectPath ?? null },
-      );
-      records = result.subagents ?? [];
+      return await fetchAgentCatalog(runtimeState.host!, projectPath);
     } catch (error) {
       if (!isHostUnavailable(error)) {
-        logger.app("plugin", "warn", "subagent list failed", { data: String(error) });
+        logger.app("plugin", "warn", "agent catalog failed", { data: String(error) });
       }
-      return [];
-    }
-    const documents: UserSubagentDocument[] = [];
-    const { readFile } = await import("node:fs/promises");
-    for (const record of records) {
-      try {
-        documents.push({
-          id: record.id,
-          document: await readFile(record.path, "utf8"),
-          filePath: record.path,
-        });
-      } catch (error) {
-        // A document deleted behind the registry's back is one lost delegate,
-        // never a lost turn.
-        logger.app("plugin", "warn", "subagent document unreadable", {
-          data: { id: record.id, error: String(error) },
-        });
-      }
-    }
-    return documents;
-  }
-
-  /**
-   * Handles whose shipped definition the user turned off (D202 activation for
-   * builtins, which are constants and so have no document to scan).
-   *
-   * host-core owns the state. An unavailable host, or a failed read, contributes
-   * no exclusions: losing a delegate the user kept is worse than offering one
-   * they switched off.
-   */
-  async function disabledBuiltinSubagents(): Promise<string[]> {
-    if (!runtimeState.host?.isAvailable()) return [];
-    try {
-      const result = await runtimeState.host!.call<{ disabled: string[] }>(
-        "agents.disabledBuiltins",
-      );
-      return result.disabled ?? [];
-    } catch (error) {
-      if (!isHostUnavailable(error)) {
-        logger.app("plugin", "warn", "builtin subagent state failed", {
-          data: String(error),
-        });
-      }
-      return [];
+      return undefined;
     }
   }
 
@@ -304,37 +263,31 @@ export function createSessionLaunchRuntime({
     return root;
   }
   /**
-   * Resolve the selected primary Agent against the catalog for this session's
-   * project and return the persona prompt to launch with. The catalog is the
-   * only authority — including for the builtin id, which a user definition may
-   * shadow — and the original builtin product prompt is the explicit fallback
-   * when the catalog cannot answer. A remote workspace is never scanned as a
-   * local directory: its Agent scope is the global level. See
-   * `resolvePrimaryAgentLaunch` for the exact contract.
+   * Resolve the selected Agent against the unified catalog for this session's
+   * project. The catalog is the only authority — including for the builtin
+   * id, which a user definition may shadow — and the shipped builtin
+   * definition is the explicit fallback when the catalog cannot answer. A
+   * remote workspace is never scanned as a local directory: its Agent scope
+   * is the global level. See `resolveSessionAgentLaunch` for the contract.
    */
   async function primaryAgentLaunch(
     sessionId: string,
-    agentId: PrimaryAgentId,
+    agentId: AgentId,
     scopeProjectPath: string | undefined,
-  ): Promise<PrimaryAgentLaunchResolution> {
-    return resolvePrimaryAgentLaunch({
+    catalog?: AgentCatalog,
+  ): Promise<SessionAgentLaunchResolution> {
+    return resolveSessionAgentLaunch({
       agentId,
       projectPath: scopeProjectPath,
-      loadCatalog: async (projectPath) => {
-        const catalog = await runtimeState.host!.call<PrimaryAgentCatalog>(
-          "primaryAgents.catalog",
-          projectPath ? { projectPath } : {},
-        );
-        return catalog && Array.isArray(catalog.agents) ? catalog : undefined;
-      },
+      loadCatalog: async (projectPath) => catalog ?? (await agentCatalogForProject(projectPath)),
       logger: {
         unavailable: (error) =>
-          logger.app("session", "warn", "primary agent catalog unavailable; using builtin agent", {
+          logger.app("session", "warn", "agent catalog unavailable; using builtin agent", {
             sessionId,
             data: { agentId, ...(error ? { error: String(error) } : {}) },
           }),
         missing: () =>
-          logger.app("session", "warn", "primary agent not found; using builtin agent", {
+          logger.app("session", "warn", "agent not found; using builtin agent", {
             sessionId,
             data: { agentId },
           }),
@@ -347,12 +300,17 @@ export function createSessionLaunchRuntime({
     session: any,
     settings: any,
     overrides: {
-      agentId?: PrimaryAgentId;
+      agentId?: AgentId;
       /** @deprecated Legacy session modes normalize to the primary Agent. */
       mode?: Mode;
       turnId?: string;
       providerId?: string;
       modelId?: string;
+      /**
+       * Where the session's stored model choice came from; only `"user"`
+       * outranks the launched agent's stored model preference.
+       */
+      modelSelectionSource?: ModelSelectionSource | null;
       thinkingLevel?: SessionThinkingLevel;
     } = {},
   ) {
@@ -369,10 +327,64 @@ export function createSessionLaunchRuntime({
       { includeDisabled: false },
     );
     for (const row of providers.providers) modelsDevCatalog.configureAccount(row);
+    // The unified catalog is fetched before provider selection because the
+    // root definition's own model preference participates in it (ADR 0354).
+    // A remote workspace resolves at the global level, never a local scan.
+    const catalogScopeProjectPath = remoteWorkspace
+      ? undefined
+      : typeof session.projectPath === "string" && session.projectPath.trim()
+        ? session.projectPath.trim()
+        : undefined;
+    const agentCatalog = await agentCatalogForProject(catalogScopeProjectPath);
+    const rootAgentId = normalizeAgentId(
+      overrides.agentId ?? overrides.mode ?? session.agentId ?? session.mode ??
+        settings.defaultAgentId ??
+        settings.defaultMode ??
+        DEFAULT_AGENT_ID,
+    );
+    const rootAgentLaunch = await primaryAgentLaunch(
+      sessionId,
+      rootAgentId,
+      catalogScopeProjectPath,
+      agentCatalog,
+    );
     const requestedProviderId = overrides.providerId ?? session.providerId;
     const extensionAgentKey = requestedProviderId
       ? trustedExtensionAgentKeyFromProviderId(requestedProviderId)
       : undefined;
+    // Root model precedence (ADR 0354): an explicit user choice outranks the
+    // launched agent's stored preference, which outranks the environment
+    // default. Only a `modelSelectionSource: "user"` marker (stored, or the
+    // per-turn override's own marker) counts as explicit; a per-turn
+    // provider/model alone (automatic send paths carry one) never does, and
+    // an automatic stored value never defeats the agent's pin. A pin naming
+    // a provider with no enabled row is skipped, never fatal. An explicit
+    // user choice naming a missing provider keeps the prior fail-closed
+    // behavior (the `!` lookup yields undefined and the no-provider error
+    // below fires) rather than silently substituting the agent's pin.
+    const explicitUserModel = isExplicitModelSelection(
+      {
+        modelSelectionSource: session.modelSelectionSource,
+        providerId: session.providerId,
+        modelId: session.modelId,
+      },
+      overrides,
+    );
+    // A pin names its provider by id, vendor key, or display name (the
+    // spelling a person writes in a definition); resolve it against the
+    // enabled rows the same way delegate bindings resolve theirs, and
+    // carry the row id forward so selection below stays by-id.
+    const agentPin = extensionAgentKey || explicitUserModel
+      ? undefined
+      : agentModelCandidates(rootAgentLaunch.agentDefinition)
+          .map((pin) => {
+            const row = findSubagentProviderSource(
+              pin.providerId,
+              providers.providers.filter((item) => item.enabled !== false),
+            );
+            return row ? { ...pin, providerId: row.id } : undefined;
+          })
+          .find((pin) => pin !== undefined);
     const provider: RuntimeProvider = extensionAgentKey
       ? {
           id: requestedProviderId!,
@@ -381,14 +393,18 @@ export function createSessionLaunchRuntime({
           authKind: "none",
           extensionAgentKey,
         }
-      : requestedProviderId
+      : explicitUserModel && requestedProviderId
         ? providers.providers.find((item) => item.id === requestedProviderId && item.enabled !== false)!
-        :
-        providers.providers.find((item) => item.id === settings.defaultProviderId) ||
-        providers.providers.find(
-          (item) => item.hasSecret || item.hasOauth || item.authKind === "none",
-        ) ||
-        providers.providers[0];
+        : agentPin
+          ? providers.providers.find((item) => item.id === agentPin.providerId && item.enabled !== false)!
+          : requestedProviderId
+            ? providers.providers.find((item) => item.id === requestedProviderId && item.enabled !== false)!
+            :
+            providers.providers.find((item) => item.id === settings.defaultProviderId) ||
+            providers.providers.find(
+              (item) => item.hasSecret || item.hasOauth || item.authKind === "none",
+            ) ||
+            providers.providers[0];
     if (!provider) {
       throw Object.assign(new Error("No provider configured"), {
         errorCode: ErrorCodes.MODEL_NOT_CONFIGURED,
@@ -411,7 +427,11 @@ export function createSessionLaunchRuntime({
     }
     const modelId = isExtensionAgent
       ? overrides.modelId ?? session.modelId
-      : (provider.id === requestedProviderId
+      : (provider.id === requestedProviderId && explicitUserModel
+        ? overrides.modelId ?? session.modelId
+        : undefined) ||
+      (agentPin?.providerId === provider.id ? agentPin.modelId : undefined) ||
+      (provider.id === requestedProviderId
         ? overrides.modelId ?? session.modelId
         : undefined) ||
       (provider.id === settings.defaultProviderId
@@ -464,6 +484,7 @@ export function createSessionLaunchRuntime({
       normalizeThinkingLevel(
         overrides.thinkingLevel ??
           (provider.id === requestedProviderId ? session.thinkingLevel : undefined) ??
+          rootAgentLaunch.agentDefinition.thinkingLevel ??
           storedModel?.defaultThinkingLevel,
       ),
     );
@@ -586,18 +607,15 @@ export function createSessionLaunchRuntime({
         description: skill.description,
       })),
     ];
-    // Subagents (ADR 0062): definitions are re-read per launch so editing
-    // `~/.agents/subagents` or the registry takes effect on the next prompt, and every
-    // pinned model is resolved here because credentials and the models.dev catalog
-    // live on this side. The user's own definitions (D202) are scope-filtered like the
-    // skills above; a delegate the model can see is one it will try to call.
-    const subagentCatalog = await loadSubagentDefinitions(localInstructionRoot, {
-      userDocuments: await activeUserSubagentDocuments(projectPath),
-      // A switched-off builtin is dropped from what this prompt may delegate to.
-      disabledBuiltins: await disabledBuiltinSubagents(),
-    });
-    const subagentBindings = await resolveSubagentProviders({
-      definitions: subagentCatalog.definitions,
+    // Delegates (ADR 0354): the unified catalog fetched above is the only
+    // definition source — no local Markdown scan, no separate builtin merge.
+    // It is re-read per launch so editing a definition or the organization
+    // takes effect on the next prompt, and every pinned model is resolved
+    // here because credentials and the models.dev catalog live on this side.
+    // Availability (enabled in this project) is already applied by the
+    // catalog projection; a delegate the model can see is one it will try.
+    const subagentBindings = await resolveAgentProviders({
+      definitions: availableAgents(rootAgentLaunch.agentCatalog),
       providers: providers.providers,
       getSecret: async (id: string) =>
         (await runtimeState.host!.call<{ value?: string }>("providers.getSecret", { id })).value,
@@ -708,11 +726,11 @@ export function createSessionLaunchRuntime({
     }
 
     const subagentDiagnostics = [
-      ...subagentCatalog.diagnostics,
+      ...rootAgentLaunch.agentCatalog.diagnostics.map((diagnostic) => diagnostic.message),
       ...subagentBindings.diagnostics,
     ];
     if (subagentDiagnostics.length > 0) {
-      logger.app("session", "warn", "subagent definitions have problems", {
+      logger.app("session", "warn", "agent definitions have problems", {
         sessionId,
         data: { diagnostics: subagentDiagnostics },
       });
@@ -734,20 +752,10 @@ export function createSessionLaunchRuntime({
             : [],
         ),
     );
-    const agentId = normalizeAgentId(
-      overrides.agentId ?? overrides.mode ?? session.agentId ?? session.mode ??
-        settings.defaultAgentId ??
-        settings.defaultMode ??
-        DEFAULT_PRIMARY_AGENT_ID,
-    );
-    // A remote workspace is never scanned as a local project directory: the
-    // Agent catalog resolves at the global level, which is the documented
-    // fallback when no remote registry exists.
-    const primaryAgent = await primaryAgentLaunch(
-      sessionId,
-      agentId,
-      remoteWorkspace ? undefined : projectPath,
-    );
+    // The root definition was resolved with the catalog fetched above (the
+    // same object the delegate bindings were projected from), so persona,
+    // tools, model preference, and delegation all describe one snapshot.
+    const primaryAgent = rootAgentLaunch;
     // Authoritative session permission ceiling for delegated work: the
     // persisted session mode, with `inherit` resolved against the global
     // default exactly as primary permission semantics resolve it. Always a
@@ -788,9 +796,12 @@ export function createSessionLaunchRuntime({
         // Session permission ceiling seeded at launch; a reused runtime
         // refreshes it from these params on every launch (never omitted).
         sessionPermissionScope,
-        // The persona is always an explicit value: the builtin product prompt
-        // when no definition resolved, never an omission the runtime reinterpreted.
-        primaryAgentPrompt: primaryAgent.primaryAgentPrompt,
+        // Canonical definition + catalog (ADR 0354): the runtime derives
+        // persona, tools, delegation, and delegate model pins from these.
+        // The persona is always an explicit value: the builtin product
+        // prompt when no definition resolved, never an omission.
+        agentDefinition: primaryAgent.agentDefinition,
+        agentCatalog: primaryAgent.agentCatalog,
         ...(overrides.turnId ? { turnId: overrides.turnId } : {}),
         thinkingLevel,
         infiniteProviderRetry: settings.infiniteProviderRetry === true,
@@ -877,18 +888,15 @@ export function createSessionLaunchRuntime({
             source: "plugin" as const,
             root: extension.root,
           })),
-        subagents: subagentCatalog.definitions,
         subagentProviders: subagentBindings.providers,
         subagentModelKeys,
       },
     };
   }
-
   return {
     refreshUserMcp,
     activeUserSkills,
-    activeUserSubagentDocuments,
-    disabledBuiltinSubagents,
+    agentCatalogForProject,
     disabledBuiltinSkills,
     loadUserSkillBody,
     resolveEffectiveCommandShell,

@@ -69,7 +69,7 @@ async function fixture(options: {
     execute: async () => { edits++; return { content: [{ type: "text", text: "Saved exactly once" }], details: {} }; },
   };
   const run = (overrides: Partial<SubagentRunOptions> = {}) => new SubagentRun({
-    definition: { name: "worker", description: "Fixture", tools: ["Edit"], prompt: "Finish.", source: "user" },
+    definition: { id: "worker", name: "worker", description: "Fixture", tools: ["Edit"], prompt: "Finish.", scope: "global" },
     sessionId: "s", parentToolCallId: "task", task: "Finish the work.", systemPrompt: "Finish the work.",
     provider: provider("primary"), thinkingLevel: "off", tools: [tool],
     fallbackModels: [{ key: "secondary/secondary", provider: provider("secondary") }],

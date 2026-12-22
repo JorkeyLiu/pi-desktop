@@ -7,7 +7,7 @@ import {
   type CommandShellOption,
   type ContextCompactionRecord,
   type MessageUsage,
-  type PrimaryAgentId,
+  type AgentId,
   type SessionThinkingLevel,
   type TaskFlowStats,
   type UiMessage,
@@ -871,7 +871,11 @@ describe("DesktopAgentRuntime context undo", () => {
 
     expect(await runtime.undoContextRebuild()).toBe(true);
     const restore = contextUsageOf(appendedCheckpoints(host)[1]!);
-    expect(restore.beforeTokens).toBe(5_000);
+    // "Before" is the current (rebuilt) view priced at ~the fresh request's
+    // recorded 5,000 tokens plus the view's own prompt estimate — never the
+    // historical 150k payload being restored.
+    expect(restore.beforeTokens).toBeGreaterThanOrEqual(5_000);
+    expect(restore.beforeTokens).toBeLessThan(6_000);
     // The inverse restores the raw payload, and its cost is content-priced:
     // neither the historical 150k report nor the fresh request's number.
     expect(restore.afterTokens).toBeGreaterThan(20_000);

@@ -11,8 +11,9 @@ import {
 } from "./subagent-steer.js";
 import type {
   CommandShellOption,
-  SubagentDefinition,
+  AgentDefinition,
 } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 
 /**
  * TaskSteer: the parent model's own steering channel.
@@ -108,24 +109,27 @@ const commandShell: CommandShellOption = {
   isDefault: true,
 };
 
-const explorer: SubagentDefinition = {
+const explorer: AgentDefinition = {
+  id: "explorer",
   name: "explorer",
   description: "Search the workspace and report findings.",
   tools: ["Read", "Glob", "Grep"],
   prompt: "Report file paths and line numbers.",
-  source: "builtin",
+  scope: "builtin",
 };
 
-function createRuntime(agentId: string = "agent") {
+function createRuntime(agentId: string = "default") {
+  const root: AgentDefinition = { ...BUILTIN_DEFAULT_AGENT, id: agentId };
   return new DesktopAgentRuntime({
     host: { call: vi.fn(), onNotification: vi.fn(() => () => {}) } as never,
     sessionId: "session-1",
-    agentId,
+    agentDefinition: root,
     turnId: "parent-turn",
     provider,
     commandShell,
     thinkingLevel: "medium",
-    subagents: [explorer],
+    // Canonical snapshot ids: legacy "plan" normalizes onto "default".
+    agentCatalog: { agents: [root, explorer], organization: { parents: { explorer: agentId === "plan" ? "default" : agentId } }, diagnostics: [] },
     onEvent: vi.fn(),
   });
 }

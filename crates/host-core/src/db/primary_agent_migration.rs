@@ -12,7 +12,7 @@ use super::{create_migration_backup, now_ms, Connection, Context, Path, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value;
 
-pub(crate) use crate::user_primary_agents::BUILTIN_PRIMARY_AGENT_ID;
+pub(crate) use crate::agents::BUILTIN_PRIMARY_AGENT_ID;
 
 /// Historical mode word normalization for this migration's own boundary:
 /// removed product modes resolve to the builtin instance, while `agent` names

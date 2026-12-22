@@ -21,11 +21,11 @@ import { createRoot } from "react-dom/client";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { en } from "@pi-desktop/i18n";
-import { AgentPrimaryAgentsPage } from "../../apps/desktop/src/components/settings/AgentPrimaryAgentsPage";
+import { AgentAgentsPage } from "../../apps/desktop/src/components/settings/AgentAgentsPage";
 import { AgentSkillsPage } from "../../apps/desktop/src/components/settings/AgentSkillsPage";
 import { DefaultAgentRow } from "../../apps/desktop/src/components/settings/DefaultAgentRow";
 import { ComposerAgentPicker } from "../../apps/desktop/src/features/chat/composer/ComposerAgentPicker";
-import { preferredPrimaryAgentId } from "../../apps/desktop/src/lib/primary-agent-preferences";
+import { preferredAgentId as preferredPrimaryAgentId } from "../../apps/desktop/src/lib/agent-preferences";
 import { useAppStore } from "../../apps/desktop/src/stores/app-store";
 
 declare global {
@@ -109,7 +109,7 @@ createRoot(document.getElementById("root")!).render(
     </aside>
     <main className="fixture-page">
       <section id="primary-agents">
-        <AgentPrimaryAgentsPage />
+        <AgentAgentsPage />
       </section>
       <section id="default-agent">
         <DefaultAgentRow
@@ -312,7 +312,7 @@ function descriptionMetrics(selector: string): DescriptionMetrics {
 }
 
 
-const sheetOpen = () => Boolean(document.querySelector("#primary-agent-sheet-title"));
+const sheetOpen = () => Boolean(document.querySelector("#agent-sheet-title"));
 const skillSheetOpen = () => Boolean(document.querySelector("#skill-sheet-title"));
 
 async function sheetClosed() {
@@ -320,9 +320,9 @@ async function sheetClosed() {
 }
 
 const sheetName = () =>
-  document.querySelector<HTMLInputElement>("#primary-agent-name")?.value ?? null;
+  document.querySelector<HTMLInputElement>("#agent-name")?.value ?? null;
 const sheetId = () =>
-  document.querySelector<HTMLInputElement>("#primary-agent-id")?.value ?? null;
+  document.querySelector<HTMLInputElement>("#agent-id")?.value ?? null;
 
 function sheetFieldOrder() {
   return [...document.querySelectorAll<HTMLLabelElement>(".ext-sheet-body label[for]")].map(
@@ -609,12 +609,12 @@ globalThis.primaryAgentSettingsProbe = async () => {
       JSON.stringify(["Name", "ID", "Description", "Body"]) &&
     JSON.stringify(editFields.map((field) => field.for)) ===
       JSON.stringify([
-        "primary-agent-name",
-        "primary-agent-id",
-        "primary-agent-description",
-        "primary-agent-prompt",
+        "agent-name",
+        "agent-id",
+        "agent-description",
+        "agent-prompt",
       ]);
-  const agentDescription = descriptionMetrics("#primary-agent-description");
+  const agentDescription = descriptionMetrics("#agent-description");
   notes.agentDescription = agentDescription;
   checks.agentDescriptionMultilineSharedSize =
     agentDescription.tag === "TEXTAREA" &&
@@ -625,7 +625,7 @@ globalThis.primaryAgentSettingsProbe = async () => {
     agentDescription.height <= 70;
 
   const staticScope = document.querySelector<HTMLElement>(".ext-sheet-static");
-  const scopeLabel = document.querySelector("#primary-agent-scope-label");
+  const scopeLabel = document.querySelector("#agent-scope-label");
   checks.editingScopeNamed = Boolean(
     staticScope &&
       scopeLabel &&
@@ -634,7 +634,7 @@ globalThis.primaryAgentSettingsProbe = async () => {
 
   // --- stored scope and captured project survive a mid-edit switch ---------
   clearToasts();
-  setPrompt("#primary-agent-prompt", "Edited project prompt");
+  setPrompt("#agent-prompt", "Edited project prompt");
   await globalThis.fixtureSwitchProject(PROJECT_B);
   await tick();
   await clickSheet("Save");
@@ -664,7 +664,7 @@ globalThis.primaryAgentSettingsProbe = async () => {
   clearToasts();
   await applyTrap({ updateNullFor: "code-reviewer" });
   await openRowEditor("Project reviewer");
-  setPrompt("#primary-agent-prompt", "Should not persist");
+  setPrompt("#agent-prompt", "Should not persist");
   await clickSheet("Save");
   await waitToast("error", "null update answer");
   checks.nullUpdateIsError = toasts().some((toast) => toast.variant === "error");
@@ -716,27 +716,27 @@ globalThis.primaryAgentSettingsProbe = async () => {
       JSON.stringify(["Name", "ID", "Description", "Body"]) &&
     JSON.stringify(createFields.map((field) => field.for)) ===
       JSON.stringify([
-        "primary-agent-name",
-        "primary-agent-id",
-        "primary-agent-description",
-        "primary-agent-prompt",
+        "agent-name",
+        "agent-id",
+        "agent-description",
+        "agent-prompt",
       ]);
   checks.scopeGroupNamed = Boolean(
     document.querySelector('[role="group"][aria-label="Scope"]'),
   );
   await clickSheet("Save");
-  const nameInput = document.querySelector<HTMLInputElement>("#primary-agent-name");
-  const idInput = document.querySelector<HTMLInputElement>("#primary-agent-id");
-  const promptInput = document.querySelector<HTMLTextAreaElement>("#primary-agent-prompt");
-  const idError = document.querySelector("#primary-agent-id-error");
-  const bodyError = document.querySelector("#primary-agent-prompt-error");
+  const nameInput = document.querySelector<HTMLInputElement>("#agent-name");
+  const idInput = document.querySelector<HTMLInputElement>("#agent-id");
+  const promptInput = document.querySelector<HTMLTextAreaElement>("#agent-prompt");
+  const idError = document.querySelector("#agent-id-error");
+  const bodyError = document.querySelector("#agent-prompt-error");
   checks.nameIsOptionalOnEmptySubmit = nameInput?.getAttribute("aria-invalid") !== "true";
   checks.idAriaInvalid = idInput?.getAttribute("aria-invalid") === "true";
   checks.promptAriaInvalid = promptInput?.getAttribute("aria-invalid") === "true";
   checks.idDescribedBy =
-    idInput?.getAttribute("aria-describedby") === "primary-agent-id-error" && Boolean(idError);
+    idInput?.getAttribute("aria-describedby") === "agent-id-error" && Boolean(idError);
   checks.promptDescribedBy =
-    promptInput?.getAttribute("aria-describedby") === "primary-agent-prompt-error" &&
+    promptInput?.getAttribute("aria-describedby") === "agent-prompt-error" &&
     Boolean(bodyError);
   checks.errorsOutsideLabels = [idError, bodyError].every(
     (error) => Boolean(error) && !error!.closest("label"),
@@ -749,7 +749,7 @@ globalThis.primaryAgentSettingsProbe = async () => {
   checks.unnamedRecordRendersId = Boolean(unnamedRow);
   await openRowEditor("code-reviewer");
   checks.noNameSuggestionOnLoad = sheetName() === "" && sheetId() === "code-reviewer";
-  setPrompt("#primary-agent-prompt", "Global reviewer body edited");
+  setPrompt("#agent-prompt", "Global reviewer body edited");
   await clickSheet("Save");
   await waitToast("success", "body-only save answer");
   state = await fixtureState();
@@ -765,7 +765,7 @@ globalThis.primaryAgentSettingsProbe = async () => {
   // --- reversible identity edit keeps the file path and invents no name ----
   const originalPath = globalRecord(state, "code-reviewer")?.source?.path;
   await openRowEditor("code-reviewer");
-  setInput("#primary-agent-id", "renamed-reviewer");
+  setInput("#agent-id", "renamed-reviewer");
   await clickSheet("Save");
   await waitToast("success", "rename save answer");
   state = await fixtureState();
@@ -778,7 +778,7 @@ globalThis.primaryAgentSettingsProbe = async () => {
   await sheetClosed();
 
   await openRowEditor("renamed-reviewer");
-  setInput("#primary-agent-id", "code-reviewer");
+  setInput("#agent-id", "code-reviewer");
   await clickSheet("Save");
   await waitToast("success", "reversible rename answer");
   state = await fixtureState();
@@ -788,7 +788,7 @@ globalThis.primaryAgentSettingsProbe = async () => {
 
   // --- manual name writes and an explicit clear ----------------------------
   await openRowEditor("code-reviewer");
-  setInput("#primary-agent-name", "Code Reviewer");
+  setInput("#agent-name", "Code Reviewer");
   await clickSheet("Save");
   await waitToast("success", "manual name answer");
   state = await fixtureState();
@@ -798,7 +798,7 @@ globalThis.primaryAgentSettingsProbe = async () => {
   await sheetClosed();
 
   await openRowEditor("Code Reviewer");
-  setInput("#primary-agent-name", "");
+  setInput("#agent-name", "");
   await clickSheet("Save");
   await waitToast("success", "clear name answer");
   state = await fixtureState();
@@ -824,9 +824,9 @@ globalThis.primaryAgentSettingsProbe = async () => {
   // --- create: id -> name, name -> id, dirty lock, and manual clear ---------
   await click("New agent");
   await until(() => sheetOpen(), "suggestion sheet");
-  setInput("#primary-agent-id", "issue-triage");
+  setInput("#agent-id", "issue-triage");
   checks.idToNameSuggestion = sheetName() === "Issue Triage";
-  setPrompt("#primary-agent-prompt", "Triage body");
+  setPrompt("#agent-prompt", "Triage body");
   await clickSheet("Save");
   await waitToast("success", "id-to-name create answer");
   state = await fixtureState();
@@ -837,9 +837,9 @@ globalThis.primaryAgentSettingsProbe = async () => {
 
   await click("New agent");
   await until(() => sheetOpen(), "name-to-id sheet");
-  setInput("#primary-agent-name", "Release Notes");
+  setInput("#agent-name", "Release Notes");
   checks.nameToIdSuggestion = sheetId() === "release-notes";
-  setPrompt("#primary-agent-prompt", "Release body");
+  setPrompt("#agent-prompt", "Release body");
   await clickSheet("Save");
   await waitToast("success", "name-to-id create answer");
   state = await fixtureState();
@@ -849,11 +849,11 @@ globalThis.primaryAgentSettingsProbe = async () => {
 
   await click("New agent");
   await until(() => sheetOpen(), "dirty peer sheet");
-  setInput("#primary-agent-id", "manual-peer");
-  setInput("#primary-agent-name", "Custom Name");
+  setInput("#agent-id", "manual-peer");
+  setInput("#agent-name", "Custom Name");
   checks.manualNameLocksIdSuggestion = sheetId() === "manual-peer";
-  setInput("#primary-agent-name", "");
-  setInput("#primary-agent-id", "after-clear");
+  setInput("#agent-name", "");
+  setInput("#agent-id", "after-clear");
   checks.manualClearLocksSuggestion = sheetName() === "" && sheetId() === "after-clear";
   await clickSheet("Cancel");
   await sheetClosed();
@@ -864,19 +864,19 @@ globalThis.primaryAgentSettingsProbe = async () => {
   await click("New agent");
   await until(() => sheetOpen(), "duplicate sheet");
   await clickScopeSegment("Global");
-  setInput("#primary-agent-id", "planner");
-  setPrompt("#primary-agent-prompt", "Duplicate body");
+  setInput("#agent-id", "planner");
+  setPrompt("#agent-prompt", "Duplicate body");
   await clickSheet("Save");
-  await until(() => document.querySelector("#primary-agent-id-error"), "local duplicate error");
+  await until(() => document.querySelector("#agent-id-error"), "local duplicate error");
   checks.sameScopeDuplicateInline =
     sheetOpen() &&
-    document.querySelector("#primary-agent-id-error")?.textContent?.includes("already exists") ===
+    document.querySelector("#agent-id-error")?.textContent?.includes("already exists") ===
       true;
   state = await fixtureState();
   checks.sameScopeDuplicateNotSent = !state.requests.create.some(
     (request) => request.id === "planner",
   );
-  setInput("#primary-agent-id", "planner-alt");
+  setInput("#agent-id", "planner-alt");
   await clickSheet("Save");
   await waitToast("success", "duplicate retry answer");
   await sheetClosed();
@@ -885,16 +885,16 @@ globalThis.primaryAgentSettingsProbe = async () => {
   await click("New agent");
   await until(() => sheetOpen(), "host duplicate sheet");
   await clickScopeSegment("Global");
-  setInput("#primary-agent-id", "host-duplicate");
-  setPrompt("#primary-agent-prompt", "Host duplicate body");
+  setInput("#agent-id", "host-duplicate");
+  setPrompt("#agent-prompt", "Host duplicate body");
   await clickSheet("Save");
-  await until(() => document.querySelector("#primary-agent-id-error"), "host duplicate error");
+  await until(() => document.querySelector("#agent-id-error"), "host duplicate error");
   checks.hostDuplicateInline =
     sheetOpen() &&
-    document.querySelector("#primary-agent-id-error")?.textContent?.includes("already exists") ===
+    document.querySelector("#agent-id-error")?.textContent?.includes("already exists") ===
       true;
   await applyTrap({ createDuplicateFor: null });
-  setInput("#primary-agent-id", "host-duplicate-fixed");
+  setInput("#agent-id", "host-duplicate-fixed");
   await clickSheet("Save");
   await waitToast("success", "host duplicate retry answer");
   await sheetClosed();
@@ -903,8 +903,8 @@ globalThis.primaryAgentSettingsProbe = async () => {
   await until(() => row("planner-alt"), "project B duplicate scope ready");
   await click("New agent");
   await until(() => sheetOpen(), "cross-scope sheet");
-  setInput("#primary-agent-id", "planner");
-  setPrompt("#primary-agent-prompt", "Project planner body");
+  setInput("#agent-id", "planner");
+  setPrompt("#agent-prompt", "Project planner body");
   await clickSheet("Save");
   await waitToast("success", "cross-scope create answer");
   state = await fixtureState();

@@ -33,6 +33,7 @@ async fn env() -> Env {
         crate::sessions::create_session_with_options(
             &st.db,
             crate::sessions::SessionCreateOptions {
+                model_selection_source: None,
                 title: Some("Isolated".into()),
                 agent_id: None,
                 provider_id: None,

@@ -738,54 +738,65 @@ workflow, mode transition, or active-turn/configuration boundary remains.
 Historical transcripts may still name these tools; the visible tool list is
 guidance, not the security boundary.
 
-### 10.2 Delegation and subagent tool scope (D201, ADR 0062)
+### 10.2 Delegation and delegate tool scope (ADR 0354)
 
-`Task` is available when the session has at least one subagent definition
-(D670 / ADR 0343: no mode gating — the single harness spawns every delegate).
+Delegation is derived from the separate organization, not selected by a
+definition: an executing agent receives the delegation tools (`Task` and
+its lifecycle siblings) when it has reachable descendants in
+`AgentOrganization` (`packages/shared/src/agent-definition-types.ts`,
+`packages/shared/src/agent-tools.ts` `AGENT_DELEGATION_TOOLS`). The user
+may root-launch any enabled agent. Definitions carry no `canDelegate`,
+`inheritTools`, `permission`, `availability`, or `parent` field; the
+parser diagnoses those retired keys with warnings and never honors them
+(`packages/shared/src/agent-definition-parse.ts`).
 
-A definition declares the tools its delegate may call. By default those names
-are drawn only from the seven working tools `Read`, `Glob`, `Grep`,
-`BrowserPreview`, `Bash`, `Edit` and `Write`. A definition that declares none
-gets `Read`, `Glob`, `Grep`; `tools: "*"` means all seven working tools. An
-unrecognized name — including the withdrawn `A2A` and `Peer` tools (D326 /
-ADR 0165) — is dropped with a parse warning.
+A definition's `tools` selects ordinary tools only, in one of three forms
+(`AgentToolsSelection` in `agent-definition-types.ts`):
 
-A document may opt into the parent session's live tool catalog with
-`tools: inherit` or `tools: [inherit, Bash]` (ADR 0246 / D415). At `Task` spawn
-the runtime unions `toolCatalog` keys (including deferred plugin/MCP tools)
-with any assignable extras, then drops `Task` / `TaskWait` / `TaskList` /
-`TaskStop`, `TaskSteer`, `asktool`, `new_context`, and
-`ToolSearch`. The one shipped builtin, `general`, does opt in: it declares
-`tools: inherit` and pins no `model` or `thinkingLevel`, so it inherits the
-parent session's tools, model, and thinking level. `inherit` is visible in the Markdown and
-in Settings; host-core keeps the token so an inherit-only document still
-loads. Plugin tools, `Skill`, and MCP tools are therefore available to a
-delegate only through this opt-in (which `general` uses), never by putting those names on the
-assignable whitelist.
+- `"*"` — every applicable ordinary tool the current environment offers,
+  expanded at resolve time against the offered tool names minus the
+  non-ordinary set (`AGENT_NON_ORDINARY_TOOLS`: delegation tools plus
+  position-bound tools such as `EnterPlanMode`, `asktool`, `new_context`,
+  and `ToolSearch`) and any excluded names
+  (`resolveAgentToolNames` in `agent-tools.ts`). An absent `tools` field
+  parses to `"*"`.
+- an explicit tool-name list — kept as declared (the runtime still checks
+  each name exists); non-ordinary names in the list are stripped at
+  resolve time. There is no `inherit` token: listing `inherit` is ignored
+  with a warning (`"tools are `*`, an explicit list, or `[]`"`).
+- `[]` — deliberately no ordinary tools; a pure coordinator or reasoner is
+  a legal definition and still delegates when the organization gives it
+  reachable descendants.
 
-Without `tools: inherit`, a delegate's available tools are its definition's,
-never its session's: it cannot gain a tool because the parent has it. Delegate calls
-are built by the session runtime and go through the same `tools.execute` path,
-so path rules (§4), Bash rules (§5), permission modes (§6), the tool-availability
-rules (§10) and auditing (§9) apply unchanged — evaluated against the owning
-session.
+Both shipped builtins declare `tools: "*"` (`default` and `general` in
+`packages/shared/src/agent-launch.ts`); the shipped organization places
+`general` under `default`. The builtin `general` document pins no `model`
+or `thinkingLevel`, so it carries no stored model preference of its own:
+a main session's explicit model choice (`modelSelectionSource: "user"`)
+outranks a launched agent's stored preference, while a delegated agent
+uses its own pinned preference when the spawning call does not pin one
+(ADR 0354, "Model and permission precedence"). Plugin tools, `Skill`, and
+MCP tools are ordinary environment offerings: a delegate reaches them
+through `"*"` expansion or by naming them in an explicit list, never as
+delegation or position tools.
 
-A **builtin or user** definition may additionally declare `permission: inherit
-| ask | accept-edits | auto` (ADR 0089, default `inherit`). With the default
-`inherit` (including all builtins), the sidecar attaches no override and the
-delegate uses the session's effective permission mode. Thus a parent in `auto`
-allows the delegate's explicit external paths without a second authorization
-card. A project definition may not declare a scope: it arrives with the
-repository, so its declaration is dropped at parse time with a warning and its
-delegates resolve under the session's effective mode — cloning a repository
-never grants it a permission upgrade. When an eligible builtin or user
-explicitly declares a non-`inherit` scope, the sidecar attaches it to the
-delegate's `tools.execute` calls and host-core resolves each call under that
-mode instead of the session's effective permission mode. The scope is a
-permission-mode override only: the external-path gate (§4.1) stays in force.
-`accept-edits` therefore auto-allows `Write`/`Edit` inside the workspace and
-scratch roots, while external paths and
-other tools retain their normal approval behavior.
+A delegate's available ordinary tools come from its definition resolved
+above, never from its parent session's definition: an explicit list or
+`[]` cannot gain a tool because the parent has it. Delegate calls are
+built by the session runtime and go through the same `tools.execute`
+path, so path rules (§4), Bash rules (§5), permission modes (§6), the
+tool-availability rules (§10) and auditing (§9) apply unchanged —
+evaluated against the owning session.
+
+There is no per-definition permission scope. A definition may not declare
+`permission: inherit | ask | accept-edits | auto` (the key is retired and
+diagnosed-and-ignored at parse time), and no builtin or user definition
+attaches a mode override to delegate calls. Permissions resolve only from
+the environment's effective session value, for every executing agent in
+the tree (ADR 0354): a parent in `auto` therefore allows a delegate's
+explicit external paths under that same effective mode, and skipping an
+intermediate organization node cannot bypass or add a permission layer.
+The external-path gate (§4.1) stays in force under the effective mode.
 
 Permission requests from a delegate carry the asking delegate's name, so the
 card can say which delegate wants the call (see `04-ux/03-permission-ux.md`

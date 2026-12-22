@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import type { AppSettings, GlobalPermissionMode, ModelInfo } from "@pi-desktop/shared";
 import {
-  DEFAULT_PRIMARY_AGENT_ID,
+  DEFAULT_AGENT_ID,
   migrateKeybindingOverrides,
   normalizeMode,
   PROTOCOL_VERSION,
@@ -280,8 +280,8 @@ export const useAppStore = create<AppState>((set, get) => {
         if (settings && !settings.defaultAgentId) {
           const next = {
             ...settings,
-            defaultAgentId: DEFAULT_PRIMARY_AGENT_ID,
-            defaultMode: DEFAULT_PRIMARY_AGENT_ID,
+            defaultAgentId: DEFAULT_AGENT_ID,
+            defaultMode: DEFAULT_AGENT_ID,
           };
           try {
             await api.setSettings(next);

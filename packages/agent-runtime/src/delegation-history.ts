@@ -41,7 +41,6 @@ import {
   MAX_RESUMABLE_LISTED_FILES,
   isDelegationHandoffCheckpoint,
   isDelegationHandoffDirective,
-  normalizeSubagentName,
   splitInlineContent,
   type DelegationHandoffCheckpoint,
   type DelegationHandoffDirective,
@@ -62,6 +61,26 @@ import {
   type AssistantTransportIdentity,
 } from "./transcript-row-messages.js";
 
+/**
+ * Agent identity as persisted on a historical `Task` row, read back for
+ * restart/recovery. New rows carry the stable definition id verbatim
+ * (lowercase letters, digits, dashes — see the shared definition parser),
+ * so the legacy slug reading below is identity-preserving for them; it only
+ * matters for pre-unification rows whose recorded `agent` was raw model
+ * input ("Explorer", "explorer.md", "EXPLORER ") next to delegate rows
+ * stamped with the definition name. Empty stays empty so nameless rows keep
+ * being skipped by callers. Runtime-local on purpose: shared no longer
+ * slugifies identities, and no new row is written through this.
+ */
+export function persistedAgentName(value: string): string {
+  const basename = value
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .split("/")
+    .pop()!
+    .replace(/\.md$/i, "");
+  return basename.trim().toLowerCase().replace(/[\s_]+/g, "-");
+}
 /** One chain of `Task` calls that share a delegate session. */
 export type DelegationChain = {
   /** Stable identity across every `resume`; never appears in a tool or prompt. */
@@ -71,6 +90,8 @@ export type DelegationChain = {
   /** Every `delegationId` issued on this chain, oldest first. */
   delegationIds: string[];
   agentName: string;
+  /** Stable definition id of the chain's agent; display names never address a `Task` call. Absent only on chains rebuilt from pre-unification rows that recorded no id. */
+  agentId?: string;
   /** Read-only tool targets, accumulated across the whole chain. */
   readFiles: string[];
   /** Cumulative lines the chain's read-only tools have produced. */
@@ -825,6 +846,8 @@ export type RebuiltTaskCall = {
   toolCallId: string;
   delegationId: string;
   agentName: string;
+  /** Definition id recorded in the row's details (`agentId`); absent on legacy rows. */
+  agentId?: string;
   resume?: string;
   objective: string;
   task?: string;
@@ -886,10 +909,10 @@ export function rebuildChainsFromTranscript(
     // was rejected (unknown agent, empty brief) and its "result" is the tool
     // error. Such a row is not a chain and must not become one.
     if (!delegationId) continue;
-    // `agentName` is compared against the definition name and against the
-    // transcript rows' `agentName`, so it is normalized the same way the tool
-    // normalizes `Task.agent` (ADR 0279 §12).
-    const agentName = normalizeSubagentName(
+    // `agentName` is compared against the definition id and against the
+    // transcript rows' `agentName`, so the persisted identity is read as-is
+    // (see {@link persistedAgentName}).
+    const agentName = persistedAgentName(
       typeof args?.agent === "string"
         ? args.agent
         : typeof details?.agent === "string"
@@ -917,6 +940,9 @@ export function rebuildChainsFromTranscript(
       toolCallId: row.toolCallId,
       delegationId,
       agentName,
+      ...(typeof details?.agentId === "string" && details.agentId.trim()
+        ? { agentId: details.agentId.trim() }
+        : {}),
       ...(resume ? { resume } : {}),
       objective: taskObjectiveFromArgs(args),
       ...(task ? { task } : {}),
@@ -984,6 +1010,7 @@ export function rebuildChainsFromTranscript(
       toolCallIds,
       delegationIds: ordered.map((call) => call.delegationId),
       agentName: root.agentName,
+      ...(root.agentId ? { agentId: root.agentId } : {}),
       readFiles: reads.files,
       readLineCount: reads.lineCount,
       originalTask: root.task,

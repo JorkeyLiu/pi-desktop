@@ -3,19 +3,20 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECONDS,
-  MAX_SUBAGENT_PROVIDERS,
-  BUILTIN_SUBAGENT_NAME,
-  fallbackBuiltinDefinitions,
-  subagentCanMutate,
-  type SubagentDefinition,
+  BUILTIN_AGENT_ORGANIZATION,
+  BUILTIN_DEFAULT_AGENT_ID,
+  BUILTIN_GENERAL_AGENT_ID,
+  DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS,
+  MAX_AGENT_PINNED_PROVIDERS,
+  builtinAgentDefinitions,
+  resolveAgentToolNames,
+  type AgentDefinition,
 } from "@pi-desktop/shared";
 import {
-  BUILTIN_SUBAGENT_DOCUMENTS,
+  agentDefinitionDir,
   findSubagentProviderSource,
-  loadSubagentDefinitions,
-  resolveSubagentProviders,
-  subagentDefinitionDir,
+  loadAgentCatalog,
+  resolveAgentProviders,
   subagentProviderLookupError,
   type SubagentProviderSource,
 } from "./subagent-definitions.js";
@@ -24,69 +25,103 @@ import {
   genericModelConfig,
 } from "./model-capabilities.js";
 
-describe("builtin subagent documents", () => {
-  it("ships only the general-purpose builtin", async () => {
-    const { definitions, diagnostics } = await loadSubagentDefinitions(null);
+describe("builtin agent catalog", () => {
+  it("ships default (root) and general (delegate) with the builtin organization", async () => {
+    // Isolated from the developer's real ~/.agents: an empty global dir and
+    // a nonexistent organization file leave exactly the shipped rows.
+    const emptyDir = await mkdtemp(join(tmpdir(), "pi-agents-empty-"));
+    try {
+    const catalog = await loadAgentCatalog(null, {
+      overrideDir: emptyDir,
+      organizationPath: join(emptyDir, "no-organization.json"),
+    });
 
-    expect(diagnostics).toEqual([]);
-    expect(definitions.map((d) => d.name)).toEqual([BUILTIN_SUBAGENT_NAME]);
-    expect(definitions).toHaveLength(BUILTIN_SUBAGENT_DOCUMENTS.length);
-    // The turn cap is gone (ADR 0253): no builtin document declares one.
-    for (const document of BUILTIN_SUBAGENT_DOCUMENTS) {
-      expect(document).not.toMatch(/max[_-]?turns/i);
-    }
-    const general = definitions.find((d) => d.name === BUILTIN_SUBAGENT_NAME)!;
-    expect(general.source).toBe("builtin");
+    expect(catalog.diagnostics).toEqual([]);
+    expect(catalog.agents.map((d) => d.id)).toEqual([
+      BUILTIN_DEFAULT_AGENT_ID,
+      BUILTIN_GENERAL_AGENT_ID,
+    ]);
+    const general = catalog.agents.find((d) => d.id === BUILTIN_GENERAL_AGENT_ID)!;
+    expect(general.scope).toBe("builtin");
     expect(general.description.length).toBeGreaterThan(20);
     expect(general.prompt.length).toBeGreaterThan(50);
-    // `tools: inherit` with no assignable extras and no model/thinking pin:
-    // the delegate runs with the parent session's live tool catalog, model,
-    // and thinking level.
-    expect(general.inheritTools).toBe(true);
-    expect(general.tools).toEqual([]);
+    // `tools: "*"` with no model/thinking pin: the delegate runs with the
+    // environment's ordinary tools (non-ordinary excluded at resolve time),
+    // the session model, and the inherited thinking level.
+    expect(general.tools).toBe("*");
     expect(general.model).toBeUndefined();
     expect(general.thinkingLevel).toBeUndefined();
-    expect(subagentCanMutate(general)).toBe(true);
+    expect(resolveAgentToolNames(general, ["Read", "Task", "asktool", "ToolSearch"])).toEqual(["Read"]);
     expect("maxTurns" in general).toBe(false);
-    expect(general.idleTimeoutSeconds).toBe(
-      DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECONDS,
-    );
+    expect(general.idleTimeoutSeconds).toBe(DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS);
     expect(general.maxDurationSeconds).toBe(21_600);
-    // The Settings fallback parses the same shared document, so it cannot
-    // drift from the catalog the runtime loads.
-    const fallback = fallbackBuiltinDefinitions();
-    expect(fallback).toHaveLength(BUILTIN_SUBAGENT_DOCUMENTS.length);
-    const fallbackGeneral = fallback.find((d) => d.name === general.name)!;
-    expect(fallbackGeneral.description).toBe(general.description);
-    expect(fallbackGeneral.prompt).toBe(general.prompt);
-    expect(fallbackGeneral.inheritTools).toBe(general.inheritTools);
-    expect(general.canDelegate ?? false).toBe(false);
+    // The shipped organization parents general under default.
+    expect(catalog.organization).toEqual(BUILTIN_AGENT_ORGANIZATION);
+    expect(catalog.organization.parents[BUILTIN_GENERAL_AGENT_ID]).toBe(BUILTIN_DEFAULT_AGENT_ID);
+    // builtinAgentDefinitions() is the same shipped rows the loader merges.
+    const shipped = builtinAgentDefinitions();
+    expect(shipped.map((d) => d.id)).toEqual(catalog.agents.map((d) => d.id));
+    expect(shipped.find((d) => d.id === BUILTIN_GENERAL_AGENT_ID)?.prompt).toBe(general.prompt);
+    } finally {
+      await rm(emptyDir, { recursive: true, force: true });
+    }
   });
 
-  it("loads a user-defined delegating nexus as a user definition, not a builtin", async () => {
-    // Seeded through the existing user-document seam (the same shape host-core
-    // scans from `~/.agents/subagents`): a delegating `nexus` is the user's
-    // own definition, so it must arrive with source "user" beside the sole
-    // builtin `general`.
-    const { definitions, builtins, diagnostics } = await loadSubagentDefinitions(null, {
+  it("loads a user-defined coordinator; retired keys warn and do not delegate", async () => {
+    // A delegating `nexus` is the user's own definition (scope "global").
+    // Delegation authority is NOT a definition property: the retired
+    // `canDelegate`/`inheritTools` keys are ignored with warnings, and the
+    // organization decides who may spawn whom.
+    const catalog = await loadAgentCatalog(null, {
       userDocuments: [
         {
           id: "nexus",
           document:
-            "---\nname: nexus\ndescription: User coordinator.\ntools: inherit\ncanDelegate: true\n---\nDelegate and synthesize.\n",
+            "---\nid: nexus\nname: nexus\ndescription: User coordinator.\ntools: []\ncanDelegate: true\ninheritTools: true\npermission: auto\n---\nDelegate and synthesize.\n",
+        },
+      ],
+      organization: { parents: { nexus: "default", general: "nexus" } },
+    });
+    const nexus = catalog.agents.find((d) => d.id === "nexus")!;
+    expect(nexus.scope).toBe("global");
+    expect(nexus.tools).toEqual([]);
+    expect("canDelegate" in nexus).toBe(false);
+    expect("inheritTools" in nexus).toBe(false);
+    expect("permission" in nexus).toBe(false);
+    expect(catalog.organization.parents.nexus).toBe("default");
+    expect(catalog.organization.parents.general).toBe("nexus");
+    // The shared parser matches frontmatter keys case-insensitively and
+    // reports the lowercased key name.
+    expect(catalog.diagnostics.map((d) => d.message).join("\n")).toContain("ignoring retired `candelegate` key");
+    expect(catalog.diagnostics.map((d) => d.message).join("\n")).toContain("ignoring retired `inherittools` key");
+    expect(catalog.diagnostics.map((d) => d.message).join("\n")).toContain("ignoring retired `permission` key");
+  });
+
+  it("reads project definitions and lets project shadow global by id", async () => {
+    const catalog = await loadAgentCatalog("/work/project", {
+      userDocuments: [
+        {
+          id: "explorer",
+          document: "---\nid: explorer\ndescription: Global explorer.\ntools: [Read]\n---\nSearch our way.\n",
+        },
+      ],
+      projectDocuments: [
+        {
+          id: "explorer",
+          document: "---\nid: explorer\ndescription: Project explorer.\ntools: [Read, Grep]\n---\nSearch locally.\n",
         },
       ],
     });
-    expect(diagnostics).toEqual([]);
-    expect(builtins.map((d) => d.name)).toEqual(["general"]);
-    const nexus = definitions.find((d) => d.name === "nexus")!;
-    expect(nexus.source).toBe("user");
-    expect(nexus.canDelegate).toBe(true);
-    expect(nexus.inheritTools).toBe(true);
+
+    const explorers = catalog.agents.filter((d) => d.id === "explorer");
+    expect(explorers).toHaveLength(1);
+    expect(explorers[0].scope).toBe("project");
+    expect(explorers[0].tools).toEqual(["Read", "Grep"]);
+    expect(explorers[0].projectPath).toBe("/work/project");
   });
 });
 
-describe("loadSubagentDefinitions", () => {
+describe("loadAgentCatalog", () => {
   let dir: string;
 
   beforeEach(async () => {
@@ -97,147 +132,200 @@ describe("loadSubagentDefinitions", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  it("loads global definitions and lets them shadow a builtin", async () => {
+  it("loads global definitions from disk (id declared in the document)", async () => {
     await writeFile(
       join(dir, "explorer.md"),
-      "---\ndescription: Global explorer.\ntools: [Read]\n---\nSearch our way.\n",
+      "---\nid: explorer\ndescription: Global explorer.\ntools: [Read]\n---\nSearch our way.\n",
       "utf8",
     );
     await writeFile(
       join(dir, "migrator.md"),
-      "---\ndescription: Apply a migration.\ntools: [Read, Edit]\n---\nMigrate.\n",
+      "---\nid: migrator\ndescription: Apply a migration.\ntools: [Read, Edit]\n---\nMigrate.\n",
       "utf8",
     );
 
-    const { definitions, diagnostics } = await loadSubagentDefinitions(null, { overrideDir: dir });
+    const catalog = await loadAgentCatalog(null, { overrideDir: dir });
 
-    expect(diagnostics).toEqual([]);
-    expect(definitions.slice(0, 2).map((d) => d.name)).toEqual([
-      "explorer",
-      "migrator",
-    ]);
-    const explorer = definitions.find((d) => d.name === "explorer")!;
-    expect(explorer.source).toBe("user");
+    expect(catalog.diagnostics).toEqual([]);
+    const explorer = catalog.agents.find((d) => d.id === "explorer")!;
+    expect(explorer.scope).toBe("global");
     expect(explorer.tools).toEqual(["Read"]);
-    expect(definitions.filter((d) => d.name === "explorer")).toHaveLength(1);
-    // A user `explorer` is a custom delegate now; the builtin stays beside it.
-    expect(definitions.map((d) => d.name)).toContain("general");
+    expect(catalog.agents.filter((d) => d.id === "explorer")).toHaveLength(1);
+    // A user `explorer` is its own agent now; the builtins stay beside it.
+    expect(catalog.agents.map((d) => d.id)).toContain(BUILTIN_GENERAL_AGENT_ID);
+    expect(catalog.agents.map((d) => d.id)).toContain(BUILTIN_DEFAULT_AGENT_ID);
+  });
+
+  it("rejects a document without a declared id instead of deriving one from the file name", async () => {
+    await writeFile(
+      join(dir, "explorer.md"),
+      "---\ndescription: No id here.\ntools: [Read]\n---\nSearch.\n",
+      "utf8",
+    );
+
+    const catalog = await loadAgentCatalog(null, { overrideDir: dir });
+
+    expect(catalog.agents.map((d) => d.id)).not.toContain("explorer");
+    expect(catalog.diagnostics.map((d) => d.message).join("\n")).toContain("missing `id`");
   });
 
   it("drops a switched-off builtin from the catalog and keeps it as a builtin row", async () => {
-    const { definitions, builtins, diagnostics } = await loadSubagentDefinitions(null, {
-      disabledBuiltins: ["general"],
+    const catalog = await loadAgentCatalog(null, {
+      disabledBuiltins: [BUILTIN_GENERAL_AGENT_ID],
     });
 
-    expect(diagnostics).toEqual([]);
-    expect(definitions.map((d) => d.name)).not.toContain("general");
+    expect(catalog.diagnostics).toEqual([]);
+    expect(catalog.agents.map((d) => d.id)).not.toContain(BUILTIN_GENERAL_AGENT_ID);
     // Settings needs the row back: its switch is the only way on again, and a
     // builtin has no document to delete.
-    expect(builtins.map((d) => d.name)).toContain("general");
-    expect(builtins.every((d) => d.source === "builtin")).toBe(true);
+    expect(catalog.builtins.map((d) => d.id)).toContain(BUILTIN_GENERAL_AGENT_ID);
+    expect(catalog.builtins.every((d) => d.scope === "builtin")).toBe(true);
   });
 
-  it("lets a user document keep a handle the user switched the builtin off", async () => {
-    const { definitions, builtins } = await loadSubagentDefinitions(null, {
+  it("lets a user document shadow a builtin id the user switched the builtin off", async () => {
+    const catalog = await loadAgentCatalog(null, {
       userDocuments: [
         {
           id: "general",
-          document: "---\nname: general\ndescription: Mine.\ntools: [Read]\n---\nMine.\n",
-          filePath: "/home/.agents/subagents/general.md",
+          document: "---\nid: general\nname: general\ndescription: Mine.\ntools: [Read]\n---\nMine.\n",
+          filePath: "/home/.agents/agents/general.md",
         },
       ],
       disabledBuiltins: ["general"],
     });
 
-    expect(definitions.find((d) => d.name === "general")?.source).toBe("user");
-    expect(builtins.map((d) => d.name)).not.toContain("general");
+    expect(catalog.agents.find((d) => d.id === "general")?.scope).toBe("global");
+    expect(catalog.builtins.map((d) => d.id)).not.toContain("general");
   });
 
   it("reports a malformed document without losing the others", async () => {
-    await writeFile(join(dir, "broken.md"), "---\ntools: [Read]\n---\n\n", "utf8");
+    await writeFile(join(dir, "broken.md"), "---\nid: broken\ntools: [Read]\n---\n\n", "utf8");
     await writeFile(
       join(dir, "good.md"),
-      "---\ndescription: Fine.\ntools: [Read, Nope]\n---\nWork.\n",
+      "---\nid: good\ndescription: Fine.\ntools: [Read, Task, Nope]\n---\nWork.\n",
       "utf8",
     );
 
-    const { definitions, diagnostics } = await loadSubagentDefinitions(null, { overrideDir: dir });
+    const catalog = await loadAgentCatalog(null, { overrideDir: dir });
+    const messages = catalog.diagnostics.map((d) => d.message).join("\n");
 
-    expect(definitions.map((d) => d.name)).toContain("good");
-    expect(definitions.map((d) => d.name)).not.toContain("broken");
-    expect(diagnostics.join("\n")).toContain("missing `description`");
-    expect(diagnostics.join("\n")).toContain('ignoring unknown tool "Nope"');
+    expect(catalog.agents.map((d) => d.id)).toContain("good");
+    expect(catalog.agents.map((d) => d.id)).not.toContain("broken");
+    expect(messages).toContain("missing `description`");
+    // Non-ordinary tools are stripped with a warning, never honored.
+    expect(messages).toContain('ignoring non-ordinary tool "Task"');
+    const good = catalog.agents.find((d) => d.id === "good")!;
+    expect(good.tools).toEqual(["Read", "Nope"]);
   });
 
-  it("does not read project directories and falls back to builtins", async () => {
+  it("reads project directories only under a project context", async () => {
     await writeFile(
       join(dir, "project-only.md"),
-      "---\ndescription: Must not load.\ntools: [Read]\n---\nIgnore me.\n",
+      "---\nid: project-only\ndescription: Project agent.\ntools: [Read]\n---\nIgnore me.\n",
       "utf8",
     );
-    const { definitions, diagnostics } = await loadSubagentDefinitions(null);
 
-    expect(subagentDefinitionDir(dir)).toBe(join(homedir(), ".agents", "subagents"));
-    expect(definitions.every((d) => d.source === "builtin")).toBe(true);
-    expect(definitions.map((d) => d.name)).not.toContain("project-only");
-    expect(diagnostics).toEqual([]);
+    // Isolated global dir: the assertion is "no project rows without a
+    // project context", and the developer's real ~/.agents must not leak in.
+    const emptyDir = await mkdtemp(join(tmpdir(), "pi-agents-empty-"));
+    const withoutProject = await loadAgentCatalog(null, {
+      overrideDir: emptyDir,
+      organizationPath: join(emptyDir, "no-organization.json"),
+    });
+    await rm(emptyDir, { recursive: true, force: true });
+    expect(agentDefinitionDir(dir)).toBe(join(homedir(), ".agents", "agents"));
+    expect(withoutProject.agents.every((d) => d.scope === "builtin")).toBe(true);
+    expect(withoutProject.agents.map((d) => d.id)).not.toContain("project-only");
+    expect(withoutProject.diagnostics).toEqual([]);
+
+    const withProject = await loadAgentCatalog("/work/project", {
+      projectOverrideDir: dir,
+    });
+    const projectOnly = withProject.agents.find((d) => d.id === "project-only")!;
+    expect(projectOnly.scope).toBe("project");
+    expect(projectOnly.projectPath).toBe("/work/project");
   });
 
-  it("orders global documents before builtins without project sources", async () => {
-    const { definitions, diagnostics } = await loadSubagentDefinitions(null, {
+  it("orders global documents before builtins with each scope intact", async () => {
+    const catalog = await loadAgentCatalog(null, {
       userDocuments: [
         {
           id: "explorer",
           document:
-            "---\nname: explorer\ndescription: My explorer.\ntools: [Read, Grep]\n---\nMine.\n",
-          filePath: "/home/.agents/subagents/explorer.md",
+            "---\nid: explorer\nname: explorer\ndescription: My explorer.\ntools: [Read, Grep]\n---\nMine.\n",
+          filePath: "/home/.agents/agents/explorer.md",
         },
         {
           id: "test-runner",
           document:
-            "---\nname: test-runner\ndescription: My runner.\ntools: [Bash]\n---\nRun it.\n",
-          filePath: "/home/.agents/subagents/test-runner.md",
+            "---\nid: test-runner\nname: test-runner\ndescription: My runner.\ntools: [Bash]\n---\nRun it.\n",
+          filePath: "/home/.agents/agents/test-runner.md",
         },
         {
           id: "note-taker",
           document:
-            "---\nname: note-taker\ndescription: Take notes.\ntools: [Read, Write]\n---\nWrite notes.\n",
-          filePath: "/home/.agents/subagents/note-taker.md",
+            "---\nid: note-taker\nname: note-taker\ndescription: Take notes.\ntools: [Read, Write]\n---\nWrite notes.\n",
+          filePath: "/home/.agents/agents/note-taker.md",
         },
       ],
     });
 
-    expect(diagnostics).toEqual([]);
-    const byName = new Map(definitions.map((d) => [d.name, d]));
-    expect(byName.get("explorer")!.source).toBe("user");
-    expect(byName.get("test-runner")!.source).toBe("user");
-    expect(byName.get("test-runner")!.filePath).toBe("/home/.agents/subagents/test-runner.md");
-    expect(byName.get("note-taker")!.tools).toEqual(["Read", "Write"]);
-    expect(byName.get("general")!.source).toBe("builtin");
-    expect(definitions.filter((d) => d.name === "explorer")).toHaveLength(1);
+    expect(catalog.diagnostics).toEqual([]);
+    const byId = new Map(catalog.agents.map((d) => [d.id, d]));
+    expect(byId.get("explorer")!.scope).toBe("global");
+    expect(byId.get("test-runner")!.scope).toBe("global");
+    expect(byId.get("test-runner")!.source?.path).toBe("/home/.agents/agents/test-runner.md");
+    expect(byId.get("note-taker")!.tools).toEqual(["Read", "Write"]);
+    expect(byId.get("general")!.scope).toBe("builtin");
+    expect(catalog.agents.filter((d) => d.id === "explorer")).toHaveLength(1);
   });
 
   it("reports a malformed user document without losing the others", async () => {
-    const { definitions, diagnostics } = await loadSubagentDefinitions(null, {
+    const catalog = await loadAgentCatalog(null, {
       userDocuments: [
-        { id: "broken", document: "---\ntools: [Read]\n---\n\n" },
+        { id: "broken", document: "---\nid: broken\ntools: [Read]\n---\n\n" },
         {
           id: "fine",
-          document: "---\ndescription: Fine.\ntools: [Read]\n---\nWork.\n",
+          document: "---\nid: fine\ndescription: Fine.\ntools: [Read]\n---\nWork.\n",
+        },
+      ],
+    });
+    const messages = catalog.diagnostics.map((d) => d.message).join("\n");
+
+    expect(catalog.agents.map((d) => d.id)).toContain("fine");
+    expect(catalog.agents.map((d) => d.id)).not.toContain("broken");
+    expect(messages).toContain('agent document "broken"');
+    expect(messages).toContain("missing `description`");
+    // The builtin is untouched by one bad registry entry.
+    expect(catalog.agents.map((d) => d.id)).toContain("general");
+  });
+
+  it("falls back to the builtin organization when the saved one is invalid", async () => {
+    const catalog = await loadAgentCatalog(null, {
+      organization: { parents: { general: "general" } },
+    });
+
+    expect(catalog.diagnostics.map((d) => d.message).join("\n")).toContain("organization:");
+    expect(catalog.organization).toEqual(BUILTIN_AGENT_ORGANIZATION);
+  });
+
+  it("returns handed-in user documents alongside the winning builtins, with no diagnostics", async () => {
+    const catalog = await loadAgentCatalog(null, {
+      userDocuments: [
+        {
+          id: "explorer",
+          document: "---\nid: explorer\ndescription: Mine.\ntools: [Read]\n---\nMine.\n",
         },
       ],
     });
 
-    expect(definitions.map((d) => d.name)).toContain("fine");
-    expect(definitions.map((d) => d.name)).not.toContain("broken");
-    expect(diagnostics.join("\n")).toContain('user subagent "broken"');
-    expect(diagnostics.join("\n")).toContain("missing `description`");
-    // The builtin is untouched by one bad registry entry.
-    expect(definitions.map((d) => d.name)).toContain("general");
+    expect(catalog.agents.map((d) => d.id)).toContain("explorer");
+    expect(catalog.builtins.map((d) => d.id)).toContain("general");
+    expect(catalog.diagnostics).toEqual([]);
   });
 });
 
-describe("resolveSubagentProviders", () => {
+describe("resolveAgentProviders", () => {
   const providers: SubagentProviderSource[] = [
     {
       id: "11111111-1111-4111-8111-111111111111",
@@ -257,16 +345,17 @@ describe("resolveSubagentProviders", () => {
   ];
 
   function definition(
-    name: string,
+    id: string,
     pin: { providerId: string; modelId: string } | undefined,
-  ): SubagentDefinition {
+  ): AgentDefinition {
     return {
-      name,
-      description: `Delegate ${name}.`,
+      id,
+      name: id,
+      description: `Delegate ${id}.`,
       tools: ["Read"],
       ...(pin ? { model: pin } : {}),
       prompt: "Do the thing.",
-      source: "user",
+      scope: "global",
     };
   }
 
@@ -274,7 +363,7 @@ describe("resolveSubagentProviders", () => {
     id === providers[0].id ? "sk-test" : undefined;
 
   it("resolves a pin by vendor key, display name or stored id", async () => {
-    const { providers: resolved, diagnostics } = await resolveSubagentProviders({
+    const { providers: resolved, diagnostics } = await resolveAgentProviders({
       definitions: [
         definition("a", { providerId: "anthropic", modelId: "claude-haiku-4-5" }),
         definition("b", { providerId: "local ollama", modelId: "qwen3" }),
@@ -323,7 +412,7 @@ describe("resolveSubagentProviders", () => {
       ...providers[0],
       id: "33333333-3333-4333-8333-333333333333",
     };
-    const { providers: resolved, diagnostics } = await resolveSubagentProviders({
+    const { providers: resolved, diagnostics } = await resolveAgentProviders({
       definitions: [definition("ambiguous", { providerId: "anthropic", modelId: "claude-haiku-4-5" })],
       providers: [...providers, duplicate],
       getSecret,
@@ -351,7 +440,7 @@ describe("resolveSubagentProviders", () => {
 
   it("resolves each distinct pin once and reuses the secret lookup", async () => {
     const spy = vi.fn(getSecret);
-    const { providers: resolved } = await resolveSubagentProviders({
+    const { providers: resolved } = await resolveAgentProviders({
       definitions: [
         definition("a", { providerId: "anthropic", modelId: "claude-haiku-4-5" }),
         definition("b", { providerId: "anthropic", modelId: "claude-haiku-4-5" }),
@@ -367,7 +456,7 @@ describe("resolveSubagentProviders", () => {
   });
 
   it("omits a pin it cannot resolve rather than substituting a provider", async () => {
-    const { providers: resolved, diagnostics } = await resolveSubagentProviders({
+    const { providers: resolved, diagnostics } = await resolveAgentProviders({
       definitions: [
         definition("a", { providerId: "openai", modelId: "gpt-5" }),
         definition("b", { providerId: "anthropic", modelId: "claude-haiku-4-5" }),
@@ -385,7 +474,7 @@ describe("resolveSubagentProviders", () => {
 
   it("stops after the pinned-provider cap", async () => {
     const many: SubagentProviderSource[] = Array.from(
-      { length: MAX_SUBAGENT_PROVIDERS + 2 },
+      { length: MAX_AGENT_PINNED_PROVIDERS + 2 },
       (_, index) => ({
         id: `provider-${index}`,
         name: `Provider ${index}`,
@@ -393,7 +482,7 @@ describe("resolveSubagentProviders", () => {
         authKind: "none",
       }),
     );
-    const { providers: resolved, diagnostics } = await resolveSubagentProviders({
+    const { providers: resolved, diagnostics } = await resolveAgentProviders({
       definitions: many.map((provider, index) =>
         definition(`agent-${index}`, {
           providerId: provider.id,
@@ -404,13 +493,13 @@ describe("resolveSubagentProviders", () => {
       getSecret: async () => undefined,
     });
 
-    expect(Object.keys(resolved)).toHaveLength(MAX_SUBAGENT_PROVIDERS);
+    expect(Object.keys(resolved)).toHaveLength(MAX_AGENT_PINNED_PROVIDERS);
     expect(diagnostics).toHaveLength(2);
     expect(diagnostics[0]).toContain("too many pinned providers");
   });
 
   it("survives a failing secret lookup", async () => {
-    const { providers: resolved, diagnostics } = await resolveSubagentProviders({
+    const { providers: resolved, diagnostics } = await resolveAgentProviders({
       definitions: [definition("a", { providerId: "anthropic", modelId: "claude-haiku-4-5" })],
       providers,
       getSecret: async () => {
@@ -425,8 +514,8 @@ describe("resolveSubagentProviders", () => {
 
 
 it("resolves definition-scoped fallback pins with their own credentials", async () => {
-  const { providers, diagnostics } = await resolveSubagentProviders({
-    definitions: [{ name: "worker", description: "Fixture", tools: ["Read"], prompt: "Finish", source: "user",
+  const { providers, diagnostics } = await resolveAgentProviders({
+    definitions: [{ id: "worker", name: "worker", description: "Fixture", tools: ["Read"], prompt: "Finish", scope: "global",
       model: { providerId: "primary", modelId: "one" },
       fallbackModels: [{ providerId: "other", modelId: "two" }, { providerId: "missing", modelId: "three" }],
     }],
@@ -440,10 +529,9 @@ it("resolves definition-scoped fallback pins with their own credentials", async 
   expect(diagnostics).toEqual(['worker: no enabled provider matches "missing"']);
 });
 
-
 it("never resolves a disabled fallback provider", async () => {
-  const resolved = await resolveSubagentProviders({
-    definitions: [{ name: "worker", description: "Fixture", tools: ["Read"], prompt: "Finish", source: "user",
+  const resolved = await resolveAgentProviders({
+    definitions: [{ id: "worker", name: "worker", description: "Fixture", tools: ["Read"], prompt: "Finish", scope: "global",
       fallbackModels: [{ providerId: "disabled", modelId: "private" }],
     }],
     providers: [{ id: "disabled", name: "Disabled", enabled: false, authKind: "none" }],

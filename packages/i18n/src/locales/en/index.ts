@@ -1,4 +1,22 @@
 export const en = {
+  agent: {
+    toolsAll: "All ordinary tools",
+    toolsExplicit: "Specific tools",
+    toolsNone: "No tools",
+    toolsHint: "Ordinary tools only. Delegation follows the organization below, never this list.",
+    organizationTitle: "Organization",
+    organizationHint: "Each agent has at most one direct parent. Agents without a parent are roots and can be started directly, like every enabled agent.",
+    organizationRoot: "No parent (root)",
+    organizationParentFor: "Direct parent of {{name}}",
+    organizationParentLabel: "Parent: {{parent}}",
+    organizationParentMissing: "Parent unavailable in this project",
+    organizationCycle: "Organization cycle: {{path}}",
+    organizationSelfParent: "{{name}} cannot be its own parent",
+    organizationInvalid: "Organization entry is invalid.",
+    organizationSave: "Save organization",
+    organizationSaved: "Organization saved",
+    organizationGone: "This agent is not in the catalog. Its parent entry is kept until it returns.",
+  },
   worktree: {
     newIsolatedSession: "New isolated session",
     uncommittedNotIncluded: "Uncommitted changes in the project are not included in the isolated session.",

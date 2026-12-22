@@ -10,6 +10,8 @@ import { getExtraMessageAttachments } from "../src/features/chat/transcript/extr
 import { isRemoteSession, safeSessionSummary, sessionAllows } from "../src/lib/remote-session-safety.ts";
 import { openRoutedAttachment } from "../src/features/chat/transcript/attachment-open-routing.ts";
 import { sessionSummaryById } from "../src/lib/session-index.ts";
+import { resolveCurrentProjectPath } from "../src/lib/session-panes.ts";
+import { onMenuKeyDown } from "../src/features/chat/transcript/menu-keyboard.ts";
 
 const t = (key, values) => values?.name ? `${key}: ${values.name}` : key;
 const store = {
@@ -21,6 +23,14 @@ const store = {
   showToast: () => {},
 };
 const useAppStore = (selector) => selector(store);
+/** AnchoredMenu's static slice: trigger always, menu surface only while open. */
+const AnchoredMenu = ({ open, trigger, children }) =>
+  React.createElement(
+    React.Fragment,
+    null,
+    typeof trigger === "function" ? trigger({ current: null }) : trigger,
+    open ? children : null,
+  );
 const Icon = () => React.createElement("svg", { "aria-hidden": true });
 const TooltipButton = ({ children, ariaLabel, tooltip, ...props }) =>
   React.createElement("button", { ...props, "aria-label": ariaLabel ?? tooltip }, children);
@@ -45,6 +55,13 @@ function loadComponent(name, extras = {}) {
     "react/jsx-runtime": jsxRuntime,
     "react-i18next": { useTranslation: () => ({ t }) },
     "../../../stores/app-store": { useAppStore },
+    // The real current-project selector (see session-reference-ui): the
+    // stub store's sessions/workspace shape is what it reads.
+    "../../../lib/session-panes": { resolveCurrentProjectPath },
+    // The overflow menu stays closed in these scenarios (see
+    // session-reference-ui); menu behavior lives in the menu suites.
+    "../../../components/settings/AnchoredMenu": { AnchoredMenu },
+    "./menu-keyboard": { onMenuKeyDown },
     "../../../lib/remote-session-safety": { isRemoteSession, safeSessionSummary, sessionAllows },
     "../../../plugins/renderer-slots/use-slots": { useSlotSessionId: () => "local-session" },
     "../../../hooks/use-preview-target": { useOpenChatFileRef: () => () => {} },

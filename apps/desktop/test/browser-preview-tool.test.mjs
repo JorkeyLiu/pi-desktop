@@ -35,12 +35,13 @@ test("sidecar routes main-local tools before the host-core proxy", () => {
   );
   // Host availability is only required on the proxy path, after local
   // dispatch — a local tool must work even if host-core is restarting.
-  const proxyBranch = sidecarSource.slice(
-    sidecarSource.indexOf('msg.method === "host.proxy"'),
-  );
+  // Anchor at the local dispatch itself: method-specific branches earlier
+  // in the handler (session.getPermissionMode, settings.get) legitimately
+  // throw "host unavailable" before the proxy.
+  const localDispatch = sidecarSource.slice(sidecarSource.indexOf("const localTool ="));
   assert.ok(
-    proxyBranch.indexOf("this.localTools.get") <
-      proxyBranch.indexOf('throw new Error("host unavailable")'),
+    localDispatch.indexOf("this.localTools.get") <
+      localDispatch.indexOf('throw new Error("host unavailable")'),
   );
 });
 

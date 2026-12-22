@@ -1,8 +1,10 @@
 /**
- * PI-Desktop subagent registry e2e (headless protocol-level, D202).
+ * PI-Desktop agent registry e2e (headless protocol-level, ADR 0354).
  * Drives the real host-core binary over its NDJSON RPC pipe against a throwaway
- * data dir and temporary HOME, then feeds the global documents it wrote through
- * the real loader. This script is intentionally not run by local validation.
+ * data dir and temporary HOME, then reads the documents back through
+ * agents.catalog. Fixture HOME + fixture documents only — this is NOT
+ * Product E2E (that suite creates agents through the UI). This script is
+ * intentionally not run by local validation.
  *
  * Env:
  *  PI_DESKTOP_HOST_BIN (optional)
@@ -28,6 +30,7 @@ import {
   oversizedContinuationModelFixture,
   readParentConversationModelFixture,
 } from "./e2e/read-parent-conversation-model.mjs";
+import { fixtureAgentCatalog, runtimeAgentFields } from "./e2e/unified-agent-fixture.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, "..");
@@ -59,7 +62,7 @@ const dataDir = mkdtempSync(join(tmpdir(), "pi-subagent-data-"));
 const homeDir = mkdtempSync(join(tmpdir(), "pi-subagent-home-"));
 const projectA = mkdtempSync(join(tmpdir(), "pi-project-a-"));
 const projectB = mkdtempSync(join(tmpdir(), "pi-project-b-"));
-const agentsDir = join(homeDir, ".agents", "subagents");
+const agentsDir = join(homeDir, ".agents", "agents");
 const previousHome = process.env.HOME;
 const previousUserProfile = process.env.USERPROFILE;
 // host-core's dirs::home_dir and the runtime's homedir() must resolve to the
@@ -139,17 +142,29 @@ try {
     `host ${hello.result?.version}`,
   );
 
+  // ADR 0354 unified contract: identity is the declared `id` (never
+  // derived/slugified from the display `name`), the catalog is
+  // `agents.catalog` ({agents, organization, diagnostics}), documents
+  // live in ~/.agents/agents, and there is no inherit token, no
+  // disabledBuiltins side channel, and no per-definition permission.
+  const invalidErr = (r) => /AGENT_INVALID/.test(r?.error?.message ?? "") ||
+    r?.error?.data?.errorCode === "INVALID_ARGUMENT";
+  const catalogOf = async (projectPath) =>
+    (await call("agents.catalog", { projectPath })).result;
+  const userRows = (catalog) => (catalog?.agents ?? []).filter((a) => a.scope !== "builtin");
+
   const created = await call("agents.create", {
+    id: "log-reader",
     name: "Log Reader",
     description: "Read build logs and report the first real failure.",
     tools: ["Read", "Grep", "Bash"],
-    body: "You are log-reader. Read the log and report the first real failure.\n",
+    prompt: "You are log-reader. Read the log and report the first real failure.\n",
   });
-  const record = created.result?.subagent;
+  const record = created.result?.agent;
   check("agents.create returns a record", !!record, JSON.stringify(record?.id));
   check(
-    "the name is slugified into the Task handle",
-    record?.id === "log-reader" && record?.name === "log-reader",
+    "id is the declared identity; name stays display-only (never slugified into it)",
+    record?.id === "log-reader" && record?.name === "Log Reader",
     `id=${record?.id} name=${record?.name}`,
   );
   check(
@@ -160,264 +175,296 @@ try {
 
   const entries = readdirSync(agentsDir).sort();
   check(
-    "the global registry writes ~/.agents/subagents/<id>.md",
+    "the global registry writes ~/.agents/agents/<id>.md",
     entries.includes("log-reader.md") && !entries.includes("registry.json"),
     entries.join(", "),
   );
   const document = readFileSync(join(agentsDir, "log-reader.md"), "utf8");
   check(
-    "the document carries the frontmatter the loader reads",
+    "the document carries id/name/description/tools frontmatter",
     /^---\n/.test(document) &&
-      /name: log-reader/.test(document) &&
+      /^id: log-reader$/m.test(document) &&
+      /^name: Log Reader$/m.test(document) &&
+      /description: Read build logs/.test(document) &&
       /tools: \[Read, Grep, Bash\]/.test(document),
-    JSON.stringify(document.split("\n").slice(0, 6).join(" | ")),
+    JSON.stringify(document.split("\n").slice(0, 7).join(" | ")),
   );
 
-  const fallbackPins = ["primary/first", "Other Gateway/vendor/second"];
-  const updatedFallback = await call("agents.update", { id: "log-reader", fallbackModels: fallbackPins });
-  check("fallback pins persist in configured order", JSON.stringify(updatedFallback.result?.subagent?.fallbackModels) === JSON.stringify(fallbackPins));
-  const retainedFallback = await call("agents.update", { id: "log-reader", description: "Read logs." });
-  check("omitting fallbackModels preserves the list", JSON.stringify(retainedFallback.result?.subagent?.fallbackModels) === JSON.stringify(fallbackPins));
-  const invalidFallback = await call("agents.update", { id: "log-reader", fallbackModels: ["bare-model"] });
-  check("malformed fallback is rejected", invalidFallback.error?.data?.errorCode === "SUBAGENT_INVALID");
+  // Pins compare as ordered provider/model pairs: the host serializes pin
+  // objects in its own key order, which is not part of the contract.
+  const pinPairs = (pins) => JSON.stringify((pins ?? []).map((p) => `${p.providerId}/${p.modelId}`));
+  const fallbackPins = [
+    { providerId: "primary", modelId: "first" },
+    { providerId: "Other Gateway", modelId: "vendor/second" },
+  ];
+  const updatedFallback = await call("agents.update", { targetId: "log-reader", fallbackModels: fallbackPins });
+  check("fallback pins persist in configured order", pinPairs(updatedFallback.result?.agent?.fallbackModels) === pinPairs(fallbackPins));
+  const retainedFallback = await call("agents.update", { targetId: "log-reader", description: "Read logs." });
+  check("omitting fallbackModels preserves the list", pinPairs(retainedFallback.result?.agent?.fallbackModels) === pinPairs(fallbackPins));
+  const invalidFallback = await call("agents.update", { targetId: "log-reader", fallbackModels: [{ providerId: "primary" }] });
+  // A pin missing `modelId` never reaches validation: serde param parsing
+  // rejects it as INVALID_PARAMS (host-core `parse_primary_agent_input`).
+  check("malformed fallback (pin without modelId) is rejected", invalidErr(invalidFallback) || invalidFallback.error?.data?.errorCode === "INVALID_PARAMS", JSON.stringify(invalidFallback.error));
 
   const dup = await call("agents.create", {
-    name: "log-reader",
+    id: "log-reader",
+    name: "A Second Reader",
     description: "A second one.",
-    body: "Body.\n",
+    prompt: "Body.\n",
   });
   check(
-    "a duplicate name is refused with SUBAGENT_INVALID",
-    dup.error?.data?.errorCode === "SUBAGENT_INVALID",
-    `${dup.error?.code}/${dup.error?.data?.errorCode}: ${dup.error?.message}`,
+    "a duplicate id is refused even under a different display name",
+    invalidErr(dup),
+    `${dup.error?.code}: ${dup.error?.message}`,
   );
 
-  const activeA = await call("agents.active", { projectPath: projectA });
-  const activeB = await call("agents.active", { projectPath: projectB });
+  const catalogA = await catalogOf(projectA);
+  const catalogB = await catalogOf(projectB);
+  const enabledRow = (catalog, id) => (catalog?.agents ?? []).filter((a) => a.id === id && a.enabled !== false);
   check(
-    "one global definition is active in every project",
-    activeA.result?.subagents?.length === 1 && activeB.result?.subagents?.length === 1,
-    `A=${activeA.result?.subagents?.length} B=${activeB.result?.subagents?.length}`,
+    "one global definition is enabled in every project catalog",
+    enabledRow(catalogA, "log-reader").length === 1 && enabledRow(catalogB, "log-reader").length === 1,
+    `A=${enabledRow(catalogA, "log-reader").length} B=${enabledRow(catalogB, "log-reader").length}`,
+  );
+  check(
+    "the catalog carries the builtin organization (general under default)",
+    catalogA?.organization?.parents?.general === "default" && Array.isArray(catalogA?.diagnostics),
+    JSON.stringify(catalogA?.organization),
   );
 
-  await call("agents.setEnabled", { id: "log-reader", enabled: false });
-  const off = await call("agents.active", { projectPath: projectA });
+  await call("agents.setEnabled", { id: "log-reader", enabled: false, level: "global" });
+  const off = await catalogOf(projectA);
   check(
-    "a disabled global definition is not active anywhere",
-    off.result?.subagents?.length === 0,
-    `${off.result?.subagents?.length} active`,
+    "a disabled global definition has no enabled row (the switched-off row stays in the catalog)",
+    enabledRow(off, "log-reader").length === 0 &&
+      (off?.agents ?? []).some((a) => a.id === "log-reader" && a.enabled === false),
+    `${enabledRow(off, "log-reader").length} enabled`,
   );
-  await call("agents.setEnabled", { id: "log-reader", enabled: true });
+  await call("agents.setEnabled", { id: "log-reader", enabled: true, level: "global" });
 
-  // The shipped builtins have no document, so their switch is app-local state
-  // (ADR 0270): it must survive the user-document scan, which is what the
-  // registry runs on every list, and the loader must drop the handle from the
-  // delegation catalog while still reporting the builtin row.
-  const beforeBuiltins = await call("agents.disabledBuiltins");
-  const offBuiltin = await call("agents.setBuiltinEnabled", { id: "general", enabled: false });
-  const disabledNow = await call("agents.disabledBuiltins");
+  // Builtins carry no document, but their enable state is ordinary
+  // capability state: a global toggle applies everywhere, a per-project
+  // override applies to one project until resetEnabled clears it, and
+  // neither direction ever writes a builtin document.
+  const generalRow = (catalog) => (catalog?.agents ?? []).find((a) => a.id === "general");
+  const offBuiltin = await call("agents.setEnabled", { id: "general", enabled: false, level: "global" });
+  const catalogOffA = await catalogOf(projectA);
+  const catalogOffB = await catalogOf(projectB);
   check(
-    "a builtin handle is switched off without writing a document",
-    offBuiltin.result?.id === "general" &&
-      offBuiltin.result?.enabled === false &&
-      (beforeBuiltins.result?.disabled ?? []).includes("general") === false &&
-      (disabledNow.result?.disabled ?? []).includes("general") === true &&
+    "a builtin switched off globally is disabled in every project and writes no document",
+    !offBuiltin.error &&
+      generalRow(catalogOffA)?.scope === "builtin" && generalRow(catalogOffA)?.enabled === false &&
+      generalRow(catalogOffB)?.enabled === false &&
       !existsSync(join(agentsDir, "general.md")),
-    JSON.stringify(disabledNow.result?.disabled),
+    `A=${generalRow(catalogOffA)?.enabled} B=${generalRow(catalogOffB)?.enabled} error=${offBuiltin.error?.message ?? ""}`,
   );
-  const fixed = await call("agents.setBuiltinEnabled", { id: "general", enabled: true });
-  const restoredBuiltins = await call("agents.disabledBuiltins");
+  await call("agents.setEnabled", { id: "general", enabled: true, level: "global" });
+  const catalogOn = await catalogOf(projectA);
   check(
-    "switching it back on clears the stored override",
-    fixed.result?.enabled === true &&
-      !(restoredBuiltins.result?.disabled ?? []).includes("general"),
-    JSON.stringify(restoredBuiltins.result?.disabled),
+    "switching the builtin back on globally restores it",
+    generalRow(catalogOn)?.enabled !== false,
+    `enabled=${generalRow(catalogOn)?.enabled}`,
+  );
+  await call("agents.setEnabled", { id: "general", enabled: false, level: "global", projectPath: projectA });
+  const catalogOverrideA = await catalogOf(projectA);
+  const catalogOverrideB = await catalogOf(projectB);
+  check(
+    "a per-project override disables the builtin only in that project (global default intact)",
+    generalRow(catalogOverrideA)?.enabled === false &&
+      generalRow(catalogOverrideA)?.enabledSource === "override" &&
+      generalRow(catalogOverrideA)?.globalEnabled === true &&
+      generalRow(catalogOverrideB)?.enabled !== false &&
+      !existsSync(join(agentsDir, "general.md")),
+    `A=${generalRow(catalogOverrideA)?.enabled}/${generalRow(catalogOverrideA)?.enabledSource} B=${generalRow(catalogOverrideB)?.enabled}`,
+  );
+  const resetBuiltin = await call("agents.resetEnabled", { id: "general", level: "global", projectPath: projectA });
+  const catalogReset = await catalogOf(projectA);
+  check(
+    "resetEnabled clears the project override and restores inheritance",
+    !resetBuiltin.error && generalRow(catalogReset)?.enabled !== false &&
+      generalRow(catalogReset)?.enabledSource !== "override",
+    `enabled=${generalRow(catalogReset)?.enabled} source=${generalRow(catalogReset)?.enabledSource} error=${resetBuiltin.error?.message ?? ""}`,
   );
 
   const read = await call("agents.read", { id: "log-reader" });
   check(
-    "read returns the body for the editor",
-    /report the first real failure/.test(read.result?.body ?? ""),
+    "read returns the prompt body for the editor",
+    read.result?.agent?.id === "log-reader" && /report the first real failure/.test(read.result?.body ?? ""),
     JSON.stringify((read.result?.body ?? "").slice(0, 40)),
   );
-  const inherited = await call("agents.create", {
+  const star = await call("agents.create", {
+    id: "worker",
     name: "Worker",
     description: "Use the parent tool catalog.",
-    tools: ["inherit"],
-    body: "You are worker.\n",
+    tools: "*",
+    prompt: "You are worker.\n",
   });
-  const inheritedRecord = inherited.result?.subagent;
+  const starRecord = star.result?.agent;
   check(
-    "agents.create preserves tools: inherit",
-    inheritedRecord?.id === "worker" &&
-      JSON.stringify(inheritedRecord?.tools) === JSON.stringify(["inherit"]),
-    JSON.stringify(inheritedRecord),
+    'agents.create preserves tools: "*" (the whole ordinary catalog)',
+    starRecord?.id === "worker" && starRecord?.tools === "*",
+    JSON.stringify(starRecord),
   );
-  const inheritedDocument = readFileSync(join(agentsDir, "worker.md"), "utf8");
+  const starDocument = readFileSync(join(agentsDir, "worker.md"), "utf8");
   check(
-    "the on-disk document keeps the inherit frontmatter token",
-    /^---\n/.test(inheritedDocument) && /tools: inherit\n/.test(inheritedDocument),
-    JSON.stringify(inheritedDocument.split("\n").slice(0, 5).join(" | ")),
+    'the on-disk document writes tools: "*"',
+    /^---\n/.test(starDocument) && /tools: "\*"/.test(starDocument),
+    JSON.stringify(starDocument.split("\n").slice(0, 6).join(" | ")),
   );
-  const inheritedRead = await call("agents.read", { id: "worker" });
+  const starRead = await call("agents.read", { id: "worker" });
   check(
-    "agents.read keeps the inherit token and body",
-    JSON.stringify(inheritedRead.result?.subagent?.tools) === JSON.stringify(["inherit"]) &&
-      /You are worker/.test(inheritedRead.result?.body ?? ""),
-    JSON.stringify(inheritedRead.result?.subagent),
+    'agents.read keeps tools: "*" and body',
+    starRead.result?.agent?.tools === "*" && /You are worker/.test(starRead.result?.body ?? ""),
+    JSON.stringify(starRead.result?.agent),
   );
-  const activeWithInherited = await call("agents.active", { projectPath: projectA });
+  const inactiveStar = await catalogOf(projectA);
   check(
-    "tools: inherit remains active",
-    activeWithInherited.result?.subagents?.some((entry) => entry.id === "worker"),
-    activeWithInherited.result?.subagents?.map((entry) => entry.id).join(", "),
+    'tools: "*" remains enabled in the catalog',
+    enabledRow(inactiveStar, "worker").length === 1,
+    (inactiveStar?.agents ?? []).map((entry) => entry.id).join(", "),
   );
 
-  // The registry allows 64 user documents; the runtime catalog remains capped
-  // separately at 16 definitions when it builds the model-facing menu.
+  // tools: [] is a pure coordinator/reasoner: no ordinary tools at all,
+  // and delegation tools (if any) come from organization reachability,
+  // never from the tool selection.
+  const coordinator = await call("agents.create", {
+    id: "coordinator",
+    name: "Coordinator",
+    description: "Coordinates only.",
+    tools: [],
+    prompt: "You are coordinator.\n",
+  });
+  check(
+    "agents.create preserves tools: [] (no ordinary tools)",
+    coordinator.result?.agent?.id === "coordinator" &&
+      JSON.stringify(coordinator.result?.agent?.tools) === "[]",
+    JSON.stringify(coordinator.result?.agent),
+  );
+
+  // The registry caps merged user definitions at 64 (builtins excluded;
+  // the catalog list adds the two builtin rows on top).
+  const baseList = await call("agents.list", { projectPath: projectA });
+  const baseUserCount = userRows({ agents: baseList.result?.agents ?? [] }).length;
   let capError = null;
-  for (let i = 0; i < 63; i += 1) {
+  const createdFillers = [];
+  for (let i = 0; i < 70; i += 1) {
     const extra = await call("agents.create", {
-      name: `filler-${i}`,
+      id: `filler-${i}`,
+      name: `Filler ${i}`,
       description: "Filler.",
-      body: "Body.\n",
+      prompt: "Body.\n",
     });
     if (extra.error) {
       capError = { at: i, error: extra.error };
       break;
     }
+    createdFillers.push(`filler-${i}`);
   }
-  const full = await call("agents.list");
+  const full = await call("agents.list", { projectPath: projectA });
+  const fullUserCount = userRows({ agents: full.result?.agents ?? [] }).length;
   check(
-    "the global registry caps at 64 documents",
-    full.result?.subagents?.length === 64 && capError?.at === 62,
-    `${full.result?.subagents?.length} stored, refused on filler ${capError?.at}: ${capError?.error?.message}`,
+    "the registry caps merged user definitions at 64",
+    !!capError && invalidErr({ error: capError.error }) && fullUserCount === 64 && createdFillers.length === 64 - baseUserCount,
+    `${fullUserCount} user rows, refused on filler ${capError?.at}: ${capError?.error?.message}`,
   );
 
-  for (let i = 0; i < 62; i += 1) await call("agents.remove", { id: `filler-${i}` });
-  const trimmed = await call("agents.list");
+  let firstRemove = null;
+  for (const id of createdFillers) {
+    const removed = await call("agents.remove", { id });
+    if (id === createdFillers[0]) firstRemove = removed;
+  }
+  const trimmed = await call("agents.list", { projectPath: projectA });
   check(
     "remove deletes the record and its document",
-    trimmed.result?.subagents?.length === 2 && !readdirSync(agentsDir).includes("filler-0.md"),
+    firstRemove?.result?.ok === true &&
+      userRows({ agents: trimmed.result?.agents ?? [] }).length === baseUserCount &&
+      !readdirSync(agentsDir).includes("filler-0.md"),
     readdirSync(agentsDir).join(", "),
   );
 
-  const { loadSubagentDefinitions } = await import(
-    join(root, "packages", "agent-runtime", "dist", "index.js")
-  );
-  const readActive = async (projectPath) => {
-    const active = await call("agents.active", { projectPath });
-    return active.result.subagents.map((entry) => ({
-      id: entry.id,
-      document: readFileSync(entry.path, "utf8"),
-      filePath: entry.path,
-    }));
-  };
-  const userDocuments = await readActive(projectA);
-  const merged = await loadSubagentDefinitions(projectA, { userDocuments });
-  const byName = new Map(merged.definitions.map((definition) => [definition.name, definition]));
-  // A switched-off builtin leaves the delegation catalog and stays available as
-  // a builtin row, which is where Settings keeps its switch (ADR 0270).
-  const withDisabledBuiltin = await loadSubagentDefinitions(projectA, {
-    userDocuments,
-    disabledBuiltins: ["general"],
-  });
+  // Catalog-driven shape assertions (loadAgentCatalog / agents.catalog is
+  // the one read model; the deprecated loader alias is gone).
+  const catalog = await catalogOf(projectA);
+  const byId = new Map((catalog.agents ?? []).map((agent) => [agent.id, agent]));
   check(
-    "a switched-off builtin leaves the catalog and keeps its builtin row",
-    !withDisabledBuiltin.definitions.some((definition) => definition.name === "general") &&
-      withDisabledBuiltin.builtins.some(
-        (definition) => definition.name === "general" && definition.source === "builtin",
-      ),
-    `${withDisabledBuiltin.definitions.length} definitions, ${withDisabledBuiltin.builtins.length} builtins`,
-  );
-  const builtinNames = ["general"];
-  check(
-    "the global registry document reaches the loader as a user definition",
-    byName.get("log-reader")?.source === "user",
-    `source=${byName.get("log-reader")?.source}`,
+    "the global registry document reaches the catalog as a user definition",
+    byId.get("log-reader")?.scope === "global" && byId.get("log-reader")?.name === "Log Reader",
+    `scope=${byId.get("log-reader")?.scope}`,
   );
   check(
-    "only the general builtin remains available beside it",
-    merged.definitions.filter((definition) => definition.source === "builtin").length ===
-      builtinNames.length &&
-      builtinNames.every((name) => byName.get(name)?.source === "builtin"),
-    [...byName.keys()].join(", "),
+    "only the default/general builtins ship beside user definitions",
+    [...byId.values()].filter((a) => a.scope === "builtin").map((a) => a.id).sort().join(",") === "default,general",
+    [...byId.keys()].join(", "),
   );
-  check("fallback pins reach the runtime loader", JSON.stringify(byName.get("log-reader")?.fallbackModels) === JSON.stringify([
-    { providerId: "primary", modelId: "first" }, { providerId: "Other Gateway", modelId: "vendor/second" },
-  ]));
-  const clearedFallback = await call("agents.update", { id: "log-reader", fallbackModels: [] });
-  check("an empty fallback list clears the document field", !clearedFallback.result?.subagent?.fallbackModels?.length &&
+  check("fallback pins reach the catalog as provider/model objects", pinPairs(byId.get("log-reader")?.fallbackModels) === pinPairs(fallbackPins));
+  const clearedFallback = await call("agents.update", { targetId: "log-reader", fallbackModels: [] });
+  check("an empty fallback list clears the document field", !clearedFallback.result?.agent?.fallbackModels?.length &&
     !readFileSync(join(agentsDir, "log-reader.md"), "utf8").includes("fallbackModels:"));
-  const loadedWorker = byName.get("worker");
+  const catalogWorker = byId.get("worker");
   check(
-    "the loader preserves inheritTools for the inherit-only document",
-    loadedWorker?.source === "user" && loadedWorker.inheritTools === true &&
-      JSON.stringify(loadedWorker.tools) === JSON.stringify([]),
-    JSON.stringify({ source: loadedWorker?.source, inheritTools: loadedWorker?.inheritTools, tools: loadedWorker?.tools }),
+    'the catalog keeps tools: "*" for the star document',
+    catalogWorker?.scope === "global" && catalogWorker?.tools === "*",
+    JSON.stringify({ scope: catalogWorker?.scope, tools: catalogWorker?.tools }),
   );
-  const builtinGeneral = byName.get("general");
+  const builtinGeneral = byId.get("general");
   check(
-    "builtin general inherits parent tools and pins no model or thinking level",
-    builtinGeneral?.source === "builtin" &&
-      builtinGeneral.inheritTools === true &&
-      JSON.stringify(builtinGeneral.tools) === JSON.stringify([]) &&
+    "builtin general selects the whole ordinary catalog and pins no model or thinking level",
+    builtinGeneral?.scope === "builtin" &&
+      builtinGeneral?.tools === "*" &&
       !builtinGeneral.model &&
       !builtinGeneral.thinkingLevel &&
       !builtinGeneral.fallbackModels?.length,
-    JSON.stringify({ source: builtinGeneral?.source, tools: builtinGeneral?.tools, inheritTools: builtinGeneral?.inheritTools, model: builtinGeneral?.model, thinkingLevel: builtinGeneral?.thinkingLevel }),
+    JSON.stringify({ scope: builtinGeneral?.scope, tools: builtinGeneral?.tools, model: builtinGeneral?.model, thinkingLevel: builtinGeneral?.thinkingLevel }),
   );
   check(
     "no builtin nexus is shipped: a delegating nexus is a user definition, not a builtin",
-    byName.get("nexus")?.source !== "builtin",
-    JSON.stringify({ source: byName.get("nexus")?.source, canDelegate: byName.get("nexus")?.canDelegate }),
+    byId.get("nexus")?.scope !== "builtin",
+    JSON.stringify({ scope: byId.get("nexus")?.scope }),
   );
   check(
-    "the declared tools survive the round trip to the loader",
-    JSON.stringify(byName.get("log-reader")?.tools) ===
-      JSON.stringify(["Read", "Grep", "Bash"]),
-    JSON.stringify(byName.get("log-reader")?.tools),
+    "the declared tools survive the round trip to the catalog",
+    JSON.stringify(byId.get("log-reader")?.tools) === JSON.stringify(["Read", "Grep", "Bash"]),
+    JSON.stringify(byId.get("log-reader")?.tools),
   );
 
   await call("agents.create", {
-    name: "general",
+    id: "general",
+    name: "My General",
     description: "My own general.",
     tools: ["Read", "Glob"],
-    body: "You are my general.\n",
+    prompt: "You are my general.\n",
   });
-  const merged2 = await loadSubagentDefinitions(projectB, {
-    userDocuments: await readActive(projectB),
-  });
-  const explorer = merged2.definitions.find((definition) => definition.name === "general");
+  const catalog2 = await catalogOf(projectB);
+  const generalRows = (catalog2.agents ?? []).filter((a) => a.id === "general");
   check(
-    "a global user copy of a builtin outranks the builtin",
-    explorer?.source === "user" && explorer?.description === "My own general.",
-    `source=${explorer?.source}`,
+    "a global user copy shadows the builtin by id (exactly one row)",
+    generalRows.length === 1 && generalRows[0]?.scope === "global" && generalRows[0]?.description === "My own general.",
+    `rows=${generalRows.length} scope=${generalRows[0]?.scope}`,
   );
   check(
-    "the loader reports no diagnostics for well-formed documents",
-    merged2.diagnostics.length === 0,
-    merged2.diagnostics.join(" / "),
+    "the catalog reports no diagnostics for a well-formed organization",
+    Array.isArray(catalog2.diagnostics) && catalog2.diagnostics.length === 0,
+    (catalog2.diagnostics ?? []).map((d) => d.message).join(" / "),
   );
+  await call("agents.remove", { id: "general" });
 
-  const broken = await loadSubagentDefinitions(null, {
-    userDocuments: [{ id: "broken", document: "no frontmatter at all\n" }],
-  });
+  // Malformed documents are simply not adopted (silent skip): no row, and
+  // well-formed neighbors are unaffected.
+  writeFileSync(join(agentsDir, "broken.md"), "no frontmatter at all\n");
+  const catalogBroken = await catalogOf(projectA);
   check(
-    "a malformed user document becomes a diagnostic without losing builtins",
-    broken.diagnostics.length === 1 &&
-      broken.definitions.length === builtinNames.length &&
-      builtinNames.every((name) => broken.definitions.some(
-        (definition) => definition.name === name && definition.source === "builtin",
-      )),
-    `${broken.diagnostics.length} diagnostic(s), ${broken.definitions.length} definitions: ${broken.diagnostics[0]}`,
+    "a malformed user document is not adopted and loses no neighbors",
+    !(catalogBroken.agents ?? []).some((a) => a.id === "broken") &&
+      (catalogBroken.agents ?? []).some((a) => a.id === "log-reader"),
+    (catalogBroken.agents ?? []).map((a) => a.id).join(", "),
   );
-  const legacyDir = mkdtempSync(join(tmpdir(), "pi-subagent-legacy-"));
+  rmSync(join(agentsDir, "broken.md"), { force: true });
+
   writeFileSync(
-    join(legacyDir, "legacy-capped.md"),
+    join(agentsDir, "legacy-capped.md"),
     [
       "---",
-      "name: legacy-capped",
+      "id: legacy-capped",
       "description: A document written before the turn limit was removed.",
       "tools: [Read, Glob]",
       "maxTurns: 2",
@@ -428,18 +475,42 @@ try {
       "",
     ].join("\n"),
   );
-  const legacy = await loadSubagentDefinitions(null, { overrideDir: legacyDir });
-  const legacyDefinition = legacy.definitions.find(
-    (definition) => definition.name === "legacy-capped",
-  );
+  const catalogLegacy = await catalogOf(projectA);
+  const legacyDefinition = (catalogLegacy.agents ?? []).find((a) => a.id === "legacy-capped");
   check(
-    "a legacy maxTurns frontmatter key is ignored without failing or warning",
-    legacyDefinition?.source === "user" &&
-      !("maxTurns" in (legacyDefinition ?? {})) &&
-      legacy.diagnostics.length === 0,
-    `${legacy.diagnostics.length} diagnostic(s): ${legacy.diagnostics.join(" / ") || "none"}`,
+    "a legacy maxTurns frontmatter key is ignored without failing adoption",
+    legacyDefinition?.scope === "global" && !("maxTurns" in (legacyDefinition ?? {})),
+    `scope=${legacyDefinition?.scope}`,
   );
-  rmSync(legacyDir, { recursive: true, force: true });
+  rmSync(join(agentsDir, "legacy-capped.md"), { force: true });
+
+  // Organization forest: get/set round-trip, self-parent and cycle
+  // rejection, dangling parents accepted (reachability, not the write,
+  // decides delegation).
+  const orgBefore = (await call("agents.organization.get", {})).result?.organization;
+  const orgSet = await call("agents.organization.set", {
+    organization: { parents: { general: "default", nexus: "default", explorer: "nexus" } },
+  });
+  check(
+    "organization.set round-trips the single-parent forest",
+    JSON.stringify(orgSet.result?.organization?.parents) ===
+      JSON.stringify({ explorer: "nexus", general: "default", nexus: "default" }) ||
+      orgSet.result?.organization?.parents?.explorer === "nexus" &&
+        orgSet.result?.organization?.parents?.nexus === "default" &&
+        orgSet.result?.organization?.parents?.general === "default",
+    JSON.stringify(orgSet.result?.organization ?? orgSet.error),
+  );
+  const selfParent = await call("agents.organization.set", { organization: { parents: { nexus: "nexus" } } });
+  check("a self-parent organization is refused", invalidErr(selfParent), selfParent.error?.message ?? "");
+  const cycle = await call("agents.organization.set", { organization: { parents: { alpha: "beta", beta: "alpha" } } });
+  check("a cyclic organization is refused", invalidErr(cycle), cycle.error?.message ?? "");
+  const dangling = await call("agents.organization.set", { organization: { parents: { explorer: "ghost" } } });
+  check(
+    "a dangling parent is accepted (it simply reaches nothing)",
+    dangling.result?.organization?.parents?.explorer === "ghost",
+    JSON.stringify(dangling.result?.organization ?? dangling.error),
+  );
+  await call("agents.organization.set", { organization: orgBefore ?? { parents: { general: "default" } } });
 
   // ReadParentConversation (ADR 0350, E2E-SUBAGENT-child-reads-parent-conversation):
   // the core runtime-direct path. A Task child under a restricted tools list
@@ -475,14 +546,15 @@ try {
         thinkingLevel: "off",
         projectPath: projectA,
         commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
-        subagents: [{
-          name: "explorer",
+        ...runtimeAgentFields(fixtureAgentCatalog([{
+          id: "explorer",
+          name: "Explorer",
           description: "Summarize the project notes",
           prompt: "Summarize the project notes you can access in one line.",
           tools: ["Read"],
-          source: "user",
+          scope: "global",
           model: { providerId: "fixture", modelId: "worker" },
-        }],
+        }], { explorer: "default" })),
         subagentProviders: { "fixture/worker": fixtureProvider("worker") },
         host: {
           onNotification: () => () => {},
@@ -587,14 +659,15 @@ try {
           { id: "prior-a", role: "assistant", content: "PARENT_PRIOR_SETTLED_REPLY earlier summary delivered.", createdAt: "2026-08-06T00:00:01.000Z", status: "complete" },
         ],
         commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
-        subagents: [{
-          name: "explorer",
+        ...runtimeAgentFields(fixtureAgentCatalog([{
+          id: "explorer",
+          name: "Explorer",
           description: "Summarize the project notes",
           prompt: "Summarize the project notes you can access in one line.",
           tools: ["Read"],
-          source: "user",
+          scope: "global",
           model: { providerId: "fixture", modelId: "worker" },
-        }],
+        }], { explorer: "default" })),
         subagentProviders: { "fixture/worker": prov2("worker") },
         host: {
           onNotification: () => () => {},
@@ -728,14 +801,15 @@ try {
         thinkingLevel: "off",
         projectPath: projectA,
         commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
-        subagents: [{
-          name: "explorer",
+        ...runtimeAgentFields(fixtureAgentCatalog([{
+          id: "explorer",
+          name: "Explorer",
           description: "Summarize the project notes",
           prompt: "Summarize the project notes you can access in one line.",
           tools: ["Read"],
-          source: "user",
+          scope: "global",
           model: { providerId: "fixture", modelId: "worker" },
-        }],
+        }], { explorer: "default" })),
         subagentProviders: { "fixture/worker": prov3("worker") },
         host: {
           onNotification: () => () => {},
@@ -832,14 +906,15 @@ try {
         thinkingLevel: "off",
         projectPath: projectA,
         commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
-        subagents: [{
-          name: "explorer",
+        ...runtimeAgentFields(fixtureAgentCatalog([{
+          id: "explorer",
+          name: "Explorer",
           description: "Summarize the project notes",
           prompt: "Summarize the project notes you can access in one line.",
           tools: ["Read"],
-          source: "user",
+          scope: "global",
           model: { providerId: "fixture", modelId: "worker" },
-        }],
+        }], { explorer: "default" })),
         subagentProviders: { "fixture/worker": prov4("worker") },
         host: {
           onNotification: () => () => {},

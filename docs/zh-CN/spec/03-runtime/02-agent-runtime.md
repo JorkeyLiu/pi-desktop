@@ -792,15 +792,14 @@ Electron main 每次启动加载全局目录，并在 sidecar 参数中传递
 不会让启动失败。转录仍按持久化的智能体名显示历史，因此已移除内置名下的旧委托照常显示；
 按已移除内置名 resume 不兼容（目录中已无此项），返回未知智能体工具错误，不迁移记录。
 
-Frontmatter 新增 `permission: inherit | ask | accept-edits | auto`（默认
-`inherit`）。使用默认的 `inherit`（包括所有内置定义）时，sidecar 不附加覆盖，
-委托使用会话的有效权限模式；因此父会话为 `auto` 时，明确的外部路径也不会再次
-弹出授权卡。只有内置定义和用户定义可以声明非 `inherit` 作用域；项目定义随仓库
-一起到来，声明会在解析时被丢弃并留下警告，其委托仍在会话的有效模式下运行 ——
-想要该作用域的用户把文档复制到自己的 agents 目录。内置 `general` 声明 `tools: inherit`、
-不固定 `model` 或 `thinkingLevel`，因此继承父会话的工具、模型与思考强度，并默认继承父会话权限：
-`auto` 下跟随父会话自动放行，而 `ask` 和
-`accept-edits` 仍保留各自的审批边界。它只能在继承目录与权限模式允许范围内写文件。显式声明的内置或用户作用域仍然是一次有意的覆盖。
+定义没有 `permission` 字段：`permission: inherit | ask | accept-edits | auto`
+等退役键（同 `canDelegate`、`inheritTools`、`availability`、`parent`）只会被解析器
+诊断并忽略，绝不生效（ADR 0354）。权限只由 ADE 环境（会话有效值）决定，
+对树中每个执行中的智能体都相同；因此父会话为 `auto` 时，委托的外部路径在同一
+有效模式下放行，跳过中间组织节点也不能绕过或增加一层权限。两个内置定义
+（`default` 与 `general`）都声明 `tools: "*"`，内置组织把 `general` 置于
+`default` 之下；`general` 不固定 `model` 或 `thinkingLevel`，没有自身存储的
+模型偏好。它只能在展开后的普通工具与上述权限模式允许范围内写文件。
 
 **工具（ADR 0089）。** 委托是四个工具的生命周期，仅在 Agent 模式下且目录
 非空时构建，四个工具都属于 Agent 核心集而不是第 7.1 节的按需目录：
@@ -893,9 +892,10 @@ promise，以及父级拥有的计量 —— 重启后一概没有，因此委�
 `max_tokens` / `max_completion_tokens` / `max_output_tokens` 都会带上它；它只约束该
 委托自身的响应 —— 会话自己的请求仍沿用模型绑定。超过天花板的值属于笔误，会被钳制
 而不会转发给 provider。
-没有角色专属内置。唯一内置 `general` 声明 `tools: inherit`（ADR 0246）：
-它接收父会话实时工具目录减去拒绝清单，因此只能在继承目录与上文权限模式允许范围内写文件，
-也只有父目录包含 `BrowserPreview` 时才能用它。
+没有角色专属内置。内置只有 `default` 与 `general`，两者都声明 `tools: "*"`
+（ADR 0354）：`general` 在当前环境提供的工具中展开普通工具（去掉非普通工具集合），
+因此只能在展开目录与上文权限模式允许范围内写文件；环境提供 `BrowserPreview`
+时它才可用。内置组织把 `general` 置于 `default` 之下，委托资格由组织决定。
 其状态为 `completed`、`failed`、`aborted`、`timed_out` 以及仅存在于注册表的
 `stopped`；终态通过 `TaskWait` 呈现，其文本就是委托自己的报告——完整、
 不截断，无论多长、无论 scratch 是否可用（ADR 0062 §5）——其 details 携带

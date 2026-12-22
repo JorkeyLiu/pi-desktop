@@ -3,8 +3,9 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type {
   DelegationHandoffCheckpoint,
-  SubagentDefinition,
+  AgentDefinition,
 } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 import {
   contextBudgetLimitsFor,
   type ContextBudgetLimits,
@@ -411,13 +412,14 @@ type DelegateTool = {
   }>;
 };
 
-function definition(): SubagentDefinition {
+function definition(): AgentDefinition {
   return {
+    id: AGENT,
     name: AGENT,
     description: "Search the workspace and report findings.",
     tools: ["Read"],
     prompt: "Find the answer and report it.",
-    source: "builtin",
+    scope: "builtin",
   };
 }
 
@@ -1066,7 +1068,7 @@ describe("checkpoint persistence failure is observable", () => {
         isDefault: true,
       },
       thinkingLevel: "medium",
-      subagents: [definition()],
+      agentCatalog: { agents: [BUILTIN_DEFAULT_AGENT, definition()], organization: { parents: { [AGENT]: "default" } }, diagnostics: [] },
       onEvent: () => {},
     });
     const internal = runtime as unknown as {

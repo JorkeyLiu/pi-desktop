@@ -49,6 +49,11 @@ export class DelegationChainRegistry {
     return this.chains.get(delegateSessionId);
   }
 
+  /** Every chain currently held, hydrated or started in this process. */
+  list(): DelegationChain[] {
+    return [...this.chains.values()];
+  }
+
   resolveResume(options: {
     resume: string;
     agentName: string;
@@ -56,12 +61,12 @@ export class DelegationChainRegistry {
   }): { ok: true; chain: DelegationChain } | { ok: false; error: ChainLookupError } {
     const chain = this.lookup(options.resume);
     if (!chain) return { ok: false, error: { kind: "unknown" } };
-    if (chain.agentName !== options.agentName) {
+    if ((chain.agentId ?? chain.agentName) !== options.agentName) {
       return {
         ok: false,
         error: {
           kind: "agent-mismatch",
-          expected: chain.agentName,
+          expected: chain.agentId ?? chain.agentName,
           actual: options.agentName,
         },
       };
@@ -82,6 +87,7 @@ export class DelegationChainRegistry {
     delegationId: string;
     toolCallId: string;
     agentName: string;
+    agentId?: string;
     originalTask: string;
     objective: string;
     latestModelId?: string;
@@ -106,6 +112,7 @@ export class DelegationChainRegistry {
           latestModelKey: options.latestModelKey ?? existing.latestModelKey,
           latestStatus: "running",
           lastActivityAt: Date.now(),
+          ...(options.agentId ? { agentId: options.agentId } : {}),
           ...(options.parentDelegationId
             ? { parentDelegationId: options.parentDelegationId }
             : existing.parentDelegationId
@@ -127,6 +134,7 @@ export class DelegationChainRegistry {
           toolCallIds: [options.toolCallId],
           delegationIds: [options.delegationId],
           agentName: options.agentName,
+          ...(options.agentId ? { agentId: options.agentId } : {}),
           readFiles: [],
           readLineCount: 0,
           originalTask: options.originalTask,

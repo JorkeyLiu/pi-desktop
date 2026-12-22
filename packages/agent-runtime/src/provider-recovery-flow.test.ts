@@ -96,10 +96,11 @@ function fixture(steps: Step[]) {
   });
   const subagent = new SubagentRun({
     definition: {
+      id: "fixture",
       name: "fixture",
       description: "Read fixture",
       prompt: "Read fixture",
-      source: "builtin",
+      scope: "builtin",
       tools: ["Read"],
     },
     sessionId: "fixture-session",

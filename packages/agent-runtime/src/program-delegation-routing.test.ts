@@ -4,8 +4,9 @@ import { DesktopAgentRuntime } from "./runtime.js";
 import type { RuntimeProviderConfig } from "./runtime.js";
 import type {
   CommandShellOption,
-  SubagentDefinition,
+  AgentDefinition,
 } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 
 /**
  * Program delegation routing: TaskWait -> idle share one coordinator time
@@ -110,12 +111,13 @@ const commandShell: CommandShellOption = {
   isDefault: true,
 };
 
-const explorer: SubagentDefinition = {
+const explorer: AgentDefinition = {
+  id: "explorer",
   name: "explorer",
   description: "Search the workspace and report findings.",
   tools: ["Read", "Glob", "Grep"],
   prompt: "Report file paths and line numbers.",
-  source: "builtin",
+  scope: "builtin",
 };
 
 function createRuntime(overrides: { subagentWakeup?: unknown } = {}) {
@@ -127,7 +129,7 @@ function createRuntime(overrides: { subagentWakeup?: unknown } = {}) {
     provider,
     commandShell,
     thinkingLevel: "medium",
-    subagents: [explorer],
+    agentCatalog: { agents: [BUILTIN_DEFAULT_AGENT, explorer], organization: { parents: { explorer: "default" } }, diagnostics: [] },
     ...(overrides.subagentWakeup !== undefined
       ? { subagentWakeup: overrides.subagentWakeup as never }
       : {}),

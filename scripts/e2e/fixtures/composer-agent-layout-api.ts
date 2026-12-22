@@ -1,13 +1,17 @@
-import type { PrimaryAgentDefinition } from "@pi-desktop/shared";
+import type {
+  AgentCatalog,
+  AgentDefinition,
+  AgentDefinitionChangeEvent,
+  AgentScopeQuery,
+} from "@pi-desktop/shared";
 
 /**
  * Renderer-free stand-in for `apps/desktop/src/lib/api`: the fixture only needs
- * the primary Agent catalog read and the optional catalog-change event, and a
- * real IPC bridge would drag the whole Electron surface into the isolated
- * layout check.
+ * the unified Agent catalog read (`agentCatalog`) and the definition-change
+ * event, and a real IPC bridge would drag the whole Electron surface into the
+ * isolated layout check. Typed with the real shared shapes — no legacy
+ * generic stand-ins.
  */
-type CatalogQuery = { projectPath?: string };
-type Catalog = { agents: PrimaryAgentDefinition[]; diagnostics: never[] };
 type Collaboration = {
   sessionId: string;
   title: string;
@@ -17,26 +21,32 @@ type Collaboration = {
   createdSessions: never[];
 };
 
-let catalog: PrimaryAgentDefinition[] = [];
-let projectCatalogs: Record<string, PrimaryAgentDefinition[]> = {};
+let catalog: AgentDefinition[] = [];
+let projectCatalogs: Record<string, AgentDefinition[]> = {};
 let manualResolution = false;
-let pending: Array<{ resolve: (catalog: Catalog) => void }> = [];
-const listeners = new Set<() => void>();
+let pending: Array<{ resolve: (catalog: AgentCatalog) => void }> = [];
+const listeners = new Set<(event: AgentDefinitionChangeEvent) => void>();
 
-function catalogFor(query?: CatalogQuery): Catalog {
+function catalogFor(query?: AgentScopeQuery): AgentCatalog {
   const scoped = query?.projectPath ? projectCatalogs[query.projectPath] : undefined;
-  return { agents: scoped ?? catalog, diagnostics: [] };
+  return {
+    agents: scoped ?? catalog,
+    organization: { parents: { general: "default" } },
+    diagnostics: [],
+  };
 }
 
 export const api = {
-  primaryAgentCatalog: async (query?: CatalogQuery): Promise<Catalog> => {
+  agentCatalog: async (query?: AgentScopeQuery): Promise<AgentCatalog> => {
     const resolved = catalogFor(query);
     if (!manualResolution) return resolved;
-    return await new Promise<Catalog>((resolve) => {
+    return await new Promise<AgentCatalog>((resolve) => {
       pending.push({ resolve: () => resolve(resolved) });
     });
   },
-  onPrimaryAgentChanged: (listener: () => void): (() => void) => {
+  onAgentDefinitionChanged: (
+    listener: (event: AgentDefinitionChangeEvent) => void,
+  ): (() => void) => {
     listeners.add(listener);
     return () => {
       listeners.delete(listener);
@@ -54,11 +64,11 @@ export const api = {
   }),
 };
 
-export function setAgentCatalog(agents: PrimaryAgentDefinition[]): void {
+export function setAgentCatalog(agents: AgentDefinition[]): void {
   catalog = agents;
 }
 
-export function setProjectCatalog(projectPath: string, agents: PrimaryAgentDefinition[]): void {
+export function setProjectCatalog(projectPath: string, agents: AgentDefinition[]): void {
   projectCatalogs = { ...projectCatalogs, [projectPath]: agents };
 }
 
@@ -84,6 +94,8 @@ export function resolveCatalogRequest(index: number): boolean {
   return true;
 }
 
-export function emitPrimaryAgentChanged(): void {
-  for (const listener of listeners) listener();
+export function emitAgentDefinitionChanged(
+  event: AgentDefinitionChangeEvent = { kind: "definition" },
+): void {
+  for (const listener of listeners) listener(event);
 }

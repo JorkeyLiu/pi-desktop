@@ -2,6 +2,7 @@ import { projectPlanHistory } from "./plan-history";
 import { guardRemoteInvocation } from "./remote-ipc-safety";
 import { isRemoteSession, safeSessionSummary } from "./remote-session-safety";
 import { FORK_INITIAL_WINDOW } from "./session-fork";
+import type { ModelSelectionSource } from "./session-model";
 import type {
   ConfigSyncTestInput,
   ConfigSyncTestResult,
@@ -114,9 +115,6 @@ import type {
   BuiltinSkillRecord,
   UserSkillInput,
   UserSkillRecord,
-  UserSubagentInput,
-  UserSubagentRecord,
-  SubagentDefinition,
   WorkspaceDiff,
   AppMenuCommand,
   CloseShortcutDetails,
@@ -127,16 +125,16 @@ import type {
   ReviewFileChangeResult,
   ReviewFileRollbackResult,
   ReviewRollbackResult,
-  PrimaryAgentCatalog,
-  PrimaryAgentCreateInput,
-  PrimaryAgentDefinition,
-  PrimaryAgentEnabledQuery,
-  PrimaryAgentId,
-  PrimaryAgentMove,
-  PrimaryAgentScopeQuery,
-  PrimaryAgentTarget,
-  PrimaryAgentUpdatePayload,
-  PrimaryAgentUpsertInput,
+  AgentCatalog,
+  AgentCreateInput,
+  AgentDefinition,
+  AgentDefinitionChangeEvent,
+  AgentEnabledQuery,
+  AgentMove,
+  AgentOrganization,
+  AgentScopeQuery,
+  AgentTarget,
+  AgentUpsertInput,
   RemoteHostProjectsResult,
   RemoteHostBrowseProjectsResult,
   RemoteHostRegisterProjectResult,
@@ -379,6 +377,8 @@ async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
 export type CreateSessionInput = Partial<SessionSummary> & {
   /** Run the session in its own git worktree (ADR 0329). */
   isolated?: boolean;
+  /** Provenance of providerId/modelId beside them; absent/null = automatic. */
+  modelSelectionSource?: ModelSelectionSource | null;
 };
 
 function normalizeSession(session: SessionSummary): SessionSummary {
@@ -765,7 +765,10 @@ export const api = {
   configureSession: (
     id: string,
     config: Pick<SessionSummary, "agentId" | "providerId" | "modelId"> &
-      Partial<Pick<SessionSummary, "mode" | "thinkingLevel" | "permissionMode">>,
+      Partial<Pick<SessionSummary, "mode" | "thinkingLevel" | "permissionMode">> & {
+        /** Provenance of providerId/modelId; absent/null = automatic. */
+        modelSelectionSource?: ModelSelectionSource | null;
+      },
   ) =>
     invoke<{ session: SessionSummary }>(
       IPC.invoke.sessionConfigure,
@@ -1412,128 +1415,84 @@ export const api = {
   revealUserSkill: (id: string, query?: Partial<AgentCapabilityQuery>) =>
     invoke(IPC.invoke.skillReveal, { id, ...query }),
 
-  // --- Subagents the user owns ----------------------------------------------
-  listUserSubagents: (query?: Pick<AgentCapabilityQuery, "level">) =>
-    invoke<{ subagents: UserSubagentRecord[] }>(IPC.invoke.subagentList, query),
-  /**
-   * What `Task` would offer right now, merged across the shipped builtins and
-   * the registry. `builtins` keeps a switched-off default in the list, flagged
-   * `enabled: false`, so Settings can still show that row and its switch.
-   */
-  subagentCatalog: () =>
-    invoke<{
-      subagents: SubagentDefinition[];
-      builtins: Array<SubagentDefinition & { enabled: boolean }>;
-      diagnostics: string[];
-      projectPath: string | null;
-    }>(IPC.invoke.subagentCatalog),
-  createUserSubagent: (subagent: UserSubagentInput) =>
-    invoke<{ subagent: UserSubagentRecord }>(IPC.invoke.subagentCreate, subagent),
-  updateUserSubagent: (id: string, subagent: Omit<UserSubagentInput, "id">) =>
-    invoke<{ subagent: UserSubagentRecord }>(IPC.invoke.subagentUpdate, {
-      id,
-      ...subagent,
-    }),
-  /** The record plus the document body, for the editor. */
-  readUserSubagent: (id: string) =>
-    invoke<{ subagent: UserSubagentRecord | null; body?: string }>(
-      IPC.invoke.subagentRead,
-      id,
-    ),
-  removeUserSubagent: (id: string) => invoke(IPC.invoke.subagentRemove, id),
-  setUserSubagentEnabled: (id: string, enabled: boolean) =>
-    invoke(IPC.invoke.subagentSetEnabled, { id, enabled }),
-  /**
-   * Turn one shipped default off, or back on. The id is the `Task` handle
-   * (`explorer`), never a document id: a builtin has no file to switch.
-   */
-  setBuiltinSubagentEnabled: (id: string, enabled: boolean) =>
-    invoke<{ id: string; enabled: boolean }>(IPC.invoke.subagentSetBuiltinEnabled, {
-      id,
-      enabled,
-    }),
-  setUserSubagentScope: (id: string, scope: ActivationScope) =>
-    invoke(IPC.invoke.subagentSetScope, { id, scope }),
-  /** Registry entries reveal by id; project documents pass their own path. */
-  revealSubagent: (target: { id?: string; path?: string }) =>
-    invoke(IPC.invoke.subagentReveal, target),
-  // --- Primary Agents the user owns (prompt-only Markdown personas) --------
-  // Catalog merges builtin + global + project definitions (project shadows
-  // global shadows builtin). `projectPath` selects the project scope and
-  // falls back to the active workspace root when omitted; `projectPath: null`
-  // asks for the global catalog explicitly (the settings default row must not
-  // inherit the open project's local definitions). Identity is the document's
-  // own `id`: an update addresses the record by its current id (`targetId`)
-  // and carries the desired id in the payload, so a save can rename identity
-  // without the channel ever guessing which document it edits. The record's
-  // own stored scope still selects the file. A host that returns no record is
-  // a failure.
-  listPrimaryAgents: (query?: PrimaryAgentScopeQuery) =>
-    invoke<{ agents: PrimaryAgentDefinition[] }>(
-      IPC.invoke.primaryAgentList,
+  // --- Agents the user owns (one unified definition family) -----------------
+  // One catalog merges builtin + global + project definitions (project
+  // shadows global shadows builtin) together with the separate organization
+  // parent map. `projectPath` selects the project scope and falls back to
+  // the active workspace root when omitted; `projectPath: null` asks for the
+  // global catalog explicitly. Identity is the document's own `id`: an update
+  // addresses the record by its current id (`targetId`) and carries the
+  // desired id in the payload. The record's own stored scope still selects
+  // the file. A host that returns no record is a failure.
+  agentCatalog: (query?: AgentScopeQuery) =>
+    invoke<AgentCatalog & { projectPath?: string | null }>(
+      IPC.invoke.agentCatalog,
       query ?? {},
     ),
-  primaryAgentCatalog: (query?: PrimaryAgentScopeQuery) =>
-    invoke<PrimaryAgentCatalog & { projectPath: string | null }>(
-      IPC.invoke.primaryAgentCatalog,
-      query ?? {},
-    ),
+  listAgents: (query?: AgentScopeQuery) =>
+    invoke<{ agents: AgentDefinition[] }>(IPC.invoke.agentList, query ?? {}),
   /** Create requires an explicit id; the host never derives one. */
-  createPrimaryAgent: (agent: PrimaryAgentCreateInput) =>
-    invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentCreate, agent),
+  createAgent: (agent: AgentCreateInput) =>
+    invoke<{ agent: AgentDefinition | null }>(IPC.invoke.agentCreate, agent),
   /**
-   * Save one definition: `targetId` is the id it has now, `agent.id` the id it
-   * should have after the write (absent keeps the current one). The file keeps
-   * its path; a rename rewrites the document's `id` field only.
+   * Save one definition: `targetId` is the id it has now, `agent.id` the id
+   * it should have after the write (absent keeps the current one).
    */
-  updatePrimaryAgent: (targetId: PrimaryAgentId, agent: PrimaryAgentUpsertInput) =>
-    invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentUpdate, {
+  updateAgent: (targetId: string, agent: AgentUpsertInput) =>
+    invoke<{ agent: AgentDefinition | null }>(IPC.invoke.agentUpdate, {
       targetId,
       ...agent,
     }),
   /** The definition plus the Markdown persona prompt, for the editor. */
-  readPrimaryAgent: (id: PrimaryAgentId, query?: PrimaryAgentScopeQuery) =>
-    invoke<{ agent: PrimaryAgentDefinition | null; body?: string }>(
-      IPC.invoke.primaryAgentRead,
+  readAgent: (id: string, query?: AgentScopeQuery) =>
+    invoke<{ agent: AgentDefinition | null; body?: string | null }>(
+      IPC.invoke.agentRead,
       { id, ...(query ?? {}) },
     ),
-  removePrimaryAgent: (id: PrimaryAgentId, target?: PrimaryAgentTarget) =>
-    invoke<{ ok: boolean }>(IPC.invoke.primaryAgentRemove, { id, ...(target ?? {}) }),
-  /** Reveal resolves the file on the host side; no renderer path is sent. */
-  revealPrimaryAgent: (id: PrimaryAgentId, target?: PrimaryAgentTarget) =>
-    invoke<{ ok: boolean }>(IPC.invoke.primaryAgentReveal, { id, ...(target ?? {}) }),
+  removeAgent: (id: string, target?: AgentTarget) =>
+    invoke<{ ok: boolean }>(IPC.invoke.agentRemove, { id, ...(target ?? {}) }),
   /**
-   * Switch one definition on or off. The toggle is capability state, not
-   * frontmatter: global rows default on, a global row may carry one project's
-   * override, and a project row has one value for its own project. `query`
-   * carries that context like the skill toggle does.
+   * Switch one definition on or off. Enablement is capability state, not
+   * frontmatter: global rows default on, a global row may carry one
+   * project's override, and a project row has one value for its own project.
+   * The organization map is never touched by a toggle.
    */
-  setPrimaryAgentEnabled: (
-    id: PrimaryAgentId,
-    enabled: boolean,
-    query: PrimaryAgentEnabledQuery,
-  ) => invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentSetEnabled, {
-    id,
-    enabled,
-    ...(query ?? {}),
-  }),
+  setAgentEnabled: (id: string, enabled: boolean, query: AgentEnabledQuery) =>
+    invoke<{ agent: AgentDefinition | null }>(IPC.invoke.agentSetEnabled, {
+      id,
+      enabled,
+      ...(query ?? {}),
+    }),
   /** Drop one project's override of a global definition, restoring inheritance. */
-  resetPrimaryAgentEnabled: (id: PrimaryAgentId, query: PrimaryAgentEnabledQuery) =>
-    invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentResetEnabled, {
+  resetAgentEnabled: (id: string, query: AgentEnabledQuery) =>
+    invoke<{ agent: AgentDefinition | null }>(IPC.invoke.agentResetEnabled, {
       id,
       ...query,
     }),
   /**
    * Move one definition to the other level. The document moves, keeping its
-   * content, id, and unknown frontmatter keys; a destination that already
-   * declares the same id rejects the move instead of overwriting a file.
+   * content and id; a destination that already declares the same id rejects
+   * the move instead of overwriting a file.
    */
-  transferPrimaryAgent: (move: PrimaryAgentMove) =>
-    invoke<{ agent: PrimaryAgentDefinition | null }>(IPC.invoke.primaryAgentTransfer, move),
-  /** That catalog changed somewhere in the app; no unrelated surface refetches. */
-  onPrimaryAgentChanged: (listener: () => void) => {
+  transferAgent: (move: AgentMove) =>
+    invoke<{ agent: AgentDefinition | null }>(IPC.invoke.agentTransfer, move),
+  /** The one global organization parent map, independent of any project view. */
+  agentOrganizationGet: () =>
+    invoke<{ organization: AgentOrganization }>(IPC.invoke.agentOrganizationGet),
+  /** Atomically replace the whole parent map; validation is the host's too. */
+  agentOrganizationSet: (organization: AgentOrganization) =>
+    invoke<{ organization: AgentOrganization }>(IPC.invoke.agentOrganizationSet, {
+      organization,
+    }),
+  /** Reveal the definition file on the host side; no renderer path is sent. */
+  agentReveal: (id: string, target?: AgentTarget) =>
+    invoke<{ ok: boolean }>(IPC.invoke.agentReveal, { id, ...(target ?? {}) }),
+  /** That a definition or the organization changed somewhere in the app. */
+  onAgentDefinitionChanged: (listener: (event: AgentDefinitionChangeEvent) => void) => {
     if (!window.piDesktop?.on) return () => undefined;
-    return window.piDesktop.on(IPC.event.primaryAgentChanged, () => listener());
+    return window.piDesktop.on(IPC.event.agentChanged, (payload: unknown) =>
+      listener(payload as AgentDefinitionChangeEvent),
+    );
   },
   openPluginPanel: (id: string) => invoke(IPC.invoke.pluginOpenPanel, id),
   togglePluginLauncher: () => invoke(IPC.invoke.pluginLauncherToggle),

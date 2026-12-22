@@ -4,9 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DesktopAgentRuntime } from "../packages/agent-runtime/dist/runtime.js";
+import { fixtureAgentCatalog, runtimeAgentFields } from "./e2e/unified-agent-fixture.mjs";
 
 // Real runtime, Agent and provider transport. Only the remote provider and
 // Host tool boundary are fixtures; no account or running Desktop is used.
+// The delegate is fixture-defined under the ADR 0354 unified catalog — NOT Product E2E.
 let scenario;
 let sequence = 0;
 const until = async (check) => {
@@ -109,8 +111,8 @@ try {
     const runtime = new DesktopAgentRuntime({
       sessionId: `fixture-${mode}`, mode: "agent", provider: provider("parent"), thinkingLevel: "off", projectPath,
       commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
-      subagents: [{ name: "explorer", description: "Fixture reader", prompt: "Read the task's file",
-        tools: ["Read"], source: "user", model: { providerId: "fixture", modelId: "worker" } }],
+      ...runtimeAgentFields(fixtureAgentCatalog([{ id: "explorer", name: "Explorer", description: "Fixture reader", prompt: "Read the task's file",
+        tools: ["Read"], scope: "global", model: { providerId: "fixture", modelId: "worker" } }], { explorer: "default" })),
       subagentProviders: { "fixture/worker": provider("worker") },
       host: { onNotification: () => () => {}, call: async (method, params) => {
         if (method === "project.instructions.resolve") return { entries: [] };

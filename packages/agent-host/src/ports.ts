@@ -1,7 +1,7 @@
 import type {
   AgentPromptAttachment,
   AskToolResolution,
-  PrimaryAgentId,
+  AgentId,
   VoiceOrigin,
   RacpItemSummary,
   RacpPermissionMode,
@@ -125,7 +125,7 @@ export type SessionSummary = {
    * under this user-owned Agent; the builtin default is `agent` and a custom
    * id names a catalog definition.
    */
-  agentId: PrimaryAgentId;
+  agentId: AgentId;
   /**
    * @deprecated Plan/Goal were removed as product concepts. Legacy echo kept
    * for older payloads; new code reads `agentId`.

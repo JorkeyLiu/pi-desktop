@@ -423,6 +423,8 @@ export function CapabilityRow({
   actions,
   off,
   menuOpen,
+  testId,
+  className,
 }: {
   glyph: ReactNode;
   /** Tints the glyph for capabilities that carry live state, e.g. MCP handshakes. */
@@ -435,6 +437,9 @@ export function CapabilityRow({
   actions: ReactNode;
   off?: boolean;
   menuOpen?: boolean;
+  /** Stable row identity for product E2E (agent rows). */
+  testId?: string;
+  className?: string;
 }) {
   return (
     <div
@@ -442,8 +447,10 @@ export function CapabilityRow({
         "agent-capability-row",
         off && "is-off",
         menuOpen && "menu-open",
+        className,
       )}
       role="listitem"
+      data-testid={testId}
     >
       <span
         className={cx("agent-capability-glyph", glyphState && `is-${glyphState}`)}

@@ -1,6 +1,5 @@
 import { sameRecentModel } from "../../../../lib/recent-models";
 import type {
-  PrimaryAgentId,
   ProviderPublic,
   SessionThinkingLevel,
 } from "@pi-desktop/shared";
@@ -24,6 +23,7 @@ import {
   rememberModelThinkingLevel,
   resolveModelThinkingLevel,
 } from "../../../../lib/model-thinking-preferences";
+import type { ModelSelectionSource } from "../../../../lib/session-model";
 import { useAppStore } from "../../../../stores/app-store";
 import {
   sessionThinkingMenuLevels,
@@ -33,7 +33,7 @@ import {
 import { createLatestCommitQueue } from "../thinking-commit-queue";
 
 type UseComposerModelMenuOptions = {
-  agentId: PrimaryAgentId;
+  agentId: string;
   activeSessionId: string | null | undefined;
   provider: ProviderPublic | undefined;
   modelId: string | undefined;
@@ -41,7 +41,9 @@ type UseComposerModelMenuOptions = {
   thinkingLevel: SessionThinkingLevel;
   controlsBlocked: boolean;
   configureActiveSession: (configuration: {
-    agentId: PrimaryAgentId; providerId?: string; modelId?: string; thinkingLevel: SessionThinkingLevel;
+    agentId: string; providerId?: string; modelId?: string;
+    modelSelectionSource?: ModelSelectionSource | null;
+    thinkingLevel: SessionThinkingLevel;
   }) => Promise<void>;
 };
 
@@ -276,6 +278,8 @@ export function useComposerModelMenu({
         agentId,
         providerId: candidate.id,
         modelId: nextModelId,
+        // This call site is reachable only from an explicit menu pick.
+        modelSelectionSource: "user",
         thinkingLevel: nextThinkingLevel,
       });
       setQuery("");

@@ -1,17 +1,20 @@
 /**
- * Contract tests for bounded nested delegation (ADR 0353): the explicit
- * `canDelegate` capability on subagent definitions, the scoped delegation
- * tool set it grants, a user-defined delegating definition, and the user-direct
- * steer/continue wire shapes.
+ * Contract tests for organization-derived nested delegation (ADR 0354):
+ * delegation candidacy comes from the single-parent forest relative to the
+ * caller, never from a definition flag; delegation tool names are excluded
+ * from ordinary-tool resolution; and the user-direct steer/continue wire
+ * shapes survive unchanged (execution control, not definition surface).
  */
-
 import { describe, expect, it } from "vitest";
 import {
-  parseSubagentDefinition,
-  resolveSubagentToolNames,
-  SUBAGENT_DELEGATION_TOOLS,
-} from "./subagent-definition.js";
-import { fallbackBuiltinDefinitions } from "./subagent-presets.js";
+  AGENT_DELEGATION_TOOLS,
+  agentOrganizationDescendants,
+  builtinAgentDefinitions,
+  canAgentDelegateTo,
+  parseAgentDefinition,
+  resolveAgentToolNames,
+  type AgentOrganization,
+} from "./agent-definition.js";
 import { IPC } from "./protocol.js";
 import type {
   AgentContinueSubagentRequest,
@@ -20,105 +23,48 @@ import type {
   AgentSteerSubagentResponse,
 } from "./types/agent.js";
 
-function parse(raw: string) {
-  const parsed = parseSubagentDefinition(raw, { source: "user", fallbackName: "probe" });
-  expect(parsed.ok).toBe(true);
-  return parsed.ok ? parsed.definition : undefined!;
-}
+const org = (parents: Record<string, string>): AgentOrganization => ({ parents });
 
-describe("canDelegate definition capability", () => {
-  it("defaults to false when undeclared", () => {
-    const definition = parse(`---
-name: probe
-description: A probe delegate.
-tools: inherit
----
-
-Probe body.`);
-    expect(definition.canDelegate).toBeUndefined();
-    // The resolved helper view treats absence as no delegation.
-    expect(definition.canDelegate ?? false).toBe(false);
+describe("organization-derived delegation candidacy", () => {
+  it("derives candidacy from position in the forest, in both directions", () => {
+    const tree = org({ nexus: "main", leaf: "nexus", general: "default" });
+    expect(canAgentDelegateTo(tree, "main", "nexus")).toBe(true);
+    expect(canAgentDelegateTo(tree, "main", "leaf")).toBe(true);
+    expect(canAgentDelegateTo(tree, "nexus", "leaf")).toBe(true);
+    expect(canAgentDelegateTo(tree, "leaf", "nexus")).toBe(false);
+    expect(canAgentDelegateTo(tree, "nexus", "main")).toBe(false);
+    expect(canAgentDelegateTo(tree, "nexus", "nexus")).toBe(false);
   });
 
-  it("parses canDelegate: true", () => {
-    const definition = parse(`---
-name: probe
-description: A probe delegate.
-tools: inherit
-canDelegate: true
----
-
-Probe body.`);
-    expect(definition.canDelegate).toBe(true);
-  });
-
-  it("parses canDelegate: false explicitly", () => {
-    const definition = parse(`---
-name: probe
-description: A probe delegate.
-tools: inherit
-canDelegate: false
----
-
-Probe body.`);
-    expect(definition.canDelegate).toBe(false);
-  });
-
-  it("ignores unrecognized canDelegate spellings with a warning, keeping the default", () => {
-    const parsed = parseSubagentDefinition(
-      `---
-name: probe
-description: A probe delegate.
-tools: inherit
-canDelegate: yes
----
-
-Probe body.`,
-      { source: "user", fallbackName: "probe" },
+  it("has no depth limit: a chain deeper than two edges delegates edge by edge", () => {
+    const deep = org({ a: "root", b: "a", c: "b", d: "c" });
+    expect(agentOrganizationDescendants(deep, "root")).toEqual(
+      expect.arrayContaining(["a", "b", "c", "d"]),
     );
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(parsed.definition.canDelegate).toBeUndefined();
-    expect(parsed.warnings.join(" ")).toContain("canDelegate");
+    expect(canAgentDelegateTo(deep, "c", "d")).toBe(true);
+    expect(canAgentDelegateTo(deep, "root", "d")).toBe(true);
+  });
+
+  it("cannot penetrate a missing or disabled intermediate node, but the subtree can still delegate below it", () => {
+    const tree = org({ nexus: "main", leaf: "nexus" });
+    const enabled = new Set(["main", "leaf"]); // nexus missing/disabled here
+    expect(canAgentDelegateTo(tree, "main", "leaf", enabled)).toBe(false);
+    expect(canAgentDelegateTo(tree, "nexus", "leaf", enabled)).toBe(true);
+    // Without an availability set, every mapped id counts as present.
+    expect(canAgentDelegateTo(tree, "main", "leaf")).toBe(true);
+  });
+
+  it("ships general under default and no other builtin relationship", () => {
+    const builtins = builtinAgentDefinitions();
+    expect(builtins.map((a) => a.id)).toEqual(["default", "general"]);
+    expect(canAgentDelegateTo(org({ general: "default" }), "default", "general")).toBe(true);
+    expect(canAgentDelegateTo(org({}), "default", "general")).toBe(false);
   });
 });
 
-describe("scoped delegation tools", () => {
-  const parentCatalog = ["Read", "Bash", "Task", "TaskWait", "TaskList", "TaskStop", "TaskSteer", "asktool"];
-
-  it("grants the five delegation tools only to a canDelegate definition", () => {
-    const delegating = parse(`---
-name: probe
-description: A probe delegate.
-tools: inherit
-canDelegate: true
----
-
-Probe body.`);
-    const resolved = resolveSubagentToolNames(delegating, parentCatalog);
-    for (const tool of SUBAGENT_DELEGATION_TOOLS) {
-      expect(resolved).toContain(tool);
-    }
-    // Non-delegation denials still apply.
-    expect(resolved).not.toContain("asktool");
-  });
-
-  it("keeps delegation tools denied for an ordinary definition", () => {
-    const ordinary = parse(`---
-name: probe
-description: A probe delegate.
-tools: inherit
----
-
-Probe body.`);
-    const resolved = resolveSubagentToolNames(ordinary, parentCatalog);
-    for (const tool of SUBAGENT_DELEGATION_TOOLS) {
-      expect(resolved).not.toContain(tool);
-    }
-  });
-
+describe("delegation tools are never ordinary tools", () => {
   it("declares exactly Task/TaskWait/TaskList/TaskStop/TaskSteer", () => {
-    expect([...SUBAGENT_DELEGATION_TOOLS]).toEqual([
+    expect([...AGENT_DELEGATION_TOOLS]).toEqual([
       "Task",
       "TaskWait",
       "TaskList",
@@ -126,34 +72,28 @@ Probe body.`);
       "TaskSteer",
     ]);
   });
-});
 
-describe("user-defined delegating coordinator", () => {
-  it("loads a user `nexus` definition with canDelegate; the only builtin is general", () => {
-    // A delegating `nexus` is the user's own global definition
-    // (`~/.agents/subagents/*.md`), never a shipped builtin: parse the same
-    // document shape a user file carries, sourced as "user".
-    const document = [
-      "---",
-      "name: nexus",
-      "description: A coordinating subagent that decomposes work and delegates leaf tasks.",
-      "tools: inherit",
-      "canDelegate: true",
-      "---",
-      "",
-      "You are a coordinating subagent. Decompose and delegate.",
-      "",
-    ].join("\n");
-    const parsed = parseSubagentDefinition(document, { source: "user" });
+  it("keeps delegation tools out of `*` expansion and explicit lists, ordinary scoops intact", () => {
+    const env = ["Read", "Bash", ...AGENT_DELEGATION_TOOLS, "asktool"];
+    expect(resolveAgentToolNames({ tools: "*" }, env)).toEqual(["Read", "Bash"]);
+    expect(resolveAgentToolNames({ tools: ["Bash", "Task"] }, env)).toEqual(["Bash"]);
+  });
+
+  it("a user coordinator definition carries no delegation flag; retired keys are diagnosed, not honored", () => {
+    const parsed = parseAgentDefinition(`---
+id: nexus
+description: A coordinating agent that decomposes work and delegates.
+tools: []
+canDelegate: true
+---
+Coordinate and delegate slices.`);
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    expect(parsed.definition.name).toBe("nexus");
-    expect(parsed.definition.source).toBe("user");
-    expect(parsed.definition.canDelegate).toBe(true);
-    expect(parsed.definition.inheritTools).toBe(true);
-    const builtins = fallbackBuiltinDefinitions();
-    expect(builtins.map((d) => d.name)).toEqual(["general"]);
-    expect(builtins[0]?.canDelegate ?? false).toBe(false);
+    expect(parsed.definition.id).toBe("nexus");
+    expect(parsed.definition.tools).toEqual([]);
+    expect(parsed.definition).not.toHaveProperty("canDelegate");
+    expect(parsed.warnings.join(" ")).toContain("retired");
+    expect(parsed.warnings.join(" ")).toContain("candelegate");
   });
 });
 

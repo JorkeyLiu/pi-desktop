@@ -15,7 +15,7 @@
 import { describe, expect, it } from "vitest";
 import type {
   AgentEventEnvelope,
-  SubagentDefinition,
+  AgentDefinition,
   UiMessage,
 } from "@pi-desktop/shared";
 import { applyMessageUpdate, normalizeSubagentWakeupSettings } from "@pi-desktop/shared";
@@ -54,13 +54,14 @@ const CONTEXT_THRESHOLD_TOKENS = 1_000;
 /** One frame of streamed growth, as the router and the run both quantize it. */
 const QUANTUM = STREAM_PROGRESS_EVALUATION_CHARS;
 
-function definition(): SubagentDefinition {
+function definition(): AgentDefinition {
   return {
+    id: "explorer",
     name: "explorer",
     description: "Search the workspace and report findings.",
     tools: ["Read"],
     prompt: "Find the answer and report it.",
-    source: "builtin",
+    scope: "builtin",
   };
 }
 

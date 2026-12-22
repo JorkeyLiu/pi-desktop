@@ -116,7 +116,7 @@ it("surfaces a host failure on session.getPermissionMode as a proxy error (fail 
   await expect(probe("worktree.delegate.create")).resolves.toEqual({ forwarded: "worktree.delegate.create" });
 });
 
-it.each(["secrets.get", "settings.set"])(
+it.each(["secrets.get", "settings.set", "agents.catalog", "agents.organization.get"])(
   "still rejects host methods the runtime never calls: %s",
   async (method) => {
     const { calls, probe } = harness();

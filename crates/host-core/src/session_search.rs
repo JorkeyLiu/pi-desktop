@@ -104,6 +104,7 @@ pub fn search(db: &Database, query: &str, offset: i64, limit: i64) -> Result<Sea
          )
          SELECT s.id, s.title, s.last_seq, p.path, s.model_id, s.provider_id, s.agent_id,
                 s.thinking_level, s.permission_mode, s.updated_at, s.created_at,
+                s.model_selection_source AS model_selection_source,
                 p.name, COALESCE(matched.count, 0),
                 (pi_search_contains(s.title, ?1) OR pi_search_contains(p.name, ?1)
                  OR pi_search_contains(p.path, ?1)) AS metadata_match,
@@ -119,9 +120,9 @@ pub fn search(db: &Database, query: &str, offset: i64, limit: i64) -> Result<Sea
         .query_map(params![query, quoted, offset, limit as i64 + 1], |row| {
             Ok(SessionMatch {
                 session: sessions::summary_from_row(row)?,
-                project_name: row.get(11)?,
-                message_count: row.get(12)?,
-                metadata_match: row.get(13)?,
+                project_name: row.get(12)?,
+                message_count: row.get(13)?,
+                metadata_match: row.get(14)?,
                 matches: vec![],
             })
         })?

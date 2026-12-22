@@ -11,7 +11,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { SubagentDefinition } from "@pi-desktop/shared";
+import type { AgentDefinition } from "@pi-desktop/shared";
 import type { RuntimeProviderConfig } from "./provider-binding.js";
 
 const protection = vi.hoisted(() => ({
@@ -64,13 +64,14 @@ function providerWith(contextWindow: number, maxTokens: number): RuntimeProvider
   };
 }
 
-function definition(): SubagentDefinition {
+function definition(): AgentDefinition {
   return {
+    id: "explorer",
     name: "explorer",
     description: "Search the workspace and report findings.",
     tools: ["Read"],
     prompt: "Find the answer and report it.",
-    source: "builtin",
+    scope: "builtin",
   };
 }
 

@@ -3,7 +3,7 @@ import type {
   FsEntry,
   FsReadResult,
   ContextRebuildMode,
-  PrimaryAgentId,
+  AgentId,
   RacpProjectSummary,
   WorkspaceDiff,
   WorkspaceToolExecute, WorkspaceToolAbort, WorkspaceToolResult, CommandShellOption, WorkspaceFilesRequest,
@@ -24,7 +24,7 @@ export type SessionCreateInput = {
    * applies its configured `defaultAgentId`, so every entrypoint opens the
    * same Agent persona the user selected as default.
    */
-  agentId?: PrimaryAgentId;
+  agentId?: AgentId;
   /** @deprecated Use `agentId`; legacy modes normalize onto the Agent identity. */
   mode?: "agent" | "plan" | "goal";
   providerId?: string;
@@ -39,7 +39,7 @@ export type SessionConfigureInput = {
    * current identity: model, provider, thinking, and permission changes never
    * move a session off its custom Agent.
    */
-  agentId?: PrimaryAgentId;
+  agentId?: AgentId;
   /** @deprecated Use `agentId`; legacy modes normalize onto the Agent identity. */
   mode?: "agent" | "plan" | "goal";
   providerId?: string;

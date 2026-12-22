@@ -15,10 +15,11 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type {
   CommandShellOption,
   SessionMessageOrigin,
-  SubagentDefinition,
+  AgentDefinition,
   TrustedExtensionSpec,
   UiMessage,
 } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 import {
   DesktopAgentRuntime,
   type PluginToolDef,
@@ -119,12 +120,13 @@ const commandShell: CommandShellOption = {
   isDefault: true,
 };
 
-const explorer: SubagentDefinition = {
+const explorer: AgentDefinition = {
+  id: "explorer",
   name: "explorer",
   description: "Search the workspace and report findings.",
   tools: ["Read"],
   prompt: "Find the answer and report it.",
-  source: "user",
+  scope: "global",
 };
 
 const CHILD_GUIDANCE =
@@ -141,7 +143,7 @@ const sessionOrigin: SessionMessageOrigin = {
 function createRuntime(
   overrides: Partial<{
     history: UiMessage[];
-    subagents: SubagentDefinition[];
+    subagents: AgentDefinition[];
     pluginTools: PluginToolDef[];
     trustedExtensions: TrustedExtensionSpec[];
   }> = {},
@@ -160,7 +162,11 @@ function createRuntime(
     commandShell,
     thinkingLevel: "medium",
     history: overrides.history,
-    subagents: overrides.subagents ?? [explorer],
+    agentCatalog: {
+      agents: [BUILTIN_DEFAULT_AGENT, ...(overrides.subagents ?? [explorer])],
+      organization: { parents: Object.fromEntries((overrides.subagents ?? [explorer]).map((d) => [d.id, "default"])) },
+      diagnostics: [],
+    },
     pluginTools: overrides.pluginTools,
     trustedExtensions: overrides.trustedExtensions,
     onEvent: vi.fn(),

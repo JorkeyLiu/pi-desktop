@@ -1,7 +1,7 @@
 /** Shared public types grouped by the owning application domain. */
-import type { Mode, PrimaryAgentId } from "./common.js";
+import type { Mode, AgentId } from "./common.js";
 import type { GlobalPermissionMode } from "./permissions.js";
-import type { SessionThinkingLevel } from "./models.js";
+import type { ModelSelectionSource, SessionThinkingLevel } from "./models.js";
 
 export type AppVersionInfo = {
   name: string;
@@ -132,7 +132,7 @@ export type ScheduledTask = {
    * ordinary Agent conversations; legacy plan/goal/chat values read as
    * `agent`. Absent means the builtin default.
    */
-  agentId?: PrimaryAgentId;
+  agentId?: AgentId;
   /**
    * @deprecated Removed as a product concept. Reads map onto `agentId`;
    * retained so older automation documents still parse.
@@ -155,4 +155,6 @@ export type ScheduledTask = {
   sessionMode?: ScheduledSessionMode;
   providerId?: string;
   modelId?: string;
+  /** Same-named passthrough of the session `modelSelectionSource` origin. */
+  modelSelectionSource?: ModelSelectionSource | null;
 };

@@ -12,13 +12,36 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const THINKING_PROTOCOLS = ["legacy", "adaptive"] as const;
 export type ThinkingProtocol = (typeof THINKING_PROTOCOLS)[number];
 /**
- * Session and subagent selector values. `omit` leaves the provider default
+ * Session and agent-definition selector values. `omit` leaves the provider default
  * untouched and is not a catalog/binding capability.
  */
 export const SESSION_THINKING_LEVELS = [...THINKING_LEVELS, "omit"] as const;
 export type SessionThinkingLevel = (typeof SESSION_THINKING_LEVELS)[number];
-export const SUBAGENT_THINKING_LEVELS = SESSION_THINKING_LEVELS;
-export type SubagentThinkingLevel = SessionThinkingLevel;
+export const AGENT_THINKING_LEVELS = SESSION_THINKING_LEVELS;
+export type AgentThinkingLevel = SessionThinkingLevel;
+
+/** Allowed {@link ModelSelectionSource} values, in precedence order. */
+export const MODEL_SELECTION_SOURCES = ["user", "agent", "default"] as const;
+
+/**
+ * Where a root session's stored provider/model selection came from, persisted
+ * at the same level as `providerId`/`modelId` (`"user"`: an explicit Composer
+ * choice; `"agent"`: the launched agent definition's pin; `"default"`: the
+ * environment default). Only `"user"` outranks a definition pin at launch.
+ * Absent, `null`, or an unknown value means automatic resolution applies and
+ * must never be read as `"user"`. Delegation pins are independent: a `Task`
+ * call's own model parameter applies to that delegate only and is not carried
+ * by this session-level source.
+ */
+export type ModelSelectionSource = (typeof MODEL_SELECTION_SOURCES)[number];
+
+/** Whether an untrusted persisted value names a known selection source. */
+export function isModelSelectionSource(value: unknown): value is ModelSelectionSource {
+  return (
+    typeof value === "string" &&
+    (MODEL_SELECTION_SOURCES as readonly string[]).includes(value)
+  );
+}
 
 export type ModelProviderMetadata = string | Record<string, unknown>;
 export type ModelExperimentalMetadata = boolean | Record<string, unknown>;

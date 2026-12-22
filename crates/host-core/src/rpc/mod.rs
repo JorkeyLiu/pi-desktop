@@ -1739,30 +1739,9 @@ fn parse_skill_input(params: &Value) -> Result<crate::user_skills::UserSkillInpu
     serde_json::from_value(raw).map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))
 }
 
-fn subagent_err(err: impl ToString) -> JsonRpcError {
-    let msg = err.to_string();
-    if msg.contains("SUBAGENT_INVALID") {
-        rpc_err(1017, msg, "SUBAGENT_INVALID")
-    } else {
-        rpc_err(1000, msg, "INTERNAL")
-    }
-}
-
-/// Read the create/update payload for a user subagent. Absent fields stay absent
-/// so `update` can distinguish "unchanged" from "cleared".
-fn parse_subagent_input(
-    params: &Value,
-) -> Result<crate::user_subagents::UserSubagentInput, JsonRpcError> {
-    let raw = params
-        .get("subagent")
-        .cloned()
-        .unwrap_or_else(|| params.clone());
-    serde_json::from_value(raw).map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))
-}
-
 fn primary_agent_err(err: impl ToString) -> JsonRpcError {
     let msg = err.to_string();
-    if msg.contains("PRIMARY_AGENT_INVALID") {
+    if msg.contains("AGENT_INVALID") || msg.contains("PRIMARY_AGENT_INVALID") {
         rpc_err(1002, msg, "INVALID_ARGUMENT")
     } else {
         rpc_err(1000, msg, "INTERNAL")
@@ -1772,9 +1751,7 @@ fn primary_agent_err(err: impl ToString) -> JsonRpcError {
 /// Read the create/update payload for a user primary Agent. Absent fields stay
 /// absent so `update` can distinguish "unchanged" from "cleared". File paths
 /// are always derived from the id and scope — callers never supply one.
-fn parse_primary_agent_input(
-    params: &Value,
-) -> Result<crate::user_primary_agents::UserPrimaryAgentInput, JsonRpcError> {
+fn parse_primary_agent_input(params: &Value) -> Result<crate::agents::AgentInput, JsonRpcError> {
     let raw = params
         .get("agent")
         .cloned()
@@ -2793,6 +2770,10 @@ async fn handle_request(
                         .get("modelId")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
+                    model_selection_source: params
+                        .get("modelSelectionSource")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                     project_path: params
                         .get("projectPath")
                         .and_then(|v| v.as_str())
@@ -3083,7 +3064,20 @@ async fn handle_request(
                 .ok_or_else(|| rpc_err(1002, "agentId required", "INVALID_PARAMS"))?;
             let thinking_level = thinking_level_param(&params)?;
             let st = state.lock().await;
-            let session = sessions::configure_session_with_thinking(
+            // Tri-state provenance: absent preserves, explicit null clears,
+            // a value stamps. A bogus value fails validation in the session
+            // layer and surfaces as INVALID_PARAMS below.
+            let selection_source = if params.get("modelSelectionSource").is_some() {
+                let value = params
+                    .get("modelSelectionSource")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty());
+                Some(value)
+            } else {
+                None
+            };
+            let session = sessions::configure_session_with_selection(
                 &st.db,
                 id,
                 agent_id,
@@ -3091,6 +3085,7 @@ async fn handle_request(
                 params.get("modelId").and_then(|v| v.as_str()),
                 thinking_level.as_deref(),
                 params.get("permissionMode").and_then(|v| v.as_str()),
+                selection_source,
             )
             .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?
             .ok_or_else(|| rpc_err(1007, "session not found", "NOT_FOUND"))?;
@@ -5290,125 +5285,47 @@ async fn handle_request(
         }
 
         "agents.list" => {
-            let mut st = state.lock().await;
-            Ok(json!({ "subagents": st.user_subagents.list().map_err(subagent_err)? }))
-        }
-        "agents.active" => {
-            let project_path = params.get("projectPath").and_then(Value::as_str);
-            let mut st = state.lock().await;
-            Ok(
-                json!({ "subagents": st.user_subagents.active_for(project_path).map_err(subagent_err)? }),
-            )
-        }
-        "agents.create" => {
-            let input = parse_subagent_input(&params)?;
-            let mut st = state.lock().await;
-            let subagent = st.user_subagents.create(input).map_err(subagent_err)?;
-            Ok(json!({ "subagent": subagent }))
-        }
-        "agents.update" => {
-            let id = require_id(&params)?;
-            let input = parse_subagent_input(&params)?;
-            let mut st = state.lock().await;
-            let subagent = st.user_subagents.update(&id, input).map_err(subagent_err)?;
-            Ok(json!({ "subagent": subagent }))
-        }
-        "agents.read" => {
-            let id = require_id(&params)?;
-            let mut st = state.lock().await;
-            match st.user_subagents.read(&id).map_err(subagent_err)? {
-                Some((subagent, body)) => Ok(json!({ "subagent": subagent, "body": body })),
-                None => Ok(json!({ "subagent": null, "body": null })),
-            }
-        }
-        "agents.remove" => {
-            let id = require_id(&params)?;
-            let mut st = state.lock().await;
-            let ok = st.user_subagents.remove(&id).map_err(subagent_err)?;
-            Ok(json!({ "ok": ok }))
-        }
-        "agents.setEnabled" => {
-            let id = require_id(&params)?;
-            let enabled = params
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let mut st = state.lock().await;
-            let subagent = st
-                .user_subagents
-                .set_enabled(&id, enabled)
-                .map_err(subagent_err)?;
-            Ok(json!({ "subagent": subagent }))
-        }
-        "agents.setScope" => {
-            let id = require_id(&params)?;
-            let scope = parse_scope(&params)?;
-            let mut st = state.lock().await;
-            let subagent = st
-                .user_subagents
-                .set_scope(&id, scope)
-                .map_err(subagent_err)?;
-            Ok(json!({ "subagent": subagent }))
-        }
-        "agents.disabledBuiltins" => {
-            let st = state.lock().await;
-            Ok(json!({ "disabled": st.user_subagents.disabled_builtins() }))
-        }
-        "agents.setBuiltinEnabled" => {
-            let id = require_id(&params)?;
-            let enabled = params
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let mut st = state.lock().await;
-            let id = st
-                .user_subagents
-                .set_builtin_enabled(&id, enabled)
-                .map_err(subagent_err)?;
-            Ok(json!({ "id": id, "enabled": enabled }))
-        }
-
-        "primaryAgents.list" => {
             let project_path = primary_agent_project(&params);
             let st = state.lock().await;
             Ok(
-                json!({ "agents": st.user_primary_agents.list(project_path.as_deref()).map_err(primary_agent_err)? }),
+                json!({ "agents": st.agents.list(project_path.as_deref()).map_err(primary_agent_err)? }),
             )
         }
-        "primaryAgents.catalog" => {
+        "agents.catalog" => {
             let project_path = primary_agent_project(&params);
             let st = state.lock().await;
-            let (agents, diagnostics) = st
-                .user_primary_agents
+            let catalog = st
+                .agents
                 .catalog(project_path.as_deref())
                 .map_err(primary_agent_err)?;
-            Ok(json!({ "agents": agents, "diagnostics": diagnostics }))
+            Ok(json!({
+                "agents": catalog.agents,
+                "organization": catalog.organization,
+                "diagnostics": catalog.diagnostics,
+            }))
         }
-        "primaryAgents.create" => {
+        "agents.create" => {
             let input = parse_primary_agent_input(&params)?;
             let st = state.lock().await;
-            let agent = st
-                .user_primary_agents
-                .create(input)
-                .map_err(primary_agent_err)?;
+            let agent = st.agents.create(input).map_err(primary_agent_err)?;
             Ok(json!({ "agent": agent }))
         }
-        "primaryAgents.update" => {
+        "agents.update" => {
             let target = primary_agent_target_id(&params)?;
             let input = parse_primary_agent_input(&params)?;
             let st = state.lock().await;
             let agent = st
-                .user_primary_agents
+                .agents
                 .update(&target, input)
                 .map_err(primary_agent_err)?;
             Ok(json!({ "agent": agent }))
         }
-        "primaryAgents.read" => {
+        "agents.read" => {
             let id = require_id(&params)?;
             let project_path = primary_agent_project(&params);
             let st = state.lock().await;
             match st
-                .user_primary_agents
+                .agents
                 .read(&id, project_path.as_deref())
                 .map_err(primary_agent_err)?
             {
@@ -5416,18 +5333,18 @@ async fn handle_request(
                 None => Ok(json!({ "agent": null, "body": null })),
             }
         }
-        "primaryAgents.remove" => {
+        "agents.remove" => {
             let id = require_id(&params)?;
             let scope = params.get("scope").and_then(Value::as_str);
             let project_path = primary_agent_project(&params);
             let mut st = state.lock().await;
             let ok = st
-                .user_primary_agents
+                .agents
                 .remove(&id, scope, project_path.as_deref())
                 .map_err(primary_agent_err)?;
             Ok(json!({ "ok": ok }))
         }
-        "primaryAgents.setEnabled" => {
+        "agents.setEnabled" => {
             let id = require_id(&params)?;
             let (level, project_path) = parse_capability_query(&params)?;
             let enabled = params
@@ -5436,41 +5353,57 @@ async fn handle_request(
                 .unwrap_or(false);
             let mut st = state.lock().await;
             let agent = st
-                .user_primary_agents
+                .agents
                 .set_enabled(&id, enabled, Some(level), project_path.as_deref())
                 .map_err(primary_agent_err)?;
             Ok(json!({ "agent": agent }))
         }
-        "primaryAgents.resetEnabled" => {
+        "agents.resetEnabled" => {
             let id = require_id(&params)?;
             let (level, project_path) = parse_capability_query(&params)?;
             if level != CapabilityLevel::Global {
                 return Err(primary_agent_err(
-                    "primaryAgents.resetEnabled clears a project override of a global definition",
+                    "agents.resetEnabled clears a project override of a global definition",
                 ));
             }
             let Some(project) = project_path else {
                 return Err(primary_agent_err(
-                    "projectPath required to reset a project primary agent override",
+                    "projectPath required to reset a project agent override",
                 ));
             };
             let mut st = state.lock().await;
             let agent = st
-                .user_primary_agents
+                .agents
                 .reset_project_override(&id, &project)
                 .map_err(primary_agent_err)?;
             Ok(json!({ "agent": agent }))
         }
-        "primaryAgents.transfer" => {
+        "agents.transfer" => {
             let id = require_id(&params)?;
             let from = parse_capability_target(&params, "from")?;
             let to = parse_capability_target(&params, "to")?;
             let mut st = state.lock().await;
             let agent = st
-                .user_primary_agents
+                .agents
                 .transfer(&id, &from, &to)
                 .map_err(primary_agent_err)?;
             Ok(json!({ "agent": agent }))
+        }
+        "agents.organization.get" => {
+            let st = state.lock().await;
+            let (organization, _diagnostics) = st.agents.organization();
+            Ok(json!({ "organization": organization }))
+        }
+        "agents.organization.set" => {
+            let organization: crate::agents::AgentOrganization =
+                serde_json::from_value(params.get("organization").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            let organization = st
+                .agents
+                .set_organization(organization)
+                .map_err(primary_agent_err)?;
+            Ok(json!({ "organization": organization }))
         }
 
         "network.configureSystemProxyRelay" => {
@@ -12518,5 +12451,5 @@ mod update_settings_tests {
     }
 }
 #[cfg(test)]
-#[path = "user_primary_agents_rpc_tests.rs"]
-mod user_primary_agents_rpc_tests;
+#[path = "agents_rpc_tests.rs"]
+mod agents_rpc_tests;

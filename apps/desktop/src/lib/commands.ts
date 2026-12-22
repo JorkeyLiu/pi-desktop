@@ -3,7 +3,7 @@ import { api } from "./api";
 import { useAppStore } from "../stores/app-store";
 import { resolveCurrentProjectPath } from "./session-panes";
 import { trustedExtensionCommandName } from "@pi-desktop/shared";
-import { BUILTIN_PRIMARY_AGENT_ID } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT_ID } from "@pi-desktop/shared";
 
 /**
  * First-party command execution shared by the command palette and the
@@ -28,7 +28,7 @@ export async function runPaletteCommand(commandId: string): Promise<void> {
         : undefined;
       if (activeSession) {
         await store.configureActiveSession({
-          agentId: BUILTIN_PRIMARY_AGENT_ID,
+          agentId: BUILTIN_DEFAULT_AGENT_ID,
           providerId: activeSession.providerId,
           modelId: activeSession.modelId,
           thinkingLevel: activeSession.thinkingLevel,
@@ -36,18 +36,18 @@ export async function runPaletteCommand(commandId: string): Promise<void> {
         // The explicit command is also the latest choice for this project's
         // future tasks, and replaces any older project-scoped pick there.
         const current = useAppStore.getState();
-        current.rememberPrimaryAgent(
-          { id: BUILTIN_PRIMARY_AGENT_ID, scope: "builtin" },
+        current.rememberAgent(
+          { id: BUILTIN_DEFAULT_AGENT_ID, scope: "builtin" },
           resolveCurrentProjectPath(current) ?? undefined,
         );
       } else if (store.settings) {
         // Keep the command useful from the empty home, where no session has
         // been created yet. This is an explicit default change, so older
         // remembered picks must not shadow it.
-        const next = { ...store.settings, defaultAgentId: BUILTIN_PRIMARY_AGENT_ID };
+        const next = { ...store.settings, defaultAgentId: BUILTIN_DEFAULT_AGENT_ID };
         await api.setSettings(next);
         useAppStore.setState({ settings: next });
-        useAppStore.getState().resetPrimaryAgentDefaults();
+        useAppStore.getState().resetAgentDefaults();
       }
       break;
     }

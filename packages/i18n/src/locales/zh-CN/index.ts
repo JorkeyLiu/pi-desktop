@@ -1,6 +1,24 @@
 import { en, type EnglishCatalog } from "../en/index.js";
 
 export const zhCN = {
+  agent: {
+    toolsAll: "全部普通工具",
+    toolsExplicit: "指定工具",
+    toolsNone: "无工具",
+    toolsHint: "仅普通工具。委派由下方组织决定，不在此选择。",
+    organizationTitle: "组织",
+    organizationHint: "每个 Agent 至多一个直接父级，无父级即根，可直接启动（与所有已启用 Agent 相同）。",
+    organizationRoot: "无父级（根）",
+    organizationParentFor: "{{name}} 的直接父级",
+    organizationParentLabel: "父级：{{parent}}",
+    organizationParentMissing: "父级在本项目中不可用",
+    organizationCycle: "组织循环：{{path}}",
+    organizationSelfParent: "{{name}} 不能以自身为父级",
+    organizationInvalid: "组织条目无效。",
+    organizationSave: "保存组织",
+    organizationSaved: "组织已保存",
+    organizationGone: "该 Agent 不在目录中，其父级条目将保留至其返回。",
+  },
   worktree: {
     newIsolatedSession: "新建隔离会话",
     uncommittedNotIncluded: "项目中未提交的改动不会带入隔离会话。",

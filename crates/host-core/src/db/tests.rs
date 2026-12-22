@@ -1,5 +1,5 @@
 use super::*;
-use crate::user_primary_agents::BUILTIN_PRIMARY_AGENT_ID;
+use crate::agents::BUILTIN_PRIMARY_AGENT_ID;
 
 #[test]
 fn project_memory_is_path_scoped_and_bounded() {
@@ -2067,4 +2067,62 @@ fn migrates_v21_to_v22_replaces_session_index() {
         new_index_exists,
         "idx_sessions_updated_id should be created"
     );
+}
+
+/// v27 adds nullable `sessions.model_selection_source`. A v26 database
+/// upgrades in place: existing session history rows survive with the
+/// provenance NULL (automatic), a backup is left, and the CHECK constraint
+/// rejects values outside user/agent/default.
+#[test]
+fn v26_database_migrates_model_selection_source_with_history_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pi.sqlite");
+    let session_id = {
+        let db = Database::open(&path).unwrap();
+        let session = crate::sessions::create_session(
+            &db,
+            Some("v26 session".into()),
+            Some("agent".into()),
+            Some("prov".into()),
+            Some("model-a".into()),
+            None,
+        )
+        .unwrap();
+        session.id
+    };
+    // Downgrade in place to a genuine v26 shape (no source column).
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             ALTER TABLE sessions DROP COLUMN model_selection_source;
+             PRAGMA user_version = 26;",
+        )
+        .unwrap();
+        drop(conn);
+    }
+    let db = Database::open(&path).unwrap();
+    assert_eq!(schema_version(db.conn()), SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 27);
+    assert!(migration_backup_path(&path, 26).exists());
+    assert_readable_migration_backup(&path, 26);
+    let summary = crate::sessions::session_summary(&db, &session_id)
+        .unwrap()
+        .unwrap();
+    // History intact: identity and stored model survive; provenance is
+    // automatic (NULL), never back-stamped as a user choice.
+    assert_eq!(summary.title, "v26 session");
+    assert_eq!(summary.provider_id.as_deref(), Some("prov"));
+    assert_eq!(summary.model_id.as_deref(), Some("model-a"));
+    assert_eq!(summary.model_selection_source, None);
+    // The CHECK constraint guards the column for future writes.
+    let bogus = db.conn().execute(
+        "UPDATE sessions SET model_selection_source = 'root' WHERE id = ?1",
+        params![session_id],
+    );
+    assert!(bogus.is_err(), "bogus sources must be rejected");
+    // Idempotent: a second open at v27 is a no-op.
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(schema_version(db.conn()), SCHEMA_VERSION);
 }

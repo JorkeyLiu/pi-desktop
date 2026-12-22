@@ -1,13 +1,13 @@
-import type { PrimaryAgentDefinition } from "@pi-desktop/shared";
+import type { AgentDefinition } from "@pi-desktop/shared";
 import {
   loadSidebarPreferences,
   saveSidebarPreferences,
   type ProjectMeta,
 } from "../../../apps/desktop/src/lib/sidebar-preferences";
 import {
-  preferredPrimaryAgentId,
-  rememberPrimaryAgentPreference,
-} from "../../../apps/desktop/src/lib/primary-agent-preferences";
+  preferredAgentId,
+  rememberAgentPreference,
+} from "../../../apps/desktop/src/lib/agent-preferences";
 
 /**
  * Minimal `app-store` stand-in for the fixture: the Agent picker reads
@@ -31,14 +31,14 @@ const EMPTY_MEMORY = (): AgentMemory => ({
 let memory: AgentMemory = EMPTY_MEMORY();
 
 type FixtureState = {
-  rememberPrimaryAgent: (agent: Pick<PrimaryAgentDefinition, "id" | "scope">, projectPath?: string) => void;
-  resetPrimaryAgentDefaults: () => void;
+  rememberAgent: (agent: Pick<AgentDefinition, "id" | "scope">, projectPath?: string) => void;
+  resetAgentDefaults: () => void;
   setSettingsTab: (tab: string) => void;
 };
 
 const state: FixtureState = {
-  rememberPrimaryAgent: (agent, projectPath) => {
-    const patch = rememberPrimaryAgentPreference(memory, agent, projectPath);
+  rememberAgent: (agent, projectPath) => {
+    const patch = rememberAgentPreference(memory, agent, projectPath);
     memory = {
       ...memory,
       ...(patch.lastPrimaryAgentId !== undefined
@@ -48,7 +48,7 @@ const state: FixtureState = {
     };
     saveMemory();
   },
-  resetPrimaryAgentDefaults: () => {
+  resetAgentDefaults: () => {
     memory = { ...memory, lastPrimaryAgentId: undefined, projectMeta: {} };
     saveMemory();
   },
@@ -86,7 +86,7 @@ export function agentMemory(): AgentMemory {
 
 /** Equivalent to the chip's resolution on a fresh composer/session. */
 export function preferredAgentFor(projectPath?: string | null): string {
-  return preferredPrimaryAgentId(memory, projectPath);
+  return preferredAgentId(memory, projectPath);
 }
 
 /** Load the same persisted record the app reads on the next launch. */

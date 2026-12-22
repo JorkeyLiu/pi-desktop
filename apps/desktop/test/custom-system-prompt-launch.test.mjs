@@ -46,12 +46,12 @@ function launchRuntime() {
         if (method === "commandShells.list") return { configuredId: "bash", effective: shell, fallback: false, choices: [shell] };
         if (method === "providers.list") return { providers: [provider] };
         if (method === "providers.getSecret") return {};
-        if (method === "agents.active") return { subagents: [] };
         if (method === "skills.disabledBuiltins") return { disabled: [] };
         if (method === "skills.active") return { skills: [] };
         if (method === "mcp.active") return { servers: [] };
         if (method === "project.memory.get") return {};
-        if (method === "primaryAgents.catalog") {
+        if (method === "project.group.context") return { context: { roots: [] } };
+        if (method === "agents.catalog") {
           catalogCalls.push(input);
           return {
             agents: [
@@ -63,6 +63,7 @@ function launchRuntime() {
                 scope: "global",
               },
             ],
+            organization: { parents: {} },
             diagnostics: [],
           };
         }
@@ -95,7 +96,7 @@ test("launch reads the Agent catalog and carries APPEND_SYSTEM.md without SYSTEM
   // the selected definition, and the catalog was actually asked.
   const globalOnly = await launchParams(runtime);
   assert.deepEqual(catalogCalls[0], { projectPath: workspace }, "the launch resolves the Agent catalog");
-  assert.equal(globalOnly.primaryAgentPrompt, "You are a meticulous reviewer.");
+  assert.equal(globalOnly.agentDefinition.prompt, "You are a meticulous reviewer.");
   assert.equal(globalOnly.appendSystemPrompt, "MARKER-APPEND-GLOBAL");
 
   // Project .pi/APPEND_SYSTEM.md wins the additive layer over the global file.
@@ -109,7 +110,7 @@ test("launch reads the Agent catalog and carries APPEND_SYSTEM.md without SYSTEM
   writeFileSync(join(workspace, ".pi", "SYSTEM.md"), "MARKER-RETIRED-SYSTEM-PROJECT");
   const retired = await launchParams(runtime);
   assert.equal(retired.appendSystemPrompt, "MARKER-PROJECT-APPEND");
-  assert.equal(retired.primaryAgentPrompt, "You are a meticulous reviewer.");
+  assert.equal(retired.agentDefinition.prompt, "You are a meticulous reviewer.");
   assert.equal("customSystemPrompt" in retired, false, "SYSTEM.md has no launch carrier");
   assert.equal("systemPrompt" in retired, false, "SYSTEM.md has no launch carrier");
   const serialized = JSON.stringify(retired);

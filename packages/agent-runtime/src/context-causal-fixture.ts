@@ -9,11 +9,12 @@ import { createServer, type Server } from "node:http";
 import { vi } from "vitest";
 import { Agent, type AgentTool, type AgentToolResult } from "@earendil-works/pi-agent-core";
 import { DesktopAgentRuntime } from "./runtime.js";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 import type { RuntimeProviderConfig } from "./runtime.js";
 import type {
   AgentEventEnvelope,
   CommandShellOption,
-  SubagentDefinition,
+  AgentDefinition,
   UiMessage,
 } from "@pi-desktop/shared";
 
@@ -171,12 +172,13 @@ export const commandShell: CommandShellOption = {
   isDefault: true,
 };
 
-export const worker: SubagentDefinition = {
+export const worker: AgentDefinition = {
+  id: "worker",
   name: "worker",
   description: "Do the work and report back.",
   tools: ["Read"],
   prompt: "Do the work and report back.",
-  source: "builtin",
+  scope: "builtin",
 };
 
 export function userRow(id: string, content: string): UiMessage {
@@ -192,18 +194,18 @@ export function userRow(id: string, content: string): UiMessage {
 export function makeRuntime(
   provider: ScriptedProvider,
   envelopes: AgentEventEnvelope[],
-  extra: { subagents?: SubagentDefinition[]; history?: UiMessage[] } = {},
+  extra: { subagents?: AgentDefinition[]; history?: UiMessage[] } = {},
 ): DesktopAgentRuntime {
   return new DesktopAgentRuntime({
     host: { call: vi.fn(async () => ({})), onNotification: vi.fn(() => () => {}) } as never,
     sessionId: "session-causal",
-    mode: "agent",
+    agentDefinition: BUILTIN_DEFAULT_AGENT,
     turnId: "turn-main",
     provider: provider.provider(),
     commandShell,
     thinkingLevel: "off",
     history: extra.history,
-    subagents: extra.subagents ?? [],
+    agentCatalog: { agents: [BUILTIN_DEFAULT_AGENT, ...(extra.subagents ?? [])], organization: { parents: Object.fromEntries((extra.subagents ?? []).map((d) => [d.id, "default"])) }, diagnostics: [] },
     onEvent: (envelope) => envelopes.push(envelope),
   });
 }

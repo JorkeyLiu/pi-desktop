@@ -90,7 +90,6 @@ test("the chip resolves the catalog before opening and never falls back on open"
   assert.match(picker, /const request = requestRef\.current \+ 1;/);
   assert.match(picker, /if \(request !== requestRef\.current\) return;/);
   assert.match(picker, /requestRef\.current \+= 1;/);
-  // Catalog mutations subscribe through the host event when it exists.
-  assert.match(picker, /onPrimaryAgentChanged\?: \(listener: \(\) => void\)/);
-  assert.match(picker, /return onPrimaryAgentChanged\(\(\) => refresh\(\)\);/);
+  // Catalog mutations subscribe through the unified definition-changed event.
+  assert.match(picker, /useEffect\(\(\) => api\.onAgentDefinitionChanged\(\(\) => refresh\(\)\), \[refresh\]\);/);
 });

@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 import test from "node:test";
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
-const { IPC, BUILTIN_PRIMARY_AGENT_PROMPT } = await import("@pi-desktop/shared");
+const { IPC, BUILTIN_DEFAULT_AGENT_PROMPT } = await import("@pi-desktop/shared");
 const { registerAgentIpc } = await import("../electron/main/ipc/agent-ipc.ts");
-const { resolveNativePiAgentPrompt } = await import("../electron/main/runtime/primary-agent-launch.ts");
+const { resolveNativePiAgentLaunch } = await import("../electron/main/runtime/agent-launch.ts");
 
 // Native (imported pi) prompt IPC: Desktop resolves only the persona from the
 // global Agent catalog before the pi SDK is asked to continue. Additive
@@ -45,8 +45,8 @@ function harness({ settings, catalog }) {
     if (catalog instanceof Error) throw catalog;
     return catalog;
   };
-  const resolveNativeAgentPrompt = async (configuredAgentId) => {
-    const resolved = await resolveNativePiAgentPrompt({
+  const resolveNativeAgentLaunch = async (configuredAgentId) => {
+    const resolved = await resolveNativePiAgentLaunch({
       configuredAgentId,
       loadCatalog,
       logger: {
@@ -77,7 +77,7 @@ function harness({ settings, catalog }) {
     getAgentHostBridge: () => null,
     logger: { app: () => {} },
     setNotificationViewingSessionId: () => {},
-    resolveNativeAgentPrompt,
+    resolveNativeAgentLaunch,
   });
   return {
     sidecarCalls,
@@ -103,8 +103,8 @@ function assertNoAppendOnSeam(h) {
     );
     assert.deepEqual(
       Object.keys(resolved).sort(),
-      ["agentId", "primaryAgentPrompt"],
-      "the native resolver contract is persona-only",
+      ["agentCatalog", "agentDefinition", "agentId"],
+      "the native resolver contract is canonical definition + catalog, no additive layer",
     );
   }
   for (const { payload } of h.sidecarCalls) {
@@ -118,7 +118,7 @@ function assertNoAppendOnSeam(h) {
 
 test("a native pi prompt carries the catalog-resolved persona only", async () => {
   const settings = { defaultAgentId: "default" };
-  const h = harness({ settings, catalog: { agents: [builtinRow, customRow], diagnostics: [] } });
+  const h = harness({ settings, catalog: { agents: [builtinRow, customRow], organization: { parents: {} }, diagnostics: [] } });
   await h.prompt();
   const [{ method, payload }] = h.sidecarCalls;
   assert.equal(method, "agent.prompt");
@@ -127,7 +127,9 @@ test("a native pi prompt carries the catalog-resolved persona only", async () =>
   assert.equal(payload.agentId, "default");
   // A user definition shadowing the builtin id is honoured here too: the
   // native prompt never falls back to a context file for its persona.
-  assert.equal(payload.primaryAgentPrompt, "You are the release captain.");
+  assert.equal(payload.agentDefinition.prompt, "You are the release captain.");
+  assert.equal(payload.agentDefinition.id, "default");
+  assert.equal(payload.agentCatalog.agents.length, 2);
   assert.equal("customSystemPrompt" in payload, false, "SYSTEM.md has no native carrier");
   assert.equal("systemPrompt" in payload, false, "SYSTEM.md has no native carrier");
   assertNoAppendOnSeam(h);
@@ -137,12 +139,12 @@ test("a native pi prompt carries the catalog-resolved persona only", async () =>
 test("a configured user definition supplies the native persona", async () => {
   const h = harness({
     settings: { defaultAgentId: "custom-reviewer" },
-    catalog: { agents: [builtinRow, customRow], diagnostics: [] },
+    catalog: { agents: [builtinRow, customRow], organization: { parents: {} }, diagnostics: [] },
   });
   await h.prompt();
   const [{ payload }] = h.sidecarCalls;
   assert.equal(payload.agentId, "custom-reviewer");
-  assert.equal(payload.primaryAgentPrompt, "You are a meticulous reviewer.");
+  assert.equal(payload.agentDefinition.prompt, "You are a meticulous reviewer.");
   assertNoAppendOnSeam(h);
 });
 
@@ -151,11 +153,11 @@ test("an unreadable native catalog states the explicit builtin product prompt", 
   await h.prompt();
   const [{ payload }] = h.sidecarCalls;
   assert.equal(payload.agentId, "default");
-  assert.equal(payload.primaryAgentPrompt, BUILTIN_PRIMARY_AGENT_PROMPT);
+  assert.equal(payload.agentDefinition.prompt, BUILTIN_DEFAULT_AGENT_PROMPT);
   assert.deepEqual(h.logs, ["catalog unavailable"]);
   // The diagnostic names the fact, never the persona text it fell back to.
   assert.ok(
-    !JSON.stringify(h.logs).includes(BUILTIN_PRIMARY_AGENT_PROMPT.slice(0, 24)),
+    !JSON.stringify(h.logs).includes(BUILTIN_DEFAULT_AGENT_PROMPT.slice(0, 24)),
     "the fallback diagnostic never carries the prompt",
   );
   assertNoAppendOnSeam(h);

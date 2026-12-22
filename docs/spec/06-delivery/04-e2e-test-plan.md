@@ -11502,34 +11502,64 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 
 #### E2E-SUBAGENT-inherit-parent-tools
 
-- **Preconditions**: Agent mode. A user document
-  `~/.agents/subagents/worker.md` with `tools: inherit` (no assignable extras),
-  at least one plugin or MCP tool in the parent catalog, and a non-empty Skill
-  catalog. The built-in `general` also declares `tools: inherit`.
+> Historical number retained for traceability. The `tools: inherit` round-trip
+> this scenario originally expected was removed by ADR 0354: there is no
+> `inherit` token, and tool selection is `"*"` / an explicit list / `[]`
+> (`03-tools-and-permissions.md` §10.2). The expectations below are the
+> unified-model replacement, exercised by the product-path suite
+> `scripts/e2e-agent-organization-product.mjs` (definitions and organization
+> created only through the real Settings UI; only the model service is
+> fixture-backed). The suite has since been run and recorded (run16,
+> 2026-12-22, 11/11 PASS, exit 0, without `PI_ORG_E2E_FORCE`); see the E2E
+> section of `03-runtime/24-agent-organization-acceptance.md` for the
+> tested source and environment.
+
+- **Preconditions**: Agent mode. User definitions created through Settings →
+  Agent: a worker with an explicit ordinary-tool list, a pure coordinator
+  with `tools: []`, and a leaf placed under that coordinator in the
+  organization. At least one plugin or MCP tool in the parent catalog and a
+  non-empty Skill catalog. The built-in `general` declares `tools: "*"` and
+  its shipped organization parent is `default`.
 - **Steps**:
-  1. Confirm Settings → Agent → Subagents lists `worker` and that Edit shows
-     Inherit parent tools on. Save without changing tools and reopen the file.
-  2. Delegate `Task` to `worker` with a brief that needs a Skill id and a plugin
-     tool the parent already had.
+  1. Confirm Settings → Agent lists the definitions and each editor shows
+     its declared tools form (`*`, the explicit list, or none for `[]`).
+     Save without changing tools, restart the app, and reopen each editor.
+  2. Delegate `Task` from the `[]` coordinator to its organization leaf
+     with a brief that needs a Skill id and a plugin tool.
   3. Delegate `Task` to builtin `general` in the same session.
-  4. Confirm `worker` cannot call `Task`, `ToolSearch`, `asktool`, or
-     `new_context`.
+  4. Confirm a leaf with no reachable descendants receives no `Task`,
+     `ToolSearch`, `asktool`, or `new_context`, and that a definition
+     listing `inherit` (or a retired `permission` key) loads with the token
+     ignored and a diagnostic, changing neither its tools nor its
+     permissions.
 - **Expected**:
-  - Step 1 round-trips `tools: inherit`; the document does not disappear from
-    `agents.active` and save does not rewrite it to `Read, Glob, Grep`.
-  - `worker` receives Skill, the plugin/MCP tool, and the parent builtins minus
-    the deny list. Its system prompt lists those names, includes the `# Skills`
-    catalog, and says it may change files when the parent catalog includes
-    Bash/Edit/Write.
-  - `general` likewise receives the parent catalog minus the deny list,
-    including Skill and the plugin/MCP tool, and pins no model or thinking
-    level so it runs on the parent session's model and thinking level.
-  - The Task catalog line for `worker` reads `(tools: inherit)`.
+  - Step 1 round-trips each tools form unchanged across save, restart, and
+    reopen; `[]` stays `[]` (deliberately no ordinary tools) rather than
+    being rewritten to a default list.
+  - `"*"` expands to the environment's offered ordinary tools minus the
+    non-ordinary set, so `general` receives Skill and the plugin/MCP tool
+    as ordinary offerings; an explicit list receives exactly its declared
+    names that exist in the environment. A delegate never receives
+    delegation or position tools from its definition.
+  - `general` pins no model or thinking level, so it carries no stored
+    preference; a main session's explicit model choice outranks a launched
+    agent's stored preference, and a delegated agent uses its own pin when
+    the spawning call does not pin one.
+  - Permissions for every executing agent resolve only from the
+    environment's effective session value; no definition attaches a
+    permission override.
 - **Specs linked**: `03-runtime/03-tools-and-permissions.md` §10.2,
-  `03-runtime/02-agent-runtime.md` §5f/§7.2b, ADR 0246, issue #215
+  `03-runtime/02-agent-runtime.md` §5f/§7.2b, ADR 0354 (superseding the
+  ADR 0246 `tools: inherit` expectation formerly recorded here), issue #215
 - **Acceptance**: E (tools & permissions), Security
 - **Milestone**: M6+
-- **Status**: Automated by `test:e2e:subagents` (host-core create/read/on-disk/active/loader inherit round-trip) and `test:e2e:subagent-models` (real sidecar/local transport Task spawn, inherited Skill/plugin catalog minus the deny list, and builtin general inheritance). Unit coverage remains in `packages/shared`, `packages/agent-runtime`, and host-core `user_subagents`; the UI inherit-checkbox journey remains Draft. Required suites: `test:e2e`, `test:e2e:subagents`, `test:e2e:subagent-models`.
+- **Status**: Superseded expectation rewritten to the ADR 0354 unified
+  model. Coverage is the product-path suite
+  `scripts/e2e-agent-organization-product.mjs`, backfilled from its recorded
+  run16 (2026-12-22): **11/11 PASS** (exit 0, without `PI_ORG_E2E_FORCE`);
+  full record in `03-runtime/24-agent-organization-acceptance.md` (E2E
+  section). Required suites:
+  `test:e2e`, `test:e2e:subagents`, `test:e2e:subagent-models`.
 
 #### E2E-145: Tool results read as structured blocks, never JSON
 

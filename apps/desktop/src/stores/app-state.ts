@@ -32,6 +32,7 @@ import type {
   UiMessage,
 } from "@pi-desktop/shared";
 import type { SettingsTabId } from "../lib/settings-search";
+import type { ModelSelectionSource } from "../lib/session-model";
 import type { SubagentHistoryBuckets } from "../lib/subagent-history";
 import type { SubagentHistoryActions } from "./runtime/subagent-history-runtime";
 import type { TranscriptSearchTarget, TranscriptView } from "../lib/transcript-reading";
@@ -140,6 +141,8 @@ export type DraftSessionConfiguration = {
   thinkingLevel: SessionThinkingLevel;
   providerId?: string;
   modelId?: string;
+  /** Provenance of providerId/modelId beside them; absent = automatic. */
+  modelSelectionSource?: ModelSelectionSource | null;
   permissionMode?: PermissionMode;
   /** Deprecated wire echo; renderer code reads `agentId`. */
   mode?: Mode;
@@ -285,16 +288,18 @@ export type AppState = {
   }) => Promise<void>;
   forkSession: (id: string) => Promise<void>;
   forkAssistantMessage: (messageId: string, sourceSessionId?: string) => Promise<void>;
-  rememberPrimaryAgent: (
-    agent: Pick<import("@pi-desktop/shared").PrimaryAgentDefinition, "id" | "scope">,
+  rememberAgent: (
+    agent: Pick<import("@pi-desktop/shared").AgentDefinition, "id" | "scope">,
     projectPath?: string,
   ) => void;
   /** Forget remembered picks after an explicit Settings default change. */
-  resetPrimaryAgentDefaults: () => void;
+  resetAgentDefaults: () => void;
   configureActiveSession: (config: {
     agentId: string;
     providerId?: string;
     modelId?: string;
+    /** Provenance of providerId/modelId; only explicit picks send "user". */
+    modelSelectionSource?: ModelSelectionSource | null;
     thinkingLevel: SessionThinkingLevel;
     permissionMode?: PermissionMode;
     /** Deprecated wire echo; renderer code passes `agentId`. */

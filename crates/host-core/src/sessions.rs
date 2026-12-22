@@ -19,7 +19,7 @@ pub use usage::record_usage;
 
 /// The builtin instance of the Agent type, owned by the primary Agent catalog.
 /// Re-exported here so session code carries no second copy of the identity.
-pub use crate::user_primary_agents::BUILTIN_PRIMARY_AGENT_ID;
+pub use crate::agents::BUILTIN_PRIMARY_AGENT_ID;
 
 /// Maximum number of Unicode scalar values accepted for a user-defined title.
 pub const MAX_SESSION_TITLE_CHARS: usize = 80;
@@ -103,6 +103,19 @@ fn validate_permission_mode(mode: &str) -> Result<()> {
     }
 }
 
+pub(crate) const MODEL_SELECTION_SOURCES: [&str; 3] = ["user", "agent", "default"];
+
+fn validate_model_selection_source(source: &str) -> Result<()> {
+    if MODEL_SELECTION_SOURCES.contains(&source) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "modelSelectionSource must be one of {}",
+            MODEL_SELECTION_SOURCES.join(", ")
+        ))
+    }
+}
+
 fn validate_thinking_level(level: &str) -> Result<()> {
     if is_valid_thinking_level(level) {
         Ok(())
@@ -131,6 +144,13 @@ pub struct SessionSummary {
     pub project_path: Option<String>,
     pub model_id: Option<String>,
     pub provider_id: Option<String>,
+    /// Provenance of the persisted provider/model pair: an explicit user
+    /// (Composer) choice (`user`), an agent definition pin (`agent`), or
+    /// the environment default (`default`). Absent/null means automatic —
+    /// no explicit selection was ever recorded for this session. Only an
+    /// explicit `user` value outranks agent-definition pins at launch.
+    #[serde(default)]
+    pub model_selection_source: Option<String>,
     /// Primary Agent identity for this session. The builtin default instance is
     /// `default`; legacy plan/goal/chat rows read as `default` after the v25
     /// migration. Every session is an ordinary Agent conversation.
@@ -1852,6 +1872,7 @@ fn session_created_at(db: &Database, session_id: &str) -> Result<String> {
 const SUMMARY_SELECT: &str =
     "SELECT s.id, s.title, s.last_seq, p.path, s.model_id, s.provider_id, s.agent_id,
             s.thinking_level, s.permission_mode, s.updated_at, s.created_at,
+            s.model_selection_source AS model_selection_source,
             EXISTS (SELECT 1 FROM task_runs r WHERE r.session_id = s.id) AS scheduled_run
      FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
      WHERE s.deleted_at IS NULL";
@@ -1864,6 +1885,7 @@ pub(crate) fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sess
         project_path: row.get(3)?,
         model_id: row.get(4)?,
         provider_id: row.get(5)?,
+        model_selection_source: row.get("model_selection_source")?,
         agent_id: row.get(6)?,
         mode: row.get(6)?,
         thinking_level: row.get(7)?,
@@ -1936,6 +1958,7 @@ pub struct SessionCreateOptions {
     pub project_path: Option<String>,
     pub thinking_level: Option<String>,
     pub permission_mode: Option<String>,
+    pub model_selection_source: Option<String>,
 }
 
 pub fn create_session_with_thinking(
@@ -1957,6 +1980,7 @@ pub fn create_session_with_thinking(
             project_path,
             thinking_level,
             permission_mode: None,
+            model_selection_source: None,
         },
     )
 }
@@ -1978,6 +2002,7 @@ pub fn create_session_with_options(
         project_path,
         thinking_level,
         permission_mode,
+        model_selection_source,
     } = options;
     let now = now_ms();
     let id = Uuid::new_v4().to_string();
@@ -1992,6 +2017,9 @@ pub fn create_session_with_options(
     validate_thinking_level(&thinking_level)?;
     let permission_mode = permission_mode.unwrap_or_else(default_permission_mode);
     validate_permission_mode(&permission_mode)?;
+    if let Some(source) = model_selection_source.as_deref() {
+        validate_model_selection_source(source)?;
+    }
     let project_id = match project_path
         .as_deref()
         .filter(|path| !path.trim().is_empty())
@@ -2006,9 +2034,9 @@ pub fn create_session_with_options(
     db.conn()
         .prepare_cached(
             "INSERT INTO sessions (
-                id, title, project_id, provider_id, model_id, agent_id, thinking_level,
-                permission_mode, title_source, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                id, title, project_id, provider_id, model_id, model_selection_source,
+                agent_id, thinking_level, permission_mode, title_source, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
         )?
         .execute(params![
             id,
@@ -2016,6 +2044,7 @@ pub fn create_session_with_options(
             project_id,
             provider_id,
             model_id,
+            model_selection_source,
             agent_id,
             thinking_level,
             permission_mode,
@@ -2029,6 +2058,7 @@ pub fn create_session_with_options(
         project_path,
         model_id,
         provider_id,
+        model_selection_source,
         agent_id: agent_id.clone(),
         mode: agent_id,
         thinking_level,
@@ -2981,11 +3011,12 @@ pub fn fork_session_through_with_window(
         let inserted = tx
             .prepare_cached(
                 "INSERT INTO sessions (
-                    id, title, project_id, provider_id, model_id, agent_id, thinking_level,
-                    permission_mode, source, pinned, last_seq, created_at, updated_at
+                    id, title, project_id, provider_id, model_id, model_selection_source,
+                    agent_id, thinking_level, permission_mode, source, pinned, last_seq,
+                    created_at, updated_at
                  )
-                 SELECT ?1, ?2, project_id, provider_id, model_id, agent_id, thinking_level,
-                        permission_mode, NULL, 0, ?3, ?4, ?4
+                 SELECT ?1, ?2, project_id, provider_id, model_id, model_selection_source,
+                        agent_id, thinking_level, permission_mode, NULL, 0, ?3, ?4, ?4
                  FROM sessions WHERE id = ?5",
             )?
             .execute(params![id, title, records.len() as i64, now, source_id])?;
@@ -3011,6 +3042,7 @@ pub fn fork_session_through_with_window(
         project_path: source.project_path,
         model_id: source.model_id,
         provider_id: source.provider_id,
+        model_selection_source: source.model_selection_source,
         agent_id: source.agent_id.clone(),
         mode: source.agent_id.clone(),
         thinking_level: source.thinking_level,
@@ -3083,6 +3115,36 @@ pub fn configure_session_with_thinking(
     thinking_level: Option<&str>,
     permission_mode: Option<&str>,
 ) -> Result<Option<SessionSummary>> {
+    configure_session_with_selection(
+        db,
+        id,
+        agent_id,
+        provider_id,
+        model_id,
+        thinking_level,
+        permission_mode,
+        None,
+    )
+}
+
+/// Configure a session, optionally stamping model-selection provenance.
+///
+/// `model_selection_source` is tri-state: outer `None` preserves the stored
+/// provenance (the historical behavior — configuring a provider/model
+/// without naming a source never stamps `user`), `Some(None)` clears it
+/// back to automatic, and `Some(Some(source))` records the validated
+/// source alongside the new provider/model pair.
+#[allow(clippy::too_many_arguments)]
+pub fn configure_session_with_selection(
+    db: &Database,
+    id: &str,
+    agent_id: &str,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    thinking_level: Option<&str>,
+    permission_mode: Option<&str>,
+    model_selection_source: Option<Option<&str>>,
+) -> Result<Option<SessionSummary>> {
     let agent_id = normalize_mode(Some(agent_id));
     if let Some(level) = thinking_level {
         validate_thinking_level(level)?;
@@ -3090,12 +3152,25 @@ pub fn configure_session_with_thinking(
     if let Some(mode) = permission_mode {
         validate_permission_mode(mode)?;
     }
+    let (source_mode, source_value): (i64, Option<String>) = match model_selection_source {
+        None => (0, None),
+        Some(None) => (1, None),
+        Some(Some(source)) => {
+            validate_model_selection_source(source)?;
+            (2, Some(source.to_string()))
+        }
+    };
     let changed = db
         .conn()
         .prepare_cached(
             "UPDATE sessions
              SET agent_id = ?2, provider_id = COALESCE(?3, provider_id),
                  model_id = COALESCE(?4, model_id),
+                 model_selection_source = CASE ?8
+                     WHEN 1 THEN NULL
+                     WHEN 2 THEN ?9
+                     ELSE model_selection_source
+                 END,
                  thinking_level = COALESCE(?5, thinking_level),
                  permission_mode = COALESCE(?6, permission_mode), updated_at = ?7
              WHERE id = ?1",
@@ -3107,7 +3182,9 @@ pub fn configure_session_with_thinking(
             model_id,
             thinking_level,
             permission_mode,
-            now_ms()
+            now_ms(),
+            source_mode,
+            source_value,
         ])?;
     if changed == 0 {
         return Ok(None);
@@ -6423,9 +6500,9 @@ pub fn import_session(
         });
         tx.prepare_cached(
             "INSERT INTO sessions (
-                id, title, project_id, provider_id, model_id, agent_id, thinking_level, source,
-                last_seq, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                id, title, project_id, provider_id, model_id, model_selection_source,
+                agent_id, thinking_level, source, last_seq, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?
         .execute(params![
             summary.id,
@@ -6433,6 +6510,7 @@ pub fn import_session(
             project_id,
             summary.provider_id,
             summary.model_id,
+            summary.model_selection_source,
             agent_id,
             summary.thinking_level,
             source,
@@ -7014,7 +7092,7 @@ mod tests {
     use super::*;
     use crate::workspace::simple_canonicalize;
 
-    fn test_db() -> Database {
+    pub(super) fn test_db() -> Database {
         let dir = std::env::temp_dir().join(format!("pi-desktop-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         Database::open(&dir.join("test.sqlite")).unwrap()
@@ -8979,6 +9057,7 @@ mod tests {
             project_path: Some("/tmp/proj".into()),
             model_id: None,
             provider_id: None,
+            model_selection_source: None,
             agent_id: "agent".into(),
             mode: "agent".into(),
             thinking_level: "off".into(),
@@ -9033,6 +9112,7 @@ mod tests {
             project_path: Some("/tmp/project/".into()),
             model_id: None,
             provider_id: None,
+            model_selection_source: None,
             agent_id: "agent".into(),
             mode: "agent".into(),
             thinking_level: "off".into(),
@@ -10394,6 +10474,7 @@ mod tests {
             project_path: None,
             model_id: None,
             provider_id: None,
+            model_selection_source: None,
             agent_id: "agent".into(),
             mode: "agent".into(),
             thinking_level: "medium".into(),
@@ -13051,5 +13132,107 @@ mod tests {
         assert_eq!(parsed.thinking_redacted, None);
         let rewritten = serde_json::to_value(&parsed).unwrap();
         assert!(rewritten.get("thinkingSignature").is_none());
+    }
+}
+
+#[cfg(test)]
+mod model_selection_source_tests {
+    use super::tests::test_db;
+    use super::*;
+
+    #[test]
+    fn create_configure_and_query_carry_selection_source() {
+        let db = test_db();
+        // Default: automatic (null), never stamped as an explicit choice.
+        let plain = create_session(&db, None, None, None, None, None).unwrap();
+        assert_eq!(plain.model_selection_source, None);
+        let wire = serde_json::to_value(&plain).unwrap();
+        assert_eq!(wire["modelSelectionSource"], Value::Null);
+        assert_eq!(wire["providerId"], Value::Null);
+
+        // Create with an explicit user source, same layer as provider/model.
+        let user = create_session_with_options(
+            &db,
+            SessionCreateOptions {
+                provider_id: Some("prov".into()),
+                model_id: Some("model-a".into()),
+                model_selection_source: Some("user".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(user.model_selection_source.as_deref(), Some("user"));
+        let reread = session_summary(&db, &user.id).unwrap().unwrap();
+        assert_eq!(reread.model_selection_source.as_deref(), Some("user"));
+        assert_eq!(reread.provider_id.as_deref(), Some("prov"));
+        let listed = list_sessions(&db).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|row| row.id == user.id)
+                .unwrap()
+                .model_selection_source
+                .as_deref(),
+            Some("user")
+        );
+
+        // Bogus sources are rejected on create and configure.
+        assert!(create_session_with_options(
+            &db,
+            SessionCreateOptions {
+                model_selection_source: Some("composer".into()),
+                ..Default::default()
+            },
+        )
+        .is_err());
+        assert!(configure_session_with_selection(
+            &db,
+            &user.id,
+            "default",
+            None,
+            None,
+            None,
+            None,
+            Some(Some("root")),
+        )
+        .is_err());
+
+        // Historical configure (no source argument) preserves provenance:
+        // changing provider/model without naming a source never stamps user.
+        let kept = configure_session(&db, &user.id, "default", Some("prov2"), Some("model-b"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.model_selection_source.as_deref(), Some("user"));
+        assert_eq!(kept.model_id.as_deref(), Some("model-b"));
+
+        // Agent/default sources stamp as given; explicit null clears to
+        // automatic.
+        let agent = configure_session_with_selection(
+            &db,
+            &user.id,
+            "default",
+            Some("prov3"),
+            Some("model-c"),
+            None,
+            None,
+            Some(Some("agent")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(agent.model_selection_source.as_deref(), Some("agent"));
+        let cleared = configure_session_with_selection(
+            &db,
+            &user.id,
+            "default",
+            None,
+            None,
+            None,
+            None,
+            Some(None),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cleared.model_selection_source, None);
+        assert_eq!(cleared.model_id.as_deref(), Some("model-c"));
     }
 }

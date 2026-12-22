@@ -22,7 +22,7 @@ test("the Agent selector lists builtin, global, and project Agents with scope ba
   // never disagree with the chip when the stored id has no definition.
   assert.match(
     composerSource,
-    /const effectiveAgentId = primaryAgentEffectiveId\(agentId, agents \?\? undefined\);/,
+    /const effectiveAgentId = agentEffectiveId\(agentId, agents \?\? undefined\);/,
   );
   assert.match(composerSource, /className="composer-agent-scope"/);
   assert.match(composerSource, /scopeBadgeKey\(agent\.scope\)/);
@@ -34,13 +34,21 @@ test("the Agent selector lists builtin, global, and project Agents with scope ba
   assert.match(composerSource, /className="composer-agent-status"/);
 });
 
-test("choosing an Agent configures the session without touching model or permission", () => {
+test("choosing an Agent applies its stored model preference without touching permission", () => {
+  // The directly-operated agent's pin/thinking wins over the auto-filled
+  // session values; with no pin the current values carry through unchanged.
   assert.match(
     picker,
-    /await configureActiveSession\(\{\s*agentId: next\.id,\s*providerId,\s*modelId,\s*thinkingLevel,\s*\}\)/,
+    /const switchConfig = agentSwitchModelConfig\(next, \{\s*providerId,\s*modelId,\s*thinkingLevel,\s*\}\);/,
   );
+  // A stored pin overrides the switched config's model fields; with no pin
+  // the switched config carries through unchanged.
+  assert.match(picker, /const modelConfig = resolvedPin[\s\S]*?\? \{ \.\.\.switchConfig, providerId: resolvedPin\.providerId, modelId: resolvedPin\.modelId \}/);
+  assert.match(picker, /: switchConfig;/);
+  assert.match(picker, /await configureActiveSession\(\{\s*agentId: next\.id,/);
+  assert.match(picker, /providerId: modelConfig\.providerId,/);
+  assert.match(picker, /modelId: modelConfig\.modelId,/);
   assert.doesNotMatch(picker, /permissionMode/);
-  assert.doesNotMatch(picker, /configureActiveSession\(\{[\s\S]*?modelId:\s*\n/);
 });
 
 test("the selector offers settings management for the primary Agent list", () => {
@@ -53,7 +61,7 @@ test("the composer feeds the selector the active, draft, or remembered Agent", (
   // helper instead of re-implementing the precedence inline.
   assert.match(
     composer,
-    /composerPrimaryAgentId\(\s*activeSession\?\.agentId,\s*draftConfiguration\?\.agentId,\s*\{ settings, lastPrimaryAgentId, projectMeta \},\s*workspacePath,\s*\)/,
+    /composerAgentId\(\s*activeSession\?\.agentId,\s*draftConfiguration\?\.agentId,\s*\{ settings, lastPrimaryAgentId, projectMeta \},\s*workspacePath,\s*\)/,
   );
   assert.match(toolbar, /<ComposerAgentPicker/);
   assert.match(toolbar, /agentId=\{agentId\}/);

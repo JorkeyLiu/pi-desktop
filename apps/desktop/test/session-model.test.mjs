@@ -27,7 +27,7 @@ test("new sessions snapshot the app default provider and model", () => {
       settings: { defaultProviderId: "openai", defaultModelId: "gpt-4.1-mini" },
       providers,
     }),
-    { providerId: "openai", modelId: "gpt-4.1-mini" },
+    { providerId: "openai", modelId: "gpt-4.1-mini", modelSelectionSource: "default" },
   );
 });
 
@@ -53,8 +53,9 @@ test("changing the app default later does not rewrite a pinned session", () => {
     settings: { defaultProviderId: "anthropic", defaultModelId: "claude-sonnet" },
     providers,
   });
-  assert.deepEqual(created, { providerId: "openai", modelId: "gpt-4.1" });
-  assert.deepEqual(laterDefault, { providerId: "anthropic", modelId: "claude-sonnet" });
+  const withSource = { modelSelectionSource: "default" };
+  assert.deepEqual(created, { providerId: "openai", modelId: "gpt-4.1", ...withSource });
+  assert.deepEqual(laterDefault, { providerId: "anthropic", modelId: "claude-sonnet", ...withSource });
   assert.notDeepEqual(created, laterDefault);
 });
 
@@ -100,6 +101,47 @@ test("legacy unpinned sessions pin the last used turn before the live default", 
       settings: { defaultProviderId: "openai", defaultModelId: "gpt-4.1-mini" },
       providers,
     }),
-    { providerId: "openai", modelId: "gpt-4.1-mini" },
+    { providerId: "openai", modelId: "gpt-4.1-mini", modelSelectionSource: "default" },
   );
+});
+
+test("a complete draft keeps its own provenance; an automatic draft stays automatic", () => {
+  assert.deepEqual(
+    inheritedSessionModelBinding({
+      draft: {
+        providerId: "anthropic",
+        modelId: "claude-sonnet",
+        modelSelectionSource: "user",
+      },
+      settings: null,
+      providers,
+    }),
+    {
+      providerId: "anthropic",
+      modelId: "claude-sonnet",
+      modelSelectionSource: "user",
+    },
+  );
+  assert.deepEqual(
+    inheritedSessionModelBinding({
+      draft: {
+        providerId: "anthropic",
+        modelId: "claude-sonnet",
+        modelSelectionSource: "agent",
+      },
+      settings: null,
+      providers,
+    }),
+    {
+      providerId: "anthropic",
+      modelId: "claude-sonnet",
+      modelSelectionSource: "agent",
+    },
+  );
+  const automatic = inheritedSessionModelBinding({
+    draft: { providerId: "anthropic", modelId: "claude-sonnet" },
+    settings: null,
+    providers,
+  });
+  assert.equal(automatic.modelSelectionSource, undefined);
 });

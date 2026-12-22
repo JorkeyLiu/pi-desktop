@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Production Composer queue, Main IPC, AgentHost, Rust Host and agent sidecar.
 // Only model transport and launch configuration are fixtures; data is isolated.
+// Delegates are fixture-defined under the ADR 0354 unified catalog — NOT Product E2E.
 // The harness persists steering echoes and settles Host turns; it does not
 // replace coverage of the production outbox or rendered Electron UI.
 import assert from "node:assert/strict";
@@ -16,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { createServer as createViteServer } from "vite";
 import { IPC, PROTOCOL_VERSION } from "../packages/shared/dist/index.js";
 import { Host, resolveHostBinary } from "./e2e/host.mjs";
+import { fixtureAgentCatalog, runtimeAgentFields } from "./e2e/unified-agent-fixture.mjs";
 
 register(new URL("../apps/desktop/test/helpers/ts-import-hooks.mjs", import.meta.url));
 const { createAgentHostBridge } = await import("../apps/desktop/electron/main/agent-host-bridge.ts");
@@ -187,8 +189,10 @@ try {
         sidecarParams: { sessionId: id, mode: "agent", provider, projectPath, thinkingLevel: "off",
           commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
           subagentProviders: { "fixture/delegate-fixture": { ...provider, modelId: "delegate-fixture" } },
-          subagents: ["explorer", "reviewer"].map((name) => ({ name, description: "Local fixture delegate", tools: ["Read"],
-            prompt: "Answer the fixture task.", source: "builtin", model: { providerId: "fixture", modelId: "delegate-fixture" } })) } };
+          ...runtimeAgentFields(fixtureAgentCatalog(["explorer", "reviewer"].map((name) => ({
+            id: name, name, description: "Local fixture delegate", tools: ["Read"],
+            prompt: "Answer the fixture task.", scope: "global",
+            model: { providerId: "fixture", modelId: "delegate-fixture" } })), { explorer: "default", reviewer: "default" })) } };
     },
     emitAgentEvent: (envelope) => bridge?.ingest(envelope),
     // Fixture announce+emit: persist hook first, then emit (production stamps

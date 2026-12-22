@@ -1,44 +1,49 @@
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
   ErrorCodes,
   OAUTH_AUTH_KIND,
+  availableAgents,
   isActiveInProject,
   isCommandShellCatalog,
   normalizeAgentId,
   normalizeSubagentWakeupSettings,
   normalizeSubagentSelfHandoffSettings,
+  resolveAgentLaunch,
   resolveBindingLimits,
-  resolvePrimaryAgentFromCatalog,
   trustedExtensionAgentKeyFromProviderId,
+  type AgentCatalog,
+  type AgentDefinition,
   type CommandShellCatalog,
   type ModelBinding,
+  type ModelSelectionSource,
   type Mode,
-  type PrimaryAgentCatalog,
-  type PrimaryAgentDefinition,
-  type PrimaryAgentId,
+  type AgentId,
   type SessionThinkingLevel,
   type SubagentWakeupSettings,
   type SubagentSelfHandoffSettings,
   type UserSkillRecord,
-  type UserSubagentRecord,
 } from "@pi-desktop/shared";
 import {
   capabilitiesFromModelConfig,
   genericModelConfig,
   loadAppendSystemPrompt,
   loadInstructionChain,
-  loadSubagentDefinitions,
   modelConfigWithBinding,
   optionalProviderHeaders,
-  resolveSubagentProviders,
+  findSubagentProviderSource,
+  resolveAgentProviders,
   resolveThinkingIntent,
   visionFromModelConfig,
   type RuntimeProviderConfig,
-  type UserSubagentDocument,
 } from "@pi-desktop/agent-runtime";
 
+import {
+  agentModelCandidates,
+  fallbackAgentCatalog,
+  fetchAgentCatalog,
+  isExplicitModelSelection,
+} from "./agent-catalog.js";
 import type { HostRpc } from "./host-ports.js";
 
 /** A provider row as `providers.list` returns it. */
@@ -63,12 +68,19 @@ export type LaunchOverrides = {
    * Primary Agent identity for this launch. Newer callers pass `agentId`; the
    * legacy `mode` field is still accepted as an input fallback.
    */
-  agentId?: PrimaryAgentId;
+  agentId?: AgentId;
   /** @deprecated Use `agentId`; legacy session modes normalize to it. */
   mode?: Mode;
   turnId?: string;
   providerId?: string;
   modelId?: string;
+  /**
+   * Where the model choice came from (`"user"` explicit, `"agent"` definition
+   * pin, `"default"` environment). Only `"user"` — stored on the session or
+   * carried by this per-turn override's own marker — outranks the launched
+   * agent's stored model preference; see `resolveModelSelectionSource`.
+   */
+  modelSelectionSource?: ModelSelectionSource | null;
   thinkingLevel?: SessionThinkingLevel;
 };
 
@@ -80,11 +92,13 @@ export type ResolvedLaunch = {
   sidecarParams: Record<string, unknown> & {
     sessionId: string;
     /** Primary Agent identity the session runs under. */
-    agentId: PrimaryAgentId;
+    agentId: AgentId;
     /** @deprecated Echo of `agentId` for older runners; new code reads `agentId`. */
     mode: Mode;
-    /** Explicit persona prompt: builtin text or the selected definition's body. */
-    primaryAgentPrompt: string;
+    /** Canonical root definition resolved from the Host catalog. */
+    agentDefinition: AgentDefinition;
+    /** The full unified catalog for this project scope. */
+    agentCatalog: AgentCatalog;
     /** `APPEND_SYSTEM.md` text for this workspace, when the user wrote one. */
     appendSystemPrompt?: string;
     provider: RuntimeProviderConfig & { supportsVision?: boolean };
@@ -138,8 +152,11 @@ function isHostUnavailable(error: unknown): boolean {
  * `resolveAgentRuntimeLaunch` minus the surfaces a headless machine does not
  * have: no plugin tools, no user MCP relay, no plugin agents, no vendor OAuth
  * accounts. Everything else — provider rows and secrets, the effective
- * command shell, project instructions and memory, the user's skills and
- * subagent definitions — comes from the same host-core registries.
+ * command shell, project instructions and memory, the user's skills, and the
+ * unified agent catalog — comes from the same host-core registries. Agents
+ * are never scanned from local Markdown directories here: the catalog is the
+ * only authority, and its root resolution, delegation reachability, tools,
+ * and model preferences all follow the shared `AgentDefinition` contract.
  */
 export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOptions): LaunchResolver {
   const { getHost, dataDir, log } = options;
@@ -162,38 +179,6 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
     }
   }
 
-  async function activeUserSubagentDocuments(projectPath: string | undefined): Promise<UserSubagentDocument[]> {
-    let records: UserSubagentRecord[] = [];
-    try {
-      const result = await requireHost().call<{ subagents: UserSubagentRecord[] }>("agents.active", {
-        projectPath: projectPath ?? null,
-      });
-      records = result.subagents ?? [];
-    } catch (error) {
-      if (!isHostUnavailable(error)) log("warn", "subagent list failed", { error: String(error) });
-      return [];
-    }
-    const documents: UserSubagentDocument[] = [];
-    for (const record of records) {
-      try {
-        documents.push({ id: record.id, document: await readFile(record.path, "utf8"), filePath: record.path });
-      } catch (error) {
-        log("warn", "subagent document unreadable", { id: record.id, error: String(error) });
-      }
-    }
-    return documents;
-  }
-
-  async function disabledBuiltinSubagents(): Promise<string[]> {
-    try {
-      const result = await requireHost().call<{ disabled: string[] }>("agents.disabledBuiltins");
-      return result.disabled ?? [];
-    } catch (error) {
-      if (!isHostUnavailable(error)) log("warn", "builtin subagent state failed", { error: String(error) });
-      return [];
-    }
-  }
-
   async function resolveEffectiveCommandShell(): Promise<CommandShellCatalog> {
     const catalog = await requireHost().call<CommandShellCatalog>("commandShells.list");
     if (!isCommandShellCatalog(catalog)) {
@@ -206,43 +191,24 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
   }
 
   /**
-   * Resolve the primary Agent persona for this launch from the host catalog.
-   *
-   * The catalog is the only authority, including for the builtin id: a user
-   * definition that shadows `agent` must supply its prompt. The shared
-   * resolver decides the (identity, persona) pair from the requested id, and
-   * an unreadable catalog answers the explicit builtin persona instead of
-   * failing the launch — a persona fallback never blocks a session.
+   * The unified catalog for this launch, fetched fresh on every resolve so
+   * definition or organization edits take effect on the next prompt (and a
+   * changed catalog cannot reuse-match a stale runtime). An unreadable
+   * catalog degrades to the shipped builtin catalog explicitly — logged,
+   * never an empty fake that would silently revoke every delegate or,
+   * worse, invent new ones.
    */
-  async function resolvePrimaryAgentIdentity(
-    projectPath: string | undefined,
-    requestedAgentId: PrimaryAgentId,
-  ) {
-    let catalog: PrimaryAgentCatalog | undefined;
+  async function resolveAgentCatalog(projectPath: string | undefined): Promise<AgentCatalog> {
     try {
-      // The session's own project path is the only scope input; the host
-      // resolves global definitions plus that project, never the active desktop
-      // workspace.
-      const result = await requireHost().call<{
-        agents?: PrimaryAgentDefinition[];
-        diagnostics?: PrimaryAgentCatalog["diagnostics"];
-      }>("primaryAgents.catalog", projectPath ? { projectPath } : {});
-      catalog = { agents: result.agents ?? [], diagnostics: result.diagnostics ?? [] };
+      return await fetchAgentCatalog(requireHost(), projectPath);
     } catch (error) {
       if (!isHostUnavailable(error)) {
-        log("warn", "primary agent catalog unreadable; using the builtin persona", {
+        log("warn", "agent catalog unreadable; using the builtin agents", {
           error: String(error),
         });
       }
+      return fallbackAgentCatalog();
     }
-    const resolved = resolvePrimaryAgentFromCatalog(catalog, requestedAgentId);
-    if (resolved.fallbackReason) {
-      log("warn", "primary agent fell back to the builtin persona", {
-        requestedAgentId,
-        fallbackReason: resolved.fallbackReason,
-      });
-    }
-    return resolved;
   }
 
   function catalogModelConfig(provider: HostProviderRecord, modelId: string, baseUrl: string | undefined) {
@@ -277,16 +243,80 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
     const providers = await host.call<{ providers: HostProviderRecord[] }>("providers.list", {
       includeDisabled: false,
     });
+    const projectPath =
+      typeof session.projectPath === "string" && session.projectPath.trim() ? session.projectPath.trim() : undefined;
+
+    // Root agent identity: the explicit selection wins, then the session's
+    // stored id, then the configured default. The legacy mode fields stay as
+    // input fallbacks only — a stored `plan`/`goal` value folds onto the
+    // builtin identity and never outranks a real selection. The catalog is
+    // fetched before provider selection because the root definition's own
+    // model preference participates in it (ADR 0354): a missing or disabled
+    // definition falls back to the builtin `default` with a non-blank prompt.
+    const requestedAgentId = normalizeAgentId(
+      overrides.agentId ??
+        session.agentId ??
+        settings.defaultAgentId ??
+        overrides.mode ??
+        session.mode ??
+        settings.defaultMode,
+    );
+    const agentCatalog = await resolveAgentCatalog(projectPath);
+    const rootAgent = resolveAgentLaunch(agentCatalog, requestedAgentId);
+    if (rootAgent.fallbackReason) {
+      log("warn", "agent fell back to the builtin default", {
+        requestedAgentId,
+        fallbackReason: rootAgent.fallbackReason,
+      });
+    }
+    if (agentCatalog.diagnostics.length > 0) {
+      log("warn", "agent catalog has problems", {
+        sessionId,
+        diagnostics: agentCatalog.diagnostics.map((diagnostic) => diagnostic.message),
+      });
+    }
+
     const sessionProviderId = typeof session.providerId === "string" ? session.providerId : undefined;
     const sessionModelId = typeof session.modelId === "string" ? session.modelId : undefined;
     const requestedProviderId = overrides.providerId ?? sessionProviderId;
     if (requestedProviderId && trustedExtensionAgentKeyFromProviderId(requestedProviderId)) {
       throw launchError("Plugin agents are not available on a headless host", ErrorCodes.MODEL_NOT_CONFIGURED);
     }
+    // Root model precedence (ADR 0354): an explicit user choice outranks the
+    // launched agent's stored preference, which outranks the environment
+    // default. Only a `modelSelectionSource: "user"` marker (stored, or the
+    // per-turn override's own marker) counts as explicit; a per-turn
+    // provider/model alone (automatic send paths carry one) never does, and
+    // an automatic stored value never defeats the agent's own pin. A pin
+    // naming a provider with no enabled row is skipped, never fatal.
+    const explicitUserModel = isExplicitModelSelection(
+      { modelSelectionSource: session.modelSelectionSource, providerId: sessionProviderId, modelId: sessionModelId },
+      overrides,
+    );
+    // A pin names its provider by id, vendor key, or display name; resolve
+    // it against the enabled rows the same way delegate bindings do, and
+    // carry the row id forward so selection below stays by-id.
+    const agentPin = explicitUserModel
+      ? undefined
+      : agentModelCandidates(rootAgent.definition)
+          .map((pin) => {
+            const row = findSubagentProviderSource(
+              pin.providerId,
+              providers.providers.filter((item) => item.enabled !== false),
+            );
+            return row ? { ...pin, providerId: row.id } : undefined;
+          })
+          .find((pin) => pin !== undefined);
     const defaultProviderId = typeof settings.defaultProviderId === "string" ? settings.defaultProviderId : undefined;
     const defaultModelId = typeof settings.defaultModelId === "string" ? settings.defaultModelId : undefined;
     const provider =
-      providers.providers.find((item) => item.id === requestedProviderId) ||
+      (explicitUserModel && requestedProviderId
+        ? providers.providers.find((item) => item.id === requestedProviderId)
+        : undefined) ||
+      (agentPin
+        ? providers.providers.find((item) => item.id === agentPin.providerId)
+        : undefined) ||
+      providers.providers.find((item) => item.id === (explicitUserModel ? requestedProviderId : sessionProviderId)) ||
       providers.providers.find((item) => item.id === defaultProviderId) ||
       providers.providers.find((item) => item.hasSecret || item.authKind === "none") ||
       providers.providers[0];
@@ -301,8 +331,12 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
     if (!secretValue && provider.authKind !== "none") {
       throw launchError("Provider API key missing", ErrorCodes.PROVIDER_SECRET_MISSING);
     }
+    const isRequestedProvider = provider.id === requestedProviderId;
+    const isAgentPinProvider = agentPin?.providerId === provider.id;
     const modelId =
-      (provider.id === requestedProviderId ? overrides.modelId ?? sessionModelId : undefined) ||
+      (isRequestedProvider && explicitUserModel ? overrides.modelId ?? sessionModelId : undefined) ||
+      (isAgentPinProvider ? agentPin?.modelId : undefined) ||
+      (isRequestedProvider ? overrides.modelId ?? sessionModelId : undefined) ||
       (provider.id === defaultProviderId ? defaultModelId : undefined) ||
       provider.models?.[0]?.id ||
       provider.defaultModelId;
@@ -314,14 +348,13 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
       normalizeThinkingLevel(
         overrides.thinkingLevel ??
           (provider.id === requestedProviderId ? session.thinkingLevel : undefined) ??
+          rootAgent.definition.thinkingLevel ??
           storedModel?.defaultThinkingLevel,
       ),
     );
     const thinkingLevel = thinkingIntent.level;
     const thinkingModelConfig = thinkingIntent.modelConfig ?? modelConfig;
     const thinkingCapabilities = capabilitiesFromModelConfig(thinkingModelConfig);
-    const projectPath =
-      typeof session.projectPath === "string" && session.projectPath.trim() ? session.projectPath.trim() : undefined;
     let projectInstructions = await loadInstructionChain(projectPath);
     let projectMemory: string | undefined;
     if (projectPath) {
@@ -366,34 +399,22 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
       }
     }
 
-    // Primary Agent identity: the explicit selection wins, then the session's
-    // stored id, then the configured default. The legacy mode fields stay as
-    // input fallbacks only — a stored `plan`/`goal` value folds onto the
-    // builtin identity and never outranks a real selection.
-    const requestedAgentId = normalizeAgentId(
-      overrides.agentId ??
-        session.agentId ??
-        settings.defaultAgentId ??
-        overrides.mode ??
-        session.mode ??
-        settings.defaultMode,
-    );
-    const primaryAgent = await resolvePrimaryAgentIdentity(projectPath, requestedAgentId);
-    // `APPEND_SYSTEM.md` is the one context file that participates in the
-    // persona: it is appended after the composed prompt and before the project
-    // instruction chain, so the user's own AGENTS.md chain keeps the last
-    // word. `SYSTEM.md` replacement is not part of a primary Agent persona on a
-    // headless Host, where the catalog owns the identity.
+    // `APPEND_SYSTEM.md` is the one context file that participates alongside
+    // the persona: it is appended after the composed prompt and before the
+    // project instruction chain, so the user's own AGENTS.md chain keeps the
+    // last word. `SYSTEM.md` replacement is not part of this seam.
     const appendSystemPrompt = await loadAppendSystemPrompt(projectPath);
     const userSkills = (await activeUserSkills(projectPath)).filter((skill) => isActiveInProject(skill, projectPath ?? null));
     const pluginSkills = userSkills.map((skill) => ({ id: skill.id, name: skill.name, description: skill.description }));
 
-    const subagentCatalog = await loadSubagentDefinitions(projectPath, {
-      userDocuments: await activeUserSubagentDocuments(projectPath),
-      disabledBuiltins: await disabledBuiltinSubagents(),
-    });
-    const subagentBindings = await resolveSubagentProviders({
-      definitions: subagentCatalog.definitions,
+    // Delegate bindings, resolved once from the same catalog: every pinned
+    // model (the root agent's included — a delegate of the same definition
+    // resolves its pin here too) plus every binding opted in for delegation.
+    // A definition with no pin resolves at spawn time against the session
+    // provider above; the explicit root choice never rewrites a delegate's
+    // own pin.
+    const subagentBindings = await resolveAgentProviders({
+      definitions: availableAgents(agentCatalog),
       providers: providers.providers,
       getSecret,
       resolveModel: async (pinned, pinnedModelId) => {
@@ -443,9 +464,9 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
         subagentModelKeys.push(key);
       }
     }
-    const subagentDiagnostics = [...subagentCatalog.diagnostics, ...subagentBindings.diagnostics];
+    const subagentDiagnostics = subagentBindings.diagnostics;
     if (subagentDiagnostics.length > 0) {
-      log("warn", "subagent definitions have problems", { sessionId, diagnostics: subagentDiagnostics });
+      log("warn", "agent definitions have problems", { sessionId, diagnostics: subagentDiagnostics });
     }
 
     return {
@@ -454,12 +475,14 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
       projectPath,
       sidecarParams: {
         sessionId,
-        agentId: primaryAgent.agentId,
+        agentId: rootAgent.agentId,
         // Deprecated echo for older runners; new code reads `agentId`.
-        mode: primaryAgent.agentId,
-        // The persona is always explicit: the selected definition's body, or
-        // the builtin product prompt when nothing resolved.
-        primaryAgentPrompt: primaryAgent.primaryAgentPrompt,
+        mode: rootAgent.agentId,
+        // Canonical unified definition + catalog (ADR 0354): the runtime
+        // derives persona, tools, delegation, and delegate model pins from
+        // these.
+        agentDefinition: rootAgent.definition,
+        agentCatalog,
         ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
         ...(overrides.turnId ? { turnId: overrides.turnId } : {}),
         thinkingLevel,
@@ -502,7 +525,6 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
         pluginTools: [],
         pluginSkills,
         trustedExtensions: [],
-        subagents: subagentCatalog.definitions,
         subagentProviders: subagentBindings.providers,
         subagentModelKeys,
       },

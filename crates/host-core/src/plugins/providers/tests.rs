@@ -101,9 +101,10 @@ fn a_new_database_carries_the_owner_column_at_the_current_schema_version() {
     // v19 session omit, v21 the session Todo checklist, and v22 the
     // session-list index, v23 the session title source, v24 the worktree
     // registry, v25 the primary-Agent identity, and v26 the worktree
-    // lineage table. A fresh database is stamped with the newest version,
+    // lineage table, and v27 the model-selection source. A fresh database
+    // is stamped with the newest version,
     // so the column set is the current one.
-    assert_eq!(SCHEMA_VERSION, 26);
+    assert_eq!(SCHEMA_VERSION, 27);
     let version: i64 = db
         .conn()
         .query_row("PRAGMA user_version", [], |row| row.get(0))

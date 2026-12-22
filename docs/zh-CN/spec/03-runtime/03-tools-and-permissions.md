@@ -573,36 +573,31 @@ MVP 可以通过写入 SQLite 或日志文件来启动。
 一个子代理定义。 Plan 和 Goal 是只读合同协商，因此
 具有 `Bash`、`Edit` 或 `Write` 的代表将直接穿过它们。
 
-定义声明其委托可以调用的工具。默认名称仅来自七个工作工具 `Read`、
-`Glob`、`Grep`、`BrowserPreview`、`Bash`、`Edit` 和 `Write`。未声明
-`tools` 时得到 `Read`、`Glob`、`Grep`；`tools: "*"` 表示全部七个。
-无法识别的名称会被删除并带有解析警告。
+`tools` 只选择普通工具，共有三种形态（`AgentToolsSelection`，见
+`agent-definition-types.ts`，ADR 0354）：`"*"` 表示当前环境提供的全部适用
+普通工具，展开时去掉非普通工具集合（`AGENT_NON_ORDINARY_TOOLS`：委托工具加
+`EnterPlanMode`、`asktool`、`new_context`、`ToolSearch` 等位置工具）与排除名，
+未声明 `tools` 时解析为 `"*"`；显式列表按声明保留（运行时仍检查每个名称是否存在），
+列表中的非普通名称在解析时去掉，且没有 `inherit` 标记——列出 `inherit` 会被忽略并警告；
+`[]` 表示故意没有普通工具，纯协调者/推理者是合法定义，在组织给它可达后代时仍可委托。
+两个内置定义（`default` 与 `general`）都声明 `tools: "*"`
+（`agent-launch.ts`），内置组织把 `general` 置于 `default` 之下；`general` 文档不固定
+`model` 与 `thinkingLevel`，因此没有自身存储的模型偏好：主会话的显式模型选择
+（`modelSelectionSource: "user"`）优先于被启动智能体的存储偏好，委托智能体在派生调用
+未固定模型时使用自己固定的偏好。插件工具、`Skill` 与 MCP 工具是普通环境供给：
+委托通过 `"*"` 展开或显式命名到达它们，绝不作为委托或位置工具。
 
-文档可以用 `tools: inherit` 或 `tools: [inherit, Bash]` 选择继承父会话的
-实时工具目录（ADR 0246 / D415）。`Task` 启动时运行时把 `toolCatalog`
-（含延迟的插件/MCP 工具）与可分配的额外工具取并集，再去掉 `Task` /
-`TaskWait` / `TaskList` / `TaskStop`、`EnterPlanMode` / `EnterGoalMode`、
-`asktool`、`new_context` 和 `ToolSearch`。唯一内置定义 `general` 默认开启：它声明
-`tools: inherit` 且不固定 `model` 与 `thinkingLevel`，因此继承父会话的工具、模型与思考强度。`inherit`
-写在 Markdown 和设置里；host-core 会保留该标记，因此只有 inherit 的文档
-仍能加载。插件工具、`Skill` 和 MCP 工具只通过这一 opt-in（`general` 即使用此机制）到达委托，
-不能写进可分配白名单。
+委托可用的普通工具来自其定义按上展开的结果，而不是其父会话的定义：显式列表或
+`[]` 不会因为父级拥有某工具而获得该工具。委托调用由会话运行时构建并通过相同的
+`tools.execute` 路径，因此路径规则（§4）、Bash 规则（§5）、权限模式（§6）、
+操作模式矩阵（§10）和审计（§9）保持不变，并针对拥有该调用的会话评估。
 
-没有 `tools: inherit` 时，委托可用的工具来自其定义，而不是其会话：它
-无法因为父级拥有某个工具而获得该工具，会话也不能把修改权限借给只读
-委托。委托调用由会话运行时构建并通过相同的 `tools.execute` 路径，因此
-路径规则（§4）、Bash 规则（§5）、权限模式（§6）、操作模式矩阵（§10）
-和审计（§9）保持不变，并针对拥有该调用的会话评估。
-
-**内置定义与用户定义**还可以声明 `permission: inherit | ask | accept-edits |
-auto`（ADR 0089，默认 `inherit`）。使用默认的 `inherit`（包括所有内置定义）时，
-sidecar 不附加覆盖，委托使用会话的有效权限模式；因此父会话为 `auto` 时，明确的
-外部路径也不会再次弹出授权卡。项目定义随仓库一起到来，其 scope 会在解析时被丢弃
-并留下警告，克隆仓库永远不会获得权限升级。只有合格的内置或用户定义显式声明非
-`inherit` scope 时，sidecar 才会附加它，并由 host-core 在该模式下裁决。scope 只是
-权限模式覆盖：契约模式的硬拒绝和外部路径门禁（§4.1）仍然生效；显式
-`accept-edits` 仅自动允许工作区和 scratch 根内的 `Write`/`Edit`，外部路径及其他
-工具仍按其正常审批边界处理。
+不存在逐定义权限作用域：定义不能声明
+`permission: inherit | ask | accept-edits | auto`（该键已退役，解析时诊断并忽略），
+任何内置或用户定义也不会给委托调用附加模式覆盖。权限只由 ADE 环境
+（会话有效值）决定，对树中每个执行中的智能体都相同（ADR 0354）：父会话为
+`auto` 时，委托的显式外部路径在同一有效模式下放行，跳过中间组织节点也不能
+绕过或增加一层权限；外部路径门禁（§4.1）在该有效模式下仍生效。
 
 来自代表的权限请求带有提出请求的代表的姓名，因此
 卡可以说明哪位代表想要通话（请参阅 `04-ux/03-permission-ux.md`

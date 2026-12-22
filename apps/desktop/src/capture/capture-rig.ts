@@ -14,9 +14,8 @@ import type {
   PluginSummary,
   PluginTheme,
   ProjectRecord,
-  SubagentDefinition,
   UserSkillRecord,
-  UserSubagentRecord,
+  AgentDefinition,
 } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
 import { api } from "../lib/api";
@@ -61,8 +60,8 @@ export function installCaptureRig(): CaptureRig {
   const originalMarketDetail = api.marketGetDetail;
   const originalListMcpServers = api.listMcpServers;
   const originalListUserSkills = api.listUserSkills;
-  const originalListUserSubagents = api.listUserSubagents;
-  const originalSubagentCatalog = api.subagentCatalog;
+  const originalAgentCatalog = api.agentCatalog;
+  const originalListAgents = api.listAgents;
   const originalListProjects = api.listProjects;
   const methods: CaptureRigMethods = {
     openWorkPanelArtifact: (
@@ -651,8 +650,8 @@ export function installCaptureRig(): CaptureRig {
       if (count <= 0) {
         (api as any).listMcpServers = originalListMcpServers;
         (api as any).listUserSkills = originalListUserSkills;
-        (api as any).listUserSubagents = originalListUserSubagents;
-        (api as any).subagentCatalog = originalSubagentCatalog;
+        (api as any).agentCatalog = originalAgentCatalog;
+        (api as any).listAgents = originalListAgents;
         (api as any).listProjects = originalListProjects;
         return;
       }
@@ -802,99 +801,59 @@ export function installCaptureRig(): CaptureRig {
       ];
       // One global definition per state the row can report: active, customized,
       // builtin replacement, and turned off.
-      const subagents: UserSubagentRecord[] = [
+      const agents: AgentDefinition[] = [
         {
           id: "log-reader",
           name: "log-reader",
-          level: "global",
-          description:
-            "Read a build log end to end and report the first real failure with its file and line.",
-          enabled: true,
-          scope: { mode: "global", projects: [] },
+          description: "Read a build log end to end and report the first real failure with its file and line.",
+          prompt: "You are log-reader.\n",
           tools: ["Read", "Grep", "Bash"],
-          path: "/Users/pi/.agents/subagents/log-reader.md",
-          sizeBytes: 1_840,
-          createdAt: "2026-08-05T09:00:00.000Z",
-          updatedAt: "2026-08-06T11:20:00.000Z",
+          enabled: true,
+          scope: "global",
+          source: { scope: "global", path: "/Users/pi/.agents/agents/log-reader.md" },
         },
         {
           id: "schema-diff",
           name: "schema-diff",
-          level: "global",
-          description:
-            "Compare the migration files on a branch against the committed schema and list what drifted.",
-          enabled: true,
-          scope: { mode: "global", projects: [] },
+          description: "Compare the migration files on a branch against the committed schema and list what drifted.",
+          prompt: "You are schema-diff.\n",
           tools: ["Read", "Glob", "Grep"],
-          model: "anthropic/claude-haiku-4-5",
+          model: { providerId: "anthropic", modelId: "claude-haiku-4-5" },
           thinkingLevel: "low",
-          path: "/Users/pi/.agents/subagents/schema-diff.md",
-          sizeBytes: 3_120,
-          createdAt: "2026-07-28T09:00:00.000Z",
-          updatedAt: "2026-08-02T14:05:00.000Z",
+          enabled: true,
+          scope: "global",
+          source: { scope: "global", path: "/Users/pi/.agents/agents/schema-diff.md" },
         },
         {
           id: "explorer",
           name: "explorer",
-          level: "global",
           description: "My own explorer, with the repository's layout written into the prompt.",
-          enabled: true,
-          scope: { mode: "global", projects: [] },
+          prompt: "You are explorer.\n",
           tools: ["Read", "Glob", "Grep"],
-          path: "/Users/pi/.agents/subagents/explorer.md",
-          sizeBytes: 2_260,
-          createdAt: "2026-08-01T09:00:00.000Z",
-          updatedAt: "2026-08-01T09:00:00.000Z",
+          enabled: true,
+          scope: "global",
+          source: { scope: "global", path: "/Users/pi/.agents/agents/explorer.md" },
         },
         {
           id: "release-drafter",
           name: "release-drafter",
-          level: "global",
           description: "Draft the release notes for a tag range, grouped by user-visible change.",
+          prompt: "You are release-drafter.\n",
+          tools: ["Read", "Grep"],
           enabled: false,
-          scope: { mode: "global", projects: [] },
-          tools: ["Read", "Grep"],
-          path: "/Users/pi/.agents/subagents/release-drafter.md",
-          sizeBytes: 980,
-          createdAt: "2026-06-20T09:00:00.000Z",
-          updatedAt: "2026-06-20T09:00:00.000Z",
+          scope: "global",
+          source: { scope: "global", path: "/Users/pi/.agents/agents/release-drafter.md" },
+        },
+        {
+          id: "default",
+          name: "",
+          description: "The shipped default agent.",
+          prompt: "You are the default agent.\n",
+          tools: "*",
+          enabled: true,
+          scope: "builtin",
         },
       ];
-      // The effective catalog main would compute: global user documents replace
-      // the builtin by name, and the general builtin remains available.
-      const catalog: SubagentDefinition[] = [
-        {
-          name: "log-reader",
-          description: "A user-owned log reader, tuned for its CI output.",
-          prompt: "You are log-reader.\n",
-          tools: ["Read", "Grep"],
-          source: "user",
-          filePath: "/Users/pi/.agents/subagents/log-reader.md",
-        },
-        {
-          name: "explorer",
-          description: "My own explorer, with the repository's layout written into the prompt.",
-          prompt: "You are explorer.\n",
-          tools: ["Read", "Glob", "Grep"],
-          source: "user",
-          filePath: "/Users/pi/.agents/subagents/explorer.md",
-        },
-        {
-          name: "general",
-          description:
-            "A general-purpose subagent.",
-          prompt: "You are a general-purpose subagent.\n",
-          tools: [],
-          inheritTools: true,
-          source: "builtin",
-        },
-      ];
-
-      // The shipped default the page lists separately, switched
-      // off, so a capture exercises the switch on a built-in row.
-      const builtinRows = catalog
-        .filter((item) => item.source === "builtin")
-        .map((item, index) => ({ ...item, enabled: index !== 0 }));
       const rowsForQuery = <T extends { level?: string; projectPath?: string }>(
         rows: readonly T[],
         query: { level?: string; projectPath?: string } = {},
@@ -915,10 +874,10 @@ export function installCaptureRig(): CaptureRig {
       (api as any).listUserSkills = async (query: { level?: string; projectPath?: string } = {}) => ({
         skills: rowsForQuery(skills, query).slice(0, count),
       });
-      (api as any).listUserSubagents = async () => ({ subagents });
-      (api as any).subagentCatalog = async () => ({
-        subagents: catalog,
-        builtins: builtinRows,
+      (api as any).listAgents = async () => ({ agents });
+      (api as any).agentCatalog = async () => ({
+        agents,
+        organization: { parents: { explorer: "default" } },
         diagnostics: [],
         projectPath: "/Users/pi/work/api",
       });
@@ -1101,8 +1060,8 @@ export function installCaptureRig(): CaptureRig {
       api.marketGetDetail = originalMarketDetail;
       api.listMcpServers = originalListMcpServers;
       api.listUserSkills = originalListUserSkills;
-      api.listUserSubagents = originalListUserSubagents;
-      api.subagentCatalog = originalSubagentCatalog;
+      api.agentCatalog = originalAgentCatalog;
+      api.listAgents = originalListAgents;
       api.listProjects = originalListProjects;
     },
   };

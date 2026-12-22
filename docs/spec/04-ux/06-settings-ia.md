@@ -743,6 +743,13 @@ the permission model.
 
 ### Agent capability surfaces (Skills / MCP / Subagent view)
 
+Under ADR 0354 there is no separate subagent surface: every agent —
+builtins `default`/`general` and user definitions alike — renders in the
+one Agents view over the unified catalog, with the organization shown as a
+separate single-parent forest view. Any enabled agent is directly
+launchable; delegation candidacy is a runtime derivation from the forest,
+not a per-row property.
+
 Skills and MCP servers remain independent destinations under the Agent group;
 user-owned subagents render as the 子代理 / Subagent peer view inside the
 single 智能体 / Agent entry (§ Agent / 智能体). All three share a
@@ -758,18 +765,20 @@ ownership:
    single toolbar above a single elevated panel. The toolbar carries the level
    filter as a segmented control with live counts (All / Global / Project), one
    search field with a clear affordance, the selected-project picker, and the
-   page's primary actions right-aligned. Subagents omits the filter and the
-   picker because it is global-only, keeping only search and its actions.
+   page's primary actions right-aligned. The Agents page carries the same
+   level filter and project picker; its organization view is project-independent
+   (the forest is global) and never queries with a project path.
    Skills replaces the level filter with an explicit management-mode segmented
    control (Global / Project) with live counts: the project picker only
    appears in Project mode, because Global management is workspace-independent
    and never queries with a project path.
-  The panel still uses two in-panel groups: **Built-in** (the one shipped
-  definition `general`) and **Global** (`~/.agents/subagents`, user-owned). An enabled
-  user document of the same name shadows that builtin in the Task catalog, so
-  the Built-in row is omitted while the user row remains. A disabled user
-  document of the same name leaves the builtin in the catalog (and on the
-  Built-in list) because Task uses the shipped definition again. Built-in rows
+  The panel uses level in-panel groups — **Built-in** (the shipped
+  definitions `default` and `general`), **Global** (`~/.agents/agents`,
+  user-owned), and **Project** (`<project>/.agents/agents`). A project or
+  global document shadows a builtin with the same `id` at its scope; a
+  disabled shadowing document does not silently resurrect a different
+  definition for direct launch — enablement resolves through the primary
+  provenance (`enabled`/`enabledSource`/`globalEnabled`). Built-in rows
   carry a source badge, **Copy as mine** (opens the create sheet pre-filled from
   that definition), and the same
   enablement switch a user row has (D202 activation, ADR 0270): turning one off
@@ -899,37 +908,30 @@ ownership:
   inverted primary text in both light and dark themes, so the enabled level is
   visually distinct from the track.
 
-- Subagents open one **New subagent / Edit subagent** sheet that
-  pre-fills the same fields the runtime's `BUILTIN_SUBAGENT_DOCUMENT` ships
-  with. Above the name field the create sheet shows a "Start from template"
-  row with two chips — blank start and the one general template; there are
-  no role template chips. Picking the blank chip resets the draft's name,
-  description, tools and body to the blank template. Picking the general
-  chip fills those fields from the shipped `general` definition parsed in
-  `@pi-desktop/shared` (`tools: inherit`, no model/thinking pin), the same
-  fields Copy as mine pre-fills. The description field of every subagent is
-  a neutral identity summary (labelled Description / 简介), not dispatch
-  guidance; the general template's is the one-line statement that it is a
-  general-purpose subagent. The builtin's display name resolves through the
-  explicit `builtinSubagentNameKey` map (`presetGeneralName` for `general`). The tool grant row includes an inherit checkbox
-  (`tools: inherit`) plus the seven assignable tools; inherit-only drafts may
-  leave the assignable boxes empty. Saving must keep the inherit token.
-  The chip uses the same accent-tint pill as the tool grant row. Create
-  omits the long subtitle and the per-chip Apply label; model, thinking,
-  output limit and scope sit behind an Advanced disclosure that
-  starts closed on create and open on edit. The output limit caps one delegate
-  response (issue #171). It defaults to an empty field, which reads as "follow
-  the model" rather than "no limit" — empty is the only spelling of that, so
-  the placeholder is the model default and not an unlimited label. It is
-  separate from the model binding's Advanced **Max output** because the binding
-  caps every caller of that model, while this caps one delegate's own
-  responses. The model field
-  is a picker over the configured providers' models; the picker groups entries
-  by provider and every option comes from the configured catalog, so there is
-  no hand-typed pin entry (issue #60). With no providers configured it shows
-  an empty state whose action opens Models. A builtin keeps its Built-in row,
-  which is switched but never edited; the picker is for new and user-owned
-  subagents only.
+- Agents open one **New agent / Edit agent** sheet over the unified
+  definition fields: stable `id` (declared, never derived from the name),
+  display `name`, `description`, persona body, and ordinary tools. Above
+  the name field the create sheet shows a "Start from template" row with
+  two chips — blank start and the one general template; there are no role
+  template chips. Picking the blank chip resets the draft to the blank
+  template. Picking the general chip fills those fields from the shipped
+  `general` definition parsed in `@pi-desktop/shared` (`tools: "*"`, no
+  model/thinking pin), the same fields Copy as mine pre-fills. The
+  description field of every agent is a neutral identity summary
+  (labelled Description / 简介), not dispatch guidance. The tool grant row
+  offers three states — all ordinary tools (`"*"`), an explicit tool list,
+  or none (`[]` for a pure coordinator) — and never offers delegation or
+  position-bound tools, which follow from organization and runtime
+  position. Model, thinking, output limit and scope sit behind an Advanced
+  disclosure that starts closed on create and open on edit. The output
+  limit caps one agent's own responses; empty reads as "follow the model".
+  It is separate from the model binding's Advanced **Max output** because
+  the binding caps every caller of that model. The model field is a picker
+  over the configured providers' models producing the object pin
+  `{ providerId, modelId }`; there is no hand-typed pin entry. With no
+  providers configured it shows an empty state whose action opens Models.
+  A builtin keeps its Built-in row, which is switched but never edited; the
+  editor is for user-owned agents only.
   The create/edit sheet stays compact at desktop sizes: form controls are
   local filled wells with restrained padding, the prompt editor is the only
   intentionally tall control, and Advanced remains a compact disclosure. Hover

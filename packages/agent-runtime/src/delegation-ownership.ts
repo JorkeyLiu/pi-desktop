@@ -58,9 +58,11 @@ export function isDirectChildOfRecord(
 }
 
 /**
- * Effective permission scope for a spawn (ADR 0353 ceiling): the stricter
- * of the delegating caller's scope and the definition's declared scope
- * (`ask` < `accept-edits` < `auto`); `inherit`/absent impose no ceiling.
+ * Effective permission scope for a spawn (ADR 0354): the environment's
+ * current-session value is the only input. Definitions carry no
+ * permission, and no ancestor definition or recorded chain ceiling is
+ * intersected — a tightened session applies to every new spawn and
+ * resume, a loosened one likewise, at the moment of admission.
  */
 export function effectiveSpawnPermissionScope(
   ...scopes: Array<string | undefined>
@@ -170,15 +172,6 @@ export function resolveSpawnCaller(deps: {
   };
 }
 
-/** Hard depth bound (ADR 0353): a delegating child spawns leaf definitions only. */
-export function spawnDepthErrorText(
-  callerRecord: DelegationRecord | undefined,
-  definitionName: string,
-  definitionCanDelegate: boolean | undefined,
-): string | undefined {
-  if (!callerRecord || !definitionCanDelegate) return undefined;
-  return `The ${definitionName} subagent can delegate, and a delegating subagent may spawn only leaf subagents. Start a non-delegating subagent instead.`;
-}
 
 /**
  * Direct-parent resume scope (ADR 0353), model path only: the root resumes
@@ -266,11 +259,11 @@ export function spawnParentFields(
 }
 
 /**
- * Single authority resolution for one spawn/resume (ADR 0353): the logical
- * parent record and the effective permission ceiling. The ceiling is the
- * stricter of the seeded session permission, the logical parent chain's
- * persisted ceiling, the live caller's scope, and the definition's scope;
- * `inherit`/absent impose none (see effectiveSpawnPermissionScope).
+ * Single authority resolution for one spawn/resume: the logical parent
+ * record and the effective permission scope. The scope is the current
+ * session value only (ADR 0354); the logical parent is still resolved
+ * here because ownership, visible history, and reporting follow the
+ * actual execution parent, never the organization.
  */
 export type SpawnAuthority = {
   logicalParentRecord?: DelegationRecord;
@@ -289,7 +282,6 @@ export function resolveSpawnAuthority(input: {
   getChain?: (delegateSessionId: string) => DelegationChain | undefined;
   transcriptHistory?: readonly UiMessage[];
   sessionPermissionScope?: string;
-  definitionPermission?: string;
 }): SpawnAuthority {
   let logicalParentRecord = input.callerRecord;
   if (!logicalParentRecord && input.resumedChain?.parentChainId) {
@@ -306,8 +298,8 @@ export function resolveSpawnAuthority(input: {
       );
   }
   // After a restart no live parent record survives, but the parent chain was
-  // rebuilt from persisted rows: its ceiling and its own visible text are
-  // recovered from that authoritative history, never from the root's rows.
+  // rebuilt from persisted rows: its own visible text is recovered from
+  // that authoritative history, never from the root's rows.
   const parentChain =
     !logicalParentRecord && input.resumedChain?.parentChainId
       ? input.getChain?.(input.resumedChain.parentChainId)
@@ -316,39 +308,19 @@ export function resolveSpawnAuthority(input: {
     parentChain && input.transcriptHistory
       ? recoveredDelegatingVisibleEntries(input.transcriptHistory, parentChain)
       : undefined;
-  const chainCeiling =
-    logicalParentRecord?.permissionScope ??
-    parentChain?.permissionScope ??
-    input.resumedChain?.permissionScope;
-  // A nested resume whose ancestor ceiling cannot be proven (missing or
-  // malformed persisted metadata) must not widen to the definition/session
-  // scope by silently dropping the ancestor cap: fall back to the bounded
-  // `ask` ceiling. A live caller record proves its own scope, and ordinary
-  // root-owned spawns are untouched.
-  const nestedCeilingUnproven =
-    !input.callerRecord &&
-    !!input.resumedChain?.parentChainId &&
-    chainCeiling === undefined;
   return {
     ...(logicalParentRecord ? { logicalParentRecord } : {}),
     ...(recoveredEntries?.length ? { parentVisibleEntries: recoveredEntries } : {}),
-    effectivePermissionScope: effectiveSpawnPermissionScope(
-      input.sessionPermissionScope,
-      chainCeiling,
-      input.callerRecord?.permissionScope,
-      input.definitionPermission,
-      nestedCeilingUnproven ? "ask" : undefined,
-    ),
+    effectivePermissionScope: effectiveSpawnPermissionScope(input.sessionPermissionScope),
   };
 }
 
 /**
- * Admission-time authority (ADR 0353): resolve the CURRENT session
- * permission through the bound host authority read, then intersect it with
- * the persisted ancestor ceiling. A bound read that fails rejects the
- * spawn outright — a stale launch seed is never substituted for a failed
- * authoritative read. Without a bound read the launch seed applies
- * (direct-API/test compatibility).
+ * Admission-time authority: resolve the CURRENT session permission
+ * through the bound host authority read. A bound read that fails rejects
+ * the spawn outright — a stale launch seed is never substituted for a
+ * failed authoritative read. Without a bound read the launch seed
+ * applies (direct-API/test compatibility).
  */
 export async function resolveSpawnAuthorityAtAdmission(
   input: Parameters<typeof resolveSpawnAuthority>[0] & {
@@ -541,7 +513,6 @@ export function settledDelegationInputFromRecord(
     ...(record.resumedFrom ? { resumedFrom: record.resumedFrom } : {}),
     ...(record.parentDelegationId ? { parentDelegationId: record.parentDelegationId } : {}),
     ...(record.parentChainId ? { parentChainId: record.parentChainId } : {}),
-    ...(record.permissionScope ? { permissionScope: record.permissionScope } : {}),
     ...(record.userInterventions && record.userInterventions.length > 0
       ? { userInterventions: [...record.userInterventions] }
       : {}),

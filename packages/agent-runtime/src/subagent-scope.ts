@@ -5,11 +5,14 @@
  * Kept out of `runtime.ts` so the hotspot owns only thin call sites. The
  * functions are pure over their inputs; the runtime maps they record into are
  * passed in.
+ *
+ * Permission is the environment's effective session scope for the run
+ * (ADR 0354), passed in by the runtime at admission; a definition never
+ * contributes one. Absent an explicit scope the run uses the session
+ * default, exactly like the root agent's own calls.
  */
 
-import { DEFAULT_SUBAGENT_PERMISSION } from "@pi-desktop/shared";
 import type { AgentTool, AgentMessage } from "@earendil-works/pi-agent-core";
-import type { SubagentDefinition, SubagentPermission } from "@pi-desktop/shared";
 
 /**
  * Delegate tool scope for one run: same permission/mutation Owner as `Task`.
@@ -26,7 +29,6 @@ import type { SubagentDefinition, SubagentPermission } from "@pi-desktop/shared"
  */
 export function scopeDelegateTools(
   tools: AgentTool[],
-  definition: SubagentDefinition,
   mutationOwner: string,
   worktreeKey?: string | undefined,
   owners?: {
@@ -38,20 +40,18 @@ export function scopeDelegateTools(
     /** The owning agent's live context; installed only while a call runs. */
     contextMessages?: () => readonly AgentMessage[];
     /**
-     * Effective permission scope overriding the definition's own (ADR 0353):
-     * a child may never be more permissive than its delegating caller, so the
-     * runtime computes the more restrictive of caller and definition scopes
-     * and passes it here. Absent preserves the definition-scope behavior.
+     * The run's effective session permission scope, resolved at admission
+     * from the current session value. Absent means the session default.
      */
-    permissionScope?: SubagentPermission;
+    permissionScope?: string;
   },
 ): AgentTool[] {
-  const scope = owners?.permissionScope ?? definition.permission ?? DEFAULT_SUBAGENT_PERMISSION;
+  const scope = owners?.permissionScope;
   return tools.map((tool) => ({
     ...tool,
     execute: async (toolCallId, args, signal, onUpdate) => {
       owners?.mutationOwners.set(toolCallId, mutationOwner);
-      if (scope !== DEFAULT_SUBAGENT_PERMISSION) {
+      if (scope !== undefined) {
         owners?.permissionScopes.set(toolCallId, scope);
       }
       if (worktreeKey) owners?.worktrees.set(toolCallId, worktreeKey);

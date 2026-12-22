@@ -145,10 +145,11 @@ const chatStream = () => {
 };
 
 const explorerDefinition = {
+  id: "explorer",
   name: "explorer",
   description: "Inspect",
   prompt: "Inspect",
-  source: "builtin" as const,
+  scope: "builtin" as const,
   tools: [],
 };
 

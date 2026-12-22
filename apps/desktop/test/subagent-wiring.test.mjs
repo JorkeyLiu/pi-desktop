@@ -17,7 +17,7 @@ const hostSessionsSource = await readFile(
   "utf8",
 );
 const pageSource = await readFile(
-  new URL("../src/components/settings/AgentSubagentsPage.tsx", import.meta.url),
+  new URL("../src/components/settings/AgentAgentsPage.tsx", import.meta.url),
   "utf8",
 );
 const hostCollectionSource = await readFile(
@@ -30,26 +30,38 @@ const hostProcessSource = await readFile(
 );
 
 test("every launch resolves the subagent catalog and its pinned models", () => {
-  assert.match(sessionLaunchSource, /loadSubagentDefinitions,/);
-  assert.match(sessionLaunchSource, /resolveSubagentProviders,/);
-  // The catalog is re-read per prompt, registry documents included, so an edit
-  // in the UI takes effect on the next turn with no restart (D202).
-  // A remote workspace has no local instruction root: project files that merely
-  // share the remote path must never be scanned on this machine.
+  // The unified catalog is fetched fresh per launch from the host registry,
+  // so an edit in the UI takes effect on the next prompt with no restart, and
+  // delegate pins are resolved from that same snapshot here because the
+  // credentials and the models.dev catalog live on this side.
+  assert.match(sessionLaunchSource, /async function agentCatalogForProject\(/);
+  assert.match(sessionLaunchSource, /fetchAgentCatalog\(runtimeState\.host!, projectPath\)/);
+  // A remote workspace has no local instruction root and resolves its Agent
+  // catalog at the global level: project files that merely share the remote
+  // path must never be scanned on this machine.
   assert.match(
     sessionLaunchSource,
     /const localInstructionRoot = remoteWorkspace \? undefined : projectPath/,
   );
-  assert.match(sessionLaunchSource, /await loadSubagentDefinitions\(localInstructionRoot, \{/);
   assert.match(
     sessionLaunchSource,
-    /userDocuments: await activeUserSubagentDocuments\(projectPath\),/,
+    /const catalogScopeProjectPath = remoteWorkspace\s*\n\s*\? undefined/,
   );
-  assert.match(sessionLaunchSource, /await resolveSubagentProviders\(\{/);
-  assert.match(sessionLaunchSource, /subagents: subagentCatalog\.definitions,/);
+  // No local Markdown scan remains on the launch path: the catalog projection
+  // is the only definition source.
+  assert.doesNotMatch(sessionLaunchSource, /loadAgentCatalog/);
+  assert.match(sessionLaunchSource, /await resolveAgentProviders\(\{/);
+  assert.match(
+    sessionLaunchSource,
+    /definitions: availableAgents\(rootAgentLaunch\.agentCatalog\),/,
+  );
+  // The canonical definition and catalog cross to the runtime alongside the
+  // resolved delegate bindings.
+  assert.match(sessionLaunchSource, /agentDefinition: primaryAgent\.agentDefinition,/);
+  assert.match(sessionLaunchSource, /agentCatalog: primaryAgent\.agentCatalog,/);
   assert.match(sessionLaunchSource, /subagentProviders: subagentBindings\.providers,/);
   // Discovery problems must not fail the turn, only be reported.
-  assert.match(sessionLaunchSource, /"subagent definitions have problems"/);
+  assert.match(sessionLaunchSource, /"agent definitions have problems"/);
 });
 
 test("subagent models use the exact stored binding for thinking capability", () => {
@@ -68,20 +80,26 @@ test("subagent models use the exact stored binding for thinking capability", () 
   );
 });
 
-test("the sidecar forwards subagent bindings and the independent override opt-in to the runtime", () => {
-  assert.match(sidecarSource, /subagents\?: SubagentDefinition\[\];/);
+test("the sidecar forwards the canonical definition/catalog and subagent bindings to the runtime", () => {
+  assert.match(sidecarSource, /agentDefinition\?: AgentDefinition;/);
+  assert.match(sidecarSource, /agentCatalog\?: AgentCatalog;/);
   assert.match(
     sidecarSource,
     /subagentProviders\?: Record<string, RuntimeProviderConfig>;/,
   );
   assert.match(sidecarSource, /subagentModelKeys\?: string\[\];/);
+  // The retired definition-list echo stays retired: identity and delegation
+  // come from `agentDefinition` + `agentCatalog`, never a parallel list.
+  assert.match(sidecarSource, /subagents\?: never;/);
   assert.match(sessionLaunchSource, /subagentModelKeys,/);
   // Once for the reuse check, once for the constructor: a changed catalog must
   // rebuild the runtime rather than silently keep the old delegates.
-  assert.equal(sidecarSource.match(/^\s+subagents,$/gm)?.length, 2);
+  assert.equal(sidecarSource.match(/^\s+agentDefinition,$/gm)?.length, 2);
+  assert.equal(sidecarSource.match(/^\s+agentCatalog,$/gm)?.length, 2);
   assert.equal(sidecarSource.match(/^\s+subagentProviders,$/gm)?.length, 2);
   assert.equal(sidecarSource.match(/^\s+subagentModelKeys,$/gm)?.length, 2);
 });
+
 test("on-demand Task.model lookup uses unique provider matching (#286)", () => {
   assert.match(desktopSidecarSource, /findSubagentProviderSource\(/);
   assert.match(desktopSidecarSource, /subagentProviderLookupError\(/);
@@ -116,12 +134,7 @@ test("a dead host transport degrades quietly instead of warning", () => {
   // add optional context, so they check the transport first — otherwise every
   // quit files routine teardown under the same warn line as a registry that
   // genuinely cannot be read.
-  for (const fn of [
-    "refreshUserMcp",
-    "activeUserSkills",
-    "activeUserSubagentDocuments",
-    "disabledBuiltinSubagents",
-  ]) {
+  for (const fn of ["refreshUserMcp", "activeUserSkills"]) {
     const start = sessionLaunchSource.indexOf(`async function ${fn}(`);
     assert.notEqual(start, -1, fn);
     const body = sessionLaunchSource.slice(start, start + 1800);
@@ -130,6 +143,13 @@ test("a dead host transport degrades quietly instead of warning", () => {
     // dispose is rejected too, so the catch has to classify it as well.
     assert.match(body, /if \(!isHostUnavailable\(error\)\) \{/, fn);
   }
+  // The catalog read is the third quiet degradation: a dead transport
+  // resolves to `undefined` (the explicit builtin fallback), not a warning.
+  const catalogStart = sessionLaunchSource.indexOf("async function agentCatalogForProject(");
+  assert.notEqual(catalogStart, -1, "agentCatalogForProject");
+  const catalogBody = sessionLaunchSource.slice(catalogStart, catalogStart + 1800);
+  assert.match(catalogBody, /if \(!runtimeState\.host\?\.isAvailable\(\)\) return undefined;/);
+  assert.match(catalogBody, /if \(!isHostUnavailable\(error\)\) \{/);
   // The bare guard only covers a host that was never constructed.
   assert.doesNotMatch(sessionLaunchSource, /^\s+if \(!host\) return \[\];$/m);
   assert.match(
@@ -151,7 +171,7 @@ test("a dead host transport degrades quietly instead of warning", () => {
 test("the subagents page recovers when the host comes back", () => {
   // The page loads through the shared host-collection hook, which owns the
   // plugin-changed and host-status subscriptions.
-  assert.match(pageSource, /useHostCollection\(fetchSubagentPageData/);
+  assert.match(pageSource, /useHostCollection\(fetchCatalog, EMPTY_CATALOG/);
   assert.match(hostCollectionSource, /api\.onHostStatus\(\(status\) => \{\n\s+if \(status\.ok\) void reload\(\);/);
   // Both subscriptions have to be released, so the effect returns a composed
   // cleanup rather than a single unsubscribe.
@@ -159,16 +179,18 @@ test("the subagents page recovers when the host comes back", () => {
 });
 
 test("a switched-off builtin leaves the delegation catalog, not the page", () => {
-  // host-core owns the handle; every launch re-reads it, so the switch takes
-  // effect on the next prompt and the catalog keeps the row for Settings.
-  assert.match(sessionLaunchSource, /"agents\.disabledBuiltins"/);
+  // Availability is applied when the delegation list is projected from the
+  // unified catalog (`availableAgents` keeps only enabled rows), so the
+  // switch takes effect on the next prompt and the catalog keeps the row
+  // for Settings. There is no separate builtin-disable read on this path.
   assert.match(
     sessionLaunchSource,
-    /disabledBuiltins: await disabledBuiltinSubagents\(\),/,
+    /definitions: availableAgents\(rootAgentLaunch\.agentCatalog\),/,
   );
-  assert.match(
-    sessionLaunchSource,
-    /async function disabledBuiltinSubagents\(\): Promise<string\[\]>/,
-  );
-  assert.match(pageSource, /api\.setBuiltinSubagentEnabled\(handle, next\)/);
+  assert.doesNotMatch(sessionLaunchSource, /"agents\.disabledBuiltins"/);
+  assert.doesNotMatch(sessionLaunchSource, /disabledBuiltinSubagents/);
+  // The unified page has no builtin-only switch: builtin rows are read-only
+  // and enable state flows through the one scoped setAgentEnabled path.
+  assert.doesNotMatch(pageSource, /setBuiltinSubagentEnabled/);
+
 });

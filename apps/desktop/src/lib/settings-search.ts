@@ -73,90 +73,46 @@ export type SettingsNavEntry = {
 };
 
 /**
- * Row keys rendered inside the Primary-agent view of the merged Agent
- * destination. The page reuses them to select the view a search anchor
- * belongs to, so they stay the single source of truth for both the index
- * below and the in-page switch.
- *
- * Only content the page renders outside the editor sheet belongs here: the
- * sheet's own name/persona-prompt fields are closed until an agent is edited,
- * and an anchor pointing at them would scroll nowhere. The section heading,
- * scope notes, and the scope group labels are always on screen.
+ * Row keys rendered inside the single unified Agent destination. Only
+ * content the page renders outside the editor sheet belongs here: the
+ * sheet's own fields are closed until an agent is edited, and an anchor
+ * pointing at them would scroll nowhere. The section headings, scope
+ * notes, group labels, and organization controls are always on screen.
  */
-export const PRIMARY_AGENT_VIEW_KEYS = [
+export const AGENT_VIEW_KEYS = [
   "primaryAgent.title",
   "primaryAgent.description",
   "primaryAgent.scopeGlobal",
   "primaryAgent.scopeProject",
   "primaryAgent.scopeBuiltin",
   "primaryAgent.empty",
-] as const;
-
-/** Row keys rendered inside the Subagent view of the merged Agent destination. */
-export const SUBAGENT_VIEW_KEYS = [
-  "settings.subagentsGlobalPath",
-  "settings.subagentsOnlyGlobal",
-  "settings.globalScopeDescription",
-  "settings.subagentWakeTitle",
-  "settings.subagentWakeKind",
-  "settings.subagentWakeKindDesc",
-  "settings.subagentWakeKindTime",
-  "settings.subagentWakeKindToolCalls",
-  "settings.subagentWakeKindContextTokens",
-  "settings.subagentWakeUnitTokens",
-  "settings.subagentWakeKindOff",
+  "agent.organizationTitle",
+  "agent.organizationHint",
+  "agent.organizationSave",
+  "extensions.subagents.tools",
+  "extensions.subagents.model",
+  // The execution-policy section at the top of the unified page renders
+  // these rows outside the editor sheet, so they stay searchable anchors:
+  // the wake and self-handoff thresholds (owning kind/unit labels), and the
+  // continue-on-text toggle.
   "settings.subagentExecutionTitle",
-  "settings.subagentAvailableTitle",
+  "settings.subagentWakeTitle",
+  "settings.subagentWakeKindDesc",
+  "settings.subagentWakeKind",
   "settings.subagentSelfHandoffTitle",
-  "settings.subagentSelfHandoffKind",
+  "settings.subagentSelfHandoffKindDesc",
+  "settings.subagentSelfHandoffThreshold",
   "settings.subagentSelfHandoffKindContextTokens",
-  "settings.subagentSelfHandoffUnitKTokens",
   "settings.subagentSelfHandoffKindToolCalls",
   "settings.subagentSelfHandoffKindRuntime",
   "settings.subagentSelfHandoffKindOff",
+  "settings.subagentSelfHandoffUnitKTokens",
+  "settings.subagentSelfHandoffUnitCalls",
+  "settings.subagentSelfHandoffUnitMinutes",
   "settings.subagentContinueOnTextTitle",
   "settings.subagentContinueOnTextDesc",
-  "extensions.subagents.add",
-  "extensions.subagents.edit",
-  "extensions.subagents.remove",
-  "extensions.subagents.reveal",
-  "extensions.subagents.copy",
-  "extensions.subagents.sourceBuiltin",
-  "extensions.subagents.presetGeneralName",
-  "extensions.subagents.tools",
 ] as const;
 
-/**
- * The single Agent destination: primary agents and subagents are peer views
- * behind an in-page switch, not separate rail rows.
- */
-export const AGENTS_VIEW_LABEL_KEYS = {
-  primary: "settings.agentsPrimaryView",
-  subagent: "settings.agentsSubView",
-} as const;
-
-export type AgentsView = keyof typeof AGENTS_VIEW_LABEL_KEYS;
-
-/**
- * The view a search anchor belongs to, or null when the anchor is not an
- * Agent row (rail label hit or unrelated destination).
- */
-export function agentsViewForAnchor(anchor: string | null): AgentsView | null {
-  if (!anchor) return null;
-  if (
-    anchor === AGENTS_VIEW_LABEL_KEYS.primary ||
-    (PRIMARY_AGENT_VIEW_KEYS as readonly string[]).includes(anchor)
-  ) {
-    return "primary";
-  }
-  if (
-    anchor === AGENTS_VIEW_LABEL_KEYS.subagent ||
-    (SUBAGENT_VIEW_KEYS as readonly string[]).includes(anchor)
-  ) {
-    return "subagent";
-  }
-  return null;
-}
 
 export const SETTINGS_NAV: SettingsNavEntry[] = [
   {
@@ -346,12 +302,7 @@ export const SETTINGS_NAV: SettingsNavEntry[] = [
     labelKey: "settings.nav.agents",
     titleKey: "settings.nav.agents",
     group: "agent",
-    keywordKeys: [
-      ...PRIMARY_AGENT_VIEW_KEYS,
-      ...SUBAGENT_VIEW_KEYS,
-      AGENTS_VIEW_LABEL_KEYS.primary,
-      AGENTS_VIEW_LABEL_KEYS.subagent,
-    ],
+    keywordKeys: [...AGENT_VIEW_KEYS, "settings.agentsPrimaryView"],
   },
   {
     id: "projects",

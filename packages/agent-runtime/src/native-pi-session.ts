@@ -33,7 +33,7 @@ import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type {
   AgentEvent,
   AgentEventEnvelope,
-  PrimaryAgentId,
+  AgentId,
   SessionDetail,
   SessionSearchPage,
   SessionSummary,
@@ -401,15 +401,15 @@ export function nativePiService(options: { agentDir?: string; sessionRoot?: stri
  * shadows a trusted project file. `SYSTEM.md` is retired and never read.
  */
 export type NativePiPromptPersona = {
-  agentId?: PrimaryAgentId;
-  primaryAgentPrompt?: string;
+  agentId?: AgentId;
+  prompt?: string;
   appendSystemPrompt?: string;
 };
 
 /** The persona a native session resource loader is bound to. */
 export type ResolvedNativePiPersona = {
-  agentId: PrimaryAgentId;
-  primaryAgentPrompt: string;
+  agentId: AgentId;
+  prompt: string;
   appendSystemPrompt?: string;
 };
 
@@ -455,8 +455,8 @@ async function resolveNativePiPersona(
   const append = fileAppend || persona?.appendSystemPrompt?.trim();
   return {
     agentId: normalizeAgentId(persona?.agentId),
-    primaryAgentPrompt:
-      persona?.primaryAgentPrompt?.trim() || DEFAULT_RUNTIME_SYSTEM_PROMPT,
+    prompt:
+      persona?.prompt?.trim() || DEFAULT_RUNTIME_SYSTEM_PROMPT,
     ...(append ? { appendSystemPrompt: append } : {}),
   };
 }
@@ -468,7 +468,7 @@ function sameNativePiPersona(
 ): boolean {
   return (
     current.agentId === next.agentId &&
-    current.primaryAgentPrompt === next.primaryAgentPrompt &&
+    current.prompt === next.prompt &&
     (current.appendSystemPrompt ?? "") === (next.appendSystemPrompt ?? "")
   );
 }
@@ -1358,7 +1358,7 @@ export class NativePiSessionService {
         cwd: record.cwd,
         agentDir: this.agentDir,
         settingsManager,
-        systemPrompt: persona.primaryAgentPrompt,
+        systemPrompt: persona.prompt,
         appendSystemPrompt: persona.appendSystemPrompt
           ? [persona.appendSystemPrompt]
           : [],

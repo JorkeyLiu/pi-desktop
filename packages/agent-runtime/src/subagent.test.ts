@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
-import type { AgentEventEnvelope, SubagentDefinition } from "@pi-desktop/shared";
+import type { AgentEventEnvelope, AgentDefinition } from "@pi-desktop/shared";
 import type { Message } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
@@ -41,14 +41,15 @@ const provider: RuntimeProviderConfig = {
 };
 
 function definition(
-  overrides: Partial<SubagentDefinition> = {},
-): SubagentDefinition {
+  overrides: Partial<AgentDefinition> = {},
+): AgentDefinition {
   return {
+    id: "explorer",
     name: "explorer",
     description: "Search the workspace and report findings.",
     tools: ["Read", "Glob", "Grep"],
     prompt: "Find the answer and report it.",
-    source: "builtin",
+    scope: "builtin",
     ...overrides,
   };
 }
@@ -122,7 +123,7 @@ describe("composeSubagentSystemPrompt", () => {
       guidance: ["Follow the project rules."],
     });
 
-    expect(prompt).toContain('You are the "explorer" subagent');
+    expect(prompt).toContain('You are the "explorer" agent ("explorer")');
     expect(prompt).toContain("Read, Glob, Grep");
     expect(prompt).toContain("no tools that change files");
     expect(prompt).toContain("Find the answer and report it.");
@@ -164,9 +165,9 @@ describe("composeSubagentSystemPrompt", () => {
     expect(prompt).not.toMatch(/~?8,000/);
   });
 
-  it("lists resolved inherit tools and treats them as mutating when they write", () => {
+  it("lists resolved final tools and treats them as mutating when they write", () => {
     const prompt = composeSubagentSystemPrompt({
-      definition: definition({ tools: [], inheritTools: true }),
+      definition: definition({ tools: "*" }),
       toolNames: ["Read", "Skill", "Edit"],
     });
 
@@ -1670,7 +1671,6 @@ describe("SubagentRun delegate tool context", () => {
     };
     const [scoped] = scopeDelegateTools(
       [tool as never],
-      definition({ tools: ["Skill"] }),
       "delegation-1",
       undefined,
       {
@@ -1932,19 +1932,23 @@ describe("generation throughput", () => {
   });
 });
 
-describe("SubagentRun bounded nested delegation (ADR 0353)", () => {
-  it("frames a delegating definition with leaf-only spawning", () => {
+describe("SubagentRun organization-derived delegation (ADR 0354)", () => {
+  it("frames delegation capability factually from the final tool set, with no leaf-only rule", () => {
     const prompt = composeSubagentSystemPrompt({
-      definition: definition({ canDelegate: true }),
+      definition: definition(),
       toolNames: ["Read", "Task", "TaskWait"],
+      canDelegateNow: true,
+      ownerAgentId: "default",
     });
-    expect(prompt).toContain("may not spawn another delegating agent");
+    expect(prompt).toContain('delegated by the agent that started this run ("default")');
+    expect(prompt).toContain("Delegation tools are available to you");
+    expect(prompt).not.toContain("may not spawn another delegating agent");
     expect(prompt).not.toContain("or delegate further");
     const leaf = composeSubagentSystemPrompt({
       definition: definition(),
       toolNames: ["Read"],
     });
-    expect(leaf).toContain("or delegate further");
+    expect(leaf).toContain("no agents are available for you to spawn in this run");
   });
 
   it("stays alive for child reports, prompts them in, then settles", async () => {
@@ -1955,7 +1959,7 @@ describe("SubagentRun bounded nested delegation (ADR 0353)", () => {
     const onChildReportsConsumed = vi.fn();
     const onChildReportsAbandoned = vi.fn();
     const { run } = createRun({
-      definition: definition({ canDelegate: true }),
+      definition: definition(),
       pendingChildReports,
       onChildReportsConsumed,
       onChildReportsAbandoned,
@@ -2004,7 +2008,7 @@ describe("SubagentRun bounded nested delegation (ADR 0353)", () => {
   it("settles immediately when no child report is pending", async () => {
     const pendingChildReports = vi.fn().mockResolvedValue(undefined);
     const { run } = createRun({
-      definition: definition({ canDelegate: true }),
+      definition: definition(),
       pendingChildReports,
     });
     run.agent = {

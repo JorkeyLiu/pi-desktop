@@ -12,7 +12,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   normalizeSubagentWakeupSettings,
-  type SubagentDefinition,
+  type AgentDefinition,
+  BUILTIN_DEFAULT_AGENT,
 } from "@pi-desktop/shared";
 import { DesktopAgentRuntime, type RuntimeProviderConfig } from "./runtime.js";
 import { applySubagentWakeupConfigure } from "./sidecar-subagent-wakeup.js";
@@ -112,12 +113,13 @@ const commandShell = {
   isDefault: true,
 } as const;
 
-const explorer: SubagentDefinition = {
+const explorer: AgentDefinition = {
+  id: "explorer",
   name: "explorer",
   description: "Search the workspace and report findings.",
   tools: ["Read", "Glob", "Grep"],
   prompt: "Report file paths and line numbers.",
-  source: "builtin",
+  scope: "builtin",
 };
 
 function createRuntime(sessionId = "session-1") {
@@ -128,7 +130,7 @@ function createRuntime(sessionId = "session-1") {
     provider,
     commandShell: { ...commandShell },
     thinkingLevel: "medium",
-    subagents: [explorer],
+    agentCatalog: { agents: [BUILTIN_DEFAULT_AGENT, explorer], organization: { parents: { explorer: "default" } }, diagnostics: [] },
     subagentWakeup: { kind: "off" },
     onEvent: vi.fn(),
   });

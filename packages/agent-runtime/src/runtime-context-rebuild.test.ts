@@ -10,7 +10,7 @@ import {
   type ContextCompactionRecord,
   contextCompactionMark,
   type MessageUsage,
-  type PrimaryAgentId,
+  type AgentId,
   type SessionThinkingLevel,
   type UiMessage,
 } from "@pi-desktop/shared";
@@ -2257,7 +2257,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       expect((runtime as any).pendingSteerBinding).toBeUndefined();
 
       // The rebuild is deterministic: one checkpoint, no summary model call.
-        expect(host.call.mock.calls.filter(([method]) => method === "session.appendCompaction")).toHaveLength(1);
+      expect(host.call.mock.calls.filter(([method]) => method === "session.appendCompaction")).toHaveLength(1);
       const starts = eventsOf(onEvent).filter((event) => event.type === "compaction_start");
       expect(starts).toEqual([{ type: "compaction_start", reason: "manual", strategy: "task_flow" }]);
       const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");

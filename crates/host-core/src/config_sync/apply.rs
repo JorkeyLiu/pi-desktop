@@ -309,17 +309,25 @@ fn apply_entity(
         }
         return Ok(());
     }
-    if entity.domain == domains::DOMAIN_SUBAGENTS {
-        let mut input: crate::user_subagents::UserSubagentInput =
-            serde_json::from_value(entity.payload.clone())?;
+    if entity.domain == domains::DOMAIN_AGENTS {
+        if entity.entity_id == "organization" {
+            let organization: crate::agents::AgentOrganization = if entity.deleted {
+                crate::agents::AgentOrganization::default()
+            } else {
+                serde_json::from_value(entity.payload.clone())?
+            };
+            st.agents.set_organization(organization)?;
+            return Ok(());
+        }
+        let mut input: crate::agents::AgentInput = serde_json::from_value(entity.payload.clone())?;
         if !entity.deleted {
-            input.body = Some(required_resource(bundle, entity)?);
+            input.prompt = Some(required_resource(bundle, entity)?);
         }
         let id = input.id.clone().unwrap_or_default();
         if entity.deleted {
-            st.user_subagents.remove(&id)?;
-        } else if st.user_subagents.update(&id, input.clone())?.is_none() {
-            st.user_subagents.create(input)?;
+            st.agents.remove(&id, Some("global"), None)?;
+        } else if st.agents.update(&id, input.clone())?.is_none() {
+            st.agents.create(input)?;
         }
         return Ok(());
     }
@@ -563,7 +571,7 @@ fn apply_priority(domain: &str) -> u8 {
         domains::DOMAIN_INSTRUCTIONS => 30,
         domains::DOMAIN_MCP
         | domains::DOMAIN_SKILLS
-        | domains::DOMAIN_SUBAGENTS
+        | domains::DOMAIN_AGENTS
         | domains::DOMAIN_AUTOMATION
         | domains::DOMAIN_MEMORY => 40,
         domains::DOMAIN_PLUGINS => 50,

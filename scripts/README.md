@@ -67,6 +67,7 @@ The scenarios are specified in
 | `e2e-subagents.mjs` | `pnpm test:e2e:subagents` | Subagent registry over RPC, then through the real loader (D202) |
 | `e2e-send-now-subagents.mjs` | `pnpm test:e2e:send-now-subagents` | Production Composer queue and Main IPC with real Rust Host/agent sidecar and a local SSE fixture; Send now wakes TaskWait, preserves two live delegates and reports, and retains ordinary FIFO input. Uses temporary HOME/data and accepts `PI_DESKTOP_HOST_BIN` for a reused Host binary. |
 | `e2e-agent-live.mjs` | `node scripts/e2e-agent-live.mjs` | Live streaming chat through agent-runtime + host-core. Requires `PI_DESKTOP_TEST_API_KEY`, `PI_DESKTOP_TEST_BASE_URL`, and `PI_DESKTOP_TEST_MODEL` (no defaults), so it has no `pnpm` alias |
+| `e2e-agent-organization-product.mjs` | `pnpm test:e2e:agent-organization` (`:check` for static self-validation without Electron) | Real-product Electron path for unified agent definitions + organization: built Renderer/Preload/Main/sidecar/Host/Rust/SQLite/Git in an isolated temp profile, agents and organization created only through the real Settings UI (verified across an app restart), loopback SSE fixture is the only model mock, provider seeded via Host RPC. Records explicit `NOT RUN` when the unified surface is absent from the built bundle instead of passing silently |
 
 ### Configuration-sync live S3 opt-in
 

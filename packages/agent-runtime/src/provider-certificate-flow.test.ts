@@ -38,7 +38,7 @@ it.each(["session", "delegate"])(
     try {
       const done = runtime ? runtime.prompt("Hello", "user-1", "turn-1") : new SubagentRun({
         sessionId: "certificate-session", turnId: "turn-1", parentToolCallId: "task-1",
-        definition: { name: "explorer", description: "Fixture", prompt: "Reply", tools: [], source: "builtin" },
+        definition: { id: "explorer", name: "explorer", description: "Fixture", prompt: "Reply", tools: [], scope: "builtin" },
         task: "Hello", systemPrompt: "Reply", tools: [], provider, thinkingLevel: "off", onEvent,
       }).run();
       await done;

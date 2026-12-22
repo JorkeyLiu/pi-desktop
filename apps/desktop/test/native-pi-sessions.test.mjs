@@ -173,13 +173,20 @@ test("native prompt only dispatches sidecar and cannot create a host queue entry
     registrar: { handle: (channel, handler) => handlers.set(channel, handler) },
     getHost: () => host, getAgentHostBridge: () => new Proxy({}, { get: forbidden }), setNotificationViewingSessionId() {},
     getSidecar: () => ({ call: async (...args) => { calls.push(args); return { accepted: true, turnId: "native-turn" }; } }),
-    resolveNativeAgentPrompt: async () => ({ agentId: "agent", primaryAgentPrompt: "persona" }),
+    resolveNativeAgentLaunch: async () => ({
+      agentId: "agent",
+      agentDefinition: { id: "agent", name: "Agent", description: "Fixture", prompt: "persona", tools: "*", scope: "global" },
+      agentCatalog: { agents: [], organization: { parents: {} }, diagnostics: [] },
+    }),
   });
   await handlers.get(IPC.invoke.agentPrompt)({ sessionId: "native-pi:fixture", content: "prompt", messageId: "optimistic" });
   assert.deepEqual(hostCalls, ["settings.get"], "only the persona settings read reaches the Host");
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], "agent.prompt");
   assert.equal(calls[0][1].userMessageId, "optimistic");
+  assert.equal(calls[0][1].agentId, "agent");
+  assert.equal(calls[0][1].agentDefinition.prompt, "persona");
+  assert.equal("primaryAgentPrompt" in calls[0][1], false, "no retired prompt-only echo");
 });
 
 
@@ -362,9 +369,14 @@ test("desktop session fork keeps the existing host contract", async () => {
   });
   const result = await handle({ sessionId: "desktop-parent", title: "Child", throughMessageId: "m1" });
   assert.equal(result.session.id, "desktop-child");
+  // The fork's existing two-call host contract: create the child, then
+  // announce its seed so the child row can hydrate from the parent snapshot.
   assert.deepEqual(hostCalls, [{
     method: "session.fork",
     input: { sessionId: "desktop-parent", title: "Child", throughMessageId: "m1" },
+  }, {
+    method: "session.announceSeed",
+    input: { id: "desktop-child" },
   }]);
 });
 

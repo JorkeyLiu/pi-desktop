@@ -5,6 +5,7 @@ import type {
   AgentPromptAttachment,
   AppError,
   UiMessage,
+  ModelSelectionSource,
   QueuedTurnSummary,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
@@ -205,10 +206,16 @@ export function createQueueSlice({
     // with the newly selected binding. Queue rows and queue configuration
     // are untouched; only the steer itself carries this snapshot.
     const steerSession = get().sessions.find((row) => row.id === sessionId);
+    // Carry the session binding's provenance beside it when the shared
+    // session record exposes it; automatic bindings stay automatic.
+    const steerSource = (
+      steerSession as { modelSelectionSource?: ModelSelectionSource | null } | undefined
+    )?.modelSelectionSource;
     const steerSelection = steerSession?.providerId && steerSession?.modelId
       ? {
         providerId: steerSession.providerId, modelId: steerSession.modelId,
         thinkingLevel: steerSession.thinkingLevel,
+        ...(steerSource ? { modelSelectionSource: steerSource } : {}),
       }
       : undefined;
     try {

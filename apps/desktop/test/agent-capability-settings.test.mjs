@@ -21,10 +21,12 @@ const pluginsPage = readPluginsSourceSync();
 const layout = read("../src/components/settings/AgentCapabilityLayout.tsx");
 const skills = read("../src/components/settings/AgentSkillsPage.tsx");
 const mcp = read("../src/components/settings/AgentMcpPage.tsx");
-const subagents = read("../src/components/settings/AgentSubagentsPage.tsx");
-const agentsPage = read("../src/components/settings/AgentAgentsPage.tsx");
+// The unified Agents page replaced both former peer pages; `subagents` keeps
+// its historical name in this suite and reads the unified page source.
+const subagents = read("../src/components/settings/AgentAgentsPage.tsx");
+const agentsPage = subagents;
 const settingsSearch = read("../src/lib/settings-search.ts");
-const subagentSettings = read("../src/components/settings/subagent-settings.ts");
+const subagentSettings = read("../src/components/settings/agent-draft.ts");
 const hostCollection = read("../src/hooks/use-host-collection.ts");
 const mcpEditor = read("../src/components/extensions/McpEditorSheet.tsx");
 const electron = readMainSourceSync();
@@ -41,25 +43,21 @@ test("agent settings have three independent destinations and extensions have two
   assert.doesNotMatch(pluginsPage, /plugins-(?:tab|panel)-(?:mcp|skills|subagents)/);
 });
 
-test("the merged Agent destination switches primary and subagent peer views in-page", () => {
-  // One rail row, one branch: the former primaryAgents/subagents destinations
-  // must not own rail rows or branches of their own any more.
+test("the Agents destination is one unified registry page with an Organization section", () => {
+  // One rail row, one branch, one page: the former primary/subagent peer
+  // views and their tablist switch are gone.
   assert.doesNotMatch(settingsSearch, /id: "primaryAgents"/);
   assert.doesNotMatch(settingsSearch, /id: "subagents"/);
   assert.doesNotMatch(settingsPage, /tab === "primaryAgents"/);
   assert.doesNotMatch(settingsPage, /tab === "subagents"/);
-  // The switch is an accessible tablist with one tab per peer view, and each
-  // view renders the existing page unchanged.
-  assert.match(agentsPage, /role="tablist"/);
-  assert.match(agentsPage, /AGENTS_VIEW_LABEL_KEYS\.primary/);
-  assert.match(agentsPage, /AGENTS_VIEW_LABEL_KEYS\.subagent/);
-  assert.match(agentsPage, /<AgentPrimaryAgentsPage \/>/);
-  assert.match(agentsPage, /<AgentSubagentsPage \/>/);
-  assert.match(agentsPage, /role="tabpanel"/);
-  // Search arrivals land on the view that owns the anchored row; anything
-  // else defaults to the primary view.
-  assert.match(agentsPage, /agentsViewForAnchor/);
-  assert.match(agentsPage, /\?\? "primary"/);
+  assert.doesNotMatch(agentsPage, /role="tablist"/);
+  assert.doesNotMatch(agentsPage, /AGENTS_VIEW_LABEL_KEYS/);
+  assert.doesNotMatch(agentsPage, /AgentPrimaryAgentsPage|AgentSubagentsPage/);
+  // The single page renders the shared catalog and the independent
+  // Organization editor below it.
+  assert.match(agentsPage, /useHostCollection\(fetchCatalog/);
+  assert.match(agentsPage, /agent-organization-section/);
+  assert.match(agentsPage, /api\.agentOrganizationSet/);
 });
 
 test("bundled skill activation validates the catalog and writes host-owned state", () => {
@@ -103,12 +101,11 @@ test("MCP filters one list by level; skills manages explicit global/project mode
   assert.doesNotMatch(skills, /showGlobal|showProject/);
   assert.doesNotMatch(skills, /targetLevel/);
   assert.match(layout, /\{modeSwitch \?\? null\}/);
-  // Subagents are global-only, so they get no level filter and no project.
-  assert.doesNotMatch(subagents, /AgentProjectPicker|projectPath|CapabilityFilter/);
-  assert.doesNotMatch(subagentSettings, /AgentProjectPicker|projectPath|CapabilityFilter/);
-  assert.match(subagents, /settings\.globalOnly/);
-  assert.match(subagents, /t\("settings\.subagentsEmpty"\)/);
-  assert.doesNotMatch(subagents, /settings\.subagents\.empty|t\("subagents\.empty"\)/);
+  // Agents are global plus per-project definitions: the unified page picks
+  // a project and scopes create/enable queries by it.
+  assert.match(subagents, /AgentProjectPicker/);
+  assert.match(subagents, /projectPath/);
+  assert.doesNotMatch(subagents, /settings\.globalOnly/);
 });
 
 test("one search field covers the page and every row carries its level", () => {
@@ -294,7 +291,7 @@ test("a busy row does not lock the page and a refresh does not flash skeletons",
 test("toggling a capability flips locally and reverts only if the host refuses", () => {
   const cases = [
     [mcp, "setMcpServerEnabled", "server"],
-    [subagents, "setUserSubagentEnabled", "subagent"],
+    // Agents are covered explicitly below: their toggle reloads on success.
   ];
   for (const [source, method, row] of cases) {
     const toggle = source.slice(
@@ -308,6 +305,20 @@ test("toggling a capability flips locally and reverts only if the host refuses",
     assert.doesNotMatch(toggle.slice(0, toggle.indexOf("catch")), /await load\(\)/);
     assert.match(toggle, new RegExp(`catch[\\s\\S]*?enabled: ${row}\\.enabled`));
   }
+  // Agents toggle uniformly at every scope: flip the predicted provenance
+  // locally, write through the scoped setAgentEnabled, reload on success
+  // (the host's resolved enabledSource is authoritative), and restore the
+  // original provenance only when the host refuses.
+  const agentToggle = subagents.slice(
+    subagents.indexOf("const toggle = async"),
+    subagents.indexOf("const toggle = async") + 1400,
+  );
+  assert.notEqual(agentToggle, "", "agent toggle should be present");
+  assert.match(agentToggle, /const enabled = !isAgentEnabled\(agent\)/);
+  assert.match(agentToggle, /patchRow\(level, agent\.id, agentProvenanceAfterToggle\(agent, enabled\)\)/);
+  assert.match(agentToggle, /api\.setAgentEnabled\(agent\.id, enabled, agentEnabledQuery\(level, projectPath\)\)/);
+  assert.match(agentToggle.slice(0, agentToggle.indexOf("catch")), /await load\(\)/);
+  assert.match(agentToggle, /catch[\s\S]*?patchRow\(level, agent\.id, original\)/);
   // Skills toggles through the extracted management hook: the row's provenance
   // prediction flips first, the call carries the row's scope query, and a
   // response that lands after a scope switch reloads instead of patching rows
@@ -330,11 +341,10 @@ test("each capability page can create, edit, and delete without leaving settings
   assert.match(management, /api\.removeUserSkill/);
   assert.match(management, /api\.revealUserSkill/);
   assert.match(skills, /<SkillEditorSheet/);
-  assert.match(subagents, /api\.createUserSubagent/);
-  assert.match(subagents, /api\.updateUserSubagent/);
-  assert.match(subagents, /api\.removeUserSubagent/);
-  assert.match(subagents, /api\.revealSubagent/);
-  assert.match(subagents, /<SubagentEditorSheet/);
+  assert.match(subagents, /api\.createAgent/);
+  assert.match(subagents, /api\.updateAgent/);
+  assert.match(subagents, /api\.removeAgent/);
+  assert.match(subagents, /<AgentEditorSheet/);
   assert.match(mcp, /api\.upsertMcpServer/);
   assert.match(mcp, /api\.removeMcpServer/);
   // Destructive row actions arm first and say so before they fire. The
@@ -425,59 +435,47 @@ test("all capability paths are agents roots, not legacy capability directories",
   }
 });
 
-test("Settings lists shipped builtin subagents with a switch of their own", () => {
+test("Settings lists shipped builtin agents without edit or delete actions", () => {
   const api = read("../src/lib/api.ts");
-  assert.match(subagentSettings, /api\.subagentCatalog/);
-  assert.match(subagentSettings, /item\.source === "builtin"/);
-  assert.match(subagentSettings, /fallbackBuiltinDefinitions/);
-  assert.match(subagentSettings, /owned\.filter\(\(row\) => row\.enabled\)/);
-  assert.match(subagentSettings, /catalog\.builtins/);
-  assert.match(subagents, /extensions\.subagents\.sourceBuiltin/);
-  assert.match(subagents, /extensions\.subagents\.copy/);
-  assert.match(subagents, /draftFromDefinition/);
-  assert.match(subagents, /copyBuiltin/);
-  assert.match(subagents, /draft: draftFromDefinition\(definition\)/);
-  assert.doesNotMatch(subagents, /initialPresetId|presetId:/);
-  // A builtin row keeps its badge and Copy as mine, gains the switch, and still
-  // has no Reveal or Delete: there is no file behind it.
+  assert.match(api, /agentCatalog/);
+  assert.match(subagents, /const renderBuiltin = \(agent: AgentDefinition\)/);
+  assert.match(subagents, /builtin\.map\(renderBuiltin\)/);
+  // A builtin row carries an enable switch and a copy-as-mine action in the
+  // unified registry: scope badge, description, organization parentage, the
+  // toggle, and copy (gated off once a user definition covers the id) — no
+  // edit, reveal, or delete affordance and no builtin-only enable API.
+  // The toggle rides the same setAgentEnabled wire as user rows.
   const builtinRow = subagents.slice(
     subagents.indexOf("const renderBuiltin"),
-    subagents.indexOf("const renderRow"),
-  );
-  assert.notEqual(builtinRow, "", "builtin row renderer should be present");
-  assert.match(builtinRow, /IconCopy/);
-  assert.match(builtinRow, /<CapabilityToggle/);
-  assert.match(builtinRow, /checked=\{definition\.enabled\}/);
-  assert.doesNotMatch(
-    builtinRow,
-    /setUserSubagentEnabled|revealSubagent|removeUserSubagent/,
-  );
-  // A builtin row has the same shape as a user row: localized name, badge,
-  // description, and tools meta — with no extra Task(handle) line, since the
-  // name itself is the handle.
-  assert.match(builtinRow, /extensions\.subagents\.sourceBuiltin/);
-  assert.match(builtinRow, /description=\{definition\.description/);
-  assert.match(builtinRow, /definition\.inheritTools/);
-  assert.doesNotMatch(builtinRow, /command=\{/);
-  assert.doesNotMatch(builtinRow, /extensions\.subagents\.handle/);
-  const ownedRow = subagents.slice(
-    subagents.indexOf("const renderRow"),
     subagents.indexOf("const addButton"),
   );
-  assert.notEqual(ownedRow, "", "owned row renderer should be present");
-  assert.doesNotMatch(ownedRow, /command=\{/);
-  // The switch writes builtin activation, flipping locally first like the rows
-  // that own a document do.
-  const toggle = subagents.slice(
-    subagents.indexOf("const toggleBuiltin = async"),
-    subagents.indexOf("const openEdit = async"),
+  assert.notEqual(builtinRow, "", "builtin row renderer should be present");
+  assert.match(builtinRow, /agent-capability-badge/);
+  assert.match(builtinRow, /scopeBadgeKey\(agent\.scope\)/);
+  assert.match(builtinRow, /description=\{agent\.description/);
+  assert.match(builtinRow, /<CapabilityToggle/);
+  assert.match(builtinRow, /toggleBuiltin\(agent\)/);
+  assert.match(builtinRow, /<IconCopy size=\{15\} \/>/);
+  assert.match(builtinRow, /agent-copy-\$\{agent\.id\}/);
+  assert.match(builtinRow, /!ownedIds\.has\(agent\.id\)/);
+  assert.doesNotMatch(builtinRow, /onEdit|onRemove|reveal/);
+  assert.match(subagents, /const toggleBuiltin = async \(agent: AgentDefinition\)/);
+  assert.match(subagents, /api\.setAgentEnabled\(/);
+  assert.doesNotMatch(subagents, /setBuiltinSubagentEnabled/);
+  assert.doesNotMatch(api, /setBuiltinSubagentEnabled/);
+  // Owned rows reveal their definition file through the row menu and editor.
+  assert.match(subagents, /key: "reveal"/);
+  assert.match(subagents, /api\.agentReveal\(agent\.id, \{/);
+  assert.match(subagents, /onReveal=\{/);
+  assert.match(api, /agentReveal: \(id: string, target\?: AgentTarget\)/);
+  assert.match(api, /IPC\.invoke\.agentReveal/);
+  const ownedRow = subagents.slice(
+    subagents.indexOf("const renderRow"),
+    subagents.indexOf("const renderBuiltin"),
   );
-  assert.notEqual(toggle, "", "builtin toggle should be present");
-  assert.match(toggle, /api\.setBuiltinSubagentEnabled\(handle, next\)/);
-  assert.match(toggle, /enabled: next/);
-  assert.doesNotMatch(toggle.slice(0, toggle.indexOf("catch")), /await load\(\)/);
-  assert.match(toggle, /catch[\s\S]*?enabled: builtin\.enabled/);
-  assert.match(api, /setBuiltinSubagentEnabled: \(id: string, enabled: boolean\) =>/);
+  assert.notEqual(ownedRow, "", "owned row renderer should be present");
+  assert.match(ownedRow, /<CapabilityToggle/);
+  assert.doesNotMatch(ownedRow, /command=\{/);
 });
 
 test("a capability can be moved between the global and a project level", () => {

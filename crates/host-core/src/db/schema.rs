@@ -90,6 +90,8 @@ CREATE TABLE sessions (
   project_id  INTEGER REFERENCES projects(id) ON DELETE SET NULL,
   provider_id TEXT,
   model_id    TEXT,
+  model_selection_source TEXT
+               CHECK (model_selection_source IN ('user', 'agent', 'default')),
   agent_id    TEXT NOT NULL DEFAULT 'default',
   title_source TEXT NOT NULL DEFAULT 'legacy'
                CHECK (title_source IN ('legacy', 'default', 'manual', 'generated')),

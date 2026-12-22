@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Fullstack nested-delegation E2E (ADR 0353) — evidence Level 2.
+ * Fullstack nested-delegation E2E (ADR 0353/0354) — evidence Level 2.
  *
  * Real Rust host-core (NDJSON/SQLite) -> production AgentSidecar ->
  * real DesktopAgentRuntime -> loopback scripted model. The HostProcess
@@ -13,6 +13,15 @@
  * the model transport and launch configuration are fixtures. Data is a
  * throwaway HOME/data/git project. No Electron window, no user's app, no
  * real provider/paid API, no verify:ui:*.
+ *
+ * Agents here are fixture-defined (`launchCatalog` below) under the ADR
+ * 0354 unified AgentDefinition/AgentCatalog contract: identity is the
+ * declared `id`, `name` is display-only, `tools: []` makes a pure
+ * coordinator, delegation follows the organization forest, and there is
+ * no per-definition permission — the environment session value is the
+ * only permission input. This is NOT Product E2E: the product suite
+ * (scripts/e2e-agent-organization-product.mjs, owned separately) creates
+ * agents through the UI.
  *
  * This is NOT the same evidence level as scripts/e2e-nested-delegation.mjs
  * (Level 1: runtime + fixture host boundary). Here tool execution and
@@ -33,6 +42,7 @@ import { fileURLToPath } from "node:url";
 import { IPC } from "../packages/shared/dist/index.js";
 import { AgentSidecar, HostProcess } from "../packages/host-runtime/dist/index.js";
 import { resolveHostBinary } from "./e2e/host.mjs";
+import { fixtureAgentCatalog, hasOnlyUnifiedDefinitionFields, runtimeAgentFields } from "./e2e/unified-agent-fixture.mjs";
 if (process.platform === "win32") {
   throw new Error("Fullstack nested-delegation E2E requires Linux/macOS HOME isolation; no Host writes were attempted.");
 }
@@ -248,9 +258,9 @@ const invoke = (channel, args) => {
   return handler(...args);
 };
 
-// Launch fixture: exact audit conditions live here — Nexus permission
-// omitted (inherit), leaf permission explicitly "auto".
-let launchDefs = [];
+// Launch fixture: one unified catalog per scenario. Definitions carry no
+// permission field at all; F2/F4-F8 vary only the environment session value.
+let launchCatalog = fixtureAgentCatalog([], {});
 // Sessions this fixture launches as isolated (ADR 0329): production's
 // launch resolver seeds `workspaceRoot` from the Host-owned session
 // worktree; the fixture mirrors that from the same Host record.
@@ -315,7 +325,7 @@ try {
         sidecarParams: { sessionId: id, mode: "agent", ...(sessionPermissionScope ? { sessionPermissionScope } : {}), ...(workspaceRoot ? { workspaceRoot } : {}), provider: providerFor("parent"), projectPath, thinkingLevel: "off",
           commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
           subagentProviders: { "fixture/nexus": providerFor("nexus"), "fixture/worker": providerFor("worker") },
-          subagents: launchDefs } };
+          ...runtimeAgentFields(launchCatalog) } };
     },
     emitAgentEvent: (envelope) => bridge?.ingest(envelope),
     announceAndEmit: async (envelope, options) => {
@@ -334,19 +344,21 @@ try {
     isSessionBusy: coordination.isSessionBusy, log() {}, onQueueChange: () => {} });
   await bridge.agentHost.start();
 
-  // Test assembly only: mimics a user-defined global delegating subagent
-  // (isolated fixture, `canDelegate: true`) injected via launchDefs. The only
-  // shipped builtin subagent is `general`; there is no shipped nexus/main.
-  const nexusDef = { name: "nexus", description: "Coordinates leaves", tools: [], inheritTools: true,
-    canDelegate: true, prompt: "Delegate and synthesize.", source: "user",
-    model: { providerId: "fixture", modelId: "nexus" } }; // permission omitted on purpose
-  const leafDef = { name: "explorer", description: "Writes findings", tools: ["Write", "Read"],
-    permission: "auto", prompt: "Do the leaf task.", source: "user",
+  // Test assembly only: a user-defined global coordinator (tools: [] —
+  // delegation tools come from the forest position, never from the tool
+  // selection) and its leaf, in one catalog. Organization: default ->
+  // nexus -> explorer. There is no shipped nexus/main builtin.
+  const nexusDef = { id: "nexus", name: "Nexus", description: "Coordinates leaves", tools: [],
+    prompt: "Delegate and synthesize.", scope: "global",
+    model: { providerId: "fixture", modelId: "nexus" } };
+  const leafDef = { id: "explorer", name: "Explorer", description: "Writes findings", tools: ["Write", "Read"],
+    prompt: "Do the leaf task.", scope: "global",
     model: { providerId: "fixture", modelId: "worker" } };
+  const catalogFor = (agents) => fixtureAgentCatalog(agents, { nexus: "default", explorer: "nexus" });
 
   // ---------- F1: implicit finalization across real Host boundary ----------
   if (only("F1")) {
-    launchDefs = [nexusDef, { ...leafDef, permission: undefined }];
+    launchCatalog = catalogFor([nexusDef, leafDef]);
     const leafGate = gate();
     let nexusStage = 0; let parentStage = 0;
     script = async (record) => {
@@ -388,7 +400,7 @@ try {
     requests.length = 0; events.length = 0;
   }
 
-  // ---------- F2: session ask caps leaf auto (fresh + direct resume) ----------
+  // ---------- F2: session ask caps the leaf (fresh + direct resume) ----------
   async function watchPermissions({ decision = "deny", untilMs, doneWhen = null }) {
     const seen = new Set();
     const deadline = Date.now() + untilMs;
@@ -425,7 +437,7 @@ try {
     return prompts;
   }
   if (only("F2")) {
-    launchDefs = [nexusDef, leafDef]; // nexus permission omitted, leaf explicit auto
+    launchCatalog = catalogFor([nexusDef, leafDef]);
     let nexusStage = 0; let parentStage = 0; let workerStage = 0;
     script = (record) => {
       if (record.model === "worker") {
@@ -467,7 +479,7 @@ try {
       await until(() => activeTurns.has(sessionId) || workerStage >= 4, "F2 resumed turn start", 10_000).catch(() => {});
       await until(() => !activeTurns.has(sessionId), "F2 resumed turn did not settle", 30_000).catch(() => {});
       await eventWork;
-      check("F2", "fullstack session ask caps direct-resumed leaf auto Write (prompted, denied, no file)",
+      check("F2", "fullstack session ask caps direct-resumed leaf Write (prompted, denied, no file)",
         deniedResumed >= 1 && !existsSync(join(projectPath, "evil-resumed.txt")),
         `promptsDenied=${deniedResumed} fileExists=${existsSync(join(projectPath, "evil-resumed.txt"))}`);
     }
@@ -475,15 +487,15 @@ try {
   }
 
   // ---------- F4: permission tightening auto -> ask, no intervening root prompt ----------
-  // Day-1 session is auto (leaf auto write lands). The session is then
+  // Day-1 session is auto (leaf write lands). The session is then
   // tightened to ask via session.configure with NO root prompt and no
   // launch-config broadcast available to the running runtime. Admission for
   // the explicit independent resume must re-read current Host policy: the
-  // resumed leaf auto Write must prompt at the real Host and, when denied,
+  // resumed leaf Write must prompt at the real Host and, when denied,
   // leave no file. Requires runtime admission re-read (owner in flight);
   // until then this is expected RED, not a harness accommodation.
   if (only("F4")) {
-    launchDefs = [nexusDef, leafDef]; // leaf explicit auto
+    launchCatalog = catalogFor([nexusDef, leafDef]);
     let nexusStage = 0; let parentStage = 0; let workerStage = 0;
     script = (record) => {
       if (record.model === "worker") {
@@ -518,7 +530,7 @@ try {
     await freshPromptP.catch(() => {});
     const freshPrompts = await freshPromptsP;
     await eventWork;
-    check("F4", "tightening setup: fresh leaf auto Write lands under session auto without prompting",
+    check("F4", "tightening setup: fresh leaf Write lands under session auto without prompting",
       freshPrompts === 0 && existsSync(join(projectPath, "tighten-fresh.txt")),
       `prompts=${freshPrompts} fileExists=${existsSync(join(projectPath, "tighten-fresh.txt"))} workerStage=${workerStage}`);
     const leafEntryF4 = delegationIdsFromEvents().find((e) => e.parentToolCallId);
@@ -544,14 +556,14 @@ try {
     requests.length = 0; events.length = 0;
   }
 
-  // ---------- F5-F8: global default / explicit session & leaf permissions ----------
-  // Nexus permission is omitted (inherit) in every case. The global default
+  // ---------- F5-F8: environment permission matrix (global default / session) ----------
+  // Definitions carry no permission field in every case. The global default
   // is written to real Host settings; an `inherit` session resolves it at
   // admission inside the sidecar via the projected settings.get contract
   // ({ defaultPermissionMode } only — see agent-sidecar-host-proxy.test.ts).
-  async function nestedWriteSetup({ sessionMode, globalMode, leafPermission, file }) {
+  async function nestedWriteSetup({ sessionMode, globalMode, file }) {
     await host.call("settings.set", { defaultPermissionMode: globalMode });
-    launchDefs = [nexusDef, { ...leafDef, permission: leafPermission }];
+    launchCatalog = catalogFor([nexusDef, leafDef]);
     let nexusStage = 0; let parentStage = 0; let workerStage = 0;
     const content = `${file} content\n`;
     script = (record) => {
@@ -578,13 +590,13 @@ try {
 
   if (only("F5")) {
     const file = "inherit-ask.txt";
-    const sessionId = await nestedWriteSetup({ sessionMode: "inherit", globalMode: "ask", leafPermission: "auto", file });
+    const sessionId = await nestedWriteSetup({ sessionMode: "inherit", globalMode: "ask", file });
     const persisted = (await host.call("session.get", { id: sessionId }))?.session?.permissionMode;
     check("F5", "session persisted as inherit so the global default resolves at admission", persisted === "inherit", `permissionMode=${persisted}`);
     const denied = await runTurn("F5 fresh", sessionId,
       () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate a file write under inherited ask." }]),
       { decision: "deny" });
-    check("F5", "inherit session + global ask: inherit nexus / auto leaf Write prompts at real Host; denial leaves no file",
+    check("F5", "inherit session + global ask: leaf Write prompts at real Host; denial leaves no file",
       denied >= 1 && !existsSync(join(projectPath, file)),
       `promptsDenied=${denied} fileExists=${existsSync(join(projectPath, file))} proxiedSettingsGet=${proxiedCalls.some((c) => c.method === "settings.get")}`);
     const leafEntry = delegationIdsFromEvents().find((e) => e.parentToolCallId);
@@ -601,11 +613,11 @@ try {
 
   if (only("F6")) {
     const file = "inherit-auto.txt";
-    const sessionId = await nestedWriteSetup({ sessionMode: "inherit", globalMode: "auto", leafPermission: "auto", file });
+    const sessionId = await nestedWriteSetup({ sessionMode: "inherit", globalMode: "auto", file });
     const prompts = await runTurn("F6", sessionId,
       () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate a file write under inherited auto." }]),
       { decision: "deny", doneWhen: () => existsSync(join(projectPath, file)) });
-    check("F6", "inherit session + global auto: leaf auto Write lands with no Host prompt",
+    check("F6", "inherit session + global auto: leaf Write lands with no Host prompt",
       prompts === 0 && existsSync(join(projectPath, file)),
       `prompts=${prompts} fileExists=${existsSync(join(projectPath, file))} proxiedSettingsGet=${proxiedCalls.some((c) => c.method === "settings.get")}`);
     requests.length = 0; events.length = 0;
@@ -613,25 +625,30 @@ try {
 
   if (only("F7")) {
     const file = "explicit-auto-global-ask.txt";
-    const sessionId = await nestedWriteSetup({ sessionMode: "auto", globalMode: "ask", leafPermission: "auto", file });
+    const sessionId = await nestedWriteSetup({ sessionMode: "auto", globalMode: "ask", file });
     const prompts = await runTurn("F7", sessionId,
       () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate a file write under explicit session auto." }]),
       { decision: "deny", doneWhen: () => existsSync(join(projectPath, file)) });
-    check("F7", "explicit session auto beats global ask: leaf auto Write lands with no Host prompt",
+    check("F7", "explicit session auto beats global ask + definitions carry no permission: leaf Write lands with no Host prompt",
       prompts === 0 && existsSync(join(projectPath, file)),
       `prompts=${prompts} fileExists=${existsSync(join(projectPath, file))}`);
     requests.length = 0; events.length = 0;
   }
 
   if (only("F8")) {
-    const file = "auto-session-ask-leaf.txt";
-    const sessionId = await nestedWriteSetup({ sessionMode: "auto", globalMode: "auto", leafPermission: "ask", file });
-    const denied = await runTurn("F8", sessionId,
-      () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate a file write with an explicitly ask leaf." }]),
-      { decision: "deny" });
-    check("F8", "session auto + explicit child ask stays restricted: leaf Write prompts at real Host; denial leaves no file",
-      denied >= 1 && !existsSync(join(projectPath, file)),
-      `promptsDenied=${denied} fileExists=${existsSync(join(projectPath, file))}`);
+    // ADR 0354: there is no per-definition ask to hide behind a wider
+    // session. The environment accept-edits value is the sole input: a
+    // plain file Write lands with no Host prompt (Bash stays gated by the
+    // Host, out of scope for this Write-only assertion), and neither
+    // nested definition carries any permission field.
+    const file = "accept-edits-leaf.txt";
+    const sessionId = await nestedWriteSetup({ sessionMode: "accept-edits", globalMode: "ask", file });
+    const prompts = await runTurn("F8", sessionId,
+      () => invoke(IPC.invoke.agentPrompt, [{ sessionId, content: "Delegate a file write under session accept-edits." }]),
+      { decision: "deny", doneWhen: () => existsSync(join(projectPath, file)) });
+    check("F8", "no per-definition permission: session accept-edits (beats global ask) lets leaf Write land with no Host prompt; definitions carry no permission field",
+      prompts === 0 && existsSync(join(projectPath, file)) && hasOnlyUnifiedDefinitionFields([nexusDef, leafDef]),
+      `prompts=${prompts} fileExists=${existsSync(join(projectPath, file))} unifiedFields=${hasOnlyUnifiedDefinitionFields([nexusDef, leafDef])}`);
     requests.length = 0; events.length = 0;
   }
 
@@ -643,7 +660,10 @@ try {
   // never by calling host.call directly for create/settle.
   if (only("F9")) {
     await host.call("settings.set", { defaultPermissionMode: "auto" });
-    launchDefs = [nexusDef, { ...leafDef, tools: ["Write", "Edit", "Read"], permission: "auto" }];
+    // The nexus must declare Write to hold its own delegate worktree (the
+    // retired inheritTools grant used to supply it implicitly); the leaf's
+    // worktree is owned by — and settles into — the nexus worktree first.
+    launchCatalog = catalogFor([{ ...nexusDef, tools: ["Write", "Read"] }, { ...leafDef, tools: ["Write", "Edit", "Read"] }]);
     proxiedCalls.length = 0;
     let nexusStage = 0; let parentStage = 0; let workerStage = 0;
     const nexusGate = gate();
@@ -733,7 +753,7 @@ try {
   // interrupted history — after which the leaf resumes safely.
   if (only("F10")) {
     await host.call("settings.set", { defaultPermissionMode: "auto" });
-    launchDefs = [nexusDef, { ...leafDef, tools: ["Write", "Read"], permission: "auto" }];
+    launchCatalog = catalogFor([nexusDef, { ...leafDef, tools: ["Write", "Read"] }]);
     proxiedCalls.length = 0; requests.length = 0; events.length = 0;
     const gateB = gate();
     let nexusStage = 0; let parentStage = 0; let workerStage = 0;
@@ -869,7 +889,7 @@ try {
   // global `auto` default.
   if (only("F11")) {
     await host.call("settings.set", { defaultPermissionMode: "auto" });
-    launchDefs = [nexusDef, leafDef]; // leaf explicit auto
+    launchCatalog = catalogFor([nexusDef, leafDef]);
     proxiedCalls.length = 0; requests.length = 0; events.length = 0;
     let nexusStage = 0; let parentStage = 0; let workerStage = 0;
     script = (record) => {
@@ -930,7 +950,7 @@ try {
 
   // ---------- F3: Day-2 post-restart resume, direct-parent context ----------
   if (only("F3")) {
-    launchDefs = [nexusDef, { ...leafDef, permission: undefined }];
+    launchCatalog = catalogFor([nexusDef, leafDef]);
     const ROOT_MARKER = "ROOT-ONLY-MARKER-F3";
     const NEXUS_MARKER = "NEXUS-TASK-MARKER-F3";
     let nexusStage = 0; let parentStage = 0; let day2RpcResult = "";

@@ -77,6 +77,16 @@ let resolveFails = false;
 let pluginOperationFails = false;
 
 const workPanelTabs = loadModule("../src/lib/work-panel-tabs.ts", {});
+/* The real current-project selector: use-preview-target derives the
+   workspace root through it, and the stubbed state above already carries
+   the sessions/workspace/activeSessionId shape it reads. */
+const sidebarSessionGroups = loadModule("../src/lib/sidebar-session-groups.ts", {
+  "./remote-session-safety.ts": loadModule("../src/lib/remote-session-safety.ts", {}),
+});
+const sessionPanes = loadModule("../src/lib/session-panes.ts", {
+  "./remote-session-safety.ts": loadModule("../src/lib/remote-session-safety.ts", {}),
+  "./sidebar-session-groups.ts": sidebarSessionGroups,
+});
 const shared = await import("@pi-desktop/shared");
 const { useOpenPreviewTarget } = loadModule("../src/hooks/use-preview-target.ts", {
   react: React,
@@ -118,6 +128,8 @@ const { useOpenPreviewTarget } = loadModule("../src/hooks/use-preview-target.ts"
   "../lib/work-panel-tabs": workPanelTabs,
   "./use-chat-session-capability": { useChatSessionCapability: () => true },
   "../lib/remote-session-safety": { isRemoteSession, safeSessionSummary, sessionAllows },
+  "../lib/session-panes": sessionPanes,
+  "../lib/sidebar-session-groups": sidebarSessionGroups,
   "../plugins/renderer-slots/use-slots": { useSlotSessionId: () => "" },
 });
 

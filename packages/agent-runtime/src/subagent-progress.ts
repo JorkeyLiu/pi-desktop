@@ -16,7 +16,7 @@ import {
   type DelegationHandoffCheckpoint,
   type AgentEventEnvelope,
   type MessageUsage,
-  type SubagentThinkingLevel,
+  type AgentThinkingLevel,
   type GenerationThroughputTotals,
   type UiMessage,
 } from "@pi-desktop/shared";
@@ -92,7 +92,7 @@ export type DelegationView = {
   delegationId: string;
   agentName: string;
   modelId?: string;
-  thinkingLevel?: SubagentThinkingLevel;
+  thinkingLevel?: AgentThinkingLevel;
   status: string;
   startedAt: number;
   /** End of the observed run, for settled and interrupted entries alike. */
@@ -255,7 +255,7 @@ export type WaitResultSnapshot = {
   agent: string;
   status: string;
   modelId?: string;
-  thinkingLevel?: SubagentThinkingLevel;
+  thinkingLevel?: AgentThinkingLevel;
   startedAt: number;
   completedAt?: number;
   toolCalls: number;

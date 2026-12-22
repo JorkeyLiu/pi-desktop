@@ -1,5 +1,6 @@
 mod activation;
 mod agent_capabilities;
+mod agents;
 mod artifacts;
 mod audit;
 mod config_sync;
@@ -30,9 +31,7 @@ mod tool_budget;
 mod tools;
 mod transcripts;
 mod turn_queue;
-mod user_primary_agents;
 mod user_skills;
-mod user_subagents;
 mod workspace;
 
 use std::sync::Arc;

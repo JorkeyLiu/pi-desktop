@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
-import type { SubagentDefinition } from "@pi-desktop/shared";
+import type { AgentDefinition } from "@pi-desktop/shared";
 import { SubagentRun, type SubagentRunOptions } from "./subagent.js";
 import {
   MAX_SUBAGENT_HANDOFF_FAILURES,
@@ -39,13 +39,14 @@ const provider: RuntimeProviderConfig = {
 
 const TASK = "Find where the permission dialog is rendered and report the path.";
 
-function definition(): SubagentDefinition {
+function definition(): AgentDefinition {
   return {
+    id: "explorer",
     name: "explorer",
     description: "Search the workspace and report findings.",
     tools: ["Read"],
     prompt: "Find the answer and report it.",
-    source: "builtin",
+    scope: "builtin",
   };
 }
 

@@ -412,10 +412,14 @@ shared capability contract:
   duplicate checks, locked edit ids, scope text, and Test connection feedback.
   **Scan other tools** opens the external MCP workbench inline and uses the
   active Global / Project filter and selected project for its import target.
-- Subagents use one full-width global surface under `~/.agents/subagents`; they
-  have no project picker, project surface, or project-level toggle. Creating or
-  editing a subagent picks the pinned model from configured provider models, or
-  inherits the session model; it does not require typing a `provider/model` id.
+- Agents use one unified surface over `~/.agents/agents` (global) and
+  `<project>/.agents/agents` (project), with the level filter and project
+  picker like the other capability pages, plus a separate organization view
+  for the global single-parent forest (`~/.agents/organization.json`;
+  dangling references shown as dangling). Any enabled agent can be launched
+  directly. Creating or editing an agent picks the pinned model from
+  configured provider models as an object `{ providerId, modelId }` pin (or
+  leaves it unset); it never requires typing a `provider/model` id.
 - All three lists flow at natural page height, render a quiet centered empty
   state inside the panel, dim disabled rows, and store enablement in app-local
   state rather than capability files. Loading and project changes render

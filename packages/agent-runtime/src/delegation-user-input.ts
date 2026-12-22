@@ -131,7 +131,6 @@ export function parseChildInputAttachments(value: unknown): MessageAttachment[] 
        kind: "delegate",
        delegationId: owner,
        chainId: record?.delegateSessionId,
-       canDelegate: record?.canDelegate === true,
      };
    }
    if (host.delegateToolCalls.has(toolCallId) || host.delegateCallContexts.has(toolCallId)) {
@@ -164,7 +163,6 @@ export function parseChildInputAttachments(value: unknown): MessageAttachment[] 
      settled: record.run?.isSettled?.() === true,
      hasLiveLoop: typeof record.run?.steer === "function",
      parentChainId: record.parentChainId,
-     canDelegate: record.canDelegate === true,
    };
  }
 
@@ -449,14 +447,19 @@ request: AgentContinueSubagentRequest,
       ...(attribution.parentToolCallId ? { parentToolCallId: attribution.parentToolCallId } : {}),
       ...(attribution.agentName ? { agentName: attribution.agentName } : {}),
     });
-  const args = { agent: chain.agentName, task: content, resume: delegationId, source: "user", ...(attachments.length ? { attachments } : {}) };
+  // `Task` addresses agents by id, never by display name: the chain's
+  // recorded id (or its latest record's) is the only valid address; the
+  // display name remains solely as the fallback for chains rebuilt from
+  // legacy rows whose persisted identity already reads as an id slug.
+  const agentForContinue = chain.agentId ?? latestRecord?.agentId ?? chain.agentName;
+  const args = { agent: agentForContinue, task: content, resume: delegationId, source: "user", ...(attachments.length ? { attachments } : {}) };
   emitSynthetic({ type: "tool_start", toolCallId: syntheticToolCallId, toolName: SUBAGENT_TOOL_NAME, args });
   host.setPendingUserSpawn(syntheticToolCallId);
   if (images.length > 0) host.setPendingUserContinueImages(syntheticToolCallId, images);
   let result: AgentToolResult<unknown>;
   try {
     result = await taskTool.execute(syntheticToolCallId, {
-      agent: chain.agentName,
+      agent: agentForContinue,
       task: content,
       resume: delegationId,
     }, undefined, undefined);

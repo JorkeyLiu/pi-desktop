@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 /**
- * Real Agent settings UI (AgentPrimaryAgentsPage + DefaultAgentRow +
- * ComposerAgentPicker) with only the host IPC boundary as a fixture. Runs in an
+ * Real Agent settings UI (AgentAgentsPage + DefaultAgentRow +
+ * ComposerAgentPicker, ADR 0354) with only the host IPC boundary as a fixture.
+ * The fixture registers ONLY the unified pi-desktop/agent/* channels the
+ * current renderer calls (catalog/list/read/create/update/remove/
+ * setEnabled/resetEnabled/transfer/reveal/organization); the deleted
+ * legacy primary/subagent channels must not be faked here, so a missing
+ * production handler fails loudly instead of being masked. Runs in an
  * isolated Electron profile and never attaches to the user's app, providers,
  * network, or database.
  *
@@ -113,12 +118,15 @@ const BUILTIN = {
   scope: 'builtin',
   description: 'Built-in general agent.',
   prompt: 'You are the general agent.',
+  tools: '*',
 };
 let records = {
   global: [
     {
       id: 'code-reviewer',
       scope: 'global',
+      tools: ['Read', 'Grep'],
+      model: { providerId: 'fixture', modelId: 'reviewer' },
       description: 'Global reviewer',
       prompt: 'Global reviewer body',
       source: { scope: 'global', path: '/fixture/global/code-reviewer.md' },
@@ -127,6 +135,7 @@ let records = {
       id: 'planner',
       name: 'Global planner',
       scope: 'global',
+      tools: [],
       description: 'Global planning',
       prompt: 'Global plan body',
       source: { scope: 'global', path: '/fixture/global/planner.md' },
@@ -135,6 +144,7 @@ let records = {
       id: 'disabled-agent',
       name: 'Disabled agent',
       scope: 'global',
+      tools: '*',
       enabled: false,
       description: 'Switched off in capability state',
       prompt: 'Disabled persona body',
@@ -147,6 +157,7 @@ let records = {
         id: 'code-reviewer',
         name: 'Project reviewer',
         scope: 'project',
+        tools: ['Read', 'Grep', 'Write'],
         projectPath: '/fixture/project-a',
         description: 'Project reviewer description',
         prompt: 'Project reviewer body',
@@ -169,7 +180,19 @@ const traps = {
 };
 const requests = {
   catalog: [], create: [], update: [], read: [], remove: [], reveal: [],
-  setEnabled: [], resetEnabled: [], transfer: [],
+  setEnabled: [], resetEnabled: [], transfer: [], organizationGet: [], organizationSet: [],
+};
+// ADR 0354: the one global organization forest (child -> parent). The
+// builtin organization is general under default; an explicitly saved
+// empty map stays empty.
+let organization = { parents: { general: 'default' } };
+const PREF_FIELDS = ['tools', 'model', 'fallbackModels', 'thinkingLevel', 'maxTokens', 'idleTimeoutSeconds', 'maxDurationSeconds'];
+const applyPrefFields = (record, request) => {
+  for (const field of PREF_FIELDS) {
+    if (!hasKey(request, field)) continue;
+    if (request[field] === null) delete record[field];
+    else record[field] = clone(request[field]);
+  }
 };
 const skillRecords = {
   global: [
@@ -196,7 +219,7 @@ const clone = (value) => JSON.parse(JSON.stringify(value));
 const sourceFor = (scope, id, projectPath) => scope === 'project'
   ? { scope, path: projectPath + '/.agents/agents/' + id + '.md' }
   : { scope, path: '/fixture/global/' + id + '.md' };
-const invalid = (message) => ({ ok: false, error: { code: 'PRIMARY_AGENT_INVALID', message } });
+const invalid = (message) => ({ ok: false, error: { code: 'AGENT_INVALID', message } });
 
 const skillListFor = (payload) => payload.level === 'project'
   ? skillRecords.projects[payload.projectPath || ACTIVE_PROJECT] || []
@@ -361,20 +384,21 @@ const effectiveEnabled = (record, level, projectPath) => {
   return record.enabled !== false;
 };
 
-ipcMain.handle('pi-desktop/primaryAgent/catalog', (_event, payload) => {
+const catalogHandler = (_event, payload) => {
   const request = payload || {};
   requests.catalog.push(clone(request));
   if (hasKey(request, 'projectPath') && request.projectPath === null) {
-    return { ok: true, data: { agents: [BUILTIN, ...records.global], diagnostics: [], projectPath: null } };
+    return { ok: true, data: { agents: [BUILTIN, ...records.global], organization: clone(organization), diagnostics: [], projectPath: null } };
   }
   const target = readTarget(request);
   return {
     ok: true,
-    data: { agents: merged(target.projectPath), diagnostics: [], projectPath: target.projectPath },
+    data: { agents: merged(target.projectPath), organization: clone(organization), diagnostics: [], projectPath: target.projectPath },
   };
-});
+};
+ipcMain.handle('pi-desktop/agent/catalog', catalogHandler);
 
-ipcMain.handle('pi-desktop/primaryAgent/read', async (_event, payload) => {
+const readHandler = async (_event, payload) => {
   const request = payload || {};
   requests.read.push(clone(request));
   const target = readTarget(request);
@@ -382,9 +406,10 @@ ipcMain.handle('pi-desktop/primaryAgent/read', async (_event, payload) => {
   if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
   const agent = listFor(target.scope, target.projectPath).find((entry) => entry.id === request.id);
   return { ok: true, data: { agent: agent ? clone(agent) : null, body: agent ? agent.prompt : undefined } };
-});
+};
+ipcMain.handle('pi-desktop/agent/read', readHandler);
 
-ipcMain.handle('pi-desktop/primaryAgent/create', (_event, payload) => {
+const createHandler = (_event, payload) => {
   const request = payload || {};
   requests.create.push(clone(request));
   const target = writeTarget(request);
@@ -405,12 +430,14 @@ ipcMain.handle('pi-desktop/primaryAgent/create', (_event, payload) => {
     source: sourceFor(target.scope, id, target.projectPath),
   };
   if (hasKey(request, 'name')) record.name = request.name;
+  applyPrefFields(record, request);
   if (target.scope === 'project') record.projectPath = target.projectPath;
   list.push(record);
   return { ok: true, data: { agent: decorate(record, null) } };
-});
+};
+ipcMain.handle('pi-desktop/agent/create', createHandler);
 
-ipcMain.handle('pi-desktop/primaryAgent/update', (_event, payload) => {
+const updateHandler = (_event, payload) => {
   const request = payload || {};
   requests.update.push(clone(request));
   const targetId = request.targetId || request.id;
@@ -437,10 +464,12 @@ ipcMain.handle('pi-desktop/primaryAgent/update', (_event, payload) => {
   }
   if (typeof request.description === 'string') record.description = request.description;
   if (typeof request.prompt === 'string') record.prompt = request.prompt;
+  applyPrefFields(record, request);
   return { ok: true, data: { agent: decorate(record, null) } };
-});
+};
+ipcMain.handle('pi-desktop/agent/update', updateHandler);
 
-ipcMain.handle('pi-desktop/primaryAgent/remove', (_event, payload) => {
+const removeHandler = (_event, payload) => {
   const request = payload || {};
   requests.remove.push(clone(request));
   if (traps.removeOk === false) return { ok: true, data: { ok: false } };
@@ -450,15 +479,18 @@ ipcMain.handle('pi-desktop/primaryAgent/remove', (_event, payload) => {
   if (index === -1) return { ok: true, data: { ok: false } };
   list.splice(index, 1);
   return { ok: true, data: { ok: true } };
-});
+};
+ipcMain.handle('pi-desktop/agent/remove', removeHandler);
 
-ipcMain.handle('pi-desktop/primaryAgent/reveal', (_event, payload) => {
+const revealHandler = (_event, payload) => {
   const request = payload || {};
   requests.reveal.push(clone(request));
   return { ok: true, data: { ok: true } };
-});
+};
 
-ipcMain.handle('pi-desktop/primaryAgent/setEnabled', (_event, payload) => {
+ipcMain.handle('pi-desktop/agent/reveal', revealHandler);
+
+const setEnabledHandler = (_event, payload) => {
   const request = payload || {};
   requests.setEnabled.push(clone(request));
   const { id, enabled, level } = request;
@@ -480,18 +512,24 @@ ipcMain.handle('pi-desktop/primaryAgent/setEnabled', (_event, payload) => {
     const record = (records.projects[projectPath] || []).find((entry) => entry.id === id);
     if (record) record.enabled = Boolean(enabled);
   }
-  return { ok: true, data: { agent: null } };
-});
+  const updated = level === 'project'
+    ? (records.projects[projectPath] || []).find((entry) => entry.id === id)
+    : records.global.find((entry) => entry.id === id);
+  return { ok: true, data: { agent: updated ? decorate(updated, projectPath) : null } };
+};
+ipcMain.handle('pi-desktop/agent/setEnabled', setEnabledHandler);
 
-ipcMain.handle('pi-desktop/primaryAgent/resetEnabled', (_event, payload) => {
+const resetEnabledHandler = (_event, payload) => {
   const request = payload || {};
   requests.resetEnabled.push(clone(request));
   const projectPath = typeof request.projectPath === 'string' ? request.projectPath : null;
   if (projectPath && overrides[projectPath]) delete overrides[projectPath][request.id];
-  return { ok: true, data: { agent: null } };
-});
+  const restored = records.global.find((entry) => entry.id === request.id);
+  return { ok: true, data: { agent: restored ? decorate(restored, projectPath) : null } };
+};
+ipcMain.handle('pi-desktop/agent/resetEnabled', resetEnabledHandler);
 
-ipcMain.handle('pi-desktop/primaryAgent/transfer', (_event, payload) => {
+const transferHandler = (_event, payload) => {
   const move = payload || {};
   requests.transfer.push(clone(move));
   const from = move.from || {};
@@ -517,6 +555,39 @@ ipcMain.handle('pi-desktop/primaryAgent/transfer', (_event, payload) => {
   record.source = sourceFor(record.scope, record.id, toPath);
   toList.push(record);
   return { ok: true, data: { agent: decorate(record, null) } };
+};
+ipcMain.handle('pi-desktop/agent/transfer', transferHandler);
+ipcMain.handle('pi-desktop/agent/organization/get', (_event, payload) => {
+  requests.organizationGet.push(clone(payload || {}));
+  return { ok: true, data: { organization: clone(organization) } };
+});
+ipcMain.handle('pi-desktop/agent/organization/set', (_event, payload) => {
+  const request = payload || {};
+  requests.organizationSet.push(clone(request));
+  const next = request.organization || request;
+  const parents = next && typeof next === 'object' ? next.parents : null;
+  if (!parents || typeof parents !== 'object' || Array.isArray(parents)) {
+    return invalid('agent organization required');
+  }
+  for (const [child, parent] of Object.entries(parents)) {
+    if (child === parent) return invalid('agent "' + child + '" cannot be its own parent');
+  }
+  for (const child of Object.keys(parents)) {
+    const seen = new Set();
+    let current = child;
+    while (current && parents[current]) {
+      if (seen.has(current)) return invalid('organization cycle: ' + child);
+      seen.add(current);
+      current = parents[current];
+    }
+  }
+  organization = { parents: clone(parents) };
+  return { ok: true, data: { organization: clone(organization) } };
+});
+ipcMain.handle('pi-desktop/agent/list', (_event, payload) => {
+  const request = payload || {};
+  const target = readTarget(request);
+  return { ok: true, data: { agents: merged(target.projectPath) } };
 });
 
 ipcMain.handle('pi-desktop/project/list', () => ({
@@ -532,7 +603,7 @@ ipcMain.handle('pi-desktop/project/list', () => ({
 ipcMain.handle('fixture/state', () => ({
   ok: true,
   data: {
-    requests: clone(requests), records: clone(records), overrides: clone(overrides),
+    requests: clone(requests), records: clone(records), overrides: clone(overrides), organization: clone(organization),
     skillRequests: clone(skillRequests), skillRecords: clone(skillRecords),
     skillOverrides: clone(skillOverrides),
   },

@@ -1,6 +1,6 @@
-# Bounded nested delegation — production-path E2E scenarios (ADR 0353)
+# Nested delegation — production-path E2E scenarios (ADR 0353 mechanics; ADR 0354 organization)
 
-Deterministic scenarios for bounded nested delegation at the lowest level
+Deterministic scenarios for nested delegation at the lowest level
 that actually proves each behavior — no Electron run per cell. The
 production-path suite (`pnpm test:e2e:nested-delegation`,
 `scripts/e2e-nested-delegation.mjs`) drives the real built
@@ -13,19 +13,37 @@ filesystem writes in a throwaway git project; the host worktree stage (S11)
 uses the real host-core over NDJSON with real SQLite and git worktrees when
 a binary built from this source tree exists.
 
-**Test assembly and the shipped catalog.** PI-Desktop ships exactly one
-builtin subagent (`general`) and one builtin primary Agent (`default`); there
-are no shipped builtin `nexus`/`main` presets. In this suite's scenario
-labels, `Main` is the root session and `Nexus` is a *role name* for a
-test-only delegating definition: the scripts inject definitions with
-`source: "user"` and `canDelegate: true` through the runtime/launch
-assembly seam, standing in for a user-defined global subagent document (the
-adjustment a user's own `~/.agents/subagents/nexus` definition would take,
-loaded by the existing user-document mechanism covered in
-`subagent-definitions.test.ts`). They never rely on a shipped builtin
-`nexus`, and no product catalog entry is added to make them pass. The same
-delegation depth, reporting, and permission behavior applies when a real
-user-defined delegating subagent (whatever its name) drives the chain.
+**Organization contract under test (ADR 0354).** Delegation candidacy
+derives from the global single-parent `AgentOrganization` forest: a caller
+may delegate only to strict descendants reachable in the current project's
+enabled set, and traversal never penetrates a missing or disabled
+intermediate node. There is no numeric depth limit and no leaf-only tier;
+permission is the environment session's effective value for every executing
+agent. The user may root-launch any enabled agent. Recorded evidence below
+was produced against the earlier ADR 0353 bounded model and stands for the
+code it ran against; it is not re-claimed for the unified contract. Under
+ADR 0354, the dedicated product E2E has since been run and recorded (run16,
+2026-12-22: `scripts/e2e-agent-organization-product.mjs`, 11/11 PASS) —
+see the E2E section of
+`docs/spec/03-runtime/24-agent-organization-acceptance.md` for the tested
+source, environment, and per-item evidence pointers (chains deeper than two
+edges and the concurrency cap rest on unit/runtime-integration evidence
+named there, not on the product run). The historical evidence and
+disclaimers below are retained unchanged.
+
+**Test assembly and the shipped catalog.** PI-Desktop ships exactly two
+builtins, `default` and `general`, with the shipped organization
+`general -> default`; there are no shipped builtin `nexus`/`main` presets.
+In this suite's scenario labels, `Main` is the root session and `Nexus` is
+a *role name* for a test-only coordinator definition made delegating by
+placing it in the organization above the leaves (not by any definition
+flag — definitions carry no delegation opt-in). They never rely on a
+shipped builtin `nexus`, and no product catalog entry is added to make
+them pass. The same organization-derived reporting and permission behavior
+applies when a real user-defined coordinator (whatever its name) drives
+the chain. Early runs of this suite injected a test-only definition through
+the runtime/launch assembly seam; that injection detail is history, not
+the current contract.
 
 Evidence levels are distinct and must not be conflated. **Level 1**
 (`test:e2e:nested-delegation`, scenarios S1–S11) drives the real runtime
@@ -40,9 +58,9 @@ host methods the sidecar proxied), with only the model transport and
 launch configuration fixtured. A Level 1 PASS never substitutes for a
 Level 2 result on the same behavior.
 
-Accepted semantics under test (ADR 0353): one stable `delegateSessionId`
-chain plus a `delegationId` run per launch; unified context/permission cap
-(the child never exceeds caller authority); explicit `TaskWait` and
+Accepted execution mechanics under test (ADR 0353, unchanged by ADR 0354): one stable `delegateSessionId`
+chain plus a `delegationId` run per launch; unified context cap and the session's effective permission value
+for every executing agent; explicit `TaskWait` and
 implicit finalization both make the owning parent model consume each child
 report once; user resume of a leaf under completed ancestors runs
 independently — it preserves logical parent context and permission and
@@ -57,6 +75,18 @@ fallback to the session root; the subagent tab restores the shared Composer
 required by any scenario here.
 
 ## Production-path scenarios
+> **Note on the per-definition-permission rows (S8, F2, F5–F8, F11, and the
+> acceptance-E row and final-validation wording that cite them):** these rows
+> record ADR 0353-period evidence. Their premise — a definition (or an
+> omitted definition permission) attaching a permission scope that the
+> session mode then caps — was superseded by ADR 0354: definitions carry no
+> `permission` field, and permissions resolve only from the ADE
+> environment's effective session value for every executing agent. The
+> recorded outcomes are retained unchanged as the historical evidence they
+> are; they are not re-claimed as proof of the unified permission semantics,
+> which are covered by the ADR 0354 acceptance work recorded in
+> `24-agent-organization-acceptance.md` (product E2E run16, 2026-12-22,
+> plus the unit/runtime-integration evidence named there).
 
 | # | Scenario | Proves (acceptance) |
 |---|----------|---------------------|
@@ -66,7 +96,7 @@ required by any scenario here.
 | S4 | Nested leaf `ReadParentConversation` | Direct-parent (Nexus) context only — Nexus marker present, root-only marker absent (C) |
 | S5 | Root `TaskList` while a leaf runs under Nexus | Direct-child scoping / cross-branch refusal: root list names Nexus only, never the leaf id (C, E) |
 | S6 | Root stops Nexus while its leaf is held in flight | Cascade settles the whole chain; `executingDelegationIds` empty, no orphans (C, H) |
-| S7 | Nexus spawns 10 held leaves, then an 11th | Global cap refuses the extra launch with a coded message; no deadlock on release (E, H) |
+| S7 | Nexus launches held leaves one per turn until the working cap is full, then one more | Working-slot cap (ADR 0354, `agent-organization.ts` `recordHoldsWorkingSlot`/`tryAdmitWorkingSpawn`): only working runs hold slots (10), a coordinator waiting on direct children holds none, so the 11th working launch is refused in-band with the cap message, starts no worker, and does not deadlock (E, H) |
 | S8 | Session `ask`, Nexus permission omitted (inherit), leaf definition explicit `auto`; leaf writes fresh and after direct resume | Exact audited condition: the effective scope must cap the leaf at `ask` on both paths — the host boundary denies and no file lands. (Precondition control, not the audit condition: explicit Nexus `ask` — S8-control, scenario id `S8-control`) (E, Security) |
 | S9 | User steer on the running nested leaf, then user continue after settlement | Stale `expectedTurnId` rejected; steer/resume idempotent by `messageId`; steer text consumed by the leaf; completed-leaf resume runs independently with Main/Nexus not auto-woken (C, D) |
 | S10 | Dispose a runtime with a leaf in flight; reopen with its history | Restart: interrupted work recovers as `[]`-style history — no ghost worker run, no executing ids, recovered `TaskList` states the truth; legacy rows without parent fields recover as root-owned (F) |

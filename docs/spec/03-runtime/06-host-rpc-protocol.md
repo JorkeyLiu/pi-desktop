@@ -1047,8 +1047,7 @@ against a live host, and replaying one after the final row would be wrong.
   `skills.setEnabled` / `skills.resetEnabled` / `skills.setScope` /
   `skills.transfer` — user skill documents (`SKILL_INVALID` on validation failure)
 - `agents.list` / `agents.active` / `agents.read` / `agents.create` /
-  `agents.update` / `agents.remove` / `agents.setEnabled` /
-  `agents.setScope` — user subagent documents (`SUBAGENT_INVALID`)
+  `agents.update` / `agents.remove` / `agents.setEnabled` — user subagent documents (`SUBAGENT_INVALID`)
 - `mcp.list` / `mcp.active` / `mcp.upsert` / `mcp.remove` /
   `mcp.setEnabled` / `mcp.setScope` / `mcp.transfer` — user MCP server
   definitions (`MCP_INVALID`)

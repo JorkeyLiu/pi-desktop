@@ -1422,7 +1422,7 @@ describe("native persona binding and SYSTEM.md retirement", () => {
     try {
       const [summary] = await service.list();
       await service.prompt(summary.id, "persona", () => {}, undefined, {
-        primaryAgentPrompt: persona,
+        prompt: persona,
         appendSystemPrompt: appendix,
       });
       await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
@@ -1459,7 +1459,7 @@ describe("native persona binding and SYSTEM.md retirement", () => {
     try {
       const [summary] = await service.list();
       await service.prompt(summary.id, "trusted project append", () => {}, undefined, {
-        primaryAgentPrompt: "You are the fixture release captain.",
+        prompt: "You are the fixture release captain.",
         appendSystemPrompt: "CALLER-APPEND-MARKER",
       });
       await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
@@ -1554,12 +1554,12 @@ describe("native persona binding and SYSTEM.md retirement", () => {
     try {
       const [summary] = await service.list();
       await service.prompt(summary.id, "first turn", () => {}, undefined, {
-        primaryAgentPrompt: firstPersona,
+        prompt: firstPersona,
         appendSystemPrompt: "FIRST-APPENDIX",
       });
       await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
       await service.prompt(summary.id, "second turn", () => {}, undefined, {
-        primaryAgentPrompt: secondPersona,
+        prompt: secondPersona,
         appendSystemPrompt: "SECOND-APPENDIX",
       });
       await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
@@ -1600,7 +1600,7 @@ describe("native persona binding and SYSTEM.md retirement", () => {
       expect(summary.capabilities?.canPrompt).toBe(true);
       expect(service.detail(summary.id)?.readOnlyReason).toBeUndefined();
       await service.prompt(summary.id, "retired persona only", () => {}, undefined, {
-        primaryAgentPrompt: "You are the fixture reviewer.",
+        prompt: "You are the fixture reviewer.",
         appendSystemPrompt: "FIXTURE-APPENDIX",
       });
       await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
@@ -1613,7 +1613,7 @@ describe("native persona binding and SYSTEM.md retirement", () => {
       writeFileSync(join(f.project, ".pi", "extensions", "fixture.js"), "export default function() {}");
       await expect(
         service.prompt(summary.id, "gated", () => {}, undefined, {
-          primaryAgentPrompt: "You are the fixture reviewer.",
+          prompt: "You are the fixture reviewer.",
           appendSystemPrompt: "FIXTURE-APPENDIX",
         }),
       ).rejects.toMatchObject({ errorCode: "NATIVE_PI_PROJECT_UNTRUSTED" });

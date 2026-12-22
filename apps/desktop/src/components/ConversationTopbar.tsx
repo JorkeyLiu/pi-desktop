@@ -177,6 +177,7 @@ export function ConversationTopbar({
           <TooltipButton
             type="button"
             className="ct-icon-btn"
+            data-nav="new-task"
             tooltip={newTaskTooltip}
             ariaLabel={t("nav.newTask")}
             onClick={onNewTask}

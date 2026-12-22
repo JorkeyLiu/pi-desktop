@@ -3,12 +3,12 @@ import type { TFunction } from "i18next";
 import {
   keybindingDisplayParts,
   type PermissionMode,
-  type PrimaryAgentId,
   type ShortcutPlatform,
   type SessionThinkingLevel,
   type PluginComposerTransformMeta,
 } from "@pi-desktop/shared";
 import type { AppState } from "../../../stores/app-store";
+import type { ModelSelectionSource } from "../../../lib/session-model";
 import { ComposerAgentPicker } from "./ComposerAgentPicker";
 import { ComposerPermissionPicker } from "./ComposerPermissionPicker";
 import { ContextUsageInspector } from "../../../components/ContextUsageInspector";
@@ -33,10 +33,12 @@ type ContextUsage = Parameters<typeof ContextUsageInspector>[0];
 
 export type ComposerToolbarProps = {
   t: TFunction;
-  agentId: PrimaryAgentId;
+  agentId: string;
   projectPath?: string;
   providerId?: string;
   modelId?: string;
+  /** Provenance of the current draft binding, carried by non-model writes. */
+  modelSelectionSource?: ModelSelectionSource | null;
   thinkingLevel: SessionThinkingLevel;
   composerPermissionMode: Exclude<PermissionMode, "inherit">;
   permissionModePending?: boolean;
@@ -77,6 +79,7 @@ export function ComposerToolbar({
   projectPath,
   providerId,
   modelId,
+  modelSelectionSource,
   thinkingLevel,
   composerPermissionMode,
   permissionModePending = false,
@@ -156,6 +159,9 @@ export function ComposerToolbar({
                 agentId,
                 providerId,
                 modelId,
+                // Permission writes echo the binding; carry its provenance
+                // unchanged instead of implying a fresh user pick.
+                modelSelectionSource,
                 thinkingLevel,
                 permissionMode: candidate,
               });

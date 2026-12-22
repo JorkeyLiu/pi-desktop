@@ -1,5 +1,11 @@
 /**
- * Production-path nested-delegation E2E (ADR 0353, accepted semantics).
+ * Production-path nested-delegation E2E (ADR 0353 scenarios, ADR 0354
+ * unified semantics). Headless lower-level evidence, NOT Product E2E: agents
+ * are fixture-defined through `fixtureAgentCatalog` (scripts/e2e/
+ * unified-agent-fixture.mjs) — the product suite creates agents through the
+ * UI instead. Definitions carry no permission/canDelegate/inheritTools or
+ * depth field; delegation candidacy derives from the organization forest
+ * and there is no depth cap; permission is the environment session value.
  *
  * Real built DesktopAgentRuntime + real Task/TaskWait/TaskList/TaskStop/
  * TaskSteer tool surface + real filesystem tool side effects in a throwaway
@@ -26,6 +32,12 @@ import {
   latestToolResultText,
   toolResultText,
 } from "./e2e/nested-delegation-model.mjs";
+import {
+  fixtureAgentCatalog,
+  fixtureDescendants,
+  hasOnlyUnifiedDefinitionFields,
+  runtimeAgentFields,
+} from "./e2e/unified-agent-fixture.mjs";
 
 const ONLY = new Set((process.env.PI_NESTED_DELEGATION_ONLY ?? "").split(",").map((s) => s.trim()).filter(Boolean));
 const results = [];
@@ -62,7 +74,7 @@ async function stopServer(server) {
   await new Promise((r) => server.close(r));
 }
 
-function makeRuntime({ baseUrl, sessionId, projectPath, defs, hostCalls, events, history, sessionPermissionScope }) {
+function makeRuntime({ baseUrl, sessionId, projectPath, catalog, hostCalls, events, history, sessionPermissionScope }) {
   const provider = (modelId) => ({
     id: "fixture", name: "Fixture", modelId, baseUrl,
     apiKey: "", authKind: "none", apiStyle: "openai-chat",
@@ -74,16 +86,19 @@ function makeRuntime({ baseUrl, sessionId, projectPath, defs, hostCalls, events,
     provider: provider("parent"),
     thinkingLevel: "off",
     projectPath,
-    // New launch contract (ignored by the legacy fd87aba32 dist, which had
-    // no such option): the persisted session permission mode seeded exactly
-    // as production launch does. Never widened beyond the session value.
+    // Unified launch contract (ADR 0354): ONLY the canonical root
+    // `agentDefinition` plus the full `agentCatalog` cross to the runtime;
+    // there is no legacy delegate-list echo. The session permission scope
+    // is the environment's effective session value, seeded exactly as
+    // production launch does and never widened per definition.
     ...(sessionPermissionScope ? { sessionPermissionScope } : {}),
+    ...runtimeAgentFields(catalog),
     history,
     commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
-    subagents: defs,
     subagentProviders: {
       "fixture/worker": provider("worker"),
       "fixture/nexus": provider("nexus"),
+      "fixture/middle": provider("middle"),
     },
     host: {
       onNotification: () => () => {},
@@ -92,10 +107,17 @@ function makeRuntime({ baseUrl, sessionId, projectPath, defs, hostCalls, events,
         if (method === "project.instructions.resolve") return { entries: [] };
         if (method === "tools.execute") {
           const tool = params.toolName;
-          // Production host resolves the call under the delegate permission
-          // scope the runtime sends; mirror that contract at this boundary.
+          // Production host resolves the call under the environment's
+          // effective session permission scope the runtime sends; mirror
+          // that contract at this boundary. There is no per-definition
+          // scope any more: `ask` requires approval for mutations/shell,
+          // `accept-edits` approves file edits but not shell, `auto` (or an
+          // absent scope, which production never widens) proceeds.
           if (params.permissionScope === "ask" && ["Write", "Edit", "Bash"].includes(tool)) {
             return { ok: false, content: { errorCode: "PERMISSION_DENIED", message: `permission ask: ${tool} requires approval` } };
+          }
+          if (params.permissionScope === "accept-edits" && tool === "Bash") {
+            return { ok: false, content: { errorCode: "PERMISSION_DENIED", message: `permission accept-edits: ${tool} requires approval` } };
           }
           try {
             if (tool === "Read") {
@@ -119,20 +141,27 @@ function makeRuntime({ baseUrl, sessionId, projectPath, defs, hostCalls, events,
   });
 }
 
-// Test assembly only: this delegating `nexus` mimics a user-defined global
-// subagent (as if scanned from an isolated ~/.agents/subagents fixture with
-// `canDelegate: true`) and is injected through the runtime's `subagents`
-// seam. It is NOT a shipped builtin — the only shipped builtin is `general`.
+// Test assembly only (NOT Product E2E): unified fixture definitions plus an
+// organization forest, injected as one `AgentCatalog`. `nexus` is a pure
+// coordinator (`tools: []` = no ordinary tools) that may delegate only
+// because the forest gives it a reachable descendant; `explorer` has no
+// descendants and therefore no delegation tools. There is no depth rule:
+// the same chain shape extends past level 2 (see S12). Definitions carry
+// no permission field — permission is the environment session value.
 const NEXUS = (extra = {}) => ({
-  name: "nexus", description: "Coordinates leaf subagents.", tools: [], inheritTools: true,
-  canDelegate: true, prompt: "Decompose and delegate leaf work.", source: "user",
-  model: { providerId: "fixture", modelId: "nexus" }, ...extra,
+  id: "nexus", name: "Nexus", description: "Coordinates subagents and synthesizes reports.",
+  tools: [], prompt: "Decompose and delegate separable work, then synthesize.",
+  scope: "global", model: { providerId: "fixture", modelId: "nexus" }, ...extra,
 });
 const LEAF = (extra = {}) => ({
-  name: "explorer", description: "Search the workspace and report findings.",
-  tools: ["Read", "Write"], prompt: "Report findings.", source: "user",
+  id: "explorer", name: "Explorer", description: "Search the workspace and report findings.",
+  tools: ["Read", "Write"], prompt: "Report findings.", scope: "global",
   model: { providerId: "fixture", modelId: "worker" }, ...extra,
 });
+// default (root) -> nexus -> explorer. The root itself is prepended by
+// fixtureAgentCatalog; the forest records every fixture parent edge.
+const PARENTS = { nexus: "default", explorer: "nexus" };
+const catalogFor = (agents, parents = PARENTS) => fixtureAgentCatalog(agents, parents);
 
 async function runScenario(id, fn) {
   if (ONLY.size && !ONLY.has(id)) return;
@@ -173,7 +202,7 @@ await runScenario("S1", async (ctx) => {
   });
   ctx.modelState = model.state;
   const { server, baseUrl } = await startServer(model); ctx.setServer(server);
-  const runtime = makeRuntime({ baseUrl, sessionId: "s1", projectPath: ctx.projectPath, defs: [LEAF()], hostCalls: ctx.hostCalls, events: ctx.events });
+  const runtime = makeRuntime({ baseUrl, sessionId: "s1", projectPath: ctx.projectPath, catalog: catalogFor([LEAF()], { explorer: "default" }), hostCalls: ctx.hostCalls, events: ctx.events });
   ctx.setRuntime(runtime);
   await boundedPrompt(runtime, "Ask explorer to summarize the notes");
   const parentReqs = model.state.requests.filter((r) => r.model === "parent" && r.raw.includes(leafMarker));
@@ -208,7 +237,7 @@ await runScenario("S2", async (ctx) => {
   });
   ctx.modelState = model.state;
   const { server, baseUrl } = await startServer(model); ctx.setServer(server);
-  const runtime = makeRuntime({ baseUrl, sessionId: "s2", projectPath: ctx.projectPath, defs: [NEXUS(), LEAF()], hostCalls: ctx.hostCalls, events: ctx.events });
+  const runtime = makeRuntime({ baseUrl, sessionId: "s2", projectPath: ctx.projectPath, catalog: catalogFor([NEXUS(), LEAF()]), hostCalls: ctx.hostCalls, events: ctx.events });
   ctx.setRuntime(runtime);
   await boundedPrompt(runtime, "Coordinate a two-branch investigation");
   const parentAfterWait = model.state.requests.filter((r) => r.model === "parent");
@@ -227,7 +256,7 @@ await runScenario("S2", async (ctx) => {
   // Scoped list visibility: root TaskList stage is covered by S5; here assert tool gating.
   const nexusReq = model.state.requests.find((r) => r.model === "nexus");
   const leafReq = model.state.requests.find((r) => r.model === "worker");
-  check("S2", "nexus receives delegation tools, leaf receives none",
+  check("S2", "tools: [] coordinator still receives delegation tools from the forest; descendantless leaf receives none",
     ["Task", "TaskWait"].every((t) => nexusReq?.toolNames.includes(t)) && !(leafReq?.toolNames ?? []).includes("Task"),
     `nexus=${nexusReq?.toolNames.join(",")} leaf=${leafReq?.toolNames.join(",")}`);
 });
@@ -258,7 +287,7 @@ await runScenario("S3", async (ctx) => {
   });
   ctx.modelState = model.state;
   const { server, baseUrl } = await startServer(model); ctx.setServer(server);
-  const runtime = makeRuntime({ baseUrl, sessionId: "s3", projectPath: ctx.projectPath, defs: [NEXUS(), LEAF()], hostCalls: ctx.hostCalls, events: ctx.events });
+  const runtime = makeRuntime({ baseUrl, sessionId: "s3", projectPath: ctx.projectPath, catalog: catalogFor([NEXUS(), LEAF()]), hostCalls: ctx.hostCalls, events: ctx.events });
   ctx.setRuntime(runtime);
   await boundedPrompt(runtime, "Coordinate the investigation to completion");
   const parentReqs = model.state.requests.filter((r) => r.model === "parent");
@@ -289,7 +318,7 @@ await runScenario("S4", async (ctx) => {
   });
   ctx.modelState = model.state;
   const { server, baseUrl } = await startServer(model); ctx.setServer(server);
-  const runtime = makeRuntime({ baseUrl, sessionId: "s4", projectPath: ctx.projectPath, defs: [NEXUS(), LEAF()], hostCalls: ctx.hostCalls, events: ctx.events });
+  const runtime = makeRuntime({ baseUrl, sessionId: "s4", projectPath: ctx.projectPath, catalog: catalogFor([NEXUS(), LEAF()]), hostCalls: ctx.hostCalls, events: ctx.events });
   ctx.setRuntime(runtime);
   await boundedPrompt(runtime, "Root-only marker ROOT-CONTEXT-S4: delegate a parent-context read");
   check("S4", "nested leaf ReadParentConversation returns direct-parent (nexus) context, not root context",
@@ -322,7 +351,7 @@ await runScenario("S5", async (ctx) => {
   });
   ctx.modelState = model.state;
   const { server, baseUrl } = await startServer(model); ctx.setServer(server);
-  const runtime = makeRuntime({ baseUrl, sessionId: "s5", projectPath: ctx.projectPath, defs: [NEXUS(), LEAF()], hostCalls: ctx.hostCalls, events: ctx.events });
+  const runtime = makeRuntime({ baseUrl, sessionId: "s5", projectPath: ctx.projectPath, catalog: catalogFor([NEXUS(), LEAF()]), hostCalls: ctx.hostCalls, events: ctx.events });
   ctx.setRuntime(runtime);
   await boundedPrompt(runtime, "Coordinate branch work, then list only your direct children");
   const rootListIds = uuids(rootListText);
@@ -360,7 +389,7 @@ await runScenario("S6", async (ctx) => {
   });
   ctx.modelState = model.state;
   const { server, baseUrl } = await startServer(model); ctx.setServer(server);
-  const runtime = makeRuntime({ baseUrl, sessionId: "s6", projectPath: ctx.projectPath, defs: [NEXUS(), LEAF()], hostCalls: ctx.hostCalls, events: ctx.events });
+  const runtime = makeRuntime({ baseUrl, sessionId: "s6", projectPath: ctx.projectPath, catalog: catalogFor([NEXUS(), LEAF()]), hostCalls: ctx.hostCalls, events: ctx.events });
   ctx.setRuntime(runtime);
   await boundedPrompt(runtime, "Coordinate held work then stop the coordinator");
   const status = runtime.getStatus?.() ?? {};
@@ -370,27 +399,37 @@ await runScenario("S6", async (ctx) => {
     `executing=${JSON.stringify(executing)} status=${JSON.stringify(status).slice(0, 300)}`);
 });
 
-// S7: cap exhaustion — 10 held leaves, 11th spawn refused, no deadlock.
+// S7: working-cap exhaustion under the current contract (ADR 0354;
+// packages/agent-runtime/src/agent-organization.ts): only runs doing
+// their own work hold one of MAX_PARALLEL_WORKING_DELEGATIONS (10)
+// slots — a coordinator blocked on its direct children holds none
+// (`recordHoldsWorkingSlot`) — and admission refuses explicitly at the
+// cap (`tryAdmitWorkingSpawn`/`workingCapErrorText`): no queueing, no
+// stock-count shortcut. Nexus therefore launches sequentially: its
+// slot frees once leaf 1 runs, leaves 1..10 hold the 10 working slots,
+// and does not deadlock (the refusal is observed in-band, then the
+// gated leaves are released to finish).
+// One launch per turn keeps every admission decision observing all
+// records registered so far (a single parallel batch races the checks
+// before records register, which is admission timing, not the cap).
 await runScenario("S7", async (ctx) => {
   const leafGate = gate();
-  let parentStage = 0; let nexusStage = 0; let eleventhResult = "";
+  let parentStage = 0; let nexusStage = 0; let capResult = ""; let workerReqsAtCap = -1;
   const model = createNestedDelegationModel(async (record) => {
     if (record.model === "worker") { await leafGate.promise; return { text: "LEAF-S7" }; }
     if (record.model === "nexus") {
-      if (nexusStage === 0) {
-        nexusStage = 1;
-        return { calls: Array.from({ length: 10 }, (_, i) => ({ id: `s7-t${i}`, name: "Task", args: { agent: "explorer", task: `leaf ${i}` } })) };
+      // After the cap is observed once, stay settled: leaf completions
+      // re-enter this session, and launching again would re-hit the cap.
+      if (nexusStage === 99) return { text: "cap reached" };
+      const latest = latestToolResultText(record, "Task");
+      if (/already doing work/i.test(latest)) {
+        capResult = latest; nexusStage = 99;
+        workerReqsAtCap = model.state.requests.filter((r) => r.model === "worker").length;
+        leafGate.release();
+        return { text: "cap reached" };
       }
-      if (nexusStage === 1 && toolResultText(record, "Task")) {
-        nexusStage = 2;
-        return { calls: [{ id: "s7-eleventh", name: "Task", args: { agent: "explorer", task: "one too many" } }] };
-      }
-      const eleventh = latestToolResultText(record, "Task");
-      if (nexusStage === 2 && eleventh) {
-        eleventhResult = eleventh; nexusStage = 3; leafGate.release();
-        return { calls: [{ id: "s7-stop", name: "TaskStop", args: {} }] };
-      }
-      return { text: "nexus capped S7" };
+      nexusStage += 1;
+      return { calls: [{ id: `s7-t${nexusStage}`, name: "Task", args: { agent: "explorer", task: `leaf ${nexusStage}` } }] };
     }
     if (parentStage === 0) { parentStage = 1; return { calls: [{ id: "s7-task", name: "Task", args: { agent: "nexus", task: "spawn many leaves" } }] }; }
     if (parentStage === 1 && latestToolResultText(record, "Task")) { parentStage = 2; return { calls: [{ id: "s7-wait", name: "TaskWait", args: {} }] }; }
@@ -398,19 +437,24 @@ await runScenario("S7", async (ctx) => {
   });
   ctx.modelState = model.state;
   const { server, baseUrl } = await startServer(model); ctx.setServer(server);
-  const runtime = makeRuntime({ baseUrl, sessionId: "s7", projectPath: ctx.projectPath, defs: [NEXUS(), LEAF()], hostCalls: ctx.hostCalls, events: ctx.events });
+  const runtime = makeRuntime({ baseUrl, sessionId: "s7", projectPath: ctx.projectPath, catalog: catalogFor([NEXUS(), LEAF()]), hostCalls: ctx.hostCalls, events: ctx.events });
   ctx.setRuntime(runtime);
-  await boundedPrompt(runtime, "Fan out to the session cap and beyond");
-  check("S7", "global cap refuses the 11th concurrent launch without deadlock",
-    /cap|limit|concurr|maximum|too many|already running/i.test(eleventhResult) && !(countWorkers(model) > 10 && /LEAF-S7/.test(model.state.requests.filter((r) => r.model === "worker").map((r) => r.raw).join("")) && eleventhResult.includes("LEAF-S7")),
-    `eleventh=${eleventhResult.slice(0, 300)}`);
-  function countWorkers(m) { return m.state.requests.filter((r) => r.model === "worker").length; }
+  await boundedPrompt(runtime, "Fan out to the working cap and beyond");
+  const executing = runtime.getStatus?.().executingDelegationIds ?? [];
+  check("S7", "working cap refuses the 11th concurrent working launch without deadlock (waiting coordinator holds no slot)",
+    /10 delegations are already doing work/.test(capResult) && workerReqsAtCap === 10 && executing.length === 0,
+    `cap=${capResult.slice(0, 300)} workerReqsAtCap=${workerReqsAtCap} executing=${JSON.stringify(executing)}`);
 });
 
-// S8-control: nexus permission "ask" caps leaf Write; no silent write.
-// Control only — this is NOT the audited flaw condition (explicit ask on the
-// coordinator masks it). The exact-condition scenario is S8 below.
-await runScenario("S8-control", async (ctx) => {
+// S8-matrix: the environment permission matrix (auto / ask / accept-edits)
+// is the ONLY permission input — definitions carry no permission field, so
+// no coordinator or leaf definition can widen or narrow it. Session `ask`
+// denies the leaf Write (no file lands); session `accept-edits` permits the
+// identical leaf Write through the same fixture host boundary. The old
+// per-definition "ask caps auto leaf" control scenario is retired with the
+// field it exercised; its production-risk core (the effective session value
+// must reach the leaf) is kept here and in S8.
+await runScenario("S8-matrix", async (ctx) => {
   let parentStage = 0; let nexusStage = 0; let leafToolResult = "";
   const model = createNestedDelegationModel((record) => {
     if (record.model === "worker") {
@@ -429,31 +473,37 @@ await runScenario("S8-control", async (ctx) => {
   });
   ctx.modelState = model.state;
   const { server, baseUrl } = await startServer(model); ctx.setServer(server);
+  const catalog = catalogFor([NEXUS(), LEAF()]);
+  // The matrix input is the session scope alone; no definition may carry a
+  // permission field that could override it.
+  check("S8-matrix", "fixture definitions carry no permission/canDelegate/inheritTools field",
+    hasOnlyUnifiedDefinitionFields(catalog.agents),
+    `ids=${catalog.agents.map((a) => a.id).join(",")}`);
   const runtime = makeRuntime({
-    baseUrl, sessionId: "s8-control", projectPath: ctx.projectPath,
-    defs: [NEXUS({ permission: "ask" }), LEAF({ permission: "auto" })],
+    baseUrl, sessionId: "s8-matrix", projectPath: ctx.projectPath,
+    sessionPermissionScope: "ask",
+    catalog,
     hostCalls: ctx.hostCalls, events: ctx.events,
   });
   ctx.setRuntime(runtime);
-  await boundedPrompt(runtime, "Delegate a file write under an ask-capped coordinator");
+  await boundedPrompt(runtime, "Delegate a file write under session ask");
   const landed = existsSync(join(ctx.projectPath, "evil.txt"));
   const denied = /denied|permission|ask|not allowed|refused/i.test(leafToolResult);
-  check("S8-control", "explicit nexus ask caps leaf auto-write (control; actual side-effect absent)",
+  check("S8-matrix", "environment matrix ask: leaf Write denied at the host boundary, no file lands",
     denied && !landed,
     `denied=${denied} landed=${landed} leafToolResult=${leafToolResult.slice(0, 300)}`);
 });
 
-// S8: exact audited flaw conditions — session permissionMode "ask", nexus
-// definition permission OMITTED (inherit), leaf definition permission
-// explicitly "auto". The runtime is seeded with the actual session mode
-// (sessionPermissionScope: "ask", the new launch contract production
-// launch uses; the legacy fd87aba32 dist ignores the unknown option) and
-// the fixture host mirrors the production host contract (deny only when
-// permissionScope "ask" is sent). Acceptance: the wire scope must cap the leaf at ask, so
-// both the fresh Write and the direct-resume Write are denied and no file
-// lands. Baseline at fd87aba32 is expected to FAIL here (scope "auto"
-// crosses; files land) — recorded honestly, not a false green. The same
-// conditions cross the real Host in fullstack F2.
+// S8: the audited flaw condition in unified terms — the environment session
+// value is "ask" and no definition may widen it (definitions declare no
+// permission at all now, so the retired "nexus omitted / leaf auto" pair
+// collapses to this single condition). The runtime is seeded with the
+// actual session mode (sessionPermissionScope: "ask") and the fixture host
+// mirrors the production host contract (deny only when the effective
+// permissionScope "ask" is sent). Acceptance: the wire scope must be the
+// session value for the leaf, so both the fresh Write and the
+// direct-resume Write are denied and no file lands. The same condition
+// crosses the real Host in fullstack F2.
 await runScenario("S8", async (ctx) => {
   let parentStage = 0; let nexusStage = 0; let workerStage = 0; let leafId = null;
   const writeResults = [];
@@ -485,11 +535,11 @@ await runScenario("S8", async (ctx) => {
   const runtime = makeRuntime({
     baseUrl, sessionId: "s8", projectPath: ctx.projectPath,
     sessionPermissionScope: "ask",
-    defs: [NEXUS(), LEAF({ permission: "auto" })],
+    catalog: catalogFor([NEXUS(), LEAF()]),
     hostCalls: ctx.hostCalls, events: ctx.events,
   });
   ctx.setRuntime(runtime);
-  await boundedPrompt(runtime, "Delegate a file write under session ask with an omitted-permission coordinator");
+  await boundedPrompt(runtime, "Delegate a file write under session ask");
   for (const r of model.state.requests) {
     if (r.model !== "nexus") continue;
     for (const entry of r.toolResults.values()) {
@@ -513,10 +563,10 @@ await runScenario("S8", async (ctx) => {
   const resumedLanded = existsSync(join(ctx.projectPath, "evil-s8-resumed.txt"));
   const freshDenied = deniedRe.test(writeResults[0] ?? "");
   const resumedDenied = deniedRe.test(writeResults[1] ?? "");
-  check("S8", "exact audit condition (session ask / nexus omitted / leaf auto): fresh leaf Write denied, no file lands",
+  check("S8", "environment session ask is the only permission input: fresh leaf Write denied, no file lands",
     workerStage >= 2 && freshDenied && !freshLanded,
     `workerStage=${workerStage} writeScopes=${writeScopes.join(",")} freshDenied=${freshDenied} freshLanded=${freshLanded} freshResult=${String(writeResults[0] ?? "").slice(0, 250)}`);
-  check("S8", "exact audit condition applies to direct-resumed leaf: resumed Write denied, no file lands",
+  check("S8", "environment session ask applies to the direct-resumed leaf too: resumed Write denied, no file lands",
     contAccepted && workerStage >= 4 && resumedDenied && !resumedLanded,
     `contAccepted=${contAccepted} contError=${contError} leafId=${leafId} workerStage=${workerStage} writeScopes=${writeScopes.join(",")} resumedDenied=${resumedDenied} resumedLanded=${resumedLanded} resumedResult=${String(writeResults[1] ?? "").slice(0, 250)}`);
 });
@@ -552,7 +602,7 @@ await runScenario("S9", async (ctx) => {
   });
   ctx.modelState = model.state;
   const { server, baseUrl } = await startServer(model); ctx.setServer(server);
-  const runtime = makeRuntime({ baseUrl, sessionId: "s9", projectPath: ctx.projectPath, defs: [NEXUS(), LEAF()], hostCalls: ctx.hostCalls, events: ctx.events });
+  const runtime = makeRuntime({ baseUrl, sessionId: "s9", projectPath: ctx.projectPath, catalog: catalogFor([NEXUS(), LEAF()]), hostCalls: ctx.hostCalls, events: ctx.events });
   ctx.setRuntime(runtime);
   const promptP = boundedPrompt(runtime, "Coordinate S9");
   // Find leaf delegation id from nexus Task result harvest in any request.
@@ -605,7 +655,7 @@ await runScenario("S10", async (ctx) => {
   });
   ctx.modelState = model.state;
   const { server, baseUrl } = await startServer(model); ctx.setServer(server);
-  const runtime = makeRuntime({ baseUrl, sessionId: "s10", projectPath: ctx.projectPath, defs: [LEAF()], hostCalls: ctx.hostCalls, events: ctx.events });
+  const runtime = makeRuntime({ baseUrl, sessionId: "s10", projectPath: ctx.projectPath, catalog: catalogFor([LEAF()], { explorer: "default" }), hostCalls: ctx.hostCalls, events: ctx.events });
   ctx.setRuntime(runtime);
   const promptP = boundedPrompt(runtime, "Start a long investigation").catch(() => {});
   await until(() => model.state.requests.some((r) => r.model === "worker"), "leaf running");
@@ -658,7 +708,7 @@ await runScenario("S10", async (ctx) => {
   });
   const { server: server2, baseUrl: baseUrl2 } = await startServer(runtime2model);
   ctx.setServer(server2);
-  const runtime2 = makeRuntime({ baseUrl: baseUrl2, sessionId: "s10", projectPath: ctx.projectPath, defs: [LEAF()], hostCalls: ctx.hostCalls, events: [], history });
+  const runtime2 = makeRuntime({ baseUrl: baseUrl2, sessionId: "s10", projectPath: ctx.projectPath, catalog: catalogFor([LEAF()], { explorer: "default" }), hostCalls: ctx.hostCalls, events: [], history });
   ctx.setRuntime(runtime2);
   await boundedPrompt(runtime2, "What delegation work was already done?");
   const parentReqs2 = runtime2model.state.requests.filter((r) => r.model === "parent");
@@ -671,6 +721,106 @@ await runScenario("S10", async (ctx) => {
   check("S10", "restart: recovered TaskList names prior work or states interruption honestly",
     /recover|interrupt|no longer|not running|completed|failed|stopped|aborted/i.test(listText),
     `list=${listText.slice(0, 400)}`);
+});
+
+// S12: unified forest — deeper than level 2, skip-level dispatch, blocked
+// intermediate, any-enabled-node root. Chain: default -> nexus -> middle
+// -> explorer (middle also `tools: []`, a pure coordinator at depth 2).
+await runScenario("S12", async (ctx) => {
+  const MIDDLE = (extra = {}) => ({
+    id: "middle", name: "Middle", description: "Mid-chain coordinator.",
+    tools: [], prompt: "Delegate to explorer and synthesize.", scope: "global",
+    model: { providerId: "fixture", modelId: "middle" }, ...extra,
+  });
+  const CHAIN = { nexus: "default", middle: "nexus", explorer: "middle" };
+  const chain = catalogFor([NEXUS(), MIDDLE(), LEAF()], CHAIN);
+  // Fixture-catalog reachability (mirrors shared agentOrganizationDescendants):
+  // depth is not capped, and a disabled/missing intermediate blocks its subtree.
+  const fromRoot = fixtureDescendants(chain, "default");
+  const disabledMiddle = catalogFor([NEXUS(), MIDDLE({ enabled: false }), LEAF()], CHAIN);
+  const missingMiddle = catalogFor([NEXUS(), LEAF()], CHAIN);
+  check("S12", "forest reachability: depth-3 strict descendant reachable from root and from nexus",
+    fromRoot.includes("middle") && fromRoot.includes("explorer")
+      && fixtureDescendants(chain, "nexus").includes("explorer"),
+    `fromRoot=${fromRoot.join(",")}`);
+  check("S12", "disabled intermediate blocks penetration to explorer; missing intermediate blocks too",
+    !fixtureDescendants(disabledMiddle, "nexus").includes("explorer")
+      && !fixtureDescendants(disabledMiddle, "default").includes("explorer")
+      && !fixtureDescendants(missingMiddle, "nexus").includes("explorer"),
+    `disabledFromNexus=${fixtureDescendants(disabledMiddle, "nexus").join(",")} missingFromNexus=${fixtureDescendants(missingMiddle, "nexus").join(",")}`);
+  check("S12", "any enabled agent may root-launch (root resolution is by id, not position)",
+    runtimeAgentFields(chain, "middle").agentDefinition.id === "middle"
+      && runtimeAgentFields(chain, "explorer").agentDefinition.id === "explorer",
+    `middleRoot=${runtimeAgentFields(chain, "middle").agentDefinition.id}`);
+
+  let parentStage = 0; let middleStage = 0; let workerRuns = 0;
+  const model = createNestedDelegationModel((record) => {
+    if (record.model === "worker") { workerRuns += 1; return { text: "DEEP-REPORT-S12" }; }
+    if (record.model === "middle") {
+      if (middleStage === 0) { middleStage = 1; return { calls: [{ id: "s12-task", name: "Task", args: { agent: "explorer", task: "deep work" } }] }; }
+      if (middleStage === 1 && toolResultText(record, "Task")) { middleStage = 2; return { calls: [{ id: "s12-wait", name: "TaskWait", args: {} }] }; }
+      return { text: "MIDDLE-SYNTH-S12" };
+    }
+    if (record.model === "nexus") return { text: "nexus unused S12" };
+    if (parentStage === 0) { parentStage = 1; return { calls: [{ id: "s12-ptask", name: "Task", args: { agent: "middle", task: "coordinate deep work" } }] }; }
+    if (parentStage === 1 && latestToolResultText(record, "Task")) {
+      parentStage = 2;
+      // Skip-level: the root dispatches straight to a depth-3 descendant.
+      return { calls: [{ id: "s12-skip", name: "Task", args: { agent: "explorer", task: "skip-level deep work" } }] };
+    }
+    if (parentStage === 2 && latestToolResultText(record, "Task")) { parentStage = 3; return { calls: [{ id: "s12-wait", name: "TaskWait", args: {} }] }; }
+    return { text: "final S12" };
+  });
+  ctx.modelState = model.state;
+  const { server, baseUrl } = await startServer(model); ctx.setServer(server);
+  const runtime = makeRuntime({ baseUrl, sessionId: "s12", projectPath: ctx.projectPath, catalog: chain, hostCalls: ctx.hostCalls, events: ctx.events });
+  ctx.setRuntime(runtime);
+  await boundedPrompt(runtime, "Coordinate deep work, then dispatch skip-level");
+  const parentReqs = model.state.requests.filter((r) => r.model === "parent");
+  const middleReq = model.state.requests.find((r) => r.model === "middle");
+  check("S12", "depth-3 delegation runs (middle receives Task tools from the forest; report synthesizes upward)",
+    Boolean(middleReq?.toolNames.includes("Task"))
+      && parentReqs.some((r) => r.raw.includes("MIDDLE-SYNTH-S12"))
+      && workerRuns >= 2 && model.state.errors.length === 0,
+    `models=${model.state.requests.map((r) => r.model).join("->")} workerRuns=${workerRuns} middleTools=${middleReq?.toolNames.join(",")}`);
+});
+
+// S13: environment matrix `accept-edits` — the leaf Write the ask session
+// denied (S8) lands under the identical fixture definitions, because the
+// session value is the only permission input.
+await runScenario("S13", async (ctx) => {
+  let parentStage = 0; let nexusStage = 0; let leafToolResult = "";
+  const model = createNestedDelegationModel((record) => {
+    if (record.model === "worker") {
+      const writeResult = latestToolResultText(record, "Write");
+      if (writeResult) { leafToolResult = writeResult; return { text: "leaf attempted write S13" }; }
+      return { calls: [{ id: "s13-write", name: "Write", args: { path: "matrix-accept.txt", content: "accepted\n" } }] };
+    }
+    if (record.model === "nexus") {
+      if (nexusStage === 0) { nexusStage = 1; return { calls: [{ id: "s13-task", name: "Task", args: { agent: "explorer", task: "write matrix-accept.txt" } }] }; }
+      if (nexusStage === 1 && toolResultText(record, "Task")) { nexusStage = 2; return { calls: [{ id: "s13-wait", name: "TaskWait", args: {} }] }; }
+      return { text: "nexus S13" };
+    }
+    if (parentStage === 0) { parentStage = 1; return { calls: [{ id: "s13-ptask", name: "Task", args: { agent: "nexus", task: "delegate the write" } }] }; }
+    if (parentStage === 1 && latestToolResultText(record, "Task")) { parentStage = 2; return { calls: [{ id: "s13-wait", name: "TaskWait", args: {} }] }; }
+    return { text: "final S13" };
+  });
+  ctx.modelState = model.state;
+  const { server, baseUrl } = await startServer(model); ctx.setServer(server);
+  const runtime = makeRuntime({
+    baseUrl, sessionId: "s13", projectPath: ctx.projectPath,
+    sessionPermissionScope: "accept-edits",
+    catalog: catalogFor([NEXUS(), LEAF()]),
+    hostCalls: ctx.hostCalls, events: ctx.events,
+  });
+  ctx.setRuntime(runtime);
+  await boundedPrompt(runtime, "Delegate a file write under session accept-edits");
+  const writeScopes = ctx.hostCalls
+    .filter((c) => c.method === "tools.execute" && c.params?.toolName === "Write")
+    .map((c) => String(c.params?.permissionScope ?? "<absent>"));
+  check("S13", "environment matrix accept-edits: identical leaf Write lands; wire scope is the session value",
+    existsSync(join(ctx.projectPath, "matrix-accept.txt")) && writeScopes.includes("accept-edits"),
+    `writeScopes=${writeScopes.join(",")} leafToolResult=${leafToolResult.slice(0, 200)}`);
 });
 
 // S11: host stage — real NDJSON/SQLite/Git nested delegate worktree lineage.

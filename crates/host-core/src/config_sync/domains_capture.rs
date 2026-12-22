@@ -260,35 +260,38 @@ fn capture_skills(
     Ok((result, resources))
 }
 
-fn capture_subagents(
-    st: &mut AppState,
-    key: &VaultKey,
-) -> Result<(Vec<PortableEntity>, ResourceMap)> {
+fn capture_agents(st: &mut AppState, key: &VaultKey) -> Result<(Vec<PortableEntity>, ResourceMap)> {
     let mut result = Vec::new();
     let mut resources = BTreeMap::new();
-    for record in st.user_subagents.list()? {
+    for record in st.agents.list(None)? {
+        if record.scope != "global" {
+            continue;
+        }
         let bytes = st
-            .user_subagents
-            .read(&record.id)?
+            .agents
+            .read(&record.id, None)?
             .map(|(_, body)| body.into_bytes())
-            .ok_or_else(|| anyhow::anyhow!("subagent disappeared while capturing"))?;
+            .ok_or_else(|| anyhow::anyhow!("agent disappeared while capturing"))?;
         let resource_id = object_id(key, &bytes);
         resources.entry(resource_id.clone()).or_insert(bytes);
         let mut payload = serde_json::to_value(&record)?;
         strip_keys(
             &mut payload,
-            &["path", "sizeBytes", "createdAt", "updatedAt"],
+            &[
+                "source",
+                "path",
+                "sizeBytes",
+                "createdAt",
+                "updatedAt",
+                "enabled",
+                "enabledSource",
+                "globalEnabled",
+            ],
         );
-        if let Some(object) = payload.as_object_mut() {
-            object.insert(
-                "bodyResourceId".to_string(),
-                Value::String(resource_id.clone()),
-            );
-        }
         result.push(entity(
-            DOMAIN_SUBAGENTS,
-            format!("subagent:{}", record.id),
-            record.name,
+            DOMAIN_AGENTS,
+            format!("agent:{}", record.id),
+            record.name.clone(),
             payload,
             true,
             false,
@@ -296,6 +299,17 @@ fn capture_subagents(
             vec![resource_id],
         ));
     }
+    let (organization, _diagnostics) = st.agents.organization();
+    result.push(entity(
+        DOMAIN_AGENTS,
+        "organization",
+        "Organization",
+        serde_json::to_value(&organization)?,
+        true,
+        false,
+        false,
+        Vec::new(),
+    ));
     Ok((result, resources))
 }
 
@@ -702,8 +716,8 @@ pub(crate) fn capture(
         snapshot.manifest.entities.extend(entities);
         snapshot.resources.extend(resources);
     }
-    if selection.is_selected(DOMAIN_SUBAGENTS) {
-        let (entities, resources) = capture_subagents(st, key)?;
+    if selection.is_selected(DOMAIN_AGENTS) {
+        let (entities, resources) = capture_agents(st, key)?;
         snapshot.manifest.entities.extend(entities);
         snapshot.resources.extend(resources);
     }

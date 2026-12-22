@@ -30,8 +30,7 @@
 
 import {
   isDelegationHandoffCheckpoint,
-  normalizeSubagentName,
-  SUBAGENT_THINKING_LEVELS,
+  AGENT_THINKING_LEVELS,
   type DelegationHandoffCheckpoint,
   type MessageUsage,
   type GenerationThroughputTotals,
@@ -39,6 +38,7 @@ import {
 } from "@pi-desktop/shared";
 import { isRecord, timestampMs } from "./agent-messages.js";
 import type { SubagentHandoffPersistenceError } from "./subagent-handoff.js";
+import { persistedAgentName } from "./delegation-history.js";
 import type { DelegationView, UserIntervention, WaitResultSnapshot } from "./subagent-progress.js";
 
 /**
@@ -143,7 +143,7 @@ function stringValue(record: Record<string, unknown> | undefined, key: string): 
 /** Accept a persisted thinking level only when it is a real level. */
 function thinkingLevelValue(value: unknown): DelegationView["thinkingLevel"] {
   if (typeof value !== "string") return undefined;
-  return SUBAGENT_THINKING_LEVELS.find((level) => level === value);
+  return AGENT_THINKING_LEVELS.find((level) => level === value);
 }
 
 /** Read a persisted `{ code, message }` error or handoff-failure record. */
@@ -272,7 +272,7 @@ export function buildRecoveredDelegations(
     const details = detailsOf(row);
     const delegationId = stringValue(details, "delegationId");
     if (!delegationId) continue;
-    const agentName = normalizeSubagentName(
+    const agentName = persistedAgentName(
       stringValue(args, "agent") ?? stringValue(details, "agent") ?? "",
     );
     if (!agentName) continue;

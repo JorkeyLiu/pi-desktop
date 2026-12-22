@@ -12,7 +12,7 @@ import {
   latestDelegationHandoffCheckpoint,
   type DelegationHandoffCheckpoint,
   type DelegationHandoffDirective,
-  type SubagentDefinition,
+  type AgentDefinition,
   type UiMessage,
 } from "@pi-desktop/shared";
 import { hydrateAttachmentHistory } from "./attachment-history.js";
@@ -113,14 +113,14 @@ export function noHistoryResumeErrorMessage(
 
 export type ResumeModelContext = {
   /** Definition pins plus fallback keys this definition may resolve. */
-  definitionKeys: (definition: SubagentDefinition) => Set<string>;
+  definitionKeys: (definition: AgentDefinition) => Set<string>;
   /** Opt-in override keys, separate from definition-only pinned bindings. */
   availableOverrideKeys: () => string[];
   /** Current binding for a delegation-model key, when granted. */
   bindingFor: (key: string) => RuntimeProviderConfig | undefined;
   /** This definition's own provider (its pin, or the session model). */
   definitionProvider: (
-    definition: SubagentDefinition,
+    definition: AgentDefinition,
   ) => RuntimeProviderConfig | undefined;
   sessionProvider: RuntimeProviderConfig;
   /** On-demand grant resolution for a previously resolved key. */
@@ -135,7 +135,7 @@ export type ResumeModelContext = {
  */
 export async function resumedChainProvider(
   chain: DelegationChain,
-  definition: SubagentDefinition,
+  definition: AgentDefinition,
   context: ResumeModelContext,
 ): Promise<RuntimeProviderConfig | undefined> {
   const modelId = chain.latestModelId?.trim().toLowerCase();

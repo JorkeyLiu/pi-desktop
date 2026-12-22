@@ -8,8 +8,9 @@ import { DesktopAgentRuntime } from "./runtime.js";
 import type { RuntimeProviderConfig } from "./runtime.js";
 import type {
   CommandShellOption,
-  SubagentDefinition,
+  AgentDefinition,
 } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 
 /**
  * Delivery acceptance: a delegation report counts as delivered only when the
@@ -120,12 +121,13 @@ const commandShell: CommandShellOption = {
   isDefault: true,
 };
 
-const explorer: SubagentDefinition = {
+const explorer: AgentDefinition = {
+  id: "explorer",
   name: "explorer",
   description: "Search the workspace and report findings.",
   tools: ["Read", "Glob", "Grep"],
   prompt: "Report file paths and line numbers.",
-  source: "builtin",
+  scope: "builtin",
 };
 
 function createRuntime(
@@ -139,7 +141,7 @@ function createRuntime(
     provider,
     commandShell,
     thinkingLevel: "medium",
-    subagents: [explorer],
+    agentCatalog: { agents: [BUILTIN_DEFAULT_AGENT, explorer], organization: { parents: { explorer: "default" } }, diagnostics: [] },
     onEvent: overrides.onEvent ?? vi.fn(),
   });
 }

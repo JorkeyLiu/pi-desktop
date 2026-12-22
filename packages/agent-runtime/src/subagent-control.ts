@@ -57,8 +57,6 @@ export type SteerTargetState = {
   hasLiveLoop: boolean;
   /** Owning delegation chain when spawned by a delegating subagent (ADR 0353). */
   parentChainId?: string;
-  /** Whether this delegation may itself delegate (ADR 0353). */
-  canDelegate?: boolean;
 };
 
 export type SteerInput = {

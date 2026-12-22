@@ -20,7 +20,7 @@ import type { Logger } from "../logger";
 import type { PersistenceOutbox } from "../persistence-outbox";
 import type { ComposerCommandService } from "./composer-ipc";
 import type { IpcRegistrar } from "./types";
-import type { NativePiAgentPrompt } from "../runtime/primary-agent-launch";
+import type { NativePiAgentLaunch } from "../runtime/agent-launch";
 import type { AnnounceAndEmitOptions } from "../runtime/sidecar";
 
 export type AgentIpcDependencies = {
@@ -63,7 +63,7 @@ export type AgentIpcDependencies = {
    * session's validated cwd. Kept as a dependency so the prompt IPC path never
    * reaches the filesystem or the pi SDK for a persona.
    */
-  resolveNativeAgentPrompt: (configuredAgentId?: string) => Promise<NativePiAgentPrompt>;
+  resolveNativeAgentLaunch: (configuredAgentId?: string) => Promise<NativePiAgentLaunch>;
 };
 
 /**
@@ -172,7 +172,7 @@ export function registerAgentIpc({
   optionalWorkspaceRoot,
   composerCommandService,
   loadComposerTemplatesCached,
-  resolveNativeAgentPrompt,
+  resolveNativeAgentLaunch,
 }: AgentIpcDependencies): void {
   let host: HostProcess | null = null;
   let sidecar: AgentSidecar | null = null;
@@ -275,6 +275,12 @@ export function registerAgentIpc({
             ...(steerSelection.providerId !== undefined ? { providerId: steerSelection.providerId } : {}),
             ...(steerSelection.modelId !== undefined ? { modelId: steerSelection.modelId } : {}),
             ...(steerSelection.thinkingLevel !== undefined ? { thinkingLevel: steerSelection.thinkingLevel } : {}),
+            // The selection's source rides along when the renderer sends
+            // one. Only source "user" may outrank the agent pin — a bare
+            // provider/model from an automatic path must not.
+            ...(steerSelection.modelSelectionSource !== undefined
+              ? { modelSelectionSource: steerSelection.modelSelectionSource }
+              : {}),
           });
           steerBindingParams = {
             provider: launch.sidecarParams.provider,
@@ -346,14 +352,15 @@ export function registerAgentIpc({
           : typeof nativeSettings?.defaultMode === "string"
             ? nativeSettings.defaultMode
             : undefined;
-      const nativeAgent = await resolveNativeAgentPrompt(configuredAgentId);
+      const nativeAgent = await resolveNativeAgentLaunch(configuredAgentId);
       setNotificationViewingSessionId(req.sessionId);
       return sidecar.call("agent.prompt", {
         sessionId: req.sessionId,
         content: req.content,
         userMessageId: req.messageId,
         agentId: nativeAgent.agentId,
-        primaryAgentPrompt: nativeAgent.primaryAgentPrompt,
+        agentDefinition: nativeAgent.agentDefinition,
+        agentCatalog: nativeAgent.agentCatalog,
       });
     }
     if (!host) throw new Error("host unavailable");

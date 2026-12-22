@@ -104,11 +104,12 @@ function createDelegateHarness() {
   const events: AgentEventEnvelope[] = [];
   const run = new SubagentRun({
     definition: {
+      id: "explorer",
       name: "explorer",
       description: "Search the workspace and report findings.",
       tools: ["Read"],
       prompt: "Find the answer and report it.",
-      source: "builtin",
+      scope: "builtin",
     },
     sessionId: "session-1",
     turnId: "turn-1",

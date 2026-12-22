@@ -12,12 +12,16 @@ import {
   type AssistantMessageEvent,
 } from "@earendil-works/pi-ai";
 import {
+  BUILTIN_DEFAULT_AGENT,
   DEFAULT_SUBAGENT_WAKEUP_TIME_SECONDS,
   formatSessionMessage,
+  type AgentCatalog,
+  type AgentOrganization,
   type SessionMessageOrigin,
 } from "@pi-desktop/shared";
 import { estimateContextTokens as estimateTranscriptTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { delegationSummary, type WaitResultSnapshot } from "./subagent-progress.js";
+import { MAX_PARALLEL_WORKING_DELEGATIONS } from "./agent-organization.js";
 import { buildSessionContext } from "./session-context.js";
 import { estimateContextTokens as estimateAgentContextTokens, estimateTokens } from "./pi-runtime-estimates.js";
 import {
@@ -142,18 +146,17 @@ vi.mock("./subagent.js", async (importOriginal) => {
   };
 });
 import {
-  DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECONDS,
+  DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS,
   MAX_RESUMABLE_CHAINS_PER_AGENT,
-  MAX_SUBAGENT_CONCURRENCY,
 } from "@pi-desktop/shared";
 import type {
   AgentEventEnvelope,
   ContextCompactionRecord,
   ContextCompactionSettings,
   CommandShellOption,
-  PrimaryAgentId,
+  AgentId,
   SessionThinkingLevel,
-  SubagentDefinition,
+  AgentDefinition,
   UiMessage,
 } from "@pi-desktop/shared";
 
@@ -207,8 +210,8 @@ const commandShell: CommandShellOption = {
 function createRuntime(
   overrides: Partial<{
     provider: RuntimeProviderConfig;
-    agentId?: PrimaryAgentId;
-    primaryAgentPrompt?: string;
+    agentDefinition?: AgentDefinition;
+    agentCatalog?: AgentCatalog;
     thinkingLevel: SessionThinkingLevel;
     history: UiMessage[];
     compaction: ContextCompactionRecord;
@@ -221,7 +224,8 @@ function createRuntime(
     projectInstructions: import("./project-instructions.js").ProjectInstructions;
     projectMemory: string;
     pluginTools: PluginToolDef[];
-    subagents: SubagentDefinition[];
+    subagentDefs?: AgentDefinition[];
+    organization?: AgentOrganization;
     subagentProviders: Record<string, RuntimeProviderConfig>;
     subagentModelKeys: string[];
     subagentWakeup: import("@pi-desktop/shared").SubagentWakeupSettings;
@@ -254,6 +258,22 @@ function createRuntime(
             )(method, params, ...rest),
       )
     : vi.fn(durable);
+  const rootDefinition: AgentDefinition =
+    overrides.agentDefinition ??
+    (overrides.agentCatalog
+      ? (overrides.agentCatalog.agents.find((agent) => agent.id === "default") ?? BUILTIN_DEFAULT_AGENT)
+      : BUILTIN_DEFAULT_AGENT);
+  const catalog: AgentCatalog = overrides.agentCatalog ?? {
+    agents: [rootDefinition, ...(overrides.subagentDefs ?? [])],
+    organization: overrides.organization ?? {
+      parents: Object.fromEntries(
+        (overrides.subagentDefs ?? [])
+          .filter((definition) => definition.id !== rootDefinition.id)
+          .map((definition) => [definition.id, rootDefinition.id]),
+      ),
+    },
+    diagnostics: [],
+  };
   return new DesktopAgentRuntime({
     host: {
       ...provided,
@@ -261,8 +281,8 @@ function createRuntime(
       onNotification: provided?.onNotification ?? vi.fn(() => () => {}),
     } as never,
     sessionId: "session-1",
-    agentId: overrides.agentId,
-    primaryAgentPrompt: overrides.primaryAgentPrompt,
+    agentDefinition: rootDefinition,
+    agentCatalog: catalog,
     jevApiKey: overrides.jevApiKey,
     turnId: overrides.turnId,
     provider: overrides.provider ?? provider,
@@ -277,7 +297,6 @@ function createRuntime(
     scratchDir: overrides.scratchDir,
     appendSystemPrompt: overrides.appendSystemPrompt,
     pluginTools: overrides.pluginTools,
-    subagents: overrides.subagents,
     subagentProviders: overrides.subagentProviders,
     subagentModelKeys: overrides.subagentModelKeys,
     subagentWakeup: overrides.subagentWakeup,
@@ -380,7 +399,8 @@ function runtimeMatches(
   overrides: Partial<RuntimeMatchConfig> = {},
 ): boolean {
   return runtime.matches({
-    agentId: runtime.getAgentId(),
+    agentDefinition: (runtime as any).agentDefinition,
+    agentCatalog: (runtime as any).agentCatalog,
     provider: (runtime as any).provider,
     thinkingLevel: (runtime as any).thinkingLevel,
     pluginTools: (runtime as any).pluginTools,
@@ -391,7 +411,6 @@ function runtimeMatches(
     projectPath: (runtime as any).projectPath,
     workspaceRoot: (runtime as any).workspaceRoot,
     commandShell: (runtime as any).commandShell,
-    subagents: (runtime as any).subagents,
     subagentProviders: (runtime as any).subagentProviders,
     subagentModelKeys: [...(runtime as any).subagentModelKeys],
     ...overrides,
@@ -493,7 +512,7 @@ describe("primary Agent persona and APPEND_SYSTEM.md (SYSTEM.md retired)", () =>
   }
 
   it("replaces only the persona, keeping operational rules", async () => {
-    const runtime = createRuntime({ primaryAgentPrompt: persona });
+    const runtime = createRuntime({ agentDefinition: { ...BUILTIN_DEFAULT_AGENT, prompt: persona } });
     const prompt = promptOf(runtime);
 
     expect(prompt).toContain(persona);
@@ -507,7 +526,7 @@ describe("primary Agent persona and APPEND_SYSTEM.md (SYSTEM.md retired)", () =>
   });
 
   it("states the selected persona exactly once", async () => {
-    const runtime = createRuntime({ primaryAgentPrompt: persona });
+    const runtime = createRuntime({ agentDefinition: { ...BUILTIN_DEFAULT_AGENT, prompt: persona } });
     const prompt = promptOf(runtime);
 
     expect(prompt.split(persona)).toHaveLength(2);
@@ -550,7 +569,7 @@ describe("primary Agent persona and APPEND_SYSTEM.md (SYSTEM.md retired)", () =>
 
   it("applies the selected Agent persona and the appendix independently", async () => {
     const runtime = createRuntime({
-      primaryAgentPrompt: persona,
+      agentDefinition: { ...BUILTIN_DEFAULT_AGENT, prompt: persona },
       appendSystemPrompt: appendix,
     });
     const prompt = promptOf(runtime);
@@ -622,7 +641,7 @@ describe("DesktopAgentRuntime configuration matching", () => {
     const runtime = createRuntime();
 
     expect(runtimeMatches(runtime)).toBe(true);
-    expect(runtimeMatches(runtime, { agentId: "someone-else" })).toBe(false);
+    expect(runtimeMatches(runtime, { agentDefinition: { ...BUILTIN_DEFAULT_AGENT, id: "someone-else" } })).toBe(false);
     expect(
       runtimeMatches(runtime, {
         provider: { ...provider, authKind: "api_key" },
@@ -729,7 +748,7 @@ describe("DesktopAgentRuntime configuration matching", () => {
     expect(prompt).toContain(
       "The final response must state the outcome, verification, and remaining blockers",
     );
-    expect(prompt).toContain("Resolve recoverable blockers yourself");
+    expect(prompt).toContain("Resolve recoverable blockers; surface the ones that need the user");
 
     await runtime.dispose();
   });
@@ -1117,16 +1136,15 @@ describe("DesktopAgentRuntime configuration matching", () => {
       pendingMutationTermination?: unknown;
     };
     const edit = internal.agent.state.tools.find((tool) => tool.name === "Edit")!;
-    const definition: SubagentDefinition = {
-      name: "writer", description: "Edits files", prompt: "Edit the file", source: "user", tools: ["Edit"],
-      ...(permission === "accept-edits" ? { permission } : {}),
+    const definition: AgentDefinition = {
+      id: "writer", name: "writer", description: "Edits files", prompt: "Edit the file", scope: "global", tools: ["Edit"],
     };
     const maps = runtime as unknown as {
       mutationOwners: Map<string, string>;
       delegatePermissionScopes: Map<string, unknown>;
       delegateWorktrees: Map<string, string>;
     };
-    const [delegate] = scopeDelegateTools([edit], definition, "writer-run", undefined, {
+    const [delegate] = scopeDelegateTools([edit], "writer-run", undefined, {
       mutationOwners: maps.mutationOwners,
       permissionScopes: maps.delegatePermissionScopes,
       worktrees: maps.delegateWorktrees,
@@ -2607,7 +2625,7 @@ describe("DesktopAgentRuntime deferred tool catalog", () => {
     // Legacy plan/goal normalize onto the ordinary Agent and user-owned ids
     // pass through: the harness is open, so Jev is offered for all of them.
     for (const agentId of ["plan", "goal", "custom-reviewer"] as const) {
-      const legacy = createRuntime({ agentId, jevApiKey: "fixture-key" });
+      const legacy = createRuntime({ agentDefinition: { ...BUILTIN_DEFAULT_AGENT, id: agentId }, jevApiKey: "fixture-key" });
       try {
         const view = legacy as unknown as RuntimeTestView;
         expect(view.agent.state.systemPrompt).toContain("JevClassify");
@@ -2931,7 +2949,7 @@ describe("DesktopAgentRuntime primary Agent identity and tool composition", () =
     expect(agentTools).not.toContain("SubmitPlan");
     expect(agentTools).not.toContain("SubmitGoal");
 
-    runtime.setPrimaryAgent("custom-reviewer");
+    runtime.setAgentDefinition({ ...BUILTIN_DEFAULT_AGENT, id: "custom-reviewer" });
     expect(runtime.getAgentId()).toBe("custom-reviewer");
     expect((runtime as any).agent).toBe(initialAgent);
     const switchedTools = agent.state.tools.map((tool: any) => tool.name);
@@ -2953,20 +2971,20 @@ describe("DesktopAgentRuntime primary Agent identity and tool composition", () =
 
   it("normalizes legacy plan/goal/chat identities onto the default Agent", async () => {
     for (const agentId of ["plan", "goal", "chat"]) {
-      const runtime = createRuntime({ agentId });
+      const runtime = createRuntime({ agentDefinition: { ...BUILTIN_DEFAULT_AGENT, id: agentId } });
       try {
         expect(runtime.getAgentId()).toBe("default");
       } finally {
         await runtime.dispose();
       }
     }
-    const explicit = createRuntime({ agentId: "agent" });
+    const explicit = createRuntime({ agentDefinition: { ...BUILTIN_DEFAULT_AGENT, id: "agent" } });
     try {
       expect(explicit.getAgentId()).toBe("agent");
     } finally {
       await explicit.dispose();
     }
-    const custom = createRuntime({ agentId: "custom-reviewer" });
+    const custom = createRuntime({ agentDefinition: { ...BUILTIN_DEFAULT_AGENT, id: "custom-reviewer" } });
     try {
       expect(custom.getAgentId()).toBe("custom-reviewer");
     } finally {
@@ -2976,7 +2994,7 @@ describe("DesktopAgentRuntime primary Agent identity and tool composition", () =
 
   it("carries the selected persona prompt into the composed system prompt", async () => {
     const runtime = createRuntime({
-      primaryAgentPrompt: "You are the release captain.",
+      agentDefinition: { ...BUILTIN_DEFAULT_AGENT, prompt: "You are the release captain." },
     });
     try {
       expect((runtime as any).agent.state.systemPrompt).toContain(
@@ -2984,11 +3002,13 @@ describe("DesktopAgentRuntime primary Agent identity and tool composition", () =
       );
       expect(
         runtimeMatches(runtime, {
-          primaryAgentPrompt: "You are the release captain.",
+          agentDefinition: { ...BUILTIN_DEFAULT_AGENT, prompt: "You are the release captain." },
         }),
       ).toBe(true);
       expect(
-        runtimeMatches(runtime, { primaryAgentPrompt: "Someone else." }),
+        runtimeMatches(runtime, {
+          agentDefinition: { ...BUILTIN_DEFAULT_AGENT, prompt: "Someone else." },
+        }),
       ).toBe(false);
     } finally {
       await runtime.dispose();
@@ -3063,13 +3083,14 @@ describe("DesktopAgentRuntime tool schema completeness (#864)", () => {
     // normalisation applied only where the session agent is wired up would miss
     // it — and the default delegate toolset is exactly these read tools.
     const runtime = createRuntime({
-      subagents: [
+      subagentDefs: [
         {
+          id: "worker",
           name: "worker",
           description: "Reads files.",
           tools: ["Read", "Glob", "Grep"],
           prompt: "Do the job.",
-          source: "user",
+          scope: "global",
         },
       ],
     });
@@ -5925,18 +5946,19 @@ describe("DesktopAgentRuntime plugin skills (D174)", () => {
     name: string,
     contextMessages: () => readonly any[],
   ): AgentTool => {
-    const definition: SubagentDefinition = {
+    const definition: AgentDefinition = {
+      id: name.toLowerCase(),
       name,
       description: "Read files.",
       tools: ["Skill"],
       prompt: "Report.",
-      source: "builtin",
+      scope: "builtin",
     };
     const callContexts = runtime.delegateCallContexts as Map<
       string,
       () => readonly any[]
     >;
-    const [scoped] = scopeDelegateTools([tool], definition, `delegation-${name}`, undefined, {
+    const [scoped] = scopeDelegateTools([tool], `delegation-${name}`, undefined, {
       mutationOwners: new Map(),
       permissionScopes: new Map(),
       worktrees: new Map(),
@@ -6045,21 +6067,22 @@ describe("DesktopAgentRuntime plugin skills (D174)", () => {
 });
 
 describe("DesktopAgentRuntime subagents", () => {
-  const explorer: SubagentDefinition = {
+  const explorer: AgentDefinition = {
+    id: "explorer",
     name: "explorer",
     description: "Search the workspace and report findings.",
     tools: ["Read", "Glob", "Grep"],
     prompt: "Report file paths and line numbers.",
-    source: "user",
+    scope: "global",
   };
-  const pinned: SubagentDefinition = {
+  const pinned: AgentDefinition = {
+    id: "reviewer",
     name: "reviewer",
     description: "Review a diff.",
     tools: ["Read", "Bash"],
     model: { providerId: "remote", modelId: "remote-model" },
     prompt: "Review the change.",
-    source: "user",
-    filePath: "/home/.agents/subagents/reviewer.md",
+    scope: "global",
   };
 
   function taskTool(runtime: DesktopAgentRuntime) {
@@ -6072,7 +6095,7 @@ describe("DesktopAgentRuntime subagents", () => {
     // A delegate is an ordinary child of its session: the Task row names the
     // run and its chain, while turn attribution stays on the live record and
     // never becomes part of the persisted contract.
-    const runtime = createRuntime({ subagents: [explorer], turnId: "turn-parent" });
+    const runtime = createRuntime({ subagentDefs: [explorer], turnId: "turn-parent" });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -6104,31 +6127,31 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("offers Task as a core tool that advertises every definition", async () => {
-    const runtime = createRuntime({ subagents: [explorer, pinned] });
+    const runtime = createRuntime({ subagentDefs: [explorer, pinned] });
     const tool = taskTool(runtime);
 
     // Core, so delegation needs no ToolSearch round trip first.
     expect(tool).toBeDefined();
     expect((runtime as any).deferredToolNames.has("Task")).toBe(false);
     expect(tool.description).toContain(
-      "- explorer (tools: Read, Glob, Grep): Search the workspace and report findings.",
+      "- explorer (explorer; tools: Read, Glob, Grep): Search the workspace and report findings.",
     );
-    expect(tool.description).toContain("- reviewer (tools: Read, Bash): Review a diff.");
+    expect(tool.description).toContain("- reviewer (reviewer; tools: Read, Bash): Review a diff.");
 
     await runtime.dispose();
   });
 
-  it("opts a definition with tools: inherit into the parent catalog minus the deny list", async () => {
-    const inheritor: SubagentDefinition = {
+  it("opts a definition with tools '*' into the environment catalog minus the non-ordinary list", async () => {
+    const inheritor: AgentDefinition = {
+      id: "worker",
       name: "worker",
-      description: "Uses the parent toolset.",
-      tools: [],
-      inheritTools: true,
+      description: "Uses the environment toolset.",
+      tools: "*",
       prompt: "Do the job.",
-      source: "user",
+      scope: "global",
     };
     const runtime = createRuntime({
-      subagents: [inheritor],
+      subagentDefs: [inheritor],
       pluginSkills: [
         {
           id: "demo.hello/release-notes",
@@ -6164,7 +6187,7 @@ describe("DesktopAgentRuntime subagents", () => {
     expect(subagentRuns.calls[0].systemPrompt).toContain("Skill");
     expect(subagentRuns.calls[0].systemPrompt).toContain("demo.hello/release-notes");
     expect(subagentRuns.calls[0].systemPrompt).toContain("You may change files");
-    expect(taskTool(runtime).description).toContain("(tools: inherit)");
+    expect(taskTool(runtime).description).toContain("; tools: *)");
 
     await runtime.dispose();
   });
@@ -6173,7 +6196,7 @@ describe("DesktopAgentRuntime subagents", () => {
     const remote = { ...provider, id: "remote", name: "Remote", modelId: "remote-model", modelConfig: undefined };
     const host = { call: vi.fn().mockRejectedValue(new Error("not enabled for delegation")) };
     const runtime = createRuntime({
-      subagents: [explorer, pinned],
+      subagentDefs: [explorer, pinned],
       subagentProviders: { "remote/remote-model": remote },
       subagentModelKeys: [],
       host,
@@ -6201,7 +6224,7 @@ describe("DesktopAgentRuntime subagents", () => {
 
   it("guides empty override catalogs to model opt-in without blocking default delegation (#1043)", async () => {
     const host = { call: vi.fn().mockRejectedValue(new Error("not enabled for delegation")) };
-    const runtime = createRuntime({ subagents: [explorer], subagentModelKeys: [], host });
+    const runtime = createRuntime({ subagentDefs: [explorer], subagentModelKeys: [], host });
     subagentRuns.calls.length = 0;
     subagentRuns.deferred = false;
     subagentRuns.result = undefined;
@@ -6209,9 +6232,10 @@ describe("DesktopAgentRuntime subagents", () => {
     const denied = await tool.execute("empty-override", {
       agent: "explorer", task: "Search.", model: "guessed/model",
     });
-    for (const guidance of [
-      denied.details.error, tool.description, (runtime as any).agent.state.systemPrompt,
-    ]) {
+    // The opt-in guidance rides the Task description (its single origin:
+    // catalog and tool change together) and the denial error; the root
+    // system prompt carries delegation facts only, not model doctrine.
+    for (const guidance of [denied.details.error, tool.description]) {
       expect(guidance).toContain("Settings → Models");
       expect(guidance).toContain("Advanced");
       expect(guidance).toContain("Available for AI delegation");
@@ -6229,7 +6253,7 @@ describe("DesktopAgentRuntime subagents", () => {
 
   it("lists exact authorized keys instead of empty-catalog guidance for an invalid override (#1043)", async () => {
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentProviders: { "allowed/selected-model": provider },
       subagentModelKeys: ["allowed/selected-model"],
       host: { call: vi.fn().mockRejectedValue(new Error("not enabled for delegation")) },
@@ -6246,7 +6270,7 @@ describe("DesktopAgentRuntime subagents", () => {
     const pinnedProvider = { ...provider, modelId: "remote-model", modelConfig: undefined };
     const selected = { ...provider, modelId: "selected-model", modelConfig: undefined };
     const runtime = createRuntime({
-      subagents: [pinned],
+      subagentDefs: [pinned],
       subagentProviders: { "remote/remote-model": pinnedProvider, "allowed/selected-model": selected },
       subagentModelKeys: ["allowed/selected-model"],
     });
@@ -6264,7 +6288,7 @@ describe("DesktopAgentRuntime subagents", () => {
   it("caches only successfully authorized on-demand overrides", async () => {
     const selected = { ...provider, modelId: "new-model", modelConfig: undefined };
     const host = { call: vi.fn().mockResolvedValue(selected) };
-    const runtime = createRuntime({ subagents: [explorer], host });
+    const runtime = createRuntime({ subagentDefs: [explorer], host });
     subagentRuns.calls.length = 0;
     subagentRuns.deferred = false;
     for (const id of ["first", "cached"]) {
@@ -6283,7 +6307,7 @@ describe("DesktopAgentRuntime subagents", () => {
     const other = { ...provider, id: "account-b", name: "B", modelId: "remote-model", modelConfig: undefined };
     const host = { call: vi.fn().mockResolvedValue(other) };
     const runtime = createRuntime({
-      subagents: [explorer, pinned],
+      subagentDefs: [explorer, pinned],
       subagentProviders: { "remote/remote-model": pin },
       subagentModelKeys: [],
       host,
@@ -6306,7 +6330,7 @@ describe("DesktopAgentRuntime subagents", () => {
   it("rechecks an on-demand grant after revocation on the next prompt (#841)", async () => {
     const selected = { ...provider, modelId: "new-model", modelConfig: undefined };
     const host = { call: vi.fn().mockResolvedValue(selected) };
-    const runtime = createRuntime({ subagents: [explorer], host });
+    const runtime = createRuntime({ subagentDefs: [explorer], host });
     const agent = (runtime as unknown as { agent: Agent }).agent;
     vi.spyOn(agent, "prompt").mockResolvedValue();
     vi.spyOn(agent, "waitForIdle").mockResolvedValue();
@@ -6328,7 +6352,7 @@ describe("DesktopAgentRuntime subagents", () => {
   it("discards an on-demand grant returned after its prompt ended (#841)", async () => {
     let resolveGrant: (value: RuntimeProviderConfig) => void = () => {};
     const host = { call: vi.fn().mockImplementation(() => new Promise<RuntimeProviderConfig>((resolve) => { resolveGrant = resolve; })) };
-    const runtime = createRuntime({ subagents: [explorer], host });
+    const runtime = createRuntime({ subagentDefs: [explorer], host });
     const agent = (runtime as unknown as { agent: Agent }).agent;
     vi.spyOn(agent, "prompt").mockResolvedValue();
     vi.spyOn(agent, "waitForIdle").mockResolvedValue();
@@ -6348,7 +6372,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("uses the upstream parallel default for every catalog tool", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     const catalog = (runtime as any).toolCatalog as Map<string, any>;
 
     for (const tool of catalog.values()) {
@@ -6367,7 +6391,14 @@ describe("DesktopAgentRuntime subagents", () => {
     // normalize onto the ordinary Agent, and a user-owned id passes through.
     // Delegation runs everywhere; there is no contract mode to reject it.
     for (const agentId of ["plan", "goal", "custom-reviewer"] as const) {
-      const runtime = createRuntime({ agentId, subagents: [explorer] });
+      // The organization snapshot keys parents by canonical agent id:
+      // legacy "plan"/"goal" roots normalize onto "default" at launch, so
+      // the snapshot parents explorer there; a user id passes through.
+      const runtime = createRuntime({
+        agentDefinition: { ...BUILTIN_DEFAULT_AGENT, id: agentId },
+        subagentDefs: [explorer],
+        organization: { parents: { explorer: agentId === "custom-reviewer" ? "custom-reviewer" : "default" } },
+      });
       subagentRuns.calls.length = 0;
       subagentRuns.deferred = true;
       subagentRuns.resolveRun = undefined;
@@ -6395,29 +6426,47 @@ describe("DesktopAgentRuntime subagents", () => {
     }
   });
 
-  it("rebuilds the Task catalog on a primary Agent switch", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+  it("rebuilds the Task catalog on a root Agent switch (organization-derived)", async () => {
+    // explorer answers to custom-reviewer in this snapshot: only a root
+    // running as custom-reviewer sees the Task lifecycle tools.
+    const runtime = createRuntime({
+      agentDefinition: { ...BUILTIN_DEFAULT_AGENT, id: "custom-reviewer" },
+      subagentDefs: [explorer],
+      organization: { parents: { explorer: "custom-reviewer" } },
+    });
 
     expect(taskTool(runtime)).toBeDefined();
-    runtime.setPrimaryAgent("custom-reviewer");
+    runtime.setAgentDefinition(BUILTIN_DEFAULT_AGENT);
+    expect(runtime.getAgentId()).toBe("default");
+    await vi.waitFor(() => {
+      expect(taskTool(runtime)).toBeUndefined();
+    });
+    runtime.setAgentDefinition({ ...BUILTIN_DEFAULT_AGENT, id: "custom-reviewer" });
     expect(runtime.getAgentId()).toBe("custom-reviewer");
-    expect(taskTool(runtime)).toBeDefined();
-    runtime.setPrimaryAgent("agent");
-    expect(runtime.getAgentId()).toBe("agent");
-    expect(taskTool(runtime)).toBeDefined();
+    await vi.waitFor(() => {
+      expect(taskTool(runtime)).toBeDefined();
+    });
 
     await runtime.dispose();
   });
 
   it("treats a differing definition set as a different configuration", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
 
     expect(runtimeMatches(runtime)).toBe(true);
-    expect(runtimeMatches(runtime, { subagents: [] })).toBe(false);
-    // Definitions are compared by value, body included.
     expect(
       runtimeMatches(runtime, {
-        subagents: [{ ...explorer, description: "Search other things." }],
+        agentCatalog: { agents: [BUILTIN_DEFAULT_AGENT], organization: { parents: {} }, diagnostics: [] },
+      }),
+    ).toBe(false);
+    // Catalog rows are compared by value, body included.
+    expect(
+      runtimeMatches(runtime, {
+        agentCatalog: {
+          agents: [BUILTIN_DEFAULT_AGENT, { ...explorer, description: "Search other things." }],
+          organization: { parents: { explorer: "default" } },
+          diagnostics: [],
+        },
       }),
     ).toBe(false);
     expect(
@@ -6430,7 +6479,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("rejects an unknown agent and an empty brief as tool errors", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     const agent = (runtime as any).agent;
     const tool = taskTool(runtime);
 
@@ -6438,7 +6487,7 @@ describe("DesktopAgentRuntime subagents", () => {
       agent: "Researcher",
       task: "Find it.",
     });
-    expect(unknown.content[0].text).toContain('Unknown subagent "Researcher"');
+    expect(unknown.content[0].text).toContain('Unknown agent "Researcher"');
     expect(unknown.content[0].text).toContain("explorer");
     await expect(
       agent.afterToolCall({ toolCall: { id: "task-1" } }),
@@ -6455,12 +6504,12 @@ describe("DesktopAgentRuntime subagents", () => {
 
   it("inherits the session model when the parent echoes it as an override", async () => {
     const current = { ...provider, vendorKey: "openai", modelId: "gpt-4o-mini" };
-    const runtime = createRuntime({ provider: current, subagents: [explorer] });
+    const runtime = createRuntime({ provider: current, subagentDefs: [explorer] });
     const tool = taskTool(runtime);
     subagentRuns.calls.length = 0;
     subagentRuns.result = undefined;
 
-    expect((runtime as any).agent.state.systemPrompt).toContain(
+    expect(tool.description).toContain(
       "Omit the `model` parameter on Task to use the definition's default model, or inherit the parent conversation's selected model when no default is pinned.",
     );
     const result = await tool.execute("task-1", {
@@ -6476,7 +6525,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("refuses to silently downgrade an unresolved pinned model", async () => {
-    const runtime = createRuntime({ subagents: [pinned] });
+    const runtime = createRuntime({ subagentDefs: [pinned] });
     const tool = taskTool(runtime);
 
     const result = await tool.execute("task-1", {
@@ -6502,7 +6551,7 @@ describe("DesktopAgentRuntime subagents", () => {
       modelConfig: undefined,
     };
     const runtime = createRuntime({
-      subagents: [explorer, pinned],
+      subagentDefs: [explorer, pinned],
       subagentProviders: { "remote/remote-model": remote },
       scratchDir: "/scratch/session-1",
       projectInstructions: {
@@ -6543,7 +6592,7 @@ describe("DesktopAgentRuntime subagents", () => {
       modelConfig: undefined,
     };
     const runtime = createRuntime({
-      subagents: [{ ...pinned, thinkingLevel: "omit" }],
+      subagentDefs: [{ ...pinned, thinkingLevel: "omit" }],
       subagentProviders: { "remote/remote-model": remote },
     });
     subagentRuns.calls.length = 0;
@@ -6575,7 +6624,7 @@ describe("DesktopAgentRuntime subagents", () => {
       supportedThinkingLevels: ["off"],
     };
     const runtime = createRuntime({
-      subagents: [pinned],
+      subagentDefs: [pinned],
       subagentProviders: { "remote/remote-model": remote },
       thinkingLevel: "high",
     });
@@ -6604,7 +6653,7 @@ describe("DesktopAgentRuntime subagents", () => {
     // The remote provider advertises no reasoning, so the session level is
     // clamped rather than passed through.
     expect(options.thinkingLevel).toBe("off");
-    expect(options.systemPrompt).toContain('You are the "reviewer" subagent');
+    expect(options.systemPrompt).toContain('You are the "reviewer" agent');
     expect(options.systemPrompt).toContain("Review the change.");
     // Task is non-blocking (ADR 0089): it returns a started notice, not the
     // report, and the delegate is still running.
@@ -6660,7 +6709,7 @@ describe("DesktopAgentRuntime subagents", () => {
       modelConfig: genericModelConfig("remote-model", provider.baseUrl),
     };
     const runtime = createRuntime({
-      subagents: [{ ...pinned, thinkingLevel: "high" }],
+      subagentDefs: [{ ...pinned, thinkingLevel: "high" }],
       subagentProviders: { "remote/remote-model": unknown },
     });
     subagentRuns.calls.length = 0;
@@ -6702,7 +6751,7 @@ describe("DesktopAgentRuntime subagents", () => {
     const runtime = createRuntime({
       provider: unknownSession,
       thinkingLevel: "high",
-      subagents: [pinned],
+      subagentDefs: [pinned],
       subagentProviders: { "remote/remote-model": unknownRemote },
     });
     subagentRuns.calls.length = 0;
@@ -6737,7 +6786,7 @@ describe("DesktopAgentRuntime subagents", () => {
       },
     };
     const runtime = createRuntime({
-      subagents: [{ ...pinned, thinkingLevel: "xhigh" }],
+      subagentDefs: [{ ...pinned, thinkingLevel: "xhigh" }],
       subagentProviders: { "remote/remote-model": known },
     });
     subagentRuns.calls.length = 0;
@@ -6771,7 +6820,7 @@ describe("DesktopAgentRuntime subagents", () => {
     };
     const runtime = createRuntime({
       thinkingLevel: "high",
-      subagents: [pinned],
+      subagentDefs: [pinned],
       subagentProviders: { "remote/remote-model": stated },
     });
     subagentRuns.calls.length = 0;
@@ -6793,7 +6842,7 @@ describe("DesktopAgentRuntime subagents", () => {
     "publishes a settled Task snapshot without polling (settles early: %s)",
     async (settlesEarly) => {
       const onEvent = vi.fn();
-      const runtime = createRuntime({ subagents: [explorer], onEvent, turnId: "original-turn" });
+      const runtime = createRuntime({ subagentDefs: [explorer], onEvent, turnId: "original-turn" });
       subagentRuns.instances.length = 0;
       subagentRuns.deferred = true;
       const task = taskTool(runtime);
@@ -6861,7 +6910,7 @@ describe("DesktopAgentRuntime subagents", () => {
     subagentRuns.result = undefined;
     let waiting!: () => void;
     const beganWaiting = new Promise<void>((resolve) => { waiting = resolve; });
-    const runtime = createRuntime({ subagents: [explorer], onEvent: (value) => {
+    const runtime = createRuntime({ subagentDefs: [explorer], onEvent: (value) => {
       const envelope = value as AgentEventEnvelope;
       if (envelope.event.type === "status" && envelope.event.status.activity?.phase === "waiting-subagents") waiting();
     } });
@@ -6929,7 +6978,7 @@ describe("DesktopAgentRuntime subagents", () => {
     // delegate, then looks at the list, then stops it. Progress wakeups are
     // off, the mock child settles only when aborted, and nothing advances a
     // clock or steers the child — so a list that waited could never return.
-    const runtime = createRuntime({ subagents: [explorer], subagentWakeup: { kind: "off" } });
+    const runtime = createRuntime({ subagentDefs: [explorer], subagentWakeup: { kind: "off" } });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7042,7 +7091,7 @@ describe("DesktopAgentRuntime subagents", () => {
     subagentRuns.deferred = true;
     subagentRuns.resolveRun = undefined;
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentWakeup: { kind: "time", value: 900 },
     });
     const requests: AgentMessage[][] = [];
@@ -7164,7 +7213,7 @@ describe("DesktopAgentRuntime subagents", () => {
 
 
   it("converges through TaskWait with reports and statuses", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.result = {
       agentName: "explorer",
@@ -7245,7 +7294,7 @@ describe("DesktopAgentRuntime subagents", () => {
       toolCalls: 1,
       error: {
         code: "SUBAGENT_IDLE_TIMEOUT",
-        message: `The subagent produced no activity for ${DEFAULT_SUBAGENT_IDLE_TIMEOUT_SECONDS} seconds.`,
+        message: `The subagent produced no activity for ${DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS} seconds.`,
       },
     };
     const third = await task.execute("task-3", {
@@ -7271,7 +7320,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("waits for running delegates with mode all/any and stops them with TaskStop", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7348,7 +7397,7 @@ describe("DesktopAgentRuntime subagents", () => {
     await runtime.dispose();
   });
   it("reports a wakeup when no pending target can be selected", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     try {
       const wait = (runtime as any).agent.state.tools.find(
         (tool: any) => tool.name === "TaskWait",
@@ -7433,8 +7482,8 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("scopes direct cancellation to selected IDs and the owning session", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
-    const other = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
+    const other = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.deferred = true;
     subagentRuns.instances.length = 0;
     try {
@@ -7463,7 +7512,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it.each(["tool", "desktop"])("returns pending cancellation when a delegate ignores %s stop", async (entry) => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7512,14 +7561,14 @@ describe("DesktopAgentRuntime subagents", () => {
     await runtime.dispose();
   });
 
-  it("caps running delegates per session at MAX_SUBAGENT_CONCURRENCY", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+  it("caps working delegates per session at MAX_PARALLEL_WORKING_DELEGATIONS", async () => {
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
     subagentRuns.resolveRun = undefined;
     const tool = taskTool(runtime);
-    const MAX = MAX_SUBAGENT_CONCURRENCY;
+    const MAX = MAX_PARALLEL_WORKING_DELEGATIONS;
 
     const ids: string[] = [];
     for (let index = 0; index < MAX; index += 1) {
@@ -7534,7 +7583,7 @@ describe("DesktopAgentRuntime subagents", () => {
       task: "Find it.",
     });
     expect(over.content[0].text).toContain(
-      `${MAX} subagents are already running`,
+      `${MAX} delegations are already doing work`,
     );
     await expect(
       (runtime as any).agent.afterToolCall({ toolCall: { id: "task-over" } }),
@@ -7560,7 +7609,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("keeps running delegates after the parent run ends", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7585,7 +7634,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("aborts running delegates on user abort or dispose, not on parent idle", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7612,7 +7661,7 @@ describe("DesktopAgentRuntime subagents", () => {
 
   it("keeps interrupted delegates resumable after parent rate-limit exhaustion", async () => {
     const onEvent = vi.fn();
-    const runtime = createRuntime({ subagents: [explorer], onEvent });
+    const runtime = createRuntime({ subagentDefs: [explorer], onEvent });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7683,7 +7732,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("feeds finished reports back after the parent run ends", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7721,7 +7770,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("feeds a report that settled before the parent idled (#226)", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7770,7 +7819,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("does not replay a report that TaskWait already returned", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7816,7 +7865,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("auto-delivers TaskWait reports omitted by the bounded result", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7873,7 +7922,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("returns a single report larger than the wait batch budget in full", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7918,7 +7967,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("auto-delivers a single report larger than the wait batch budget in full", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -7963,7 +8012,7 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("defers later reports to a later batch and never starves a long one", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -8038,7 +8087,7 @@ describe("DesktopAgentRuntime subagents", () => {
 
   it("lists a heartbeat for a running delegate", async () => {
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentWakeup: { kind: "time", value: 1 },
     });
     subagentRuns.calls.length = 0;
@@ -8070,13 +8119,13 @@ describe("DesktopAgentRuntime subagents", () => {
   });
 
   it("scopes a mutating delegate's tool calls with its permission", async () => {
-    const mutator: SubagentDefinition = {
+    const mutator: AgentDefinition = {
+      id: "fixer",
       name: "fixer",
       description: "Implement a multi-file change.",
       tools: ["Read", "Edit", "Write"],
-      permission: "accept-edits",
       prompt: "Implement it.",
-      source: "builtin",
+      scope: "builtin",
     };
     const host = {
       call: vi.fn((method: string) => {
@@ -8091,9 +8140,12 @@ describe("DesktopAgentRuntime subagents", () => {
       onNotification: vi.fn(() => () => {}),
     };
     const runtime = createRuntime({
-      subagents: [mutator],
+      subagentDefs: [mutator],
       host: host as never,
     });
+    // Permission comes from the session environment scope only (ADR 0354);
+    // a definition never contributes one.
+    runtime.setSessionPermissionScope("accept-edits");
     subagentRuns.calls.length = 0;
     const tool = taskTool(runtime);
 
@@ -8109,9 +8161,9 @@ describe("DesktopAgentRuntime subagents", () => {
     );
     expect((runtime as any).delegatePermissionScopes.has("read-1")).toBe(false);
 
-    // Definitions without a permission stay unwrapped: the delegate's tools
-    // are the catalog's own tools, so their RPC carries no scope.
-    const plainRuntime = createRuntime({ subagents: [explorer] });
+    // Without a session scope known at admission, no scope is forwarded:
+    // the delegate's RPC carries none, exactly like the root's own calls.
+    const plainRuntime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     await taskTool(plainRuntime).execute("task-2", {
       agent: "explorer",
@@ -8152,7 +8204,7 @@ describe("DesktopAgentRuntime subagents", () => {
         status: "complete",
       },
     ];
-    const runtime = createRuntime({ subagents: [explorer], history });
+    const runtime = createRuntime({ subagentDefs: [explorer], history });
 
     const ids = (transcriptEntries(runtime) as Array<any>).map(
       (entry) => entry.id,
@@ -8210,7 +8262,7 @@ describe("DesktopAgentRuntime subagents", () => {
           agentName: "explorer",
         },
       ];
-      const runtime = createRuntime({ subagents: [explorer], history });
+      const runtime = createRuntime({ subagentDefs: [explorer], history });
       (runtime as any).transcriptHistory.push({
         id: "task-1",
         role: "tool",
@@ -8272,7 +8324,7 @@ describe("DesktopAgentRuntime subagents", () => {
 
     it("rejects a model override on resume", async () => {
       const history: UiMessage[] = [delegateRow("child-1", "task-1")];
-      const runtime = createRuntime({ subagents: [explorer], history });
+      const runtime = createRuntime({ subagentDefs: [explorer], history });
       (runtime as any).transcriptHistory.push({
         id: "task-1",
         role: "tool",
@@ -8301,7 +8353,7 @@ describe("DesktopAgentRuntime subagents", () => {
     });
 
     it("reports an unknown resume id without starting a delegate", async () => {
-      const runtime = createRuntime({ subagents: [explorer] });
+      const runtime = createRuntime({ subagentDefs: [explorer] });
       subagentRuns.calls.length = 0;
       const result = await startTask(runtime, "task-1", {
         agent: "explorer",
@@ -8316,7 +8368,7 @@ describe("DesktopAgentRuntime subagents", () => {
     });
 
     it("refuses to resume a running delegation", async () => {
-      const runtime = createRuntime({ subagents: [explorer] });
+      const runtime = createRuntime({ subagentDefs: [explorer] });
       subagentRuns.calls.length = 0;
       subagentRuns.deferred = true;
       const first = await startTask(runtime, "task-1", {
@@ -8343,7 +8395,7 @@ describe("DesktopAgentRuntime subagents", () => {
     });
 
     it("marks a chain resumable only after it settles", async () => {
-      const runtime = createRuntime({ subagents: [explorer] });
+      const runtime = createRuntime({ subagentDefs: [explorer] });
       subagentRuns.calls.length = 0;
       subagentRuns.deferred = true;
       const started = await startTask(runtime, "task-1", {
@@ -8372,7 +8424,7 @@ describe("DesktopAgentRuntime subagents", () => {
     });
 
     it("lists a settled delegation in the parent's system prompt", async () => {
-      const runtime = createRuntime({ subagents: [explorer] });
+      const runtime = createRuntime({ subagentDefs: [explorer] });
       subagentRuns.calls.length = 0;
       subagentRuns.deferred = true;
       const started = await startTask(runtime, "task-1", {
@@ -8434,7 +8486,7 @@ describe("DesktopAgentRuntime subagents", () => {
     }
 
     it("resumes both delegates interrupted by parent failure with their own history", async () => {
-      const runtime = createRuntime({ subagents: [explorer] });
+      const runtime = createRuntime({ subagentDefs: [explorer] });
       const internals = runtime as any;
       subagentRuns.calls.length = 0;
       subagentRuns.instances.length = 0;
@@ -8480,7 +8532,7 @@ describe("DesktopAgentRuntime subagents", () => {
     });
 
     it.each(["abort", "TaskStop"])("explicit %s wins over a pending parent-error interruption", async (action) => {
-      const runtime = createRuntime({ subagents: [explorer] });
+      const runtime = createRuntime({ subagentDefs: [explorer] });
       const internals = runtime as any;
       subagentRuns.calls.length = 0;
       subagentRuns.instances.length = 0;
@@ -8508,7 +8560,7 @@ describe("DesktopAgentRuntime subagents", () => {
     });
 
     it("records a delegate's reads in-session so the same session can resume them", async () => {
-      const runtime = createRuntime({ subagents: [explorer] });
+      const runtime = createRuntime({ subagentDefs: [explorer] });
       const internals = runtime as any;
       subagentRuns.calls.length = 0;
       subagentRuns.instances.length = 0;
@@ -8613,7 +8665,7 @@ describe("DesktopAgentRuntime subagents", () => {
           ...(status === "failed" ? { error: { code: "SUBAGENT_PARENT_FAILED" } } : {}) }),
         delegateRow("child-1", "task-1"),
       ];
-      const runtime = createRuntime({ subagents: [explorer], history });
+      const runtime = createRuntime({ subagentDefs: [explorer], history });
       subagentRuns.calls.length = 0;
       subagentRuns.result = undefined;
       subagentRuns.deferred = false;
@@ -8642,7 +8694,7 @@ describe("DesktopAgentRuntime subagents", () => {
       };
       const runtime = createRuntime({
         provider: source === "session" ? authorized : provider,
-        subagents: [target],
+        subagentDefs: [target],
         subagentProviders: {
           "other/recorded-model": privatePin,
           ...(source !== "missing" ? { "authorized-account/recorded-model": authorized } : {}),
@@ -8665,7 +8717,7 @@ describe("DesktopAgentRuntime subagents", () => {
       const selected = { ...provider, id: "dynamic", modelId: "dynamic-model", modelConfig: undefined };
       const host = { call: allowed ? vi.fn().mockResolvedValue(selected) : vi.fn().mockRejectedValue(new Error("revoked")) };
       const runtime = createRuntime({
-        subagents: [explorer], host,
+        subagentDefs: [explorer], host,
         history: [restartedTaskRow("task-1", "del-1", { status: "completed", modelId: selected.modelId }), delegateRow("child-1", "task-1")],
       });
       const registry = (runtime as unknown as { delegationChains: { lookup(id: string): { latestModelKey?: string } | undefined } }).delegationChains;
@@ -8684,7 +8736,7 @@ describe("DesktopAgentRuntime subagents", () => {
     it("does not start a resumed delegate after Stop during authorization (#841)", async () => {
       let resolveGrant: (value: RuntimeProviderConfig) => void = () => {};
       const host = { call: vi.fn().mockImplementation(() => new Promise<RuntimeProviderConfig>((resolve) => { resolveGrant = resolve; })) };
-      const runtime = createRuntime({ subagents: [explorer], host,
+      const runtime = createRuntime({ subagentDefs: [explorer], host,
         history: [restartedTaskRow("task-1", "del-1", { status: "completed", modelId: provider.modelId }), delegateRow("child-1", "task-1")],
       });
       const registry = (runtime as unknown as { delegationChains: { lookup(id: string): { latestModelKey?: string } | undefined } }).delegationChains;
@@ -8703,7 +8755,7 @@ describe("DesktopAgentRuntime subagents", () => {
 
     it("allows only one parallel resume while model authorization yields (#841)", async () => {
       const runtime = createRuntime({
-        subagents: [explorer],
+        subagentDefs: [explorer],
         history: [restartedTaskRow("task-1", "del-1", { status: "completed", modelId: provider.modelId }), delegateRow("child-1", "task-1")],
       });
       subagentRuns.calls.length = 0;
@@ -8734,7 +8786,7 @@ describe("DesktopAgentRuntime subagents", () => {
       ];
       const runtime = createRuntime({
         provider: moved,
-        subagents: [explorer],
+        subagentDefs: [explorer],
         history,
         subagentProviders: { "remote/remote-model": remote },
         subagentModelKeys: ["remote/remote-model"],
@@ -8766,7 +8818,7 @@ describe("DesktopAgentRuntime subagents", () => {
         }),
         delegateRow("child-1", "task-1"),
       ];
-      const runtime = createRuntime({ subagents: [explorer], history, onEvent });
+      const runtime = createRuntime({ subagentDefs: [explorer], history, onEvent });
       const internals = runtime as any;
       subagentRuns.calls.length = 0;
       subagentRuns.instances.length = 0;
@@ -8854,7 +8906,7 @@ describe("DesktopAgentRuntime subagents", () => {
           toolStatus: "success",
         } as UiMessage,
       ];
-      const runtime = createRuntime({ subagents: [explorer], history });
+      const runtime = createRuntime({ subagentDefs: [explorer], history });
       const internals = runtime as any;
       subagentRuns.calls.length = 0;
       subagentRuns.deferred = false;
@@ -8889,7 +8941,7 @@ describe("DesktopAgentRuntime subagents", () => {
     });
 
     it("retains every chain and bounds the listing when a sibling settles", async () => {
-      const runtime = createRuntime({ subagents: [explorer] });
+      const runtime = createRuntime({ subagentDefs: [explorer] });
       const internals = runtime as any;
       subagentRuns.calls.length = 0;
       subagentRuns.instances.length = 0;
@@ -9132,8 +9184,8 @@ describe("DesktopAgentRuntime deferred tool restore (#225)", () => {
     (runtime as any).resetDeferredToolsForPrompt();
     expect(hasTool(runtime, "BrowserPreview")).toBe(true);
 
-    runtime.setPrimaryAgent("custom-reviewer");
-    runtime.setPrimaryAgent("agent");
+    runtime.setAgentDefinition({ ...BUILTIN_DEFAULT_AGENT, id: "custom-reviewer" });
+    runtime.setAgentDefinition({ ...BUILTIN_DEFAULT_AGENT, id: "agent" });
 
     expect(hasTool(runtime, "BrowserPreview")).toBe(true);
     await runtime.dispose();
@@ -9592,12 +9644,13 @@ describe("DesktopAgentRuntime loop context ownership (D620)", () => {
 });
 
 describe("DesktopAgentRuntime delegation wait settlement safety", () => {
-  const explorer: SubagentDefinition = {
+  const explorer: AgentDefinition = {
+    id: "explorer",
     name: "explorer",
     description: "Search the workspace and report findings.",
     tools: ["Read", "Glob", "Grep"],
     prompt: "Report file paths and line numbers.",
-    source: "builtin",
+    scope: "builtin",
   };
 
   function taskTool(runtime: DesktopAgentRuntime) {
@@ -9606,7 +9659,7 @@ describe("DesktopAgentRuntime delegation wait settlement safety", () => {
     );
   }
   it("does not register a running delegation when SubagentRun initialization throws", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.constructorError = new Error("agent initialization failed");
     try {
@@ -9625,7 +9678,7 @@ describe("DesktopAgentRuntime delegation wait settlement safety", () => {
   });
 
   it("wakes the parent even when settlement publication throws", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -9662,7 +9715,7 @@ describe("DesktopAgentRuntime delegation wait settlement safety", () => {
   });
 
   it("lets user Stop interrupt auto-resume even if a delegate ignores abort", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -9687,12 +9740,13 @@ describe("DesktopAgentRuntime delegation wait settlement safety", () => {
 });
 
 describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => {
-  const explorer: SubagentDefinition = {
+  const explorer: AgentDefinition = {
+    id: "explorer",
     name: "explorer",
     description: "Search the workspace and report findings.",
     tools: ["Read", "Glob", "Grep"],
     prompt: "Report file paths and line numbers.",
-    source: "builtin",
+    scope: "builtin",
   };
 
   function taskTool(runtime: DesktopAgentRuntime) {
@@ -9775,7 +9829,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
     // TaskList answers the current snapshot at once: the child's live
     // progress is reported without entering the program wait.
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentWakeup: { kind: "tool-calls", value: 2 },
     });
     subagentRuns.calls.length = 0;
@@ -9820,7 +9874,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
   });
 
   it("merges repeated child usage reports without double-charging the ledger", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.deferred = true;
     subagentRuns.resolveRun = undefined;
@@ -9868,7 +9922,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
 
   it("wakes TaskWait on tool-call thresholds with a reason and never spins", async () => {
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentWakeup: { kind: "tool-calls", value: 3 },
     });
     subagentRuns.calls.length = 0;
@@ -9930,7 +9984,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
 
   it("reports a periodic time wake without cancelling the delegates", async () => {
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentWakeup: { kind: "time", value: 1 },
     });
     subagentRuns.calls.length = 0;
@@ -9962,7 +10016,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
 
   it("waits without a period until settlement when progress is off", async () => {
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentWakeup: { kind: "off" },
     });
     subagentRuns.calls.length = 0;
@@ -9996,7 +10050,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
   });
 
   it("delivers a settled report exactly once across repeated waits", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.deferred = false;
     subagentRuns.result = {
@@ -10043,7 +10097,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
 
   it("seeds the session wake base from launch defaults before any TaskWait", async () => {
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentWakeup: { kind: "tool-calls", value: 4 },
     });
     subagentRuns.calls.length = 0;
@@ -10079,7 +10133,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
 
   it("ignores a per-call wake hint and uses only the session base", async () => {
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentWakeup: { kind: "tool-calls", value: 5 },
     });
     subagentRuns.calls.length = 0;
@@ -10124,7 +10178,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
   it("ignores an explicit TaskWait timeout; the session period owns timing", async () => {
     vi.useFakeTimers();
     try {
-      const runtime = createRuntime({ subagents: [explorer] });
+      const runtime = createRuntime({ subagentDefs: [explorer] });
       subagentRuns.calls.length = 0;
       subagentRuns.instances.length = 0;
       subagentRuns.deferred = true;
@@ -10171,7 +10225,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
   }, 15_000);
 
   it("applies live wakeup changes to the next wait without touching history", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -10203,7 +10257,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
   it("delivers pending reports through idle even when progress is off", async () => {
     const prompts: string[] = [];
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       turnId: "parent-turn",
     });
     subagentRuns.calls.length = 0;
@@ -10265,7 +10319,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
   });
 
   it("unblocks TaskWait on TaskStop and reports the stop", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -10292,7 +10346,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
   });
 
   it("wakes the idle parent on thresholds through the existing turn owner", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -10354,7 +10408,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
   });
 
   it("rebinds an in-flight TaskWait to live threshold settings without spurious wakes", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -10438,7 +10492,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
   });
 
   it("re-arms the period deadline from live settings and still cancels", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -10477,7 +10531,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
 
   it("shares the time selection between TaskWait and idle: progress then completion", async () => {
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentWakeup: { kind: "time", value: 1 },
     });
     subagentRuns.calls.length = 0;
@@ -10536,7 +10590,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
 
   it("preserves subset, mode, and minCompleted with the selected threshold", async () => {
     const runtime = createRuntime({
-      subagents: [explorer],
+      subagentDefs: [explorer],
       subagentWakeup: { kind: "tool-calls", value: 2 },
     });
     subagentRuns.calls.length = 0;
@@ -10623,7 +10677,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
         status: "complete",
       },
     ] as unknown as UiMessage[];
-    const runtime = createRuntime({ subagents: [explorer], history });
+    const runtime = createRuntime({ subagentDefs: [explorer], history });
     subagentRuns.calls.length = 0;
     subagentRuns.deferred = false;
     subagentRuns.result = undefined;
@@ -10674,7 +10728,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
           agentName: "explorer",
         },
       ] as unknown as UiMessage[];
-      const runtime = createRuntime({ subagents: [explorer], history });
+      const runtime = createRuntime({ subagentDefs: [explorer], history });
       subagentRuns.calls.length = 0;
       subagentRuns.deferred = false;
       try {
@@ -10740,7 +10794,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
         status: "complete",
       },
     ] as unknown as UiMessage[];
-    const runtime = createRuntime({ subagents: [explorer], history });
+    const runtime = createRuntime({ subagentDefs: [explorer], history });
     subagentRuns.calls.length = 0;
     subagentRuns.deferred = false;
     try {
@@ -10759,7 +10813,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
   });
 
   it("retains more than two chains per agent and caps only the prompt listing", async () => {
-    const runtime = createRuntime({ subagents: [explorer] });
+    const runtime = createRuntime({ subagentDefs: [explorer] });
     const internals = runtime as any;
     subagentRuns.calls.length = 0;
     subagentRuns.instances.length = 0;
@@ -10812,7 +10866,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
       },
       status: "complete",
     } as unknown as UiMessage;
-    const runtime = createRuntime({ subagents: [explorer], history: [stoppedRow] });
+    const runtime = createRuntime({ subagentDefs: [explorer], history: [stoppedRow] });
     subagentRuns.calls.length = 0;
     subagentRuns.deferred = false;
     try {
@@ -10852,7 +10906,7 @@ describe("DesktopAgentRuntime subagent wakeup, progress and child steer", () => 
       },
       status: "complete",
     } as unknown as UiMessage;
-    const ghost = createRuntime({ subagents: [explorer], history: [ghostRow] });
+    const ghost = createRuntime({ subagentDefs: [explorer], history: [ghostRow] });
     subagentRuns.calls.length = 0;
     try {
       const missing = await (
@@ -11433,19 +11487,21 @@ describe("isolated session workspace (ADR 0329)", () => {
 });
 
 describe("isolated-session subagent worktrees (ADR 0329)", () => {
-  const writer: SubagentDefinition = {
+  const writer: AgentDefinition = {
+    id: "fixer",
     name: "fixer",
     description: "Implement a change.",
     tools: ["Read", "Edit", "Write"],
     prompt: "Implement it.",
-    source: "builtin",
+    scope: "builtin",
   };
-  const shellOnly: SubagentDefinition = {
+  const shellOnly: AgentDefinition = {
+    id: "test-runner",
     name: "test-runner",
     description: "Run tests.",
     tools: ["Read", "Grep", "Bash"],
     prompt: "Run them.",
-    source: "builtin",
+    scope: "builtin",
   };
   const tool = (runtime: DesktopAgentRuntime, name: string) =>
     (runtime as any).agent.state.tools.find((entry: any) => entry.name === name);
@@ -11484,7 +11540,7 @@ describe("isolated-session subagent worktrees (ADR 0329)", () => {
   it("gives a writing delegate its own worktree, routes its tools there, and reports the merge", async () => {
     const host = worktreeHost({ result: "merged", commits: 2 });
     const runtime = createRuntime({
-      subagents: [writer, shellOnly],
+      subagentDefs: [writer, shellOnly],
       host: host as never,
       projectPath: "/work/app",
       workspaceRoot: "/data/wt/app/s1",
@@ -11510,13 +11566,13 @@ describe("isolated-session subagent worktrees (ADR 0329)", () => {
   it("leaves Bash-only delegates and non-isolated sessions on the shared workspace", async () => {
     const host = worktreeHost({ result: "merged", commits: 1 });
     const isolated = createRuntime({
-      subagents: [writer, shellOnly],
+      subagentDefs: [writer, shellOnly],
       host: host as never,
       projectPath: "/work/app",
       workspaceRoot: "/data/wt/app/s1",
     });
     await runToEnd(isolated, "test-runner", "task-b");
-    const ordinary = createRuntime({ subagents: [writer], host: host as never, projectPath: "/work/app" });
+    const ordinary = createRuntime({ subagentDefs: [writer], host: host as never, projectPath: "/work/app" });
     await runToEnd(ordinary, "fixer", "task-o");
     expect(calls(host, "worktree.delegate.create")).toEqual([]);
     expect(calls(host, "worktree.delegate.settle")).toEqual([]);
@@ -11530,7 +11586,7 @@ describe("isolated-session subagent worktrees (ADR 0329)", () => {
   it("keeps an unfinished run's work and tells the parent how to resolve a conflict", async () => {
     const conflictHost = worktreeHost({ result: "conflict", files: ["src/a.ts"] });
     const runtime = createRuntime({
-      subagents: [writer],
+      subagentDefs: [writer],
       host: conflictHost as never,
       projectPath: "/work/app",
       workspaceRoot: "/data/wt/app/s1",
@@ -11542,7 +11598,7 @@ describe("isolated-session subagent worktrees (ADR 0329)", () => {
 
     const keptHost = worktreeHost({ result: "kept" });
     const failing = createRuntime({
-      subagents: [writer],
+      subagentDefs: [writer],
       host: keptHost as never,
       projectPath: "/work/app",
       workspaceRoot: "/data/wt/app/s1",
@@ -11558,7 +11614,7 @@ describe("isolated-session subagent worktrees (ADR 0329)", () => {
   it("does not start a writing delegate whose worktree cannot be created", async () => {
     const host = worktreeHost({ result: "none" }, new Error("the session has an unfinished merge conflict"));
     const runtime = createRuntime({
-      subagents: [writer],
+      subagentDefs: [writer],
       host: host as never,
       projectPath: "/work/app",
       workspaceRoot: "/data/wt/app/s1",
@@ -11568,6 +11624,96 @@ describe("isolated-session subagent worktrees (ADR 0329)", () => {
     expect(result.details.error).toContain("unfinished merge conflict");
     expect(subagentRuns.calls).toHaveLength(0);
     await runtime.dispose();
+  });
+
+  it("anchors a writable grandchild's worktree through a Task-only coordinator", async () => {
+    // Chain: root -> fixer (writable, owns a worktree) -> nexus (ordinary
+    // tools [], no worktree of its own) -> writer-worker (writable). The
+    // grandchild's isolated worktree must branch from and merge back to
+    // nexus's execution parent's worktree — the coordinator's empty
+    // ordinary tool list must not break the workspace chain.
+    const host = worktreeHost({ result: "merged", commits: 1 });
+    const coordinator: AgentDefinition = {
+      id: "nexus",
+      name: "nexus",
+      description: "Coordinates writers.",
+      tools: [],
+      prompt: "Delegate and synthesize.",
+      scope: "global",
+    };
+    const writerWorker: AgentDefinition = {
+      id: "writer-worker",
+      name: "writer-worker",
+      description: "Implement a change piece.",
+      tools: ["Read", "Write", "Edit"],
+      prompt: "Implement it.",
+      scope: "builtin",
+    };
+    const runtime = createRuntime({
+      subagentDefs: [writer, coordinator, writerWorker],
+      organization: {
+        parents: { fixer: "default", nexus: "fixer", "writer-worker": "nexus" },
+      },
+      host: host as never,
+      projectPath: "/work/app",
+      workspaceRoot: "/data/wt/app/s1",
+      turnId: "turn-1",
+    });
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    try {
+      const started = await tool(runtime, "Task").execute("task-root", {
+        agent: "fixer",
+        task: "Coordinate the change.",
+      });
+      const fixerId = (started.details as any).delegationId as string;
+      const fixerTools = subagentRuns.calls[0].tools as any[];
+      const nexusTask = fixerTools.find((entry: any) => entry.name === "Task");
+      const nexusStarted = await nexusTask.execute("fixer-task-nexus", {
+        agent: "nexus",
+        task: "Delegate the writing.",
+      });
+      expect((nexusStarted.details as any).error).toBeUndefined();
+      const nexusTools = subagentRuns.calls[1].tools as any[];
+      // The pure coordinator itself holds no worktree and no Write tool.
+      expect(nexusTools.map((entry: any) => entry.name)).not.toContain("Write");
+      expect(calls(host, "worktree.delegate.create")).toHaveLength(1);
+      const leafTask = nexusTools.find((entry: any) => entry.name === "Task");
+      const leafStarted = await leafTask.execute("nexus-task-leaf", {
+        agent: "writer-worker",
+        task: "Write the file.",
+      });
+      expect((leafStarted.details as any).error).toBeUndefined();
+      const leafId = (leafStarted.details as any).delegationId as string;
+      const creates = calls(host, "worktree.delegate.create");
+      expect(creates).toHaveLength(2);
+      // The grandchild's worktree is owned by the writer ancestor's
+      // worktree (the fixer delegation), not left ownerless.
+      expect(creates[1]).toEqual({
+        sessionId: "session-1",
+        delegationId: leafId,
+        ownerDelegationId: fixerId,
+      });
+      const leafRecord = (runtime as any).delegations.get(leafId);
+      const leafInstance = subagentRuns.instances[2];
+      leafInstance.settled = true;
+      leafInstance.resolve({
+        agentName: "writer-worker",
+        status: "completed",
+        report: "written",
+        turns: 1,
+        toolCalls: 1,
+      });
+      await leafRecord.completion;
+      expect(
+        calls(host, "worktree.delegate.settle").some(
+          (params: any) => params.delegationId === leafId && params.merge === true,
+        ),
+      ).toBe(true);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
   });
 
   it("describes every settlement in the report", () => {
@@ -12461,23 +12607,27 @@ describe("compaction capture attachment materialization by consumer", () => {
 });
 
 describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
-  // Test-only user-defined delegating coordinator (source "user"), injected
-  // directly as a runtime definition; PI-Desktop ships no builtin `nexus`.
-  const nexusDef: SubagentDefinition = {
+  // Test-only user-defined coordinator (scope "global") with ordinary
+  // tools []: legal as a pure coordinator. Delegation comes from the
+  // organization (explorer answers to nexus), never from the definition.
+  const nexusDef: AgentDefinition = {
+    id: "nexus",
     name: "nexus",
     description: "Coordinates leaf subagents.",
     tools: [],
-    inheritTools: true,
-    canDelegate: true,
     prompt: "Decompose and delegate leaf work.",
-    source: "user",
+    scope: "global",
   };
-  const leafDef: SubagentDefinition = {
+  const leafDef: AgentDefinition = {
+    id: "explorer",
     name: "explorer",
     description: "Search the workspace and report findings.",
     tools: ["Read", "Glob", "Grep"],
     prompt: "Report file paths and line numbers.",
-    source: "builtin",
+    scope: "builtin",
+  };
+  const nestedOrganization: AgentOrganization = {
+    parents: { nexus: "default", explorer: "nexus" },
   };
 
   function resetRuns() {
@@ -12519,14 +12669,15 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
   }
 
   it("root spawns nexus as an ordinary direct child with delegation tools", async () => {
-    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
     resetRuns();
     try {
       const { started, nexusId, nexusTools } = await startNexus(runtime);
       expect((started.details as any).parentDelegationId).toBeUndefined();
       const record = (runtime as any).delegations.get(nexusId);
       expect(record.parentDelegationId).toBeUndefined();
-      expect(record.canDelegate).toBe(true);
+      expect(record.agentId).toBe("nexus");
+      expect(record.canDelegate).toBeUndefined();
       const names = nexusTools.map((tool) => tool.name);
       for (const name of ["Task", "TaskWait", "TaskList", "TaskStop", "TaskSteer"]) {
         expect(names).toContain(name);
@@ -12543,7 +12694,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
   });
 
   it("nexus spawns a leaf whose immediate Task owns the rows and parent linkage", async () => {
-    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
     resetRuns();
     try {
       const { nexusId, nexusTools } = await startNexus(runtime);
@@ -12555,6 +12706,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
       expect(leafRecord.parentDelegationId).toBe(nexusId);
       expect(leafRecord.parentChainId).toBe(nexusRecord.delegateSessionId);
       expect(leafRecord.parentTurnId).toBeUndefined();
+      expect(leafRecord.agentId).toBe("explorer");
       expect(leafRecord.canDelegate).toBeUndefined();
     } finally {
       await runtime.dispose();
@@ -12562,8 +12714,8 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
     }
   });
 
-  it("rejects a delegating child spawning another delegating definition", async () => {
-    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+  it("rejects a coordinator spawning its own agent id (execution cycle guard)", async () => {
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
     resetRuns();
     try {
       const { nexusTools } = await startNexus(runtime);
@@ -12573,7 +12725,10 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
         agent: "nexus",
         task: "Spawn another coordinator.",
       });
-      expect(String((denied.details as any).error)).toContain("leaf");
+      // Organization admission refuses first (nexus is not its own
+      // subordinate); the execution-cycle guard backs it for any path
+      // that reaches spawn with a mutated organization.
+      expect(String((denied.details as any).error)).toContain("not a subordinate");
       expect(subagentRuns.calls).toHaveLength(before);
     } finally {
       await runtime.dispose();
@@ -12581,8 +12736,300 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
     }
   });
 
+  it("does not starve a writable child when the root definition selects no ordinary tools", async () => {
+    // Point 1 (combined boundary): a root with tools: [] limits only its
+    // own ordinary tools. A child resolved through the shared root closure
+    // still receives its own definition's Read/Write/Edit from the full
+    // environment catalog.
+    const writerLeaf: AgentDefinition = {
+      id: "inspector",
+      name: "inspector",
+      description: "Inspect and write.",
+      tools: ["Read", "Write", "Edit"],
+      prompt: "Inspect it.",
+      scope: "builtin",
+    };
+    const runtime = createRuntime({
+      agentDefinition: { ...BUILTIN_DEFAULT_AGENT, tools: [] },
+      subagentDefs: [writerLeaf],
+      organization: { parents: { inspector: "default" } },
+      turnId: "turn-1",
+    });
+    resetRuns();
+    try {
+      const rootNames = (runtime as any).activeTools().map((entry: any) => entry.name) as string[];
+      expect(rootNames).not.toContain("Read");
+      expect(rootNames).not.toContain("Write");
+      const started = await runtimeTool(runtime, "Task").execute("root-task-tools0", {
+        agent: "inspector",
+        task: "Inspect and write.",
+      });
+      expect((started.details as any).error).toBeUndefined();
+      const childNames = (subagentRuns.calls[0].tools as any[]).map((entry) => entry.name);
+      expect(childNames).toContain("Read");
+      expect(childNames).toContain("Write");
+      expect(childNames).toContain("Edit");
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("gives a read-only delegate no ToolSearch path to ungranted ordinary tools", async () => {
+    // Point 1 (combined boundary): an explicit Read-only descendant cannot
+    // restart ungranted ordinary tools through ToolSearch — its final tool
+    // set contains no ToolSearch at all (non-ordinary names are stripped
+    // at resolve time), so there is no activation channel to abuse.
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { nexusTools } = await startNexus(runtime);
+      await startLeaf(nexusTools);
+      const leafToolNames = (subagentRuns.calls[1].tools as any[]).map((entry) => entry.name);
+      expect(leafToolNames).toContain("Read");
+      expect(leafToolNames).not.toContain("Write");
+      expect(leafToolNames).not.toContain("Edit");
+      expect(leafToolNames).not.toContain("ToolSearch");
+      expect(leafToolNames).not.toContain("Bash");
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  // F1: display names never address an agent (ADR 0354). Two
+  // definitions may share one display name; only the stable id dispatches,
+  // and a name input is rejected outright — never guessed to a twin.
+  it("addresses delegates by id only: a shared display name is rejected, never guessed", async () => {
+    const twinA: AgentDefinition = { id: "twin-a", name: "Twin", description: "First twin.", tools: ["Read"], prompt: "A.", scope: "global" };
+    const twinB: AgentDefinition = { id: "twin-b", name: "Twin", description: "Second twin.", tools: ["Read"], prompt: "B.", scope: "global" };
+    const twinC: AgentDefinition = { id: "twin-c", name: "Twin", description: "Outside twin.", tools: ["Read"], prompt: "C.", scope: "global" };
+    const runtime = createRuntime({
+      subagentDefs: [twinA, twinB, twinC],
+      organization: { parents: { "twin-a": "default", "twin-b": "default" } },
+      turnId: "turn-1",
+    });
+    resetRuns();
+    try {
+      const taskTool = runtimeTool(runtime, "Task") as any;
+      const agentParamDescription = taskTool.parameters.properties.agent.description as string;
+      expect(agentParamDescription).toContain("twin-a");
+      expect(agentParamDescription).not.toContain("Twin");
+      expect(taskTool.description).not.toContain("(display names:");
+      const byName = await taskTool.execute("twin-name-1", { agent: "Twin", task: "Which twin?" });
+      expect((byName.details as any).error).toBeTruthy();
+      expect(subagentRuns.calls).toHaveLength(0);
+      const byId = await taskTool.execute("twin-b-1", { agent: "twin-b", task: "Second twin work." });
+      expect((byId.details as any).error).toBeUndefined();
+      expect(subagentRuns.calls).toHaveLength(1);
+      const record = [...(runtime as any).delegations.values()].find((entry: any) => entry.agentId === "twin-b");
+      expect(record).toBeDefined();
+      const outside = await taskTool.execute("twin-c-1", { agent: "twin-c", task: "Outside work." });
+      expect((outside.details as any).error).toContain("not a subordinate");
+      expect(subagentRuns.calls).toHaveLength(1);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  // F2: after a restart with zero organization spawn candidates
+  // (intermediate disabled/deleted), the root's own persisted subordinates
+  // still make the Task lifecycle tools visible and discoverable — but Task
+  // creation stays organization-gated and spawns nothing new.
+  it("keeps root lifecycle tools after restart when the organization offers no spawn candidates", async () => {
+    const persistedRow = (toolCallId: string, agent: string, delegationId: string, extra: Record<string, unknown> = {}) => ({
+      id: `row-${toolCallId}`,
+      role: "tool",
+      content: "",
+      toolCallId,
+      toolName: "Task",
+      toolArgs: { agent, task: "persisted work" },
+      toolResult: { details: { delegationId, agent, status: "completed", ...extra } },
+      toolStatus: "success",
+      createdAt: new Date(1_700_000_000_000).toISOString(),
+    }) as unknown as UiMessage;
+    const runtime = createRuntime({
+      subagentDefs: [nexusDef, leafDef],
+      organization: { parents: {} },
+      history: [
+        persistedRow("call-nexus", "nexus", "d-nexus"),
+        persistedRow("call-explorer", "explorer", "d-explorer", { parentChainId: "d-nexus" }),
+      ],
+      turnId: "turn-1",
+    });
+    resetRuns();
+    try {
+      const names = ((runtime as any).activeTools() as any[]).map((tool) => tool.name);
+      expect(names).toContain("TaskList");
+      expect(names).toContain("TaskWait");
+      expect(names).toContain("TaskSteer");
+      expect(names).toContain("TaskStop");
+      const started = await runtimeTool(runtime, "Task").execute("root-restart-1", { agent: "nexus", task: "Spawn again." });
+      expect((started.details as any).error).toContain("not a subordinate");
+      expect(subagentRuns.calls).toHaveLength(0);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  // F2, resumed-coordinator end: a resumed coordinator whose
+  // organization branch is gone still sees lifecycle tools for its own
+  // persisted direct children — and only its own, never another branch's.
+  it("keeps lifecycle tools on a resumed coordinator for its own persisted children only", async () => {
+    const persistedRow = (toolCallId: string, agent: string, delegationId: string, extra: Record<string, unknown> = {}) => ({
+      id: `row-${toolCallId}`,
+      role: "tool",
+      content: "",
+      toolCallId,
+      toolName: "Task",
+      toolArgs: { agent, task: "persisted work" },
+      toolResult: { details: { delegationId, agent, status: "completed", ...extra } },
+      toolStatus: "success",
+      createdAt: new Date(1_700_000_000_000).toISOString(),
+    }) as unknown as UiMessage;
+    const ownHistory = [
+      persistedRow("call-nexus", "nexus", "d-nexus"),
+      persistedRow("call-explorer", "explorer", "d-explorer", { parentChainId: "d-nexus" }),
+    ];
+    const runtime = createRuntime({
+      subagentDefs: [nexusDef, leafDef],
+      organization: { parents: {} },
+      history: ownHistory,
+      turnId: "turn-1",
+    });
+    resetRuns();
+    try {
+      const started = await runtimeTool(runtime, "Task").execute("root-resume-nexus", {
+        agent: "nexus",
+        task: "Continue coordinating.",
+        resume: "d-nexus",
+      });
+      expect((started.details as any).error).toBeUndefined();
+      const nexusToolNames = (subagentRuns.calls[subagentRuns.calls.length - 1].tools as any[]).map((tool) => tool.name);
+      expect(nexusToolNames).toContain("TaskList");
+      expect(nexusToolNames).toContain("TaskWait");
+      expect(nexusToolNames).toContain("TaskSteer");
+      expect(nexusToolNames).toContain("TaskStop");
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+    // Other branch only: nexus has no persisted children of its own.
+    const otherBranch = createRuntime({
+      subagentDefs: [nexusDef, leafDef],
+      organization: { parents: {} },
+      history: [
+        persistedRow("call-nexus", "nexus", "d-nexus"),
+        persistedRow("call-other", "nexus", "d-other"),
+        persistedRow("call-explorer", "explorer", "d-explorer", { parentChainId: "d-other" }),
+      ],
+      turnId: "turn-1",
+    });
+    resetRuns();
+    try {
+      const started = await runtimeTool(otherBranch, "Task").execute("root-resume-other", {
+        agent: "nexus",
+        task: "Continue coordinating.",
+        resume: "d-nexus",
+      });
+      expect((started.details as any).error).toBeUndefined();
+      const nexusToolNames = (subagentRuns.calls[subagentRuns.calls.length - 1].tools as any[]).map((tool) => tool.name);
+      expect(nexusToolNames).not.toContain("TaskList");
+      expect(nexusToolNames).not.toContain("TaskWait");
+    } finally {
+      await otherBranch.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  // F4: the ToolSearch no-match preview lists only tools the root
+  // definition actually selects — a forbidden deferred tool is neither
+  // advertised nor activatable.
+  it("filters the ToolSearch no-match preview to root-granted ordinary tools", async () => {
+    const runtime = createRuntime({
+      agentDefinition: { ...BUILTIN_DEFAULT_AGENT, tools: [] },
+      jevApiKey: "fixture-key",
+      turnId: "turn-1",
+    });
+    try {
+      const search = ((runtime as any).agent.state.tools as any[]).find((tool) => tool.name === "ToolSearch");
+      expect(search).toBeDefined();
+      const textOf = (result: any) => (result.content as any[]).map((part) => part.text ?? "").join("\n");
+      const miss = await search.execute("search-miss", { query: "no-such-capability-xyz" });
+      expect(textOf(miss)).toContain("No matching on-demand tool");
+      expect(textOf(miss)).not.toContain("JevClassify");
+      const exact = await search.execute("search-exact", { query: "JevClassify" });
+      expect(exact.details.activated).toEqual([]);
+      expect(exact.details.addedToolNames).toBeUndefined();
+      const activeNames = ((runtime as any).activeTools() as any[]).map((tool) => tool.name);
+      expect(activeNames).not.toContain("JevClassify");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("runs a >10-deep coordinator chain: waiting coordinators hold no working slot", async () => {
+    // Twelve distinct coordinator ids in one organization chain, each
+    // spawning the next, ending in a leaf. Twelve running ancestors would
+    // exceed a naive 10-slot pool; they must not, because each coordinator
+    // blocked on its direct child holds no working slot.
+    const depth = 12;
+    const chainDefs: AgentDefinition[] = Array.from({ length: depth }, (_, i) => ({
+      id: `coord-${i}`,
+      name: `coord-${i}`,
+      description: `Coordinator level ${i}.`,
+      tools: [],
+      prompt: "Coordinate the next level.",
+      scope: "global",
+    }));
+    const parents: Record<string, string> = { "coord-0": "default", explorer: `coord-${depth - 1}` };
+    for (let i = 1; i < depth; i += 1) parents[`coord-${i}`] = `coord-${i - 1}`;
+    const runtime = createRuntime({
+      subagentDefs: [...chainDefs, leafDef],
+      organization: { parents },
+      turnId: "turn-1",
+    });
+    resetRuns();
+    try {
+      let callerTools: any[] | undefined;
+      let started = await runtimeTool(runtime, "Task").execute("root-chain-0", {
+        agent: "coord-0",
+        task: "Start the chain.",
+      });
+      expect((started.details as any).error).toBeUndefined();
+      callerTools = subagentRuns.calls[0].tools as any[];
+      for (let i = 1; i < depth; i += 1) {
+        const taskTool = callerTools!.find((tool) => tool.name === "Task");
+        expect(taskTool, `coordinator ${i - 1} exposes Task`).toBeDefined();
+        started = await taskTool.execute(`chain-${i}`, {
+          agent: `coord-${i}`,
+          task: `Continue to level ${i}.`,
+        });
+        expect((started.details as any).error, `spawn coord-${i} at depth ${i}`).toBeUndefined();
+        callerTools = subagentRuns.calls[subagentRuns.calls.length - 1].tools as any[];
+      }
+      const leafTask = callerTools!.find((tool) => tool.name === "Task");
+      const leaf = await leafTask.execute(`chain-leaf`, {
+        agent: "explorer",
+        task: "Do the leaf work.",
+      });
+      expect((leaf.details as any).error).toBeUndefined();
+      expect((leaf.details as any).parentDelegationId).toBeDefined();
+      // 13 running records, exactly one doing its own work (the leaf).
+      const records = [...(runtime as any).delegations.values()];
+      expect(records.filter((r: any) => r.status === "running")).toHaveLength(depth + 1);
+      const { workingDelegationCount } = await import("./agent-organization.js");
+      expect(workingDelegationCount(records)).toBe(1);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
   it("scopes TaskList and TaskWait to direct children", async () => {
-    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
     resetRuns();
     try {
       const { nexusId, nexusTools } = await startNexus(runtime);
@@ -12620,7 +13067,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
   });
 
   it("cascades a stop from nexus to its leaf", async () => {
-    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
     resetRuns();
     try {
       const { nexusId, nexusTools } = await startNexus(runtime);
@@ -12640,7 +13087,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
   });
 
   it("accepts user steering at any depth, idempotently, and surfaces the intervention", async () => {
-    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
     resetRuns();
     try {
       const { nexusId, nexusTools } = await startNexus(runtime);
@@ -12688,7 +13135,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
   });
 
   it("continues a settled nested chain for the user without awakening the parent", async () => {
-    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
     resetRuns();
     try {
       const { nexusId, nexusTools } = await startNexus(runtime);
@@ -12738,7 +13185,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
   });
 
   it("F1: explicit foreign ids never retarget a scoped wait to sibling, root, or idless defaults", async () => {
-    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
     resetRuns();
     try {
       const { nexusId: nexusAId, nexusTools: toolsA } = await startNexus(runtime);
@@ -12822,15 +13269,16 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
       }),
       onNotification: vi.fn(() => () => {}),
     };
-    const writerDef: SubagentDefinition = {
+    const writerDef: AgentDefinition = {
+      id: "fixer",
       name: "fixer",
       description: "Implement a change.",
       tools: ["Read", "Edit", "Write"],
       prompt: "Implement it.",
-      source: "builtin",
+      scope: "builtin",
     };
     const runtime = createRuntime({
-      subagents: [writerDef],
+      subagentDefs: [writerDef],
       host: host as never,
       projectPath: "/work/app",
       workspaceRoot: "/data/wt/app/s1",
@@ -12839,7 +13287,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
     resetRuns();
     try {
       const tool = runtimeTool(runtime, "Task");
-      const MAX = MAX_SUBAGENT_CONCURRENCY;
+      const MAX = MAX_PARALLEL_WORKING_DELEGATIONS;
       const pending: Promise<any>[] = [];
       for (let index = 0; index < MAX + 2; index += 1) {
         pending.push(tool.execute(`race-${index}`, { agent: "fixer", task: "Do it." }));
@@ -12852,7 +13300,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
       expect(admitted).toHaveLength(MAX);
       expect(rejected).toHaveLength(2);
       for (const r of rejected) {
-        expect(String((r.details as any).error)).toContain(`${MAX} subagents are already running`);
+        expect(String((r.details as any).error)).toContain(`${MAX} delegations are already doing work`);
       }
       expect(creates).toBe(MAX);
       expect((runtime as any).runningDelegations()).toHaveLength(MAX);
@@ -12865,7 +13313,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
   });
 
   it("F2: parallel resume and same-messageId user continue never fork one chain twice", async () => {
-    const runtime = createRuntime({ subagents: [leafDef], turnId: "turn-1" });
+    const runtime = createRuntime({ subagentDefs: [leafDef], organization: { parents: { explorer: "default" } }, turnId: "turn-1" });
     resetRuns();
     subagentRuns.deferred = false;
     try {
@@ -12914,7 +13362,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
 
   it("user-continued leaf settlement replaces its synthetic Task row snapshot (Dock clears)", async () => {
     const onEvent = vi.fn();
-    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1", onEvent });
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1", onEvent });
     resetRuns();
     try {
       const { nexusTools } = await startNexus(runtime);
@@ -12955,7 +13403,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
     }
   });
   it("status reports live executing delegation ids so a reopened renderer can tell a genuine user continuation from a stale marker", async () => {
-    const runtime = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
     resetRuns();
     try {
       const { nexusTools } = await startNexus(runtime);
@@ -12987,7 +13435,7 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
     // A restarted process owns no live run: the same status read reports
     // no executing delegations, which is what lets the reopened Dock
     // settle the persisted running marker instead of spinning forever.
-    const restarted = createRuntime({ subagents: [nexusDef, leafDef], turnId: "turn-1" });
+    const restarted = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
     try {
       expect(restarted.getStatus().executingDelegationIds ?? []).toEqual([]);
     } finally {

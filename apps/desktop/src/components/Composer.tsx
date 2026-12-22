@@ -10,7 +10,6 @@ import {
 import { useTranslation } from "react-i18next";
 import type {
   PermissionMode,
-  PrimaryAgentId,
 } from "@pi-desktop/shared";
 import {
   imageGenerationBindings,
@@ -19,7 +18,7 @@ import {
 } from "@pi-desktop/shared";
 import { pendingPermissionModeFor, useAppStore } from "../stores/app-store";
 import { latestTurnContextInspector } from "../lib/latest-turn-context";
-import { composerPrimaryAgentId } from "../lib/primary-agent-preferences";
+import { composerAgentId } from "../lib/agent-preferences";
 import { headAsk, queuedAskCount } from "../lib/pending-asks";
 import type { QueuedPrompt } from "../lib/queued-prompts";
 import { composerModelDisplayName, sameComposerModelId } from "../lib/composer-models";
@@ -254,7 +253,7 @@ export function Composer({
   const draftConfiguration = useAppStore((s) => s.draftConfiguration);
   const lastPrimaryAgentId = useAppStore((s) => s.lastPrimaryAgentId);
   const projectMeta = useAppStore((s) => s.projectMeta);
-  const agentId: PrimaryAgentId = composerPrimaryAgentId(
+  const agentId: string = composerAgentId(
     activeSession?.agentId,
     draftConfiguration?.agentId,
     { settings, lastPrimaryAgentId, projectMeta },
@@ -557,6 +556,7 @@ export function Composer({
             projectPath={workspacePath || undefined}
             providerId={provider?.id}
             modelId={modelId}
+            modelSelectionSource={draftConfiguration?.modelSelectionSource}
             thinkingLevel={thinkingLevel}
             composerPermissionMode={composerPermissionMode}
             permissionModePending={permissionModePending}

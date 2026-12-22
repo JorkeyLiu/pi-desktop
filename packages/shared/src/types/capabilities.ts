@@ -1,6 +1,5 @@
 /** Shared public types grouped by the owning application domain. */
 import type { ActivationScope } from "../activation.js";
-import type { SubagentThinkingLevel } from "./models.js";
 
 /** The filesystem level that owns an agent capability. */
 export type AgentCapabilityLevel = "global" | "project";
@@ -174,59 +173,6 @@ export type UserSkillInput = {
   projectPath?: string;
   description?: string;
   body?: string;
-  enabled?: boolean;
-  scope?: ActivationScope;
-};
-
-/**
- * A global subagent definition the user owns, stored as `~/.agents/subagents/<id>.md`
- * (D202, ADR 0063). Project roots do not provide subagent definitions.
- *
- * `id` and `name` are deliberately the same string: the name
- * is the handle the model passes to `Task`, and keeping the document named after
- * it is what lets the UI tell which source won a name.
- */
-export type UserSubagentRecord = {
-  id: string;
-  name: string;
-  /** Subagents are global-only; the level is explicit for the settings API. */
-  level?: "global";
-  description: string;
-  enabled: boolean;
-  scope?: ActivationScope;
-  /**
-   * Resolved tool grant, never empty. May start with `inherit` when the
-   * document opts into the parent session catalog (ADR 0246).
-   */
-  tools: string[];
-  /** `<provider>/<model>` pin, resolved against providers at launch. */
-  model?: string;
-  /** Ordered fallback pins; empty clears the list, absent preserves it on update. */
-  fallbackModels?: string[];
-  thinkingLevel?: SubagentThinkingLevel;
-  /** Output-token cap for one delegate response; omitted follows the model. */
-  maxTokens?: number;
-  /** Absolute path of the document, for revealing it. */
-  path: string;
-  sizeBytes: number;
-  createdAt: string;
-  updatedAt: string;
-};
-
-export type UserSubagentInput = {
-  id?: string;
-  name?: string;
-  description?: string;
-  body?: string;
-  tools?: string[];
-  /** Empty string clears the pin; absent leaves it unchanged. */
-  model?: string;
-  /** Ordered fallback pins; empty clears the list, absent preserves it on update. */
-  fallbackModels?: string[];
-  thinkingLevel?: SubagentThinkingLevel | "";
-  /** `0` clears the override; absent leaves it unchanged. */
-  /** `0` clears the cap; absent leaves it unchanged. */
-  maxTokens?: number;
   enabled?: boolean;
   scope?: ActivationScope;
 };

@@ -4,8 +4,9 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type {
   AgentEventEnvelope,
   CommandShellOption,
-  SubagentDefinition,
+  AgentDefinition,
 } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 import {
   DesktopAgentRuntime,
   type RuntimeProviderConfig,
@@ -55,7 +56,7 @@ function isChildRequest(body: ChatRequest): boolean {
   return body.messages.some(
     (message) =>
       message.role === "system" &&
-      contentText(message.content).includes('You are the "worker" subagent'),
+      contentText(message.content).includes('You are the "worker" agent'),
   );
 }
 
@@ -135,12 +136,13 @@ const commandShell: CommandShellOption = {
   isDefault: true,
 };
 
-const worker: SubagentDefinition = {
+const worker: AgentDefinition = {
+  id: "worker",
   name: "worker",
   description: "Do the work and report back.",
   tools: ["Read"],
   prompt: "Do the work and report back.",
-  source: "builtin",
+  scope: "builtin",
 };
 
 function providerFor(port: number): RuntimeProviderConfig {
@@ -224,17 +226,17 @@ function runtimeFor(
   port: number,
   host: ReturnType<typeof hostHarness>["host"],
   onEvent: (envelope: AgentEventEnvelope) => void,
-  subagents: SubagentDefinition[] = [],
+  subagents: AgentDefinition[] = [],
 ): DesktopAgentRuntime {
   return new DesktopAgentRuntime({
     host: host as never,
     sessionId: "session-parallel",
-    agentId: "agent",
+    agentDefinition: BUILTIN_DEFAULT_AGENT,
+    agentCatalog: { agents: [BUILTIN_DEFAULT_AGENT, ...subagents], organization: { parents: Object.fromEntries(subagents.map((d) => [d.id, "default"])) }, diagnostics: [] },
     turnId: "turn-parallel",
     provider: providerFor(port),
     commandShell,
     thinkingLevel: "off",
-    subagents,
     onEvent,
   });
 }
@@ -532,7 +534,7 @@ describe("same-turn tool batch execution", () => {
       await running;
       expect(requests).toHaveLength(2);
       expect(harness.host.call.mock.calls.some(([method]) => method === "plans.enter")).toBe(false);
-      expect(runtime.getAgentId()).toBe("agent");
+      expect(runtime.getAgentId()).toBe("default");
       const agent = (runtime as unknown as {
         agent: { state: { messages: Array<{ role: string; toolCallId?: string; isError?: boolean }> } };
       }).agent;

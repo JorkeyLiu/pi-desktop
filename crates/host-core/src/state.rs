@@ -4,15 +4,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::agents::AgentRegistry;
 use crate::db::Database;
 use crate::mcp_servers::McpServerRegistry;
 use crate::permissions::PermissionManager;
 use crate::plugins::PluginManager;
 use crate::secrets::SecretStore;
 use crate::tool_budget::ToolBudget;
-use crate::user_primary_agents::UserPrimaryAgentRegistry;
 use crate::user_skills::UserSkillRegistry;
-use crate::user_subagents::UserSubagentRegistry;
 use crate::workspace::WorkspaceState;
 
 pub const PROTOCOL_VERSION: u32 = 11;
@@ -35,13 +34,10 @@ pub struct AppState {
     pub mcp_servers: McpServerRegistry,
     /// Skill documents the user wrote or imported directly.
     pub user_skills: UserSkillRegistry,
-    /// Subagent definitions the user owns, alongside the builtin and per-project
-    /// ones the runtime discovers itself (D202).
-    pub user_subagents: UserSubagentRegistry,
-    /// Prompt-only primary Agent definitions the user owns as Markdown
+    /// Unified agent definitions the user owns as Markdown
     /// (`~/.agents/agents` and `<project>/.agents/agents`), plus the builtin
     /// default. Project definitions shadow global ones by id.
-    pub user_primary_agents: UserPrimaryAgentRegistry,
+    pub agents: AgentRegistry,
     /// One reconciliation worker per local vault. The lock is separate from
     /// the AppState mutex so WebDAV I/O never monopolizes the host state lock.
     pub config_sync_lock: Arc<tokio::sync::Mutex<()>>,
@@ -129,19 +125,17 @@ impl AppState {
         }
         let mcp_servers = McpServerRegistry::new(data_dir);
         let user_skills = UserSkillRegistry::new(data_dir);
-        let user_subagents = UserSubagentRegistry::new(data_dir);
-        let user_primary_agents = UserPrimaryAgentRegistry::new(data_dir);
+        let agents = AgentRegistry::new(data_dir);
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             db,
             secrets,
             workspace: WorkspaceState::default(),
             permissions: PermissionManager::default(),
-            user_primary_agents,
+            agents,
             plugins,
             mcp_servers,
             user_skills,
-            user_subagents,
             config_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             config_sync_in_progress: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),

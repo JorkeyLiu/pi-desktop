@@ -134,6 +134,11 @@ fn handle_with_workspace_policy(
                 .get("automatic")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            // Resolve (and validate) the model-selection source before any
+            // mutation (reschedule / run / session creation), so an invalid
+            // explicit source rejects without side effects.
+            let model_selection_source = effective_run_model_selection_source(&params, &task)?;
+            let has_model_selection_source = model_selection_source.is_some();
             let now = crate::db::now_ms();
             if scheduled::automation::running(&st.db, id)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
@@ -163,6 +168,7 @@ fn handle_with_workspace_policy(
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
                 .unwrap_or_else(|| json!({}));
             let options = sessions::SessionCreateOptions {
+                model_selection_source,
                 title: Some(task.title.clone()),
                 // The task carries the persona its runs use; the global
                 // default never overrides it.
@@ -207,7 +213,10 @@ fn handle_with_workspace_policy(
             let session_id = match reused {
                 Some(session_id) => session_id,
                 None => {
-                    let session = if automatic || uses_task_execution_settings {
+                    let session = if automatic
+                        || uses_task_execution_settings
+                        || has_model_selection_source
+                    {
                         sessions::create_session_with_options(&st.db, options)
                     } else {
                         sessions::create_session(
@@ -293,6 +302,51 @@ fn handle_with_workspace_policy(
         }
 
         _ => Err(rpc_err(1007, "unknown scheduled method", "NOT_FOUND")),
+    }
+}
+
+/// Effective `modelSelectionSource` for a newly created run session.
+///
+/// Priority (explicit user choice &gt; agent default is enforced downstream
+/// by the launch resolver, so this only stamps the correct provenance):
+/// 1. An explicit run-param `modelSelectionSource` wins as-is. A present
+///    JSON `null` means explicit automatic (`None`) and does not fall
+///    back to the task rule.
+/// 2. Otherwise, a task with a stored provider+model pair (the same
+///    predicate as `uses_task_execution_settings`) was explicitly chosen
+///    by the user in the scheduled editor, so stamp `"user"`.
+/// 3. Otherwise automatic (`None`): provider/model injected from app
+///    settings defaults must never be stamped `"user"`.
+///
+/// Unknown/non-string explicit values are rejected (1002) rather than
+/// being treated as `"user"`.
+fn effective_run_model_selection_source(
+    params: &Value,
+    task: &scheduled::ScheduledTask,
+) -> Result<Option<String>, JsonRpcError> {
+    match params.get("modelSelectionSource") {
+        None => Ok(if task.provider_id.is_some() && task.model_id.is_some() {
+            Some("user".to_string())
+        } else {
+            None
+        }),
+        Some(value) if value.is_null() => Ok(None),
+        Some(value) => {
+            let source = value
+                .as_str()
+                .filter(|candidate| sessions::MODEL_SELECTION_SOURCES.contains(candidate));
+            match source {
+                Some(source) => Ok(Some(source.to_string())),
+                None => Err(rpc_err(
+                    1002,
+                    format!(
+                        "modelSelectionSource must be one of {}",
+                        sessions::MODEL_SELECTION_SOURCES.join(", ")
+                    ),
+                    "INVALID_PARAMS",
+                )),
+            }
+        }
     }
 }
 
@@ -968,5 +1022,125 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(rejected.data.unwrap()["errorCode"], "INVALID_PARAMS");
+    }
+    #[test]
+    fn run_stamps_user_for_task_model_rejects_unknown_source_and_keeps_default_automatic() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(dir.path()).unwrap();
+        state
+            .db
+            .set_setting(
+                "app",
+                &json!({
+                    "defaultProviderId": "provider-default",
+                    "defaultModelId": "model-default"
+                }),
+            )
+            .unwrap();
+        let create = |params: Value| {
+            handle(&state, "scheduled.create", params).unwrap()["task"]
+                .as_object()
+                .unwrap()
+                .get("id")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let run_and_source = |id: &str, extra: Value| {
+            let mut params = json!({ "id": id });
+            if let Some(object) = extra.as_object() {
+                params
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(object.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            let run = handle(&state, "scheduled.run", params).unwrap();
+            let session_id = run["sessionId"].as_str().unwrap().to_string();
+            let summary = sessions::get_session(&state.db, &session_id)
+                .unwrap()
+                .unwrap()
+                .summary;
+            handle(
+                &state,
+                "scheduled.finishRun",
+                json!({"runId": run["runId"], "status": "completed"}),
+            )
+            .unwrap();
+            (
+                summary.provider_id,
+                summary.model_id,
+                summary.model_selection_source,
+            )
+        };
+
+        // A task's stored provider+model is an explicit user choice.
+        let pinned = create(json!({
+            "title": "Pinned", "prompt": "Review", "cadence": "manual",
+            "providerId": "provider-pinned", "modelId": "model-pinned"
+        }));
+        let (provider, model, source) = run_and_source(&pinned, json!({}));
+        assert_eq!(provider.as_deref(), Some("provider-pinned"));
+        assert_eq!(model.as_deref(), Some("model-pinned"));
+        assert_eq!(
+            source.as_deref(),
+            Some("user"),
+            "explicit task model must stamp user so it beats the agent pin downstream"
+        );
+
+        // An explicit valid run-param source wins as-is.
+        let (_, _, source) = run_and_source(&pinned, json!({"modelSelectionSource": "agent"}));
+        assert_eq!(source.as_deref(), Some("agent"));
+        // Present null is explicit automatic, not the task rule.
+        let (_, _, source) = run_and_source(&pinned, json!({"modelSelectionSource": null}));
+        assert_eq!(source, None);
+
+        // Unknown / non-string explicit sources reject and create nothing.
+        for invalid in [
+            json!({"modelSelectionSource": "bogus"}),
+            json!({"modelSelectionSource": ""}),
+            json!({"modelSelectionSource": 42}),
+        ] {
+            let sessions_before = sessions::list_sessions(&state.db).unwrap().len();
+            let runs_before = scheduled::list_runs(&state.db, Some(&pinned), 50)
+                .unwrap()
+                .len();
+            let mut params = json!({ "id": pinned });
+            params.as_object_mut().unwrap().extend(
+                invalid
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            let error = handle(&state, "scheduled.run", params).unwrap_err();
+            assert_eq!(error.code, 1002, "invalid source must be INVALID_PARAMS");
+            assert_eq!(error.data.unwrap()["errorCode"], "INVALID_PARAMS");
+            assert_eq!(
+                sessions::list_sessions(&state.db).unwrap().len(),
+                sessions_before,
+                "rejected run must not create a session"
+            );
+            assert_eq!(
+                scheduled::list_runs(&state.db, Some(&pinned), 50)
+                    .unwrap()
+                    .len(),
+                runs_before,
+                "rejected run must not create a run row"
+            );
+        }
+
+        // No stored task model stays automatic even when app defaults
+        // supply provider/model for the session.
+        let plain = create(json!({
+            "title": "Plain", "prompt": "Review", "cadence": "manual"
+        }));
+        let (provider, model, source) = run_and_source(&plain, json!({}));
+        assert_eq!(provider.as_deref(), Some("provider-default"));
+        assert_eq!(model.as_deref(), Some("model-default"));
+        assert_eq!(
+            source, None,
+            "settings-injected defaults must never be stamped user"
+        );
     }
 }

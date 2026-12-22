@@ -13,7 +13,7 @@ const overlaySources = [
   "../src/components/settings/VendorAccountDialog.tsx",
   "../src/components/settings/OAuthLoginDialog.tsx",
   "../src/components/settings/SkillEditorSheet.tsx",
-  "../src/components/settings/SubagentEditorSheet.tsx",
+  "../src/components/settings/AgentEditorSheet.tsx",
   "../src/components/extensions/McpEditorSheet.tsx",
   "../src/features/plugins/PluginDialogs.tsx",
   "../src/features/plugins/PluginDetailSheet.tsx",

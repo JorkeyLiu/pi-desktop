@@ -4,14 +4,14 @@ import { flushSync } from "react-dom";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import type {
-  PrimaryAgentDefinition,
+  AgentDefinition,
   SessionSummary,
   SessionThinkingLevel,
 } from "@pi-desktop/shared";
 import { ComposerAgentPicker } from "../../apps/desktop/src/features/chat/composer/ComposerAgentPicker";
 import { SessionHoverCard } from "../../apps/desktop/src/features/sessions/SessionHoverCard";
 import {
-  emitPrimaryAgentChanged,
+  emitAgentDefinitionChanged,
   pendingCatalogRequests,
   resetProjectCatalogs,
   resolveCatalogRequest,
@@ -46,7 +46,7 @@ type CaseConfig = {
   width: number;
   left: number;
   language: "en" | "zh-CN";
-  agents: PrimaryAgentDefinition[];
+  agents: AgentDefinition[];
   initialAgentId: string;
   longNameId: string;
   longDescriptionId: string;
@@ -130,15 +130,15 @@ function renderFixture(config: CaseConfig, projectPath: string): void {
 }
 
 function agent(
-  scope: PrimaryAgentDefinition["scope"],
+  scope: AgentDefinition["scope"],
   id: string,
   name: string,
   description: string,
-): PrimaryAgentDefinition {
-  return { id, name, description, prompt: "fixture prompt", scope };
+): AgentDefinition {
+  return { id, name, description, prompt: "fixture prompt", tools: "*", scope };
 }
 
-const wideAgents: PrimaryAgentDefinition[] = [
+const wideAgents: AgentDefinition[] = [
   agent("builtin", "default", "Default Agent", "General purpose assistant for everyday tasks."),
   agent(
     "global",
@@ -168,7 +168,7 @@ const wideAgents: PrimaryAgentDefinition[] = [
   ),
 ];
 
-const chineseAgents: PrimaryAgentDefinition[] = [
+const chineseAgents: AgentDefinition[] = [
   agent("builtin", "default", "默认助手", "处理日常任务的通用助手，不会改动模型、权限或工具配置。"),
   agent(
     "global",
@@ -668,7 +668,7 @@ function chipText(): string | null {
   );
 }
 
-const labelAgents: PrimaryAgentDefinition[] = [
+const labelAgents: AgentDefinition[] = [
   agent(
     "global",
     "custom-zh",
@@ -788,10 +788,10 @@ async function showLabelCase(): Promise<{ label: string | null; menuOpen: boolea
   };
 }
 
-const projectAAgents: PrimaryAgentDefinition[] = [
+const projectAAgents: AgentDefinition[] = [
   agent("global", "helper", "项目甲", "项目甲的助手描述。"),
 ];
-const projectBAgents: PrimaryAgentDefinition[] = [
+const projectBAgents: AgentDefinition[] = [
   agent("global", "helper", "项目乙", "项目乙的助手描述。"),
 ];
 const staleCase: CaseConfig = {
@@ -878,7 +878,7 @@ async function runCatalogEventRefresh(): Promise<LayoutResult> {
   check("event-before-label", chipText() === "Old Name", `label=${chipText()}`);
 
   setAgentCatalog([agent("global", "helper", "New Name", "New description.")]);
-  emitPrimaryAgentChanged();
+  emitAgentDefinitionChanged();
   await settle();
   check(
     "event-refreshes-without-open",
@@ -893,15 +893,15 @@ async function runCatalogEventRefresh(): Promise<LayoutResult> {
  * Explicit choices: a global Agent applies everywhere and replaces the
  * project's older pick; a project Agent is confined to its own workspace.
  */
-const memoryGlobalAgents: PrimaryAgentDefinition[] = [
+const memoryGlobalAgents: AgentDefinition[] = [
   agent("builtin", "default", "Agent", "Built-in general agent."),
   agent("global", "nexus", "Nexus", "Global coordinator."),
 ];
-const memoryProjectAAgents: PrimaryAgentDefinition[] = [
+const memoryProjectAAgents: AgentDefinition[] = [
   ...memoryGlobalAgents,
   agent("project", "local-a", "Local A", "Project A reviewer."),
 ];
-const memoryProjectBAgents: PrimaryAgentDefinition[] = [
+const memoryProjectBAgents: AgentDefinition[] = [
   ...memoryGlobalAgents,
   agent("project", "local-b", "Local B", "Project B reviewer."),
 ];
@@ -1232,7 +1232,7 @@ async function runHoverIdentityCase(): Promise<LayoutResult> {
 
 /* ---------- composer: the chip and the checked row are one identity ------- */
 
-const identityAgents: PrimaryAgentDefinition[] = [
+const identityAgents: AgentDefinition[] = [
   agent("builtin", "default", "Default", "Builtin persona"),
   { ...agent("global", "off-duty", "Off duty", "Disabled persona"), enabled: false },
   agent("global", "agent", "House Agent", "Team persona"),
@@ -1358,7 +1358,7 @@ async function runShadowedBuiltinIdentity(): Promise<LayoutResult> {
   const projectPath = "/fixture/shadowed-default";
 
   // A switched-off shadow of `default` plus one ordinary global definition.
-  const offShadow: PrimaryAgentDefinition[] = [
+  const offShadow: AgentDefinition[] = [
     { ...agent("global", "default", "Retired default", "Switched off shadow"), enabled: false },
     agent("global", "planner", "Planner", "Planning persona"),
   ];
@@ -1440,7 +1440,7 @@ async function runShadowedBuiltinIdentity(): Promise<LayoutResult> {
 
   // An enabled shadow of the builtin id is an ordinary definition that owns the
   // row: its own name shows, and no builtin fallback row is added beside it.
-  const onShadow: PrimaryAgentDefinition[] = [
+  const onShadow: AgentDefinition[] = [
     agent("global", "default", "Nexus", "Team default persona"),
     agent("global", "planner", "Planner", "Planning persona"),
   ];

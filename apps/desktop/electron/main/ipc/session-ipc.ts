@@ -12,7 +12,7 @@ import {
   isModelConfigImportSource,
   type ModelConfigImportDraft,
   type Mode,
-  type PrimaryAgentId,
+  type AgentId,
   type SessionThinkingLevel,
   type SessionDeleteMessageOptionsResult,
   type SessionDeleteMessagesResult,
@@ -889,7 +889,7 @@ export function registerSessionIpc({
     async (
       id: string,
       config: {
-        agentId?: PrimaryAgentId;
+        agentId?: AgentId;
         /** @deprecated Wire echo; new callers send `agentId`. */
         mode?: Mode;
         providerId?: string;

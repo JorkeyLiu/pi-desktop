@@ -1,9 +1,19 @@
 /** Resolve the provider/model a session should keep after first selection. */
 import type { RecentModel } from "./recent-models";
+import type { ModelSelectionSource } from "@pi-desktop/shared";
+
+/**
+ * Where a session's provider/model selection came from, sent beside
+ * providerId/modelId on session create/configure. `"user"` is only an
+ * explicit Composer pick, `"agent"` an agent definition's stored pin, and
+ * `"default"` the environment's automatic fill; absent means automatic.
+ */
+export type { ModelSelectionSource };
 
 export type SessionModelRef = {
   providerId?: string;
   modelId?: string;
+  modelSelectionSource?: ModelSelectionSource | null;
 };
 
 export type SessionModelProvider = {
@@ -58,7 +68,13 @@ export function inheritedSessionModelBinding({
   recentModels?: readonly RecentModel[];
 }): SessionModelRef {
   if (draft?.providerId && draft.modelId) {
-    return { providerId: draft.providerId, modelId: draft.modelId };
+    return {
+      providerId: draft.providerId,
+      modelId: draft.modelId,
+      ...(draft.modelSelectionSource
+        ? { modelSelectionSource: draft.modelSelectionSource }
+        : {}),
+    };
   }
   const fallbackCandidates = providers.flatMap(provider =>
     (provider.models?.length ? provider.models.map(model => model.id) : [provider.defaultModelId])
@@ -81,6 +97,9 @@ export function inheritedSessionModelBinding({
   return {
     ...(providerId ? { providerId } : {}),
     ...(modelId ? { modelId } : {}),
+    // Anything resolved below the complete-draft branch was filled by the
+    // environment, never picked by the user in this composer.
+    ...(providerId || modelId ? { modelSelectionSource: "default" as const } : {}),
   };
 }
 

@@ -186,11 +186,17 @@ type SessionConfigureRequest = {
   mode: "plan" | "goal" | "agent";
   providerId?: string;
   modelId?: string;
+  modelSelectionSource?: "user" | "agent" | "default" | null;
   thinkingLevel: SessionThinkingLevel;
 };
 ```
 
-`session/configure` is accepted only while the session is idle. Mode, provider,
+`session/configure` is accepted only while the session is idle.
+`modelSelectionSource` rides beside `providerId`/`modelId` and is persisted
+on the session record at the same level: only an explicit Composer choice
+writes `"user"`; absent, `null`, or an unknown value is automatic
+resolution and never counts as `"user"`. The same field name carries the
+origin in a steer request's `modelSelection` object. Mode, provider,
 model, permission, and shell-default changes are rejected while a turn or a
 Plan/Goal `pending`/`queued`/`running` record exists. The renderer may keep these
 controls editable during a turn, but it queues the latest full configuration
@@ -2240,57 +2246,57 @@ type McpOAuthLoginEvent = {
   - `authRequired: boolean` — flags that a connection attempt or `tools/call` returned HTTP 401 Unauthorized and user re-authentication is required.
 - OAuth tokens (`accessToken`, `refreshToken`, `expiresAt`, `resource`, `clientId`, `redirectUris`) are persisted exclusively in host-core encrypted secrets under `secret:mcp:<serverId>:oauth` and never exposed to the renderer. Authorization-server endpoints must be HTTPS (loopback HTTP is the only exception). Token-endpoint error bodies stay in main-process logs and are not copied into renderer events.
 
-## 12c. Subagent API (D202)
+## 12c. Agent definition API (ADR 0354)
 
-User-owned subagents are global-only Markdown documents under
-`~/.agents/subagents/<id>.md`. There is no project-level subagent directory.
-Enablement is stored in `<data>/agent-capabilities/subagents.json` and is never
-written into the Markdown file.
+One unified agent surface over the primary-catalog seam replaces the
+former separate primary-agent and subagent surfaces. Definitions are
+Markdown documents under `~/.agents/agents/` (global) and
+`<project>/.agents/agents/` (project), shadowing by stable declared `id`;
+the builtins are `default` and `general`. The organization is a separate
+global document at `~/.agents/organization.json`
+(`AgentOrganization { parents: Record<childId, parentId> }`, strict
+single-parent forest; dangling references are legal, self-parentage and
+cycles are rejected at registration). Enablement follows the primary
+provenance (`scope`, `projectPath`, `source`, `enabled`, `enabledSource`,
+`globalEnabled`).
 
-- `agents.list` → `{ subagents: UserSubagentRecord[] }`
-- `agents.active` → enabled global documents
-- `agents.create(subagent)` — duplicate names fail with `SUBAGENT_INVALID`
-- `agents.update(id, subagent)`
-- `agents.read(id)` → `{ subagent, body }`
-- `agents.remove(id)`
-- `agents.setEnabled(id, enabled)`
-- `agents.disabledBuiltins` → `{ disabled: string[] }`
-- `agents.setBuiltinEnabled(id, enabled)` → `{ id, enabled }`
+IPC invoke channels (`pi-desktop/agent/...`): `catalog`, `list`, `read`,
+`create`, `update`, `remove`, `setEnabled`, `resetEnabled`, `transfer`,
+`reveal`, `organization/get`, `organization/set`. `reveal` takes
+`{ id } & AgentTarget` (the read/target shape) and returns `{ ok }`;
+Electron resolves the file from the authoritative `agents.read` source and
+checks the path before `showItemInFolder` — there is no `agents.*` reveal RPC
+and the renderer never sends a path. Event: `agent/event/changed`
+carrying `AgentDefinitionChangeEvent { kind: "definition" | "organization" }`.
 
-The `thinkingLevel` field accepted by `agents.create` and `agents.update` may
-be a canonical thinking level, `omit`, or the empty string. The empty string
-clears the override; `omit` is persisted as `thinkingLevel: omit` and tells the
-runtime not to send a provider thinking override.
+Host RPC (`agents.*`), with typed params/results in
+`packages/shared/src/agent-definition.ts`:
 
-The `model` field accepted by `agents.create` and `agents.update` must be a
-`<provider>/<model>` pin. The empty string clears the pin; a value with no
-provider half is rejected with `SUBAGENT_INVALID` instead of being stored,
-because no resolver could ever look it up. The provider half is matched by a
-normalized alias at both ends of the app, so a display name containing spaces
-is valid.
+- `agents.list` → `{ agents: AgentDefinition[] }`
+- `agents.catalog` → `{ agents, organization, diagnostics }`
+- `agents.read` → `{ agent, body }`
+- `agents.create` / `agents.update` / `agents.setEnabled` /
+  `agents.resetEnabled` / `agents.transfer` → `{ agent }`
+- `agents.remove` → `{ ok }`
+- `agents.organization.get` / `agents.organization.set` → `{ organization }`
 
-The `tools` array may include the token `inherit` (ADR 0246). `inherit` alone
-is a valid grant; host-core must not drop the document. Settings round-trips
-the token as `tools: inherit` or `tools: [inherit, Bash]`.
+Contract rules:
 
-`agents.disabledBuiltins` and `agents.setBuiltinEnabled` carry activation for the
-shipped builtins, which have no document to switch (ADR 0270). Handles are stored
-at the global level in `<data>/agent-capabilities/subagent-builtins.json`, a file
-of its own: the user-document scan prunes state for ids it cannot see, and a
-builtin is never scanned, so a shared file would drop every builtin exclusion on
-the next scan. `agents.setBuiltinEnabled` normalizes the id the way a document
-name is normalized and rejects an empty one with `SUBAGENT_INVALID`; a handle no
-current builtin uses is stored inertly rather than refused, because host-core
-does not ship the builtin list.
-
-Electron's `subagent/list` IPC channel exposes the same global-only list to
-Settings > Agent > Subagents. `subagent/catalog` returns the effective Task
-catalog — enabled user documents merged with the one shipped builtin (`general`), minus the
-builtins the user switched off — together with `builtins`: every shipped
-definition that still wins its handle, each carrying `enabled`, so the page can
-render a switched-off default as a row with its own switch. The runtime catalog
-combines the same sources and applies the same exclusions; it does not scan
-`.pi/agents` or any project capability directory.
+- `id` is a stable machine identifier (primary grammar, ≤64 chars);
+  `name` is display text only and is never an address. Identity is
+  declared, never derived from a file name or display name.
+- `tools` is `"*"` (every applicable ordinary tool the environment
+  offers), an explicit ordinary-tool list, or `[]`. It never selects
+  delegation or position-exclusive tools, and there is no `inherit`
+  token. Definitions declare no permission, delegation opt-in, or depth.
+- `model` is the object pin `{ providerId, modelId }`; on create/update a
+  `null` model preference clears it. A session's explicit user choice
+  outranks the launched agent's pin (`modelSelectionSource: "user"` —
+  see §Sessions); a delegation's own `Task` pin is independent.
+- Scope addressing follows the primary seam: reads/writes/deletes name
+  their scope and project path; updates cannot retarget a same-id
+  definition at the other scope; a caller-supplied file path is never
+  written.
 
 ## 12d. Capability level and local activation
 

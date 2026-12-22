@@ -1,7 +1,7 @@
 /** Shared public types grouped by the owning application domain. */
 import type { RemoteWorkspace } from "./workspace.js";
-import type { Mode, PrimaryAgentId } from "./common.js";
-import type { SessionThinkingLevel, ThinkingLevel } from "./models.js";
+import type { Mode, AgentId } from "./common.js";
+import type { ModelSelectionSource, SessionThinkingLevel, ThinkingLevel } from "./models.js";
 import type { PermissionMode } from "./permissions.js";
 import type { CanonicalPosition, UiMessage } from "./messages.js";
 import type { PlanHistoryEntry } from "./plans.js";
@@ -124,8 +124,15 @@ export type SessionSummary = {
   projectPath?: string;
   modelId?: string;
   providerId?: string;
+  /**
+   * Origin of the stored provider/model selection, at the same level as
+   * `providerId`/`modelId`. `null`/absent/unknown means automatic resolution
+   * (never read as `"user"`); only an explicit Composer choice persists
+   * `"user"`. See `ModelSelectionSource`.
+   */
+  modelSelectionSource?: ModelSelectionSource | null;
   /** Primary Agent persona identity. Old plan/goal/chat sessions read as `agent`. */
-  agentId: PrimaryAgentId;
+  agentId: AgentId;
   /**
    * @deprecated Plan and Goal were removed as product concepts. Reads echo
    * the legacy value for compatibility; new code uses `agentId`.

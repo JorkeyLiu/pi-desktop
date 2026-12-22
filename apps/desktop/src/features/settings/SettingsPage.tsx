@@ -278,6 +278,8 @@ export function SettingsPage() {
               {items.map((item) => (
                 <button
                   key={item.id}
+                  data-testid={`settings-nav-${item.id}`}
+                  data-settings-tab={item.id}
                   className={cx("settings-nav-item", tab === item.id && "active")}
                   onClick={() => {
                     setActiveExtension(null);

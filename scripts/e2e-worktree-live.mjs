@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { DesktopAgentRuntime } from "../packages/agent-runtime/dist/runtime.js";
 import { PROTOCOL_VERSION } from "../packages/shared/dist/protocol.js";
 import { Host, resolveHostBinary } from "./e2e/host.mjs";
+import { fixtureAgentCatalog, runtimeAgentFields } from "./e2e/unified-agent-fixture.mjs";
 
 /** The default provider of a copied data directory; the key stays in memory. */
 async function providerFromDataDir(dir) {
@@ -114,11 +115,12 @@ const portCommand = windows
   : "printf '%s|%s' \"$PI_PORT\" \"$PI_WORKTREE_ROOT\" > port.txt";
 
 const writer = {
-  name: "writer",
+  id: "writer",
+  name: "Writer",
   description: "Creates or edits files exactly as instructed.",
   tools: ["Read", "Write", "Edit"],
   prompt: "Do exactly the file change you are asked to do, then reply DONE.",
-  source: "user",
+  scope: "global",
 };
 
 async function isolatedSession(title) {
@@ -133,7 +135,7 @@ async function isolatedSession(title) {
   return { sessionId, title, root: path, worktree: created.worktree };
 }
 
-async function prompt(session, text, { subagents } = {}) {
+async function prompt(session, text, { catalog } = {}) {
   let runtime = runtimes.get(session.sessionId);
   const turn = await host.call("session.beginTurn", { sessionId: session.sessionId });
   const userMessageId = randomUUID();
@@ -151,7 +153,7 @@ async function prompt(session, text, { subagents } = {}) {
       mode: "agent",
       projectPath: project,
       workspaceRoot: session.root,
-      subagents,
+      ...runtimeAgentFields(catalog),
       provider: {
         id: provider.provider.id,
         name: live.name,
@@ -287,7 +289,7 @@ try {
     "Use the Task tool to start two `writer` subagents in parallel (two Task calls in one message). " +
       'The first creates c1.txt containing exactly "one"; the second creates c2.txt containing exactly "two". ' +
       "Wait for both reports with TaskWait, then reply DONE. Do not create the files yourself.",
-    { subagents: [writer] });
+    { catalog: fixtureAgentCatalog([writer], { writer: "default" }) });
   // Project plus the three session worktrees; no subagent worktree is left.
   const worktreeCount = git(project, "worktree", "list").split("\n").filter(Boolean).length;
   const delegateRows = { length: worktreeCount - 4 };

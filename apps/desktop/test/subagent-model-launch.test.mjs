@@ -11,8 +11,9 @@ const { createSessionLaunchRuntime } = await import("../electron/main/runtime/se
 test("launch resolves definition-only pins without granting Task.model selection (#286)", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pi-model-launch-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const path = join(root, "reviewer.md");
-  writeFileSync(path, "---\nname: private-reviewer\ndescription: Fixture reviewer\nmodel: fixture/private\nfallbackModels: [fixture/backup]\n---\nInspect the fixture.\n");
+  // The reviewer definition arrives through the unified Host catalog below
+  // (its model pin is `fixture/private`, i.e. not opted in for Task.model) --
+  // no local Markdown scan feeds a launch anymore.
   const provider = {
     id: "fixture-provider", vendorKey: "fixture", name: "Fixture", enabled: true,
     authKind: "none", baseUrl: "http://127.0.0.1:1/v1", apiStyle: "openai-chat",
@@ -30,11 +31,21 @@ test("launch resolves definition-only pins without granting Task.model selection
         if (method === "commandShells.list") return { configuredId: "bash", effective: shell, fallback: false, choices: [shell] };
         if (method === "providers.list") return { providers };
         if (method === "providers.getSecret") return {};
-        if (method === "agents.active") return { subagents: [{ id: "reviewer", path }] };
+        if (method === "agents.catalog") return {
+          agents: [
+            { id: "default", name: "Default", description: "Builtin", prompt: "You are the default agent.", tools: "*", scope: "builtin" },
+            { id: "reviewer", name: "private-reviewer", description: "Fixture reviewer", prompt: "Inspect the fixture.", tools: "*", scope: "global",
+              model: { providerId: "fixture", modelId: "private" },
+              fallbackModels: [{ providerId: "fixture", modelId: "backup" }] },
+          ],
+          organization: { parents: {} },
+          diagnostics: [],
+        };
         if (method === "skills.disabledBuiltins") return { disabled: [] };
         if (method === "skills.active") return { skills: [] };
         if (method === "mcp.active") return { servers: [] };
         if (method === "project.memory.get") return {};
+        if (method === "project.group.context") return { context: { roots: [] } };
         throw new Error(`Unexpected host call ${method}`);
       },
     } },
@@ -56,9 +67,9 @@ test("launch resolves definition-only pins without granting Task.model selection
   const initial = (await launch()).sidecarParams;
   assert.ok(initial.subagentProviders["fixture/private"]);
   assert.ok(initial.subagentProviders["fixture/backup"]);
-  assert.deepEqual(initial.subagents.find((d) => d.name === "private-reviewer").fallbackModels, [{ providerId: "fixture", modelId: "backup" }]);
+  assert.deepEqual(initial.agentCatalog.agents.find((d) => d.name === "private-reviewer").fallbackModels, [{ providerId: "fixture", modelId: "backup" }]);
   assert.deepEqual(initial.subagentModelKeys, ["fixture/allowed"]);
-  assert.equal(initial.subagents.find((d) => d.name === "private-reviewer").model.modelId, "private");
+  assert.equal(initial.agentCatalog.agents.find((d) => d.name === "private-reviewer").model.modelId, "private");
 
   // A pin already in the resolved map still needs an independent opt-in.
   provider.models[1].availableForSubagents = true;

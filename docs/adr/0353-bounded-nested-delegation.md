@@ -1,6 +1,15 @@
 # ADR 0353: Bounded nested delegation — a delegating child may spawn leaves only
 
-- Status: Accepted for implementation
+- Status: Accepted for implementation; **partially superseded by ADR 0354**
+  (2026, unified agent definitions): the `canDelegate` opt-in flag, the
+  numeric depth-2/leaf-only rule, and per-definition permission scope below
+  no longer describe the contract. Delegation candidacy now derives from
+  the separate single-parent `AgentOrganization` forest, permissions are
+  the environment's effective session value only, and there is no numeric
+  depth parameter. The ownership/report-consumption/worktree-lineage/
+  crash-settlement/direct-input mechanics in this ADR remain in force
+  unless a later ADR replaces them. The text below is retained as the
+  record of the bounded model it decided.
 - Date: 2026-12-21
 - Deciders: PI-Desktop core
 - Related: ADR 0062 (bounded subagents), ADR 0089 (background delegation),

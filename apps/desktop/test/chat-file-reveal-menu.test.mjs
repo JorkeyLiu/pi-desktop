@@ -101,6 +101,17 @@ const translate = () => ({
 });
 const sharedPackage = await import("@pi-desktop/shared");
 
+/* The real current-project selector: use-preview-target derives the
+   workspace root through it, and the stubbed state above already carries
+   the sessions/workspace/activeSessionId shape it reads. */
+const sidebarSessionGroups = loadModule("../src/lib/sidebar-session-groups.ts", {
+  "./remote-session-safety.ts": loadModule("../src/lib/remote-session-safety.ts", {}),
+});
+const sessionPanes = loadModule("../src/lib/session-panes.ts", {
+  "./remote-session-safety.ts": loadModule("../src/lib/remote-session-safety.ts", {}),
+  "./sidebar-session-groups.ts": sidebarSessionGroups,
+});
+
 const previewTarget = loadModule("../src/hooks/use-preview-target.ts", {
   react: React,
   "react-i18next": { useTranslation: translate },
@@ -108,6 +119,8 @@ const previewTarget = loadModule("../src/hooks/use-preview-target.ts", {
   "../stores/app-store": { useAppStore },
   "./use-chat-session-capability": { useChatSessionCapability: () => true },
   "../lib/remote-session-safety": loadModule("../src/lib/remote-session-safety.ts", {}),
+  "../lib/session-panes": sessionPanes,
+  "../lib/sidebar-session-groups": sidebarSessionGroups,
   "../plugins/renderer-slots/use-slots": { useSlotSessionId: () => "" },
   "../lib/api": {
     api: {

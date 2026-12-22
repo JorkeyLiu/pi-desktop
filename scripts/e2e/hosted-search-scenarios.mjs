@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { OfflineSidecar, fixtureHost } from "./hosted-search-sidecar.mjs";
+import { fixtureAgentCatalog, runtimeAgentFields } from "./unified-agent-fixture.mjs";
 import { assertReplay, functionResult, providerConfig, SEARCH_ITEM, startProvider } from "./hosted-search-provider.mjs";
 
 function parameters(baseUrl, dir, sessionId, projectPath = dir) {
@@ -206,12 +207,12 @@ export async function runScenarios(bundle, root, timeoutMs, report, loadInstruct
   }, async ({ provider, start, dir }) => {
     const sidecar = await start();
     const params = parameters(provider.baseUrl, dir, "task");
-    params.subagents = [{
-      name: "explorer", description: "Inspect the offline fixture", tools: ["Read"],
-      prompt: "You are the offline explorer. Return the fixture report.", source: "builtin",
+    Object.assign(params, runtimeAgentFields(fixtureAgentCatalog([{
+      id: "explorer", name: "Explorer", description: "Inspect the offline fixture", tools: ["Read"],
+      prompt: "You are the offline explorer. Return the fixture report.", scope: "builtin",
       model: { providerId: "offline-provider", modelId: "offline-explorer" },
-      thinkingLevel: "off", permission: "inherit", idleTimeoutSeconds: 10, maxDurationSeconds: 15,
-    }];
+      thinkingLevel: "off", idleTimeoutSeconds: 10, maxDurationSeconds: 15,
+    }], { explorer: "default" })));
     params.subagentProviders = { "offline-provider/offline-explorer": providerConfig(provider.baseUrl, "offline-explorer") };
     await sidecar.prompt(params, "Search, delegate to explorer, wait for its result and synthesize.");
     assertSearch(sidecar);

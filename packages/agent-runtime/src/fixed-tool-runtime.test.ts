@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
 import { systemTranscriptCheckpoint } from "./system-transcript.js";
 import { readSystemMessage } from "./system-transcript-journal.js";
+import { BUILTIN_DEFAULT_AGENT } from "@pi-desktop/shared";
 import type { UiMessage } from "@pi-desktop/shared";
 import { modelConfigFromPi } from "./model-capabilities.js";
 import { DesktopAgentRuntime, type PluginToolDef, type RuntimeProviderConfig } from "./runtime.js";
@@ -49,7 +50,7 @@ function runtimeFixture(history: UiMessage[] = [], tools = pluginTools, provider
   const executed: string[] = [];
   const errors: unknown[] = [];
   const runtime = new DesktopAgentRuntime({
-    sessionId: "fixed-tools", agentId, provider, thinkingLevel: "off", history: rows, pluginTools: tools,
+    sessionId: "fixed-tools", agentDefinition: agentId ? { ...BUILTIN_DEFAULT_AGENT, id: agentId } : BUILTIN_DEFAULT_AGENT, provider, thinkingLevel: "off", history: rows, pluginTools: tools,
     commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
     host: { call: async <T>(method: string, params?: unknown): Promise<T> => {
       if (method === "session.appendMessage") rows.push((params as { message: UiMessage }).message);

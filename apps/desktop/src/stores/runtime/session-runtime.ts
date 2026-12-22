@@ -43,6 +43,7 @@ import {
   sessionMatchesProject,
 } from "../../lib/sidebar-session-groups";
 import type { ComposerDraftSnapshot } from "../../lib/composer-smart-stop";
+import type { ModelSelectionSource } from "../../lib/session-model";
 import { formatToolValue } from "../../lib/tool-display";
 import { recordPaneTranscript } from "../../lib/session-panes";
 import type { AppState, SessionHistoryWindow } from "../app-state";
@@ -63,7 +64,10 @@ export type SessionConfiguration = Pick<
   SessionSummary,
   "agentId" | "providerId" | "modelId" | "thinkingLevel"
 > &
-  Partial<Pick<SessionSummary, "mode" | "permissionMode">>;
+  Partial<Pick<SessionSummary, "mode" | "permissionMode">> & {
+    /** Provenance of providerId/modelId; absent/null = automatic. */
+    modelSelectionSource?: ModelSelectionSource | null;
+  };
 
 export type SessionSelection = { id: string; intent: number };
 

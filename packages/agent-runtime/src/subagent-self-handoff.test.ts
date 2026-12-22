@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
-  SubagentDefinition,
+  AgentDefinition,
   SubagentSelfHandoffSettings,
 } from "@pi-desktop/shared";
 import { SubagentRun, type SubagentRunOptions } from "./subagent.js";
@@ -38,13 +38,14 @@ const provider: RuntimeProviderConfig = {
 
 const TASK = "Find where the permission dialog is rendered.";
 
-function definition(): SubagentDefinition {
+function definition(): AgentDefinition {
   return {
+    id: "explorer",
     name: "explorer",
     description: "Search the workspace and report findings.",
     tools: ["Read"],
     prompt: "Find the answer and report it.",
-    source: "builtin",
+    scope: "builtin",
   };
 }
 

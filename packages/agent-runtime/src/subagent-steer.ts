@@ -64,7 +64,7 @@ export type ModelSteerRecordState = SteerTargetState;
  */
 export type ModelSteerCaller =
   | { kind: "parent" }
-  | { kind: "delegate"; delegationId?: string; chainId?: string; canDelegate?: boolean };
+  | { kind: "delegate"; delegationId?: string; chainId?: string };
 
 /** Raw `TaskSteer` arguments before validation. */
 export type ModelSteerRequest = {
@@ -103,7 +103,6 @@ export function validateModelSteer(
   const record = lookup(delegationId);
   if (caller.kind === "delegate") {
     const owned =
-      caller.canDelegate === true &&
       record !== undefined &&
       caller.chainId !== undefined &&
       record.parentChainId === caller.chainId;
