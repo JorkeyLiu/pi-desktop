@@ -237,28 +237,36 @@ export function mainSelfHandoffThresholdTokens(
  * checkpoint's opaque `details` — the same verbatim-persisted home the
  * checkpoint generation and rebuild mode already use, so no record schema
  * changes (`details: Option<Value>` on the host) and older hosts simply
- * carry text they do not read.
+ * carry identity they do not read.
  *
- * `text` is the exact injection text placed at the end of the retained
- * tail (framing line plus the model's authored handoff). It is also the
- * text the model wrote as ordinary assistant prose beside its
- * `MainHandoff` call, so the checkpoint is self-describing after a restart
- * even though a later manual rebuild reprojects the prose generically and
- * never reads this field.
+ * Identity only: `generation` + `version`, never the handoff body. The
+ * injection text already lives exactly once in the checkpoint's retained
+ * tail (and, as ordinary assistant prose, in the raw transcript a later
+ * rebuild reprojects). It is never authority — a rebuild always reads the
+ * retained tail, never this record — so duplicating the body here would
+ * only double durable text and invite a hostile or stale copy to be
+ * trusted. The record's one production job is seeding the generation
+ * count after a restart.
+ *
+ * Backwards compatibility: version 1 records written before this shape
+ * carried a `text` field. The parser below still accepts those records
+ * (and ignores the text); new writers omit it. An older app reading a new
+ * record may fail to recognize it and restart its generation count at 1 —
+ * the retained tail, and therefore the replayed context, is unaffected.
  */
 export type MainHandoffCheckpointDetails = {
   version: 1;
   /** 1-based count of installed main handoffs in this session. */
   generation: number;
-  /** The exact injected message text installed at this boundary. */
-  text: string;
 };
 
 /**
  * Read the durable handoff record from a checkpoint's `details`, or
  * `undefined` for any checkpoint that is not a main self-handoff install.
+ * Returns identity only (`version` + `generation`); a legacy record's
+ * `text`, when present, is accepted and deliberately not returned.
  * Structural validation only: `details` comes back from the host as opaque
- * JSON, and a malformed value must never reach the model as an injection.
+ * JSON, and a malformed value must never seed a generation count.
  */
 export function mainHandoffCheckpointDetails(
   details: unknown,
@@ -275,15 +283,21 @@ export function mainHandoffCheckpointDetails(
     // are malformed records, never rounded into a plausible one.
     typeof candidate.generation !== "number" ||
     !Number.isSafeInteger(candidate.generation) ||
-    candidate.generation < 1 ||
-    typeof candidate.text !== "string" ||
-    candidate.text.trim().length === 0
+    candidate.generation < 1
+  ) {
+    return undefined;
+  }
+  // A legacy `text`, when present, keeps the old shape's validation — a
+  // non-string or blank body is a malformed record, not a new-shape one.
+  // Its content is never returned or trusted either way.
+  if (
+    candidate.text !== undefined &&
+    (typeof candidate.text !== "string" || candidate.text.trim().length === 0)
   ) {
     return undefined;
   }
   return {
     version: 1,
     generation: candidate.generation,
-    text: candidate.text,
   };
 }

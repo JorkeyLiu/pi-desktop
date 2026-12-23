@@ -95,11 +95,17 @@ import { STREAM_PROGRESS_EVALUATION_CHARS } from "./subagent-progress.js";
 import {
   SUBAGENT_HANDOFF_TOOL_NAME,
   buildSubagentHandoffContext,
+  completeSelfHandoffInstall,
   createSubagentHandoffState,
   createSubagentHandoffTool,
   decideSubagentHandoff,
+  gateSelfHandoffSubmission,
   handoffSteeringMessages,
+  nextSelfHandoffGeneration,
   normalizeHandoffPayload,
+  recordAcceptedSelfHandoffSubmission,
+  recordInvalidSelfHandoffSubmission,
+  recordSelfHandoffRequest,
   renderSubagentHandoffRequest,
   renderSubagentHandoffSummary,
   type SubagentHandoffPayload,
@@ -1106,14 +1112,18 @@ export class SubagentRun {
   private acceptHandoffSubmission(
     args: unknown,
   ): { ok: true } | { ok: false; error: string } {
-    if (this.pendingHandoff) {
+    const gate = gateSelfHandoffSubmission(
+      this.handoffState,
+      this.pendingHandoff !== undefined,
+    );
+    if (gate === "already-recorded") {
       return {
         ok: false,
         error:
           "A handoff is already recorded for this boundary. Keep working until it is applied.",
       };
     }
-    if (!this.handoffState.requested) {
+    if (gate === "not-requested") {
       return {
         ok: false,
         error:
@@ -1129,10 +1139,7 @@ export class SubagentRun {
       return { ok: false, error: normalized.error };
     }
     this.pendingHandoff = normalized.payload;
-    this.handoffState.requested = false;
-    this.handoffState.failures = 0;
-    this.handoffState.unanswered = 0;
-    this.handoffState.requestedAtToolCalls = 0;
+    recordAcceptedSelfHandoffSubmission(this.handoffState);
     return { ok: true };
   }
 
@@ -1145,15 +1152,16 @@ export class SubagentRun {
    * down for its own reasons — nobody asked, or one is already recorded — is
    * not an invalid submission and never gets here.
    *
-   * The parked request is spent either way: it was delivered and answered, so
-   * it must not ride along with the delegate's correction. The failure resets
-   * the unanswered streak, because the delegate did answer — badly.
+   * The parked request message is spent either way: it was delivered and
+   * answered, so it must not ride along with the correction. The request
+   * itself stays outstanding (`"retain-request"`), so the delegate can
+   * correct the payload in the same turn; the failure resets the
+   * unanswered streak, because the delegate did answer — badly.
    */
   private chargeInvalidHandoffSubmission(): void {
     this.handoffRequest = undefined;
     this.handoffTriggerContextTokens = undefined;
-    this.handoffState.failures += 1;
-    this.handoffState.unanswered = 0;
+    recordInvalidSelfHandoffSubmission(this.handoffState, "retain-request");
   }
 
   /**
@@ -1256,9 +1264,7 @@ export class SubagentRun {
       }
       return keep;
     }
-    this.handoffState.requested = true;
-    this.handoffState.unanswered += 1;
-    this.handoffState.requestedAtToolCalls = snapshot.toolCalls;
+    recordSelfHandoffRequest(this.handoffState, snapshot.toolCalls);
     // Decision-time reading: the checkpoint later records this, not whatever
     // the context looked like when the delegate finally submitted.
     this.handoffTriggerContextTokens = snapshot.contextTokens;
@@ -1341,7 +1347,7 @@ export class SubagentRun {
     if (!payload) return false;
     this.pendingHandoff = undefined;
     const now = Date.now();
-    this.handoffState.handoffs += 1;
+    const generation = nextSelfHandoffGeneration(this.handoffState);
     const header = this.handoffHeader ?? this.dispatchHeader();
     const steering = handoffSteeringMessages({
       ledger: this.steeringLedger.map((entry) => entry.message),
@@ -1350,7 +1356,7 @@ export class SubagentRun {
     });
     const summary = renderSubagentHandoffSummary({
       payload,
-      generation: this.handoffState.handoffs,
+      generation,
     });
     // The context is replaced first, synchronously. Only an installed context
     // can have a boundary, so the durable checkpoint is attempted afterwards;
@@ -1365,28 +1371,29 @@ export class SubagentRun {
     // settled after it, even though the loop emits no message event for the
     // replacement rows themselves.
     this.breakReportInterval();
-    this.handoffState.toolCalls = 0;
-    this.handoffState.turns = 0;
-    this.handoffState.segmentStartedAt = now;
-    this.handoffState.requested = false;
-    this.handoffState.unanswered = 0;
-    this.handoffState.requestedAtToolCalls = 0;
-    this.handoffState.failures = 0;
     // The request that produced this submission is spent; a new segment starts
     // without one.
     this.handoffRequest = undefined;
-    // A rollover that leaves the context trigger satisfied means the fixed
-    // dispatch header is already past the threshold: rearming then requires
-    // real work, so no boundary can ask again immediately.
+    // A rollover that leaves a context-tokens trigger satisfied means the
+    // fixed dispatch header is already past the threshold: rearming then
+    // requires real work, so no boundary can ask again immediately. Every
+    // other case resets the streak, exactly as the pre-protocol assignment
+    // did: a non-occupancy trigger, a missing threshold, an unmeasurable
+    // occupancy, or an occupancy now below the threshold.
     const threshold = this.selfHandoff.value;
     const occupancy = this.measureRequestTokens();
-    this.handoffState.noProgress =
+    const noProgress =
       this.selfHandoff.kind === "context-tokens" &&
       typeof threshold === "number" &&
       typeof occupancy === "number" &&
       occupancy >= threshold
-        ? this.handoffState.noProgress + 1
-        : 0;
+        ? ("increment" as const)
+        : ("reset" as const);
+    completeSelfHandoffInstall(this.handoffState, {
+      generation,
+      now,
+      noProgress,
+    });
     const contextTokens = this.handoffTriggerContextTokens;
     this.handoffTriggerContextTokens = undefined;
     await this.persistInstalledHandoff({

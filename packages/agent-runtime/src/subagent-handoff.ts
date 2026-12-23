@@ -44,6 +44,29 @@ import type {
   ResolvedSubagentSelfHandoffSettings,
   SubagentSelfHandoffKind,
 } from "@pi-desktop/shared";
+import type { SelfHandoffProtocolState } from "./self-handoff-protocol.js";
+
+/**
+ * The shared protocol transitions both handoff owners drive around
+ * `decideSubagentHandoff`, plus the state/disposition types they use.
+ * Re-exported here so existing imports from this module keep resolving;
+ * the implementations live in `./self-handoff-protocol.js`.
+ */
+export {
+  clearSelfHandoffRequest,
+  completeSelfHandoffInstall,
+  gateSelfHandoffSubmission,
+  nextSelfHandoffGeneration,
+  recordAcceptedSelfHandoffSubmission,
+  recordInvalidSelfHandoffSubmission,
+  recordSelfHandoffRequest,
+} from "./self-handoff-protocol.js";
+export type {
+  SelfHandoffInvalidDisposition,
+  SelfHandoffNoProgressOutcome,
+  SelfHandoffProtocolState,
+  SelfHandoffSubmissionGate,
+} from "./self-handoff-protocol.js";
 
 /** The delegate-visible tool the model submits its handoff through. */
 export const SUBAGENT_HANDOFF_TOOL_NAME = "SubagentHandoff";
@@ -113,32 +136,14 @@ export type SubagentHandoffPersistenceError = {
 };
 
 /**
- * Per-run handoff bookkeeping.
- *
- * `handoffs` is a metric, not a budget: successful rollovers are unbounded.
- * The counters below it describe consecutive failure streaks and are reset
- * whenever the delegate hands off successfully or submits a valid payload.
+ * Per-run handoff bookkeeping: the shared protocol state
+ * (`SelfHandoffProtocolState`). `handoffs` is a metric, not a budget:
+ * successful rollovers are unbounded. The counters describe consecutive
+ * failure streaks and are reset whenever a run hands off successfully or
+ * submits a valid payload. One type, not two, so both owners hand their
+ * state to the same protocol transitions.
  */
-export type SubagentHandoffState = {
-  /** Tool calls in the current segment (since the last successful handoff). */
-  toolCalls: number;
-  /** Provider turns in the current segment. */
-  turns: number;
-  /** Start of the current segment: run start, or the last successful handoff. */
-  segmentStartedAt: number;
-  /** Successful rollovers. Reported, never capped. */
-  handoffs: number;
-  /** True while the runtime has asked and the delegate has not answered. */
-  requested: boolean;
-  /** Consecutive requests that produced no submission. */
-  unanswered: number;
-  /** Segment tool calls at the last request (the re-ask progress gate). */
-  requestedAtToolCalls: number;
-  /** Consecutive invalid submissions. */
-  failures: number;
-  /** Consecutive rollovers that did not drop below the context threshold. */
-  noProgress: number;
-};
+export type SubagentHandoffState = SelfHandoffProtocolState;
 
 export function createSubagentHandoffState(now: number): SubagentHandoffState {
   return {
@@ -493,13 +498,16 @@ export function createSubagentHandoffTool(options: {
  * primary session. The thresholds and trigger arithmetic live in
  * `@pi-desktop/shared` (`main-self-handoff.ts`); the bookkeeping counters
  * (`SubagentHandoffState`, `decideSubagentHandoff` with a context-tokens
- * snapshot whose value is the resolved main threshold) are deliberately
- * shared so the unanswered/failure/no-progress safeguards and the
- * two-tool-call rearm cannot drift between the two owners. Only the tool
- * name, the request text, and the installed framing differ: a main handoff
- * replaces the working history with a message-flow projection of the raw
+ * snapshot whose value is the resolved main threshold) and the counters'
+ * transitions (`./self-handoff-protocol.js`) are deliberately shared so
+ * the unanswered/failure/no-progress safeguards and the two-tool-call
+ * rearm cannot drift between the two owners. Only the tool name, the
+ * request text, and the installed framing differ: a main handoff replaces
+ * the working history with a message-flow projection of the raw
  * transcript plus this injection, where a delegate rebuilds from its fixed
- * dispatch header.
+ * dispatch header. (What an invalid payload does to the outstanding
+ * request differs by owner and is named explicitly in the protocol's
+ * `SelfHandoffInvalidDisposition`.)
  */
 
 /** The main-session-visible tool the model submits its handoff through. */
@@ -540,8 +548,10 @@ export function renderMainHandoffRequest(input: {
  * and what did not change, then the model's own text unchanged. It reaches
  * the model as a user-role message — exactly like the delegate summary,
  * and like every other runtime frame — but it is never persisted as a user
- * row: the checkpoint's retained tail (and, after a restart, the durable
- * `mainHandoff` details record) is its only home.
+ * row: the checkpoint's retained tail is its only durable home. The
+ * checkpoint's `mainHandoff` details record is identity-only (generation
+ * and version); the injection text is never authority and is not
+ * duplicated there.
  */
 export function renderMainHandoffSummary(input: {
   payload: MainHandoffPayload;

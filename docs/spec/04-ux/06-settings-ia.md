@@ -955,7 +955,11 @@ ownership:
   that latest handoff. An accepted submission survives an ordinary prompt
   reset (only the pending request is cleared) and a soft-failed install, so
   the next safe boundary still installs it; an explicit abort discards a
-  submission that was never installed. A saved change takes effect like a
+  submission that was never installed. Durably, an installed handoff is
+  recorded identity-only (`details.mainHandoff {version, generation}` —
+  the body lives in the checkpoint's retained tail, never in the record;
+  older records that still carry a body are read compatibly, with the
+  body ignored). A saved change takes effect like a
   model switch: an in-flight request is not rewritten and the next prompt's
   launch captures the new threshold (no live setter).
 - The 子代理 / Subagent view opens with an **Execution management** section
