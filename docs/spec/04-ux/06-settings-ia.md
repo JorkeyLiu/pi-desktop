@@ -938,6 +938,26 @@ ownership:
   and focus lift a control without adding a persistent in-flow divider; invalid
   form state is announced from the shared error region.
 
+- The Agent view opens with a **Main-session self-handoff** section
+  (zh-CN 主会话自交接), above the Execution management section: one
+  full-width shaded row in the same threshold-cluster form — context size
+  (edited in `k tokens`, remembered default 200000), context percent
+  (whole percent of the model's full configured window, remembered default
+  80), or off. It is the persistent program-owned `AppSettings.mainSelfHandoff`
+  (`{ kind: "off" | "context-tokens" | "context-percent", value?: number }`,
+  default `off`, which is how every settings document written before the
+  feature reads) and applies to the main session only — never per-agent,
+  never inherited by delegates. The feature is model-authored, not an automatic
+  rebuild and not a summary: when the runtime's next-request occupancy
+  estimate (authoritative over the exact figure the context display shows)
+  reaches the threshold at a safe turn boundary, the main agent is asked to
+  write its own handoff and continues with the message-flow history plus
+  that latest handoff. An accepted submission survives an ordinary prompt
+  reset (only the pending request is cleared) and a soft-failed install, so
+  the next safe boundary still installs it; an explicit abort discards a
+  submission that was never installed. A saved change takes effect like a
+  model switch: an in-flight request is not rewritten and the next prompt's
+  launch captures the new threshold (no live setter).
 - The 子代理 / Subagent view opens with an **Execution management** section
   (zh-CN 运行管理), whose heading is the section's only heading: it holds three
   program-owned rows — check subagent progress (zh-CN 主动检查子代理),

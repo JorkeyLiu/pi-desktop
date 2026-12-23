@@ -9,6 +9,7 @@ import {
   normalizeAgentId,
   normalizeSubagentWakeupSettings,
   normalizeSubagentSelfHandoffSettings,
+  normalizeMainSelfHandoffSettings,
   resolveAgentLaunch,
   resolveBindingLimits,
   trustedExtensionAgentKeyFromProviderId,
@@ -22,6 +23,7 @@ import {
   type SessionThinkingLevel,
   type SubagentWakeupSettings,
   type SubagentSelfHandoffSettings,
+  type MainSelfHandoffSettings,
   type UserSkillRecord,
 } from "@pi-desktop/shared";
 import {
@@ -507,6 +509,12 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
         subagentSelfHandoff: normalizeSubagentSelfHandoffSettings(
           (settings as { subagentSelfHandoff?: SubagentSelfHandoffSettings })
             .subagentSelfHandoff,
+        ),
+        // Main-session auto self-handoff, normalized once (see
+        // session-launch); absent settings normalize to off.
+        mainSelfHandoff: normalizeMainSelfHandoffSettings(
+          (settings as { mainSelfHandoff?: MainSelfHandoffSettings })
+            .mainSelfHandoff,
         ),
         // Continue-on-text, read the same way as session-launch: absent or
         // non-boolean means the passive loop older documents had.

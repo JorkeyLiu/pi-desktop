@@ -23076,6 +23076,58 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   nothing persists it, so this record reads the checkpoint's `rebuildMode` and
   the row rather than the control's selection.
 
+### E2E-MAIN-SELF-HANDOFF-model-authored
+
+- **Goal:** with `AppSettings.mainSelfHandoff` enabled (tokens or percent),
+  when the runtime's next-request occupancy estimate reaches the threshold
+  at a safe turn boundary (percent dividing by the model's FULL configured
+  context window, not by the UI-displayed figure), the main model is
+  transiently asked to author its own handoff and submits it as the
+  `MainHandoff` final-turn-end tool (`{ handoff }`). The next provider
+  context is the generic message-flow projection plus that latest handoff
+  injection — no automatic summary and no projector specific to the tool.
+  The submitted text is ordinary assistant prose: a later generic task-flow
+  rebuild retains it, a generic message-flow rebuild excludes it absent a
+  user cutoff. Only the latest handoff is injected after a repeat. Default
+  `off` changes nothing.
+- **Runner:** `scripts/e2e-main-self-handoff.mjs` — the real built Desktop in
+  a hidden window (`e2eEnv()`), Host SQLite and the agent sidecar behind one
+  loopback scripted model that records every provider request. Phases: (A)
+  the Agent settings user path sets the row (default Off → context size →
+  1k) in the primary area above the subagent execution section; (B) trigger,
+  `MainHandoff` submit, and message-flow continuation carrying exactly one
+  injected handoff; (C) a second oversized turn re-fires and only the latest
+  handoff rides the injection; (D) generic task-flow retains / message-flow
+  excludes the prose; (E) restart and resume keep the installed projection;
+  (F) with the setting off, a `Task` delegate's report is delivered to the
+  main model.
+- **Status:** PASS against the final integrated revision (uncommitted
+  main worktree, not HEAD alone). Tested source: HEAD
+  `91b01285247d45c2437f49a9854c227d2cb5253e` plus the task diff, with
+  executable `packages/agent-runtime/src/runtime.ts` sha256
+  `e305c410700b32887b5ad88b11019693306dec21ff38d4188aaaf6068c64cb9b`
+  and whole-worktree tracked-diff sha256
+  `52e62b924b64f962bdc24b9ea783dddbfe8ca1528c1dc325fdf626e2b35d80e1`;
+  sibling rebuild scenarios re-run PASS on the same source (message-flow,
+  task-flow, task-flow undo, switch-session-after-rebuild). Covered
+  phases A–F pass: settings row (A), trigger/submit/message-flow
+  continuation with exactly one framed injection (B), repeat keeps only
+  the latest handoff (C), manual task-flow retains / message-flow
+  excludes the prose (D), restart/resume keep the installed projection
+  (E), setting-off `Task` delegate report delivery (F). Environment:
+  darwin-arm64, node v24.12.0, pnpm 12.8.1; hidden Electron window, local
+  scripted provider, isolated profiles — no real provider and no user
+  service. Run with `pnpm build:js && node scripts/e2e-main-self-handoff.mjs`
+  (provisioned checkout, isolated profile; no `verify:ui:*`). The
+  interactive settings suite is
+  `apps/desktop/test/main-self-handoff-settings.test.mjs` (Electron DOM
+  user path: mode/value/save/reload/invalid/main–subagent independence),
+  run with `node --test apps/desktop/test/main-self-handoff-settings.test.mjs`;
+  it passes on this revision. Caveats: a real provider is not tested;
+  malformed/missing handoff metadata can restart only the generation
+  label, never the retained context; the delegate (child) self-handoff
+  is preserved unchanged.
+
 ### E2E-REBUILD-switch-session-after-rebuild
 
 - **Preconditions:** Built Desktop main/renderer bundles, a host-core built from

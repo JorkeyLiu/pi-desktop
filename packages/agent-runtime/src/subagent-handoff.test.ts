@@ -379,7 +379,7 @@ describe("createSubagentHandoffTool", () => {
     const onSubmit = vi.fn(() => ({ ok: false as const, error: "not now" }));
     const tool = createSubagentHandoffTool({ onSubmit });
     const result = await tool.execute("call-1", { handoff: "go" });
-    expect(onSubmit).toHaveBeenCalledWith({ handoff: "go" });
+    expect(onSubmit).toHaveBeenCalledWith({ handoff: "go" }, "call-1");
     expect(result.isError).toBe(true);
     expect(result.content[0]).toMatchObject({ type: "text", text: "not now" });
     expect(result.details).toEqual({ accepted: false });

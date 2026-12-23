@@ -1130,6 +1130,87 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     }
   });
 
+  it("does not absorb a checkpoint's projected tail users as new raw rows at the next request", async () => {
+    // Regression (message-flow E2E): after a task_flow rebuild, the live
+    // context is the checkpoint's retained tail (fresh objects) plus the new
+    // prompt. The request-boundary absorb must recognize tail users as
+    // already-recorded history, not append them as new raw rows — otherwise
+    // the next rebuild projects the tail itself (users + notice) as raw
+    // source and the notices/users duplicate.
+    const rows: UiMessage[] = [
+      {
+        id: "early-user",
+        role: "user",
+        content: "EARLY-USER: start the fixture.",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+      },
+      {
+        id: "final-answer",
+        role: "assistant",
+        content: "FINAL-ANSWER: done.",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+      {
+        id: "second-user",
+        role: "user",
+        content: "SECOND-USER: continue.",
+        createdAt: "2026-07-28T00:00:02Z",
+        status: "complete",
+      },
+    ];
+    const compactions: ContextCompactionRecord[] = [];
+    const host = {
+      call: vi.fn(
+        compactionSourceResponder({ messages: rows, compactions }),
+      ),
+    };
+    const runtime = createRuntime({ host, history: rows, compactions });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+    const live = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    // The next request's context: projected tail + the fresh prompt.
+    const prompt: AgentMessage = {
+      role: "user",
+      content: [{ type: "text", text: "Continue the fixture task." }],
+      timestamp: 1_700_200_000_000,
+    } as AgentMessage;
+    (runtime as any).absorbUnpersistedUserInput([...live, prompt]);
+    (runtime as any).absorbUnpersistedUserInput([...live, prompt]);
+
+    const window = (runtime as any).transcript.windowAfter(undefined);
+    const texts = window.messages.map((message: AgentMessage) =>
+      JSON.stringify((message as { content?: unknown }).content ?? message),
+    );
+    expect(texts.filter((text: string) => text.includes("EARLY-USER"))).toHaveLength(1);
+    expect(texts.filter((text: string) => text.includes("SECOND-USER"))).toHaveLength(1);
+    expect(texts.filter((text: string) => text.includes(TASK_FLOW_BOUNDARY_NOTICE))).toHaveLength(0);
+    expect(texts.filter((text: string) => text.includes("Continue the fixture task."))).toHaveLength(1);
+
+    // And the second rebuild therefore projects each notice exactly once.
+    expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);
+    const tail = JSON.stringify(appendedCheckpoints(host).at(-1)!.retainedTail);
+    expect(tail.split("[runtime context notice]").length - 1).toBe(1);
+    expect(tail.split("EARLY-USER").length - 1).toBe(1);
+    // A fresh prompt repeating a tail text is real input, not replay: its own
+    // timestamp distinguishes it, so it is absorbed exactly once.
+    (runtime as any).absorbUnpersistedUserInput([
+      {
+        role: "user",
+        content: [{ type: "text", text: "EARLY-USER: start the fixture." }],
+        timestamp: 1_700_300_000_000,
+      } as AgentMessage,
+    ]);
+    const afterRepeat = (runtime as any).transcript.windowAfter(undefined);
+    const repeatTexts = afterRepeat.messages.map((message: AgentMessage) =>
+      JSON.stringify((message as { content?: unknown }).content ?? message),
+    );
+    expect(repeatTexts.filter((text: string) => text.includes("EARLY-USER"))).toHaveLength(2);
+    await runtime.dispose();
+  });
+
   it("strips hydrated auto-pasted text from an idle rebuild in both flows, keeping only its @path trace", async () => {
     const pastedRef = "@/data/scratch/session-1/pasted/text/pasted-abc.txt";
     const body = "PASTE-BODY-9f3a should not survive a manual rebuild";

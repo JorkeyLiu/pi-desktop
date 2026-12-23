@@ -6,6 +6,7 @@ import type { NetworkPolicySettings } from "../network-policy.js";
 import type { ContextCompactionSettings } from "./sessions.js";
 import type { SubagentWakeupSettings } from "../subagent-wakeup.js";
 import type { SubagentSelfHandoffSettings } from "../subagent-handoff.js";
+import type { MainSelfHandoffSettings } from "../main-self-handoff.js";
 import type { Mode, AgentId } from "./common.js";
 import type { GlobalPermissionMode } from "./permissions.js";
 import type { PluginMarketSource } from "./plugins.js";
@@ -145,6 +146,17 @@ export type AppSettings = {
    * settings save; the renderer owns the settings UI.
    */
   subagentSelfHandoff?: SubagentSelfHandoffSettings;
+  /**
+   * Main-session auto self-handoff trigger (`{kind, value?}` with kind
+   * `off` (default), `context-tokens`, or `context-percent`). Absent means
+   * off: the main session runs to the hard limit exactly as every settings
+   * document written before this setting. When enabled, a safe boundary at
+   * or above the threshold installs the message-flow rebuild checkpoint
+   * instead. Applies to the main session only; delegates never read it.
+   * The runtime normalizes through `normalizeMainSelfHandoffSettings` at
+   * launch; the renderer owns the settings UI.
+   */
+  mainSelfHandoff?: MainSelfHandoffSettings;
   /**
    * Keep a delegate running after an ordinary text-only reply.
    *

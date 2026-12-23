@@ -87,6 +87,11 @@ export const AGENT_NON_ORDINARY_TOOLS: readonly string[] = [
   "asktool",
   "new_context",
   "ToolSearch",
+  // Runtime-owned, main-session only: granted by position when the
+  // main self-handoff trigger is enabled, never by a definition's tool
+  // selection, so a delegate can never inherit it through `"*"` or an
+  // explicit list.
+  "MainHandoff",
 ];
 
 /**

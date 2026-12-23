@@ -8,6 +8,7 @@ import type { AppSettings } from "@pi-desktop/shared";
 
 type WakeupPatch = NonNullable<AppSettings["subagentWakeup"]>;
 type SelfHandoffPatch = NonNullable<AppSettings["subagentSelfHandoff"]>;
+type MainSelfHandoffPatch = NonNullable<AppSettings["mainSelfHandoff"]>;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -18,7 +19,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 /**
  * Shallow patch with atomic replacement of the Subagent execution sections.
  *
- * `subagentWakeup` and `subagentSelfHandoff` are each ONE setting
+ * `subagentWakeup`, `subagentSelfHandoff`, and `mainSelfHandoff` are each ONE setting
  * (`{kind, value?}`): a delta replaces the whole section so a prior unit can
  * never leak into a newly selected kind (seconds persisted as tool calls,
  * minutes persisted as tokens). Unrelated top-level settings are preserved; the
@@ -35,6 +36,10 @@ export function mergeSettingsPatch(
     (patch as { subagentSelfHandoff?: unknown }).subagentSelfHandoff,
   );
   if (selfHandoff) next.subagentSelfHandoff = { ...selfHandoff } as SelfHandoffPatch;
+  const mainSelfHandoff = asRecord(
+    (patch as { mainSelfHandoff?: unknown }).mainSelfHandoff,
+  );
+  if (mainSelfHandoff) next.mainSelfHandoff = { ...mainSelfHandoff } as MainSelfHandoffPatch;
   return next;
 }
 

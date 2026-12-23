@@ -523,6 +523,38 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
   }
 
   /**
+   * The renderer ownership state every session-open wait must read honestly:
+   * which secondary-window plate is presented (retained plates stay mounted
+   * but never presented), whether the chat composer exists and is the
+   * *visible* one, whether the transcript is mounted, and the sidebar row
+   * for `sessionId` (mounted only once its project group lists the session).
+   * Node presence alone also matches the inert chat retained underneath a
+   * still-presented settings window, which is exactly the false positive
+   * that let a prompt be typed into a covered composer.
+   */
+  async function sessionOwnership(sessionId) {
+    const rowSelector = `[data-sidebar-session-row="${sessionId}"]`;
+    return evaluate(`(() => {
+      const presented = document.querySelector(".secondary-window-layer .secondary-window.is-active");
+      const composer = document.querySelector(".composer-input[contenteditable='true']");
+      const row = document.querySelector(${JSON.stringify(rowSelector)});
+      return {
+        presentedPlate: presented?.getAttribute("data-secondary-window-root") ?? null,
+        composerPresent: Boolean(composer),
+        composerVisible: composer
+          ? composer.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true })
+          : false,
+        transcriptPresent: Boolean(document.querySelector('[data-scroll-owner="transcript"]')),
+        sessionRowPresent: Boolean(row),
+        sessionRowActive: row ? row.classList.contains("active") : false,
+        activeElement: document.activeElement && document.activeElement !== document.body
+          ? String(document.activeElement.tagName) + "." + String(document.activeElement.className)
+          : null,
+      };
+    })()`);
+  }
+
+  /**
    * Record compaction lifecycle events on the real renderer event channel. This
    * is the "applied" evidence: the IPC acknowledgement is only admission.
    */
@@ -746,19 +778,49 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     })()`);
   }
 
-  /** Choose a projection in the open panel, then confirm the panel reports it. */
+  /**
+   * Choose a projection in the open panel, then confirm the panel reports it.
+   *
+   * The segmented items are real buttons the panel disables while the rebuild
+   * is locked (`modeLocked`: an operation pending, or availability not yet
+   * "available" for the session the panel currently shows). A click on a
+   * disabled button fires nothing, and a session switch re-derives the panel
+   * (its choice is per-session and its availability follows the newly loaded
+   * session), so the click target must be re-observed: wait until the panel
+   * reports this mode's item enabled, click, and confirm the reported mode —
+   * repeating the click only while the panel still reports the other mode.
+   * The loop is bounded by the same 15s budget the single wait had.
+   */
   async function selectContextRebuildMode(mode) {
     const index = mode === "message_flow" ? 1 : 0;
-    await evaluate(`(() => {
-      const items = document.querySelectorAll(".context-inspector-mode .settings-segment-item");
-      if (items.length !== 2) throw new Error("expected two rebuild projection options");
-      items[${index}]?.click();
-    })()`);
-    await waitFor(
-      () => evaluate(`document.querySelector(".context-inspector-mode")?.getAttribute("data-rebuild-mode") === ${JSON.stringify(mode)}`),
-      15_000,
-      `context panel selected ${mode}`,
-    );
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      await waitFor(
+        () =>
+          evaluate(`(() => {
+            const items = document.querySelectorAll(".context-inspector-mode .settings-segment-item");
+            const item = items[${index}];
+            return Boolean(item) && !item.disabled;
+          })()`),
+        Math.max(1, deadline - Date.now()),
+        `context panel projection ${mode} enabled`,
+      );
+      await evaluate(`(() => {
+        const items = document.querySelectorAll(".context-inspector-mode .settings-segment-item");
+        if (items.length !== 2) throw new Error("expected two rebuild projection options");
+        items[${index}]?.click();
+      })()`);
+      try {
+        await waitFor(
+          () => evaluate(`document.querySelector(".context-inspector-mode")?.getAttribute("data-rebuild-mode") === ${JSON.stringify(mode)}`),
+          Math.min(3_000, Math.max(1, deadline - Date.now())),
+          `context panel selected ${mode}`,
+        );
+        break;
+      } catch {
+        if (Date.now() >= deadline) throw new Error(`timeout waiting for context panel selected ${mode}`);
+      }
+    }
     return contextModePanel();
   }
 
@@ -818,6 +880,9 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     hiddenEvidence,
     windowVisibility,
     assertHiddenWindow,
+    // Session ownership for harnesses that must prove the chat — not a
+    // retained secondary-window plate over it — is what the renderer shows.
+    sessionOwnership,
     openContextInspector,
     closeContextInspector,
     contextModePanel,

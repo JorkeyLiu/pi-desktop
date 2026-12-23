@@ -1,0 +1,187 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_MAIN_CONTEXT_WINDOW,
+  DEFAULT_MAIN_HANDOFF_PERCENT,
+  DEFAULT_MAIN_HANDOFF_TOKENS,
+  DEFAULT_MAIN_SELF_HANDOFF_SETTINGS,
+  MAX_MAIN_HANDOFF_PERCENT,
+  MAX_MAIN_HANDOFF_TOKENS,
+  MIN_MAIN_HANDOFF_PERCENT,
+  MIN_MAIN_HANDOFF_TOKENS,
+  isMainSelfHandoffSettings,
+  mainHandoffKTokensToTokens,
+  mainHandoffTokensToKTokens,
+  mainSelfHandoffBounds,
+  mainSelfHandoffEnabled,
+  mainSelfHandoffThresholdTokens,
+  normalizeMainSelfHandoffSettings,
+  resolveMainSelfHandoffContextWindow,
+} from "./main-self-handoff.js";
+
+describe("normalizeMainSelfHandoffSettings", () => {
+  it("defaults to off, so every settings document written before this feature reads as disabled", () => {
+    expect(normalizeMainSelfHandoffSettings(undefined)).toEqual({ kind: "off" });
+    expect(normalizeMainSelfHandoffSettings(null)).toEqual({ kind: "off" });
+    expect(normalizeMainSelfHandoffSettings({} as never)).toEqual({ kind: "off" });
+    expect(DEFAULT_MAIN_SELF_HANDOFF_SETTINGS).toEqual({ kind: "off" });
+  });
+
+  it("keeps the triggers exclusive and off value-free", () => {
+    expect(normalizeMainSelfHandoffSettings({ kind: "off" })).toEqual({ kind: "off" });
+    expect(normalizeMainSelfHandoffSettings({ kind: "off", value: 5 } as never)).toEqual({
+      kind: "off",
+    });
+    expect(
+      normalizeMainSelfHandoffSettings({ kind: "context-tokens", value: 30_000 }),
+    ).toEqual({ kind: "context-tokens", value: 30_000 });
+    expect(
+      normalizeMainSelfHandoffSettings({ kind: "context-percent", value: 85 }),
+    ).toEqual({ kind: "context-percent", value: 85 });
+  });
+
+  it("applies the per-kind remembered default when a value is missing", () => {
+    expect(normalizeMainSelfHandoffSettings({ kind: "context-tokens" })).toEqual({
+      kind: "context-tokens",
+      value: DEFAULT_MAIN_HANDOFF_TOKENS,
+    });
+    expect(normalizeMainSelfHandoffSettings({ kind: "context-percent" })).toEqual({
+      kind: "context-percent",
+      value: DEFAULT_MAIN_HANDOFF_PERCENT,
+    });
+    expect(DEFAULT_MAIN_HANDOFF_TOKENS).toBe(200_000);
+    expect(DEFAULT_MAIN_HANDOFF_PERCENT).toBe(80);
+  });
+
+  it("resolves invalid enabled values to off, never to a near-zero threshold", () => {
+    for (const value of [0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, "80"]) {
+      expect(
+        normalizeMainSelfHandoffSettings({
+          kind: "context-tokens",
+          value: value as never,
+        }),
+      ).toEqual({ kind: "off" });
+      expect(
+        normalizeMainSelfHandoffSettings({
+          kind: "context-percent",
+          value: value as never,
+        }),
+      ).toEqual({ kind: "off" });
+    }
+  });
+
+  it("clamps out-of-range positive values into the kind bounds", () => {
+    expect(
+      normalizeMainSelfHandoffSettings({ kind: "context-tokens", value: 1 }),
+    ).toEqual({ kind: "context-tokens", value: MIN_MAIN_HANDOFF_TOKENS });
+    expect(
+      normalizeMainSelfHandoffSettings({ kind: "context-tokens", value: 9_999_999 }),
+    ).toEqual({ kind: "context-tokens", value: MAX_MAIN_HANDOFF_TOKENS });
+    expect(
+      normalizeMainSelfHandoffSettings({ kind: "context-percent", value: 250 }),
+    ).toEqual({ kind: "context-percent", value: MAX_MAIN_HANDOFF_PERCENT });
+    expect(mainSelfHandoffBounds("context-percent")).toEqual([
+      MIN_MAIN_HANDOFF_PERCENT,
+      MAX_MAIN_HANDOFF_PERCENT,
+    ]);
+    expect(mainSelfHandoffBounds("off")).toBeNull();
+  });
+});
+
+describe("isMainSelfHandoffSettings / enabled", () => {
+  it("accepts canonical shapes and rejects mistyped values", () => {
+    expect(isMainSelfHandoffSettings({ kind: "off" })).toBe(true);
+    expect(isMainSelfHandoffSettings({ kind: "off", value: 1 })).toBe(false);
+    expect(isMainSelfHandoffSettings({ kind: "context-percent", value: 90 })).toBe(true);
+    expect(isMainSelfHandoffSettings({ kind: "context-percent" })).toBe(true);
+    expect(isMainSelfHandoffSettings({ kind: "context-percent", value: "90" })).toBe(false);
+    expect(isMainSelfHandoffSettings({ kind: "tool-calls", value: 1 })).toBe(false);
+    expect(isMainSelfHandoffSettings(null)).toBe(false);
+  });
+
+  it("reports enabled only for the two triggers", () => {
+    expect(mainSelfHandoffEnabled({ kind: "context-tokens" })).toBe(true);
+    expect(mainSelfHandoffEnabled({ kind: "context-percent" })).toBe(true);
+    expect(mainSelfHandoffEnabled({ kind: "off" })).toBe(false);
+    expect(mainSelfHandoffEnabled(undefined)).toBe(false);
+  });
+});
+
+describe("k-token conversions", () => {
+  it("round-trip exactly", () => {
+    expect(mainHandoffKTokensToTokens(200)).toBe(200_000);
+    expect(mainHandoffTokensToKTokens(1_500)).toBe(1.5);
+    expect(mainHandoffKTokensToTokens(mainHandoffTokensToKTokens(1_500))).toBe(1_500);
+  });
+});
+
+describe("resolveMainSelfHandoffContextWindow", () => {
+  it("uses the reported window rounded, with the shared 128k fallback", () => {
+    expect(resolveMainSelfHandoffContextWindow({ contextWindow: 256_000 })).toBe(256_000);
+    expect(resolveMainSelfHandoffContextWindow({ contextWindow: 0 })).toBe(
+      DEFAULT_MAIN_CONTEXT_WINDOW,
+    );
+    expect(resolveMainSelfHandoffContextWindow({})).toBe(DEFAULT_MAIN_CONTEXT_WINDOW);
+    expect(DEFAULT_MAIN_CONTEXT_WINDOW).toBe(128_000);
+  });
+});
+
+describe("mainSelfHandoffThresholdTokens", () => {
+  it("is null when off or absent", () => {
+    expect(mainSelfHandoffThresholdTokens(undefined, { contextWindow: 128_000 })).toBeNull();
+    expect(
+      mainSelfHandoffThresholdTokens({ kind: "off" }, { contextWindow: 128_000 }),
+    ).toBeNull();
+  });
+
+  it("returns the token value verbatim for the token kind", () => {
+    expect(
+      mainSelfHandoffThresholdTokens(
+        { kind: "context-tokens", value: 42_000 },
+        { contextWindow: 128_000 },
+      ),
+    ).toBe(42_000);
+  });
+
+  it("converts percent against the FULL window, rounding up to the first firing count", () => {
+    // 80% of 128_000 divides evenly: exactly 102_400 fires (>= semantics).
+    expect(
+      mainSelfHandoffThresholdTokens(
+        { kind: "context-percent", value: 80 },
+        { contextWindow: 128_000 },
+      ),
+    ).toBe(102_400);
+    // 33% of 1_000_000.
+    expect(
+      mainSelfHandoffThresholdTokens(
+        { kind: "context-percent", value: 33 },
+        { contextWindow: 1_000_000 },
+      ),
+    ).toBe(330_000);
+    // Non-dividing window: ceil(1000 * 1 / 100) = 10, the smallest count >= 1%.
+    expect(
+      mainSelfHandoffThresholdTokens(
+        { kind: "context-percent", value: 1 },
+        { contextWindow: 999 },
+      ),
+    ).toBe(10);
+    // 100% is the whole window.
+    expect(
+      mainSelfHandoffThresholdTokens(
+        { kind: "context-percent", value: 100 },
+        { contextWindow: 64_000 },
+      ),
+    ).toBe(64_000);
+  });
+
+  it("uses the 128k fallback window for percent when the model reports none", () => {
+    expect(
+      mainSelfHandoffThresholdTokens({ kind: "context-percent", value: 50 }, {}),
+    ).toBe(64_000);
+    expect(
+      mainSelfHandoffThresholdTokens(
+        { kind: "context-percent", value: 50 },
+        { contextWindow: 0 },
+      ),
+    ).toBe(64_000);
+  });
+});

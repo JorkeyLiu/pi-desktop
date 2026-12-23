@@ -67,6 +67,8 @@
 // reported base. One `RESULT {...}` JSON line carries the tested source, base,
 // build hashes, host identity, hidden-window evidence, and phase evidence.
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { repositoryRoot } from "./e2e/boot.mjs";
 import { waitFor } from "./e2e/wait.mjs";
@@ -202,6 +204,64 @@ const fixtureRows = [
 /** Count non-overlapping occurrences of one fixed marker. */
 function count(text, marker) {
   return text.split(marker).length - 1;
+}
+
+/**
+ * Opt-in provider-request evidence capture (`PI_MESSAGEFLOW_EVIDENCE_DIR`,
+ * scratch only): writes every notice occurrence with its message index, role,
+ * variant, and surrounding excerpt BEFORE any projection assertion reads the
+ * payload, plus the checkpoint context the caller pinned in `pendingEvidence`.
+ * Disabled by default; a capture failure is reported, never swallowed.
+ */
+const evidenceDir = process.env.PI_MESSAGEFLOW_EVIDENCE_DIR || "";
+let evidenceSeq = 0;
+let pendingEvidence = null;
+function captureRequestEvidence(payload, label) {
+  if (!evidenceDir) return;
+  evidenceSeq += 1;
+  const messages = payload?.messages ?? [];
+  const occurrences = [];
+  const byRole = {};
+  let total = 0;
+  messages.forEach((message, messageIndex) => {
+    const serialized = JSON.stringify(message);
+    byRole[message.role ?? "unknown"] =
+      (byRole[message.role ?? "unknown"] ?? 0) + count(serialized, NOTICE_OPEN);
+    let at = serialized.indexOf(NOTICE_OPEN);
+    while (at >= 0) {
+      total += 1;
+      const excerpt = serialized.slice(Math.max(0, at - 200), at + 900);
+      occurrences.push({
+        messageIndex,
+        role: message.role ?? null,
+        charOffset: at,
+        variant: excerpt.includes(MESSAGE_NOTICE)
+          ? "message_flow"
+          : excerpt.includes(TASK_NOTICE)
+            ? "task_flow"
+            : "unknown",
+        excerpt,
+      });
+      at = serialized.indexOf(NOTICE_OPEN, at + NOTICE_OPEN.length);
+    }
+  });
+  const record = {
+    seq: evidenceSeq,
+    label,
+    capturedAt: new Date().toISOString(),
+    checkpoint: pendingEvidence,
+    noticeCounts: { total, byRole },
+    occurrences,
+    messages: messages.map((message, index) => ({
+      index,
+      role: message.role ?? null,
+      preview: JSON.stringify(message.content ?? message).slice(0, 600),
+    })),
+  };
+  mkdirSync(evidenceDir, { recursive: true });
+  const file = join(evidenceDir, `request-${evidenceSeq}-${label.replace(/[^a-z0-9]+/gi, "-")}.json`);
+  writeFileSync(file, JSON.stringify(record, null, 2));
+  console.error(`EVIDENCE ${file} notices=${total} byRole=${JSON.stringify(byRole)}`);
 }
 
 /**
@@ -389,6 +449,8 @@ async function promptAndRequest(current, requests, text, label) {
     runResult.seeded.mode.sessionId,
     `${label}: the turn settled`,
   );
+  // Evidence before any projection assertion reads this payload.
+  captureRequestEvidence(requests[before], label);
   return requests[before];
 }
 
@@ -520,6 +582,14 @@ async function main() {
     };
 
     // ----------------------- E. the message-flow contract on the wire
+    pendingEvidence = {
+      checkpointId: messageDetail.compaction?.id ?? null,
+      strategy: messageDetail.compaction?.details?.strategy ?? null,
+      rebuildMode: messageDetail.compaction?.details?.rebuildMode ?? null,
+      retainedTailShape: messageDetail.compaction?.details?.retainedTailShape ?? null,
+      hasMainHandoffDetails: Boolean(messageDetail.compaction?.details?.mainHandoff),
+      compactionsInChain: (messageDetail.compactions ?? []).length,
+    };
     const messageRequest = await promptAndRequest(
       driver,
       requests,

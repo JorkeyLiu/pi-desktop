@@ -15,6 +15,7 @@ import { useHostCollection } from "../../hooks/use-host-collection";
 import { createSerializedSaver, mergeSettingsPatch } from "../../lib/subagent-settings-save";
 import { SubagentWakeSettings } from "./SubagentWakeSettings";
 import { SubagentSelfHandoffSettings } from "./SubagentSelfHandoffSettings";
+import { MainSelfHandoffSettings } from "./MainSelfHandoffSettings";
 import { SubagentContinueOnTextSettings } from "./SubagentContinueOnTextSettings";
 import {
   AgentCapabilityPage,
@@ -781,6 +782,24 @@ export function AgentAgentsPage() {
 
   return (
     <AgentCapabilityPage className="agent-agents-page">
+      <section
+        className="settings-subsection"
+        aria-labelledby="main-self-handoff-heading"
+        data-testid="main-self-handoff-section"
+      >
+        <h2 id="main-self-handoff-heading" className="settings-subsection-title">
+          {t("settings.mainSelfHandoffTitle")}
+        </h2>
+        <div className="subagent-execution-rows">
+          {settings ? (
+            <MainSelfHandoffSettings
+              settings={settings}
+              saveSettings={saveSettings}
+            />
+          ) : null}
+        </div>
+      </section>
+
       <section
         className="settings-subsection"
         aria-labelledby="subagent-execution-heading"

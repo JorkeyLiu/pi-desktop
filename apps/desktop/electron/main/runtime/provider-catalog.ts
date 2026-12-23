@@ -4,8 +4,10 @@ import {
   defaultCommandShellForPlatform,
   isCommandShellId,
   isSubagentSelfHandoffSettings,
+  isMainSelfHandoffSettings,
   isSubagentWakeupSettings,
   normalizeSubagentSelfHandoffSettings,
+  normalizeMainSelfHandoffSettings,
   normalizeSubagentWakeupSettings,
   validateNetworkProxy,
   validateSpeechSettings,
@@ -290,6 +292,22 @@ export function createProviderCatalogRuntime({
           );
       }
     }
+    if (Object.prototype.hasOwnProperty.call(value, "mainSelfHandoff")) {
+      const mainSelfHandoff = (value as { mainSelfHandoff?: unknown })
+        .mainSelfHandoff;
+      validateMainSelfHandoffWrite(mainSelfHandoff);
+      // New writes persist the canonical trigger; `undefined`/`null` clear
+      // it back to the product default (off), which is also what every
+      // settings document written before this feature reads as.
+      if (mainSelfHandoff !== undefined && mainSelfHandoff !== null) {
+        (value as { mainSelfHandoff?: unknown }).mainSelfHandoff =
+          normalizeMainSelfHandoffSettings(
+            mainSelfHandoff as Parameters<
+              typeof normalizeMainSelfHandoffSettings
+            >[0],
+          );
+      }
+    }
     if (Object.prototype.hasOwnProperty.call(value, "subagentContinueOnText")) {
       const continueOnText = (value as { subagentContinueOnText?: unknown })
         .subagentContinueOnText;
@@ -336,6 +354,22 @@ export function createProviderCatalogRuntime({
     if (selfHandoff === undefined || selfHandoff === null) return;
     if (!isSubagentSelfHandoffSettings(selfHandoff)) {
       throw Object.assign(new Error("subagentSelfHandoff is invalid"), {
+        errorCode: ErrorCodes.INVALID_ARGUMENT,
+      });
+    }
+  }
+
+  /**
+   * Stored main self-handoff sections keep the canonical `{ kind, value }`
+   * shape: `null`/`undefined` clears back to the product default (off), a
+   * well-shaped section is normalized to canonical and persisted, and a
+   * mistyped value is rejected. Range clamping happens at read time, so an
+   * out-of-range write still lands and reads back clamped.
+   */
+  function validateMainSelfHandoffWrite(mainSelfHandoff: unknown): void {
+    if (mainSelfHandoff === undefined || mainSelfHandoff === null) return;
+    if (!isMainSelfHandoffSettings(mainSelfHandoff)) {
+      throw Object.assign(new Error("mainSelfHandoff is invalid"), {
         errorCode: ErrorCodes.INVALID_ARGUMENT,
       });
     }

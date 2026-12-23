@@ -59,6 +59,7 @@ import type {
   AgentDefinition,
   SubagentWakeupSettings,
   SubagentSelfHandoffSettings,
+  MainSelfHandoffSettings,
   ContextCompactionRecord,
   ContextCompactionSettings,
   ContextRebuildMode,
@@ -160,6 +161,8 @@ type RuntimeParams = {
   subagentWakeup?: SubagentWakeupSettings;
   /** Persistent delegate self-handoff trigger (AppSettings.subagentSelfHandoff). */
   subagentSelfHandoff?: SubagentSelfHandoffSettings;
+  /** Main-session auto self-handoff trigger (AppSettings.mainSelfHandoff). */
+  mainSelfHandoff?: MainSelfHandoffSettings;
   /** Continue each delegate after a text-only turn (AppSettings.subagentContinueOnText). */
   subagentContinueOnText?: boolean;
   attachmentsDir?: string;
@@ -277,6 +280,7 @@ async function runtimeFor(
     trustedExtensions,
     subagentProviders,
     subagentModelKeys,
+    mainSelfHandoff: params.mainSelfHandoff,
     jevApiKey: params.jevApiKey,
     projectInstructions: params.projectInstructions,
     appendSystemPrompt: params.appendSystemPrompt,
@@ -371,6 +375,7 @@ async function runtimeFor(
     compactionSettings: params.compactionSettings,
     subagentWakeup: params.subagentWakeup,
     subagentSelfHandoff: params.subagentSelfHandoff,
+    mainSelfHandoff: params.mainSelfHandoff,
     subagentContinueOnText: params.subagentContinueOnText,
     pluginTools,
     pluginSkills,

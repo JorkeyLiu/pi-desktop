@@ -13,6 +13,7 @@ import {
   normalizeAgentId,
   normalizeSubagentWakeupSettings,
   normalizeSubagentSelfHandoffSettings,
+  normalizeMainSelfHandoffSettings,
   trustedExtensionAgentKeyFromProviderId,
   type AgentCatalog,
   type CommandShellCatalog,
@@ -25,6 +26,7 @@ import {
   type SessionThinkingLevel,
   type SubagentWakeupSettings,
   type SubagentSelfHandoffSettings,
+  type MainSelfHandoffSettings,
   type UserSkillRecord,
 } from "@pi-desktop/shared";
 import {
@@ -839,6 +841,12 @@ export function createSessionLaunchRuntime({
         subagentSelfHandoff: normalizeSubagentSelfHandoffSettings(
           (settings as { subagentSelfHandoff?: SubagentSelfHandoffSettings })
             .subagentSelfHandoff,
+        ),
+        // Main-session auto self-handoff: one normalized trigger for the
+        // main session only; delegates never read it. Absent is off.
+        mainSelfHandoff: normalizeMainSelfHandoffSettings(
+          (settings as { mainSelfHandoff?: MainSelfHandoffSettings })
+            .mainSelfHandoff,
         ),
         // Continue-on-text: delegated loops keep running after an ordinary
         // text turn until they call the terminate tool. Absent means false,

@@ -141,7 +141,12 @@ import {
   AGENT_DELEGATION_TOOLS,
   splitInlineContent,
   agentModelKey,
+  contextLifecycle,
   normalizeSubagentSelfHandoffSettings,
+  normalizeMainSelfHandoffSettings,
+  mainSelfHandoffThresholdTokens,
+  mainHandoffCheckpointDetails,
+  type MainHandoffCheckpointDetails,
   normalizeSubagentWakeupSettings,
   type DelegationHandoffDirective,
   type DelegationHandoffCheckpoint,
@@ -149,6 +154,8 @@ import {
   type ResolvedSubagentWakeupSettings,
   type GlobalPermissionMode,
   type SubagentSelfHandoffSettings,
+  type MainSelfHandoffSettings,
+  type ResolvedMainSelfHandoffSettings,
   type SubagentWakeReason,
   type SubagentWakeupSettings,
   type AgentSteerSubagentRequest,
@@ -252,9 +259,20 @@ import { applyDefinitionMaxTokens } from "./subagent-model-binding.js";
   type SubagentRunResult,
   type SubagentToolOutcome,
   } from "./subagent.js";
-import type {
-  InstalledSubagentHandoff,
-  SubagentHandoffPersistenceError,
+import {
+  createMainHandoffTool,
+  createSubagentHandoffState,
+  decideSubagentHandoff,
+  MAIN_HANDOFF_TOOL_NAME,
+  normalizeHandoffPayload,
+  renderMainHandoffRequest,
+  renderMainHandoffSummary,
+  type InstalledSubagentHandoff,
+  type MainHandoffPayload,
+  type SubagentHandoffPersistenceError,
+  type SubagentHandoffSnapshot,
+  type SubagentHandoffState,
+  type SubagentHandoffPayload,
   } from "./subagent-handoff.js";
 import { writeInstalledHandoffCheckpoint } from "./subagent-handoff-persistence.js";
 import {
@@ -413,6 +431,7 @@ import { withSessionAffinityOptions } from "./session-affinity.js";
 import {
   CHECKPOINT_TRUNCATION_MARKER,
   CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
+  TASK_FLOW_RETAINED_TAIL_SHAPE,
   replayRetainedTail,
   replayedTailAcceptsMarkerMessages,
   replayedTailShape,
@@ -420,7 +439,12 @@ import {
 import {
   CONTEXT_RESTORE_SUMMARY_MARKER,
   ContextCheckpointLifecycle,
+  MESSAGE_FLOW_BOUNDARY_NOTICE,
 } from "./task-flow-rebuild.js";
+import {
+  MESSAGE_FLOW_SUMMARY_MARKER,
+  projectMessageFlow,
+} from "./message-flow-projection.js";
 import {
   SessionTranscript,
   type TranscriptAssistantFrame,
@@ -1059,6 +1083,15 @@ export type AgentRuntimeOptions = {
    */
   subagentSelfHandoff?: SubagentSelfHandoffSettings;
   /**
+   * Main-session auto self-handoff trigger (AppSettings.mainSelfHandoff,
+   * already normalized by the launcher). Absent means off. Captured for the
+   * life of this runtime: a settings save takes effect at the next prompt's
+   * launch, which recreates the runtime through `matches` — an in-flight run
+   * keeps the threshold it started with, exactly like a provider switch.
+   * Delegates never inherit this setting.
+   */
+  mainSelfHandoff?: MainSelfHandoffSettings;
+  /**
    * Continue each delegate after an ordinary text-only turn
    * (AppSettings.subagentContinueOnText). Absent or false is the passive loop
    * every settings document written before this field had; true makes the
@@ -1126,6 +1159,12 @@ export type RuntimeMatchConfig = {
   subagentProviders?: Record<string, RuntimeProviderConfig>;
   /** Resolved keys explicitly opted into Task.model selection; pins alone grant no override. */
   subagentModelKeys?: string[];
+  /**
+   * Main-session auto self-handoff trigger. Compared like the provider: a
+   * changed threshold retires the runtime so the next prompt captures it,
+   * while an in-flight run is untouched.
+   */
+  mainSelfHandoff?: MainSelfHandoffSettings;
 };
 
 /** Tool calls ride in the assistant content array as `type: "toolCall"`. A
@@ -1230,6 +1269,24 @@ function retainedTailForContext(
   if (compactionRetentionMode(details) === "completed_turn") return [];
   const latestUser = messages.at(-1);
   return latestUser ? [latestUser] : [];
+}
+
+/**
+ * The stable identity one replayed tail message keeps across the clones a
+ * projection and a restart produce: role, timestamp, and content. Projections
+ * clone user messages but preserve those fields, and a persisted tail
+ * round-trips them through JSON unchanged, so the fingerprint matches a tail
+ * copy against the checkpoint that owns it without matching a genuinely new
+ * prompt that merely repeats an earlier text (which carries its own
+ * timestamp). Used only to tell replayed context from raw input at the
+ * absorb boundary; the transcript's own record identity stays object-based.
+ */
+function replayFingerprint(message: {
+  role: string;
+  timestamp: number;
+  content?: unknown;
+}): string {
+  return `${message.role}\n${message.timestamp}\n${JSON.stringify(message.content ?? null)}`;
 }
 
 const MIN_COMMAND_TIMEOUT_SECONDS = 1;
@@ -1806,6 +1863,74 @@ export class DesktopAgentRuntime {
   private sessionSelfHandoff: ResolvedSubagentSelfHandoffSettings =
     normalizeSubagentSelfHandoffSettings(undefined);
   /**
+   * Main-session auto self-handoff trigger captured at launch. Unlike the
+   * delegate trigger there is no live setter: `matches` compares it, so a
+   * saved change retires this runtime at the next prompt boundary and the
+   * replacement captures the new value.
+   */
+  private sessionMainSelfHandoff: ResolvedMainSelfHandoffSettings =
+    normalizeMainSelfHandoffSettings(undefined);
+  /**
+   * Main-session self-handoff bookkeeping: the very counters a delegate
+   * run keeps (`subagent-handoff.ts`), driven here with a context-tokens
+   * snapshot whose threshold is the resolved main trigger. Sharing the
+   * state type and the decision function keeps the unanswered, invalid
+   * submission, and no-progress safeguards — and the two-tool-call rearm
+   * after a rollover that left the threshold satisfied — identical for
+   * both owners instead of forking a second state machine.
+   */
+  private mainHandoffState: SubagentHandoffState = createSubagentHandoffState(Date.now());
+  /**
+   * The model's valid submission, parked at acceptance and installed only
+   * at the next safe boundary. Nothing is installed at submit time, so an
+   * abort between the two keeps the history the session had.
+   */
+  private pendingMainHandoff?: MainHandoffPayload;
+  /**
+   * The transient request the next provider request carries while the
+   * trigger is crossed and no valid submission is parked. It rides
+   * `transformContext` (the delegate pattern), never `agent.state.messages`
+   * and never the durable transcript: the transcript shows what the main
+   * agent did, not the runtime's prompts. Cleared the moment a valid
+   * submission is accepted.
+   */
+  private mainHandoffRequest?: AgentMessage;
+  /** Occupancy measured at the boundary that requested the parked handoff. */
+  private mainHandoffTriggerContextTokens?: number;
+  /**
+   * Resolved token threshold the parked ask was scheduled under (percent
+   * kinds resolve against the then-adopted model's full window). A model
+   * binding adopted before the next safe boundary changes that resolution;
+   * `advanceMainSelfHandoff` revalidates the parked ask against the
+   * current model's threshold and drops it stale instead of letting it
+   * ride — or be answered under — the new window.
+   */
+  private mainHandoffTriggerThresholdTokens?: number;
+  /**
+   * True at a terminal boundary while a requested handoff is unresolved:
+   * the public `turn_end`/`agent_end` are suppressed (the same suppress
+   * pattern the provider-retry and silent-turn recoveries use) so no
+   * final-answer event is exposed before the handoff continuation
+   * resolves. Cleared when the run actually ends.
+   */
+  private suppressMainHandoffRunEnd = false;
+  /**
+   * The parked request object a forced continuation already spent its one
+   * extra request on. Bounded continuation: an unresolved ask may force
+   * exactly one continuation per scheduled request (the final-turn case);
+   * later text turns end the run normally with the ask unanswered, exactly
+   * like a delegate run that declines.
+   */
+  private mainHandoffContinuationForcedFor?: AgentMessage;
+  /**
+   * Fingerprint (message count + measured tokens) of a boundary whose
+   * checkpoint write failed. Suppresses an install retry at the identical
+   * boundary so a persistently failing host cannot spin installs; a later
+   * boundary with any new content re-evaluates (and re-asks, since the
+   * submission was dropped with the failed install).
+   */
+  private mainHandoffInstallFailedAt?: { messages: number; tokens: number };
+  /**
    * Continue-on-text mode every delegate of this session inherits at spawn.
    * Replaced only by launch options and `setSubagentContinueOnText`; a run
    * that already started keeps the mode it was spawned with.
@@ -1856,6 +1981,8 @@ export class DesktopAgentRuntime {
   private activeProviderRetryAttempt = 0;
   private providerRetryInProgress = false;
   private suppressProviderRetryRunEnd = false;
+  /** A terminal turn ended on an unresolved handoff ask; runPendingRecoveries continues it. */
+  private pendingMainHandoffContinuation = false;
   private providerRetryAbort?: AbortController;
   /* Silent-turn recovery: a turn that ends with no tool call and no visible
    * text is invisible to the user. 15 of 255 recorded sessions ended a turn
@@ -2165,6 +2292,9 @@ export class DesktopAgentRuntime {
     this.sessionSelfHandoff = normalizeSubagentSelfHandoffSettings(
       opts.subagentSelfHandoff,
     );
+    this.sessionMainSelfHandoff = normalizeMainSelfHandoffSettings(
+      opts.mainSelfHandoff,
+    );
     this.sessionContinueOnText = opts.subagentContinueOnText === true;
 
     // The tool catalog is built after transcript hydration below: delegation
@@ -2199,6 +2329,19 @@ export class DesktopAgentRuntime {
       : opts.compaction
         ? [opts.compaction]
         : [];
+    // Handoff generations continue across restarts: the durable chain's
+    // latest main handoff (kept in record order, so an undo of an older
+    // install never resurrects a later generation's text) seeds the count
+    // the next installed handoff continues from.
+    this.mainHandoffState = createSubagentHandoffState(Date.now());
+    this.mainHandoffState.handoffs = this.compactionChain.reduce(
+      (highest, record) =>
+        Math.max(
+          highest,
+          mainHandoffCheckpointDetails(record.details)?.generation ?? 0,
+        ),
+      0,
+    );
     this.delegationChains.hydrate(
       rebuildChainsFromTranscript(this.transcriptHistory),
     );
@@ -2406,6 +2549,15 @@ export class DesktopAgentRuntime {
         });
       },
       prepareRequest: ({ context }) => this.prepareRequestUpdate(context),
+      // The transient handoff ask rides `transformContext` (the delegate
+      // pattern): a provider retry and any `continue()` rebuild the loop
+      // context from `state.messages`, so a message that only lived in a
+      // boundary's return value would be lost exactly when the model still
+      // needs it, while one written into `state.messages` would become
+      // durable history the model never wrote. This hook runs for every
+      // provider request and appends nothing to either list.
+      transformContext: async (messages) =>
+        this.mainHandoffRequest ? [...messages, this.mainHandoffRequest] : messages,
       prepareNextTurnWithContext: (context, signal) =>
         this.prepareNextTurn(context, signal),
       afterToolCall: async (context) => this.afterToolCall(context),
@@ -2424,8 +2576,21 @@ export class DesktopAgentRuntime {
       // queued renderer prompt ends a completed turn at the next boundary,
       // without treating an error or abort as a graceful stop.
       finishTurn: async ({ message }) => {
-        if (!this.gracefulStopRequested) return;
         if (message.stopReason === "error" || message.stopReason === "aborted") return;
+        // A requested handoff that is still unresolved must not end the
+        // run: the loop continues once with the current (full) context so
+        // the model can submit it. The turn that carries the submission
+        // itself is a tool-call turn the loop continues on its own, and
+        // the install at the next boundary replaces the context before
+        // that request — so no extra request is spent on the old context.
+        if (
+          this.mainHandoffRequest &&
+          this.mainHandoffContinuationForcedFor !== this.mainHandoffRequest
+        ) {
+          this.mainHandoffContinuationForcedFor = this.mainHandoffRequest;
+          return { action: "continue" };
+        }
+        if (!this.gracefulStopRequested) return;
         this.gracefulStopRequested = false;
         return { action: "end" };
       },
@@ -2585,6 +2750,18 @@ export class DesktopAgentRuntime {
     if (this.contextCheckpoints.queued) {
       await this.drainContextOperation("next model request");
       this.absorbUnpersistedUserInput(context.messages);
+      context = this.rebuiltAgentContext();
+    }
+    // Fresh-prompt / continuation requests never passed prepareNextTurn, so
+    // run the handoff lifecycle here too: a parked submission installs
+    // before this request, and a crossed threshold schedules the transient
+    // ask this request carries (through `transformContext`). The steer
+    // binding adoption above already made `this.model` the denominator for
+    // a percent threshold, and the incoming prompt is part of
+    // `context.messages`. Discarded (failed/aborted) turns never reach a
+    // provider request, so they install and ask nothing.
+    this.absorbUnpersistedUserInput(context.messages);
+    if (await this.advanceMainSelfHandoff(context.messages)) {
       context = this.rebuiltAgentContext();
     }
     const base = this.prepareToolDeclarations(context);
@@ -2891,6 +3068,10 @@ export class DesktopAgentRuntime {
       safeJson(this.subagentProviders) === safeJson(config.subagentProviders ?? {}) &&
       safeJson([...this.subagentModelKeys].sort()) ===
         safeJson([...new Set(config.subagentModelKeys ?? [])].sort()) &&
+      // A changed main self-handoff threshold retires the runtime so the
+      // next prompt captures it; the in-flight run keeps its own threshold.
+      safeJson(this.sessionMainSelfHandoff) ===
+        safeJson(normalizeMainSelfHandoffSettings(config.mainSelfHandoff)) &&
       // Enabling or disabling a trusted extension retires the runtime so the
       // next prompt reloads the set (spec 16 §4.3).
       trustedExtensionIds(this.trustedExtensionSpecs) ===
@@ -4095,6 +4276,21 @@ export class DesktopAgentRuntime {
              this.buildSubagentSteerTool(),
           ]
         : [];
+    // Main-session self-handoff tool: present only while the main trigger
+    // is enabled, so default-off sessions receive exactly the declaration
+    // list they carried before this feature. It is position-granted (never
+    // ordinary: `AGENT_NON_ORDINARY_TOOLS` strips it from definition
+    // selections, so delegates can never inherit it) and carries no host
+    // capability — it only records a submission in this runtime.
+    const mainHandoffTools: AgentTool[] =
+      this.sessionMainSelfHandoff.kind === "off"
+        ? []
+        : [
+            createMainHandoffTool({
+              onSubmit: (args, toolCallId) =>
+                this.acceptMainHandoffSubmission(args, toolCallId),
+            }),
+          ];
     // Trusted extension tools are non-core: the per-mode allowlist and
     // ToolSearch deferral treat them like plugin tools (spec 16 §7).
     const extensionTools = this.extensionRunner?.getAgentTools() ?? [];
@@ -4105,6 +4301,7 @@ export class DesktopAgentRuntime {
       ...pluginTools,
       ...skillTools,
       ...subagentTools,
+      ...mainHandoffTools,
             ...extensionTools,
     ];
   }
@@ -4173,6 +4370,7 @@ export class DesktopAgentRuntime {
       if (name === ASK_TOOL_NAME || name === "TodoWrite") {
         return true;
       }
+      if (name === MAIN_HANDOFF_TOOL_NAME) return true;
       return ordinary.has(name);
     });
   }
@@ -4191,7 +4389,8 @@ export class DesktopAgentRuntime {
       name === SUBAGENT_LIST_TOOL_NAME ||
       name === SUBAGENT_STOP_TOOL_NAME ||
       name === SUBAGENT_STEER_TOOL_NAME ||
-      AGENT_CORE_TOOL_NAMES.has(name)
+      AGENT_CORE_TOOL_NAMES.has(name) ||
+      name === MAIN_HANDOFF_TOOL_NAME
     );
   }
 
@@ -4282,6 +4481,7 @@ export class DesktopAgentRuntime {
         if (name === ASK_TOOL_NAME || name === "TodoWrite") {
           return this.isCoreTool(name);
         }
+        if (name === MAIN_HANDOFF_TOOL_NAME) return this.isCoreTool(name);
         return ordinary.has(name) && (this.isCoreTool(name) || this.activeDeferredToolNames.has(name));
       })
       .map(([, tool]) => tool);
@@ -6598,6 +6798,10 @@ export class DesktopAgentRuntime {
     this.suppressProgressTurnRunEnd = false;
     this.providerRetryAbort?.abort();
     this.providerRetryAbort = undefined;
+    this.clearMainHandoffParked();
+    this.suppressMainHandoffRunEnd = false;
+    this.mainHandoffContinuationForcedFor = undefined;
+    this.mainHandoffInstallFailedAt = undefined;
     this.clearMutationRecovery("parent");
     this.pendingMutationTermination = undefined;
     this.turnHadError = false;
@@ -6722,7 +6926,8 @@ export class DesktopAgentRuntime {
     while (
       this.pendingProviderRetry ||
       this.pendingSilentTurnRerun ||
-      this.pendingProgressTurnRerun
+      this.pendingProgressTurnRerun ||
+      this.pendingMainHandoffContinuation
     ) {
       if (this.pendingProviderRetry) {
         await this.retryPendingProviderFailure();
@@ -6732,9 +6937,41 @@ export class DesktopAgentRuntime {
         await this.rerunSilentTurn();
         continue;
       }
+      if (this.pendingMainHandoffContinuation) {
+        await this.continueMainHandoffTurn();
+        continue;
+      }
       await this.rerunProgressOnlyTurn();
     }
     return true;
+  }
+
+  /**
+   * Continue once after a terminal turn that ended on an unresolved
+   * handoff request. The run's `turn_end`/`agent_end` were suppressed at
+   * that boundary, so no final-answer event has been exposed; this is the
+   * same recovery shape as the silent/progress reruns (drop the trailing
+   * assistant from loop state — its durable row already carries the text —
+   * and `continue()`), with the ask riding `transformContext`. The
+   * continuation is bounded by `mainHandoffContinuationForcedFor`: if the
+   * model again ends on text, the run ends normally and the ask stays
+   * charged, exactly like a delegate declining.
+   */
+  private async continueMainHandoffTurn(): Promise<void> {
+    if (!this.pendingMainHandoffContinuation) return;
+    this.pendingMainHandoffContinuation = false;
+    this.suppressMainHandoffRunEnd = false;
+    const messages = removeTrailingAssistantMessages(this.agent.state.messages);
+    this.setAgentMessages(messages);
+    this.requestStartedAt = Date.now();
+    this.setAgentActivity({ phase: "recovering", since: Date.now() });
+    try {
+      if (this.disposed) throw new Error("runtime disposed");
+      await this.agent.continue();
+      await this.waitForIdleAndSteering();
+    } finally {
+      this.suppressMainHandoffRunEnd = false;
+    }
   }
 
   /**
@@ -6953,6 +7190,14 @@ export class DesktopAgentRuntime {
     // turn simply continues, and at the limit it stops with an actionable
     // error instead of summarizing or discarding history.
     await this.drainContextOperation("next model request");
+    // Main self-handoff, after the manual queue drained and before the
+    // extension context hook: a parked submission installs here, so the
+    // rebuilt context is what the next provider request is shaped from,
+    // and a crossed threshold parks the transient ask that request
+    // carries. Extensions transform that request context afterwards and
+    // cannot cancel an installed checkpoint, exactly as with a manual
+    // rebuild.
+    await this.advanceMainSelfHandoff(this.liveSessionContext().messages);
     const context = this.rebuiltAgentContext();
     const budget = this.contextBudget(context.messages);
     if (budget.tokens >= budget.hardLimit) {
@@ -7078,6 +7323,345 @@ export class DesktopAgentRuntime {
     }
   }
 
+
+  /**
+   * Advance the main-session self-handoff lifecycle at one safe boundary:
+   * install a parked submission, or park the transient ask when the
+   * measured occupancy crosses the resolved trigger.
+   *
+   * The trigger arithmetic is shared, not forked: `mainSelfHandoffThresholdTokens`
+   * resolves the configured kind (tokens, or percent of the full active
+   * model window) to the token threshold for the model adopted at this
+   * boundary, and `decideSubagentHandoff` renders the request/wait decision
+   * over the shared counters exactly as a delegate boundary does. Returns
+   * true only when a checkpoint was installed, so request hooks rebuild
+   * their context view from the new projection.
+   *
+   * Manual-queue priority is structural: a queued undo is never
+   * overwritten (advance is a no-op while one is queued), and callers drain
+   * a queued rebuild before advancing. Pending steering defers an install
+   * to after that input lands, so the projection never races ahead of a
+   * direction the user already sent.
+   */
+  private async advanceMainSelfHandoff(
+    messages: AgentMessage[],
+  ): Promise<boolean> {
+    if (this.sessionMainSelfHandoff.kind === "off") return false;
+    if (this.contextCheckpoints.queuedOperation === "undo") return false;
+    if (this.pendingMainHandoff) {
+      if (this.pendingSteering.size > 0) return false;
+      return this.installPendingMainHandoff(messages);
+    }
+    const threshold = mainSelfHandoffThresholdTokens(
+      this.sessionMainSelfHandoff,
+      this.model,
+    );
+    if (threshold === null) return false;
+    // A parked ask belongs to the model window it was scheduled under. If
+    // the adopted model changed the resolved threshold (a percent kind
+    // over a new window; a tokens kind never moves), the ask is stale:
+    // drop it — charged request stays charged — and let this boundary
+    // re-evaluate under the current model below.
+    if (
+      this.mainHandoffRequest &&
+      this.mainHandoffTriggerThresholdTokens !== undefined &&
+      this.mainHandoffTriggerThresholdTokens !== threshold
+    ) {
+      this.clearMainHandoffParked();
+      this.pendingMainHandoff = undefined;
+    }
+    const tokens = this.contextBudget(messages).tokens;
+    const snapshot: SubagentHandoffSnapshot = {
+      contextTokens: tokens,
+      segmentElapsedMs: Math.max(
+        0,
+        Date.now() - this.mainHandoffState.segmentStartedAt,
+      ),
+      toolCalls: this.mainHandoffState.toolCalls,
+      turns: this.mainHandoffState.turns,
+    };
+    const decision = decideSubagentHandoff({
+      settings: normalizeSubagentSelfHandoffSettings({
+        kind: "context-tokens",
+        value: threshold,
+      }),
+      state: this.mainHandoffState,
+      snapshot,
+    });
+    if (decision.action !== "request") {
+      // A boundary that stops asking drops the parked ask, bound to that
+      // boundary — except while it is outstanding and merely awaiting the
+      // submission (no new work landed), where the ask must survive until
+      // the model answers or does work. Mirrors the delegate boundary.
+      const keep =
+        decision.reason === "awaiting-submission" &&
+        this.mainHandoffRequest !== undefined;
+      if (!keep) {
+        this.clearMainHandoffParked();
+        this.pendingMainHandoff = undefined;
+        this.mainHandoffContinuationForcedFor = undefined;
+      }
+      return false;
+    }
+    this.mainHandoffState.requested = true;
+    this.mainHandoffState.unanswered += 1;
+    this.mainHandoffState.requestedAtToolCalls = snapshot.toolCalls;
+    this.mainHandoffTriggerContextTokens = tokens;
+    this.mainHandoffTriggerThresholdTokens = threshold;
+    this.mainHandoffRequest = {
+      role: "user",
+      content: renderMainHandoffRequest({
+        contextTokens: tokens,
+        thresholdTokens: threshold,
+      }),
+      timestamp: Date.now(),
+    };
+    this.mainHandoffContinuationForcedFor = undefined;
+    return false;
+  }
+
+  /**
+   * Clear the parked ASK for one main handoff request — including the
+   * `requested` flag itself. The flag and the parked ask are one
+   * lifetime: dropping the ask while leaving `requested` set would let a
+   * later prompt accept a spontaneous submission against an ask nobody
+   * is carrying (and suppress the re-ask the threshold still warrants).
+   * A parked VALID submission is deliberately not cleared here (see the
+   * body note): lifecycle drops that must discard it clear it explicitly.
+   * The bounded budgets (`unanswered`, `failures`, `noProgress`) are
+   * deliberately NOT reset here: a dropped ask stays charged, so re-asks
+   * remain bounded instead of infinite.
+   */
+  private clearMainHandoffParked(): void {
+    this.mainHandoffRequest = undefined;
+    // A parked VALID submission is not run-recovery state: it is a
+    // durable-boundary candidate the model already paid for. A prompt
+    // reset keeps it so the next safe boundary installs it — dropping it
+    // here would silently discard an accepted handoff whenever its
+    // install soft-failed at the boundary that accepted it. Deliberate
+    // drops clear it at their own call sites: explicit user abort, a
+    // stale model window, and a decision that stops asking.
+    this.mainHandoffTriggerContextTokens = undefined;
+    this.mainHandoffTriggerThresholdTokens = undefined;
+    this.mainHandoffState.requested = false;
+    this.mainHandoffState.requestedAtToolCalls = 0;
+  }
+
+  /**
+   * Accept one `MainHandoff` submission: the delegate rule, verbatim.
+   *
+   * An unrequested or duplicate call is refused without charge (the model
+   * can correct course in the same turn); a requested but invalid payload
+   * is charged to the shared failure budget and spends the request, so the
+   * tool error itself is the correction prompt. A valid submission parks.
+   * The settle path mirrors the submitted text into that assistant
+   * message's prose before the row is persisted (see the `message_end`
+   * handoff-prose amend), so the raw transcript holds the handoff as
+   * ordinary assistant prose exactly once, whoever wrote the reply.
+   */
+  private acceptMainHandoffSubmission(
+    args: unknown,
+    // The settle path reads the prose from the call's own frame (the tool
+    // executes after that frame settles), so the id is accepted for the
+    // shared factory shape but not needed here.
+    _toolCallId?: string,
+  ): { ok: true } | { ok: false; error: string } {
+    if (this.pendingMainHandoff) {
+      return {
+        ok: false,
+        error:
+          "A handoff is already recorded for this boundary. Keep working until it is applied.",
+      };
+    }
+    if (!this.mainHandoffState.requested) {
+      return {
+        ok: false,
+        error:
+          "No handoff was requested. Keep working on the task; the runtime asks for a handoff when it is needed.",
+      };
+    }
+    // The request has been delivered and answered either way; it must not
+    // be re-sent with the delegate's correction.
+    this.mainHandoffRequest = undefined;
+    const normalized = normalizeHandoffPayload(args);
+    if (!normalized.ok) {
+      this.chargeInvalidMainHandoffSubmission();
+      return { ok: false, error: normalized.error };
+    }
+    this.pendingMainHandoff = normalized.payload;
+    this.mainHandoffTriggerThresholdTokens = undefined;
+    this.mainHandoffState.requested = false;
+    this.mainHandoffState.failures = 0;
+    this.mainHandoffState.unanswered = 0;
+    this.mainHandoffState.requestedAtToolCalls = 0;
+    return { ok: true };
+  }
+
+  /**
+   * Charge one invalid main submission to the consecutive-failure budget.
+   * The parked request is spent either way and the unanswered streak
+   * resets, because the model did answer — badly. Mirrors the delegate's
+   * charge exactly.
+   */
+  private chargeInvalidMainHandoffSubmission(): void {
+    this.mainHandoffRequest = undefined;
+    this.mainHandoffTriggerContextTokens = undefined;
+    this.mainHandoffTriggerThresholdTokens = undefined;
+    this.mainHandoffState.requested = false;
+    this.mainHandoffState.requestedAtToolCalls = 0;
+    this.mainHandoffState.failures += 1;
+    this.mainHandoffState.unanswered = 0;
+  }
+
+  /**
+   * Install the parked submission as a durable checkpoint BEFORE anything
+   * observable replaces the context: system + a message-flow projection of
+   * the raw transcript after the latest real compaction + the boundary
+   * notice + exactly the latest injection. `persistCheckpoint` appends to
+   * the host line first and only then swaps the active context — when it
+   * reports anything but `persisted`, nothing was installed, the submission
+   * stays parked for a later boundary, and the run continues on the context
+   * it had. A failed write
+   * at the identical boundary is fingerprinted so the same boundary cannot
+   * spin retries; new content re-evaluates it.
+   */
+  private async installPendingMainHandoff(
+    messages: AgentMessage[],
+  ): Promise<boolean> {
+    const payload = this.pendingMainHandoff;
+    if (!payload) return false;
+    const fingerprint = {
+      messages: messages.length,
+      tokens: this.contextBudget(messages).tokens,
+    };
+    const failed = this.mainHandoffInstallFailedAt;
+    if (
+      failed &&
+      failed.messages === fingerprint.messages &&
+      failed.tokens === fingerprint.tokens
+    ) {
+      // Identical boundary already failed its write: keep the submission
+      // parked (a later boundary with new content retries the install)
+      // without spinning on this one.
+      return false;
+    }
+    const captured = await this.captureCompactionInput("rebuild");
+    if (!captured.ok) {
+      this.mainHandoffInstallFailedAt = fingerprint;
+      return false;
+    }
+    const capture = captured.capture;
+    const lifecycle = contextLifecycle(this.compactionChain);
+    const baseline = lifecycle.baseline
+      ? this.compactionChain.find((record) => record.id === lifecycle.baseline?.id)
+      : undefined;
+    const window = capture.windowAfter(baseline?.throughMessageId, "message_flow");
+    if (!window.found) {
+      this.mainHandoffInstallFailedAt = fingerprint;
+      return false;
+    }
+    const { messages: projected, stats } = projectMessageFlow(window.messages, {
+      imageReferences: window.imageReferences,
+    });
+    const generation = this.mainHandoffState.handoffs + 1;
+    const injectionText = renderMainHandoffSummary({ payload, generation });
+    const now = Date.now();
+    const retainedTail: AgentMessage[] = [
+      ...(baseline
+        ? sessionEntryToContextMessages(this.compactionEntryFor(baseline))
+        : []),
+      ...projected,
+      {
+        role: "user",
+        content: [{ type: "text", text: MESSAGE_FLOW_BOUNDARY_NOTICE }],
+        timestamp: now,
+      } as AgentMessage,
+      {
+        role: "user",
+        content: injectionText,
+        timestamp: now,
+      } as AgentMessage,
+    ];
+    const checkpoint = this.createCheckpoint(
+      {
+        messagesToSummarize: [],
+        turnPrefixMessages: [],
+        retainedTail,
+        isSplitTurn: false,
+        tokensBefore: this.tailTokens(capture.messages),
+        fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+        settings: { enabled: false, reserveTokens: 0, keepRecentTokens: 0 },
+        firstKeptEntryId: capture.throughMessageId,
+      } as ShapedPreparation,
+      {
+        throughMessageId: capture.throughMessageId,
+        ...(capture.source ? { source: capture.source } : {}),
+        ...(capture.base ? { base: capture.base } : {}),
+      },
+      MESSAGE_FLOW_SUMMARY_MARKER,
+      undefined,
+      {
+        strategy: "task_flow",
+        rebuildMode: "message_flow",
+        taskFlow: stats,
+        retainedTailShape: TASK_FLOW_RETAINED_TAIL_SHAPE,
+        retainedTailMode: "completed_turn",
+        mainHandoff: {
+          version: 1,
+          generation,
+          text: injectionText,
+        } satisfies MainHandoffCheckpointDetails,
+      },
+    );
+    const persisted = await this.persistCheckpoint(
+      checkpoint,
+      "manual",
+      false,
+      true,
+      undefined,
+      "task_flow",
+      capture,
+    );
+    if (persisted !== "persisted") {
+      // Soft fail: the submission stays parked for a later boundary (the
+      // fingerprint above stops an identical-boundary retry), and this
+      // boundary continues on the context it already had.
+      this.mainHandoffInstallFailedAt = fingerprint;
+      return false;
+    }
+    this.mainHandoffInstallFailedAt = undefined;
+    this.pendingMainHandoff = undefined;
+    this.mainHandoffState.handoffs = generation;
+    this.mainHandoffState.toolCalls = 0;
+    this.mainHandoffState.turns = 0;
+    this.mainHandoffState.segmentStartedAt = now;
+    this.mainHandoffState.requested = false;
+    this.mainHandoffState.unanswered = 0;
+    this.mainHandoffState.requestedAtToolCalls = 0;
+    this.mainHandoffState.failures = 0;
+    this.mainHandoffRequest = undefined;
+    this.mainHandoffTriggerContextTokens = undefined;
+    this.mainHandoffTriggerThresholdTokens = undefined;
+    this.mainHandoffContinuationForcedFor = undefined;
+    const threshold = mainSelfHandoffThresholdTokens(
+      this.sessionMainSelfHandoff,
+      this.model,
+    );
+    const occupancy = this.contextBudget(
+      this.liveSessionContext().messages,
+    ).tokens;
+    if (threshold !== null && occupancy >= threshold) {
+      this.mainHandoffState.noProgress += 1;
+    } else if (threshold !== null) {
+      // Occupancy genuinely fell below the trigger: the previous
+      // no-progress streak is spent — this rollover made progress, so the
+      // next ask needs no rearm work. Only a rollover that leaves the
+      // trigger crossed accumulates toward the no-progress bound.
+      this.mainHandoffState.noProgress = 0;
+    }
+    return true;
+  }
+
   /**
    * A request hook is the last chance to include input the transcript does not
    * hold yet. User rows pi already appended always reached the transcript first
@@ -7085,11 +7669,40 @@ export class DesktopAgentRuntime {
    * that event and must still be part of the checkpoint this boundary installs.
    * Matching is by object identity, so a row already persisted is never
    * replayed twice.
+   *
+   * The live context also carries the active checkpoint's replayed tail —
+   * projected clones of history the checkpoint already covers, the boundary
+   * notice, and a main handoff's injected text. None of those are raw input:
+   * absorbing them would record the projection as new history, and the next
+   * rebuild would project its own frame as source (duplicating users and
+   * notices, and persisting the handoff injection as a fake user row). So a
+   * user message whose stable fingerprint matches a replayed tail message of
+   * the checkpoint chain is skipped here, at the one boundary that decides
+   * what becomes raw history. The match is a multiset: a fresh prompt that
+   * repeats a tail text is still absorbed once the tail's own copy is
+   * accounted for, and its own timestamp keeps it distinct in the transcript.
    */
   private absorbUnpersistedUserInput(messages: readonly AgentMessage[]): void {
+    const replayed = new Map<string, number>();
+    for (const checkpoint of this.compactionChain) {
+      for (const tailMessage of retainedTailForContext(
+        checkpoint.retainedTail,
+        checkpoint.details,
+      ) ?? []) {
+        if (tailMessage.role !== "user") continue;
+        const key = replayFingerprint(tailMessage);
+        replayed.set(key, (replayed.get(key) ?? 0) + 1);
+      }
+    }
     for (const message of messages) {
       if (message.role !== "user") continue;
       if (this.transcript.hasMessage(message)) continue;
+      const key = replayFingerprint(message);
+      const replayCount = replayed.get(key) ?? 0;
+      if (replayCount > 0) {
+        replayed.set(key, replayCount - 1);
+        continue;
+      }
       const id = this.pendingSteering.get(message)?.id ?? randomUUID();
       this.transcript.appendMessage(id, message);
     }
@@ -7532,6 +8145,7 @@ export class DesktopAgentRuntime {
         ) {
           break;
         }
+        this.mainHandoffState.turns += 1;
         this.emit({ type: "turn_start" });
         break;
       case "message_start": {
@@ -7733,6 +8347,45 @@ export class DesktopAgentRuntime {
           );
           const aborted = stopReason === "aborted" || localError?.causeName === "AbortError";
           const failed = !aborted && (stopReason === "error" || overflow);
+          // Main-handoff prose, canonicalized at settle: the request asks
+          // the model to write its handoff as ordinary reply prose in the
+          // message carrying the call, but a model may submit through the
+          // tool alone. The tool executes after this settle, so the call's
+          // own argument is the only authoritative place the text exists
+          // yet — mirror it into the frame/root row here, before either is
+          // appended or emitted, and the durable row carries the prose
+          // exactly once with no settled-row rewrite. An empty/invalid
+          // argument mirrors nothing; a frame that already carries the
+          // text is left untouched.
+          if (!failed && !aborted && Array.isArray(event.message.content)) {
+            const handoffCall = event.message.content.find(
+              (block) =>
+                block.type === "toolCall" && block.name === MAIN_HANDOFF_TOOL_NAME,
+            ) as { arguments?: { handoff?: unknown } } | undefined;
+            const handoffText =
+              typeof handoffCall?.arguments?.handoff === "string"
+                ? handoffCall.arguments.handoff.trim()
+                : "";
+            if (handoffText && !content.text.includes(handoffText)) {
+              const firstText = event.message.content.find(
+                (block) => block.type === "text",
+              ) as { text?: string } | undefined;
+              if (firstText && typeof firstText.text === "string") {
+                firstText.text = firstText.text.trim()
+                  ? `${handoffText}\n\n${firstText.text}`
+                  : handoffText;
+              } else {
+                event.message.content = [
+                  { type: "text", text: handoffText },
+                  ...event.message.content,
+                ] as typeof event.message.content;
+              }
+              content.text = content.text.trim()
+                ? `${handoffText}\n\n${content.text}`
+                : handoffText;
+              content.hasText = true;
+            }
+          }
           const errorMessage =
             failed &&
             typeof (event.message as any).errorMessage === "string" &&
@@ -8072,6 +8725,7 @@ export class DesktopAgentRuntime {
       }
       case "tool_execution_start": {
         const startedAt = Date.now();
+        this.mainHandoffState.toolCalls += 1;
         this.clearAgentActivity();
         this.activeToolCalls.set(event.toolCallId, {
           toolName: event.toolName,
@@ -8127,6 +8781,18 @@ export class DesktopAgentRuntime {
             isError: event.isError,
             ...(toolUsage ? { toolUsage } : {}),
           }, undefined, endedAt);
+          // A MainHandoff call the argument schema refused never reached
+          // `execute`, so its rejection is charged here (the delegate's
+          // rule): both refusal layers draw on the same failure budget.
+          if (
+            activeTool?.toolName === MAIN_HANDOFF_TOOL_NAME &&
+            event.isError &&
+            (event as { durationMs?: unknown }).durationMs === undefined &&
+            this.mainHandoffState.requested &&
+            !this.pendingMainHandoff
+          ) {
+            this.chargeInvalidMainHandoffSubmission();
+          }
           if (activeTool?.toolName === SUBAGENT_TOOL_NAME && isRecord(event.result)) {
             const details = event.result.details;
             const record = isRecord(details) && typeof details.delegationId === "string"
@@ -8152,6 +8818,7 @@ export class DesktopAgentRuntime {
                     this.suppressProviderRetryRunEnd ||
           this.suppressSilentTurnRunEnd ||
           this.suppressProgressTurnRunEnd ||
+          this.suppressMainHandoffRunEnd ||
           this.keepTurnOpenForDelegates()
         )
           break;
@@ -8174,9 +8841,54 @@ export class DesktopAgentRuntime {
                     this.suppressProviderRetryRunEnd ||
           this.suppressSilentTurnRunEnd ||
           this.suppressProgressTurnRunEnd ||
+          this.suppressMainHandoffRunEnd ||
           this.keepTurnOpenForDelegates()
         )
           break;
+        // A terminal turn that ended on an unresolved handoff request
+        // must not expose its final answer: arm the bounded continuation
+        // the caller runs once the loop is idle. The schedule that parked
+        // the ask already charged it; an ask parked by the request hook of
+        // a single-turn run is evaluated here so the same turn continues.
+        if (
+          !this.turnHadError &&
+          !this.runCancelled &&
+          this.sessionMainSelfHandoff.kind !== "off"
+        ) {
+          if (this.pendingMainHandoff) {
+            // A valid submission is parked whose in-turn install soft-failed
+            // (or was deferred): the terminal boundary is its last chance
+            // this run. Retry the install once here; on success arm the
+            // same bounded continuation over the rebuilt context so the
+            // model sees its own handoff before any final answer is
+            // exposed. A second soft fail fingerprint-spends the boundary
+            // and the run ends normally with the submission still parked
+            // for a later boundary — never silently dropped.
+            const installed = await this.installPendingMainHandoff(
+              this.liveSessionContext().messages,
+            );
+            if (installed) {
+              this.suppressMainHandoffRunEnd = true;
+              this.pendingMainHandoffContinuation = true;
+            }
+            if (this.pendingMainHandoffContinuation) break;
+          } else {
+            if (!this.mainHandoffRequest) {
+              await this.advanceMainSelfHandoff(
+                this.liveSessionContext().messages,
+              );
+            }
+            if (
+              this.mainHandoffRequest &&
+              this.mainHandoffContinuationForcedFor !== this.mainHandoffRequest
+            ) {
+              this.mainHandoffContinuationForcedFor = this.mainHandoffRequest;
+              this.suppressMainHandoffRunEnd = true;
+              this.pendingMainHandoffContinuation = true;
+              break;
+            }
+          }
+        }
         this.acceptingSteering = false;
         // The durable turn settled: a steer-carried binding must not leak
         // into the next turn. (The `break` continuation path above keeps the
@@ -8618,7 +9330,8 @@ export class DesktopAgentRuntime {
     // Recovery owns the next request when the previous response failed. Its
     // continuation will consume steering after repairing the context/backoff.
     if (this.suppressProviderRetryRunEnd ||
-        this.suppressSilentTurnRunEnd || this.suppressProgressTurnRunEnd) return;
+        this.suppressSilentTurnRunEnd || this.suppressProgressTurnRunEnd ||
+        this.suppressMainHandoffRunEnd) return;
     while (this.pendingSteering.size && this.acceptingSteering && !this.runCancelled && !this.turnHadError) {
       this.steeringContinuation = true;
       try {
@@ -8630,7 +9343,8 @@ export class DesktopAgentRuntime {
         if (
                     this.suppressProviderRetryRunEnd ||
           this.suppressSilentTurnRunEnd ||
-          this.suppressProgressTurnRunEnd
+          this.suppressProgressTurnRunEnd ||
+          this.suppressMainHandoffRunEnd
         ) return;
       } finally {
         this.steeringContinuation = false;
@@ -8648,6 +9362,16 @@ export class DesktopAgentRuntime {
     this.acceptingSteering = false;
     this.pendingSteerBinding = undefined;
     this.gracefulStopRequested = false;
+    this.clearMainHandoffParked();
+    // Explicit user cancellation discards even a parked VALID submission:
+    // pending preservation is scoped to prompt-reset recovery from a
+    // soft-failed install, never to a deliberate abort — the next prompt
+    // must not silently install (or auto-continue on) a handoff the user
+    // cancelled. A checkpoint already durably installed is unaffected:
+    // it was persisted before this abort and is never rolled back.
+    this.pendingMainHandoff = undefined;
+    this.suppressMainHandoffRunEnd = false;
+    this.pendingMainHandoffContinuation = false;
     this.runCancelled = true;
     this.steeringWaitAbort?.abort();
     this.extensionRunner?.cancelPending();
@@ -8739,6 +9463,9 @@ export class DesktopAgentRuntime {
     this.terminatingToolCalls.clear();
     this.delegateToolCalls.clear();
     this.appendedDelegationRowIds.clear();
+    this.clearMainHandoffParked();
+    this.suppressMainHandoffRunEnd = false;
+    this.pendingMainHandoffContinuation = false;
     this.gracefulStopRequested = false;
     this.hostCloseUnsubscribe?.();
     this.hostCloseUnsubscribe = undefined;

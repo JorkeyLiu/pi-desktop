@@ -454,11 +454,92 @@ the rebuild baseline (§5.1a), and keep their generation count. The durable
 append/install path is shared with rebuild and undo (§5.1a/§5.1b), which are
 gated only at the hard limit, so a rebuild or undo above the former 90%
 trigger and below the hard limit proceeds normally. No new setting toggles
-any of this.
+any of this. (One opt-in exception follows in §5.1c: a user-configured
+main-session self-handoff — never a summary. ADR 0355's retirement of
+every summary path is unchanged.)
 
-A delegate (§5f) is unchanged: it still derives its budget against its own
-resolved model and compacts at its own turn boundaries, without a durable
-checkpoint chain of its own (ADR 0299).
+### 5.1c Main-session auto self-handoff (ADR 0356)
+
+`AppSettings.mainSelfHandoff` (`{ kind: "off" | "context-tokens" |
+"context-percent", value?: number }`, default `off`) opts the **main
+session only** into a delegate-equivalent self-handoff. At a safe boundary,
+when the §5.1 calibrated estimate over the next request's effective
+messages (system prompt and tool schemas included) reaches the configured
+threshold, the runtime *asks*: a transient user-role message rides
+`transformContext` (never `agent.state.messages`, never the durable
+transcript) and the model answers by calling `MainHandoff({handoff})` with
+free-form text it authored while it still has full context. The tool exists
+only while the setting is enabled — off means no declaration at all — is
+position-granted and never ordinary, so delegates can never inherit it. No
+summary is generated and no fresh window is opened.
+
+The lifecycle is the delegate's, shared rather than forked: the same
+counters and decision function (driven with a context-tokens snapshot whose
+value is the resolved main threshold, percent preconverted against the
+adopted model's full `contextWindow` — 128k fallback, `ceil`, firing at
+`>=`) keep the safeguards identical — at most 3 consecutive unanswered
+asks, 3 invalid submissions across both refusal layers, and 2 rollovers
+that left occupancy at/above the threshold, with the two-tool-call rearm
+(and a progressive rollover resetting the no-progress streak). Unrequested
+and duplicate submissions are refused without charge.
+
+The request instructs the model to write the same text as ordinary reply
+prose in the message carrying the call; at settle, the runtime mirrors the
+call's own argument into that frame/root row before it is appended or
+emitted, so the raw transcript always holds the authored handoff as
+ordinary assistant prose exactly once — no projector or response-selector
+flag names the tool, and a later manual rebuild keeps the prose in task
+flow and drops it in message flow when tool activity followed it, by the
+generic final-answer rule.
+
+A valid submission parks and installs only at the next safe boundary:
+system + the §5.1a **message-flow** projection of the raw transcript after
+the latest real compaction + the boundary notice + exactly the latest
+injection (user-role, transient; its only home is the retained tail and
+the durable `details.mainHandoff {version, generation, text}` record).
+The checkpoint is persisted **before** anything observable replaces the
+context (`strategy: "task_flow"`, `rebuildMode: "message_flow"`); a failed
+write installs nothing, keeps the submission parked behind a boundary
+fingerprint, and continues on the old context. Generation continues across
+restarts from the chain, counting only records whose generation is a safe
+integer with usable text: a malformed or metadata-missing record is never
+trusted as an injection, and its generation label may restart from the
+valid records while the checkpoint's retained context stays safe. Neither
+the boundary notice nor the injected text is reabsorbed into the raw
+transcript as a user row — the absorb boundary provenance-matches replayed
+tail messages and skips them, so later rebuilds project the raw rows only.
+A restart replays the latest checkpoint plus the raw tail after its
+boundary. The same running task, delegations, and
+resources continue — an install is a context operation, not a lifecycle
+event.
+
+A terminal turn ending on an unresolved ask suppresses its
+scheduled request (the final-turn case reaches submit/install with no next
+user prompt; `finishTurn` likewise continues at most once per request). A
+terminal boundary whose in-turn install soft-failed retries the install
+once: success arms the same bounded continuation over the rebuilt context;
+a second soft fail leaves the submission parked for a later safe boundary
+and ends the run normally. If the model ends on text again, the run ends
+normally with the ask
+charged, like a delegate declining. Prompt reset clears the pending
+*request* (the ask) but preserves an accepted valid submission — including
+after a soft-failed install — so the next safe boundary installs it;
+explicit abort discards an uninstalled submission (an already-installed
+checkpoint is unaffected), and dispose clears the parked state. Evaluation happens only at completed boundaries:
+`prepareNextTurn` after a turn/step (manual queue drained first, extension
+context hook after); the suppressed terminal boundary above; and the
+per-request hook of a fresh prompt/continuation after a steer-carried model
+binding is adopted, the incoming prompt counted. A queued undo blocks
+advancing (and re-asks at the next safe boundary while still above the
+threshold); pending steering defers an install until that input lands. The
+token kind stores raw tokens (1000–1,000,000, remembered default 200000,
+edited in k tokens); percent stores whole percent (1–100, remembered
+default 80), against the full window — a percent whose token threshold
+exceeds the model's hard limit never fires and the §5.1 hard-limit error
+remains the guard. The threshold is captured at launch and compared by the
+runtime launch identity (`matches`): a saved change never touches an
+in-flight request and takes effect at the next prompt's launch, like a
+model switch; there is no live setter.
 
 ### 5.1a Context rebuild and its projection modes (D671, D678, ADR 0344)
 

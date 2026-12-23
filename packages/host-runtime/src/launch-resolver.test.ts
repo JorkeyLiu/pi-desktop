@@ -107,7 +107,7 @@ describe("createHeadlessLaunchResolver", () => {
     const launch = await resolver.resolve(
       "s1",
       { providerId: "p1", modelId: "gpt-a", projectPath: "/work/project" },
-      { defaultMode: "agent" },
+      { defaultMode: "agent", mainSelfHandoff: { kind: "context-percent", value: 250 } },
     );
     expect(launch.providerId).toBe("p1");
     expect(launch.modelId).toBe("gpt-a");
@@ -120,6 +120,11 @@ describe("createHeadlessLaunchResolver", () => {
     expect(launch.sidecarParams.projectMemory).toBe("remember me");
     expect(launch.sidecarParams.commandShell).toMatchObject({ id: "bash" });
     expect(launch.sidecarParams.infiniteProviderRetry).toBe(false);
+    // Main self-handoff is normalized once at launch (250% clamps to 100).
+    expect(launch.sidecarParams.mainSelfHandoff).toEqual({
+      kind: "context-percent",
+      value: 100,
+    });
     expect(calls.some((call) => call.method === "providers.getSecret")).toBe(true);
   });
 
