@@ -495,16 +495,20 @@ generic final-answer rule.
 A valid submission parks and installs only at the next safe boundary:
 system + the §5.1a **message-flow** projection of the raw transcript after
 the latest real compaction + the boundary notice + exactly the latest
-injection (user-role, transient; its only home is the retained tail and
-the durable `details.mainHandoff {version, generation, text}` record).
+injection (user-role, transient; its only home is the retained tail —
+the durable `details.mainHandoff {version, generation}` record is
+identity-only and never carries the body).
 The checkpoint is persisted **before** anything observable replaces the
 context (`strategy: "task_flow"`, `rebuildMode: "message_flow"`); a failed
 write installs nothing, keeps the submission parked behind a boundary
 fingerprint, and continues on the old context. Generation continues across
 restarts from the chain, counting only records whose generation is a safe
-integer with usable text: a malformed or metadata-missing record is never
-trusted as an injection, and its generation label may restart from the
-valid records while the checkpoint's retained context stays safe. Neither
+integer: a malformed or metadata-missing record never seeds a count, and
+its generation label may restart from the valid records while the
+checkpoint's retained context stays safe. Legacy records carrying a
+`text` body are still accepted, but the body is never authoritative — the
+retained tail is (an older app reading a new identity-only record may
+restart its count at 1; replayed context is unaffected). Neither
 the boundary notice nor the injected text is reabsorbed into the raw
 transcript as a user row — the absorb boundary provenance-matches replayed
 tail messages and skips them, so later rebuilds project the raw rows only.
@@ -540,6 +544,32 @@ remains the guard. The threshold is captured at launch and compared by the
 runtime launch identity (`matches`): a saved change never touches an
 in-flight request and takes effect at the next prompt's launch, like a
 model switch; there is no live setter.
+
+All three main boundaries — manual rebuild, undo, and main-handoff
+install — commit through one checkpoint transaction with exactly one
+durable-before-install commit: a single capture yields one immutable
+view, pure preparation decides the retained tail, boundary, and source
+proof (stamped only when the source ends at the capture's own boundary;
+anchored plans file source-less) plus row provenance, all validated
+before anything persists. The runtime boundary, not the lifecycle,
+arbitrates manual-before-auto ordering (a queued manual operation
+drains before a handoff install advances; the lifecycle never decides
+that order itself). A cancellation-generation guard refuses a
+transaction before its durable append — after preparation and after
+view resolution alike, and on dispose — while an append already made
+is never rolled back: the outcome reports the installed checkpoint as
+persisted. An idle immediate rebuild may use live-fallback (the live
+snapshot plus a rebuild-only durable-user overlay inside the
+transaction view, never a hidden global overlay); a queued drain and
+a handoff install are durable-required, phrased entirely against the
+capture. Invalid-payload disposition differs by owner under the shared
+protocol: the delegate retains its outstanding request so it can
+correct in turn (the parked request *message* is still dropped by its
+owner), while the main session revokes/spends the request. Install
+contracts likewise differ: manual operations emit compaction events
+(a cancelled manual rebuild ends `ok:false` with `TURN_ABORTED`),
+while a handoff install emits no manual queue event and returns a
+typed soft outcome, leaving the submission parked on failure.
 
 ### 5.1a Context rebuild and its projection modes (D671, D678, ADR 0344)
 

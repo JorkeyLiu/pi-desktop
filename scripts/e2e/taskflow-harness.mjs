@@ -344,6 +344,23 @@ function createCdp(port) {
 
 
 /**
+ * Unwrap and validate the real `agent.getStatus` response.
+ *
+ * The channel resolves to the sidecar's `{ status }` envelope
+ * (`AgentStatus` in `packages/shared`); `isRunning` lives INSIDE it.
+ * Reading the wrapper's `isRunning` yields `undefined` forever — the
+ * exact defect this guards: a busy session must never be coerced to
+ * idle, and a malformed answer must fail explicitly, not poll.
+ */
+export function unwrapAgentStatus(envelope) {
+  const status = envelope?.status;
+  assert.ok(status && typeof status === "object", "agent.getStatus must return a {status} envelope");
+  assert.equal(typeof status.sessionId, "string", "AgentStatus.sessionId must be a string");
+  assert.equal(typeof status.isRunning, "boolean", "AgentStatus.isRunning must be a boolean");
+  return status;
+}
+
+/**
  * The built Desktop as a driver: launch/quit on the same data and profile,
  * evaluate in the renderer, invoke through the real preload envelope, drive the
  * composer, and record compaction lifecycle events per session.
@@ -506,16 +523,36 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
    * prompt reached the model when its request arrives; the turn itself keeps
    * running afterwards, and `/compact` (which is refused on a busy session)
    * must not be typed into a renderer that still believes the turn is open.
+   *
+   * Idle means the validated `AgentStatus.isRunning === false` — never
+   * the absence of a field. A failed invoke keeps polling until the
+   * deadline (the turn lifecycle is genuinely async); a malformed
+   * envelope fails the unwrap assertion immediately instead of being
+   * coerced to idle.
    */
   async function waitForIdle(sessionId, label = "session idle") {
-    await waitFor(
-      async () => {
-        const status = await agentStatus(sessionId).catch(() => null);
-        return status ? status.isRunning !== true : false;
-      },
-      60_000,
-      label,
-    );
+    let lastStatus = null;
+    try {
+      await waitFor(
+        async () => {
+          let envelope;
+          try {
+            envelope = await agentStatus(sessionId);
+          } catch {
+            return false;
+          }
+          lastStatus = unwrapAgentStatus(envelope);
+          return lastStatus.isRunning === false;
+        },
+        60_000,
+        label,
+      );
+    } catch (error) {
+      // A timeout must name the status it timed out on (phase/activity/
+      // delegations), never a bare label — the difference between a
+      // harness gate error and a stuck-runner product state is in it.
+      throw new Error(`${label}: last AgentStatus=${JSON.stringify(lastStatus)}`, { cause: error });
+    }
   }
 
   async function selectSession(sessionId) {

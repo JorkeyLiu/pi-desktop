@@ -11,6 +11,7 @@ import {
   isMainSelfHandoffSettings,
   mainHandoffKTokensToTokens,
   mainHandoffTokensToKTokens,
+  mainHandoffCheckpointDetails,
   mainSelfHandoffBounds,
   mainSelfHandoffEnabled,
   mainSelfHandoffThresholdTokens,
@@ -171,6 +172,23 @@ describe("mainSelfHandoffThresholdTokens", () => {
         { contextWindow: 64_000 },
       ),
     ).toBe(64_000);
+    // The common 60% setting over a 1M window: 600_000 of the FULL
+    // window — output reservations shrink the hard limit, never this
+    // denominator.
+    expect(
+      mainSelfHandoffThresholdTokens(
+        { kind: "context-percent", value: 60 },
+        { contextWindow: 1_000_000 },
+      ),
+    ).toBe(600_000);
+    // Odd window at 60%: ceil(999_999 * 60 / 100) = 600_000, the first
+    // firing count.
+    expect(
+      mainSelfHandoffThresholdTokens(
+        { kind: "context-percent", value: 60 },
+        { contextWindow: 999_999 },
+      ),
+    ).toBe(600_000);
   });
 
   it("uses the 128k fallback window for percent when the model reports none", () => {
@@ -183,5 +201,52 @@ describe("mainSelfHandoffThresholdTokens", () => {
         { contextWindow: 0 },
       ),
     ).toBe(64_000);
+  });
+});
+
+describe("mainHandoffCheckpointDetails", () => {
+  it("reads a new identity-only record (generation + version, no body)", () => {
+    expect(
+      mainHandoffCheckpointDetails({
+        strategy: "task_flow",
+        mainHandoff: { version: 1, generation: 3 },
+      }),
+    ).toEqual({ version: 1, generation: 3 });
+  });
+
+  it("still reads a legacy record that carries text, and never returns the text", () => {
+    const legacy = mainHandoffCheckpointDetails({
+      mainHandoff: {
+        version: 1,
+        generation: 2,
+        text: "[main-session handoff 2] LEGACY INJECTION TEXT",
+      },
+    });
+    expect(legacy).toEqual({ version: 1, generation: 2 });
+    expect("text" in (legacy ?? {})).toBe(false);
+  });
+
+  it("rejects malformed records instead of rounding them into a seed", () => {
+    const malformed: unknown[] = [
+      undefined,
+      null,
+      {},
+      { mainHandoff: null },
+      { mainHandoff: "nope" },
+      { mainHandoff: [] },
+      { mainHandoff: { version: 2, generation: 1 } },
+      { mainHandoff: { version: 1, generation: "x" } },
+      { mainHandoff: { version: 1, generation: 0 } },
+      { mainHandoff: { version: 1, generation: -1 } },
+      { mainHandoff: { version: 1, generation: 1.5 } },
+      { mainHandoff: { version: 1, generation: Number.MAX_SAFE_INTEGER + 1 } },
+      // A legacy-shaped record whose body is not usable text is malformed,
+      // exactly as the old parser judged it.
+      { mainHandoff: { version: 1, generation: 1, text: 42 } },
+      { mainHandoff: { version: 1, generation: 1, text: "   " } },
+    ];
+    for (const details of malformed) {
+      expect(mainHandoffCheckpointDetails(details)).toBeUndefined();
+    }
   });
 });

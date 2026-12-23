@@ -23128,6 +23128,203 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   label, never the retained context; the delegate (child) self-handoff
   is preserved unchanged.
 
+### E2E-CONTEXT-LIFECYCLE-variants
+
+- **Goal:** cover the true context-lifecycle variants the baseline
+  `E2E-MAIN-SELF-HANDOFF-model-authored` runner (phases A–F, unchanged)
+  does not reach: a MAIN handoff installing while a real `Task` delegate
+  is already running; quit/relaunch immediately after a MAIN handoff
+  installs (before any manual rebuild), with a genuine renderer reload
+  after; the percent trigger end to end; and an anchored rebuild asserted
+  against the actual provider context. No new product behavior is
+  introduced; these assert the existing contracts (ADR 0356, generic
+  `task_flow`/`message_flow` projectors, host checkpoint chain).
+- **Runner:** `scripts/e2e-context-lifecycle.mjs <mode>` — a thin entry
+  routing to responsibility modules under
+  `scripts/e2e/context-lifecycle/` (`fixture.mjs` shared loopback
+  scripted-model server / request inspection / prompt-settle sync points,
+  plus one module per mode). The real-DOM settings path is shared via
+  `scripts/e2e/main-handoff-ui.mjs`. Hidden Electron window, host SQLite,
+  fresh temp HOME/data/profile/project, loopback scripted model only; no
+  real provider, paid API, user desktop, or `verify:ui:*`. Every sync
+  point is a fixture gate or a recorded provider request — no sleeps.
+  Run (once the worktree build is provisioned and the run is authorized):
+  `pnpm build:js && node scripts/e2e-context-lifecycle.mjs delegate-running`
+  (and likewise `restart-immediate`, `percent-trigger`,
+  `anchored-rebuild`). `PI_CONTEXT_LIFECYCLE_KEEP=1` keeps the temp root.
+- **Modes and phase mapping:**
+  - `delegate-running` (P1): the delegate's provider stream is held at a
+    fixture gate while the main session crosses its threshold, submits
+    `MainHandoff`, and installs; the framed continuation must still carry
+    the same delegation id from the `Task` started receipt, and releasing
+    the gate must deliver the report to a `TaskWait` naming that same id
+    in the post-handoff continuation.
+  - `restart-immediate` (P2): after the MAIN handoff installs — and
+    nothing else, no manual rebuild — quit and relaunch. Asserts the
+    durable checkpoint (`details.strategy` `task_flow`,
+    `details.rebuildMode` `message_flow`,
+    `details.mainHandoff{version:1,generation:1}` identity-only — the
+    body is asserted from the retained tail / provider request, never
+    from the record), the untouched
+    raw transcript (handoff text in exactly one assistant raw row — the
+    settle amend; no fabricated user rows for injection or notice), the
+    resumed request (exactly one user-role framed injection, one boundary
+    notice, post-boundary raw tail verbatim after it), then a genuine
+    renderer `location.reload()` after which panel mode, undo
+    availability, and the single rebuild row are re-derived from durable
+    state, and composer `/undo-rebuild` installs a `context_restore`
+    checkpoint with no `mainHandoff` record.
+  - `percent-trigger` (P3): on the default 128,000-token window (no
+    provider window override): a 100% below-threshold control (no ask, no
+    checkpoint), then 1% set through the real settings row, saved and
+    relaunch-proven; the trigger turn's ask threshold read from its own
+    `about N of T tokens` figure must be exactly 1,280
+    (`ceil(128000 × 1 / 100)`, the FULL-window denominator — not a derived
+    workable window), followed by the framed continuation and durable
+    generation 1. The host `providers.create` `contextWindow` field is
+    schema-real (`ProviderCreateInput.context_window`, camelCase wire key)
+    but deliberately unused here: a small hand-set window would sit under
+    the derived output/hard-limit clamps and would not prove the
+    full-window denominator.
+  - `anchored-rebuild` (P4): real `agentRebuildContext` with
+    `anchorMessageId` = the tool-result row of a `Read` turn, for both
+    `task_flow` and `message_flow`. Durable checkpoint files
+    `throughMessageId` at the anchor inclusive; retained tail and the
+    provider head project through the anchor with that turn folded to a
+    `[historical tool record]` receipt (no raw tool body, no `toolResult`
+    role, no raw `toolCall`); the provider suffix after the single notice
+    carries the rows strictly after the anchor verbatim and no dangling
+    tool result (the anchor's pair lives inside the projection). Generic
+    projector difference kept: task-flow retains the anchor turn's
+    narration, message-flow drops it.
+  - `queued-anchored`: the same anchored rebuild (task_flow, anchor =
+    the earlier tool row) QUEUED via the real `agentRebuildContext`
+    channel while a held user turn is genuinely in flight at the
+    provider gate (busy asserted; no sleeps). After the stream releases,
+    the safe boundary installs exactly one governing checkpoint with
+    `throughMessageId = <anchor>`; a persisted `source`, when present,
+    names the anchor — never the capture's last durable row (the host
+    rejects a mismatched pair as a CONFLICT, so host acceptance is part
+    of the evidence). The held turn's prompt/reply and every other
+    post-anchor row reach the next provider request verbatim behind the
+    single notice. On failure the runner dumps compaction events and
+    the durable checkpoint/source state to its log before cleanup.
+    Status: PASS on the final integrated source (see the final-record
+    bullet below). Its first final run exposed a harness-only defect —
+    the script read `isRunning` on the `agentGetStatus` `{status}`
+    envelope instead of inside it, and captured failure evidence only
+    after the desktop had stopped; both are fixed in the script (real
+    busy-field poll, evidence captured inside the driver lifetime,
+    held gate always released/awaited) with no production change and
+    no assertion weakened. Its busy gate now reuses the shared
+    harness unwrap (below).
+- **Raw vs effective correctness asserted:** the handoff injection is a
+  transient user-role message in the effective request and appears in the
+  raw transcript only once, as ordinary assistant prose (settle amend);
+  no raw user rows are fabricated for injection or notice; generation and
+  text identity come from the durable chain across restart and reload,
+  never from live store state.
+- **Status:** PASS on the final integrated source in the isolated
+  worktree (2026 session run). Tested source: HEAD
+  `2b30d91d806a2228031eed3e2f710e5ba0ccc18a` plus the uncommitted diff
+  (worktree tracked-diff sha256
+  `4fa65d8e1d0d473f5be9b7d7ceae3a626e242d229980bf6821fff6a3e9e27f46` at
+  run time; this documentation edit followed the runs and does not change
+  executable source), executable `runtime.ts` sha256
+  `c1587230270b73bdd371948498d7a19321ed7827f9dc1f0c68048fd2014132b6`,
+  desktop main bundle sha256
+  `39c4b6e8d3a92371f298d077ec18bbab5eba611ed118952df14266a7a17875a5`,
+  renderer index sha256
+  `bafb52bb52555bf2cd2b9b5ccfc896088af545905dbba7776b756c651d2fcbf0`,
+  worktree-built host-core sha256
+  `5ff2e84f5d1d42a6e7a2f8a9932e8d6c312a42fb912e9a3d1b10d96b4e6b5d10`
+  (built with `CARGO_TARGET_DIR=<worktree>/target`; the main checkout's
+  binary was NOT referenced). Environment: darwin-arm64, node v24.12.0,
+  hidden Electron, loopback scripted provider, isolated profiles — no
+  real provider, no user app, no `verify:ui:*`. Gates before the runs:
+  `pnpm build:js`, desktop `typecheck`, and desktop `lint` all PASS.
+  All four modes PASS on that recorded source (`delegate-running`: same delegation id gated →
+  installed → `TaskWait` delivered; `restart-immediate`: generation-1
+  durable identity, one framed injection + one notice, genuine renderer
+  reload panel/undo, undo to `context_restore`; `percent-trigger`: 100%
+  control quiet, asked threshold exactly 1,280; `anchored-rebuild`: both
+  projections through the anchor inclusive with the raw suffix verbatim).
+  The unchanged baseline `scripts/e2e-main-self-handoff.mjs` and the
+  rebuild suites `e2e-messageflow-rebuild`, `e2e-taskflow-rebuild`,
+  `e2e-switch-session-after-rebuild`, and
+  `e2e-legacy-rebuild-mark-real-host` also PASS on the same build. The
+  durable-record shape has since become identity-only and the lifecycle
+  convergence is still landing, so these E2E must be re-run on the final
+  revision before the pass is claimed for it; the assertions were updated
+  to the identity record (body verified from retained tail / provider
+  request) in the same change. Note
+  on images: message-flow intentionally omits old images from the
+  projection (the retained tail keeps the faithful copy for later
+  turns); that fidelity distinction is asserted by the runtime unit
+  tests, not by these modes.
+- **Final record (validation66a, lifecycle-convergence source):**
+  PASS on the frozen final source in the isolated worktree. Tested
+  source: HEAD `2b30d91d806a2228031eed3e2f710e5ba0ccc18a` plus the
+  uncommitted worktree diff (worktree tracked-diff sha256
+  `02f21272b6c2b723fee26f71c18a6360447c3a7a230af882ba8719b547f7cf8e`
+  at run time — this documentation edit and the shared-harness
+  script fixes that followed do not change executable production
+  source);
+  `packages/agent-runtime/src/runtime.ts` sha256
+  `8288b3f84f2bfb3bcb86ded7606c102a09599c76341bd1d1680c1ebd182b43a0`;
+  desktop main bundle sha256
+  `39c4b6e8d3a92371f298d077ec18bbab5eba611ed118952df14266a7a17875a5`;
+  renderer index sha256
+  `bafb52bb52555bf2cd2b9b5ccfc896088af545905dbba7776b756c651d2fcbf0`;
+  worktree-built host-core sha256
+  `5ff2e84f5d1d42a6e7a2f8a9932e8d6c312a42fb912e9a3d1b10d96b4e6b5d10`
+  (`CARGO_TARGET_DIR=<worktree>/target`; main-checkout binary NOT
+  referenced). Environment: darwin-arm64, node v24.12.0, hidden
+  Electron, loopback scripted provider, isolated profiles — no real
+  provider, no user app, no `verify:ui:*`. Gates before the runs:
+  `pnpm build:js`, typecheck/lint, agent-runtime and shared suites,
+  and the desktop node tests all PASS (EXIT:0 each). Per-mode
+  results, all PASS on this source: `delegate-running`,
+  `restart-immediate`, `percent-trigger`, `anchored-rebuild`,
+  **`queued-anchored`** (busy proven via the unwrapped
+  `AgentStatus.isRunning` with `activity.phase: "waiting-model"`
+  while the provider stream was held; exactly one checkpoint filed
+  `throughMessageId=anchor-t2` with `source` absent — never the
+  capture's last row — and the held prompt/reply verbatim in the
+  post-anchor provider suffix), the unchanged baseline
+  `e2e-main-self-handoff`, `e2e-taskflow-undo`, and the rebuild
+  suites `e2e-messageflow-rebuild`, `e2e-taskflow-rebuild`,
+  `e2e-switch-session-after-rebuild`, and
+  `e2e-legacy-rebuild-mark-real-host`. `queued-anchored` needed one
+  script-only rerun after the envelope/capture fix above. A later
+  audit found the same envelope misread in the shared harness
+  (`waitForIdle` read `isRunning` on the wrapper, coercing undefined
+  to idle): it now validates the real `{status}` envelope via the
+  exported pure `unwrapAgentStatus`
+  (`scripts/e2e/taskflow-harness.mjs`, pinned by
+  `scripts/e2e/taskflow-harness-status.test.mjs`, 3/3 PASS) and
+  names the last status on timeout. Because that helper is shared,
+  ALL 11 suites were rerun serially on the unchanged production
+  source (runtime `8288b3f8…` before and after) and all PASS; the
+  stricter idle exposed one harness gate error — `delegate-running`
+  turn 1 settling on idle while production correctly keeps the
+  parent running in `waiting-subagents` for the gated delegate —
+  fixed script-side by gating on that parked state (no production
+  change, no assertion loosened). The earlier PASS recorded above
+  stays scoped to its own
+  hashes (runtime `c1587230…`, host `5ff2e84f…`, diff `4fa65d8e…`,
+  main `39c4b6e8…`, renderer `bafb52bb…`); this final record
+  supersedes it for the final source.
+- **Scoped gaps (deliberately not claimed here):** legacy-baseline
+  anchored rebuild (covered for mark placement only by
+  `scripts/e2e-legacy-rebuild-mark-real-host.mjs`); remote
+  rebuild/undo (host contract tests plus the UI fixture remote case in
+  `apps/desktop/test/context-rebuild-user-path.test.mjs`; no remote E2E
+  invented); large-history/performance surface unproven; a real provider
+  untested (scripted loopback model only); malformed/missing
+  `mainHandoff` metadata can restart only the generation label, never
+  the retained context (same caveat as the baseline runner).
+
 ### E2E-REBUILD-switch-session-after-rebuild
 
 - **Preconditions:** Built Desktop main/renderer bundles, a host-core built from

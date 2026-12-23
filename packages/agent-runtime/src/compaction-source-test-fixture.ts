@@ -63,6 +63,43 @@ function checkpointInForce(
   return inForce;
 }
 
+/**
+ * The essential invariants the real host enforces on a source-bearing append
+ * (`verify_compaction_source` in `crates/host-core/src/sessions.rs`): the
+ * source must name the checkpoint's own boundary, its prefix digest must hash
+ * the durable rows through that boundary as they now stand, and the base it
+ * names must still be the checkpoint in force there. Returns the conflict
+ * reason, or `undefined` when the append may proceed (a source-less legacy
+ * record is always accepted, exactly as the host accepts it). A fake that
+ * skipped this would happily file checkpoints the real host refuses — the
+ * anchored-rebuild regression this exists to catch.
+ */
+export function verifyCheckpointAgainstLine(
+  messages: readonly UiMessage[],
+  compactions: readonly ContextCompactionRecord[],
+  compaction: ContextCompactionRecord,
+): string | undefined {
+  const source = compaction.source;
+  if (!source) return undefined;
+  if (source.throughMessageId !== compaction.throughMessageId) {
+    return "the checkpoint source names another boundary than the checkpoint";
+  }
+  const anchorIndex = messages.findIndex(
+    (message) => message.id === source.throughMessageId,
+  );
+  if (anchorIndex < 0) {
+    return "the transcript prefix this checkpoint covers changed since it was captured";
+  }
+  if (prefixDigest(messages, anchorIndex) !== source.prefixDigest) {
+    return "the transcript prefix this checkpoint covers changed since it was captured";
+  }
+  const inForce = checkpointInForce(messages, compactions, anchorIndex);
+  if ((source.baseCheckpointId ?? null) !== (inForce?.id ?? null)) {
+    return "the checkpoint in force at this boundary changed since it was captured";
+  }
+  return undefined;
+}
+
 /** One consistent read of `line`, shaped like the host's reply. */
 export function durableTranscriptSnapshot(line: {
   messages: readonly UiMessage[];
@@ -88,17 +125,25 @@ export function compactionSourceResponder(line: DurableTranscriptLine) {
   // persisting a row mid-turn appends it here, and the next read reports the
   // line as it stands — never a copy frozen at construction.
   const messages = line.messages as UiMessage[];
-  const compactions = line.compactions as ContextCompactionRecord[] | undefined;
+  // A caller that passes its own array keeps seeing accepted appends land in
+  // it; without one the responder retains its own chain, exactly as the host
+  // persists every accepted checkpoint for the next read.
+  const compactions: ContextCompactionRecord[] =
+    (line.compactions as ContextCompactionRecord[] | undefined) ?? [];
   return async (
     method: string,
     params: Record<string, unknown>,
   ): Promise<unknown> => {
     if (method === COMPACTION_SOURCE_METHOD) {
-      return durableTranscriptSnapshot({ messages, compactions: compactions ?? [] });
+      return durableTranscriptSnapshot({ messages, compactions });
     }
     if (method === "session.appendCompaction") {
       const compaction = params.compaction as ContextCompactionRecord | undefined;
-      if (compaction) compactions?.push(compaction);
+      if (compaction) {
+        const conflict = verifyCheckpointAgainstLine(messages, compactions, compaction);
+        if (conflict) throw new Error(`CONFLICT: ${conflict}`);
+        compactions.push(compaction);
+      }
     }
     if (line.persistSystemRows && method === "session.appendMessage") {
       const message = params.message as { role?: string } | undefined;

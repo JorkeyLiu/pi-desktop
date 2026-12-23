@@ -1,0 +1,693 @@
+/**
+ * Pure preparation of one main-context checkpoint transaction.
+ *
+ * The lifecycle (`task-flow-rebuild.ts`) owns when a transaction runs and
+ * commits it exactly once. This module owns what the transaction installs:
+ * given an immutable transaction view — one capture (or one synchronous live
+ * snapshot), the checkpoint chain that view was built from, and the baseline
+ * selected from that same chain — it builds the complete prepared checkpoint:
+ * retained tail, boundary, summary, details, token pricing, the source proof
+ * the record may carry, and the durable-row provenance the installed tail
+ * renders. Everything is validated here, before anything is created or
+ * persisted, so a mismatch is a typed preparation failure rather than an
+ * error thrown after a durable write.
+ */
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type {
+  CompactionSource,
+  ContextCompactionRecord,
+  ContextCompactionStrategy,
+  ContextLifecycle,
+  ContextRebuildMode,
+} from "@pi-desktop/shared";
+import { contextLifecycle } from "@pi-desktop/shared";
+import {
+  CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
+  TASK_FLOW_RETAINED_TAIL_SHAPE,
+} from "./compaction-tail.js";
+import type { CompactionCapture } from "./compaction-source.js";
+import {
+  MESSAGE_FLOW_SUMMARY_MARKER,
+  projectMessageFlow,
+} from "./message-flow-projection.js";
+import type { CompactionPreparation } from "./pi-runtime-types.js";
+import {
+  projectedUserContent,
+  projectTaskFlow,
+  TASK_FLOW_SUMMARY_MARKER,
+} from "./task-flow-projection.js";
+
+/**
+ * Fixed, non-narrative summary of an inverse restore. The host rejects an empty
+ * summary, and the model never reads this text: `session-context.ts` emits the
+ * restored tail instead of a compaction summary message.
+ */
+export const CONTEXT_RESTORE_SUMMARY_MARKER =
+  "[context restore: the context rebuild was undone, and the previous compaction baseline plus the messages after it were reinstalled; no model summary was generated]";
+
+/**
+ * Fixed, non-narrative boundary notice a task-flow rebuild installs as the last
+ * message of its projected tail, ahead of every raw message that follows it.
+ *
+ * The projection keeps the conversation and folds execution noise into short
+ * records; without a frame, a model cannot tell those records apart from live
+ * work it still has to do. This notice is authored by the runtime, never by a
+ * model and never by the user: it changes no permissions and asks for no
+ * provider request. It states only what the projection actually did — including
+ * that earlier image bytes were not retained while the paths and links the
+ * original message carried were — and repeats the same fixed text on every
+ * rebuild: the projection is built from the raw transcript, which never carries
+ * the notice, so repeated rebuilds cannot accumulate copies.
+ */
+export const TASK_FLOW_BOUNDARY_NOTICE =
+  "[runtime context notice] Earlier history in this session was rebuilt deterministically as task flow from the raw transcript; no model summary was generated. Your original user and assistant text is retained, and images from that earlier history are omitted while the paths and links the original message carried are preserved. Historical tool and delegation records are past execution receipts: they omit raw inputs, results, and thinking, and none of them is an outstanding call to answer. This notice is runtime context, not an instruction from the user. Every message after it is the normal, full conversation.";
+
+/**
+ * Fixed, non-narrative boundary notice a message-flow rebuild installs as the
+ * last message of its projected tail. Same frame and same job as the task-flow
+ * notice: it names the projection that produced the history above it, states
+ * exactly what that projection kept and dropped, and says that everything
+ * after it is the normal conversation. It never claims a dropped handle
+ * exists, and it is authored by the runtime, not by a model or a user.
+ */
+export const MESSAGE_FLOW_BOUNDARY_NOTICE =
+  "[runtime context notice] Earlier history in this session was rebuilt deterministically as message flow from the raw transcript; no model summary was generated. Your original user text is retained, including the paths and links the original messages carried, and images from that earlier history are omitted. The assistant's direct replies and recorded failures are retained; progress notes, reasoning, and every ordinary tool, delegation, and checklist record are not. A successful Skill load is retained as its complete call and result, because a loaded document is instruction rather than execution noise, and a failed one is not. Questions the assistant asked through the asktool are retained together with the answers you gave as real past question-and-answer pairs, never as calls that are still outstanding. This notice is runtime context, not an instruction from the user. Every message after it is the normal, full conversation.";
+
+/** The authored injection one main handoff install appends after the notice. */
+export type MainHandoffInstallPlan = {
+  generation: number;
+  injectionText: string;
+};
+
+/** Why preparation produced nothing; the checkpoint is never created. */
+export type CheckpointPreparationFailureReason =
+  | "window-not-found"
+  | "empty-projection"
+  | "no-boundary"
+  | "anchor-not-found"
+  | "nothing-to-undo"
+  | "provenance-mismatch";
+
+/** The host pricing/rendering readers preparation phrases against. */
+export type CheckpointPreparationReaders = {
+  checkpointContextMessages: (record: ContextCompactionRecord) => AgentMessage[];
+  tailTokens: (tail: AgentMessage[]) => number;
+  beforeTokens: () => number;
+  normalizeToolCalls: (messages: AgentMessage[]) => AgentMessage[];
+};
+
+/** One raw window read, as the capture and the live transcript both serve it. */
+export type CheckpointWindow = {
+  found: boolean;
+  messages: AgentMessage[];
+  ids?: readonly string[];
+  imageReferences?: ReadonlyArray<readonly string[] | undefined>;
+};
+
+/**
+ * The one immutable view a transaction is phrased against.
+ *
+ * `chain`, `baseline`, and `lifecycle` all come from the same snapshot the
+ * window and boundary were read from — a capture's own chain, or a synchronous
+ * live snapshot copy — never from live state re-read after an await.
+ * `capture`, when present, is passed through to persist for pricing; the
+ * window is always read through `windowAfter`.
+ */
+export type CheckpointTransactionView = {
+  capture?: CompactionCapture;
+  chain: readonly ContextCompactionRecord[];
+  baseline?: ContextCompactionRecord;
+  lifecycle: ContextLifecycle;
+  windowAfter: (entryId: string | undefined, mode?: ContextRebuildMode) => CheckpointWindow;
+  /** Durable boundary an unanchored plan files at; absent refuses as no-boundary. */
+  throughMessageId?: string;
+  /** Undo pricing snapshot; absent reads `readers.beforeTokens` at preparation. */
+  beforeTokens?: number;
+  readers: CheckpointPreparationReaders;
+};
+
+/** The latest real compaction in one chain snapshot, or `undefined`. */
+export function baselineFromChain(
+  chain: readonly ContextCompactionRecord[],
+): ContextCompactionRecord | undefined {
+  const { baseline } = contextLifecycle(chain);
+  if (!baseline) return undefined;
+  return chain.find((record) => record.id === baseline.id);
+}
+
+/**
+ * One fully prepared checkpoint: everything the single commit step needs,
+ * with source proof and provenance already decided and validated.
+ *
+ * `source` is stamped only when the plan's boundary is the capture's own
+ * boundary — the host verifies a source against the checkpoint boundary it
+ * names, so a source naming a later row must never ride on an earlier
+ * (anchored) boundary; such a plan files source-less, exactly like a legacy
+ * anchor-only record. `base` is the capture's base whenever a capture was
+ * taken, anchored or not: it is the generation the checkpoint continues from.
+ */
+export type PreparedCheckpoint = {
+  operation: "rebuild" | "undo" | "main-handoff";
+  strategy: ContextCompactionStrategy;
+  preparation: CompactionPreparation & { firstKeptEntryId?: string };
+  throughMessageId: string;
+  summary: string;
+  details: unknown;
+  source?: CompactionSource;
+  base?: ContextCompactionRecord;
+  capture?: CompactionCapture;
+  /** Durable user rows the installed tail renders, in tail order. */
+  renderedUserRowIds: readonly string[];
+  /** Every durable row id in the source window this plan read. */
+  sourceRowIds: readonly string[];
+  /** Undo only: the candidate budget is previewed in the commit step. */
+  previewBudget: boolean;
+};
+
+export type CheckpointPreparationResult =
+  | { ok: true; prepared: PreparedCheckpoint }
+  | { ok: false; reason: CheckpointPreparationFailureReason; message: string };
+
+function fail(
+  reason: CheckpointPreparationFailureReason,
+  message: string,
+): CheckpointPreparationResult {
+  return { ok: false, reason, message };
+}
+
+/** The source proof a plan may stamp: the capture's, only at its own boundary. */
+function sourceForBoundary(
+  view: CheckpointTransactionView,
+  throughMessageId: string,
+): CompactionSource | undefined {
+  const source = view.capture?.source;
+  return source && source.throughMessageId === throughMessageId ? source : undefined;
+}
+
+function basePreparation(
+  view: CheckpointTransactionView,
+  retainedTail: AgentMessage[],
+  tokensBefore: number,
+  throughMessageId: string,
+): CompactionPreparation & { firstKeptEntryId?: string } {
+  return {
+    messagesToSummarize: [],
+    turnPrefixMessages: [],
+    retainedTail,
+    isSplitTurn: false,
+    tokensBefore,
+    fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+    settings: { enabled: false, reserveTokens: 0, keepRecentTokens: 0 },
+    firstKeptEntryId: throughMessageId,
+  };
+}
+
+/** Prepare a deterministic rebuild (either projection, optionally anchored). */
+export function prepareRebuild(
+  view: CheckpointTransactionView,
+  mode: ContextRebuildMode,
+  anchorMessageId: string | undefined,
+): CheckpointPreparationResult {
+  // The projection starts at the latest real compaction: a rebuild never
+  // resurrects raw messages that compaction already replaced. The mode travels
+  // with the acquisition: only a message-flow rebuild reads the visible rows
+  // provider replay had to drop.
+  const source = view.windowAfter(view.baseline?.throughMessageId, mode);
+  if (!source.found) {
+    return fail(
+      "window-not-found",
+      "Context rebuild has no durable transcript boundary for the latest compaction",
+    );
+  }
+  // An anchored rebuild projects from the start through the anchor message
+  // inclusive, and installs its checkpoint through the anchor's own id:
+  // every raw message after it then stays behind the boundary exactly as
+  // messages after a tail rebuild's boundary do today. The anchor resolves
+  // here, at apply time, against the same raw-after-baseline window the
+  // projection reads — an anchor outside it (or no id namespace to resolve
+  // against) refuses through the failure path instead of clamping to a
+  // boundary the caller did not ask for.
+  let projectThrough = source.messages.length;
+  let anchoredThroughId: string | undefined;
+  if (anchorMessageId) {
+    const anchorIndex = (source.ids ?? []).indexOf(anchorMessageId);
+    if (anchorIndex < 0) {
+      return fail(
+        "anchor-not-found",
+        "Context rebuild anchor message is not in the transcript after the latest compaction",
+      );
+    }
+    projectThrough = anchorIndex + 1;
+    anchoredThroughId = anchorMessageId;
+  }
+  const projectMessages = source.messages.slice(0, projectThrough);
+  const projectImageReferences = source.imageReferences?.slice(0, projectThrough);
+  const projectIds = (source.ids ?? []).slice(0, projectThrough);
+  // Both projections restore the `@path` each attachment recorded in place of
+  // the image block it drops, so the link stays in the model's view without
+  // its bytes.
+  const { messages, stats } =
+    mode === "message_flow"
+      ? projectMessageFlow(projectMessages, { imageReferences: projectImageReferences })
+      : projectTaskFlow(projectMessages, { imageReferences: projectImageReferences });
+  if (messages.length === 0) {
+    return fail(
+      "empty-projection",
+      mode === "message_flow"
+        ? "The transcript has no message flow to rebuild from"
+        : "The transcript has no task flow to rebuild from",
+    );
+  }
+  const throughId = anchoredThroughId ?? view.throughMessageId;
+  if (!throughId) {
+    return fail("no-boundary", "Context rebuild has no durable transcript boundary");
+  }
+  // Provenance is computed and validated now, before anything is created:
+  // a mismatch is a typed failure with no mutation behind it.
+  const renderedUserRowIds = renderedProjectedUserRowIds(
+    projectMessages,
+    projectImageReferences,
+    messages,
+    projectIds,
+  );
+  if (!renderedUserRowIds) {
+    return fail(
+      "provenance-mismatch",
+      "Context rebuild projection does not pair with the source users it kept",
+    );
+  }
+  // The baseline summary is a real provider message, never projection input:
+  // the pure projections keep only user/assistant/tool traffic and would drop
+  // the compaction-summary role the model is already used to reading. The
+  // notice closes the projected history, so every raw message recorded after
+  // this checkpoint — and every later user turn — arrives behind the frame
+  // that names the mode and tells the model what those records are.
+  const retainedTail = [
+    ...baselineMessages(view),
+    ...messages,
+    boundaryNoticeMessage(boundaryNoticeFor(mode), Date.now()),
+  ];
+  return {
+    ok: true,
+    prepared: {
+      operation: "rebuild",
+      strategy: "task_flow",
+      preparation: basePreparation(
+        view,
+        retainedTail,
+        // The boundary this rebuild replaces is the baseline plus the raw rows
+        // after it, so that is what "before" means here — including the system
+        // prompt and tool declarations the same estimator charges on both sides.
+        view.readers.tailTokens(restoredTail(view, source.messages)),
+        throughId,
+      ),
+      throughMessageId: throughId,
+      summary: summaryMarkerFor(mode),
+      details: {
+        strategy: "task_flow",
+        // The projection is recorded, not inferred: a restored runtime replays
+        // the window under the mode that produced it, and the family stays
+        // `task_flow` so one tail shape and one undo line serve both modes.
+        rebuildMode: mode,
+        taskFlow: stats,
+        retainedTailShape: TASK_FLOW_RETAINED_TAIL_SHAPE,
+        retainedTailMode: "completed_turn",
+      },
+      source: sourceForBoundary(view, throughId),
+      base: view.capture?.base,
+      capture: view.capture,
+      renderedUserRowIds,
+      sourceRowIds: [...(source.ids ?? [])],
+      previewBudget: false,
+    },
+  };
+}
+
+/** Prepare the inverse restore: baseline view plus replayable raw messages. */
+export function prepareUndo(
+  view: CheckpointTransactionView,
+): CheckpointPreparationResult {
+  const undo = view.lifecycle.undo;
+  if (!undo) {
+    return fail("nothing-to-undo", "There is no context rebuild to undo");
+  }
+  // Undo returns to the latest real compaction's own view — never to an
+  // earlier rebuild — plus every raw message after that compaction, including
+  // the ones sent after the rebuild. Without a compaction the baseline is the
+  // whole raw transcript.
+  const source = view.windowAfter(view.baseline?.throughMessageId);
+  if (!source.found) {
+    return fail(
+      "window-not-found",
+      "Context undo has no durable transcript boundary for the latest compaction",
+    );
+  }
+  const replayed = replayableRawMessages(source.messages);
+  const retainedTail = restoredTail(view, source.messages);
+  if (retainedTail.length === 0) {
+    return fail("empty-projection", "The transcript has no context to restore");
+  }
+  const throughId = view.throughMessageId;
+  if (!throughId) {
+    return fail("no-boundary", "Context undo has no durable transcript boundary");
+  }
+  const renderedUserRowIds = renderedReplayedUserRowIds(
+    source.messages,
+    source.ids ?? [],
+    replayed,
+    retainedTail,
+  );
+  if (!renderedUserRowIds) {
+    return fail(
+      "provenance-mismatch",
+      "Context undo replay does not pair with the source users it kept",
+    );
+  }
+  return {
+    ok: true,
+    prepared: {
+      operation: "undo",
+      strategy: "context_restore",
+      preparation: basePreparation(
+        view,
+        retainedTail,
+        view.beforeTokens ?? view.readers.beforeTokens(),
+        throughId,
+      ),
+      throughMessageId: throughId,
+      summary: CONTEXT_RESTORE_SUMMARY_MARKER,
+      details: {
+        strategy: "context_restore",
+        undoOf: undo.target.id,
+        retainedTailShape: CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
+        retainedTailMode: "completed_turn",
+      },
+      source: sourceForBoundary(view, throughId),
+      base: view.capture?.base,
+      capture: view.capture,
+      renderedUserRowIds,
+      sourceRowIds: [...(source.ids ?? [])],
+      previewBudget: true,
+    },
+  };
+}
+
+/** Prepare the main handoff install: message-flow projection plus injection. */
+export function prepareMainHandoff(
+  view: CheckpointTransactionView,
+  plan: MainHandoffInstallPlan,
+): CheckpointPreparationResult {
+  const capture = view.capture;
+  if (!capture) {
+    // Unreachable through the lifecycle (a handoff always captures), but the
+    // view contract stays total: no capture, no boundary to file against.
+    return fail(
+      "no-boundary",
+      "Context operation has no durable transcript boundary for the latest compaction",
+    );
+  }
+  const window = view.windowAfter(view.baseline?.throughMessageId, "message_flow");
+  if (!window.found) {
+    return fail(
+      "window-not-found",
+      "Main handoff install has no durable transcript boundary for the latest compaction",
+    );
+  }
+  const { messages: projected, stats } = projectMessageFlow(window.messages, {
+    imageReferences: window.imageReferences,
+  });
+  const renderedUserRowIds = renderedProjectedUserRowIds(
+    window.messages,
+    window.imageReferences,
+    projected,
+    window.ids,
+  );
+  if (!renderedUserRowIds) {
+    return fail(
+      "provenance-mismatch",
+      "Main handoff projection does not pair with the source users it kept",
+    );
+  }
+  const now = Date.now();
+  const retainedTail: AgentMessage[] = [
+    ...baselineMessages(view),
+    ...projected,
+    boundaryNoticeMessage(MESSAGE_FLOW_BOUNDARY_NOTICE, now),
+    {
+      role: "user",
+      content: plan.injectionText,
+      timestamp: now,
+    } as AgentMessage,
+  ];
+  const throughId = capture.throughMessageId;
+  return {
+    ok: true,
+    prepared: {
+      operation: "main-handoff",
+      strategy: "task_flow",
+      preparation: basePreparation(
+        view,
+        retainedTail,
+        view.readers.tailTokens(capture.messages),
+        throughId,
+      ),
+      throughMessageId: throughId,
+      summary: MESSAGE_FLOW_SUMMARY_MARKER,
+      details: {
+        strategy: "task_flow",
+        rebuildMode: "message_flow",
+        taskFlow: stats,
+        retainedTailShape: TASK_FLOW_RETAINED_TAIL_SHAPE,
+        retainedTailMode: "completed_turn",
+        mainHandoff: {
+          version: 1,
+          generation: plan.generation,
+        },
+      },
+      source: sourceForBoundary(view, throughId),
+      base: capture.base,
+      capture,
+      renderedUserRowIds,
+      sourceRowIds: [...(window.ids ?? [])],
+      previewBudget: false,
+    },
+  };
+}
+
+/** Provider view of the view's baseline checkpoint, if any. */
+function baselineMessages(view: CheckpointTransactionView): AgentMessage[] {
+  return view.baseline ? view.readers.checkpointContextMessages(view.baseline) : [];
+}
+
+/**
+ * The context the latest real compaction leaves in force through the current
+ * boundary: its own provider view plus every replayable raw message recorded
+ * after its `throughMessageId`, before any projection.
+ *
+ * Undo installs exactly this, and a rebuild prices its boundary against it —
+ * the same starting point either way, never the projection already in force.
+ */
+function restoredTail(
+  view: CheckpointTransactionView,
+  raw: readonly AgentMessage[],
+): AgentMessage[] {
+  const rawTail = view.readers.normalizeToolCalls(replayableRawMessages(raw));
+  return [...baselineMessages(view), ...rawTail];
+}
+
+/** The fixed summary marker the requested projection records. */
+function summaryMarkerFor(mode: ContextRebuildMode): string {
+  return mode === "message_flow"
+    ? MESSAGE_FLOW_SUMMARY_MARKER
+    : TASK_FLOW_SUMMARY_MARKER;
+}
+
+/** The boundary notice that closes the requested projection's window. */
+function boundaryNoticeFor(mode: ContextRebuildMode): string {
+  return mode === "message_flow"
+    ? MESSAGE_FLOW_BOUNDARY_NOTICE
+    : TASK_FLOW_BOUNDARY_NOTICE;
+}
+
+/**
+ * The boundary notice as a provider-valid message.
+ *
+ * Every context frame the runtime already injects — compaction summary, branch
+ * summary, bash execution — reaches the model as a user-role message with an
+ * explicit label (`pi-runtime-messages.ts`). Using the same frame keeps the
+ * notice at its real transcript position ahead of the raw messages that follow,
+ * without inventing an assistant turn, a tool call, or a second summary, and
+ * the text itself states that it is context rather than a user instruction.
+ */
+function boundaryNoticeMessage(notice: string, timestamp: number): AgentMessage {
+  return {
+    role: "user",
+    content: [{ type: "text", text: notice }],
+    timestamp,
+  } as AgentMessage;
+}
+
+/** Roles a raw replayed context may carry. */
+const RAW_CONTEXT_ROLES = new Set(["user", "assistant", "toolResult"]);
+
+/** Assistant stop reasons a raw replay must drop (D446). */
+const DROPPED_STOP_REASONS = new Set(["error", "aborted", "deferred"]);
+
+function isContextRole(message: AgentMessage): boolean {
+  return RAW_CONTEXT_ROLES.has(message.role);
+}
+
+/** An assistant the provider would accept on the wire. */
+function isContextAssistant(message: AgentMessage): boolean {
+  return (
+    message.role !== "assistant" ||
+    (!DROPPED_STOP_REASONS.has(
+      (message as { stopReason?: string }).stopReason ?? "",
+    ) &&
+      message.content.length > 0)
+  );
+}
+
+function contentBlocks(message: AgentMessage): unknown[] {
+  const content: unknown = (message as { content?: unknown }).content;
+  return Array.isArray(content) ? content : [];
+}
+
+/**
+ * One raw message as the provider must see it, or `undefined` when it was
+ * transcript bookkeeping rather than context. Assistant tool calls whose result
+ * never arrived are removed — a provider rejects a call without its result —
+ * but every answered pair survives exactly as it was sent.
+ */
+function replayableRawMessage(
+  message: AgentMessage,
+  results: ReadonlySet<string>,
+): AgentMessage | undefined {
+  if (
+    message.role === "system" ||
+    !isContextRole(message) ||
+    !isContextAssistant(message)
+  ) {
+    return undefined;
+  }
+  if (message.role === "toolResult") {
+    const id = (message as { toolCallId?: unknown }).toolCallId;
+    return typeof id === "string" && results.has(id) ? message : undefined;
+  }
+  if (message.role !== "assistant") return message;
+  const blocks = contentBlocks(message);
+  const kept = blocks.filter((block) => {
+    const value = block as { type?: unknown; id?: unknown };
+    return !(
+      value.type === "toolCall" &&
+      typeof value.id === "string" &&
+      !results.has(value.id)
+    );
+  });
+  if (kept.length === blocks.length) return message;
+  if (kept.length === 0) return undefined;
+  return { ...message, content: kept } as AgentMessage;
+}
+
+/**
+ * The raw tail of a transcript, filtered to what a provider request can carry:
+ * real messages and well-formed tool pairs, nothing synthesized.
+ */
+function replayableRawMessages(messages: readonly AgentMessage[]): AgentMessage[] {
+  const results = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "toolResult") continue;
+    const id = (message as { toolCallId?: unknown }).toolCallId;
+    if (typeof id === "string") results.add(id);
+  }
+  const replayed: AgentMessage[] = [];
+  for (const message of messages) {
+    const kept = replayableRawMessage(message, results);
+    if (kept) replayed.push(kept);
+  }
+  return replayed;
+}
+
+/**
+ * The durable user rows a projection install actually renders, in tail order,
+ * or `undefined` when the projection's users do not pair with its source.
+ *
+ * Both projections walk the source in order and emit at most one user message
+ * per source user message — a clone whose content is
+ * {@link projectedUserContent} of the source content, dropped exactly when
+ * that projection is `undefined`. Pairing the k-th projected user with the
+ * k-th kept source user is therefore exact provenance, not an estimate: rows
+ * the projection dropped (or never read, past an anchor) are not claimed.
+ * A count mismatch means a projection changed its user contract without this
+ * pairing changing with it, so preparation refuses instead of guessing an id.
+ */
+function renderedProjectedUserRowIds(
+  sourceMessages: readonly AgentMessage[],
+  imageReferences: ReadonlyArray<readonly string[] | undefined> | undefined,
+  projectedMessages: readonly AgentMessage[],
+  sourceIds: readonly string[] | undefined,
+): string[] | undefined {
+  const keptSourceIndexes: number[] = [];
+  sourceMessages.forEach((message, index) => {
+    if (message.role !== "user") return;
+    const projected = projectedUserContent(
+      (message as { content?: unknown }).content,
+      imageReferences?.[index],
+    );
+    if (projected !== undefined) keptSourceIndexes.push(index);
+  });
+  const projectedUsers = projectedMessages.filter(
+    (message) => message.role === "user",
+  );
+  if (projectedUsers.length !== keptSourceIndexes.length) return undefined;
+  const ids: string[] = [];
+  for (const sourceIndex of keptSourceIndexes) {
+    const id = sourceIds?.[sourceIndex];
+    if (id) ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * The durable user rows an undo install actually renders, in tail order, or
+ * `undefined` when a replayed user cannot be paired with its source row.
+ *
+ * An undo renders the baseline checkpoint's own view (not source rows, so
+ * never claimed here) plus the replayed raw messages. Replay keeps a user
+ * message as the very same object, so object identity is the pairing: map
+ * each replayed user back to its source row (queueing duplicate objects),
+ * then keep exactly the ids whose object survives into the installed tail,
+ * in tail order. A replayed user with no source row is a pairing failure,
+ * never a silently dropped claim.
+ */
+function renderedReplayedUserRowIds(
+  sourceMessages: readonly AgentMessage[],
+  sourceIds: readonly string[],
+  replayedMessages: readonly AgentMessage[],
+  retainedTail: readonly AgentMessage[],
+): string[] | undefined {
+  const sourceIndexesByObject = new Map<AgentMessage, number[]>();
+  sourceMessages.forEach((message, index) => {
+    const queue = sourceIndexesByObject.get(message);
+    if (queue) queue.push(index);
+    else sourceIndexesByObject.set(message, [index]);
+  });
+  const idsByReplayedObject = new Map<AgentMessage, string[]>();
+  for (const message of replayedMessages) {
+    if (message.role !== "user") continue;
+    const sourceIndex = sourceIndexesByObject.get(message)?.shift();
+    if (sourceIndex === undefined) return undefined;
+    const id = sourceIds[sourceIndex];
+    if (!id) return undefined;
+    const queue = idsByReplayedObject.get(message);
+    if (queue) queue.push(id);
+    else idsByReplayedObject.set(message, [id]);
+  }
+  const ids: string[] = [];
+  for (const message of retainedTail) {
+    if (message.role !== "user") continue;
+    const id = idsByReplayedObject.get(message)?.shift();
+    if (id) ids.push(id);
+  }
+  return ids;
+}

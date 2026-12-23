@@ -2431,6 +2431,145 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     await runtime.dispose();
   });
 
+  it("files a busy queued anchored rebuild the real host accepts (source names its own boundary)", async () => {
+    // The fixture host now enforces the real host's source checks: a
+    // source-bearing checkpoint is refused unless the source names the
+    // checkpoint's own boundary, its prefix digest, and the base in force.
+    // A queued anchored rebuild (anchor before the capture's last row) must
+    // therefore file either source-less at the anchor or not at all — never
+    // with the capture's tail source stamped on an anchor boundary.
+    const durableCompactions: ContextCompactionRecord[] = [];
+    const responder = compactionSourceResponder({
+      messages: anchoredHistory(),
+      compactions: durableCompactions,
+    });
+    const host = { call: vi.fn(responder) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent, history: anchoredHistory() });
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+
+    expect(await runtime.rebuildContext(undefined, "anchor-t2")).toBe(true);
+    agent.state.isStreaming = false;
+    await (runtime as any).prepareNextTurn(nextTurn);
+
+    const checkpoints = appendedCheckpoints(host);
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0]!.throughMessageId).toBe("anchor-t2");
+    // The host accepted the write (it is in the durable chain), and no
+    // source on the record names a boundary other than its own.
+    expect(durableCompactions).toHaveLength(1);
+    const source = checkpoints[0]!.source;
+    if (source) {
+      expect(source.throughMessageId).toBe(checkpoints[0]!.throughMessageId);
+    }
+    const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: true, strategy: "task_flow" });
+    await runtime.dispose();
+  });
+
+  it("commits no checkpoint when capture is in flight through dispose", async () => {
+    let releaseCapture!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseCapture = resolve;
+    });
+    let captureEntered = false;
+    const host = {
+      call: vi.fn(async (method: string, params: Record<string, unknown>) => {
+        if (method === "session.getCompactionSource") {
+          captureEntered = true;
+          await gate;
+        }
+        return compactionSourceResponder({ messages: history, compactions: [] })(
+          method,
+          params,
+        );
+      }),
+    };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+    expect(await runtime.rebuildContext()).toBe(true);
+    agent.state.isStreaming = false;
+
+    const drained = (runtime as any).prepareNextTurn(nextTurn);
+    // Wait until the transaction is parked inside the capture read.
+    for (let spins = 0; spins < 200 && !captureEntered; spins += 1) {
+      await Promise.resolve();
+    }
+    expect(captureEntered).toBe(true);
+    await runtime.dispose();
+    releaseCapture();
+    await drained.catch(() => undefined);
+
+    expect(appendedCheckpoints(host)).toEqual([]);
+    const ends = eventsOf(onEvent).filter(
+      (event) => event.type === "compaction_end" && event.reason === "manual",
+    );
+    // Exactly one terminal failure for the manual operation, and no success.
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: false, strategy: "task_flow" });
+  });
+
+  it("commits no checkpoint when capture is in flight through abort", async () => {
+    let releaseCapture!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseCapture = resolve;
+    });
+    let captureEntered = false;
+    const responder = compactionSourceResponder({ messages: history, compactions: [] });
+    const host = {
+      call: vi.fn(async (method: string, params: Record<string, unknown>) => {
+        if (method === "session.getCompactionSource") {
+          captureEntered = true;
+          await gate;
+        }
+        return responder(method, params);
+      }),
+    };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+    expect(await runtime.rebuildContext()).toBe(true);
+    agent.state.isStreaming = false;
+
+    const drained = (runtime as any).prepareNextTurn(nextTurn);
+    for (let spins = 0; spins < 200 && !captureEntered; spins += 1) {
+      await Promise.resolve();
+    }
+    expect(captureEntered).toBe(true);
+    await runtime.abort();
+    releaseCapture();
+    await drained.catch(() => undefined);
+
+    expect(appendedCheckpoints(host)).toEqual([]);
+    await runtime.dispose();
+  });
+
+  it("keeps concurrent idle rebuilds independent (no shared async overlay)", async () => {
+    // Two idle rebuilds race their durable pre-reads. Each transaction must
+    // read the line its own capture took, never a runtime-held overlay the
+    // other request overwrote across an await.
+    const host = { call: vi.fn(compactionSourceResponder({ messages: history, compactions: [] })) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+
+    const results = await Promise.all([
+      runtime.rebuildContext(),
+      runtime.rebuildContext(),
+    ]);
+
+    expect(results.filter(Boolean).length).toBeGreaterThanOrEqual(1);
+    const ends = eventsOf(onEvent).filter(
+      (event) => event.type === "compaction_end" && event.reason === "manual",
+    );
+    expect(ends.every((event) => event.ok === true || event.error?.code === "TURN_ABORTED")).toBe(true);
+    await runtime.dispose();
+  });
+
   it("projects just the first message when the anchor is the first source message", async () => {
     const host = { call: vi.fn(compactionSourceResponder({ messages: anchoredHistory() })) };
     const runtime = createRuntime({ host, history: anchoredHistory() });

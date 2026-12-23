@@ -141,12 +141,10 @@ import {
   AGENT_DELEGATION_TOOLS,
   splitInlineContent,
   agentModelKey,
-  contextLifecycle,
   normalizeSubagentSelfHandoffSettings,
   normalizeMainSelfHandoffSettings,
   mainSelfHandoffThresholdTokens,
   mainHandoffCheckpointDetails,
-  type MainHandoffCheckpointDetails,
   normalizeSubagentWakeupSettings,
   type DelegationHandoffDirective,
   type DelegationHandoffCheckpoint,
@@ -260,11 +258,18 @@ import { applyDefinitionMaxTokens } from "./subagent-model-binding.js";
   type SubagentToolOutcome,
   } from "./subagent.js";
 import {
+  clearSelfHandoffRequest,
+  completeSelfHandoffInstall,
   createMainHandoffTool,
   createSubagentHandoffState,
   decideSubagentHandoff,
+  gateSelfHandoffSubmission,
   MAIN_HANDOFF_TOOL_NAME,
+  nextSelfHandoffGeneration,
   normalizeHandoffPayload,
+  recordAcceptedSelfHandoffSubmission,
+  recordInvalidSelfHandoffSubmission,
+  recordSelfHandoffRequest,
   renderMainHandoffRequest,
   renderMainHandoffSummary,
   type InstalledSubagentHandoff,
@@ -431,7 +436,6 @@ import { withSessionAffinityOptions } from "./session-affinity.js";
 import {
   CHECKPOINT_TRUNCATION_MARKER,
   CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
-  TASK_FLOW_RETAINED_TAIL_SHAPE,
   replayRetainedTail,
   replayedTailAcceptsMarkerMessages,
   replayedTailShape,
@@ -439,12 +443,8 @@ import {
 import {
   CONTEXT_RESTORE_SUMMARY_MARKER,
   ContextCheckpointLifecycle,
-  MESSAGE_FLOW_BOUNDARY_NOTICE,
+  type ContextCheckpointTransactionOutcome,
 } from "./task-flow-rebuild.js";
-import {
-  MESSAGE_FLOW_SUMMARY_MARKER,
-  projectMessageFlow,
-} from "./message-flow-projection.js";
 import {
   SessionTranscript,
   type TranscriptAssistantFrame,
@@ -2059,28 +2059,6 @@ export class DesktopAgentRuntime {
   private readonly transcript = new SessionTranscript(this.transcriptReaders());
   private readonly systemJournal = new SystemTranscriptJournal();
   /**
-   * The durable line a manual rebuild or undo is phrased against.
-   *
-   * Set for the duration of one operation that read it, so every read the
-   * shared lifecycle makes — the baseline, the window after it, the boundary
-   * the checkpoint is filed at — comes from the same rows the host holds rather
-   * than from this runtime's live transcript.
-   */
-  private durableOperationView?: CompactionCapture;
-  /** True while the durable operation view could not be read at all. */
-  private durableOperationUnavailable = false;
-  /**
-   * Durable user rows (by row id) overlaid on the live window for one idle
-   * manual rebuild: the live record holds the model copy (a pasted text
-   * already hydrated into its body), while the durable row keeps the compact
-   * `@path` form a busy queued rebuild reads. Set only for that request and
-   * cleared in `finally`, so undo and every other live read are untouched.
-   */
-  private rebuildDurableOverlay?: Map<
-    string,
-    { message: AgentMessage; imageReferences?: readonly string[] }
-  >;
-  /**
    * The boundary the last captured checkpoint was filed at, with its position
    * among replayable entries.
    *
@@ -2148,45 +2126,19 @@ export class DesktopAgentRuntime {
       this.emitCompactionFailure("manual", tokensBefore, message, strategy),
     checkpoints: () => this.compactionChain,
     // The transcript's own read: provider-safe records after the boundary, and
-    // for a message-flow rebuild also the text of attempts replay refuses. When
-    // a durable capture is in force, that capture serves the same read over the
-    // rows the host holds, so the projection never sees this runtime's later
-    // appends. One wire, no re-insert pass.
-    rawMessagesAfter: (entryId, mode) => {
-      const view = this.durableOperationView;
-      if (view) return view.windowAfter(entryId, mode);
-      if (this.durableOperationUnavailable) {
-        // An unreadable durable line stays absent instead of being replaced by
-        // the live transcript, so the lifecycle refuses the operation.
-        return { found: false, messages: [], imageReferences: [], ids: [] };
-      }
-      const live = this.transcript.windowAfter(entryId, mode);
-      const overlay = this.rebuildDurableOverlay;
-      if (!overlay) return live;
-      const messages = live.messages.map((message, index) => {
-        if (message.role !== "user") return message;
-        return overlay.get(live.ids[index] ?? "")?.message ?? message;
-      });
-      const imageReferences = live.imageReferences.map((refs, index) => {
-        const message = live.messages[index];
-        if (message?.role !== "user") return refs;
-        const hit = overlay.get(live.ids[index] ?? "");
-        return hit && "imageReferences" in hit ? hit.imageReferences : refs;
-      });
-      return { ...live, messages, imageReferences };
-    },
+    // for a message-flow rebuild also the text of attempts replay refuses.
+    // A transaction reads this live window only as its synchronous snapshot
+    // taken before its capture; a captured transaction reads its window from
+    // the capture instead, so the projection never sees this runtime's later
+    // appends. No per-request overlay state lives on the runtime: the
+    // transaction view carries everything either read produced.
+    rawMessagesAfter: (entryId, mode) => this.transcript.windowAfter(entryId, mode),
     checkpointContextMessages: (record) =>
       sessionEntryToContextMessages(this.compactionEntryFor(record)),
-    // The boundary is filed against the durable row the capture named. With no
-    // capture there is no boundary to file, and the lifecycle refuses the
-    // operation with its own wording.
-    throughEntryId: () => {
-      const view = this.durableOperationView;
-      if (view) return view.throughMessageId;
-      return this.durableOperationUnavailable
-        ? undefined
-        : this.transcript.throughEntryId();
-    },
+    // The live boundary, filed only by the idle entry: a durable-required
+    // transaction files against its capture's boundary instead, and with no
+    // live boundary the lifecycle refuses the operation with its own wording.
+    throughEntryId: () => this.transcript.throughEntryId(),
     beforeTokens: () =>
       this.contextBudget(this.liveSessionContext().messages).tokens,
     tailTokens: (tail) => this.tailTokens(tail),
@@ -2196,15 +2148,23 @@ export class DesktopAgentRuntime {
           .messages,
       ),
     normalizeToolCalls: (messages) => this.dropDuplicateToolCalls(messages),
-    createCheckpoint: ({ preparation, throughMessageId, summary, details }) =>
+    capture: () => this.captureCompactionInput("rebuild"),
+    // The prepared plan decides the source proof and the generation base:
+    // the source is stamped only at the capture's own boundary, while the
+    // base continues the generation even for a source-less anchored record.
+    createCheckpoint: ({ preparation, throughMessageId, summary, details, source, base }) =>
       this.createCheckpoint(
         preparation as ShapedPreparation,
-        { throughMessageId },
+        {
+          throughMessageId,
+          ...(source ? { source } : {}),
+          ...(base ? { base } : {}),
+        },
         summary,
         undefined,
         details,
       ),
-    persistCheckpoint: (checkpoint, strategy) =>
+    persistCheckpoint: (checkpoint, strategy, capture) =>
       this.persistCheckpoint(
         checkpoint,
         "manual",
@@ -2212,6 +2172,7 @@ export class DesktopAgentRuntime {
         true,
         undefined,
         strategy,
+        capture,
       ),
   });
   /** One-shot request to finish the current turn at the next boundary. */
@@ -2556,8 +2517,19 @@ export class DesktopAgentRuntime {
       // needs it, while one written into `state.messages` would become
       // durable history the model never wrote. This hook runs for every
       // provider request and appends nothing to either list.
-      transformContext: async (messages) =>
-        this.mainHandoffRequest ? [...messages, this.mainHandoffRequest] : messages,
+      transformContext: async (messages) => {
+        const withAsk = this.mainHandoffRequest
+          ? [...messages, this.mainHandoffRequest]
+          : messages;
+        // A rebuilt snapshot taken at a boundary can already carry
+        // steering the loop is about to append from its queue (see
+        // `rememberCarriedSteering`): the same words would otherwise be
+        // sent twice in one request. Drop the queued copy — by object
+        // identity, so genuine repeats are never touched — while the
+        // delivery handler still consumes it exactly once.
+        if (this.carriedSteering.size === 0) return withAsk;
+        return withAsk.filter((message) => !this.carriedSteering.has(message));
+      },
       prepareNextTurnWithContext: (context, signal) =>
         this.prepareNextTurn(context, signal),
       afterToolCall: async (context) => this.afterToolCall(context),
@@ -2747,22 +2719,23 @@ export class DesktopAgentRuntime {
       this.pendingSteerBinding = undefined;
       this.applySteerBinding(pending.provider, pending.thinkingLevel);
     }
-    if (this.contextCheckpoints.queued) {
-      await this.drainContextOperation("next model request");
+    // Fresh-prompt / continuation requests never passed prepareNextTurn, so
+    // the one boundary owner runs here too: a queued manual operation
+    // drains first, then a parked submission installs before this request,
+    // and a crossed threshold schedules the transient ask this request
+    // carries (through `transformContext`). The steer binding adoption
+    // above already made `this.model` the denominator for a percent
+    // threshold, and the incoming prompt is part of `context.messages`.
+    // Discarded (failed/aborted) turns never reach a provider request, so
+    // they install and ask nothing.
+    this.absorbUnpersistedUserInput(context.messages);
+    const advanced = await this.advanceMainContextAtBoundary(context.messages, {
+      manualFailureBoundary: "next model request",
+    });
+    if (advanced.contextReplaced) {
       this.absorbUnpersistedUserInput(context.messages);
       context = this.rebuiltAgentContext();
-    }
-    // Fresh-prompt / continuation requests never passed prepareNextTurn, so
-    // run the handoff lifecycle here too: a parked submission installs
-    // before this request, and a crossed threshold schedules the transient
-    // ask this request carries (through `transformContext`). The steer
-    // binding adoption above already made `this.model` the denominator for
-    // a percent threshold, and the incoming prompt is part of
-    // `context.messages`. Discarded (failed/aborted) turns never reach a
-    // provider request, so they install and ask nothing.
-    this.absorbUnpersistedUserInput(context.messages);
-    if (await this.advanceMainSelfHandoff(context.messages)) {
-      context = this.rebuiltAgentContext();
+      this.absorbUnpersistedUserInput(context.messages);
     }
     const base = this.prepareToolDeclarations(context);
     if (!pending) return base;
@@ -7143,11 +7116,83 @@ export class DesktopAgentRuntime {
     return budget.tokens >= budget.hardLimit;
   }
 
+  /**
+   * User messages in `messages` whose pending-steering registration the
+   * loop will still deliver as a queued copy after this boundary.
+   *
+   * A steering accepted while a request was in flight reaches the durable
+   * transcript through its acceptance echo, so a boundary that rebuilds
+   * the context from the transcript (a manual rebuild drain, a handoff
+   * install) snapshots it BEFORE the loop appends its queued copy — the
+   * same user words would otherwise land twice in one request. The match
+   * is the absorb boundary's multiset fingerprint (role/timestamp/
+   * content): a fresh steer repeating an earlier text carries its own
+   * timestamp and is never mistaken for the carried copy. The delivery
+   * handler consumes a queued copy found here without re-appending it or
+   * leaving it in loop state; its registrations still count as delivered.
+   */
+  /**
+   * Steering registrations a rebuilt snapshot already carries, keyed by
+   * the queued message object.
+   *
+   * A steering accepted while a request was in flight reaches the durable
+   * transcript through its acceptance echo under its registration id, so
+   * a boundary that rebuilds the context from the transcript (a manual
+   * rebuild drain, a handoff install) snapshots it BEFORE the loop
+   * appends its queued copy — the same input would otherwise land twice
+   * in one request. The match is by origin, never by content: the
+   * snapshot is the same input exactly when the checkpoints it installed
+   * rendered the registration's own durable row (`carriedRowIds`, fed
+   * from each install's captured window and from a rebuild drain's
+   * capture), whatever shape (string vs text blocks, bytes vs an
+   * `@path` reference) or timestamp the loop's queued copy carries. A
+   * fresh steer repeating an earlier text under a new id is a distinct
+   * input: no installed snapshot rendered its row, so it is never
+   * marked — even when an older row carries the same words, and even
+   * when its image-taking copy is the faithful one a degraded tail
+   * projection must not replace.
+   *
+   * The set is per-boundary: captured at snapshot time, consumed by
+   * `transformContext` for the request that follows, and scoped to the
+   * run by `retainPendingSteering`. Objects enter it only from that
+   * boundary's own snapshot, so nothing accumulates across rebuilds and
+   * a stale mark can never suppress a later steer.
+   */
+  private carriedSteering = new Set<AgentMessage>();
+  // Registration ids the loop has delivered this run, keyed by the
+  // delivered message object. A boundary that runs after delivery (a
+  // handoff install at the request hook) finds its registration already
+  // consumed from `pendingSteering`, so the pending map alone cannot
+  // name the queued copy then; this map can. Scoped to the run: cleared
+  // by `retainPendingSteering` wherever `pendingSteering` clears
+  // unconsumed input, so a delivered object is only ever a candidate at
+  // boundaries of its own run.
+  private deliveredSteering = new Map<AgentMessage, string>();
+  // Durable row ids the installed snapshots of this run have rendered
+  // (a handoff install's captured window, a rebuild drain's capture).
+  // Provenance for `rememberCarriedSteering`: a registration is carried
+  // exactly when its own row id is in here. Scoped to the run like the
+  // maps above; a fresh run re-derives it from its own installs, and a
+  // row rendered by a previous run's checkpoint reaches this run's
+  // boundary proof through that checkpoint's tail, never by id match.
+  private carriedRowIds = new Set<string>();
+
+  private rememberCarriedSteering(): void {
+    if (this.pendingSteering.size === 0 && this.deliveredSteering.size === 0) return;
+    for (const [message, pending] of this.pendingSteering) {
+      if (this.carriedRowIds.has(pending.id)) this.carriedSteering.add(message);
+    }
+    for (const [message, id] of this.deliveredSteering) {
+      if (this.carriedRowIds.has(id)) this.carriedSteering.add(message);
+    }
+  }
+
   private rebuiltAgentContext(): AgentContext {
     const messages = this.liveSessionContext().messages;
     const tools = this.declaredTools();
     this.setAgentMessages(messages);
     this.setAgentTools(tools);
+    this.rememberCarriedSteering();
     return {
       // The loop owns its context array. pi appends every streamed assistant
       // message and every tool result to the context it was handed, and its own
@@ -7185,19 +7230,19 @@ export class DesktopAgentRuntime {
     turn: PrepareNextTurnContext,
     _signal?: AbortSignal,
   ): Promise<AgentLoopTurnUpdate> {
-    // A queued task-flow rebuild installs before this boundary's model request.
-    // Automatic summary compaction is retired: below the true hard limit the
-    // turn simply continues, and at the limit it stops with an actionable
-    // error instead of summarizing or discarding history.
-    await this.drainContextOperation("next model request");
-    // Main self-handoff, after the manual queue drained and before the
-    // extension context hook: a parked submission installs here, so the
-    // rebuilt context is what the next provider request is shaped from,
-    // and a crossed threshold parks the transient ask that request
-    // carries. Extensions transform that request context afterwards and
-    // cannot cancel an installed checkpoint, exactly as with a manual
-    // rebuild.
-    await this.advanceMainSelfHandoff(this.liveSessionContext().messages);
+    // The one boundary owner, before the extension context hook: a queued
+    // manual operation drains first, then a parked main submission
+    // installs, so the rebuilt context is what the next provider request
+    // is shaped from, and a crossed threshold parks the transient ask
+    // that request carries. Automatic summary compaction is retired:
+    // below the true hard limit the turn simply continues, and at the
+    // limit it stops with an actionable error instead of summarizing or
+    // discarding history. Extensions transform that request context
+    // afterwards and cannot cancel an installed checkpoint, exactly as
+    // with a manual rebuild.
+    await this.advanceMainContextAtBoundary(this.liveSessionContext().messages, {
+      manualFailureBoundary: "next model request",
+    });
     const context = this.rebuiltAgentContext();
     const budget = this.contextBudget(context.messages);
     if (budget.tokens >= budget.hardLimit) {
@@ -7221,37 +7266,12 @@ export class DesktopAgentRuntime {
     mode?: ContextRebuildMode,
     anchorMessageId?: string,
   ): Promise<boolean> {
-    const busy =
-      this.agent.state.isStreaming || this.getStatus().isRunning;
-    if (busy) return this.contextCheckpoints.request("rebuild", mode, anchorMessageId);
-    // Idle rebuilds read the live transcript, whose user records hold the
-    // model copy: a pasted text's body is already hydrated there and carries
-    // no `@path` to find. Overlay the durable rows for the same ids — the
-    // compact form a busy queued rebuild reads — so both timings project the
-    // same traces. Best effort: a host that cannot serve the durable read
-    // falls back to the live window, exactly as before.
-    const captured = await this.captureCompactionInput("rebuild");
-    if (!captured.ok) return this.contextCheckpoints.request("rebuild", mode, anchorMessageId);
-    const window = captured.capture.windowAfter(undefined, mode);
-    const overlay = new Map<
-      string,
-      { message: AgentMessage; imageReferences?: readonly string[] }
-    >();
-    window.messages.forEach((message, index) => {
-      if (message.role !== "user") return;
-      const id = window.ids[index];
-      if (!id) return;
-      overlay.set(id, {
-        message,
-        imageReferences: window.imageReferences[index],
-      });
-    });
-    this.rebuildDurableOverlay = overlay;
-    try {
-      return await this.contextCheckpoints.request("rebuild", mode, anchorMessageId);
-    } finally {
-      this.rebuildDurableOverlay = undefined;
-    }
+    // One owner for every timing: the lifecycle queues while busy and, when
+    // idle, runs its transaction immediately — capturing the durable line
+    // once (so an idle rebuild projects the same compact `@path` traces a
+    // busy queued rebuild reads) and falling back to its synchronous live
+    // snapshot only when the host cannot serve that read.
+    return this.contextCheckpoints.request("rebuild", mode, anchorMessageId);
   }
 
   /**
@@ -7278,49 +7298,84 @@ export class DesktopAgentRuntime {
   }
 
   /**
-   * Apply a queued rebuild or undo against the durable line it will be filed on.
-   *
-   * The read happens here, before the operation's own await: the projection,
-   * the boundary it is filed at, and the append all come from one capture, so a
-   * row that lands while the operation runs can never end up behind a boundary
-   * the projection already replaced.
+   * Drain the queued manual operation through its one lifecycle transaction
+   * and return the typed outcome. An install records exactly the durable
+   * user rows its retained tail rendered as carried-steering provenance —
+   * a queued copy of one of those rows is a duplicate at the next request,
+   * and a row the transaction did not render (outside its window, past its
+   * anchor, or dropped by its projection) is not.
    */
+  private async drainPendingContextOperation(): Promise<ContextCheckpointTransactionOutcome> {
+    const outcome = await this.contextCheckpoints.drainIfPending();
+    if (outcome.kind === "installed") {
+      for (const id of outcome.renderedUserRowIds) this.carriedRowIds.add(id);
+    }
+    return outcome;
+  }
+
+  /** Whether a queued manual operation installed at this drain. */
   private async applyPendingContextOperation(): Promise<boolean> {
-    const captured = await this.captureCompactionInput("rebuild");
-    if (!captured.ok) {
-      // The lifecycle reports the boundary it could not find with its own
-      // wording; handing it an unresolvable view keeps that message and refuses
-      // the operation instead of projecting the live transcript as a substitute.
-      this.durableOperationUnavailable = true;
-      try {
-        return await this.contextCheckpoints.applyIfPending();
-      } finally {
-        this.durableOperationUnavailable = false;
-      }
-    }
-    this.durableOperationView = captured.capture;
-    try {
-      return await this.contextCheckpoints.applyIfPending();
-    } finally {
-      this.durableOperationView = undefined;
-    }
+    return (await this.drainPendingContextOperation()).kind === "installed";
   }
 
   /**
-   * Install a queued rebuild or undo before a model request. An applied
-   * projection is the caller's to switch in; a failure is not silently replaced
-   * by a summary (retired), so a context that still cannot fit stops with
-   * the actionable hard-limit error.
+   * The one boundary owner for every main-context mutation.
+   *
+   * Manual priority is structural, not per-caller choice: a queued manual
+   * operation (rebuild or undo) drains through its lifecycle transaction
+   * before any automatic handoff work at this boundary, at every boundary
+   * alike — `prepareRequest`, `prepareNextTurn`, and the terminal
+   * `agent_end`. A queued undo that fails to install keeps that priority:
+   * the handoff does not advance over it at this boundary. A failed queued
+   * rebuild is reported by the lifecycle itself; at a provider-request
+   * boundary (`manualFailureBoundary`) a context still at the hard limit
+   * stops with the actionable error, exactly as the manual drain always
+   * has. The terminal boundary never throws for a manual failure.
+   *
+   * Only after the manual queue drains does the main handoff advance: a
+   * parked submission installs (deferred while steering is pending,
+   * except at the terminal boundary, whose direct install has always run
+   * there), or a crossed threshold parks its ask. Returns whether the
+   * boundary replaced the live context and whether the handoff itself
+   * installed, so each caller switches its context view / arms its
+   * continuation exactly as before.
    */
-  private async drainContextOperation(boundary: string): Promise<void> {
-    if (!this.contextCheckpoints.queued) return;
-    if (await this.applyPendingContextOperation()) return;
-    const rebuilt = this.contextBudget(this.liveSessionContext().messages);
-    if (rebuilt.tokens >= rebuilt.hardLimit) {
-      throw new Error(
-        `CONTEXT_TOO_LARGE: a queued context rebuild could not create a checkpoint before the ${boundary}. ${CONTEXT_TOO_LARGE_MESSAGE}`,
-      );
+  private async advanceMainContextAtBoundary(
+    messages: AgentMessage[],
+    options: {
+      terminal?: boolean;
+      manualFailureBoundary?: string;
+      /** Terminal gate the caller computed; request boundaries leave it on. */
+      handoffEnabled?: boolean;
+    } = {},
+  ): Promise<{ contextReplaced: boolean; handoffInstalled: boolean }> {
+    const queuedBefore = this.contextCheckpoints.queuedOperation;
+    const drained = await this.drainPendingContextOperation();
+    let contextReplaced = drained.kind === "installed";
+    if (drained.kind === "failed" && options.manualFailureBoundary) {
+      const rebuilt = this.contextBudget(this.liveSessionContext().messages);
+      if (rebuilt.tokens >= rebuilt.hardLimit) {
+        throw new Error(
+          `CONTEXT_TOO_LARGE: a queued context rebuild could not create a checkpoint before the ${options.manualFailureBoundary}. ${CONTEXT_TOO_LARGE_MESSAGE}`,
+        );
+      }
     }
+    if (drained.kind === "failed" && queuedBefore === "undo") {
+      return { contextReplaced, handoffInstalled: false };
+    }
+    let handoffInstalled = false;
+    if (this.sessionMainSelfHandoff.kind !== "off" && options.handoffEnabled !== false) {
+      if (options.terminal && this.pendingMainHandoff) {
+        handoffInstalled = await this.installPendingMainHandoff(messages);
+      } else if (options.terminal && this.mainHandoffRequest) {
+        // Terminal with an ask already outstanding: the ask belongs to the
+        // continuation the caller arms below, not to a new advance.
+      } else {
+        handoffInstalled = await this.advanceMainSelfHandoff(messages);
+      }
+    }
+    if (handoffInstalled) contextReplaced = true;
+    return { contextReplaced, handoffInstalled };
   }
 
 
@@ -7337,11 +7392,12 @@ export class DesktopAgentRuntime {
    * true only when a checkpoint was installed, so request hooks rebuild
    * their context view from the new projection.
    *
-   * Manual-queue priority is structural: a queued undo is never
-   * overwritten (advance is a no-op while one is queued), and callers drain
-   * a queued rebuild before advancing. Pending steering defers an install
-   * to after that input lands, so the projection never races ahead of a
-   * direction the user already sent.
+   * Manual-queue priority is owned one level up by
+   * `advanceMainContextAtBoundary`, which drains the manual queue before
+   * this advance runs; the queued-undo guard below stays as a belt so this
+   * method alone never overwrites one either. Pending steering defers an
+   * install to after that input lands, so the projection never races ahead
+   * of a direction the user already sent.
    */
   private async advanceMainSelfHandoff(
     messages: AgentMessage[],
@@ -7403,9 +7459,7 @@ export class DesktopAgentRuntime {
       }
       return false;
     }
-    this.mainHandoffState.requested = true;
-    this.mainHandoffState.unanswered += 1;
-    this.mainHandoffState.requestedAtToolCalls = snapshot.toolCalls;
+    recordSelfHandoffRequest(this.mainHandoffState, snapshot.toolCalls);
     this.mainHandoffTriggerContextTokens = tokens;
     this.mainHandoffTriggerThresholdTokens = threshold;
     this.mainHandoffRequest = {
@@ -7443,8 +7497,7 @@ export class DesktopAgentRuntime {
     // stale model window, and a decision that stops asking.
     this.mainHandoffTriggerContextTokens = undefined;
     this.mainHandoffTriggerThresholdTokens = undefined;
-    this.mainHandoffState.requested = false;
-    this.mainHandoffState.requestedAtToolCalls = 0;
+    clearSelfHandoffRequest(this.mainHandoffState);
   }
 
   /**
@@ -7466,14 +7519,18 @@ export class DesktopAgentRuntime {
     // shared factory shape but not needed here.
     _toolCallId?: string,
   ): { ok: true } | { ok: false; error: string } {
-    if (this.pendingMainHandoff) {
+    const gate = gateSelfHandoffSubmission(
+      this.mainHandoffState,
+      this.pendingMainHandoff !== undefined,
+    );
+    if (gate === "already-recorded") {
       return {
         ok: false,
         error:
           "A handoff is already recorded for this boundary. Keep working until it is applied.",
       };
     }
-    if (!this.mainHandoffState.requested) {
+    if (gate === "not-requested") {
       return {
         ok: false,
         error:
@@ -7485,45 +7542,47 @@ export class DesktopAgentRuntime {
     this.mainHandoffRequest = undefined;
     const normalized = normalizeHandoffPayload(args);
     if (!normalized.ok) {
-      this.chargeInvalidMainHandoffSubmission();
+      this.mainHandoffTriggerContextTokens = undefined;
+      this.mainHandoffTriggerThresholdTokens = undefined;
+      // The main session's named policy: an invalid payload spends the
+      // request, unlike a delegate, which retains it for a same-turn
+      // correction.
+      recordInvalidSelfHandoffSubmission(this.mainHandoffState, "revoke-request");
       return { ok: false, error: normalized.error };
     }
     this.pendingMainHandoff = normalized.payload;
     this.mainHandoffTriggerThresholdTokens = undefined;
-    this.mainHandoffState.requested = false;
-    this.mainHandoffState.failures = 0;
-    this.mainHandoffState.unanswered = 0;
-    this.mainHandoffState.requestedAtToolCalls = 0;
+    recordAcceptedSelfHandoffSubmission(this.mainHandoffState);
     return { ok: true };
   }
 
   /**
-   * Charge one invalid main submission to the consecutive-failure budget.
-   * The parked request is spent either way and the unanswered streak
-   * resets, because the model did answer — badly. Mirrors the delegate's
-   * charge exactly.
+   * Charge one invalid main submission whose payload never reached
+   * `execute` (the argument schema refused it) to the consecutive-failure
+   * budget, spending the request exactly as an invalid payload does.
    */
   private chargeInvalidMainHandoffSubmission(): void {
     this.mainHandoffRequest = undefined;
     this.mainHandoffTriggerContextTokens = undefined;
     this.mainHandoffTriggerThresholdTokens = undefined;
-    this.mainHandoffState.requested = false;
-    this.mainHandoffState.requestedAtToolCalls = 0;
-    this.mainHandoffState.failures += 1;
-    this.mainHandoffState.unanswered = 0;
+    recordInvalidSelfHandoffSubmission(this.mainHandoffState, "revoke-request");
   }
 
   /**
-   * Install the parked submission as a durable checkpoint BEFORE anything
-   * observable replaces the context: system + a message-flow projection of
-   * the raw transcript after the latest real compaction + the boundary
-   * notice + exactly the latest injection. `persistCheckpoint` appends to
-   * the host line first and only then swaps the active context — when it
-   * reports anything but `persisted`, nothing was installed, the submission
-   * stays parked for a later boundary, and the run continues on the context
-   * it had. A failed write
-   * at the identical boundary is fingerprinted so the same boundary cannot
-   * spin retries; new content re-evaluates it.
+   * Install the parked submission through the lifecycle's one main-context
+   * transaction: system + a message-flow projection of the raw transcript
+   * after the latest real compaction + the boundary notice + exactly the
+   * latest injection, persisted durable-before-install. The caller is the
+   * boundary owner, which has already drained any queued manual operation.
+   *
+   * A failure is soft: nothing was installed, the submission stays parked
+   * for a later boundary, and the run continues on the context it had. A
+   * failed write at the identical boundary is fingerprinted so the same
+   * boundary cannot spin retries; new content re-evaluates it. The
+   * checkpoint records generation identity only — the injection body lives
+   * solely in the retained tail, its one authority. The counters settle
+   * through the shared protocol once the install has happened, with the
+   * no-progress outcome measured on the context just installed.
    */
   private async installPendingMainHandoff(
     messages: AgentMessage[],
@@ -7545,100 +7604,23 @@ export class DesktopAgentRuntime {
       // without spinning on this one.
       return false;
     }
-    const captured = await this.captureCompactionInput("rebuild");
-    if (!captured.ok) {
-      this.mainHandoffInstallFailedAt = fingerprint;
-      return false;
-    }
-    const capture = captured.capture;
-    const lifecycle = contextLifecycle(this.compactionChain);
-    const baseline = lifecycle.baseline
-      ? this.compactionChain.find((record) => record.id === lifecycle.baseline?.id)
-      : undefined;
-    const window = capture.windowAfter(baseline?.throughMessageId, "message_flow");
-    if (!window.found) {
-      this.mainHandoffInstallFailedAt = fingerprint;
-      return false;
-    }
-    const { messages: projected, stats } = projectMessageFlow(window.messages, {
-      imageReferences: window.imageReferences,
-    });
-    const generation = this.mainHandoffState.handoffs + 1;
+    const generation = nextSelfHandoffGeneration(this.mainHandoffState);
     const injectionText = renderMainHandoffSummary({ payload, generation });
-    const now = Date.now();
-    const retainedTail: AgentMessage[] = [
-      ...(baseline
-        ? sessionEntryToContextMessages(this.compactionEntryFor(baseline))
-        : []),
-      ...projected,
-      {
-        role: "user",
-        content: [{ type: "text", text: MESSAGE_FLOW_BOUNDARY_NOTICE }],
-        timestamp: now,
-      } as AgentMessage,
-      {
-        role: "user",
-        content: injectionText,
-        timestamp: now,
-      } as AgentMessage,
-    ];
-    const checkpoint = this.createCheckpoint(
-      {
-        messagesToSummarize: [],
-        turnPrefixMessages: [],
-        retainedTail,
-        isSplitTurn: false,
-        tokensBefore: this.tailTokens(capture.messages),
-        fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-        settings: { enabled: false, reserveTokens: 0, keepRecentTokens: 0 },
-        firstKeptEntryId: capture.throughMessageId,
-      } as ShapedPreparation,
-      {
-        throughMessageId: capture.throughMessageId,
-        ...(capture.source ? { source: capture.source } : {}),
-        ...(capture.base ? { base: capture.base } : {}),
-      },
-      MESSAGE_FLOW_SUMMARY_MARKER,
-      undefined,
-      {
-        strategy: "task_flow",
-        rebuildMode: "message_flow",
-        taskFlow: stats,
-        retainedTailShape: TASK_FLOW_RETAINED_TAIL_SHAPE,
-        retainedTailMode: "completed_turn",
-        mainHandoff: {
-          version: 1,
-          generation,
-          text: injectionText,
-        } satisfies MainHandoffCheckpointDetails,
-      },
-    );
-    const persisted = await this.persistCheckpoint(
-      checkpoint,
-      "manual",
-      false,
-      true,
-      undefined,
-      "task_flow",
-      capture,
-    );
-    if (persisted !== "persisted") {
-      // Soft fail: the submission stays parked for a later boundary (the
-      // fingerprint above stops an identical-boundary retry), and this
-      // boundary continues on the context it already had.
+    const outcome = await this.contextCheckpoints.installMainHandoff({
+      generation,
+      injectionText,
+    });
+    if (outcome.kind !== "installed") {
       this.mainHandoffInstallFailedAt = fingerprint;
       return false;
     }
+    // Provenance for carried-steering suppression: exactly the durable
+    // user rows this install's tail rendered — never the whole captured
+    // window. A steer whose echo had not reached the durable line at
+    // capture is not among them and is not suppressed.
+    for (const id of outcome.renderedUserRowIds) this.carriedRowIds.add(id);
     this.mainHandoffInstallFailedAt = undefined;
     this.pendingMainHandoff = undefined;
-    this.mainHandoffState.handoffs = generation;
-    this.mainHandoffState.toolCalls = 0;
-    this.mainHandoffState.turns = 0;
-    this.mainHandoffState.segmentStartedAt = now;
-    this.mainHandoffState.requested = false;
-    this.mainHandoffState.unanswered = 0;
-    this.mainHandoffState.requestedAtToolCalls = 0;
-    this.mainHandoffState.failures = 0;
     this.mainHandoffRequest = undefined;
     this.mainHandoffTriggerContextTokens = undefined;
     this.mainHandoffTriggerThresholdTokens = undefined;
@@ -7650,15 +7632,20 @@ export class DesktopAgentRuntime {
     const occupancy = this.contextBudget(
       this.liveSessionContext().messages,
     ).tokens;
-    if (threshold !== null && occupancy >= threshold) {
-      this.mainHandoffState.noProgress += 1;
-    } else if (threshold !== null) {
-      // Occupancy genuinely fell below the trigger: the previous
-      // no-progress streak is spent — this rollover made progress, so the
-      // next ask needs no rearm work. Only a rollover that leaves the
-      // trigger crossed accumulates toward the no-progress bound.
-      this.mainHandoffState.noProgress = 0;
-    }
+    // No measurable threshold preserves the streak; still crossed
+    // increments it; genuinely below spends it — this rollover made
+    // progress, so the next ask needs no rearm work.
+    const noProgress =
+      threshold === null
+        ? "preserve"
+        : occupancy >= threshold
+          ? "increment"
+          : "reset";
+    completeSelfHandoffInstall(this.mainHandoffState, {
+      generation,
+      now: Date.now(),
+      noProgress,
+    });
     return true;
   }
 
@@ -8311,6 +8298,7 @@ export class DesktopAgentRuntime {
               this.setAgentTools(this.activeTools());
             }
             this.pendingSteering.delete(event.message);
+            this.deliveredSteering.set(event.message, id);
             // User input is now part of the model context: whatever the model
             // says next answers the user, not a completion notice, so the
             // ordinary response contract applies again.
@@ -8845,48 +8833,51 @@ export class DesktopAgentRuntime {
           this.keepTurnOpenForDelegates()
         )
           break;
-        // A terminal turn that ended on an unresolved handoff request
-        // must not expose its final answer: arm the bounded continuation
-        // the caller runs once the loop is idle. The schedule that parked
-        // the ask already charged it; an ask parked by the request hook of
-        // a single-turn run is evaluated here so the same turn continues.
-        if (
-          !this.turnHadError &&
-          !this.runCancelled &&
-          this.sessionMainSelfHandoff.kind !== "off"
-        ) {
-          if (this.pendingMainHandoff) {
-            // A valid submission is parked whose in-turn install soft-failed
-            // (or was deferred): the terminal boundary is its last chance
-            // this run. Retry the install once here; on success arm the
-            // same bounded continuation over the rebuilt context so the
-            // model sees its own handoff before any final answer is
-            // exposed. A second soft fail fingerprint-spends the boundary
-            // and the run ends normally with the submission still parked
-            // for a later boundary — never silently dropped.
-            const installed = await this.installPendingMainHandoff(
-              this.liveSessionContext().messages,
-            );
-            if (installed) {
-              this.suppressMainHandoffRunEnd = true;
-              this.pendingMainHandoffContinuation = true;
-            }
-            if (this.pendingMainHandoffContinuation) break;
-          } else {
-            if (!this.mainHandoffRequest) {
-              await this.advanceMainSelfHandoff(
-                this.liveSessionContext().messages,
-              );
-            }
-            if (
-              this.mainHandoffRequest &&
-              this.mainHandoffContinuationForcedFor !== this.mainHandoffRequest
-            ) {
-              this.mainHandoffContinuationForcedFor = this.mainHandoffRequest;
-              this.suppressMainHandoffRunEnd = true;
-              this.pendingMainHandoffContinuation = true;
-              break;
-            }
+        // The terminal boundary runs the one boundary owner while the
+        // session is still idle-safe: a queued manual operation drains
+        // first — a request accepted mid-turn must not wait for an
+        // unrelated later prompt, and a manually queued operation always
+        // beats the automatic install below — then the terminal handoff
+        // work runs. This runs inside the awaited `agent_end` listener,
+        // which the vendor delivers before `finishRun()` clears
+        // `isStreaming`; no further loop event can follow, so the run flag
+        // is not a gate here. A terminal turn that ended on an unresolved
+        // handoff request must not expose its final answer: arm the
+        // bounded continuation the caller runs once the loop is idle. The
+        // schedule that parked the ask already charged it; an ask parked
+        // by the request hook of a single-turn run is evaluated here so
+        // the same turn continues.
+        {
+          const handoffEnabled =
+            !this.turnHadError &&
+            !this.runCancelled &&
+            this.sessionMainSelfHandoff.kind !== "off";
+          const advanced = await this.advanceMainContextAtBoundary(
+            this.liveSessionContext().messages,
+            { terminal: true, handoffEnabled },
+          );
+          if (advanced.handoffInstalled) {
+            // A valid submission whose in-turn install soft-failed (or
+            // was deferred) installed at this last chance: arm the same
+            // bounded continuation over the rebuilt context so the model
+            // sees its own handoff before any final answer is exposed. A
+            // soft fail fingerprint-spends the boundary and the run ends
+            // normally with the submission still parked for a later
+            // boundary — never silently dropped.
+            this.suppressMainHandoffRunEnd = true;
+            this.pendingMainHandoffContinuation = true;
+          }
+          if (this.pendingMainHandoffContinuation) break;
+          if (
+            handoffEnabled &&
+            !this.pendingMainHandoff &&
+            this.mainHandoffRequest &&
+            this.mainHandoffContinuationForcedFor !== this.mainHandoffRequest
+          ) {
+            this.mainHandoffContinuationForcedFor = this.mainHandoffRequest;
+            this.suppressMainHandoffRunEnd = true;
+            this.pendingMainHandoffContinuation = true;
+            break;
           }
         }
         this.acceptingSteering = false;
@@ -8895,15 +8886,6 @@ export class DesktopAgentRuntime {
         // turn open, so pending input there still applies mid-turn.)
         this.pendingSteerBinding = undefined;
         this.retainPendingSteering();
-        // The terminal boundary drains a queued rebuild while the session is
-        // still idle-safe, so a request accepted mid-turn does not wait for an
-        // unrelated later prompt. This runs inside the awaited `agent_end`
-        // listener, which the vendor delivers before `finishRun()` clears
-        // `isStreaming`; no further loop event can follow, so the run flag is
-        // not a gate here.
-        if (this.contextCheckpoints.queued) {
-          await this.applyPendingContextOperation();
-        }
         this.autonomousExecution = false;
         this.clearAgentActivity();
         this.reportMutationTermination();
@@ -9319,7 +9301,13 @@ export class DesktopAgentRuntime {
       this.transcript.appendMessage(pending.id, message, pending.imageReferences);
     }
     this.pendingSteering.clear();
-
+    // Retained input is admitted into the transcript above, so its queued
+    // objects are consumed at this boundary; delivered marks belong to
+    // this run only. Marks are never carried into the next run, whose
+    // first rebuild re-derives them from provenance.
+    this.carriedSteering.clear();
+    this.deliveredSteering.clear();
+    this.carriedRowIds.clear();
   }
   private async waitForIdleAndSteering(): Promise<void> {
     await this.agent.waitForIdle();

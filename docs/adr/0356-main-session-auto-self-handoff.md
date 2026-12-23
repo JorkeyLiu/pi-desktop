@@ -73,14 +73,21 @@ triggered rebuild.
   message-flow summary marker — no summary is ever generated). The
   injection reaches the model as a user-role message, exactly like the
   delegate summary, but is never persisted as a user row: its only home
-  is the retained tail and the durable `details.mainHandoff`
-  (`{version: 1, generation, text}` — the exact injected text) record,
-  which needs no schema change because checkpoint `details` is opaque on
-  the host. Generation continues across restarts from the chain (max
-  generation): only a record whose generation is a safe integer with
-  usable text counts — a malformed or metadata-missing record is never
-  trusted as an injection; its generation label may restart from the
-  valid records while the checkpoint's retained context stays safe. A
+  is the retained tail. The durable `details.mainHandoff` record is
+  identity-only (`{version: 1, generation}` — never the body, so the
+  text is not duplicated durably), which needs no schema change because
+  checkpoint `details` is opaque on the host; its one job is seeding the
+  generation count after a restart. Generation continues across restarts
+  from the chain (max generation): only a record whose generation is a
+  safe integer counts, and a legacy record's `text` (written before the
+  identity-only shape) is still accepted but never read or trusted — a
+  rebuild always reads the retained tail. A malformed or
+  metadata-missing record never seeds a count; its generation label may
+  restart from the valid records while the checkpoint's retained context
+  stays safe. The inverse direction is likewise safe: an older app that
+  requires `text` may fail to recognize a new identity-only record and
+  restart its generation count at 1, but the retained tail — and
+  therefore the replayed context — is unaffected either way. A
   restart replays the latest checkpoint plus the raw tail after its
   boundary. A failed checkpoint write installs nothing: the submission
   stays parked, a fingerprint of the boundary suppresses an
@@ -114,6 +121,26 @@ triggered rebuild.
   as callers already arrange. Pending steering defers an install until
   that input has landed, so the projection never races ahead of a direction
   the user already sent.
+- **One checkpoint transaction for every main boundary.** Manual
+  rebuild, undo, and main-handoff install all commit through a single
+  checkpoint transaction: one capture yields one immutable view, pure
+  preparation decides the retained tail, boundary, and source proof
+  (stamped only when the source ends at the capture's own boundary;
+  anchored plans file source-less) plus row provenance, and validation
+  completes before anything persists — the sole commit is
+  durable-before-install. The runtime boundary (never the lifecycle
+  itself) arbitrates manual-before-auto ordering, so a queued manual
+  operation drains before a handoff install advances. A
+  cancellation-generation guard refuses a transaction before its durable
+  append; an append already made is never rolled back, and the outcome
+  reports the installed checkpoint as persisted. An idle immediate
+  rebuild may fall back to the live snapshot (with a rebuild-only
+  durable-user overlay inside the transaction view, never a hidden
+  global overlay), while a queued drain and a handoff install are
+  durable-required against the capture. Install contracts still differ
+  by owner: manual operations emit their compaction events, while a
+  handoff install returns a typed soft outcome and its submission
+  stays parked on failure.
 - **Settings timing matches a model switch.** The threshold is captured at
   launch and compared by the runtime's launch identity (`matches`): a saved
   change does not touch an in-flight request; the next prompt's launch
