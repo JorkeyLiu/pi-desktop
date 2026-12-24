@@ -10,11 +10,11 @@ import {
 import { useAppStore } from "../../stores/app-store";
 import {
   Button,
-  CheckboxGroup,
   Input,
   SegmentedControl,
   Textarea,
   TooltipButton,
+  cx,
   portalOverlay,
 } from "../ui";
 import { IconFolderOpen, IconX } from "../icons";
@@ -39,6 +39,8 @@ import { SubagentFallbackModels } from "./SubagentFallbackModels";
 import { SettingsMenuSelect } from "./SettingsMenuSelect";
 
 type ToolsMode = "all" | "explicit" | "none";
+
+const MUTATING_ORDINARY_TOOLS = new Set(["Bash", "Edit", "Write"]);
 
 function toolsMode(draft: AgentDraft): ToolsMode {
   if (draft.tools === "*") return "all";
@@ -151,6 +153,16 @@ export function AgentEditorSheet({
       ...extras.map((tool) => ({ value: tool, label: tool })),
     ];
   }, [explicitTools]);
+
+  const toggleExplicitTool = (tool: string, checked: boolean) => {
+    const allowedOrder = toolOptions.map((option) => option.value);
+    const next = checked
+      ? allowedOrder.filter(
+          (candidate) => candidate === tool || explicitTools.includes(candidate),
+        )
+      : explicitTools.filter((candidate) => candidate !== tool);
+    update({ ...draft, tools: next });
+  };
 
   const setToolsMode = (next: ToolsMode) => {
     if (next === "all") update({ ...draft, tools: "*" });
@@ -280,14 +292,35 @@ export function AgentEditorSheet({
               role="radiogroup"
             />
             {mode === "explicit" ? (
-              <CheckboxGroup
-                values={explicitTools}
-                onChange={(values) => update({ ...draft, tools: [...values] })}
-                options={toolOptions}
-                label={t("extensions.subagents.tools")}
-              />
+              <div
+                className="ext-tool-pick"
+                role="group"
+                aria-label={t("extensions.subagents.tools")}
+              >
+                {toolOptions.map((option) => {
+                  const tool = option.value;
+                  const checked = explicitTools.includes(tool);
+                  return (
+                    <label
+                      key={tool}
+                      className={cx(
+                        "ext-tool-opt",
+                        checked && "is-on",
+                        MUTATING_ORDINARY_TOOLS.has(tool) && "is-mutating",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(event) => toggleExplicitTool(tool, event.target.checked)}
+                      />
+                      <code>{option.label}</code>
+                    </label>
+                  );
+                })}
+              </div>
             ) : null}
-            <p className="ext-sheet-note">
+            <p className="ext-sheet-field-hint">
               {t("agent.toolsHint", {
                 defaultValue:
                   "Ordinary tools only. Delegation follows the organization below, never this list.",

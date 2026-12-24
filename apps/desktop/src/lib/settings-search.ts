@@ -95,6 +95,7 @@ export const AGENT_VIEW_KEYS = [
   // these rows outside the editor sheet, so they stay searchable anchors:
   // the wake and self-handoff thresholds (owning kind/unit labels), and the
   // continue-on-text toggle.
+  "settings.contextManagementTitle",
   "settings.subagentExecutionTitle",
   "settings.subagentWakeTitle",
   "settings.subagentWakeKindDesc",

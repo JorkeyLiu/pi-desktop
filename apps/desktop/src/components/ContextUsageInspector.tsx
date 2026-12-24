@@ -147,7 +147,7 @@ export function ContextUsageInspector({
         ? t("chat.contextUndoAvailable")
         : rebuildAvailability === "empty"
           ? t("contextRebuild.nothingToRebuild")
-          : t("chat.contextUndoUnavailable");
+          : "";
   const isSessionRunning = useAppStore((state) =>
     state.activeSessionId
       ? state.runningSessions[state.activeSessionId] ?? state.isRunning
@@ -579,37 +579,37 @@ export function ContextUsageInspector({
           <strong title={compaction.summarized && !compaction.fallback && compaction.summary?.trim() ? compaction.summary : undefined}>~{formatCompactTokenCount(compaction.summaryTokens)}</strong>
         </div>
       ) : null}
-      <div className="context-inspector-mode" data-rebuild-mode={mode}>
-        <SegmentedControl<ContextRebuildMode>
-          className="context-inspector-mode-segment"
-          itemClassName="context-inspector-mode-item"
-          value={mode}
-          label={t("chat.contextRebuildModeLabel")}
-          disabled={modeLocked}
-          options={[
-            {
-              value: "task_flow",
-              label: t("chat.contextRebuildModeTaskFlow"),
-            },
-            {
-              value: "message_flow",
-              label: t("chat.contextRebuildModeMessageFlow"),
-            },
-          ]}
-          onChange={(next) => setModeChoice({ sessionId, mode: next })}
-        />
-        <span className="context-inspector-mode-hint">
-          {t(
-            mode === "message_flow"
-              ? "chat.contextRebuildModeMessageFlowHint"
-              : "chat.contextRebuildModeTaskFlowHint",
-          )}
-        </span>
-      </div>
       <div
         className="context-inspector-actions"
         data-rebuild-state={contextPending?.phase ?? "idle"}
       >
+        <div className="context-inspector-mode" data-rebuild-mode={mode}>
+          <SegmentedControl<ContextRebuildMode>
+            className="context-inspector-mode-segment"
+            itemClassName="context-inspector-mode-item"
+            value={mode}
+            label={t("chat.contextRebuildModeLabel")}
+            disabled={modeLocked}
+            options={[
+              {
+                value: "task_flow",
+                label: t("chat.contextRebuildModeTaskFlow"),
+              },
+              {
+                value: "message_flow",
+                label: t("chat.contextRebuildModeMessageFlow"),
+              },
+            ]}
+            onChange={(next) => setModeChoice({ sessionId, mode: next })}
+          />
+          <span className="context-inspector-mode-hint">
+            {t(
+              mode === "message_flow"
+                ? "chat.contextRebuildModeMessageFlowHint"
+                : "chat.contextRebuildModeTaskFlowHint",
+            )}
+          </span>
+        </div>
         <div
           className="context-inspector-actions-row"
           role="group"
@@ -654,9 +654,11 @@ export function ContextUsageInspector({
             {t("chat.contextUndoAction")}
           </Button>
         </div>
-        <span className="context-inspector-actions-status" role="status">
-          {actionsStatus}
-        </span>
+        {actionsStatus ? (
+          <span className="context-inspector-actions-status" role="status">
+            {actionsStatus}
+          </span>
+        ) : null}
       </div>
     </div>
   ) : null;

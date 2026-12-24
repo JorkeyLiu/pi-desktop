@@ -18,7 +18,9 @@ const editor = readFileSync(
   "utf8",
 );
 
-test("the unified Agents page keeps the global execution section on top", () => {
+test("the unified Agents page groups context and execution sections on top", () => {
+  assert.match(page, /data-testid="main-self-handoff-section"/);
+  assert.match(page, /settings\.contextManagementTitle/);
   assert.match(page, /data-testid="agent-execution-section"/);
   assert.match(page, /settings\.subagentExecutionTitle/);
   assert.match(page, /<SubagentWakeSettings settings=\{settings\} saveSettings=\{saveSettings\} \/>/);
@@ -26,7 +28,11 @@ test("the unified Agents page keeps the global execution section on top", () => 
   assert.match(page, /<SubagentContinueOnTextSettings/);
   assert.match(page, /mergeSettingsPatch\(current, patch\)/);
   assert.match(page, /createSerializedSaver\(\)/);
-  // Execution section precedes the registry list section.
+  // Context and execution sections precede the registry list section.
+  assert.ok(
+    page.indexOf("main-self-handoff-section") < page.indexOf("agent-execution-section"),
+    "context section should render above execution section",
+  );
   assert.ok(
     page.indexOf("agent-execution-section") < page.indexOf("agent-list-heading"),
     "execution section should render above the registry",

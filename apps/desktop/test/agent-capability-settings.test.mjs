@@ -85,18 +85,22 @@ test("MCP filters one list by level; skills manages explicit global/project mode
   assert.match(layout, /agent-capability-list/);
   assert.match(layout, /<SegmentedControl[\s\S]*?value=\{filter\}/);
   assert.match(layout, /settings\.capabilityFilterAll/);
-  // Skills replaces the filter with a Global/Project management switch: the
-  // picker only exists in Project mode and Global never sends a projectPath.
+  // Skills shows built-in, global, and project in one unified list with a
+  // project picker in the toolbar (no global/project mode tab).
   assert.match(skills, /useAgentSkillsManagement\(deleteArm\)/);
-  assert.match(skills, /modeSwitch=\{/);
-  assert.match(skills, /value=\{mode\}/);
-  assert.match(skills, /settings\.skillsManageGlobal/);
-  assert.match(skills, /settings\.skillsManageProject/);
-  assert.match(skills, /settings\.skillsManageModeLabel/);
-  assert.match(skills, /settings\.skillsGlobalModeDesc/);
-  assert.match(skills, /settings\.skillsProjectModeDesc/);
-  assert.match(skills, /isProjectMode \? \(/);
-  assert.match(skills, /"global"|"project"/);
+  assert.doesNotMatch(skills, /modeSwitch=\{/);
+  assert.match(skills, /<AgentProjectPicker/);
+  assert.match(skills, /settings\.builtinSkills/);
+  assert.match(skills, /settings\.globalLevel/);
+  assert.match(skills, /settings\.projectLevel/);
+  assert.ok(
+    skills.indexOf("settings.builtinSkills") < skills.indexOf("settings.globalLevel"),
+    "built-in skills group precedes global",
+  );
+  assert.ok(
+    skills.indexOf("settings.globalLevel") < skills.indexOf("settings.projectLevel"),
+    "global skills group precedes project",
+  );
   assert.doesNotMatch(skills, /CapabilityFilter/);
   assert.doesNotMatch(skills, /showGlobal|showProject/);
   assert.doesNotMatch(skills, /targetLevel/);
@@ -280,7 +284,7 @@ test("a busy row does not lock the page and a refresh does not flash skeletons",
   // Switching mode or project refetches instead of showing stale rows: the
   // fetch closes over the scope, so its identity changes with it and the
   // collection retires the in-flight request for the dead scope.
-  assert.match(management, /globalSkillsQuery\(scope\.mode, scope\.projectPath\)/);
+  assert.match(management, /globalSkillsQuery\(/);
   assert.match(management, /\}, \[scope\]\);/);
   assert.match(hostCollection, /hydrated = useRef\(false\)/);
   assert.match(hostCollection, /if \(hydrated\.current\) setRefreshing\(true\)/);
@@ -328,7 +332,7 @@ test("toggling a capability flips locally and reverts only if the host refuses",
   assert.notEqual(toggle, "", "skills toggle should be present");
   assert.match(toggle, /provenanceAfterToggle\(skill, next\)/);
   assert.match(toggle, /api\.setUserSkillEnabled\(skill\.id, next, query\)/);
-  assert.match(toggle, /toggleQueryForRow\(captured\.scope, level\)/);
+  assert.match(toggle, /toggleQueryForRow\(/);
   assert.match(toggle, /sameSkillsScope\(captured\.scope, guard\.current\.current\(\)\)/);
   assert.match(toggle, /await load\(\)/);
   assert.match(toggle, /catch[\s\S]*?enabled: skill\.enabled/);
@@ -578,7 +582,7 @@ test("project-mode global rows toggle an override and restore only that project'
   // Global management queries without a project path; Project management pairs
   // the global level with the selected project so rows carry provenance.
   assert.match(model, /if \(mode === "project" && projectPath\) return \{ level: "global", projectPath \}/);
-  assert.match(management, /toggleQueryForRow\(captured\.scope, level\)/);
+  assert.match(management, /toggleQueryForRow\(/);
   // Reset clears exactly one project's stored override and the reload is the
   // truth; it is only offered on overridden rows.
   assert.match(
@@ -586,14 +590,11 @@ test("project-mode global rows toggle an override and restore only that project'
     /api\.resetUserSkillEnabled\(skill\.id, \{ level: "global", projectPath \}\)/,
   );
   assert.match(management, /if \(!projectPath \|\| !isSkillOverrideForProject\(skill\)\) return/);
-  assert.match(skills, /\{overridden \? \(/);
-  assert.match(skills, /settings\.capabilityRestoreInheritance/);
-  assert.match(management, /settings\.capabilityInheritanceRestored/);
-  assert.match(skills, /settings\.capabilityInheritedFromGlobal/);
-  assert.match(skills, /settings\.capabilityOverriddenForProject/);
-  assert.match(skills, /settings\.skillGlobalReadOnlyHint/);
-  assert.match(skills, /settings\.skillOpenInGlobal/);
-  assert.match(skills, /settings\.skillsBuiltinsGlobalOnlyHint/);
+  assert.doesNotMatch(skills, /settings\.capabilityRestoreInheritance/);
+  assert.doesNotMatch(skills, /settings\.capabilityInheritedFromGlobal/);
+  assert.doesNotMatch(skills, /settings\.capabilityOverriddenForProject/);
+  assert.doesNotMatch(skills, /settings\.skillGlobalReadOnlyHint/);
+  assert.doesNotMatch(skills, /settings\.skillOpenInGlobal/);
   // Selection and mode switches retire in-flight loads instead of showing them.
   assert.match(model, /createSkillsScopeGuard/);
   assert.match(model, /isCurrent\(captured: \{ token: number \}\)/);

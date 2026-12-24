@@ -34,13 +34,11 @@ import { SkillMarketPanel } from "./SkillMarketPanel";
 import { AgentSkillImportPanel } from "../../features/settings/imports/AgentSkillImportPanel";
 import { ImportToggleButton } from "../../features/settings/import-workbench";
 import { SettingsMenuSelect } from "./SettingsMenuSelect";
-import { SegmentedControl, TooltipButton } from "../ui";
+import { TooltipButton } from "../ui";
 import {
   SKILLS_GLOBAL_PATH,
-  isSkillOverrideForProject,
   projectSkillsPath,
   type ManagedUserSkill,
-  type SkillsManagementMode,
 } from "./skills-management-model";
 import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
 
@@ -59,8 +57,6 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
    const deleteArm = useArmedDelete();
    const management = useAgentSkillsManagement(deleteArm);
   const {
-    mode,
-    setMode,
     goGlobal,
     selectedProjectPath,
     setSelectedProjectPath,
@@ -86,7 +82,6 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
     destination,
     toggle,
     toggleBuiltin,
-    resetInheritance,
     openCreate,
     openEdit,
     saveEditor,
@@ -101,7 +96,6 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
   const [importOpen, setImportOpen] = useState(false);
   const [moveProjectChoice, setMoveProjectChoice] = useState<string>("");
 
-  const isProjectMode = mode === "project";
   const rowKey = (level: "global" | "project", id: string) => `${level}:${id}`;
   const builtinRowKey = (id: string) => `builtin:${id}`;
 
@@ -132,32 +126,7 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
     [options, selectedProjectPath],
   );
 
-  const modeSegments = useMemo(
-    () =>
-      [
-        {
-          value: "global" as SkillsManagementMode,
-          label: (
-            <>
-              {t("settings.skillsManageGlobal")}
-              <span className="agent-capability-segment-count">{counts.global}</span>
-            </>
-          ),
-        },
-        {
-          value: "project" as SkillsManagementMode,
-          label: (
-            <>
-              {t("settings.skillsManageProject")}
-              <span className="agent-capability-segment-count">{counts.project}</span>
-            </>
-          ),
-        },
-      ],
-    [counts, t],
-  );
-
-   const newSkillTitle = !destination.ok
+  const newSkillTitle = !destination.ok
      ? t("settings.selectProjectFirst")
      : destination.level === "project"
        ? t("settings.capabilityCreateInProject")
@@ -204,8 +173,8 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
     return (
       <SkillMarketPanel
         installedIds={[...globalSkills, ...projectSkills].map((skill) => skill.id)}
-        level={isProjectMode && selectedProjectPath ? "project" : "global"}
-        projectPath={isProjectMode ? (selectedProjectPath ?? undefined) : undefined}
+        level="global"
+        projectPath={undefined}
         projectName={projectName}
         onGoGlobal={goGlobal}
         onBack={() => {
@@ -240,18 +209,15 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
           )
         }
         actions={
-          editable ? (
-            <CapabilityToggle
-              checked={skill.enabled}
-              busy={busy}
-              label={t("settings.toggleCapability", { name })}
-              onChange={() => void toggleBuiltin(skill)}
-            />
-          ) : (
-            <CapabilityButton onClick={goGlobal}>
-              {t("settings.skillOpenInGlobal")}
-            </CapabilityButton>
-          )
+          <CapabilityToggle
+            checked={skill.enabled}
+            busy={busy}
+            disabled={!editable}
+            label={t("settings.toggleCapability", { name })}
+            onChange={() => {
+              if (editable) void toggleBuiltin(skill);
+            }}
+          />
         }
       />
     );
@@ -339,63 +305,6 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
                 if (!open) setArmed(null);
               }}
             />
-            <CapabilityToggle
-              checked={skill.enabled}
-              busy={busy}
-              label={t("settings.toggleCapability", { name })}
-              onChange={() => void toggle(skill, "global")}
-            />
-          </>
-        }
-      />
-    );
-  };
-
-  const renderProjectContextRow = (skill: ManagedUserSkill) => {
-    // Project management borrows the global document: the switch writes a
-    // per-project override only, and content stays in Global management.
-    const key = `context:${skill.id}`;
-    const name = skill.name || skill.id;
-    const busy = busyId === rowKey("global", skill.id);
-    const overridden = isSkillOverrideForProject(skill);
-    return (
-      <CapabilityRow
-        key={key}
-        glyph={<IconBookOpen size={16} />}
-        name={name}
-        off={!skill.enabled}
-        badges={
-          <>
-            <span className="agent-capability-badge is-level">
-              {t("settings.capabilityFilterGlobal")}
-            </span>
-            <span className="agent-capability-badge">
-              {overridden
-                ? t("settings.capabilityOverriddenForProject")
-                : t("settings.capabilityInheritedFromGlobal")}
-            </span>
-          </>
-        }
-        description={skill.description || t("settings.noCapabilityDescription")}
-        meta={
-          <span className="agent-capability-hint">
-            {t("settings.skillGlobalReadOnlyHint")}
-          </span>
-        }
-        actions={
-          <>
-            {overridden ? (
-              <CapabilityButton
-                busy={busy}
-                title={t("settings.capabilityRestoreInheritance")}
-                onClick={() => void resetInheritance(skill)}
-              >
-                {t("settings.capabilityRestoreInheritance")}
-              </CapabilityButton>
-            ) : null}
-            <CapabilityButton onClick={goGlobal}>
-              {t("settings.skillOpenInGlobal")}
-            </CapabilityButton>
             <CapabilityToggle
               checked={skill.enabled}
               busy={busy}
@@ -503,28 +412,16 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
     <AgentCapabilityPage
       toolbar={
         <CapabilityToolbar
-          modeSwitch={
-            <SegmentedControl
-              value={mode}
-              onChange={setMode}
-              options={modeSegments}
-              label={t("settings.skillsManageModeLabel")}
-              className="agent-capability-segment"
-              itemClassName="agent-capability-segment-btn"
-            />
-          }
           search={search}
           onSearchChange={setSearch}
           searchPlaceholder={t("extensions.skills.searchPlaceholder")}
           projectPicker={
-            isProjectMode ? (
-              <AgentProjectPicker
-                value={selectedProjectPath}
-                options={options}
-                label={t("settings.selectProject")}
-                onChange={setSelectedProjectPath}
-              />
-            ) : undefined
+            <AgentProjectPicker
+              value={selectedProjectPath}
+              options={options}
+              label={t("settings.selectProject")}
+              onChange={setSelectedProjectPath}
+            />
           }
           actions={
             <>
@@ -532,7 +429,7 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
                 open={importOpen}
                 controls="agent-skills-import-panel"
                 label={t("settings.importSkillFromTools")}
-                 disabled={!destination.ok}
+                disabled={!destination.ok}
                 onClick={() => setImportOpen((current) => !current)}
               />
               <CapabilityButton variant="primary" title={newSkillTitle} onClick={openCreate}>
@@ -545,9 +442,6 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
         />
       }
     >
-      <p className="agent-capability-scope-note">
-        {isProjectMode ? t("settings.skillsProjectModeDesc") : t("settings.skillsGlobalModeDesc")}
-      </p>
       <section
         id="agent-skills-import-panel"
         className="settings-card-block import-inline-section"
@@ -621,7 +515,7 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
             message={t("settings.capabilityNoMatches")}
             icon={<IconBookOpen size={18} />}
           />
-        ) : !isProjectMode ? (
+        ) : (
           <>
             <CapabilityGroupHeader
               label={t("settings.builtinSkills")}
@@ -648,9 +542,6 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
             ) : (
               visible.global.map(renderGlobalRow)
             )}
-          </>
-        ) : (
-          <>
             <CapabilityGroupHeader
               label={t("settings.projectLevel")}
               path={projectSkillsPath(selectedProjectPath)}
@@ -669,23 +560,6 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
             ) : (
               visible.project.map(renderProjectRow)
             )}
-            <CapabilityGroupHeader
-              label={
-                selectedProjectPath
-                  ? t("settings.skillsGlobalForProject", {
-                      project: projectName ?? projectDisplayName(selectedProjectPath),
-                    })
-                  : t("settings.globalLevel")
-              }
-              path={SKILLS_GLOBAL_PATH}
-              count={visible.global.length}
-            />
-            {visible.global.map(renderProjectContextRow)}
-            <CapabilityGroupHeader
-              label={t("settings.builtinSkills")}
-              count={visible.builtins.length}
-            />
-            {visible.builtins.map((skill) => renderBuiltinRow(skill, false))}
           </>
         )}
       </CapabilityPanel>

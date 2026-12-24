@@ -1,6 +1,7 @@
 import {
   BUILTIN_DEFAULT_AGENT,
   BUILTIN_DEFAULT_AGENT_ID,
+  BUILTIN_GENERAL_AGENT_ID,
   availableAgents,
   normalizeAgentId,
   resolveAgentLaunch,
@@ -11,19 +12,21 @@ import {
 /**
  * Display rules for the one unified agent catalog.
  *
- * The builtin row is one product identity whose visible name is localized by
- * the renderer; a user definition keeps the name it was given, at every scope
- * — including a user file that shadows the builtin `default` id. Availability
- * is the only listing rule: any enabled agent may be started directly, and
- * organization never filters this list.
+ * Builtin rows are product identities whose visible names are localized by
+ * the renderer (`default` and `general`); a user definition keeps the name it
+ * was given, at every scope — including a user file that shadows a builtin id.
+ * Availability is the only listing rule: any enabled agent may be started
+ * directly, and organization never filters this list.
  */
 export function agentDisplayName(
   agent: Pick<AgentDefinition, "id" | "name" | "scope">,
   t: (key: string) => string,
 ): string {
-  return agent.scope === "builtin"
-    ? t("primaryAgent.builtinName")
-    : agent.name?.trim() || agent.id;
+  if (agent.scope === "builtin") {
+    if (agent.id === BUILTIN_DEFAULT_AGENT_ID) return t("primaryAgent.builtinName");
+    if (agent.id === BUILTIN_GENERAL_AGENT_ID) return t("primaryAgent.builtinGeneralName");
+  }
+  return agent.name?.trim() || agent.id;
 }
 
 /**

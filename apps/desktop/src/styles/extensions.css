@@ -384,6 +384,19 @@
   font-family: var(--font-mono);
 }
 
+.ext-tool-opt input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--ds-accent);
+  cursor: pointer;
+}
+
+.ext-tool-opt.is-mutating input[type="checkbox"] {
+  accent-color: var(--ds-warning);
+}
+
 .ext-tool-opt:hover {
   background: var(--ds-tile-deep);
 }
@@ -1148,6 +1161,13 @@
   font-size: var(--text-xs-plus);
   line-height: var(--leading-normal);
   max-width: 30ch;
+}
+
+.ext-sheet-field-hint {
+  margin: 0;
+  color: var(--ds-text-faint);
+  font-size: var(--text-xs-plus);
+  line-height: var(--leading-normal);
 }
 
 .ext-sheet-warning {
