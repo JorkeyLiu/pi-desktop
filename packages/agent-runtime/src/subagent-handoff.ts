@@ -420,7 +420,7 @@ export function renderMainHandoffSummary(input: {
   generation: number;
 }): string {
   return [
-    `[main-session handoff ${input.generation}] Your earlier working history in this session was replaced by a message-flow rebuild plus the handoff below, which you wrote. The task, the tools, and the permissions are unchanged, and any delegations you started are still running. The original user messages and your direct replies are kept above it, unchanged. Continue from the handoff and do not redo what it records as done.`,
+    `[main-session handoff ${input.generation}] Your earlier working history in this session was replaced by a message-flow rebuild plus the handoff below, which you wrote. The task, the tools, and the permissions are unchanged, and any delegations you started keep their own state — check their current status before assuming whether they are running or awaiting collection. The original user messages and your direct replies are kept above it, unchanged. Continue from the handoff and do not redo what it records as done.`,
     "",
     input.payload.text,
   ].join("\n");

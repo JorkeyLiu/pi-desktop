@@ -461,14 +461,24 @@ compaction never resurrects raw rows from before that boundary.
 The optional `anchorMessageId` is an inclusive end: when present (the last
 durable message id of the chosen assistant turn), the transcript head through
 the anchor is projected and every row after it is kept verbatim raw; when
-absent, the rebuild projects through the tail. An anchor that is not found in
-the transcript is refused and installs nothing.
+absent on an idle session, the rebuild projects through the tail (a
+non-anchored request accepted while busy freezes its prefix instead — see
+below). An anchor that is not found in the transcript is refused and installs
+nothing.
 
 An active turn is not a refusal here. The request is accepted
 (`accepted: true`) and the rebuild is queued to the next safe turn boundary,
 after the running assistant turn and its tool results settle and before the
 next provider request, so no context is swapped under a live stream. An idle
 session rebuilds at once.
+A non-anchored request accepted while a turn is running additionally freezes
+its safe prefix at acceptance (runtime §5.1a, **D683**): the queued rebuild
+installs against that frozen prefix — the projection boundary — at the next
+safe boundary, while rows recorded after acceptance ride raw inside the
+installed checkpoint's `retainedTail` suffix (the checkpoint is physically
+filed at the drain capture's boundary; runtime §5.1a). An idle request and an
+explicitly anchored request are unchanged, and undo (§5.4b) keeps its existing
+drain.
 
 The call is not a status poll: it resolves once the request is admitted, not
 when the checkpoint exists, because a streaming session admits a rebuild long

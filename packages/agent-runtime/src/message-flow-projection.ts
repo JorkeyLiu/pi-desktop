@@ -74,15 +74,66 @@ export type MessageFlowProjectionOptions = {
   imageReferences?: ReadonlyArray<readonly string[] | undefined>;
 };
 
-/** One turn of the transcript: a user boundary plus the work that followed. */
-type Turn = {
+/**
+ * One turn of the transcript: a user boundary plus the work that followed.
+ * The one segmentation every transcript consumer shares — the message-flow
+ * selector, and the busy-rebuild freeze that must split a window at the
+ * same turn boundary the selector sees.
+ */
+export type TranscriptTurn = {
   /** First source index of the turn. */
   start: number;
   /** One past the last source index of the turn. */
   end: number;
   /** UI-equivalent parts, in the order the transcript presents them. */
   parts: TurnPartShape[];
+  /** Source index of each part, in the order `parts` was built. */
+  partIndexes: number[];
 };
+
+/**
+ * Split a transcript into turns: every user message opens a turn, every
+ * system message closes the turn it follows without opening one, and work
+ * recorded before any user message still belongs to a turn of its own.
+ * `openTurn` is the turn still in force at the window's end — the one a
+ * later message could still join — or `undefined` when a system row (or an
+ * empty window) left none open.
+ */
+export function segmentTranscriptTurns(source: readonly AgentMessage[]): {
+  turns: TranscriptTurn[];
+  openTurn?: TranscriptTurn;
+} {
+  const turns: TranscriptTurn[] = [];
+  let turn: TranscriptTurn | undefined;
+  for (let index = 0; index < source.length; index += 1) {
+    const message = source[index]!;
+    if (message.role === "system") {
+      turn = undefined;
+      continue;
+    }
+    if (message.role === "user") {
+      turn = { start: index, end: index + 1, parts: [], partIndexes: [] };
+      turns.push(turn);
+      continue;
+    }
+    if (!turn) {
+      turn = { start: index, end: index + 1, parts: [], partIndexes: [] };
+      turns.push(turn);
+    }
+    turn.end = index + 1;
+    if (message.role === "toolResult") {
+      turn.parts.push({ kind: "activity" });
+      turn.partIndexes.push(index);
+      continue;
+    }
+    if (message.role !== "assistant") continue;
+    for (const part of assistantParts(message)) {
+      turn.parts.push(part);
+      turn.partIndexes.push(index);
+    }
+  }
+  return { turns, openTurn: turn };
+}
 
 /** Whether the assistant message records a failure the user must still see. */
 function assistantHasError(message: AgentMessage): boolean {
@@ -173,66 +224,35 @@ export function projectMessageFlow(
     }
   }
 
-  // Turns split at every user and system message. The system declarations are
-  // carried by the checkpoint's own journal, not by the projected tail, but
-  // they still end the turn they precede so a later fragment cannot make the
-  // previous text look like a final answer.
-  const turns: Turn[] = [];
-  let turn: Turn | undefined;
-  /** Source index of each part, in the order `turn.parts` was built. */
-  const partIndexes = new Map<Turn, number[]>();
-  for (let index = 0; index < source.length; index += 1) {
-    const message = source[index]!;
+  // Turns split at every user and system message (see
+  // `segmentTranscriptTurns`). The system declarations are carried by the
+  // checkpoint's own journal, not by the projected tail, but they still end
+  // the turn they precede so a later fragment cannot make the previous text
+  // look like a final answer. The counts the segmentation used to carry
+  // ride along here, over the same source rows.
+  for (const message of source) {
     if (message.role === "assistant") {
       for (const block of contentBlocks(message)) {
         if (isRecord(block) && block.type === "thinking") {
           stats.droppedThinking += 1;
         }
       }
-    }
-    if (message.role === "system") {
-      turn = undefined;
+    } else if (
+      message.role === "system" ||
+      (message.role !== "user" && message.role !== "toolResult")
+    ) {
       stats.droppedMessages += 1;
-      continue;
-    }
-    if (message.role === "user") {
-      turn = { start: index, end: index + 1, parts: [] };
-      turns.push(turn);
-      partIndexes.set(turn, []);
-      continue;
-    }
-    if (!turn) {
-      // Work recorded before any user message still belongs to a turn; the
-      // projection never drops a row just because no user preceded it.
-      turn = { start: index, end: index + 1, parts: [] };
-      turns.push(turn);
-      partIndexes.set(turn, []);
-    }
-    turn.end = index + 1;
-    const indexes = partIndexes.get(turn)!;
-    if (message.role === "toolResult") {
-      turn.parts.push({ kind: "activity" });
-      indexes.push(index);
-      continue;
-    }
-    if (message.role !== "assistant") {
-      stats.droppedMessages += 1;
-      continue;
-    }
-    for (const part of assistantParts(message)) {
-      turn.parts.push(part);
-      indexes.push(index);
     }
   }
+  const { turns } = segmentTranscriptTurns(source);
 
   /** Assistant messages that are direct replies to the user. */
   const responses = new Set<number>();
   /** The real `asktool` call pairs an assistant message carries. */
   const pairCalls = new Map<number, ProjectedCall[]>();
   for (const current of turns) {
-    const indexes = partIndexes.get(current)!;
     for (const position of selectTurnResponseIndexes(current.parts)) {
-      responses.add(indexes[position]!);
+      responses.add(current.partIndexes[position]!);
     }
     for (let index = current.start; index < current.end; index += 1) {
       const message = source[index]!;

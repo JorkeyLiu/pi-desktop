@@ -41,6 +41,10 @@ export function createNestedDelegationModel(respond) {
       calls?.length
         ? {
             role: "assistant",
+            // A response may carry progress text beside its tool calls;
+            // scenarios that pass only calls or only text keep the exact
+            // legacy delta shape.
+            ...(text ? { content: text } : {}),
             tool_calls: calls.map((call, index) => ({
               index,
               id: call.id,
@@ -62,14 +66,27 @@ export function createNestedDelegationModel(respond) {
     const base = { id, object: "response", model, status: "in_progress" };
     send({ type: "response.created", response: base });
     const output = [];
+    let nextOutputIndex = 0;
+    if (calls?.length && text) {
+      // Progress text beside the calls, as its own message item first.
+      const item = { type: "message", id: `msg_${id}`, role: "assistant", content: [{ type: "output_text", text, annotations: [] }], status: "completed" };
+      output.push(item);
+      send({ type: "response.output_item.added", output_index: nextOutputIndex, item: { ...item, content: [], status: "in_progress" } });
+      send({ type: "response.content_part.added", item_id: item.id, output_index: nextOutputIndex, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
+      send({ type: "response.output_text.delta", item_id: item.id, output_index: nextOutputIndex, content_index: 0, delta: text });
+      send({ type: "response.output_text.done", item_id: item.id, output_index: nextOutputIndex, content_index: 0, text });
+      send({ type: "response.content_part.done", item_id: item.id, output_index: nextOutputIndex, content_index: 0, text: item.content[0] });
+      send({ type: "response.output_item.done", output_index: nextOutputIndex, item });
+      nextOutputIndex += 1;
+    }
     if (calls?.length) {
       calls.forEach((call, index) => {
         const item = { type: "function_call", id: `fc_${call.id}`, call_id: call.id, name: call.name, arguments: JSON.stringify(call.args ?? {}), status: "completed" };
         output.push(item);
-        send({ type: "response.output_item.added", output_index: index, item: { ...item, arguments: "", status: "in_progress" } });
-        send({ type: "response.function_call_arguments.delta", item_id: item.id, output_index: index, delta: item.arguments });
-        send({ type: "response.function_call_arguments.done", item_id: item.id, output_index: index, arguments: item.arguments, name: call.name });
-        send({ type: "response.output_item.done", output_index: index, item });
+        send({ type: "response.output_item.added", output_index: nextOutputIndex + index, item: { ...item, arguments: "", status: "in_progress" } });
+        send({ type: "response.function_call_arguments.delta", item_id: item.id, output_index: nextOutputIndex + index, delta: item.arguments });
+        send({ type: "response.function_call_arguments.done", item_id: item.id, output_index: nextOutputIndex + index, arguments: item.arguments, name: call.name });
+        send({ type: "response.output_item.done", output_index: nextOutputIndex + index, item });
       });
     } else {
       const body = text ?? "Finished";

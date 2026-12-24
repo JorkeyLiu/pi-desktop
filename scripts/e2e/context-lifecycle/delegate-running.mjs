@@ -177,6 +177,11 @@ export async function runDelegateRunning({ keep, modeArg }) {
           beforeTask,
         );
         assert.deepEqual(summaryReq.toolNames ?? [], [], "the summary request declares no tools, even with a delegate running");
+        // The summary-input delegation fact is asserted at the END of
+        // this scenario (see below): inside the serialized conversation
+        // the Task started receipt already names the delegation, so any
+        // in-conversation search would mistake that receipt for proof
+        // that the runtime fed the summary a direct-delegation fact.
         const continued = await waitForRequest(
           model,
           (r) => r.index > summaryReq.index && !isSummaryRequest(r) && framedInjections(r).length === 1 && JSON.stringify(framedInjections(r)[0]).includes(HANDOFF),
@@ -235,6 +240,26 @@ export async function runDelegateRunning({ keep, modeArg }) {
         await driver.waitForIdle(sessionId, "delegate-running: final turn settled");
         assertNoModelHandoffExposure(model.state.requests.slice(beforeTask), "delegate-running");
         assertClean(driver, model);
+        // Conversation-external delegation fact: strip the serialized
+        // `<conversation>` block (the transport's own framing, see
+        // `requestSummary` in pi-runtime-compaction-summary.ts) and
+        // require the current direct delegation's identity AND a
+        // live-status word in what remains — runtime-supplied fact
+        // outside the conversation, never the in-conversation Task
+        // started receipt. No internal receipt wording is locked, and
+        // nothing forces the model to restate either fact in its
+        // output. On a runtime that has not landed this fact the
+        // assertion is red by design (pending final review); every
+        // other assertion above has already passed by this point.
+        const outsideConversation = summaryReq.raw.replace(/<conversation>[\s\S]*?<\/conversation>/g, "");
+        const hasExternalDelegationFact =
+          outsideConversation.includes(delegationId)
+          && /running|started|executing|working/i.test(outsideConversation);
+        runResult.phases.handoffWhileRunning.summaryExternalDelegationFact = hasExternalDelegationFact;
+        assert.ok(
+          hasExternalDelegationFact,
+          "the isolated summary input carries the current direct delegation identity/status OUTSIDE the serialized conversation (runtime fact, not the Task receipt)",
+        );
         return runResult;
       } finally {
         await driver.stop();

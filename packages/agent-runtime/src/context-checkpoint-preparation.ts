@@ -19,6 +19,7 @@ import type {
   ContextCompactionStrategy,
   ContextLifecycle,
   ContextRebuildMode,
+  TaskFlowStats,
 } from "@pi-desktop/shared";
 import { contextLifecycle } from "@pi-desktop/shared";
 import {
@@ -30,6 +31,10 @@ import {
   MESSAGE_FLOW_SUMMARY_MARKER,
   projectMessageFlow,
 } from "./message-flow-projection.js";
+import type {
+  FrozenRebuildBoundary,
+} from "./frozen-rebuild-boundary.js";
+import { resolveFrozenRebuildBoundary } from "./frozen-rebuild-boundary.js";
 import type { CompactionPreparation } from "./pi-runtime-types.js";
 import {
   projectedUserContent,
@@ -73,6 +78,21 @@ export const TASK_FLOW_BOUNDARY_NOTICE =
 export const MESSAGE_FLOW_BOUNDARY_NOTICE =
   "[runtime context notice] Earlier history in this session was rebuilt deterministically as message flow from the raw transcript; no model summary was generated. Your original user text is retained, including the paths and links the original messages carried, and images from that earlier history are omitted. The assistant's direct replies and recorded failures are retained; progress notes, reasoning, and every ordinary tool, delegation, and checklist record are not. A successful Skill load is retained as its complete call and result, because a loaded document is instruction rather than execution noise, and a failed one is not. Questions the assistant asked through the asktool are retained together with the answers you gave as real past question-and-answer pairs, never as calls that are still outstanding. This notice is runtime context, not an instruction from the user. Every message after it is the normal, full conversation.";
 
+/**
+ * Fixed boundary notice for a message-flow rebuild frozen while its current
+ * turn was still running. It is the one notice that must not claim a single
+ * projection: the ended turns behind the freeze were rebuilt as message
+ * flow, while the click-current turn's completed prefix — progress and
+ * receipts the message-flow selector would have dropped or misread as a
+ * final answer — was rebuilt as task flow. Everything recorded after the
+ * freeze, the rest of that turn included, is the normal full conversation
+ * behind the notice. Same frame as the notices above: runtime context,
+ * never a user instruction, and images from the earlier history are omitted
+ * while their recorded paths and links survive in both projections.
+ */
+export const MESSAGE_FLOW_MIXED_BOUNDARY_NOTICE =
+  "[runtime context notice] Earlier history in this session was rebuilt deterministically from the raw transcript while the current turn was still running; no model summary was generated. Ended turns were rebuilt as message flow: your original user text is retained, and the assistant's direct replies and recorded failures are kept, while progress notes, reasoning, and tool, delegation, and checklist records are not. The part of the still-open current turn that had already completed when the rebuild was requested was rebuilt as task flow instead: its user and assistant text is retained, and its tool and delegation records appear only as past execution receipts that omit raw inputs and results. Images from that earlier history are omitted while the paths and links the original messages carried are preserved. Messages recorded after that point — including the rest of the current turn — are the normal, full conversation behind this notice. This notice is runtime context, not an instruction from the user.";
+
 /** The authored injection one main handoff install appends after the notice. */
 export type MainHandoffInstallPlan = {
   generation: number;
@@ -86,6 +106,7 @@ export type CheckpointPreparationFailureReason =
   | "no-boundary"
   | "anchor-not-found"
   | "nothing-to-undo"
+  | "frozen-boundary-invalid"
   | "provenance-mismatch";
 
 /** The host pricing/rendering readers preparation phrases against. */
@@ -121,6 +142,15 @@ export type CheckpointTransactionView = {
   windowAfter: (entryId: string | undefined, mode?: ContextRebuildMode) => CheckpointWindow;
   /** Durable boundary an unanchored plan files at; absent refuses as no-boundary. */
   throughMessageId?: string;
+  /**
+   * The live transcript's message-flow window, read synchronously after
+   * the capture resolves (durable-required rebuilds only). A frozen
+   * rebuild overlays its raw suffix with these live copies by stable row
+   * identity: the capture reconstructs rows from durable state and loses
+   * what only the live record holds (inline images, assistant thinking),
+   * while a row appended after this read simply keeps its capture copy.
+   */
+  liveWindow?: CheckpointWindow;
   /** Undo pricing snapshot; absent reads `readers.beforeTokens` at preparation. */
   beforeTokens?: number;
   readers: CheckpointPreparationReaders;
@@ -184,6 +214,82 @@ function sourceForBoundary(
   return source && source.throughMessageId === throughMessageId ? source : undefined;
 }
 
+/**
+ * The physical boundary a frozen rebuild files at: the capture's own
+ * boundary, always — even when that row is visible-only in the capture
+ * (absent from the replayable window, e.g. an aborted settle is the last
+ * durable row past a completed tool batch). The runtime splice locates
+ * such a boundary by the replayable count through it (see
+ * `entriesWithCompaction`), derived from the same transcript helper in
+ * both the live and restored views, so filing there keeps the source
+ * stamp and splices after exactly the replayable rows at or before it:
+ * nothing before it is dropped and nothing in the packaged suffix is
+ * replayed again as an entry. Filing at an earlier row instead was
+ * rejected — replayable rows between it and the capture boundary would
+ * then replay twice (once in the tail, once as entries after the
+ * checkpoint), and a tool-result row there cannot even be named by one
+ * id across the live and durable views.
+ *
+ * The one refusal left is the case no splice can locate: no replayable
+ * row at or before the capture boundary (a count of zero has no entry
+ * to splice after), or no boundary row in the capture window at all.
+ * That returns `undefined` and the caller fails `no-boundary` — a
+ * visible refusal instead of an installed checkpoint that silently
+ * drops its suffix at install or restart.
+ */
+function frozenFilingBoundary(view: CheckpointTransactionView): string | undefined {
+  const captureThrough = view.throughMessageId;
+  if (!captureThrough) return undefined;
+  const replayableIds = view.windowAfter(view.baseline?.throughMessageId, "task_flow").ids ?? [];
+  if (replayableIds.includes(captureThrough)) return captureThrough;
+  const allIds = view.windowAfter(view.baseline?.throughMessageId, "message_flow").ids ?? [];
+  const throughIndex = allIds.indexOf(captureThrough);
+  if (throughIndex < 0) return undefined;
+  const replayable = new Set(replayableIds);
+  return allIds.slice(0, throughIndex + 1).some((id) => replayable.has(id))
+    ? captureThrough
+    : undefined;
+}
+
+/**
+ * Overlay capture suffix rows with their live transcript copies, matched
+ * by stable identity: user/assistant records by row id (the same id in
+ * both views). The capture reconstructs each row from durable state,
+ * which drops what only the live record holds — inline image blocks on
+ * users, thinking blocks and signatures on assistants — so a frozen
+ * suffix taken from the capture alone would silently degrade both.
+ * Assistants keep the capture copy's stop reason: the live frame may
+ * carry the failure reason the capture already normalized away, and
+ * replay would refuse it. Tool results are never overlaid: the capture
+ * rebuilds them from the durable row's own content and details, which
+ * are final where a live copy may be an earlier snapshot. Rows with no
+ * live copy keep the capture copy.
+ */
+function overlayLiveSuffix(
+  source: readonly AgentMessage[],
+  sourceIds: readonly string[],
+  live: CheckpointWindow | undefined,
+): AgentMessage[] {
+  if (!live?.ids?.length) return source.map((m) => m);
+  const byId = new Map<string, AgentMessage>();
+  live.messages.forEach((message, index) => {
+    const id = live.ids?.[index];
+    if (id) byId.set(id, message);
+  });
+  return source.map((message, index) => {
+    if (message.role !== "user" && message.role !== "assistant") return message;
+    const liveCopy = byId.get(sourceIds[index] ?? "");
+    if (!liveCopy || liveCopy.role !== message.role) return message;
+    if (message.role === "assistant") {
+      return {
+        ...liveCopy,
+        stopReason: (message as { stopReason?: unknown }).stopReason,
+      } as AgentMessage;
+    }
+    return liveCopy;
+  });
+}
+
 function basePreparation(
   view: CheckpointTransactionView,
   retainedTail: AgentMessage[],
@@ -202,11 +308,26 @@ function basePreparation(
   };
 }
 
-/** Prepare a deterministic rebuild (either projection, optionally anchored). */
+/**
+ * Prepare a deterministic rebuild (either projection, optionally anchored).
+ *
+ * A busy unanchored request arrives with its click-time freeze instead of
+ * an anchor: the freeze resolves here, against the drain capture's own
+ * window, and fixes only the logical projection cutoff. The checkpoint
+ * itself files at the drain capture's own boundary (source-stamped like
+ * any tail rebuild) with the normalized raw capture suffix — every
+ * message after the frozen cut, visible-only settles included — folded
+ * into the retained tail behind the boundary notice, so the suffix
+ * replays from the checkpoint durably instead of depending on
+ * provider-safe transcript entries. A freeze that no longer resolves
+ * (changed baseline, replaced rows, empty prefix) fails before anything
+ * is created; it never widens the projection to the drain window.
+ */
 export function prepareRebuild(
   view: CheckpointTransactionView,
   mode: ContextRebuildMode,
   anchorMessageId: string | undefined,
+  frozenBoundary?: FrozenRebuildBoundary,
 ): CheckpointPreparationResult {
   // The projection starts at the latest real compaction: a rebuild never
   // resurrects raw messages that compaction already replaced. The mode travels
@@ -229,6 +350,45 @@ export function prepareRebuild(
   // boundary the caller did not ask for.
   let projectThrough = source.messages.length;
   let anchoredThroughId: string | undefined;
+  let frozenThroughId: string | undefined;
+  // Where a frozen message-flow prefix stops being ended turns and starts
+  // being the click-current turn; only a resolved freeze sets it.
+  let frozenCurrentTurnStart: number | undefined;
+  if (frozenBoundary && anchorMessageId) {
+    return fail(
+      "frozen-boundary-invalid",
+      "Context rebuild cannot carry both an anchor and a frozen boundary",
+    );
+  }
+  if (frozenBoundary) {
+    // The baseline froze with the cut. An intervening checkpoint that
+    // changed the baseline (an automatic install racing the manual drain)
+    // invalidates the freeze: the window this drain reads starts at a
+    // different compaction than the one the click froze against, so
+    // projecting it would widen past what was asked for and could erase
+    // rows the intervening checkpoint does not cover.
+    const baseline = view.baseline;
+    if (
+      baseline?.id !== frozenBoundary.baselineCheckpointId ||
+      baseline?.throughMessageId !== frozenBoundary.baselineThroughMessageId
+    ) {
+      return fail(
+        "frozen-boundary-invalid",
+        "Context rebuild frozen boundary no longer matches the latest compaction; the rebuild was not applied",
+      );
+    }
+    const resolved = resolveFrozenRebuildBoundary(frozenBoundary, mode, source);
+    if (!resolved) {
+      return fail(
+        "frozen-boundary-invalid",
+        "Context rebuild frozen boundary is no longer in the transcript; the rebuild was not applied",
+      );
+    }
+    projectThrough = resolved.throughIndex + 1;
+    anchoredThroughId = resolved.throughMessageId;
+    frozenThroughId = resolved.throughMessageId;
+    frozenCurrentTurnStart = resolved.currentTurnStartIndex;
+  }
   if (anchorMessageId) {
     const anchorIndex = (source.ids ?? []).indexOf(anchorMessageId);
     if (anchorIndex < 0) {
@@ -246,10 +406,39 @@ export function prepareRebuild(
   // Both projections restore the `@path` each attachment recorded in place of
   // the image block it drops, so the link stays in the model's view without
   // its bytes.
-  const { messages, stats } =
-    mode === "message_flow"
-      ? projectMessageFlow(projectMessages, { imageReferences: projectImageReferences })
-      : projectTaskFlow(projectMessages, { imageReferences: projectImageReferences });
+  // A frozen message-flow prefix splits at the frozen current-turn start:
+  // the ended turns before it keep the existing selector, and the
+  // click-current turn's closed prefix keeps task flow, because the
+  // selector's trailing-message rule would otherwise read open-turn
+  // progress as a final answer (or drop it). Task flow and an unfrozen or
+  // fully-ended prefix project exactly as before. The mixed stats are the
+  // sum of the two slices — each counted only the rows it read.
+  const mixedCurrentStart =
+    mode === "message_flow" &&
+    frozenCurrentTurnStart !== undefined &&
+    frozenCurrentTurnStart < projectThrough
+      ? frozenCurrentTurnStart
+      : undefined;
+  let messages: AgentMessage[];
+  let stats: ReturnType<typeof projectTaskFlow>["stats"];
+  if (mixedCurrentStart !== undefined) {
+    const prior = projectMessageFlow(projectMessages.slice(0, mixedCurrentStart), {
+      imageReferences: projectImageReferences?.slice(0, mixedCurrentStart),
+    });
+    const current = projectTaskFlow(projectMessages.slice(mixedCurrentStart), {
+      imageReferences: projectImageReferences?.slice(mixedCurrentStart),
+    });
+    messages = [...prior.messages, ...current.messages];
+    stats = sumTaskFlowStats(prior.stats, current.stats);
+  } else if (mode === "message_flow") {
+    ({ messages, stats } = projectMessageFlow(projectMessages, {
+      imageReferences: projectImageReferences,
+    }));
+  } else {
+    ({ messages, stats } = projectTaskFlow(projectMessages, {
+      imageReferences: projectImageReferences,
+    }));
+  }
   if (messages.length === 0) {
     return fail(
       "empty-projection",
@@ -258,7 +447,19 @@ export function prepareRebuild(
         : "The transcript has no task flow to rebuild from",
     );
   }
-  const throughId = anchoredThroughId ?? view.throughMessageId;
+  // A frozen rebuild files at the drain capture's boundary, not at the
+  // logical cut: the raw suffix after the cut rides inside the retained
+  // tail, so provider replay (in-session and after a restart alike) reads
+  // it from the checkpoint rather than from entries after it. The logical
+  // cutoff above is unchanged — only the physical filing moves, which is
+  // what lets the existing source proof stamp this record — including
+  // when the capture closes on a visible-only row, which files at that
+  // row itself (see `frozenFilingBoundary`): the splice finds it by the
+  // replayable count through it in both views, or preparation refuses
+  // `no-boundary` when no replayable row sits at or before it.
+  const throughId = frozenBoundary
+    ? frozenFilingBoundary(view)
+    : anchoredThroughId ?? view.throughMessageId;
   if (!throughId) {
     return fail("no-boundary", "Context rebuild has no durable transcript boundary");
   }
@@ -276,6 +477,92 @@ export function prepareRebuild(
       "Context rebuild projection does not pair with the source users it kept",
     );
   }
+  // The frozen raw suffix: the capture's own message-flow window after the
+  // logical cut, normalized exactly like an undo's raw replay. Reading the
+  // capture in message-flow mode is what keeps a settle the click could not
+  // see (an assistant still streaming at click time, later aborted or
+  // failed) in the installed context under either rebuild mode; the
+  // capture already normalized it to the plain historical text the reader
+  // saw. The suffix users pair back to their source rows by object
+  // identity, the undo precedent: they are rendered by the tail, so the
+  // install must claim them or the loop would deliver the queued copy of
+  // a carried steer a second time.
+  let rawSuffix: AgentMessage[] = [];
+  let frozenSourceRowIds: readonly string[] | undefined;
+  if (frozenBoundary) {
+    const rawWindow = view.windowAfter(view.baseline?.throughMessageId, "message_flow");
+    const cutIndex = rawWindow.ids?.indexOf(frozenThroughId ?? "") ?? -1;
+    if (!rawWindow.found || cutIndex < 0) {
+      return fail(
+        "frozen-boundary-invalid",
+        "Context rebuild frozen boundary is no longer in the transcript; the rebuild was not applied",
+      );
+    }
+    const rawSuffixSource = rawWindow.messages.slice(cutIndex + 1);
+    const rawSuffixIds = (rawWindow.ids ?? []).slice(cutIndex + 1);
+    const rawSuffixRefs = rawWindow.imageReferences?.slice(cutIndex + 1);
+    // Provenance pairs on the capture copy, before any live overlay:
+    // identity is the pairing, and the overlay replaces objects.
+    const captureSuffix = view.readers.normalizeToolCalls(
+      replayableRawMessages(rawSuffixSource),
+    );
+    const suffixUserRowIds = renderedReplayedUserRowIds(
+      rawSuffixSource,
+      rawSuffixIds,
+      captureSuffix,
+      captureSuffix,
+    );
+    if (!suffixUserRowIds) {
+      return fail(
+        "provenance-mismatch",
+        "Context rebuild raw suffix does not pair with the source users it kept",
+      );
+    }
+    // Overlay the live copies (inline images, thinking) the capture
+    // reconstruction lost, by stable identity; a suffix user whose
+    // capture row carries image references but has no live copy would
+    // silently degrade to its `@path` trace, so refuse instead.
+    const overlaid = overlayLiveSuffix(rawSuffixSource, rawSuffixIds, view.liveWindow);
+    const degradedImage = overlaid.some(
+      (message, index) =>
+        message.role === "user" &&
+        message === rawSuffixSource[index] &&
+        (rawSuffixRefs?.[index]?.length ?? 0) > 0,
+    );
+    if (degradedImage) {
+      return fail(
+        "provenance-mismatch",
+        "Context rebuild raw suffix needs a live image copy the capture does not hold; the rebuild was not applied",
+      );
+    }
+    rawSuffix = view.readers.normalizeToolCalls(replayableRawMessages(overlaid));
+    renderedUserRowIds.push(...suffixUserRowIds);
+    frozenSourceRowIds = rawWindow.ids ?? [];
+    // Honest counters over the whole source and everything the tail
+    // retains: raw suffix rows count as kept users/assistants and as
+    // retained output; they never count as receipts or folded tools —
+    // only the projected prefix folded anything. The prefix delta keeps
+    // the source total honest under task_flow, whose mode window omits
+    // visible-only rows the raw window still counts: raw rows through
+    // the frozen cut minus the mode-window prefix the projections read
+    // are dropped rows no projection ever saw. Under message_flow the
+    // raw and mode windows are the same read, the delta is zero, and
+    // the projection's own drop count already covers those rows.
+    const prefixDropped = Math.max(0, cutIndex + 1 - projectThrough);
+    stats = {
+      ...stats,
+      sourceMessages: rawWindow.messages.length,
+      projectedMessages: stats.projectedMessages + rawSuffix.length,
+      preservedUsers:
+        stats.preservedUsers + rawSuffix.filter((m) => m.role === "user").length,
+      preservedAssistants:
+        stats.preservedAssistants + rawSuffix.filter((m) => m.role === "assistant").length,
+      droppedMessages:
+        stats.droppedMessages +
+        (rawSuffixSource.length - rawSuffix.length) +
+        prefixDropped,
+    };
+  }
   // The baseline summary is a real provider message, never projection input:
   // the pure projections keep only user/assistant/tool traffic and would drop
   // the compaction-summary role the model is already used to reading. The
@@ -285,7 +572,18 @@ export function prepareRebuild(
   const retainedTail = [
     ...baselineMessages(view),
     ...messages,
-    boundaryNoticeMessage(boundaryNoticeFor(mode), Date.now()),
+    boundaryNoticeMessage(
+      mixedCurrentStart !== undefined
+        ? MESSAGE_FLOW_MIXED_BOUNDARY_NOTICE
+        : boundaryNoticeFor(mode),
+      Date.now(),
+    ),
+    // Frozen only: the normalized raw capture suffix after the logical
+    // cut, verbatim behind the notice. It is inside the checkpoint — not
+    // entries after it — so it survives a restart and a failed later
+    // operation cannot strand it; the physical boundary filed above is
+    // the capture's own, past every row in it.
+    ...rawSuffix,
   ];
   return {
     ok: true,
@@ -317,7 +615,7 @@ export function prepareRebuild(
       base: view.capture?.base,
       capture: view.capture,
       renderedUserRowIds,
-      sourceRowIds: [...(source.ids ?? [])],
+      sourceRowIds: [...(frozenSourceRowIds ?? source.ids ?? [])],
       previewBudget: false,
     },
   };
@@ -500,6 +798,31 @@ function summaryMarkerFor(mode: ContextRebuildMode): string {
   return mode === "message_flow"
     ? MESSAGE_FLOW_SUMMARY_MARKER
     : TASK_FLOW_SUMMARY_MARKER;
+}
+
+/**
+ * The honest stats of a projection built from two slices: every counter is
+ * the sum of what each slice's projection counted over the rows it read, so
+ * `sourceMessages` is the whole frozen prefix and nothing is double-counted
+ * or claimed for rows neither projection saw.
+ */
+function sumTaskFlowStats(a: TaskFlowStats, b: TaskFlowStats): TaskFlowStats {
+  return {
+    version: 1,
+    sourceMessages: a.sourceMessages + b.sourceMessages,
+    projectedMessages: a.projectedMessages + b.projectedMessages,
+    preservedUsers: a.preservedUsers + b.preservedUsers,
+    preservedAssistants: a.preservedAssistants + b.preservedAssistants,
+    droppedThinking: a.droppedThinking + b.droppedThinking,
+    toolReceipts: a.toolReceipts + b.toolReceipts,
+    hostedSearchReceipts: a.hostedSearchReceipts + b.hostedSearchReceipts,
+    delegations: a.delegations + b.delegations,
+    skillCalls: a.skillCalls + b.skillCalls,
+    askToolCalls: a.askToolCalls + b.askToolCalls,
+    todoWrites: a.todoWrites + b.todoWrites,
+    droppedMessages: a.droppedMessages + b.droppedMessages,
+    truncatedReceipts: a.truncatedReceipts + b.truncatedReceipts,
+  };
 }
 
 /** The boundary notice that closes the requested projection's window. */

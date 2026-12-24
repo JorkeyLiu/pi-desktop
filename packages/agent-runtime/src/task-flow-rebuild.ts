@@ -51,13 +51,23 @@ import {
   type PreparedCheckpoint,
 } from "./context-checkpoint-preparation.js";
 import type { CompactionPreparation } from "./pi-runtime-types.js";
+import {
+  freezeBusyRebuildBoundary,
+  type FrozenRebuildBoundary,
+} from "./frozen-rebuild-boundary.js";
 
 export {
   CONTEXT_RESTORE_SUMMARY_MARKER,
   MESSAGE_FLOW_BOUNDARY_NOTICE,
+  MESSAGE_FLOW_MIXED_BOUNDARY_NOTICE,
   TASK_FLOW_BOUNDARY_NOTICE,
   type MainHandoffInstallPlan,
 } from "./context-checkpoint-preparation.js";
+export type {
+  FrozenRebuildBoundary,
+  FrozenWindow,
+  ResolvedFrozenBoundary,
+} from "./frozen-rebuild-boundary.js";
 
 /** What installing the checkpoint did. Mirrors the runtime persist result. */
 export type ContextCheckpointPersistResult = "persisted" | "oversized" | "failed";
@@ -105,7 +115,13 @@ export type ContextCheckpointTransactionOutcome =
 
 /** One typed transaction plan: the projection, the restore, or the handoff. */
 type ContextTransactionPlan =
-  | { operation: "rebuild"; mode: ContextRebuildMode; anchorMessageId?: string }
+  | {
+      operation: "rebuild";
+      mode: ContextRebuildMode;
+      anchorMessageId?: string;
+      /** Click-time freeze of a busy unanchored request; absent otherwise. */
+      frozenBoundary?: FrozenRebuildBoundary;
+    }
   | { operation: "undo" }
   | {
       operation: "main-handoff";
@@ -239,6 +255,13 @@ type QueuedContextOperation = {
    * on an undo and on an unanchored rebuild, which projects everything.
    */
   anchorMessageId?: string;
+  /**
+   * Click-time frozen boundary of a busy unanchored rebuild: the maximum
+   * safe completed prefix when the request was accepted, resolved against
+   * the drain capture at apply time. Absent on an undo, on an explicit
+   * anchor, and on an idle request that runs at once.
+   */
+  frozenBoundary?: FrozenRebuildBoundary;
 };
 
 /**
@@ -290,6 +313,29 @@ export class ContextCheckpointLifecycle {
   }
 
   /**
+   * The click-time frozen boundary a queued busy rebuild carries, when it
+   * froze one. An anchored or idle-queued rebuild carries none.
+   */
+  get queuedFrozenBoundary(): FrozenRebuildBoundary | undefined {
+    return this.pending?.operation === "rebuild"
+      ? this.pending.frozenBoundary
+      : undefined;
+  }
+
+  /**
+   * Freeze one busy request against the live transcript window, read
+   * synchronously at request time — before any capture await and never
+   * from live agent state, which also carries the still-streaming
+   * assistant the freeze must exclude. The baseline freezes with the cut,
+   * so an intervening checkpoint invalidates rather than widens it.
+   */
+  private freezeNow(mode: ContextRebuildMode): FrozenRebuildBoundary {
+    const baseline = baselineFromChain(this.host.checkpoints());
+    const window = this.host.rawMessagesAfter(baseline?.throughMessageId, mode);
+    return freezeBusyRebuildBoundary({ mode, baseline, window });
+  }
+
+  /**
    * Accept one operation, optionally asking a rebuild for a projection. A
    * duplicate of the queued or applying operation is coalesced into it; a
    * different operation is refused so rebuild and undo can never interleave on
@@ -314,22 +360,49 @@ export class ContextCheckpointLifecycle {
   ): Promise<boolean> {
     if (this.host.isDisposed()) return false;
     if (this.inFlight) return this.inFlight.operation === operation;
+    const busy = this.host.isBusy();
+    const requestedMode =
+      operation === "rebuild"
+        ? (mode ?? DEFAULT_CONTEXT_REBUILD_MODE)
+        : undefined;
+    // A busy unanchored rebuild freezes the maximum safe completed prefix
+    // now, synchronously, before anything is awaited: the queued drain
+    // later installs exactly that prefix and replays the rest raw. An
+    // explicit anchor and an idle immediate run keep their existing
+    // behavior and carry no freeze.
+    const frozenBoundary =
+      operation === "rebuild" && !anchorMessageId && busy && requestedMode
+        ? this.freezeNow(requestedMode)
+        : undefined;
     const requested: QueuedContextOperation =
       operation === "rebuild"
         ? {
             operation,
-            mode: mode ?? DEFAULT_CONTEXT_REBUILD_MODE,
+            mode: requestedMode ?? DEFAULT_CONTEXT_REBUILD_MODE,
             ...(anchorMessageId ? { anchorMessageId } : {}),
+            ...(frozenBoundary ? { frozenBoundary } : {}),
           }
         : { operation };
     if (this.pending) {
       if (this.pending.operation !== operation) return false;
       if (requested.mode) this.pending.mode = requested.mode;
       this.pending.anchorMessageId = requested.anchorMessageId;
+      // The freeze travels with the unanchored request it froze for: an
+      // anchor clears it, a fresh freeze replaces it, and a coalesced
+      // request that could not freeze (not busy at that instant) refreezes
+      // against the newest click rather than keeping a stale one phrased
+      // for a superseded mode.
+      if (anchorMessageId) {
+        this.pending.frozenBoundary = undefined;
+      } else if (operation === "rebuild") {
+        this.pending.frozenBoundary =
+          frozenBoundary ??
+          this.freezeNow(requestedMode ?? DEFAULT_CONTEXT_REBUILD_MODE);
+      }
       return true;
     }
     this.pending = requested;
-    if (this.host.isBusy()) return true;
+    if (busy) return true;
     const outcome = await this.applyPendingInternal("live-fallback");
     return outcome.kind === "installed";
   }
@@ -422,6 +495,7 @@ export class ContextCheckpointLifecycle {
               operation: "rebuild",
               mode: request.mode ?? DEFAULT_CONTEXT_REBUILD_MODE,
               anchorMessageId: request.anchorMessageId,
+              frozenBoundary: request.frozenBoundary,
             },
         sourceMode,
       );
@@ -515,13 +589,26 @@ export class ContextCheckpointLifecycle {
     if (useCapture) {
       const capture = (captured as Extract<typeof captured, { ok: true }>).capture;
       const chain = capture.snapshot?.compactions ?? liveChain;
+      const baseline = baselineFromChain(chain);
+      // A frozen rebuild's raw suffix is folded into the checkpoint tail,
+      // so preparation overlays it with live copies (inline images,
+      // thinking) the capture reconstruction loses. Read the live window
+      // again now — after the capture await, synchronously, before
+      // preparation — so rows settled while the capture was in flight are
+      // covered too; rows appended after this read are past the capture
+      // boundary and replay as ordinary entries, untouched.
+      const liveWindow =
+        plan.operation === "rebuild"
+          ? this.host.rawMessagesAfter(baseline?.throughMessageId, "message_flow")
+          : undefined;
       return {
         capture,
         chain,
-        baseline: baselineFromChain(chain),
+        baseline,
         lifecycle: contextLifecycle(chain),
         windowAfter: (entryId, mode) => capture.windowAfter(entryId, mode),
         throughMessageId: capture.throughMessageId,
+        ...(liveWindow ? { liveWindow } : {}),
         readers,
       };
     }
@@ -637,7 +724,7 @@ export class ContextCheckpointLifecycle {
       plan.operation === "undo"
         ? prepareUndo(view)
         : plan.operation === "rebuild"
-          ? prepareRebuild(view, plan.mode, plan.anchorMessageId)
+          ? prepareRebuild(view, plan.mode, plan.anchorMessageId, plan.frozenBoundary)
           : prepareMainHandoff(view, plan.plan);
     if (!preparation.ok) {
       return fail(preparation.reason, preparation.message);
@@ -646,7 +733,6 @@ export class ContextCheckpointLifecycle {
       return cancelled();
     }
     const prepared = preparation.prepared;
-
     const committed = await this.commitCheckpoint(prepared);
     if (committed.kind === "installed") {
       return {

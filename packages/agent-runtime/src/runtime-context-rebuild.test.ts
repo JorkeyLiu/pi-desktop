@@ -1415,7 +1415,10 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const host = {
       call: vi.fn(compactionSourceResponder({ messages: durableRows })),
     };
-    const runtime = createRuntime({ host, history: [] });
+    // The live transcript mirrors the durable line, as it does for a loaded
+    // session: a busy click freezes against this window, so the durable-only
+    // rows must be the history the runtime was loaded with.
+    const runtime = createRuntime({ host, history: durableRows });
     const agent = (runtime as any).agent;
     agent.state.isStreaming = true;
     expect(await runtime.rebuildContext()).toBe(true);
@@ -2232,6 +2235,12 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       const systemEntry = transcriptEntries(runtime).find(
         (entry) => entry.message.role === "system",
       );
+      // Main persists the admitted turn under the transcript's own entry
+      // ids, so the durable rows below carry those ids — a busy click froze
+      // its boundary against them at request time.
+      const assistantEntries = transcriptEntries(runtime).filter(
+        (entry) => entry.message.role === "assistant",
+      );
       // The rows Main persists for the admitted turn before the queued rebuild
       // runs: the boundary system row, the turn's tool pair, the continuation
       // reply that ended it, and the steer row it anchors on.
@@ -2257,7 +2266,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
           status: "complete",
         },
         {
-          id: "assistant-turn-1",
+          id: assistantEntries[0]!.id,
           role: "assistant",
           content: "reading the task",
           createdAt: "2026-07-28T00:00:11Z",
@@ -2274,7 +2283,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
           status: "complete",
         },
         {
-          id: "assistant-reply-2",
+          id: assistantEntries[1]!.id,
           role: "assistant",
           content: "reply-2",
           createdAt: "2026-07-28T00:00:12Z",
@@ -2316,12 +2325,14 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       expect((runtime as any).activeSteerLifecycle.size).toBe(0);
       expect((runtime as any).pendingSteerBinding).toBeUndefined();
 
-      // Raw truth is unchanged at the boundary: the checkpoint anchors on an
-      // entry that already existed (here the retained steer row itself), and
-      // the projection read exactly that raw set, so the request hook never
-      // wrote a synthetic user row the checkpoint could anchor past. The
-      // continuation's own reply is appended afterwards and is not part of the
-      // checkpoint.
+      // Raw truth is unchanged at the logical boundary: the busy click froze
+      // its projection cutoff at the last completed entry then in the
+      // transcript — the turn's reply — before the retained steer entered
+      // the transcript, so the projection read exactly that frozen raw
+      // set. Physically the checkpoint files at the drain capture's
+      // boundary (the steer row, the last durable row it closed on) with
+      // the steer folded raw into its retained tail behind the notice;
+      // the continuation's own reply stays raw behind the checkpoint.
       const compactionCall = host.call.mock.calls.find(
         ([method]) => method === "session.appendCompaction",
       );
@@ -2331,7 +2342,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       const taskFlowStats = (
         checkpoint?.details as { taskFlow?: { sourceMessages?: number } } | undefined
       )?.taskFlow;
-      expect(checkpoint?.throughMessageId).toBe(entriesBeforeRequest.at(-1));
+      expect(checkpoint?.throughMessageId).toBe("steer-1");
       expect(taskFlowStats?.sourceMessages).toBe(entriesBeforeRequest.length);
       // The projection was normalized with the binding the request is sent to,
       // not the model the steer switched away from.

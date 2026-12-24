@@ -510,6 +510,45 @@ no settle-time prose mirroring, and no suppressed terminal boundary —
 the ADR 0356 premature-final-answer machinery leaves with the tool, and
 the summary text never becomes an assistant transcript row.
 
+**Summary-request input (D684, ADR 0357).** The input to a handoff
+summary request carries tool calls and results as their full recorded
+text (complete serialization, no per-tool cap), not as the shortened
+execution receipts a rebuild projection produces. One prepared complete
+request per boundary — handoff system prompt, prompt template, image
+blocks, optional delegation snapshot, and complete tool text — is frozen
+once and reused for the estimate and every retry/send. The 2,000-char
+tool-result default of classic `serializeConversation` and the
+ADR 0282 / D445 reduced/chunked sizing remain traditional-compaction
+machinery only; they neither cap nor rescue a handoff request. Full input
+text improves what the summarizing model can preserve; it promises no
+absolute lossless carry-over, and no wording in this section may be read
+as such a promise. Over-budget behaviour has two distinct gates: the
+hard-limit guard uses snapshot or measured full occupancy — never the
+summary-request estimate — and waits (`over-hard-limit`, no send, unknown
+occupancy fails closed) at or over the hard limit; separately, if the
+prepared complete request's estimate exceeds the summary-input limit,
+the boundary fails `summary-input-too-large` without sending, truncating,
+chunking, or falling back, charging the failure streak once (an identical
+fingerprint is then suppressed). Traditional compaction is untouched by
+this input rule: the delegate protection pass (ADR 0299) and every legacy
+summary record keep their existing sizing, caps, and fallbacks. Alongside
+the conversation being summarized, the summary request may name only the
+run's current direct tasks that are still active or eligible to be
+collected — each by agent, identity, and status, and solely when the
+spawning `Task` recorded an actual short `description` (trimmed, at most
+200 chars), that description; the full brief (`task`) and any report body
+never ride along, there is no objective fallback, and a missing or
+oversized `description` simply omits the field. The summarizing model
+decides how that context is woven into the natural narrative summary; no
+fixed outline is imposed for it. That task context lives only in the
+summary request: the runtime does not splice a task roster into the
+installed recovery body (the main injection is exactly the summary text;
+the delegate handoff message keeps its existing framing), exposure to the
+summarizing model marks no task report consumed and adds no
+model-consumption state, and it does not by itself trigger an immediate
+further handoff — collection, consumption, and re-arming keep their
+existing paths and safeguards.
+
 The boundary lifecycle is shared with delegate handoff (the delegate
 passage below) rather than forked: the same decision safeguards — a
 boundary's summary attempt may make up to 3 raw provider retries and
@@ -641,8 +680,10 @@ limit.
 An anchored rebuild carries `anchorMessageId` — the last durable message id
 of the chosen turn — as an inclusive end: the transcript head through the
 anchor is projected and every row after the anchor is kept verbatim raw. An
-absent anchor rebuilds through the tail. An anchor that is not found in the
-transcript is refused and installs nothing.
+absent anchor on an idle session rebuilds through the tail; a non-anchored
+request accepted while a turn is running instead freezes its safe prefix at
+acceptance (below, D683). An anchor that is not found in the transcript is
+refused and installs nothing.
 
 The projection starts from the baseline: the most recent actual compaction
 checkpoint — `summary`, `fresh_window`, or retained-tail fallback — carried
@@ -752,6 +793,44 @@ once; the checkpoint anchor is a transcript entry that already existed, never a
 row the request hook wrote. The IPC and RACP replies report acceptance only;
 whether the projection installed arrives as the events below. A queued rebuild
 is not `AGENT_BUSY`. Undo (§5.1b) is admitted and drained by the same boundary.
+
+**Frozen prefix for a queued non-anchored rebuild (D683, ADR 0344).** When a
+manual rebuild without `anchorMessageId` is accepted while a turn is running,
+the runtime freezes the nearest safe prefix at acceptance, synchronously from
+the transcript window: every ended UI turn, plus inside the still-open turn
+only closed work — settled assistant text and tool-call batches whose every
+call has its result. A batch still in flight is excluded whole (the assistant
+and every result already returned for it), and a still-streaming assistant
+with no transcript row yet is excluded by absence. Rows recorded after that
+freeze do not move it, and the queued rebuild installs against the frozen
+prefix at the next safe boundary. Identity, not position, carries the freeze
+to the drain (tool results keyed by provider call id, other rows by row id,
+system rows excluded from the key sequence); a changed baseline or any
+exact-prefix mismatch refuses the rebuild (`frozen-boundary-invalid`) and
+installs nothing — there is no widening to the drain-time tail. Inside the
+prefix, `task_flow` projects the batches that had already closed, in
+`task_flow` retention. In `message_flow` the cut falls at the frozen start of
+the click-current UI turn: ended turns before it fold in `message_flow`,
+while that turn's closed slice (frozen start through the frozen cut) keeps
+`task_flow` retention because an unfinished turn has no foldable reply and
+the message-flow selector would misread its progress as a final answer or
+drop it; stats are the sum of the two slices, and a fully-ended prefix
+projects wholly as `message_flow` as before. Two boundaries must not be
+conflated. The *projection* (logical) boundary is the frozen cut: only
+messages up to it are projected. The *physical filing* boundary is the drain
+capture's own boundary, past every row in that capture: the checkpoint is
+filed there, and the rows after the logical cut ride *inside* the installed
+checkpoint as a normalized raw suffix in its `retainedTail`, behind the
+boundary notice — not as entries after a checkpoint filed at the logical
+cut — so they survive a restart and reach the next request raw and exactly
+once, including a `TaskWait` report the in-flight batch produces, which is
+neither re-projected nor consumed by the rebuild. (An anchored rebuild is
+different: the anchor is both its projection and its physical boundary, and
+rows after it stay entries after the checkpoint.) This freeze applies only
+to that queued non-anchored case: an idle rebuild still projects through the
+tail at request time, an explicit anchor still ends inclusively at its
+message, and undo keeps its existing restore target and drain. No new
+projection mode, checkpoint strategy, or request field is introduced.
 
 **Events.** A rebuild or undo reports through the compaction pair and adds no
 event type of its own. `compaction_start` with `reason: "manual"` and
@@ -1500,7 +1579,13 @@ boundary (auth, provider headers, session routing), declaring no tools, sending 
 `tool_choice`, and never continuing the conversation's server-side thread
 (`disableContinuation`). No handoff tool is declared on any ordinary delegate request,
 no request/reminder message is parked, and the model is never asked to submit anything;
-the reply text is the handoff. The summary prompt asks for the account the future self
+the reply text is the handoff. The summary-request input rule of §5.1c
+(complete tool text in one frozen prepared request, subject to the
+separate hard-limit guard and summary-input limit there, and only the
+run's current direct active or collectable tasks by agent, identity, and
+status — plus an already-recorded short `description` where one exists,
+never the full brief) applies here through the shared lifecycle, with the
+same no-splicing, no-consumption, and no-lossless-promise limits. The summary prompt asks for the account the future self
 needs to continue this task and names the usual content (facts that still matter,
 binding decisions and constraints, files and state, what was verified and how, remaining
 work, pending or background operations) only as examples, with no required outline and

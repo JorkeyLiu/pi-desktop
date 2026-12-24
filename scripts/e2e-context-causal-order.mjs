@@ -227,7 +227,7 @@ function subagentOrderExpr() {
     return {
       tokens,
       promptPresent: tokens.includes('prompt'),
-      stopPresent: Boolean(footer?.querySelector('button')),
+      stopPresent: Boolean(footer?.querySelector('button.stop-btn')),
       liveActivity: Boolean(document.querySelector('[data-testid="subagent-live-activity"]')),
       hydrationState: list.getAttribute('data-hydration-state'),
     };

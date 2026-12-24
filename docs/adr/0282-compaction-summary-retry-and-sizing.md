@@ -6,7 +6,11 @@
 - Amends: ADR 0049 (decision 1, the preflight guard; the "retry indefinitely"
   rejection stands), D203 / ADR 0064 (the summary family only)
 - Amended by: ADR 0302 (a prompt that still does not fit after the reduced pass
-  is summarized in chunks; only a range the planner cannot split falls back)
+  is summarized in chunks; only a range the planner cannot split falls back);
+  scoped by D684 / ADR 0357 (the 2,000-char cap and reduced/chunked sizing
+  below govern traditional compaction only — the runtime-owned handoff
+  summary request uses complete serialization in one frozen prepared
+  request, gated separately at the hard limit and the summary-input limit)
 - Related: issue #543 · PR #554 (superseded) ·
   [03-runtime/02-agent-runtime](../spec/03-runtime/02-agent-runtime.md) ·
   [03-runtime/01-ipc-protocol](../spec/03-runtime/01-ipc-protocol.md) ·

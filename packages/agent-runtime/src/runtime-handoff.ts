@@ -61,9 +61,8 @@
  *   the hard-limit guard is `snapshot.contextTokens`, else the owner's
  *   guard-only `measuredContextTokens`, else fail-closed (nothing sent):
  *   owners on non-occupancy triggers (delegate tool-calls/runtime)
- *   snapshots carry no `contextTokens`, and the summary serialization
- *   estimate -- which truncates tool results -- must never stand in for
- *   full occupancy there. Both outcomes are safe fail/retain: the run
+ *   snapshots carry no `contextTokens`, and the summary-request estimate
+ *   must never stand in for full live occupancy there. Both outcomes are safe fail/retain: the run
  *   continues on the context it has, and the existing hard-limit gate
  *   remains the only stop.
  * - Cancellation: the owner's boundary `signal` and the runner's dispose
@@ -87,9 +86,10 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import {
-  estimateSummaryPromptTokens,
-} from "./compaction-summary-input.js";
-import { generateHandoffSummaryWithUsage } from "./pi-runtime-compaction-summary.js";
+  generateHandoffSummaryWithUsage,
+  prepareHandoffSummaryRequest,
+  type HandoffDelegationSnapshot,
+} from "./pi-runtime-compaction-summary.js";
 import type { RuntimeThinkingLevel } from "./pi-runtime-types.js";
 import { estimateTokens } from "./pi-runtime-estimates.js";
 import { delayWithAbort } from "./provider-retry.js";
@@ -175,6 +175,13 @@ export type RuntimeHandoffAttemptInput = {
   snapshot: SubagentHandoffSnapshot;
   /** Messages the summary request serializes, in context order. */
   messages: readonly AgentMessage[];
+  /**
+   * Optional factual delegation snapshot for this boundary. Embedded in the
+   * isolated handoff request as explicitly untrusted data only -- input to
+   * that one request, never concatenated onto its reply and never persisted
+   * as recovery/storage. Absent or empty adds nothing to the request.
+   */
+  delegationSnapshot?: HandoffDelegationSnapshot;
   /** Current model collection, already header-wrapped by the owner. */
   models: Models;
   model: Model<Api>;
@@ -189,8 +196,8 @@ export type RuntimeHandoffAttemptInput = {
    * trigger decision, the summary-input limit, or fingerprinting -- and
    * prefers `snapshot.contextTokens` when the snapshot carries one.
    * When neither source measures the full occupancy the guard fails
-   * closed (wait/over-hard-limit, nothing sent): the truncated summary
-   * serialization estimate is never a substitute for full occupancy.
+   * closed (wait/over-hard-limit, nothing sent): the summary-request
+   * estimate is never a substitute for full live occupancy.
    * Owners supply their existing full-measure seam (e.g. the delegate's
    * `measureRequestTokens()`); omit only when the snapshot carries
    * `contextTokens` (the main session).
@@ -320,17 +327,11 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
       return { kind: "wait", reason: decision.reason };
     }
 
-    const summaryTokens = estimateSummaryPromptTokens({
-      messagesToSummarize: [...input.messages],
-      turnPrefixMessages: [],
-      isSplitTurn: false,
-      previousSummary: undefined,
-    });
     // Hard-limit guard only (see `measuredContextTokens`): snapshot
     // occupancy wins, then the owner's guard-only full measure; unknown
-    // fails closed. `summaryTokens` (truncated serialization) is NEVER
-    // the guard metric -- it remains solely the summary-input-limit
-    // input below and the legacy fingerprint fallback, unchanged.
+    // fails closed. The summary-request estimate below is NEVER the guard
+    // metric -- it remains the summary-input-limit input and the legacy
+    // fingerprint fallback, unchanged.
     const guardTokens = snapshot.contextTokens ?? input.measuredContextTokens;
     if (
       guardTokens === undefined ||
@@ -340,6 +341,12 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
       clearSelfHandoffRequest(state);
       return { kind: "wait", reason: "over-hard-limit" };
     }
+    // ONE prepared complete request per boundary: the estimate and every
+    // send (including retries) use this same frozen context, so they cannot
+    // diverge. It carries the handoff system prompt, prompt template, image
+    // blocks, optional delegation snapshot facts, and complete tool text.
+    const preparedRequest = prepareHandoffSummaryRequest(input.messages, input.delegationSnapshot);
+    const summaryTokens = preparedRequest.estimatedTokens;
     const fingerprintTokens = snapshot.contextTokens ?? summaryTokens;
 
     const fingerprint = fingerprintOf(input, fingerprintTokens);
@@ -406,6 +413,7 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
         input.reserveTokens,
         input.thinkingLevel,
         signal,
+        { preparedRequest },
       );
       if (input.isCurrent && !input.isCurrent()) {
         discardChargedRequest();
@@ -597,6 +605,7 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
     return JSON.stringify({
       messages: input.messages.length,
       tokens: measuredTokens,
+      delegationSnapshot: input.delegationSnapshot ?? null,
       kind: input.settings.kind,
       value: input.settings.value ?? null,
     });

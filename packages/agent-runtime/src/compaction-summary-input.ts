@@ -107,6 +107,38 @@ export function estimateSummaryPromptTokens(input: CompactionSummaryInput): numb
 }
 
 /**
+ * Tokens one already-prepared request context will carry: its system prompt,
+ * every text block (prompt template, serialized conversation, and any facts
+ * section already embedded in the text), and each image block at the
+ * estimator's per-image rate. This sizes the exact handoff request that will
+ * be sent; the classic `estimateSummaryPromptTokens` above is unchanged.
+ */
+export function estimatePreparedRequestTokens(context: {
+  systemPrompt?: string;
+  messages: readonly { content?: unknown }[];
+}): number {
+  let chars = context.systemPrompt?.length ?? 0;
+  for (const message of context.messages) {
+    if (typeof message.content === "string") {
+      chars += message.content.length;
+      continue;
+    }
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (!block || typeof block !== "object") continue;
+      const type = Reflect.get(block, "type");
+      if (type === "text") {
+        const text = Reflect.get(block, "text");
+        if (typeof text === "string") chars += text.length;
+      } else if (type === "image") {
+        chars += ESTIMATED_IMAGE_CHARS;
+      }
+    }
+  }
+  return Math.ceil(chars / ESTIMATED_TEXT_CHARS_PER_TOKEN);
+}
+
+/**
  * One bounded reduction of the summary input: tool results keep a short prefix
  * and assistant thinking is dropped. User text, assistant text, and tool call
  * arguments survive intact, so the summary still covers every message the

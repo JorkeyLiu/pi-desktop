@@ -13961,6 +13961,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | C / E / F / Quality — Message-flow context rebuild mode | E2E-REBUILD-message-flow-user-path |
 | C / F / Quality — windowed checkpoint visibility after rebuild | E2E-REBUILD-switch-session-after-rebuild |
 | C / E / F / Quality — Anchored per-message context rebuild | E2E-REBUILD-anchored-user-path |
+| C / E / F / Quality — Queued non-anchored rebuild freezes its safe prefix at acceptance | E2E-REBUILD-queued-nonanchored-freeze-user-path |
+| C / E / Quality — Handoff summary request sees full tool text and direct-task context | E2E-HANDOFF-summary-request-input |
 | Quality (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
 
 The `US-UI-*` visual scenarios (§UI shell visual scenarios) trace to the
@@ -22772,6 +22774,44 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   request, the raw transcript is unchanged, and undo restores the plain
   transcript view. The pi-native session shows Copy/Fork/Regenerate only.
 
+### E2E-REBUILD-queued-nonanchored-freeze-user-path
+
+- **Preconditions:** Same built Desktop/Host/sidecar and isolated local SSE
+  fixture as `E2E-REBUILD-task-flow-user-path`. The fixture holds one seeded
+  finished turn (user, progress, tool batch, formal reply) and drives one
+  live turn: a closed first batch, then a second batch in flight whose
+  request is held at the provider gate, then a third batch after install.
+  The projection/physical-filing distinction is specified in runtime
+  §5.1a (frozen cut = projection boundary; checkpoint filed at the drain
+  capture, raw suffix inside `retainedTail`).
+- **Runner:** `node scripts/e2e-context-lifecycle.mjs busy-message-flow`
+  (`scripts/e2e/context-lifecycle/busy-message-flow.mjs`).
+- **Steps (script boundary):**
+  1. While the live turn's next-batch request is held, queue an unanchored
+     `message_flow` rebuild on the busy session (admission only, no
+     `compaction_start` before release), then release the gate so the
+     in-flight batch issues and the queued rebuild installs.
+  2. Read the post-install requests and the durable checkpoint tail.
+  3. Quit and relaunch, send one more prompt, and confirm the same split
+     replays from the installed checkpoint (one boundary notice).
+- **Expected (script boundary):** The finished turn contributes only its
+  user text and formal reply (progress narration and tool body absent
+  everywhere); the click-current turn's progress survives exactly once and
+  its already-closed batch survives as a receipt without its raw payload
+  (whether that receipt rides beside a live call is deliberately not
+  asserted); the in-flight and later batch results each reach their next
+  request verbatim exactly once, with no duplicate after install; the raw
+  transcript is unchanged; the same split replays after relaunch. This
+  script does **not** assert a `task_flow` freeze variant, a `TaskWait`
+  report produced by the in-flight batch, or the idle/anchored/undo
+  controls (existing scenarios); the `message_flow` UI-turn cut it pins is
+  ended turns folded as message flow plus the click-current turn's closed
+  slice kept as task-flow receipts.
+- **Status:** Specified 2026-12-24 (D683, ADR 0344 amendment). Runner named
+  above; **NOT RUN** in the docs pass that specified it — no pass is
+  claimed. A run must record source/base/result/environment per §16.1
+  before this scenario is marked run.
+
 ### E2E-REBUILD-task-flow-user-path
 
 - **Preconditions:** Built Desktop, Host, and sidecar from the working tree,
@@ -23366,6 +23406,44 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   ADR 0357 as amended). Landing decision pending; no user approval to
   land is claimed; no commit. The original-checkout documentation
   quarantine remains unresolved.
+
+### E2E-HANDOFF-summary-request-input
+
+- **Preconditions:** Same built Desktop/Host/sidecar and loopback scripted
+  model as `E2E-MAIN-SELF-HANDOFF-runtime-owned`, recording every provider
+  request. The main session has an enabled handoff threshold and one direct
+  `Task` genuinely still running (held at a provider gate) at the boundary;
+  its spawning `Task` recorded a short `description`. The governing input
+  contract is §5.1c (complete tool text; snapshot entries carry agent,
+  identity, status, and only an already-recorded short `description` —
+  never the full brief or report body).
+- **Runner:** `node scripts/e2e-context-lifecycle.mjs delegate-running`
+  (`scripts/e2e/context-lifecycle/delegate-running.mjs`).
+- **Steps (script boundary):**
+  1. Start a real delegate whose first provider request is held at a gate,
+     cross the main-handoff threshold while it is running, and capture the
+     isolated summary request (asserted to declare no tools).
+  2. Let the summary install, continue the post-handoff turn with an
+     ordinary `TaskWait` naming the same delegation id, release the gate,
+     and confirm the report reaches that wait.
+  3. Strip the serialized `<conversation>` block from the captured summary
+     request and require the current direct delegation's identity and a
+     live-status word outside it (runtime-supplied snapshot fact, not the
+     in-conversation `Task` started receipt).
+- **Expected (script boundary):** The same delegation id survives the
+  install and is the one the post-handoff `TaskWait` waits on; the summary
+  request carries the direct-delegation fact outside the conversation; no
+  handoff exposure reaches ordinary requests. This script does **not**
+  assert full-vs-2,000-char tool text, the `description` field or its
+  omission, sibling/grandchild exclusion, the two over-budget gates, or
+  no-roster-in-installed-body beyond the single framed injection it
+  waits for — those follow §5.1c / ADR 0357 and are not E2E-asserted
+  here. No lossless carry-over is claimed.
+- **Status:** Specified 2026-12-24 (D684, ADR 0357 amendment). Runner named
+  above; **NOT RUN** in the docs pass that specified it — no pass is
+  claimed. A run must record source/base/result/environment per §16.1
+  before this scenario is marked run.
+
 ### E2E-CONTEXT-LIFECYCLE-variants
 
 - **Goal:** cover the true context-lifecycle variants the baseline

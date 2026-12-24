@@ -39,6 +39,19 @@ function checkpointKinds(h: Harness): string[] {
   });
 }
 
+/**
+ * The prompt row main durable-appended before dispatch (the fixture's
+ * prompt ingress): a busy rebuild freezes this row's live key at click
+ * time, so it must already be on the durable line -- exactly once -- for
+ * the drain's exact-prefix resolution to admit the freeze. Asserted at
+ * the freeze moment, before the rebuild is queued.
+ */
+function expectDurablePrompt(h: Harness, id: string, text: string): void {
+  const rows = h.messages.filter((m) => m.id === id);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]!).toMatchObject({ role: "user", content: text, status: "complete" });
+}
+
 function requestTexts(h: Harness, index: number): string {
   return h.requests[index]!.texts.join("\n");
 }
@@ -52,7 +65,7 @@ function requestTexts(h: Harness, index: number): string {
  */
 async function nextRequestAfterBoundary(h: Harness, suffix: string): Promise<string> {
   const before = h.requests.length;
-  await h.runtime.prompt("what next", `u-follow-${suffix}`, `turn-follow-${suffix}`);
+  await h.prompt("what next", `u-follow-${suffix}`, `turn-follow-${suffix}`);
   return requestTexts(h, before);
 }
 
@@ -134,8 +147,9 @@ describe("runtime-owned handoff x queued manual operations", () => {
       summaryReplies: [textReply("HANDOFF PROSE ONE"), textReply("HANDOFF PROSE ONE")],
     });
     const before = structuredClone(h.messages);
-    const running = h.runtime.prompt("continue please", "u-q1", "turn-q1");
+    const running = h.prompt("continue please", "u-q1", "turn-q1");
     await summarySeen.promise;
+    expectDurablePrompt(h, "u-q1", "continue please");
     // The isolated summary is in flight (held): queue the rebuild.
     expect(await h.runtime.requestTaskFlowRebuild("task_flow")).toBe(true);
     gate.resolve();
@@ -194,10 +208,11 @@ describe("runtime-owned handoff x queued manual operations", () => {
       replies: [bigBash, textReply("continued answer")],
       summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
-    const running = h.runtime.prompt("continue please", "u-f2r", "turn-f2r");
+    const running = h.prompt("continue please", "u-f2r", "turn-f2r");
     await requestSeen.promise;
     // No summary yet: the prompt boundary was below threshold.
     expect(h.summaryRequests).toHaveLength(0);
+    expectDurablePrompt(h, "u-f2r", "continue please");
     // Queue the rebuild while the bash turn streams: it drains at the
     // prepareNextTurn boundary after the tool settles -- the SAME
     // boundary that then makes the (now-crossed) handoff attempt.
@@ -238,13 +253,13 @@ describe("runtime-owned handoff x queued manual operations", () => {
       summaryReplies: [textReply("HANDOFF PROSE ONE"), textReply("HANDOFF PROSE TWO")],
     });
     // Prompt 1 installs generation 1 (its projection is live afterwards).
-    await h.runtime.prompt("continue please", "u-f2u1", "turn-f2u1");
+    await h.prompt("continue please", "u-f2u1", "turn-f2u1");
     expect(checkpointKinds(h)).toEqual(["handoff"]);
 
     // Prompt 2: two real tool turns rearm the no-progress gate. The undo
     // is queued during the SECOND bash request, so it drains at the very
     // boundary that makes the next handoff attempt (toolCalls=2).
-    const running = h.runtime.prompt("again please", "u-f2u2", "turn-f2u2");
+    const running = h.prompt("again please", "u-f2u2", "turn-f2u2");
     await requestSeen.promise;
     expect(await h.runtime.undoContextRebuild()).toBe(true);
     gate.resolve();
@@ -285,10 +300,10 @@ describe("runtime-owned handoff x queued manual operations", () => {
         textReply("HANDOFF PROSE TWO"),
       ],
     });
-    await h.runtime.prompt("continue please", "u-q2a", "turn-q2a");
+    await h.prompt("continue please", "u-q2a", "turn-q2a");
     expect(checkpointKinds(h)).toEqual(["handoff"]);
 
-    const running = h.runtime.prompt("again please", "u-q2b", "turn-q2b");
+    const running = h.prompt("again please", "u-q2b", "turn-q2b");
     await summarySeen.promise;
     expect(await h.runtime.undoContextRebuild()).toBe(true);
     gate.resolve();
@@ -315,7 +330,7 @@ describe("runtime-owned handoff x queued manual operations", () => {
       replies: [textReply("answer after steer"), textReply("final continuation")],
       summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
-    const running = h.runtime.prompt("continue please", "u-q3", "turn-q3");
+    const running = h.prompt("continue please", "u-q3", "turn-q3");
     await summarySeen.promise;
     const accepted = h.runtime.steer(
       { text: "STEERED DIRECTION: prefer the smaller scope" },
@@ -378,8 +393,9 @@ describe("runtime-owned handoff x queued manual operations", () => {
       ],
     });
     h.failHandoffCheckpoint.current = true;
-    const running = h.runtime.prompt("continue please", "u-q4", "turn-q4");
+    const running = h.prompt("continue please", "u-q4", "turn-q4");
     await requestSeen.promise;
+    expectDurablePrompt(h, "u-q4", "continue please");
     expect(await h.runtime.requestTaskFlowRebuild("task_flow")).toBe(true);
     h.failHandoffCheckpoint.current = false;
     gate.resolve();
@@ -418,10 +434,10 @@ describe("runtime-owned handoff x queued manual operations", () => {
         textReply("HANDOFF PROSE TWO"),
       ],
     });
-    await h.runtime.prompt("first please", "u-q5a", "turn-q5a");
+    await h.prompt("first please", "u-q5a", "turn-q5a");
     expect(checkpointKinds(h)).toEqual(["handoff"]);
     h.failHandoffCheckpoint.current = true;
-    const running = h.runtime.prompt("again please", "u-q5b", "turn-q5b");
+    const running = h.prompt("again please", "u-q5b", "turn-q5b");
     await requestSeen.promise;
     expect(await h.runtime.undoContextRebuild()).toBe(true);
     h.failHandoffCheckpoint.current = false;
@@ -449,7 +465,7 @@ describe("identical steering texts across an install boundary", () => {
       replies: [textReply("answer one"), textReply("answer two")],
       summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
-    const running = h.runtime.prompt("continue please", "u-q6", "turn-q6");
+    const running = h.prompt("continue please", "u-q6", "turn-q6");
     await summarySeen.promise;
     h.runtime.steer(steerInput(false), turnIdOf(h), steerRow("u-steer-a", false));
     h.runtime.steer(steerInput(true), turnIdOf(h), steerRow("u-steer-b", true));
@@ -484,7 +500,7 @@ describe("identical steering texts across an install boundary", () => {
       replies: [textReply("answer one"), textReply("answer two")],
       summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
-    const running = h.runtime.prompt("continue please", "u-q7", "turn-q7");
+    const running = h.prompt("continue please", "u-q7", "turn-q7");
     await summarySeen.promise;
     h.runtime.steer(steerInput(false), turnIdOf(h), steerRow("u-steer-a", false));
     h.runtime.steer(steerInput(true), turnIdOf(h), steerRow("u-steer-b", true));
@@ -550,8 +566,11 @@ describe("manual operation queued at the terminal boundary (post soft-fail)", ()
       summaryReplies: [textReply("HANDOFF PROSE ONE"), textReply("HANDOFF PROSE ONE")],
     });
     h.failHandoffCheckpoint.current = true;
-    const running = h.runtime.prompt("continue please", "u-t1", "turn-t1");
+    const running = h.prompt("continue please", "u-t1", "turn-t1");
     await seen.promise;
+    // The click freezes the live transcript now; its last key is this
+    // prompt, so the durable line must already hold that row.
+    expectDurablePrompt(h, "u-t1", "continue please");
     void h.runtime.requestTaskFlowRebuild("task_flow").then((ok) => {
       if (ok) queued.resolve();
     });
@@ -561,6 +580,17 @@ describe("manual operation queued at the terminal boundary (post soft-fail)", ()
     await running;
 
     expect(checkpointKinds(h)).toEqual(["rebuild:task_flow", "handoff"]);
+    // The frozen cut held at the click: the rebuild's retained tail
+    // projects the durably persisted prompt ahead of its boundary
+    // notice and carries the reply that settled after the click only
+    // as raw suffix behind the notice -- the drain resolved the frozen
+    // prefix exactly and did not widen to the finished turn.
+    const rebuildTail = JSON.stringify(h.compactions[0]!.retainedTail ?? []);
+    const noticeAt = rebuildTail.indexOf("rebuilt deterministically as task flow");
+    expect(noticeAt).toBeGreaterThanOrEqual(0);
+    expect(rebuildTail.indexOf("continue please")).toBeGreaterThanOrEqual(0);
+    expect(rebuildTail.indexOf("continue please")).toBeLessThan(noticeAt);
+    expect(rebuildTail.indexOf("plain next answer")).toBeGreaterThan(noticeAt);
     const continued = await nextRequestAfterBoundary(h, "t1");
     expect(continued).toContain("[main-session handoff 1]");
     expect(countOccurrences(continued, "HANDOFF PROSE ONE")).toBe(1);
@@ -593,10 +623,10 @@ describe("manual operation queued at the terminal boundary (post soft-fail)", ()
         textReply("HANDOFF PROSE TWO"),
       ],
     });
-    await h.runtime.prompt("first please", "u-t2a", "turn-t2a");
+    await h.prompt("first please", "u-t2a", "turn-t2a");
     expect(checkpointKinds(h)).toEqual(["handoff"]);
     h.failHandoffCheckpoint.current = true;
-    const running = h.runtime.prompt("again please", "u-t2b", "turn-t2b");
+    const running = h.prompt("again please", "u-t2b", "turn-t2b");
     await seen.promise;
     void h.runtime.undoContextRebuild().then((ok) => {
       if (ok) queued.resolve();

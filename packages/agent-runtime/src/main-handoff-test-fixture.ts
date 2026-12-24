@@ -23,7 +23,11 @@ import type {
   SessionThinkingLevel,
   UiMessage,
 } from "@pi-desktop/shared";
-import { DesktopAgentRuntime, type RuntimeProviderConfig } from "./runtime.js";
+import {
+  DesktopAgentRuntime,
+  type RuntimePrompt,
+  type RuntimeProviderConfig,
+} from "./runtime.js";
 import { COMPACTION_SOURCE_METHOD } from "./compaction-source.js";
 import {
   durableTranscriptSnapshot,
@@ -94,6 +98,18 @@ export function historyRows(): UiMessage[] {
 
 export type Harness = {
   runtime: DesktopAgentRuntime;
+  /**
+   * Prompt through the Electron ingress: durable-append the user row
+   * first (main persists it before dispatching agent.prompt), then call
+   * runtime.prompt with the caller's arguments unchanged. Prefer this
+   * over runtime.prompt directly in any scenario a checkpoint capture
+   * reads the durable line.
+   */
+  prompt: (
+    input: string | RuntimePrompt,
+    userMessageId?: string,
+    durableTurnId?: string,
+  ) => Promise<{ turnId: string }>;
   messages: UiMessage[];
   compactions: ContextCompactionRecord[];
   appendedMessages: UiMessage[];
@@ -343,6 +359,53 @@ export function createHarness(opts: {
     },
   });
 
+  /**
+   * The Electron prompt ingress, modelled on agent-ipc: main
+   * durable-appends the user row (session.appendMessage, awaited)
+   * BEFORE dispatching agent.prompt, and the runtime never re-emits
+   * prompt user messages (main owns that echo -- see the message_start
+   * case in runtime.ts), so onEvent above can never land this row.
+   * Without it the live transcript carries a `user:<id>` the durable
+   * capture lacks, and a busy rebuild's frozen boundary (exact-prefix
+   * over live keys) correctly refuses frozen-boundary-invalid at the
+   * drain. The row lands synchronously, ahead of every row this turn
+   * settles, under the caller-supplied id; arguments then pass through
+   * unchanged. A call with no userMessageId mints no row: the runtime
+   * mints that identity itself, so no durable row could carry it.
+   */
+  const prompt = async (
+    input: string | RuntimePrompt,
+    userMessageId?: string,
+    durableTurnId?: string,
+  ): Promise<{ turnId: string }> => {
+    if (userMessageId) {
+      const attachments =
+        typeof input === "string"
+          ? undefined
+          : input.attachments?.map((attachment) => ({
+              name: attachment.name,
+              ref: attachment.path,
+              kind: attachment.kind,
+              ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
+              ...(attachment.text ? { text: attachment.text } : {}),
+              ...(attachment.data ? { data: attachment.data } : {}),
+              ...(attachment.inlinePath ? { inlinePath: attachment.inlinePath } : {}),
+            }));
+      const row: UiMessage = {
+        id: userMessageId,
+        role: "user",
+        content: typeof input === "string" ? input : (input.visibleText ?? input.text),
+        createdAt: new Date().toISOString(),
+        status: "complete",
+        ...(attachments?.length ? { attachments } : {}),
+      };
+      const at = messages.findIndex((m) => m.id === row.id);
+      if (at >= 0) messages[at] = row;
+      else messages.push(row);
+    }
+    return runtime.prompt(input, userMessageId, durableTurnId);
+  };
+
   const fakeModels = {
     streamSimple: (model: unknown, context: { messages?: unknown[]; tools?: Array<{ name?: string }> }) => {
       const record = context as unknown as Record<string, unknown>;
@@ -468,6 +531,7 @@ export function createHarness(opts: {
 
   return {
     runtime,
+    prompt,
     messages,
     compactions,
     appendedMessages,

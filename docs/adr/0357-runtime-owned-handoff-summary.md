@@ -233,6 +233,46 @@ about thresholds, settings, or persisted formats changes.
   retirement is not part of this decision and does not change the
   durable-first install order decided here.
 
+### Amendment: summary-request input (D684, 2026-12-24)
+
+This amendment specifies what an isolated handoff summary request may carry
+(main session and delegate alike, through the shared lifecycle above); it
+changes no trigger, safeguard, install shape, or persisted format.
+
+**Full tool text; two distinct over-budget gates.** The summary request
+carries tool calls and results as their full recorded text (complete
+serialization, no per-tool cap), not as shortened execution receipts, in
+one prepared request frozen per boundary and reused for its estimate and
+every retry/send. The hard-limit guard is judged on snapshot or measured
+full occupancy — never on the summary estimate — and waits with no send
+at or over the hard limit (unknown occupancy fails closed); separately,
+an estimate over the summary-input limit fails the boundary
+(`summary-input-too-large`) with no send, truncation, chunking, or
+fallback, charging the failure streak once. The classic 2,000-char
+tool-result default and ADR 0282's reduced/chunked sizing stay
+traditional-compaction machinery and neither cap nor rescue this path.
+Traditional compaction is otherwise untouched: the ADR 0299 delegate
+protection pass and legacy summary records keep their existing sizing,
+caps, and fallbacks. Full input text is not a lossless guarantee — the
+summary remains model output and may still omit or merge material, and
+no absolute lossless carry-over is promised anywhere in this record.
+
+**Direct-task context, for the summarizing model only.** The summary request
+may additionally name only the summarised run's current direct tasks that are
+still active or eligible to be collected, each by agent, identity, and
+status — and solely when the spawning `Task` recorded an actual short
+`description` (trimmed, at most 200 chars), that description. The full brief
+(`task`) and any report body never ride along, there is no objective
+fallback, and a missing or oversized `description` omits the field. The
+summarizing model decides how that context is woven into the natural
+narrative summary. The runtime does not splice a task roster into the
+installed recovery body — the main injection is exactly the summary text
+and the delegate handoff message keeps its existing framing — exposure to
+the summarizing model marks no task report consumed and adds no
+model-consumption state, and it does not by itself trigger an immediate
+further handoff. Collection, consumption, and re-arming keep their existing
+paths and safeguards.
+
 ## Consequences
 
 - An enabled run trades the model-called dance for one extra provider

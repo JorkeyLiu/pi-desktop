@@ -342,6 +342,7 @@ import {
   pendingCurrentTurnDelegationRecords,
   resolveAncestorWorktreeOwner,
 } from "./delegation-ownership.js";
+import { buildDelegationHandoffSnapshot } from "./delegation-handoff-snapshot.js";
 import { decideIdleBoundary, type IdleBoundaryDecision } from "./idle-boundary.js";
 import {
   agentDefinitionsById,
@@ -3524,8 +3525,9 @@ export class DesktopAgentRuntime {
    * The boundary is the durable row the checkpoint was filed against. When the
    * live transcript names that same row differently — a tool result recorded
    * under the provider's call id, a row that arrived before its durable id —
-   * the position captured with the source is used instead of dropping the
-   * checkpoint and replaying history it already replaced.
+   * the replayable count through that boundary in this transcript is used,
+   * with the position captured with the source as fallback, instead of
+   * dropping the checkpoint and replaying history it already replaced.
    */
   private entriesWithCompaction(
     checkpoint: ContextCompactionRecord | undefined = this.activeCompaction,
@@ -3535,12 +3537,29 @@ export class DesktopAgentRuntime {
     if (isRecord(checkpoint.details) && checkpoint.details.systemMessageJson) {
       this.systemJournal.rememberCheckpoint(checkpoint.details.systemMessageJson);
     }
+    // The splice is by row id first (exact when both views agree). On a
+    // miss, the ordinal is the replayable count through the boundary in
+    // this same transcript: a visible-only boundary row (an aborted
+    // settle) is a record here in both the live and restored views, so
+    // the count locates it after a restart too, when no in-memory
+    // capture ordinal survives. Only a positive count that fits the
+    // entry line is used; the capture ordinal captured at install is
+    // the fallback for the one namespace this transcript cannot name —
+    // a durable tool-result row id, which the live transcript records
+    // under the provider call id instead.
+    const derivedOrdinal = this.transcript.replayableCountThrough(
+      checkpoint.throughMessageId,
+    );
     const durable = this.durableBoundary;
+    const ordinal =
+      derivedOrdinal !== undefined && derivedOrdinal > 0 && derivedOrdinal <= entries.length
+        ? derivedOrdinal
+        : durable && durable.throughMessageId === checkpoint.throughMessageId
+          ? durable.ordinal
+          : undefined;
     const anchor = {
       throughMessageId: checkpoint.throughMessageId,
-      ...(durable && durable.throughMessageId === checkpoint.throughMessageId
-        ? { ordinal: durable.ordinal }
-        : {}),
+      ...(ordinal !== undefined ? { ordinal } : {}),
     };
     const spliced = insertCheckpointEntry(
       entries,
@@ -5545,6 +5564,7 @@ export class DesktopAgentRuntime {
             handoffDirectives: resumedContext?.directives ?? [],
             onHandoffInstalled: (installed) =>
               this.persistInstalledHandoffCheckpoint(record, chain, installed),
+            handoffDelegationSnapshot: () => this.delegationHandoffSnapshotFor(record),
             ...(initialMessages ? { initialMessages } : {}),
             ...(claimedImages?.length ? { initialImages: claimedImages } : {}),
             ...(childDelegates
@@ -5854,6 +5874,23 @@ export class DesktopAgentRuntime {
    */
   private pendingCurrentTurnDelegations(): DelegationRecord[] {
     return pendingCurrentTurnDelegationRecords(this.delegations.values(), this.turnId, this.turnEpoch);
+  }
+
+  /**
+   * Fresh read-only direct-child facts for one isolated handoff summary
+   * request: root scope when `caller` is omitted (the live parent
+   * turn), else that exact delegating record's scope. A pure read over
+   * the live registry — no wait, claim, or delivery, and no mutation;
+   * consecutive attempts rebuild it, so facts never go stale.
+   */
+  private delegationHandoffSnapshotFor(caller?: DelegationRecord) {
+    return buildDelegationHandoffSnapshot({
+      records: this.delegations.values(),
+      caller,
+      rootTurnId: this.turnId,
+      rootTurnEpoch: this.turnEpoch,
+      lookupChain: (delegationId) => this.delegationChains.lookup(delegationId),
+    });
   }
 
   /**
@@ -7617,6 +7654,7 @@ export class DesktopAgentRuntime {
     const installCaptured = await this.compactionInstallCapture(capture);
     if (!installCaptured.ok) return false;
     const installCapture = installCaptured.capture;
+    const delegationSnapshot = this.delegationHandoffSnapshotFor();
     const outcome = await this.mainHandoffRunner.attemptHandoff({
       settings,
       state: this.mainHandoffState,
@@ -7635,6 +7673,7 @@ export class DesktopAgentRuntime {
       // the helper prefers the snapshot value; this keeps the main
       // owner explicit and always measurable.
       measuredContextTokens: budget.tokens,
+      ...(delegationSnapshot.length ? { delegationSnapshot } : {}),
       ...(this.handoffRetryDelayMs
         ? { retryDelayMs: this.handoffRetryDelayMs }
         : {}),

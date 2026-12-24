@@ -87,6 +87,7 @@ import {
   type RuntimeProviderConfig,
 } from "./provider-binding.js";
 import { createRuntimeHandoffRunner } from "./runtime-handoff.js";
+import type { HandoffDelegationSnapshot } from "./pi-runtime-compaction-summary.js";
 import { RunControl, SteerLifecycle } from "./run-control.js";
 import { resolveThinkingIntent } from "./model-capabilities.js";
 import { subagentModelBinding, type SubagentProviderRetryState } from "./subagent-model-binding.js";
@@ -332,6 +333,16 @@ export type SubagentRunOptions = {
    * `() => 0` instead of sleeping through real backoff.
    */
   handoffRetryDelayMs?: (retryAttempt: number) => number;
+
+  /**
+   * Read-only live facts about this run's direct-child delegations for
+   * the isolated automatic-handoff summary request, read fresh at every
+   * boundary attempt. The runtime supplies this scoped to this exact
+   * run; an absent callback, `undefined`, or an empty snapshot sends no
+   * facts. Building the snapshot must never wait on, claim, deliver, or
+   * mutate a delegation — it is request input only, never stored.
+   */
+  handoffDelegationSnapshot?: () => HandoffDelegationSnapshot | undefined;
 
   /**
    * Highest handoff generation already installed on this chain.
@@ -1183,6 +1194,7 @@ export class SubagentRun {
       Math.max(1, Math.round(model.maxTokens || DEFAULT_MAX_TOKENS)),
     );
     const summaryInputLimit = Math.max(1, contextWindow - modelOutputBudget - 2_048);
+    const delegationSnapshot = this.opts.handoffDelegationSnapshot?.();
     const outcome = await this.handoffRunner.attemptHandoff({
       settings: this.selfHandoff,
       state: this.handoffState,
@@ -1206,6 +1218,7 @@ export class SubagentRun {
       // itself is unchanged, so trigger decisions and checkpoint token
       // readings keep their original semantics.
       measuredContextTokens: this.measureRequestTokens(),
+      ...(delegationSnapshot?.length ? { delegationSnapshot } : {}),
       ...(this.opts.handoffRetryDelayMs
         ? { retryDelayMs: this.opts.handoffRetryDelayMs }
         : {}),

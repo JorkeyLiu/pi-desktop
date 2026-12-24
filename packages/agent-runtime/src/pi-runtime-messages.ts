@@ -293,8 +293,18 @@ function truncateForSummary(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars)}\n\n[... ${text.length - maxChars} more characters truncated]`;
 }
 
-/** Stable plain-text representation used for summary request sizing and input. */
-export function serializeConversation(messages: Message[]): string {
+/**
+ * Stable plain-text representation used for summary request sizing and input.
+ * The classic summary path keeps the historical defaults (tool results capped
+ * at 2 000 characters). Callers that must carry complete tool text opt in
+ * explicitly via `toolResultMaxChars` (or `serializeConversationComplete`);
+ * no tool name gets an exception.
+ */
+export function serializeConversation(
+  messages: Message[],
+  options?: { toolResultMaxChars?: number },
+): string {
+  const toolResultMaxChars = options?.toolResultMaxChars ?? 2_000;
   const parts: string[] = [];
   for (const message of messages) {
     if (message.role === "user") {
@@ -332,7 +342,7 @@ export function serializeConversation(messages: Message[]): string {
       const content = textFromContent(message.content, "");
       const markers = imageMarkerLines(message.content);
       const body = [
-        content ? truncateForSummary(content, 2_000) : "",
+        content ? truncateForSummary(content, toolResultMaxChars) : "",
         ...markers,
       ]
         .filter(Boolean)
@@ -341,4 +351,9 @@ export function serializeConversation(messages: Message[]): string {
     }
   }
   return parts.join("\n\n");
+}
+
+/** Complete serialization for automatic handoffs: every tool result whole, no cap and no tool exceptions. */
+export function serializeConversationComplete(messages: Message[]): string {
+  return serializeConversation(messages, { toolResultMaxChars: Number.POSITIVE_INFINITY });
 }

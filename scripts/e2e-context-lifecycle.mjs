@@ -43,6 +43,14 @@
 //                     that is absent or names the anchor (never the
 //                     capture's last row — the host CONFLICT), and the
 //                     held turn's rows verbatim in the raw suffix.
+//   busy-message-flow Unanchored `message_flow` rebuild QUEUED while a
+//                     live turn's next-batch request is held at the
+//                     provider gate: finished turns keep only their
+//                     formal replies, the current turn's progress and a
+//                     payload-free receipt for its closed batch survive
+//                     the install, the in-flight and later tool results
+//                     land verbatim once with no extra input, and the
+//                     same split replays after a quit + relaunch.
 //
 // Environment: built Desktop (`apps/desktop/out`), host-core binary, fresh
 // temp HOME/data/profile/project, loopback scripted model only. No real
@@ -57,6 +65,7 @@ import { runPercentTrigger } from "./e2e/context-lifecycle/percent-trigger.mjs";
 import { runSummaryFailures } from "./e2e/context-lifecycle/summary-failures.mjs";
 import { runAnchoredRebuild } from "./e2e/context-lifecycle/anchored-rebuild.mjs";
 import { runQueuedAnchored } from "./e2e/context-lifecycle/queued-anchored.mjs";
+import { runBusyMessageFlow } from "./e2e/context-lifecycle/busy-message-flow.mjs";
 
 const SCENARIO = "E2E-CONTEXT-LIFECYCLE";
 const root = repositoryRoot();
@@ -71,6 +80,7 @@ const runners = {
   "percent-trigger": runPercentTrigger,
   "anchored-rebuild": runAnchoredRebuild,
   "queued-anchored": runQueuedAnchored,
+  "busy-message-flow": runBusyMessageFlow,
 };
 if (!(modeArg in runners)) {
   throw new Error(`unknown context-lifecycle mode ${JSON.stringify(modeArg)}; expected one of ${Object.keys(runners).join(", ")}`);
