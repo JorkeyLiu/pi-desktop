@@ -1,15 +1,14 @@
 import type { MessageAttachment } from "./types.js";
 
 /**
- * Subagent self-handoff: a running delegate rolls its own model context over,
- * on its own terms, without ending the delegation.
+ * Subagent self-handoff: a running delegate's model context rolls over at a
+ * configured threshold, without ending the delegation.
  *
  * A delegate's context grows exactly like a session's, but a delegate has no
  * durable checkpoint of its own — compaction (ADR 0299) rewrites the request
- * blindly with a provider summary. Self-handoff is the model-authored
- * alternative: at a safe turn boundary the runtime asks the delegate to submit
- * a structured handoff (completed work, checks, binding decisions, remaining
- * work, pending operations), and a valid submission replaces the previous
+ * blindly with a provider summary. Self-handoff is the runtime-owned
+ * alternative: at a safe turn boundary the runtime sends one isolated,
+ * no-tool summary request, and a valid summary replaces the previous
  * handoff plus the execution segment it absorbed, keeping the original
  * dispatch prompt as an immutable header. The same run, identity, worktree,
  * cancellation handle, and report relationship continue; nothing settles.
@@ -242,7 +241,7 @@ export type DelegationHandoffDirective = {
  * `Task(resume)` must honour.
  *
  * It is written only after the delegate's in-memory context was actually
- * replaced, never when a submission was merely accepted, so the recorded
+ * replaced, never when a summary was merely produced, so the recorded
  * boundary always describes a context that existed. `throughRowId` is a stable
  * cursor over persisted child rows: the last absorbed row, by identity, not by
  * timestamp. The head (`originalTask` + `directives` + `summary`) and the rows
@@ -267,7 +266,7 @@ export type DelegationHandoffCheckpoint = {
   generation: number;
   /** Last persisted child row the installed context absorbed. */
   throughRowId: string;
-  /** The summary message exactly as installed (framing plus authored text). */
+  /** The summary message exactly as installed (framing plus summary text). */
   summary: string;
   /** The chain's original task, replayed first on resume. */
   originalTask: string;

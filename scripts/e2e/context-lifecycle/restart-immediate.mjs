@@ -10,13 +10,14 @@ import {
   row,
   seedSession,
 } from "../taskflow-harness.mjs";
-import { closeMainSettings, openSession } from "../main-handoff-ui.mjs";
+import { closeMainSettings, openSession, openMainSettings, pickMainMode, savedMainSetting } from "../main-handoff-ui.mjs";
 import {
-  ASK_TEXT,
   SCENARIO,
   assertClean,
+  assertNoModelHandoffExposure,
   count,
   framedInjections,
+  isSummaryRequest,
   MESSAGE_NOTICE,
   NOTICE_OPEN,
   noticeIndexes,
@@ -37,13 +38,11 @@ export async function runRestartImmediate({ keep, modeArg }) {
     row("ri-assistant-filler", "assistant", "RI-FILLER: seeded occupancy over the 1k setting. ".repeat(240), { createdAt: new Date(1_760_000_002_000).toISOString(), usage: { inputTokens: 24_000, outputTokens: 400, totalTokens: 24_400 } }),
     row("ri-user-2", "user", TAIL_MARKER, { createdAt: new Date(1_760_000_003_000).toISOString() }),
   ];
-  let phase = "trigger";
   function respond(record) {
-    const raw = record.raw;
-    if (raw.includes(ASK_TEXT) && phase === "trigger" && !raw.includes(HANDOFF)) {
-      return { calls: [{ id: "ri-handoff-call", name: "MainHandoff", args: { handoff: HANDOFF } }] };
+    if (isSummaryRequest(record)) {
+      return { text: HANDOFF };
     }
-    if (raw.includes("[main-session handoff")) return { text: "RI-CONTINUED: replying on the installed handoff." };
+    if (record.raw.includes("[main-session handoff")) return { text: "RI-CONTINUED: replying on the installed handoff." };
     return { text: "RI-PRE-REPLY: seeded history reply." };
   }
 
@@ -68,8 +67,11 @@ export async function runRestartImmediate({ keep, modeArg }) {
         // follows before the restart; that is the point of this variant.
         const before = model.state.requests.length;
         await promptAndSettle(driver, model, sessionId, "RI-CONTINUE: continue the fixture task.", "restart-immediate trigger turn");
-        const continued = await waitForRequest(model, (r) => framedInjections(r).length === 1, "framed MAIN handoff injection installed", before);
-        assert.ok(JSON.stringify(framedInjections(continued)[0]).includes(HANDOFF), "the installed injection carries the submitted text");
+        const summaryReq = await waitForRequest(model, (r) => isSummaryRequest(r), "isolated summary request fired", before);
+        assert.deepEqual(summaryReq.toolNames ?? [], [], "the summary request declares no tools");
+        const continued = await waitForRequest(model, (r) => r.index > summaryReq.index && !isSummaryRequest(r) && framedInjections(r).length === 1, "framed MAIN handoff injection installed", before);
+        assert.ok(JSON.stringify(framedInjections(continued)[0]).includes(HANDOFF), "the installed injection carries the isolated summary text");
+        assertNoModelHandoffExposure(model.state.requests.slice(before), "restart-immediate trigger");
 
         // Durable identity, read from the host line before any restart.
         const detailAfterInstall = await driver.sessionDetail(sessionId);
@@ -87,8 +89,38 @@ export async function runRestartImmediate({ keep, modeArg }) {
         const retainedJson = JSON.stringify(checkpoint.retainedTail ?? []);
         assert.ok(retainedJson.includes(HANDOFF), "the retained tail carries the exact handoff body");
         assert.ok(retainedJson.includes("[main-session handoff 1]"), "the retained-tail injection carries its framing");
-        runResult.phases.installed = { checkpointId: checkpoint.id, throughMessageId: checkpoint.throughMessageId, generation: details.mainHandoff.generation };
-        phase = "installed";
+        runResult.phases.installed = { checkpointId: checkpoint.id, throughMessageId: checkpoint.throughMessageId, generation: details.mainHandoff.generation, summaryIndex: summaryReq.index };
+
+        // Isolate durable restoration from re-evaluation: turn the
+        // setting Off BEFORE quitting (the relaunched runtime captures
+        // Off at launch). Without this, the resumed prompt would
+        // legitimately re-cross the still-crossed 1k threshold and fire
+        // a generation-2 summary — a correct rearm, but it would move
+        // the post-boundary tail into the new checkpoint's projected
+        // head and make the restored gen-1 view unobservable. With Off,
+        // the resumed turn must send ZERO summaries and ride exactly
+        // the gen-1 checkpoint restored above. (Re-enabled reentry /
+        // latest-only is already covered by the main suite's phase C.)
+        await openMainSettings(driver);
+        // `openMainSettings` short-circuits on DOM presence, but after
+        // the earlier close the settings plate is retained-but-not-
+        // presented (trigger exists, invisible): clicking it opens no
+        // menu. Present the plate through the real nav control first,
+        // and only pick Off once the trigger is actually visible.
+        const presented = await driver.evaluate(`document.querySelector('.secondary-window.is-active')?.getAttribute("data-secondary-window-root") ?? null`);
+        if (presented !== "settings") {
+          await driver.evaluate(`document.querySelector('[data-nav="settings"]')?.click()`);
+          await waitFor(
+            () => driver.evaluate(`(() => { const t=document.querySelector('[data-testid="main-self-handoff-section"] button.settings-menu-select-trigger'); return Boolean(t) && t.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true }); })()`).catch(() => false),
+            30_000,
+            "restart-immediate: settings plate presented with visible mode trigger",
+          );
+        }
+        await pickMainMode(driver, "Off");
+        await waitFor(async () => (await savedMainSetting(driver))?.kind === "off", 15_000, "restart-immediate: main setting turned off before restart");
+        await closeMainSettings(driver, sessionId, "restart-immediate: settings closed before restart");
+        await openSession(driver, sessionId, "restart-immediate session after turning Off");
+        runResult.phases.settingOffBeforeRestart = { kind: "off" };
       } finally {
         await driver.stop();
       }
@@ -105,8 +137,11 @@ export async function runRestartImmediate({ keep, modeArg }) {
         assert.ok(JSON.stringify(detail.compaction?.retainedTail ?? []).includes(HANDOFF), "after restart the retained tail still carries the exact handoff body");
 
         // Raw transcript intact: every seeded row present, no fake user row
-        // for the injection or the notice, and the handoff prose appears in
-        // exactly one raw row (the assistant settle amend).
+        // for the injection or the notice, and the summary text appears in
+        // NO raw row at all — under the runtime-owned protocol it is never
+        // an assistant transcript row (no settle amend, no tool arguments);
+        // its only homes are the checkpoint retained tail and the
+        // transient framed injection.
         const rawMessages = detail.messages ?? [];
         const rawIds = rawMessages.map((m) => m.id);
         for (const seededRow of seedRows) {
@@ -116,24 +151,21 @@ export async function runRestartImmediate({ keep, modeArg }) {
         assert.equal(fakeUserRows.length, 0, "no raw user row was fabricated for the injection");
         const noticeUserRows = rawMessages.filter((m) => m.role === "user" && JSON.stringify(m.content ?? "").includes(NOTICE_OPEN));
         assert.equal(noticeUserRows.length, 0, "no raw user row was fabricated for the boundary notice");
-        // The submitted text also rides the `MainHandoff` tool-call
-        // arguments of its assistant row; the prose amend is the row
-        // whose TEXT parts carry it — exactly one such row.
-        const handoffRows = rawMessages.filter((m) => {
-          const texts = Array.isArray(m.content)
-            ? m.content.filter((c) => c.type === "text").map((c) => c.text ?? "").join("\n")
-            : (typeof m.content === "string" ? m.content : "");
-          return texts.includes(HANDOFF);
-        });
-        assert.equal(handoffRows.length, 1, "the handoff text lives in exactly one raw prose row");
-        assert.equal(handoffRows[0].role, "assistant", "that one raw row is the ordinary assistant prose (settle amend), not a user row");
+        const handoffRows = rawMessages.filter((m) => JSON.stringify(m).includes(HANDOFF));
+        assert.equal(handoffRows.length, 0, "the summary text lives in no raw transcript row (never assistant prose, never tool arguments)");
         runResult.phases.rawIntact = { rawIds, handoffRows: handoffRows.map((m) => m.id) };
 
         // Effective context after restart: latest injection once, then the
         // post-boundary raw tail verbatim, exactly one boundary notice.
         const beforeRestart = model.state.requests.length;
         await promptAndSettle(driver, model, sessionId, "RI-AFTER-RESTART: continue after the restart.", "restart-immediate resumed turn");
-        const resumed = await waitForRequest(model, (r) => r.index >= beforeRestart && requestText(r.body).includes(MESSAGE_NOTICE), "resumed request uses the installed MAIN handoff checkpoint", beforeRestart);
+        const resumed = await waitForRequest(model, (r) => r.index >= beforeRestart && !isSummaryRequest(r) && requestText(r.body).includes(MESSAGE_NOTICE), "resumed request uses the installed MAIN handoff checkpoint", beforeRestart);
+        // Off was captured at relaunch: zero summaries on the resumed
+        // turn, so the request above rides the exact restored gen-1
+        // checkpoint (asserted durable above), not a re-evaluated gen-2.
+        assert.equal((await savedMainSetting(driver))?.kind, "off", "after restart the saved setting is Off (launch-captured)");
+        assert.equal(model.state.requests.slice(beforeRestart).filter(isSummaryRequest).length, 0, "resumed turn sends ZERO summaries with the setting Off");
+        assertNoModelHandoffExposure(model.state.requests.slice(beforeRestart), "restart-immediate resumed");
         const framed = framedInjections(resumed);
         assert.equal(framed.length, 1, "exactly one injection rides the resumed request (no duplicate after restart)");
         assert.equal(framed[0].role, "user", "the resumed injection rides the user role transiently");
@@ -143,20 +175,21 @@ export async function runRestartImmediate({ keep, modeArg }) {
         assert.equal(notices.length, 1, "one notice message in the resumed request");
         const tailText = JSON.stringify((resumed.messages ?? []).slice(notices[0] + 1));
         const headText = JSON.stringify((resumed.messages ?? []).slice(0, notices[0] + 1));
-        // The install boundary files through the handoff prose row, so
-        // the seeded rows and the trigger prompt are in the projected
-        // head; the assistant reply written on the installed handoff is
-        // the first post-boundary raw row and reaches the resumed
-        // request verbatim behind the notice.
+        // The install boundary is the trigger turn's last raw row, so the
+        // seeded rows and the trigger prompt are in the projected head;
+        // the assistant reply written on the installed handoff is the
+        // first post-boundary raw row and reaches the resumed request
+        // verbatim behind the notice.
         assert.ok(headText.includes(TAIL_MARKER), "the pre-boundary user row survives in the projected head");
         assert.ok(tailText.includes("RI-CONTINUED: replying on the installed handoff."), "the post-boundary raw tail reaches the resumed request verbatim");
         // Wire order after the notice is: the single framed injection,
-        // its tool receipt, then the raw tail. The injection must appear
-        // exactly once there and never again inside the tail proper.
+        // then the raw tail — no tool receipt follows it under the
+        // runtime-owned protocol. The injection must appear exactly once
+        // there and never again inside the tail proper.
         const suffix = (resumed.messages ?? []).slice(notices[0] + 1);
         assert.ok(JSON.stringify(suffix[0]).includes("[main-session handoff"), "the framed injection immediately follows the notice");
         assert.ok(!JSON.stringify(suffix.slice(1)).includes("[main-session handoff"), "the injection is not duplicated into the raw tail");
-        runResult.phases.resumed = { requestIndex: resumed.index, framedCount: framed.length };
+        runResult.phases.resumed = { requestIndex: resumed.index, framedCount: framed.length, summaries: 0, settingOff: true };
 
         // Genuine renderer reload: the panel state and undo availability
         // must be re-derived from the durable chain by the fresh renderer.

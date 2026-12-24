@@ -7,7 +7,6 @@ import {
 import {
   createHarness,
   handoffCheckpoints,
-  handoffReply,
   historyRows,
   textReply,
 } from "./main-handoff-test-fixture.js";
@@ -70,10 +69,8 @@ describe("first main handoff over a legacy baseline", () => {
       messages: [...historyRows(), ...postBaselineRows()],
       compactions: [legacySummaryCheckpoint()],
       mainSelfHandoff: TINY,
-      replies: [
-        handoffReply("call-lb1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("continued answer"),
-      ],
+      replies: [textReply("continued answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
     await h.runtime.prompt("continue please", "u-lb1", "turn-lb1");
 
@@ -121,10 +118,8 @@ describe("first main handoff over a legacy baseline", () => {
       messages: [...historyRows(), ...postBaselineRows()],
       compactions: [malformed],
       mainSelfHandoff: TINY,
-      replies: [
-        handoffReply("call-lb2", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("continued answer"),
-      ],
+      replies: [textReply("continued answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
     await h.runtime.prompt("continue please", "u-lb2", "turn-lb2");
 
@@ -157,10 +152,8 @@ describe("first main handoff over a legacy baseline", () => {
       messages: [...historyRows(), ...postBaselineRows()],
       compactions: [freshWindow],
       mainSelfHandoff: TINY,
-      replies: [
-        handoffReply("call-lb4", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("continued answer"),
-      ],
+      replies: [textReply("continued answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
     await h.runtime.prompt("continue please", "u-lb4", "turn-lb4");
 
@@ -183,10 +176,8 @@ describe("first main handoff over a legacy baseline", () => {
       messages: [...historyRows(), ...postBaselineRows()],
       compactions: [orphanBaseline],
       mainSelfHandoff: TINY,
-      replies: [
-        handoffReply("call-lb3", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("continued answer"),
-      ],
+      replies: [textReply("continued answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
     const before = structuredClone(h.messages);
     await h.runtime.prompt("continue please", "u-lb3", "turn-lb3");
@@ -194,6 +185,10 @@ describe("first main handoff over a legacy baseline", () => {
     // Missing baseline window: no install, no injection, the run still
     // completed on the old context, and raw rows are untouched.
     expect(handoffCheckpoints(h)).toHaveLength(0);
+    // One send per boundary (request + terminal): the answer landing
+    // between them changes the fingerprint, so the terminal boundary makes
+    // a fresh attempt -- both soft-fail on the missing baseline window.
+    expect(h.summaryRequests).toHaveLength(2);
     for (const request of h.requests) {
       expect(request.texts.join("\n")).not.toContain("[main-session handoff");
     }

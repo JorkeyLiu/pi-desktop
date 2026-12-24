@@ -11421,84 +11421,186 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   handler, real wire line, real apply helpers) and the idle cadence by
   `packages/agent-runtime/src/runtime.test.ts`.
 
-#### E2E-SUBAGENT-continue-on-text: A delegate keeps running after text and ends on SubagentTerminate or the passive-end guard
+#### E2E-SUBAGENT-continue-on-text (RETIRED — ADR 0358): explicit termination removed; passive text ends the delegate, legacy field inert, historical rows read-only
 
-- **Preconditions**: Agent mode, a provider that answers deterministically, and
-  a settings document with no `subagentContinueOnText` field (the shape every
-  document written before the setting reads as).
+> Retired: explicit termination (the `subagentContinueOnText` setting,
+> its Settings row, its sidecar configure path, and the
+> `SubagentTerminate` delegate tool) was removed by user-approved
+> decision (ADR 0358). This scenario is retained as the
+> retirement-compatibility record: its steps now state the current
+> contract — no toggle, the legacy field accepted inertly, passive
+> text ending the run, and persisted termination rows rendering
+> read-only. The former toggle-on journey (transient reminder,
+> consecutive-passive-end guard, terminate-alone and mixed-turn
+> semantics) is history and is no longer a product behavior.
+
+- **Preconditions**: Agent mode, a provider that answers
+  deterministically, and a settings document still carrying a legacy
+  `subagentContinueOnText: true` field (the shape documents written
+  while the setting existed retain).
 - **Steps**:
-  1. Open Settings → Subagents. Confirm the explicit-termination row is
-     the last program-owned row of **Execution management**, that its switch is
-     off, and that its description is the shared
-     `settings.subagentContinueOnTextDesc` copy in the current locale. Toggle it
-     on, reopen Settings, and confirm it reads back on; toggle it off again.
-  2. With the setting off, delegate a task whose delegate writes one text reply
-     and stops. Confirm the run ends after that reply and the parent receives
-     it as the report.
-  3. Turn the setting on, keep one Agent session open with a delegate running,
-     then delegate again. Confirm the running delegate keeps the mode it started
-     with while the new one continues after its first text-only reply: it sends
-     another request carrying exactly one transient runtime reminder after its
-     own assistant row (never written to history or the transcript, and no
-     summary added by the runtime), and the delegate's prompt tool list names
-     `SubagentTerminate`.
-  4. Let the delegate write its report text and then call `SubagentTerminate`
-     alone. Confirm the run ends, the parent receives the last contiguous
-     run of ordinary assistant text as the report, and the delegate's own
-     termination is drawn as one static terminated line — no ordinary
-     tool-row disclosure and no raw arguments to open.
-  5. In one turn have the delegate call `SubagentTerminate` together with
-     another tool call, in both orders (terminate first and terminate last).
-     Confirm the sibling call still executes, the run does not end, and the
-     terminate result tells the model the run did not end; then confirm it ends
-     when the delegate calls `SubagentTerminate` alone afterwards.
-  6. In one turn have the delegate write text before and after the
-     `SubagentTerminate` call, then terminate alone. Confirm the delivered
-     report is the last contiguous run of ordinary assistant text, including
-     the text written after the call and any immediately preceding
-     consecutive assistant text.
-  7. Let a delegate answer with three consecutive text-only replies and no
-     tool call between them (no ordinary work, handoff submission, or
-     `SubagentTerminate` call breaks the count). Confirm the first two
-     continuations each carry exactly one transient reminder, and the third
-     passive end ends the run as a protective guard failure
-     (`SUBAGENT_PASSIVE_END_GUARD_EXHAUSTED`, result `failed`) — never as a
-     successful explicit termination — with the three replies still
-     delivered as one contiguous interval.
-  8. Stop a continued delegate from the UI. Confirm it ends as aborted rather
-     than looping forever.
-- **Expected**: Off is the passive loop unchanged (last text reply ends the run
-  and is the report). On continues a text-only turn in the same loop with
-  exactly one transient reminder on the next logical request (never in
-  history or the transcript; an outstanding handoff ask supersedes it for
-  that request), and is capped: the third consecutive passive end ends the
-  run as a `failed` protective guard stop, never as an explicit termination.
-  Any tool-call turn — ordinary work, a handoff submission, or a
-  `SubagentTerminate` call, alone or mixed — resets the consecutive count.
-  The runtime-owned terminate tool is the only intended exit, and a run that
-  started before a save keeps its mode. A terminate call that shares its turn
-  never ends the run or drops sibling work, and the report is always the
-  last non-empty contiguous run of ordinary assistant text: a persisted
-  tool result, steering/user row, or installed handoff/compaction summary
-  starts a new run, while the transient reminder never does. Provider errors, aborts, and truncated
-  responses keep their hard exits and arm no reminder. The setting persists
-  as a boolean `AppSettings.subagentContinueOnText` (default false) and a
-  non-boolean write is rejected with `INVALID_PARAMS`.
-- **Specs linked**: `03-runtime/02-agent-runtime.md` §5f,
-  `04-ux/06-settings-ia.md` §7
+  1. Open Settings → Agent/Subagents execution management. Confirm
+     there is no explicit-termination row, switch, description copy,
+     or settings-search entry for it; the section carries only the
+     wakeup and self-handoff rows.
+  2. Save any unrelated setting from the same page (and, where the
+     harness allows, write the legacy field directly through the
+     settings boundary in both boolean and malformed forms). Confirm
+     the save succeeds, other fields persist, and no live runtime
+     receives the legacy field.
+  3. Delegate a task whose delegate writes one text reply and stops.
+     Confirm the run ends after that reply with no further request, no
+     reminder message, and no tool declaration beyond the delegate's
+     ordinary tools; the parent receives the text as the report. The
+     legacy `true` in the stored document changes nothing.
+  4. Delegate a task whose delegate answers with several consecutive
+     text-only replies only when new input arrives (steer/resume).
+     Confirm each text reply ends its run passively as the report of
+     that run; no passive-end guard failure occurs.
+  5. Open a persisted conversation containing a historical
+     `SubagentTerminate` row recorded `terminated: true` beside a
+     mixed-turn row recorded `terminated: false`. Confirm the first
+     draws as one static terminated line with no disclosure or raw
+     arguments, and the second keeps its ordinary tool row.
+  6. Stop a running delegate from the UI. Confirm it ends as aborted
+     exactly as before — termination retirement adds no new exit.
+- **Expected**: No continue-on-text configuration surface exists at
+  any boundary (settings type/UI/search, settings-set validation,
+  launch paths, sidecar configure, runtime setter); a legacy field is
+  inert everywhere and never forwarded. A delegate's ordinary text
+  with no tool calls and no new input ends its run and is delivered
+  as its report (the last non-empty contiguous run of assistant
+  text); the runtime never asks for a further tool call purely to end
+  a text turn, and no `SUBAGENT_PASSIVE_END_GUARD_EXHAUSTED` stop
+  exists. Historical termination rows render read-only as above, and
+  no stored transcript is rewritten.
+- **Specs linked**: `03-runtime/02-agent-runtime.md` §5f (retired
+  termination passage), `04-ux/06-settings-ia.md` §7,
+  `04-ux/08-component-spec.md` §8.4b, ADR 0358
 - **Acceptance**: C (conversation), Quality
 - **Milestone**: M6
-- **Status**: Automated at the runtime layer: `packages/agent-runtime/src/
-  subagent-continue-on-text.test.ts` drives the real `SubagentRun.run()` loop
-  with a scripted provider and covers both modes, one transient reminder per
-  passive-end continuation outside history, the third-consecutive-passive-end
-  guard stop as a `failed` result, streak resets on tool work, handoff
-  submissions, and terminate turns, terminate-alone delivery,
-  terminate-first and terminate-last mixed turns, same-turn text
-  before/after the call, and the live configure helper; `subagent.test.ts`
-  covers the prompt tool list and report framing.
-  The full UI journey (toggle persistence and the delegate card) remains
-  Draft and needs a capable environment.
+- **Status**: Retirement-compatibility coverage only, not a claimed
+  pass for the full retirement: the settings/launch inertness is
+  covered by `apps/desktop/test/settings-roundtrip.test.mjs`,
+  `apps/desktop/test/settings-subagent-live-forward.test.mjs`, and
+  `packages/host-runtime/src/launch-resolver.test.ts`; passive
+  termination and the inert stale option are covered at the runtime
+  layer by the rewritten
+  `packages/agent-runtime/src/subagent-continue-on-text.test.ts`;
+  and the read-only historical row by
+  `apps/desktop/test/subagent-terminate-row.test.mjs`. Steps 3–4 as
+  end-to-end product behavior remain Draft until this scenario is
+  run against a built app carrying the removal. No E2E result for
+  this scenario is claimed here.
+
+#### E2E-SUBAGENT-nested-report-supersession: the same accepted-descendant supersession at root and nested layers
+
+- **Preconditions**: Agent mode, organization-derived nested
+  delegation (root → delegating `nexus` → leaf), a deterministic
+  provider. The leaf chain holds an earlier completed run A with a
+  nonblank report and a later resumed run B on the same chain.
+- **Steps**:
+  1. At the root, accept B's report (explicit `TaskWait` by B's id,
+     then the exact tool result is accepted into the root transcript)
+     before any implicit delivery. Confirm A records
+     `reportSupersededBy = B` with its own delivered flag still unset,
+     and the root idle resume never re-delivers A.
+  2. Repeat the same shape one layer down: while the `nexus` run is
+     live, accept B through the nexus's own `TaskWait` (or its
+     consumed implicit batch) and confirm the nexus's finalization
+     never re-wakes it with A, and B's report is what the nexus
+     synthesizes upward.
+  3. Restart from step 1's setup but replace B's `TaskWait` result
+     before acceptance (or cancel the delivery). Confirm both A and B
+     stay pending, B is the next automatic batch on its chain, and A
+     is never assembled alongside it.
+  4. Repeat with B `failed`, `aborted`, `stopped`, or completed with a
+     blank report. Confirm nothing is superseded: A remains the
+     automatic delivery, and B itself stays deliverable afterward on
+     its own — never merged into A's batch.
+  5. With B still running and A settled, start the owner's idless
+     implicit wait / idless `TaskWait`. Confirm it waits for B
+     instead of delivering A; once B settles successfully, B alone is
+     delivered.
+  6. Read A back by its exact id (explicit `TaskWait` / history),
+     including any user interventions recorded on A. Confirm the
+     full report and metadata still answer verbatim.
+- **Expected**: Root and nested layers share one chain-report
+  contract: creation and settlement supersede nothing; only a truly
+  accepted `completed` descendant with a nonblank report supersedes
+  its unconsumed ancestors, scoped to the direct owner, never
+  rewriting an already-delivered record and never marking an ancestor
+  delivered. Automatic selection (root idle resume, nested implicit
+  delivery, idless `TaskWait`) delivers only the newest successful
+  report per chain and waits for a newer running descendant;
+  explicit by-id reads bypass it and keep history readable. Failed,
+  blank, or cancelled continuations never swallow the earlier report.
+- **Specs linked**: `03-runtime/02-agent-runtime.md` §5f
+  ("Superseded reports in a resumed chain"), ADR 0279 §16, ADR 0353
+  (as amended), ADR 0358
+- **Acceptance**: C (conversation), Quality
+- **Milestone**: M6
+- **Status**: Draft (scenario recorded; no E2E run claimed in this
+  documentation sync). The underlying runtime behavior is covered at
+  the unit/integration layer by
+  `packages/agent-runtime/src/delegation-report-selection.test.ts`
+  (nested acceptance, replaced-result, idless-selection,
+  failed/blank-continuation, running-descendant, and owner-scoping
+  cases); this scenario is the product-path statement of that
+  contract and must be run against a built app before it is recorded
+  as PASS.
+
+#### E2E-SUBAGENT-nested-card-parent-and-timer: a nested card keeps its direct parent and its own-run clock through refresh and reload
+
+- **Preconditions**: Agent mode, organization-derived nested delegation
+  (root → delegating `nexus` → leaf) plus one root-spawned direct child as
+  control, a deterministic provider whose turns can be held open, and a
+  persisted fixture conversation with a historical leaf row carrying no
+  direct-parent provenance.
+- **Steps**:
+  1. Start the root turn; confirm the root-spawned control card renders
+     top-level in the main transcript and the `nexus` card renders
+     top-level under its own spawning `Task`.
+  2. While the leaf is running, let its progress refresh several times
+     and open the `nexus` scoped transcript and the subagent panel/dock.
+     Confirm the leaf card appears only under the `nexus`'s spawning
+     `Task` call (and as an indented dock row), never as a top-level
+     main-transcript card, and that the `nexus` clock ticks from its own
+     run's `startedAt`.
+  3. Let the leaf settle, then let the `nexus` run settle. Confirm the
+     terminal refresh does not move either card to the top level, the
+     leaf keeps its settled outcome under the `nexus`, and both clocks
+     stop: each states its own run's `completedAt - startedAt` and does
+     not grow as wall-clock time passes or while any other branch keeps
+     running.
+  4. Switch sessions away and back, reload the transcript, and
+     restart/relaunch the app. Confirm placement, settled outcomes and
+     frozen durations are rebuilt identically — no nested card promoted,
+     no settled clock resumed.
+  5. Resume the leaf chain from the `nexus` (multi-segment) and repeat
+     steps 2–4 for the new segment. Confirm the new segment keeps the
+     same direct parent, its clock runs from its own `startedAt`, and
+     the chain totals on its card still aggregate across segments.
+  6. Open the historical fixture. Confirm its leaf row keeps its
+     existing reconstructed placement and rendering, with no stored row
+     rewritten and no direct parent invented.
+- **Expected**: Direct-parent placement survives creation, progress
+  refresh, terminal refresh, reload and restart at every depth; the main
+  transcript promotes no nested card, and root-spawned cards keep their
+  existing top-level placement and own-run clock. A coordinator's
+  card/tab/panel clock follows its current run — ticking from its
+  `startedAt`, freezing at `completedAt - startedAt` on settlement —
+  while lawful multi-segment chains keep their aggregated totals and
+  historical rows keep their existing decoding and placement.
+- **Specs linked**: `03-runtime/02-agent-runtime.md`
+  (organization-derived nested delegation), `04-ux/08-component-spec.md`
+  §9.9 and §11.3a
+- **Acceptance**: C (conversation), Quality
+- **Milestone**: M6
+- **Status**: Draft (scenario requirement recorded by this documentation
+  sync; no E2E run and no coverage result is claimed here). It must be
+  run against a built app and recorded with its tested source before it
+  is reported as PASS.
 
 #### E2E-SUBAGENT-inherit-parent-tools
 
@@ -20450,6 +20552,13 @@ plugin-form fixtures in an isolated temporary directory at runtime.
      model and permission configuration remain unchanged.
   7. Steer while the parent waits for background delegates; leave them running
      and verify the parent receives the correction before their reports finish.
+     Verify every active root-instance `TaskWait` returns `interrupted`,
+     already-started ordinary tools finish, the delegates keep running
+     uncanceled, and no report is consumed by the wake. Repeat with the
+     correction enqueued before the parent registers `TaskWait` (still
+     unconsumed): the wait returns `interrupted` rather than completing.
+     Queue an ordinary Enter follow-up instead and confirm no such
+     interruption occurs (FIFO semantics unchanged).
   8. Reload after completion and simulate a crash after a streaming reply was
      reserved by steering. Inspect row order, recovered text and owning turn.
   9. Reload the renderer after steering is accepted but before its reply starts,
@@ -20457,6 +20566,9 @@ plugin-form fixtures in an isolated temporary directory at runtime.
 - **Expected**: Enter queues an ordinary follow-up. Alt+Enter creates a user
   row in the current turn with no queue row or new public `agent_start`.
   Started tools finish, then the next request contains the corrections/images.
+  Immediate steering interrupts only the target instance's `TaskWait` (the
+  root instance here): waited-on delegates are not cancelled, and a wake or
+  interruption never counts as report consumption.
   The ordinary FIFO starts only after durable turn finalization. IME and
   newline actions never submit; idle Alt+Enter sends normally. A stale/closed
   target keeps the draft in its own session and never fails the active turn.
@@ -22193,6 +22305,39 @@ host-created files. The full app's file-preview viewer is covered separately.
   `Sent` head, exactly one `Output` block with the guidance text — is covered
   by `apps/desktop/test/tool-display.test.mjs` and E2E-TOOL-ROW-tasksteer-row.
 
+#### E2E-CHAT-immediate-steer-interrupts-target-taskwait
+
+- **Preconditions**: Agent mode and a deterministic provider. The root
+  spawns a delegating child (a `nexus`) that spawns a leaf and enters its
+  own `TaskWait`; the leaf response is held. A separate root-alone variant
+  has only the root instance in `TaskWait`.
+- **Steps**: 1) While the `nexus` instance sits in `TaskWait`, the parent
+  model calls `TaskSteer` into it; then release the leaf. 2) Repeat the
+  same shape steering the running `nexus` from the subagent transcript
+  panel composer (`agentSteerSubagent`). 3) Pre-registration variant:
+  enqueue the immediate steer into the `nexus` instance before it calls
+  `TaskWait`, keep it unconsumed, then let it register the wait.
+  4) Negative controls: an ordinary Enter follow-up to the root, an
+  internal runtime message, a completion/programme wake (timeout,
+  progress, wait-any), and `TaskStop` / user Stop.
+- **Expected**: Only the addressed instance's active `TaskWait`
+  executions return `interrupted` (steps 1–3, pre-registration included);
+  the target's already-started ordinary tools finish, the delegates it
+  waits on keep running and are not cancelled, no ancestor (root or
+  intermediate owner) is woken unsolicited by the interruption, and the
+  interruption/wake consumes no report — the leaf report is still
+  delivered exactly once through the owner's later wait/idle path.
+  Negative controls keep their existing semantics: the ordinary
+  follow-up stays FIFO until settlement, a programme/completion wake is
+  a `wakeup` (not this `interrupted` return) and consumes nothing, and
+  stop/abort cancel only per the existing cancellation rules.
+- **Specs linked**: `03-runtime/02-agent-runtime.md` (§4.0, `TaskWait`,
+  `TaskSteer`), `03-runtime/01-ipc-protocol.md` (§5.1a, §5.2b), ADR
+  active-turn-steering, ADR 0337, ADR 0353.
+- **Status**: Draft. This scenario is specified here only; no run, pass,
+  or automated coverage is claimed for it. Do not run E2E locally unless
+  explicitly requested.
+
 ## BOM-marked UTF-16 text tools
 
 - Create a UTF-16LE PowerShell build log with a BOM and CRLF, then ask the agent
@@ -22397,7 +22542,11 @@ host-created files. The full app's file-preview viewer is covered separately.
   install, not duplicated into the replacement. Nothing the runtime generates
   for itself (handoff request, summary, tool output, provider errors) is
   retained as a direction, and the transcript still holds only the delegate's
-  own rows.
+  own rows. Under ADR 0357 the rollover summary comes from the runtime's
+  isolated tool-free summary request (see ADR 0357 ## Evidence for the
+  final validation and its coverage boundary) — the direction-preservation
+  expectations
+  above are unchanged, and no handoff tool row is added.
 - **Specs linked**: `03-runtime/02-agent-runtime.md` (delegate self-handoff,
   live child steering), ADR 0299, ADR 0062.
 - **Acceptance criterion**: C — Conversation & stream; Quality
@@ -22449,7 +22598,14 @@ host-created files. The full app's file-preview viewer is covered separately.
   costs one entry in the existing consecutive-failure budget, so the asks stay
   bounded without the delegate silently losing the ability to hand off. A long
   but valid submission costs no failure. Empty text stays refused, and the
-  chain, turn, delegation, and image-count bounds are unchanged.
+  chain, turn, delegation, and image-count bounds are unchanged. Under
+  ADR 0357 (final validation in ADR 0357 ## Evidence; subagent-owned HTTP
+  summary transport coverage not claimed there)
+  the long text arrives as the isolated summary reply instead of one
+  `SubagentHandoff` call: a long valid summary installs whole with no
+  truncation, an empty/invalid reply installs nothing and charges the
+  shared failure streak once for that boundary under bounded retries
+  (up to 3 raw retries), and no tool row is added.
 - **Specs linked**: `03-runtime/02-agent-runtime.md` (delegate self-handoff,
   model child steering and `Task(resume)`), ADR 0299, ADR 0333.
 - **Acceptance criterion**: C — Conversation & stream; Quality
@@ -22505,7 +22661,13 @@ host-created files. The full app's file-preview viewer is covered separately.
   A failed checkpoint append is visible as `handoffCheckpointError`
   (`SUBAGENT_HANDOFF_CHECKPOINT_FAILED`, with the host message) in the live
   `Task` row summary and in `TaskWait` details, the run result carries it, and
-  the chain keeps its previous checkpoint or none. An acknowledged checkpoint
+  the chain keeps its previous checkpoint or none. Under ADR 0357's
+  durable-first amendment the delegate's live context is also retained
+  (no replacement, no generation claimed) when the write fails or the
+  writer refuses the boundary, and a later successful write clears the
+  run's and the record's checkpoint error; a cancellation landing
+  during the write retains the original context when the write rejects
+  and keeps the committed install when it resolves. An acknowledged checkpoint
   is never erased by a later-arriving older snapshot; only a higher generation
   replaces it.
 - **Specs linked**: `03-runtime/02-agent-runtime.md` (installed handoff
@@ -23076,20 +23238,27 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   nothing persists it, so this record reads the checkpoint's `rebuildMode` and
   the row rather than the control's selection.
 
-### E2E-MAIN-SELF-HANDOFF-model-authored
+### E2E-MAIN-SELF-HANDOFF-runtime-owned
 
 - **Goal:** with `AppSettings.mainSelfHandoff` enabled (tokens or percent),
   when the runtime's next-request occupancy estimate reaches the threshold
   at a safe turn boundary (percent dividing by the model's FULL configured
-  context window, not by the UI-displayed figure), the main model is
-  transiently asked to author its own handoff and submits it as the
-  `MainHandoff` final-turn-end tool (`{ handoff }`). The next provider
-  context is the generic message-flow projection plus that latest handoff
-  injection — no automatic summary and no projector specific to the tool.
-  The submitted text is ordinary assistant prose: a later generic task-flow
-  rebuild retains it, a generic message-flow rebuild excludes it absent a
-  user cutoff. Only the latest handoff is injected after a repeat. Default
-  `off` changes nothing.
+  context window, not by the UI-displayed figure), the runtime makes one
+  isolated, tool-free summary request on the currently selected model
+  (existing auth/routing headers, `disableContinuation`, no tools, no
+  `tool_choice`) and installs the validated reply text. No handoff tool,
+  parked ask, or reminder is exposed on ordinary requests (ADR 0357,
+  superseding the ADR 0356 model-called `MainHandoff` flow this scenario
+  originally named). The next provider context is the generic
+  message-flow projection plus exactly that latest handoff injection —
+  no projector specific to the handoff, and the summary text is not an
+  assistant transcript row, so a later generic rebuild converges on the
+  §5.1a baseline from the raw rows. Only the latest handoff is injected
+  after a repeat. The summary request's usage is counted once and does
+  not calibrate the task context estimate. A failed, cancelled, or stale
+  summary attempt (bounded retries exhausted) installs nothing and the
+  run continues on its original context; default `off` changes nothing
+  and makes no summary request.
 - **Runner:** `scripts/e2e-main-self-handoff.mjs` — the real built Desktop in
   a hidden window (`e2eEnv()`), Host SQLite and the agent sidecar behind one
   loopback scripted model that records every provider request. Phases: (A)
@@ -23100,8 +23269,22 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   handoff rides the injection; (D) generic task-flow retains / message-flow
   excludes the prose; (E) restart and resume keep the installed projection;
   (F) with the setting off, a `Task` delegate's report is delivered to the
-  main model.
-- **Status:** PASS against the final integrated revision (uncommitted
+  main model. **ADR 0357 behavior** (final record below; landing decision
+  pending): phases keep
+  their letters, but (B) asserts the boundary makes one isolated
+  tool-free summary request (no handoff tool or ask on any ordinary
+  request, `disableContinuation` set, usage counted once and not used to
+  calibrate the task estimate) and installs its validated text with
+  exactly one framed injection; (C) repeats with only the latest summary
+  injected; (D) asserts the summary text appears in no assistant raw row
+  and a generic rebuild converges on the §5.1a baseline from the raw rows;
+  (E) is unchanged (identity-only durable record, body from the retained
+  tail); (F) additionally asserts no summary request fires while `off`;
+  and a failure phase (scripted bad/empty reply, then cancellation)
+  asserts bounded retries, no checkpoint, and continuation on the
+  original context.
+- **Status (historical — ADR 0356 source only):**
+  PASS against the final integrated revision (uncommitted
   main worktree, not HEAD alone). Tested source: HEAD
   `91b01285247d45c2437f49a9854c227d2cb5253e` plus the task diff, with
   executable `packages/agent-runtime/src/runtime.ts` sha256
@@ -23128,17 +23311,75 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   label, never the retained context; the delegate (child) self-handoff
   is preserved unchanged.
 
+- **Final record (ADR 0357, validation 2026-12-24):** Tested source:
+  worktree `pi-desktop-runtime-owned-handoff`, HEAD
+  `09943d74ca2c7818187f42d5e11612cd7d20d7e7` (local `jorkey/integration`
+  development base). The script `RESULT` provenance base
+  `origin/main e98d83a05f7ed048a1d54611e169dca450b59579` is a comparison
+  field only, not the development base. Runtime source digest
+  `bb353cef…` predates final script-only harness fixes
+  (`restart-immediate`, `summary-failures`) and the script-only
+  eighth-mode addition (`delegate-self-handoff`); the new script
+  source digest will be recorded by the final inventory. Executables
+  unchanged by those script-only changes: main sha256 `f2c34ac7…`,
+  host-core sha256 `e7c23e4d…`, renderer index sha256 `bf4e3125…`
+  (full hashes in ADR 0357 ## Evidence). Environment: darwin-arm64,
+  node v24.12.0, Electron 43.6.0, loopback scripted model only — no
+  user instance/data, paid API, network, or `verify:ui:*`. Gates:
+  `pnpm build:js`, Desktop `typecheck`, Desktop `lint` PASS;
+  agent-runtime 2247 + shared 1602 + i18n 28 = 3877 tests PASS; settings
+  Electron suite (5) PASS earlier. The eighth-mode scenario is a
+  script-only addition with no runtime change, so these gates are
+  unchanged. Built-app E2E, all 8 PASS (8/8):
+  `main-self-handoff` (14 requests, 3 summaries; both manual-rebuild
+  projections exclude the summary; Off delegate 0 summaries),
+  `percent-trigger` (0 summaries at 100%/250k control; 1 at 1%),
+  `restart-immediate` (gen 1 restored; 0 summaries with Off; 1 framed
+  injection; undo restore installed), `delegate-running` (main summary
+  while the gated delegate was alive; same delegation id delivered),
+  `summary-failures` (cancellation: 1 held summary, no checkpoint,
+  follow-up OK; malformed boundary runs [3,3] invalid-output retries,
+  HTTP-500 transient boundary runs [3,3] behind the cancellable
+  backoff, no checkpoint — a deterministic summary failure such as
+  401/400/quota sends exactly once per boundary),
+  `anchored-rebuild`, `queued-anchored`, and the eighth mode
+  `delegate-self-handoff` — PASS via `node
+  scripts/e2e-context-lifecycle.mjs delegate-self-handoff` through the
+  real Electron runtime over loopback HTTP: main `off` / subagent
+  `tool-calls=1` set through genuine settings IPC before the session
+  opened; exactly one `Task`, one delegate `Read`, one `TaskWait`;
+  no-tool summary @3 → delegated framed continuation @4 on the same
+  model → report delivered @5 into the parent `TaskWait`; durable
+  main-session `Task` row `handoffCheckpoint` accessible, count 1,
+  generation 1 (evidence label `$PI_SCRATCH_DIR/final-e2e/delegate-self-handoff.log`).
+  Coverage boundary (former gap, now closed): `delegate-running` is a
+  main summary with a child alive and did not claim subagent-owned
+  HTTP summary transport coverage; `delegate-self-handoff` above
+  closes that gap end to end. Post-record review fixes (F1 durable-first
+  delegate install, F2 classification-gated retries with bounded
+  cancellable backoff, F3 checkpoint-error clearing on a later
+  successful write) are covered by the agent-runtime unit suites
+  (`runtime-handoff`, `subagent-runtime-handoff`,
+  `subagent-handoff-checkpoint`) and re-verified end to end by the
+  Steward's unified rerun of the 8 modes below; the former
+  replace-first-persist pending decision is resolved (durable-first,
+  ADR 0357 as amended). Landing decision pending; no user approval to
+  land is claimed; no commit. The original-checkout documentation
+  quarantine remains unresolved.
 ### E2E-CONTEXT-LIFECYCLE-variants
 
 - **Goal:** cover the true context-lifecycle variants the baseline
-  `E2E-MAIN-SELF-HANDOFF-model-authored` runner (phases A–F, unchanged)
-  does not reach: a MAIN handoff installing while a real `Task` delegate
+  `E2E-MAIN-SELF-HANDOFF-runtime-owned` runner (phases A–F) does not
+  reach: a MAIN handoff installing while a real `Task` delegate
   is already running; quit/relaunch immediately after a MAIN handoff
   installs (before any manual rebuild), with a genuine renderer reload
   after; the percent trigger end to end; and an anchored rebuild asserted
   against the actual provider context. No new product behavior is
-  introduced; these assert the existing contracts (ADR 0356, generic
-  `task_flow`/`message_flow` projectors, host checkpoint chain).
+  introduced; these assert the existing contracts (ADR 0357 runtime-owned
+  handoff — final validation recorded in ADR 0357 ## Evidence and in the
+  final-record bullet under `E2E-MAIN-SELF-HANDOFF-runtime-owned` above;
+  the older PASS results below remain scoped to their ADR 0356 sources;
+  generic `task_flow`/`message_flow` projectors, host checkpoint chain).
 - **Runner:** `scripts/e2e-context-lifecycle.mjs <mode>` — a thin entry
   routing to responsibility modules under
   `scripts/e2e/context-lifecycle/` (`fixture.mjs` shared loopback
@@ -23159,6 +23400,15 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
     the same delegation id from the `Task` started receipt, and releasing
     the gate must deliver the report to a `TaskWait` naming that same id
     in the post-handoff continuation.
+  - `delegate-self-handoff`: child-owned runtime handoff over loopback
+    HTTP through the real Electron runtime — main `off` / subagent
+    `tool-calls=1` set through genuine settings IPC before the session
+    opened; one `Task`, one delegate `Read`, one `TaskWait`; no-tool
+    summary @3 → delegated framed continuation @4 on the same model →
+    report delivered @5 into the parent `TaskWait`; durable
+    main-session `Task` row `handoffCheckpoint` accessible, count 1,
+    generation 1. Command: `node scripts/e2e-context-lifecycle.mjs
+    delegate-self-handoff` (final 8/8 record above).
   - `restart-immediate` (P2): after the MAIN handoff installs — and
     nothing else, no manual rebuild — quit and relaunch. Asserts the
     durable checkpoint (`details.strategy` `task_flow`,
@@ -23219,11 +23469,12 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
     no assertion weakened. Its busy gate now reuses the shared
     harness unwrap (below).
 - **Raw vs effective correctness asserted:** the handoff injection is a
-  transient user-role message in the effective request and appears in the
-  raw transcript only once, as ordinary assistant prose (settle amend);
-  no raw user rows are fabricated for injection or notice; generation and
-  text identity come from the durable chain across restart and reload,
-  never from live store state.
+  transient user-role message in the effective request; under ADR 0357
+  the summary text appears in no raw transcript row at all (the ADR 0356
+  settle-amend prose rule is superseded — the recorded results below are
+  scoped to their ADR 0356 sources); no raw user rows are fabricated for
+  injection or notice; generation and text identity come from the durable
+  chain across restart and reload, never from live store state.
 - **Status:** PASS on the final integrated source in the isolated
   worktree (2026 session run). Tested source: HEAD
   `2b30d91d806a2228031eed3e2f710e5ba0ccc18a` plus the uncommitted diff

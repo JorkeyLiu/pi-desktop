@@ -9,15 +9,29 @@
 //                     running (held at a fixture gate): same delegation id
 //                     survives the install, its report is delivered via
 //                     TaskWait in the post-handoff continuation. No sleeps.
+//   delegate-self-handoff Child-owned runtime handoff: main handoff off,
+//                     subagent tool-calls=1 is set via genuine settings
+//                     IPC before openSession; the delegate's first Read
+//                     crosses the threshold, one isolated summary fires
+//                     and installs "[Delegated-task handoff 1]" on the
+//                     same model, and its final report reaches the
+//                     parent's TaskWait under the same delegation id.
 //   restart-immediate Quit + relaunch immediately after a MAIN handoff
 //                     installs (no manual rebuild first): durable
 //                     `details.mainHandoff` identity/generation, effective
 //                     injection + post-boundary raw tail, untouched raw
 //                     transcript, then a genuine renderer reload proving
 //                     panel/undo state comes from durable state.
-//   percent-trigger   Percent mode end to end on the default 128k window:
-//                     100% control (no ask/checkpoint) then 1% = 1,280
-//                     tokens exact (ask's own figure), relaunch-proven.
+//   percent-trigger   Percent mode end to end on an explicitly configured
+//                     250k window: 100% control (no summary/checkpoint)
+//                     over a ~20k seeded history, then 1% = 2,500 tokens
+//                     fires exactly one isolated summary and installs.
+//   summary-failures  Summary failure bounds: abort while the isolated
+//                     summary is held in flight (nothing installs,
+//                     original context retained, followup accepted), and
+//                     malformed/HTTP-500 exhaustion (actual summary sends
+//                     bounded by the raw max of 3 per unchanged boundary,
+//                     no install, no stuck idle).
 //   anchored-rebuild  Anchored rebuild via real `agentRebuildContext` for
 //                     task_flow + message_flow: `throughMessageId = anchor`,
 //                     anchor turn folded to a historical receipt in the
@@ -37,8 +51,10 @@
 import { repositoryRoot } from "./e2e/boot.mjs";
 import { captureProvenance, requireRunnableTree } from "./e2e/taskflow-harness.mjs";
 import { runDelegateRunning } from "./e2e/context-lifecycle/delegate-running.mjs";
+import { runDelegateSelfHandoff } from "./e2e/context-lifecycle/delegate-self-handoff.mjs";
 import { runRestartImmediate } from "./e2e/context-lifecycle/restart-immediate.mjs";
 import { runPercentTrigger } from "./e2e/context-lifecycle/percent-trigger.mjs";
+import { runSummaryFailures } from "./e2e/context-lifecycle/summary-failures.mjs";
 import { runAnchoredRebuild } from "./e2e/context-lifecycle/anchored-rebuild.mjs";
 import { runQueuedAnchored } from "./e2e/context-lifecycle/queued-anchored.mjs";
 
@@ -49,6 +65,8 @@ const modeArg = process.argv[2] ?? "delegate-running";
 
 const runners = {
   "delegate-running": runDelegateRunning,
+  "delegate-self-handoff": runDelegateSelfHandoff,
+  "summary-failures": runSummaryFailures,
   "restart-immediate": runRestartImmediate,
   "percent-trigger": runPercentTrigger,
   "anchored-rebuild": runAnchoredRebuild,

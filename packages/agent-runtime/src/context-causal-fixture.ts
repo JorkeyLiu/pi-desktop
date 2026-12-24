@@ -259,11 +259,14 @@ export function toolCatalog(runtime: DesktopAgentRuntime): Map<string, AgentTool
 
 /** Number of steering messages still pending in the runtime's private map. */
 export function pendingSteeringCount(runtime: DesktopAgentRuntime): number {
-  const candidate: unknown = Reflect.get(runtime, "pendingSteering");
-  if (!(candidate instanceof Map)) {
-    throw new Error("runtime pendingSteering is not a Map instance");
+  const candidate: unknown = Reflect.get(runtime, "activeSteerLifecycle");
+  // No active prompt run lifecycle (settled/disposed): nothing pending.
+  if (candidate === undefined) return 0;
+  const size = (candidate as { size?: unknown } | null)?.size;
+  if (typeof size !== "number") {
+    throw new Error("runtime activeSteerLifecycle has no numeric size");
   }
-  return candidate.size;
+  return size;
 }
 
 /**

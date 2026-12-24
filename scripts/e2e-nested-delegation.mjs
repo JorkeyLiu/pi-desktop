@@ -255,6 +255,45 @@ await runScenario("S2", async (ctx) => {
   check("S2", "explicit wait: nexus synthesis unique marker observed in actual Main model request, leaf reports stay with nexus",
     synthInParentRequest && synthCountInFinalParentRequest && synthDeliveries === 1 && !leafReportsInParent && model.state.errors.length === 0,
     `synthDeliveries=${synthDeliveries} synthInParent=${synthInParentRequest} leafInParent=${leafReportsInParent} models=${model.state.requests.map((r) => r.model).join("->")}`);
+  // Visible-business-event regression (not raw request/history strings,
+  // which legitimately replay and may leave reports unread): after Nexus's
+  // explicit TaskWait succeeds, the Nexus run must show exactly the one
+  // synthesis answer to that wait — no extra visible user-role leaf report
+  // and no second Nexus model answer re-delivering the same synthesis.
+  const visibleText = (m) => (typeof m?.content === "string" ? m.content : JSON.stringify(m?.content ?? ""));
+  // Execution-identity chain (main unchanged; model wire ids stay
+  // original): root Task start (agent/task params) -> Nexus run -> the
+  // Nexus TaskWait start under it -> that execution's tool_end. EVERY
+  // Task/TaskWait start and wait end in the run is enumerated and
+  // partitioned by envelope lineage, so a Nexus wait that lands
+  // top-level or under another parent cannot hide behind a
+  // correct-parent filter (and the Nexus wait is never confused with
+  // Main's same-original-id "s2-wait").
+  const s2TaskStarts = ctx.events.filter((e) => e.event?.type === "tool_start" && e.event?.toolName === "Task");
+  const s2RootStarts = s2TaskStarts.filter((e) => e.event.args?.agent === "nexus" && e.event.args?.task === "coordinate both branches");
+  const nexusExec = s2RootStarts.length === 1 ? s2RootStarts[0].event.toolCallId : null;
+  const s2NexusTaskStarts = s2TaskStarts.filter((e) => e.agentName === "Nexus");
+  const s2NexusTaskOk = s2NexusTaskStarts.length === 2 && s2NexusTaskStarts.every((e) => e.parentToolCallId === nexusExec)
+    && ["investigate branch-A", "investigate branch-B"].every((t) => s2NexusTaskStarts.filter((e) => e.event.args?.agent === "explorer" && e.event.args?.task === t).length === 1);
+  const s2WaitStarts = ctx.events.filter((e) => e.event?.type === "tool_start" && e.event?.toolName === "TaskWait");
+  const s2NexusWaitStarts = s2WaitStarts.filter((e) => e.agentName === "Nexus" && e.parentToolCallId === nexusExec);
+  const nexusWaitExec = s2NexusWaitStarts.length === 1 ? s2NexusWaitStarts[0].event.toolCallId : null;
+  const nexusWaitStartIdx = s2NexusWaitStarts.length === 1 ? ctx.events.indexOf(s2NexusWaitStarts[0]) : -1;
+  const s2WaitExecIds = s2WaitStarts.map((e) => e.event.toolCallId);
+  const s2WaitEnds = ctx.events.filter((e) => e.event?.type === "tool_end" && s2WaitExecIds.includes(e.event.toolCallId));
+  const s2NexusWaitEnds = s2WaitEnds.filter((e) => e.agentName === "Nexus" && e.parentToolCallId === nexusExec && e.event.toolCallId === nexusWaitExec && !e.event?.isError);
+  const nexusWaitEndIdx = s2NexusWaitEnds.length === 1 ? ctx.events.indexOf(s2NexusWaitEnds[0]) : -1;
+  const s2ChainOk = Boolean(nexusExec && nexusWaitExec) && nexusExec !== nexusWaitExec
+    && s2RootStarts.length === 1 && s2RootStarts[0].parentToolCallId == null
+    && s2NexusTaskOk && s2WaitStarts.length === 2 && s2NexusWaitStarts.length === 1
+    && s2WaitEnds.length === 2 && s2NexusWaitEnds.length === 1
+    && nexusWaitStartIdx >= 0 && nexusWaitEndIdx > nexusWaitStartIdx;
+  const nexusSynthAnswersAfterWait = ctx.events.filter((e, i) => nexusWaitEndIdx >= 0 && i > nexusWaitEndIdx && e.agentName === "Nexus" && e.parentToolCallId === nexusExec && e.event?.type === "message_end" && e.event?.message?.role === "assistant" && visibleText(e.event.message).includes(synth)).length;
+  const allSynthAnswers = ctx.events.filter((e) => e.event?.type === "message_end" && e.event?.message?.role === "assistant" && visibleText(e.event.message).includes(synth)).length;
+  const nexusImplicitUserReports = ctx.events.filter((e) => e.event?.type === "message_end" && e.event?.message?.role === "user" && /LEAF-REPORT-[AB]-S2/.test(visibleText(e.event.message))).length;
+  check("S2", "explicit Nexus TaskWait success adds no implicit user report or extra Nexus answer (visible events)",
+    s2ChainOk && nexusWaitEndIdx >= 0 && nexusImplicitUserReports === 0 && nexusSynthAnswersAfterWait === 1 && allSynthAnswers === 1,
+    `nexusWaitEndIdx=${nexusWaitEndIdx} nexusExec=${nexusExec} nexusWaitExec=${nexusWaitExec} waitStarts=${s2WaitStarts.length} waitEnds=${s2WaitEnds.length} implicitUserReports=${nexusImplicitUserReports} synthAnswersAfterWait=${nexusSynthAnswersAfterWait} allSynthAnswers=${allSynthAnswers}`);
   // Scoped list visibility: root TaskList stage is covered by S5; here assert tool gating.
   const nexusReq = model.state.requests.find((r) => r.model === "nexus");
   const leafReq = model.state.requests.find((r) => r.model === "worker");
@@ -1116,6 +1155,138 @@ await runScenario("S16", async (ctx) => {
   check("S16", "root without declared maxTokens keeps the generic catalog default on the wire (8192)",
     defaultReqs.length >= 1 && defaultWire.every((v) => v === 8192),
     `wire=${JSON.stringify(defaultWire)} errors=${model.state.errors.map(String).join(";").slice(0, 300)}`);
+});
+
+// S17: a steer wakes a nested (delegating) run's TaskWait at that level
+// (phase 1: every level's running instance). Root -> Nexus -> gated leaf:
+// Nexus is verifiably inside TaskWait when the root model issues a real
+// TaskSteer to Nexus. Key acceptance is Nexus's NEXT ACTUAL MODEL REQUEST
+// before the leaf gate is released: it must carry the steer body exactly
+// once in a user-role message and the interrupted TaskWait tool result.
+// Observing `tool_end` or the root TaskSteer receipt alone does not prove
+// the steer reached Nexus's model context, so neither stands in for the
+// request. The wire tool message carries no `details`, so the status
+// contract (`details.status === "interrupted"` on that wait's `tool_end`)
+// is tied to the request's tool result by exact text identity; no source
+// prompt sentence is asserted. The leaf must not be cancelled, and its
+// report must still be delivered through Nexus's second wait into the
+// root synthesis. No sleeps: the leaf gate, the Nexus-in-wait gate, and
+// bounded `until` sync points order every step, and every gate is
+// released on timeout too.
+await runScenario("S17", async (ctx) => {
+  const leafGate = gate();
+  const nexusInWait = gate();
+  let leafReleased = false;
+  const releaseLeaf = () => { leafReleased = true; leafGate.release(); };
+  const STEER_TEXT = "STEER-S17: check in before the leaf finishes";
+  let parentStage = 0; let nexusStage = 0; let workerRuns = 0;
+  let nexusId = null; let leafId = null;
+  // The candidate is captured at the model boundary itself (inside the
+  // respond callback, before the script answers it): the first Nexus
+  // request that harvests a TaskWait result is Nexus's next actual model
+  // request after that wait. Capture is not acceptance — the checks below
+  // still require the steer body, the correct role, and the interrupted
+  // status tied to that exact result text.
+  let nexusNextRequest = null;
+  const model = createNestedDelegationModel(async (record) => {
+    if (record.model === "worker") {
+      workerRuns += 1;
+      if (workerRuns === 1) await leafGate.promise;
+      return { text: "LEAF-S17" };
+    }
+    if (record.model === "nexus") {
+      if (!nexusNextRequest && [...record.toolResults.values()].some((e) => e.name === "TaskWait")) {
+        nexusNextRequest = record;
+      }
+      const taskText = toolResultText(record, "Task");
+      if (taskText && !leafId) leafId = uuids(taskText).at(-1) ?? leafId;
+      if (nexusStage === 0) { nexusStage = 1; return { calls: [{ id: "s17-task", name: "Task", args: { agent: "explorer", task: "held leaf S17" } }] }; }
+      if (nexusStage === 1 && taskText) { nexusStage = 2; return { calls: [{ id: "s17-wait", name: "TaskWait", args: {} }] }; }
+      if (nexusStage === 2 && toolResultText(record, "TaskWait")) {
+        nexusStage = 3;
+        return { calls: [{ id: "s17-wait2", name: "TaskWait", args: {} }] };
+      }
+      return { text: "SYNTH-S17" };
+    }
+    const taskText = latestToolResultText(record, "Task");
+    if (taskText && parentStage >= 1 && !nexusId) nexusId = uuids(taskText).at(-1) ?? nexusId;
+    if (parentStage === 0) { parentStage = 1; return { calls: [{ id: "s17-ptask", name: "Task", args: { agent: "nexus", task: "coordinate S17" } }] }; }
+    if (parentStage === 1 && taskText) {
+      parentStage = 2;
+      // Hold the root turn until the harness has seen Nexus enter its
+      // TaskWait, so this TaskSteer is issued mid-wait at a deterministic
+      // sync point (bounded: proceed anyway on timeout).
+      await Promise.race([nexusInWait.promise, delay(10_000)]);
+      return { calls: [{ id: "s17-steer", name: "TaskSteer", args: { delegationId: nexusId, message: STEER_TEXT } }] };
+    }
+    if (parentStage === 2 && toolResultText(record, "TaskSteer")) { parentStage = 3; return { calls: [{ id: "s17-pwait", name: "TaskWait", args: {} }] }; }
+    return { text: "final S17" };
+  });
+  ctx.modelState = model.state;
+  const { server, baseUrl } = await startServer(model); ctx.setServer(server);
+  const runtime = makeRuntime({ baseUrl, sessionId: "s17", projectPath: ctx.projectPath, catalog: catalogFor([NEXUS(), LEAF()]), hostCalls: ctx.hostCalls, events: ctx.events });
+  ctx.setRuntime(runtime);
+  let promptError = "";
+  const promptP = boundedPrompt(runtime, "Coordinate S17 through Nexus").catch((e) => { promptError = String(e?.message ?? e); });
+  const nexusWaitStart = () => ctx.events.find((e) => e.agentName === "Nexus" && e.event?.type === "tool_start" && e.event?.toolName === "TaskWait");
+  const msgText = (m) => (typeof m?.content === "string"
+    ? m.content
+    : Array.isArray(m?.content) ? m.content.map((c) => c.text ?? "").join("") : JSON.stringify(m?.content ?? ""));
+  const occurrences = (text, needle) => String(text).split(needle).length - 1;
+  const steerOccurrences = (req, role) => (req?.messages ?? [])
+    .filter((m) => role === null ? true : m.role === role)
+    .reduce((n, m) => n + occurrences(msgText(m), STEER_TEXT), 0);
+  let nextRequestBeforeRelease = false;
+  try {
+    try {
+      await until(() => Boolean(nexusWaitStart()), "nexus entered TaskWait", 15_000);
+    } catch { /* timeout path: still release the root turn below */ }
+    nexusInWait.release();
+    // Gate the leaf release on Nexus's next actual model request having
+    // arrived at the model boundary carrying the steer — not on
+    // `tool_end` and not on the root's TaskSteer receipt. On timeout
+    // (red path) the leaf is still released below so the run settles and
+    // the checks report the failure instead of hanging.
+    try {
+      await until(
+        () => Boolean(nexusNextRequest) && steerOccurrences(nexusNextRequest, "user") >= 1,
+        "nexus next model request carries the steer before leaf release", 8_000);
+    } catch { /* red/timeout path: release the leaf below so the run settles */ }
+    nextRequestBeforeRelease = Boolean(nexusNextRequest) && !leafReleased;
+    releaseLeaf();
+    await promptP;
+  } finally {
+    nexusInWait.release();
+    releaseLeaf();
+  }
+  // Correlate after the run settles: the first Nexus TaskWait's `tool_end`
+  // carries the structured status contract; the candidate request above
+  // is in `model.state.requests` by construction (captured from it).
+  const waitExecId = nexusWaitStart()?.event?.toolCallId ?? null;
+  const waitEnd = waitExecId ? ctx.events.find((e) => e.event?.type === "tool_end" && e.event?.toolCallId === waitExecId) ?? null : null;
+  const waitStatus = waitEnd?.event?.result?.details?.status ?? null;
+  const waitResultText = Array.isArray(waitEnd?.event?.result?.content)
+    ? waitEnd.event.result.content.map((c) => c.text ?? "").join("\n")
+    : "";
+  const nextReq = nexusNextRequest;
+  const steerUserOccurrences = steerOccurrences(nextReq, "user");
+  const steerOtherRoleOccurrences = steerOccurrences(nextReq, null) - steerUserOccurrences;
+  const waitEntries = nextReq ? [...nextReq.toolResults.values()].filter((e) => e.name === "TaskWait") : [];
+  const interruptedToolInNextRequest = waitStatus === "interrupted" && waitEntries.length === 1
+    && waitResultText.length > 0 && waitEntries[0].text === waitResultText
+    && !waitEntries[0].text.includes("LEAF-S17");
+  check("S17", "steer reaches Nexus model: next Nexus request before leaf release carries steer body once as user and the interrupted TaskWait result (status contract)",
+    nextRequestBeforeRelease && Boolean(nextReq) && nextReq === model.state.requests[nextReq.index]
+      && Boolean(nexusId) && steerUserOccurrences === 1 && steerOtherRoleOccurrences === 0
+      && interruptedToolInNextRequest,
+    `nexusId=${nexusId} leafId=${leafId} nextRequestBeforeRelease=${nextRequestBeforeRelease} nextRequestIndex=${nextReq?.index ?? null} steerUserOccurrences=${steerUserOccurrences} steerOtherRoleOccurrences=${steerOtherRoleOccurrences} waitStatus=${waitStatus} waitEntries=${waitEntries.length} toolTextMatchesStatusResult=${waitEntries.length === 1 && waitResultText.length > 0 && waitEntries[0].text === waitResultText}`);
+  const leafReportsToNexus = model.state.requests.filter((r) => r.model === "nexus")
+    .filter((r) => [...r.toolResults.values()].some((e) => e.name === "TaskWait" && e.text.includes("LEAF-S17"))).length;
+  const synthToRoot = model.state.requests.filter((r) => r.model === "parent")
+    .some((r) => [...r.toolResults.values()].some((e) => ["Task", "TaskWait"].includes(e.name) && e.text.includes("SYNTH-S17")));
+  check("S17", "leaf not cancelled and final report still delivered: one worker run, leaf report reaches Nexus, synthesis reaches root, prompt settles clean",
+    !promptError && workerRuns === 1 && leafReportsToNexus >= 1 && synthToRoot && model.state.errors.length === 0,
+    `promptError=${promptError} workerRuns=${workerRuns} leafReportsToNexus=${leafReportsToNexus} synthToRoot=${synthToRoot} errors=${model.state.errors.map(String).join(";").slice(0, 300)}`);
 });
 
 // S11: host stage — real NDJSON/SQLite/Git nested delegate worktree lineage.

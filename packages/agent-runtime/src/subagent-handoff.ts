@@ -1,45 +1,44 @@
 /**
- * A delegate's self-handoff: threshold bookkeeping, the submission tool, and
- * the context it installs.
+ * A delegate's self-handoff: threshold bookkeeping, the summary it installs,
+ * and the context it installs into.
  *
- * The runtime never composes a handoff on the model's behalf. At a safe turn
- * boundary it *asks* — one user message in the request context, not in the
- * durable transcript — and the model answers by calling
- * `SUBAGENT_HANDOFF_TOOL_NAME` with one free-form text: the handoff it wants
- * its future self to read. A valid submission is held until the next boundary,
- * where it replaces the previous handoff and the execution segment it absorbed,
- * while the original dispatch header and every user direction the delegate was
- * given stay in place. The run, its identity, its worktree, its cancellation
- * handle, and its single report relationship are all unaffected: a handoff is a
- * context operation, not a lifecycle event.
+ * The runtime owns the handoff end to end (see `runtime-handoff.ts`): at a
+ * safe turn boundary it decides with `decideSubagentHandoff`, sends ONE
+ * isolated, no-tool summary request on the delegate's current model, and
+ * installs the validated free-form reply as the framing summary that
+ * replaces the previous handoff and the execution segment it absorbed,
+ * while the original dispatch header and every user direction the delegate
+ * was given stay in place. The run, its identity, its worktree, its
+ * cancellation handle, and its single report relationship are all
+ * unaffected: a handoff is a context operation, not a lifecycle event.
  *
- * The submission is deliberately unstructured. What a continuation needs
+ * The summary text is deliberately unstructured. What a continuation needs
  * depends on the task, so the runtime does not impose a field list: the
- * delegate organizes its own continuation, and the runtime only requires that
- * something was written. There is no field list, no outline, and no arbitrary
- * length bound. A fixed field checklist would force filler into the fields a
- * task does not have and lose what it does.
+ * summary model organizes its own continuation from the delegate's context,
+ * and the runtime only requires that something was written. There is no
+ * field list, no outline, and no arbitrary length bound. A fixed field
+ * checklist would force filler into the fields a task does not have and
+ * lose what it does.
  *
  * Successful rollovers are deliberately uncapped: a delegate working a long
  * autonomous task may roll its context over as often as its threshold asks.
- * What is bounded is the failure side — consecutive invalid submissions
- * (whichever layer refused them: the argument schema before the tool runs, or
- * the runtime's own normalizer), consecutive requests the delegate ignored,
- * and consecutive rollovers that did not bring occupancy below a threshold
- * the fixed header already exceeds.
- * Each counter is reset by a valid submission or a successful rollover, so a
- * delegate that starts participating again never inherits a spent budget from
- * an earlier segment.
+ * What is bounded is the failure side — consecutive invalid replies
+ * (transport failures and unusable text alike), consecutive requests the
+ * decision charged without an install, and consecutive rollovers that did
+ * not bring occupancy below a threshold the fixed header already exceeds.
+ * Each counter is reset by a successful rollover, so a delegate that starts
+ * participating again never inherits a spent budget from an earlier segment.
  *
- * `SUBTLE`: `AgentLoopUpdate.messages` cannot be forced through a named tool —
- * pi-ai's `ToolChoice` is `"auto" | "none"` — so scheduling is a request the
- * model may decline. Declining is safe: one request is charged, the
- * consecutive-unanswered bound stops the asks, and the normal context
- * protection (ADR 0299) still bounds the request itself.
+ * Retained for compatibility: the tool-name constants
+ * (`SUBAGENT_HANDOFF_TOOL_NAME`, `MAIN_HANDOFF_TOOL_NAME`) stay so
+ * historical context rows and stored records keep resolving, even though
+ * no handoff tool is attached any longer and no request message is
+ * parked. The context shapes — `renderSubagentHandoffSummary`,
+ * `buildSubagentHandoffContext`, and the checkpoint data they feed —
+ * are unchanged.
  */
 
-import { Type } from "typebox";
-import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
   ResolvedSubagentSelfHandoffSettings,
   SubagentSelfHandoffKind,
@@ -55,7 +54,6 @@ import type { SelfHandoffProtocolState } from "./self-handoff-protocol.js";
 export {
   clearSelfHandoffRequest,
   completeSelfHandoffInstall,
-  gateSelfHandoffSubmission,
   nextSelfHandoffGeneration,
   recordAcceptedSelfHandoffSubmission,
   recordInvalidSelfHandoffSubmission,
@@ -65,7 +63,6 @@ export type {
   SelfHandoffInvalidDisposition,
   SelfHandoffNoProgressOutcome,
   SelfHandoffProtocolState,
-  SelfHandoffSubmissionGate,
 } from "./self-handoff-protocol.js";
 
 /** The delegate-visible tool the model submits its handoff through. */
@@ -104,14 +101,18 @@ export type SubagentHandoffPayload = {
 };
 
 /**
- * What one boundary reports after it actually replaced the delegate's
- * in-memory context.
+ * What one boundary reports to the runtime for the durable checkpoint.
  *
  * The runtime, not the run, turns this into a durable checkpoint: only the
  * runtime holds the session transcript, the chain identity, and the directive
- * rows. Reporting it after the install — never when the submission was
- * accepted — is what keeps a recorded boundary from describing a context that
- * never existed.
+ * rows. Since the durable-first decision the run reports it BEFORE
+ * replacing its in-memory context, and the resolved write is the commit
+ * point: a rejection (or a writer-side boundary refusal) retains the
+ * original context and claims no generation, while a resolved write is
+ * immediately followed by the synchronous replacement — so a recorded
+ * boundary never describes a context that did not exist, and a context
+ * replacement never exists without its record (when persistence is
+ * configured).
  */
 export type InstalledSubagentHandoff = {
   /** 1-based handoff generation installed by this boundary. */
@@ -129,7 +130,7 @@ export type InstalledSubagentHandoff = {
   contextTokens?: number;
 };
 
-/** A checkpoint write that failed after the context was already installed. */
+/** A checkpoint write that failed before any context replacement (durable-first). */
 export type SubagentHandoffPersistenceError = {
   code: "SUBAGENT_HANDOFF_CHECKPOINT_FAILED";
   message: string;
@@ -240,39 +241,6 @@ export function decideSubagentHandoff(input: {
     return { action: "wait", reason: "rearm" };
   }
   return { action: "request" };
-}
-
-/**
- * The boundary's request to the model. Transient: it is handed to the loop as
- * context for one request and never written to the run's own message list, so
- * the transcript shows what the delegate did, not the runtime's prompts.
- *
- * The prompt asks for a continuation, not a form. It names the categories a
- * handoff usually needs as examples, tells the delegate that none of them is
- * required, and leaves the organization to the writer — the same text is read
- * back by the delegate itself, which is the best judge of what it will need.
- */
-export function renderSubagentHandoffRequest(input: {
-  settings: ResolvedSubagentSelfHandoffSettings;
-  snapshot: SubagentHandoffSnapshot;
-}): string {
-  const { settings, snapshot } = input;
-  const measured =
-    settings.kind === "context-tokens"
-      ? `its context threshold (about ${snapshot.contextTokens ?? 0} of ${settings.value ?? 0} tokens)`
-      : settings.kind === "tool-calls"
-        ? `its tool-call threshold (${snapshot.toolCalls} of ${settings.value ?? 0} calls)`
-        : `its runtime threshold (${Math.floor(snapshot.segmentElapsedMs / 60_000)} of ${
-            Math.floor((settings.value ?? 0) / 60)
-          } minutes)`;
-  return [
-    `[Context handoff required] This delegated run reached ${measured}.`,
-    `Call the \`${SUBAGENT_HANDOFF_TOOL_NAME}\` tool now and write, in whatever form you like, the handoff your future self needs to continue this task.`,
-    `Any length in any structure — prose, bullets, notes, a plan — is accepted. There is no required outline. Facts that still matter, decisions and constraints that bind the remaining work, the files and state involved, what you verified and how, what is left to do, and anything still pending or running are the usual content of a handoff, but include only what this task actually needs and leave out the rest.`,
-    "Before you submit, check your own handoff: could you resume this task from it alone, with none of the earlier history? The run continues with the same task, tools, and permissions. The original task and every direction the user sent to this run are kept verbatim and replayed to you after the rollover, so do not restate them; say what they now mean only where a later direction changed the earlier one. Everything else you do not write is gone. Keep it concise, but do not leave out something you would have to rediscover.",
-    "Do not start new work before submitting it.",
-    `Submit it once: one \`${SUBAGENT_HANDOFF_TOOL_NAME}\` call answers this request. After it is accepted, wait for a new request before calling the tool again.`,
-  ].join("\n");
 }
 
 export type NormalizedHandoff =
@@ -413,86 +381,6 @@ export function buildSubagentHandoffContext(input: {
   return [...input.header, ...(input.steering ?? []), handoff];
 }
 
-/**
- * The one field the model fills in: its own handoff, as free-form text.
- *
- * `handoff` is required and free-form with no length bound, which is the whole
- * schema. Describing a fixed outline here would push every delegate into the
- * same shape whatever its task and would cost tokens on every delegate that
- * reads the schema, so the description states the audience and leaves the
- * content to the delegate.
- */
-export const SUBAGENT_HANDOFF_PARAMETERS = Type.Object({
-  handoff: Type.String({
-    minLength: 1,
-    description:
-      "What your future self needs to continue this delegated task. " +
-      "Free form: prose, bullets, notes, or any structure you can read back. " +
-      "Submitted once for one request: " +
-      "you lose the earlier history, so write it for a reader who has only this text and the original task.",
-  }),
-});
-
-/**
- * The delegate-side tool. It carries no host capability: it only records the
- * submission in the run that owns it, so a delegate cannot use it to reach any
- * permission it does not already have.
- */
-function createHandoffTool(options: {
-  onSubmit: (
-    args: unknown,
-    toolCallId: string,
-  ) => { ok: true } | { ok: false; error: string };
-  name: string;
-  label: string;
-  description: string;
-  parameters: AgentTool["parameters"];
-  acceptedText: string;
-}): AgentTool {
-  return {
-    name: options.name,
-    label: options.label,
-    description: options.description,
-    parameters: options.parameters,
-    execute: async (toolCallId, args) => {
-      const submitted = options.onSubmit(args, toolCallId);
-      if (!submitted.ok) {
-        return {
-          content: [{ type: "text" as const, text: submitted.error }],
-          details: { accepted: false },
-          isError: true,
-        };
-      }
-      return {
-        content: [{ type: "text" as const, text: options.acceptedText }],
-        details: { accepted: true },
-      };
-    },
-  };
-}
-
-export function createSubagentHandoffTool(options: {
-  onSubmit: (
-    args: unknown,
-    toolCallId: string,
-  ) => { ok: true } | { ok: false; error: string };
-}): AgentTool {
-  return createHandoffTool({
-    onSubmit: options.onSubmit,
-    name: SUBAGENT_HANDOFF_TOOL_NAME,
-    label: "Context handoff",
-    description:
-      "Record a handoff for this delegated task so the run can continue with a smaller context. " +
-      "Call it only when the runtime asks for one, and call it once: one submission answers that " +
-      "request, and after it is accepted you wait for a new request before calling it again. " +
-      "The original task, the tools, and the permissions stay in place; " +
-      "the handoff replaces the earlier working history, so write everything you would need to finish.",
-    parameters: SUBAGENT_HANDOFF_PARAMETERS,
-    acceptedText:
-      "Handoff recorded for this request. Continue the task; your context is replaced at the next turn boundary. Do not call the tool again until the runtime asks for a new handoff.",
-  });
-}
-
 /*
  * Main-session self-handoff: the same lifecycle as a delegate's, on the
  * primary session. The thresholds and trigger arithmetic live in
@@ -501,8 +389,8 @@ export function createSubagentHandoffTool(options: {
  * snapshot whose value is the resolved main threshold) and the counters'
  * transitions (`./self-handoff-protocol.js`) are deliberately shared so
  * the unanswered/failure/no-progress safeguards and the two-tool-call
- * rearm cannot drift between the two owners. Only the tool name, the
- * request text, and the installed framing differ: a main handoff replaces
+ * rearm cannot drift between the two owners. Only the tool name and the
+ * installed framing differ: a main handoff replaces
  * the working history with a message-flow projection of the raw
  * transcript plus this injection, where a delegate rebuilds from its fixed
  * dispatch header. (What an invalid payload does to the outstanding
@@ -510,37 +398,11 @@ export function createSubagentHandoffTool(options: {
  * `SelfHandoffInvalidDisposition`.)
  */
 
-/** The main-session-visible tool the model submits its handoff through. */
+/** Historical main-session handoff tool name, retained for stored-history compatibility. */
 export const MAIN_HANDOFF_TOOL_NAME = "MainHandoff";
 
 /** One accepted main-session submission: the text authored for the future self. */
 export type MainHandoffPayload = SubagentHandoffPayload;
-
-/**
- * The boundary's request to the main model. Transient exactly like the
- * delegate ask: one user message appended to the request context by the
- * runtime, never written to the durable transcript, so the transcript
- * shows what the main agent did, not the runtime's prompts.
- *
- * It also tells the model to write the same text as its ordinary reply
- * prose in the message that carries the call. That prose is what a later
- * manual rebuild (task flow or message flow) projects generically — the
- * raw transcript is the only durable source a rebuild may read, and the
- * tool argument alone is not ordinary assistant prose the projectors keep.
- */
-export function renderMainHandoffRequest(input: {
-  contextTokens: number;
-  thresholdTokens: number;
-}): string {
-  return [
-    `[Context handoff required] This session reached its context threshold (about ${input.contextTokens} of ${input.thresholdTokens} tokens).`,
-    `Call the \`${MAIN_HANDOFF_TOOL_NAME}\` tool now and write, in whatever form you like, the handoff your future self needs to continue this session.`,
-    "Any length in any structure — prose, bullets, notes, a plan — is accepted. There is no required outline. Facts that still matter, decisions and constraints that bind the remaining work, the files and state involved, what you verified and how, what is left to do, and anything still pending or running are the usual content of a handoff, but include only what this session actually needs and leave out the rest.",
-    "Write that same handoff text as your ordinary reply prose in this same message, and submit it through the tool. Before you submit, check your own handoff: could you resume this session from it alone, with none of the earlier history? The session continues with the same task, tools, permissions, and running delegations. Your original user messages and direct replies are kept verbatim in the rebuilt history, so do not restate them; say what they now mean only where later work changed them. Everything else you do not write is gone. Keep it concise, but do not leave out something you would have to rediscover.",
-    "Do not start new work before submitting it.",
-    `Submit it once: one \`${MAIN_HANDOFF_TOOL_NAME}\` call answers this request. After it is accepted, wait for a new request before calling the tool again.`,
-  ].join("\n");
-}
 
 /**
  * The transcript-shaped injection a main handoff installs after the
@@ -562,45 +424,4 @@ export function renderMainHandoffSummary(input: {
     "",
     input.payload.text,
   ].join("\n");
-}
-
-/** The one field the main model fills in: its own handoff, as free-form text. */
-export const MAIN_HANDOFF_PARAMETERS = Type.Object({
-  handoff: Type.String({
-    minLength: 1,
-    description:
-      "What your future self needs to continue this session. " +
-      "Free form: prose, bullets, notes, or any structure you can read back. " +
-      "Also write this same text as your reply prose in the message carrying this call. " +
-      "Submitted once for one request: you lose the earlier working history, so write it for a reader who has only this text and the kept conversation.",
-  }),
-});
-
-/**
- * The main-session handoff tool. Like the delegate's it carries no host
- * capability: it only records the submission in the runtime that owns the
- * session, so it needs no definition tool selection and no permission
- * scope. It exists in the catalog only while the main trigger is enabled.
- */
-export function createMainHandoffTool(options: {
-  onSubmit: (
-    args: unknown,
-    toolCallId: string,
-  ) => { ok: true } | { ok: false; error: string };
-}): AgentTool {
-  return createHandoffTool({
-    onSubmit: options.onSubmit,
-    name: MAIN_HANDOFF_TOOL_NAME,
-    label: "Context handoff",
-    description:
-      "Record a handoff for this session so it can continue with a smaller context. " +
-      "Call it only when the runtime asks for one, and call it once: one submission answers that " +
-      "request, and after it is accepted you wait for a new request before calling it again. " +
-      "Also write the same handoff text as your reply prose in the message carrying this call. " +
-      "The task, the tools, and the permissions stay in place; " +
-      "the handoff replaces the earlier working history, so write everything you would need to finish.",
-    parameters: MAIN_HANDOFF_PARAMETERS,
-    acceptedText:
-      "Handoff recorded for this request. Continue the task; your context is replaced at the next turn boundary. Do not call the tool again until the runtime asks for a new handoff.",
-  });
 }

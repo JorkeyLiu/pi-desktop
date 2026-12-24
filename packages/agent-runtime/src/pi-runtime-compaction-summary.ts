@@ -12,6 +12,7 @@ import type {
   Usage,
 } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { classifyAgentError } from "./agent-errors.js";
 import { addSummaryUsage } from "./compaction-summary-input.js";
 import {
   convertToLlm,
@@ -134,9 +135,10 @@ async function requestSummary(
     callbacks?: RetryCallbacks;
     prompt?: string;
     outputRatio?: number;
+    systemPrompt?: string;
   },
   models: Models,
-): Promise<Result<{ text: string; usage: Usage }>> {
+): Promise<Result<{ text: string; usage: Usage; stopReason: string; maxOutputTokens: number }>> {
   const maxTokens = Math.min(
     Math.floor((options.outputRatio ?? MAX_SUMMARY_TOKENS) * reserveTokens),
     model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
@@ -159,7 +161,7 @@ async function requestSummary(
   }
   promptText += summaryPrompt;
   const context: Context = {
-    systemPrompt: SUMMARY_SYSTEM_PROMPT,
+    systemPrompt: options.systemPrompt ?? SUMMARY_SYSTEM_PROMPT,
     messages: [{
       role: "user",
       content: [{ type: "text", text: promptText }, ...images],
@@ -194,11 +196,17 @@ async function requestSummary(
         ),
       };
     }
+    // Classify the failure itself (the thrown error/message), never a
+    // message this transport composed around it: the classifier probes
+    // leading "<status>:" markers, which only the provider's own text
+    // carries.
+    const classified = classifyAgentError(error);
     return {
       ok: false,
       error: new CompactionError(
         "summarization_failed",
         error instanceof Error ? error.message : `${errorLabel} failed`,
+        { retriable: classified.retriable, classifiedCode: classified.code },
       ),
     };
   }
@@ -209,11 +217,15 @@ async function requestSummary(
     };
   }
   if (response.stopReason === "error") {
+    // Classify the provider's own errorMessage (leading "<status>:"
+    // markers included), not the label-prefixed string built here.
+    const classified = classifyAgentError(response.errorMessage || "Unknown error");
     return {
       ok: false,
       error: new CompactionError(
         "summarization_failed",
         `${errorLabel} failed: ${response.errorMessage || "Unknown error"}`,
+        { retriable: classified.retriable, classifiedCode: classified.code },
       ),
     };
   }
@@ -229,13 +241,22 @@ async function requestSummary(
     return {
       ok: false,
       error: new CompactionError(
-        "summarization_failed",
+        "invalid_output",
         `${errorLabel} failed: empty summary text${limited}`,
       ),
     };
   }
-  return { ok: true, value: { text, usage: response.usage } };
+  return {
+    ok: true,
+    value: { text, usage: response.usage, stopReason: response.stopReason, maxOutputTokens: maxTokens },
+  };
 }
+
+const HANDOFF_SYSTEM_PROMPT = `You are a context handoff assistant. Your task is to read a conversation between a user and an AI assistant, then write the handoff note a future instance of that same assistant needs in order to continue this work in a fresh context. Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the handoff text.`;
+
+const HANDOFF_PROMPT = `Write the handoff your future self needs to continue this session in a fresh context. Any length in any structure -- prose, bullets, notes, a plan -- is accepted. There is no required outline. Facts that still matter, decisions and constraints that bind the remaining work, the files and state involved, what was verified and how, what is left to do, and anything still pending or running are the usual content of a handoff, but include only what this session actually needs and leave out the rest.
+
+Before you finish, check your own handoff: could you resume this session from it alone, with none of the earlier history? The session continues with the same task, tools, permissions, and running delegations. Original user messages and direct replies are kept verbatim in the rebuilt history, so do not restate them; say what they now mean only where later work changed them. Everything else you do not write is gone. Keep it concise, but do not leave out something you would have to rediscover.`;
 
 export async function generateSummaryWithUsage(
   currentMessages: AgentMessage[],
@@ -248,13 +269,51 @@ export async function generateSummaryWithUsage(
   retry: RetryPolicy | undefined,
   callbacks: RetryCallbacks | undefined,
   signal: AbortSignal | undefined,
-): Promise<Result<{ text: string; usage: Usage }>> {
+): Promise<Result<{ text: string; usage: Usage; stopReason: string; maxOutputTokens: number }>> {
   return requestSummary(currentMessages, model, reserveTokens, {
     ...(customInstructions ? { customInstructions } : {}),
     ...(previousSummary ? { previousSummary } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(retry ? { retry } : {}),
     ...(callbacks ? { callbacks } : {}),
+    ...(signal ? { signal } : {}),
+  }, models);
+}
+
+/**
+ * One isolated, no-tool handoff summary request for the runtime-owned
+ * automatic handoff (see `runtime-handoff.ts`). The transport is exactly the
+ * compaction summary transport -- same serialization, same `completeSimple`
+ * on the caller-supplied `Models` collection (so provider headers and, for
+ * delegate runs, `withCompactionRequestHeaders` isolation ride on it) --
+ * with two deliberate differences: the prompt asks for free-form handoff
+ * prose rather than the structured checkpoint format, and retries are left
+ * to the caller. The handoff lifecycle owns its single attempt budget: it
+ * counts invalid output (empty, truncated, oversized) as a failed attempt,
+ * retries transient provider failures behind its own bounded cancellable
+ * backoff, and never retries deterministic ones — so the pi-ai retry
+ * classifier must not retry underneath it either: pass no retry policy
+ * here (`retryAssistantCall` with an undefined policy is a single send).
+ * Each failure instead carries the existing runtime classification
+ * (`classifyAgentError` verdict on the `CompactionError`) and invalid
+ * output carries the distinct `invalid_output` code, so the lifecycle
+ * gates its retries on both without re-classifying provider text. The
+ * returned `stopReason` and `maxOutputTokens` let the lifecycle validate
+ * the raw reply before anything is installed.
+ */
+export async function generateHandoffSummaryWithUsage(
+  currentMessages: AgentMessage[],
+  models: Models,
+  model: Model<Api>,
+  reserveTokens: number,
+  thinkingLevel: RuntimeThinkingLevel | undefined,
+  signal: AbortSignal | undefined,
+): Promise<Result<{ text: string; usage: Usage; stopReason: string; maxOutputTokens: number }>> {
+  return requestSummary(currentMessages, model, reserveTokens, {
+    prompt: HANDOFF_PROMPT,
+    systemPrompt: HANDOFF_SYSTEM_PROMPT,
+    errorLabel: "Handoff summarization",
+    ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(signal ? { signal } : {}),
   }, models);
 }

@@ -107,7 +107,17 @@ export type ContextCheckpointTransactionOutcome =
 type ContextTransactionPlan =
   | { operation: "rebuild"; mode: ContextRebuildMode; anchorMessageId?: string }
   | { operation: "undo" }
-  | { operation: "main-handoff"; plan: MainHandoffInstallPlan };
+  | {
+      operation: "main-handoff";
+      plan: MainHandoffInstallPlan;
+      /**
+       * The caller-frozen capture the summary was phrased against. When
+       * present the transaction never re-reads the durable line: the
+       * checkpoint files at this capture's boundary even if the host moved
+       * on while the summary was in flight.
+       */
+      capture?: CompactionCapture;
+    };
 
 /**
  * Everything the lifecycle needs from the runtime that owns it. Deliberately
@@ -354,8 +364,12 @@ export class ContextCheckpointLifecycle {
    */
   async installMainHandoff(
     plan: MainHandoffInstallPlan,
+    capture?: CompactionCapture,
   ): Promise<ContextCheckpointTransactionOutcome> {
-    return this.runTransaction({ operation: "main-handoff", plan }, "durable-required");
+    return this.runTransaction(
+      { operation: "main-handoff", plan, capture },
+      "durable-required",
+    );
   }
 
   /**
@@ -468,8 +482,27 @@ export class ContextCheckpointLifecycle {
     const liveBeforeTokens =
       plan.operation === "undo" ? this.host.beforeTokens() : undefined;
 
-    const captured = await this.host.capture();
     const readers = this.preparationReaders();
+    // A main-handoff plan may carry the capture its summary was phrased
+    // against, frozen before the summary send. That capture IS the
+    // transaction's one read: re-reading the durable line here would file
+    // the checkpoint at a boundary the summary never saw. Rows appended
+    // since the capture stay outside the boundary and in the live lines
+    // the runtime re-derives after install.
+    if (plan.operation === "main-handoff" && plan.capture) {
+      const capture = plan.capture;
+      const chain = capture.snapshot?.compactions ?? liveChain;
+      return {
+        capture,
+        chain,
+        baseline: baselineFromChain(chain),
+        lifecycle: contextLifecycle(chain),
+        windowAfter: (entryId, mode) => capture.windowAfter(entryId, mode),
+        throughMessageId: capture.throughMessageId,
+        readers,
+      };
+    }
+    const captured = await this.host.capture();
     // A durable-required transaction (every drain and handoff install)
     // phrases entirely against its capture. The idle live-fallback entry
     // keeps its pre-existing phrasing: the synchronous live snapshot, with —

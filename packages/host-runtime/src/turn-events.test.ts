@@ -56,6 +56,94 @@ for (const delegate of [false, true]) {
 }
 
 
+
+describe("provider tool call id on persisted tool rows", () => {
+  function pipelineWith(written: Array<{ message: UiMessage; turnId: string }>) {
+    return new TurnEventPipeline({
+      getHost: () => ({
+        async call<T>(method: string, params: unknown): Promise<T> {
+          if (method === "session.appendMessage") {
+            written.push(params as { message: UiMessage; turnId: string });
+          }
+          return {} as T;
+        },
+      }),
+      ownership: {
+        activeTurnId: () => "turn-1",
+        isStaleTerminalEvent: () => false,
+        finishTurn: async () => undefined,
+      },
+      emit: () => undefined,
+      log: () => undefined,
+    });
+  }
+
+  it("carries the Runtime-stamped id to the Rust append request top-level only", async () => {
+    const written: Array<{ message: UiMessage; turnId: string }> = [];
+    const pipeline = pipelineWith(written);
+    // Same execution toolCallId as a parent row would carry: identity stays
+    // the execution id/lineage; the provider id is only a persistence aid.
+    pipeline.handle({
+      sessionId: "s", turnId: "turn-1", ts: 1_000,
+      parentToolCallId: "task-1", agentName: "reader",
+      event: { type: "tool_start", toolCallId: "read-1", toolName: "Read", args: { path: "a.ts" } },
+    });
+    pipeline.handle({
+      sessionId: "s", turnId: "turn-1", ts: 1_100,
+      parentToolCallId: "task-1", agentName: "reader",
+      event: { type: "tool_end", toolCallId: "read-1", result: "contents", providerToolCallId: "call_provider_1" },
+    });
+    await pipeline.dispose();
+    expect(written).toHaveLength(1);
+    const message = written[0]?.message;
+    expect(message).toMatchObject({
+      id: "read-1",
+      toolCallId: "read-1",
+      parentToolCallId: "task-1",
+      providerToolCallId: "call_provider_1",
+    });
+    // Serialization boundary to host-core: top-level verbatim, and the id
+    // does not leak into the tool body/result.
+    const wire = JSON.parse(JSON.stringify(message)) as UiMessage;
+    expect(wire.providerToolCallId).toBe("call_provider_1");
+    expect(wire.content).toBe("contents");
+    expect(wire.toolResult).toBe("contents");
+  });
+
+  it("omits the field when the Runtime stamps none, and ignores ids smuggled in the tool result", async () => {
+    const written: Array<{ message: UiMessage; turnId: string }> = [];
+    const pipeline = pipelineWith(written);
+    pipeline.handle({
+      sessionId: "s", turnId: "turn-1", ts: 1_000,
+      event: { type: "tool_start", toolCallId: "read-1", toolName: "Read", args: {} },
+    });
+    pipeline.handle({
+      sessionId: "s", turnId: "turn-1", ts: 1_100,
+      event: {
+        type: "tool_end", toolCallId: "read-1",
+        result: { providerToolCallId: "tool-minted", details: { providerToolCallId: "tool-minted-2" } },
+      },
+    });
+    pipeline.handle({
+      sessionId: "s", turnId: "turn-1", ts: 1_200,
+      event: { type: "tool_start", toolCallId: "read-2", toolName: "Read", args: {} },
+    });
+    pipeline.handle({
+      sessionId: "s", turnId: "turn-1", ts: 1_300,
+      event: { type: "tool_end", toolCallId: "read-2", result: "plain" },
+    });
+    await pipeline.dispose();
+    expect(written).toHaveLength(2);
+    for (const row of written) {
+      expect(row.message).not.toHaveProperty("providerToolCallId");
+      expect(JSON.parse(JSON.stringify(row.message))).not.toHaveProperty("providerToolCallId");
+    }
+    // The tool-provided body is preserved as the tool's own result, but it
+    // never becomes the row's trusted provider identity.
+    expect(written[0]?.message.toolResult).toMatchObject({ providerToolCallId: "tool-minted" });
+  });
+});
+
 describe("usage ledger ingress", () => {  it("unions child reports and parent aggregates, replays idempotently, and isolates late turns", async () => {
     const writes: Array<{ method: string; params: unknown }> = [];
     const pipeline = new TurnEventPipeline({

@@ -1240,6 +1240,7 @@ type UiMessage = {
  responseOutputTokens?: number; // estimated partial output when stop has no final usage
  toolName?: string;
  toolCallId?: string;
+ providerToolCallId?: string; // provider-issued id, preserved verbatim as transcript meta; never a query/identity/permission key
  toolArgs?: unknown;
  toolResult?: unknown;
  toolUsage?: ToolTokenUsage; // estimated tool call/result footprint

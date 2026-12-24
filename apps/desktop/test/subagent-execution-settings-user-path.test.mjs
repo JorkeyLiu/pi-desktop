@@ -1,6 +1,6 @@
 /**
  * Source contract for where execution policy lives after unification.
- * Wakeup / self-handoff / continue-on-text are global AppSettings, not
+ * Wakeup / self-handoff are global AppSettings, not
  * per-agent definition fields: the unified Agents page keeps the former
  * Subagents page execution section at its top, while the per-agent editor
  * exposes no delegation or turn-cap switches.
@@ -25,7 +25,9 @@ test("the unified Agents page groups context and execution sections on top", () 
   assert.match(page, /settings\.subagentExecutionTitle/);
   assert.match(page, /<SubagentWakeSettings settings=\{settings\} saveSettings=\{saveSettings\} \/>/);
   assert.match(page, /<SubagentSelfHandoffSettings/);
-  assert.match(page, /<SubagentContinueOnTextSettings/);
+  assert.doesNotMatch(page, /SubagentContinueOnTextSettings|subagentContinueOnText/);
+  const search = readFileSync(new URL("../src/lib/settings-search.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(search, /subagentContinueOnText/);
   assert.match(page, /mergeSettingsPatch\(current, patch\)/);
   assert.match(page, /createSerializedSaver\(\)/);
   // Context and execution sections precede the registry list section.
@@ -43,7 +45,7 @@ test("the unified definition UI carries no delegation or turn-cap switches", () 
   for (const source of [page, editor]) {
     assert.doesNotMatch(source, /canDelegate|maxTurns|inheritTools/);
   }
-  assert.doesNotMatch(editor, /SubagentWakeSettings|SubagentSelfHandoffSettings|SubagentContinueOnTextSettings/);
+  assert.doesNotMatch(editor, /SubagentWakeSettings|SubagentSelfHandoffSettings/);
 });
 
 test("agent.* keys exist in both locale catalogs", () => {

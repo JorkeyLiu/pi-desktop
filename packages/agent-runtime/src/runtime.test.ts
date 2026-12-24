@@ -274,7 +274,7 @@ function createRuntime(
     },
     diagnostics: [],
   };
-  return new DesktopAgentRuntime({
+  const runtime = new DesktopAgentRuntime({
     host: {
       ...provided,
       call,
@@ -305,6 +305,11 @@ function createRuntime(
     pluginSkills: overrides.pluginSkills,
     onEvent: overrides.onEvent ?? vi.fn(),
   });
+  // Fixture arrange: put the runtime in the legal active-run state
+  // `promptTurn` leaves it in (a minted main RunControl), since these
+  // tests drive the private idle-resume path directly.
+  (runtime as any).mintMainRunControl();
+  return runtime;
 }
 
 function runtimeTool(runtime: DesktopAgentRuntime, name: string): AgentTool {
@@ -3592,7 +3597,7 @@ describe("DesktopAgentRuntime session collaboration provenance", () => {
             status: "complete", createdAt: new Date().toISOString(),
           });
           agent.state.isStreaming = false;
-          const [queued] = [...(runtime as any).pendingSteering.keys()];
+          const [queued] = [...(runtime as any).activeSteerLifecycle.entries()].map(([m]) => m);
           await handle({ type: "message_start", message: queued });
           await handle({ type: "message_end", message: queued });
         }
@@ -3706,7 +3711,7 @@ describe("DesktopAgentRuntime session collaboration provenance", () => {
         status: "complete", createdAt: new Date().toISOString(),
       });
       await handle({ type: "message_end", message: silent });
-      const [queued] = [...(runtime as any).pendingSteering.keys()];
+      const [queued] = [...(runtime as any).activeSteerLifecycle.entries()].map(([m]) => m);
       agent.state.messages = [...agent.state.messages, queued];
       await handle({ type: "message_start", message: queued });
       await handle({ type: "message_end", message: queued });
@@ -4473,9 +4478,11 @@ describe("DesktopAgentRuntime assistant thinking events", () => {
       { role: "assistant", content: [], timestamp: 2 },
     ];
     (runtime as any).acceptingSteering = true;
-    (runtime as any).pendingSteering = new Map([
-      [{ role: "user", content: "steer", timestamp: 3 }, "steer-1"],
-    ]);
+    (runtime as any).mintMainRunControl();
+    (runtime as any).activeSteerLifecycle.register(
+      { role: "user", content: "steer", timestamp: 3 },
+      { id: "steer-1", toolNames: [] },
+    );
     const continueCalls: number[] = [];
     agent.waitForIdle = vi.fn(async () => undefined);
     agent.continue = vi.fn(async () => {
@@ -12887,6 +12894,25 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
     prompt: "Report file paths and line numbers.",
     scope: "builtin",
   };
+  const outerCoordDef: AgentDefinition = {
+    id: "outer-coord",
+    name: "outer-coord",
+    description: "Coordinates mid subagents.",
+    tools: [],
+    prompt: "Delegate to mid.",
+    scope: "global",
+  };
+  const midCoordDef: AgentDefinition = {
+    id: "mid-coord",
+    name: "mid-coord",
+    description: "Coordinates leaf subagents.",
+    tools: [],
+    prompt: "Delegate to leaf.",
+    scope: "global",
+  };
+  const deepOrganization: AgentOrganization = {
+    parents: { "outer-coord": "default", "mid-coord": "outer-coord", explorer: "mid-coord" },
+  };
   const nestedOrganization: AgentOrganization = {
     parents: { nexus: "default", explorer: "nexus" },
   };
@@ -12963,7 +12989,11 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
       const leafId = (leaf.details as any).delegationId as string;
       const leafRecord = (runtime as any).delegations.get(leafId);
       const nexusRecord = (runtime as any).delegations.get(nexusId);
-      expect(leafRecord.parentToolCallId).toBe("nexus-task-42");
+      // The leaf's parent linkage is the execution id nexus's run minted
+      // for its Task call; the raw provider id resolves through nexus's
+      // identity authority, retained on its record.
+      expect(leafRecord.parentToolCallId).not.toBe("nexus-task-42");
+      expect(nexusRecord.toolIdentity.providerIdFor(leafRecord.parentToolCallId)).toBe("nexus-task-42");
       expect(leafRecord.parentDelegationId).toBe(nexusId);
       expect(leafRecord.parentChainId).toBe(nexusRecord.delegateSessionId);
       expect(leafRecord.parentTurnId).toBeUndefined();
@@ -13314,12 +13344,18 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
       const waited = await waitTool.execute("wait-nexus", {});
       expect(JSON.stringify(waited.content)).toContain("leaf report body");
       // Receipt semantics: execution alone does not mark delivery; only the
-      // accepted toolResult message_end through the activity seam does.
+      // run's internal acceptance of the in-history toolResult does. The
+      // mocked delegate never runs a loop, so invoke the callback the
+      // runtime wired into the nexus run's options — the same point the
+      // real SubagentRun calls from its message_end handling.
       expect(leafRecord.deliveredToParent).toBeFalsy();
       const waitedText = ((waited.content as any[]) ?? []).filter((b: any) => b?.type === "text").map((b: any) => b.text).join("");
-      (runtime as any).noteDelegationActivity((runtime as any).delegations.get(nexusId), {
-        event: { type: "message_end", message: { role: "toolResult", toolCallId: "wait-nexus", content: [{ type: "text", text: waitedText }] } },
-      });
+      const nexusRunOptions = subagentRuns.calls.find((c: any) => c.delegationId === nexusId);
+      // The real run translates the accepted raw id to the wait call's
+      // execution id before this callback; the mock invokes it directly,
+      // so it receives that execution id here.
+      const nexusRecord = (runtime as any).delegations.get(nexusId);
+      nexusRunOptions.onAcceptedMessage({ role: "toolResult", toolCallId: nexusRecord.toolIdentity.executionIdFor("wait-nexus"), content: [{ type: "text", text: waitedText }] });
       expect(leafRecord.deliveredToParent).toBe(true);
     } finally {
       await runtime.dispose();
@@ -13501,9 +13537,9 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
       expect(JSON.stringify(own.content)).toContain("B leaf report");
       expect((runtime as any).delegations.get(leafBId).deliveredToParent).toBeFalsy();
       const ownText = ((own.content as any[]) ?? []).filter((b: any) => b?.type === "text").map((b: any) => b.text).join("");
-      (runtime as any).noteDelegationActivity((runtime as any).delegations.get(nexusBId), {
-        event: { type: "message_end", message: { role: "toolResult", toolCallId: "wait-own", content: [{ type: "text", text: ownText }] } },
-      });
+      const nexusBRunOptions = subagentRuns.calls.find((c: any) => c.delegationId === nexusBId);
+      const nexusBRecord = (runtime as any).delegations.get(nexusBId);
+      nexusBRunOptions.onAcceptedMessage({ role: "toolResult", toolCallId: nexusBRecord.toolIdentity.executionIdFor("wait-own"), content: [{ type: "text", text: ownText }] });
       expect((runtime as any).delegations.get(leafBId).deliveredToParent).toBe(true);
     } finally {
       await runtime.dispose();
@@ -13701,6 +13737,848 @@ describe("DesktopAgentRuntime bounded nested delegation (ADR 0353)", () => {
       expect(restarted.getStatus().executingDelegationIds ?? []).toEqual([]);
     } finally {
       await restarted.dispose();
+    }
+  });
+
+  // The nested Task row belongs to the delegating run that issued it: every
+  // refresh of that row (progress, settlement, and the settle-before-tool_end
+  // race) must keep the direct owner on both the row and the emitted
+  // envelope, while a root Task row keeps no owner at all.
+  function nestedTaskRowEmissions(onEvent: any, rowId = "nexus-task-1") {
+    return (onEvent.mock.calls as any[][])
+      .map(([envelope]) => envelope)
+      .filter((envelope) => envelope?.event?.type === "message_end" && envelope.event.message?.id === rowId);
+  }
+
+  function expectNestedTaskOwner(emissions: any[], rowId = "nexus-task-1") {
+    expect(emissions.length).toBeGreaterThan(0);
+    for (const emission of emissions) {
+      expect(emission.parentToolCallId).toBe("root-task-1");
+      expect(emission.agentName).toBe("nexus");
+      expect(emission.event.message.parentToolCallId).toBe("root-task-1");
+      expect(emission.event.message.agentName).toBe("nexus");
+      expect(emission.event.message.id).toBe(rowId);
+    }
+  }
+
+  function nexusToolEnvelope(event: unknown) {
+    return {
+      sessionId: "session-1",
+      turnId: "turn-1",
+      ts: Date.now(),
+      event,
+      parentToolCallId: "root-task-1",
+      agentName: "nexus",
+    };
+  }
+
+  function leafToolEndEnvelope(leafId: string) {
+    return nexusToolEnvelope({
+      type: "tool_end",
+      toolCallId: "nexus-task-1",
+      toolName: "Task",
+      result: {
+        content: [{ type: "text", text: "started" }],
+        details: { delegationId: leafId, status: "running" },
+      },
+      isError: false,
+    });
+  }
+
+  it("nested Task row keeps its direct owner across progress and settlement refreshes", async () => {
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1", onEvent });
+    resetRuns();
+    try {
+      const { nexusId, nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools, "nexus-task-1");
+      const leafId = (leaf.details as any).delegationId as string;
+      const leafRecord = (runtime as any).delegations.get(leafId);
+      const nexusOnEvent = subagentRuns.calls[0].onEvent as (envelope: unknown) => void;
+      const leafOnEvent = subagentRuns.calls[1].onEvent as (envelope: unknown) => void;
+
+      // The delegating run names the call, then its immediate result creates
+      // the nested Task snapshot (the captureDelegatingActivity path).
+      nexusOnEvent(nexusToolEnvelope({
+        type: "tool_start",
+        toolCallId: "nexus-task-1",
+        toolName: "Task",
+        args: { agent: "explorer", task: "Search one corner." },
+      }));
+      onEvent.mockClear();
+      nexusOnEvent(leafToolEndEnvelope(leafId));
+      expect(leafRecord.taskMessage.parentToolCallId).toBe("root-task-1");
+      expect(leafRecord.taskMessage.agentName).toBe("nexus");
+      expectNestedTaskOwner(nestedTaskRowEmissions(onEvent));
+
+      // A settled leaf turn publishes one progress snapshot of the same row.
+      onEvent.mockClear();
+      leafOnEvent({
+        sessionId: "session-1",
+        turnId: "turn-1",
+        ts: Date.now(),
+        parentToolCallId: "nexus-task-1",
+        agentName: "explorer",
+        event: {
+          type: "message_end",
+          message: { id: "leaf-a1", role: "assistant", content: [{ type: "text", text: "leaf progress" }] },
+        },
+      });
+      expectNestedTaskOwner(nestedTaskRowEmissions(onEvent));
+
+      // Default settlement (no TaskWait) refreshes the row terminally but
+      // does not deliver the report to the parent model: an explicit
+      // TaskWait afterwards still returns it whole.
+      onEvent.mockClear();
+      settleInstance(1, "leaf report");
+      await leafRecord.completion;
+      const settled = nestedTaskRowEmissions(onEvent);
+      expectNestedTaskOwner(settled);
+      expect(settled[settled.length - 1].event.message.toolResult.details.status).toBe("completed");
+      expect(leafRecord.deliveredToParent).toBeFalsy();
+      const wait = nexusTools.find((tool: any) => tool.name === "TaskWait");
+      const waited = await wait.execute("wait-nested-owner", {});
+      expect(JSON.stringify(waited.content)).toContain("leaf report");
+
+      // Root model-context rebuild (transcript restore) never replays the
+      // nested tool row: the parent only ever saw the Task report.
+      const settledRow = settled[settled.length - 1].event.message;
+      const rebuilt = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
+      try {
+        (rebuilt as any).transcript.restore([settledRow]);
+        expect(transcriptEntries(rebuilt).map((entry: any) => entry.id)).not.toContain("nexus-task-1");
+      } finally {
+        await rebuilt.dispose();
+      }
+      expect(nexusId).toBeTruthy();
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("nested Task row settling before its tool_end still gains the direct owner at tool_end", async () => {
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1", onEvent });
+    resetRuns();
+    try {
+      const { nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools, "nexus-task-1");
+      const leafId = (leaf.details as any).delegationId as string;
+      const leafRecord = (runtime as any).delegations.get(leafId);
+      const nexusOnEvent = subagentRuns.calls[0].onEvent as (envelope: unknown) => void;
+      nexusOnEvent(nexusToolEnvelope({
+        type: "tool_start",
+        toolCallId: "nexus-task-1",
+        toolName: "Task",
+        args: { agent: "explorer", task: "Search one corner." },
+      }));
+
+      // Fast settle first: no Task snapshot exists yet, so no terminal row
+      // refresh may be emitted for it.
+      onEvent.mockClear();
+      settleInstance(1, "fast leaf report");
+      await leafRecord.completion;
+      expect(nestedTaskRowEmissions(onEvent)).toEqual([]);
+
+      // The late immediate result creates the snapshot and publishes the
+      // terminal refresh — with the delegating run as its direct owner.
+      nexusOnEvent(leafToolEndEnvelope(leafId));
+      expect(leafRecord.taskMessage.parentToolCallId).toBe("root-task-1");
+      expect(leafRecord.taskMessage.agentName).toBe("nexus");
+      const emissions = nestedTaskRowEmissions(onEvent);
+      expectNestedTaskOwner(emissions);
+      expect(emissions[emissions.length - 1].event.message.toolResult.details.status).toBe("completed");
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("user-continued nested leaf keeps its direct owner after settlement", async () => {
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1", onEvent });
+    resetRuns();
+    try {
+      const { nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools, "nexus-task-1");
+      const leafId = (leaf.details as any).delegationId as string;
+      settleInstance(1, "first leaf report");
+      await (runtime as any).delegations.get(leafId).completion;
+
+      const continued = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "keep going",
+        messageId: "cont-owner",
+      });
+      const newRecord = (runtime as any).delegations.get(continued.delegationId);
+      const syntheticId = newRecord.taskMessage.id as string;
+      // Creation already attributes the synthetic row to the still-running
+      // delegating parent; settlement must not strip it.
+      expect(newRecord.taskMessage.parentToolCallId).toBe("root-task-1");
+      expect(newRecord.taskMessage.agentName).toBe("nexus");
+
+      onEvent.mockClear();
+      settleInstance(2, "continued leaf report");
+      await newRecord.completion;
+      const emissions = nestedTaskRowEmissions(onEvent, syntheticId);
+      expectNestedTaskOwner(emissions, syntheticId);
+      expect(emissions[emissions.length - 1].event.message.toolResult.details.status).toBe("completed");
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+  it("user-direct continue of a three-layer leaf after its direct parent settled keeps the direct parent run and spawn call", async () => {
+    // root -> outer -> mid -> leaf. The leaf is settled directly under
+    // mid; mid then settles. The user continues the leaf directly: the
+    // new run is user-origin, wakes no parent, and its synthetic Task row
+    // is owned by mid's actual run (mid's own spawn call + agentName),
+    // never by the leaf's own spawn call nor by outer/root.
+    const outerDef: AgentDefinition = {
+      id: "outer-coord",
+      name: "outer-coord",
+      description: "Coordinates mid subagents.",
+      tools: [],
+      prompt: "Delegate to mid.",
+      scope: "global",
+    };
+    const midDef: AgentDefinition = {
+      id: "mid-coord",
+      name: "mid-coord",
+      description: "Coordinates leaf subagents.",
+      tools: [],
+      prompt: "Delegate to leaf.",
+      scope: "global",
+    };
+    const organization: AgentOrganization = {
+      parents: { "outer-coord": "default", "mid-coord": "outer-coord", explorer: "mid-coord" },
+    };
+    const runtime = createRuntime({
+      subagentDefs: [outerDef, midDef, leafDef],
+      organization,
+      turnId: "turn-1",
+    });
+    resetRuns();
+    const settleRun = (index: number, agentName: string, report: string) => {
+      const instance = subagentRuns.instances[index];
+      instance.settled = true;
+      instance.resolve({ agentName, status: "completed", report, turns: 1, toolCalls: 0 });
+    };
+    try {
+      const outerStarted = await runtimeTool(runtime, "Task").execute("root-task-outer", {
+        agent: "outer-coord",
+        task: "Coordinate via mid.",
+      });
+      const outerId = (outerStarted.details as any).delegationId as string;
+      const outerTools = subagentRuns.calls[subagentRuns.calls.length - 1].tools as any[];
+      const midStarted = await outerTools.find((tool: any) => tool.name === "Task").execute("outer-task-mid", {
+        agent: "mid-coord",
+        task: "Coordinate the leaf.",
+      });
+      const midId = (midStarted.details as any).delegationId as string;
+      expect((midStarted.details as any).error).toBeUndefined();
+      expect((midStarted.details as any).parentDelegationId).toBe(outerId);
+      const midTools = subagentRuns.calls[subagentRuns.calls.length - 1].tools as any[];
+      const leafStarted = await midTools.find((tool: any) => tool.name === "Task").execute("mid-task-leaf", {
+        agent: "explorer",
+        task: "Search one corner.",
+      });
+      const leafId = (leafStarted.details as any).delegationId as string;
+      expect((leafStarted.details as any).error).toBeUndefined();
+      expect((leafStarted.details as any).parentDelegationId).toBe(midId);
+      const leafRecord = (runtime as any).delegations.get(leafId);
+      expect(leafRecord.parentToolCallId).not.toBe("mid-task-leaf");
+      expect((runtime as any).delegations.get(midId).toolIdentity.providerIdFor(leafRecord.parentToolCallId)).toBe("mid-task-leaf");
+      // Leaf settles under mid, then mid (the direct parent) settles too.
+      settleRun(2, "explorer", "first leaf report");
+      await leafRecord.completion;
+      settleRun(1, "mid-coord", "mid report");
+      await (runtime as any).delegations.get(midId).completion;
+      const callsBefore = subagentRuns.calls.length;
+      // User continues the settled leaf directly while mid is settled and
+      // outer is still running.
+      const continued = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "keep going user",
+        messageId: "cont-deep-settled-parent",
+      });
+      expect(continued.accepted).toBe(true);
+      expect(subagentRuns.calls).toHaveLength(callsBefore + 1);
+      const newRecord = (runtime as any).delegations.get(continued.delegationId);
+      expect(newRecord.parentDelegationId).toBe(midId);
+      // Synthetic row: owned by mid's actual run — mid's spawn call
+      // ("outer-task-mid") and mid's agentName — not the leaf's own
+      // spawn call ("mid-task-leaf") and not outer's.
+      expect(newRecord.taskMessage.parentToolCallId).not.toBe("outer-task-mid");
+      expect((runtime as any).delegations.get(outerId).toolIdentity.providerIdFor(newRecord.taskMessage.parentToolCallId)).toBe("outer-task-mid");
+      expect(newRecord.taskMessage.agentName).toBe("mid-coord");
+      expect(newRecord.taskMessage.toolArgs).toMatchObject({ source: "user", resume: leafId });
+      expect(newRecord.taskMessage.toolResult.details.parentDelegationId).toBe(midId);
+      expect(newRecord.taskMessage.toolResult.details.parentChainId).toBe(
+        (runtime as any).delegations.get(midId).delegateSessionId,
+      );
+      // Settlement keeps the same direct owner on the row.
+      settleRun(3, "explorer", "continued leaf report");
+      await newRecord.completion;
+      expect(newRecord.taskMessage.parentToolCallId).not.toBe("outer-task-mid");
+      expect((runtime as any).delegations.get(outerId).toolIdentity.providerIdFor(newRecord.taskMessage.parentToolCallId)).toBe("outer-task-mid");
+      expect(newRecord.taskMessage.agentName).toBe("mid-coord");
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+  it("user-direct continue after restart keeps the latest segment's direct parent run, not an earlier generation", async () => {
+    // root -> outer -> mid -> leaf, every chain resumed once so the latest
+    // segment's parent run differs from the root segment's parent run.
+    // After a restart no live record exists: the chain's own recorded
+    // parentDelegationId (latest segment) and the latest leaf Task row's
+    // owner lineage are the one attribution source.
+    const row = (
+      toolCallId: string,
+      agent: string,
+      delegationId: string,
+      extra: Record<string, unknown> = {},
+      lineage: Record<string, unknown> = {},
+      resume?: string,
+    ) => ({
+      id: `row-${toolCallId}`,
+      role: "tool",
+      content: "",
+      toolCallId,
+      toolName: "Task",
+      toolArgs: { agent, task: "persisted work", ...(resume ? { resume } : {}) },
+      toolResult: {
+        details: {
+          delegationId,
+          agent,
+          agentId: agent,
+          status: "completed",
+          ...extra,
+        },
+      },
+      toolStatus: "success",
+      createdAt: new Date(1_700_000_000_000).toISOString(),
+      ...lineage,
+    }) as unknown as UiMessage;
+    const history = [
+      row("call-outer1", "outer-coord", "d-outer1"),
+      row("call-mid1", "mid-coord", "d-mid1", { parentChainId: "d-outer1", parentDelegationId: "d-outer1" }, { parentToolCallId: "call-outer1", agentName: "outer-coord" }),
+      row("call-leaf1", "explorer", "d-leaf1", { parentChainId: "d-mid1", parentDelegationId: "d-mid1" }, { parentToolCallId: "call-mid1", agentName: "mid-coord" }),
+      row("call-outer2", "outer-coord", "d-outer2", {}, {}, "d-outer1"),
+      row("call-mid2", "mid-coord", "d-mid2", { parentChainId: "d-outer1", parentDelegationId: "d-outer2" }, { parentToolCallId: "call-outer2", agentName: "outer-coord" }, "d-mid1"),
+      row("call-leaf2", "explorer", "d-leaf2", { parentChainId: "d-mid1", parentDelegationId: "d-mid2" }, { parentToolCallId: "call-mid2", agentName: "mid-coord" }, "d-leaf1"),
+    ];
+    const runtime = createRuntime({
+      subagentDefs: [outerCoordDef, midCoordDef, leafDef],
+      organization: deepOrganization,
+      history,
+      turnId: "turn-1",
+    });
+    resetRuns();
+    try {
+      const continued = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: "d-leaf2",
+        content: "keep going after restart",
+        messageId: "cont-restart-deep",
+      });
+      expect(continued.accepted).toBe(true);
+      const newRecord = (runtime as any).delegations.get(continued.delegationId);
+      expect(newRecord.parentDelegationId).toBe("d-mid2");
+      expect(newRecord.parentChainId).toBe("d-mid1");
+      expect(newRecord.taskMessage.parentToolCallId).toBe("call-mid2");
+      expect(newRecord.taskMessage.agentName).toBe("mid-coord");
+      expect(newRecord.taskMessage.toolResult.details.parentDelegationId).toBe("d-mid2");
+      expect(newRecord.taskMessage.toolResult.details.parentChainId).toBe("d-mid1");
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("user-direct continue after live records are evicted keeps the direct parent from the leaf's own Task row", async () => {
+    const runtime = createRuntime({
+      subagentDefs: [outerCoordDef, midCoordDef, leafDef],
+      organization: deepOrganization,
+      turnId: "turn-1",
+    });
+    resetRuns();
+    const settleRun = (index: number, agentName: string, report: string) => {
+      const instance = subagentRuns.instances[index];
+      instance.settled = true;
+      instance.resolve({ agentName, status: "completed", report, turns: 1, toolCalls: 0 });
+    };
+    try {
+      const outerStarted = await runtimeTool(runtime, "Task").execute("root-task-outer", {
+        agent: "outer-coord",
+        task: "Coordinate via mid.",
+      });
+      const outerTools = subagentRuns.calls[subagentRuns.calls.length - 1].tools as any[];
+      const midStarted = await outerTools.find((tool: any) => tool.name === "Task").execute("outer-task-mid", {
+        agent: "mid-coord",
+        task: "Coordinate the leaf.",
+      });
+      const midId = (midStarted.details as any).delegationId as string;
+      expect((midStarted.details as any).error).toBeUndefined();
+      const midTools = subagentRuns.calls[subagentRuns.calls.length - 1].tools as any[];
+      const leafStarted = await midTools.find((tool: any) => tool.name === "Task").execute("mid-task-leaf", {
+        agent: "explorer",
+        task: "Search one corner.",
+      });
+      const leafId = (leafStarted.details as any).delegationId as string;
+      expect((leafStarted.details as any).error).toBeUndefined();
+      const leafRecord = (runtime as any).delegations.get(leafId);
+      const midRecord = (runtime as any).delegations.get(midId);
+      const midChainId = midRecord.delegateSessionId as string;
+      // The delegating edit that stamps the nested Task row into the
+      // in-session transcript (the row a restart would persist).
+      const midOnEvent = subagentRuns.calls[1].onEvent as (envelope: unknown) => void;
+      midOnEvent({
+        sessionId: "session-1",
+        turnId: "turn-1",
+        ts: Date.now(),
+        parentToolCallId: "outer-task-mid",
+        agentName: "mid-coord",
+        event: {
+          type: "tool_start",
+          toolCallId: "mid-task-leaf",
+          toolName: "Task",
+          args: { agent: "explorer", task: "Search one corner." },
+        },
+      });
+      midOnEvent({
+        sessionId: "session-1",
+        turnId: "turn-1",
+        ts: Date.now(),
+        parentToolCallId: "outer-task-mid",
+        agentName: "mid-coord",
+        event: {
+          type: "tool_end",
+          toolCallId: "mid-task-leaf",
+          toolName: "Task",
+          result: {
+            content: [{ type: "text", text: "started" }],
+            details: { delegationId: leafId, status: "running" },
+          },
+          isError: false,
+        },
+      });
+      expect(leafRecord.taskMessage.parentToolCallId).toBe("outer-task-mid");
+      expect(leafRecord.taskMessage.agentName).toBe("mid-coord");
+      settleRun(2, "explorer", "first leaf report");
+      await leafRecord.completion;
+      settleRun(1, "mid-coord", "mid report");
+      await midRecord.completion;
+      // Eviction: both live records are gone; chains and the transcript
+      // row they wrote are what survive, exactly as after a restart.
+      (runtime as any).delegations.delete(leafId);
+      (runtime as any).delegations.delete(midId);
+      const continued = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "keep going after eviction",
+        messageId: "cont-evicted-deep",
+      });
+      expect(continued.accepted).toBe(true);
+      const newRecord = (runtime as any).delegations.get(continued.delegationId);
+      expect(newRecord.parentDelegationId).toBe(midId);
+      expect(newRecord.parentChainId).toBe(midChainId);
+      expect(newRecord.taskMessage.parentToolCallId).toBe("outer-task-mid");
+      expect(newRecord.taskMessage.agentName).toBe("mid-coord");
+      expect(newRecord.taskMessage.toolResult.details.parentDelegationId).toBe(midId);
+      expect(newRecord.taskMessage.toolResult.details.parentChainId).toBe(midChainId);
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("user-direct continue follows the currently running parent generation, not the settled dispatching run", async () => {
+    const runtime = createRuntime({ subagentDefs: [nexusDef, leafDef], organization: nestedOrganization, turnId: "turn-1" });
+    resetRuns();
+    try {
+      const { nexusId, nexusTools } = await startNexus(runtime);
+      const leaf = await startLeaf(nexusTools, "nexus-task-1");
+      const leafId = (leaf.details as any).delegationId as string;
+      settleInstance(1, "first leaf report");
+      await (runtime as any).delegations.get(leafId).completion;
+      // Nexus generation 1 is still running: the reservation owns the
+      // continuation, and no parent is awakened (it never stopped).
+      const cont1 = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "keep going gen1",
+        messageId: "cont-gen1",
+      });
+      const rec1 = (runtime as any).delegations.get(cont1.delegationId);
+      expect(rec1.parentDelegationId).toBe(nexusId);
+      expect(rec1.taskMessage.parentToolCallId).toBe("root-task-1");
+      expect(rec1.taskMessage.agentName).toBe("nexus");
+      settleInstance(2, "gen1 leaf report");
+      await rec1.completion;
+      // Nexus generation 1 settles; the root resumes it as generation 2.
+      settleInstance(0, "nexus gen1 report");
+      await (runtime as any).delegations.get(nexusId).completion;
+      const resumedNexus = await runtimeTool(runtime, "Task").execute("root-resume-nexus", {
+        agent: "nexus",
+        task: "Coordinate again.",
+        resume: nexusId,
+      });
+      const nexus2Id = (resumedNexus.details as any).delegationId as string;
+      expect((resumedNexus.details as any).error).toBeUndefined();
+      expect(nexus2Id).not.toBe(nexusId);
+      expect((runtime as any).delegations.get(nexus2Id).status).toBe("running");
+      // The chain still names generation 1 as its dispatching parent, but
+      // the running generation 2 is the direct parent now.
+      const cont2 = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: cont1.delegationId,
+        content: "keep going gen2",
+        messageId: "cont-gen2",
+      });
+      const rec2 = (runtime as any).delegations.get(cont2.delegationId);
+      expect(rec2.parentDelegationId).toBe(nexus2Id);
+      expect(rec2.taskMessage.parentToolCallId).toBe("root-resume-nexus");
+      expect(rec2.taskMessage.agentName).toBe("nexus");
+      expect(rec2.taskMessage.toolResult.details.parentDelegationId).toBe(nexus2Id);
+      expect((runtime as any).delegations.get(nexus2Id).status).toBe("running");
+    } finally {
+      await runtime.dispose();
+      subagentRuns.deferred = false;
+    }
+  });
+
+  it("user-direct continue of a root-owned chain stays unattributed live and after restart", async () => {
+    const runtime = createRuntime({ subagentDefs: [leafDef], organization: { parents: { explorer: "default" } }, turnId: "turn-1" });
+    resetRuns();
+    subagentRuns.deferred = false;
+    try {
+      const started = await runtimeTool(runtime, "Task").execute("root-leaf-1", {
+        agent: "explorer",
+        task: "Search one corner.",
+      });
+      const leafId = (started.details as any).delegationId as string;
+      await (runtime as any).delegations.get(leafId).completion;
+      const continued = await runtime.continueSubagent({
+        sessionId: "session-1",
+        delegationId: leafId,
+        content: "keep going root",
+        messageId: "cont-root-live",
+      });
+      const newRecord = (runtime as any).delegations.get(continued.delegationId);
+      expect(newRecord.parentDelegationId).toBeUndefined();
+      expect(newRecord.parentChainId).toBeUndefined();
+      expect(newRecord.taskMessage.parentToolCallId).toBeUndefined();
+      expect(newRecord.taskMessage.agentName).toBeUndefined();
+    } finally {
+      await runtime.dispose();
+    }
+    const restarted = createRuntime({
+      subagentDefs: [leafDef],
+      organization: { parents: { explorer: "default" } },
+      history: [{
+        id: "row-root-leaf",
+        role: "tool",
+        content: "",
+        toolCallId: "call-rootleaf",
+        toolName: "Task",
+        toolArgs: { agent: "explorer", task: "persisted work" },
+        toolResult: { details: { delegationId: "d-rootleaf", agent: "explorer", agentId: "explorer", status: "completed" } },
+        toolStatus: "success",
+        createdAt: new Date(1_700_000_000_000).toISOString(),
+      } as unknown as UiMessage],
+      turnId: "turn-1",
+    });
+    resetRuns();
+    subagentRuns.deferred = false;
+    try {
+      const continued = await restarted.continueSubagent({
+        sessionId: "session-1",
+        delegationId: "d-rootleaf",
+        content: "keep going after restart root",
+        messageId: "cont-root-restart",
+      });
+      const newRecord = (restarted as any).delegations.get(continued.delegationId);
+      expect(newRecord.parentDelegationId).toBeUndefined();
+      expect(newRecord.parentChainId).toBeUndefined();
+      expect(newRecord.taskMessage.parentToolCallId).toBeUndefined();
+      expect(newRecord.taskMessage.agentName).toBeUndefined();
+    } finally {
+      await restarted.dispose();
+    }
+  });
+});
+describe("main-run idle boundary with pending delegates and steering input", () => {
+  // One record shaped exactly as the production delegate predicates read it:
+  // root-owned (no parentChainId), stamped with the live turn/epoch, and
+  // undelivered unless the case says the report was already delivered.
+  function delegateRecord(internal: any, status: string, reportDelivered: boolean) {
+    return {
+      delegationId: "delegate-at-boundary",
+      agentName: "explorer",
+      status,
+      parentTurnId: internal.turnId,
+      startedEpoch: internal.turnEpoch,
+      reportDelivered,
+      completion: Promise.resolve(),
+      resolveCompletion: () => undefined,
+      abort: () => undefined,
+      startedAt: 1,
+      lastActivityAt: 1,
+      turns: 0,
+      toolCalls: 0,
+      stopRequested: false,
+    };
+  }
+
+  it("matches the pre-refactor idle expectations in the production judgments across cancellation, error, closed steering, and pending delegates", async () => {
+    const runtime = createRuntime({ turnId: "turn-idle-boundary" });
+    const internal = runtime as any;
+    try {
+      const bools = [false, true];
+      let checked = 0;
+      for (const pendingSteer of bools) for (const accepting of bools)
+      for (const cancelled of bools) for (const error of bools)
+      for (const currentTurn of bools) for (const pendingCurrentTurn of bools) {
+        const label = JSON.stringify({ pendingSteer, accepting, cancelled, error, currentTurn, pendingCurrentTurn });
+        internal.delegations.clear();
+        internal.activeSteerLifecycle.clear();
+        internal.acceptingSteering = accepting;
+        internal.runCancelled = cancelled;
+        internal.turnHadError = error;
+        if (pendingSteer) {
+          internal.activeSteerLifecycle.register(
+            { role: "user", content: "steer", timestamp: 3 },
+            { id: "steer-at-boundary", toolNames: [] },
+          );
+        }
+        if (currentTurn || pendingCurrentTurn) {
+          // Running realizes current-turn; a completed undelivered record
+          // realizes pending-only; a running delivered record realizes
+          // current without pending.
+          internal.delegations.set(
+            "delegate-at-boundary",
+            delegateRecord(internal, currentTurn ? "running" : "completed", currentTurn && !pendingCurrentTurn),
+          );
+        }
+        // Anchor the arrange to production's own record/lifecycle reads
+        // before comparing its judgments below.
+        expect(internal.currentTurnDelegations().length > 0, label).toBe(currentTurn);
+        expect(internal.pendingCurrentTurnDelegations().length > 0, label).toBe(pendingCurrentTurn);
+        expect(internal.activeSteerLifecycle.hasPending(), label).toBe(pendingSteer);
+
+        const expectedLivePendingSteer = pendingSteer && !cancelled && !error;
+        const expectedKeepOpen = (currentTurn || pendingCurrentTurn) && !cancelled && !error;
+        const expectedDecision = pendingSteer && accepting && !cancelled && !error
+          ? "continue"
+          : expectedKeepOpen ? "resolve-delegations" : "complete";
+
+        expect(internal.hasLivePendingSteer(), label).toBe(expectedLivePendingSteer);
+        expect(internal.keepTurnOpenForDelegates(), label).toBe(expectedKeepOpen);
+        expect(internal.mainIdleBoundaryDecision(), label).toBe(expectedDecision);
+        checked += 1;
+      }
+      expect(checked).toBe(64);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("agent_end and turn_end stay open for a pending delegate report until cancellation or error closes the turn", async () => {
+    async function runCase(mutate: (internal: any) => void) {
+      const onEvent = vi.fn();
+      const runtime = createRuntime({ onEvent, turnId: "turn-pending-delegate" });
+      const internal = runtime as any;
+      internal.delegations.set(
+        "delegate-at-boundary",
+        delegateRecord(internal, "completed", false),
+      );
+      // Steering is closed to new input in every case; only cancellation
+      // or error may close the turn around the pending report.
+      internal.acceptingSteering = false;
+      mutate(internal);
+      const handle = internal.handleAgentEvent.bind(runtime);
+      await handle({ type: "turn_end" });
+      await handle({ type: "agent_end", messages: [] });
+      const types = onEvent.mock.calls.map(([e]: any[]) => e.event.type);
+      const result = { turnEnd: types.includes("turn_end"), agentEnd: types.includes("agent_end") };
+      await runtime.dispose();
+      return result;
+    }
+    expect(await runCase(() => undefined)).toEqual({ turnEnd: false, agentEnd: false });
+    expect(await runCase((i) => { i.runCancelled = true; })).toEqual({ turnEnd: true, agentEnd: true });
+    expect(await runCase((i) => { i.turnHadError = true; })).toEqual({ turnEnd: true, agentEnd: true });
+  });
+
+  it("agent_end: pending steer suppresses terminal emit even with suppress flags set", async () => {
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ onEvent });
+    const internal = runtime as any;
+    internal.acceptingSteering = true;
+    internal.mintMainRunControl();
+    internal.activeSteerLifecycle.register(
+      { role: "user", content: "steer", timestamp: 3 },
+      { id: "steer-1", toolNames: [] },
+    );
+    internal.suppressProviderRetryRunEnd = true;
+    const handle = internal.handleAgentEvent.bind(runtime);
+    await handle({ type: "agent_end", messages: [] });
+    const events = onEvent.mock.calls.map(([e]: any[]) => e.event);
+    expect(events.filter((e: any) => e.type === "agent_end")).toEqual([]);
+    expect(internal.activeSteerLifecycle.hasPending()).toBe(true);
+    await runtime.dispose();
+  });
+
+  it("agent_end: suppress alone suppresses, pending alone suppresses, neither emits", async () => {
+    async function runCase(pending: boolean, suppress: boolean) {
+      const onEvent = vi.fn();
+      const runtime = createRuntime({ onEvent });
+      const internal = runtime as any;
+      internal.acceptingSteering = true;
+      internal.mintMainRunControl();
+      if (pending) {
+        internal.activeSteerLifecycle.register(
+          { role: "user", content: "steer", timestamp: 3 },
+          { id: "steer-1", toolNames: [] },
+        );
+      }
+      if (suppress) internal.suppressSilentTurnRunEnd = true;
+      const handle = internal.handleAgentEvent.bind(runtime);
+      await handle({ type: "agent_end", messages: [] });
+      const emitted = onEvent.mock.calls.some(([e]: any[]) => e.event.type === "agent_end");
+      await runtime.dispose();
+      return emitted;
+    }
+    expect(await runCase(false, false)).toBe(true);
+    expect(await runCase(false, true)).toBe(false);
+    expect(await runCase(true, false)).toBe(false);
+    expect(await runCase(true, true)).toBe(false);
+  });
+
+  it("agent_end: cancelled or errored pending steer does not continue", async () => {
+    async function runCase(mutate: (internal: any) => void) {
+      const onEvent = vi.fn();
+      const runtime = createRuntime({ onEvent });
+      const internal = runtime as any;
+      internal.acceptingSteering = true;
+      internal.mintMainRunControl();
+      internal.activeSteerLifecycle.register(
+        { role: "user", content: "steer", timestamp: 3 },
+        { id: "steer-1", toolNames: [] },
+      );
+      mutate(internal);
+      const handle = internal.handleAgentEvent.bind(runtime);
+      await handle({ type: "agent_end", messages: [] });
+      const emitted = onEvent.mock.calls.some(([e]: any[]) => e.event.type === "agent_end");
+      await runtime.dispose();
+      return emitted;
+    }
+    expect(await runCase((i) => { i.runCancelled = true; })).toBe(true);
+    expect(await runCase((i) => { i.turnHadError = true; })).toBe(true);
+    expect(await runCase((i) => { i.acceptingSteering = false; })).toBe(true);
+  });
+
+  it("waitForIdleAndSteering: pending+suppress continues once then stops on suppress", async () => {
+    const runtime = createRuntime({ onEvent: vi.fn() });
+    const internal = runtime as any;
+    const agent = internal.agent;
+    internal.acceptingSteering = true;
+    internal.mintMainRunControl();
+    internal.activeSteerLifecycle.register(
+      { role: "user", content: "steer", timestamp: 3 },
+      { id: "steer-1", toolNames: [] },
+    );
+    let continues = 0;
+    agent.waitForIdle = vi.fn(async () => undefined);
+    agent.continue = vi.fn(async () => {
+      continues += 1;
+      internal.suppressProgressTurnRunEnd = true;
+    });
+    await internal.waitForIdleAndSteering();
+    expect(continues).toBe(1);
+    await runtime.dispose();
+  });
+
+  it("after a graceful stop closes steering, resume retains the closed steer once, never continues it, and still delivers the delegate report", async () => {
+    const explorerDef: AgentDefinition = {
+      id: "explorer", name: "explorer", description: "Search.",
+      tools: ["Read"], prompt: "Report file paths.", scope: "builtin",
+    };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ onEvent, subagentDefs: [explorerDef] });
+    const internal = runtime as any;
+    subagentRuns.calls.length = 0;
+    subagentRuns.instances.length = 0;
+    subagentRuns.deferred = true;
+    subagentRuns.resolveRun = undefined;
+    let resume: Promise<void> | undefined;
+    const settleDelegate = (result: unknown): boolean => {
+      const instance = subagentRuns.instances.find((entry) => !entry.settled);
+      if (!instance) return false;
+      instance.settled = true;
+      instance.resolve(result);
+      return true;
+    };
+    try {
+      const taskTool = internal.agent.state.tools.find((t: any) => t.name === "Task");
+      const started = await taskTool.execute("task-delegate-report", { agent: "explorer", task: "Find it." });
+      const delegationId = (started.details as any).delegationId as string;
+      // A steer accepted mid-turn, then the graceful stop closes steering
+      // without cancelling or retaining it.
+      internal.acceptingSteering = true;
+      internal.activeSteerLifecycle.register(
+        { role: "user", content: "steer while closing", timestamp: 4 },
+        { id: "steer-while-closing", toolNames: [] },
+      );
+      internal.agent.state.isStreaming = true;
+      internal.requestGracefulStop();
+      expect(internal.acceptingSteering).toBe(false);
+      expect(internal.activeSteerLifecycle.hasPending()).toBe(true);
+      const retainSpy = vi.spyOn(internal, "retainPendingSteering");
+      internal.agent.waitForIdle = vi.fn(async () => undefined);
+      const continueFn = vi.fn(async () => undefined);
+      internal.agent.continue = continueFn;
+      const promptFn = vi.fn(async (_text: string) => undefined);
+      internal.agent.prompt = promptFn;
+      let resumeSettled = false;
+      const resumePromise: Promise<void> = internal.resumeAfterDelegations();
+      resume = resumePromise;
+      void resumePromise.then(() => { resumeSettled = true; }, () => { resumeSettled = true; });
+      // Observable sync point, not a tick count: resume has reconciled the
+      // closed steer and is now parked in its delegate wait, whose targets
+      // the production wait publishes while the delegate is unresolved.
+      await vi.waitFor(() => {
+        expect(retainSpy).toHaveBeenCalledTimes(1);
+        expect(internal.delegationWaitTargets?.map((r: any) => r.delegationId)).toContain(delegationId);
+      }, { timeout: 2_000, interval: 5 });
+      expect(internal.activeSteerLifecycle.hasPending()).toBe(false);
+      expect(continueFn).not.toHaveBeenCalled();
+      expect(promptFn).not.toHaveBeenCalled();
+      expect(resumeSettled).toBe(false);
+      // Settling the delegate is what resumes the main run: exactly one
+      // report prompt, carrying the report, and still no steer continuation.
+      expect(settleDelegate({
+        agentName: "explorer", status: "completed",
+        report: "Found it in src/app.ts:12.", turns: 1, toolCalls: 1,
+      })).toBe(true);
+      await vi.waitFor(() => expect(resumeSettled).toBe(true), { timeout: 2_000, interval: 5 });
+      await resumePromise;
+      expect(promptFn).toHaveBeenCalledTimes(1);
+      expect(promptFn.mock.calls[0][0]).toContain("Found it in src/app.ts:12.");
+      expect(continueFn).not.toHaveBeenCalled();
+      expect(retainSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      settleDelegate({
+        agentName: "explorer", status: "aborted",
+        report: "The delegated task was aborted.", turns: 0, toolCalls: 0,
+      });
+      if (resume) await resume.catch(() => undefined);
+      subagentRuns.deferred = false;
+      await runtime.dispose();
     }
   });
 });

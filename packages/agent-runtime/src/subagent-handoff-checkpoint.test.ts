@@ -21,10 +21,9 @@ import {
 } from "./delegation-history.js";
 import { buildProviderModel, type RuntimeProviderConfig } from "./provider-binding.js";
 import { SubagentRun, type SubagentRunOptions } from "./subagent.js";
-import {
-  SUBAGENT_HANDOFF_TOOL_NAME,
-  type InstalledSubagentHandoff,
-} from "./subagent-handoff.js";
+import type { Api, AssistantMessage, Context, Model, Models } from "@earendil-works/pi-ai";
+import type { InstalledSubagentHandoff } from "./subagent-handoff.js";
+import { createRuntimeHandoffRunner } from "./runtime-handoff.js";
 import type { UiMessage } from "@pi-desktop/shared";
 import type { DelegationChainRegistry } from "./delegation-chain.js";
 import { delegationSummary } from "./subagent-progress.js";
@@ -37,10 +36,12 @@ import { seedResumedDelegate, seedResumedDelegateContext } from "./subagent-resu
  * A durable handoff checkpoint, driven both as a pure seed and through the real
  * run object.
  *
- * The contract under test: a boundary is written only after the context was
- * actually replaced, it is an identity over persisted child rows, a resume
- * restores the head plus the rows after it, and every pre-checkpoint transcript
- * still seeds exactly as it did before.
+ * The contract under test: with persistence configured the boundary is
+ * written BEFORE the context is replaced (durable-first), so a failed or
+ * boundary-refused write retains the original context and generation; it is
+ * an identity over persisted child rows, a resume restores the head plus
+ * the rows after it, and every pre-checkpoint transcript still seeds
+ * exactly as it did before.
  */
 
 const CHAIN = "chain-1";
@@ -437,6 +438,7 @@ function createRun(overrides: Partial<SubagentRunOptions> = {}): Harness {
     tools: [],
     onEvent: () => {},
     selfHandoff: { kind: "tool-calls", value: 1 },
+    handoffRetryDelayMs: () => 0,
     ...overrides,
   });
   return {
@@ -530,28 +532,79 @@ function emitSettledAssistant(run: SubagentRun, id: string): void {
   expect(id).toBeTruthy();
 }
 
-async function submit(run: SubagentRun, args: unknown) {
-  const tool = (
-    run as unknown as { agent: Harness["agent"] }
-  ).agent.state.tools.find(
-    (candidate) => candidate.name === SUBAGENT_HANDOFF_TOOL_NAME,
-  );
-  if (!tool) throw new Error("handoff tool is not attached");
-  return tool.execute("handoff-call", args);
+const HANDOFF_TEXT = "Continue the task from the installed summary.";
+
+/**
+ * Script the summary transport the boundary uses, through the run's models
+ * factory seam: each boundary crossing consumes one reply (an Error is
+ * thrown, as a transport failure would be).
+ */
+function scriptSummary(run: SubagentRun, replies: Array<AssistantMessage | Error>) {
+  const queue = [...replies];
+  const calls: Array<{ modelId: string; tools: unknown; prompt: string }> = [];
+  const models = {
+    completeSimple: async (
+      model: Model<Api>,
+      context: Context,
+    ): Promise<AssistantMessage> => {
+      calls.push({
+        modelId: model.id,
+        tools: context.tools,
+        prompt: JSON.stringify(context.messages ?? []),
+      });
+      const next = queue.shift();
+      if (!next) throw new Error("no scripted summary reply");
+      if (next instanceof Error) throw next;
+      return next;
+    },
+  } as unknown as Models;
+  (run as unknown as { handoffModelsFactory?: () => Models }).handoffModelsFactory =
+    () => models;
+  return calls;
+}
+
+function summaryReply(text: string): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api: "openai-completions",
+    provider: "local",
+    model: "local-model",
+    usage: {
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop",
+    timestamp: Date.now(),
+  } as AssistantMessage;
+}
+
+async function submit(run: SubagentRun, text: string) {
+  const calls = scriptSummary(run, [summaryReply(text)]);
+  return calls;
 }
 
 describe("handoff checkpoint persistence", () => {
-  it("does not record a boundary from an accepted submission alone", async () => {
+  it("records no boundary when the summary attempt fails", async () => {
     const onHandoffInstalled = vi.fn(async (_installed: InstalledSubagentHandoff) => {});
     const harness = createRun({ onHandoffInstalled });
+    const calls = scriptSummary(harness.run, [
+      new Error("down"),
+      new Error("down"),
+      new Error("down"),
+    ]);
     seed(harness.agent);
     emitSettledAssistant(harness.run, "assistant-1");
     recordToolCalls(harness.run, 1);
 
+    // The crossing boundary attempts the handoff and installs nothing:
+    // no boundary is recorded and the context is untouched.
     await boundary(harness.agent);
-    const accepted = await submit(harness.run, { handoff: "Continue the task." });
-    expect(accepted.isError).toBeUndefined();
-    // Accepted, but no boundary ran yet: nothing installed, nothing recorded.
+    expect(calls).toHaveLength(3);
     expect(onHandoffInstalled).not.toHaveBeenCalled();
     expect(harness.agent.state.messages).toHaveLength(2);
   });
@@ -562,8 +615,7 @@ describe("handoff checkpoint persistence", () => {
     seed(harness.agent);
     emitSettledAssistant(harness.run, "assistant-1");
     recordToolCalls(harness.run, 1);
-    await boundary(harness.agent);
-    await submit(harness.run, { handoff: "Continue the task." });
+    await submit(harness.run, HANDOFF_TEXT);
 
     await boundary(harness.agent);
 
@@ -571,6 +623,7 @@ describe("handoff checkpoint persistence", () => {
     const installed = onHandoffInstalled.mock.calls[0]![0];
     expect(installed.generation).toBe(1);
     expect(installed.summary).toContain("[Delegated-task handoff 1]");
+    expect(installed.summary).toContain(HANDOFF_TEXT);
     const cursor = (harness.run as unknown as { lastPersistedRowId?: string })
       .lastPersistedRowId;
     expect(installed.absorbedRowIds).toContain(cursor);
@@ -578,7 +631,7 @@ describe("handoff checkpoint persistence", () => {
     expect(harness.agent.state.messages).toHaveLength(3);
   });
 
-  it("keeps the installed context and reports the failure when the write fails", async () => {
+  it("retains the original context and generation when the durable write fails", async () => {
     const onHandoffInstalled = vi.fn(async () => {
       throw new Error("the device rejected the checkpoint");
     });
@@ -586,12 +639,24 @@ describe("handoff checkpoint persistence", () => {
     seed(harness.agent);
     emitSettledAssistant(harness.run, "assistant-1");
     recordToolCalls(harness.run, 1);
-    await boundary(harness.agent);
-    await submit(harness.run, { handoff: "Continue the task." });
+    const before = harness.agent.state.messages;
+    await submit(harness.run, HANDOFF_TEXT);
 
     await boundary(harness.agent);
 
-    expect(harness.agent.state.messages).toHaveLength(3);
+    // Durable-first (user-approved contract): the summary never became
+    // valid saved state, so the original context stands untouched, the
+    // generation is not claimed, and no install is reported. The failure
+    // is still surfaced on the run.
+    expect(harness.agent.state.messages).toBe(before);
+    expect(harness.agent.state.messages).toHaveLength(2);
+    const state = (
+      harness.run as unknown as {
+        handoffState: { handoffs: number; failures: number };
+      }
+    ).handoffState;
+    expect(state.handoffs).toBe(0);
+    expect(state.failures).toBe(1);
     const result = (
       harness.run as unknown as {
         result: (status: string, report: string) => {
@@ -603,6 +668,148 @@ describe("handoff checkpoint persistence", () => {
       code: "SUBAGENT_HANDOFF_CHECKPOINT_FAILED",
       message: "the device rejected the checkpoint",
     });
+  });
+
+  it("clears a previous checkpoint error after a later successful write", async () => {
+    let failWrites = true;
+    const onHandoffInstalled = vi.fn(async (_installed: InstalledSubagentHandoff) => {
+      if (failWrites) throw new Error("the device rejected the checkpoint");
+    });
+    const harness = createRun({ onHandoffInstalled });
+    seed(harness.agent);
+    emitSettledAssistant(harness.run, "assistant-1");
+    recordToolCalls(harness.run, 1);
+    await submit(harness.run, HANDOFF_TEXT);
+    await boundary(harness.agent);
+    const failedResult = (
+      harness.run as unknown as {
+        result: (status: string, report: string) => {
+          handoffCheckpointError?: { code: string };
+        };
+      }
+    ).result("completed", "done");
+    expect(failedResult.handoffCheckpointError).toMatchObject({
+      code: "SUBAGENT_HANDOFF_CHECKPOINT_FAILED",
+    });
+
+    // A later boundary with new work (new tool call, new fingerprint)
+    // persists successfully: the stale error no longer describes the run.
+    // A tool execution also advances the run's own tool-call counter (the
+    // rearm gate) and a fresh settled row moves the boundary cursor.
+    // The fingerprint is measured occupancy + message count, so the
+    // retained context also grows before the retry boundary.
+    failWrites = false;
+    emitSettledAssistant(harness.run, "assistant-2");
+    recordPersistedToolCall(harness.run, "child-call-9");
+    harness.agent.state.messages = [
+      ...harness.agent.state.messages,
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "more work after the failed boundary ".repeat(20) }],
+        timestamp: 99,
+      } as AgentMessage,
+    ];
+    await submit(harness.run, HANDOFF_TEXT);
+    await boundary(harness.agent);
+
+    expect(onHandoffInstalled).toHaveBeenCalledTimes(2);
+    expect(harness.agent.state.messages).toHaveLength(3);
+    const installed = onHandoffInstalled.mock.calls[1]![0];
+    expect(installed.generation).toBe(1);
+    const result = (
+      harness.run as unknown as {
+        result: (status: string, report: string) => {
+          handoffCheckpointError?: { code: string };
+          handoffs?: number;
+        };
+      }
+    ).result("completed", "done");
+    expect(result.handoffCheckpointError).toBeUndefined();
+    expect(result.handoffs).toBe(1);
+    expect(
+      (harness.run as unknown as { handoffState: { toolCalls: number } }).handoffState
+        .toolCalls,
+    ).toBe(0);
+  });
+
+  it("keeps a direction steered during the durable write queued for delivery after the install", async () => {
+    let releaseWrite: (() => void) | undefined;
+    const writeGate = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    let writeEntered: (() => void) | undefined;
+    const enteredWrite = new Promise<void>((resolve) => {
+      writeEntered = resolve;
+    });
+    const onHandoffInstalled = vi.fn(async (_installed: InstalledSubagentHandoff) => {
+      writeEntered?.();
+      await writeGate;
+    });
+    const harness = createRun({ onHandoffInstalled });
+    seed(harness.agent);
+    emitSettledAssistant(harness.run, "assistant-1");
+    recordToolCalls(harness.run, 1);
+    await submit(harness.run, HANDOFF_TEXT);
+
+    const pending = boundary(harness.agent);
+    await enteredWrite;
+    // A user direction lands while the durable write is in flight. It is
+    // accepted into the loop's steer queue (never into the context being
+    // replaced), so the install must not absorb or drop it.
+    harness.run.steer("steered during the write", [], "steer-row-1");
+    releaseWrite?.();
+    await pending;
+
+    expect(onHandoffInstalled).toHaveBeenCalledTimes(1);
+    // The installed context is exactly header + summary: the direction
+    // arrived DURING the write, after the capture, so it is not absorbed
+    // into this replacement (absorbing it would also duplicate it when
+    // the loop delivers the queued steer).
+    expect(harness.agent.state.messages).toHaveLength(3);
+    const texts = harness.agent.state.messages.map((m) => text(m));
+    expect(texts.join("\n")).not.toContain("steered during the write");
+    expect(texts.join("\n")).toContain(HANDOFF_TEXT);
+    const installed = onHandoffInstalled.mock.calls[0]![0];
+    expect(installed.absorbedRowIds).not.toContain("steer-row-1");
+    // Not lost: pi holds the steered message in its queue for delivery
+    // after this boundary (the loop's own post-install delivery), and
+    // the run's steering ledger carries it -- by identity, with its row
+    // id -- so the NEXT rollover captures it exactly once.
+    const agentState = harness.agent as unknown as {
+      steeringQueue?: { messages?: Array<{ content?: unknown }> };
+    };
+    const queued = agentState.steeringQueue?.messages ?? [];
+    expect(queued).toHaveLength(1);
+    expect(JSON.stringify(queued[0]?.content)).toContain("steered during the write");
+    const ledger = (
+      harness.run as unknown as {
+        steeringLedger: Array<{ message: { content?: unknown }; rowId?: string }>;
+      }
+    ).steeringLedger;
+    const ledgerTexts = ledger.map((entry) => JSON.stringify(entry.message.content));
+    expect(ledgerTexts.filter((t) => t.includes("steered during the write"))).toHaveLength(1);
+    expect(ledger.some((entry) => entry.rowId === "steer-row-1")).toBe(true);
+    // Pending vs delivered, driven to the boundary: the direction steered
+    // during the write is pending (its row was not absorbed above), stays
+    // pending after pi drains its queue ahead of delivery, and confirms
+    // only when its own message_end lands it in this run's history —
+    // exactly once, distinct from the already-delivered directions the
+    // install absorbed.
+    const runPending = harness.run as unknown as {
+      hasPendingSteer: () => boolean;
+      handleEvent: (event: unknown) => void;
+    };
+    expect(runPending.hasPendingSteer()).toBe(true);
+    const queuedMessage = queued[0] as never;
+    (harness.agent as unknown as { clearSteeringQueue: () => void }).clearSteeringQueue();
+    expect(runPending.hasPendingSteer()).toBe(true);
+    harness.agent.state.messages.push(queuedMessage);
+    runPending.handleEvent({ type: "message_end", message: queuedMessage });
+    expect(runPending.hasPendingSteer()).toBe(false);
+    const deliveredTexts = harness.agent.state.messages.map((m) => text(m));
+    expect(
+      deliveredTexts.filter((t) => t.includes("steered during the write")),
+    ).toHaveLength(1);
   });
   it("carries the trigger token reading into the installed handoff", async () => {
     const onHandoffInstalled = vi.fn(async (_installed: InstalledSubagentHandoff) => {});
@@ -618,13 +825,12 @@ describe("handoff checkpoint persistence", () => {
     ];
     emitSettledAssistant(harness.run, "assistant-1");
     recordToolCalls(harness.run, 1);
-    await boundary(harness.agent);
     const trigger = (harness.run as unknown as {
       handoffSnapshot: () => { contextTokens?: number };
     }).handoffSnapshot();
     expect(trigger.contextTokens).toBeGreaterThan(0);
 
-    await submit(harness.run, { handoff: "Continue the task." });
+    await submit(harness.run, HANDOFF_TEXT);
     await boundary(harness.agent);
     expect(onHandoffInstalled).toHaveBeenCalledTimes(1);
     expect(onHandoffInstalled.mock.calls[0]![0].contextTokens).toBe(
@@ -730,7 +936,8 @@ function startResumedRun(options: {
       : {}),
     ...(options.onHandoffInstalled
       ? { onHandoffInstalled: options.onHandoffInstalled }
-      : {}),
+      : { handoffPersistence: "ephemeral" as const }),
+    handoffRetryDelayMs: () => 0,
   });
   const real = (run as unknown as { agent: Harness["agent"] & { state: Record<string, unknown> } }).agent;
   const prepare = real.prepareNextTurnWithContext!.bind(run);
@@ -749,6 +956,19 @@ function startResumedRun(options: {
   };
   (run as unknown as { agent: unknown }).agent = fake;
   return { run, agent: fake };
+}
+
+/**
+ * The fake agent never prompts, so `run()` only captured this run's fixed
+ * header before settling itself. Driving the boundary directly on a settled
+ * run must not install (the production stale guard), so after that `run()`
+ * revive the boundary surface the way a caller that never started the loop
+ * would have it: unsettled, with a fresh handoff runner.
+ */
+function reviveBoundary(run: SubagentRun): void {
+  (run as unknown as { finished: boolean }).finished = false;
+  (run as unknown as { handoffRunner: unknown }).handoffRunner =
+    createRuntimeHandoffRunner();
 }
 
 describe("fixed handoff header vs replayed checkpoint context", () => {
@@ -820,10 +1040,10 @@ describe("fixed handoff header vs replayed checkpoint context", () => {
       onHandoffInstalled: async () => undefined,
     });
     await harness.run.run();
+    reviveBoundary(harness.run);
     emitSettledAssistant(harness.run, "assistant-new");
     recordToolCalls(harness.run, 1);
-    await boundary(harness.agent);
-    await submit(harness.run, { handoff: "New summary text." });
+    await submit(harness.run, "New summary text.");
     await boundary(harness.agent);
 
     const after = harness.agent.state.messages as AgentMessage[];
@@ -860,10 +1080,10 @@ describe("fixed handoff header vs replayed checkpoint context", () => {
       task: "See it through.",
     });
     await harness.run.run();
+    reviveBoundary(harness.run);
     emitSettledAssistant(harness.run, "assistant-new");
     recordToolCalls(harness.run, 1);
-    await boundary(harness.agent);
-    await submit(harness.run, { handoff: "Continue from here." });
+    await submit(harness.run, "Continue from here.");
     await boundary(harness.agent);
 
     const texts = (harness.agent.state.messages as AgentMessage[]).map(text);
@@ -961,10 +1181,10 @@ describe("fixed handoff header vs replayed checkpoint context", () => {
       task: "Ship the fix.",
     });
     await harness.run.run();
+    reviveBoundary(harness.run);
     emitSettledAssistant(harness.run, "assistant-new");
     recordToolCalls(harness.run, 1);
-    await boundary(harness.agent);
-    await submit(harness.run, { handoff: "Final state." });
+    await submit(harness.run, "Final state.");
     await boundary(harness.agent);
 
     const after = harness.agent.state.messages as AgentMessage[];
@@ -988,14 +1208,14 @@ describe("durable tool identity and attachment refs", () => {
       },
     });
     recordPersistedToolCall(harness.run);
-    await boundary(harness.agent);
-    await submit(harness.run, { handoff: "Continue." });
+    await submit(harness.run, "Continue.");
     await boundary(harness.agent);
     const cursor = written!.absorbedRowIds.at(-1)!;
-    // The host persists a delegate tool row under its bare call id
-    // (`event-persistence.ts`/`host-core` turn rows); the cursor must be that
-    // same value, never a synthetic prefix.
-    expect(cursor).toBe("child-call-0");
+    // The host persists a delegate tool row under the runtime-owned
+    // execution id minted for this call; the cursor must be that value,
+    // bound back to the provider's raw id, never a synthetic prefix.
+    expect(cursor).not.toBe("child-call-0");
+    expect(harness.run.toolIdentity.providerIdFor(cursor)).toBe("child-call-0");
     expect(cursor).not.toContain("delegate-tool");
 
     const persistedRows: UiMessage[] = [
@@ -1151,9 +1371,15 @@ describe("checkpoint persistence failure is observable", () => {
         internal.persistInstalledHandoffCheckpoint(record, chain, installed),
     });
     await harness.run.run();
+    reviveBoundary(harness.run);
     recordPersistedToolCall(harness.run);
-    await boundary(harness.agent);
-    await submit(harness.run, { handoff: "Continue." });
+    // The boundary cursor names the execution id minted for this call, and
+    // the host-persisted history the runtime consults carries that same id.
+    const executionId = harness.run.toolIdentity.activeExecutionIdFor("child-call-0")!;
+    const persistedRow = internal.transcriptHistory[1]!;
+    persistedRow.id = executionId;
+    if (persistedRow.role === "tool") persistedRow.toolCallId = executionId;
+    await submit(harness.run, "Continue.");
     await boundary(harness.agent);
 
     // Live lifecycle details name the failure immediately.

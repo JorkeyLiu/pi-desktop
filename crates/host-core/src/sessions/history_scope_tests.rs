@@ -2378,3 +2378,160 @@ fn redacting_a_scoped_main_page_preserves_its_facts() {
     assert!(nested_child.child_payload_summary.is_none());
     assert_eq!(nested_child.content, "nested child");
 }
+
+/// A provider tool call id on a child tool row is payload-adjacent
+/// metadata, not a structural shape: it must not stop the bounded-main
+/// child-payload projection. The projected row keeps its semantic facts
+/// (local call id included) and withholds content, args, result, and the
+/// provider id alike, exactly like the same row without the field.
+#[test]
+fn provider_tool_call_id_does_not_block_child_payload_redaction() {
+    let child_with_provider = |id: &str, provider: Option<&str>| {
+        let mut value = json!({
+            "id": id, "role": "tool", "content": "read ok",
+            "createdAt": timestamp(4), "parentToolCallId": "call-1",
+            "toolName": "Read", "toolCallId": "child-call-1",
+            "toolArgs": {"path": "src/main.rs"},
+            "toolResult": {"content": "file body"},
+            "toolStatus": "success",
+        });
+        if let Some(provider) = provider {
+            value["providerToolCallId"] = json!(provider);
+        }
+        ui(value)
+    };
+    let mut messages = vec![
+        task_message(
+            "task-1-msg",
+            "call-1",
+            "delegation-1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        child_with_provider("child-with-provider", Some("provider-call-1")),
+        {
+            let mut control = child_with_provider("child-control", None);
+            control.tool_call_id = Some("child-call-2".into());
+            control
+        },
+    ];
+    redact_child_payloads(&mut messages);
+    let by_id = |id: &str| messages.iter().find(|m| m.id == id).unwrap();
+    for id in ["child-with-provider", "child-control"] {
+        let row = by_id(id);
+        assert_eq!(
+            row.child_payload_summary,
+            Some(ChildPayloadSummary {
+                has_content: true,
+                has_thinking: false,
+            }),
+            "{id} is projected exactly like a row without providerToolCallId"
+        );
+        assert_eq!(row.content, "", "{id} content withheld");
+        assert_eq!(row.tool_args, None, "{id} args withheld");
+        assert_eq!(row.tool_result, None, "{id} result withheld");
+        assert_eq!(row.provider_tool_call_id, None, "{id} provider id withheld");
+        let wire = serde_json::to_value(row).unwrap();
+        assert!(
+            wire.get("providerToolCallId").is_none(),
+            "{id} wire omits providerToolCallId: {wire}"
+        );
+        assert_eq!(wire["toolName"], json!("Read"), "{id} keeps tool identity");
+        assert_eq!(wire["toolStatus"], json!("success"), "{id} keeps status");
+    }
+    assert_eq!(
+        by_id("child-with-provider").tool_call_id.as_deref(),
+        Some("child-call-1")
+    );
+    assert_eq!(
+        by_id("child-control").tool_call_id.as_deref(),
+        Some("child-call-2")
+    );
+    // The Task row itself is untouched.
+    assert!(by_id("task-1-msg").child_payload_summary.is_none());
+}
+
+/// The projection above is opt-in and in-memory only: full reads and
+/// delegation-scoped reads (which never project) keep the provider id,
+/// alongside content, args, and result.
+#[test]
+fn provider_tool_call_id_survives_full_and_delegation_reads() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let rows = vec![
+        task_message(
+            "task-1-msg",
+            "call-1",
+            "delegation-1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        ui(json!({
+            "id": "child-tool", "role": "tool", "content": "read ok",
+            "createdAt": timestamp(2), "parentToolCallId": "call-1",
+            "toolName": "Read", "toolCallId": "child-call-1",
+            "providerToolCallId": "provider-call-1",
+            "toolArgs": {"path": "src/main.rs"},
+            "toolResult": {"content": "file body"},
+            "toolStatus": "success",
+        })),
+    ];
+    for row in &rows {
+        append_message(&db, &session.id, row, None).unwrap();
+    }
+    let assert_full_row = |row: &UiMessage| {
+        assert_eq!(
+            row.provider_tool_call_id.as_deref(),
+            Some("provider-call-1")
+        );
+        assert_eq!(row.content, "read ok");
+        assert_eq!(row.tool_args, Some(json!({"path": "src/main.rs"})));
+        assert_eq!(row.tool_result, Some(json!({"content": "file body"})));
+        assert!(row.child_payload_summary.is_none());
+    };
+    let full = get_session(&db, &session.id).unwrap().unwrap();
+    assert_full_row(full.messages.iter().find(|m| m.id == "child-tool").unwrap());
+    let delegation = get_session_scoped(
+        &db,
+        &session.id,
+        options(),
+        HistoryScope::Delegation {
+            id: "delegation-1".into(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_full_row(
+        delegation
+            .messages
+            .iter()
+            .find(|m| m.id == "child-tool")
+            .unwrap(),
+    );
+    // Projecting a cloned full read withholds the fields in that answer
+    // only; a fresh full read still returns every value.
+    let mut projected = full.messages.clone();
+    redact_child_payloads(&mut projected);
+    let projected_row = projected
+        .iter()
+        .find(|m| m.id == "child-tool")
+        .unwrap()
+        .clone();
+    assert_eq!(projected_row.provider_tool_call_id, None);
+    assert_eq!(projected_row.content, "");
+    assert_eq!(projected_row.tool_args, None);
+    assert_eq!(projected_row.tool_result, None);
+    assert!(projected_row.child_payload_summary.is_some());
+    let reread = get_session(&db, &session.id).unwrap().unwrap();
+    assert_full_row(
+        reread
+            .messages
+            .iter()
+            .find(|m| m.id == "child-tool")
+            .unwrap(),
+    );
+}

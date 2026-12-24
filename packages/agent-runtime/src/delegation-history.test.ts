@@ -672,6 +672,51 @@ describe("rebuildChainsFromTranscript", () => {
     expect(chain.readFiles).toEqual(["a.ts", "b.ts"]);
     expect(chain.readLineCount).toBe(3);
   });
+  it("rebuilds a chain's parent as its latest run's recorded direct parent run", () => {
+    // A chain spawned by parent run P1, then resumed by a later parent run
+    // P2: the rebuilt chain names P2 (the run that issued the latest call),
+    // never the root call's P1. The parent chain id stays the stable link.
+    const owned = (
+      toolCallId: string,
+      delegationId: string,
+      task: string,
+      parentDelegationId: string,
+      resume?: string,
+    ): UiMessage => ({
+      id: `row-${toolCallId}`,
+      role: "tool",
+      content: "",
+      toolCallId,
+      toolName: "Task",
+      toolArgs: {
+        agent: "explorer",
+        task,
+        ...(resume ? { resume } : {}),
+      },
+      toolResult: {
+        details: {
+          delegationId,
+          agent: "explorer",
+          status: "completed",
+          parentDelegationId,
+          parentChainId: "parent-chain",
+        },
+      },
+      toolStatus: "success",
+      createdAt: new Date(1_700_000_000_000).toISOString(),
+    });
+    const chains = rebuildChainsFromTranscript([
+      owned("leaf-call-1", "leaf-1", "first pass", "parent-run-1"),
+      owned("leaf-call-2", "leaf-2", "second pass", "parent-run-2", "leaf-1"),
+    ]);
+    expect(chains).toHaveLength(1);
+    expect(chains[0]).toMatchObject({
+      delegateSessionId: "leaf-1",
+      latestDelegationId: "leaf-2",
+      parentDelegationId: "parent-run-2",
+      parentChainId: "parent-chain",
+    });
+  });
 });
 
 describe("listedReadFiles", () => {
@@ -876,6 +921,161 @@ describe("rebuildChainsFromTranscript agent normalization (ADR 0279)", () => {
       ).toHaveLength(1);
       expect(resolveRebuilt(chains, "d1").ok).toBe(true);
     }
+  });
+});
+
+describe("rebuildChainsFromTranscript diverged id and display name (F18)", () => {
+  // A definition's stable id (what `Task` addresses and `args.agent` records)
+  // and its display name (what delegate rows are stamped with and the settled
+  // `details.agent` records) diverge in case and shape. The rebuilt chain must
+  // carry both verbatim — display name for row selection, id for resume
+  // resolution — never one guessed from the other.
+  const taskRowFor = (
+    toolCallId: string,
+    delegationId: string,
+    identity: { id: string; displayName: string; recordedAgentId?: boolean },
+    resume?: string,
+  ): UiMessage => ({
+    id: `row-${toolCallId}`,
+    role: "tool",
+    content: "",
+    toolCallId,
+    toolName: "Task",
+    toolArgs: {
+      agent: identity.id,
+      task: "inspect-A-F18",
+      ...(resume ? { resume } : {}),
+    },
+    toolResult: {
+      details: {
+        delegationId,
+        agent: identity.displayName,
+        ...(identity.recordedAgentId ? { agentId: identity.id } : {}),
+        status: "completed",
+      },
+    },
+    toolStatus: "success",
+    createdAt: new Date(1_700_000_000_000).toISOString(),
+  });
+  const workRow = (
+    id: string,
+    content: string,
+    parentToolCallId: string,
+    agentName: string,
+  ): UiMessage => ({
+    id,
+    role: "assistant",
+    content,
+    status: "complete",
+    createdAt: new Date(1_700_000_001_000).toISOString(),
+    parentToolCallId,
+    agentName,
+  });
+
+  it("selects the restarted chain's rows when id and display name differ", () => {
+    const identities = [
+      // Settled row shape: `delegationSummary` records the display name and
+      // no agentId, while the Task arguments still carry the definition id.
+      { id: "inspector", displayName: "Inspector", recordedAgentId: false },
+      // Immediate row shape: both identities recorded.
+      { id: "inspector", displayName: "Inspector", recordedAgentId: true },
+      // Display names need not differ only by case.
+      { id: "inspector-general", displayName: "Inspector General", recordedAgentId: false },
+    ];
+    for (const identity of identities) {
+      const task = taskRowFor("call-1", "d1", identity);
+      const read = {
+        ...delegateTool(
+          "t1",
+          "Read",
+          { path: "src/inspected.ts" },
+          { content: [{ type: "text", text: "body" }] },
+          "call-1",
+        ),
+        agentName: identity.displayName,
+      };
+      const steering: UiMessage = {
+        id: "steer-1",
+        role: "user",
+        content: "keep inspecting A",
+        status: "complete",
+        steering: true,
+        createdAt: new Date(1_700_000_002_000).toISOString(),
+        parentToolCallId: "call-1",
+        agentName: identity.displayName,
+      };
+      const transcript = [
+        task,
+        workRow("a1", "inspect-A-F18 done", "call-1", identity.displayName),
+        read,
+        steering,
+      ];
+      const chains = rebuildChainsFromTranscript(transcript);
+
+      expect(chains).toHaveLength(1);
+      expect(chains[0].agentName).toBe(identity.displayName);
+      expect(chains[0].agentId).toBe(identity.id);
+      expect(chains[0].readFiles).toEqual(["src/inspected.ts"]);
+      expect(selectChainRows(transcript, chains[0]).map((row) => row.id)).toEqual([
+        "a1",
+        "row-t1",
+        "steer-1",
+      ]);
+      expect(
+        chainDeliveryDirectives(transcript, chains[0]).map((directive) => directive.text),
+      ).toContain("keep inspecting A");
+      expect(resolveRebuilt(chains, "d1", identity.id).ok).toBe(true);
+    }
+  });
+
+  it("keeps sibling-chain and foreign-agent rows out of the rebuilt chain", () => {
+    const identity = { id: "inspector", displayName: "Inspector", recordedAgentId: false };
+    const transcript: UiMessage[] = [
+      taskRowFor("call-1", "d1", identity),
+      taskRowFor("call-2", "d2", identity),
+      workRow("own", "inspect-A-F18", "call-1", "Inspector"),
+      // Same display name, sibling chain's call: parentage excludes it.
+      workRow("sibling", "inspect-B sibling work", "call-2", "Inspector"),
+      // Own call, another agent's stamp: identity excludes it.
+      workRow("foreign", "not this delegate", "call-1", "Reviewer"),
+      // The definition id slug is not the stamp delegate rows carry; a row
+      // stamped with it was not written by this run and stays out.
+      workRow("slug-stamped", "guessed identity", "call-1", "inspector"),
+    ];
+    const chains = rebuildChainsFromTranscript(transcript);
+    const chain = chains.find((candidate) => candidate.delegateSessionId === "d1");
+
+    expect(chain).toBeDefined();
+    expect(selectChainRows(transcript, chain!).map((row) => row.id)).toEqual(["own"]);
+  });
+
+  it("does not join a resumed call recorded for a different agent", () => {
+    const identity = { id: "inspector", displayName: "Inspector", recordedAgentId: false };
+    const transcript: UiMessage[] = [
+      taskRowFor("call-1", "d1", identity),
+      {
+        id: "row-call-2",
+        role: "tool",
+        content: "",
+        toolCallId: "call-2",
+        toolName: "Task",
+        toolArgs: { agent: "reviewer", task: "review instead", resume: "d1" },
+        toolResult: {
+          details: { delegationId: "d2", agent: "Reviewer", status: "completed" },
+        },
+        toolStatus: "success",
+        createdAt: new Date(1_700_000_001_000).toISOString(),
+      },
+      workRow("a1", "inspect-A-F18", "call-1", "Inspector"),
+      workRow("a2", "review work", "call-2", "Reviewer"),
+    ];
+    const chains = rebuildChainsFromTranscript(transcript);
+    const chain = chains.find((candidate) => candidate.delegateSessionId === "d1");
+
+    expect(chain).toBeDefined();
+    expect(chain!.toolCallIds).toEqual(["call-1"]);
+    expect(chain!.delegationIds).toEqual(["d1"]);
+    expect(selectChainRows(transcript, chain!).map((row) => row.id)).toEqual(["a1"]);
   });
 });
 

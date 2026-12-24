@@ -15,8 +15,13 @@
 export type SupersessionRecord = {
   delegationId: string;
   delegateSessionId?: string;
+  /** Direct parent chain id; absent for root-owned records. */
+  parentChainId?: string;
   status: string;
   reportDelivered: boolean;
+  /** Nested acceptance receipt (ADR 0353): the owning delegating parent
+   * accepted this report through its own `message_end` boundary. */
+  deliveredToParent?: boolean;
   reportSupersededBy?: string;
   result?: { report?: string };
 };
@@ -46,24 +51,68 @@ export function hasDeliverableFinalReport(record: SupersessionRecord): boolean {
   );
 }
 
-function groupPending<T extends SupersessionRecord>(
+function groupRecords<T extends SupersessionRecord>(
   records: readonly T[],
   lookupChain: SupersessionChainLookup,
+  includeConsumed: boolean,
 ): RankedRecord<T>[][] {
   const groups = new Map<string, RankedRecord<T>[]>();
   records.forEach((record, order) => {
-    if (record.reportDelivered || record.reportSupersededBy) return;
+    if (
+      !includeConsumed &&
+      (record.reportDelivered || record.reportSupersededBy)
+    ) {
+      return;
+    }
     const chain = lookupChain(record.delegationId);
     const key =
       chain?.delegateSessionId ??
       record.delegateSessionId ??
-      `delegation:${record.delegationId}`;
+      record.delegationId;
     const index = chain?.delegationIds.indexOf(record.delegationId) ?? -1;
     const group = groups.get(key) ?? [];
     group.push({ record, chain, rank: index >= 0 ? index : order });
     groups.set(key, group);
   });
   return [...groups.values()];
+}
+
+function groupPending<T extends SupersessionRecord>(
+  records: readonly T[],
+  lookupChain: SupersessionChainLookup,
+): RankedRecord<T>[][] {
+  return groupRecords(records, lookupChain, false);
+}
+
+/**
+ * One pass over a chain group: the newest record overall (`newest`) and the
+ * newest record carrying a deliverable final report
+ * (`latestDeliverableSuccess`), or undefined when the group has none.
+ * Rank comparison is strict (`>`), so a rank tie keeps the first maximal
+ * record encountered — the tie behaviour every selector had when each
+ * computed its own maximum. Selectors differ only in which of these they
+ * keep (see below); the rank/success arithmetic lives here alone.
+ */
+function analyzeGroup<T extends SupersessionRecord>(group: readonly RankedRecord<T>[]): {
+  newest: RankedRecord<T>;
+  latestDeliverableSuccess?: RankedRecord<T>;
+} {
+  let newest = group[0]!;
+  let latestDeliverableSuccess: RankedRecord<T> | undefined;
+  for (const entry of group) {
+    if (entry.rank > newest.rank) newest = entry;
+    if (
+      hasDeliverableFinalReport(entry.record) &&
+      (!latestDeliverableSuccess || entry.rank > latestDeliverableSuccess.rank)
+    ) {
+      latestDeliverableSuccess = entry;
+    }
+  }
+  return { newest, latestDeliverableSuccess };
+}
+
+function keepAll<T extends SupersessionRecord>(group: readonly RankedRecord<T>[], kept: Set<T>): void {
+  for (const entry of group) kept.add(entry.record);
 }
 
 /**
@@ -79,13 +128,10 @@ export function selectAutoWaitTargets<T extends SupersessionRecord>(
 ): T[] {
   const kept = new Set<T>();
   for (const group of groupPending(records, lookupChain)) {
-    if (!group.some((entry) => hasDeliverableFinalReport(entry.record))) {
-      for (const entry of group) kept.add(entry.record);
+    const { newest, latestDeliverableSuccess } = analyzeGroup(group);
+    if (!latestDeliverableSuccess) {
+      keepAll(group, kept);
       continue;
-    }
-    let newest = group[0]!;
-    for (const entry of group) {
-      if (entry.rank > newest.rank) newest = entry;
     }
     kept.add(newest.record);
   }
@@ -104,18 +150,45 @@ export function selectAutoDeliveryCandidates<T extends SupersessionRecord>(
 ): T[] {
   const kept = new Set<T>();
   for (const group of groupPending(records, lookupChain)) {
-    const successful = group.filter((entry) =>
-      hasDeliverableFinalReport(entry.record),
-    );
-    if (successful.length === 0) {
-      for (const entry of group) kept.add(entry.record);
+    const { latestDeliverableSuccess } = analyzeGroup(group);
+    if (!latestDeliverableSuccess) {
+      keepAll(group, kept);
       continue;
     }
-    let latest = successful[0]!;
-    for (const entry of successful) {
-      if (entry.rank > latest.rank) latest = entry;
+    kept.add(latestDeliverableSuccess.record);
+  }
+  return records.filter((record) => kept.has(record));
+}
+
+/**
+ * The nested (delegating parent) automatic selection: implicit finalization
+ * (`nextChildReportForDelegation`) and an idless nested `TaskWait` share
+ * this. It is NOT the root idle resume, which keeps its own two-stage path
+ * (`selectAutoWaitTargets` at wait time, then `selectAutoDeliveryCandidates`
+ * at assembly). Callers pass the pending pool (running records plus
+ * still-unconsumed settled ones); per chain: a deliverable success with a
+ * newer still-running run keeps only that run (wait, never deliver the stale
+ * ancestor), a settled chain keeps only its newest successful report, and a
+ * chain with no deliverable success keeps every pending record so a failed,
+ * empty, stopped, or aborted continuation never hides an earlier report.
+ * Explicit by-id reads never pass through here and stay unaffected.
+ */
+export function selectAutoSelection<T extends SupersessionRecord>(
+  records: readonly T[],
+  lookupChain: SupersessionChainLookup,
+): T[] {
+  const kept = new Set<T>();
+  for (const group of groupRecords(records, lookupChain, true)) {
+    const { newest, latestDeliverableSuccess } = analyzeGroup(group);
+    if (!latestDeliverableSuccess) {
+      keepAll(group, kept);
+      continue;
     }
-    kept.add(latest.record);
+    if (newest.record.status === "running") {
+      kept.add(newest.record);
+      continue;
+    }
+    kept.add(latestDeliverableSuccess.record);
   }
   return records.filter((record) => kept.has(record));
 }
@@ -124,18 +197,28 @@ export function selectAutoDeliveryCandidates<T extends SupersessionRecord>(
  * Apply the acceptance consequence for one receipt batch. Only an accepted
  * successful report supersedes still-undelivered, unsuperseded ancestors on
  * its existing chain. `reportDelivered` is never touched here; the returned
- * ids are the records whose disposition changed.
+ * ids are the records whose disposition changed. With `ownerParentChainId`
+ * the disposition is limited to that direct parent's own children: an
+ * accepted record or a candidate owned by anyone else is left untouched,
+ * so one branch's acceptance can never erase another branch's report.
  */
 export function markSupersededAncestors<T extends SupersessionRecord>(
   acceptedIds: readonly string[],
   records: readonly T[],
   lookupChain: SupersessionChainLookup,
+  options?: { ownerParentChainId?: string },
 ): string[] {
   const byId = new Map(records.map((record) => [record.delegationId, record]));
   const marked: string[] = [];
   for (const acceptedId of acceptedIds) {
     const accepted = byId.get(acceptedId);
     if (!accepted || !hasDeliverableFinalReport(accepted)) continue;
+    if (
+      options &&
+      accepted.parentChainId !== options.ownerParentChainId
+    ) {
+      continue;
+    }
     const chain = lookupChain(acceptedId);
     if (!chain) continue;
     const acceptedIndex = chain.delegationIds.indexOf(acceptedId);
@@ -144,8 +227,12 @@ export function markSupersededAncestors<T extends SupersessionRecord>(
       if (
         record.delegationId === acceptedId ||
         record.reportDelivered ||
+        record.deliveredToParent ||
         record.reportSupersededBy
       ) {
+        continue;
+      }
+      if (options && record.parentChainId !== options.ownerParentChainId) {
         continue;
       }
       if (lookupChain(record.delegationId)?.delegateSessionId !== chain.delegateSessionId) {

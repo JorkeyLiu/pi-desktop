@@ -34,7 +34,7 @@ const toolText = (m: any) => typeof m.content === "string" ? m.content : (m.cont
 const msgText = (m: any) => typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "");
 
 type FixtureOptions = {
-  nexusMode?: "implicit" | "explicit" | "hold-synth" | "implicit-wait";
+  nexusMode?: "implicit" | "explicit" | "hold-synth" | "implicit-wait" | "resume-explicit" | "resume-skip-a";
   history?: any[];
   sessionScopeImpl?: ((() => Promise<string | undefined>) | null);
   sessionPermissionScope?: string;
@@ -66,6 +66,7 @@ class Fixture {
   worktreeGateArmed = false;
   parentStage = 0;
   nexusStage = 0;
+  nexusResumePolls = 0;
   leafFirstSeen = false;
   opts: Required<FixtureOptions>;
   sessionScopeImpl: (() => Promise<string | undefined>) | null = null;
@@ -194,6 +195,13 @@ class Fixture {
           if (!ensure("Task", "n0", "nexus")) { res.end("data: [DONE]\n\n"); return; }
           this.nexusStage = 1;
           emitTool("n-task", "Task", { agent: this.opts.leafAgent, task: `Leaf work. ${BRIEF_MARKER} leaf brief.` }, "nexus");
+        } else if (this.nexusStage === 1 && this.opts.nexusMode === "resume-skip-a") {
+          // Case (2): A is never waited on and never implicitly consumed;
+          // resume the same chain immediately, in the same turn.
+          this.nexusStage = 2;
+          if (!ensure("Task", "n1r", "nexus")) { res.end("data: [DONE]\n\n"); return; }
+          const aid0 = this.idsByRole.nexus[0];
+          emitTool("n-resume-skip", "Task", { agent: this.opts.leafAgent, task: "Continue the leaf work.", resume: aid0 }, "nexus");
         } else if (this.nexusStage === 1) {
           if (this.opts.nexusMode === "implicit" || this.opts.nexusMode === "implicit-wait") {
             this.nexusStage = 2;
@@ -209,6 +217,54 @@ class Fixture {
             this.nexusStage = 3;
             if (!ensure("TaskWait", "n2", "nexus")) { res.end("data: [DONE]\n\n"); return; }
             emitTool("n-wait2", "TaskWait", {}, "nexus");
+            res.end("data: [DONE]\n\n"); return;
+          }
+          if (this.opts.nexusMode === "resume-skip-a" && this.nexusStage === 2) {
+            // Poll: while A has not settled the latest-list proof is
+            // absent, so keep listing (TaskList never consumes). Once A
+            // appears settled, resume in the same turn (no wait).
+            const lastList = [...this.toolResults].reverse().find((t) => t.callerRole === "nexus" && t.name === "TaskList");
+            const aSettled = !!lastList && /- explorer \([^)]*\), completed/.test(lastList.text);
+            if (!aSettled && this.nexusResumePolls++ > 80) {
+              this.errors.push("case2: leaf never settled in TaskList");
+              emitText("NEXUS_POLL_TIMEOUT");
+              res.end("data: [DONE]\n\n"); return;
+            }
+            if (!aSettled) {
+              if (!ensure("TaskList", "n2p", "nexus")) { res.end("data: [DONE]\n\n"); return; }
+              emitTool("n-list-poll", "TaskList", {}, "nexus");
+              res.end("data: [DONE]\n\n"); return;
+            }
+            this.nexusStage = 25;
+            if (!ensure("Task", "n2r2", "nexus")) { res.end("data: [DONE]\n\n"); return; }
+            const aid1 = this.idsByRole.nexus[0];
+            emitTool("n-resume-skip2", "Task", { agent: this.opts.leafAgent, task: "Continue the leaf work.", resume: aid1 }, "nexus");
+            res.end("data: [DONE]\n\n"); return;
+          }
+          if (this.opts.nexusMode === "resume-skip-a" && this.nexusStage === 25) {
+            this.nexusStage = 3;
+            if (!ensure("TaskWait", "n2w", "nexus")) { res.end("data: [DONE]\n\n"); return; }
+            // Idless: the fixture harvests ids from tool-result text, where
+            // a resume result names its ancestor (A) before B, so an id
+            // rebuilt from that text can silently retarget A. The idless
+            // wait is the automatic-selection surface for the newest run.
+            emitTool("n-wait-skip-b", "TaskWait", {}, "nexus");
+            res.end("data: [DONE]\n\n"); return;
+          }
+          if (this.opts.nexusMode === "resume-explicit" && this.nexusStage === 2) {
+            // A already accepted via the explicit wait above; resume the
+            // same leaf chain (B), then accept B explicitly (stage 3).
+            this.nexusStage = 3;
+            if (!ensure("Task", "n2r", "nexus")) { res.end("data: [DONE]\n\n"); return; }
+            const aid = this.idsByRole.nexus[0];
+            emitTool("n-resume", "Task", { agent: this.opts.leafAgent, task: "Continue the leaf work.", resume: aid }, "nexus");
+            res.end("data: [DONE]\n\n"); return;
+          }
+          if (this.opts.nexusMode === "resume-explicit" && this.nexusStage === 3) {
+            this.nexusStage = 4;
+            if (!ensure("TaskWait", "n3w", "nexus")) { res.end("data: [DONE]\n\n"); return; }
+            const bid = this.idsByRole.nexus[1];
+            emitTool("n-wait-b", "TaskWait", bid ? { delegationIds: [bid] } : {}, "nexus");
             res.end("data: [DONE]\n\n"); return;
           }
           if (this.opts.nexusMode === "hold-synth" && this.nexusSynthGate && this.nexusStage === 2) {
@@ -310,6 +366,26 @@ afterEach(async () => {
   while (fixtures.length) await fixtures.pop()!.close();
 });
 
+/** Report blocks Nexus received through TaskWait tool results, per id. */
+function nexusTaskWaitReportCount(f: Fixture, delegationId: string): number {
+  const header = `## explorer (${delegationId})`;
+  return f.toolResults
+    .filter((t) => t.callerRole === "nexus" && t.name === "TaskWait")
+    .reduce((n, t) => n + t.text.split(header).length - 1, 0);
+}
+/** Distinct user-prompt leaf-report bodies injected into Nexus turns. */
+function implicitLeafWakeTexts(f: Fixture): string[] {
+  const seen = new Set<string>();
+  for (const req of f.requests.filter((r) => r.role === "nexus")) {
+    for (const m of req.messages ?? []) {
+      if (m.role !== "user") continue;
+      const text = typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "");
+      if (text.includes("LEAF_REPORT") || text.includes("FIXER_REPORT")) seen.add(text);
+    }
+  }
+  return [...seen];
+}
+
 describe("nested delegation convergence (real model loops)", () => {
   it("implicit: delegating run consumes settled child report before finalizing; delivery marked only on consumption", async () => {
     const f = await makeFixture({ nexusMode: "implicit" });
@@ -319,6 +395,11 @@ describe("nested delegation convergence (real model loops)", () => {
     expect(nexusText).toContain("channels=msg");
     const leaf = f.recordByAgent("explorer");
     expect(leaf.deliveredToParent).toBe(true);
+    // Case (3) genuinely unread: exactly one implicit injection is the
+    // legal entry for a report nobody waited on, and no report arrives
+    // through TaskWait.
+    expect(implicitLeafWakeTexts(f).length).toBe(1);
+    expect(nexusTaskWaitReportCount(f, leaf.delegationId)).toBe(0);
   }, 60000);
 
   it("explicit TaskWait still delivers the leaf report (base two-level behavior preserved)", async () => {
@@ -328,6 +409,58 @@ describe("nested delegation convergence (real model loops)", () => {
     expect(nexusText).toContain("NEXUS_SYNTH sawLeaf=true");
     expect(nexusText).toContain("channels=tool");
     expect(f.recordByAgent("explorer").deliveredToParent).toBe(true);
+  }, 60000);
+
+  it("case 1: TaskWait(A) and TaskWait(B) both accepted in history; zero implicit wakes, A not superseded", async () => {
+    const f = new Fixture({ nexusMode: "resume-explicit" });
+    fixtures.push(f);
+    await f.start();
+    await f.runtime.prompt("Coordinate this. " + ROOT_MARKER);
+    await f.waitSettled();
+    const leaves = f.records().filter((r: any) => r.agentName === "explorer")
+      .sort((x: any, y: any) => x.startedAt - y.startedAt);
+    expect(leaves.length).toBe(2);
+    const [a, b] = leaves;
+    // Acceptance is a business event at the toolResult history boundary:
+    // both reports reached Nexus exactly once, only through TaskWait.
+    expect(a.deliveredToParent).toBe(true);
+    expect(b.deliveredToParent).toBe(true);
+    expect(nexusTaskWaitReportCount(f, a.delegationId)).toBe(1);
+    expect(nexusTaskWaitReportCount(f, b.delegationId)).toBe(1);
+    // A was accepted, so it is consumed — never dispositioned superseded.
+    expect(a.reportSupersededBy).toBeUndefined();
+    expect(b.reportSupersededBy).toBeUndefined();
+    // Strict: a successful TaskWait leaves nothing for the drain to inject.
+    expect(implicitLeafWakeTexts(f)).toEqual([]);
+    const nexus = f.recordByAgent("nexus");
+    expect(nexus.status).toBe("completed");
+    expect(nexus.result.report).toContain("NEXUS_SYNTH sawLeaf=true");
+    expect(f.errors).toEqual([]);
+  }, 60000);
+
+  it("case 2: A never accepted, B accepted via TaskWait; A superseded, zero implicit wakes", async () => {
+    const f = new Fixture({ nexusMode: "resume-skip-a" });
+    fixtures.push(f);
+    await f.start();
+    await f.runtime.prompt("Coordinate this. " + ROOT_MARKER);
+    await f.waitSettled();
+    const leaves = f.records().filter((r: any) => r.agentName === "explorer")
+      .sort((x: any, y: any) => x.startedAt - y.startedAt);
+    expect(leaves.length).toBe(2);
+    const [a, b] = leaves;
+    expect(b.deliveredToParent).toBe(true);
+    expect(nexusTaskWaitReportCount(f, b.delegationId)).toBe(1);
+    expect(nexusTaskWaitReportCount(f, a.delegationId)).toBe(0);
+    // A was never accepted: B's acceptance supersedes it (no receipt
+    // fiction), and the drain delivers nothing — neither B again nor A.
+    expect(a.reportSupersededBy).toBe(b.delegationId);
+    expect(a.deliveredToParent).toBeFalsy();
+    expect(a.reportDelivered).toBe(false);
+    expect(implicitLeafWakeTexts(f)).toEqual([]);
+    const nexus = f.recordByAgent("nexus");
+    expect(nexus.status).toBe("completed");
+    expect(nexus.result.report).toContain("NEXUS_SYNTH sawLeaf=true");
+    expect(f.errors).toEqual([]);
   }, 60000);
 
   it("user-continued leaf reads its direct Nexus parent, not root; session permission survives user resume", async () => {

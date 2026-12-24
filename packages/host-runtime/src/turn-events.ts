@@ -8,6 +8,7 @@ import {
   type MessageUsage,
   type UiMessage,
   ensureAnnouncementInputHydrated,
+  trustedProviderToolCallId,
   type AnnouncementHydrateRow,
 } from "@pi-desktop/shared";
 
@@ -439,12 +440,16 @@ export class TurnEventPipeline {
             durationMs: started ? Math.max(0, envelope.ts - started.startedAtMs) : undefined,
           },
         );
+        const providerToolCallId = trustedProviderToolCallId(event);
         const message: UiMessage = {
           id: event.toolCallId,
           role: "tool",
           content: typeof event.result === "string" ? event.result : JSON.stringify(event.result),
           createdAt: started?.createdAt ?? new Date(envelope.ts).toISOString(),
           toolCallId: event.toolCallId,
+          // Top-level only, from the trusted Runtime's event — never from
+          // the tool-provided result. Absent unless the Runtime stamped it.
+          ...(providerToolCallId ? { providerToolCallId } : {}),
           toolName: started?.toolName,
           toolArgs: started?.args,
           toolStatus: event.isError ? "error" : "success",

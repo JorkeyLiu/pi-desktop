@@ -4,7 +4,7 @@
  * beyond the records passed in; the runtime owns the registry and calls.
  */
 
-import type { AgentEventEnvelope, DelegationHandoffDirective, UiMessage } from "@pi-desktop/shared";
+import { trustedProviderToolCallId, type AgentEventEnvelope, type DelegationHandoffDirective, type UiMessage } from "@pi-desktop/shared";
 import { isRecord } from "./agent-messages.js";
 import { originalTaskFromTranscript, selectChainRows, type DelegationChain } from "./delegation-history.js";
 import type { SettledDelegationInput } from "./delegation-recovery.js";
@@ -15,6 +15,10 @@ import {
   VisibleParentHistory,
   delegatingAssistantTextFromRow,
 } from "./parent-visible-history.js";
+import {
+  markSupersededAncestors,
+  type SupersessionChainLookup,
+} from "./delegation-report-supersession.js";
 import { SUBAGENT_TOOL_NAME } from "./subagent.js";
 import { listDelegationRecords, stopSubagentRecords } from "./subagent-control.js";
 
@@ -132,6 +136,13 @@ export function captureDelegatingActivity(
           startedAt: child.startedAt,
           endedAt: Date.now(),
           result: envelope.event.result,
+          ...(trustedProviderToolCallId(envelope.event)
+            ? { providerToolCallId: trustedProviderToolCallId(envelope.event) }
+            : {}),
+          // The delegating run's own envelope is the row's direct owner:
+          // stamped once here, every later refresh reads it back from the
+          // row instead of re-deriving it from the child record.
+          owner: envelope,
         });
         deps.publishDelegationSettlement(child);
       }
@@ -144,25 +155,37 @@ export type SpawnCallerResolution = {
   userSpawn: boolean;
   callerOwnerId?: string;
   callerRecord?: DelegationRecord;
+  /** Direct parent run a pending user-direct continue resolved, when any. */
+  userParentDelegationId?: string;
   /** Tool-error text when the owning delegating caller is gone/stale. */
   staleCallerError?: string;
 };
 
 export function resolveSpawnCaller(deps: {
   toolCallId: string;
-  pendingUserSpawnToolCallId: string | undefined;
+  /** Per-spawn context for this call id, when a user-direct continue owns it. */
+  pendingUserSpawn?: { parentDelegationId?: string };
   mutationOwners: Map<string, string>;
   delegations: Map<string, DelegationRecord>;
 }): SpawnCallerResolution {
-  const userSpawn = deps.pendingUserSpawnToolCallId === deps.toolCallId;
+  const userSpawn = deps.pendingUserSpawn !== undefined;
   const callerOwnerId = deps.mutationOwners.get(deps.toolCallId);
   const callerRecord = callerOwnerId
     ? deps.delegations.get(callerOwnerId)
     : undefined;
+  // A user-direct continue has no model caller, but its direct parent run
+  // (resolved in `continueSubagentDelegation` at reservation time) is
+  // still the new run's parent: carry it as the caller identity so the
+  // spawn stamps that exact run — running now, or the run that actually
+  // dispatched this chain — instead of re-deriving a generation later.
+  // It never makes the parent "running": the stale-caller rejection below
+  // applies to model callers only, and a settled parent is never woken.
+  const userParentDelegationId = userSpawn ? deps.pendingUserSpawn?.parentDelegationId : undefined;
   return {
     userSpawn,
     ...(callerOwnerId ? { callerOwnerId } : {}),
     ...(callerRecord ? { callerRecord } : {}),
+    ...(userParentDelegationId ? { userParentDelegationId } : {}),
     ...(callerOwnerId && (!callerRecord || callerRecord.status !== "running")
       ? {
           staleCallerError:
@@ -242,6 +265,8 @@ export function spawnParentFields(
   resumedChain:
     | { parentChainId?: string; parentDelegationId?: string }
     | undefined,
+  /** Direct parent run a pending user-direct continue resolved now. */
+  userParentDelegationId?: string,
 ): { parentDelegationId: string; parentChainId: string } | Record<string, never> {
   if (callerRecord) {
     return {
@@ -249,9 +274,14 @@ export function spawnParentFields(
       parentChainId: callerRecord.delegateSessionId,
     };
   }
-  if (resumedChain?.parentChainId) {
+  // User-direct continue: the one attribution the continue route resolved
+  // for this spawn is this run's direct parent — the parent run running
+  // at admission, or the run that dispatched this chain's latest segment.
+  // The stable chain id alone never impersonates a specific run, so a
+  // root-owned chain (no resolved parent) stamps nothing here.
+  if (userParentDelegationId && resumedChain?.parentChainId) {
     return {
-      parentDelegationId: resumedChain.parentDelegationId ?? resumedChain.parentChainId,
+      parentDelegationId: userParentDelegationId,
       parentChainId: resumedChain.parentChainId,
     };
   }
@@ -382,22 +412,72 @@ export function recoveredDelegatingVisibleEntries(
 }
 
 /**
- * Delivery-receipt acceptance for a delegating run's own events (ADR 0353):
- * feed the settled message to the shared receipt log and mark the accepted
- * batch's direct children delivered to this parent. The caller registers
- * its TaskWait batches through the same receipt seam the root uses, so a
- * result pi drops or replaces never marks these records.
+ * The shared acceptance consequence for an already-verified batch under one
+ * determined direct owner: mark every existing record `deliveredToParent`,
+ * then supersede its still-unconsumed ancestors scoped to that owner.
+ * `ownerParentChainId` may be the empty string — it is still a determined
+ * owner here. Whether an owner counts at all is entry policy, not this
+ * helper's: the explicit receipt path passes its delegating record's
+ * `delegateSessionId` verbatim (empty string included, as before), while
+ * the implicit consumption path groups by truthy owners itself and marks
+ * root-owned/empty-owner records without calling this helper. Callers also
+ * own verification, timing, and the claim lifecycle (explicit never clears
+ * a claim; implicit clears claims itself). `reportDelivered` is never set
+ * here: that flag belongs to the program receipt (`markProgramDelivery`),
+ * a different boundary.
+ */
+export function markAcceptedChildReportsDelivered(
+  delegations: Map<string, DelegationRecord>,
+  acceptedIds: readonly string[],
+  ownerParentChainId: string,
+  lookupChain: SupersessionChainLookup,
+): void {
+  const accepted: string[] = [];
+  for (const id of acceptedIds) {
+    const child = delegations.get(id);
+    if (child) {
+      child.deliveredToParent = true;
+      accepted.push(id);
+    }
+  }
+  if (accepted.length === 0) return;
+  markSupersededAncestors(
+    accepted.filter((id) => delegations.get(id)?.parentChainId === ownerParentChainId),
+    [...delegations.values()],
+    lookupChain,
+    { ownerParentChainId },
+  );
+}
+
+/**
+ * Delivery-receipt acceptance for a delegating run's own accepted message
+ * (ADR 0353): feed the already-in-history message to this run's receipt log
+ * and mark the accepted batch's direct children delivered to this parent.
+ * The run registers its TaskWait batches in its own log through the same
+ * receipt seam the root uses, so a result pi drops or replaces never marks
+ * these records. `lookupChain` is the session's chain registry view: chain
+ * order is never re-derived from the records themselves.
  */
 export function acceptDelegationReceipts(
   record: DelegationRecord,
-  envelope: AgentEventEnvelope,
+  message: { role: string; content?: unknown; toolCallId?: string },
   delegations: Map<string, DelegationRecord>,
   accept: (message: { role: string; content?: unknown; toolCallId?: string }) => string[],
+  lookupChain: SupersessionChainLookup,
 ): void {
-  if (envelope.event.type !== "message_end") return;
-  for (const id of accept(envelope.event.message)) {
-    const child = delegations.get(id);
-    if (child?.parentChainId === record.delegateSessionId) child.deliveredToParent = true;
+  // The receipt log answers first (marking `reportDelivered` on its batch);
+  // only this run's direct children take the nested acceptance consequence.
+  // Without the supersession half, finalization would later re-deliver the
+  // stale ancestor and re-wake a run that already consumed the newer report.
+  // The owner is this record's `delegateSessionId` verbatim — empty string
+  // included: this entry point has always superseded under it. (The implicit
+  // path treats empty/undefined owners as no owner instead; that asymmetry
+  // is entry policy.) The claim lifecycle is untouched here.
+  const acceptedDirect = accept(message).filter(
+    (id) => delegations.get(id)?.parentChainId === record.delegateSessionId,
+  );
+  if (acceptedDirect.length > 0) {
+    markAcceptedChildReportsDelivered(delegations, acceptedDirect, record.delegateSessionId, lookupChain);
   }
 }
 

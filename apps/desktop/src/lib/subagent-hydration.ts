@@ -301,6 +301,7 @@ export type SubagentRowElementCache = {
     ordinal: number | undefined,
     running: boolean,
     create: () => E,
+    lifecycleKey?: string,
   ): E;
   /** Drop every cached row not resolved since the last `commit`. */
   commit(): void;
@@ -312,25 +313,27 @@ export function createSubagentRowElementCache(): SubagentRowElementCache {
     unit: unknown;
     ordinal: number | undefined;
     running: boolean;
+    lifecycleKey: string | undefined;
     element: unknown;
     stamp: number;
   };
   const entries = new Map<string, Entry>();
   let generation = 0;
   return {
-    resolve(key, unit, ordinal, running, create) {
+    resolve(key, unit, ordinal, running, create, lifecycleKey) {
       const hit = entries.get(key);
       if (
         hit &&
         hit.unit === unit &&
         hit.ordinal === ordinal &&
-        hit.running === running
+        hit.running === running &&
+        hit.lifecycleKey === lifecycleKey
       ) {
         hit.stamp = generation;
         return hit.element as never;
       }
       const element = create();
-      entries.set(key, { unit, ordinal, running, element, stamp: generation });
+      entries.set(key, { unit, ordinal, running, lifecycleKey, element, stamp: generation });
       return element;
     },
     commit() {

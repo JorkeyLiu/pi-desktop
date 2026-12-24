@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  acceptDelegationReceipts,
+  directChildrenOfRecords,
+  isDirectChildOfRecord,
   isPendingCurrentTurnDelegation,
   isUnconsumedReport,
   resolveAncestorWorktreeOwner,
@@ -11,6 +14,13 @@ import {
   releaseChildReportClaims,
   type DelegationSteerHost,
 } from "./delegation-user-input.js";
+import { executeTaskWait, type TaskWaitHost } from "./delegation-taskwait.js";
+import { RunControl } from "./run-control.js";
+import { DeliveryReceipts } from "./delivery-receipt.js";
+import { createDelegationCoordinator } from "./delegation-coordinator.js";
+import { createSubagentWakeState } from "./subagent-wakeup.js";
+import { normalizeSubagentWakeupSettings } from "@pi-desktop/shared";
+import type { DelegationRecord } from "./runtime.js";
 import { rebuildChainsFromTranscript } from "./delegation-history.js";
 import { delegationSummary } from "./subagent-progress.js";
 import type { UiMessage } from "@pi-desktop/shared";
@@ -60,6 +70,7 @@ describe("implicit finalization report selection (F2)", () => {
       delegations,
       directChildrenOf: () => [child],
       pendingParentReservations: new Map(),
+      delegationChains: { lookup: () => undefined },
     } as unknown as DelegationSteerHost;
     const signal = new AbortController().signal;
 
@@ -98,6 +109,7 @@ describe("implicit finalization report selection (F2)", () => {
       ]),
       directChildrenOf: () => [child],
       pendingParentReservations: new Map(),
+      delegationChains: { lookup: () => undefined },
     } as unknown as DelegationSteerHost;
     const signal = new AbortController().signal;
 
@@ -295,5 +307,696 @@ describe("persisted worktree key (F1)", () => {
       reportRecord({ sessionWorktree: true, status: "completed" }) as never,
     );
     expect(summary.sessionWorktree).toBe(true);
+  });
+});
+
+describe("nested chain supersession after explicit TaskWait acceptance", () => {
+  function chainRecord(
+    delegationId: string,
+    overrides: Record<string, unknown> = {},
+    chainId = "leaf-chain",
+  ): DelegationRecord {
+    return reportRecord({
+      delegationId,
+      delegateSessionId: chainId,
+      status: "completed",
+      stopRequested: false,
+      parentChainId: "nexus-chain",
+      startedAt: { A: 10, B: 20, C: 30, D: 40 }[delegationId] ?? 50,
+      wake: createSubagentWakeState(0),
+      result: {
+        agentName: "leaf",
+        status: "completed",
+        report: `report-${delegationId}`,
+        turns: 1,
+        toolCalls: 1,
+      },
+      completion: Promise.resolve(),
+      ...overrides,
+    }) as unknown as DelegationRecord;
+  }
+
+  function nexusRecord(): DelegationRecord {
+    return reportRecord({
+      delegationId: "nexus-1",
+      delegateSessionId: "nexus-chain",
+      status: "running",
+      stopRequested: false,
+      parentChainId: undefined,
+      wake: createSubagentWakeState(0),
+    }) as unknown as DelegationRecord;
+  }
+
+  function chainLookupFor(records: DelegationRecord[]) {
+    return (id: string) => {
+      const owner = records.find((entry) => entry.delegationId === id);
+      if (!owner) return undefined;
+      return {
+        delegateSessionId: owner.delegateSessionId,
+        delegationIds: records
+          .filter((entry) => entry.delegateSessionId === owner.delegateSessionId)
+          .map((entry) => entry.delegationId),
+      };
+    };
+  }
+
+  function steerHostFor(
+    records: DelegationRecord[],
+  ): { host: DelegationSteerHost; delegations: Map<string, DelegationRecord> } {
+    const delegations = new Map(records.map((entry) => [entry.delegationId, entry]));
+    const host = {
+      delegations,
+      directChildrenOf: (parent: DelegationRecord) =>
+        directChildrenOfRecords(delegations.values(), parent),
+      pendingParentReservations: new Map(),
+      delegationChains: { lookup: chainLookupFor(records) },
+    } as unknown as DelegationSteerHost;
+    return { host, delegations };
+  }
+
+  function taskWaitHostFor(records: DelegationRecord[], nexus: DelegationRecord) {
+    const delegations = new Map(records.map((entry) => [entry.delegationId, entry]));
+    const receipts = new DeliveryReceipts();
+    const registeredOwners: Array<string | undefined> = [];
+    const coordinator = createDelegationCoordinator({
+      getSelectedWake: () => normalizeSubagentWakeupSettings({ kind: "off" }),
+      getRecords: (query) =>
+        (query.ids ?? [])
+          .map((id) => delegations.get(id))
+          .filter((entry): entry is DelegationRecord => entry !== undefined) as never,
+    });
+    const host: TaskWaitHost = {
+      delegations,
+      callerRecordFor: () => nexus,
+      isDirectChildOf: (record, caller) => isDirectChildOfRecord(record, caller),
+      directChildrenOf: (parent) => directChildrenOfRecords(delegations.values(), parent),
+      recordsForProgramWait: ({ ids }) =>
+        (ids ?? []).map((id) => delegations.get(id)).filter(Boolean) as DelegationRecord[],
+      lookupRecovered: () => undefined,
+      programCoordinator: () => coordinator,
+      beginDelegationWait: () => {},
+      endDelegationWait: () => {},
+      runControlFor: () => new RunControl({ hasPendingSteer: () => false }),
+      registerWakeWaiter: () => () => {},
+      lookupChain: chainLookupFor(records),
+      runCancelled: () => false,
+      disposed: () => false,
+      turnHadError: () => false,
+      expectWaitResult: (toolCallId, receipt, caller) => {
+        // Per-owner logs in production; this host models one owner's log and
+        // records which owner registered each receipt.
+        registeredOwners.push(caller?.delegationId);
+        receipts.expectWaitResult(toolCallId, receipt);
+      },
+    };
+    return { host, delegations, receipts, registeredOwners };
+  }
+
+  /** The acceptance boundary a delegating run crosses on `message_end`. */
+  function acceptToolResult(
+    receipts: DeliveryReceipts,
+    nexus: DelegationRecord,
+    delegations: Map<string, DelegationRecord>,
+    toolCallId: string,
+    content: unknown,
+  ): string[] {
+    let marked: string[] = [];
+    acceptDelegationReceipts(
+      nexus,
+      { role: "toolResult", toolCallId, content },
+      delegations,
+      (message) => {
+        marked = receipts.accept(message);
+        return marked;
+      },
+      chainLookupFor([...delegations.values()]),
+    );
+    return marked;
+  }
+
+  it("wakes Nexus with B through TaskWait and never again with stale A at finalization", async () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A", {
+      userInterventions: [{ messageId: "m-a", text: "user note on A", at: 1, kind: "steer" }],
+    });
+    const b = chainRecord("B");
+    const records = [nexus, a, b];
+    const { host, delegations, receipts, registeredOwners } = taskWaitHostFor(records, nexus);
+    const { host: steerHost } = steerHostFor(records);
+    const signal = new AbortController().signal;
+
+    const result = await executeTaskWait(host, "call-wait-b", { delegationIds: ["B"] }, undefined);
+    // The receipt registered in the delegating caller's own owner log.
+    expect(registeredOwners).toEqual(["nexus-1"]);
+    const details = result.details as { delegations: Array<{ delegationId: string }> };
+    expect(details.delegations.map((entry) => entry.delegationId)).toEqual(["B"]);
+    // Assembly/execute returning is not acceptance: nothing is consumed yet.
+    expect(b.deliveredToParent).toBeUndefined();
+    expect(a.reportSupersededBy).toBeUndefined();
+
+    const marked = acceptToolResult(receipts, nexus, delegations, "call-wait-b", result.content);
+    expect(marked).toEqual(["B"]);
+    // Business events, not text: B reached the parent, A is dispositioned.
+    expect(b.deliveredToParent).toBe(true);
+    expect(a.reportSupersededBy).toBe("B");
+    expect(a.reportDelivered).toBe(false);
+
+    // The delegating run now goes idle with no tool call: finalization must
+    // not re-wake it with the superseded ancestor.
+    await expect(nextChildReportForDelegation(steerHost, nexus, signal)).resolves.toBeUndefined();
+
+    // Explicit history re-read by id still answers A, interventions intact.
+    const reread = await executeTaskWait(host, "call-read-a", { delegationIds: ["A"] }, undefined);
+    const rereadDetails = reread.details as {
+      delegations: Array<{
+        delegationId: string;
+        userInterventions?: Array<{ text: string }>;
+      }>;
+    };
+    expect(rereadDetails.delegations.map((entry) => entry.delegationId)).toEqual(["A"]);
+    expect(rereadDetails.delegations[0]?.userInterventions?.map((entry) => entry.text)).toEqual([
+      "user note on A",
+    ]);
+  });
+
+  it("case 1 (unit layer): A accepted first is consumed, never superseded by B", async () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A");
+    const b = chainRecord("B");
+    const records = [nexus, a, b];
+    const { host: steerHost, delegations } = steerHostFor(records);
+    const signal = new AbortController().signal;
+    const accept = (ids: string[]) =>
+      acceptDelegationReceipts(
+        nexus,
+        { role: "toolResult" },
+        delegations,
+        () => ids,
+        chainLookupFor(records),
+      );
+
+    accept(["A"]);
+    expect(a.deliveredToParent).toBe(true);
+    accept(["B"]);
+    expect(b.deliveredToParent).toBe(true);
+    // A reached the parent through its own acceptance: a receipt, not a
+    // supersession disposition.
+    expect(a.reportSupersededBy).toBeUndefined();
+    await expect(nextChildReportForDelegation(steerHost, nexus, signal)).resolves.toBeUndefined();
+  });
+
+  it("leaves reports pending when pi replaces the TaskWait result before acceptance", async () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A");
+    const b = chainRecord("B");
+    const records = [nexus, a, b];
+    const { host, delegations, receipts } = taskWaitHostFor(records, nexus);
+    const { host: steerHost } = steerHostFor(records);
+    const signal = new AbortController().signal;
+
+    const result = await executeTaskWait(host, "call-wait-b", { delegationIds: ["B"] }, undefined);
+    const marked = acceptToolResult(receipts, nexus, delegations, "call-wait-b", [
+      { type: "text", text: "replaced by pi" },
+    ]);
+    expect(marked).toEqual([]);
+    expect(b.deliveredToParent).toBeUndefined();
+    expect(a.reportSupersededBy).toBeUndefined();
+
+    // The still-unaccepted newest success is the next implicit batch; the
+    // ancestor is never assembled alongside it.
+    const batch = await nextChildReportForDelegation(steerHost, nexus, signal);
+    expect(batch?.childIds).toEqual(["B"]);
+    markChildReportsDelivered(steerHost, batch!.childIds);
+    expect(a.reportSupersededBy).toBe("B");
+    await expect(nextChildReportForDelegation(steerHost, nexus, signal)).resolves.toBeUndefined();
+    expect(result.content).toBeDefined();
+  });
+
+  it("idless TaskWait selects only the newest successful run per chain", async () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A");
+    const b = chainRecord("B");
+    const records = [nexus, a, b];
+    const { host, delegations, receipts } = taskWaitHostFor(records, nexus);
+    const { host: steerHost } = steerHostFor(records);
+
+    const result = await executeTaskWait(host, "call-wait-idless", {}, undefined);
+    const details = result.details as { delegations: Array<{ delegationId: string }> };
+    expect(details.delegations.map((entry) => entry.delegationId)).toEqual(["B"]);
+    acceptToolResult(receipts, nexus, delegations, "call-wait-idless", result.content);
+    expect(a.reportSupersededBy).toBe("B");
+    await expect(
+      nextChildReportForDelegation(steerHost, nexus, new AbortController().signal),
+    ).resolves.toBeUndefined();
+  });
+
+  it("delivers A then B then C across rounds without ever re-delivering an ancestor", async () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A");
+    const b = chainRecord("B");
+    const c = chainRecord("C");
+    const records = [nexus, a, b, c];
+    const { host: steerHost, delegations } = steerHostFor(records);
+    const signal = new AbortController().signal;
+
+    // Round 1: B (the resume) is accepted explicitly before any implicit pass.
+    acceptDelegationReceipts(
+      nexus,
+      { role: "toolResult" },
+      delegations,
+      () => ["B"],
+      chainLookupFor(records),
+    );
+    expect(b.deliveredToParent).toBe(true);
+    expect(a.reportSupersededBy).toBe("B");
+
+    // Round 2: only C remains deliverable; B (already consumed) is untouched.
+    const batch = await nextChildReportForDelegation(steerHost, nexus, signal);
+    expect(batch?.childIds).toEqual(["C"]);
+    markChildReportsDelivered(steerHost, batch!.childIds);
+    expect(b.reportSupersededBy).toBeUndefined();
+    await expect(nextChildReportForDelegation(steerHost, nexus, signal)).resolves.toBeUndefined();
+  });
+
+  it("keeps the earlier success when the continuation failed, aborted, or is blank", async () => {
+    const variants: Array<Record<string, unknown>> = [
+      {
+        status: "failed",
+        result: { agentName: "leaf", status: "failed", report: "boom-B", turns: 1, toolCalls: 1 },
+      },
+      {
+        status: "aborted",
+        result: { agentName: "leaf", status: "aborted", report: "aborted-B", turns: 1, toolCalls: 1 },
+      },
+      {
+        status: "completed",
+        result: { agentName: "leaf", status: "completed", report: "   ", turns: 1, toolCalls: 1 },
+      },
+    ];
+    for (const variant of variants) {
+      for (const accepted of [true, false]) {
+        const nexus = nexusRecord();
+        const a = chainRecord("A");
+        const b = chainRecord("B", {
+          ...variant,
+        });
+        const records = [nexus, a, b];
+        const { host: steerHost, delegations } = steerHostFor(records);
+        const signal = new AbortController().signal;
+        if (accepted) {
+          // B reached the parent through its acceptance boundary before
+          // this finalization pass; a non-deliverable descendant still
+          // never supersedes A.
+          acceptDelegationReceipts(nexus, { role: "toolResult" }, delegations, () => ["B"], chainLookupFor(records));
+          expect(b.deliveredToParent).toBe(true);
+        }
+
+        const batch = await nextChildReportForDelegation(steerHost, nexus, signal);
+        expect(batch?.childIds).toEqual(["A"]);
+        expect(a.reportSupersededBy).toBeUndefined();
+        markChildReportsDelivered(steerHost, batch!.childIds);
+        if (accepted) {
+          // B already reached the parent: nothing remains, and A (now
+          // delivered itself) is never rewritten as superseded.
+          await expect(nextChildReportForDelegation(steerHost, nexus, signal)).resolves.toBeUndefined();
+        } else {
+          // Root parity: the failed continuation was not erased either —
+          // it is delivered on its own, after A, never merged into A's batch.
+          const next = await nextChildReportForDelegation(steerHost, nexus, signal);
+          expect(next?.childIds).toEqual(["B"]);
+          markChildReportsDelivered(steerHost, next!.childIds);
+          await expect(nextChildReportForDelegation(steerHost, nexus, signal)).resolves.toBeUndefined();
+        }
+        expect(a.reportSupersededBy).toBeUndefined();
+      }
+    }
+  });
+
+  it("waits for a running newer descendant instead of delivering its settled ancestor", async () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A");
+    let releaseB!: () => void;
+    const bCompletion = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+    const b = chainRecord("B", { status: "running", result: undefined, completion: bCompletion });
+    const records = [nexus, a, b];
+    const { host: steerHost } = steerHostFor(records);
+    const controller = new AbortController();
+
+    const pending = nextChildReportForDelegation(steerHost, nexus, controller.signal);
+    controller.abort();
+    await expect(pending).resolves.toBeUndefined();
+    expect(a.childReportClaimed).toBeFalsy();
+
+    b.status = "completed";
+    b.result = { agentName: "leaf", status: "completed", report: "report-B", turns: 1, toolCalls: 1 } as never;
+    releaseB();
+    const batch = await nextChildReportForDelegation(steerHost, nexus, new AbortController().signal);
+    expect(batch?.childIds).toEqual(["B"]);
+  });
+
+  it("scopes supersession to the direct owner and leaves other chains selectable", async () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A");
+    const b = chainRecord("B");
+    const d = chainRecord("D", {}, "other-leaf-chain");
+    const x = chainRecord("B", { delegationId: "X", parentChainId: "other-parent" }, "foreign-chain");
+    // X replaces B's id slot in the helper's startedAt map only; keep ids unique.
+    const records = [nexus, a, b, d, x];
+    const { host: steerHost, delegations } = steerHostFor(records);
+    const signal = new AbortController().signal;
+    // B was accepted by its direct owner nexus at its acceptance boundary:
+    // that acceptance supersedes A (same chain, same owner) and leaves the
+    // foreign chain's X untouched.
+    acceptDelegationReceipts(nexus, { role: "toolResult" }, delegations, () => ["B"], chainLookupFor(records));
+    expect(b.deliveredToParent).toBe(true);
+
+    const batch = await nextChildReportForDelegation(steerHost, nexus, signal);
+    expect(batch?.childIds).toEqual(["D"]);
+    expect(batch?.text).not.toContain("report-A");
+    expect(a.reportSupersededBy).toBe("B");
+    expect(x.reportSupersededBy).toBeUndefined();
+    expect(x.deliveredToParent).toBeUndefined();
+    markChildReportsDelivered(steerHost, batch!.childIds);
+    await expect(nextChildReportForDelegation(steerHost, nexus, signal)).resolves.toBeUndefined();
+  });
+
+  it("isolates same-call-id receipts per owner across interleaved acceptance", () => {
+    const nexus = nexusRecord();
+    const other = reportRecord({
+      delegationId: "other-nexus",
+      delegateSessionId: "other-nexus-chain",
+      status: "running",
+      stopRequested: false,
+      parentChainId: undefined,
+      wake: createSubagentWakeState(0),
+    }) as unknown as DelegationRecord;
+    const a = chainRecord("A");
+    const foreignChild = chainRecord("D", { parentChainId: "other-nexus-chain" }, "foreign-leaf-chain");
+    const records = [nexus, other, a, foreignChild];
+    const delegations = new Map(records.map((entry) => [entry.delegationId, entry]));
+    const lookupChain = chainLookupFor(records);
+    const nexusLog = new DeliveryReceipts();
+    const otherLog = new DeliveryReceipts();
+    // Both owners register a TaskWait result under the SAME tool call id.
+    nexusLog.expectWaitResult("shared-call", {
+      text: "report-A", records: [a], includedDelegationIds: new Set(["A"]),
+    });
+    otherLog.expectWaitResult("shared-call", {
+      text: "report-D", records: [foreignChild], includedDelegationIds: new Set(["D"]),
+    });
+
+    // Clearing one owner's log (the root/agent_end analogue) drops only its
+    // own pending receipt: A's report stays pending and unmarked, recoverable
+    // by an explicit re-read, while the other owner's receipt survives.
+    nexusLog.clear();
+    acceptDelegationReceipts(nexus, { role: "toolResult", toolCallId: "shared-call", content: [{ type: "text", text: "report-A" }] }, delegations, (m) => nexusLog.accept(m), lookupChain);
+    expect(a.deliveredToParent).toBeUndefined();
+    expect(a.reportDelivered).toBe(false);
+
+    // Interleaved acceptance in the other owner consumes only its own record.
+    acceptDelegationReceipts(other, { role: "toolResult", toolCallId: "shared-call", content: [{ type: "text", text: "report-D" }] }, delegations, (m) => otherLog.accept(m), lookupChain);
+    expect(foreignChild.deliveredToParent).toBe(true);
+    expect(a.deliveredToParent).toBeUndefined();
+
+    // Unclaimed recovery: A re-registers (explicit re-read registers a fresh
+    // receipt under a new call id) and is accepted exactly once.
+    nexusLog.expectWaitResult("re-read-call", {
+      text: "report-A", records: [a], includedDelegationIds: new Set(["A"]),
+    });
+    acceptDelegationReceipts(nexus, { role: "toolResult", toolCallId: "re-read-call", content: [{ type: "text", text: "report-A" }] }, delegations, (m) => nexusLog.accept(m), lookupChain);
+    expect(a.deliveredToParent).toBe(true);
+    expect(a.reportDelivered).toBe(true);
+  });
+});
+
+describe("acceptance consequence: dual flags stay distinct (phase 4 characterization)", () => {
+  function chainRecord(
+    delegationId: string,
+    overrides: Record<string, unknown> = {},
+    chainId = `${delegationId}-chain`,
+    parentChainId: string | undefined = "nexus-chain",
+  ): DelegationRecord {
+    return reportRecord({
+      delegationId,
+      delegateSessionId: chainId,
+      status: "completed",
+      stopRequested: false,
+      parentChainId,
+      result: {
+        agentName: "leaf",
+        status: "completed",
+        report: `report-${delegationId}`,
+        turns: 1,
+        toolCalls: 1,
+      },
+      completion: Promise.resolve(),
+      ...overrides,
+    }) as unknown as DelegationRecord;
+  }
+
+  function nexusRecord(): DelegationRecord {
+    return reportRecord({
+      delegationId: "nexus-1",
+      delegateSessionId: "nexus-chain",
+      status: "running",
+      stopRequested: false,
+      parentChainId: undefined,
+      wake: createSubagentWakeState(0),
+    }) as unknown as DelegationRecord;
+  }
+
+  function chainLookupFor(records: DelegationRecord[]) {
+    return (id: string) => {
+      const owner = records.find((entry) => entry.delegationId === id);
+      if (!owner) return undefined;
+      return {
+        delegateSessionId: owner.delegateSessionId,
+        delegationIds: records
+          .filter((entry) => entry.delegateSessionId === owner.delegateSessionId)
+          .map((entry) => entry.delegationId),
+      };
+    };
+  }
+
+  function steerHostFor(records: DelegationRecord[]) {
+    const delegations = new Map(records.map((entry) => [entry.delegationId, entry]));
+    const host = {
+      delegations,
+      directChildrenOf: (parent: DelegationRecord) =>
+        directChildrenOfRecords(delegations.values(), parent),
+      pendingParentReservations: new Map(),
+      delegationChains: { lookup: chainLookupFor(records) },
+    } as unknown as DelegationSteerHost;
+    return { host, delegations };
+  }
+
+  it("implicit consumption sets only deliveredToParent, clears the claim, and supersedes ancestors", () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A", {}, "leaf-chain");
+    const b = chainRecord("B", { childReportClaimed: true }, "leaf-chain");
+    const { host } = steerHostFor([nexus, a, b]);
+
+    markChildReportsDelivered(host, ["B"]);
+
+    expect(b.deliveredToParent).toBe(true);
+    // The implicit boundary is not a program receipt: reportDelivered stays false.
+    expect(b.reportDelivered).toBe(false);
+    expect(b.childReportClaimed).toBe(false);
+    expect(a.reportSupersededBy).toBe("B");
+    expect(isUnconsumedReport(b)).toBe(false);
+  });
+
+  it("implicit consumption never supersedes an already-read ancestor", () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A", { deliveredToParent: true }, "leaf-chain");
+    const b = chainRecord("B", {}, "leaf-chain");
+    const { host } = steerHostFor([nexus, a, b]);
+
+    markChildReportsDelivered(host, ["B"]);
+
+    expect(b.deliveredToParent).toBe(true);
+    expect(a.reportSupersededBy).toBeUndefined();
+  });
+
+  it("implicit consumption marks root-owned and empty-owner records without superseding", () => {
+    // parentChainId rides in overrides: the helper default would swallow an
+    // explicit undefined argument.
+    const rootA = chainRecord("RA", { parentChainId: undefined }, "root-chain");
+    const rootB = chainRecord("RB", { parentChainId: undefined, childReportClaimed: true }, "root-chain");
+    const emptyA = chainRecord("EA", {}, "empty-chain", "");
+    const emptyB = chainRecord("EB", { childReportClaimed: true }, "empty-chain", "");
+    const nexus = nexusRecord();
+    const { host } = steerHostFor([nexus, rootA, rootB, emptyA, emptyB]);
+
+    markChildReportsDelivered(host, ["RB", "EB"]);
+
+    expect(rootB.deliveredToParent).toBe(true);
+    expect(rootB.childReportClaimed).toBe(false);
+    expect(rootB.reportDelivered).toBe(false);
+    // No owner scope: marking happens, supersession does not.
+    expect(rootA.reportSupersededBy).toBeUndefined();
+    expect(emptyB.deliveredToParent).toBe(true);
+    expect(emptyB.childReportClaimed).toBe(false);
+    expect(emptyA.reportSupersededBy).toBeUndefined();
+  });
+
+  it("implicit consumption supersedes per owner across parents in one batch", async () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A", {}, "leaf-chain", "nexus-chain");
+    const b = chainRecord("B", {}, "leaf-chain", "nexus-chain");
+    const c = chainRecord("C", {}, "other-leaf-chain", "other-parent");
+    const d = chainRecord("D", {}, "other-leaf-chain", "other-parent");
+    const { host } = steerHostFor([nexus, a, b, c, d]);
+
+    markChildReportsDelivered(host, ["B", "D"]);
+
+    expect(a.reportSupersededBy).toBe("B");
+    expect(c.reportSupersededBy).toBe("D");
+    expect(b.reportDelivered).toBe(false);
+    expect(d.reportDelivered).toBe(false);
+  });
+
+  it("explicit receipt acceptance sets both flags through the real receipt log and leaves the claim untouched", () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A", {}, "leaf-chain");
+    const b = chainRecord("B", { childReportClaimed: true }, "leaf-chain");
+    const records = [nexus, a, b];
+    const delegations = new Map(records.map((entry) => [entry.delegationId, entry]));
+    const receipts = new DeliveryReceipts();
+    receipts.expectWaitResult("call-b", {
+      text: "report-B",
+      records: [b],
+      includedDelegationIds: new Set(["B"]),
+    });
+
+    acceptDelegationReceipts(
+      nexus,
+      { role: "toolResult", toolCallId: "call-b", content: [{ type: "text", text: "report-B" }] },
+      delegations,
+      (message) => receipts.accept(message),
+      chainLookupFor(records),
+    );
+
+    // receipt.accept -> markProgramDelivery: reportDelivered.
+    expect(b.reportDelivered).toBe(true);
+    // acceptDelegationReceipts: deliveredToParent.
+    expect(b.deliveredToParent).toBe(true);
+    // Explicit acceptance never clears an implicit claim; the claim lifecycle
+    // belongs to the implicit batch that set it.
+    expect(b.childReportClaimed).toBe(true);
+    expect(a.reportSupersededBy).toBe("B");
+    expect(a.reportDelivered).toBe(false);
+  });
+
+  it("explicit acceptance filters to direct children: a foreign id in the batch stays untouched", () => {
+    const nexus = nexusRecord();
+    const a = chainRecord("A", {}, "leaf-chain", "nexus-chain");
+    const b = chainRecord("B", {}, "leaf-chain", "nexus-chain");
+    const foreign = chainRecord("X", {}, "foreign-chain", "other-parent");
+    const records = [nexus, a, b, foreign];
+    const delegations = new Map(records.map((entry) => [entry.delegationId, entry]));
+
+    acceptDelegationReceipts(
+      nexus,
+      { role: "toolResult" },
+      delegations,
+      () => ["B", "X"],
+      chainLookupFor(records),
+    );
+
+    expect(b.deliveredToParent).toBe(true);
+    expect(foreign.deliveredToParent).toBeUndefined();
+    expect(foreign.reportSupersededBy).toBeUndefined();
+    expect(a.reportSupersededBy).toBe("B");
+  });
+
+  it("init-failure premark survives implicit marking: reportDelivered already true, deliveredToParent joins it", () => {
+    const nexus = nexusRecord();
+    // runtime.ts initialization failure premarks reportDelivered=true (not a
+    // receipt); the nested pool still treats the record as unconsumed because
+    // deliveredToParent/childReportClaimed/reportSupersededBy are all unset.
+    const premarked = chainRecord("P", {
+      status: "failed",
+      reportDelivered: true,
+      childReportClaimed: true,
+      result: { agentName: "leaf", status: "failed", report: "", turns: 0, toolCalls: 0 },
+    }, "premarked-chain", "nexus-chain");
+    const { host } = steerHostFor([nexus, premarked]);
+
+    expect(isUnconsumedReport(premarked)).toBe(false); // claimed right now
+    releaseChildReportClaims(host, ["P"]);
+    expect(isUnconsumedReport(premarked)).toBe(true);
+
+    markChildReportsDelivered(host, ["P"]);
+    expect(premarked.deliveredToParent).toBe(true);
+    expect(premarked.reportDelivered).toBe(true);
+    expect(premarked.childReportClaimed).toBe(false);
+    expect(premarked.reportSupersededBy).toBeUndefined();
+  });
+  it("explicit acceptance with an empty-string owner still supersedes (old explicit semantics retained)", () => {
+    // The delegating record's delegateSessionId is the empty string: the old
+    // explicit path scoped supersession to `ownerParentChainId: ""` and
+    // accepted records whose parentChainId === "" took the consequence.
+    // Implicit consumption of the same records never supersedes (pinned by
+    // the root/empty-owner test above) — that asymmetry is entry policy.
+    const emptyOwnerParent = reportRecord({
+      delegationId: "empty-owner-nexus",
+      delegateSessionId: "",
+      status: "running",
+      stopRequested: false,
+      parentChainId: undefined,
+      wake: createSubagentWakeState(0),
+    }) as unknown as DelegationRecord;
+    const a = chainRecord("A", {}, "leaf-chain", "");
+    const b = chainRecord("B", {}, "leaf-chain", "");
+    const foreign = chainRecord("X", {}, "foreign-chain", "other-parent");
+    const records = [emptyOwnerParent, a, b, foreign];
+    const delegations = new Map(records.map((entry) => [entry.delegationId, entry]));
+
+    acceptDelegationReceipts(
+      emptyOwnerParent,
+      { role: "toolResult" },
+      delegations,
+      () => ["B"],
+      chainLookupFor(records),
+    );
+
+    expect(b.deliveredToParent).toBe(true);
+    expect(a.reportSupersededBy).toBe("B");
+    expect(foreign.reportSupersededBy).toBeUndefined();
+    expect(foreign.deliveredToParent).toBeUndefined();
+  });
+  it("nested implicit delivery excludes a deliveredToParent-only ancestor and delivers the failed descendant", async () => {
+    // Selector contract (pinned in the supersession oracle): the selectors
+    // never read deliveredToParent, so on the raw pool [A, B] they rank the
+    // read success A latest. The nested caller excludes A before selection
+    // via isUnconsumedReport (delegation-user-input.ts pool filter) — this
+    // regression pins that stage contract on the implicit path: A is never
+    // re-delivered and never rewritten, failed B arrives on its own.
+    const nexus = nexusRecord();
+    const a = chainRecord("A", { deliveredToParent: true }, "leaf-chain");
+    const b = chainRecord("B", {
+      status: "failed",
+      result: { agentName: "leaf", status: "failed", report: "boom-B", turns: 1, toolCalls: 1 },
+    }, "leaf-chain");
+    const { host } = steerHostFor([nexus, a, b]);
+    expect(isUnconsumedReport(a)).toBe(false);
+    expect(isUnconsumedReport(b)).toBe(true);
+
+    const batch = await nextChildReportForDelegation(host, nexus, new AbortController().signal);
+    expect(batch?.childIds).toEqual(["B"]);
+    expect(batch?.text).toContain("boom-B");
+    expect(batch?.text).not.toContain("report-A");
+    expect(a.reportSupersededBy).toBeUndefined();
+
+    markChildReportsDelivered(host, batch!.childIds);
+    expect(b.deliveredToParent).toBe(true);
+    expect(b.reportDelivered).toBe(false);
+    expect(a.reportSupersededBy).toBeUndefined();
+    await expect(
+      nextChildReportForDelegation(host, nexus, new AbortController().signal),
+    ).resolves.toBeUndefined();
   });
 });

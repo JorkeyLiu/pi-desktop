@@ -57,6 +57,7 @@ fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
         active_revision: None,
         tool_name: None,
         tool_call_id: None,
+        provider_tool_call_id: None,
         tool_status: None,
         tool_args: None,
         tool_result: None,

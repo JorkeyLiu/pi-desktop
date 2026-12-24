@@ -232,6 +232,19 @@ describe("createHeadlessLaunchResolver", () => {
     });
   });
 
+  it("ignores a legacy subagentContinueOnText setting instead of forwarding it", async () => {
+    const { host } = hostWith([provider], { p1: "sk-test" });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    for (const legacy of [true, "not-a-boolean", 1]) {
+      const launch = await resolver.resolve(
+        "s1",
+        { providerId: "p1", modelId: "gpt-a" },
+        { defaultMode: "agent", subagentContinueOnText: legacy } as never,
+      );
+      expect(launch.sidecarParams).not.toHaveProperty("subagentContinueOnText");
+    }
+  });
+
   it("falls back to the default provider and refuses a provider without a secret", async () => {
     const { host } = hostWith([provider, { ...provider, id: "p2", name: "Other", hasSecret: false }], { p1: "sk" });
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });

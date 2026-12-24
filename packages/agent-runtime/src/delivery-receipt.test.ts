@@ -223,3 +223,42 @@ describe("TaskWait result receipts", () => {
     expect(waited.reportDelivered).toBeUndefined();
   });
 });
+
+describe("per-owner receipt logs", () => {
+  it("never lets identical tool call ids in two owner logs consume each other", () => {
+    const rootLog = new DeliveryReceipts();
+    const runLog = new DeliveryReceipts();
+    const rootRecord = settlingRecord("root-report");
+    const runRecord = settlingRecord("run-report");
+    rootLog.expectWaitResult("call-1", batch("root text", [rootRecord], ["root-report"]));
+    runLog.expectWaitResult("call-1", batch("run text", [runRecord], ["run-report"]));
+
+    // Accepting in the run's log marks only the run's record.
+    expect(runLog.accept({ role: "toolResult", toolCallId: "call-1", content: textBlocks("run text") })).toEqual(["run-report"]);
+    expect(runRecord.reportDelivered).toBe(true);
+    expect(rootRecord.reportDelivered).toBeUndefined();
+    expect(rootLog.pendingCount).toBe(1);
+
+    // A replaced result in the root log consumes only the root receipt.
+    expect(rootLog.accept({ role: "toolResult", toolCallId: "call-1", content: textBlocks("replaced") })).toEqual([]);
+    expect(rootRecord.reportDelivered).toBeUndefined();
+    expect(rootLog.pendingCount).toBe(0);
+  });
+
+  it("clearing one owner log leaves another owner's pending receipt acceptable", () => {
+    const rootLog = new DeliveryReceipts();
+    const runLog = new DeliveryReceipts();
+    const dropped = settlingRecord("dropped");
+    const kept = settlingRecord("kept");
+    rootLog.expectWaitResult("call-1", batch("root text", [dropped], ["dropped"]));
+    runLog.expectWaitResult("call-1", batch("run text", [kept], ["kept"]));
+
+    // The root run ending (agent_end/dispose clear) must not drop a nested
+    // run's pending receipt: the unclaimed report stays pending for its owner.
+    rootLog.clear();
+    expect(rootLog.accept({ role: "toolResult", toolCallId: "call-1", content: textBlocks("root text") })).toEqual([]);
+    expect(dropped.reportDelivered).toBeUndefined();
+    expect(runLog.accept({ role: "toolResult", toolCallId: "call-1", content: textBlocks("run text") })).toEqual(["kept"]);
+    expect(kept.reportDelivered).toBe(true);
+  });
+});

@@ -1116,6 +1116,12 @@ type Block =
   `turns` holds the summable rollup — no `json_each` at query time. Optional
   response stream duration and estimated tool token footprints are preserved
   with the message metadata so the context inspector survives reload.
+- A tool row may carry the provider-issued call id the runtime supplied as
+  `meta.providerToolCallId`. The host preserves it verbatim across writes
+  and reads; it never enters the canonical blocks or visible content, is
+  never a query, identity, or permission key, and stays absent on rows
+  written before it existed. No column or migration: like the attribution
+  fields below, it is line metadata.
 - Ordering: `seq` is allocated O(1) inside the index transaction via
   `UPDATE sessions SET last_seq = last_seq + 1 … RETURNING last_seq`; the
   file's line order is the same ordering. `UNIQUE(session_id, seq)` doubles

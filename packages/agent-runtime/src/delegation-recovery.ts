@@ -38,7 +38,7 @@ import {
 } from "@pi-desktop/shared";
 import { isRecord, timestampMs } from "./agent-messages.js";
 import type { SubagentHandoffPersistenceError } from "./subagent-handoff.js";
-import { persistedAgentName } from "./delegation-history.js";
+import { persistedTaskIdentity } from "./delegation-history.js";
 import type { DelegationView, UserIntervention, WaitResultSnapshot } from "./subagent-progress.js";
 
 /**
@@ -60,6 +60,8 @@ export type RecoveredReportSource =
 
 /** One parent-owned delegation rebuilt from history: data only, never live. */
 export type RecoveredDelegation = DelegationView & {
+  /** Stable definition id the Task row recorded, when it recorded one. */
+  agentId?: string;
   /**
    * Canonical per-run generation throughput, cached when a live run settles
    * so pruning cannot hide it. Absent for history-rebuilt entries: legacy
@@ -117,7 +119,10 @@ export type SettledDelegationInput = {
 type TaskRowInfo = {
   delegationId: string;
   toolCallId: string;
+  /** Recorded display name — the stamp delegate rows carry (shared resolution). */
   agentName: string;
+  /** Stable definition id the row recorded, when it recorded one. */
+  agentId?: string;
   row: UiMessage;
   details?: Record<string, unknown>;
   args?: Record<string, unknown>;
@@ -272,16 +277,20 @@ export function buildRecoveredDelegations(
     const details = detailsOf(row);
     const delegationId = stringValue(details, "delegationId");
     if (!delegationId) continue;
-    const agentName = persistedAgentName(
-      stringValue(args, "agent") ?? stringValue(details, "agent") ?? "",
-    );
-    if (!agentName) continue;
+    // Same recorded identity the chain rebuild reads: display name for the
+    // report gate below, stable id when the row recorded one. Folding the
+    // id in `args` into a slug here would never match the display name the
+    // delegate's rows are stamped with, and the report would be lost.
+    const identity = persistedTaskIdentity(args, details);
+    if (!identity) continue;
+    const { agentName, agentId } = identity;
     // A settled delegation rewrites its own `Task` row; the newest copy is the
     // one that carries the final status, so a repeated call id is overwritten.
     rows.set(delegationId, {
       delegationId,
       toolCallId: row.toolCallId,
       agentName,
+      ...(agentId ? { agentId } : {}),
       row,
       ...(details ? { details } : {}),
       ...(args ? { args } : {}),
@@ -313,7 +322,8 @@ export function buildRecoveredDelegations(
   }
 
   // Report evidence 2: the delegate's own final assistant row. Its call id
-  // identifies the run, and its agent name pins the row to that chain.
+  // identifies the run, and its agent name — the recorded display name the
+  // shared identity resolution read off the Task row — pins it to this chain.
   const lastAssistant = new Map<string, UiMessage>();
   const lastRowAt = new Map<string, number>();
   for (const row of transcript) {
@@ -380,6 +390,7 @@ export function buildRecoveredDelegations(
       delegationId: info.delegationId,
       toolCallId: info.toolCallId,
       agentName: info.agentName,
+      ...(info.agentId ? { agentId: info.agentId } : {}),
       status,
       statusSource,
       startedAt: info.startedAt,

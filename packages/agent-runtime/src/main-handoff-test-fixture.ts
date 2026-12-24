@@ -2,12 +2,14 @@
  * Shared scenario harness for main-session self-handoff lifecycle tests.
  *
  * This is the one fake-provider/durable-line harness the main-handoff suites
- * drive: a scripted `streamSimple` stands in for the provider, and the host
- * fake stands in for the durable transcript/checkpoint line, so a scenario
- * exercises the real runtime lifecycle (ask -> submit -> install/rebuild/
- * undo, provider retry, restart replay) rather than a re-implementation of
- * it. The durable line is the same array the runtime was constructed with,
- * so a fresh runtime over the same arrays models a restart.
+ * drive: a scripted `streamSimple` stands in for the conversational
+ * provider and a scripted `completeSimple` stands in for the runtime-owned
+ * handoff's isolated summary request, while the host fake stands in for the
+ * durable transcript/checkpoint line -- so a scenario exercises the real
+ * runtime lifecycle (boundary attempt -> summary -> install/rebuild/undo,
+ * provider retry, restart replay) rather than a re-implementation of it.
+ * The durable line is the same array the runtime was constructed with, so
+ * a fresh runtime over the same arrays models a restart.
  */
 import { vi } from "vitest";
 import {
@@ -98,11 +100,21 @@ export type Harness = {
   failHandoffCheckpoint: { current: boolean };
   /** While current, the durable compaction-source read throws (host down). */
   failCompactionSource: { current: boolean };
+  /** How many durable compaction-source reads the runtime has started. */
+  compactionSourceReads: { current: number };
   requests: Array<{
     texts: string[];
     tools: string[];
     modelId?: string;
     contextWindow?: number;
+  }>;
+  /** Every isolated summary request the runtime-owned handoff sent. */
+  summaryRequests: Array<{
+    texts: string[];
+    tools: string[];
+    disableContinuation?: boolean;
+    cacheRetention?: string;
+    signal?: AbortSignal;
   }>;
   events: unknown[];
 };
@@ -179,18 +191,40 @@ export function createHarness(opts: {
   mainSelfHandoff?: MainSelfHandoffSettings;
   provider?: RuntimeProviderConfig;
   replies?: AssistantMessage[];
+  /**
+   * Scripted isolated-summary replies, consumed in order by the
+   * runtime-owned handoff. An `Error` entry makes that send throw. When
+   * exhausted, the default reply is `HANDOFF SUMMARY DEFAULT`.
+   */
+  summaryReplies?: Array<AssistantMessage | Error>;
   messages?: UiMessage[];
   compactions?: ContextCompactionRecord[];
-  /** Fired synchronously inside the fake stream when a request carried the ask. */
+  /** Fired synchronously inside the fake summary send (the old ask hook). */
   onAsk?: (runtime: DesktopAgentRuntime) => void;
+  /**
+   * When set, the durable compaction-source read at this 0-based count is
+   * held until the promise resolves (its snapshot is taken after the hold,
+   * so a delayed read observes rows appended meanwhile -- the delayed
+   * capture the frozen-boundary contract must still phrase against).
+   */
+  holdCompactionSourceIndex?: number;
+  holdCompactionSourcePromise?: Promise<unknown>;
+  /** Fired when the durable compaction-source read at this count starts. */
+  onCompactionSourceRead?: (count: number) => void;
   /** Fired synchronously inside the fake stream for every request, with its 0-based index. */
   onRequest?: (index: number, runtime: DesktopAgentRuntime) => void;
   /**
-   * When set, the first ask-carrying request's reply is held until this
-   * promise resolves: the in-flight request stays open while the test
-   * queues a rebuild/undo/steer against the running turn, with no timers.
+   * When set, the first summary request's reply is held until this promise
+   * resolves: the boundary attempt stays in flight while the test cancels,
+   * steers, or queues against the running turn, with no timers.
    */
   holdAskRequest?: Promise<unknown>;
+  /**
+   * Hold the summary send at this 0-based index in `summaryRequests`
+   * until the promise resolves (instead of the first summary send).
+   */
+  holdSummaryIndex?: number;
+  holdSummaryPromise?: Promise<unknown>;
   /**
    * Hold the reply of the request at this 0-based index in `requests`
    * until the promise resolves (e.g. the continuation request after a
@@ -204,15 +238,27 @@ export function createHarness(opts: {
   const appendedMessages: UiMessage[] = [];
   const failHandoffCheckpoint = { current: false };
   const failCompactionSource = { current: false };
-  let askHoldUsed = false;
+  const compactionSourceReads = { current: 0 };
   let indexedHoldUsed = false;
   const requests: Harness["requests"] = [];
+  const summaryRequests: Harness["summaryRequests"] = [];
   const replies = [...(opts.replies ?? [])];
+  const summaryReplies = [...(opts.summaryReplies ?? [])];
+  const summaryHoldUsed = { current: false };
   const events: unknown[] = [];
   const toolStarts = new Map<string, { toolName: string; args: unknown }>();
 
   const call = vi.fn(async (method: string, params: Record<string, unknown>) => {
     if (method === COMPACTION_SOURCE_METHOD) {
+      const readIndex = compactionSourceReads.current;
+      compactionSourceReads.current += 1;
+      opts.onCompactionSourceRead?.(readIndex);
+      if (
+        opts.holdCompactionSourceIndex !== undefined &&
+        readIndex === opts.holdCompactionSourceIndex
+      ) {
+        await (opts.holdCompactionSourcePromise ?? opts.holdAskRequest);
+      }
       if (failCompactionSource.current) throw new Error("host down");
       return durableTranscriptSnapshot({ messages, compactions });
     }
@@ -328,22 +374,13 @@ export function createHarness(opts: {
             ? modelRecord.contextWindow
             : undefined,
       });
-      if (opts.onAsk && texts.join("\n").includes("[Context handoff required]")) {
-        opts.onAsk(runtime);
-      }
       opts.onRequest?.(requests.length - 1, runtime);
       const reply = replies.shift() ?? textReply("done");
       const stream = createAssistantMessageEventStream();
       const held =
-        (opts.holdAskRequest !== undefined &&
-          !askHoldUsed &&
-          texts.join("\n").includes("[Context handoff required]")) ||
-        (opts.holdRequestIndex !== undefined &&
-          !indexedHoldUsed &&
-          requests.length - 1 === opts.holdRequestIndex);
-      if (opts.holdAskRequest !== undefined && texts.join("\n").includes("[Context handoff required]")) {
-        askHoldUsed = true;
-      }
+        opts.holdRequestIndex !== undefined &&
+        !indexedHoldUsed &&
+        requests.length - 1 === opts.holdRequestIndex;
       if (opts.holdRequestIndex !== undefined && requests.length - 1 === opts.holdRequestIndex) {
         indexedHoldUsed = true;
       }
@@ -368,7 +405,61 @@ export function createHarness(opts: {
       });
       return stream;
     },
+    completeSimple: async (
+      _model: unknown,
+      context: { messages?: unknown[]; tools?: Array<{ name?: string }> },
+      options?: {
+        signal?: AbortSignal;
+        disableContinuation?: boolean;
+        cacheRetention?: string;
+      },
+    ) => {
+      const texts = (context.messages ?? []).map((message) => {
+        const m = message as { role?: string; content?: unknown };
+        if (typeof m.content === "string") return `${m.role}: ${m.content}`;
+        if (Array.isArray(m.content)) {
+          return `${m.role}: ${m.content
+            .map((block) => {
+              const b = block as { type?: string; text?: string };
+              return b.type === "text" ? (b.text ?? "") : "";
+            })
+            .join(" ")}`;
+        }
+        return `${m.role}:`;
+      });
+      summaryRequests.push({
+        texts,
+        tools: (context.tools ?? []).map((tool) => String(tool.name ?? "")),
+        disableContinuation: options?.disableContinuation,
+        cacheRetention: options?.cacheRetention,
+        signal: options?.signal,
+      });
+      opts.onAsk?.(runtime);
+      const summaryIndex = summaryRequests.length - 1;
+      if (opts.holdSummaryIndex !== undefined) {
+        if (summaryIndex === opts.holdSummaryIndex) {
+          await (opts.holdSummaryPromise ?? opts.holdAskRequest);
+        }
+      } else if (opts.holdAskRequest !== undefined && !summaryHoldUsed.current) {
+        summaryHoldUsed.current = true;
+        await opts.holdAskRequest;
+      }
+      if (options?.signal?.aborted) {
+        return assistantMessage({
+          content: [],
+          stopReason: "aborted",
+          ...( { errorMessage: "aborted" } as Partial<AssistantMessage>),
+        });
+      }
+      const next = summaryReplies.shift();
+      if (next instanceof Error) throw next;
+      return next ?? textReply("HANDOFF SUMMARY DEFAULT");
+    },
   };
+  // Scripted-failure suites pin the handoff backoff to zero (the
+  // providerRetryHeaders precedent in main-handoff-provider-retry).
+  (runtime as unknown as { handoffRetryDelayMs?: (a: number) => number }).handoffRetryDelayMs =
+    () => 0;
   Object.defineProperty(runtime as unknown as Record<string, unknown>, "models", {
     configurable: true,
     get: () => fakeModels,
@@ -382,7 +473,9 @@ export function createHarness(opts: {
     appendedMessages,
     failHandoffCheckpoint,
     failCompactionSource,
+    compactionSourceReads,
     requests,
+    summaryRequests,
     events,
   };
 }

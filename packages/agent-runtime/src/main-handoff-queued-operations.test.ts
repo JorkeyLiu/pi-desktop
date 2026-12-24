@@ -1,26 +1,29 @@
 import { describe, expect, it } from "vitest";
-import type { ContextCompactionRecord, SessionThinkingLevel } from "@pi-desktop/shared";
 import {
   assistantMessage,
   createHarness,
   deferred,
   handoffCheckpoints,
-  handoffReply,
   textReply,
   type Harness,
 } from "./main-handoff-test-fixture.js";
 
 /**
- * Scenario coverage: an accepted main handoff parked at its safe boundary
- * meets a user operation queued behind the same running turn — a manual
- * task-flow/message-flow rebuild, a queued undo, or ordinary steering.
+ * Scenario coverage: a runtime-owned main handoff attempt in flight at
+ * a safe boundary meets a user operation queued behind the same running
+ * turn -- a manual task-flow/message-flow rebuild, a queued undo, or
+ * ordinary steering.
  *
- * ADR 0356 fixes the priority: manual operations keep priority (a queued
+ * ADR 0357 fixes the priority: manual operations keep priority (a queued
  * rebuild drains first, a queued undo blocks advancing), and pending
- * steering defers an install until that input has landed. These suites
- * drive the real runtime lifecycle through the scripted provider and the
- * durable checkpoint line; "held" requests are explicit promise gates, so
- * the interleaving is synchronous and timer-free.
+ * steering defers an install until that input has landed. The boundary
+ * owner drains the manual queue BEFORE attempting; an operation queued
+ * DURING the isolated summary makes the install callback refuse (soft
+ * install failure), and the next boundary -- after the drain -- makes a
+ * fresh attempt. These suites drive the real runtime lifecycle through
+ * the scripted provider and the durable checkpoint line; "held" sends
+ * are explicit promise gates, so the interleaving is synchronous and
+ * timer-free.
  */
 
 function turnIdOf(h: Harness): string {
@@ -38,6 +41,19 @@ function checkpointKinds(h: Harness): string[] {
 
 function requestTexts(h: Harness, index: number): string {
   return h.requests[index]!.texts.join("\n");
+}
+
+/**
+ * Terminal-boundary installs replace the live context in place with no
+ * following request in the same run (there is no forced continuation in
+ * the runtime-owned lifecycle): the NEXT prompt's first request is the
+ * one that carries the installed context. Its boundary sends nothing
+ * (the install reset the segment; no tool work rearms a resend).
+ */
+async function nextRequestAfterBoundary(h: Harness, suffix: string): Promise<string> {
+  const before = h.requests.length;
+  await h.runtime.prompt("what next", `u-follow-${suffix}`, `turn-follow-${suffix}`);
+  return requestTexts(h, before);
 }
 
 const STEER_TEXT = "STEERED DIRECTION: prefer the smaller scope";
@@ -89,39 +105,52 @@ function steerRow(id: string, withImage: boolean) {
   };
 }
 
+function bashWork(id: string, text = "working") {
+  return assistantMessage({
+    content: [
+      { type: "text", text },
+      { type: "toolCall", id, name: "Bash", arguments: { command: "true" } },
+    ],
+    stopReason: "toolUse",
+  });
+}
+
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-describe("parked main handoff × queued manual operations", () => {
-  it("queued task-flow rebuild drains before the parked handoff installs; neither injection nor notice is lost or duplicated", async () => {
+const TINY = { kind: "context-tokens", value: 1_000 } as const;
+
+describe("runtime-owned handoff x queued manual operations", () => {
+  it("a rebuild queued during the held summary drains before the next attempt installs; neither injection nor notice is lost or duplicated", async () => {
     const gate = deferred();
-    const askSeen = deferred();
+    const summarySeen = deferred();
     const h = createHarness({
-      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
-      holdAskRequest: gate.promise,
-      onAsk: () => askSeen.resolve(),
-      replies: [
-        handoffReply("call-h1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("continued answer"),
-      ],
+      mainSelfHandoff: TINY,
+      holdSummaryIndex: 0,
+      holdSummaryPromise: gate.promise,
+      onAsk: () => summarySeen.resolve(),
+      replies: [bashWork("call-q1-w", "working"), textReply("continued answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE"), textReply("HANDOFF PROSE ONE")],
     });
     const before = structuredClone(h.messages);
     const running = h.runtime.prompt("continue please", "u-q1", "turn-q1");
-    await askSeen.promise;
-    // The ask-carrying request is in flight (held): queue the rebuild.
+    await summarySeen.promise;
+    // The isolated summary is in flight (held): queue the rebuild.
     expect(await h.runtime.requestTaskFlowRebuild("task_flow")).toBe(true);
     gate.resolve();
     await running;
 
-    // Manual rebuild first, handoff install second: exactly one each.
+    // The queued rebuild drained before any install (the held attempt's
+    // install refused over the queued operation), then a fresh attempt
+    // installed on top: exactly one each, in that order.
     expect(checkpointKinds(h)).toEqual(["rebuild:task_flow", "handoff"]);
     expect(handoffCheckpoints(h)).toHaveLength(1);
-    const continued = requestTexts(h, 1);
+    const continued = requestTexts(h, h.requests.length - 1);
     expect(continued).toContain("[main-session handoff 1]");
     expect(countOccurrences(continued, "HANDOFF PROSE ONE")).toBe(1);
-    // The manual task-flow projection is superseded by the handoff install,
-    // whose tail is the message-flow projection: process prose stays out.
+    // The handoff install's tail is the message-flow projection: process
+    // prose stays out.
     expect(continued).not.toContain("Let me check the workspace first.");
     // No handoff injection or its prose ever became a raw user row.
     expect(
@@ -137,73 +166,157 @@ describe("parked main handoff × queued manual operations", () => {
     await h.runtime.dispose();
   });
 
-  it("queued undo blocks the handoff install at its boundary; the install then lands on the restored context", async () => {
+  it("a rebuild drained at the same boundary is what the handoff decision and summary input phrase against (no stale pre-drain messages)", async () => {
+    // Threshold sits above the prompt-boundary occupancy but below the
+    // occupancy after one large progress reply, so the first attempt
+    // happens at the prepareNextTurn boundary after the tool turn --
+    // the same boundary that drains the queued rebuild.
+    const probe = createHarness({ mainSelfHandoff: TINY });
+    const { installedTokens } = await import("./main-handoff-test-fixture.js");
+    const installed = installedTokens(probe.runtime);
+    await probe.runtime.dispose();
     const gate = deferred();
-    const askSeen = deferred();
-    let asksSeen = 0;
+    const requestSeen = deferred();
+    const bigBash = assistantMessage({
+      content: [
+        { type: "text", text: `progress ${"p".repeat(24_000)}` },
+        { type: "toolCall", id: "call-f2-w", name: "Bash", arguments: { command: "true" } },
+      ],
+      stopReason: "toolUse",
+    });
     const h = createHarness({
-      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
-      holdRequestIndex: 4,
+      mainSelfHandoff: { kind: "context-tokens", value: installed + 1_500 },
+      holdRequestIndex: 0,
       holdRequestPromise: gate.promise,
-      onAsk: () => {
-        asksSeen += 1;
-        if (asksSeen === 2) askSeen.resolve();
+      onRequest: (index) => {
+        if (index === 0) requestSeen.resolve();
+      },
+      replies: [bigBash, textReply("continued answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
+    });
+    const running = h.runtime.prompt("continue please", "u-f2r", "turn-f2r");
+    await requestSeen.promise;
+    // No summary yet: the prompt boundary was below threshold.
+    expect(h.summaryRequests).toHaveLength(0);
+    // Queue the rebuild while the bash turn streams: it drains at the
+    // prepareNextTurn boundary after the tool settles -- the SAME
+    // boundary that then makes the (now-crossed) handoff attempt.
+    expect(await h.runtime.requestTaskFlowRebuild("task_flow")).toBe(true);
+    gate.resolve();
+    await running;
+
+    expect(checkpointKinds(h)).toEqual(["rebuild:task_flow", "handoff"]);
+    expect(h.summaryRequests).toHaveLength(1);
+    const summaryText = h.summaryRequests[0]!.texts.join("\n");
+    // The summary input is the REBUILT live projection: it carries the
+    // task-flow boundary notice the drain just installed. The caller's
+    // pre-drain snapshot had no such notice -- a stale-phrased attempt
+    // would have summarized that instead.
+    expect(summaryText).toContain("rebuilt deterministically as task flow");
+    const continued = requestTexts(h, h.requests.length - 1);
+    expect(continued).toContain("[main-session handoff 1]");
+    expect(countOccurrences(continued, "HANDOFF PROSE ONE")).toBe(1);
+    await h.runtime.dispose();
+  });
+
+  it("an undo drained at the same boundary restores the summary input: the attempt phrases against the restored context, not the pre-undo handoff projection", async () => {
+    const gate = deferred();
+    const requestSeen = deferred();
+    const h = createHarness({
+      mainSelfHandoff: TINY,
+      holdRequestIndex: 2,
+      holdRequestPromise: gate.promise,
+      onRequest: (index) => {
+        if (index === 2) requestSeen.resolve();
       },
       replies: [
-        handoffReply("call-h1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
         textReply("continued answer"),
-        assistantMessage({
-          content: [
-            { type: "text", text: "working" },
-            { type: "toolCall", id: "call-w1", name: "Bash", arguments: { command: "true" } },
-          ],
-          stopReason: "toolUse",
-        }),
-        assistantMessage({
-          content: [
-            { type: "text", text: "working more" },
-            { type: "toolCall", id: "call-w2", name: "Bash", arguments: { command: "true" } },
-          ],
-          stopReason: "toolUse",
-        }),
-        handoffReply("call-h2", "HANDOFF PROSE TWO", "HANDOFF PROSE TWO"),
+        bashWork("call-f2-w1", "working one"),
+        bashWork("call-f2-w2", "working two"),
         textReply("continued again"),
+      ],
+      summaryReplies: [textReply("HANDOFF PROSE ONE"), textReply("HANDOFF PROSE TWO")],
+    });
+    // Prompt 1 installs generation 1 (its projection is live afterwards).
+    await h.runtime.prompt("continue please", "u-f2u1", "turn-f2u1");
+    expect(checkpointKinds(h)).toEqual(["handoff"]);
+
+    // Prompt 2: two real tool turns rearm the no-progress gate. The undo
+    // is queued during the SECOND bash request, so it drains at the very
+    // boundary that makes the next handoff attempt (toolCalls=2).
+    const running = h.runtime.prompt("again please", "u-f2u2", "turn-f2u2");
+    await requestSeen.promise;
+    expect(await h.runtime.undoContextRebuild()).toBe(true);
+    gate.resolve();
+    await running;
+
+    expect(checkpointKinds(h)).toEqual(["handoff", "undo", "handoff"]);
+    expect(h.summaryRequests).toHaveLength(2);
+    const summaryText = h.summaryRequests[1]!.texts.join("\n");
+    // Post-undo the live context is the restored raw window: the raw
+    // history is back and the generation-1 injection is gone. A stale
+    // pre-drain snapshot would have carried "[main-session handoff 1]"
+    // and HANDOFF PROSE ONE into the summary instead.
+    expect(summaryText).toContain("Let me check the workspace first.");
+    expect(summaryText).not.toContain("[main-session handoff 1]");
+    expect(summaryText).not.toContain("HANDOFF PROSE ONE");
+    const continued = requestTexts(h, h.requests.length - 1);
+    expect(continued).toContain("[main-session handoff 2]");
+    expect(countOccurrences(continued, "HANDOFF PROSE TWO")).toBe(1);
+    await h.runtime.dispose();
+  });
+
+  it("an undo queued during the held summary blocks that install; the fresh attempt then lands on the restored context", async () => {
+    const gate = deferred();
+    const summarySeen = deferred();
+    let sendsSeen = 0;
+    const h = createHarness({
+      mainSelfHandoff: TINY,
+      holdSummaryIndex: 1,
+      holdSummaryPromise: gate.promise,
+      onAsk: () => {
+        sendsSeen += 1;
+        if (sendsSeen === 2) summarySeen.resolve();
+      },
+      replies: [textReply("continued answer"), bashWork("call-q2-w1"), bashWork("call-q2-w2"), textReply("continued again"), textReply("after boundary answer")],
+      summaryReplies: [
+        textReply("HANDOFF PROSE ONE"),
+        textReply("HANDOFF PROSE TWO"),
+        textReply("HANDOFF PROSE TWO"),
       ],
     });
     await h.runtime.prompt("continue please", "u-q2a", "turn-q2a");
     expect(checkpointKinds(h)).toEqual(["handoff"]);
 
     const running = h.runtime.prompt("again please", "u-q2b", "turn-q2b");
-    await askSeen.promise;
+    await summarySeen.promise;
     expect(await h.runtime.undoContextRebuild()).toBe(true);
     gate.resolve();
     await running;
 
-    // Undo drained first (context_restore), then the parked submission
+    // Undo drained first (context_restore), then a fresh attempt
     // installed on top of the restored context: latest injection only.
     expect(checkpointKinds(h)).toEqual(["handoff", "undo", "handoff"]);
-    const last = requestTexts(h, h.requests.length - 1);
+    const last = await nextRequestAfterBoundary(h, "q2");
     expect(last).toContain("[main-session handoff 2]");
     expect(countOccurrences(last, "HANDOFF PROSE TWO")).toBe(1);
     expect(last).not.toContain("[main-session handoff 1]");
     await h.runtime.dispose();
   });
 
-  it("ordinary steering arriving before the install boundary lands first: no request carries the injection without the steering, and nothing is lost or duplicated", async () => {
+  it("ordinary steering arriving during the held summary lands before any injection is carried: no request carries the injection without the steering, and nothing is lost or duplicated", async () => {
     const gate = deferred();
-    const askSeen = deferred();
+    const summarySeen = deferred();
     const h = createHarness({
-      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
-      holdAskRequest: gate.promise,
-      onAsk: () => askSeen.resolve(),
-      replies: [
-        handoffReply("call-h1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("answer after steer"),
-        textReply("final continuation"),
-      ],
+      mainSelfHandoff: TINY,
+      holdSummaryIndex: 0,
+      holdSummaryPromise: gate.promise,
+      onAsk: () => summarySeen.resolve(),
+      replies: [textReply("answer after steer"), textReply("final continuation")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
     const running = h.runtime.prompt("continue please", "u-q3", "turn-q3");
-    await askSeen.promise;
+    await summarySeen.promise;
     const accepted = h.runtime.steer(
       { text: "STEERED DIRECTION: prefer the smaller scope" },
       turnIdOf(h),
@@ -231,44 +344,42 @@ describe("parked main handoff × queued manual operations", () => {
     const finalText = requestTexts(h, h.requests.length - 1);
     expect(finalText).toContain("[main-session handoff 1]");
     expect(countOccurrences(finalText, "STEERED DIRECTION")).toBe(1);
-    expect(
-      h.messages.filter((m) => m.id === "u-steer-1"),
-    ).toHaveLength(1);
+    expect(h.messages.filter((m) => m.id === "u-steer-1")).toHaveLength(1);
     expect(
       h.messages.some((m) => m.role === "user" && m.content.includes("[main-session handoff")),
     ).toBe(false);
     await h.runtime.dispose();
   });
 
-  it("a rebuild queued after a soft-failed install drains before the terminal-boundary install retry", async () => {
-    // First install attempt soft-fails (host down for handoff checkpoints);
-    // the continuation request is held while the user queues a rebuild.
-    // Priority must hold at the terminal boundary too: the queued manual
-    // operation drains first, then the parked submission installs, so the
-    // run continues on a context carrying both decisions.
+  it("a rebuild queued after a soft-failed install drains before the next attempt installs", async () => {
+    // First install attempt soft-fails (host down for handoff
+    // checkpoints); the conversational request is held while the user
+    // queues a rebuild. Priority must hold at the next boundary: the
+    // queued manual operation drains first, then a fresh attempt
+    // installs, so the run continues on a context carrying both
+    // decisions.
     const gate = deferred();
-    let continuationSeenResolve: () => void = () => {};
-    const continuationSeen = new Promise<void>((resolve) => {
-      continuationSeenResolve = resolve;
-    });
-    let requestCount = 0;
+    const requestSeen = deferred();
     const h = createHarness({
-      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
-      holdRequestIndex: 1,
+      mainSelfHandoff: TINY,
+      holdRequestIndex: 0,
       holdRequestPromise: gate.promise,
-      onAsk: () => {
-        requestCount += 1;
-        if (requestCount >= 1) continuationSeenResolve();
+      onRequest: (index) => {
+        if (index === 0) requestSeen.resolve();
       },
-      replies: [
-        handoffReply("call-h1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("plain next answer"),
-        textReply("continued on rebuilt context"),
+      replies: [bashWork("call-q4-w", "working"), textReply("continued on rebuilt context")],
+      // Attempt 1 (request boundary) and the terminal-boundary retry
+      // while the host is down both soft-fail; the post-drain attempt
+      // is the third summary.
+      summaryReplies: [
+        textReply("HANDOFF PROSE ONE"),
+        textReply("HANDOFF PROSE ONE"),
+        textReply("HANDOFF PROSE ONE"),
       ],
     });
     h.failHandoffCheckpoint.current = true;
     const running = h.runtime.prompt("continue please", "u-q4", "turn-q4");
-    await continuationSeen;
+    await requestSeen.promise;
     expect(await h.runtime.requestTaskFlowRebuild("task_flow")).toBe(true);
     h.failHandoffCheckpoint.current = false;
     gate.resolve();
@@ -281,72 +392,65 @@ describe("parked main handoff × queued manual operations", () => {
     await h.runtime.dispose();
   });
 
-  it("an undo queued after a soft-failed install blocks the terminal-boundary install retry until the undo drains", async () => {
+  it("an undo queued after a soft-failed install drains before the next attempt installs on the restored context", async () => {
     const gate = deferred();
-    let asks = 0;
-    const seen = deferred();
-    const bashWork = (id: string) =>
-      assistantMessage({
-        content: [
-          { type: "text", text: "working" },
-          { type: "toolCall", id, name: "Bash", arguments: { command: "true" } },
-        ],
-        stopReason: "toolUse",
-      });
+    const requestSeen = deferred();
     const h = createHarness({
-      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
-      holdRequestIndex: 4,
+      mainSelfHandoff: TINY,
+      holdRequestIndex: 3,
       holdRequestPromise: gate.promise,
-      onAsk: () => {
-        asks += 1;
-        if (asks === 2) seen.resolve();
+      onRequest: (index) => {
+        if (index === 3) requestSeen.resolve();
       },
       replies: [
-        handoffReply("call-h1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
         textReply("continued answer"),
-        bashWork("call-w1"),
-        bashWork("call-w2"),
-        handoffReply("call-h2", "HANDOFF PROSE TWO", "HANDOFF PROSE TWO"),
-        textReply("plain next answer"),
+        bashWork("call-q5-w1"),
+        bashWork("call-q5-w2"),
         textReply("continued on restored context"),
+        textReply("after boundary answer"),
+      ],
+      summaryReplies: [
+        textReply("HANDOFF PROSE ONE"),
+        // Prompt 2's attempts while the host is down.
+        textReply("HANDOFF PROSE TWO"),
+        textReply("HANDOFF PROSE TWO"),
+        // The post-drain attempt.
+        textReply("HANDOFF PROSE TWO"),
       ],
     });
     await h.runtime.prompt("first please", "u-q5a", "turn-q5a");
     expect(checkpointKinds(h)).toEqual(["handoff"]);
     h.failHandoffCheckpoint.current = true;
     const running = h.runtime.prompt("again please", "u-q5b", "turn-q5b");
-    await seen.promise;
+    await requestSeen.promise;
     expect(await h.runtime.undoContextRebuild()).toBe(true);
     h.failHandoffCheckpoint.current = false;
     gate.resolve();
     await running;
 
     expect(checkpointKinds(h)).toEqual(["handoff", "undo", "handoff"]);
-    const continued = requestTexts(h, h.requests.length - 1);
+    const continued = await nextRequestAfterBoundary(h, "q5");
     expect(continued).toContain("[main-session handoff 2]");
     expect(countOccurrences(continued, "HANDOFF PROSE TWO")).toBe(1);
     expect(continued).not.toContain("Let me check the workspace first.");
     await h.runtime.dispose();
   });
-
 });
 
 describe("identical steering texts across an install boundary", () => {
   it("two identical steers, the second carrying an image, each reach the provider exactly once when both echoes are durable at capture", async () => {
     const gate = deferred();
-    const askSeen = deferred();
+    const summarySeen = deferred();
     const h = createHarness({
-      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
-      holdAskRequest: gate.promise,
-      onAsk: () => askSeen.resolve(),
-      replies: [
-        handoffReply("call-h1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("answer one"),
-        textReply("answer two"),
-      ],
+      mainSelfHandoff: TINY,
+      holdSummaryIndex: 0,
+      holdSummaryPromise: gate.promise,
+      onAsk: () => summarySeen.resolve(),
+      replies: [textReply("answer one"), textReply("answer two")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
     const running = h.runtime.prompt("continue please", "u-q6", "turn-q6");
-    await askSeen.promise;
+    await summarySeen.promise;
     h.runtime.steer(steerInput(false), turnIdOf(h), steerRow("u-steer-a", false));
     h.runtime.steer(steerInput(true), turnIdOf(h), steerRow("u-steer-b", true));
     gate.resolve();
@@ -355,7 +459,7 @@ describe("identical steering texts across an install boundary", () => {
     // The install landed; its tail already carries both steers, so the
     // queued copies must not duplicate either input in the request.
     expect(handoffCheckpoints(h)).toHaveLength(1);
-    const continued = requestTexts(h, 1);
+    const continued = requestTexts(h, h.requests.length - 1);
     expect(continued).toContain("[main-session handoff 1]");
     expect(countOccurrences(continued, STEER_TEXT)).toBe(2);
     // The image steer reaches the request in its tail form: words plus
@@ -371,19 +475,17 @@ describe("identical steering texts across an install boundary", () => {
 
   it("a fresh image steer whose echo has not reached the durable line at capture is not suppressed against the older identical steer", async () => {
     const gate = deferred();
-    const askSeen = deferred();
+    const summarySeen = deferred();
     const h = createHarness({
-      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
-      holdAskRequest: gate.promise,
-      onAsk: () => askSeen.resolve(),
-      replies: [
-        handoffReply("call-h1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("answer one"),
-        textReply("answer two"),
-      ],
+      mainSelfHandoff: TINY,
+      holdSummaryIndex: 0,
+      holdSummaryPromise: gate.promise,
+      onAsk: () => summarySeen.resolve(),
+      replies: [textReply("answer one"), textReply("answer two")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
     const running = h.runtime.prompt("continue please", "u-q7", "turn-q7");
-    await askSeen.promise;
+    await summarySeen.promise;
     h.runtime.steer(steerInput(false), turnIdOf(h), steerRow("u-steer-a", false));
     h.runtime.steer(steerInput(true), turnIdOf(h), steerRow("u-steer-b", true));
     // The host has not persisted the second echo yet: the install
@@ -397,7 +499,7 @@ describe("identical steering texts across an install boundary", () => {
     await running;
 
     expect(handoffCheckpoints(h)).toHaveLength(1);
-    const continued = requestTexts(h, 1);
+    const continued = requestTexts(h, h.requests.length - 1);
     expect(continued).toContain("[main-session handoff 1]");
     // Both distinct inputs reach the provider exactly once: the older
     // steer from the installed tail, the fresh image steer from its
@@ -426,29 +528,26 @@ describe("identical steering texts across an install boundary", () => {
   });
 });
 
-
-describe("manual operation queued at the terminal boundary (post soft-fail continuation)", () => {
-  it("a rebuild queued during the post-soft-fail continuation drains before the terminal install retry", async () => {
-    // The ask request (0) submits; its in-turn install soft-fails on the
-    // failing host; the plain continuation (1) runs on the old context
-    // while the user queues a rebuild. That continuation ends the run, so
-    // the queued rebuild reaches the terminal boundary BEFORE any later
-    // boundary could drain it: the manual operation must still win there.
+describe("manual operation queued at the terminal boundary (post soft-fail)", () => {
+  it("a rebuild queued during the post-soft-fail continuation drains before the terminal attempt installs", async () => {
+    // The request-boundary attempt soft-fails on the failing host; the
+    // conversational request (held) runs on the old context while the
+    // user queues a rebuild. That request ends the run, so the queued
+    // rebuild reaches the terminal boundary BEFORE any later boundary
+    // could drain it: the manual operation must still win there, and
+    // the terminal attempt then installs on the rebuilt context.
     const gate = deferred();
     const seen = deferred();
     const queued = deferred();
     const h = createHarness({
-      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
-      holdRequestIndex: 1,
+      mainSelfHandoff: TINY,
+      holdRequestIndex: 0,
       holdRequestPromise: gate.promise,
       onRequest: (index) => {
-        if (index === 1) seen.resolve();
+        if (index === 0) seen.resolve();
       },
-      replies: [
-        handoffReply("call-t1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("plain next answer"),
-        textReply("continued on rebuilt context"),
-      ],
+      replies: [textReply("plain next answer"), textReply("after boundary answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE"), textReply("HANDOFF PROSE ONE")],
     });
     h.failHandoffCheckpoint.current = true;
     const running = h.runtime.prompt("continue please", "u-t1", "turn-t1");
@@ -462,44 +561,36 @@ describe("manual operation queued at the terminal boundary (post soft-fail conti
     await running;
 
     expect(checkpointKinds(h)).toEqual(["rebuild:task_flow", "handoff"]);
-    const continued = requestTexts(h, h.requests.length - 1);
+    const continued = await nextRequestAfterBoundary(h, "t1");
     expect(continued).toContain("[main-session handoff 1]");
     expect(countOccurrences(continued, "HANDOFF PROSE ONE")).toBe(1);
     expect(countOccurrences(continued, "plain next answer")).toBe(1);
     await h.runtime.dispose();
   });
 
-  it("an undo queued during the post-soft-fail continuation blocks the terminal install retry until it drains", async () => {
+  it("an undo queued during the post-soft-fail continuation drains before the terminal attempt installs on the restored context", async () => {
     const gate = deferred();
     const seen = deferred();
     const queued = deferred();
-    let asks = 0;
-    const bashWork = (id: string) =>
-      assistantMessage({
-        content: [
-          { type: "text", text: "working" },
-          { type: "toolCall", id, name: "Bash", arguments: { command: "true" } },
-        ],
-        stopReason: "toolUse",
-      });
     const h = createHarness({
-      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
-      holdRequestIndex: 4,
+      mainSelfHandoff: TINY,
+      holdRequestIndex: 3,
       holdRequestPromise: gate.promise,
-      onAsk: () => {
-        asks += 1;
-      },
       onRequest: (index) => {
-        if (index === 4) seen.resolve();
+        if (index === 3) seen.resolve();
       },
       replies: [
-        handoffReply("call-t2a", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
         textReply("continued answer"),
         bashWork("call-tw1"),
         bashWork("call-tw2"),
-        handoffReply("call-t2b", "HANDOFF PROSE TWO", "HANDOFF PROSE TWO"),
         textReply("plain next answer"),
-        textReply("continued on restored context"),
+        textReply("after boundary answer"),
+      ],
+      summaryReplies: [
+        textReply("HANDOFF PROSE ONE"),
+        textReply("HANDOFF PROSE TWO"),
+        textReply("HANDOFF PROSE TWO"),
+        textReply("HANDOFF PROSE TWO"),
       ],
     });
     await h.runtime.prompt("first please", "u-t2a", "turn-t2a");
@@ -515,9 +606,8 @@ describe("manual operation queued at the terminal boundary (post soft-fail conti
     gate.resolve();
     await running;
 
-    expect(asks).toBe(2);
     expect(checkpointKinds(h)).toEqual(["handoff", "undo", "handoff"]);
-    const continued = requestTexts(h, h.requests.length - 1);
+    const continued = await nextRequestAfterBoundary(h, "t2");
     expect(continued).toContain("[main-session handoff 2]");
     expect(countOccurrences(continued, "HANDOFF PROSE TWO")).toBe(1);
     expect(continued).not.toContain("Let me check the workspace first.");

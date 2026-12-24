@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 // family, and host tool execution are the real built code. The scenario
 // callback receives every recorded request (model id, serialized messages,
 // tool names, harvested tool results by call id) and returns the next
-// assistant turn: { calls: [{id,name,args}], text } or { hold: Promise, ... }
-// to keep a request in flight until the scenario releases it.
+// assistant turn: { calls: [{id,name,args}], text }, { hold: Promise, ... }
+// to keep a request in flight until the scenario releases it, or
+// { httpStatus, httpError? } to answer with a scripted HTTP failure.
 
 export function messageText(message) {
   if (typeof message?.content === "string") return message.content;
@@ -123,6 +124,15 @@ export function createNestedDelegationModel(respond) {
         // exact JSON the runtime sent, not a reconstruction from messages.
         body: request,
         url: req.url ?? "",
+        // Request-shaping evidence for isolated-summary scenarios: the
+        // system/developer text (how a summary request is identified on
+        // the wire), the forced tool choice if any, and the headers.
+        systemText: (request.messages ?? [])
+          .filter((m) => m.role === "system" || m.role === "developer")
+          .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")))
+          .join("\n"),
+        toolChoice: request.tool_choice ?? null,
+        headers: req.headers ?? {},
       };
       state.requests.push(record);
       const action = await respond(record, state);
@@ -131,7 +141,17 @@ export function createNestedDelegationModel(respond) {
         pendingById.set(call.id, call.name);
         state.callsById.set(call.id, call.name);
       }
-      if (res.writableEnded) return;
+      // A scripted HTTP failure (summary-retry scenarios): answer with the
+      // status instead of a completion so the runtime's retry policy sees
+      // the same wire a flaky provider would send.
+      if (action?.httpStatus) {
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(action.httpStatus, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: action.httpError ?? `fixture HTTP ${action.httpStatus}`, type: "fixture_error" } }));
+        }
+        return;
+      }
+      if (res.writableEnded || res.destroyed) return;
       // OpenAI Responses wire shape (apiStyle "responses"): the adapter
       // posts to /responses and parses response.* SSE events. Scenarios
       // pinned to that adapter (root maxTokens wire evidence) need the

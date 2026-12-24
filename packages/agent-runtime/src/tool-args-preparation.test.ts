@@ -64,13 +64,13 @@ describe("tool argument preparation tracker", () => {
     const blocks = () => [toolCall({ id: "call-1", name: "Read" })];
 
     expect(tracker.observe(event("toolcall_start", blocks()))).toEqual([
-      { toolCallId: "call-1", toolName: "Read" },
+      { contentIndex: 0, toolCallId: "call-1", toolName: "Read" },
     ]);
     // Every later delta of the same call only carries arguments.
     expect(tracker.observe(event("toolcall_delta", blocks()))).toEqual([]);
     // Argument generation ends here, before anything executes.
     expect(tracker.observe(event("toolcall_end", blocks()))).toEqual([
-      { toolCallId: "call-1", toolName: "Read", ready: true },
+      { contentIndex: 0, toolCallId: "call-1", toolName: "Read", ready: true },
     ]);
     // Completion is reported once, not per frame.
     expect(tracker.observe(event("toolcall_end", blocks()))).toEqual([]);
@@ -88,13 +88,13 @@ describe("tool argument preparation tracker", () => {
     ).toEqual([]);
     expect(
       tracker.observe(event("toolcall_delta", [toolCall({ id: "call-9", name: "Bash" })])),
-    ).toEqual([{ toolCallId: "call-9", toolName: "Bash" }]);
+    ).toEqual([{ contentIndex: 0, toolCallId: "call-9", toolName: "Bash" }]);
     expect(
       tracker.observe(event("toolcall_delta", [toolCall({ id: "call-9", name: "Bash" })])),
     ).toEqual([]);
     expect(
       tracker.observe(event("toolcall_end", [toolCall({ id: "call-9", name: "Bash" })])),
-    ).toEqual([{ toolCallId: "call-9", toolName: "Bash", ready: true }]);
+    ).toEqual([{ contentIndex: 0, toolCallId: "call-9", toolName: "Bash", ready: true }]);
   });
 
   it("reports a call that only becomes identifiable at its end already complete", () => {
@@ -107,7 +107,7 @@ describe("tool argument preparation tracker", () => {
       tracker.observe(
         event("toolcall_end", [toolCall({ id: "call-2", name: "Grep", arguments: { pattern: "x" } })]),
       ),
-    ).toEqual([{ toolCallId: "call-2", toolName: "Grep", ready: true }]);
+    ).toEqual([{ contentIndex: 0, toolCallId: "call-2", toolName: "Grep", ready: true }]);
   });
 
   it("reports an interleaved parallel batch once per call, in content order", () => {
@@ -117,17 +117,17 @@ describe("tool argument preparation tracker", () => {
       toolCall({ id: "call-b", name: "Grep" }),
     ];
     expect(tracker.observe(event("toolcall_start", batch(), 0))).toEqual([
-      { toolCallId: "call-a", toolName: "Read" },
-      { toolCallId: "call-b", toolName: "Grep" },
+      { contentIndex: 0, toolCallId: "call-a", toolName: "Read" },
+      { contentIndex: 1, toolCallId: "call-b", toolName: "Grep" },
     ]);
     expect(tracker.observe(event("toolcall_delta", batch(), 1))).toEqual([]);
     // Each call completes on its own frame; a sibling's completion never
     // repeats the other call.
     expect(tracker.observe(event("toolcall_end", batch(), 0))).toEqual([
-      { toolCallId: "call-a", toolName: "Read", ready: true },
+      { contentIndex: 0, toolCallId: "call-a", toolName: "Read", ready: true },
     ]);
     expect(tracker.observe(event("toolcall_end", batch(), 1))).toEqual([
-      { toolCallId: "call-b", toolName: "Grep", ready: true },
+      { contentIndex: 1, toolCallId: "call-b", toolName: "Grep", ready: true },
     ]);
     expect(tracker.observe(event("toolcall_end", batch(), 1))).toEqual([]);
   });
@@ -136,13 +136,13 @@ describe("tool argument preparation tracker", () => {
     const tracker = createToolArgsPreparation();
     const batch = (first: ToolCall) => [first, toolCall({ id: "call-b", name: "Grep" })];
     expect(tracker.observe(event("toolcall_start", batch(toolCall()), 1))).toEqual([
-      { toolCallId: "call-b", toolName: "Grep" },
+      { contentIndex: 1, toolCallId: "call-b", toolName: "Grep" },
     ]);
     expect(
       tracker.observe(
         event("toolcall_delta", batch(toolCall({ id: "call-a", name: "Read" })), 0),
       ),
-    ).toEqual([{ toolCallId: "call-a", toolName: "Read" }]);
+    ).toEqual([{ contentIndex: 0, toolCallId: "call-a", toolName: "Read" }]);
   });
 
   it("ignores text and thinking frames", () => {
@@ -166,13 +166,14 @@ describe("tool argument preparation tracker", () => {
     // and the card is named once the arguments are complete.
     expect(
       tracker.observe(event("toolcall_start", [toolCall({ id: "task-1", name: "Task" })])),
-    ).toEqual([{ toolCallId: "task-1", toolName: "Task" }]);
+    ).toEqual([{ contentIndex: 0, toolCallId: "task-1", toolName: "Task" }]);
     expect(tracker.observe(event("toolcall_delta", task("Audit the")))).toEqual([]);
     const complete = tracker.observe(
       event("toolcall_end", task(`  Audit   the   parser\n${"x".repeat(400)}  `)),
     );
     expect(complete).toEqual([
       {
+        contentIndex: 0,
         toolCallId: "task-1",
         toolName: "Task",
         taskTitle: `Audit the parser ${"x".repeat(400)}`.slice(0, 200),
@@ -189,10 +190,10 @@ describe("tool argument preparation tracker", () => {
       toolCall({ id: "r1", name: "Read", arguments: { file_path: "/tmp/a", description: "x" } }),
     ];
     expect(tracker.observe(event("toolcall_start", read))).toEqual([
-      { toolCallId: "r1", toolName: "Read" },
+      { contentIndex: 0, toolCallId: "r1", toolName: "Read" },
     ]);
     expect(tracker.observe(event("toolcall_end", read))).toEqual([
-      { toolCallId: "r1", toolName: "Read", ready: true },
+      { contentIndex: 0, toolCallId: "r1", toolName: "Read", ready: true },
     ]);
   });
 
@@ -207,7 +208,7 @@ describe("tool argument preparation tracker", () => {
     // completion is reportable again too.
     expect(tracker.observe(event("toolcall_start", blocks()))).toHaveLength(1);
     expect(tracker.observe(event("toolcall_end", blocks()))).toEqual([
-      { toolCallId: "call-1", toolName: "Read", ready: true },
+      { contentIndex: 0, toolCallId: "call-1", toolName: "Read", ready: true },
     ]);
   });
 });

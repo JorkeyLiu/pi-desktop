@@ -193,7 +193,7 @@ export function toolRow(id, toolName, toolCallId, toolArgs, toolResult) {
  * so the runtime reads the same durable transcript a user session would.
  */
 export async function seedSession({ hostBinary, ...paths }) {
-  const { dataDir, projectDir, modelBaseUrl, title, rows } = paths;
+  const { dataDir, projectDir, modelBaseUrl, title, rows, contextWindow } = paths;
   const host = new Host(hostBinary, dataDir, { quiet: true });
   await host.start();
   try {
@@ -206,6 +206,11 @@ export async function seedSession({ hostBinary, ...paths }) {
       authKind: "none",
       defaultModelId: "taskflow-fixture",
       apiStyle: "chat_completions",
+      // Optional configured model window (host `providers.create`
+      // `contextWindow`, u32): percent-threshold scenarios pin the full
+      // window explicitly instead of riding the 128k default. Absent
+      // keeps the default exactly as before.
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
     });
     await host.call("settings.set", {
       language: "en",

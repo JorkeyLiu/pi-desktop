@@ -761,6 +761,123 @@ test("an ancestor settled only by a later lifecycle row keeps that outcome", asy
 // `error.code: "RESUME_REJECTED"` envelope (see subagent-rejected-resume.test.mjs
 // rejectedResume). It is therefore absent from the index's accepted rows, and
 // ancestor synthesis keeps resolving the accepted ancestor's own row.
+
+// Screenshot regression: launch order Nexus, direct M1, direct M2, then
+// Nexus's own children M3 and I. The dock must read as one continuous tree
+// (a parent immediately followed by its subtree), not launch order with the
+// subgroup stranded below unrelated direct rows. Roots and siblings keep
+// their relative launch order; counts and open/stop identities are unchanged.
+test("a late-launched subgroup sits directly under its parent, not below later direct rows", async () => {
+  const { server, dock, model } = await setup();
+  try {
+    const rows = dock([
+      user("u1", "coordinate the audit"),
+      assistant("a1", "Delegating."),
+      task("t-nexus", "call-nexus", { delegationId: "d-nexus", agent: "nexus", description: "Nexus coordinator" }),
+      task("t-m1", "call-m1", { delegationId: "d-m1", agent: "mapper", description: "Direct M1" }),
+      task("t-m2", "call-m2", { delegationId: "d-m2", agent: "mapper", description: "Direct M2" }),
+      task("t-m3", "call-m3", { delegationId: "d-m3", agent: "explorer", description: "Nexus child M3", parentDelegationId: "d-nexus" }),
+      task("t-i", "call-i", { delegationId: "d-i", agent: "inspector", description: "Nexus child I", parentDelegationId: "d-nexus" }),
+    ]);
+    assert.deepEqual(
+      rows.map((row) => row.delegationId),
+      ["d-nexus", "d-m3", "d-i", "d-m1", "d-m2"],
+      "the Nexus subtree is continuous under Nexus; roots keep launch order",
+    );
+    assert.deepEqual(rows.map((row) => row.depth), [0, 1, 1, 0, 0]);
+    assert.equal(rows.length, 5, "no row is swallowed or duplicated by the reorder");
+    assert.equal(model.dockSummaryCount(rows), 5);
+    assert.equal(model.dockActiveCount(rows), 5);
+    assert.equal(model.dockChildrenOf(rows, "d-nexus").length, 2);
+    assert.deepEqual(
+      model.dockChildrenOf(rows, "d-nexus").map((row) => row.delegationId),
+      ["d-m3", "d-i"],
+      "siblings keep their relative launch order",
+    );
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(byId.get("d-nexus").activeDescendantCount, 2);
+    assert.equal(byId.get("d-m3").parentDelegationId, "d-nexus");
+    assert.equal(byId.get("d-m3").kind, "active");
+    assert.equal(byId.get("d-i").kind, "active");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a deeper subtree stays continuous: grandchild under its child, before the next sibling", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock([
+      user("u1", "go"),
+      assistant("a1", "Delegating."),
+      task("t-r", "call-r", { delegationId: "d-r", agent: "nexus", description: "Root" }),
+      task("t-d", "call-d", { delegationId: "d-direct", agent: "mapper", description: "Direct" }),
+      task("t-c1", "call-c1", { delegationId: "d-c1", agent: "mapper", description: "Child 1", parentDelegationId: "d-r" }),
+      task("t-g", "call-g", { delegationId: "d-g", agent: "explorer", description: "Grandchild", parentDelegationId: "d-c1" }),
+      task("t-c2", "call-c2", { delegationId: "d-c2", agent: "mapper", description: "Child 2", parentDelegationId: "d-r" }),
+    ]);
+    assert.deepEqual(
+      rows.map((row) => row.delegationId),
+      ["d-r", "d-c1", "d-g", "d-c2", "d-direct"],
+    );
+    assert.deepEqual(rows.map((row) => row.depth), [0, 1, 2, 1, 0]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a child launched before its root still renders under that root, once", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock([
+      user("u1", "go"),
+      assistant("a1", "Delegating."),
+      task("t-c", "call-c", { delegationId: "d-child", agent: "explorer", description: "Early child", parentDelegationId: "d-root" }),
+      task("t-r", "call-r", { delegationId: "d-root", agent: "nexus", description: "Late root" }),
+      task("t-o", "call-o", { delegationId: "d-other", agent: "mapper", description: "Other root" }),
+    ]);
+    assert.deepEqual(rows.map((row) => row.delegationId), ["d-root", "d-child", "d-other"]);
+    assert.deepEqual(rows.map((row) => row.depth), [0, 1, 0]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a missing parent terminates and keeps the row as its own root, swallowing nothing", async () => {
+  const { server, dock } = await setup();
+  try {
+    const rows = dock([
+      user("u1", "go"),
+      assistant("a1", "Delegating."),
+      task("t-c", "call-c", { delegationId: "d-orphan", agent: "explorer", description: "Orphan", parentDelegationId: "d-missing" }),
+      task("t-r", "call-r", { delegationId: "d-root", agent: "nexus", description: "Root" }),
+    ]);
+    assert.deepEqual(rows.map((row) => row.delegationId), ["d-orphan", "d-root"]);
+    assert.equal(rows[0].depth, 0);
+    assert.equal(rows[0].kind, "active");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a parent cycle terminates, keeps every row once, and invents no depth loop", async () => {
+  const { server, dock, model } = await setup();
+  try {
+    const rows = dock([
+      user("u1", "go"),
+      assistant("a1", "Delegating."),
+      task("t-a", "call-a", { delegationId: "d-a", agent: "nexus", description: "Cycle A", parentDelegationId: "d-b" }),
+      task("t-b", "call-b", { delegationId: "d-b", agent: "nexus", description: "Cycle B", parentDelegationId: "d-a" }),
+    ]);
+    assert.deepEqual(rows.map((row) => row.delegationId), ["d-a", "d-b"]);
+    assert.equal(rows.length, 2);
+    assert.equal(model.dockSummaryCount(rows), 2);
+    for (const row of rows) assert.ok(row.depth <= 1, `cycle depth stays bounded, got ${row.depth}`);
+  } finally {
+    await server.close();
+  }
+});
+
 test("a rejected resume after the ancestor does not replace its accepted identity", async () => {
   const { server, dock, model } = await setup();
   try {

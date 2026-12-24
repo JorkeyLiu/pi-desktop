@@ -2,20 +2,18 @@ import { describe, expect, it } from "vitest";
 import {
   createHarness,
   handoffCheckpoints,
-  handoffReply,
   textReply,
 } from "./main-handoff-test-fixture.js";
 
 /**
  * Scenario coverage: restart (a fresh runtime over the same durable
- * line) at every uninstalled stage of the main handoff lifecycle.
+ * line) at every uninstalled stage of the runtime-owned handoff.
  *
- * ADR 0356 fixes what survives: the raw transcript is durable and
- * append-only, so it survives verbatim; a parked ask and an accepted
- * but uninstalled submission are ephemeral runtime state, so they are
- * discarded with the process and must never authorize an unsolicited
- * call after restart; an installed checkpoint restores latest-plus-tail
- * exactly once, however many restarts follow.
+ * ADR 0357 fixes what survives: the raw transcript is durable and
+ * append-only, so it survives verbatim; an uninstalled summary attempt
+ * is ephemeral runner state, discarded with the process, and must never
+ * install after restart; an installed checkpoint restores
+ * latest-plus-tail exactly once, however many restarts follow.
  */
 
 function countOccurrences(text: string, needle: string): number {
@@ -27,37 +25,41 @@ function reqText(h: ReturnType<typeof createHarness>, index: number): string {
 }
 
 const TINY = { kind: "context-tokens", value: 1_000 } as const;
+const SUMMARY_DOWN = () => new Error("summary down");
 
 describe("main handoff across restart", () => {
-  it("an unanswered ask does not survive restart: no injection, no authorized submission, raw unchanged", async () => {
+  it("failed summary sends do not survive restart: no injection, no authorized install, raw unchanged", async () => {
     const h1 = createHarness({
       mainSelfHandoff: TINY,
-      replies: [textReply("declined the ask")],
+      replies: [textReply("plain answer")],
+      // Two boundaries (request + terminal), three raw sends each, one
+      // failure charge per boundary -- all scripted down.
+      summaryReplies: [
+        SUMMARY_DOWN(), SUMMARY_DOWN(), SUMMARY_DOWN(),
+        SUMMARY_DOWN(), SUMMARY_DOWN(), SUMMARY_DOWN(),
+      ],
     });
     const before = structuredClone(h1.messages);
     await h1.runtime.prompt("continue please", "u-rs1", "turn-rs1");
-    expect(reqText(h1, 0)).toContain("[Context handoff required]");
+    expect(h1.summaryRequests.length).toBeGreaterThanOrEqual(3);
     expect(handoffCheckpoints(h1)).toHaveLength(0);
     await h1.runtime.dispose();
 
-    // Restarted with the trigger off, so no fresh ask can be scheduled:
-    // whatever authorization existed before the restart must be gone ---
-    // this spontaneous submission is refused as unrequested.
+    // Restarted with the trigger off, so no fresh attempt can be made:
+    // whatever budget/fingerprint state existed before the restart is
+    // gone -- and nothing from the failed run installs.
     const h2 = createHarness({
       messages: h1.messages,
       compactions: h1.compactions,
       mainSelfHandoff: { kind: "off" },
-      replies: [
-        handoffReply("call-rs1", "SPONTANEOUS PROSE", "SPONTANEOUS PROSE"),
-        textReply("plain finish"),
-      ],
+      replies: [textReply("plain finish")],
     });
     await h2.runtime.prompt("after restart", "u-rs2", "turn-rs2");
 
+    expect(h2.summaryRequests).toHaveLength(0);
     expect(reqText(h2, 0)).not.toContain("[main-session handoff");
     expect(reqText(h2, 0)).not.toContain("[Context handoff required]");
-    // Nothing to authorize a submission with survives either: the
-    // handoff tool itself is undeclared in the restarted run.
+    // The handoff tool itself is never declared, restarted or not.
     expect(h2.requests[0]!.tools).not.toContain("MainHandoff");
     expect(handoffCheckpoints(h2)).toHaveLength(0);
     for (const row of before) {
@@ -66,23 +68,21 @@ describe("main handoff across restart", () => {
     await h2.runtime.dispose();
   });
 
-  it("an accepted submission whose checkpoint write kept failing is discarded at restart, never installed unsolicited", async () => {
+  it("a summary whose checkpoint write kept failing is discarded at restart; the restarted run installs only its own fresh summary", async () => {
     const h1 = createHarness({
       mainSelfHandoff: TINY,
-      replies: [
-        handoffReply("call-rs2", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("continued answer"),
-      ],
+      replies: [textReply("continued answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE"), textReply("HANDOFF PROSE ONE")],
     });
     h1.failHandoffCheckpoint.current = true;
     const before = structuredClone(h1.messages);
     await h1.runtime.prompt("continue please", "u-rs3", "turn-rs3");
 
-    // Soft-failed at both boundaries: parked, no checkpoint, and the raw
-    // line still holds the submission only as ordinary assistant prose.
+    // Both boundary attempts soft-failed: no checkpoint, and no summary
+    // body anywhere in the raw line.
     expect(handoffCheckpoints(h1)).toHaveLength(0);
     expect(
-      h1.messages.some((m) => m.role === "user" && m.content.includes("[main-session handoff")),
+      h1.messages.some((m) => m.content.includes("HANDOFF PROSE ONE")),
     ).toBe(false);
     await h1.runtime.dispose();
 
@@ -90,18 +90,18 @@ describe("main handoff across restart", () => {
       messages: h1.messages,
       compactions: h1.compactions,
       mainSelfHandoff: TINY,
-      replies: [
-        textReply("fresh run declines the new ask"),
-        handoffReply("call-rs3", "HANDOFF PROSE TWO", "HANDOFF PROSE TWO"),
-        textReply("continued answer two"),
-      ],
+      replies: [textReply("continued answer two")],
+      summaryReplies: [textReply("HANDOFF PROSE TWO")],
     });
     await h2.runtime.prompt("after restart", "u-rs4", "turn-rs4");
 
-    // No unsolicited install of the discarded submission: the first
-    // restarted request has no generation-1 injection, and generation 1
-    // only appears once the restarted run asks and submits for itself.
-    expect(reqText(h2, 0)).not.toContain("[main-session handoff 1]");
+    // No unsolicited install of the discarded attempt: the restarted
+    // run's first conversational request carries generation 1 authored
+    // by ITS OWN fresh summary (the attempt precedes the request), and
+    // the discarded run's prose never appears.
+    expect(reqText(h2, 0)).toContain("[main-session handoff 1]");
+    expect(reqText(h2, 0)).toContain("HANDOFF PROSE TWO");
+    expect(reqText(h2, 0)).not.toContain("HANDOFF PROSE ONE");
     expect(
       h2.messages.some((m) => m.role === "user" && m.content.includes("[main-session handoff")),
     ).toBe(false);
@@ -117,13 +117,14 @@ describe("main handoff across restart", () => {
     await h2.runtime.dispose();
   });
 
-  it("a capture failure at install soft-fails without losing the run; the parked submission installs once the host recovers", async () => {
+  it("a capture failure at install soft-fails without losing the run; a later prompt installs once the host recovers", async () => {
     const h = createHarness({
       mainSelfHandoff: TINY,
-      replies: [
-        handoffReply("call-rs4", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("continued answer"),
-        textReply("next prompt answer"),
+      replies: [textReply("continued answer"), textReply("next prompt answer")],
+      summaryReplies: [
+        textReply("HANDOFF PROSE ONE"),
+        textReply("HANDOFF PROSE ONE"),
+        textReply("HANDOFF PROSE ONE"),
       ],
     });
     h.failCompactionSource.current = true;
@@ -144,17 +145,19 @@ describe("main handoff across restart", () => {
   it("an installed handoff restores latest-plus-tail exactly once across repeated restarts", async () => {
     const h1 = createHarness({
       mainSelfHandoff: TINY,
-      replies: [
-        handoffReply("call-rs5", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("continued answer"),
-        textReply("post-handoff tail answer"),
-      ],
+      replies: [textReply("continued answer"), textReply("post-handoff tail answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
     await h1.runtime.prompt("continue please", "u-rs7", "turn-rs7");
     expect(handoffCheckpoints(h1)).toHaveLength(1);
     await h1.runtime.prompt("one more thing", "u-rs8", "turn-rs8");
     await h1.runtime.dispose();
 
+    // Each restarted runtime is still over the tiny threshold, so its
+    // boundary makes a fresh attempt -- scripted to fail here (the
+    // summary-declined equivalent): the restore property under test is
+    // that the installed generation-1 context replays exactly once and
+    // no duplicate install lands.
     for (const [suffix, tailNeedle] of [
       ["rs9", "post-handoff tail answer"],
       ["rs11", "post-handoff tail answer"],
@@ -164,6 +167,12 @@ describe("main handoff across restart", () => {
         compactions: h1.compactions,
         mainSelfHandoff: TINY,
         replies: [textReply(`restarted answer ${suffix}`)],
+        // Two boundaries (request + terminal), three raw sends each, one
+      // failure charge per boundary -- all scripted down.
+      summaryReplies: [
+        SUMMARY_DOWN(), SUMMARY_DOWN(), SUMMARY_DOWN(),
+        SUMMARY_DOWN(), SUMMARY_DOWN(), SUMMARY_DOWN(),
+      ],
       });
       await h.runtime.prompt(`again ${suffix}`, `u-${suffix}`, `turn-${suffix}`);
       const first = reqText(h, 0);

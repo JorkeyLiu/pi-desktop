@@ -26,6 +26,17 @@ runtime handles admission at its closing boundary and while awaiting delegates.
 Stop closes admission
 and retains accepted input as history without independently replaying it.
 
+Clarification — `TaskWait` interruption scope: accepted immediate steering
+interrupts only the target active instance's active `TaskWait` executions
+(the root instance for main-session steering; the addressed child instance
+for `TaskSteer` / panel `agentSteerSubagent`), including a wait registered
+after enqueue while the steering is still unconsumed. Already-started
+ordinary tools still finish and waited-on delegates are not cancelled; an
+interrupted wait consumes no report. Non-immediate follow-ups, internal
+messages, completion/programme wakes, and cancellation keep their existing
+semantics. This clarifies the `TaskWait` exception above; it adds no
+channel, contract, or storage change.
+
 The existing event-persistence module journals input through the outbox.
 `precedingAssistant` reserves an unfinished reply's position before the user
 row. Host append permits a terminal assistant to replace its own streaming

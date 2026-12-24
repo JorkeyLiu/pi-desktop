@@ -14,12 +14,12 @@ import {
 import { waitFor } from "../wait.mjs";
 import { closeMainSettings, openSession } from "../main-handoff-ui.mjs";
 import {
-  ASK_TEXT,
   SCENARIO,
   assertClean,
-  askThreshold,
+  assertNoModelHandoffExposure,
   framedInjections,
   gate,
+  isSummaryRequest,
   lastUserText,
   promptAndSettle,
   setMainHandoff,
@@ -35,11 +35,11 @@ export async function runDelegateRunning({ keep, modeArg }) {
   const DELEGATE_REPORT = "GATED-DELEGATE-REPORT: the gated notes contents.";
   const HANDOFF = "HANDOFF-WHILE-DELEGATE-RUNNING: the gated delegate is still reading notes.txt; wait for its report before answering.";
   const delegateGate = gate();
-  const state = { submitArmed: false, taskCalls: 0, taskWaitCalls: 0, delegationId: null };
+  const state = { taskCalls: 0, taskWaitCalls: 0, delegationId: null };
   // Small seed on purpose: with the setting ON from the start, the first
-  // (delegate-starting) turn must stay UNDER the threshold so no ask parks
-  // before Task is issued; the big second prompt below is what crosses it
-  // while the delegate is gated.
+  // (delegate-starting) turn must stay UNDER the threshold so no summary
+  // fires before Task is issued; the big second prompt below is what
+  // crosses it while the delegate is gated.
   const seedRows = [
     row("dr-user-1", "user", "DR-SEED: a short history for the delegate phase.", { createdAt: new Date(1_760_000_001_000).toISOString() }),
     row("dr-assistant-1", "assistant", "DR-SEED-REPLY: ready to delegate.", { createdAt: new Date(1_760_000_002_000).toISOString() }),
@@ -49,13 +49,17 @@ export async function runDelegateRunning({ keep, modeArg }) {
   function respond(record) {
     const raw = record.raw;
     const lastUser = lastUserText(record);
+    // The isolated summary request FIRST: its serialized conversation can
+    // contain the delegate brief and the crossing prompt, so any
+    // text-based branch below could otherwise claim it (and even hold it
+    // at the delegate gate). Identification is by wire shape only.
+    if (isSummaryRequest(record)) {
+      return { text: HANDOFF };
+    }
     // The delegate's own request: held at the gate until the scenario
     // releases it — a real provider-boundary hold, not a timer.
     if (lastUser.includes(DELEGATE_BRIEF)) {
       return { hold: delegateGate.promise, text: DELEGATE_REPORT };
-    }
-    if (raw.includes(ASK_TEXT) && raw.includes("DR-AFTER-SETTINGS") && state.submitArmed && !raw.includes("[main-session handoff")) {
-      return { calls: [{ id: "dr-handoff-call", name: "MainHandoff", args: { handoff: HANDOFF } }] };
     }
     if (raw.includes("DR-DELEGATE-NOW") && state.taskCalls === 0 && (record.toolNames ?? []).includes("Task")) {
       state.taskCalls += 1;
@@ -152,13 +156,13 @@ export async function runDelegateRunning({ keep, modeArg }) {
         assert.ok(delegationId, "the started receipt recorded a delegation id");
         runResult.phases.delegateStarted = { delegateIndex: delegateReq.index, startedIndex: startedReq.index, delegationId };
 
-        // 2. Arm the submission and send the big prompt WHILE the delegate
-        //    is still gated: this turn crosses the threshold at its
-        //    boundary, the main run submits, installs, and continues —
-        //    all with the delegate still running. The settle promise is
-        //    deliberately not awaited yet: the continuation issues
-        //    TaskWait, which cannot return until the gate releases.
-        state.submitArmed = true;
+        // 2. Send the big prompt WHILE the delegate is still gated: this
+        //    turn crosses the threshold at its boundary, the runtime
+        //    fires ONE isolated summary (no model submission to arm),
+        //    installs, and continues — all with the delegate still
+        //    running. The settle promise is deliberately not awaited yet:
+        //    the continuation issues TaskWait, which cannot return until
+        //    the gate releases.
         await promptPromise; // parent parked waiting-subagents (delegate still gated)
         const parked = unwrapAgentStatus(await driver.agentStatus(sessionId));
         assert.ok(
@@ -166,15 +170,22 @@ export async function runDelegateRunning({ keep, modeArg }) {
           "the gated delegation is the one executing while the parent waits",
         );
         const prompt2Promise = promptAndSettle(driver, model, sessionId, `DR-AFTER-SETTINGS: continue, then wait for the gated delegate. ${"DR-BIG-BODY: ".repeat(600)}`, "delegate-running crossing turn");
+        const summaryReq = await waitForRequest(
+          model,
+          (r) => r.index > startedReq.index && isSummaryRequest(r),
+          "isolated summary request while the delegate is still gated",
+          beforeTask,
+        );
+        assert.deepEqual(summaryReq.toolNames ?? [], [], "the summary request declares no tools, even with a delegate running");
         const continued = await waitForRequest(
           model,
-          (r) => r.index > startedReq.index && framedInjections(r).length === 1 && JSON.stringify(framedInjections(r)[0]).includes(HANDOFF),
+          (r) => r.index > summaryReq.index && !isSummaryRequest(r) && framedInjections(r).length === 1 && JSON.stringify(framedInjections(r)[0]).includes(HANDOFF),
           "post-handoff continuation request while the delegate is still gated",
           beforeTask,
         ).catch(async (error) => {
           const dump = model.state.requests.slice(beforeTask).map((r) => ({
             index: r.index,
-            ask: r.raw.includes(ASK_TEXT),
+            summary: isSummaryRequest(r),
             framed: r.raw.includes("[main-session handoff"),
             tools: r.toolNames,
             lastUser: lastUserText(r).slice(0, 120),
@@ -185,7 +196,7 @@ export async function runDelegateRunning({ keep, modeArg }) {
         const framed = framedInjections(continued);
         assert.equal(framed.length, 1, "exactly one framed handoff injection rides the continuation");
         assert.equal(framed[0].role, "user", "the injection rides the user role transiently");
-        runResult.phases.handoffWhileRunning = { continuedIndex: continued.index, delegationId, askThreshold: askThreshold(continued) };
+        runResult.phases.handoffWhileRunning = { summaryIndex: summaryReq.index, continuedIndex: continued.index, delegationId };
 
         // 3. Release the gate: the held delegate answers, and the report
         //    must reach the SAME delegation's TaskWait in the continuation.
@@ -222,6 +233,7 @@ export async function runDelegateRunning({ keep, modeArg }) {
           taskWaitCalls: state.taskWaitCalls,
         };
         await driver.waitForIdle(sessionId, "delegate-running: final turn settled");
+        assertNoModelHandoffExposure(model.state.requests.slice(beforeTask), "delegate-running");
         assertClean(driver, model);
         return runResult;
       } finally {

@@ -3,7 +3,6 @@ import {
   assistantMessage,
   createHarness,
   handoffCheckpoints,
-  handoffReply,
   textReply,
 } from "./main-handoff-test-fixture.js";
 
@@ -11,9 +10,9 @@ import {
  * Scenario coverage: the no-progress bound at the runtime boundary, not
  * just in the shared decision helper. With the trigger left crossed by
  * every install, repeated rollovers accumulate toward the bound; once it
- * is spent the runtime stops asking even though occupancy is still over
- * threshold, and only real work (tool calls in the segment) rearms an
- * ask — a fresh prompt or a spontaneous submission does not.
+ * is spent the runtime sends no further summary even though occupancy is
+ * still over threshold, and only real work (tool calls in the segment)
+ * rearms a send -- a fresh prompt alone does not.
  */
 
 function bashReply(id: string, text: string) {
@@ -26,10 +25,8 @@ function bashReply(id: string, text: string) {
   });
 }
 
-function asksIn(h: ReturnType<typeof createHarness>, from: number): number {
-  return h.requests
-    .slice(from)
-    .filter((r) => r.texts.join("\n").includes("[Context handoff required]")).length;
+function sendsIn(h: ReturnType<typeof createHarness>, from: number): number {
+  return h.summaryRequests.slice(from).length;
 }
 
 function countOccurrences(text: string, needle: string): number {
@@ -39,94 +36,83 @@ function countOccurrences(text: string, needle: string): number {
 const TINY = { kind: "context-tokens", value: 1_000 } as const;
 
 describe("main handoff no-progress bound and rearm", () => {
-  it("repeated rollovers with the trigger still crossed stop asking at the bound", async () => {
+  it("repeated rollovers with the trigger still crossed stop sending at the bound", async () => {
     const h = createHarness({
       mainSelfHandoff: TINY,
       replies: [
-        // Prompt 1: ask, submit, install. Occupancy stays over the tiny
-        // threshold: first no-progress rollover.
-        handoffReply("call-np1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
+        // Prompt 1: boundary summary installs. Occupancy stays over the
+        // tiny threshold: first no-progress rollover.
         textReply("continued answer one"),
-        // Prompt 2: two real tool turns rearm, ask fires again, second
-        // install still leaves the trigger crossed: bound spent.
+        // Prompt 2: two real tool turns rearm, the next boundary sends
+        // again, second install still leaves the trigger crossed: bound
+        // spent.
         bashReply("call-np-w1", "working one"),
         bashReply("call-np-w2", "working two"),
-        handoffReply("call-np2", "HANDOFF PROSE TWO", "HANDOFF PROSE TWO"),
         textReply("continued answer two"),
         // Prompt 3: occupancy is still over threshold, but the bound is
-        // spent — no ask rides any request, and a spontaneous submission
-        // is refused as unrequested.
-        handoffReply("call-np3", "SPONTANEOUS PROSE", "SPONTANEOUS PROSE"),
+        // spent -- no summary is sent at any boundary.
         textReply("plain finish"),
         // Prompt 4: real work alone does not rearm past a spent bound.
         bashReply("call-np-w3", "working three"),
         bashReply("call-np-w4", "working four"),
         textReply("still plain"),
       ],
+      summaryReplies: [textReply("HANDOFF PROSE ONE"), textReply("HANDOFF PROSE TWO")],
     });
 
     await h.runtime.prompt("continue please", "u-np1", "turn-np1");
     expect(handoffCheckpoints(h)).toHaveLength(1);
-    expect(asksIn(h, 0)).toBeGreaterThanOrEqual(1);
-    const afterFirst = h.requests.length;
+    expect(sendsIn(h, 0)).toBe(1);
+    const afterFirst = h.summaryRequests.length;
 
     await h.runtime.prompt("keep working", "u-np2", "turn-np2");
     expect(handoffCheckpoints(h)).toHaveLength(2);
-    expect(asksIn(h, afterFirst)).toBeGreaterThanOrEqual(1);
+    expect(sendsIn(h, afterFirst)).toBe(1);
     const generations = handoffCheckpoints(h).map(
       (c) => (c.details as { mainHandoff?: { generation?: number } }).mainHandoff?.generation,
     );
     expect(generations).toEqual([1, 2]);
-    const afterSecond = h.requests.length;
+    const afterSecond = h.summaryRequests.length;
 
     await h.runtime.prompt("and again", "u-np3", "turn-np3");
     expect(handoffCheckpoints(h)).toHaveLength(2);
-    expect(asksIn(h, afterSecond)).toBe(0);
-    expect(
-      h.requests.slice(afterSecond).map((r) => r.texts.join("\n")).join("\n"),
-    ).toContain("No handoff was requested");
-    const afterThird = h.requests.length;
+    expect(sendsIn(h, afterSecond)).toBe(0);
+    const afterThird = h.summaryRequests.length;
 
     await h.runtime.prompt("real work prompt", "u-np4", "turn-np4");
     expect(handoffCheckpoints(h)).toHaveLength(2);
-    expect(asksIn(h, afterThird)).toBe(0);
+    expect(sendsIn(h, afterThird)).toBe(0);
     await h.runtime.dispose();
   });
 
-  it("after a no-progress install, an ask only rearms on real work: a bare prompt or spontaneous submission does not count", async () => {
+  it("after a no-progress install, a send only rearms on real work: a bare prompt does not count", async () => {
     const h = createHarness({
       mainSelfHandoff: TINY,
       replies: [
         // Prompt 1: install leaves the trigger crossed (no-progress = 1).
-        handoffReply("call-rw1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
         textReply("continued answer"),
-        // Prompt 2: no tool work before the spontaneous call — refused
-        // unrequested, no ask rides the request.
-        handoffReply("call-rw2", "SPONTANEOUS PROSE", "SPONTANEOUS PROSE"),
+        // Prompt 2: no tool work -- no send at any boundary.
         textReply("declined finish"),
-        // Prompt 3: two real tool turns first — the ask rearms and this
-        // submission is accepted and installs as generation 2.
+        // Prompt 3: two real tool turns first -- the send rearms at the
+        // next boundary and installs as generation 2.
         bashReply("call-rw-w1", "working one"),
         bashReply("call-rw-w2", "working two"),
-        handoffReply("call-rw3", "HANDOFF PROSE TWO", "HANDOFF PROSE TWO"),
         textReply("continued answer two"),
       ],
+      summaryReplies: [textReply("HANDOFF PROSE ONE"), textReply("HANDOFF PROSE TWO")],
     });
 
     await h.runtime.prompt("continue please", "u-rw1", "turn-rw1");
     expect(handoffCheckpoints(h)).toHaveLength(1);
-    const afterFirst = h.requests.length;
+    const afterFirst = h.summaryRequests.length;
 
     await h.runtime.prompt("submit without working", "u-rw2", "turn-rw2");
     expect(handoffCheckpoints(h)).toHaveLength(1);
-    expect(asksIn(h, afterFirst)).toBe(0);
-    expect(
-      h.requests.slice(afterFirst).map((r) => r.texts.join("\n")).join("\n"),
-    ).toContain("No handoff was requested");
-    const afterSecond = h.requests.length;
+    expect(sendsIn(h, afterFirst)).toBe(0);
+    const afterSecond = h.summaryRequests.length;
 
     await h.runtime.prompt("work then submit", "u-rw3", "turn-rw3");
-    expect(asksIn(h, afterSecond)).toBeGreaterThanOrEqual(1);
+    expect(sendsIn(h, afterSecond)).toBe(1);
     expect(handoffCheckpoints(h)).toHaveLength(2);
     const continued = h.requests[h.requests.length - 1]!.texts.join("\n");
     expect(countOccurrences(continued, "[main-session handoff 2]")).toBe(1);

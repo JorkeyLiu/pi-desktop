@@ -7,6 +7,9 @@
   [ADR 0299](0299-subagent-context-budget.md)
 - Related: [03-runtime/02-agent-runtime.md](../spec/03-runtime/02-agent-runtime.md)
   §5f, §5.1
+- Amended by ADR 0357: §6's replace-first order is superseded by
+  durable-first (the write precedes the in-memory replacement); the
+  record shape, monotonicity, and resume semantics below are unchanged
 - Tracking: delegate self-handoff follow-up
 
 ## Context
@@ -43,8 +46,11 @@ details are open JSON that host-core already rewrites in place, and
 ### 1. A checkpoint is written only for an installed context
 
 A submission is accepted, held, and installed at the next boundary. The
-checkpoint is written **after** the runtime has replaced the in-memory messages,
-never when a submission is merely accepted. Nothing infers an installed boundary
+checkpoint is written at the install, never when a submission is merely
+accepted. (Ordering within the install was later amended by ADR 0357 to
+durable-first: the write resolves before the in-memory replacement, with
+no intervening await, so the record and the installed context still
+describe the same rollover.) Nothing infers an installed boundary
 from acceptance, from elapsed time, or from the segment counters: the record
 describes a context that actually existed.
 
@@ -160,22 +166,34 @@ instruction with its own identity, not part of the absorbed segment.
   summary, malformed directive), or an unplaceable boundary all fall back to the
   pre-checkpoint full-history seed, unchanged. Old data keeps working without any
   conversion.
-- If the checkpoint write fails after the context was installed, the delegate
-  keeps working on the installed context, the run result carries
-  `handoffCheckpointError` (`SUBAGENT_HANDOFF_CHECKPOINT_FAILED`), and the live
-  record carries the same value so the running `Task` row's summary/details and
-  the `TaskWait` result name it before the run settles. The chain keeps its
-  previous checkpoint (or none). A later resume then falls back instead of
-  claiming a boundary that was never saved. The in-memory context and the
-  durable record are allowed to differ; silently claiming the write is not.
+- If the checkpoint write fails (durable-first, ADR 0357), no context is
+  replaced: the delegate keeps working on its original context, claims
+  no generation, and the run result carries `handoffCheckpointError`
+  (`SUBAGENT_HANDOFF_CHECKPOINT_FAILED`); the live record carries the
+  same value so the running `Task` row's summary/details and the
+  `TaskWait` result name it before the run settles, until an
+  acknowledged write clears it (and the run's own copy likewise). The
+  chain keeps its previous checkpoint (or none), and a later boundary
+  may retry the install. Silently claiming the write is not allowed;
+  neither is installing a context no record describes.
 
-### 6. Context replacement precedes persistence
+### 6. Context replacement precedes persistence — SUPERSEDED by ADR 0357
 
-The boundary write is attempted only after `state.messages` has been replaced,
-and it never rolls the rollover back. A crash between the two leaves the
-transcript as it was: the resume falls back to the previous checkpoint or the
-full history, which retains more information than the handoff promised and never
-invents a missing boundary.
+Superseded: persistence precedes replacement (durable-first). The boundary
+write is attempted BEFORE `state.messages` is replaced; its resolution is
+the commit point, after which the replacement follows synchronously with
+no intervening await or freshness gate, so a late cancel/stale signal
+cannot split record from context or fake-roll-back a filed checkpoint.
+A failed or refused write (append rejection, or an absorbed id naming no
+persisted child row) retains the original context and generation. A
+crash before the write resolves leaves the transcript as it was: the
+resume falls back to the previous checkpoint or the full history, which
+retains more information than the handoff promised and never invents a
+missing boundary. A crash after the write but before the synchronous
+replacement (no await intervenes, so only process death can land there)
+leaves a filed record for a rollover the dead run never observed; the
+resume then replays that checkpoint plus its tail — the same safe
+fallback as before, and never a boundary claimed without a record.
 
 ## Consequences
 

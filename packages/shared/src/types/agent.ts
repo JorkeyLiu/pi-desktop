@@ -392,6 +392,14 @@ export type AgentEvent =
       result: unknown;
       isError?: boolean;
       toolUsage?: ToolTokenUsage;
+      /**
+       * Provider-issued id of this call, stamped by the trusted Runtime on
+       * this internal event — never copied from the tool-provided `result`
+       * (including any `details` inside it). Host persistence carries it to
+       * the persisted tool row's top-level `providerToolCallId` only; it is
+       * not execution identity and enters no tool body or plugin return.
+       */
+      providerToolCallId?: string;
     }
   | ({ type: "planning_state" } & Omit<PlanningStateEvent, "sessionId">)
   | { type: "tool_permission_request"; request: ToolPermissionRequest }

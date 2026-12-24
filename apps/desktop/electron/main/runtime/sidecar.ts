@@ -25,6 +25,8 @@ import { summarizeToolResult, type Logger } from "../logger";
 import type { ModelsDevCatalog } from "../models-dev-catalog";
 import type { PluginRuntime } from "../plugin-runtime";
 import type { RuntimeState } from "./context";
+import type { PersistenceOutbox } from "../persistence-outbox";
+import { wrapHostForCapture, type SessionEnqueueTracker } from "./capture-fence";
 import type { FinishTurn } from "./plans";
 import { formatSkillToolContent, type LoadedSkillDocument } from "../skill-document";
 import { currentSystemProxyRelayUrl } from "../network-proxy";
@@ -40,6 +42,15 @@ export type SidecarRuntimeDependencies = {
   logger: Logger;
   sendToRenderer: (channel: string, payload: unknown) => void;
   persistAgentEvent: (envelope: AgentEventEnvelope) => UiMessage | undefined;
+  /**
+   * The capture fence's dependencies. Optional so existing constructions
+   * keep working (the sidecar then hands the bare host, as before);
+   * production always passes them.
+   */
+  captureFence?: {
+    tracker: SessionEnqueueTracker;
+    persistenceOutbox: PersistenceOutbox;
+  };
   activeTurns: Map<string, string>;
   inflightCheckpointer: InflightCheckpointer;
   finishTurn: FinishTurn;
@@ -103,6 +114,7 @@ export function createSidecarRuntime({
   logger,
   sendToRenderer,
   persistAgentEvent,
+  captureFence,
   activeTurns,
   inflightCheckpointer,
   finishTurn,
@@ -125,6 +137,12 @@ export function createSidecarRuntime({
   currentNetworkProxy,
 }: SidecarRuntimeDependencies): {
   emitAgentEvent: (envelope: AgentEventEnvelope) => void;
+  /**
+   * Wait until this session's already-received envelopes have run the
+   * announce chain, so their `persistAgentEvent` enqueues are visible to the
+   * capture fence's tracker.
+   */
+  drainSessionEvents: (sessionId: string) => Promise<void>;
   announceAndEmit: (
     envelope: AgentEventEnvelope,
     options?: AnnounceAndEmitOptions,
@@ -269,6 +287,36 @@ export function createSidecarRuntime({
     inputHydrationChains.set(envelope.sessionId, tracked);
     return tracked;
   };
+  /**
+   * The announce chain is the order owner between a sidecar stdout event and
+   * its persistence: an envelope deferred behind a hydration lookup queues
+   * behind `inputHydrationChains`, and its `persistAgentEvent` (afterEmit)
+   * runs only when that chain reaches it. A capture must wait for that chain
+   * to drain before it snapshots the tracker, or an already-received event
+   * whose enqueue has not started yet would read as "nothing queued". The
+   * chain is per-session, so this never waits on another session's work.
+   */
+  const drainSessionEvents = async (sessionId: string): Promise<void> => {
+    for (;;) {
+      const pending = inputHydrationChains.get(sessionId);
+      if (!pending) return;
+      await pending.catch(() => undefined);
+    }
+  };
+  /**
+   * The host link this sidecar runs against: fenced for compaction captures
+   * when the fence is wired, the bare host otherwise. Rebuilt per host
+   * generation by both setHost call sites, so a restart keeps the fence.
+   */
+  const fencedHostLink = (host: NonNullable<RuntimeState["host"]>) =>
+    captureFence
+      ? wrapHostForCapture(host, {
+          tracker: captureFence.tracker,
+          persistenceOutbox: captureFence.persistenceOutbox,
+          getHost: () => runtimeState.host,
+          drainSessionEvents,
+        })
+      : host;
   /** Turns already settled by `failAnnounce`: only the first fault claims it. */
   const protocolFaultTurns = new Set<string>();
   /**
@@ -917,7 +965,7 @@ export function createSidecarRuntime({
     },
   });
   runtimeState.sidecar = s;
-  if (runtimeState.host) s.setHost(runtimeState.host);
+  if (runtimeState.host) s.setHost(fencedHostLink(runtimeState.host));
   await s.call("sidecar.configure", {
     hostBinary: runtimeState.host?.binaryPath,
     dataDir,
@@ -926,5 +974,5 @@ export function createSidecarRuntime({
   });
   logger.app("runtime", "info", "agent sidecar configured");
   };
-  return { emitAgentEvent, announceAndEmit, wireSidecar, startSidecar };
+  return { emitAgentEvent, announceAndEmit, drainSessionEvents, wireSidecar, startSidecar };
 }

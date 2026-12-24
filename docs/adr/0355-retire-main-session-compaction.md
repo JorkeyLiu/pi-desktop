@@ -1,6 +1,8 @@
 # ADR 0355: Retire main-session summary compaction — the hard limit stops, rebuild fixes
 
-- Status: Accepted for implementation
+- Status: Accepted for implementation (narrowly amended by ADR 0357: the
+  opt-in runtime-owned handoff summary request is the one re-admitted
+  main-session summary path; see ADR 0357)
 - Date: 2026-12-22
 - Deciders: PI-Desktop core
 - Related: ADR 0030/0049/0061 (checkpoint compaction), ADR 0064 (Codex shape,

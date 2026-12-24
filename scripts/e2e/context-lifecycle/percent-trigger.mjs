@@ -18,11 +18,11 @@ import {
   waitSavedMainSetting,
 } from "../main-handoff-ui.mjs";
 import {
-  ASK_TEXT,
   assertClean,
-  askThreshold,
+  assertNoModelHandoffExposure,
   count,
   framedInjections,
+  isSummaryRequest,
   NOTICE_OPEN,
   SCENARIO,
   promptAndSettle,
@@ -31,35 +31,44 @@ import {
   withServer,
 } from "./fixture.mjs";
 
-// Percent seam: deliberately NO `providerContextWindow` override. The
-// denominator is the model's FULL configured window — the default 128,000
-// (`DEFAULT_CONTEXT_WINDOW`, persisted via the host `providers.create`
-// `contextWindow` field) — so 1% resolves to exactly 1,280 tokens and the
-// scripted estimate crosses it on the same filler scale the token-mode
-// cases use. A small hand-set window (e.g. 8,000) would instead sit under
-// the derived output/hard-limit clamps and would not prove the
-// full-window denominator. The ask's own `about N of T tokens` figure is
-// the denominator proof.
+// Percent seam: the configured window is pinned EXPLICITLY at 250,000
+// tokens through `seedSession`'s `contextWindow` option (host
+// `providers.create` `contextWindow` field) — percent divides by the
+// model's FULL configured window. Two facts together prove it at the
+// wire level:
+//   - control: 100% of 250k = 250,000 threshold over a ~20k-token
+//     seeded history (usage rows of 24,400) → NO isolated summary, no
+//     checkpoint, no retired-protocol exposure;
+//   - trigger: 1% of 250k = 2,500 threshold over the same filler scale
+//     the token-mode cases use → exactly one isolated summary fires and
+//     installs.
+// (The old ask message's `about N of T tokens` figure proved the exact
+// resolved threshold; the runtime-owned protocol has no ask, so the
+// exact arithmetic is owned by the runtime threshold unit tests and
+// this mode proves the configured-window pair end to end.)
 export async function runPercentTrigger({ keep, modeArg }) {
   const paths = createTaskflowWorkspace("pi-ctx-percent", keep);
   const runResult = { scenario: SCENARIO, mode: modeArg, phases: {} };
-  const HANDOFF = "HANDOFF-PERCENT-TRIGGER: percent mode fired at 1% of the full window.";
-  const smallRows = [
-    row("pc-small-user", "user", "PC-SMALL: a short history for the below-threshold control.", { createdAt: new Date(1_760_000_001_000).toISOString() }),
-    row("pc-small-assistant", "assistant", "PC-SMALL-REPLY: short seeded reply.", { createdAt: new Date(1_760_000_002_000).toISOString() }),
+  const HANDOFF = "HANDOFF-PERCENT-TRIGGER: percent mode fired at 1% of the configured 250k window.";
+  const WINDOW = 250_000;
+  // Both sessions carry the same ~20k-token seeded history (usage rows
+  // of 24,400): under 100% of 250k it is far below threshold; under 1%
+  // (2,500) it crosses. The only variable is the saved percent.
+  const controlRows = [
+    row("pc-ctl-user", "user", "PC-CONTROL: a ~20k-token history under a 250k window.", { createdAt: new Date(1_760_000_001_000).toISOString() }),
+    row("pc-ctl-filler", "assistant", "PC-CONTROL-FILLER: occupancy far below 100% of 250k. ".repeat(240), { createdAt: new Date(1_760_000_002_000).toISOString(), usage: { inputTokens: 24_000, outputTokens: 400, totalTokens: 24_400 } }),
   ];
   const bigRows = [
     row("pc-big-user", "user", "PC-BIG: history for the percent trigger.", { createdAt: new Date(1_760_000_001_000).toISOString() }),
-    // Same filler scale as the 1k-token cases (repeat(240)); the estimate
-    // (system + tools + messages) comfortably crosses the 1,280 threshold.
+    // Same filler scale as the control (repeat(240)); the estimate
+    // (system + tools + messages) comfortably crosses the 2,500 threshold.
     row("pc-big-filler", "assistant", "PC-BIG-FILLER: occupancy over the percent threshold. ".repeat(240), { createdAt: new Date(1_760_000_002_000).toISOString(), usage: { inputTokens: 24_000, outputTokens: 400, totalTokens: 24_400 } }),
   ];
   function respond(record) {
-    const raw = record.raw;
-    if (raw.includes(ASK_TEXT) && !raw.includes(HANDOFF)) {
-      return { calls: [{ id: "pc-handoff-call", name: "MainHandoff", args: { handoff: HANDOFF } }] };
+    if (isSummaryRequest(record)) {
+      return { text: HANDOFF };
     }
-    if (raw.includes("[main-session handoff")) return { text: "PC-CONTINUED: percent continuation." };
+    if (record.raw.includes("[main-session handoff")) return { text: "PC-CONTINUED: percent continuation." };
     return { text: "PC-REPLY: ordinary reply." };
   }
 
@@ -68,32 +77,36 @@ export async function runPercentTrigger({ keep, modeArg }) {
   try {
     return await withServer(respond, async ({ model, baseUrl }) => {
       tree = requireRunnableTree();
-      // Both sessions ride the default 128k-window provider; the only
+      // Both sessions ride an explicit 250k-window provider; the only
       // variable is the saved percent (100% control, then 1% trigger).
-      const control = await seedSession({ hostBinary: tree.hostBinary, dataDir: paths.dataDir, projectDir: paths.projectDir, modelBaseUrl: baseUrl, title: "Percent control fixture", rows: smallRows });
-      const trigger = await seedSession({ hostBinary: tree.hostBinary, dataDir: paths.dataDir, projectDir: paths.projectDir, modelBaseUrl: baseUrl, title: "Percent trigger fixture", rows: bigRows });
-      runResult.seeded = { control, trigger, windowOverride: null, fullWindowTokens: 128_000 };
+      const control = await seedSession({ hostBinary: tree.hostBinary, dataDir: paths.dataDir, projectDir: paths.projectDir, modelBaseUrl: baseUrl, title: "Percent control fixture", rows: controlRows, contextWindow: WINDOW });
+      const trigger = await seedSession({ hostBinary: tree.hostBinary, dataDir: paths.dataDir, projectDir: paths.projectDir, modelBaseUrl: baseUrl, title: "Percent trigger fixture", rows: bigRows, contextWindow: WINDOW });
+      runResult.seeded = { control, trigger, windowOverride: WINDOW, fullWindowTokens: WINDOW };
 
       driver = await createDesktopDriver({ tree, paths, windowKey: "CTXPC" });
       await driver.launch();
       try {
         await openSession(driver, control.sessionId, "percent control session");
-        // Below-threshold control: 100% of the full 128k window never
-        // crosses on a short history — no ask, no injection, no checkpoint.
+        // Below-threshold control: 100% of the configured 250k window
+        // (250,000 tokens) never crosses on the ~20k seeded history —
+        // no isolated summary, no injection, no checkpoint, and no
+        // retired-protocol exposure on any ordinary request.
         await setMainHandoff(driver, "Context percent", "100", { kind: "context-percent", value: 100 }, "percent control settings");
         await closeMainSettings(driver, control.sessionId, "percent control settings closed");
         await openSession(driver, control.sessionId, "percent control session after settings");
         const beforeControl = model.state.requests.length;
-        await promptAndSettle(driver, model, control.sessionId, "PC-CONTROL-TURN: a short turn under any percent threshold.", "percent control turn");
+        await promptAndSettle(driver, model, control.sessionId, "PC-CONTROL-TURN: a turn far below the 100% threshold.", "percent control turn");
         const controlRequests = model.state.requests.slice(beforeControl);
         assert.ok(controlRequests.length > 0, "the control turn reached the model");
-        assert.ok(controlRequests.every((r) => !r.raw.includes(ASK_TEXT)), "control: no handoff ask was parked at 100% of 128k");
+        assert.equal(controlRequests.filter(isSummaryRequest).length, 0, "control: no isolated summary fired below 100% of the 250k window");
+        assertNoModelHandoffExposure(controlRequests, "percent control");
         const controlDetail = await driver.sessionDetail(control.sessionId);
         assert.equal(controlDetail.compaction, undefined, "control: no checkpoint installed below threshold");
-        runResult.phases.control = { requests: controlRequests.length, asked: false };
+        runResult.phases.control = { requests: controlRequests.length, summaries: 0 };
 
-        // Trigger: 1% of the FULL 128,000 window = 1,280 tokens. Set
-        // through the row, saved, then proven adopted across a relaunch.
+        // Trigger: 1% of the FULL configured 250,000 window = 2,500
+        // tokens. Set through the row, saved, then proven adopted
+        // across a relaunch.
         await openMainSettings(driver);
         await typeMainValue(driver, "1");
         await waitSavedMainSetting(driver, { kind: "context-percent", value: 1 }, "percent trigger value saved");
@@ -110,18 +123,24 @@ export async function runPercentTrigger({ keep, modeArg }) {
         assert.deepEqual(await savedMainSetting(driver), { kind: "context-percent", value: 1 }, "the percent setting survives the relaunch");
         const before = model.state.requests.length;
         await promptAndSettle(driver, model, trigger.sessionId, "PC-TRIGGER-TURN: cross the percent threshold.", "percent trigger turn");
-        const askReq = await waitForRequest(model, (r) => r.raw.includes(ASK_TEXT), "percent ask parked on the trigger turn", before);
-        // The ask's own figure is the denominator proof: 1% of the FULL
-        // 128,000 window is exactly 1,280 — not 1% of any derived workable
-        // window or hard limit.
-        assert.equal(askThreshold(askReq), 1_280, "the ask threshold is ceil(128000 * 1 / 100) = 1280 (full-window denominator)");
-        const continued = await waitForRequest(model, (r) => r.index > askReq.index && framedInjections(r).length === 1, "percent continuation carries the framed injection", before);
-        assert.ok(JSON.stringify(framedInjections(continued)[0]).includes(HANDOFF), "the percent continuation carries the submitted handoff");
+        const summaryReq = await waitForRequest(model, (r) => isSummaryRequest(r), "percent isolated summary fired on the trigger turn", before);
+        // The configured-window pair is the wire proof: the same ~20k
+        // history that stayed silent at 100% fires exactly one isolated
+        // summary at 1% — the denominator is the full 250k window, not
+        // a derived workable window or hard limit. (Exact resolved
+        // arithmetic is owned by the runtime threshold unit tests; the
+        // retired ask figure no longer exists to read.)
+        const continued = await waitForRequest(model, (r) => r.index > summaryReq.index && !isSummaryRequest(r) && framedInjections(r).length === 1, "percent continuation carries the framed injection", before);
+        assert.deepEqual(summaryReq.toolNames ?? [], [], "the percent summary request declares no tools");
+        assert.ok(JSON.stringify(framedInjections(continued)[0]).includes(HANDOFF), "the percent continuation carries the isolated summary text");
         assert.equal(count(requestText(continued.body), NOTICE_OPEN), 1, "exactly one boundary notice on the percent continuation");
+        const triggerRequests = model.state.requests.slice(before);
+        assert.equal(triggerRequests.filter(isSummaryRequest).length, 1, "exactly one isolated summary fired at 1% of 250k");
+        assertNoModelHandoffExposure(triggerRequests, "percent trigger");
         const detail = await driver.sessionDetail(trigger.sessionId);
         assert.deepEqual(detail.compaction?.details?.mainHandoff, { version: 1, generation: 1 }, "the percent handoff installed the identity record {version:1,generation:1} durably (no text field)");
         assert.ok(JSON.stringify(detail.compaction?.retainedTail ?? []).includes(HANDOFF), "the percent checkpoint's retained tail carries the exact handoff body");
-        runResult.phases.trigger = { askIndex: askReq.index, askedThreshold: askThreshold(askReq), continuedIndex: continued.index, checkpointId: detail.compaction?.id ?? null };
+        runResult.phases.trigger = { summaryIndex: summaryReq.index, percent: 1, fullWindowTokens: WINDOW, resolvedThresholdTokens: Math.ceil(WINDOW * 1 / 100), continuedIndex: continued.index, checkpointId: detail.compaction?.id ?? null };
         assertClean(driver, model);
         return runResult;
       } finally {

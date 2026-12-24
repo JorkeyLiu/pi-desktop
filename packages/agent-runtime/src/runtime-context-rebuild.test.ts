@@ -2198,6 +2198,9 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       const agent = (runtime as any).agent;
       const steerText = "Also answer with the other model.";
       (runtime as any).acceptingSteering = true;
+      // The kept-open continuation is a live prompt run: mint its
+      // run control + fresh steer lifecycle as promptTurn would.
+      (runtime as any).mintMainRunControl();
       agent.state.isStreaming = true;
       runtime.steer(
         { text: steerText },
@@ -2310,7 +2313,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       expect(JSON.stringify(continuation)).toContain("[historical tool record]");
       // The steered text is carried by this one request, exactly once.
       expect(JSON.stringify(continuation).split(steerText)).toHaveLength(2);
-      expect((runtime as any).pendingSteering.size).toBe(0);
+      expect((runtime as any).activeSteerLifecycle.size).toBe(0);
       expect((runtime as any).pendingSteerBinding).toBeUndefined();
 
       // Raw truth is unchanged at the boundary: the checkpoint anchors on an
@@ -2334,7 +2337,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       // not the model the steer switched away from.
       expect(checkpoint?.providerId).toBe("other");
       expect(checkpoint?.modelId).toBe("other-model");
-      expect((runtime as any).pendingSteering.size).toBe(0);
+      expect((runtime as any).activeSteerLifecycle.size).toBe(0);
       expect((runtime as any).pendingSteerBinding).toBeUndefined();
 
       // The rebuild is deterministic: one checkpoint, no summary model call.

@@ -34,3 +34,13 @@ test("invalid retry writes stay rejected at both boundaries", () => {
     assert.throws(() => main.validateSettingsWrite(settings), /infiniteProviderRetry is invalid/);
   }
 });
+
+test("legacy subagentContinueOnText values neither error nor take effect at the main boundary", () => {
+  for (const value of [true, false, "not-a-boolean", 1, {}]) {
+    const settings = { theme: "light", subagentContinueOnText: value };
+    const persisted = main.validateSettingsWrite(structuredClone(settings));
+    assert.equal(persisted.theme, "light");
+    // The renderer boundary never gated this key and still does not.
+    assert.doesNotThrow(() => renderer.validateSettingsWrite(structuredClone(settings)));
+  }
+});

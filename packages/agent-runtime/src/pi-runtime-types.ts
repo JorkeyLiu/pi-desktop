@@ -80,15 +80,35 @@ export type CompactResult = {
   details?: unknown;
 };
 
-export type CompactionErrorCode = "aborted" | "summarization_failed";
+export type CompactionErrorCode =
+  | "aborted"
+  | "summarization_failed"
+  | "invalid_output";
 
 export class CompactionError extends Error {
+  /**
+   * Existing provider-error classification of the failure that produced
+   * this error (`classifyAgentError` in `agent-errors.ts`): `retriable`
+   * is the transient/deterministic verdict the bounded summary retry
+   * policy (ADR 0282) already uses, and `classifiedCode` is its stable
+   * code. Absent when the failure is not a provider error (aborts, empty
+   * replies). Additive and optional: older construction sites keep
+   * compiling and behaving as before.
+   */
+  readonly retriable?: boolean;
+  readonly classifiedCode?: string;
+
   constructor(
     readonly code: CompactionErrorCode,
     message: string,
+    classification?: { retriable: boolean; classifiedCode: string },
   ) {
     super(message);
     this.name = "CompactionError";
+    if (classification) {
+      this.retriable = classification.retriable;
+      this.classifiedCode = classification.classifiedCode;
+    }
   }
 }
 

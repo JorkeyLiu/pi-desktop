@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   createHarness,
   handoffCheckpoints,
-  handoffReply,
   installedTokens,
   providerWithWindow,
   textReply,
@@ -37,14 +36,13 @@ describe("main handoff percent threshold at the boundary", () => {
       // prompt only adds to it, so the boundary request must fire.
       provider: providerWithWindow(base * 4),
       mainSelfHandoff: { kind: "context-percent", value: 25 },
-      replies: [
-        handoffReply("call-pt1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
-        textReply("continued answer"),
-      ],
+      replies: [textReply("continued answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
     await h.runtime.prompt("continue please", "u-pt1", "turn-pt1");
 
-    expect(h.requests[0]!.texts.join("\n")).toContain("[Context handoff required]");
+    expect(h.summaryRequests).toHaveLength(1);
+    expect(h.summaryRequests[0]!.tools).toEqual([]);
     expect(handoffCheckpoints(h)).toHaveLength(1);
     const continued = h.requests[h.requests.length - 1]!.texts.join("\n");
     expect(countOccurrences(continued, "[main-session handoff 1]")).toBe(1);
@@ -67,7 +65,7 @@ describe("main handoff percent threshold at the boundary", () => {
     });
     await h.runtime.prompt("continue please", "u-pt2", "turn-pt2");
 
-    expect(h.requests[0]!.texts.join("\n")).not.toContain("[Context handoff required]");
+    expect(h.summaryRequests).toHaveLength(0);
     expect(handoffCheckpoints(h)).toHaveLength(0);
     await h.runtime.dispose();
   });
@@ -78,11 +76,11 @@ describe("repeated identical user text across a handoff", () => {
     const h = createHarness({
       mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
       replies: [
-        handoffReply("call-rp1", "HANDOFF PROSE ONE", "HANDOFF PROSE ONE"),
         textReply("continued answer"),
         textReply("first repeat answer"),
         textReply("second repeat answer"),
       ],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
     });
     // Electron persists the prompt row before the runtime sees it; seed
     // each sending the same way so the durable line the install capture
@@ -113,6 +111,11 @@ describe("repeated identical user text across a handoff", () => {
     // fresh repeat on its own timestamp.
     const last = h.requests[h.requests.length - 1]!.texts.join("\n");
     expect(countOccurrences(last, "repeat me exactly")).toBe(3);
+    // Exactly one summary send across all three sends: later boundaries
+    // stay crossed but the no-progress rearm gate (no tool work in the
+    // segment) sends nothing more.
+    expect(h.summaryRequests).toHaveLength(1);
+    expect(handoffCheckpoints(h)).toHaveLength(1);
     await h.runtime.dispose();
   });
 });

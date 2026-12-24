@@ -16,7 +16,11 @@ import {
 } from "../main-handoff-ui.mjs";
 
 export const SCENARIO = "E2E-CONTEXT-LIFECYCLE";
+// Wire markers of the retired model-called protocol. Scenarios assert
+// their ABSENCE on ordinary requests under the runtime-owned protocol;
+// they must never be answered or offered again.
 export const ASK_TEXT = "[Context handoff required]";
+export const HANDOFF_TOOL = "MainHandoff";
 export const NOTICE_OPEN = "[runtime context notice]";
 export const MESSAGE_NOTICE = "rebuilt deterministically as message flow";
 export const TASK_NOTICE = "rebuilt deterministically as task flow";
@@ -65,10 +69,53 @@ export function noticeIndexes(record) {
   return out;
 }
 
-/** `about N of T tokens` from the transient ask — the resolved threshold. */
-export function askThreshold(record) {
-  const match = /of (\d+) tokens/.exec(record.raw);
-  return match ? Number(match[1]) : null;
+/**
+ * Isolated-summary identification (runtime-owned protocol): a summary
+ * request declares NO tools, carries no forced `tool_choice`, and its
+ * system prompt is the summary-specific one — never the session's task
+ * system prompt. The runtime routes it through the existing compaction
+ * header seam (`disableContinuation` + provider/session headers), so
+ * the absence of continuation state is part of the same identification:
+ * the request body must not carry a `previous_response_id` (Responses
+ * continuation) — chat-completions bodies simply never have one.
+ *
+ * The runtime's handoff summary system prompt is `HANDOFF_SYSTEM_PROMPT`
+ * ("You are a context handoff assistant. …", in
+ * `pi-runtime-compaction-summary.ts`, sent by
+ * `generateHandoffSummaryWithUsage`) — deliberately distinct from the
+ * structured-compaction summary prompt, so this marker cannot match a
+ * generic compaction request.
+ */
+export const SUMMARY_SYSTEM_MARKER = "context handoff assistant";
+
+/** A forced choice is an object naming a function; "auto"/"none"/absent are not forced. */
+export function hasForcedToolChoice(record) {
+  return Boolean(record.toolChoice) && typeof record.toolChoice === "object";
+}
+
+export function isSummaryRequest(record) {
+  return (record.toolNames ?? []).length === 0
+    && !hasForcedToolChoice(record)
+    && (record.systemText ?? "").includes(SUMMARY_SYSTEM_MARKER)
+    && !record.body?.previous_response_id;
+}
+
+/** Every ordinary (non-summary) request in a slice, for no-exposure asserts. */
+export function ordinaryRequests(records) {
+  return records.filter((r) => !isSummaryRequest(r));
+}
+
+/**
+ * Assert the retired model-called protocol never appears on ordinary
+ * requests: no handoff tool declaration, no parked ask/reminder text,
+ * no forced tool choice.
+ */
+export function assertNoModelHandoffExposure(records, label) {
+  for (const record of ordinaryRequests(records)) {
+    assert.ok(!(record.toolNames ?? []).includes(HANDOFF_TOOL), `${label}: request ${record.index} must not offer the ${HANDOFF_TOOL} tool`);
+    assert.ok(!record.raw.includes(ASK_TEXT), `${label}: request ${record.index} must not carry the parked handoff ask`);
+    assert.ok(!hasForcedToolChoice(record), `${label}: request ${record.index} must not force a tool_choice`);
+  }
 }
 
 export function startModelServer(respond) {

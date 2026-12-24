@@ -947,19 +947,21 @@ ownership:
   (`{ kind: "off" | "context-tokens" | "context-percent", value?: number }`,
   default `off`, which is how every settings document written before the
   feature reads) and applies to the main session only — never per-agent,
-  never inherited by delegates. The feature is model-authored, not an automatic
-  rebuild and not a summary: when the runtime's next-request occupancy
-  estimate (authoritative over the exact figure the context display shows)
-  reaches the threshold at a safe turn boundary, the main agent is asked to
-  write its own handoff and continues with the message-flow history plus
-  that latest handoff. An accepted submission survives an ordinary prompt
-  reset (only the pending request is cleared) and a soft-failed install, so
-  the next safe boundary still installs it; an explicit abort discards a
-  submission that was never installed. Durably, an installed handoff is
-  recorded identity-only (`details.mainHandoff {version, generation}` —
-  the body lives in the checkpoint's retained tail, never in the record;
-  older records that still carry a body are read compatibly, with the
-  body ignored). A saved change takes effect like a
+  never inherited by delegates. The feature is runtime-owned (ADR 0357):
+  when the runtime's next-request occupancy estimate (authoritative over
+  the exact figure the context display shows) reaches the threshold at a
+  safe turn boundary, the runtime makes one isolated, tool-free summary
+  request on the currently selected model — no handoff tool on ordinary
+  requests, no parked ask, no forced `tool_choice` — and, once the reply
+  validates, installs it so the main agent continues with the
+  message-flow history plus that latest handoff injection. A failed,
+  cancelled, or stale summary attempt installs nothing and the run keeps
+  its original context; there is no submission to park or discard.
+  Durably, an installed handoff is recorded identity-only
+  (`details.mainHandoff {version, generation}` — the body lives in the
+  checkpoint's retained tail, never in the record; older records that
+  still carry a body are read compatibly, with the body ignored). A saved
+  change takes effect like a
   model switch: an in-flight request is not rewritten and the next prompt's
   launch captures the new threshold (no live setter).
 - The 子代理 / Subagent view opens with an **Execution management** section
@@ -1038,17 +1040,16 @@ ownership:
   shape and runtime semantics stay as documented in
   `../03-runtime/02-agent-runtime.md`.
 
-- Explicit termination is the persistent program-owned
-  `AppSettings.subagentContinueOnText` boolean, default `false`, which is
-  also how every settings document written before the field reads. It is a
-  single toggle row rather than a threshold cluster: the row carries the
-  shared `settings.subagentContinueOnTextTitle` /
-  `settings.subagentContinueOnTextDesc` copy and one switch. Off keeps the
-  passive delegate loop (the last text reply ends the run and is delivered as
-  its report); on keeps a delegate running after an ordinary text reply, so
-  only its call to the runtime-owned terminate tool ends it. Saves use the
-  same settings-set boundary and live runtime setter as the other two rows;
-  runtime semantics are in `../03-runtime/02-agent-runtime.md`.
+- There is no explicit-termination row (retired, ADR 0358): the
+  `subagentContinueOnText` toggle, its copy, and its settings search
+  entry are gone, and the Execution management section carries only the
+  wakeup and self-handoff rows above. A settings document or save still
+  carrying the legacy field is accepted inertly — the field is ignored,
+  never validated or forwarded, and never takes effect — so opening
+  Settings never shows a control for it and saving never depends on
+  it. Delegate termination is always the passive loop: the last text
+  reply ends the run and is delivered as its report; runtime semantics
+  are in `../03-runtime/02-agent-runtime.md`.
 
 ### Instructions (`instructions` tab)
 - Edit the global instruction Markdown used by every PI-Desktop Agent session.

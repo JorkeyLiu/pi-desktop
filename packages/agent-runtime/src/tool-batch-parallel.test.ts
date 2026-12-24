@@ -319,8 +319,12 @@ describe("same-turn tool batch execution", () => {
     });
     const harness = hostHarness();
     const globEnded = deferred();
+    const toolStarts: Array<{ toolCallId: string; toolName: string }> = [];
     const runtime = runtimeFor(port, harness.host, (envelope) => {
-      if (envelope.event.type === "tool_end" && envelope.event.toolCallId === "child-glob") {
+      if (envelope.event.type === "tool_start") {
+        toolStarts.push(envelope.event);
+      }
+      if (envelope.event.type === "tool_end" && envelope.event.providerToolCallId === "child-glob") {
         globEnded.resolve();
       }
     }, [{ ...worker, tools: ["Read", "Glob"] }]);
@@ -335,13 +339,18 @@ describe("same-turn tool batch execution", () => {
         delegations: Map<string, { completion: Promise<void>; status: string }>;
       }).delegations.get(delegationId);
       if (!record) throw new Error("missing delegation record");
-
-      await harness.startedSignal("child-read").promise;
-      await harness.startedSignal("child-glob").promise;
-      expect(harness.started).toEqual(expect.arrayContaining(["child-read", "child-glob"]));
-      harness.release("child-glob", "glob-output");
+      // Execution-side surfaces (host calls, events) speak the execution
+      // ids the child's run minted, discovered here from its tool_start
+      // frames; the provider request below still carries the raw ids.
+      await vi.waitFor(() => expect(toolStarts).toHaveLength(2));
+      const execRead = toolStarts.find((t) => t.toolName === "Read")!.toolCallId;
+      const execGlob = toolStarts.find((t) => t.toolName === "Glob")!.toolCallId;
+      await harness.startedSignal(execRead).promise;
+      await harness.startedSignal(execGlob).promise;
+      expect(harness.started).toEqual(expect.arrayContaining([execRead, execGlob]));
+      harness.release(execGlob, "glob-output");
       await globEnded.promise;
-      harness.release("child-read", "read-output");
+      harness.release(execRead, "read-output");
       await record.completion;
 
       expect(record.status).toBe("completed");
@@ -374,8 +383,12 @@ describe("same-turn tool batch execution", () => {
     });
     const harness = hostHarness();
     const otherEnded = deferred();
+    const writeStarts: Array<{ toolCallId: string; args: { content?: string } }> = [];
     const runtime = runtimeFor(port, harness.host, (envelope) => {
-      if (envelope.event.type === "tool_end" && envelope.event.toolCallId === "other") {
+      if (envelope.event.type === "tool_start") {
+        writeStarts.push(envelope.event as { toolCallId: string; args: { content?: string } });
+      }
+      if (envelope.event.type === "tool_end" && envelope.event.providerToolCallId === "other") {
         otherEnded.resolve();
       }
     }, [{ ...worker, tools: ["Write"] }]);
@@ -389,17 +402,28 @@ describe("same-turn tool batch execution", () => {
         delegations: Map<string, { completion: Promise<void> }>;
       }).delegations.get(delegationId);
       if (!record) throw new Error("missing delegation record");
+      await vi.waitFor(() => expect(writeStarts).toHaveLength(3));
+      const execFor = (content: string) =>
+        writeStarts.find((t) => t.args?.content === content)!.toolCallId;
+      const execA = execFor("a");
+      const execB = execFor("b");
+      const execOther = execFor("c");
 
-      await harness.startedSignal("same-a").promise;
-      await harness.startedSignal("other").promise;
-      expect(harness.started).toEqual(["same-a", "other"]);
-      harness.release("other", "other-written");
+      await harness.startedSignal(execA).promise;
+      await harness.startedSignal(execOther).promise;
+      // Different paths may reach the host in either order; same-path
+      // execB must not have arrived yet.
+      expect(harness.started).toHaveLength(2);
+      expect(new Set(harness.started)).toEqual(new Set([execA, execOther]));
+      expect(harness.started).not.toContain(execB);
+      harness.release(execOther, "other-written");
       await otherEnded.promise;
-      expect(harness.started).not.toContain("same-b");
+      expect(harness.started).not.toContain(execB);
 
-      harness.release("same-a", "same-written-a");
-      await harness.startedSignal("same-b").promise;
-      harness.release("same-b", "same-written-b");
+      harness.release(execA, "same-written-a");
+      await vi.waitFor(() => expect(writeStarts).toHaveLength(3));
+      await harness.startedSignal(execFor("b")).promise;
+      harness.release(execB, "same-written-b");
       await record.completion;
 
       expect(toolResults(requests[1]).map((message) => message.tool_call_id)).toEqual([

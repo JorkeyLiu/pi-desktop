@@ -18,14 +18,16 @@ import {
   type MessageUsage,
   type AgentThinkingLevel,
   type GenerationThroughputTotals,
+  type ToolCallLineage,
   type UiMessage,
 } from "@pi-desktop/shared";
 import { isRecord } from "./agent-messages.js";
 import { extractReadFiles, isReadOnlyToolName } from "./delegation-history.js";
 import type { DelegationRecord } from "./runtime.js";
 import type { SubagentRun } from "./subagent.js";
-import { settledDelegationMessage } from "./delegation-message.js";
+import { settledDelegationMessage, taskRowLineage } from "./delegation-message.js";
 import type { SubagentHandoffPersistenceError } from "./subagent-handoff.js";
+import { trustedProviderToolCallId } from "@pi-desktop/shared";
 
 /**
  * One wait-result *batch* is sized so a large fan-out cannot dump every report
@@ -435,6 +437,9 @@ export function toolRowFromEnvelope(
     createdAt: ts,
     toolCompletedAt: ts,
     toolCallId: event.toolCallId,
+    ...(trustedProviderToolCallId(event)
+      ? { providerToolCallId: trustedProviderToolCallId(event) }
+      : {}),
     toolName: call?.name ?? "",
     toolArgs: call?.args,
     toolResult: event.result,
@@ -544,6 +549,12 @@ export function refreshDelegationProgress(
 type SnapshotEmission = {
   event: AgentEventEnvelope["event"];
   turnId?: string;
+  /**
+   * Owner lineage read from the Task row itself (created with it), so the
+   * runtime's root emit stamps the same direct owner a nested row was born
+   * with instead of presenting it as a root row. Empty for root rows.
+   */
+  lineage: ToolCallLineage;
 };
 
 /**
@@ -565,12 +576,11 @@ export function settlementSnapshotEvent(
   ) {
     return undefined;
   }
+  const message = settledDelegationMessage(record.taskMessage, delegationSummary(record));
   return {
-    event: {
-      type: "message_end",
-      message: settledDelegationMessage(record.taskMessage, delegationSummary(record)),
-    },
+    event: { type: "message_end", message },
     turnId: record.taskTurnId,
+    lineage: taskRowLineage(message),
   };
 }
 
@@ -582,12 +592,11 @@ export function progressSnapshotEvent(
   record: DelegationRecord,
 ): SnapshotEmission | undefined {
   if (!record.taskMessage || record.status !== "running") return undefined;
+  const message = settledDelegationMessage(record.taskMessage, delegationSummary(record));
   return {
-    event: {
-      type: "message_end",
-      message: settledDelegationMessage(record.taskMessage, delegationSummary(record)),
-    },
+    event: { type: "message_end", message },
     turnId: record.taskTurnId,
+    lineage: taskRowLineage(message),
   };
 }
 

@@ -257,28 +257,23 @@ import { applyDefinitionMaxTokens } from "./subagent-model-binding.js";
   type SubagentRunResult,
   type SubagentToolOutcome,
   } from "./subagent.js";
+import { clearSelfHandoffRequest } from "./self-handoff-protocol.js";
 import {
-  clearSelfHandoffRequest,
-  completeSelfHandoffInstall,
-  createMainHandoffTool,
   createSubagentHandoffState,
   decideSubagentHandoff,
-  gateSelfHandoffSubmission,
-  MAIN_HANDOFF_TOOL_NAME,
-  nextSelfHandoffGeneration,
-  normalizeHandoffPayload,
-  recordAcceptedSelfHandoffSubmission,
-  recordInvalidSelfHandoffSubmission,
-  recordSelfHandoffRequest,
-  renderMainHandoffRequest,
   renderMainHandoffSummary,
   type InstalledSubagentHandoff,
   type MainHandoffPayload,
   type SubagentHandoffPersistenceError,
   type SubagentHandoffSnapshot,
   type SubagentHandoffState,
-  type SubagentHandoffPayload,
   } from "./subagent-handoff.js";
+import {
+  createRuntimeHandoffRunner,
+  type RuntimeHandoffRunner,
+  } from "./runtime-handoff.js";
+import { withCompactionRequestHeaders } from "./compaction-request.js";
+import { compactionSummaryInputLimit } from "./compaction-summary-input.js";
 import { writeInstalledHandoffCheckpoint } from "./subagent-handoff-persistence.js";
 import {
   createDelegationCoordinator,
@@ -347,6 +342,7 @@ import {
   pendingCurrentTurnDelegationRecords,
   resolveAncestorWorktreeOwner,
 } from "./delegation-ownership.js";
+import { decideIdleBoundary, type IdleBoundaryDecision } from "./idle-boundary.js";
 import {
   agentDefinitionsById,
   enabledAgentIds,
@@ -361,6 +357,7 @@ import {
   executeTaskWait,
   type TaskWaitHost,
 } from "./delegation-taskwait.js";
+import { RunControl, SteerLifecycle } from "./run-control.js";
 import { createThinkingPhaseTracker } from "./thinking-phase.js";
 import { GenerationThroughputSampler } from "./generation-throughput.js";
 import {
@@ -387,6 +384,10 @@ import {
   type ResumeModelContext,
 } from "./subagent-resume.js";
 import { delegateNeedsWorktree, scopeDelegateTools } from "./subagent-scope.js";
+import {
+  createSubagentToolIdentity,
+  type SubagentToolIdentity,
+} from "./subagent-tool-identity.js";
 import {
   createReadParentConversationTool,
   READ_PARENT_CONVERSATION_TOOL_NAME,
@@ -768,6 +769,19 @@ export type DelegationRecord = {
    * Absent only for records rebuilt without a live run.
    */
   run?: SubagentRun;
+  /**
+   * The run's single steering-wake control (see `run-control.ts`): the
+   * live run's own control while it runs, disposed at its settlement.
+   * Absent for recovered records that never had a live loop.
+   */
+  runControl?: RunControl;
+  /**
+   * The run's tool identity authority: minted once per run at spawn and
+   * shared with its scoped tools, so execution-side lookups (an execution
+   * id during the call, its raw provider id at any later point of the
+   * run) resolve through this run alone.
+   */
+  toolIdentity?: SubagentToolIdentity;
   /** True when `TaskStop` asked for this stop, so an aborted run reads as
    * `stopped` rather than `aborted`. */
   stopRequested: boolean;
@@ -1091,14 +1105,6 @@ export type AgentRuntimeOptions = {
    * Delegates never inherit this setting.
    */
   mainSelfHandoff?: MainSelfHandoffSettings;
-  /**
-   * Continue each delegate after an ordinary text-only turn
-   * (AppSettings.subagentContinueOnText). Absent or false is the passive loop
-   * every settings document written before this field had; true makes the
-   * runtime-owned terminate tool the only way a delegate finishes. The live
-   * setter refreshes it when the user saves settings.
-   */
-  subagentContinueOnText?: boolean;
   /** Plugin agent tools to expose to the model this session. */
   pluginTools?: PluginToolDef[];
   /** Plugin skills advertised in the system prompt and loaded via `Skill`. */
@@ -1736,9 +1742,15 @@ export class DesktopAgentRuntime {
    * returns; `TaskWait`/`TaskList`/`TaskStop` drive it afterwards.
    */
   private delegations = new Map<string, DelegationRecord>();
-  /** Synthetic Task call id of an in-flight user-direct continue spawn. */
-  private pendingUserSpawnToolCallId?: string;
-  private pendingUserContinueImages = new Map<string, ImageContent[]>(); private pendingParentReservations = new Map<string, Set<Promise<void>>>();
+  /**
+   * Per-spawn context for in-flight user-direct continues, keyed by the
+   * synthetic Task call id: the direct parent run the continue route
+   * resolved for that spawn (absent for a root-owned chain) and any
+   * images it carries. Lives only while that spawn executes — there is
+   * no session-global pending-parent truth.
+   */
+  private readonly pendingUserSpawns = new Map<string, { parentDelegationId?: string; images?: ImageContent[] }>();
+  private pendingParentReservations = new Map<string, Set<Promise<void>>>();
   /** Idempotency ledger for user-direct input: messageId -> new delegationId. */
   private readonly appliedContinueMessageIds = new Map<string, string>();
   /** Atomic spawn admission reservations (ADR 0353): slots held between
@@ -1762,6 +1774,15 @@ export class DesktopAgentRuntime {
    * complete message into the parent transcript.
    */
   private readonly deliveryReceipts = new DeliveryReceipts();
+  /**
+   * Receipt logs owned by delegating runs, keyed by the owning record's
+   * delegationId. A nested run's TaskWait batches register here — never in
+   * the root log — so identical tool call ids in sibling runs never consume
+   * each other, and a root `clear()` (agent_end/dispose) drops no nested
+   * run's pending receipt: an unclaimed report stays pending for its owner.
+   * An entry lives exactly as long as its run; settlement drops it unmarked.
+   */
+  private readonly runDeliveryReceipts = new Map<string, DeliveryReceipts>();
   /** Resumable chains rebuilt from the transcript and updated as Task settles. */
   private readonly delegationChains = new DelegationChainRegistry();
   /** Transcript rows used to rebuild a resumed delegate's context (ADR 0279):
@@ -1881,66 +1902,35 @@ export class DesktopAgentRuntime {
    */
   private mainHandoffState: SubagentHandoffState = createSubagentHandoffState(Date.now());
   /**
-   * The model's valid submission, parked at acceptance and installed only
-   * at the next safe boundary. Nothing is installed at submit time, so an
-   * abort between the two keeps the history the session had.
+   * The runtime-owned handoff runner for this session: decides, sends the
+   * isolated no-tool summary on the current model, validates the reply,
+   * installs through the callback below, and settles the shared protocol
+   * counters. One runner for the session's lifetime (boundaries are
+   * serialized by the agent loop); cancelled per-turn, disposed with the
+   * runtime. Its failure fingerprint replaces the old install-write
+   * fingerprint: after a failed attempt the identical boundary waits.
    */
-  private pendingMainHandoff?: MainHandoffPayload;
+  private readonly mainHandoffRunner: RuntimeHandoffRunner =
+    createRuntimeHandoffRunner();
   /**
-   * The transient request the next provider request carries while the
-   * trigger is crossed and no valid submission is parked. It rides
-   * `transformContext` (the delegate pattern), never `agent.state.messages`
-   * and never the durable transcript: the transcript shows what the main
-   * agent did, not the runtime's prompts. Cleared the moment a valid
-   * submission is accepted.
+   * Bumped by abort/dispose/run-reset so an attempt decided under an older
+   * turn identity can never install after cancellation, even if its
+   * provider request settles late. The runner's own cancel signal aborts
+   * the request; this epoch is the install-side freshness proof.
    */
-  private mainHandoffRequest?: AgentMessage;
-  /** Occupancy measured at the boundary that requested the parked handoff. */
-  private mainHandoffTriggerContextTokens?: number;
-  /**
-   * Resolved token threshold the parked ask was scheduled under (percent
-   * kinds resolve against the then-adopted model's full window). A model
-   * binding adopted before the next safe boundary changes that resolution;
-   * `advanceMainSelfHandoff` revalidates the parked ask against the
-   * current model's threshold and drops it stale instead of letting it
-   * ride — or be answered under — the new window.
-   */
-  private mainHandoffTriggerThresholdTokens?: number;
-  /**
-   * True at a terminal boundary while a requested handoff is unresolved:
-   * the public `turn_end`/`agent_end` are suppressed (the same suppress
-   * pattern the provider-retry and silent-turn recoveries use) so no
-   * final-answer event is exposed before the handoff continuation
-   * resolves. Cleared when the run actually ends.
-   */
-  private suppressMainHandoffRunEnd = false;
-  /**
-   * The parked request object a forced continuation already spent its one
-   * extra request on. Bounded continuation: an unresolved ask may force
-   * exactly one continuation per scheduled request (the final-turn case);
-   * later text turns end the run normally with the ask unanswered, exactly
-   * like a delegate run that declines.
-   */
-  private mainHandoffContinuationForcedFor?: AgentMessage;
-  /**
-   * Fingerprint (message count + measured tokens) of a boundary whose
-   * checkpoint write failed. Suppresses an install retry at the identical
-   * boundary so a persistently failing host cannot spin installs; a later
-   * boundary with any new content re-evaluates (and re-asks, since the
-   * submission was dropped with the failed install).
-   */
-  private mainHandoffInstallFailedAt?: { messages: number; tokens: number };
-  /**
-   * Continue-on-text mode every delegate of this session inherits at spawn.
-   * Replaced only by launch options and `setSubagentContinueOnText`; a run
-   * that already started keeps the mode it was spawned with.
-   */
-  private sessionContinueOnText = false;
+  private mainHandoffAttemptEpoch = 0;
   /** One-shot listeners re-evaluating an in-flight wake-aware wait. */
   private readonly wakeWaiters: ReturnType<typeof createWakeWaiterRegistry>;
   private delegationCoordinator?: ReturnType<typeof createDelegationCoordinator>;
   private providerResponseStatus?: number;
   private providerRetryHeaders?: Record<string, string>;
+  /**
+   * Test seam (same precedent as `providerRetryHeaders` above): scripted
+   * summary-failure suites pin the handoff retry backoff to zero instead
+   * of sleeping through real transient backoff. Production never sets
+   * this; the runner's bounded default applies.
+   */
+  private handoffRetryDelayMs?: (retryAttempt: number) => number;
   /**
    * Size and message count of the provider attempt in flight. A failed request
    * has to be correlatable with how much context it carried, and on a network
@@ -1981,8 +1971,6 @@ export class DesktopAgentRuntime {
   private activeProviderRetryAttempt = 0;
   private providerRetryInProgress = false;
   private suppressProviderRetryRunEnd = false;
-  /** A terminal turn ended on an unresolved handoff ask; runPendingRecoveries continues it. */
-  private pendingMainHandoffContinuation = false;
   private providerRetryAbort?: AbortController;
   /* Silent-turn recovery: a turn that ends with no tool call and no visible
    * text is invisible to the user. 15 of 255 recorded sessions ended a turn
@@ -2086,11 +2074,96 @@ export class DesktopAgentRuntime {
   private pendingUserImageReferences?: readonly string[];
   private acceptingSteering = false;
   private steeringContinuation = false;
-  private steeringWaitAbort?: AbortController;
-  private pendingSteering = new Map<
+  /**
+   * The active prompt run's pending-steer lifecycle (see
+   * `run-control.ts`): accepted steer message object -> its root
+   * metadata (durable row id, deferred tool names, image references),
+   * registered only after pi's enqueue accepts it and confirmed only
+   * at its `message_end`. Minted fresh with each prompt run's control
+   * in `mintMainRunControl()` and discarded at that run's settlement,
+   * so one run's unconsumed steers can never be read, confirmed, or
+   * retained through a successor run. The causal-tracker's
+   * acceptance registration rides its `onRegister` seam, so
+   * registration has exactly one site. Retained (abort/exit)
+   * admission reads the ending run's pending entries before the
+   * discard; delivered marks for carried-steering provenance stay in
+   * `deliveredSteering` below, filled by the same confirmation.
+   * Absent outside a prompt run.
+   */
+  private activeSteerLifecycle?: SteerLifecycle<
     AgentMessage,
     { id: string; toolNames: string[]; imageReferences?: readonly string[] }
-  >();
+  >;
+  /**
+   * The active main prompt run's single steering-wake control (see
+   * `run-control.ts`): minted fresh by `mintMainRunControl()` at each
+   * prompt start, shared by every parallel `TaskWait` of that one run,
+   * and disposed as that prompt unwinds at settlement (normal
+   * completion, abort-driven unwind, fatal error, or runtime
+   * disposal) — `abort()` itself only wakes waits; the prompt's
+   * `finally` disposes. Absent outside a prompt run;
+   * `resumeAfterDelegations()` requires it (see its invariant).
+   * Its pending predicate captures its own run's `activeSteerLifecycle`
+   * instance minted beside it — the pi steering queue itself is
+   * never mirrored.
+   * A wait captures the instance that was active when it registered,
+   * so a late callback can only ever touch its own (already-disposed)
+   * run's control, where it is a no-op.
+   */
+  private activeMainRunControl?: RunControl;
+
+
+  /** Mint this prompt run's control, retiring any predecessor instance. */
+  private mintMainRunControl(): RunControl {
+    this.activeMainRunControl?.dispose();
+    const lifecycle = new SteerLifecycle<
+      AgentMessage,
+      { id: string; toolNames: string[]; imageReferences?: readonly string[] }
+    >({
+      onRegister: (_message, pending) => {
+        this.contextInputTracker.registerAccepted(
+          messageContextInputId(pending.id),
+        );
+      },
+    });
+    this.activeSteerLifecycle = lifecycle;
+    const control = new RunControl({
+      // Captures THIS run's lifecycle instance: a successor prompt
+      // mints a fresh one, and this control (disposed at settlement)
+      // can never read through to it.
+      hasPendingSteer: () => lifecycle.hasPending(),
+    });
+    this.activeMainRunControl = control;
+    return control;
+  }
+
+  /**
+   * Settle `control` at its prompt's exit — the single exit door for a
+   * prompt run. When the active slot still points at this instance,
+   * retain this run's still-unconfirmed steers first, then dispose:
+   * every settlement path that reaches here without its own retain
+   * (the cancelled delegation-resume exit, the recovery-tail exit,
+   * the receipt-not-accepted stop) would otherwise clear accepted
+   * metadata into loss while the message still sat in pi's queue.
+   * Retention is exactly-once by construction: confirmed steers are
+   * no longer pending, and each exit path that retains earlier
+   * empties the same pending set. A successor run's instance is
+   * untouched — the slot no longer points at this control then.
+   * `runtime.dispose()` keeps its own no-retain semantics and does
+   * not route here; only a settling prompt's finally does.
+   */
+  private disposeMainRunControl(control: RunControl): void {
+    if (this.activeMainRunControl === control) {
+      this.retainPendingSteering();
+      control.dispose();
+      if (this.activeMainRunControl === control) {
+        this.activeMainRunControl = undefined;
+        this.activeSteerLifecycle = undefined;
+      }
+      return;
+    }
+    control.dispose();
+  }
   /**
    * Accepted-input consumption watermark for envelope causal ownership.
    * Registration happens where user input is accepted (prompt/steer);
@@ -2256,7 +2329,6 @@ export class DesktopAgentRuntime {
     this.sessionMainSelfHandoff = normalizeMainSelfHandoffSettings(
       opts.mainSelfHandoff,
     );
-    this.sessionContinueOnText = opts.subagentContinueOnText === true;
 
     // The tool catalog is built after transcript hydration below: delegation
     // tool visibility derives from recovered subordinates, which only exist
@@ -2510,17 +2582,12 @@ export class DesktopAgentRuntime {
         });
       },
       prepareRequest: ({ context }) => this.prepareRequestUpdate(context),
-      // The transient handoff ask rides `transformContext` (the delegate
-      // pattern): a provider retry and any `continue()` rebuild the loop
-      // context from `state.messages`, so a message that only lived in a
-      // boundary's return value would be lost exactly when the model still
-      // needs it, while one written into `state.messages` would become
-      // durable history the model never wrote. This hook runs for every
-      // provider request and appends nothing to either list.
+      // The runtime-owned handoff sends no model-facing ask: the boundary
+      // runs the isolated summary itself, so nothing handoff-shaped rides
+      // the request context. This hook only drops queued steering copies a
+      // rebuilt snapshot already carries (below).
       transformContext: async (messages) => {
-        const withAsk = this.mainHandoffRequest
-          ? [...messages, this.mainHandoffRequest]
-          : messages;
+        const withAsk = messages;
         // A rebuilt snapshot taken at a boundary can already carry
         // steering the loop is about to append from its queue (see
         // `rememberCarriedSteering`): the same words would otherwise be
@@ -2549,19 +2616,6 @@ export class DesktopAgentRuntime {
       // without treating an error or abort as a graceful stop.
       finishTurn: async ({ message }) => {
         if (message.stopReason === "error" || message.stopReason === "aborted") return;
-        // A requested handoff that is still unresolved must not end the
-        // run: the loop continues once with the current (full) context so
-        // the model can submit it. The turn that carries the submission
-        // itself is a tool-call turn the loop continues on its own, and
-        // the install at the next boundary replaces the context before
-        // that request — so no extra request is spent on the old context.
-        if (
-          this.mainHandoffRequest &&
-          this.mainHandoffContinuationForcedFor !== this.mainHandoffRequest
-        ) {
-          this.mainHandoffContinuationForcedFor = this.mainHandoffRequest;
-          return { action: "continue" };
-        }
         if (!this.gracefulStopRequested) return;
         this.gracefulStopRequested = false;
         return { action: "end" };
@@ -2721,11 +2775,10 @@ export class DesktopAgentRuntime {
     }
     // Fresh-prompt / continuation requests never passed prepareNextTurn, so
     // the one boundary owner runs here too: a queued manual operation
-    // drains first, then a parked submission installs before this request,
-    // and a crossed threshold schedules the transient ask this request
-    // carries (through `transformContext`). The steer binding adoption
-    // above already made `this.model` the denominator for a percent
-    // threshold, and the incoming prompt is part of `context.messages`.
+    // drains first, then the runtime-owned handoff attempts before this
+    // request. The steer binding adoption above already made `this.model`
+    // the denominator for a percent threshold, and the incoming prompt is
+    // part of `context.messages`.
     // Discarded (failed/aborted) turns never reach a provider request, so
     // they install and ask nothing.
     this.absorbUnpersistedUserInput(context.messages);
@@ -4249,21 +4302,10 @@ export class DesktopAgentRuntime {
              this.buildSubagentSteerTool(),
           ]
         : [];
-    // Main-session self-handoff tool: present only while the main trigger
-    // is enabled, so default-off sessions receive exactly the declaration
-    // list they carried before this feature. It is position-granted (never
-    // ordinary: `AGENT_NON_ORDINARY_TOOLS` strips it from definition
-    // selections, so delegates can never inherit it) and carries no host
-    // capability — it only records a submission in this runtime.
-    const mainHandoffTools: AgentTool[] =
-      this.sessionMainSelfHandoff.kind === "off"
-        ? []
-        : [
-            createMainHandoffTool({
-              onSubmit: (args, toolCallId) =>
-                this.acceptMainHandoffSubmission(args, toolCallId),
-            }),
-          ];
+    // No main-handoff tool: the runtime-owned handoff is decided and
+    // summarized by the runtime at safe boundaries and offers the model no
+    // handoff surface at all (ADR 0357). Historical `MainHandoff` rows in
+    // transcripts still replay and render; nothing new is declared.
     // Trusted extension tools are non-core: the per-mode allowlist and
     // ToolSearch deferral treat them like plugin tools (spec 16 §7).
     const extensionTools = this.extensionRunner?.getAgentTools() ?? [];
@@ -4274,7 +4316,6 @@ export class DesktopAgentRuntime {
       ...pluginTools,
       ...skillTools,
       ...subagentTools,
-      ...mainHandoffTools,
             ...extensionTools,
     ];
   }
@@ -4343,7 +4384,6 @@ export class DesktopAgentRuntime {
       if (name === ASK_TOOL_NAME || name === "TodoWrite") {
         return true;
       }
-      if (name === MAIN_HANDOFF_TOOL_NAME) return true;
       return ordinary.has(name);
     });
   }
@@ -4362,8 +4402,7 @@ export class DesktopAgentRuntime {
       name === SUBAGENT_LIST_TOOL_NAME ||
       name === SUBAGENT_STOP_TOOL_NAME ||
       name === SUBAGENT_STEER_TOOL_NAME ||
-      AGENT_CORE_TOOL_NAMES.has(name) ||
-      name === MAIN_HANDOFF_TOOL_NAME
+      AGENT_CORE_TOOL_NAMES.has(name)
     );
   }
 
@@ -4454,7 +4493,6 @@ export class DesktopAgentRuntime {
         if (name === ASK_TOOL_NAME || name === "TodoWrite") {
           return this.isCoreTool(name);
         }
-        if (name === MAIN_HANDOFF_TOOL_NAME) return this.isCoreTool(name);
         return ordinary.has(name) && (this.isCoreTool(name) || this.activeDeferredToolNames.has(name));
       })
       .map(([, tool]) => tool);
@@ -4886,7 +4924,7 @@ export class DesktopAgentRuntime {
         // call's own id either way.
         const spawnCaller = resolveSpawnCaller({
           toolCallId,
-          pendingUserSpawnToolCallId: this.pendingUserSpawnToolCallId,
+          pendingUserSpawn: this.pendingUserSpawns.get(toolCallId),
           mutationOwners: this.mutationOwners,
           delegations: this.delegations,
         });
@@ -4948,7 +4986,7 @@ export class DesktopAgentRuntime {
           isRecord(params) && typeof params.task === "string"
             ? params.task.trim()
             : "";
-        const claimedImages = this.pendingUserContinueImages.get(toolCallId); if (claimedImages) this.pendingUserContinueImages.delete(toolCallId);
+        const claimedImages = this.pendingUserSpawns.get(toolCallId)?.images;
         const resume =
           isRecord(params) && typeof params.resume === "string"
             ? params.resume.trim()
@@ -5299,7 +5337,7 @@ export class DesktopAgentRuntime {
           latestModelId: provider.modelId,
           ...(providerKey ? { latestModelKey: providerKey } : {}),
           resumedFrom: resumedChain,
-          ...spawnParentFields(callerRecord, resumedChain),
+          ...spawnParentFields(callerRecord, resumedChain, spawnCaller.userParentDelegationId),
           ...(worktreeKey ? { worktreeKey } : {}),
           ...(sessionWorktree ? { sessionWorktree: true } : {}),
         });
@@ -5339,7 +5377,7 @@ export class DesktopAgentRuntime {
           // nested or user-continued run has no live parent turn to wake:
           // its report belongs to its owning delegating parent (or the user).
           parentTurnId: callerRecord || userSpawn ? undefined : this.turnId,
-          ...spawnParentFields(callerRecord, resumedChain),
+          ...spawnParentFields(callerRecord, resumedChain, spawnCaller.userParentDelegationId),
           agentId: definition.id,
           ancestorAgentIds: callerRecord
             ? [this.agentId, ...(callerRecord.ancestorAgentIds ?? [])]
@@ -5412,6 +5450,8 @@ export class DesktopAgentRuntime {
               createReadParentConversationTool(parentConversationRows),
             ),
           ];
+          const toolIdentity = createSubagentToolIdentity();
+          record.toolIdentity = toolIdentity;
           const scopedTools = scopeDelegateTools(
             toolsForRun,
             delegationId,
@@ -5421,6 +5461,7 @@ export class DesktopAgentRuntime {
               permissionScopes: this.delegatePermissionScopes,
               worktrees: this.delegateWorktrees,
               callContexts: this.delegateCallContexts,
+              toolIdentity,
               ...(effectivePermissionScope
                 ? { permissionScope: effectivePermissionScope }
                 : {}),
@@ -5459,21 +5500,40 @@ export class DesktopAgentRuntime {
               definition,
               guidance: this.subagentGuidance(definition),
               toolNames: toolsForRun.map((tool) => tool.name),
-              continueOnText: this.sessionContinueOnText,
               canDelegateNow: childDelegates,
               ownerAgentId: callerRecord?.agentId ?? logicalParentRecord?.agentId ?? this.agentId,
             }),
             tools: scopedTools,
+            toolIdentity,
             onEvent: (envelope) => {
               this.noteDelegationActivity(record, envelope);
               this.onEvent(envelope);
+            },
+            // Internal acceptance only (never an emitted event): this run's
+            // own non-assistant message_end means pi already pushed the
+            // message into this run's history, so a TaskWait result it
+            // carries is delivered to this run here and nowhere earlier.
+            // The run's log is created with the run and dropped at its
+            // settlement, so sibling runs sharing a tool call id can never
+            // consume each other's receipts.
+            onAcceptedMessage: (message) => {
+              // No log means this run registered no wait-result receipt
+              // (a leaf, or a result already consumed): nothing to accept.
+              const log = this.runDeliveryReceipts.get(record.delegationId);
+              if (!log) return;
+              acceptDelegationReceipts(
+                record,
+                message,
+                this.delegations,
+                (m) => log.accept(m),
+                (delegationId) => this.delegationChains.lookup(delegationId),
+              );
             },
             // A host failure inside a delegate reaches its tool-error channel
             // through the same bookkeeping the parent uses.
             resolveToolOutcome: (context) => this.resolveOwnToolOutcome(context),
             signal: abortSignal,
             selfHandoff: this.sessionSelfHandoff,
-            continueOnText: this.sessionContinueOnText,
             // A continuation keeps the chain's handoff numbering, so one chain
             // never restarts its generations at 1 after a resume.
             handoffGenerationBase: Math.max(
@@ -5522,6 +5582,12 @@ export class DesktopAgentRuntime {
           // Retained on the record: live progress reads and child steering
           // reach the loop through this handle, never through a second agent.
           record.run = subagentRun;
+          // The live run's own control (every real run constructs one);
+          // mirrored here only so the wait host can reach the caller's
+          // instance. Disposed at settlement. Test doubles without one
+          // simply leave this undefined — no runtime-side substitute
+          // control is ever created for them.
+          record.runControl = subagentRun.runControl;
           runPromise = subagentRun.run();
         } catch (error) {
           runPromise = Promise.reject(error);
@@ -5663,6 +5729,14 @@ export class DesktopAgentRuntime {
       prune: () => this.pruneFinishedDelegations(),
       notifyWaiters: () => this.wakeWaiters.notify(),
     });
+    // The run is over: its receipt log dies with it, unmarked. A report a
+    // replaced/dropped result never accepted stays pending for its owner
+    // (explicit re-read or a later run on the chain), exactly once.
+    this.runDeliveryReceipts.delete(record.delegationId);
+    // The run's steering control dies with it: a late wake aimed at the
+    // settled run is a no-op and cannot fire into a successor run.
+    record.runControl?.dispose();
+    record.runControl = undefined;
     // Hold the settled run as plain data, so the live retention cap cannot
     // make a delegation this session already listed unreadable.
     this.recoveredDelegations.noteSettled(settledDelegationInputFromRecord(record));
@@ -5671,7 +5745,7 @@ export class DesktopAgentRuntime {
 
   private publishDelegationSettlement(record: DelegationRecord): void {
     const emission = settlementSnapshotEvent(record);
-    if (emission) this.emit(emission.event, emission.turnId);
+    if (emission) this.emit(emission.event, emission.turnId, Date.now(), undefined, emission.lineage);
     // Refresh live-truth status with the settlement (ADR 0353).
     if (!this.disposed) this.emit({ type: "status", status: this.getStatus() });
   }
@@ -5679,15 +5753,19 @@ export class DesktopAgentRuntime {
   /**
    * Turn one installed handoff into the chain's durable boundary.
    *
-   * Called only after the delegate replaced its in-memory context, so the
-   * record describes a context that existed. The boundary, the instruction
-   * records, and the `Task`-row append live in
+   * Called by the delegate BEFORE it replaces its in-memory context
+   * (durable-first): the resolved write is the commit point the run then
+   * installs against, synchronously and without a further gate, so the
+   * record always describes the context that follows it. The boundary, the
+   * instruction records, and the `Task`-row append live in
    * `subagent-handoff-persistence.ts`; this method owns the live record and the
    * chain registry.
    *
-   * A failed write is thrown back to the run, which reports it on the result,
-   * and is also kept on the record so live snapshots and `TaskWait` name the
-   * fallback. The chain keeps its previous checkpoint (or none).
+   * A failed write is thrown back to the run, which retains its original
+   * context, reports the failure on its result, and may retry at a later
+   * boundary; it is also kept on the record so live snapshots and
+   * `TaskWait` name it until an acknowledged write clears it. The chain
+   * keeps its previous checkpoint (or none).
    */
   private async persistInstalledHandoffCheckpoint(
     record: DelegationRecord,
@@ -5808,7 +5886,7 @@ export class DesktopAgentRuntime {
   private terminateParentTurn(): void {
     this.turnHadError = true;
     this.acceptingSteering = false;
-    this.steeringWaitAbort?.abort();
+    this.activeMainRunControl?.wakeWaiters();
     this.retainPendingSteering();
     this.abortRunningDelegations(!this.runCancelled && !this.disposed, true);
     this.delegationWaitTargets = undefined;
@@ -5825,8 +5903,40 @@ export class DesktopAgentRuntime {
     );
   }
 
+  /**
+   * The one pending-steer liveness predicate shared by every main-run
+   * idle boundary: an accepted steer is still unconsumed and the run is
+   * neither cancelled nor errored. It carries no `acceptingSteering`
+   * term — that gate belongs only to "executable input" below.
+   */
+  private hasLivePendingSteer(): boolean {
+    return (
+      this.activeSteerLifecycle?.hasPending() === true &&
+      !this.runCancelled &&
+      !this.turnHadError
+    );
+  }
+
+  /**
+   * The main run's idle-boundary snapshot for the shared pure decision
+   * (`idle-boundary.ts`): executable input is a live pending steer
+   * (`hasLivePendingSteer()`) the run is still accepting steering for;
+   * a delegation boundary exists exactly when
+   * `keepTurnOpenForDelegates()` holds. The delegation lists are scanned
+   * (at most once, via `keepTurnOpenForDelegates`) whenever there is no
+   * executable input — including when the pending steer is dead only
+   * because acceptance was withdrawn. Callers keep their suppress
+   * guards outside this snapshot — this only reads.
+   */
+  private mainIdleBoundaryDecision(): IdleBoundaryDecision {
+    const hasExecutableInput = this.hasLivePendingSteer() && this.acceptingSteering;
+    return decideIdleBoundary({
+      hasExecutableInput,
+      canResolveDelegations: hasExecutableInput ? false : this.keepTurnOpenForDelegates(),
+    });
+  }
+
   private noteDelegationActivity(record: DelegationRecord, envelope: AgentEventEnvelope): void {
-    acceptDelegationReceipts(record, envelope, this.delegations, (m) => this.deliveryReceipts.accept(m));
     captureDelegatingActivity(record, envelope, {
       delegateToolCalls: this.delegateToolCalls, delegations: this.delegations,
       publishDelegationSettlement: (child) => this.publishDelegationSettlement(child),
@@ -5841,7 +5951,7 @@ export class DesktopAgentRuntime {
         toolRow: (envelope) => this.toolRowFromEnvelope(envelope),
         publishProgress: (target) => {
           const emission = progressSnapshotEvent(target);
-          if (emission) this.emit(emission.event, emission.turnId);
+          if (emission) this.emit(emission.event, emission.turnId, Date.now(), undefined, emission.lineage);
         },
         notifyWaiters: () => this.wakeWaiters.notify(),
       },
@@ -5932,6 +6042,12 @@ export class DesktopAgentRuntime {
       if (this.turnHadError) this.terminateParentTurn();
       return;
     }
+    // Internal invariant: the sole production caller is `promptTurn`,
+    // which mints this run's control before any wait can register, so
+    // an active control always exists here. Without one there is no
+    // owning run to wake or resume for — return (tests that drive
+    // this path directly must mint one in their fixture first).
+    if (!this.activeMainRunControl) return;
     const epoch = this.turnEpoch;
     while (
       !this.disposed &&
@@ -5946,11 +6062,16 @@ export class DesktopAgentRuntime {
       );
       this.beginDelegationWait(targets);
       const waitAbort = new AbortController();
-      this.steeringWaitAbort = waitAbort;
+      // Capture THIS run's control instance: a successor prompt mints a
+      // fresh one, and this wait must never be woken through it.
+      const control = this.activeMainRunControl;
+      const unregisterSteerWake = control.registerWakeWaiter(() =>
+        waitAbort.abort(),
+      );
       let wakeReason: SubagentWakeReason | undefined;
       let timedOut = false;
       try {
-        if (!this.pendingSteering.size) {
+        if (!control.hasPendingSteer()) {
           // Same shared checkpoint as TaskWait: query `any/min1` on the
           // selected chain targets so a stale ancestor cannot settle this wait
           // before a newer continuation reports.
@@ -5971,10 +6092,16 @@ export class DesktopAgentRuntime {
           timedOut = outcome.timedOut && !outcome.wakeReason;
         }
       } finally {
-        if (this.steeringWaitAbort === waitAbort) this.steeringWaitAbort = undefined;
+        unregisterSteerWake();
         this.endDelegationWait();
       }
-      if (this.pendingSteering.size && !this.runCancelled && !this.turnHadError) {
+      // Reconcile, not executable input: a still-live pending steer must
+      // pass through waitForIdleAndSteering first, whose entry guard may
+      // only retain/consume it without running it (accepting withdrawn
+      // mid-continuation). That reconciliation duty is resume's alone;
+      // agent_end/wait gate on accepting instead. Same liveness
+      // predicate, different boundary — no execution decision is made here.
+      if (this.hasLivePendingSteer()) {
         await this.waitForIdleAndSteering();
         if (!(await this.runPendingRecoveries())) return;
         continue;
@@ -6070,6 +6197,17 @@ export class DesktopAgentRuntime {
   }
 
 
+  /** The receipt log owned by one delegating run, created with that run and
+   * dropped at its settlement (`settleDelegation`). */
+  private deliveryReceiptsForRun(delegationId: string): DeliveryReceipts {
+    let log = this.runDeliveryReceipts.get(delegationId);
+    if (!log) {
+      log = new DeliveryReceipts();
+      this.runDeliveryReceipts.set(delegationId, log);
+    }
+    return log;
+  }
+
   /** Host seam for the extracted scoped `TaskWait` orchestration. */
   private waitToolHost(): TaskWaitHost {
     return {
@@ -6082,14 +6220,21 @@ export class DesktopAgentRuntime {
       programCoordinator: () => this.programCoordinator(),
       beginDelegationWait: (targets) => this.beginDelegationWait(targets),
       endDelegationWait: () => this.endDelegationWait(),
-      getSteeringWaitAbort: () => this.steeringWaitAbort,
-      setSteeringWaitAbort: (abort) => { this.steeringWaitAbort = abort; },
-      pendingSteeringSize: () => this.pendingSteering.size,
+      runControlFor: (caller) => (caller ? caller.runControl : this.activeMainRunControl),
+      interruptGuard: (caller) =>
+        caller
+          ? caller.status === "running" && !caller.stopRequested
+          : !this.runCancelled && !this.disposed && !this.turnHadError,
       registerWakeWaiter: (listener) => this.wakeWaiters.register(listener),
+      lookupChain: (delegationId) => this.delegationChains.lookup(delegationId),
       runCancelled: () => this.runCancelled,
       disposed: () => this.disposed,
       turnHadError: () => this.turnHadError,
-      expectWaitResult: (toolCallId, receipt) => this.deliveryReceipts.expectWaitResult(toolCallId, receipt),
+      expectWaitResult: (toolCallId, receipt, caller) =>
+        (caller ? this.deliveryReceiptsForRun(caller.delegationId) : this.deliveryReceipts).expectWaitResult(
+          toolCallId,
+          receipt,
+        ),
     };
   }
 
@@ -6253,8 +6398,8 @@ export class DesktopAgentRuntime {
       directChildrenOf: (parent) => this.delegationScope.directChildrenOf(parent),
       runningDelegationIds: () => this.runningDelegationIds(),
       getTaskTool: () => this.toolCatalog.get(SUBAGENT_TOOL_NAME),
-      setPendingUserSpawn: (toolCallId) => { this.pendingUserSpawnToolCallId = toolCallId; },
-      setPendingUserContinueImages: (toolCallId, images) => { this.pendingUserContinueImages.set(toolCallId, images); },
+      setPendingUserSpawn: (toolCallId, spawn) => { this.pendingUserSpawns.set(toolCallId, spawn); },
+      clearPendingUserSpawn: (toolCallId) => { this.pendingUserSpawns.delete(toolCallId); },
     };
   }
 
@@ -6528,6 +6673,10 @@ export class DesktopAgentRuntime {
     // `null` forces no anchor (accepted-user echoes); `undefined` derives the
     // anchor from the frozen generation for generation-attributable events.
     contextInputIdOverride?: string | null,
+    // Owner lineage for a root-emitted refresh of a nested Task row: the
+    // row's own lineage, stamped at creation. Absent for genuine root
+    // events, whose envelopes keep carrying no owner.
+    lineage?: { parentToolCallId?: string; nestedParentToolCallId?: string; agentName?: string },
   ) {
     // The single publish boundary for parent assistant text: a settled
     // (`complete`) assistant row becomes the turn's pending direct-reply
@@ -6567,6 +6716,11 @@ export class DesktopAgentRuntime {
       ts,
       event,
       ...(contextInputId ? { contextInputId } : {}),
+      ...(lineage?.parentToolCallId ? { parentToolCallId: lineage.parentToolCallId } : {}),
+      ...(lineage?.nestedParentToolCallId
+        ? { nestedParentToolCallId: lineage.nestedParentToolCallId }
+        : {}),
+      ...(lineage?.agentName ? { agentName: lineage.agentName } : {}),
     });
   }
 
@@ -6771,10 +6925,11 @@ export class DesktopAgentRuntime {
     this.suppressProgressTurnRunEnd = false;
     this.providerRetryAbort?.abort();
     this.providerRetryAbort = undefined;
-    this.clearMainHandoffParked();
-    this.suppressMainHandoffRunEnd = false;
-    this.mainHandoffContinuationForcedFor = undefined;
-    this.mainHandoffInstallFailedAt = undefined;
+    // A fresh run starts a fresh handoff identity: an attempt from the
+    // previous run may not install into this one. The runner itself is
+    // session-scoped and keeps its budgets/fingerprint across runs.
+    this.mainHandoffRunner.cancel();
+    this.mainHandoffAttemptEpoch += 1;
     this.clearMutationRecovery("parent");
     this.pendingMutationTermination = undefined;
     this.turnHadError = false;
@@ -6899,8 +7054,7 @@ export class DesktopAgentRuntime {
     while (
       this.pendingProviderRetry ||
       this.pendingSilentTurnRerun ||
-      this.pendingProgressTurnRerun ||
-      this.pendingMainHandoffContinuation
+      this.pendingProgressTurnRerun
     ) {
       if (this.pendingProviderRetry) {
         await this.retryPendingProviderFailure();
@@ -6910,41 +7064,9 @@ export class DesktopAgentRuntime {
         await this.rerunSilentTurn();
         continue;
       }
-      if (this.pendingMainHandoffContinuation) {
-        await this.continueMainHandoffTurn();
-        continue;
-      }
       await this.rerunProgressOnlyTurn();
     }
     return true;
-  }
-
-  /**
-   * Continue once after a terminal turn that ended on an unresolved
-   * handoff request. The run's `turn_end`/`agent_end` were suppressed at
-   * that boundary, so no final-answer event has been exposed; this is the
-   * same recovery shape as the silent/progress reruns (drop the trailing
-   * assistant from loop state — its durable row already carries the text —
-   * and `continue()`), with the ask riding `transformContext`. The
-   * continuation is bounded by `mainHandoffContinuationForcedFor`: if the
-   * model again ends on text, the run ends normally and the ask stays
-   * charged, exactly like a delegate declining.
-   */
-  private async continueMainHandoffTurn(): Promise<void> {
-    if (!this.pendingMainHandoffContinuation) return;
-    this.pendingMainHandoffContinuation = false;
-    this.suppressMainHandoffRunEnd = false;
-    const messages = removeTrailingAssistantMessages(this.agent.state.messages);
-    this.setAgentMessages(messages);
-    this.requestStartedAt = Date.now();
-    this.setAgentActivity({ phase: "recovering", since: Date.now() });
-    try {
-      if (this.disposed) throw new Error("runtime disposed");
-      await this.agent.continue();
-      await this.waitForIdleAndSteering();
-    } finally {
-      this.suppressMainHandoffRunEnd = false;
-    }
   }
 
   /**
@@ -7017,17 +7139,6 @@ export class DesktopAgentRuntime {
   setSubagentSelfHandoff(input?: SubagentSelfHandoffSettings | null): void {
     if (this.disposed) throw new Error("runtime disposed");
     this.sessionSelfHandoff = normalizeSubagentSelfHandoffSettings(input ?? undefined);
-  }
-
-  /**
-   * Replace the session's continue-on-text mode. Delegates spawned after this
-   * call inherit it; runs already in flight keep the mode they started with,
-   * so a settings save never changes the termination rules of a loop that is
-   * already running.
-   */
-  setSubagentContinueOnText(input?: boolean | null): void {
-    if (this.disposed) throw new Error("runtime disposed");
-    this.sessionContinueOnText = input === true;
   }
 
   private programCoordinator(): ReturnType<typeof createDelegationCoordinator> {
@@ -7162,9 +7273,9 @@ export class DesktopAgentRuntime {
   // Registration ids the loop has delivered this run, keyed by the
   // delivered message object. A boundary that runs after delivery (a
   // handoff install at the request hook) finds its registration already
-  // consumed from `pendingSteering`, so the pending map alone cannot
-  // name the queued copy then; this map can. Scoped to the run: cleared
-  // by `retainPendingSteering` wherever `pendingSteering` clears
+  // confirmed out of the run's lifecycle, so the pending lifecycle alone
+  // cannot name the queued copy then; this map can. Scoped to the run:
+  // cleared by `retainPendingSteering` wherever the lifecycle clears
   // unconsumed input, so a delivered object is only ever a candidate at
   // boundaries of its own run.
   private deliveredSteering = new Map<AgentMessage, string>();
@@ -7178,8 +7289,8 @@ export class DesktopAgentRuntime {
   private carriedRowIds = new Set<string>();
 
   private rememberCarriedSteering(): void {
-    if (this.pendingSteering.size === 0 && this.deliveredSteering.size === 0) return;
-    for (const [message, pending] of this.pendingSteering) {
+    if (!this.activeSteerLifecycle?.hasPending() && this.deliveredSteering.size === 0) return;
+    for (const [message, pending] of this.activeSteerLifecycle?.entries() ?? []) {
       if (this.carriedRowIds.has(pending.id)) this.carriedSteering.add(message);
     }
     for (const [message, id] of this.deliveredSteering) {
@@ -7228,20 +7339,19 @@ export class DesktopAgentRuntime {
 
   private async prepareNextTurnWithoutExtensions(
     turn: PrepareNextTurnContext,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<AgentLoopTurnUpdate> {
     // The one boundary owner, before the extension context hook: a queued
-    // manual operation drains first, then a parked main submission
-    // installs, so the rebuilt context is what the next provider request
-    // is shaped from, and a crossed threshold parks the transient ask
-    // that request carries. Automatic summary compaction is retired:
-    // below the true hard limit the turn simply continues, and at the
-    // limit it stops with an actionable error instead of summarizing or
-    // discarding history. Extensions transform that request context
-    // afterwards and cannot cancel an installed checkpoint, exactly as
-    // with a manual rebuild.
+    // manual operation drains first, then the runtime-owned handoff runs
+    // its attempt, so the rebuilt context is what the next provider request
+    // is shaped from. Below the true hard limit the turn simply continues;
+    // at the limit it stops with an actionable error (the handoff attempt
+    // itself sends nothing there). Extensions transform that request
+    // context afterwards and cannot cancel an installed checkpoint, exactly
+    // as with a manual rebuild.
     await this.advanceMainContextAtBoundary(this.liveSessionContext().messages, {
       manualFailureBoundary: "next model request",
+      signal,
     });
     const context = this.rebuiltAgentContext();
     const budget = this.contextBudget(context.messages);
@@ -7332,13 +7442,11 @@ export class DesktopAgentRuntime {
    * stops with the actionable error, exactly as the manual drain always
    * has. The terminal boundary never throws for a manual failure.
    *
-   * Only after the manual queue drains does the main handoff advance: a
-   * parked submission installs (deferred while steering is pending,
-   * except at the terminal boundary, whose direct install has always run
-   * there), or a crossed threshold parks its ask. Returns whether the
+   * Only after the manual queue drains does the main handoff advance: one
+   * runtime-owned attempt at this boundary (deferred while steering is
+   * pending, except at the terminal boundary). Returns whether the
    * boundary replaced the live context and whether the handoff itself
-   * installed, so each caller switches its context view / arms its
-   * continuation exactly as before.
+   * installed, so each caller switches its context view exactly as before.
    */
   private async advanceMainContextAtBoundary(
     messages: AgentMessage[],
@@ -7347,6 +7455,8 @@ export class DesktopAgentRuntime {
       manualFailureBoundary?: string;
       /** Terminal gate the caller computed; request boundaries leave it on. */
       handoffEnabled?: boolean;
+      /** Loop signal for the isolated summary request, when the boundary has one. */
+      signal?: AbortSignal;
     } = {},
   ): Promise<{ contextReplaced: boolean; handoffInstalled: boolean }> {
     const queuedBefore = this.contextCheckpoints.queuedOperation;
@@ -7365,14 +7475,16 @@ export class DesktopAgentRuntime {
     }
     let handoffInstalled = false;
     if (this.sessionMainSelfHandoff.kind !== "off" && options.handoffEnabled !== false) {
-      if (options.terminal && this.pendingMainHandoff) {
-        handoffInstalled = await this.installPendingMainHandoff(messages);
-      } else if (options.terminal && this.mainHandoffRequest) {
-        // Terminal with an ask already outstanding: the ask belongs to the
-        // continuation the caller arms below, not to a new advance.
-      } else {
-        handoffInstalled = await this.advanceMainSelfHandoff(messages);
-      }
+      // A manual install at this drain replaced the live context: the
+      // caller's `messages` snapshot predates it (callers read the live
+      // context before entering the boundary). Re-read so the handoff
+      // decision, occupancy/fingerprint, and summary input all phrase
+      // against the projection that is actually live now -- never the
+      // stale pre-drain view. No drain install -> the caller's view is
+      // current and is kept as-is.
+      const handoffMessages =
+        drained.kind === "installed" ? this.liveSessionContext().messages : messages;
+      handoffInstalled = await this.advanceMainSelfHandoff(handoffMessages, options.signal);
     }
     if (handoffInstalled) contextReplaced = true;
     return { contextReplaced, handoffInstalled };
@@ -7380,55 +7492,46 @@ export class DesktopAgentRuntime {
 
 
   /**
-   * Advance the main-session self-handoff lifecycle at one safe boundary:
-   * install a parked submission, or park the transient ask when the
-   * measured occupancy crosses the resolved trigger.
+   * Advance the runtime-owned main-session handoff at one safe boundary:
+   * when the measured occupancy crosses the resolved trigger, the shared
+   * runner sends one isolated no-tool summary on the current model and
+   * installs it through the checkpoint transaction below.
    *
-   * The trigger arithmetic is shared, not forked: `mainSelfHandoffThresholdTokens`
-   * resolves the configured kind (tokens, or percent of the full active
-   * model window) to the token threshold for the model adopted at this
-   * boundary, and `decideSubagentHandoff` renders the request/wait decision
-   * over the shared counters exactly as a delegate boundary does. Returns
-   * true only when a checkpoint was installed, so request hooks rebuild
-   * their context view from the new projection.
+   * The trigger arithmetic is shared, not forked:
+   * `mainSelfHandoffThresholdTokens` resolves the configured kind (tokens,
+   * or percent of the full active model window) to the token threshold for
+   * the model adopted at this boundary, and the runner drives the shared
+   * protocol counters exactly as a delegate boundary does. Returns true
+   * only when a checkpoint was installed, so request hooks rebuild their
+   * context view from the new projection.
    *
    * Manual-queue priority is owned one level up by
    * `advanceMainContextAtBoundary`, which drains the manual queue before
    * this advance runs; the queued-undo guard below stays as a belt so this
-   * method alone never overwrites one either. Pending steering defers an
-   * install to after that input lands, so the projection never races ahead
-   * of a direction the user already sent.
+   * method alone never overwrites one either. Pending steering defers the
+   * attempt to after that input lands, so the summary and projection never
+   * race ahead of a direction the user already sent.
    */
   private async advanceMainSelfHandoff(
     messages: AgentMessage[],
+    signal?: AbortSignal,
   ): Promise<boolean> {
     if (this.sessionMainSelfHandoff.kind === "off") return false;
     if (this.contextCheckpoints.queuedOperation === "undo") return false;
-    if (this.pendingMainHandoff) {
-      if (this.pendingSteering.size > 0) return false;
-      return this.installPendingMainHandoff(messages);
-    }
+    // Pending steering defers the attempt until that input has landed, so
+    // the summary/projection never races ahead of a direction the user
+    // already sent. (The terminal boundary defers too: its callers gate on
+    // steering before `agent_end` processing, and a steered continuation
+    // re-enters through the request boundary with the input included.)
+    if (this.activeSteerLifecycle?.hasPending()) return false;
     const threshold = mainSelfHandoffThresholdTokens(
       this.sessionMainSelfHandoff,
       this.model,
     );
     if (threshold === null) return false;
-    // A parked ask belongs to the model window it was scheduled under. If
-    // the adopted model changed the resolved threshold (a percent kind
-    // over a new window; a tokens kind never moves), the ask is stale:
-    // drop it — charged request stays charged — and let this boundary
-    // re-evaluate under the current model below.
-    if (
-      this.mainHandoffRequest &&
-      this.mainHandoffTriggerThresholdTokens !== undefined &&
-      this.mainHandoffTriggerThresholdTokens !== threshold
-    ) {
-      this.clearMainHandoffParked();
-      this.pendingMainHandoff = undefined;
-    }
-    const tokens = this.contextBudget(messages).tokens;
+    const budget = this.contextBudget(messages);
     const snapshot: SubagentHandoffSnapshot = {
-      contextTokens: tokens,
+      contextTokens: budget.tokens,
       segmentElapsedMs: Math.max(
         0,
         Date.now() - this.mainHandoffState.segmentStartedAt,
@@ -7436,217 +7539,181 @@ export class DesktopAgentRuntime {
       toolCalls: this.mainHandoffState.toolCalls,
       turns: this.mainHandoffState.turns,
     };
+    // Freshness identity for this attempt: the launch-captured threshold
+    // settings, the adopted model binding, and the turn epoch. A steer
+    // adopting a new binding, an abort/dispose/run-reset bumping the epoch,
+    // or a settings change retiring the runtime (matches()) all make the
+    // attempt stale -- the runner discards its summary and installs
+    // nothing. The summary request itself goes to the model adopted HERE:
+    // the same provider/model the next conversational request will use,
+    // through `withCompactionRequestHeaders` on the live collection (so an
+    // extension agent's models work too), with usage emitted exactly once
+    // and never fed to context calibration.
+    const epoch = this.mainHandoffAttemptEpoch;
+    const identity = safeJson({
+      settings: this.sessionMainSelfHandoff,
+      providerId: this.provider.id,
+      modelId: this.model.id,
+      api: this.model.api,
+      baseUrl: this.model.baseUrl ?? null,
+      contextWindow: this.model.contextWindow,
+      epoch,
+    });
+    // External arrivals after this snapshot -- steering admitted, or a
+    // manual rebuild/undo queued -- invalidate this attempt's frozen
+    // boundary exactly like a model-binding change: the runner's
+    // freshness probe settles them as stale-identity, uncharged, so
+    // legitimate user input during a summary can never spend the
+    // consecutive-failure budget and lock the segment out of handoff.
+    // (Both were empty when the attempt was admitted -- the guards above
+    // -- so any growth since the snapshot is an arrival, never a
+    // pre-existing queue miscounted as one.)
+    const pendingSteeringAtAttempt = this.activeSteerLifecycle?.size ?? 0;
+    const queuedOperationAtAttempt = this.contextCheckpoints.queuedOperation;
+    const externallyInvalidated = (): boolean =>
+      (this.activeSteerLifecycle?.size ?? 0) > pendingSteeringAtAttempt ||
+      this.contextCheckpoints.queuedOperation !== queuedOperationAtAttempt;
+    const isCurrent = (): boolean =>
+      !externallyInvalidated() &&
+      this.mainHandoffAttemptEpoch === epoch &&
+      safeJson({
+        settings: this.sessionMainSelfHandoff,
+        providerId: this.provider.id,
+        modelId: this.model.id,
+        api: this.model.api,
+        baseUrl: this.model.baseUrl ?? null,
+        contextWindow: this.model.contextWindow,
+        epoch: this.mainHandoffAttemptEpoch,
+      }) === identity;
+    const turnId = this.turnId;
+    // One frozen durable capture phrases both halves of this attempt: the
+    // isolated summary below is generated from `capture.messages`, and the
+    // install callback files the checkpoint at `capture`'s own boundary.
+    // The shared trigger decision runs first, exactly as the runner runs
+    // it, so a boundary the runner would wait on (below threshold,
+    // awaiting submission, failure/no-progress budgets spent) never pays
+    // for a durable read; a capture that cannot be taken sends no summary
+    // and installs nothing -- phrasing a summary against the live line and
+    // filing it against a later read is the unseen-history defect the
+    // compaction-source invariant exists to prevent. Rows appended after
+    // the capture stay outside the checkpoint boundary and re-enter through
+    // the live transcript at the next boundary.
+    const settings = normalizeSubagentSelfHandoffSettings({
+      kind: "context-tokens",
+      value: threshold,
+    });
     const decision = decideSubagentHandoff({
-      settings: normalizeSubagentSelfHandoffSettings({
-        kind: "context-tokens",
-        value: threshold,
-      }),
+      settings,
       state: this.mainHandoffState,
       snapshot,
     });
     if (decision.action !== "request") {
-      // A boundary that stops asking drops the parked ask, bound to that
-      // boundary — except while it is outstanding and merely awaiting the
-      // submission (no new work landed), where the ask must survive until
-      // the model answers or does work. Mirrors the delegate boundary.
-      const keep =
-        decision.reason === "awaiting-submission" &&
-        this.mainHandoffRequest !== undefined;
-      if (!keep) {
-        this.clearMainHandoffParked();
-        this.pendingMainHandoff = undefined;
-        this.mainHandoffContinuationForcedFor = undefined;
-      }
+      clearSelfHandoffRequest(this.mainHandoffState);
       return false;
     }
-    recordSelfHandoffRequest(this.mainHandoffState, snapshot.toolCalls);
-    this.mainHandoffTriggerContextTokens = tokens;
-    this.mainHandoffTriggerThresholdTokens = threshold;
-    this.mainHandoffRequest = {
-      role: "user",
-      content: renderMainHandoffRequest({
-        contextTokens: tokens,
-        thresholdTokens: threshold,
+    const captured = await this.captureCompactionInput("summary");
+    if (!captured.ok) return false;
+    const capture = captured.capture;
+    const installCaptured = await this.compactionInstallCapture(capture);
+    if (!installCaptured.ok) return false;
+    const installCapture = installCaptured.capture;
+    const outcome = await this.mainHandoffRunner.attemptHandoff({
+      settings,
+      state: this.mainHandoffState,
+      snapshot,
+      messages: capture.messages,
+      models: withCompactionRequestHeaders(
+        this.models,
+        this.provider,
+        this.sessionId,
+        (usage) => this.emit({ type: "usage", usage }, turnId),
+      ),
+      model: this.model,
+      thinkingLevel: agentThinkingLevel(this.thinkingLevel),
+      reserveTokens: budget.requestHeadroom,
+      // Guard-only full occupancy (same measure as the snapshot's):
+      // the helper prefers the snapshot value; this keeps the main
+      // owner explicit and always measurable.
+      measuredContextTokens: budget.tokens,
+      ...(this.handoffRetryDelayMs
+        ? { retryDelayMs: this.handoffRetryDelayMs }
+        : {}),
+      hardLimit: budget.hardLimit,
+      summaryInputLimit: compactionSummaryInputLimit({
+        hardLimit: budget.hardLimit,
+        requestHeadroom: budget.requestHeadroom,
+        modelMaxTokens: this.model.maxTokens > 0 ? this.model.maxTokens : undefined,
       }),
-      timestamp: Date.now(),
-    };
-    this.mainHandoffContinuationForcedFor = undefined;
-    return false;
-  }
-
-  /**
-   * Clear the parked ASK for one main handoff request — including the
-   * `requested` flag itself. The flag and the parked ask are one
-   * lifetime: dropping the ask while leaving `requested` set would let a
-   * later prompt accept a spontaneous submission against an ask nobody
-   * is carrying (and suppress the re-ask the threshold still warrants).
-   * A parked VALID submission is deliberately not cleared here (see the
-   * body note): lifecycle drops that must discard it clear it explicitly.
-   * The bounded budgets (`unanswered`, `failures`, `noProgress`) are
-   * deliberately NOT reset here: a dropped ask stays charged, so re-asks
-   * remain bounded instead of infinite.
-   */
-  private clearMainHandoffParked(): void {
-    this.mainHandoffRequest = undefined;
-    // A parked VALID submission is not run-recovery state: it is a
-    // durable-boundary candidate the model already paid for. A prompt
-    // reset keeps it so the next safe boundary installs it — dropping it
-    // here would silently discard an accepted handoff whenever its
-    // install soft-failed at the boundary that accepted it. Deliberate
-    // drops clear it at their own call sites: explicit user abort, a
-    // stale model window, and a decision that stops asking.
-    this.mainHandoffTriggerContextTokens = undefined;
-    this.mainHandoffTriggerThresholdTokens = undefined;
-    clearSelfHandoffRequest(this.mainHandoffState);
-  }
-
-  /**
-   * Accept one `MainHandoff` submission: the delegate rule, verbatim.
-   *
-   * An unrequested or duplicate call is refused without charge (the model
-   * can correct course in the same turn); a requested but invalid payload
-   * is charged to the shared failure budget and spends the request, so the
-   * tool error itself is the correction prompt. A valid submission parks.
-   * The settle path mirrors the submitted text into that assistant
-   * message's prose before the row is persisted (see the `message_end`
-   * handoff-prose amend), so the raw transcript holds the handoff as
-   * ordinary assistant prose exactly once, whoever wrote the reply.
-   */
-  private acceptMainHandoffSubmission(
-    args: unknown,
-    // The settle path reads the prose from the call's own frame (the tool
-    // executes after that frame settles), so the id is accepted for the
-    // shared factory shape but not needed here.
-    _toolCallId?: string,
-  ): { ok: true } | { ok: false; error: string } {
-    const gate = gateSelfHandoffSubmission(
-      this.mainHandoffState,
-      this.pendingMainHandoff !== undefined,
-    );
-    if (gate === "already-recorded") {
-      return {
-        ok: false,
-        error:
-          "A handoff is already recorded for this boundary. Keep working until it is applied.",
-      };
-    }
-    if (gate === "not-requested") {
-      return {
-        ok: false,
-        error:
-          "No handoff was requested. Keep working on the task; the runtime asks for a handoff when it is needed.",
-      };
-    }
-    // The request has been delivered and answered either way; it must not
-    // be re-sent with the delegate's correction.
-    this.mainHandoffRequest = undefined;
-    const normalized = normalizeHandoffPayload(args);
-    if (!normalized.ok) {
-      this.mainHandoffTriggerContextTokens = undefined;
-      this.mainHandoffTriggerThresholdTokens = undefined;
-      // The main session's named policy: an invalid payload spends the
-      // request, unlike a delegate, which retains it for a same-turn
-      // correction.
-      recordInvalidSelfHandoffSubmission(this.mainHandoffState, "revoke-request");
-      return { ok: false, error: normalized.error };
-    }
-    this.pendingMainHandoff = normalized.payload;
-    this.mainHandoffTriggerThresholdTokens = undefined;
-    recordAcceptedSelfHandoffSubmission(this.mainHandoffState);
-    return { ok: true };
-  }
-
-  /**
-   * Charge one invalid main submission whose payload never reached
-   * `execute` (the argument schema refused it) to the consecutive-failure
-   * budget, spending the request exactly as an invalid payload does.
-   */
-  private chargeInvalidMainHandoffSubmission(): void {
-    this.mainHandoffRequest = undefined;
-    this.mainHandoffTriggerContextTokens = undefined;
-    this.mainHandoffTriggerThresholdTokens = undefined;
-    recordInvalidSelfHandoffSubmission(this.mainHandoffState, "revoke-request");
-  }
-
-  /**
-   * Install the parked submission through the lifecycle's one main-context
-   * transaction: system + a message-flow projection of the raw transcript
-   * after the latest real compaction + the boundary notice + exactly the
-   * latest injection, persisted durable-before-install. The caller is the
-   * boundary owner, which has already drained any queued manual operation.
-   *
-   * A failure is soft: nothing was installed, the submission stays parked
-   * for a later boundary, and the run continues on the context it had. A
-   * failed write at the identical boundary is fingerprinted so the same
-   * boundary cannot spin retries; new content re-evaluates it. The
-   * checkpoint records generation identity only — the injection body lives
-   * solely in the retained tail, its one authority. The counters settle
-   * through the shared protocol once the install has happened, with the
-   * no-progress outcome measured on the context just installed.
-   */
-  private async installPendingMainHandoff(
-    messages: AgentMessage[],
-  ): Promise<boolean> {
-    const payload = this.pendingMainHandoff;
-    if (!payload) return false;
-    const fingerprint = {
-      messages: messages.length,
-      tokens: this.contextBudget(messages).tokens,
-    };
-    const failed = this.mainHandoffInstallFailedAt;
-    if (
-      failed &&
-      failed.messages === fingerprint.messages &&
-      failed.tokens === fingerprint.tokens
-    ) {
-      // Identical boundary already failed its write: keep the submission
-      // parked (a later boundary with new content retries the install)
-      // without spinning on this one.
-      return false;
-    }
-    const generation = nextSelfHandoffGeneration(this.mainHandoffState);
-    const injectionText = renderMainHandoffSummary({ payload, generation });
-    const outcome = await this.contextCheckpoints.installMainHandoff({
-      generation,
-      injectionText,
+      signal,
+      isCurrent,
+      fingerprint: JSON.stringify({
+        messages: messages.length,
+        tokens: budget.tokens,
+        threshold,
+        model: `${this.provider.id}/${this.model.id}`,
+      }),
+      install: async ({ payload, generation }) =>
+        this.installMainHandoffNow(payload, generation, installCapture),
     });
-    if (outcome.kind !== "installed") {
-      this.mainHandoffInstallFailedAt = fingerprint;
-      return false;
-    }
+    return outcome.kind === "installed";
+  }
+
+  /**
+   * Install one validated runtime handoff through the lifecycle's one
+   * main-context transaction: system + a message-flow projection of the raw
+   * transcript after the latest real compaction + the boundary notice +
+   * exactly the latest injection, persisted durable-before-install. The
+   * caller is the boundary owner, which has already drained any queued
+   * manual operation.
+   *
+   * A failure is soft: nothing was installed, the run continues on the
+   * context it had, and the runner's identical-boundary fingerprint keeps a
+   * persistently failing host from spinning installs. The checkpoint
+   * records generation identity only -- the injection body lives solely in
+   * the retained tail, its one authority. The shared protocol settles in
+   * the runner after this install reports, with the no-progress outcome
+   * measured on the context just installed (returned as occupancy).
+   */
+  private async installMainHandoffNow(
+    payload: MainHandoffPayload,
+    generation: number,
+    capture: CompactionCapture,
+  ): Promise<{ installed: true; occupancyAfterInstall: number } | false> {
+    // Manual priority and steering priority at install time are belt
+    // guards behind the attempt's freshness probe: an operation queued,
+    // or steering admitted, while the isolated summary was in flight
+    // already settled the attempt as stale-identity there (uncharged),
+    // so this callback is not reached for it. Reaching here means nothing
+    // external arrived; these checks stay as the last line before the
+    // durable commit, refusing soft rather than ever installing over a
+    // queued manual operation or ahead of admitted steering.
+    if (this.contextCheckpoints.queuedOperation !== undefined) return false;
+    if (this.activeSteerLifecycle?.hasPending()) return false;
+    const injectionText = renderMainHandoffSummary({ payload, generation });
+    // The install phrases against the attempt's own frozen capture -- the
+    // same read the summary was generated from -- never a boundary re-read
+    // after it. Rows appended since the capture are outside this
+    // checkpoint's boundary by construction and stay in the live
+    // transcript for the next boundary.
+    const outcome = await this.contextCheckpoints.installMainHandoff(
+      {
+        generation,
+        injectionText,
+      },
+      capture,
+    );
+    if (outcome.kind !== "installed") return false;
     // Provenance for carried-steering suppression: exactly the durable
-    // user rows this install's tail rendered — never the whole captured
+    // user rows this install's tail rendered -- never the whole captured
     // window. A steer whose echo had not reached the durable line at
     // capture is not among them and is not suppressed.
     for (const id of outcome.renderedUserRowIds) this.carriedRowIds.add(id);
-    this.mainHandoffInstallFailedAt = undefined;
-    this.pendingMainHandoff = undefined;
-    this.mainHandoffRequest = undefined;
-    this.mainHandoffTriggerContextTokens = undefined;
-    this.mainHandoffTriggerThresholdTokens = undefined;
-    this.mainHandoffContinuationForcedFor = undefined;
-    const threshold = mainSelfHandoffThresholdTokens(
-      this.sessionMainSelfHandoff,
-      this.model,
-    );
-    const occupancy = this.contextBudget(
-      this.liveSessionContext().messages,
-    ).tokens;
-    // No measurable threshold preserves the streak; still crossed
-    // increments it; genuinely below spends it — this rollover made
-    // progress, so the next ask needs no rearm work.
-    const noProgress =
-      threshold === null
-        ? "preserve"
-        : occupancy >= threshold
-          ? "increment"
-          : "reset";
-    completeSelfHandoffInstall(this.mainHandoffState, {
-      generation,
-      now: Date.now(),
-      noProgress,
-    });
-    return true;
+    return {
+      installed: true,
+      occupancyAfterInstall: this.contextBudget(
+        this.liveSessionContext().messages,
+      ).tokens,
+    };
   }
 
   /**
@@ -7690,7 +7757,7 @@ export class DesktopAgentRuntime {
         replayed.set(key, replayCount - 1);
         continue;
       }
-      const id = this.pendingSteering.get(message)?.id ?? randomUUID();
+      const id = this.activeSteerLifecycle?.get(message)?.id ?? randomUUID();
       this.transcript.appendMessage(id, message);
     }
   }
@@ -7709,6 +7776,43 @@ export class DesktopAgentRuntime {
    * installs a checkpoint from a later read than the one its summary was
    * generated from.
    */
+  /**
+   * The install-side view of one already-frozen summary capture: the same
+   * durable snapshot (one host read, taken before the summary send), built
+   * in the compact consumer form a message-flow install projects its tail
+   * from -- image bytes dropped for their recorded `@path`, pasted bodies
+   * kept as their references -- exactly as the lifecycle's own install
+   * capture has always read it. Boundary, source proof, base checkpoint,
+   * and ordinal are the summary capture's own, so the checkpoint files at
+   * the boundary the summary was phrased against; only the rows' rendered
+   * form differs. A capture without a snapshot (a legacy host) has no
+   * second form to build and is used as-is.
+   */
+  private async compactionInstallCapture(
+    capture: CompactionCapture,
+  ): Promise<CompactionCaptureResult> {
+    if (!capture.snapshot) return { ok: true, capture };
+    const rebuilt = await captureFromSnapshot(
+      capture.snapshot,
+      this.transcriptReaders(),
+      (record, seq) => this.compactionEntryFor(record, seq),
+      {
+        consumer: "rebuild",
+        attachmentContext: {
+          scratchDir: this.scratchDir,
+          projectPath: this.remoteWorkspace ? undefined : this.projectPath,
+          attachmentsDir: this.attachmentsDir,
+        },
+      },
+    );
+    // Same snapshot, same boundary identity by construction -- but never
+    // fail open: a failed rebuild of the identical read abandons this
+    // attempt (the caller sends no summary and installs nothing) rather
+    // than installing the hydrated summary form as a rebuild tail, and
+    // never falls back to a fresh durable read or a reused summary.
+    return rebuilt;
+  }
+
   private async captureCompactionInput(
     consumer: CompactionCaptureConsumer = "rebuild",
   ): Promise<CompactionCaptureResult> {
@@ -7772,12 +7876,18 @@ export class DesktopAgentRuntime {
   }
 
   private skillBatchFor(toolCallId: string): SameBatchSkillLoads | undefined {
+    // A delegate call arrives under its execution id; the live provider
+    // message still names the block by its raw provider id. Resolve
+    // through the owning run's identity authority (the owner map is
+    // registered under the same execution id for the call's duration).
+    const providerToolCallId =
+      this.toolIdentityProviderIdFor(toolCallId) ?? toolCallId;
     const messages = this.delegateCallContexts.get(toolCallId)?.() ?? this.liveSessionContext().messages;
     let assistant: AgentMessage | undefined;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index];
       if (message?.role !== "assistant") continue;
-      if (!message.content.some((block) => block.type === "toolCall" && block.id === toolCallId)) {
+      if (!message.content.some((block) => block.type === "toolCall" && block.id === providerToolCallId)) {
         return undefined;
       }
       assistant = message;
@@ -7791,6 +7901,17 @@ export class DesktopAgentRuntime {
     }
     batch.register(toolCallId);
     return batch;
+  }
+
+  /**
+   * The raw provider id bound to one execution id, through the owning
+   * run's identity authority. Root calls have no binding and keep their
+   * own id; a stale or foreign execution id likewise passes through.
+   */
+  private toolIdentityProviderIdFor(executionId: string): string | undefined {
+    const owner = this.mutationOwners.get(executionId);
+    const record = owner ? this.delegations.get(owner) : undefined;
+    return record?.toolIdentity?.providerIdFor(executionId);
   }
 
   private liveSessionContext(
@@ -8275,7 +8396,17 @@ export class DesktopAgentRuntime {
       case "message_end": {
         // pi pushes an accepted message into `state.messages` before awaiting
         // listeners, so this is the delivery acceptance boundary: a report
-        // batch is consumed here and nowhere earlier.
+        // batch is consumed here and nowhere earlier. The pure identity
+        // confirmation of a user steer moves FIRST, ahead of the receipt
+        // acceptance and every other callback below: the steer is
+        // delivered the moment this boundary runs, and a throwing
+        // callback must never strand it pending. Receipt semantics are
+        // unchanged — acceptance below still marks exactly the same
+        // batches; only the identity removal precedes it.
+        const steering =
+          event.message.role === "user"
+            ? this.activeSteerLifecycle?.confirm(event.message)
+            : undefined;
         const marked = this.deliveryReceipts.accept(event.message);
         if (marked.length > 0) {
           markSupersededAncestors(
@@ -8285,7 +8416,9 @@ export class DesktopAgentRuntime {
           );
         }
         if (event.message.role === "user") {
-          const steering = this.pendingSteering.get(event.message);
+          // `steering` was confirmed at the head of this case (see
+          // above); draining pi's queue ahead of this event confirmed
+          // nothing.
           const id = steering?.id ?? this.pendingUserMessageId ?? randomUUID();
           // Consumption boundary: the loop delivered this user message into
           // the model context. Only a registered identity counts — an
@@ -8297,7 +8430,6 @@ export class DesktopAgentRuntime {
               this.activateDeferredTools(steering.toolNames);
               this.setAgentTools(this.activeTools());
             }
-            this.pendingSteering.delete(event.message);
             this.deliveredSteering.set(event.message, id);
             // User input is now part of the model context: whatever the model
             // says next answers the user, not a completion notice, so the
@@ -8335,45 +8467,6 @@ export class DesktopAgentRuntime {
           );
           const aborted = stopReason === "aborted" || localError?.causeName === "AbortError";
           const failed = !aborted && (stopReason === "error" || overflow);
-          // Main-handoff prose, canonicalized at settle: the request asks
-          // the model to write its handoff as ordinary reply prose in the
-          // message carrying the call, but a model may submit through the
-          // tool alone. The tool executes after this settle, so the call's
-          // own argument is the only authoritative place the text exists
-          // yet — mirror it into the frame/root row here, before either is
-          // appended or emitted, and the durable row carries the prose
-          // exactly once with no settled-row rewrite. An empty/invalid
-          // argument mirrors nothing; a frame that already carries the
-          // text is left untouched.
-          if (!failed && !aborted && Array.isArray(event.message.content)) {
-            const handoffCall = event.message.content.find(
-              (block) =>
-                block.type === "toolCall" && block.name === MAIN_HANDOFF_TOOL_NAME,
-            ) as { arguments?: { handoff?: unknown } } | undefined;
-            const handoffText =
-              typeof handoffCall?.arguments?.handoff === "string"
-                ? handoffCall.arguments.handoff.trim()
-                : "";
-            if (handoffText && !content.text.includes(handoffText)) {
-              const firstText = event.message.content.find(
-                (block) => block.type === "text",
-              ) as { text?: string } | undefined;
-              if (firstText && typeof firstText.text === "string") {
-                firstText.text = firstText.text.trim()
-                  ? `${handoffText}\n\n${firstText.text}`
-                  : handoffText;
-              } else {
-                event.message.content = [
-                  { type: "text", text: handoffText },
-                  ...event.message.content,
-                ] as typeof event.message.content;
-              }
-              content.text = content.text.trim()
-                ? `${handoffText}\n\n${content.text}`
-                : handoffText;
-              content.hasText = true;
-            }
-          }
           const errorMessage =
             failed &&
             typeof (event.message as any).errorMessage === "string" &&
@@ -8769,18 +8862,6 @@ export class DesktopAgentRuntime {
             isError: event.isError,
             ...(toolUsage ? { toolUsage } : {}),
           }, undefined, endedAt);
-          // A MainHandoff call the argument schema refused never reached
-          // `execute`, so its rejection is charged here (the delegate's
-          // rule): both refusal layers draw on the same failure budget.
-          if (
-            activeTool?.toolName === MAIN_HANDOFF_TOOL_NAME &&
-            event.isError &&
-            (event as { durationMs?: unknown }).durationMs === undefined &&
-            this.mainHandoffState.requested &&
-            !this.pendingMainHandoff
-          ) {
-            this.chargeInvalidMainHandoffSubmission();
-          }
           if (activeTool?.toolName === SUBAGENT_TOOL_NAME && isRecord(event.result)) {
             const details = event.result.details;
             const record = isRecord(details) && typeof details.delegationId === "string"
@@ -8806,7 +8887,6 @@ export class DesktopAgentRuntime {
                     this.suppressProviderRetryRunEnd ||
           this.suppressSilentTurnRunEnd ||
           this.suppressProgressTurnRunEnd ||
-          this.suppressMainHandoffRunEnd ||
           this.keepTurnOpenForDelegates()
         )
           break;
@@ -8824,61 +8904,38 @@ export class DesktopAgentRuntime {
         this.deliveryReceipts.clear();
         // Input admitted after pi's last queue poll still belongs to this turn.
         // Continue after the current run settles; never wake the follow-up FIFO.
-        if (this.pendingSteering.size && this.acceptingSteering && !this.runCancelled && !this.turnHadError) break;
+        // The boundary decision is evaluated once here; suppression below
+        // still wins over a delegation resolution, exactly as before.
+        const boundaryDecision = this.mainIdleBoundaryDecision();
+        if (boundaryDecision === "continue") break;
         if (
                     this.suppressProviderRetryRunEnd ||
           this.suppressSilentTurnRunEnd ||
           this.suppressProgressTurnRunEnd ||
-          this.suppressMainHandoffRunEnd ||
-          this.keepTurnOpenForDelegates()
+          boundaryDecision === "resolve-delegations"
         )
           break;
         // The terminal boundary runs the one boundary owner while the
         // session is still idle-safe: a queued manual operation drains
         // first — a request accepted mid-turn must not wait for an
         // unrelated later prompt, and a manually queued operation always
-        // beats the automatic install below — then the terminal handoff
-        // work runs. This runs inside the awaited `agent_end` listener,
-        // which the vendor delivers before `finishRun()` clears
-        // `isStreaming`; no further loop event can follow, so the run flag
-        // is not a gate here. A terminal turn that ended on an unresolved
-        // handoff request must not expose its final answer: arm the
-        // bounded continuation the caller runs once the loop is idle. The
-        // schedule that parked the ask already charged it; an ask parked
-        // by the request hook of a single-turn run is evaluated here so
-        // the same turn continues.
+        // beats the automatic handoff below — then the runtime-owned
+        // handoff runs its one attempt at this last safe boundary. This
+        // runs inside the awaited `agent_end` listener, which the vendor
+        // delivers before `finishRun()` clears `isStreaming`; no further
+        // loop event can follow, so the run flag is not a gate here. An
+        // installed handoff replaces the live context in place; the run
+        // then ends normally — there is no model-facing ask to answer and
+        // no continuation to force.
         {
           const handoffEnabled =
             !this.turnHadError &&
             !this.runCancelled &&
             this.sessionMainSelfHandoff.kind !== "off";
-          const advanced = await this.advanceMainContextAtBoundary(
+          await this.advanceMainContextAtBoundary(
             this.liveSessionContext().messages,
             { terminal: true, handoffEnabled },
           );
-          if (advanced.handoffInstalled) {
-            // A valid submission whose in-turn install soft-failed (or
-            // was deferred) installed at this last chance: arm the same
-            // bounded continuation over the rebuilt context so the model
-            // sees its own handoff before any final answer is exposed. A
-            // soft fail fingerprint-spends the boundary and the run ends
-            // normally with the submission still parked for a later
-            // boundary — never silently dropped.
-            this.suppressMainHandoffRunEnd = true;
-            this.pendingMainHandoffContinuation = true;
-          }
-          if (this.pendingMainHandoffContinuation) break;
-          if (
-            handoffEnabled &&
-            !this.pendingMainHandoff &&
-            this.mainHandoffRequest &&
-            this.mainHandoffContinuationForcedFor !== this.mainHandoffRequest
-          ) {
-            this.mainHandoffContinuationForcedFor = this.mainHandoffRequest;
-            this.suppressMainHandoffRunEnd = true;
-            this.pendingMainHandoffContinuation = true;
-            break;
-          }
         }
         this.acceptingSteering = false;
         // The durable turn settled: a steer-carried binding must not leak
@@ -9094,6 +9151,10 @@ export class DesktopAgentRuntime {
     this.abortDelegationsFromPreviousTurns();
     this.requestStartedAt = Date.now();
     this.setAgentActivity({ phase: "starting", since: Date.now() });
+    // This prompt run's own steering control, minted before any wait of
+    // the run can register; disposed in the finally below on every exit
+    // (normal completion, early return, abort, fatal error).
+    const runControl = this.mintMainRunControl();
     try {
       const content = promptContent(modelInput);
       const incomingUserMessage: AgentMessage = {
@@ -9150,6 +9211,8 @@ export class DesktopAgentRuntime {
       );
       if (classifiedError.code === "TURN_ABORTED") throw err;
       throw Object.assign(new Error(diagnosticError.message), diagnosticError);
+    } finally {
+      this.disposeMainRunControl(runControl);
     }
     return { turnId: this.turnId };
   }
@@ -9252,25 +9315,44 @@ export class DesktopAgentRuntime {
     }
     const queued: AgentMessage = { role: "user", content: promptContent(input), timestamp: Date.now() };
     const toolNames = this.selectedMcpTools(input);
-    // A steer is real user input like any prompt: keep the `@path` its image
-    // blocks replaced, so a rebuild restores the reference, not only the bytes
-    // it drops.
+    // Every fallible preparation is computed BEFORE the enqueue: the
+    // metadata, the image references (a steer is real user input like
+    // any prompt: keep the `@path` its image blocks replaced, so a
+    // rebuild restores the reference, not only the bytes it drops),
+    // and the visible row text.
+    const imageReferences = imageBlockReferences(input);
+    const visibleText = visibleParentTextFromRow(message, "user");
+    // Enqueue first: pi's acceptance is the steer becoming real. If it
+    // throws, nothing is registered — no pending entry, no causal
+    // registration, no wake, no echo — so a failed enqueue can never
+    // strand a ghost pending steer. A failure AFTER this point leaves
+    // the steer accepted and queued in pi, still unconsumed; it is
+    // never re-enqueued.
+    this.agent.steer(queued);
+    // pi accepted the message: register it in the run's pending
+    // lifecycle FIRST (the causal registration rides its seam), with
+    // the wake in `finally` so even a throwing registration callback
+    // cannot strand this run's waits. Consumption is recorded only
+    // when the loop delivers it, never at this echo.
+    const lifecycle = this.activeSteerLifecycle;
+    try {
+      lifecycle?.register(queued, {
+        id: message.id,
+        toolNames,
+        imageReferences,
+      });
+    } finally {
+      // Accepted and enqueued: wake every TaskWait of THIS run (and
+      // no other run's) through its single control. Rejected steers
+      // threw in `steeringContext` above and never reach here.
+      this.activeMainRunControl?.wakeWaiters();
+    }
     // Record the steered words from the durable row the caller persisted
     // for this steer, at this validated ingress. The row is authoritative
     // even when blank or disqualified (e.g. a sessionMessage steer): the
     // steer input's model text can carry `@path`/paste expansions the
     // visible row does not, so it must never substitute for the row.
-    this.visibleParentHistory.append(visibleParentTextFromRow(message, "user"));
-    this.pendingSteering.set(queued, {
-      id: message.id,
-      toolNames,
-      imageReferences: imageBlockReferences(input),
-    });
-    // Acceptance registers the steer; consumption is recorded only when the
-    // loop delivers it, never at this echo.
-    this.contextInputTracker.registerAccepted(messageContextInputId(message.id));
-    this.agent.steer(queued);
-    this.steeringWaitAbort?.abort();
+    this.visibleParentHistory.append(visibleText);
     // Main persists this echo through the same outbox as assistant messages.
     // The echo is acceptance only: it carries no generation anchor and does
     // not advance consumption.
@@ -9290,7 +9372,8 @@ export class DesktopAgentRuntime {
 
   private retainPendingSteering(): void {
     this.agent.clearSteeringQueue();
-    for (const [message, pending] of this.pendingSteering) {
+    const lifecycle = this.activeSteerLifecycle;
+    for (const [message, pending] of [...(lifecycle?.entries() ?? [])]) {
       // Retention is this input's admission into the model context: the
       // loop will never deliver it (its run is ending), so record
       // consumption here, in acceptance order, before the map clears. The
@@ -9300,7 +9383,7 @@ export class DesktopAgentRuntime {
       if (!this.agent.state.messages.includes(message)) this.setAgentMessages([...this.agent.state.messages, message]);
       this.transcript.appendMessage(pending.id, message, pending.imageReferences);
     }
-    this.pendingSteering.clear();
+    lifecycle?.clear();
     // Retained input is admitted into the transcript above, so its queued
     // objects are consumed at this boundary; delivered marks belong to
     // this run only. Marks are never carried into the next run, whose
@@ -9318,9 +9401,8 @@ export class DesktopAgentRuntime {
     // Recovery owns the next request when the previous response failed. Its
     // continuation will consume steering after repairing the context/backoff.
     if (this.suppressProviderRetryRunEnd ||
-        this.suppressSilentTurnRunEnd || this.suppressProgressTurnRunEnd ||
-        this.suppressMainHandoffRunEnd) return;
-    while (this.pendingSteering.size && this.acceptingSteering && !this.runCancelled && !this.turnHadError) {
+        this.suppressSilentTurnRunEnd || this.suppressProgressTurnRunEnd) return;
+    while (this.mainIdleBoundaryDecision() === "continue") {
       this.steeringContinuation = true;
       try {
         await this.agent.continue();
@@ -9331,8 +9413,7 @@ export class DesktopAgentRuntime {
         if (
                     this.suppressProviderRetryRunEnd ||
           this.suppressSilentTurnRunEnd ||
-          this.suppressProgressTurnRunEnd ||
-          this.suppressMainHandoffRunEnd
+          this.suppressProgressTurnRunEnd
         ) return;
       } finally {
         this.steeringContinuation = false;
@@ -9350,18 +9431,17 @@ export class DesktopAgentRuntime {
     this.acceptingSteering = false;
     this.pendingSteerBinding = undefined;
     this.gracefulStopRequested = false;
-    this.clearMainHandoffParked();
-    // Explicit user cancellation discards even a parked VALID submission:
-    // pending preservation is scoped to prompt-reset recovery from a
-    // soft-failed install, never to a deliberate abort — the next prompt
-    // must not silently install (or auto-continue on) a handoff the user
-    // cancelled. A checkpoint already durably installed is unaffected:
-    // it was persisted before this abort and is never rolled back.
-    this.pendingMainHandoff = undefined;
-    this.suppressMainHandoffRunEnd = false;
-    this.pendingMainHandoffContinuation = false;
+    // Explicit user cancellation aborts any in-flight handoff summary and
+    // fences off its install: the next prompt must not install a handoff
+    // the user cancelled. A checkpoint already durably installed is
+    // unaffected — it was persisted before this abort and never rolls back.
+    this.mainHandoffRunner.cancel();
+    this.mainHandoffAttemptEpoch += 1;
     this.runCancelled = true;
-    this.steeringWaitAbort?.abort();
+    // Wake first; disposal is NOT synchronous here — the settling
+    // prompt's `finally` (`disposeMainRunControl`) disposes as the
+    // turn unwinds, after `await settlement` below.
+    this.activeMainRunControl?.wakeWaiters();
     this.extensionRunner?.cancelPending();
     this.resolvePendingAskTools();
     this.abortRunningDelegations();
@@ -9434,7 +9514,12 @@ export class DesktopAgentRuntime {
     this.acceptingSteering = false;
     this.pendingSteerBinding = undefined;
     this.runCancelled = true;
-    this.steeringWaitAbort?.abort();
+    this.activeMainRunControl?.wakeWaiters();
+    this.activeMainRunControl?.dispose();
+    this.activeMainRunControl = undefined;
+    this.activeSteerLifecycle?.clear();
+    this.activeSteerLifecycle = undefined;
+    for (const record of this.delegations.values()) record.runControl?.dispose();
     this.resolvePendingAskTools();
     this.abortRunningDelegations();
     this.delegationWaitTargets = undefined;
@@ -9451,9 +9536,8 @@ export class DesktopAgentRuntime {
     this.terminatingToolCalls.clear();
     this.delegateToolCalls.clear();
     this.appendedDelegationRowIds.clear();
-    this.clearMainHandoffParked();
-    this.suppressMainHandoffRunEnd = false;
-    this.pendingMainHandoffContinuation = false;
+    this.mainHandoffRunner.dispose();
+    this.mainHandoffAttemptEpoch += 1;
     this.gracefulStopRequested = false;
     this.hostCloseUnsubscribe?.();
     this.hostCloseUnsubscribe = undefined;

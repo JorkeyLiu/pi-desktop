@@ -254,6 +254,7 @@ fn parse_message(
         active_revision: None,
         tool_name,
         tool_call_id,
+        provider_tool_call_id: None,
         tool_status,
         tool_args,
         tool_result,

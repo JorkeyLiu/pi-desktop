@@ -61,12 +61,11 @@ function displayBounds(): Record<string, readonly [number, number]> {
  * which is exactly what every settings document written before this setting
  * reads as.
  *
- * The runtime model is model-authored, not an automatic rebuild: when the
- * next request's estimated occupancy reaches the threshold at a safe turn
- * boundary, the runtime transiently asks the main model to write its own
- * handoff (the core-owned `MainHandoff` final-turn-end tool); the following
- * provider context is the generic message-flow projection plus that latest
- * handoff injection. No summary is generated. Percent is a share of the
+ * The runtime owns the handoff: when the next request's estimated
+ * occupancy reaches the threshold at a safe turn boundary, the runtime
+ * sends one isolated, no-tool summary request; the following provider
+ * context is the generic message-flow projection plus that latest handoff
+ * summary. Percent is a share of the
  * model's full configured context window, and the runtime's next-request
  * occupancy estimate — not the exact figure the context display shows — is
  * authoritative for firing.

@@ -1,6 +1,7 @@
 # ADR 0356: Main-session auto self-handoff — the model hands off, the runtime installs the message-flow rebuild
 
-- Status: Accepted for implementation
+- Status: Superseded by ADR 0357 (runtime-owned handoff summary request);
+  retained as the historical record of the model-called protocol
 - Date: 2026-12-23
 - Deciders: PI-Desktop core
 - Related: ADR 0344 (deterministic context rebuild and undo), ADR 0355

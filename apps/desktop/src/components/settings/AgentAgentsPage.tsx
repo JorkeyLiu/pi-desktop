@@ -16,7 +16,6 @@ import { createSerializedSaver, mergeSettingsPatch } from "../../lib/subagent-se
 import { SubagentWakeSettings } from "./SubagentWakeSettings";
 import { SubagentSelfHandoffSettings } from "./SubagentSelfHandoffSettings";
 import { MainSelfHandoffSettings } from "./MainSelfHandoffSettings";
-import { SubagentContinueOnTextSettings } from "./SubagentContinueOnTextSettings";
 import {
   AgentCapabilityPage,
   AgentProjectPicker,
@@ -120,7 +119,7 @@ export function AgentAgentsPage() {
   const { armed, setArmed } = useArmedDelete();
   const readToken = useRef(0);
 
-  // Global execution policies (wakeup / self-handoff / continue-on-text) are
+  // Global execution policies (wakeup / self-handoff) are
   // app settings, not per-agent definition fields; they keep the former
   // Subagents page section at the top of this unified page.
   const settings = useAppStore((state) => state.settings);
@@ -765,10 +764,6 @@ export function AgentAgentsPage() {
           {settings ? (
             <>
               <SubagentWakeSettings settings={settings} saveSettings={saveSettings} />
-              <SubagentContinueOnTextSettings
-                settings={settings}
-                saveSettings={saveSettings}
-              />
             </>
           ) : null}
         </div>

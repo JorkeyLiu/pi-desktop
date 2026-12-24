@@ -1,15 +1,24 @@
 /**
- * Ordering regression: the self-handoff trigger is decided against the request
- * the delegate would send, *before* the context-protection pass rewrites it.
+ * Ordering regression: the runtime-owned handoff is decided and attempted
+ * against the request the delegate would send, *before* the
+ * context-protection pass rewrites it.
  *
- * Only the protection pass itself is simulated here — one `prepareDelegateTurnContext`
- * seam that returns the compacted context a real compaction would have produced.
- * Both outcomes below would have been impossible with the old order, where the
- * compaction ran first: a threshold at or above the compaction trigger was
- * measured on the already-shrunken context, so the delegate was never asked and
- * the very segment it was supposed to summarize was summarized for it.
+ * Only the protection pass itself is simulated here — one
+ * `prepareDelegateTurnContext` seam that returns the compacted context a
+ * real compaction would have produced. Both outcomes below would have
+ * been impossible with the opposite order, where the compaction ran
+ * first: a threshold at or above the compaction trigger was measured on
+ * the already-shrunken context, so the delegate was never handed off and
+ * the very segment it was supposed to hand off was compacted for it.
+ *
+ * The handoff now installs at the boundary itself (no parked ask), so the
+ * first case asserts protection never runs after a fitting install; the
+ * second asserts an install whose result still does not fit is then
+ * protected independently — compaction is a safety pass, never a
+ * handoff-failure fallback.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Api, AssistantMessage, Context, Model, Models } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentDefinition } from "@pi-desktop/shared";
 import type { RuntimeProviderConfig } from "./provider-binding.js";
@@ -84,7 +93,27 @@ type DelegateAgent = {
   ) => Promise<{ context?: { messages: AgentMessage[] } } | undefined>;
 };
 
-function createRun(provider: RuntimeProviderConfig) {
+function summaryReply(text: string): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api: "openai-completions",
+    provider: "local",
+    model: "local-model",
+    usage: {
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop",
+    timestamp: Date.now(),
+  } as AssistantMessage;
+}
+
+function createRun(provider: RuntimeProviderConfig, summaryText: string) {
   const run = new SubagentRun({
     definition: definition(),
     sessionId: "session-order",
@@ -96,10 +125,24 @@ function createRun(provider: RuntimeProviderConfig) {
     systemPrompt: "You are the explorer subagent.",
     tools: [],
     selfHandoff: { kind: "context-tokens", value: 1_000 },
+    handoffPersistence: "ephemeral",
     onEvent: () => undefined,
   });
+  const calls: Array<{ modelId: string; tools: unknown }> = [];
+  const models = {
+    completeSimple: async (
+      model: Model<Api>,
+      context: Context,
+    ): Promise<AssistantMessage> => {
+      calls.push({ modelId: model.id, tools: context.tools });
+      return summaryReply(summaryText);
+    },
+  } as unknown as Models;
+  (run as unknown as { handoffModelsFactory?: () => Models }).handoffModelsFactory =
+    () => models;
   return {
     run,
+    calls,
     agent: (run as unknown as { agent: DelegateAgent }).agent,
   };
 }
@@ -144,14 +187,9 @@ function boundary(agent: DelegateAgent) {
   );
 }
 
-async function requestText(agent: DelegateAgent): Promise<string> {
-  const messages = await agent.transformContext!([]);
-  return messages
-    .map((message) => {
-      const content = (message as { content?: unknown }).content;
-      return typeof content === "string" ? content : JSON.stringify(content ?? "");
-    })
-    .join("\n");
+function messageText(message: AgentMessage): string {
+  const content = (message as { content?: unknown }).content;
+  return typeof content === "string" ? content : JSON.stringify(content ?? "");
 }
 
 afterEach(() => {
@@ -160,10 +198,12 @@ afterEach(() => {
 });
 
 describe("self-handoff boundary ordering", () => {
-  it("asks on the pre-compaction request and leaves the segment to the delegate", async () => {
-    const { agent } = createRun(providerWith(32_000, 4_000));
+  it("hands off on the pre-compaction request and leaves the segment to the handoff", async () => {
+    const { agent, calls } = createRun(
+      providerWith(32_000, 4_000),
+      "Dialog located in PermissionDialog.tsx; next add the regression test.",
+    );
     seedSegment(agent, 8_000);
-    const before = [...agent.state.messages];
     // A real compaction at this boundary would have replaced the segment with a
     // short summary — the exact reason a post-compaction measurement misses it.
     protection.override = () => ({
@@ -174,20 +214,29 @@ describe("self-handoff boundary ordering", () => {
 
     await boundary(agent);
 
-    // The threshold crossed before compaction, so the delegate was asked...
-    expect(await requestText(agent)).toContain("[Context handoff required]");
-    // ...and the lossy pass never ran: the segment is still there to summarize.
+    // The threshold crossed before compaction, so the handoff ran...
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.tools).toBeUndefined();
+    // ...and the lossy pass never ran: the rollover replaced the segment.
     expect(protection.calls).toBe(0);
-    expect(agent.state.messages).toEqual(before);
+    const texts = agent.state.messages.map(messageText);
+    expect(texts.join("\n")).toContain("[Delegated-task handoff 1]");
+    expect(texts.join("\n")).toContain("PermissionDialog.tsx");
     expect(
       agent.state.messages.some((message) => message.role === "toolResult"),
-    ).toBe(true);
+    ).toBe(false);
   });
 
-  it("still protects the request that no longer fits, and asks anyway", async () => {
-    // A 4k window holds this 2.4k-token request? No: the safety boundary is
-    // ~2k tokens, so the protection pass is mandatory before the request.
-    const { agent } = createRun(providerWith(4_000, 1_000));
+  it("sends no handoff request at the hard limit, and still protects independently", async () => {
+    // A 4k window holds this request? No: the safety boundary is ~2k tokens,
+    // so the protection pass is mandatory before the request — and the
+    // measured occupancy is already over the hard limit, so the handoff
+    // sends nothing. Protection is not a handoff fallback; it runs on its
+    // own safety grounds exactly as before.
+    const { agent, calls } = createRun(
+      providerWith(4_000, 1_000),
+      "must not be sent",
+    );
     seedSegment(agent, 9_600);
     protection.override = () => ({
       kind: "compacted",
@@ -197,14 +246,12 @@ describe("self-handoff boundary ordering", () => {
 
     await boundary(agent);
 
-    // The safety pass ran, and the request for a handoff survives it.
+    expect(calls).toHaveLength(0);
     expect(protection.calls).toBe(1);
     // The safety pass kept the leading system row and installed the stand-in.
     expect(agent.state.messages).toHaveLength(2);
     expect(agent.state.messages[1]).toMatchObject({ role: "user" });
-    expect(await requestText(agent)).toContain("[Context handoff required]");
-    // The request still describes the occupancy the delegate owned, not the
-    // compacted stand-in.
-    expect(await requestText(agent)).toContain("of 1000 tokens");
+    expect(messageText(agent.state.messages[1]!)).toBe("compact summary");
+
   });
 });

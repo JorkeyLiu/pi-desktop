@@ -210,6 +210,19 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     executingAuthority,
   );
   const running = outcome === "running";
+  // Nested cards read each delegation's outcome resolved against the same
+  // executing authority the header and dock use: a known executing set
+  // forces `running` for named ids and demotes a stale `running` snapshot
+  // for ids it does not name. Unknown authority keeps the snapshot map.
+  const nestedDelegationStatuses = useMemo(() => {
+    if (executingAuthority === undefined) return statuses;
+    const resolved = new Map<string, SubagentOutcome>();
+    for (const [id, status] of statuses) {
+      resolved.set(id, resolveDelegationOutcome(status, id, executingAuthority));
+    }
+    for (const id of executingAuthority) resolved.set(id, "running");
+    return resolved;
+  }, [statuses, executingAuthority]);
   const transcriptStatuses = useMemo(() => {
     if (executingAuthority === undefined) return statuses;
     const resolved = new Map(statuses);
@@ -1062,6 +1075,8 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
                         units={[promptUnit]}
                         handoffOrdinals={handoffOrdinals}
                         running={running}
+                        delegationStatuses={nestedDelegationStatuses}
+                        delegationTimings={delegationTimings}
                         registerRow={registerRow}
                       />
                       <div
@@ -1081,6 +1096,8 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
                     units={visibleUnits}
                     handoffOrdinals={handoffOrdinals}
                     running={running}
+                    delegationStatuses={nestedDelegationStatuses}
+                    delegationTimings={delegationTimings}
                     registerRow={registerRow}
                   />
                   <div
@@ -1135,6 +1152,8 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
                 units={liveActivityUnits}
                 handoffOrdinals={handoffOrdinals}
                 running={running}
+                delegationStatuses={nestedDelegationStatuses}
+                delegationTimings={delegationTimings}
               />
             </div>
           </section>

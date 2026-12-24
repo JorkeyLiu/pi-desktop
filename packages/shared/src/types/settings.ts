@@ -157,19 +157,6 @@ export type AppSettings = {
    * launch; the renderer owns the settings UI.
    */
   mainSelfHandoff?: MainSelfHandoffSettings;
-  /**
-   * Keep a delegate running after an ordinary text-only reply.
-   *
-   * Absent or false is the passive behavior every settings document written
-   * before this field had: a plain assistant text ends the delegate's loop and
-   * the last non-empty contiguous run of assistant text is delivered as its
-   * result. True makes
-   * the runtime-owned terminate tool the only way a delegate finishes, so a
-   * text-only turn continues the same loop. The runtime normalizes stored
-   * values with `=== true` at launch and on a live settings save; the renderer
-   * owns the settings UI.
-   */
-  subagentContinueOnText?: boolean;
   /** User overrides for the shared application shortcut map. */
   keybindings?: KeybindingOverrides;
   /** Unlocks the devtools console (settings button, F12, macOS View menu). */

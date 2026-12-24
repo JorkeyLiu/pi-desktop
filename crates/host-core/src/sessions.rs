@@ -373,6 +373,12 @@ pub struct UiMessage {
     pub tool_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Verbatim provider-issued tool call id for a tool row, when the
+    /// runtime supplies one. Internal transcript metadata only: the host
+    /// preserves it on write/read and never keys queries, identity, or
+    /// permissions on it, and never folds it into visible content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -662,6 +668,9 @@ pub(crate) fn ui_to_record(message: &UiMessage) -> (MessageRecord, Option<String
     if let Some(parent) = &message.nested_parent_tool_call_id {
         meta_obj.insert("nestedParentToolCallId".into(), json!(parent));
     }
+    if let Some(provider_call_id) = &message.provider_tool_call_id {
+        meta_obj.insert("providerToolCallId".into(), json!(provider_call_id));
+    }
     if let Some(agent) = &message.agent_name {
         meta_obj.insert("agentName".into(), json!(agent));
     }
@@ -858,6 +867,10 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
         .get("nestedParentToolCallId")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let provider_tool_call_id = meta
+        .get("providerToolCallId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let agent_name = meta
         .get("agentName")
         .and_then(|v| v.as_str())
@@ -988,6 +1001,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             active_revision,
             tool_name: record.tool_name,
             tool_call_id,
+            provider_tool_call_id,
             tool_status,
             tool_args,
             tool_result,
@@ -1042,6 +1056,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             active_revision,
             tool_name: None,
             tool_call_id: None,
+            provider_tool_call_id,
             tool_status: None,
             tool_args: None,
             tool_result: None,
@@ -1407,6 +1422,7 @@ pub(crate) fn redact_child_payloads(messages: &mut [UiMessage]) {
         message.thinking_redacted = None;
         message.tool_args = None;
         message.tool_result = None;
+        message.provider_tool_call_id = None;
         message.child_payload_summary = Some(summary);
     }
 }
@@ -7126,6 +7142,7 @@ mod tests {
             active_revision: None,
             tool_name: None,
             tool_call_id: None,
+            provider_tool_call_id: None,
             tool_status: None,
             tool_args: None,
             tool_result: None,
@@ -9224,6 +9241,7 @@ mod tests {
             active_revision: None,
             tool_name: Some("Write".into()),
             tool_call_id: Some("c1".into()),
+            provider_tool_call_id: Some("provider-c1".into()),
             tool_status: Some("success".into()),
             tool_args: Some(json!({ "path": "a.txt" })),
             tool_result: Some(json!({ "ok": true })),
@@ -9254,6 +9272,7 @@ mod tests {
         assert_eq!(m2.role, "tool");
         assert_eq!(m2.tool_name.as_deref(), Some("Write"));
         assert_eq!(m2.tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(m2.provider_tool_call_id.as_deref(), Some("provider-c1"));
         assert_eq!(m2.tool_status.as_deref(), Some("success"));
         assert_eq!(m2.tool_args, Some(json!({ "path": "a.txt" })));
         assert_eq!(m2.tool_result, Some(json!({ "ok": true })));
@@ -9314,6 +9333,79 @@ mod tests {
             )
             .unwrap();
         assert_eq!(last_seq, 2);
+    }
+
+    /// A runtime-supplied provider tool call id is internal transcript
+    /// metadata: it round-trips through the file line's `meta` (never the
+    /// visible content or the canonical blocks), survives a reopen, and
+    /// stays absent on rows written without it.
+    #[test]
+    fn provider_tool_call_id_roundtrips_through_transcript_meta() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let mut tool = user_msg("provider-tool", "result text", "2025-05-01T00:00:02Z");
+        tool.role = "tool".into();
+        tool.tool_name = Some("Write".into());
+        tool.tool_call_id = Some("local-call".into());
+        tool.provider_tool_call_id = Some("provider-call-1".into());
+        tool.tool_args = Some(json!({ "path": "a.txt" }));
+        tool.tool_result = Some(json!({ "ok": true }));
+
+        let (record, text) = ui_to_record(&tool);
+        assert_eq!(text, None);
+        assert_eq!(
+            record.meta.as_ref().unwrap()["providerToolCallId"],
+            json!("provider-call-1")
+        );
+        let blocks = serde_json::to_string(&record.blocks).unwrap();
+        assert!(!blocks.contains("provider-call-1"));
+        assert!(!blocks.contains("providerToolCallId"));
+
+        append_message(&db, &session.id, &tool, None).unwrap();
+        let read = |db: &Database| {
+            let detail = get_session(db, &session.id).unwrap().unwrap();
+            detail.messages[0].clone()
+        };
+        let live = read(&db);
+        assert_eq!(
+            live.provider_tool_call_id.as_deref(),
+            Some("provider-call-1")
+        );
+        assert_eq!(live.tool_call_id.as_deref(), Some("local-call"));
+        assert_eq!(live.content, "result text");
+
+        // Reopening the same data dir reads the persisted JSONL line back.
+        let data_dir = db.data_dir().to_path_buf();
+        drop(db);
+        let reopened = Database::open(&data_dir.join("test.sqlite")).unwrap();
+        let restored = read(&reopened);
+        assert_eq!(
+            restored.provider_tool_call_id.as_deref(),
+            Some("provider-call-1")
+        );
+        assert_eq!(restored.content, "result text");
+
+        // Legacy rows written without the field read back as absent, and
+        // the served wire shape omits the key entirely.
+        let legacy: UiMessage = serde_json::from_value(json!({
+            "id": "legacy-tool",
+            "role": "tool",
+            "content": "old",
+            "createdAt": "2025-05-01T00:00:02Z",
+            "toolName": "Write",
+            "toolCallId": "local-call",
+        }))
+        .unwrap();
+        assert_eq!(legacy.provider_tool_call_id, None);
+        let (legacy_record, _) = ui_to_record(&legacy);
+        assert!(legacy_record
+            .meta
+            .as_ref()
+            .is_none_or(|meta| meta.get("providerToolCallId").is_none()));
+        let restored_legacy = record_to_ui(legacy_record);
+        assert_eq!(restored_legacy.provider_tool_call_id, None);
+        let served = serde_json::to_value(&restored_legacy).unwrap();
+        assert!(served.get("providerToolCallId").is_none());
     }
 
     #[test]
@@ -10082,6 +10174,7 @@ mod tests {
             active_revision: None,
             tool_name: None,
             tool_call_id: None,
+            provider_tool_call_id: None,
             tool_status: None,
             tool_args: None,
             tool_result: None,
@@ -10340,6 +10433,7 @@ mod tests {
             active_revision: None,
             tool_name: None,
             tool_call_id: None,
+            provider_tool_call_id: None,
             tool_status: None,
             tool_args: None,
             tool_result: None,
