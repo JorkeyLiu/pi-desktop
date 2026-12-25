@@ -38,7 +38,7 @@
 export const TAB_TRACE_PREFIX = "__hspTabTrace_";
 export const TAB_TRACE_MAX_RECORDS = 96;
 export const TAB_TRACE_IN_SAMPLE_OVERHEAD =
-  "trace wrapper/observer active inside the activation window: invoke wrapper adds two performance.now() calls per invoke; panel observer is throttled to one full DOM check per 50ms and disconnects on target-ready; overhead itself NOT MEASURED";
+  "trace wrapper/observer active inside the activation window: invoke wrapper adds two performance.now() calls per invoke; panel observer is throttled to one full DOM check per 50ms and disconnects on target-ready; one trailing forced check may run at read time (after totalMs capture); overhead itself NOT MEASURED";
 
 export const TAB_TIMING_CLOCK_DOMAINS = Object.freeze({
   harness: "node-Date.now (runner process, epoch ms); all observer stamps share this clock",
@@ -343,34 +343,78 @@ export function tabTraceInstallScript(token, titleText) {
         rec.observerDisconnectedAtPerfMs = performance.now();
       }
     };
-    const check = () => {
+    const doCheck = (force) => {
       if (rec.targetReadyAtPerfMs !== null) { disconnectOnce(); return; }
       try {
         const now0 = performance.now();
         // Throttle: during streaming, mutations arrive far faster than
         // readiness can change. One full DOM check per 50ms bounds the
         // observer cost; ready marks are quantized by this throttle in
-        // addition to the read-bracket uncertainty.
-        if (rec.lastCheckPerfMs !== null && now0 - rec.lastCheckPerfMs < 50) return;
+        // addition to the read-bracket uncertainty. The read script may
+        // force ONE trailing check (force=true) after totalMs capture so
+        // a throttled transition is not lost; that check stamps the read
+        // instant, never a backdated transition time.
+        if (!force && rec.lastCheckPerfMs !== null && now0 - rec.lastCheckPerfMs < 50) return;
         rec.lastCheckPerfMs = now0;
         const panel = document.querySelector('[data-testid="subagent-transcript-tab"]');
         if (!panel) return;
         const now = performance.now();
         if (rec.anyPresentAtPerfMs === null) rec.anyPresentAtPerfMs = now;
         const text = (sel) => panel.querySelector(sel)?.textContent?.trim().replace(/\s+/g, " ").slice(0, 300) ?? "";
-        const target = TITLE_RE.test(text('[data-testid="subagent-panel-header"]')) || TITLE_RE.test(text('[data-testid="subagent-ancestry"]'));
+        // Same identity sources as the recorder's assessPanelReady
+        // (workerPanelProbeExpression): panel header/ancestry text PLUS
+        // the active work-panel tab label. The current panel header is
+        // status text and ancestry is often absent, so the worker name
+        // may exist ONLY in the active tab label (live 6/6 shape:
+        // recorder ready=true, observer targetReadyAtPerfMs null).
+        // TITLE_RE carries the recorder's digit boundary, so a longer
+        // title sharing this prefix ("...worker 1" vs "...worker 12")
+        // never satisfies identity for its prefix title.
+        const panelTarget = TITLE_RE.test(text('[data-testid="subagent-panel-header"]')) || TITLE_RE.test(text('[data-testid="subagent-ancestry"]'));
+        let labelTarget = false;
+        if (!panelTarget) {
+          const activeLabel = document.querySelector(".work-panel-tab.active .work-panel-tab-label")?.textContent?.trim().replace(/\s+/g, " ").slice(0, 300) ?? "";
+          if (TITLE_RE.test(activeLabel)) {
+            // Guard label-only identity against a stale/old panel: the
+            // mounted panel must belong to the ACTIVE tab's own surface
+            // (the work-panel-surface-<activeTabId> tabpane that hosts
+            // the subagent panel), not merely coexist with a matching
+            // active label while an older surface is still mounted.
+            const activeTabId = document.querySelector(".work-panel-tab.active[data-work-panel-tab-id]")?.getAttribute?.("data-work-panel-tab-id") ?? null;
+            let surfaceTabId = null;
+            try {
+              const surface = panel.closest?.("[id^='work-panel-surface-']");
+              const sid = surface && typeof surface.id === "string" ? surface.id : "";
+              if (sid.startsWith("work-panel-surface-")) surfaceTabId = sid.slice("work-panel-surface-".length);
+            } catch { surfaceTabId = null; }
+            labelTarget = activeTabId !== null && surfaceTabId !== null && surfaceTabId === activeTabId;
+          }
+        }
+        const target = panelTarget || labelTarget;
         if (target && rec.targetPresentAtPerfMs === null) rec.targetPresentAtPerfMs = now;
         const list = panel.querySelector(".subagent-transcript-list");
         const loading = Boolean(panel.querySelector('[data-testid="subagent-history-loading"]'));
         const error = Boolean(panel.querySelector('[data-testid="subagent-history-error"]'));
-        const ready = list?.getAttribute?.("data-hydration-state") === "ready" && !loading && !error;
+        // Same hydration rule as the recorder: hydration-state "ready"
+        // OR a positive data-hydration-loaded count; plus not loading
+        // and no error element.
+        let loadedCount = null;
+        try {
+          const rawLoaded = list?.getAttribute?.("data-hydration-loaded");
+          const parsedLoaded = rawLoaded === null || rawLoaded === undefined ? null : Number(rawLoaded);
+          loadedCount = Number.isFinite(parsedLoaded) ? parsedLoaded : null;
+        } catch { loadedCount = null; }
+        const hydrated = list?.getAttribute?.("data-hydration-state") === "ready" || (loadedCount !== null && loadedCount > 0);
+        const ready = hydrated && !loading && !error;
         if (ready) {
           if (rec.anyReadyAtPerfMs === null) rec.anyReadyAtPerfMs = now;
           if (target && rec.targetReadyAtPerfMs === null) { rec.targetReadyAtPerfMs = now; disconnectOnce(); }
         }
       } catch { /* observer is diagnostic only */ }
     };
+    const check = () => doCheck(false);
     rec.check = check;
+    rec.forceCheck = () => doCheck(true);
     rec.disconnectOnce = disconnectOnce;
     // Invoke wrapping is opportunistic and verified: only claim coverage
     // when the assignment actually stuck. A frozen contextBridge makes
@@ -429,6 +473,14 @@ export function tabTraceReadScript(token) {
     const tok = ${JSON.stringify(String(token))};
     const rec = window[tok];
     if (!rec) return null;
+    // Trailing observation on read: if the last mutation arrived inside
+    // the 50ms throttle window, run one forced full check now so a ready
+    // transition is not lost. Any mark taken here is stamped at this
+    // read instant (an upper bound on the transition), never backdated
+    // to the unobserved mutation time.
+    if (rec.observerInstalled === true && rec.targetReadyAtPerfMs === null && typeof rec.forceCheck === "function") {
+      try { rec.forceCheck(); } catch { /* observer is diagnostic only */ }
+    }
     return {
       token: rec.token,
       readPerfMs: performance.now(),
@@ -582,7 +634,7 @@ export function assessTabTrace({ invokeInstalled = null, installed = null, clean
     targetReadyAfterPointerMs: afterPointer(read.targetReadyAtPerfMs),
     uncertaintyMs: unc,
     basis: read.observerInstalled === true
-      ? "MutationObserver DOM marks (50ms-throttled checks, disconnects on target-ready; present/target/hydration-ready) converted via paired-read bracket; +/- uncertaintyMs plus up to 50ms throttle quantization; DOM marks are NOT paint"
+      ? "MutationObserver DOM marks using the recorder identity sources (panel header/ancestry plus active tab label bound to the active tab surface; digit-boundary title match) and recorder hydration rule (ready state or loadedCount>0); 50ms-throttled checks with one trailing forced check at read time stamped at the read instant, disconnects on target-ready; converted via paired-read bracket; +/- uncertaintyMs plus up to 50ms throttle quantization; DOM marks are NOT paint"
       : "observer unavailable: target-visible/ready marks NOT MEASURED for this sample",
   };
   if (read.observerInstalled !== true) missing.push("panel MutationObserver unavailable: target-visible/ready marks NOT MEASURED");

@@ -2844,16 +2844,23 @@ Derived per sample: `activationMs` (pointer-call → panel-ready),
 or out-of-order stamps yield nulls (never 0) plus explicit
 `invalidSegments`/`coverageMissing` entries.
 
-RPC/Host spans (scoped, test-only): around each single switch the runner
-installs an in-page wrapper on the existing `window.piDesktop.invoke`
-bridge (delegates untouched, restores after; channel names + durations
-only, never payloads) plus a MutationObserver recording first
-any/target panel present and hydration-ready marks. Install precedes
-`t0` and read/cleanup follow the `totalMs` capture, so tracing cost is
-never inside the sample. Invoke durations are renderer
-`performance.now()` deltas spanning renderer → preload → Electron main
-→ Host; the Host-only queue/store split is NOT MEASURED. Placement
-against the activation window uses a paired-read offset bracket
+RPC spans (scoped, test-only; actual tested capability at `254b563b6`):
+around each single switch the runner installs an in-page wrapper on the
+existing `window.piDesktop.invoke` bridge (delegates untouched, restores
+after; channel names + durations only, never payloads) plus a
+MutationObserver recording first any/target panel present and
+hydration-ready marks. Install precedes `t0` and read/cleanup follow the
+`totalMs` capture, so tracing cost is never inside the sample. WHEN the
+bridge is writable, invoke durations are renderer `performance.now()`
+deltas spanning renderer → preload → Electron main → Host and the
+Host-only queue/store split inside an invoke is NOT MEASURED. That
+writable-bridge path is exercised only by the vm fake-page tests. In the
+real AppShell the Electron `contextBridge` object is FROZEN, wrapping
+fails, and NO invoke/RPC spans are measured at all: a live sample then
+reports `rpc.invokeInstalled:false`, empty spans, and at best
+`rpc.coverage:"partial"` from the panel observer marks alone. Do not
+claim Host spans from a live run. Placement against the activation
+window (writable-bridge samples only) uses a paired-read offset bracket
 (uncertainty = read round-trip width): overlaps are reported as
 `proven-overlap` / `borderline` / `no-overlap`, wall time as an interval
 union, and the per-call duration sum separately (concurrent calls are
@@ -2927,3 +2934,41 @@ p95). Retention eviction at the 512-sample cap is counted
 the retained tail only. Parse rule adjustment: check
 `tabSwitchTiming.outcomes` and `rpc.invokeInstalled` counts before
 interpreting any aggregate.
+
+Observer identity alignment (follow-up at `254b563b6`): live samples
+showed the recorder `panelReady:true` in 6/6 switches while the scoped
+observer left `targetReadyAtPerfMs` null — the worker name existed ONLY
+in the active work-panel tab label (`.work-panel-tab.active
+.work-panel-tab-label`); the panel header now carries status text and
+ancestry is often absent, and the recorder's `assessPanelReady` already
+counts header + ancestry + active tab label. The observer now uses the
+same identity sources and the same hydration rule as the recorder
+(hydration-state `ready` OR a positive `data-hydration-loaded` count,
+plus not loading / no error), with two guards on label-only identity:
+the digit-boundary title match (a longer title sharing the prefix, e.g.
+"...worker 1" vs "...worker 12", never matches), and the mounted panel
+must belong to the active tab's own surface
+(`work-panel-surface-<activeTabId>`) so a matching active label cannot
+credit a stale panel still mounted under an older surface. The read
+script also runs one trailing forced check when the last mutation was
+throttled; any mark taken there is stamped at the read instant (an
+upper bound), never backdated to the unobserved transition. Covered by
+vm fake-page tests of the real install/read scripts (label-only identity
+under a frozen bridge, digit-prefix guard, stale-surface guard,
+loaded-count hydration, trailing-on-read): `node --test
+scripts/e2e/heavy-session-tab-timing.test.mjs`. Live Electron coverage
+for this addition (validation v2; tested executable base `254b563b6` +
+the tested diff, `git diff` SHA-256 `4442b860…`): standard
+(not sustained) 22 MB and 300 MB runs, 3 tab probes each, correctness
+PASS and performance FAIL (tab budget) in both — 22 MB totals
+795/118/134 ms (795/500 FAIL), activation p50/p95 85/97 ms vs
+pre-click 49/698 ms (first probe 698 ms pre-click vs 97 ms
+activation; target-ready after pointer 19.1/18.4/33.0 ms,
+uncertainty 6/1/2 ms); 300 MB totals 610/113/104 ms (610/500 FAIL),
+activation 73/80 ms vs pre-click 40/530 ms (first probe 530 ms
+pre-click vs 80 ms activation; target-ready 16.4/16.7/14.0 ms,
+uncertainty 6/1/2 ms). RPC/invoke remains unavailable live:
+`invokeInstalled:false`, `coverage:"partial"`, empty spans in 6/6
+samples (frozen bridge) — observer marks only, no Host/RPC spans
+claimed. No production, IPC, or helper change, and the legacy timing
+and budgets are unchanged.

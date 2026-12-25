@@ -288,7 +288,15 @@ test("summarize: RPC channel aggregation counts untraced samples as missing, nev
   assert.equal(summary.rpc.channels["pi-desktop/session/get"].duration.p95, 300);
 });
 
-function fakePage({ frozenBridge = false } = {}) {
+function fakePage({
+  frozenBridge = false,
+  headerText = "Heavy worker 1",
+  ancestryText = null,
+  activeTabLabel = null,
+  activeTabId = "subagent-tab-1",
+  surfaceTabId = "subagent-tab-1",
+  loadedCount = null,
+} = {}) {
   let now = 1000;
   const calls = [];
   const original = async (channel, arg) => {
@@ -305,17 +313,45 @@ function fakePage({ frozenBridge = false } = {}) {
     disconnect() { disconnected = true; }
   }
   let hydration = "pending";
+  let curHeader = headerText;
+  let curAncestry = ancestryText;
+  let curActiveTabLabel = activeTabLabel;
+  let curActiveTabId = activeTabId;
+  let curSurfaceTabId = surfaceTabId;
+  let curLoadedCount = loadedCount;
   const panel = {
     querySelector(sel) {
-      if (sel.includes("subagent-panel-header")) return { textContent: "Heavy worker 1" };
-      if (sel.includes("subagent-transcript-list")) return { getAttribute: () => hydration };
+      if (sel.includes("subagent-panel-header")) return curHeader === null ? null : { textContent: curHeader };
+      if (sel.includes("subagent-ancestry")) return curAncestry === null ? null : { textContent: curAncestry };
+      if (sel.includes("subagent-transcript-list")) {
+        return {
+          getAttribute: (name) => (name === "data-hydration-loaded"
+            ? (curLoadedCount === null ? null : String(curLoadedCount))
+            : hydration),
+        };
+      }
       return null;
+    },
+    closest() {
+      return curSurfaceTabId === null ? null : { id: `work-panel-surface-${curSurfaceTabId}` };
+    },
+  };
+  const documentFake = {
+    documentElement: {},
+    querySelector(sel) {
+      if (sel.includes("work-panel-tab-label")) {
+        return curActiveTabLabel === null ? null : { textContent: curActiveTabLabel };
+      }
+      if (sel.includes("data-work-panel-tab-id")) {
+        return { getAttribute: () => curActiveTabId };
+      }
+      return panel;
     },
   };
   const bridge = frozenBridge ? Object.freeze({ invoke: original }) : { invoke: original };
   const sandbox = {
     window: { piDesktop: bridge },
-    document: { documentElement: {}, querySelector: () => panel },
+    document: documentFake,
     MutationObserver: FakeMutationObserver,
     performance: { now: () => now },
   };
@@ -327,6 +363,10 @@ function fakePage({ frozenBridge = false } = {}) {
     run: (script) => vm.runInContext(script, sandbox),
     setNow: (v) => { now = v; },
     setHydration: (v) => { hydration = v; },
+    setHeader: (v) => { curHeader = v; },
+    setActiveTabLabel: (v) => { curActiveTabLabel = v; },
+    setSurfaceTabId: (v) => { curSurfaceTabId = v; },
+    setLoadedCount: (v) => { curLoadedCount = v; },
     triggerObserver: () => observerCallback?.(),
     wasDisconnected: () => disconnected,
   };
@@ -395,7 +435,7 @@ test("in-page trace (vm): FROZEN bridge — invoke wrap fails, panel marks still
   assert.equal(page.sandbox.window.piDesktop.invoke, page.original);
 });
 
-test("in-page observer (vm): 50ms throttle bounds per-mutation work", () => {
+test("in-page observer (vm): 50ms throttle bounds per-mutation work; trailing check on read", () => {
   const page = fakePage();
   const token = "__hspTabTrace_throttle1";
   page.run(tabTraceInstallScript(token, "Heavy worker 1"));
@@ -404,13 +444,101 @@ test("in-page observer (vm): 50ms throttle bounds per-mutation work", () => {
   page.setHydration("ready");
   page.setNow(2010);
   page.triggerObserver(); // <50ms later: throttled, must not mark ready yet
+  assert.equal(
+    page.sandbox.window[token].targetReadyAtPerfMs,
+    null,
+    "throttled mutation check skipped the ready transition before any read",
+  );
+  page.setNow(2049);
+  const read = page.run(tabTraceReadScript(token));
+  assert.equal(
+    read.targetReadyAtPerfMs,
+    2049,
+    "trailing check on read stamps the actual observation instant (read time), never backdated to the throttled mutation",
+  );
+  assert.equal(read.observerDisconnectedAtPerfMs, 2049, "disconnected on target-ready");
+  page.run(tabTraceCleanupScript(token));
+});
+
+test("in-page observer (vm): active-tab-label-only identity (live failure shape, frozen bridge)", () => {
+  // Live 6/6 failure shape: recorder ready=true via the ACTIVE TAB LABEL
+  // while header/ancestry carry no worker name (header is status text now),
+  // and the preload bridge is frozen so no invoke trace exists.
+  const page = fakePage({
+    frozenBridge: true,
+    headerText: "Running \u00b7 User-owned",
+    ancestryText: null,
+    activeTabLabel: null,
+    activeTabId: "subagent-tab-1",
+    surfaceTabId: "subagent-tab-1",
+  });
+  const token = "__hspTabTrace_labelonly1";
+  page.run(tabTraceInstallScript(token, "Heavy worker 1"));
+  // The switch happens after install: only now does the active label match.
+  page.setActiveTabLabel("Heavy worker 1");
+  page.setHydration("ready");
+  page.setNow(2000);
+  page.triggerObserver();
+  const read = page.run(tabTraceReadScript(token));
+  assert.equal(read.invokeTraced, false, "frozen bridge: no invoke claim");
+  assert.equal(read.targetPresentAtPerfMs, 2000, "active-tab-label identity marks target present");
+  assert.equal(read.targetReadyAtPerfMs, 2000, "active-tab-label identity marks target ready, matching recorder assessPanelReady");
+  page.run(tabTraceCleanupScript(token));
+});
+
+test("in-page observer (vm): active label with digit-suffixed longer title is NOT the target (prefix guard)", () => {
+  const page = fakePage({
+    headerText: "Running",
+    activeTabLabel: "Heavy worker 12",
+    activeTabId: "subagent-tab-12",
+    surfaceTabId: "subagent-tab-12",
+  });
+  const token = "__hspTabTrace_prefix1";
+  page.run(tabTraceInstallScript(token, "Heavy worker 1"));
+  page.setHydration("ready");
+  page.setNow(2000);
+  page.triggerObserver();
+  const read = page.run(tabTraceReadScript(token));
+  assert.equal(read.targetPresentAtPerfMs, null, "'Heavy worker 12' must not satisfy identity for 'Heavy worker 1'");
+  assert.equal(read.targetReadyAtPerfMs, null);
+  assert.equal(read.anyReadyAtPerfMs, 2000, "panel is ready for SOME worker; only target identity is rejected");
+  page.run(tabTraceCleanupScript(token));
+});
+
+test("in-page observer (vm): label matches but panel is bound to a different (old) surface -> not target until surfaces align", () => {
+  const page = fakePage({
+    headerText: "Running",
+    activeTabLabel: "Heavy worker 1",
+    activeTabId: "subagent-tab-1",
+    surfaceTabId: "subagent-tab-2", // stale/old panel still mounted under the old surface
+  });
+  const token = "__hspTabTrace_stalesurface1";
+  page.run(tabTraceInstallScript(token, "Heavy worker 1"));
+  page.setHydration("ready");
+  page.setNow(2000);
+  page.triggerObserver();
   let read = page.run(tabTraceReadScript(token));
-  assert.equal(read.targetReadyAtPerfMs, null, "throttled check skipped the ready transition");
-  page.setNow(2100);
-  page.triggerObserver(); // >=50ms after last full check: runs
+  assert.equal(read.targetReadyAtPerfMs, null, "active label alone must not credit a panel mounted under a different tab surface");
+  assert.equal(read.anyReadyAtPerfMs, 2000);
+  // Panel swaps to the active tab's surface: identity now binds.
+  page.setSurfaceTabId("subagent-tab-1");
+  page.setNow(2200);
+  page.triggerObserver();
   read = page.run(tabTraceReadScript(token));
-  assert.equal(read.targetReadyAtPerfMs, 2100);
-  assert.equal(read.observerDisconnectedAtPerfMs, 2100, "disconnected on target-ready");
+  assert.equal(read.targetReadyAtPerfMs, 2200, "once the mounted panel is the active tab's surface, label identity binds");
+  page.run(tabTraceCleanupScript(token));
+});
+
+test("in-page observer (vm): recorder hydration equivalence — positive loaded count counts as hydrated", () => {
+  const page = fakePage({ loadedCount: null });
+  const token = "__hspTabTrace_loaded1";
+  page.run(tabTraceInstallScript(token, "Heavy worker 1"));
+  page.setLoadedCount(3);
+  // hydration stays "pending"; recorder assessPanelReady treats loadedCount>0 as hydrated.
+  page.setNow(2000);
+  page.triggerObserver();
+  const read = page.run(tabTraceReadScript(token));
+  assert.equal(read.targetReadyAtPerfMs, 2000, "loadedCount>0 must satisfy readiness like the recorder");
   page.run(tabTraceCleanupScript(token));
 });
 
