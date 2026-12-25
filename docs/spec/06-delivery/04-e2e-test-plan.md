@@ -3127,7 +3127,10 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   result, then let the turn boundary deliver the steering and G2 run. Record
   row order live, after durable refresh, after reload, and across a page
   boundary. 2) Repeat the same shape for a child run steered via `TaskSteer`
-  while its parent generation also starts; record the child page order.
+  while its parent generation also starts: queue two child steers, then
+  release the child reply so both queued steers drain into the child's
+  single next request as separate ordered user messages; record the child
+  page order.
   3) Restart the owning process with no new user row (internal continuation
   on the legacy fixture, then on the structured fixture) and record where
   the first new rows land. 4) Drive >coordinate-cache-capacity rows after a
@@ -3137,6 +3140,10 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
 - **Expected**: Order reads first input, G1 (including its late tool row),
   steering row, G2 — identical live, after refresh/reload, and across pages,
   in main and child alike; the child's G1 anchors at the parent `Task` row.
+  For the child, both queued steers drain as separate ordered user messages
+  in one batched request (no third one-at-a-time request), and that single
+  batched reply anchors to the latest consumed steer, so it sorts behind
+  both steer echoes: `prompt < reply0 < steerA < steerB < replyFinal`.
   On the legacy fixture the resumed output lands after the legacy tail
   (frontier), never above its historical replies; on the structured fixture
   it anchors at the consumed input's raw stamp. Step 4's generation still
@@ -3156,6 +3163,12 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   `scripts/e2e-context-causal-order.mjs`; its run record is appended here by
   the E2E owner after the window run, with tested source, base, result, and
   environment. Legacy rebuild-marker coverage stays with E2E-207h.
+  Historical records below: the two run records that follow describe the
+  earlier one-at-a-time child-steer behavior (a reply to steerA before
+  steerB, then a reply to steerB). That semantics is superseded by the
+  batched-steer behavior above and by the latest run record appended after
+  them; the historical records are retained as evidence of those earlier
+  runs and must not be read as the current expected order.
   Run record (E2E owner `ce639…`): tested source = worktree
   `jorkey/refactor/context-causal-order` at HEAD `44f09be6e` plus the
   uncommitted change set (dirty tree hash
@@ -3205,6 +3218,24 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   recorded run output; logs are not committed). Native focus/paint timing
   is not claimed verified. This record commit is docs-only: no production
   change follows the tested source `042b91b94`.
+  Latest run record (batched child steers): tested source =
+  `2253c4603dd86b008d56893e23bae3d62ce5230f`; base/merge-base =
+  `79264b635ae72dcfc368edb76c228b2109309078`; suite =
+  `scripts/e2e-context-causal-order.mjs`; exact command =
+  `PI_DESKTOP_HOST_BIN=/Users/jorkeyliu/workspace/repos/pi-desktop/target/debug/pi-desktop-host-core node scripts/e2e-context-causal-order.mjs`;
+  result = PASS (live, exit 0; scenario PASS). Child order =
+  `prompt < reply0 < steerA < steerB < replyFinal` (no `replyA` generation);
+  the batched reply anchors to steer B,
+  `message:848a4b0a-78bd-4da6-afce-3fb3d6785462`; `parent=5 child=2`.
+  Artifact fingerprints (sha256): host binary
+  `306220e7217b7e9fa3e3fef0280ebd5a1c041779dff47610f0047ccefa4aca73`,
+  main `9689927883beb575ac2eda05fa06d44c52acdbdf79316ae98a26ee3c1a27f464`,
+  renderer index
+  `007bbba705f41c2ce49b913272e35c4aede308df2ab5c6b4515d5253002f9f95`.
+  Environment: node v24.12.0, macOS darwin-arm64, worktree-local Electron
+  and desktop `out`; the host binary was reused from the main checkout
+  because the changed worktree had no `target/debug` binary and host-core
+  was unchanged between base and tested source.
 
 #### E2E-207c: A main-window change never disturbs an open delegation panel
 
