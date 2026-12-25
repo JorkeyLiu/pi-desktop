@@ -2637,6 +2637,29 @@ validation still needed.
   One command:
   `PI_SCOPED_LARGE_PAYLOAD=1 PI_SCOPED_ARTIFACT_DIR=<dir> node scripts/e2e-scoped-history-real-host.mjs`.
 
+  Harness lifecycle (same script, and `scripts/e2e-session-actions-latency.mjs`):
+  both delegate teardown to `scripts/e2e/harness-lifecycle.mjs`. Cleanup runs on
+  pass, on failure, on setup failure before the main body, and on a catchable
+  SIGINT/SIGTERM/SIGHUP (exit 128+signo after cleanup); registered child-stop
+  steps are awaited before the harness-owned temporary root is removed, and
+  children are stopped by their own spawned handle only (no process sweep, no
+  prefix/stale-directory deletion — only the exact directory the run created).
+  Cleanup failures are printed with the retained path and turn an otherwise
+  clean run into exit 1 without masking a primary failure. Keeping the
+  temporary root is an explicit opt-in only: `PI_SCOPED_KEEP_TMP=1` (scoped
+  harness) or `PI_SESSION_ACTIONS_KEEP_TMP=1` (latency harness); the retained
+  path is printed. Once cleanup begins, further launches are refused
+  synchronously (`assertCanLaunch`, checked immediately before every
+  spawn/start, including one-shot control hosts), so a relaunch racing
+  signal cleanup cannot spawn a child no step will stop; one-shot hosts
+  are tracked (`trackHost`) so a failed local stop is retried by
+  lifecycle cleanup and a failed retry retains the temp root and fails
+  the run. Lifecycle contract coverage, with real isolated Node
+  subprocesses (success, throw, setup throw, SIGINT, SIGTERM,
+  late-launch refusal during cleanup, SIGKILL escalation for a child
+  ignoring SIGTERM, keep, cleanup error):
+  `node --test scripts/e2e/harness-lifecycle.test.mjs`.
+
 Reload run-state restore (same cold-open surface): start a turn with a
 running delegate in the real-host fixture, reload the renderer without
 stopping the sidecar turn, and reopen the session before any further live

@@ -42,6 +42,8 @@
  *
  * Optional:
  *   PI_SCOPED_ARTIFACT_DIR  directory for screenshots, host log, and result JSON.
+ *   PI_SCOPED_KEEP_TMP=1    keep the harness-owned temporary root on every
+ *                           exit path; the retained path is printed.
  *   PI_SCOPED_BASE_REF      comparison ref for the recorded base (defaults to
  *                           the integration branch, then origin/main).
  *   PI_SCOPED_PERF_PROFILE  opt-in (`=1`): additionally measure, in the result
@@ -92,7 +94,7 @@ import { createHash } from "node:crypto";
 const LARGE_PAYLOAD = process.env.PI_SCOPED_LARGE_PAYLOAD === "1";
 const PERF_PROFILE = process.env.PI_SCOPED_PERF_PROFILE === "1" || LARGE_PAYLOAD;
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -102,6 +104,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resolveElectronBinary } from "./e2e/boot.mjs";
 import { e2eEnv } from "./e2e/visibility.mjs";
 import { Host } from "./e2e/host.mjs";
+import {
+  HarnessLifecycle,
+  keepFlagEnabled,
+  noteCleanupOutcome,
+  stopChildProcess,
+} from "./e2e/harness-lifecycle.mjs";
 import {
   LARGE_BASELINE_EXPECTED,
   LARGE_CHILD_ROWS,
@@ -787,7 +795,16 @@ function captureProvenance() {
   };
 }
 
-const tempRoot = await mkdtemp(join(tmpdir(), "pi-scoped-real-host-"));
+let tempRoot;
+let lifecycle;
+try {
+tempRoot = await mkdtemp(join(tmpdir(), "pi-scoped-real-host-"));
+lifecycle = new HarnessLifecycle({
+  ownedDir: tempRoot,
+  keep: keepFlagEnabled(process.env.PI_SCOPED_KEEP_TMP),
+  label: "scoped-history-real-host",
+});
+lifecycle.installSignalHandlers();
 const dataDir = join(tempRoot, "data");
 const profileDir = join(tempRoot, "profile");
 const homeDir = join(tempRoot, "home");
@@ -833,6 +850,7 @@ const result = {
 
 let desktop = null;
 let desktopChild = null;
+let trackedHost = null;
 let desktopOutput = "";
 let host = null;
 let logCursor = 0;
@@ -1218,6 +1236,7 @@ async function cacheFirstRendererHydration() {
 }
 
 async function launchDesktop() {
+  lifecycle.assertCanLaunch("desktop");
   const port = await freePort();
   desktopOutput = "";
   const env = e2eEnv({
@@ -1234,6 +1253,12 @@ async function launchDesktop() {
     NO_PROXY: "127.0.0.1,localhost",
   });
   delete env.ELECTRON_RUN_AS_NODE;
+  // Authoritative gate, immediately before the synchronous spawn: a
+  // signal that landed during the freePort await must not let this
+  // relaunch proceed under an in-flight cleanup. Spawning Electron also
+  // spawns — indirectly, inside Electron Main — the host proxy and its
+  // real host-core child; gating this spawn is what covers those.
+  lifecycle.assertCanLaunch("desktop");
   desktopChild = spawn(
     electronBinary,
     [
@@ -1265,20 +1290,49 @@ async function launchDesktop() {
   return port;
 }
 
-async function stopDesktop() {
-  desktop?.close();
-  desktop = null;
-  if (!desktopChild) return;
-  const child = desktopChild;
-  desktopChild = null;
-  child.kill("SIGTERM");
-  const exited = new Promise((resolveExit) => child.once("exit", resolveExit));
-  await Promise.race([exited, delay(8_000)]);
-  if (child.exitCode === null) {
-    child.kill("SIGKILL");
-    await Promise.race([exited, delay(3_000)]);
+let desktopStopPromise = null;
+
+/**
+ * Reentrancy-safe: a signal cleanup that calls this while a normal
+ * restart stop is still in flight joins the same promise instead of
+ * seeing `desktopChild === null` and letting cleanup remove the temp
+ * root under a child that has not exited yet.
+ */
+function stopDesktop() {
+  if (!desktopStopPromise) {
+    desktopStopPromise = (async () => {
+      let closeError = null;
+      try {
+        desktop?.close();
+      } catch (error) {
+        closeError = error;
+      }
+      desktop = null;
+      const child = desktopChild;
+      desktopChild = null;
+      await stopChildProcess(child);
+      if (closeError) throw closeError;
+    })().finally(() => {
+      desktopStopPromise = null;
+    });
   }
+  return desktopStopPromise;
 }
+
+/**
+ * Stop order is reverse registration. The seed/settlement host is not
+ * registered here: it is tracked per launch (`trackedHost`, see the seed
+ * and settlement phases) so a successful local stop unregisters it and a
+ * failed one is retried by lifecycle cleanup.
+ *
+ * The desktop step owns only the Electron PID this harness spawned. The
+ * host proxy and the real host-core child behind it are indirect
+ * children: Electron stops them (the proxy also forwards
+ * SIGTERM/SIGINT/SIGHUP to its child). If Electron does not exit,
+ * `stopChildProcess` throws, this step fails, and the temp root is
+ * retained rather than removed under a possibly-live indirect child.
+ */
+lifecycle.addStep(() => stopDesktop(), "desktop");
 
 /**
  * Move the main transcript with a user-shaped gesture, not a bare scroll
@@ -1663,8 +1717,14 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
     childOrderDigest: summary.childOrderDigest,
   });
   async function proxySessionGet(controlDataDir, params, label) {
+    // Gate + track synchronously before start: no await between them, so
+    // a signal cleanup cannot begin in between and miss this host.
+    lifecycle.assertCanLaunch("control host");
     const controlHost = new Host(proxy.path, controlDataDir);
+    const trackedControlHost = lifecycle.trackHost(controlHost, "control-host");
     const fromSeq = mark();
+    let outcome;
+    let primaryError;
     try {
       await controlHost.start();
       const controlResult = await controlHost.call("session.get", params, 120_000);
@@ -1673,10 +1733,26 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
         label,
         30_000,
       );
-      return { event, messages: controlResult.session?.messages ?? [] };
-    } finally {
-      await controlHost.stop().catch(() => undefined);
+      outcome = { event, messages: controlResult.session?.messages ?? [] };
+    } catch (error) {
+      primaryError = error;
     }
+    try {
+      await trackedControlHost.stop();
+    } catch (stopError) {
+      // The registration is retained: lifecycle cleanup retries this
+      // stop, and a failed retry retains the temp root and fails the
+      // run. A body error already in flight stays primary.
+      if (!primaryError) {
+        primaryError = stopError;
+      } else {
+        console.error(
+          `[scoped-history-real-host] control host stop failed (primary error preserved; lifecycle cleanup will retry): ${stopError?.stack ?? String(stopError)}`,
+        );
+      }
+    }
+    if (primaryError) throw primaryError;
+    return outcome;
   }
   const liveMainParams = {
     id: LARGE_SESSION,
@@ -1820,7 +1896,10 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
   );
   const coldLegacyDataDir = join(tempRoot, "legacy-cold-data");
   mkdirSync(coldLegacyDataDir, { recursive: true });
+  lifecycle.assertCanLaunch("cold seed host");
   const coldSeedHost = new Host(REAL_HOST, coldLegacyDataDir);
+  const trackedColdSeedHost = lifecycle.trackHost(coldSeedHost, "cold-seed-host");
+  let coldSeedPrimaryError;
   try {
     await coldSeedHost.start();
     await coldSeedHost.call("workspace.set", { path: workspace });
@@ -1830,9 +1909,23 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
       120_000,
     );
     assert.equal(coldImport.imported, true, "cold legacy control fixture imported");
-  } finally {
-    await coldSeedHost.stop().catch(() => undefined);
+  } catch (error) {
+    coldSeedPrimaryError = error;
   }
+  try {
+    await trackedColdSeedHost.stop();
+  } catch (stopError) {
+    // Retained registration: lifecycle cleanup retries; a failed retry
+    // retains the temp root and fails the run (see proxySessionGet).
+    if (!coldSeedPrimaryError) {
+      coldSeedPrimaryError = stopError;
+    } else {
+      console.error(
+        `[scoped-history-real-host] cold seed host stop failed (primary error preserved; lifecycle cleanup will retry): ${stopError?.stack ?? String(stopError)}`,
+      );
+    }
+  }
+  if (coldSeedPrimaryError) throw coldSeedPrimaryError;
   assert(
     !existsSync(join(coldLegacyDataDir, "sessions", LARGE_SESSION + ".jsonl.layout")),
     "cold legacy control starts with no persisted layout",
@@ -1911,9 +2004,13 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
     bulkComparison,
   };
 }
+let mainTryEntered = false;
 try {
+  mainTryEntered = true;
   // ------------------------------------------------------------------ seed
+  lifecycle.assertCanLaunch("seed host");
   host = new Host(REAL_HOST, dataDir);
+  trackedHost = lifecycle.trackHost(host, "seed-host");
   await host.start();
   await host.call("workspace.set", { path: workspace });
   await host.call("settings.set", {
@@ -1971,7 +2068,8 @@ try {
     bytes: transcriptBefore.length,
     sha256: sha256(transcriptBefore),
   };
-  await host.stop();
+  await trackedHost.stop();
+  trackedHost = null;
   host = null;
 
   const fullBeforeMessages = fullBefore?.session.messages ?? [];
@@ -3521,7 +3619,9 @@ try {
   await stopDesktop();
 
   // --------------------------------- 10. append settlement through host RPC
+  lifecycle.assertCanLaunch("settlement host");
   host = new Host(REAL_HOST, dataDir);
+  trackedHost = lifecycle.trackHost(host, "settlement-host");
   await host.start();
   const beforeSettle = await host.call("session.get", { id: SESSION_A });
   const recovery = await import("../packages/agent-runtime/dist/delegation-recovery.js");
@@ -3603,7 +3703,8 @@ try {
   assert.equal(settled.report, FINAL_REPORT, "restart report falls back to the delegate's final row");
   assert.equal(settled.reportSource, "delegate-message");
   assert.equal(settled.handoffCheckpoint?.generation, 1);
-  await host.stop();
+  await trackedHost.stop();
+  trackedHost = null;
   host = null;
   result.phases.settlement = {
     transcript: {
@@ -3865,7 +3966,30 @@ try {
   console.error(`SCOPED_HISTORY_REAL_HOST ${JSON.stringify({ ok: false, failure: result.failure })}`);
   process.exitCode = 1;
 } finally {
-  await stopDesktop().catch(() => undefined);
-  if (host) await host.stop().catch(() => undefined);
-  await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
+  noteCleanupOutcome(await lifecycle.cleanup("finally"), {
+    label: "scoped-history-real-host",
+  });
+}
+} catch (error) {
+  // Errors from before the main try are setup failures. Errors that
+  // reach here after the main try was entered were already handled and
+  // cleaned up by its catch/finally (cleanup is idempotent), so they
+  // are not relabeled as setup failures or cleaned up a second time.
+  if (!mainTryEntered) {
+    if (lifecycle) {
+      noteCleanupOutcome(await lifecycle.cleanup("setup-failure"), {
+        label: "scoped-history-real-host",
+      });
+    }
+    console.error(
+      `SCOPED_HISTORY_REAL_HOST setup failed: ${error?.stack ?? String(error)}` +
+        (tempRoot ? ` (owned temporary directory: ${tempRoot})` : ""),
+    );
+  } else {
+    console.error(
+      `SCOPED_HISTORY_REAL_HOST run failed outside its main catch: ${error?.stack ?? String(error)}`,
+    );
+  }
+  if (!process.exitCode) process.exitCode = 1;
+  throw error;
 }

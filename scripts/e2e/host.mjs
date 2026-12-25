@@ -202,8 +202,10 @@ export class Host {
     }
     this.stdoutReader?.close();
     this.stdoutReader = null;
-    this.child = null;
+    // Retain the child handle when it has not exited, so a cleanup retry
+    // can stop it again instead of losing the only reference to it.
     if (!this.exited) throw new Error("host did not exit during cleanup");
+    this.child = null;
   }
 
   async restart(protocolVersion = 11) {
