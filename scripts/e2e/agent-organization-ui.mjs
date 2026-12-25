@@ -48,11 +48,113 @@ function __orgMatches(el, c) {
   }
   return false;
 }
+// Fast selector queries are used only where the query result set is
+// provably the same elements, in the same DOM order, as scanning the
+// scoped subtree with __orgMatches: testid/aria attribute equality,
+// prefix and substring (values that can sit safely in a double-quoted
+// selector string), and simple compound css (tag/class/id/attribute
+// parts only -- no combinators, selector lists, pseudo-classes such as
+// :scope, escapes, or namespaces). Everything else -- text, label,
+// complex or unsafe selectors -- falls back to the original scan,
+// materialized lazily and at most once per resolve. Both paths keep
+// candidate priority, DOM order, scope-descendant universe (the scope
+// element itself is not a candidate, exactly as the star scan), and the
+// __orgMatches + __orgVisible judgment per element.
+function __orgSafeAttrValue(v) {
+  if (typeof v !== "string") return false;
+  for (let i = 0; i < v.length; i++) {
+    const code = v.charCodeAt(i);
+    if (code === 34 || code === 92 || code < 32 || code === 127) return false;
+  }
+  return true;
+}
+function __orgIsIdentStart(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code >= 128;
+}
+function __orgIsIdentChar(code) {
+  return __orgIsIdentStart(code) || (code >= 48 && code <= 57) || code === 45;
+}
+function __orgSimpleCss(css) {
+  if (typeof css !== "string" || css.length === 0) return false;
+  const n = css.length;
+  let i = 0;
+  let parts = 0;
+  const readIdent = (allowDigitStart) => {
+    const start = i;
+    while (i < n && __orgIsIdentChar(css.charCodeAt(i))) i += 1;
+    if (i === start) return false;
+    const first = css.charCodeAt(start);
+    if (!allowDigitStart && !__orgIsIdentStart(first)) return false;
+    return true;
+  };
+  if (__orgIsIdentStart(css.charCodeAt(0))) {
+    if (!readIdent(false)) return false;
+    parts += 1;
+  }
+  while (i < n) {
+    const ch = css[i];
+    if (ch === "." || ch === "#") {
+      i += 1;
+      if (!readIdent(false)) return false;
+      parts += 1;
+    } else if (ch === "[") {
+      i += 1;
+      if (!readIdent(false)) return false;
+      if (i < n && css[i] === "]") { i += 1; parts += 1; continue; }
+      if (i >= n || css[i] !== "=") return false;
+      i += 1;
+      if (i >= n) return false;
+      const q = css[i];
+      if (q === '"' || q === "'") {
+        i += 1;
+        let closed = false;
+        while (i < n) {
+          const code = css.charCodeAt(i);
+          if (code === 92 || code < 32 || code === 127) return false;
+          if (css[i] === q) { closed = true; i += 1; break; }
+          i += 1;
+        }
+        if (!closed) return false;
+      } else if (!readIdent(true)) return false;
+      if (i >= n || css[i] !== "]") return false;
+      i += 1;
+      parts += 1;
+    } else return false;
+  }
+  return parts > 0;
+}
+function __orgFastSelector(c) {
+  // Dispatch mirrors __orgMatches precedence exactly: the first truthy
+  // kind decides, later kinds in the same candidate are ignored.
+  if (c.testid) return __orgSafeAttrValue(c.testid) ? '[data-testid="' + c.testid + '"]' : null;
+  if (c.css) return __orgSimpleCss(c.css) ? c.css : null;
+  if (c.aria) return __orgSafeAttrValue(c.aria) ? '[aria-label="' + c.aria + '"]' : null;
+  if (c.ariaPrefix) return __orgSafeAttrValue(c.ariaPrefix) ? '[aria-label^="' + c.ariaPrefix + '"]' : null;
+  if (c.ariaContains) return __orgSafeAttrValue(c.ariaContains) ? '[aria-label*="' + c.ariaContains + '"]' : null;
+  return null;
+}
 function __orgResolve(candidates, scopeCss) {
   const scope = scopeCss ? document.querySelector(scopeCss) : document;
   if (!scope) return null;
-  const all = Array.from(scope.querySelectorAll("*"));
+  let all = null;
   for (const c of candidates) {
+    const fast = __orgFastSelector(c);
+    if (fast !== null) {
+      let fastOk = false;
+      let fastHit = null;
+      try {
+        const nodes = scope.querySelectorAll(fast);
+        fastOk = true;
+        for (const el of nodes) {
+          if (__orgMatches(el, c) && __orgVisible(el)) { fastHit = el; break; }
+        }
+      } catch { fastOk = false; }
+      if (fastOk) {
+        if (fastHit) return fastHit;
+        continue;
+      }
+    }
+    if (!all) all = Array.from(scope.querySelectorAll("*"));
     const hit = all.find((el) => __orgMatches(el, c) && __orgVisible(el));
     if (hit) return hit;
   }
