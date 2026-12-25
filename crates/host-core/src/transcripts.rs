@@ -1123,6 +1123,8 @@ pub fn read_transcript_window_with_layout(
             .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
         let trimmed = line.trim();
         if is_message {
+            #[cfg(test)]
+            read_stats::count_message_line();
             out.messages.push(
                 serde_json::from_str::<MessageRecord>(trimmed)
                     .context("decode indexed transcript message")?,
@@ -1183,6 +1185,8 @@ pub fn read_transcript_indices_with_layout(
             .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
         let trimmed = line.trim();
         if is_message {
+            #[cfg(test)]
+            read_stats::count_message_line();
             out.messages.push(
                 serde_json::from_str::<MessageRecord>(trimmed)
                     .context("decode indexed transcript message")?,
@@ -1215,18 +1219,32 @@ pub(crate) mod read_stats {
 
     thread_local! {
         static FULL_PARSES: Cell<usize> = const { Cell::new(0) };
+        static LINES_PARSED: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn count_full_parse() {
         FULL_PARSES.set(FULL_PARSES.get() + 1);
     }
 
+    pub(crate) fn count_message_line() {
+        LINES_PARSED.set(LINES_PARSED.get() + 1);
+    }
+
     pub(crate) fn full_parses() -> usize {
         FULL_PARSES.get()
     }
 
+    /// Message lines decoded through a layout window or index reader on
+    /// this thread. A backwards scan that walks past the target is visible
+    /// here as a count proportional to the distance; a direct read of a
+    /// proven line counts exactly one.
+    pub(crate) fn lines_parsed() -> usize {
+        LINES_PARSED.get()
+    }
+
     pub(crate) fn reset() {
         FULL_PARSES.set(0);
+        LINES_PARSED.set(0);
     }
 }
 

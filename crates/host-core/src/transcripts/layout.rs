@@ -28,6 +28,11 @@ const LAYOUT_CACHE_MAGIC: &str = "PI-DESKTOP-TRANSCRIPT-LAYOUT";
 const LAYOUT_CACHE_VERSION: &str = "5";
 /// Ownership token for a message whose `parentToolCallId` is absent.
 const TOP_LEVEL_OWNERSHIP: u32 = u32::MAX;
+/// Bounds for the lazily proven last-line cache on a layout: at most this
+/// many message ids, and only ids up to this many bytes are remembered.
+/// An over-long key is simply never proven; its lookups keep scanning.
+const PROVEN_LAST_MAX_ENTRIES: usize = 64;
+const PROVEN_LAST_MAX_KEY_BYTES: usize = 256;
 
 /// A stable identity available on filesystems that expose one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -136,6 +141,14 @@ pub struct TranscriptLayout {
     /// a cloned layout starts with an empty cache, so a copy-on-write
     /// append never deep-copies a filled ranking.
     pub(crate) canonical_ranks_cache: OnceLock<Vec<usize>>,
+    /// Last physical line per message id, proven lazily by a backwards
+    /// window scan on this exact layout snapshot. Reuse is only ever on
+    /// the snapshot that proved it: `Clone` starts an empty map (so a
+    /// copy-on-write append never inherits a proof), an in-place scan
+    /// clears the map before it extends this layout, and invalidation
+    /// or rewrite starts from a fresh layout. Stores positions only,
+    /// never message bodies; nothing here is persisted.
+    pub(crate) proven_last: Mutex<HashMap<String, usize>>,
 }
 
 impl Clone for TranscriptLayout {
@@ -155,6 +168,7 @@ impl Clone for TranscriptLayout {
             coord_walk: self.coord_walk.clone(),
             top_level: self.top_level.clone(),
             canonical_ranks_cache: OnceLock::new(),
+            proven_last: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -524,6 +538,55 @@ impl TranscriptLayout {
                 };
                 *coord != raw_rule
             })
+    }
+
+    /// The proven last physical line of `message_id` on this layout, if
+    /// a backwards scan proved one and this snapshot has not been
+    /// extended since. The lock is released before any file I/O;
+    /// callers re-read and re-verify the line's identity themselves.
+    pub(crate) fn proven_last_index(&self, message_id: &str) -> Option<usize> {
+        if message_id.is_empty() || message_id.len() > PROVEN_LAST_MAX_KEY_BYTES {
+            return None;
+        }
+        let guard = self.proven_last.lock().ok()?;
+        let index = guard.get(message_id).copied()?;
+        (index < self.message_count()).then_some(index)
+    }
+
+    /// Remember the last physical line a backwards scan just proved for
+    /// `message_id` on this layout. Bounded: an over-long key is ignored,
+    /// and a full map drops its older proofs rather than growing past
+    /// the limit.
+    pub(crate) fn remember_last_index(&self, message_id: &str, index: usize) {
+        if message_id.is_empty()
+            || message_id.len() > PROVEN_LAST_MAX_KEY_BYTES
+            || index >= self.message_count()
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.proven_last.lock() {
+            if !guard.contains_key(message_id) && guard.len() >= PROVEN_LAST_MAX_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(message_id.to_string(), index);
+        }
+    }
+
+    /// Drop one proof (a direct read found a different line there).
+    pub(crate) fn forget_proven_last(&self, message_id: &str) {
+        if let Ok(mut guard) = self.proven_last.lock() {
+            guard.remove(message_id);
+        }
+    }
+
+    /// Drop every proof. Called before an in-place scan extends this
+    /// layout: after the extension the next lookup on each id re-proves
+    /// its last line by scan. A shared snapshot is never mutated here --
+    /// copy-on-write clones it first, and the clone starts empty.
+    pub(crate) fn clear_proven_last(&self) {
+        if let Ok(mut guard) = self.proven_last.lock() {
+            guard.clear();
+        }
     }
 
     pub(crate) fn task_calls(&self) -> &[TaskCallIndex] {
@@ -1148,6 +1211,12 @@ fn probe_message(line: &str) -> MessageProbe {
 /// the ownership / Task index.
 fn scan_layout(path: &Path, mut layout: TranscriptLayout) -> Result<TranscriptLayout> {
     layout.invalidate_canonical_ranks();
+    // This scan is about to extend the layout in place (or refresh a
+    // copy-on-write clone, which already starts with no proofs): any
+    // proven last line from before the extension may no longer be the
+    // last copy, so clear before changing anything. Old readers keep
+    // their own snapshot and its proofs untouched.
+    layout.clear_proven_last();
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1460,6 +1529,7 @@ fn load_layout_cache(
         task_calls,
         top_level: Vec::new(),
         canonical_ranks_cache: OnceLock::new(),
+        proven_last: Mutex::new(HashMap::new()),
     };
     if layout
         .message_parent

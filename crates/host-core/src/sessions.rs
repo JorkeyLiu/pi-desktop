@@ -3893,7 +3893,62 @@ fn indexed_message_record(
     session_id: &str,
     message_id: &str,
 ) -> Result<Option<MessageRecord>> {
+    indexed_message_record_inner(db, session_id, message_id, false)
+}
+
+/// The delegation-snapshot lookup: same backwards scan as
+/// [`indexed_message_record`], plus the layout's proven-line shortcut for
+/// repeat progress and settlement reads of a long-running Task row.
+///
+/// A scan that finds the id remembers its physical index on the layout
+/// (positions only, bounded, never persisted); extending the layout by
+/// even one line drops every proof, and the next lookup re-proves by
+/// scan. A later call handed the same unchanged layout snapshot reads
+/// that one line directly, then re-verifies it the same way the scan
+/// path would: the line must carry the requested id,
+/// the live snapshot overlay is applied, and the caller's original
+/// `snapshots::accept` decides as before. A wrong or missing line drops
+/// the proof and falls back to the scan inside the same call; a boundary
+/// failure propagates so `with_layout_recovery` rebuilds once and
+/// retries, exactly as for a window read. Non-Task callers use the plain
+/// lookup and neither consult nor populate the proof.
+fn indexed_message_record_proven(
+    db: &Database,
+    session_id: &str,
+    message_id: &str,
+) -> Result<Option<MessageRecord>> {
+    indexed_message_record_inner(db, session_id, message_id, true)
+}
+
+fn indexed_message_record_inner(
+    db: &Database,
+    session_id: &str,
+    message_id: &str,
+    proven: bool,
+) -> Result<Option<MessageRecord>> {
     transcripts::layout::with_layout_recovery(db.data_dir(), session_id, |layout| {
+        if proven {
+            if let Some(index) = layout.proven_last_index(message_id) {
+                let read = transcripts::read_transcript_indices_with_layout(
+                    db.data_dir(),
+                    session_id,
+                    layout,
+                    &[index],
+                    &[],
+                )?;
+                match read.messages.into_iter().next() {
+                    Some(mut record) if record.id == message_id => {
+                        transcripts::snapshots::overlay(
+                            db.data_dir(),
+                            session_id,
+                            std::slice::from_mut(&mut record),
+                        )?;
+                        return Ok(Some(record));
+                    }
+                    _ => layout.forget_proven_last(message_id),
+                }
+            }
+        }
         let mut end = layout.message_count();
         while end > 0 {
             let start = end.saturating_sub(64);
@@ -3904,17 +3959,21 @@ fn indexed_message_record(
                 start,
                 Some(end - start),
             )?;
-            if let Some(mut record) = window
+            if let Some((position, mut record)) = window
                 .messages
                 .into_iter()
+                .enumerate()
                 .rev()
-                .find(|record| record.id == message_id)
+                .find(|(_, record)| record.id == message_id)
             {
                 transcripts::snapshots::overlay(
                     db.data_dir(),
                     session_id,
                     std::slice::from_mut(&mut record),
                 )?;
+                if proven {
+                    layout.remember_last_index(message_id, start + position);
+                }
                 return Ok(Some(record));
             }
             end = start;
@@ -4025,7 +4084,7 @@ fn update_delegation_snapshot(
     if incoming.role != "tool" || incoming.tool_name.as_deref() != Some("Task") {
         return Ok(());
     }
-    let Some(existing) = indexed_message_record(db, session_id, &incoming.id)? else {
+    let Some(existing) = indexed_message_record_proven(db, session_id, &incoming.id)? else {
         return Ok(());
     };
     transcripts::snapshots::accept(
@@ -10423,6 +10482,274 @@ mod tests {
             settled[0].tool_result.as_ref().unwrap()["details"]["handoffCheckpoint"]["generation"],
             json!(2)
         );
+    }
+
+    /// A long-running Task row sits far from the transcript tail once the
+    /// session moves on. The first progress snapshot proves its last
+    /// physical line with the ordinary backwards window scan; later
+    /// progress and settlement must read that one line directly instead of
+    /// re-walking the distance from the tail on every child turn. The
+    /// proof is the decoded-line count, not wall-clock time: the first
+    /// call parses on the order of the whole transcript, a proven repeat
+    /// parses exactly the proven line. Any append (or compaction append)
+    /// extends the layout and drops every proof: the first progress
+    /// after it re-proves by scan, the next is direct again. A duplicate physical
+    /// line for the same id is the boundary that must invalidate the
+    /// proof: the next call falls back to the scan (finding the new last
+    /// copy), and the call after that is direct again.
+    #[test]
+    fn repeated_delegation_progress_reads_the_proven_task_line_directly() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let task_row = |status: &str, turns: i64| {
+            let mut row = user_msg(
+                "task-proven",
+                "Delegation delegate-proven started.",
+                "2026-10-05T00:00:00Z",
+            );
+            row.role = "tool".into();
+            row.tool_name = Some("Task".into());
+            row.tool_call_id = Some("call-proven".into());
+            row.tool_status = Some("success".into());
+            row.status = Some("complete".into());
+            row.tool_args = Some(json!({ "agent": "explorer" }));
+            row.tool_result = Some(json!({
+                "content": [{ "type": "text", "text": format!("Delegation delegate-proven: {status}.") }],
+                "details": {
+                    "delegationId": "delegate-proven",
+                    "agent": "explorer",
+                    "status": status,
+                    "startedAt": 1_700_000_000_000i64,
+                    "turns": turns,
+                }
+            }));
+            row
+        };
+        let filler = |db: &Database, count: usize, namespace: &str| {
+            for index in 0..count {
+                append_message(
+                    db,
+                    &session.id,
+                    &user_msg(
+                        &format!("{namespace}-{index:04}"),
+                        "filler",
+                        "2026-10-05T00:00:01Z",
+                    ),
+                    None,
+                )
+                .unwrap();
+            }
+        };
+        let proven_row = || {
+            get_session(&db, &session.id)
+                .unwrap()
+                .unwrap()
+                .messages
+                .into_iter()
+                .find(|message| message.id == "task-proven")
+                .expect("the Task row stays readable")
+        };
+        let details = |row: &UiMessage| row.tool_result.as_ref().unwrap()["details"].clone();
+
+        append_message(&db, &session.id, &task_row("running", 0), None).unwrap();
+        filler(&db, 600, "filler-a");
+
+        // First progress: the ordinary scan proves the line, so the parse
+        // count is on the order of the distance from the tail.
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 1), None).unwrap();
+        let first_scan = transcripts::read_stats::lines_parsed();
+        assert!(
+            first_scan >= 600,
+            "first progress should scan from the tail, parsed {first_scan} lines"
+        );
+        assert_eq!(details(&proven_row())["turns"], json!(1));
+
+        // Repeat progress: one direct line read, independent of distance.
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 2), None).unwrap();
+        assert_eq!(
+            transcripts::read_stats::lines_parsed(),
+            1,
+            "repeat progress must read only the proven Task line"
+        );
+        assert_eq!(details(&proven_row())["turns"], json!(2));
+
+        // Unrelated appends and a compaction checkpoint extend the
+        // layout, so the proof is dropped with the extension: the first
+        // progress after them re-proves by a full scan, and only the
+        // following one is direct again.
+        filler(&db, 200, "filler-b");
+        transcripts::append_compaction(
+            db.data_dir(),
+            &session.id,
+            &session.created_at,
+            &CompactionRecord {
+                id: "compaction-proven".into(),
+                summary: "summary".into(),
+                first_kept_message_id: None,
+                through_message_id: "filler-b-0199".into(),
+                through_coord: None,
+                through_position: None,
+                logical_through_message_id: None,
+                logical_through_coord: None,
+                logical_through_position: None,
+                tokens_before: 1,
+                usage: None,
+                retained_tail: None,
+                source: None,
+                details: None,
+                provider_id: None,
+                model_id: None,
+                created_at: "2026-10-05T00:00:02Z".into(),
+            },
+        )
+        .unwrap();
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 3), None).unwrap();
+        let after_append = transcripts::read_stats::lines_parsed();
+        assert!(
+            after_append > 64,
+            "first progress after an append must re-prove by scan, parsed {after_append} lines"
+        );
+        assert_eq!(details(&proven_row())["turns"], json!(3));
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 4), None).unwrap();
+        assert_eq!(
+            transcripts::read_stats::lines_parsed(),
+            1,
+            "progress after the re-proof must be a direct read"
+        );
+        assert_eq!(details(&proven_row())["turns"], json!(4));
+
+        // A duplicate physical line for the same id becomes the last copy.
+        // The proof must not serve the older copy: the next call scans
+        // (bounded by the first reverse window, where the duplicate sits)
+        // and accepts against the duplicate as its base row.
+        let mut duplicate = task_row("running", 99);
+        duplicate.tool_args = Some(json!({ "agent": "duplicate-agent" }));
+        let (duplicate_record, _) = ui_to_record(&duplicate);
+        transcripts::append_message(
+            db.data_dir(),
+            &session.id,
+            &session.created_at,
+            &duplicate_record,
+        )
+        .unwrap();
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 5), None).unwrap();
+        let after_duplicate = transcripts::read_stats::lines_parsed();
+        assert!(
+            (1..=64).contains(&after_duplicate),
+            "duplicate must fall back to one reverse window, parsed {after_duplicate} lines"
+        );
+        // The scan found the duplicate last copy; the live overlay then
+        // supersedes it exactly as the unproven scan path behaves, so the
+        // accepted turns are the incoming ones either way. What proves
+        // the fallback happened is the parse count above, plus the
+        // foreign-call duplicate below, where the overlay cannot mask
+        // which physical copy served as the base row.
+        assert_eq!(details(&proven_row())["turns"], json!(5));
+
+        // The scan re-proved the new last line, so progress is direct again,
+        // settlement goes through the same direct read and original accept,
+        // and a late running snapshot still cannot reopen the delegation.
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 6), None).unwrap();
+        assert_eq!(transcripts::read_stats::lines_parsed(), 1);
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("completed", 7), None).unwrap();
+        assert_eq!(transcripts::read_stats::lines_parsed(), 1);
+        assert_eq!(details(&proven_row())["status"], json!("completed"));
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 8), None).unwrap();
+        assert_eq!(transcripts::read_stats::lines_parsed(), 1);
+        let settled = proven_row();
+        assert_eq!(details(&settled)["status"], json!("completed"));
+        assert_eq!(details(&settled)["turns"], json!(7));
+
+        // A duplicate last copy naming a different Task call: serving the
+        // stale proven copy would accept the incoming snapshot against
+        // the original call; serving the scan's last copy rejects it in
+        // `accept` (call identity mismatch) and leaves the duplicate's
+        // own content visible. The next call direct-reads the duplicate
+        // and rejects the same way.
+        let mut foreign = task_row("running", 99);
+        foreign.tool_call_id = Some("call-other".into());
+        foreign.tool_args = Some(json!({ "agent": "duplicate-agent" }));
+        let (foreign_record, _) = ui_to_record(&foreign);
+        transcripts::append_message(
+            db.data_dir(),
+            &session.id,
+            &session.created_at,
+            &foreign_record,
+        )
+        .unwrap();
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 9), None).unwrap();
+        let after_foreign = transcripts::read_stats::lines_parsed();
+        assert!(
+            (1..=64).contains(&after_foreign),
+            "foreign duplicate must fall back to one reverse window, parsed {after_foreign} lines"
+        );
+        assert_eq!(details(&proven_row())["turns"], json!(99));
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 10), None).unwrap();
+        assert_eq!(transcripts::read_stats::lines_parsed(), 1);
+        assert_eq!(details(&proven_row())["turns"], json!(99));
+
+        // Wrong-line recovery: tamper the proven (last-copy) line's id in
+        // place, same file and same length, so the cached layout still
+        // resolves but the line no longer carries the requested id. The
+        // direct read must drop the proof and fall back to the scan,
+        // which finds the previous copy; its settled overlay then makes
+        // `accept` reject the progress exactly as the plain scan would.
+        let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        let needle = "\"id\":\"task-proven\"";
+        let at = raw.rfind(needle).expect("a task-proven line exists");
+        raw.replace_range(at..at + needle.len(), "\"id\":\"task-provfn\"");
+        std::fs::write(&path, raw).unwrap();
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 11), None).unwrap();
+        let after_tamper = transcripts::read_stats::lines_parsed();
+        // One wasted direct read plus the 64-line first reverse window.
+        assert!(
+            (2..=65).contains(&after_tamper),
+            "wrong proven line must fall back to the scan, parsed {after_tamper} lines"
+        );
+        let settled = proven_row();
+        assert_eq!(details(&settled)["status"], json!("completed"));
+        assert_eq!(details(&settled)["turns"], json!(7));
+
+        // Rewrite invalidation: `update_message` splices every copy of the
+        // row and invalidates the layout cache (the same funnel branch
+        // rewrites take), so no proof survives it. The next progress
+        // pays the full scan again, accepts against the rewritten row,
+        // and the following one is direct once more.
+        let mut rewritten = task_row("running", 50);
+        rewritten.tool_args = Some(json!({ "agent": "rewritten-agent" }));
+        let (rewritten_record, _) = ui_to_record(&rewritten);
+        assert!(
+            transcripts::update_message(db.data_dir(), &session.id, &rewritten_record).unwrap()
+        );
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 12), None).unwrap();
+        let after_rewrite = transcripts::read_stats::lines_parsed();
+        // The rewritten last copy sits inside the first reverse window,
+        // so a rescan parses exactly that window; a surviving stale proof
+        // would have direct-read the rewritten line in one parse.
+        assert_eq!(
+            after_rewrite, 64,
+            "rewrite must drop the proof and rescan one window"
+        );
+        let row = proven_row();
+        assert_eq!(details(&row)["turns"], json!(12));
+        assert_eq!(row.tool_args, Some(json!({ "agent": "rewritten-agent" })));
+        transcripts::read_stats::reset();
+        append_message(&db, &session.id, &task_row("running", 13), None).unwrap();
+        assert_eq!(transcripts::read_stats::lines_parsed(), 1);
+        assert_eq!(details(&proven_row())["turns"], json!(13));
     }
 
     #[test]
