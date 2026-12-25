@@ -2640,10 +2640,10 @@ fn scoped_read_parts(
     // with no stored coordinates stays physical even when the caller asks, so
     // legacy rows keep their existing cursors and wire shape.
     let canonical = options.announce_order && limit.is_some() && layout.max_announce() > 0;
-    let ranks = if canonical {
+    let ranks: &[usize] = if canonical {
         layout.canonical_ranks()
     } else {
-        Vec::new()
+        &[]
     };
 
     // A run opens at its earliest announced child, which need not be the
@@ -2771,7 +2771,7 @@ fn scoped_read_parts(
             scope::main_return_indices_ranked(
                 layout,
                 &selected_physical,
-                &ranks,
+                ranks,
                 page.start,
                 page.end,
             )
@@ -2818,7 +2818,7 @@ fn scoped_read_parts(
         });
     }
     let records = if canonical {
-        dedupe_and_order_canonical(&ranks, read.messages, &read_indices)
+        dedupe_and_order_canonical(ranks, read.messages, &read_indices)
     } else {
         dedupe_records(read.messages)
     };

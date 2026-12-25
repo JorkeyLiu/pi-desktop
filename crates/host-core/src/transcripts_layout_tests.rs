@@ -638,7 +638,7 @@ fn layout_probe_reads_only_the_top_level_announce_order() {
     assert_eq!(layout.announce_order(0), 2);
     assert_eq!(layout.context_anchor(0), 5);
     assert_eq!(layout.max_announce(), 2);
-    assert_eq!(layout.canonical_ranks(), vec![0]);
+    assert_eq!(layout.canonical_ranks(), &[0][..]);
 }
 #[test]
 fn overlapping_stamped_suffix_ranks_after_the_legacy_prefix() {
@@ -665,7 +665,7 @@ fn overlapping_stamped_suffix_ranks_after_the_legacy_prefix() {
     assert_eq!(layout.announce_order(3), 1);
     let coords: Vec<i64> = (0..6).map(|index| layout.effective_coord(index)).collect();
     assert_eq!(coords, vec![1, 2, 3, 4, 5, 1025]);
-    assert_eq!(layout.canonical_ranks(), vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(layout.canonical_ranks(), &[0, 1, 2, 3, 4, 5][..]);
     assert_eq!(layout.max_effective_coord(), 1025);
 }
 
@@ -681,7 +681,7 @@ fn pure_stamped_and_pure_legacy_layouts_keep_identity_coords() {
         refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
     assert_eq!(layout.effective_coord(0), 7);
     assert_eq!(layout.effective_coord(1), 3);
-    assert_eq!(layout.canonical_ranks(), vec![1, 0]);
+    assert_eq!(layout.canonical_ranks(), &[1, 0][..]);
     assert_eq!(layout.max_effective_coord(), 7);
 
     let dir = tempdir().unwrap();
@@ -717,7 +717,7 @@ fn nonprefix_stamped_run_and_later_barrier_keep_physical_segments() {
         refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
     let coords: Vec<i64> = (0..8).map(|index| layout.effective_coord(index)).collect();
     assert_eq!(coords, vec![1, 2, 3, 4, 5, 6, 10, 11]);
-    assert_eq!(layout.canonical_ranks(), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(layout.canonical_ranks(), &[0, 1, 2, 3, 4, 5, 6, 7][..]);
     assert_eq!(layout.max_effective_coord(), 11);
     // Stored stamps stay verbatim.
     assert_eq!(layout.announce_order(3), 1);
@@ -745,7 +745,7 @@ fn unnumbered_row_after_stamped_run_stays_after_it() {
     assert_eq!(layout.effective_coord(0), 1025);
     assert_eq!(layout.effective_coord(1), 1026);
     assert_eq!(layout.effective_coord(2), 1027);
-    assert_eq!(layout.canonical_ranks(), vec![0, 1, 2]);
+    assert_eq!(layout.canonical_ranks(), &[0, 1, 2][..]);
     assert_eq!(layout.max_effective_coord(), 1027);
 }
 
@@ -784,7 +784,7 @@ fn disk_cache_tail_append_keeps_effective_coords() {
         refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
     let coords: Vec<i64> = (0..6).map(|index| layout.effective_coord(index)).collect();
     assert_eq!(coords, vec![1, 2, 3, 4, 5, 6]);
-    assert_eq!(layout.canonical_ranks(), vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(layout.canonical_ranks(), &[0, 1, 2, 3, 4, 5][..]);
     assert_eq!(layout.max_effective_coord(), 6);
 }
 
@@ -813,7 +813,10 @@ fn inverted_overlapping_run_keeps_raw_stamp_order() {
     let coords: Vec<i64> = (0..10).map(|index| layout.effective_coord(index)).collect();
     assert_eq!(coords, vec![1, 2, 3, 4, 5, 6, 7, 9, 8, 9]);
     // Rank space: legacy 1..6, then inv-1, inv-2, inv-4a, inv-4b.
-    assert_eq!(layout.canonical_ranks(), vec![0, 1, 2, 3, 4, 5, 6, 8, 7, 9]);
+    assert_eq!(
+        layout.canonical_ranks(),
+        &[0, 1, 2, 3, 4, 5, 6, 8, 7, 9][..]
+    );
     assert_eq!(layout.max_effective_coord(), 9);
     assert!(layout.coords_overlap());
 }
@@ -842,7 +845,7 @@ fn large_stamp_before_small_stamp_stays_ahead_after_legacy() {
     let coords: Vec<i64> = (0..8).map(|index| layout.effective_coord(index)).collect();
     assert_eq!(coords, vec![1, 2, 3, 4, 5, 6, 1025, 7]);
     // Rank space: legacy prefix, then small (7) before big (1025).
-    assert_eq!(layout.canonical_ranks(), vec![0, 1, 2, 3, 4, 5, 7, 6]);
+    assert_eq!(layout.canonical_ranks(), &[0, 1, 2, 3, 4, 5, 7, 6][..]);
     assert_eq!(layout.max_effective_coord(), 1025);
     assert!(layout.coords_overlap());
 
@@ -882,7 +885,7 @@ fn anchored_rows_rank_by_tuple_not_physical_or_announce_alone() {
     );
     let layout =
         refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
-    assert_eq!(layout.canonical_ranks(), vec![0, 2, 3, 1]);
+    assert_eq!(layout.canonical_ranks(), &[0, 2, 3, 1][..]);
     assert_eq!(
         layout.canonical_position(1),
         crate::transcripts::CanonicalPosition {
@@ -1328,4 +1331,134 @@ fn session_layout_append_reuses_cache_snapshot_only_without_old_reader() {
         reused.message_offsets.as_ptr(),
         "a shared snapshot must be cloned on write, not mutated under its readers"
     );
+}
+
+#[test]
+fn canonical_ranks_reuse_unchanged_snapshot_and_invalidate_on_shared_append() {
+    let stamp = |id: &str, order: i64| {
+        let mut record = message(id, id);
+        record.announce_order = Some(order);
+        record
+    };
+    let dir = tempdir().unwrap();
+    seed_cache(dir.path(), &[stamp("a", 7), stamp("b", 3), stamp("c", 3)]);
+    let first = session_layout(dir.path(), "layout-regression").unwrap();
+    let first_ranks = first.canonical_ranks();
+    // Physical tie break: the two stamp-3 rows keep physical order.
+    assert_eq!(first_ranks, &[2, 0, 1][..]);
+    let first_ptr = first_ranks.as_ptr();
+
+    // An unchanged snapshot is shared, and its ranks are reused as-is
+    // rather than re-sorted and copied per read.
+    let second = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(
+        second.canonical_ranks().as_ptr(),
+        first_ptr,
+        "unchanged canonical ranks must be reused, not recomputed"
+    );
+
+    // A real append while the old snapshot is retained: readers of the
+    // old snapshot keep its exact ranks; the refreshed snapshot ranks
+    // the new row (stamp 1) first.
+    append_message(dir.path(), "layout-regression", CREATED_AT, &stamp("d", 1)).unwrap();
+    let refreshed = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(!Arc::ptr_eq(&first, &refreshed));
+    assert_eq!(first_ranks, &[2, 0, 1][..]);
+    assert_eq!(first_ranks.as_ptr(), first_ptr);
+    let refreshed_ranks = refreshed.canonical_ranks();
+    assert_eq!(refreshed_ranks, &[3, 1, 2, 0][..]);
+    assert_eq!(
+        refreshed.canonical_ranks().as_ptr(),
+        refreshed_ranks.as_ptr(),
+        "refreshed ranks must then be reused until the next mutation"
+    );
+    let coords: Vec<i64> = (0..4)
+        .map(|index| refreshed.effective_coord(index))
+        .collect();
+    assert_eq!(coords, vec![7, 3, 3, 1]);
+}
+
+#[test]
+fn canonical_ranks_invalidate_on_unique_in_place_append_with_coord_rework() {
+    let stamp = |id: &str, order: Option<i64>| {
+        let mut record = message(id, id);
+        record.announce_order = order;
+        record
+    };
+    let dir = tempdir().unwrap();
+    let mut messages: Vec<MessageRecord> = (1..=6)
+        .map(|n| stamp(&format!("legacy-{n}"), None))
+        .collect();
+    messages.push(stamp("floored-1", Some(1)));
+    messages.push(stamp("floored-3", Some(3)));
+    seed_cache(dir.path(), &messages);
+
+    let mut base =
+        refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
+    base.message_offsets.reserve(8);
+    let offsets_ptr = base.message_offsets.as_ptr();
+    let before = base.canonical_ranks().to_vec();
+    assert_eq!(before, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+    // Stamp 2 lands inside the floored run between existing stamps 1
+    // and 3: inserting it renumbers the earlier stamp-3 row 8 -> 9
+    // (coord rework), so any retained ranks would be stale twice over.
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &stamp("inserted-2", Some(2)),
+    )
+    .unwrap();
+    let refreshed = refresh_layout_shared(dir.path(), "layout-regression", Arc::new(base)).unwrap();
+    assert_eq!(refreshed.message_count(), 9);
+    assert_eq!(
+        refreshed.message_offsets.as_ptr(),
+        offsets_ptr,
+        "a uniquely owned snapshot must be extended in place"
+    );
+    assert_eq!(
+        refreshed.effective_coord(7),
+        9,
+        "stamp-3 row is reworked past stamp 2"
+    );
+    assert_eq!(refreshed.effective_coord(8), 8);
+    let refreshed_ranks = refreshed.canonical_ranks();
+    assert_eq!(refreshed_ranks, &[0, 1, 2, 3, 4, 5, 6, 8, 7][..]);
+    assert_eq!(
+        refreshed.canonical_ranks().as_ptr(),
+        refreshed_ranks.as_ptr(),
+        "recomputed ranks must be reused until the next mutation"
+    );
+}
+
+#[test]
+fn canonical_ranks_revalidate_after_rewrite_and_reload() {
+    let stamp = |id: &str, order: Option<i64>| {
+        let mut record = message(id, id);
+        record.announce_order = order;
+        record
+    };
+    let dir = tempdir().unwrap();
+    seed_cache(dir.path(), &[stamp("a", Some(7)), stamp("b", Some(3))]);
+    let first = session_layout(dir.path(), "layout-regression").unwrap();
+    let first_ranks = first.canonical_ranks();
+    assert_eq!(first_ranks, &[1, 0][..]);
+
+    invalidate(dir.path(), "layout-regression");
+    let rewritten = vec![stamp("x", None), stamp("y", Some(1)), stamp("z", Some(2))];
+    write_transcript(dir.path(), "layout-regression", CREATED_AT, &rewritten).unwrap();
+    let reloaded = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(!Arc::ptr_eq(&first, &reloaded));
+    assert_eq!(first_ranks, &[1, 0][..], "held snapshot stays stable");
+    let coords: Vec<i64> = (0..3)
+        .map(|index| reloaded.effective_coord(index))
+        .collect();
+    assert_eq!(coords, vec![1, 2, 3]);
+    let reloaded_ranks = reloaded.canonical_ranks();
+    assert_eq!(reloaded_ranks, &[0, 1, 2][..]);
+    let hot = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(Arc::ptr_eq(&reloaded, &hot));
+    assert_eq!(hot.canonical_ranks().as_ptr(), reloaded_ranks.as_ptr());
 }

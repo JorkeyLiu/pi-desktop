@@ -91,7 +91,7 @@ pub(crate) struct TaskCallIndex {
 
 /// Physical layout of one transcript file: the byte offset of every message
 /// and compaction line, plus the file prefix those offsets describe.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct TranscriptLayout {
     /// Byte offset of each message line, in file order.
     pub message_offsets: Vec<u64>,
@@ -130,6 +130,33 @@ pub struct TranscriptLayout {
     pub(crate) coord_walk: CoordWalk,
     /// Physical indexes of top-level messages, in file order.
     pub(crate) top_level: Vec<usize>,
+    /// Lazily derived global canonical ranks, filled only on the first
+    /// canonical read of this snapshot and reused until a layout
+    /// mutation invalidates it. Deliberately excluded from `Clone`:
+    /// a cloned layout starts with an empty cache, so a copy-on-write
+    /// append never deep-copies a filled ranking.
+    pub(crate) canonical_ranks_cache: OnceLock<Vec<usize>>,
+}
+
+impl Clone for TranscriptLayout {
+    fn clone(&self) -> Self {
+        Self {
+            message_offsets: self.message_offsets.clone(),
+            compaction_offsets: self.compaction_offsets.clone(),
+            file_len: self.file_len,
+            identity: self.identity.clone(),
+            message_parent: self.message_parent.clone(),
+            parent_call_ids: self.parent_call_ids.clone(),
+            task_calls: self.task_calls.clone(),
+            message_announce: self.message_announce.clone(),
+            message_anchor: self.message_anchor.clone(),
+            effective_coords: self.effective_coords.clone(),
+            max_effective: self.max_effective,
+            coord_walk: self.coord_walk.clone(),
+            top_level: self.top_level.clone(),
+            canonical_ranks_cache: OnceLock::new(),
+        }
+    }
 }
 
 /// State of the effective-coordinate derivation (`effective_coords_of`)
@@ -376,6 +403,7 @@ impl TranscriptLayout {
     /// lines derive the identity; a stamp sequence that already clears
     /// every earlier barrier coord is never moved.
     pub(crate) fn derive_effective_coords(&mut self) {
+        self.invalidate_canonical_ranks();
         let mut walk = CoordWalk::default();
         let mut coords = Vec::with_capacity(self.message_announce.len());
         for (index, &raw) in self.message_announce.iter().enumerate() {
@@ -393,6 +421,7 @@ impl TranscriptLayout {
     /// the cached tail state instead of re-deriving the whole file. Falls
     /// back to a full derivation when the cached prefix does not line up.
     pub(crate) fn extend_effective_coords(&mut self, start: usize) {
+        self.invalidate_canonical_ranks();
         if self.effective_coords.len() != start || start > self.message_announce.len() {
             self.derive_effective_coords();
             return;
@@ -413,19 +442,31 @@ impl TranscriptLayout {
         self.coord_walk = walk;
         self.max_effective = self.effective_coords.iter().copied().max().unwrap_or(0);
     }
+    /// Drop any derived canonical ranks. Every layout mutation must
+    /// call this before changing rows, stamps, anchors or effective
+    /// coords (including coord rework in `extend_effective_coords` and
+    /// the in-place append scan): ranks are recomputed lazily on the
+    /// next canonical read instead of being carried across a mutation.
+    fn invalidate_canonical_ranks(&mut self) {
+        self.canonical_ranks_cache.take();
+    }
+
     /// Global canonical rank of every physical row: rows sorted by
     /// `(canonicalPosition, physicalPosition)` (see `canonical_position`).
     /// Legacy rows keep physical order among themselves. `ranks[i]` is the
-    /// canonical position of physical row `i`.
-    pub(crate) fn canonical_ranks(&self) -> Vec<usize> {
-        let total = self.message_offsets.len();
-        let mut order: Vec<usize> = (0..total).collect();
-        order.sort_by_key(|&index| (self.canonical_position(index), index));
-        let mut ranks = vec![0usize; total];
-        for (rank, index) in order.into_iter().enumerate() {
-            ranks[index] = rank;
-        }
-        ranks
+    /// canonical position of physical row `i`. Computed once per
+    /// snapshot on first request and reused until the next mutation.
+    pub(crate) fn canonical_ranks(&self) -> &[usize] {
+        self.canonical_ranks_cache.get_or_init(|| {
+            let total = self.message_offsets.len();
+            let mut order: Vec<usize> = (0..total).collect();
+            order.sort_by_key(|&index| (self.canonical_position(index), index));
+            let mut ranks = vec![0usize; total];
+            for (rank, index) in order.into_iter().enumerate() {
+                ranks[index] = rank;
+            }
+            ranks
+        })
     }
 
     /// Effective canonical coordinate of physical row `index` (see
@@ -498,6 +539,7 @@ impl TranscriptLayout {
     }
 
     pub(crate) fn rebuild_top_level(&mut self) {
+        self.invalidate_canonical_ranks();
         self.top_level = self
             .message_parent
             .iter()
@@ -507,6 +549,7 @@ impl TranscriptLayout {
     }
 
     fn extend_parent_call_id(&mut self, call_id: Option<&str>) -> Option<u32> {
+        self.invalidate_canonical_ranks();
         let call_id = call_id?;
         if let Some(index) = self
             .parent_call_ids
@@ -1042,6 +1085,7 @@ fn probe_message(line: &str) -> MessageProbe {
 /// Scan from the known complete-line prefix to EOF, extending the offsets and
 /// the ownership / Task index.
 fn scan_layout(path: &Path, mut layout: TranscriptLayout) -> Result<TranscriptLayout> {
+    layout.invalidate_canonical_ranks();
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1353,6 +1397,7 @@ fn load_layout_cache(
         coord_walk: CoordWalk::default(),
         task_calls,
         top_level: Vec::new(),
+        canonical_ranks_cache: OnceLock::new(),
     };
     if layout
         .message_parent

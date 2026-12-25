@@ -225,6 +225,97 @@ fn canonical_main_counts_top_level_but_returns_span_children_in_rank_order() {
 }
 
 #[test]
+fn canonical_scoped_reads_reuse_ranks_without_changing_child_order_or_cursors() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    // Same fixture as canonical_main_counts_top_level_but_returns_span_
+    // children_in_rank_order.
+    write(
+        &db,
+        &session,
+        &[
+            user("root", 1),
+            task("task", 2, "call-1", "completed", None),
+            child("child-a", 4, "call-1"),
+            child("child-b", 3, "call-1"),
+            user("tail", 5),
+        ],
+    );
+    let signature = |detail: &SessionDetail| {
+        (
+            ids(detail)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            detail.message_start,
+            detail.message_end,
+            detail.has_more_before,
+            detail.has_more_after,
+            detail
+                .history_runs
+                .iter()
+                .map(|run| {
+                    (
+                        run.call_id.clone(),
+                        run.task_message_id.clone(),
+                        run.task_index,
+                        run.first_child_index,
+                        run.task_rank,
+                        run.first_child_rank,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            detail
+                .messages
+                .iter()
+                .map(|message| (message.id.clone(), message.canonical_coord))
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let first = read(&db, &session.id, 2, None, true);
+    // Interleave a physical read: it must not disturb canonical reuse.
+    let _physical = read(&db, &session.id, 2, None, false);
+    let repeated = read(&db, &session.id, 2, None, true);
+    assert_eq!(signature(&repeated), signature(&first));
+    assert_eq!(ids(&first), vec!["task", "child-b", "child-a", "tail"]);
+    assert_eq!(first.message_start, Some(1));
+    assert_eq!(first.message_end, Some(5));
+    // Child-rank semantics live on the delegation scope, where the Task
+    // row is context: repeated reads must carry identical ranks.
+    let scoped_read = || {
+        get_session_scoped(
+            &db,
+            &session.id,
+            SessionReadOptions {
+                message_limit: Some(10),
+                announce_order: true,
+                ..Default::default()
+            },
+            HistoryScope::Delegation {
+                id: "delegation-call-1".to_owned(),
+            },
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let delegation = scoped_read();
+    let repeated_delegation = scoped_read();
+    assert_eq!(signature(&repeated_delegation), signature(&delegation));
+    assert_eq!(ids(&delegation), vec!["child-b", "child-a"]);
+    assert_eq!(delegation.history_runs.len(), 1);
+    assert_eq!(delegation.history_runs[0].task_rank, Some(1));
+    assert_eq!(delegation.history_runs[0].first_child_rank, Some(2));
+
+    let older = read(&db, &session.id, 2, first.message_start, true);
+    let repeated_older = read(&db, &session.id, 2, first.message_start, true);
+    assert_eq!(signature(&repeated_older), signature(&older));
+    assert_eq!(ids(&older), vec!["root"]);
+    assert_eq!(older.message_start, Some(0));
+    assert_eq!(older.message_end, Some(1));
+}
+
+#[test]
 fn repeated_failed_resumes_and_successful_third_run_carry_canonical_ranks() {
     let db = test_db();
     let session = create_session(&db, None, None, None, None, None).unwrap();
