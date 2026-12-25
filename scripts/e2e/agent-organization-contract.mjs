@@ -194,12 +194,15 @@ export const UI = {
     { label: "Tools" },
   ],
   // Organization is edited in its own section on the Agents page, not in
-  // the editor sheet. Per-child wrapper: agent-org-parent-<childId>.
+  // the editor sheet. Production renders a drag-only file tree
+  // (AgentOrganizationTree): each row is agent-org-node-<id>, dropping a
+  // row on another nests it, and the row detach button returns it to
+  // top level. There is no per-row parent dropdown any more.
   organizationSection: [
     { testid: "agent-organization-section" },
     { css: '[data-testid="agent-organization-section"]' },
   ],
-  orgParentWrapper: (childId) => [{ testid: `agent-org-parent-${childId}` }],
+  orgNode: (id) => [{ testid: `agent-org-node-${id}` }],
   orgSave: [{ testid: "agent-org-save" }],
   orgCancel: [{ testid: "agent-org-cancel" }],
   modelField: [

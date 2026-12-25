@@ -714,6 +714,26 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
     await dispatchInput("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
   }
 
+  /**
+   * Real press-drag-release through CDP: stepped moves with the left
+   * button held, so Chromium's HTML5 drag initiation (threshold +
+   * intermediate moves) sees the same input sequence a desktop user
+   * produces. Used by the organization tree, where parent edits are
+   * drag-only (no per-row dropdown exists in production).
+   */
+  async function realDrag(x1, y1, x2, y2) {
+    await dispatchInput("Input.dispatchMouseEvent", { type: "mouseMoved", x: x1, y: y1 });
+    await dispatchInput("Input.dispatchMouseEvent", { type: "mousePressed", x: x1, y: y1, button: "left", clickCount: 1 });
+    const steps = 16;
+    for (let i = 1; i <= steps; i += 1) {
+      const x = Math.round(x1 + ((x2 - x1) * i) / steps);
+      const y = Math.round(y1 + ((y2 - y1) * i) / steps);
+      await dispatchInput("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    await dispatchInput("Input.dispatchMouseEvent", { type: "mouseReleased", x: x2, y: y2, button: "left", clickCount: 1 });
+  }
+
   const KEY_CODES = {
     Escape: { code: "Escape", windowsVirtualKeyCode: 27, keyCode: 27 },
     ArrowDown: { code: "ArrowDown", windowsVirtualKeyCode: 40, keyCode: 40 },
@@ -940,6 +960,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
     moveMouse,
     realWheel,
     realClick,
+    realDrag,
     realKey,
     setViewport,
     captureScreenshot,

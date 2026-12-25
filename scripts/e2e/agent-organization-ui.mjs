@@ -1519,18 +1519,41 @@ async function setToolsViaUi(driver, desiredTools) {
   const ordinary = ["Read", "Glob", "Grep", "BrowserPreview", "Bash", "Edit", "Write"];
   for (const tool of ordinary) {
     const want = desiredTools.includes(tool);
-    const info = await waitResolved(driver, [{ text: tool }], `tool:${tool}`, { scopeCss: SHEET_CSS });
-    const pressed = info.ariaPressed === "true";
-    if (pressed !== want) {
-      await realClickIn(driver, `
-        const el = __orgResolve([{text: ${JSON.stringify(tool)}}], ${JSON.stringify(SHEET_CSS)});
-        return __orgInfo(el);`, `tool:${tool}`);
+    let info = null;
+    try {
+      await waitFor(async () => {
+        info = await resolveToolOption(driver, tool).catch(() => null);
+        return Boolean(info?.found && info.inViewport !== false);
+      }, UI_TIMEOUT, `tool:${tool}`);
+    } catch {
+      throw await gap(driver, `tool:${tool}`, `no exact tool option resolved within ${UI_TIMEOUT}ms`);
+    }
+    if (info.checked !== want) {
+      await realClickIn(driver, toolOptionExpression(tool), `tool:${tool}`);
     }
     await waitFor(async () => {
-      const now = await resolveInfo(driver, [{ text: tool }], SHEET_CSS).catch(() => null);
-      return (now?.ariaPressed === "true") === want;
-    }, 10_000, `tool ${tool} pressed=${want}`);
+      const now = await resolveToolOption(driver, tool).catch(() => null);
+      return now?.checked === want;
+    }, 10_000, `tool ${tool} checked=${want}`);
   }
+}
+
+// The editor sheet renders each ordinary tool as a label.ext-tool-opt
+// wrapping a real checkbox and a <code> with the exact tool name (the
+// former aria-pressed buttons are gone). Resolve that label by exact
+// <code> text inside the tools field and report the checkbox state, so
+// "Read" grants exactly the Read tool and nothing merely similar.
+export function toolOptionExpression(tool) {
+  return `
+    const field = document.querySelector(${JSON.stringify(SHEET_CSS)})?.querySelector('[data-testid="agent-tools-field"]') ?? null;
+    const opts = field ? Array.from(field.querySelectorAll("label.ext-tool-opt")) : [];
+    const el = opts.find((o) => (o.querySelector("code")?.textContent?.trim() ?? "") === ${JSON.stringify(tool)}) ?? null;
+    const info = __orgInfo(el);
+    return info ? { ...info, checked: el.querySelector('input[type="checkbox"]')?.checked === true } : null;`;
+}
+
+async function resolveToolOption(driver, tool) {
+  return driver.evaluate(`(() => { ${RESOLVER} return (() => { ${toolOptionExpression(tool)} })(); })()`);
 }
 
 async function setScopeGlobal(driver) {
@@ -1610,18 +1633,38 @@ export async function createAgentViaUi(driver, def) {
 async function chooseOrganizationParent(driver, childId, parentId, parentLabel = null) {
   const parent = parentId ? Object.values(AGENTS).find((a) => a.id === parentId) : null;
   const optionLabel = parentLabel ?? (parent ? parent.name : "No parent (root)");
-  const wrapperCss = `[data-testid="agent-org-parent-${childId}"]`;
-  await waitResolved(driver, UI.orgParentWrapper(childId), `agent-org-parent-${childId}`);
-  await realClickIn(driver, `
-    const wrap = document.querySelector(${JSON.stringify(wrapperCss)});
-    if (!wrap) return null;
-    wrap.scrollIntoView({ block: "center" });
-    const el = wrap.querySelector("button.settings-menu-select-trigger") ?? wrap;
-    return __orgInfo(el);`, `org-parent-trigger:${childId}`);
-  await realClickIn(driver, `
-    const opts = Array.from(document.querySelectorAll(".settings-menu-select-menu [role='option'], .settings-menu-select-menu button"));
-    const hit = opts.find((o) => (o.querySelector(".settings-menu-select-option-label")?.textContent?.trim() ?? o.textContent?.trim()) === ${JSON.stringify(optionLabel)});
-    return __orgInfo(hit ?? null);`, `org-parent-option:${optionLabel}`);
+  void optionLabel;
+  const childCss = `[data-testid="agent-org-node-${childId}"]`;
+  if (!parentId) {
+    // Top level: the row's detach button is the production control.
+    await realClickIn(driver, `
+      const node = document.querySelector(${JSON.stringify(childCss)});
+      const el = node?.querySelector(".agent-org-ft-detach") ?? null;
+      return __orgInfo(el);`, `org-detach:${childId}`);
+    return;
+  }
+  await waitResolved(driver, UI.orgNode(childId), `agent-org-node-${childId}`);
+  await waitResolved(driver, UI.orgNode(parentId), `agent-org-node-${parentId}`);
+  if (typeof driver.realDrag !== "function") {
+    throw await gap(driver, `org-drag:${childId}->${parentId}`, "CDP drag seam (driver.realDrag) unavailable");
+  }
+  // Measure both rows in one evaluate: scroll once for the source, then
+  // hold position (no-scroll) for the target, so neither press point is
+  // stale when the drag starts.
+  const points = await driver.evaluate(`(() => { ${RESOLVER}
+    const sourceEl = document.querySelector(${JSON.stringify(childCss)});
+    const targetEl = document.querySelector(${JSON.stringify(`[data-testid="agent-org-node-${parentId}"]`)});
+    const source = __orgInfo(sourceEl);
+    __orgNoScroll = true;
+    const target = __orgInfo(targetEl);
+    return { source, target };
+  })()`).catch(() => null);
+  if (!points?.source?.found || !points?.target?.found
+    || points.source.inViewport === false || points.target.inViewport === false) {
+    throw await gap(driver, `org-drag:${childId}->${parentId}`,
+      `tree rows not measurable in viewport: ${JSON.stringify(points)?.slice(0, 400) ?? "null"}`);
+  }
+  await driver.realDrag(points.source.x, points.source.y, points.target.x, points.target.y);
 }
 
 export async function setOrganizationParent(driver, childId, parentId, parentLabel = null) {
@@ -1641,7 +1684,7 @@ export async function setOrganizationParent(driver, childId, parentId, parentLab
       state = await driver.evaluate(`(() => ({
         saveDisabled: document.querySelector("[data-testid='agent-org-save']")?.closest("button")?.disabled ?? null,
         issue: document.querySelector("[data-testid='agent-org-issues']")?.textContent?.trim().replace(/\s+/g, " ") ?? "",
-        label: document.querySelector("[data-testid='agent-org-parent-${childId}']")?.textContent?.trim().replace(/\s+/g, " ") ?? "",
+        label: ${organizationParentLabelScript(childId)},
       }))()`).catch(() => null);
       if (!state || state.saveDisabled === null) return false;
       if (state.saveDisabled === false) return true;
@@ -1664,11 +1707,23 @@ export async function setOrganizationParent(driver, childId, parentId, parentLab
   }, UI_TIMEOUT, "organization save settled (button re-disabled)");
 }
 
-/** The trigger label currently shown for one organization child row. */
+/** The parent label currently shown for one organization child row:
+ *  the name of the tree row it is nested under, or the root label. */
+export function organizationParentLabelScript(childId) {
+  return `(() => {
+    const node = document.querySelector(${JSON.stringify(`[data-testid="agent-org-node-${childId}"]`)});
+    if (!node) return "";
+    const ownLi = node.closest("li");
+    const group = ownLi?.parentElement ?? null;
+    const parentLi = group?.classList?.contains("agent-org-ft-children") ? group.parentElement : null;
+    if (!parentLi) return "No parent (root)";
+    const row = parentLi.querySelector(":scope > .agent-org-ft-row");
+    return row?.querySelector(".agent-org-ft-name")?.textContent?.trim().replace(/\\s+/g, " ") ?? "";
+  })()`;
+}
+
 export async function readOrganizationParent(driver, childId) {
-  return driver.evaluate(
-    `document.querySelector(${JSON.stringify(`[data-testid="agent-org-parent-${childId}"]`)})?.textContent?.trim().replace(/\\s+/g, " ") ?? ""`,
-  ).catch(() => "");
+  return driver.evaluate(organizationParentLabelScript(childId)).catch(() => "");
 }
 
 /**
