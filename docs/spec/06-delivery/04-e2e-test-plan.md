@@ -23396,7 +23396,12 @@ recorded trees.
   projection already installed. A later rebuild reprojects the raw baseline,
   never the earlier projection, and replaces the same one rebuild row in
   place rather than adding a second; the row carries no mode segment naming
-  a selectable projection. A checkpoint installed before unification still
+  a selectable projection. The generic hybrid row states that rounded
+  reduction — visible label and `data-estimate-savings` agreeing — whenever
+  the checkpoint's recorded `contextUsage` estimate records one, immediately
+  on install and again after reload, relaunch, and session switch; it stays
+  plain only when no readable reduction was recorded. A checkpoint installed
+  before unification still
   displays its row and remains undoable until it is superseded, undone, or
   invalidated by a successful actual compaction.
   Undo clears the active rebuild, leaves no rebuild row, and a second undo
@@ -23858,7 +23863,11 @@ recorded trees.
   the working tree, an Electron binary, isolated temporary HOME/data/profile and
   project directories, and one loopback OpenAI-compatible SSE fixture. No real
   provider, paid account, network egress, running user app, or `verify:ui:*`.
-  Two seeded sessions each hold one user, one assistant, and one final user row.
+  Three seeded sessions: a tiny session (one user, one assistant, and one
+  final user row) whose rebuild records no reduction, a same-shaped switch
+  destination, and a large session holding one large ordinary tool result
+  before a positively finalized answer, whose rebuild records a genuine
+  reduction.
 - **Steps:**
   1. Rebuild the first idle session through the rendered desktop's real preload
      IPC with the single no-mode Rebuild action, wait for the installed
@@ -23874,6 +23883,9 @@ recorded trees.
   3. Click the rendered undo action, wait for the `context_restore` checkpoint,
      switch away and back once more without sending a message, and repeat the
      windowed read and rendered-state inspection.
+  4. Rebuild the large session through the same no-mode action, switch away
+     and back without sending a message, and repeat the windowed read and
+     rendered-state inspection against its recorded before/after estimate.
 - **Expected:** The tail page carries the checkpoint appended after the newest
   message and keeps the whole chain in append order with the newest record
   active; main scope stays free of subagent rows and no model request is issued
@@ -23881,7 +23893,13 @@ recorded trees.
   enabled undo action are still present after the first switch; after undo the
   second switch shows no rebuild marker, no enabled undo action, and the restore
   checkpoint's estimate, so an old rebuild or undo button is not resurrected.
-  The persisted model view is unchanged by the window semantics.
+  The persisted model view is unchanged by the window semantics. The tiny
+  fixture's recorded estimate shows no reduction (`before <= after`), so its
+  divider after the switch is the plain generic label with no percent and no
+  savings attribute, while undo still works from it. The large fixture's
+  recorded estimate shows a genuine reduction, so its divider after the
+  switch states that rounded percent in both the visible label and the
+  savings attribute, derived from the checkpoint's own recorded metric.
 - **Specs linked:** `03-runtime/01-ipc-protocol.md` §`session/get`,
   `03-runtime/06-host-rpc-protocol.md` §scoped session read,
   `03-runtime/04-data-storage.md` §2, `04-ux/08-component-spec.md` context
