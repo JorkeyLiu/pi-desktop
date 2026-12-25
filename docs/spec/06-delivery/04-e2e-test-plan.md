@@ -693,7 +693,11 @@ switch/send/queue driver awaits a runnable UI harness.
   transcript `ToolRow` in a real renderer side by side with the delivered
   `TaskWait` for the same target and asserts the shared slots, tile geometry
   and ellipsis at wide and narrow widths, independent expand/collapse, and
-  the running/failed/unknown-target states.
+  the running/failed/unknown-target states. The same fixture also mounts the
+  production delegate tab (`SubagentTranscriptTab`) over a scoped history
+  whose context carries a nested `Task` target, asserting the delivered and
+  failed steer headers inside the panel and a mounted steer row picking up
+  late target metadata through context.
 
 ### E2E-ASKTOOL-compact-card-interaction
 

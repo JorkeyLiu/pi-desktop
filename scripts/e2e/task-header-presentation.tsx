@@ -7,6 +7,9 @@ import type { UiMessage } from "@pi-desktop/shared";
 import { ToolRow } from "../../apps/desktop/src/features/chat/transcript/ToolRow";
 import { TranscriptDisclosureProvider } from "../../apps/desktop/src/features/chat/transcript/disclosure";
 import { SubagentTitleProvider } from "../../apps/desktop/src/lib/subagent-title-provider";
+import { SubagentTranscriptTab } from "../../apps/desktop/src/components/workpanel/SubagentTranscriptTab";
+import { SlotSessionProvider } from "../../apps/desktop/src/plugins/renderer-slots/use-slots";
+import { useAppStore } from "../../apps/desktop/src/stores/app-store";
 
 declare global {
   var taskHeaderProbe: (mode?: string) => Promise<unknown>;
@@ -146,6 +149,109 @@ const rows: Array<{ key: string; row: UiMessage; titles: UiMessage[] }> = [
   },
 ];
 
+/*
+ * The production delegate tab, not a bare ToolRow: a Nexus-shaped chain
+ * (root Task `dlg-tab`, its assistant answer, a nested Task `dlg-tab-nested`
+ * and two steers aimed at that nested target — one delivered, one failed)
+ * seeded through the real store's scoped-history entry exactly as the
+ * tab's own history hook reads it. No SubagentTitleProvider is supplied by
+ * the fixture: the tab must mount its own over the scoped history, whose
+ * context carries the root and nested Task records. The nested Task row is
+ * seeded separately so the probe can publish it late, after the steer row
+ * has already mounted, and watch the cached row pick the target up.
+ */
+const TAB_TITLE = "Inspect cache deeply";
+const TAB_AGENT = "inspector";
+const TAB_GUIDANCE = "Please also cover the stale-key boundary case.";
+
+function tabRootTask() {
+  return message("tab-root-row", {
+    toolName: "Task",
+    toolCallId: "call-tab-root",
+    toolStatus: "success",
+    toolArgs: { agent: "nexus", description: "Coordinate the audit", task: "Coordinate the audit" },
+    toolResult: envelope({ delegationId: "dlg-tab", agent: "nexus", status: "completed" }),
+  });
+}
+
+function tabNestedTask() {
+  return message("tab-nested-row", {
+    toolName: "Task",
+    toolCallId: "call-tab-nested",
+    toolStatus: "success",
+    parentToolCallId: "call-tab-root",
+    agentName: "nexus",
+    toolArgs: { agent: TAB_AGENT, description: TAB_TITLE, task: TAB_TITLE },
+    toolResult: envelope({ delegationId: "dlg-tab-nested", agent: TAB_AGENT, status: "completed" }),
+  });
+}
+
+function tabSteer(key: string, failed: boolean) {
+  return message(`tab-${key}`, {
+    toolName: "TaskSteer",
+    toolCallId: `call-tab-${key}`,
+    toolStatus: failed ? "error" : "success",
+    parentToolCallId: "call-tab-root",
+    agentName: "nexus",
+    toolArgs: { delegationId: "dlg-tab-nested", message: TAB_GUIDANCE },
+    toolResult: envelope(
+      failed
+        ? { delegationId: "dlg-tab-nested", messageId: `msg-${key}`, status: "queued", error: "delegation ended", errorCode: "E_GONE" }
+        : { delegationId: "dlg-tab-nested", messageId: `msg-${key}`, status: "queued", delivery: "next_turn", source: "model" },
+    ),
+  });
+}
+
+const TAB_STEER_DELIVERED = tabSteer("steer-delivered", false);
+const TAB_STEER_FAILED = tabSteer("steer-failed", true);
+
+function seedTabStore(nestedTask: UiMessage | null) {
+  const child = (id: string, content: string): UiMessage => ({
+    id,
+    role: "assistant",
+    content,
+    createdAt,
+    parentToolCallId: "call-tab-root",
+    agentName: "nexus",
+    status: "complete",
+  });
+  // The steer rows are the same objects across every publish: only the
+  // nested Task context changes, so a mounted row can only learn its target
+  // through context, never through a fresh row element.
+  const messages = [
+    child("tab-answer", "coordinating"),
+    TAB_STEER_DELIVERED,
+    TAB_STEER_FAILED,
+  ];
+  const entry = {
+    sessionId: "s1",
+    tabKey: "dlg-tab",
+    canonicalId: "dlg-tab",
+    aliases: ["dlg-tab"],
+    status: "ready",
+    messages,
+    context: [tabRootTask(), ...(nestedTask ? [nestedTask] : [])],
+    runs: [],
+    messageStart: 1,
+    hasMoreBefore: false,
+    hasMoreAfter: false,
+    finalized: true,
+    refreshing: false,
+    focus: null,
+    scoped: true,
+    touched: 1,
+  };
+  useAppStore.setState({
+    activeSessionId: "s1",
+    sessions: [{ id: "s1", source: "local", title: "fixture" }],
+    messages: [],
+    subagentHistory: { s1: { "dlg-tab": entry } },
+    agentStatuses: {},
+    runningSessions: {},
+    settings: { enterToSend: true },
+  });
+}
+
 type Probe = {
   failures: string[];
   observed: Record<string, unknown>;
@@ -155,6 +261,12 @@ const settle = async (ticks = 4) => {
   for (let tick = 0; tick < ticks; tick += 1) {
     await new Promise((resolve) => setTimeout(resolve, 30));
   }
+};
+
+(globalThis as unknown as { piDesktop: unknown }).piDesktop = {
+  platform: "linux",
+  on() { return () => {}; },
+  async invoke() { return { ok: true, data: {} }; },
 };
 
 let mounted: Array<{ unmount: () => void }> = [];
@@ -369,6 +481,89 @@ globalThis.taskHeaderProbe = async (mode = "wide") => {
       (header("waitProgress")?.textContent?.includes("1 subagent") ?? false),
     header("waitProgress")?.textContent,
   );
+
+  // The production delegate tab: no title provider is supplied here, so a
+  // nested steer can only name its target if the tab mounts its own over
+  // the scoped history. Delivered tiles the nested task and states Sent;
+  // failed keeps the tile, reads Failed, and its body states only the cause.
+  seedTabStore(tabNestedTask());
+  const tabHost = document.createElement("div");
+  tabHost.dataset.row = "tab";
+  stage.append(tabHost);
+  const tabRoot = createRoot(tabHost);
+  flushSync(() =>
+    tabRoot.render(
+      <I18nextProvider i18n={i18n}>
+        <SlotSessionProvider sessionId="s1">
+          <SubagentTranscriptTab delegationId="dlg-tab" />
+        </SlotSessionProvider>
+      </I18nextProvider>,
+    ),
+  );
+  mounted.push(tabRoot);
+  await settle();
+  const tabHeaders = [...tabHost.querySelectorAll<HTMLElement>(".tool-row-header")];
+  const tabHead = (label: string) =>
+    tabHeaders.find((h) => h.querySelector(".tool-row-name")?.textContent === label);
+  const tabSteerHeads = tabHeaders.filter(
+    (h) => h.querySelector(".tool-row-name")?.textContent === "Task steer",
+  );
+  const deliveredHead = tabSteerHeads.find((h) => h.textContent?.includes("Sent"));
+  const failedHead = tabSteerHeads.find((h) => h.textContent?.includes("Failed"));
+  check(
+    "tab delivered steer tiles the nested target",
+    deliveredHead?.querySelector(".tool-row-lifecycle > .tool-row-agent.is-delivered")?.textContent === TAB_TITLE &&
+      deliveredHead?.querySelector(".tool-row-header > .tool-row-summary")?.textContent === TAB_AGENT &&
+      !(deliveredHead?.textContent?.includes(TAB_GUIDANCE) ?? true) &&
+      !(deliveredHead?.outerHTML.includes("dlg-tab-nested") ?? true),
+    deliveredHead?.textContent,
+  );
+  check(
+    "tab failed steer keeps the tile and reads Failed",
+    failedHead?.querySelector(".tool-row-lifecycle > .tool-row-agent.is-delivered")?.textContent === TAB_TITLE &&
+      !(failedHead?.textContent?.includes(TAB_GUIDANCE) ?? true) &&
+      !(failedHead?.outerHTML.includes("dlg-tab-nested") ?? true),
+    failedHead?.textContent,
+  );
+  failedHead?.click();
+  await settle();
+  const tabFailedBody = failedHead?.closest('[data-message-id], .tool-row, div')?.parentElement?.textContent ?? "";
+  const tabRowEl = tabHost.querySelector('[data-message-id="tab-steer-failed"]');
+  check(
+    "tab failed steer body states only its cause",
+    (tabRowEl?.textContent?.includes("delegation ended") ?? false) &&
+      !(tabRowEl?.textContent?.includes(TAB_GUIDANCE) ?? true),
+    tabRowEl?.textContent?.slice(0, 300),
+  );
+  // Late target metadata: republish the scoped entry without the nested
+  // Task, confirm the steer falls back to guidance, then publish it again.
+  // The already-mounted (cached) steer row element must pick the target up
+  // through context alone, without a remount.
+  seedTabStore(null);
+  await settle();
+  const fallbackHead = [...tabHost.querySelectorAll<HTMLElement>(".tool-row-header")].find(
+    (h) => h.querySelector(".tool-row-name")?.textContent === "Task steer" && h.textContent?.includes("Sent"),
+  );
+  check(
+    "tab steer falls back to guidance while its target is undiscovered",
+    fallbackHead?.querySelector(".tool-row-summary")?.textContent === TAB_GUIDANCE &&
+      fallbackHead?.querySelector(".tool-row-lifecycle") === null,
+    fallbackHead?.textContent,
+  );
+  seedTabStore(tabNestedTask());
+  await settle();
+  const lateHead = [...tabHost.querySelectorAll<HTMLElement>(".tool-row-header")].find(
+    (h) => h.querySelector(".tool-row-name")?.textContent === "Task steer" && h.textContent?.includes("Sent"),
+  );
+  check(
+    "tab steer picks up late target metadata through its cached row",
+    lateHead?.querySelector(".tool-row-lifecycle > .tool-row-agent.is-delivered")?.textContent === TAB_TITLE &&
+      lateHead?.querySelector(".tool-row-header > .tool-row-summary")?.textContent === TAB_AGENT &&
+      !(lateHead?.textContent?.includes(TAB_GUIDANCE) ?? true),
+    lateHead?.textContent,
+  );
+  void tabHead;
+  void tabFailedBody;
 
   return { ok: probe.failures.length === 0, failures: probe.failures, observed: probe.observed };
 };

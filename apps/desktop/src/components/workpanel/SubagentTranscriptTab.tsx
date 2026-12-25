@@ -42,6 +42,7 @@ import { IconArrowDown, IconBot, IconImage } from "../icons";
 import { TooltipButton } from "../ui";
 import { DisclosureAnchorContext } from "../../lib/disclosure-anchor-context";
 import { TranscriptDisclosureProvider } from "../../features/chat/transcript/disclosure";
+import { SubagentTitleProvider } from "../../lib/subagent-title-provider";
 import {
   buildSubagentTranscript,
   subagentLatestReplyStartedAt,
@@ -940,6 +941,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     : null;
 
   return (
+    <SubagentTitleProvider messages={messages}>
     <DisclosureAnchorContext.Provider value={disclosureAnchorNotifier}>
       <div className="subagent-transcript-tab" data-testid="subagent-transcript-tab">
         <div className="subagent-transcript-header" data-testid="subagent-panel-header">
@@ -1251,5 +1253,6 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
         </footer>
       </div>
     </DisclosureAnchorContext.Provider>
+    </SubagentTitleProvider>
   );
 }
