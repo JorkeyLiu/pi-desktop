@@ -738,6 +738,9 @@ export class SubagentRun {
         messages: opts.initialMessages ? [...opts.initialMessages] : [],
       },
       // Same pinned pi-agent-core parallel default as the parent session.
+      // Queued child steers drain together into the next request — in
+      // order, as separate user messages — instead of one per turn.
+      steeringMode: "all",
     });
     this.agent.subscribe((event) => this.handleEvent(event));
   }

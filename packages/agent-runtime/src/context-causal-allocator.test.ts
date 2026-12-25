@@ -113,12 +113,11 @@ describe("causal anchors through the shared allocator (real loops)", () => {
   );
 
   it(
-    "projects both one-at-a-time child steers behind the generations that consumed them",
+    "projects both batched child steers behind the single generation that consumed them",
     async () => {
       const provider = new ScriptedProvider([
         { kind: "tool", name: "Read", args: { path: "target.txt" } },
-        { kind: "text", text: "middle reply" },
-        { kind: "text", text: "final reply" },
+        { kind: "text", text: "reply after steers" },
       ]);
       providers.push(provider);
       await provider.listen();
@@ -168,9 +167,20 @@ describe("causal anchors through the shared allocator (real loops)", () => {
           delegationIds: [delegationId],
         });
 
+        // Both queued steers entered the single subsequent request.
+        expect(provider.requests).toHaveLength(2);
         expect(JSON.stringify(provider.requests[1].messages)).toContain("first steer");
-        expect(JSON.stringify(provider.requests[1].messages)).not.toContain("second steer");
-        expect(JSON.stringify(provider.requests[2].messages)).toContain("second steer");
+        expect(JSON.stringify(provider.requests[1].messages)).toContain("second steer");
+        const steerEchoIds = envelopes
+          .filter(
+            (e) =>
+              e.parentToolCallId === "task-1" &&
+              e.event.type === "message_end" &&
+              e.event.message?.role === "user",
+          )
+          .map((e) => (e.event.type === "message_end" ? e.event.message.id : ""));
+        expect(steerEchoIds).toHaveLength(2);
+        expect(new Set(steerEchoIds).size).toBe(2);
 
         const projected = projectedAssistantOrder(envelopes, "task-1", [
           userRow("a-user-id", "delegate the read"),
@@ -184,12 +194,11 @@ describe("causal anchors through the shared allocator (real loops)", () => {
             toolName: "Task",
           },
         ]);
-        // The first child generation is the tool-call-only row; the two
-        // steer replies follow behind the inputs that produced them.
+        // The first child generation is the tool-call-only row; the single
+        // batched steer reply follows behind both inputs that produced it.
         expect(projected.map((r) => r.content)).toEqual([
           "",
-          "middle reply",
-          "final reply",
+          "reply after steers",
         ]);
         const childAnchors = envelopes
           .filter(
@@ -199,10 +208,13 @@ describe("causal anchors through the shared allocator (real loops)", () => {
               e.event.message?.role === "assistant",
           )
           .map((e) => e.contextInputId);
-        expect(childAnchors[0]).toBe("tool:task-1");
-        expect(childAnchors[1]).toMatch(/^message:/);
-        expect(childAnchors[2]).toMatch(/^message:/);
-        expect(childAnchors[1]).not.toBe(childAnchors[2]);
+        // The batched generation anchors to the latest consumed steer (the
+        // second echo), so it sorts behind both steer rows in acceptance
+        // order while each echo keeps its own distinct identity.
+        expect(childAnchors).toEqual([
+          "tool:task-1",
+          `message:${steerEchoIds[1]}`,
+        ]);
       } finally {
         await runtime.dispose();
       }
