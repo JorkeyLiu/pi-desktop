@@ -2165,7 +2165,7 @@ pub fn session_mode(db: &Database, id: &str) -> Result<Option<String>> {
 pub(crate) fn session_layout(
     db: &Database,
     session_id: &str,
-) -> Result<transcripts::TranscriptLayout> {
+) -> Result<std::sync::Arc<transcripts::TranscriptLayout>> {
     transcripts::layout::session_layout(db.data_dir(), session_id)
 }
 

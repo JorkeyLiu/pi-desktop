@@ -277,7 +277,7 @@ fn layout_recovery_rebuilds_once_and_recomputes_the_window() {
     layout_cache()
         .lock()
         .unwrap()
-        .insert(layout_key(dir.path(), "layout-regression"), stale);
+        .insert(layout_key(dir.path(), "layout-regression"), Arc::new(stale));
 
     let (total, actual) = with_layout_recovery(dir.path(), "layout-regression", |layout| {
         let total = layout.message_count();
@@ -892,4 +892,90 @@ fn anchored_rows_rank_by_tuple_not_physical_or_announce_alone() {
     );
     assert_eq!(layout.effective_coord(1), 9);
     assert_eq!(layout.max_effective_coord(), 9);
+}
+
+#[test]
+fn session_layout_hot_hit_shares_snapshot_and_append_keeps_old_reader_stable() {
+    let dir = tempdir().unwrap();
+    let messages = vec![message("m1", "one"), message("m2", "two")];
+    write_transcript(dir.path(), "layout-regression", CREATED_AT, &messages).unwrap();
+
+    let first = session_layout(dir.path(), "layout-regression").unwrap();
+    let second = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "an unchanged hot read must share the cached snapshot instead of deep-cloning it"
+    );
+    assert_eq!(
+        first.message_offsets.as_ptr(),
+        second.message_offsets.as_ptr(),
+        "a hot hit must not copy the offset vector"
+    );
+
+    // Append while the old reader still holds its snapshot: the new
+    // layout advances, the held snapshot stays exactly as it was.
+    let first_len = first.file_len;
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m3", "three"),
+    )
+    .unwrap();
+    let third = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(!Arc::ptr_eq(&first, &third));
+    assert_eq!(first.message_count(), 2);
+    assert_eq!(first.file_len, first_len);
+    assert_eq!(third.message_count(), 3);
+
+    // Invalidation drops the cached entry; the next read rescans into a
+    // fresh snapshot with the same content.
+    invalidate(dir.path(), "layout-regression");
+    let fourth = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(!Arc::ptr_eq(&third, &fourth));
+    assert_eq!(fourth.message_count(), 3);
+    assert_eq!(fourth.message_offsets, third.message_offsets);
+
+    // A full rewrite (new file identity) is never served the stale snapshot.
+    let rewritten = vec![
+        message("r1", "rewritten"),
+        message("r2", "again"),
+        message("r3", "third"),
+    ];
+    write_transcript(dir.path(), "layout-regression", CREATED_AT, &rewritten).unwrap();
+    let fifth = session_layout(dir.path(), "layout-regression").unwrap();
+    let read = read_transcript_window_with_layout(dir.path(), "layout-regression", &fifth, 0, None)
+        .unwrap();
+    assert_messages(&read.messages, &rewritten);
+    assert_eq!(
+        third.message_count(),
+        3,
+        "held snapshots stay stable across rewrites"
+    );
+}
+
+#[test]
+fn refresh_shared_append_without_old_reader_reuses_the_allocation() {
+    let dir = tempdir().unwrap();
+    let messages = vec![message("m1", "one")];
+    write_transcript(dir.path(), "layout-regression", CREATED_AT, &messages).unwrap();
+    let mut base =
+        refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
+    base.message_offsets.reserve(8);
+    let offsets_ptr = base.message_offsets.as_ptr();
+
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m2", "two"),
+    )
+    .unwrap();
+    let refreshed = refresh_layout_shared(dir.path(), "layout-regression", Arc::new(base)).unwrap();
+    assert_eq!(refreshed.message_count(), 2);
+    assert_eq!(
+        refreshed.message_offsets.as_ptr(),
+        offsets_ptr,
+        "a uniquely owned snapshot must be extended in place, not deep-cloned"
+    );
 }

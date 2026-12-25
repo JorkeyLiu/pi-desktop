@@ -13,7 +13,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use anyhow::{Context, Result};
@@ -527,9 +527,10 @@ struct LayoutKey {
     session_id: String,
 }
 
-static TRANSCRIPT_LAYOUTS: OnceLock<Mutex<HashMap<LayoutKey, TranscriptLayout>>> = OnceLock::new();
+static TRANSCRIPT_LAYOUTS: OnceLock<Mutex<HashMap<LayoutKey, Arc<TranscriptLayout>>>> =
+    OnceLock::new();
 
-fn layout_cache() -> &'static Mutex<HashMap<LayoutKey, TranscriptLayout>> {
+fn layout_cache() -> &'static Mutex<HashMap<LayoutKey, Arc<TranscriptLayout>>> {
     TRANSCRIPT_LAYOUTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -546,16 +547,20 @@ fn layout_cache_path(data_dir: &Path, session_id: &str) -> Result<PathBuf> {
 
 /// Return an up-to-date layout, reusing the process cache or a validated disk
 /// cache and scanning only the appended tail.
-pub(crate) fn session_layout(data_dir: &Path, session_id: &str) -> Result<TranscriptLayout> {
+pub(crate) fn session_layout(data_dir: &Path, session_id: &str) -> Result<Arc<TranscriptLayout>> {
     let key = layout_key(data_dir, session_id);
-    let cached = layout_cache()
+    let cached: Arc<TranscriptLayout> = layout_cache()
         .lock()
         .ok()
         .and_then(|guard| guard.get(&key).cloned())
         .unwrap_or_default();
-    let layout = refresh_layout(data_dir, session_id, cached)?;
-    if let Ok(mut guard) = layout_cache().lock() {
-        guard.insert(key, layout.clone());
+    let cached_ptr = Arc::as_ptr(&cached);
+    // No lock is held across the metadata/scan I/O in refresh.
+    let layout = refresh_layout_shared(data_dir, session_id, cached)?;
+    if Arc::as_ptr(&layout) != cached_ptr {
+        if let Ok(mut guard) = layout_cache().lock() {
+            guard.insert(key, layout.clone());
+        }
     }
     Ok(layout)
 }
@@ -605,7 +610,7 @@ pub(crate) fn with_layout_recovery<T>(
         Ok(value) => Ok(value),
         Err(error) if error.is::<InvalidLayoutBoundary>() => {
             invalidate(data_dir, session_id);
-            let rebuilt = scan_current_file(data_dir, session_id)?;
+            let rebuilt = Arc::new(scan_current_file(data_dir, session_id)?);
             cache_rebuilt_layout(data_dir, session_id, &rebuilt);
             match operation(&rebuilt) {
                 Err(error) if error.is::<InvalidLayoutBoundary>() => {
@@ -618,7 +623,7 @@ pub(crate) fn with_layout_recovery<T>(
     }
 }
 
-fn cache_rebuilt_layout(data_dir: &Path, session_id: &str, layout: &TranscriptLayout) {
+fn cache_rebuilt_layout(data_dir: &Path, session_id: &str, layout: &Arc<TranscriptLayout>) {
     if let Ok(mut guard) = layout_cache().lock() {
         guard.insert(layout_key(data_dir, session_id), layout.clone());
     }
@@ -628,20 +633,32 @@ fn cache_rebuilt_layout(data_dir: &Path, session_id: &str, layout: &TranscriptLa
 }
 
 /// Refresh the supplied layout only after validating its file identity.
+/// Production reads go through `session_layout`'s shared snapshot; this
+/// owned form remains for tests.
+#[cfg(test)]
 pub fn refresh_layout(
     data_dir: &Path,
     session_id: &str,
     base: TranscriptLayout,
 ) -> Result<TranscriptLayout> {
+    let shared = refresh_layout_shared(data_dir, session_id, Arc::new(base))?;
+    Ok(Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone()))
+}
+
+fn refresh_layout_shared(
+    data_dir: &Path,
+    session_id: &str,
+    base: Arc<TranscriptLayout>,
+) -> Result<Arc<TranscriptLayout>> {
     let path = transcript_path(data_dir, session_id)?;
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(TranscriptLayout::default())
+            return Ok(Arc::new(TranscriptLayout::default()))
         }
         Err(error) => return Err(error).with_context(|| format!("stat {}", path.display())),
     };
-    refresh_with_identity(
+    refresh_with_identity_shared(
         data_dir,
         session_id,
         base,
@@ -650,6 +667,7 @@ pub fn refresh_layout(
     )
 }
 
+#[cfg(test)]
 fn refresh_with_identity(
     data_dir: &Path,
     session_id: &str,
@@ -657,33 +675,70 @@ fn refresh_with_identity(
     length: u64,
     identity: FileIdentity,
 ) -> Result<TranscriptLayout> {
+    let shared =
+        refresh_with_identity_shared(data_dir, session_id, Arc::new(base), length, identity)?;
+    Ok(Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone()))
+}
+
+fn refresh_with_identity_shared(
+    data_dir: &Path,
+    session_id: &str,
+    base: Arc<TranscriptLayout>,
+    length: u64,
+    identity: FileIdentity,
+) -> Result<Arc<TranscriptLayout>> {
     let path = transcript_path(data_dir, session_id)?;
-    let mut base =
+    let mut shared =
         if identity.is_available() && base.identity == identity && base.file_len <= length {
             base
         } else {
-            TranscriptLayout::empty(identity.clone())
+            Arc::new(TranscriptLayout::empty(identity.clone()))
         };
 
     if !identity.is_available() {
         // Without a reliable identity, no existing offsets can be trusted.
-        base = TranscriptLayout::empty(identity);
-    } else if base.file_len == 0 {
-        base = load_layout_cache(data_dir, session_id, &identity, length)?
-            .unwrap_or_else(|| TranscriptLayout::empty(identity.clone()));
+        shared = Arc::new(TranscriptLayout::empty(identity));
+    } else if shared.file_len == 0 {
+        shared = Arc::new(
+            load_layout_cache(data_dir, session_id, &identity, length)?
+                .unwrap_or_else(|| TranscriptLayout::empty(identity.clone())),
+        );
     }
 
-    if length == base.file_len {
-        return Ok(base);
+    if length == shared.file_len {
+        return Ok(shared);
     }
-    let base_len = base.file_len;
-    let layout = scan_layout(&path, base)?;
+    let base_len = shared.file_len;
+    // Copy-on-write: a uniquely owned Arc is mutated in place; a shared
+    // snapshot held by old readers is cloned once so it stays stable.
+    // The cache's own reference does not count as a reader: on this
+    // mutation path only, drop the cached entry when it still points at
+    // this snapshot so a reader-free append can reuse the allocation.
+    // The lock is released before any scan I/O below.
+    let cached_entry = {
+        let key = layout_key(data_dir, session_id);
+        layout_cache()
+            .lock()
+            .ok()
+            .and_then(|mut guard| match guard.get(&key) {
+                Some(entry) if Arc::ptr_eq(entry, &shared) => guard.remove(&key),
+                _ => None,
+            })
+    };
+    let owned = match cached_entry {
+        Some(entry) => {
+            drop(shared);
+            Arc::try_unwrap(entry).unwrap_or_else(|entry| (*entry).clone())
+        }
+        None => Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone()),
+    };
+    let layout = scan_layout(&path, owned)?;
     if base_len == 0 || layout.file_len.saturating_sub(base_len) >= LAYOUT_CACHE_MAX_LAG {
         if let Err(error) = store_layout_cache(data_dir, session_id, &layout) {
             tracing::warn!(%error, "failed to persist transcript layout cache");
         }
     }
-    Ok(layout)
+    Ok(Arc::new(layout))
 }
 
 fn scan_current_file(data_dir: &Path, session_id: &str) -> Result<TranscriptLayout> {
