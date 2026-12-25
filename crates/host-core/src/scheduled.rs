@@ -570,10 +570,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn test_db() -> Database {
-        let dir = std::env::temp_dir().join(format!("pi-desktop-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Database::open(&dir.join("test.sqlite")).unwrap()
+    fn test_db() -> crate::db::test_support::TestDb {
+        crate::db::test_support::TestDb::new()
     }
 
     #[test]

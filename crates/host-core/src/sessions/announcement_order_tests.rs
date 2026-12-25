@@ -5,12 +5,9 @@ use super::{
 use crate::db::Database;
 use crate::transcripts::{self, scope::HistoryScope, transcript_path};
 use serde_json::{json, Value};
-use uuid::Uuid;
 
-fn test_db() -> Database {
-    let dir = std::env::temp_dir().join(format!("pi-desktop-announce-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Database::open(&dir.join("test.sqlite")).unwrap()
+fn test_db() -> crate::db::test_support::TestDb {
+    crate::db::test_support::TestDb::new()
 }
 
 fn message(id: &str, role: &str, order: Option<i64>, extra: Value) -> UiMessage {

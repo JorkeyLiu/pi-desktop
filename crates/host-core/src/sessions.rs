@@ -7181,10 +7181,8 @@ mod tests {
     use super::*;
     use crate::workspace::simple_canonicalize;
 
-    pub(super) fn test_db() -> Database {
-        let dir = std::env::temp_dir().join(format!("pi-desktop-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Database::open(&dir.join("test.sqlite")).unwrap()
+    pub(super) fn test_db() -> crate::db::test_support::TestDb {
+        crate::db::test_support::TestDb::new()
     }
 
     fn user_msg(id: &str, content: &str, ts: &str) -> UiMessage {
@@ -9475,10 +9473,11 @@ mod tests {
         assert_eq!(live.content, "result text");
 
         // Reopening the same data dir reads the persisted JSONL line back.
-        let data_dir = db.data_dir().to_path_buf();
-        drop(db);
-        let reopened = Database::open(&data_dir.join("test.sqlite")).unwrap();
-        let restored = read(&reopened);
+        // `reopen` closes the connection in place so the owning TestDb
+        // keeps the directory alive for the rest of the test.
+        let mut db = db;
+        let reopened = db.reopen();
+        let restored = read(reopened);
         assert_eq!(
             restored.provider_tool_call_id.as_deref(),
             Some("provider-call-1")
@@ -11355,10 +11354,10 @@ mod tests {
     #[test]
     fn move_session_project_reassigns_only_the_project_and_rejects_running_turns() {
         let db = test_db();
-        let source = std::env::temp_dir().join(format!("pi-move-source-{}", Uuid::new_v4()));
-        let target = std::env::temp_dir().join(format!("pi-move-target-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::create_dir_all(&target).unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path();
+        let target = target_dir.path();
         let session = create_session(
             &db,
             Some("Move me".into()),

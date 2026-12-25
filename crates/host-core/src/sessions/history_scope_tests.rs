@@ -2,10 +2,8 @@ use super::*;
 use crate::transcripts::{scope::HistoryScope, transcript_path};
 use serde_json::{json, Value};
 
-fn test_db() -> Database {
-    let dir = std::env::temp_dir().join(format!("pi-desktop-scope-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Database::open(&dir.join("test.sqlite")).unwrap()
+fn test_db() -> crate::db::test_support::TestDb {
+    crate::db::test_support::TestDb::new()
 }
 
 fn ui(value: Value) -> UiMessage {
@@ -82,7 +80,7 @@ const CHILD_3_A: &str = "child-3-a";
 /// A session whose transcript has a root Task with >1000 children, a resumed
 /// Task by delegation id, a resumed Task by bare call id, and an unrelated
 /// nested Task. Written directly so the fixture does not fsync 1000 lines.
-fn scoped_fixture() -> (Database, String) {
+fn scoped_fixture() -> (crate::db::test_support::TestDb, String) {
     let db = test_db();
     let session = create_session(&db, None, None, None, None, None).unwrap();
     let mut messages = vec![
