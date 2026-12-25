@@ -18,9 +18,13 @@
  *
  * Sequence:
  *   1. sidebar opens the delegate-heavy session -> the main read is scoped
- *      `{kind:"main"}` and bounded: the limit counts top-level rows, and the
- *      answer also carries every child physically inside that counting
- *      page's span (folded under its Task card, never standalone);
+ *      `{kind:"main"}` and bounded: the limit counts top-level rows, and
+ *      the live renderer sends both projection flags, so the opening
+ *      (bounded-latest) answer is the facts projection — eligible
+ *      children physically inside that counting page's span are omitted
+ *      and their run facts ride on the retained Task rows, at the legacy
+ *      physical cursors; a cursor-paged older main read stays
+ *      unprojected and carries those children again;
  *   2. scrolling to the head loads one older main page and ends at the head;
  *   3. the root Task card opens its own `{kind:"delegation", id}` page; the
  *      panel pages to its head while the main window is replaced and restored;
@@ -284,12 +288,17 @@ const CHAIN_SELECTION_END = CALL_3_FIRST_CHILD + 3;
  * Physical indices of the fixture's top-level rows, in fixture order: the
  * root prompt, the root Task, every ordinary row, the two resume Tasks and
  * the TaskWait, then the tail. A bounded MAIN read counts only these rows
- * (its `messageLimit`), but returns every child physically inside the
- * counting page's span, so the tail page's returned set is exactly its
- * top-level rows plus the resume runs' eight span children, and the older
- * page's is exactly the remaining top-level rows plus the root run's
- * children. Both expectations below are derived from this layout, not
- * copied from a wire answer.
+ * (its `messageLimit`). The opening bounded-latest read sends both
+ * projection flags, so it is the facts projection: its retained set is
+ * exactly its 100 counted top-level rows, the resume runs' eight span
+ * children (`MAIN_TAIL_PAGE_CHILD_IDS`) are omitted, and their facts ride
+ * on TASK_2/TASK_3 at the legacy physical cursors. The older page is
+ * cursor-paged (`messageBefore`), outside the facts projection's
+ * eligibility, so it stays unprojected: exactly the remaining top-level
+ * rows plus the root run's children. Both expectations are derived from
+ * this layout (and, for the opening facts, cross-checked against the
+ * independent `expectedChildRunFacts` oracle over the preexisting
+ * full-before slice), not copied from a wire answer.
  */
 const MAIN_TOP_LEVEL_INDICES = [
   0,
@@ -522,6 +531,9 @@ function summarize(method, params, result) {
     mainDisplayProjection: session.mainDisplayProjection ?? null,
     factsRows: messages.filter((message) => message.childRunFacts).length,
     factsTaskIds: messages.filter((message) => message.childRunFacts).map((message) => message.id),
+    factsByTaskId: Object.fromEntries(
+      messages.filter((message) => message.childRunFacts).map((message) => [message.id, message.childRunFacts]),
+    ),
     messageCount: session.messageCount,
     messageStart: session.messageStart,
     messageEnd: session.messageEnd,
@@ -2730,33 +2742,62 @@ try {
     "the opening main-scoped read",
   );
   assert.equal(initialMainRead.params.historyScope.kind, "main");
+  assert.equal(initialMainRead.params.projectChildPayloads, true, "live opening read sends projectChildPayloads:true");
+  assert.equal(initialMainRead.params.projectChildFacts, true, "live opening read sends projectChildFacts:true (renderer sends both flags)");
   assert.equal(initialMainRead.params.messageLimit, MAIN_PAGE_SIZE);
   assert.equal(initialMainRead.params.contentLimit, 64 * 1024);
   assert.equal(initialMainRead.params.messageBefore, undefined);
-  // The limit counts top-level rows only; the span children ride along.
-  // Derived from the fixture layout above, these are exact: the tail
-  // page's 100 counted rows span physical [2143, 2251) and carry the
-  // eight resume-run children inside that span, in physical order.
-  assert.equal(
-    initialMainRead.summary.returnedRows,
-    MAIN_TAIL_PAGE_END - MAIN_TAIL_PAGE_START,
-    "opening page returns its 100 counted top-level rows plus every span child",
-  );
-  assert.equal(
-    initialMainRead.summary.childRows,
-    MAIN_TAIL_PAGE_CHILD_IDS.length,
-    "opening page's span children are the two resume runs' rows",
-  );
+  // Facts projection, as on the large-payload opening path: the renderer
+  // sends both flags and the Host contract is facts-first/exclusive, so
+  // the bounded-latest page omits its eligible span children and folds
+  // their facts onto the retained Task rows. Derived from the fixture
+  // layout above, the tail page's 100 counted rows span physical
+  // [2143, 2251) with eight resume-run children inside that span; the
+  // oracle below is the independent `expectedChildRunFacts` fold over a
+  // non-mutating slice of the preexisting `fullBeforeMessages` covering
+  // exactly that span (`slice` copies the array and the oracle does not
+  // mutate its rows, so the full-before rows stay intact for later
+  // phases). The flag-absent 108-row legacy page remains the separate
+  // golden the large-payload controls assert — it is not the live
+  // opening expectation here. Cursors and the physical `messageCount`
+  // are the legacy page's.
+  const openingPageFullRows = fullBeforeMessages.slice(MAIN_TAIL_PAGE_START, MAIN_TAIL_PAGE_END);
+  assert.equal(openingPageFullRows.length, MAIN_TAIL_PAGE_END - MAIN_TAIL_PAGE_START, "the preexisting full-before slice covers the tail page's whole physical span");
+  const openingFactsOracle = expectedChildRunFacts(openingPageFullRows);
+  assert.deepEqual(openingFactsOracle.omittedIds, MAIN_TAIL_PAGE_CHILD_IDS, "oracle omits exactly the eight resume-run children inside the tail span");
+  const expectedOpeningFactsByTaskId = {};
+  for (const [taskId, callId] of Object.entries(openingFactsOracle.taskCallById)) {
+    if (openingFactsOracle.factsByCallId[callId]) expectedOpeningFactsByTaskId[taskId] = openingFactsOracle.factsByCallId[callId];
+  }
+  assert.deepEqual(Object.keys(expectedOpeningFactsByTaskId), [TASK_2, TASK_3], "oracle folds facts only onto the two retained resume Task rows");
+  assert.equal(initialMainRead.summary.mainDisplayProjection, "childRunFacts", "live opening read applies the facts projection (both flags: facts win exclusively)");
+  assert.equal(initialMainRead.summary.returnedRows, MAIN_PAGE_SIZE, "opening facts page retains exactly its 100 counted top-level rows");
+  assert.equal(initialMainRead.summary.returnedRows, openingFactsOracle.retainedIds.length, "opening facts page retains exactly the oracle retained rows");
+  assert.equal(initialMainRead.summary.childRows, 0, "opening facts page retains no child rows");
   assert.equal(initialMainRead.summary.returnedRows - initialMainRead.summary.childRows, MAIN_PAGE_SIZE, "opening page counts exactly the bounded top-level rows");
+  assert.equal(initialMainRead.summary.messageCount, TOP_LEVEL_TOTAL + CHAIN_CHILD_TOTAL, "opening facts page keeps the physical messageCount (omitted children still counted)");
   assert.equal(initialMainRead.summary.messageStart, MAIN_TAIL_PAGE_START, "opening page starts at its first counted row's physical index");
   assert.equal(initialMainRead.summary.messageEnd, MAIN_TAIL_PAGE_END, "opening page ends at the physical transcript end");
   assert.equal(initialMainRead.summary.hasMoreBefore, true, "older top-level history remains");
   assert.equal(initialMainRead.summary.hasMoreAfter, false, "the opening page is the transcript tail");
+  assert.equal(initialMainRead.summary.projectedChildRows, 0, "facts projection carries no payload markers (precedence is exclusive, not layered)");
   assert.deepEqual(
     initialMainRead.summary.messageIds.filter((id) => id.startsWith("child-")),
-    MAIN_TAIL_PAGE_CHILD_IDS,
-    "opening page's span children keep physical identity and order",
+    [],
+    "no span child survives on the opening facts page",
   );
+  assert.deepEqual(initialMainRead.summary.messageIds, openingFactsOracle.retainedIds, "opening page's retained rows keep physical identity and order, with the eight omitted children absent");
+  assert.deepEqual(initialMainRead.summary.factsTaskIds, [TASK_2, TASK_3], "facts ride only on the two retained resume Task rows");
+  assert.equal(initialMainRead.summary.factsRows, 2, "exactly the two resume Task rows carry folded facts");
+  assert.deepEqual(initialMainRead.summary.factsByTaskId, expectedOpeningFactsByTaskId, "actual childRunFacts equal the independent oracle fold");
+  for (const taskId of [TASK_2, TASK_3]) {
+    const actualFacts = initialMainRead.summary.factsByTaskId?.[taskId];
+    assert(actualFacts, `opening facts page carries facts on ${taskId}`);
+    assert.equal(actualFacts.firstAgentName, "explorer", `${taskId}: first omitted child's agent name is folded`);
+    assert.equal(actualFacts.hasRunFacts, true, `${taskId}: omitted children contribute run facts`);
+    assert.equal(actualFacts.hasAnswer, true, `${taskId}: omitted assistant children contribute an answer`);
+    assert.equal(actualFacts.latestUsage, undefined, `${taskId}: fixture children carry no usage, so no latestUsage is folded`);
+  }
   assert.equal(
     initialMainRead.summary.messageIdsCompacted,
     false,
@@ -2794,8 +2835,12 @@ try {
   );
   assert.equal(olderMainRead.params.messageLimit, MAIN_PAGE_SIZE);
   assert.equal(olderMainRead.params.contentLimit, 64 * 1024);
-  // The older page counts the remaining top-level rows and returns every
-  // child in their physical span [0, tail start): the root run's children.
+  // The older page is cursor-paged (`messageBefore`), which is outside
+  // the facts projection's eligibility, so it stays unprojected: it
+  // counts the remaining top-level rows and returns every child in
+  // their physical span [0, tail start): the root run's children.
+  assert.equal(olderMainRead.summary.mainDisplayProjection, null, "older cursor-paged page stays unprojected (no facts discriminant)");
+  assert.equal(olderMainRead.summary.factsRows, 0, "older cursor-paged page carries no facts on any row");
   assert.equal(olderMainRead.summary.returnedRows, MAIN_OLDER_PAGE_RETURNED_ROWS, "older page returns every physical row before the tail page");
   assert.equal(olderMainRead.summary.childRows, MAIN_OLDER_PAGE_CHILD_ROWS, "older page's span children are exactly the root run's children");
   assert.equal(olderMainRead.summary.childRows, FIRST_RUN_CHILDREN, "older page carries the whole first run");
@@ -2862,6 +2907,17 @@ try {
   assert(firstPanelRead.summary.childRows === firstPanelRead.summary.returnedRows);
   assert.equal(firstPanelRead.summary.returnedRows, SUBAGENT_PAGE);
   assert.equal(firstPanelRead.summary.hasMoreBefore, true);
+  assert.equal(firstPanelRead.summary.mainDisplayProjection, null, "delegation reads never apply the main facts projection");
+  assert.equal(firstPanelRead.summary.factsRows, 0, "delegation page carries no folded facts (full child rows instead)");
+  // Full child retrieval for the rows the opening facts page omitted:
+  // delegation-scoped reads are unprojected, and the panel's first tail
+  // page ends with exactly those eight children, in physical order (the
+  // compacted identity list's recorded tail is the proof — no extra read).
+  assert.deepEqual(
+    firstPanelRead.summary.messageIds.slice(-MAIN_TAIL_PAGE_CHILD_IDS.length),
+    MAIN_TAIL_PAGE_CHILD_IDS,
+    "all eight children omitted from the opening facts page are retrieved at the tail of the panel's first delegation page",
+  );
   await awaitHydration("the panel's first page");
   const firstTab = await tabState();
   assert.equal(firstTab.activeTabId, `subagent:${DELEGATION}`);
@@ -3922,6 +3978,7 @@ try {
   // the chain's child sequence with no row repeated.
   const chainChildSequence = expectedMessageIds.filter((id) => id.startsWith("child-"));
   assert.equal(chainChildSequence.length, CHAIN_CHILD_TOTAL, "the derived chain sequence covers every child row");
+  assert.deepEqual(chainChildSequence.slice(-MAIN_TAIL_PAGE_CHILD_IDS.length), MAIN_TAIL_PAGE_CHILD_IDS, "the fully paged chain ends with the eight children the opening facts page omitted");
   const assertLoadedPanel = (tab, label) => {
     assert.equal(tab.hydrationLoaded, CHAIN_CHILD_TOTAL + 3, `${label}: every loaded row plus the three run prompts is retained`);
     assert(
