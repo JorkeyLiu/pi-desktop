@@ -383,19 +383,34 @@ test("adapter contract: enveloped agentGetStatus unwraps to flat status the fail
   // {status: AgentStatus} (sidecar.ts) and the preload bridge data is
   // that object. The driver seam must hand observers the flat status;
   // feeding the raw envelope to assessWaitTurn must never be required.
-  const { unwrapAgentStatusOrNull } = await import("./taskflow-harness.mjs");
-  const enveloped = (status) => ({ status });
-  const running = unwrapAgentStatusOrNull(enveloped({ sessionId: "s1", isRunning: true, currentTurnId: "t3", executingDelegationIds: ["d1"] }));
+  // Walk the real driver (only the renderer evaluate boundary is mocked):
+  // agentStatus must hand the flat status to the heavy consumers.
+  const { createDesktopDriver } = await import("./taskflow-harness.mjs");
+  const envelopes = [
+    { status: { sessionId: "s1", isRunning: true, currentTurnId: "t3", executingDelegationIds: ["d1"] } },
+    { status: { sessionId: "s1", isRunning: false, currentTurnId: "t3", executingDelegationIds: [] } },
+  ];
+  let poll = 0;
+  const driver = await createDesktopDriver({
+    tree: {},
+    paths: {},
+    evaluateImpl: async () => envelopes[Math.min(poll++, envelopes.length - 1)],
+  });
+  const running = await driver.agentStatus("s1");
   assert.equal(running.isRunning, true);
   assert.equal(running.currentTurnId, "t3");
+  assert.deepEqual(running.executingDelegationIds, ["d1"]);
   // Idle + new error row through the adapter output: terminal-error.
-  const idle = unwrapAgentStatusOrNull(enveloped({ sessionId: "s1", isRunning: false, currentTurnId: "t3", executingDelegationIds: [] }));
+  const idle = await driver.agentStatus("s1");
   const row = findNewAssistantErrorRow([errRow("m3")], { baselineIds: new Set(), baselineCount: 0 });
   assert.equal(assessWaitTurn({ rootFinal: false, status: idle, newErrorRow: row, sawRunning: running.isRunning === true }).kind, "terminal-error");
-  // The pre-fix bug, pinned: the raw envelope reads as never-running.
-  assert.equal(enveloped({ isRunning: true })?.isRunning, undefined);
-  assert.equal(unwrapAgentStatusOrNull(null), null);
-  assert.equal(unwrapAgentStatusOrNull({}), null);
+  // Explicit nullable: a failed invoke is caught to null by consumers.
+  const failingDriver = await createDesktopDriver({
+    tree: {},
+    paths: {},
+    evaluateImpl: async () => { throw new Error("invoke failed"); },
+  });
+  assert.equal(await failingDriver.agentStatusOrNull("s1"), null);
   // Fast admission error: turn started and ended between polls, so
   // isRunning was never observed; a changed currentTurnId vs the
   // pre-prompt baseline proves the turn started.

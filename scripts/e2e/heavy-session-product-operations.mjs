@@ -305,14 +305,14 @@ export function sessionEvidenceReader(dataDir, sessionId) {
  */
 export async function awaitSettledSessionSummary(driver, sessionId, { timeoutMs = 180_000, stabilityMs = 3_000, intervalMs = 250, workload = null, evidenceReader = null, nowImpl = Date.now } = {}) {
   if (typeof evidenceReader !== "function") throw new Error("awaitSettledSessionSummary requires an evidenceReader (streamed persisted-file fingerprint)");
-  if (typeof driver?.agentStatus !== "function") throw new Error("terminal gate requires driver.agentStatus");
+  if (typeof driver?.agentStatusOrNull !== "function") throw new Error("terminal gate requires driver.agentStatusOrNull");
   let fingerprint = null;
   let stableSince = 0;
   let transitions = 0;
   let evidenceReads = 0;
   let settled = null;
   await waitFor(async () => {
-    const status = await driver.agentStatus(sessionId).catch(() => null);
+    const status = await driver.agentStatusOrNull(sessionId);
     const authority = status?.executingDelegationIds;
     const terminal = status?.isRunning === false && Array.isArray(authority) && authority.length === 0;
     if (!terminal) { fingerprint = null; stableSince = 0; return false; }

@@ -10,7 +10,6 @@ import {
   requireRunnableTree,
   row,
   seedSession,
-  unwrapAgentStatus,
 } from "../taskflow-harness.mjs";
 import { openSession } from "../main-handoff-ui.mjs";
 import {
@@ -430,9 +429,8 @@ export async function runBusyDivider({ keep, modeArg }) {
             );
             await waitFor(
               async () => {
-                const envelope = await driver.agentStatus(sessionId).catch(() => null);
-                if (!envelope) return false;
-                const status = unwrapAgentStatus(envelope);
+                const status = await driver.agentStatusOrNull(sessionId);
+                if (!status) return false;
                 return status.isRunning === true && status.activity?.phase === "waiting-subagents";
               },
               60_000,
@@ -482,9 +480,8 @@ export async function runBusyDivider({ keep, modeArg }) {
           void waitCallRecord;
           await waitFor(
             async () => {
-              const envelope = await driver.agentStatus(sessionId).catch(() => null);
-              if (!envelope) return false;
-              const status = unwrapAgentStatus(envelope);
+              const status = await driver.agentStatusOrNull(sessionId);
+              if (!status) return false;
               return status.isRunning === true;
             },
             60_000,

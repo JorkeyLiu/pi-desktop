@@ -12,7 +12,6 @@ import {
   row,
   seedSession,
   toolRow,
-  unwrapAgentStatus,
 } from "../taskflow-harness.mjs";
 import { openSession } from "../main-handoff-ui.mjs";
 import {
@@ -183,8 +182,7 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
         let busyStatus = null;
         await waitFor(
           async () => {
-            const envelope = await driver.agentStatus(sessionId).catch(() => null);
-            busyStatus = envelope ? unwrapAgentStatus(envelope) : null;
+            busyStatus = await driver.agentStatusOrNull(sessionId);
             return busyStatus?.isRunning === true;
           },
           30_000,

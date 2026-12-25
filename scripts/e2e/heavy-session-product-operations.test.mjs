@@ -926,6 +926,7 @@ class SettleDriver {
     this.polls += 1;
     return status;
   }
+  async agentStatusOrNull() { return this.agentStatus().catch(() => null); }
   async invoke(channelExpression, payload) {
     const channel = String(channelExpression);
     if (!channel.includes("sessionGet")) throw new Error(`unexpected channel: ${channel}`);

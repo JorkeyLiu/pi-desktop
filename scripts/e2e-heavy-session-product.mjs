@@ -1405,7 +1405,7 @@ async function runFull(config) {
       let currentTurn = 1;
       const waitForTurnIdle = async (turn) => {
         await waitFor(async () => {
-          const status = await driver.agentStatus(sessionId).catch(() => null);
+          const status = await driver.agentStatusOrNull(sessionId);
           return status ? status.isRunning !== true : false;
         }, 600_000, `sustained turn ${turn} idle`);
       };
@@ -1454,7 +1454,7 @@ async function runFull(config) {
           } catch { /* baseline optional; recorded in failure diagnostics */ }
           // Independent capture: the turn-id baseline must not be lost
           // when the detail read fails (and vice versa).
-          sustainedState.turnBaselineTurnId = (await driver.agentStatus(sessionId).catch(() => null))?.currentTurnId ?? null;
+          sustainedState.turnBaselineTurnId = (await driver.agentStatusOrNull(sessionId))?.currentTurnId ?? null;
           turnRequestsBefore = fixture.totalRequests();
           await driver.sendPrompt(turn === 1
             ? `${TRIGGER} dispatch ${config.workers} heavy workers`
@@ -1497,7 +1497,7 @@ async function runFull(config) {
               }
             }
             const rootFinal = Boolean(fixture.counters.rootFinalTurns?.[turn]);
-            const status = await driver.agentStatus(sessionId).catch(() => null);
+            const status = await driver.agentStatusOrNull(sessionId);
             if (status?.isRunning === true) sawRunning = true;
             // Fast admission errors can start+end between 2s polls;
             // a changed currentTurnId vs the pre-prompt baseline proves
@@ -1708,7 +1708,7 @@ async function runFull(config) {
       // cleanup and the real dock Stop seam probes present. Normal
       // completion records exercised:false (stop not exercised here).
       if (!sustainedState.stopAttempt) {
-        const status = await driver.agentStatus(sessionId).catch(() => null);
+        const status = await driver.agentStatusOrNull(sessionId);
         const probe = await probeDockRowStop(driver, workerTitle(1)).catch(() => null);
         sustainedState.stopAttempt = {
           ...decideFinalStop({ turnInFlight: status?.isRunning === true, stopProbePresent: probe !== null }),

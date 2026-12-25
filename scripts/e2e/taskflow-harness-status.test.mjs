@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { unwrapAgentStatus } from "./taskflow-harness.mjs";
+import { createDesktopDriver, unwrapAgentStatus } from "./taskflow-harness.mjs";
 
 const LIVE = { sessionId: "s1", isRunning: true, pendingToolConfirmations: 0 };
 
@@ -35,4 +35,76 @@ test("malformed status fields fail explicitly", () => {
     () => unwrapAgentStatus({ status: { sessionId: 7, isRunning: true } }),
     /sessionId must be a string/,
   );
+});
+// --- Real-driver regression: agentStatus already returns the FLAT status ---
+// Only the outer boundary is mocked: the renderer's evaluate returns the
+// preload result.data envelope ({status}) exactly as invoke() unwraps it in
+// production. Everything above it (unwrap+validate, waitForIdle polling) is
+// the real createDesktopDriver code path no consumer may re-unwrap.
+
+function driverReturning(sequence) {
+  let index = 0;
+  return createDesktopDriver({
+    tree: {},
+    paths: {},
+    evaluateImpl: async (expression) => {
+      assert.match(expression, /agentGetStatus/);
+      const item = sequence[Math.min(index, sequence.length - 1)];
+      index += 1;
+      if (item instanceof Error) throw item;
+      return item;
+    },
+  });
+}
+
+const RUNNING = {
+  status: {
+    sessionId: "s1",
+    isRunning: true,
+    currentTurnId: "t3",
+    executingDelegationIds: ["d1"],
+    activity: { phase: "waiting-subagents" },
+  },
+};
+const IDLE = { status: { ...RUNNING.status, isRunning: false, executingDelegationIds: [] } };
+
+test("real driver agentStatus hands consumers the flat validated status (context + heavy fields)", async () => {
+  const driver = await driverReturning([RUNNING]);
+  const status = await driver.agentStatus("s1");
+  assert.equal(status.isRunning, true);
+  assert.equal(status.currentTurnId, "t3");
+  assert.deepEqual(status.executingDelegationIds, ["d1"]);
+  assert.equal(status.activity.phase, "waiting-subagents");
+  assert.equal(status.status, undefined, "no envelope remains for consumers to unwrap");
+});
+
+test("real driver waitForIdle resolves on flat idle (no second unwrap)", async () => {
+  const driver = await driverReturning([RUNNING, IDLE]);
+  await driver.waitForIdle("s1", "test idle");
+});
+
+test("real driver waitForIdle keeps polling past a failed invoke, then resolves", async () => {
+  const driver = await driverReturning([new Error("invoke failed"), IDLE]);
+  await driver.waitForIdle("s1", "test idle after failures");
+});
+
+test("real driver waitForIdle fails fast on a malformed envelope instead of polling to timeout", async () => {
+  const driver = await driverReturning([{ status: { sessionId: "s1", isRunning: "yes" } }]);
+  const startedAt = Date.now();
+  await assert.rejects(driver.waitForIdle("s1", "test malformed"), /isRunning must be a boolean/);
+  assert.ok(Date.now() - startedAt < 5_000, "malformed status must not burn the 60s deadline");
+});
+
+test("driver agentStatusOrNull: failed invoke yields explicit null, valid yields flat status", async () => {
+  const failing = await driverReturning([new Error("invoke failed")]);
+  assert.equal(await failing.agentStatusOrNull("s1"), null);
+  const ok = await driverReturning([RUNNING]);
+  const status = await ok.agentStatusOrNull("s1");
+  assert.equal(status.isRunning, true);
+  assert.equal(status.currentTurnId, "t3");
+});
+
+test("driver agentStatusOrNull: malformed envelope propagates the contract assertion (not null)", async () => {
+  const driver = await driverReturning([{ status: { sessionId: "s1", isRunning: "yes" } }]);
+  await assert.rejects(driver.agentStatusOrNull("s1"), /isRunning must be a boolean/);
 });

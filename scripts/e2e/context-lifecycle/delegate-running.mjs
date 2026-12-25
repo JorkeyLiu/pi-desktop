@@ -9,7 +9,6 @@ import {
   requireRunnableTree,
   row,
   seedSession,
-  unwrapAgentStatus,
 } from "../taskflow-harness.mjs";
 import { waitFor } from "../wait.mjs";
 import { closeMainSettings, openSession } from "../main-handoff-ui.mjs";
@@ -141,9 +140,8 @@ export async function runDelegateRunning({ keep, modeArg }) {
           });
           await waitFor(
             async () => {
-              const envelope = await driver.agentStatus(sessionId).catch(() => null);
-              if (!envelope) return false;
-              const status = unwrapAgentStatus(envelope);
+              const status = await driver.agentStatusOrNull(sessionId);
+              if (!status) return false;
               return status.isRunning === true && status.activity?.phase === "waiting-subagents";
             },
             60_000,
@@ -164,7 +162,7 @@ export async function runDelegateRunning({ keep, modeArg }) {
         //    the continuation issues TaskWait, which cannot return until
         //    the gate releases.
         await promptPromise; // parent parked waiting-subagents (delegate still gated)
-        const parked = unwrapAgentStatus(await driver.agentStatus(sessionId));
+        const parked = await driver.agentStatus(sessionId);
         assert.ok(
           parked.executingDelegationIds?.includes(delegationId),
           "the gated delegation is the one executing while the parent waits",

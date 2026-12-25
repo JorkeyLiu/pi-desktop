@@ -10,7 +10,6 @@ import {
   row,
   seedSession,
   toolRow,
-  unwrapAgentStatus,
 } from "../taskflow-harness.mjs";
 import { openSession } from "../main-handoff-ui.mjs";
 import {
@@ -103,16 +102,14 @@ export async function runQueuedAnchored({ keep, modeArg }) {
           "held request reached the provider gate",
           beforeHold,
         );
-        // `agentGetStatus` resolves to the `{ status }` envelope
-        // (`AgentStatus` in packages/shared) — `isRunning` lives inside
-        // it, never on the wrapper. Poll that real field until the
-        // runtime reports the held turn in flight (deterministic sync
+        // `driver.agentStatus` already unwraps and validates the
+        // `{ status }` envelope, so this polls the flat AgentStatus until
+        // the runtime reports the held turn in flight (deterministic sync
         // point on the public contract, not a sleep).
         let busyStatus = null;
         await waitFor(
           async () => {
-            const envelope = await driver.agentStatus(sessionId).catch(() => null);
-            busyStatus = envelope ? unwrapAgentStatus(envelope) : null;
+            busyStatus = await driver.agentStatusOrNull(sessionId);
             return busyStatus?.isRunning === true;
           },
           30_000,
@@ -244,9 +241,7 @@ export async function runQueuedAnchored({ keep, modeArg }) {
           } else {
             failureEvidence.detail = String(detail);
           }
-          const envelope = await driver.agentStatus(sessionId).catch((e) => String(e));
-          failureEvidence.status =
-            envelope && typeof envelope === "object" ? unwrapAgentStatus(envelope) : envelope;
+          failureEvidence.status = await driver.agentStatus(sessionId).catch((e) => String(e));
         } catch (dumpError) {
           failureEvidence.dumpError = String(dumpError);
         }

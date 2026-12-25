@@ -383,7 +383,7 @@ export function unwrapAgentStatus(envelope) {
  * evaluate in the renderer, invoke through the real preload envelope, drive the
  * composer, and record compaction lifecycle events per session.
  */
-export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" }) {
+export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW", evaluateImpl = null }) {
   const port = await freePort();
   const cdp = createCdp(port);
   let child = null;
@@ -452,6 +452,10 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
   }
 
   async function evaluate(expression) {
+    // Test seam at the true outer boundary (CDP evaluate in the renderer):
+    // production always uses the CDP client; tests may inject a fake renderer
+    // so the real driver logic runs without launching Electron.
+    if (evaluateImpl) return evaluateImpl(expression);
     if (!cdp.current) throw new Error("desktop is not running");
     return cdp.current.evaluate(expression);
   }
@@ -537,6 +541,21 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
   }
 
   /**
+   * Polling read seam — the single entry every busy/idle poll must use.
+   * A failed invoke yields an explicit null (the turn lifecycle is async,
+   * so polls retry); a contract validation failure propagates immediately
+   * instead of being swallowed as null/idle by a consumer-side catch.
+   */
+  async function agentStatusOrNull(sessionId) {
+    try {
+      return await agentStatus(sessionId);
+    } catch (error) {
+      if (error?.code === "ERR_ASSERTION") throw error;
+      return null;
+    }
+  }
+
+  /**
    * Wait until the session reports no active turn. A fixture only sees that a
    * prompt reached the model when its request arrives; the turn itself keeps
    * running afterwards, and `/compact` (which is refused on a busy session)
@@ -553,19 +572,14 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     try {
       await waitFor(
         async () => {
-          let envelope;
-          try {
-            envelope = await agentStatus(sessionId);
-          } catch {
-            return false;
-          }
-          lastStatus = unwrapAgentStatus(envelope);
-          return lastStatus.isRunning === false;
+          lastStatus = await agentStatusOrNull(sessionId);
+          return lastStatus?.isRunning === false;
         },
         60_000,
         label,
       );
     } catch (error) {
+      if (error?.code === "ERR_ASSERTION") throw error;
       // A timeout must name the status it timed out on (phase/activity/
       // delegations), never a bare label — the difference between a
       // harness gate error and a stuck-runner product state is in it.
@@ -930,6 +944,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     setViewport,
     captureScreenshot,
     agentStatus,
+    agentStatusOrNull,
     waitForIdle,
     // Hidden-window evidence and the context-inspector user path.
     hiddenEvidence,
@@ -946,20 +961,6 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     rebuildRows,
     contextEstimatePanel,
   };
-}
-
-/**
- * Unwrap the public agentGetStatus result to the flat AgentStatus. The
- * sidecar `agent.getStatus` returns `{status: AgentStatus}` verbatim
- * (packages/agent-runtime/src/sidecar.ts) and the main handler forwards
- * that object, so observers must read the inner status — the envelope
- * itself never carries `isRunning`.
- *
- * Lenient variant: a missing envelope yields null. For the validating
- * variant that asserts the envelope shape, use `unwrapAgentStatus`.
- */
-export function unwrapAgentStatusOrNull(result) {
-  return result?.status ?? null;
 }
 
 /** Wire-level text of one provider request, flattened for marker assertions. */
